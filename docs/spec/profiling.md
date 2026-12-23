@@ -910,8 +910,26 @@ ends the search and the sample is charged to nobody, since the owner of that fra
 Allocations and the compiler's remarks join by the same line. The profiler's own routines have a
 total of their own and are never ranked.
 
+**Costs spread over helpers.** `functions` ranks functions by the samples with the function
+anywhere on the stack, so it includes what its helpers did for it. A sample counts once for a
+function however often the function is on its stack. A function is listed only when not calling it
+could save that time as one piece:
+
+- A line of the program calls it. Nobody can stop calling the outermost function.
+- At least a fifth of the time is in its own lines, with the runtime and `core` operations they
+  called. A function below that hands out work, and each part of the work is ranked by itself.
+- Its own samples and its helpers' alternate at least half as often as they would in random order.
+  Otherwise it did its own work first and then other jobs, which are ranked by themselves.
+- No line holds four fifths of the time. Such a line says more than the function's name.
+
+Each function has the part spent in its `own_ns`, the `lines` that took the most under it and the
+`callers`, the lines that called it. Functions contain each other, so their times do not add up.
+
 **The headline.** The report names the largest row, or the largest operation when more than one
-line calls it and it costs more than any row. Each row has the most frequent stack, the hottest
+line calls it and it costs more than any row, or the largest function when it costs more than
+both. When a function within the error of the largest holds more than half of the largest one's
+time, the caller is named, since calling the helper less often is a change to the caller. `largest`
+says which list the headline is first in. Each row has the most frequent stack, the hottest
 instruction, the operations called, the allocations with their mean lifetime and the bytes live
 at the peak, and the compiler's remarks. A ready row names the task that waited for a worker.
 Handoffs list who woke whom. Their time is already in the waker's rows.
@@ -927,10 +945,11 @@ recorded, when more samples were lost than kept, or when the event itself
 | `confidence` | Meaning |
 |---|---|
 | `high` | The first leads the second by more than the error of both, and nothing was lost. |
-| `medium` | It leads, but records were lost or less than 80% of the time has a known cause. |
-| `low` | The two are within the error of both, or fewer than 10 samples hit the first. |
+| `medium` | It leads, but records were lost, less than 80% of the time has a known cause, or a helper inside it costs about as much in all. |
+| `low` | The two are within the error of both, fewer than 10 samples hit the first, or a function holds more and too few samples show whether a fifth of that is its own. |
 | `none` | Nothing is ranked. |
 
+The second is the largest row, operation or function that is not mostly part of the first.
 Lost queue counters are reported and do not lower it, since no cause is read from them.
 
 ### Top, callers and callees

@@ -1006,6 +1006,144 @@ fn library_costs_are_charged_to_the_line_that_called_them() {
     }
 }
 
+// One thread sampled every 10 ms. Each stack is written outermost first as `function:line`.
+fn stack_capture(stacks: List[String]) -> hprof_format.Hprof {
+    let mut b = prof_import.new_builder(100)
+    let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+    let code = result
+        .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
+    for i in 0u64 .. list.len(stacks) {
+        let mut parent: Option[u64] = None
+        let mut at = 0u64
+        while let Some((place, next)) = string.next_split(stacks[i], at, " ") {
+            at = next
+            let (name, after) = option.unwrap(string.next_split(place, 0, ":"))
+            let digits = string.slice(place, after, string.byte_len(place))
+            let line: u32 = int.truncate(result.unwrap(int.parse_uint(digits, 10)))
+            let f = prof_import.intern_function(mut b, Some("app/\(name)"), name, name, "hirsel")
+            let frame = prof_import.intern_frame(
+                mut b,
+                Some(code),
+                Some(int.widen(line)),
+                Some(f),
+                Some("app.hirsel"),
+                Some(line),
+                None,
+                false,
+            )
+            parent = Some(prof_import.intern_callsite(mut b, parent, frame))
+        }
+        cause_sample(mut b, 100, 5 + 10 * i, option.unwrap(parent))
+    }
+    let mut meta = run_meta(list.len(stacks) * 10 * CAUSE_MS)
+    meta.freq_hz = 100
+    result.unwrap(prof_import.finalize(take b, meta))
+}
+
+// `n` samples that take the stacks in turn.
+fn in_turn(stacks: List[String], n: u64) -> List[String] {
+    let mut out: List[String] = []
+    for i in 0u64 .. n {
+        list.push(mut out, clone(stacks[i % list.len(stacks)]))
+    }
+    out
+}
+
+fn joined(parts: List[List[String]]) -> List[String] {
+    let mut out: List[String] = []
+    for part in parts {
+        for stack in part {
+            list.push(mut out, clone(stack))
+        }
+    }
+    out
+}
+
+@test
+fn the_headline_is_the_largest_cost_that_one_change_can_remove() {
+    // `scan` is 60 of 100 samples: 15 in its own line and 45 over three lines of a helper. Half
+    // of each kind are in a call `scan` made to itself. `hot` is the largest line, with 25.
+    let scan = in_turn(
+        [
+            "main:1 scan:10",
+            "main:1 scan:10 read:21",
+            "main:1 scan:11 scan:10 read:22",
+            "main:1 scan:10 read:23",
+            "main:1 scan:11 scan:10",
+            "main:1 scan:11 scan:10 read:21",
+            "main:1 scan:10 read:22",
+            "main:1 scan:11 scan:10 read:23",
+        ],
+        60,
+    )
+    let hot = in_turn(["main:2 hot:40"], 25)
+    let rest = in_turn(["main:3"], 15)
+    // `run` hands three jobs out and does 5 of 100 samples itself. The largest job is `emit`.
+    let phases = joined([
+        in_turn(["main:1 run:5 load:51", "main:1 run:5 load:52"], 28),
+        in_turn(["main:1 run:9"], 5),
+        in_turn(["main:1 run:6 check:61", "main:1 run:6 check:62"], 20),
+        in_turn(["main:1 run:7 emit:71", "main:1 run:7 emit:72"], 47),
+    ])
+    // `bench` spends 30 samples on its own lines, and only then calls `solve` for 70.
+    let setup = joined([
+        in_turn(["main:1 bench:5", "main:1 bench:6"], 30),
+        in_turn(["main:1 bench:7 solve:81", "main:1 bench:7 solve:82"], 70),
+    ])
+    // `one` spends nine tenths of its time in one line, which says more than its name.
+    let single = joined([
+        in_turn(["main:1 one:9", "main:1 one:9", "main:1 one:8"], 6),
+        in_turn(["main:1 one:9"], 34),
+        in_turn(["main:2 two:3", "main:2 two:4"], 20),
+    ])
+    let cases: List[
+        (String, List[String], prof_query.LargestCause, String, u64),
+    ] = [
+        ("scan", joined([scan, hot, rest]), prof_query.FunctionCause, "app/scan", 600),
+        ("run", take phases, prof_query.FunctionCause, "app/emit", 470),
+        ("bench", take setup, prof_query.FunctionCause, "app/solve", 700),
+        ("one", take single, prof_query.RowCause, "app/one", 380),
+    ]
+    for (label, stacks, kind, name, ms) in cases {
+        let r = result.unwrap(prof_query.query_causes(stack_capture(stacks), 20))
+        let (got, ns) = match r.largest {
+            prof_query.FunctionCause => (clone(r.functions.rows[0].name), r.functions.rows[0].ns),
+            _ => (clone(r.rows.rows[0].payer.definition), r.rows.rows[0].ns),
+        }
+        assert(r.largest == kind && got == name && ns == ms * CAUSE_MS, "\(label): \(got) \(ns)")
+        for f in r.functions.rows {
+            assert(f.name != "app/main" && f.name != "app/run" && f.name != "app/bench", f.name)
+            assert(f.ns <= r.elapsed_ns)
+        }
+        // `scan` is far ahead of `hot`, and `read` is no rival, being inside it.
+        assert(r.confidence != "low" || label == "run", "\(label): \(r.confidence_reason)")
+    }
+}
+
+@test
+fn a_function_near_the_largest_line_lowers_the_confidence() {
+    // `hot` leads every other line by far. `scan` has 36 samples over four lines against its 40.
+    for (count, sure) in [(36u64, false), (12u64, true)] {
+        let scan = in_turn(
+            [
+                "main:1 scan:10",
+                "main:1 scan:11 read:21",
+                "main:1 scan:12",
+                "main:1 scan:11 read:22",
+            ],
+            count,
+        )
+        let mut others: List[String] = []
+        for i in 0u64 .. 60 - count {
+            list.push(mut others, "main:1 other\(i):\(100 + i)")
+        }
+        let p = stack_capture(joined([scan, in_turn(["main:2 hot:40"], 40), others]))
+        let r = result.unwrap(prof_query.query_causes(p, 20))
+        assert(r.largest == prof_query.RowCause && r.rows.rows[0].payer.line == Some(40))
+        assert((r.confidence == "high") == sure, r.confidence_reason)
+    }
+}
+
 @test
 fn a_task_still_open_holds_its_place_in_the_tail() {
     let mut p = cause_capture()

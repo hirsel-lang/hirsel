@@ -136,9 +136,9 @@ pub type OperationRow {
     callers: List[RoutineTime],
 }
 
-// What to look at first: one line or wait, or an operation that costs more over many lines
-// than any one of them.
-pub type LargestCause = NoCause | RowCause | OperationCause
+// What to look at first: one line or wait, an operation that costs more over many lines than any
+// one of them, or a function that costs more with its helpers than either.
+pub type LargestCause: key = NoCause | RowCause | OperationCause | FunctionCause
 
 pub type HandoffRow {
     reason: String,
@@ -171,6 +171,8 @@ pub type CausesResult {
     confidence_reason: String,
     rows: prof_export.Table[CauseRow],
     operations: prof_export.Table[OperationRow],
+    // The headline first when it is a function, then by time.
+    functions: prof_export.Table[FunctionCost],
     // Waits on a timer, the network or an unknown waker. No line here can be said to save them.
     outside: List[CauseRow],
     handoffs: prof_export.Table[HandoffRow],
@@ -528,6 +530,30 @@ fn profiler_routine(name: String) -> bool {
         || string.starts_with(name, "hirsel_core_prof_")
 }
 
+// The line that would pay for a frame, unless it is one the search for a payer passes over.
+// Code the compiler generates, such as a release, has neither a package nor a line. The `core`
+// library has no lines either, so a `core` frame with one is the program's.
+fn frame_payer(frame: hprof_format.FrameRow, f: hprof_format.FunctionRow) -> Option[Payer] {
+    let definition = option.unwrap_or(clone(f.def_path), "")
+    if f.module_kind != "hirsel"
+        || option.is_none(frame.line)
+            && (!string.contains(definition, "/") || string.starts_with(definition, "core/")) {
+        return None
+    }
+    let name = if definition == "" {
+        clone(f.name)
+    } else {
+        take definition
+    }
+    Some(Payer(definition: name, file: clone(frame.file), line: frame.line))
+}
+
+fn frame_owner(p: hprof_format.Hprof, id: u64) -> Option[Payer] {
+    let frame = hprof_format.find_frame(p, id)?
+    let f = hprof_format.find_function(p, frame.function_id?)?
+    frame_payer(frame, f)
+}
+
 fn charge_stack(p: hprof_format.Hprof, callsite: u64) -> Charge {
     let mut leaf: Option[String] = None
     let mut called: Option[String] = None
@@ -552,26 +578,10 @@ fn charge_stack(p: hprof_format.Hprof, callsite: u64) -> Charge {
         if f.module_kind == "unknown" {
             break
         }
-        let definition = option.unwrap_or(clone(f.def_path), "")
-        // Code the compiler generates, such as a release, has neither a package nor a line.
-        // The `core` library has no lines either, so a `core` frame with one is the program's.
-        if f.module_kind == "hirsel"
-            && (
-                option.is_some(frame.line)
-                    || string.contains(definition, "/") && !string.starts_with(definition, "core/")
-            ) {
-            let name = if definition == "" {
-                clone(f.name)
-            } else {
-                take definition
-            }
-            return Charge(
-                payer: Some(Payer(definition: name, file: clone(frame.file), line: frame.line)),
-                routine: called,
-                profiler: profiler,
-                site: id,
-            )
+        if let Some(payer) = frame_payer(frame, f) {
+            return Charge(payer: Some(payer), routine: called, profiler: profiler, site: id)
         }
+        let definition = option.unwrap_or(clone(f.def_path), "")
         let name = if definition == "" {
             clone(f.name)
         } else {
@@ -627,6 +637,8 @@ type CpuTable {
     total: u64,
     profiler: u64,
     unnamed: Map[String, u64],
+    // The samples a line of the program pays for, with their weights.
+    charged: List[(u64, u64)],
 }
 
 const KERNEL_EDGE: String = "entering or leaving the kernel"
@@ -698,6 +710,7 @@ fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u6
     let had = option.unwrap_or(option.copied(map.get(t.rows[i].stacks, callsite)), 0u64)
     map.insert(mut t.rows[i].stacks, callsite, had + weight)
     if option.is_some(c.all[ci].payer) {
+        list.push(mut t.charged, (sample, weight))
         if let Some(routine) = c.all[ci].routine {
             let (
                 had,
@@ -753,7 +766,7 @@ fn first_sample(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> u64 {
 }
 
 fn new_cpu_table() -> CpuTable {
-    CpuTable(rows: [], index: map.new(), total: 0, profiler: 0, unnamed: map.new())
+    CpuTable(rows: [], index: map.new(), total: 0, profiler: 0, unnamed: map.new(), charged: [])
 }
 
 fn sample_segments(
@@ -1514,8 +1527,15 @@ fn operation_contender(r: OperationRow) -> Contender {
     Contender(ns: r.ns, error_ns: r.error_ns, samples: Some(r.samples))
 }
 
-// How far the first can be trusted to be the first.
-fn judge(rows: List[Contender], coverage: f64, lost: bool) -> (String, String) {
+// How far the first can be trusted to be the first. `nested` and `doubt` are functions that may
+// be the better answer.
+fn judge(
+    rows: List[Contender],
+    nested: Option[String],
+    doubt: Option[String],
+    coverage: f64,
+    lost: bool,
+) -> (String, String) {
     if list.is_empty(rows) {
         return ("none", "nothing is ranked")
     }
@@ -1530,6 +1550,12 @@ fn judge(rows: List[Contender], coverage: f64, lost: bool) -> (String, String) {
         if first.ns - std.order.min(first.ns, first.error_ns) < next.ns + next.error_ns {
             return ("low", "the next largest is within the error of both")
         }
+    }
+    if let Some(name) = doubt {
+        return ("low", "\(name) holds more, and too few samples show whether it does work itself")
+    }
+    if let Some(name) = nested {
+        return ("medium", "\(name) costs about as much, and most of that is in this one")
     }
     if lost {
         return ("medium", "some records were lost")
@@ -1648,8 +1674,15 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         coverage,
         tasks_recorded,
     )
+    let mut functions = rank_functions(
+        table,
+        function_table(p, table, mut charges),
+        sampled_ns,
+        distinct,
+    )
     if option.is_some(withheld) {
         rows = []
+        functions.rows = []
     }
     sort_causes(mut rows)
     sort_causes(mut outside)
@@ -1671,6 +1704,31 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
                 list.push(mut contenders, operation_contender(by_operation[i]))
             }
         }
+        if !list.is_empty(functions.rows) {
+            let first = function_contender(functions.rows[0])
+            if first.ns > contenders[0].ns {
+                largest = FunctionCause
+                contenders = [first]
+                list.append(
+                    mut contenders,
+                    beside(table, functions, rows, by_operation, sampled_ns),
+                )
+            } else if list.len(contenders) == 1 || first.ns > contenders[1].ns {
+                list.truncate(mut contenders, 1)
+                list.push(mut contenders, first)
+            }
+        }
+    }
+    let nested = if largest == FunctionCause {
+        clone(functions.nested)
+    } else {
+        None
+    }
+    let doubt = match functions.unsettled {
+        Some(
+            (name, ns),
+        ) if !list.is_empty(contenders) && ns > contenders[0].ns => Some(clone(name)),
+        _ => None,
     }
     let mut counters_lost = 0u64
     for g in p.runtime_gaps {
@@ -1679,7 +1737,10 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         }
     }
     counters_lost = std.order.min(counters_lost, events_lost)
-    let (confidence, reason) = judge(contenders, coverage, lost != 0 || events_lost > counters_lost)
+    let (
+        confidence,
+        reason,
+    ) = judge(contenders, nested, doubt, coverage, lost != 0 || events_lost > counters_lost)
     let operations = prof_export.capped(take by_operation, limit)
     let mut shown = prof_export.capped(take rows, limit)
     let memory = if memory_recorded {
@@ -1726,6 +1787,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         confidence_reason: reason,
         rows: take shown,
         operations: take operations,
+        functions: prof_export.capped(clone(functions.rows), limit),
         outside: take outside,
         handoffs: handoff_rows(p, w, limit),
         requests: take requests,
@@ -1893,6 +1955,7 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
             NoCause => None,
             RowCause => Some("causes"),
             OperationCause => Some("operations"),
+            FunctionCause => Some("functions"),
         },
     )
     std.json.builder_field_str(mut b, "confidence", r.confidence)
@@ -1926,6 +1989,12 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
     }
     std.json.end_array(mut b)
     write_count_field(mut b, "operations_total", r.operations.total)
+    std.json.builder_field_array(mut b, "functions")
+    for x in r.functions.rows {
+        write_function(mut b, x, r.windows)
+    }
+    std.json.end_array(mut b)
+    write_count_field(mut b, "functions_total", r.functions.total)
     std.json.builder_key(mut b, "outside_waits")
     std.json.begin_array(mut b)
     for x in r.outside {
@@ -2154,15 +2223,20 @@ pub fn causes_text(r: CausesResult) -> String {
             NoCause => "none",
             RowCause => payer_text(r.rows.rows[0].payer),
             OperationCause => "\(r.operations.rows[0].name), over \(plural(r.operations.rows[0].lines, "line"))",
+            FunctionCause => "\(r.functions.rows[0].name), with everything it calls",
         }
         let saving = match r.largest {
             NoCause => 0u64,
             RowCause => r.rows.rows[0].ns,
             OperationCause => r.operations.rows[0].ns,
+            FunctionCause => r.functions.rows[0].ns,
         }
         string.push(
             mut out, "\nLargest removable cause: \(name)\n  Removing it saves at most \(duration_text(saving / n))\(each_window(r)) (\(share_text(saving, r.elapsed_ns))).\n  Confidence that it is the largest: \(r.confidence), \(r.confidence_reason).\n",
         )
+        if r.largest == FunctionCause {
+            functions_text(mut out, r)
+        }
         string.push(mut out, "\nBy line and wait\n")
         for i in 0u64 .. list.len(r.rows.rows) {
             cause_text(mut out, i + 1, r.rows.rows[i], r)
@@ -2187,6 +2261,9 @@ pub fn causes_text(r: CausesResult) -> String {
             for y in x.callers {
                 string.push(mut out, "    \(duration_text(y.ns / n)) \(y.name)\n")
             }
+        }
+        if r.largest != FunctionCause {
+            functions_text(mut out, r)
         }
         if !r.memory_recorded {
             string.push(mut out, "\nAllocations were not recorded. `--mem` records them.\n")

@@ -1,0 +1,489 @@
+// --- Callers: a cost spread over the lines of a function and its helpers ---
+
+// The least share of a function's time its own lines must take. Below it the function only
+// hands out work, and each part of that work is ranked by itself.
+const OWN_SHARE: f64 = 0.2
+
+// From this share of a function's time on, one line stands for all of it.
+const ONE_LINE_SHARE: f64 = 0.8
+
+pub type FunctionCost {
+    name: String,
+    // With everything it calls. A sample counts once however often the function is on its stack.
+    ns: u64,
+    error_ns: u64,
+    samples: u64,
+    // The part in its own lines, with the runtime and `core` operations they called.
+    own_ns: u64,
+    // The lines that took the most under it.
+    lines: List[RoutineTime],
+    // The lines that called it.
+    callers: List[RoutineTime],
+}
+
+type FunctionTally {
+    weight: u64,
+    samples: u64,
+    own_weight: u64,
+    own_samples: u64,
+    // The weight of each line that pays under it, by its row in the CPU table.
+    lines: Map[u64, u64],
+    callers: Map[u64, u64],
+    // Neighbouring samples of one thread, and those of them that went between the function's
+    // own lines and its helpers.
+    pairs: u64,
+    turns: u64,
+    last: Option[(u64, bool)],
+}
+
+// The functions of one stack, outermost first, each at its outermost place.
+type StackPath {
+    own: u64,
+    line: u64,
+    functions: List[u64],
+    // The line that called each function, or None for the outermost.
+    callers: List[Option[u64]],
+    routine: Option[String],
+    weight: u64,
+}
+
+type FunctionTable {
+    names: List[String],
+    sites: List[Payer],
+    tallies: List[FunctionTally],
+    paths: List[StackPath],
+}
+
+// What of each function, line and operation ran under one function.
+type Held {
+    functions: List[u64],
+    lines: Map[u64, u64],
+    operations: Map[String, u64],
+}
+
+fn count_in[K: key](mut sums: Map[K, u64], take key: K, n: u64) {
+    let had = option.unwrap_or(option.copied(map.get(sums, key)), 0u64)
+    map.insert(mut sums, take key, had + n)
+}
+
+fn stack_path(
+    p: hprof_format.Hprof,
+    mut t: FunctionTable,
+    mut index: Map[String, u64],
+    mut sites: Map[Payer, u64],
+    c: Charge,
+    line: u64,
+) -> StackPath {
+    let mut frames: List[(u64, u64)] = []
+    let mut next = Some(c.site)
+    while let Some(id) = next {
+        let Some(site) = hprof_format.find_callsite(p, id) else {
+            break
+        }
+        next = site.parent_id
+        let Some(owner) = frame_owner(p, site.frame_id) else {
+            continue
+        }
+        let f = match option.copied(map.get(index, owner.definition)) {
+            Some(f) => f,
+            None => {
+                let f = list.len(t.names)
+                map.insert(mut index, clone(owner.definition), f)
+                list.push(mut t.names, clone(owner.definition))
+                list.push(
+                    mut t.tallies,
+                    FunctionTally(
+                        weight: 0,
+                        samples: 0,
+                        own_weight: 0,
+                        own_samples: 0,
+                        lines: map.new(),
+                        callers: map.new(),
+                        pairs: 0,
+                        turns: 0,
+                        last: None,
+                    ),
+                )
+                f
+            },
+        }
+        let at = match option.copied(map.get(sites, owner)) {
+            Some(at) => at,
+            None => {
+                let at = list.len(t.sites)
+                map.insert(mut sites, clone(owner), at)
+                list.push(mut t.sites, take owner)
+                at
+            },
+        }
+        list.push(mut frames, (f, at))
+    }
+    let mut functions: List[u64] = []
+    let mut callers: List[Option[u64]] = []
+    let mut i = list.len(frames)
+    let mut caller: Option[u64] = None
+    while i > 0 {
+        i -= 1
+        let (f, at) = frames[i]
+        if !list.contains(functions, f) {
+            list.push(mut functions, f)
+            list.push(mut callers, caller)
+        }
+        caller = Some(at)
+    }
+    StackPath(
+        own: frames[0].0,
+        line: line,
+        functions: take functions,
+        callers: take callers,
+        routine: clone(c.routine),
+        weight: 0,
+    )
+}
+
+fn function_table(p: hprof_format.Hprof, t: CpuTable, mut c: Charges) -> FunctionTable {
+    let mut out = FunctionTable(names: [], sites: [], tallies: [], paths: [])
+    let mut index: Map[String, u64] = map.new()
+    let mut sites: Map[Payer, u64] = map.new()
+    let mut known: Map[u64, u64] = map.new()
+    let mut samples = clone(t.charged)
+    std.list.sort_stable(
+        mut samples,
+        scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            let x = view p.cpu_samples[a.0]
+            let y = view p.cpu_samples[b.0]
+            std.order.then(order.compare(x.thread_id, y.thread_id), order.compare(x.ts_ns, y.ts_ns))
+        },
+    )
+    for (sample, weight) in samples {
+        let callsite = p.cpu_samples[sample].callsite_id
+        let thread = p.cpu_samples[sample].thread_id
+        let at = match option.copied(map.get(known, callsite)) {
+            Some(at) => at,
+            None => {
+                let ci = charge_of(p, mut c, callsite)
+                let charge = clone(c.all[ci])
+                let Some(payer) = clone(charge.payer) else {
+                    continue
+                }
+                let Some(line) = option.copied(map.get(t.index, payer)) else {
+                    continue
+                }
+                let path = stack_path(p, mut out, mut index, mut sites, charge, line)
+                let at = list.len(out.paths)
+                list.push(mut out.paths, take path)
+                map.insert(mut known, callsite, at)
+                at
+            },
+        }
+        out.paths[at].weight += weight
+        let own = out.paths[at].own
+        let line = out.paths[at].line
+        for i in 0u64 .. list.len(out.paths[at].functions) {
+            let f = out.paths[at].functions[i]
+            let caller = out.paths[at].callers[i]
+            let mine = f == own
+            out.tallies[f].weight += weight
+            out.tallies[f].samples += 1
+            if mine {
+                out.tallies[f].own_weight += weight
+                out.tallies[f].own_samples += 1
+            }
+            count_in(mut out.tallies[f].lines, line, weight)
+            if let Some(site) = caller {
+                count_in(mut out.tallies[f].callers, site, weight)
+            }
+            if let Some((before, was)) = out.tallies[f].last {
+                if before == thread {
+                    out.tallies[f].pairs += 1
+                    if was != mine {
+                        out.tallies[f].turns += 1
+                    }
+                }
+            }
+            out.tallies[f].last = Some((thread, mine))
+        }
+    }
+    take out
+}
+
+type Standing: key = Removable | Unsettled | Container
+
+// Whether not calling a function could save its time as one piece.
+fn standing(t: FunctionTally) -> Standing {
+    // Nobody can stop calling the outermost function.
+    if map.is_empty(t.callers) || t.samples == 0 {
+        return Container
+    }
+    for (_, weight) in t.lines {
+        if float.ge(real(weight), ONE_LINE_SHARE * real(t.weight)) {
+            return Container
+        }
+    }
+    let n = real(t.samples)
+    let share = real(t.own_samples) / n
+    // In a loop its own samples and its helpers' alternate. Where they do not, the function did
+    // its own work and then other jobs.
+    if float.lt(real(t.turns), real(t.pairs) * share * (1.0 - share)) {
+        return Container
+    }
+    if float.ge(real(t.own_weight), OWN_SHARE * real(t.weight)) {
+        return Removable
+    }
+    let error = CONFIDENCE_Z * float.sqrt(OWN_SHARE * (1.0 - OWN_SHARE) / n)
+    if float.ge(share + error, OWN_SHARE) {
+        Unsettled
+    } else {
+        Container
+    }
+}
+
+fn held_by(t: FunctionTable, f: u64) -> Held {
+    let mut out = Held(
+        functions: std.list.filled(list.len(t.names), 0u64),
+        lines: map.new(),
+        operations: map.new(),
+    )
+    for path in t.paths {
+        let mut under = false
+        for g in path.functions {
+            if under {
+                out.functions[g] += path.weight
+            }
+            under = under || g == f
+        }
+        if under {
+            count_in(mut out.lines, path.line, path.weight)
+            if let Some(routine) = path.routine {
+                count_in(mut out.operations, clone(routine), path.weight)
+            }
+        }
+    }
+    take out
+}
+
+fn top_lines(
+    weights: Map[u64, u64],
+    names: scoped fn(u64) -> String,
+    total: u64,
+    on_cpu: u64,
+) -> List[RoutineTime] {
+    let mut out: List[RoutineTime] = []
+    for (at, weight) in weights {
+        list.push(
+            mut out,
+            RoutineTime(name: names(at), samples: 0, ns: scaled(weight, total, on_cpu)),
+        )
+    }
+    sort_routines(mut out)
+    list.truncate(mut out, 3)
+    take out
+}
+
+type FunctionRanking {
+    rows: List[FunctionCost],
+    // The table's index of each row.
+    ids: List[u64],
+    // What the first row holds.
+    held: Held,
+    // A function it calls that costs about as much and is mostly under it.
+    nested: Option[String],
+    // A function that holds more, where the samples do not show whether it does work itself.
+    unsettled: Option[(String, u64)],
+}
+
+fn rank_functions(t: CpuTable, f: FunctionTable, on_cpu: u64, distinct: u64) -> FunctionRanking {
+    let mut out = FunctionRanking(
+        rows: [],
+        ids: [],
+        held: Held(functions: [], lines: map.new(), operations: map.new()),
+        nested: None,
+        unsettled: None,
+    )
+    let mut ranked: List[u64] = []
+    let mut unsettled: List[u64] = []
+    for i in 0u64 .. list.len(f.names) {
+        match standing(f.tallies[i]) {
+            Removable => list.push(mut ranked, i),
+            Unsettled => list.push(mut unsettled, i),
+            Container => {},
+        }
+    }
+    let by_weight = scoped fn(a: u64, b: u64) -> Order {
+        std.order.then(
+            order.compare(f.tallies[b].weight, f.tallies[a].weight),
+            order.compare(f.names[a], f.names[b]),
+        )
+    }
+    std.list.sort_stable(mut ranked, by_weight)
+    std.list.sort_stable(mut unsettled, by_weight)
+    if !list.is_empty(unsettled) {
+        let i = unsettled[0]
+        out.unsettled = Some((clone(f.names[i]), scaled(f.tallies[i].weight, t.total, on_cpu)))
+    }
+    let cost = scoped fn(i: u64) -> (u64, u64) {
+        let ns = scaled(f.tallies[i].weight, t.total, on_cpu)
+        (ns, half_interval(ns, f.tallies[i].samples, distinct))
+    }
+    // Where a helper costs as much as a caller that holds most of it, the caller is the choice.
+    let mut first = 0u64
+    let mut seen: List[u64] = []
+    while first < list.len(ranked) && !list.contains(seen, first) {
+        list.push(mut seen, first)
+        let (ns, error) = cost(ranked[first])
+        for i in 0u64 .. list.len(ranked) {
+            let (caller_ns, caller_error) = cost(ranked[i])
+            if caller_ns + caller_error + error < ns {
+                break
+            }
+            if list.contains(seen, i) {
+                continue
+            }
+            let held = held_by(f, ranked[i])
+            if held.functions[ranked[first]] * 2 > f.tallies[ranked[first]].weight {
+                first = i
+                break
+            }
+        }
+    }
+    if first < list.len(ranked) {
+        let chosen = list.remove(mut ranked, first)
+        list.insert(mut ranked, 0, chosen)
+        out.held = held_by(f, chosen)
+        let (ns, error) = cost(chosen)
+        for i in ranked {
+            let (inner, inner_error) = cost(i)
+            if i != chosen
+                && out.held.functions[i] * 2 > f.tallies[i].weight
+                && inner + inner_error > ns - std.order.min(ns, error) {
+                out.nested = Some(clone(f.names[i]))
+                break
+            }
+        }
+    }
+    for i in ranked {
+        let (ns, error) = cost(i)
+        list.push(
+            mut out.rows,
+            FunctionCost(
+                name: clone(f.names[i]),
+                ns: ns,
+                error_ns: error,
+                samples: f.tallies[i].samples,
+                own_ns: scaled(f.tallies[i].own_weight, t.total, on_cpu),
+                lines: top_lines(
+                    f.tallies[i].lines,
+                    scoped fn(at: u64) -> String {
+                        payer_text(t.rows[at].payer)
+                    },
+                    t.total,
+                    on_cpu,
+                ),
+                callers: top_lines(
+                    f.tallies[i].callers,
+                    scoped fn(at: u64) -> String {
+                        payer_text(f.sites[at])
+                    },
+                    t.total,
+                    on_cpu,
+                ),
+            ),
+        )
+    }
+    out.ids = take ranked
+    take out
+}
+
+fn function_contender(r: FunctionCost) -> Contender {
+    Contender(ns: r.ns, error_ns: r.error_ns, samples: Some(r.samples))
+}
+
+// The largest cost that is not mostly part of the first function.
+fn beside(
+    t: CpuTable,
+    f: FunctionRanking,
+    rows: List[CauseRow],
+    operations: List[OperationRow],
+    on_cpu: u64,
+) -> List[Contender] {
+    let mut out: List[Contender] = []
+    for r in rows {
+        let held = match option.copied(map.get(t.index, r.payer)) {
+            Some(
+                at,
+            ) if r.kind
+                == CpuCause => option.unwrap_or(option.copied(map.get(f.held.lines, at)), 0u64),
+            _ => 0u64,
+        }
+        if scaled(held, t.total, on_cpu) * 2 <= r.ns {
+            list.push(mut out, row_contender(r))
+            break
+        }
+    }
+    for r in operations {
+        let held = option.unwrap_or(option.copied(map.get(f.held.operations, r.name)), 0u64)
+        if r.lines > 1 && scaled(held, t.total, on_cpu) * 2 <= r.ns {
+            list.push(mut out, operation_contender(r))
+            break
+        }
+    }
+    for i in 1u64 .. list.len(f.rows) {
+        if scaled(f.held.functions[f.ids[i]], t.total, on_cpu) * 2 <= f.rows[i].ns {
+            list.push(mut out, function_contender(f.rows[i]))
+            break
+        }
+    }
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: Contender, b: Contender) -> Order {
+            order.compare(b.ns + b.error_ns, a.ns + a.error_ns)
+        },
+    )
+    take out
+}
+
+fn write_shares(mut b: std.json.Builder, key: String, rows: List[RoutineTime]) {
+    std.json.builder_field_array(mut b, key)
+    for y in rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", y.name)
+        write_count_field(mut b, "ns", y.ns)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+fn write_function(mut b: std.json.Builder, x: FunctionCost, windows: u64) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "name", x.name)
+    write_count_field(mut b, "ns", x.ns)
+    write_count_field(mut b, "error_ns", x.error_ns)
+    write_count_field(mut b, "samples", x.samples)
+    write_count_field(mut b, "own_ns", x.own_ns)
+    write_count_field(mut b, "saving_at_most_ns_per_window", x.ns / std.order.max(windows, 1))
+    write_shares(mut b, "lines", x.lines)
+    write_shares(mut b, "callers", x.callers)
+    std.json.end_object(mut b)
+}
+
+fn functions_text(mut out: String, r: CausesResult) {
+    if list.is_empty(r.functions.rows) {
+        return
+    }
+    let n = std.order.max(r.windows, 1)
+    string.push(
+        mut out,
+        "\nThe same CPU time by function, each with everything it calls, so these overlap\n",
+    )
+    for x in r.functions.rows {
+        string.push(
+            mut out, "  \(x.name): \(duration_text(x.ns / n)) +/- \(duration_text(x.error_ns / n)) (\(share_text(x.ns, r.elapsed_ns))), \(duration_text(x.own_ns / n)) of it in its own lines\n",
+        )
+        for y in x.callers {
+            string.push(mut out, "    called for \(duration_text(y.ns / n)) by \(y.name)\n")
+        }
+        for y in x.lines {
+            string.push(mut out, "    \(duration_text(y.ns / n)) \(y.name)\n")
+        }
+    }
+}
