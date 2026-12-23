@@ -199,13 +199,12 @@ tested base; Linux full runs every cell nightly.
 
 ```sh
 hirsel test --all --libraries core core/programs/fleet_kernel
-python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --probe-fleet
-python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --check-fleet
 proofs_check fleet                        # every check
 proofs_check fleet --list                 # each check and its module
 proofs_check fleet --module FleetControl
 proofs_check fleet --module FleetTopology
 VEIL_DIR=/tmp/ref-veil proofs_check fleet --module Veil
+VEIL_DIR=/tmp/ref-veil proofs_check fleet --module FleetRefinement
 ```
 
 ### Protocol traces from native tests

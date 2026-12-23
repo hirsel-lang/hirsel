@@ -16,26 +16,20 @@ function and the functions of its file it calls, up to the prelude bindings. It 
 excluded operations, types with no Lean type, and calls with no Lean binding. Extraction's
 report lists them the same way. A probe with no refusals extracts.
 
-Pass a built `hirsel` and its x86-64 runtime archive to the opt-in suite.
+Run the Lean proof suites through `proofs/gate/check` (see `proofs/gate/check/README.md`):
 
 ```sh
-python3 -I -B tools/lean/check.py --hirsel PATH --runtime PATH
+proofs_check lean --module Evolution
+VEIL_DIR=/tmp/ref-veil proofs_check fleet --module FleetRefinement
 ```
 
-The suite uses the Lean and Lake version in `lean-toolchain`, the same as `proofs/core-ir`, and
+The suites use the Lean and Lake version in `lean-toolchain`, the same as `proofs/core-ir`, and
 `lakefile.toml` turns every warning into an error. `Statements.lean` restates the full type of each
 headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build.
 
-No workflow runs the suite. The `lean` job of `formal-proofs.yml` builds the modules that need no extraction,
-`Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`:
-
-```sh
-lake build --no-cache --wfail Store EvolutionStatements   # in tools/lean
-```
-
-The suite generates the Lean definitions in scratch space under
-`~/.cache/hirsel/lean` by default. Use `--scratch` to choose another directory outside the checkout. The suite requires Lean, Lake,
-and native build output for the comparisons of the first three targets.
+The `lean-Evolution` cell of `formal-proofs.yml` builds the modules that need no extraction,
+`Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`, via
+`proofs/gate/check lean --module Evolution`.
 
 The extraction proofs apply to the generated definitions. The comparisons test the
 extractor and its prelude against Hirsel:
@@ -85,18 +79,14 @@ Lake fetches missing pinned dependencies. The checkout defaults to `VEIL_DIR`
 or `.formal/veil`. No runtime archive is needed.
 
 ```sh
-python3 -I -B tools/lean/check.py --hirsel "$HIRSEL" --probe-fleet
-python3 -I -B tools/lean/check.py --hirsel "$HIRSEL" --check-fleet --veil "$VEIL_DIR"
+VEIL_DIR=/tmp/ref-veil proofs_check fleet --module FleetRefinement
 ```
 
-The probe requires zero refusals for `reg_step` and its callees. Both Fleet
-modes use the kit's embedded standard library with the checkout's Fleet
-sources. The check extracts `initial_state`, `cas_matches`, `settle_winner`,
-`writer_node` and `reg_step`. It compiles the reducer, rebuilds the Veil
-model, checks [the refinement](../../proofs/fleet/FleetRefinement.lean) and
-checks the theorem types and transitive axiom allowlist in `FleetStatements.lean`.
-Run this mode explicitly. The general extraction suite compiles the reducer
-without the Veil dependency.
+`proofs/gate/check fleet --module FleetRefinement` checks the `REGISTER_ACTIONS_SHA256` guard pin,
+probes `reg_step` for zero refusals, extracts `initial_state`, `cas_matches`, `settle_winner`,
+`writer_node` and `reg_step`, compiles the reducer, rebuilds the Veil model, checks
+[the refinement](../../proofs/fleet/FleetRefinement.lean) and the theorem types and transitive axiom
+allowlist in `FleetStatements.lean`, and verifies that a broken stale-CAS reducer is rejected.
 
 `reg_actions` mutates its output list without returning `Result`, which the
 extractor refuses. `Enabled` in `FleetRegisterProofs.lean` describes the actions

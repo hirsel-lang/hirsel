@@ -7,6 +7,7 @@ store  [--module M] [--workers N] [--deep] [--save-traces] [--trace F | --trace-
 runner [--module M] [--workers N] [--trace F | --trace-from-tests R] [--trace-only] [--list]
 fleet  [--module M] [--workers N] [--trace-from-tests R] [--trace-only] [--list]
 places [--module M] [--workers N] [--list]
+lean   [--module M] [--list]
 lean   core-ir | checked-ir | evidence
 lean   produce --base SHA --candidate SHA
 lean   admission --base SHA --candidate SHA
@@ -43,9 +44,14 @@ proofs_check() {
                 install -m 555 "$image" target/proofs-gate/lake || return 1
                 image="$PWD/target/proofs-gate/lake"
             fi
-            echo "    (\"$tool\", Profile(image: \"$image\", argv0: \"$tool\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$veil\")])),"
+            echo "    (\"$tool\", Profile(image: \"$image\", argv0: \"$tool\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller), (\"LEAN_PATH\", Caller), (\"LEAN_NUM_THREADS\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$veil\")])),"
             names+=("$tool")
         done
+        local hirsel_bin=${HIRSEL:-$(command -v hirsel)}
+        if [[ -n "$hirsel_bin" && -x "$hirsel_bin" ]]; then
+            echo "    (\"hirsel\", Profile(image: \"$(realpath "$hirsel_bin")\", argv0: \"hirsel\", args: [[Rest]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\"))], dirs: [(\"repo\", \"$PWD\")])),"
+            names+=(hirsel)
+        fi
         echo '])'
     } > target/proofs-gate/exec.hdata
     hirsel run proofs/gate/check --grant Stdout --grant Stderr --grant Tasks \

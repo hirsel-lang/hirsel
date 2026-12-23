@@ -22,7 +22,7 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
 - `tree-sitter.yml`: daily at 04:05Z (and on grammar, spec, or README SVG pull requests).
 - `darwin-antirot.yml`: dispatched by the host cadence timer (`tools/ci/cli cadence`) when a landing touches a Darwin path, and daily at 04:15Z.
 - `release-validate.yml`: daily at 05:17Z (and via `release.yml`).
-- `formal-proofs.yml`: `proofs-tla`, one matrix cell per Store, Runner and Fleet model module (`proofs/gate`): real TLC with its mutants, holes, witnesses and traces, the Store Python models and Veil. Called by Linux CI (`proofs-tla`, cells with inputs changed since TESTED) and by Linux full (every cell, nightly); dispatchable with an optional `base`. It reports `gate:tla-<cell>`. Its `lean` job checks the Lean proofs that need neither Veil nor extracted code on every run, as `gate:tla-lean`. That job stages no Hirsel compiler, uses no cache and uploads nothing, so only its verdict leaves it.
+- `formal-proofs.yml`: `proofs-tla`, one matrix cell per Store, Runner, Fleet, Places and Lean proof module plus fresh-trace cells (`proofs/gate`): real TLC with its mutants, holes, witnesses and traces, Veil, and the non-Veil Lean suites. Called by Linux CI (`proofs-tla`, cells with inputs changed since TESTED), by nightly (`fresh-traces`), and by Linux full (every cell, nightly); dispatchable with an optional `base`. It reports `gate:tla-<cell>`.
 - `qns-http3.yml`: weekly on Mondays at 03:37Z. Dispatch on the target ref with
   `peer=both`, `peer=quiche`, or `peer=quinn` for changes to QUIC or HTTP/3.
   The `qns-http3` artifact records each selected cell's QNS result, negotiated
