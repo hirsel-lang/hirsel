@@ -1,10 +1,12 @@
 // Which comparison comes next. The newest listed commit is compared with the last qualified one,
 // however many lie between, and that range is split only when something in it got worse.
-// A commit qualifies when nothing measured of it is worse and nothing is unknown.
+// A commit qualifies when nothing measured of it is worse and nothing is unknown. Steps too small
+// to show in one comparison are added up from an older commit that stays.
 
 /// How a comparison ended. Alike: the compiler writes the same programs for the same work.
 /// Rebased: the parent cannot give a figure the change gives, so the change is the new parent.
-pub type Ending: key = Alike | Qualified | Regression | Unresolved | Rebased
+/// Drift: steps that each passed add up to one that would not have.
+pub type Ending: key = Alike | Qualified | Regression | Unresolved | Rebased | Drift
 
 /// A finished comparison of every commit after `parent` up to `change`.
 pub type Past: key {
@@ -19,7 +21,7 @@ pub type Past: key {
 /// `rows` are the figures that are worse, and `windows` the ones that show them.
 pub type Split: key {
     low: String,
-    high: String,
+    high: Listed,
     windows: List[String],
     rows: List[(String, String)]
 }
@@ -31,6 +33,12 @@ pub type State: key {
     split: Option[Split],
     /// What was last compared to its end, which is not compared again.
     seen: Option[Listed],
+    /// Where small steps are added up from.
+    anchor: String,
+    /// The figures already named as worse since the anchor.
+    told: List[(String, String)],
+    /// Whether the last qualified commit is under comparison with the anchor.
+    adds: bool,
     past: List[Past]
 }
 
@@ -70,10 +78,13 @@ pub type Pair: key {
 
 /// The comparison the state asks for. `middle` is the commit halfway between a split's ends, or
 /// None when they are neighbours.
-pub fn pair(s: State, middle: Option[String]) -> Option[Pair] {
+pub fn pair(s: State, middle: Option[Listed]) -> Option[Pair] {
+    if s.adds {
+        return Some(Pair(parent: clone(s.anchor), change: clone(s.base)))
+    }
     if s.split != None {
         let m = middle?
-        return Some(Pair(parent: clone(s.base), change: clone(m)))
+        return Some(Pair(parent: clone(s.base), change: clone(m.commit)))
     }
     let t = s.target?
     Some(Pair(parent: clone(s.base), change: clone(t.commit)))
@@ -88,38 +99,183 @@ fn moved_on(s: State) -> String {
     }
 }
 
-fn ended(s: State, base: String, change: String, ending: Ending, now: u64, note: String) -> State {
+fn noted(s: State, x: Past) -> List[Past] {
     let mut past: List[Past] = list.new()
     let first = list.len(s.past) + 1u64 - order.min(PAST_KEPT, list.len(s.past) + 1u64)
     for i in first .. list.len(s.past) {
         list.push(mut past, clone(s.past[i]))
     }
-    list.push(
-        mut past,
+    list.push(mut past, clone(x))
+    past
+}
+
+fn ended(s: State, base: String, change: String, ending: Ending, now: u64, note: String) -> State {
+    let rebased = ending == Rebased
+    State(
+        base: clone(base),
+        target: None,
+        split: None,
+        seen: clone(s.target),
+        anchor: if rebased {
+            clone(base)
+        } else {
+            clone(s.anchor)
+        },
+        told: if rebased {
+            list.new()
+        } else {
+            clone(s.told)
+        },
+        adds: (ending == Qualified || ending == Regression) && base != s.base && s.anchor != s.base,
+        past: noted(
+            s,
+            Past(
+                parent: clone(s.base),
+                change: clone(change),
+                ending: ending,
+                at: now,
+                note: clone(note),
+            ),
+        ),
+    )
+}
+
+/// The state after a regression was found. What landed after its commit is compared with that
+/// commit next, so that a second one in the range is named too.
+fn blamed(s: State, x: Split, now: u64, note: String) -> State {
+    let last = match s.target {
+        Some(t) => t.commit == x.high.commit,
+        None => true,
+    }
+    let goes_on = !last && x.high.counted == None
+    let mut out = ended(
+        s,
+        if goes_on {
+            clone(x.high.commit)
+        } else {
+            moved_on(s)
+        },
+        x.high.commit,
+        Regression,
+        now,
+        if last || goes_on {
+            clone(note)
+        } else {
+            "\(note); its times prove nothing, so what landed after it was not searched"
+        },
+    )
+    for r in x.rows {
+        if !list.contains(out.told, r) {
+            list.push(mut out.told, clone(r))
+        }
+    }
+    if goes_on {
+        out.target = clone(s.target)
+        out.seen = clone(s.seen)
+        out.adds = false
+    }
+    out
+}
+
+/// The state after the last qualified commit was compared with the anchor.
+fn added_up(s: State, found: Found, now: u64) -> State {
+    let mut grew: List[(String, String)] = list.new()
+    let mut open: List[(String, String)] = list.new()
+    for r in found.rows {
+        let row = (clone(r.case), clone(r.what))
+        if list.contains(s.told, row) {
+            continue
+        }
+        match r.verdict {
+            Worse => list.push(mut grew, take row),
+            Noisy | Unknown => list.push(mut open, take row),
+            Better | Same => (),
+        }
+    }
+    if !list.is_empty(found.unproven) {
+        return summed(
+            s,
+            Unresolved,
+            false,
+            now,
+            "a control did not come out as it must, so small steps were not added up",
+        )
+    }
+    if !list.is_empty(grew) {
+        return summed(
+            s,
+            Drift,
+            true,
+            now, "\(named(grew)) got worse in steps that each passed, after \(s.anchor) and by \(s.base)",
+        )
+    }
+    if !list.is_empty(refuses(found.rows)) {
+        return summed(
+            s,
+            Unresolved,
+            true,
+            now, "\(s.base) does not build the programs of \(s.anchor), so small steps are added up from \(s.base) on",
+        )
+    }
+    if !list.is_empty(open) || list.is_empty(found.rows) {
+        return summed(
+            s,
+            Unresolved,
+            false,
+            now, "whether small steps since \(s.anchor) add up is open: \(if list.is_empty(open) { "nothing was measured" } else { named(open) })",
+        )
+    }
+    let mut out = clone(s)
+    out.adds = false
+    // What was named before is left out above, so its small steps need a new anchor to show.
+    if !list.is_empty(s.told) {
+        out.anchor = clone(s.base)
+        out.told = list.new()
+    }
+    out
+}
+
+/// Ends the comparison with the anchor, which moves to the last qualified commit if `anew`.
+fn summed(s: State, ending: Ending, anew: bool, now: u64, note: String) -> State {
+    let mut out = clone(s)
+    out.adds = false
+    if anew {
+        out.anchor = clone(s.base)
+        out.told = list.new()
+    }
+    out
+        .past = noted(
+        s,
         Past(
-            parent: clone(s.base),
-            change: clone(change),
+            parent: clone(s.anchor),
+            change: clone(s.base),
             ending: ending,
             at: now,
             note: clone(note),
         ),
     )
-    State(base: clone(base), target: None, split: None, seen: clone(s.target), past: take past)
+    out
 }
 
-/// The state after the kit of a comparison's change could not be built.
-pub fn unbuilt(s: State, change: String, why: String, now: u64) -> State {
+/// The state after the kit of commit `sha`, which a comparison needs, could not be built.
+pub fn unbuilt(s: State, sha: String, why: String, now: u64) -> State {
+    if s.adds {
+        return summed(
+            s,
+            Unresolved,
+            true,
+            now, "\(sha) has no kit, so small steps are added up from \(s.base) on: \(why)",
+        )
+    }
     match s.split {
         Some(
             x,
-        ) => ended(
+        ) => blamed(
             s,
-            moved_on(s),
-            x.high,
-            Regression,
-            now, "\(named(x.rows)) got worse after \(x.low) and by \(x.high); \(change) has no kit: \(why)",
+            x,
+            now, "\(named(x.rows)) got worse after \(x.low) and by \(x.high.commit); \(sha) has no kit: \(why)",
         ),
-        None => ended(s, s.base, change, Unresolved, now, "it has no kit: \(why)"),
+        None => ended(s, s.base, sha, Unresolved, now, "it has no kit: \(why)"),
     }
 }
 
@@ -248,19 +404,17 @@ fn sources(rows: List[Row], ran: List[Ran]) -> List[String] {
 pub fn next(
     s: State,
     newest: Listed,
-    middle: Option[String],
+    middle: Option[Listed],
     found: Found,
     quiet: bool,
     now: u64,
 ) -> Act {
     let Some(p) = pair(s, middle) else {
         if let Some(x) = s.split {
-            return Become(ended(
+            return Become(blamed(
                 s,
-                moved_on(s),
-                x.high,
-                Regression,
-                now, "\(named(x.rows)) got worse after \(x.low) and by \(x.high)",
+                x,
+                now, "\(named(x.rows)) got worse after \(x.low) and by \(x.high.commit)",
             ))
         }
         if newest.commit == s.base {
@@ -273,7 +427,17 @@ pub fn next(
         out.target = Some(clone(newest))
         return Become(take out)
     }
-    if let Some(x) = s.split {
+    if s.adds {
+        for r in found.ran {
+            if !r.timed
+                && !string.starts_with(r.window, OWN)
+                && (r.times == 0u64 || r.open && r.times < WINDOW_TRIES) {
+                return Run(p, clone(r.window))
+            }
+        }
+        return Become(added_up(s, found, now))
+    }
+    if let (Some(x), Some(m)) = (s.split, middle) {
         for r in found.ran {
             let wanted = list.contains(x.windows, r.window)
             if wanted && (r.times == 0u64 || r.open && r.times < WINDOW_TRIES) {
@@ -287,16 +451,14 @@ pub fn next(
         let mut half = clone(x)
         match shown_again(x.rows, found.rows) {
             Some(true) => {
-                half.high = clone(p.change)
+                half.high = clone(m)
             },
             Some(false) => {
                 half.low = clone(p.change)
             },
-            None => return Become(ended(
+            None => return Become(blamed(
                 s,
-                moved_on(s),
-                x.high,
-                Regression,
+                x,
                 now, "\(named(x.rows)) got worse after \(x.low), and noise hides with which commit",
             )),
         }
@@ -386,7 +548,10 @@ pub fn next(
             out
                 .split = Some(Split(
                 low: clone(s.base),
-                high: clone(p.change),
+                high: option.unwrap_or(
+                    clone(s.target),
+                    Listed(commit: clone(p.change), counted: None),
+                ),
                 windows: sources(found.rows, found.ran),
                 rows: worse(found.rows),
             ))
@@ -411,6 +576,7 @@ pub fn ending_text(e: Ending) -> String {
             Regression => "regression",
             Unresolved => "unresolved",
             Rebased => "rebased",
+            Drift => "drift",
         },
     )
 }
@@ -422,6 +588,7 @@ fn ending_of(s: String) -> Option[Ending] {
         "regression" => Some(Regression),
         "unresolved" => Some(Unresolved),
         "rebased" => Some(Rebased),
+        "drift" => Some(Drift),
         _ => None,
     }
 }
@@ -449,32 +616,51 @@ fn read_listed(j: std.json.Json, k: String) -> Result[Option[Listed], String] {
     )))
 }
 
+fn write_rows(mut b: std.json.Builder, k: String, rows: List[(String, String)]) {
+    std.json.builder_field_array(mut b, k)
+    for (case, what) in rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "case", case)
+        std.json.builder_field_str(mut b, "what", what)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+fn read_rows(j: std.json.Json, k: String) -> Result[List[(String, String)], String] {
+    let mut out: List[(String, String)] = list.new()
+    let Some(rows) = std.json.field(j, k) else {
+        return Error("the comparison state has no \(k)")
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+        if let Some(r) = std.json.array_get(rows, i) {
+            list.push(mut out, (said(r, "case")?, said(r, "what")?))
+        }
+    }
+    Ok(out)
+}
+
 pub fn state_text(s: State) -> String {
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "base", s.base)
     write_listed(mut b, "target", s.target)
     write_listed(mut b, "seen", s.seen)
+    std.json.builder_field_str(mut b, "anchor", s.anchor)
+    write_rows(mut b, "told", s.told)
+    std.json.builder_field_bool(mut b, "adds", s.adds)
     if let Some(x) = s.split {
         std.json.builder_key(mut b, "split")
         std.json.begin_object(mut b)
         std.json.builder_field_str(mut b, "low", x.low)
-        std.json.builder_field_str(mut b, "high", x.high)
+        write_listed(mut b, "high", Some(clone(x.high)))
         std.json.builder_key(mut b, "windows")
         std.json.begin_array(mut b)
         for w in x.windows {
             std.json.builder_string(mut b, w)
         }
         std.json.end_array(mut b)
-        std.json.builder_key(mut b, "rows")
-        std.json.begin_array(mut b)
-        for (case, what) in x.rows {
-            std.json.begin_object(mut b)
-            std.json.builder_field_str(mut b, "case", case)
-            std.json.builder_field_str(mut b, "what", what)
-            std.json.end_object(mut b)
-        }
-        std.json.end_array(mut b)
+        write_rows(mut b, "rows", x.rows)
         std.json.end_object(mut b)
     }
     std.json.builder_key(mut b, "past")
@@ -501,20 +687,15 @@ fn said(j: std.json.Json, k: String) -> Result[String, String] {
 }
 
 fn split_of(j: std.json.Json) -> Result[Split, String] {
-    let mut out = Split(
-        low: said(j, "low")?,
-        high: said(j, "high")?,
-        windows: bracket.words_of(j, "windows")?,
-        rows: list.new(),
-    )
-    if let Some(rows) = std.json.field(j, "rows") {
-        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
-            if let Some(r) = std.json.array_get(rows, i) {
-                list.push(mut out.rows, (said(r, "case")?, said(r, "what")?))
-            }
-        }
+    let Some(high) = read_listed(j, "high")? else {
+        return Error("the comparison state has no high")
     }
-    Ok(out)
+    Ok(Split(
+        low: said(j, "low")?,
+        high: high,
+        windows: bracket.words_of(j, "windows")?,
+        rows: read_rows(j, "rows")?,
+    ))
 }
 
 pub fn state_of(raw: String) -> Result[State, String] {
@@ -526,6 +707,10 @@ pub fn state_of(raw: String) -> Result[State, String] {
             base: said(j, "base")?,
             target: read_listed(j, "target")?,
             seen: read_listed(j, "seen")?,
+            anchor: said(j, "anchor")?,
+            told: read_rows(j, "told")?,
+            adds: std.json.bool_field(j, "adds")
+                ?=> |_| "the comparison state does not say whether it adds up",
             split: match std.json.field(j, "split") {
                 Some(x) => Some(split_of(x)?),
                 None => None,

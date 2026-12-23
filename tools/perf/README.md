@@ -186,12 +186,19 @@ a program that printed something else. The report gives the reason, and such a w
    three times.
 3. When a figure is worse, the listed commits of the range are halved with the windows that showed it
    until none is left between. The `regression` came after the one commit named and by the other.
+   What landed after the named commit is then compared with that commit, so a second regression in
+   the range is named too.
+4. A qualified commit is also compared with an older commit that stays, the anchor, in the windows
+   that need no quiet host. Steps that each passed and together are worse end as `drift`. The anchor
+   moves on after a drift or a named regression, and when its programs no longer build. Times are not
+   added up here: the edit loop does that for its own.
 
 | Ending | Meaning | The next parent |
 | --- | --- | --- |
 | alike | both compilers write the same programs for the same work | the change |
 | qualified | every figure was measured and none is worse | the change |
-| regression | the named figures got worse between two listed commits | the change, if its times count |
+| regression | the named figures got worse between two listed commits | the commit named, then the change, if their times count |
+| drift | the named figures got worse in steps that each passed | the same, with a new anchor |
 | unresolved | figures stayed noisy or missing, times prove nothing, or the change does not build the programs | the same parent |
 | rebased | only the change gives a figure, or it builds its own programs and not the parent's | the change |
 
