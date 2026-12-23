@@ -403,6 +403,10 @@ Live and charged bytes decide the verdict. Resident memory that rises while live
 bytes stay level is reported as `slack_bytes`, not as a leak. Without live bytes
 a run is inconclusive.
 
+Memory a program keeps by design until a limit ends is `growing` too. Such a row
+states a price: each cycle must charge exactly that many bytes, and live bytes
+may not gain more than the charge did.
+
 The `longlived/control` rows have a known answer: two leaks, a cache that fills,
 heavy churn and slack. If one of them gets a different verdict, do not trust the
 others from that run.
