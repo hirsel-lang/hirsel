@@ -333,8 +333,8 @@ static void verify_extended_bins_and_slabs(void) {
         memset(held[i], (int)i + 1, SMALL);
     }
 
-    // 1. Slab classes: 96, 224, 574 (1024), 1024, 2048, 4096.
-    const size_t slab_sizes[] = {96, 224, 574, 1024, 2048, 4096};
+    // 1. Slab classes: 96, 224, 574 (1024), 1024, 2240, 2241 (4096), 4096.
+    const size_t slab_sizes[] = {96, 224, 574, 1024, 2240, 2241, 4096};
     for (size_t s = 0; s < sizeof(slab_sizes) / sizeof(slab_sizes[0]); ++s) {
         size_t n = slab_sizes[s];
         Allocation a = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
@@ -454,12 +454,59 @@ static void verify_new_blocks_are_zero(void) {
     hirsel_core_context_free(ctx);
 }
 
+#ifndef NO_EMITTERS
+// The largest request of one class and the smallest of the next. After its 256-byte header a
+// 16 KiB slab has 16,128 bytes: seven slots of 2,304 or three of 4,160. A block's payload
+// starts 64 bytes into its slot, so 2,240 bytes end exactly where the next slot starts.
+static void verify_class_edges(void) {
+    static const struct { size_t n, slots, stride; } edges[] = {{2240, 7, 2304}, {2241, 3, 4160}};
+    enum { MOST = 14 };
+    for (size_t e = 0; e < sizeof(edges) / sizeof(edges[0]); ++e) {
+        size_t n = edges[e].n, count = 2 * edges[e].slots;
+        unsigned char *blocks[MOST];
+        Context *ctx = hirsel_core_context_new(1UL << 20);
+        hirsel_core_task_bind(ctx);
+        for (size_t i = 0; i < count; ++i) {
+            blocks[i] = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0).pointer;
+            assert(blocks[i]);
+            unsigned char *first = blocks[i - i % edges[e].slots];
+            assert(((uintptr_t)first & 4095) == 256 + 64);
+            assert(blocks[i] == first + i % edges[e].slots * edges[e].stride);
+            for (size_t k = 0; k < n; ++k) assert(!blocks[i][k]);
+            memset(blocks[i], (int)i + 1, n);
+        }
+        for (size_t i = 0; i < count; i += 2) {
+            for (size_t k = 0; k < n; ++k) assert(blocks[i][k] == i + 1);
+            hirsel_core_free(blocks[i], n);
+        }
+        for (size_t i = 0; i < count; i += 2) {
+            blocks[i] = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0).pointer;
+            assert(blocks[i]);
+            for (size_t k = 0; k < n; ++k) assert(!blocks[i][k]);
+            memset(blocks[i], (int)i + 1, n);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            for (size_t k = 0; k < n; ++k) assert(blocks[i][k] == i + 1);
+            hirsel_core_free(blocks[i], n);
+        }
+
+        // Freeing a secret block wipes it to its last byte. The slab stays mapped.
+        unsigned char *secret = hirsel_core_alloc_private_bytes(ctx, n, n, false).pointer;
+        assert(secret);
+        memset(secret, 0x77, n);
+        hirsel_core_free(secret, n);
+        for (size_t k = 0; k < n; ++k) assert(!((volatile unsigned char *)secret)[k]);
+        hirsel_core_context_free(ctx);
+    }
+}
+#endif
+
 // One payload for each slab class.
 #ifdef NO_EMITTERS
 static const size_t slab_payloads[] = {224};
 enum { CLASSES = 1, SLAB = 65536, MOST_SLOTS = SLAB / 256, FREERS = 2 };
 #else
-static const size_t slab_payloads[] = {64, 224, 256, 512, 1024, 2048, 4096};
+static const size_t slab_payloads[] = {64, 224, 256, 512, 1024, 2240, 4096};
 enum { CLASSES = 7, SLAB = 16384, MOST_SLOTS = SLAB / 128, FREERS = 2 };
 #endif
 
@@ -677,6 +724,9 @@ int main(int argc, char **argv) {
     }
     verify_alloc_observer(memory);
     verify_extended_bins_and_slabs();
+#ifndef NO_EMITTERS
+    verify_class_edges();
+#endif
     verify_new_blocks_are_zero();
     verify_slab_reuse();
     for (int atomic = 0; atomic <= 1; ++atomic) {
