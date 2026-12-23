@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import errno
@@ -452,11 +453,10 @@ def shell_inputs_fingerprint(root: Path = ROOT) -> str:
     return _tree_fingerprint(root, SHELL_TREES)
 
 
-def _tree_fingerprint(root: Path, trees: tuple[str, ...]) -> str:
-    """SHA-256 over the tracked and untracked files of `trees`, as the working tree holds them."""
+def _tree_files(root: Path, trees: tuple[str, ...]) -> Iterator[tuple[bytes, bytes]]:
+    """The tracked and untracked files of `trees` in path order, as the working tree holds them."""
     listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
                              *trees], cwd=root, capture_output=True, check=True).stdout
-    h = hashlib.sha256(b"hirsel.shell.inputs.v2\0")
     for rel in sorted(set(filter(None, listed.split(b"\0")))):
         path = root / os.fsdecode(rel)
         if path.is_symlink():
@@ -465,6 +465,12 @@ def _tree_fingerprint(root: Path, trees: tuple[str, ...]) -> str:
             data = _read_regular_nofollow(path)
         else:
             continue
+        yield rel, data
+
+
+def _tree_fingerprint(root: Path, trees: tuple[str, ...]) -> str:
+    h = hashlib.sha256(b"hirsel.shell.inputs.v2\0")
+    for rel, data in _tree_files(root, trees):
         _hash_field(h, rel)
         _hash_field(h, data)
     return h.hexdigest()
@@ -632,6 +638,23 @@ def kit_key(compiler: str, root: Path = ROOT, remote_client: bytes | None = None
     return h.hexdigest()
 
 
+# The digest of every KIT_TREES file a kit was staged from, after one line that binds them to its record.json.
+KIT_INPUTS = "inputs.sha256"
+
+
+def _kit_inputs(root: Path) -> bytes:
+    rows = []
+    for rel, data in _tree_files(root, KIT_TREES):
+        if b"\n" in rel:
+            raise Refused(f"a kit input path holds a newline: {os.fsdecode(rel)!r}")
+        rows.append(sha256_bytes(data).encode() + b"  " + rel + b"\n")
+    return b"".join(rows)
+
+
+def _input_list(kit: Path, inputs: bytes) -> bytes:
+    return sha256_bytes(_read_regular_nofollow(kit / "record.json")).encode() + b"  record.json\n" + inputs
+
+
 def _is_kit(path: Path) -> bool:
     return (path / "record.json").is_file() and (path / "hirsel").is_file()
 
@@ -701,6 +724,7 @@ def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT
     remote = None if remote_client is None else _read_regular_nofollow(remote_client, max_bytes=16 << 20)
     compiler = _compiler_digest(seed)
     key = kit_key(compiler, root, remote)
+    inputs = _kit_inputs(root)
     out.parent.mkdir(parents=True, exist_ok=True)
     inside = out.resolve().is_relative_to(root.resolve())
     stage_parent = out.parent if inside else root / "target"
@@ -714,8 +738,13 @@ def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT
         if missed is not None:
             stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
             check_compiler_library(kit, root=root)
+            if _kit_inputs(root) != inputs:
+                raise Refused("the kit's sources changed while it was staged")
+            atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
             if key is not None:
                 unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=archive)
+        elif (kit / KIT_INPUTS).exists() and _read_regular_nofollow(kit / KIT_INPUTS) != _input_list(kit, inputs):
+            raise Refused(f"the published kit {key} was not staged from this checkout's sources")
         if key is not None:
             head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True)
             atomic_write_bytes(kit / "revision", head.stdout.encode(), mode=0o400)
