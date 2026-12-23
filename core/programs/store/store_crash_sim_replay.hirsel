@@ -1,0 +1,330 @@
+// Recorded crash-sim runs. A fault is placed by operation number, so a run is
+// repeatable only when its tasks take the same turns. A recorded run has a unit
+// of its own, which starts with no scheduler state from earlier runs, and keeps
+// every Log Unit in that unit. Every law that needs a named outcome or compares
+// two runs records; test_store_crash_sim's drawn seeds keep the production threads.
+
+// What a case leaves for the run's unit out of its own 335544320 bytes.
+const CSIM_RECORDED_BYTES: u64 = 318767104
+
+fn log_unit_task(
+    tasks: Tasks,
+    grant: u64,
+    take input: journal.LogUnitStart,
+) -> Result[Task[Result[(), Error]], (Capacity, journal.LogUnitStart)] {
+    task.try_spawn(tasks, bytes grant, take input, journal.log_unit_worker)
+}
+
+fn open_ordered(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+) -> Result[Db, Error] waits {
+    open_funded_with(tasks, d, c, r, options, log_unit_task)
+}
+
+fn csim_open(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    recorded: bool,
+) -> Result[Db, Error] waits {
+    if recorded {
+        open_ordered(tasks, d, c, r, options)
+    } else {
+        open_funded(tasks, d, c, r, options)
+    }
+}
+
+fn csim_restore(
+    tasks: Tasks,
+    from: Dir,
+    to: Dir,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    recorded: bool,
+) -> Result[Restored, DeployError] waits {
+    let attempt = restore_attempt(r)
+    if recorded {
+        restore_selected(
+            tasks,
+            from,
+            to,
+            c,
+            r,
+            FundedRestore(clone(options)),
+            Latest,
+            attempt,
+            log_unit_task,
+        )
+    } else {
+        restore_funded(tasks, from, to, c, r, clone(options), Latest, attempt)
+    }
+}
+
+// Order independent reads after messages already submitted to the Log Unit. A bare
+// Barrier leaves the head's pending group alone. Keep a worker failure for the caller.
+fn csim_wait_submitted(db: Db) -> Result[(), String] waits {
+    let state = disk_state(db)
+    let notice = match journal_send_barrier(state) {
+        Ok(()) => journal_receive_written(state),
+        Error(()) => journal_try_receive_written(state),
+    }
+    match notice {
+        Ok(Written) => Ok(()),
+        Ok(WriteFailed(problem)) => {
+            journal_requeue_written(state, WriteFailed(problem))
+            Ok(())
+        },
+        Error(_) => Error("crash sim: the Log Unit returned no write barrier notice"),
+    }
+}
+
+// The disk requests [first, end) that one backup step's copy made on a mount.
+type CsimCopy {
+    mount: u64,
+    first: u64,
+    end: u64
+}
+
+fn csim_served(st: CsimState) -> u64 {
+    match view st.served {
+        Some(counter) => latest.read(counter).all,
+        None => 0,
+    }
+}
+
+// An OpenPlan and a script's streams cannot cross into a unit, so the run's unit
+// builds them again from these.
+type CsimRecording: cross {
+    tasks: Tasks,
+    world_seed: u64,
+    group_commits: u32,
+    pack_bytes: u64,
+    checkpoint_bytes: u64,
+    probe_budget: u64,
+    compact_permille: u64,
+    weights: Inline[u64, 17],
+    swarm: std.sim.world.Swarm,
+    steps: List[CsimStep],
+    mid_step_kill: bool,
+    eio: Option[(u64, u64)],
+    disk_tail: Option[CsimDiskTail],
+    script_tail: Option[u64],
+    controls: List[u64],
+    faults: List[u64]
+}
+
+type CsimRecorded: cross {
+    outcomes: Inline[u64, 6],
+    replay: String,
+    journal_and_end_damaged: bool,
+    copied: Option[CsimCopy]
+}
+
+fn csim_recorded(
+    tasks: Tasks,
+    world_seed: u64,
+    plan: CsimPlan,
+    script: Option[CsimScript],
+) -> Result[CsimRecorded, String] waits {
+    let mut disk_tail: Option[CsimDiskTail] = None
+    let mut script_tail: Option[u64] = None
+    let mut controls: List[u64] = list.new()
+    let mut faults: List[u64] = list.new()
+    if let Some(sc) = view script {
+        assert(list.len(sc.source.streams) == CSIM_SCRIPT_PROVIDERS)
+        disk_tail = Some(sc.disk_tail)
+        script_tail = sc.source.tail
+        controls = clone(sc.source.streams[0])
+        faults = clone(sc.source.streams[1])
+    }
+    let input = CsimRecording(
+        tasks,
+        world_seed,
+        group_commits: plan.options.group_commits,
+        pack_bytes: plan.options.pack_bytes,
+        checkpoint_bytes: plan.options.checkpoint_bytes,
+        probe_budget: plan.options.probe_budget,
+        compact_permille: plan.options.compact_permille,
+        weights: plan.weights,
+        swarm: plan.swarm,
+        steps: clone(plan.steps),
+        mid_step_kill: plan.mid_step_kill,
+        eio: plan.eio,
+        disk_tail,
+        script_tail,
+        controls: take controls,
+        faults: take faults,
+    )
+    let Ok(
+        take run,
+    ) = task.spawn_unit(tasks, bytes CSIM_RECORDED_BYTES, take input, csim_recorded_unit) else {
+        return Error("crash sim: the case could not fund its recorded run")
+    }
+    match task.join(take run) {
+        Ok(answer) => take answer,
+        Error(Failed(causes)) => {
+            let mut text = string.from("crash sim: the recorded run failed:")
+            for cause in causes {
+                match cause.kind {
+                    Capacity(
+                        room,
+                    ) => string.push(mut text, " capacity \(room.requested)/\(room.available)"),
+                    Fail(message) => string.push(mut text, " \(message)"),
+                    _ => string.push(mut text, " trap"),
+                }
+                string.push(mut text, " at \(core.site_word(cause.site))")
+            }
+            Error(take text)
+        },
+        Error(Cancelled(_)) => Error("crash sim: the recorded run was cancelled"),
+    }
+}
+
+fn csim_recorded_unit(take input: CsimRecording) -> Result[CsimRecorded, String] waits {
+    let CsimRecording(
+        tasks,
+        world_seed,
+        group_commits,
+        pack_bytes,
+        checkpoint_bytes,
+        probe_budget,
+        compact_permille,
+        weights,
+        swarm,
+        steps: take steps,
+        mid_step_kill,
+        eio,
+        disk_tail,
+        script_tail,
+        controls: take controls,
+        faults: take faults,
+    ) = take input
+    let plan = CsimPlan(
+        options: csim_options(
+            group_commits,
+            pack_bytes,
+            checkpoint_bytes,
+            probe_budget,
+            compact_permille,
+        ),
+        weights,
+        swarm,
+        steps: take steps,
+        mid_step_kill,
+        eio,
+    )
+    let script = match disk_tail {
+        Some(tail) => {
+            let mut streams: List[List[u64]] = list.with_capacity(CSIM_SCRIPT_PROVIDERS)
+            list.push(mut streams, take controls)
+            list.push(mut streams, take faults)
+            Some(CsimScript(
+                source: std.sim.world.Script(tail: script_tail, streams: take streams),
+                disk_tail: tail,
+            ))
+        },
+        None => None,
+    }
+    let run = csim_run_outcomes(
+        std.prop.Case(value: take plan, index: 0, world_seed, tasks, context: ()),
+        None,
+        true,
+        take script,
+    )?
+    let CsimResult(outcomes, replay: take trace, d6_receipts, copied, ..) = take run
+    let Some(take kept) = take trace else {
+        return Error("crash sim: a recorded run kept no trace")
+    }
+    let mut replay = take kept
+    for receipt in d6_receipts {
+        csim_show_receipt(receipt, mut replay)
+    }
+    Ok(CsimRecorded(
+        outcomes,
+        replay: take replay,
+        journal_and_end_damaged: csim_journal_and_end_damaged(d6_receipts),
+        copied,
+    ))
+}
+
+fn csim_show_receipt(r: std.sim.world.Receipt, mut out: String) {
+    string.push(mut out, " d6-receipt \(r.mount).\(r.site):\(r.op) node=\(r.node) \(r.path)")
+    string.push(mut out, " \(r.at)+\(r.len) landed=\(r.landed) seq=\(r.sequence)")
+    string.push(mut out, " crashes=\(r.crashes)")
+    string.push(
+        mut out,
+        match r.fault {
+            None => " none",
+            Some(Eio) => " eio",
+            Some(SyncUnknown) => " sync-unknown",
+            Some(Corrupt) => " corrupt",
+            Some(Misdirect) => " misdirect",
+            Some(LostWrite) => " lost-write",
+            Some(Rot) => " rot",
+            Some(WritebackError) => " writeback-error",
+        },
+    )
+    string.push(mut out, csim_receipt_outcome(r.outcome))
+}
+
+// Replays of one plan that must match its first run.
+const CSIM_REPLAYS: u64 = 8
+
+// A first run finds the disk requests of the plan's first backup copy. The plan
+// then fails the middle one, so its crash lands inside the copy wherever a Store
+// change moves the copy to.
+fn csim_backup_crash_case(take case: std.prop.Case[CsimPlan, bool]) -> Result[(), String] waits {
+    let std.prop.Case(value: take drawn, world_seed, tasks, context: kill, ..) = take case
+    let mut plan = take drawn
+    let probe = csim_recorded(tasks, world_seed, plan, None)?
+    let Some(copied) = probe.copied else {
+        return Error("the plan never copied a backup:\(probe.replay)")
+    }
+    plan.eio = Some((copied.mount, copied.first + (copied.end - copied.first) / 2))
+    let first = csim_recorded(tasks, world_seed, plan, None)?
+    if !string.contains(first.replay, ":backup/crash reopen@") {
+        return Error("the plan did not recover from a crash in a backup:\(first.replay)")
+    }
+    if kill && !string.contains(first.replay, "mid-step kill@") {
+        return Error("the plan did not take a mid-step power cut:\(first.replay)")
+    }
+    for n in 0u64 .. CSIM_REPLAYS {
+        let again = csim_recorded(tasks, world_seed, plan, None)?
+        if again.replay != first.replay || again.outcomes != first.outcomes {
+            return Error(
+                "replay \(n + 1) of one crash plan changed its history:\nfirst\(first.replay)\nagain\(again.replay)",
+            )
+        }
+    }
+    Ok(())
+}
+
+@test
+fn backup_crash_recovery_replays(tasks: Tasks) -> Result[(), ()] waits {
+    for (seed, kill) in [(19u64, false), (6u64, true)] {
+        let mut cfg = csim_config(seed)
+        // Shrinking keeps only the kind of failure, so it can replace the message.
+        cfg.max_shrinks = 0
+        std.prop.check_tasks(
+            tasks,
+            kill,
+            cfg,
+            std.prop.make(csim_draw_soak, csim_show),
+            csim_backup_crash_case,
+        )?
+    }
+    let (time, _hand) = provide.clock(0, 0)
+    if let Error(
+        e,
+    ) = csim_tiered_copy_sweep(tasks, time, provide.random(37), csim_index_options()) {
+        fail("Tiered backup recovery failed: \(csim_deploy_name(e))")
+    }
+    Ok(())
+}

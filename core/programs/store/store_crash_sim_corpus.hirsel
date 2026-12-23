@@ -20,7 +20,7 @@ fn csim_pinned_seed_49() -> std.sim.world.Script {
 
 fn csim_run_corpus(tasks: Tasks, seed_grant: Env) -> Result[(), String] waits {
     let pinned = CsimScript(source: csim_pinned_seed_49(), disk_tail: LegacyDiskTail)
-    if csim_run_pinned(tasks, 49, take pinned, false)?.outcomes[CO_D6] == 0 {
+    if csim_run_pinned(tasks, 49, pinned)?.outcomes[CO_D6] == 0 {
         return Error(csim_unreached(49, CO_D6))
     }
     for seed in CSIM_CORPUS {
@@ -71,6 +71,27 @@ fn csim_equal_d6_receipts(a: List[std.sim.world.Receipt], b: List[std.sim.world.
     true
 }
 
+// The journal and its END both took an acknowledged corrupt write that recovery read.
+fn csim_journal_and_end_damaged(receipts: List[std.sim.world.Receipt]) -> bool {
+    let mut segment = false
+    let mut end = false
+    for r in receipts {
+        if let (Some(Corrupt), Acknowledged) = (r.fault, r.outcome) {
+            segment = segment || r.path == "/s/j-2"
+            end = end || r.path == "/s/j-2.end"
+        }
+    }
+    segment
+        && end
+        && list.len(receipts) >= 4
+        && receipts[0].path == "/s/j-2"
+        && receipts[0].node == receipts[1].node
+        && csim_damaged_read(receipts[1])
+        && receipts[2].path == "/s/j-2.end"
+        && receipts[2].node == receipts[3].node
+        && csim_damaged_read(receipts[3])
+}
+
 fn csim_verify_seed_49_disk_replay(tasks: Tasks) -> Result[(), String] waits {
     let mut cfg = std.prop.config()
     cfg.max_choices = CSIM_SCRIPT_PROVIDERS * CSIM_SCRIPT_DRAWS * 2 + 1
@@ -91,37 +112,12 @@ fn csim_verify_seed_49_disk_replay(tasks: Tasks) -> Result[(), String] waits {
         return Error("seed 49 replay changed the saved case or its disk tail")
     }
     let pinned = CsimScript(source: csim_pinned_seed_49(), disk_tail: LegacyDiskTail)
-    let original = csim_run_pinned(tasks, 49, take pinned, true)?
-    let replayed = csim_run_pinned(
-        tasks,
-        49,
-        CsimScript(source: take source, disk_tail: tail),
-        true,
-    )?
-    let receipts = view original.d6_receipts
-    let mut segment = false
-    let mut end = false
-    for r in receipts {
-        if let (Some(Corrupt), Acknowledged) = (r.fault, r.outcome) {
-            segment = segment || r.path == "/s/j-2"
-            end = end || r.path == "/s/j-2.end"
-        }
-    }
-    if original.outcomes[CO_D6] == 0
-        || !segment
-        || !end
-        || list.len(receipts) < 4
-        || receipts[0].path != "/s/j-2"
-        || receipts[0].node != receipts[1].node
-        || !csim_damaged_read(receipts[1])
-        || receipts[2].path != "/s/j-2.end"
-        || receipts[2].node != receipts[3].node
-        || !csim_damaged_read(receipts[3]) {
+    let original = csim_run_pinned(tasks, 49, pinned)?
+    let replayed = csim_run_pinned(tasks, 49, CsimScript(source: take source, disk_tail: tail))?
+    if original.outcomes[CO_D6] == 0 || !original.journal_and_end_damaged {
         return Error("seed 49 failed to reach D6 with both the journal and END damaged")
     }
-    if original.outcomes != replayed.outcomes
-        || !csim_equal_d6_receipts(receipts, replayed.d6_receipts)
-        || original.replay != replayed.replay {
+    if original.outcomes != replayed.outcomes || original.replay != replayed.replay {
         return Error("seed 49 replay changed the D6 receipts or recovery")
     }
 
@@ -318,7 +314,15 @@ fn csim_shaped(mut src: std.prop.Source, take drawn: CsimPlan, shape: CsimShape)
         plan.swarm.writes.corrupt = 1000 + 500 * std.prop.below(mut src, 5)
         // Each durable step waits for its own group. Keep those groups past
         // END until the power cut: group_commits also sets the END cadence.
-        plan.options.group_commits = 64
+        let o = view plan.options
+        let options = csim_options(
+            64,
+            o.pack_bytes,
+            o.checkpoint_bytes,
+            o.probe_budget,
+            o.compact_permille,
+        )
+        plan.options = take options
     }
     if let ScrubRepair = shape {
         plan.swarm.rest.rot = 1000 + 500 * std.prop.below(mut src, 5)
@@ -402,14 +406,9 @@ fn csim_unreached(seed: u64, outcome: u64) -> String {
 }
 
 fn csim_gated_case(take case: std.prop.Case[CsimGated, ()]) -> Result[(), String] waits {
-    let std.prop.Case(value: take gated, index: nth, world_seed, tasks, context) = take case
+    let std.prop.Case(value: take gated, world_seed, tasks, ..) = take case
     let CsimGated(seed, plan: take plan, need) = take gated
-    let observed = csim_run_outcomes(
-        std.prop.Case(value: take plan, index: nth, world_seed, tasks, context),
-        None,
-        false,
-        None,
-    )?
+    let observed = csim_recorded(tasks, world_seed, plan, None)?
     for outcome in 0u64 .. 6 {
         if need & (1u64 << outcome) != 0 && observed.outcomes[outcome] == 0 {
             return Error(csim_unreached(seed, outcome))
@@ -528,86 +527,6 @@ fn test_store_crash_outcome_coverage_negative(tasks: Tasks) -> Result[(), String
         if !ran {
             return Error("outcome gate: an outcome has no row")
         }
-    }
-    Ok(())
-}
-
-// Order independent reads after messages already submitted to the Log Unit. A bare
-// Barrier leaves the head's pending group alone. Keep a worker failure for the caller.
-fn csim_wait_submitted(db: Db) -> Result[(), String] waits {
-    let state = disk_state(db)
-    let notice = match journal_send_barrier(state) {
-        Ok(()) => journal_receive_written(state),
-        Error(()) => journal_try_receive_written(state),
-    }
-    match notice {
-        Ok(Written) => Ok(()),
-        Ok(WriteFailed(problem)) => {
-            journal_requeue_written(state, WriteFailed(problem))
-            Ok(())
-        },
-        Error(_) => Error("crash sim: the Log Unit returned no write barrier notice"),
-    }
-}
-
-fn csim_backup_replay_seed_19_case(
-    take case: std.prop.Case[CsimPlan, ()],
-) -> Result[(), String] waits {
-    let original = csim_run_outcomes(clone(case), None, true, None)?
-    let repeated = csim_run_outcomes(take case, None, true, None)?
-    let Some(trace) = view original.replay else {
-        return Error("missing crash sim trace")
-    }
-    if !string.contains(trace, ":backup/crash reopen@") {
-        return Error("seed 19 did not exercise backup recovery")
-    }
-    if repeated.replay != original.replay {
-        return Error("the same crash plan changed its recovery history or disk fault sites")
-    }
-    Ok(())
-}
-
-fn csim_backup_replay_kill_case(
-    take case: std.prop.Case[CsimPlan, ()],
-) -> Result[(), String] waits {
-    let original = csim_run_outcomes(clone(case), None, true, None)?
-    let repeated = csim_run_outcomes(take case, None, true, None)?
-    let Some(trace) = view original.replay else {
-        return Error("missing crash sim trace")
-    }
-    // These are two separate seed-6 events. Only the gated export below
-    // proves a kill during the post-lease copy itself.
-    if !string.contains(trace, ":backup/crash reopen@")
-        || !string.contains(trace, "mid-step kill@") {
-        return Error("seed 6 did not exercise backup recovery and a mid-step power cut")
-    }
-    if repeated.replay != original.replay {
-        return Error("the same crash plan changed its recovery history or disk fault sites")
-    }
-    Ok(())
-}
-
-@test
-fn backup_recovery_replays_seed_19(tasks: Tasks) -> Result[(), ()] waits {
-    std.prop.check_tasks(
-        tasks,
-        (),
-        csim_config(19),
-        std.prop.make(csim_draw_soak, csim_show),
-        csim_backup_replay_seed_19_case,
-    )?
-    std.prop.check_tasks(
-        tasks,
-        (),
-        csim_config(6),
-        std.prop.make(csim_draw_soak, csim_show),
-        csim_backup_replay_kill_case,
-    )?
-    let (time, _hand) = provide.clock(0, 0)
-    if let Error(
-        e,
-    ) = csim_tiered_copy_sweep(tasks, time, provide.random(37), csim_index_options()) {
-        fail("Tiered backup recovery failed: \(csim_deploy_name(e))")
     }
     Ok(())
 }

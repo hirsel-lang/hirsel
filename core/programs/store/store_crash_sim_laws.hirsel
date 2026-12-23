@@ -74,6 +74,10 @@ type CsimState {
     replay: Option[String],
     d6_receipts: List[std.sim.world.Receipt],
     last_fault: Option[String],
+    // The current mount, its count of served requests, and the first backup copy.
+    mount: u64,
+    served: Option[Latest[std.sim.fs.GateCounts]],
+    copied: Option[CsimCopy],
     // Mid-step KillAtCall(k) gate state for the currently armed step.
     kill_fired: Option[Receiver[bool]],
     kill_target: Option[u64],
@@ -841,7 +845,12 @@ fn csim_backup(
         return Ok(next)
     }
     csim_wait_submitted(db)?
+    let first = csim_served(st)
     let copy_result = export_copy(take job)
+    let end = csim_served(st)
+    if option.is_none(st.copied) && end > first {
+        st.copied = Some(CsimCopy(mount: st.mount, first, end))
+    }
     release_export(mut db, attempt)
     let exported = match copy_result {
         Ok(take x) => take x,
@@ -853,16 +862,8 @@ fn csim_backup(
             return Error(csim_fail(st, take text))
         },
     }
-    match restore_funded(
-        tasks,
-        exported.dir,
-        restored,
-        c,
-        r,
-        clone(options),
-        Latest,
-        restore_attempt(r),
-    ) {
+    let recorded = st.replay != None
+    match csim_restore(tasks, exported.dir, restored, c, r, options, recorded) {
         Ok(_) => (),
         Error(Store(e)) => return csim_error(mut st, "restore", e, None),
         Error(Scratch(e)) => return csim_error(mut st, "restore", e, None),
@@ -872,7 +873,7 @@ fn csim_backup(
             return Error(csim_fail(st, take text))
         },
     }
-    let mut twin = match csim_open(tasks, restored, c, r, options, st.replay != None) {
+    let mut twin = match csim_open(tasks, restored, c, r, options, recorded) {
         Ok(take t) => take t,
         Error(e) => return csim_error(mut st, "open of the restored backup", e, None),
     }
@@ -914,59 +915,15 @@ fn csim_backup(
     Ok(Go)
 }
 
+// A mount draws its one-shot faults below this request.
+const CSIM_FAULT_SITES: u64 = 400
+
 fn csim_mount_plan(plan: CsimPlan, world_seed: u64, epoch: u64) -> std.sim.world.Plan {
-    std.sim.world.swarm_plan(plan.swarm, std.prop.world_seed(world_seed, 100 + epoch), 400)
-}
-
-// Opens a Directory whose log unit is a task of the caller's own unit. On its
-// usual thread the log unit races the Db for the next simulated operation number,
-// so a fault placed by number can meet another operation in another process.
-fn open_ordered(
-    tasks: Tasks,
-    d: Dir,
-    c: Clock,
-    r: Random,
-    options: OpenPlan,
-) -> Result[Db, Error] waits {
-    types.open_checks(options.group_commits, options.group_bytes, options.limits)?
-    let session = disk_session(d, c, r, options, list.new(), None, true)?
-    open_started(
-        tasks,
-        d,
-        c,
-        r,
-        options,
-        journal.directory_cadence(options.bulk_bytes, options.small_groups, options.group_commits),
-        take session,
-        list.new(),
-        None,
-        None,
-        log_unit_task,
+    std.sim.world.swarm_plan(
+        plan.swarm,
+        std.prop.world_seed(world_seed, 100 + epoch),
+        CSIM_FAULT_SITES,
     )
-}
-
-fn log_unit_task(
-    tasks: Tasks,
-    grant: u64,
-    take input: journal.LogUnitStart,
-) -> Result[Task[Result[(), Error]], (Capacity, journal.LogUnitStart)] {
-    task.try_spawn(tasks, bytes grant, take input, journal.log_unit_worker)
-}
-
-// A recorded run is compared with its replay, so its operations need one order.
-fn csim_open(
-    tasks: Tasks,
-    d: Dir,
-    c: Clock,
-    r: Random,
-    options: OpenPlan,
-    recorded: bool,
-) -> Result[Db, Error] waits {
-    if recorded {
-        open_ordered(tasks, d, c, r, options)
-    } else {
-        open_funded(tasks, d, c, r, options)
-    }
 }
 
 fn csim_run_outcomes(
@@ -1038,11 +995,20 @@ fn csim_run_outcomes(
         st.tap = Some(take rx)
         list.clear(mut st.ev.seen)
         std.sim.fs.torn_writes(image, mut st.ev.seen)
-        let mount_plan = match view script_opt {
+        let mut mount_plan = match view script_opt {
             Some(sc) => csim_script_mount_plan(plan.swarm, sc, mut ctrl_plan, mut fault_cursor),
             None => csim_mount_plan(plan, world_seed, epoch),
         }
-        let (root, server, gate_tx, ops_counter) = if plan.mid_step_kill || write_faults {
+        if let Some((mount, site)) = plan.eio {
+            if mount == epoch {
+                for later in site .. CSIM_FAULT_SITES {
+                    let _ = std.sim.world.take_fault(mut mount_plan, later)
+                }
+                std.sim.world.script(mut mount_plan, site, Eio)
+            }
+        }
+        st.mount = epoch
+        let (root, server, gate_tx) = if plan.mid_step_kill || write_faults {
             let (
                 gtx,
                 grx,
@@ -1062,7 +1028,8 @@ fn csim_run_outcomes(
                 take grx,
                 latest.handle(counter),
             )
-            (r_dir, take srv, Some(take gtx), Some(counter))
+            st.served = Some(take counter)
+            (r_dir, take srv, Some(take gtx))
         } else {
             let (
                 r_dir,
@@ -1075,7 +1042,7 @@ fn csim_run_outcomes(
                 CSIM_ROOM,
                 Some(take tx),
             )
-            (r_dir, take srv, None, None)
+            (r_dir, take srv, None)
         }
         let mut power = false
         let mut killed_mid_step = false
@@ -1139,7 +1106,7 @@ fn csim_run_outcomes(
                 }
                 st.note = string.from(csim_op_name(step.op))
                 st.stats[step.op] += 1
-                let (writes_before, barriers_before, sync_dirs_before) = match view ops_counter {
+                let (writes_before, barriers_before, sync_dirs_before) = match view st.served {
                     Some(counter) => {
                         let snap = latest.read(counter)
                         (snap.writes, snap.barriers, snap.sync_dirs)
@@ -1227,7 +1194,7 @@ fn csim_run_outcomes(
                 st.kill_target = None
                 st.kill_triggered = false
                 if csim_go(after) {
-                    if let Some(counter) = view ops_counter {
+                    if let Some(counter) = view st.served {
                         let ops_after = latest.read(counter)
                         let w_delta = int.saturating_sub(ops_after.writes, writes_before)
                         let b_delta = int.saturating_sub(ops_after.barriers, barriers_before)
