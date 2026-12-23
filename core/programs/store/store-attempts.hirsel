@@ -1274,12 +1274,11 @@ fn look_with_session[R](
     let mut pins = pager.empty_tiered_pins(root, partition)
     let mut pending: Option[(format.TieredTarget, Error)] = None
     let witness = look_witness(r, snap)
+    let mut previous_points = 0u64
     loop forever {
         let window = pager.tiered_window(pins)
         if let (true, Some(load)) = (may_load, view r.lazy_load) {
-            // Even unbatched seeks double their window. Once the frame heads
-            // alone cover the tree, try the load at most once for this look.
-            if int.saturating_mul(window, 16) >= load.due || pages.lazy_load_due(load) {
+            if pages.lazy_load_due(load) {
                 may_load = false
                 load_due_tree(r, load, mut snap)
             }
@@ -1353,11 +1352,29 @@ fn look_with_session[R](
             Some(AttemptMiss(target)) => {
                 pager.checkpoint_keep_lent(mut pins, lent)?
                 if let SeekCheckpoint(tree, domain) = view state.seek {
+                    let ahead = if !real_tiered
+                        && domain == Collection
+                        && state.miss_source == 0
+                        && list.len(state.gather.paths) == 0 {
+                        checkpoint_point_batch(
+                            r,
+                            snap.roots.collections,
+                            pins,
+                            looked,
+                            target,
+                            mut previous_points,
+                        )
+                    } else {
+                        None
+                    }
                     deliver_checkpoint_miss_in_session(
                         snapshot_checkpoint_dir(snap)?,
                         tree,
                         domain,
-                        state,
+                        match view ahead {
+                            Some(batch) => view batch,
+                            None => view state,
+                        },
                         mut pins,
                         mut pin_session,
                     )?
@@ -1404,6 +1421,151 @@ fn look_with_session[R](
             },
         }
     }
+}
+
+fn discarded_reads[R](looked: Looked[R]) -> View[List[Read]] in looked {
+    match view looked {
+        Seen(seen) => view seen.reads,
+        Failed(_, reads) => view reads,
+        Refused(_, reads) => view reads,
+        Stopped(_, reads) => view reads,
+    }
+}
+
+// The discarded prefix is evidence of work, not a pin charge. Count only
+// point reads we can resolve from the captured tree without any more I/O.
+fn checkpoint_point_bytes(
+    root: pager.TieredBorrowedRoot,
+    reads: List[Read],
+    id: Bytes,
+    repeated: u64,
+) -> (u64, u64) {
+    let probe = pager.reader_attempt(0, 0)
+    let mut bytes_seen = 0u64
+    let mut replayed = 0u64
+    for i in 0 .. list.len(reads) {
+        let Point(key) = view reads[i] else {
+            continue
+        }
+        if list.len(key) < 4 || list.slice(key, 0, 4) != id {
+            continue
+        }
+        let Ok(
+            found,
+        ) = pager.tiered_point_bytes(probe, root, list.slice(key, 4, list.len(key))) else {
+            break
+        }
+        bytes_seen = int.saturating_add(bytes_seen, list.len(key))
+        if let Some(value) = found {
+            bytes_seen = int.saturating_add(bytes_seen, list.len(value))
+        }
+        if i < repeated {
+            replayed = bytes_seen
+        }
+    }
+    (bytes_seen, replayed)
+}
+
+// A stride in a fixed-width key suffix predicts at most another prefix.
+// Use the ordinary checkpoint batch only if it finds the real miss first.
+fn checkpoint_point_batch[R](
+    r: Reader,
+    tree: pages.PageTree,
+    pins: pager.TieredPins,
+    looked: Looked[R],
+    target: format.TieredTarget,
+    mut previous_points: u64,
+) -> Option[pager.TieredTouchSet] {
+    let (Some(load), Some(checkpoint)) = (view r.lazy_load, view tree.checkpoint) else {
+        return None
+    }
+    let reads = discarded_reads(looked)
+    let n = list.len(reads)
+    let repeated = replace(mut previous_points, n)
+    if n == 0 {
+        return None
+    }
+    let Point(last) = view reads[n - 1] else {
+        return None
+    }
+    if list.len(last) < 4 {
+        return None
+    }
+    let id = list.slice(last, 0, 4)
+    let Some((edge, _)) = page_layout.collection_slot(tree.root, id) else {
+        return None
+    }
+    let root = pager.TieredBorrowedRoot(edge: edge, pins: view pins.frames)
+    let (bytes_seen, replayed) = checkpoint_point_bytes(root, reads, id, repeated)
+    pages.note_lazy_touch(load, replayed)
+    let width = list.len(last)
+    if n < 2 || width < 8 {
+        return None
+    }
+    let Point(previous) = view reads[n - 2] else {
+        return None
+    }
+    let at = width - 8
+    if list.len(previous) != width
+        || list.slice(previous, 0, 4) != id
+        || list.slice(previous, 0, at) != list.slice(last, 0, at) {
+        return None
+    }
+    let from: u64 = list.word_be(previous, at)
+    let mut pos: u64 = list.word_be(last, at)
+    let forward = from < pos
+    let step = order.max(from, pos) - order.min(from, pos)
+    let room = order.min(bytes_seen, pins.partition)
+    if step == 0 || room == 0 {
+        return None
+    }
+    let admitted = bound bytes int.saturating_mul(room, pages.LAZY_LOAD_ROOM) {
+        ()
+    }
+    let allowed = match admitted {
+        Ok(()) => room,
+        Error(c) => c.available / pages.LAZY_LOAD_ROOM,
+    }
+    if allowed < 16 {
+        return None
+    }
+    let batch = pager.reader_attempt(allowed, pager.tiered_window(pins))
+    pager.tiered_seek(batch, SeekCheckpoint(clone(checkpoint), Collection))
+    let mut key = clone(last)
+    for i in 0 .. n {
+        let next = if forward {
+            int.checked_add(pos, step)
+        } else {
+            int.checked_sub(pos, step)
+        }
+        let Some(k) = next else {
+            break
+        }
+        pos = k
+        list.set_word_be(mut key, at, pos)
+        if list.slice(key, 0, 4) != id {
+            break
+        }
+        let found = pager.tiered_point_bytes(batch, root, list.slice(key, 4, width))
+        if i == 0 {
+            if let Error(Missed) = found {
+                pager.tiered_gather_ahead(batch)
+            } else {
+                return None
+            }
+        }
+        if pager.tiered_blocked(batch) {
+            break
+        }
+    }
+    let hints = pager.tiered_finish(take batch)
+    let Some(AttemptMiss(first)) = view hints.stopped else {
+        return None
+    }
+    if format.tiered_frame_id(first) != format.tiered_frame_id(target) {
+        return None
+    }
+    Some(take hints)
 }
 
 fn finish_look[R](take looked: Looked[R], steps: Option[u64]) -> Looked[R] {
