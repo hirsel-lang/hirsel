@@ -1137,6 +1137,159 @@ fn reported(b: Box, dir: String, word: String, deadline: u64) -> Result[String, 
     Error("the load server never printed \(string.trim(word))")
 }
 
+/// What runs a load row: the server image and its arguments, the client image, and whether the
+/// server stays up until it is stopped.
+type Sides {
+    server: String,
+    args: List[String],
+    client: String,
+    stays: bool
+}
+
+fn sides(l: suites.network.LoadRow) -> Result[Sides, String] {
+    match l.client {
+        Place => Ok(Sides(
+            server: registry.PLACE_SERVE,
+            args: list.new(),
+            client: registry.PLACE_LOAD,
+            stays: false,
+        )),
+        Netload if l.mode
+            == "h3" => Ok(Sides(
+            server: registry.QNS_SERVE,
+            args: ["server-local", "1"],
+            client: registry.NETLOAD,
+            stays: true,
+        )),
+        Netload => Ok(Sides(
+            server: registry.NETLOAD_SERVE,
+            args: [clone(l.mode)],
+            client: registry.NETLOAD,
+            stays: true,
+        )),
+        Scheduled(_) => Error("\(l.id) has no box runner"),
+    }
+}
+
+/// A PKCS#8 P-256 key with a fixed, public scalar and its certificate for `localhost`. They
+/// only ever serve a loopback load row.
+fn loopback_identity() -> Option[(Bytes, Bytes)] {
+    let mut scalar: Bytes = list.with_capacity(32u64)
+    for k in 1u64 .. 33u64 {
+        list.push(mut scalar, int.truncate(k))
+    }
+    let mut point: Bytes = list.with_capacity(65u64)
+    let Ok(
+        take key,
+    ) = secret.sign_key(P256, provide.random_tape(clone(scalar)), "sign(p256)", mut point) else {
+        return None
+    }
+    let mut document =
+        b"\x30\x81\x87\x02\x01\x00\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x04\x6d\x30\x6b\x02\x01\x01\x04\x20"
+    list.append(mut document, scalar)
+    list.append(mut document, b"\xa1\x44\x03\x42\x00")
+    list.append(mut document, point)
+    let issuer = std.x509_build.Issuer(
+        key: take key,
+        public: clone(point),
+        common_name: string.from("load row"),
+    )
+    let mut cert: Bytes = list.new()
+    let made = std.x509_build.leaf_p256(
+        mut cert,
+        issuer,
+        provide.random(1),
+        point,
+        1u64,
+        "localhost",
+        [Dns("localhost")],
+        std.time.from_unix(0, 0)?,
+        std.time.from_unix(4102444800, 0)?,
+    )
+    if result.is_err(made) {
+        return None
+    }
+    Some((take document, take cert))
+}
+
+/// Writes what the QNS place reads into its run folder and returns the certificate's SHA-256,
+/// which its client pins. The body is the one netload checks each reply against.
+fn place_files(b: Box, dir: String, reply_bytes: u64) -> Result[String, String] waits {
+    let Some((key, cert)) = loopback_identity() else {
+        return Error(string.from("cannot make the load server's certificate"))
+    }
+    let mut body: Bytes = list.with_capacity(reply_bytes)
+    for j in 0u64 .. reply_bytes {
+        list.push(mut body, int.truncate((j * 7u64 + 3u64) % 251u64))
+    }
+    let mut kek: Bytes = list.with_capacity(32u64)
+    for _ in 0u64 .. 32u64 {
+        list.push(mut kek, b'k')
+    }
+    for d in [registry.QNS_WWW, registry.QNS_HQ] {
+        let _ = std.dir.create_dir_all(b.state, "\(dir)/\(d)") ?=> |e| io("create \(dir)/\(d)", e)
+    }
+    for (
+        name,
+        data,
+    ) in [
+        ("\(registry.QNS_WWW)/r\(reply_bytes)", body),
+        ("\(registry.QNS_HQ)/cert-0.der", clone(cert)),
+        ("\(registry.QNS_HQ)/key.der", key),
+        (string.from(registry.QNS_KEK), kek),
+    ] {
+        std.file.write(b.state, "\(dir)/\(name)", clone(data)) ?=> |e| io("write \(name)", e)
+    }
+    Ok(std.sha256.hex(cert))
+}
+
+/// The process of `unit` that runs the kit image `image`, not the tools around it.
+fn process_of(b: Box, unit: String, image: String) -> Result[String, String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(b.proc, mut entries, None) ?=> |_| "cannot list the processes"
+    for en in entries {
+        let pid: Result[u64, ParseError] = int.parse(en.name)
+        if result.is_err(pid) {
+            continue
+        }
+        let Ok(comm) = text(b.proc, "\(en.name)/comm") else {
+            continue
+        }
+        if string.trim(comm) != image {
+            continue
+        }
+        if let Ok(group) = text(b.proc, "\(en.name)/cgroup") {
+            if string.contains(group, "/\(unit)") {
+                return Ok(clone(en.name))
+            }
+        }
+    }
+    Error("the load server left before its client")
+}
+
+/// Waits until a load server has left after its client, stopping one that stays up. GNU time
+/// inside the unit records the SIGTERM; the unit's own GNU time writes last.
+fn server_left(
+    b: Box,
+    instance: String,
+    unit: String,
+    dir: String,
+    s: Sides,
+    deadline: u64,
+) -> Result[String, String] waits {
+    if s.stays {
+        let pid = process_of(b, unit, s.server)?
+        let (
+            _,
+            failed,
+        ) = kit_step(b, "\(instance)-stop", "/usr/bin/kill", UNCOUNTED, ["-TERM", pid], deadline)?
+        if let Some(why) = failed {
+            return Error(clone(why))
+        }
+    }
+    reported(b, dir, "PEAK_KB ", deadline)
+}
+
 /// One client run against a fresh server, each side under `tool` in its own unit on its own
 /// cores: the client's JSON, then the server's and the client's `usage` files.
 fn load_pair(
@@ -1154,10 +1307,19 @@ fn load_pair(
         list.push(mut serve, clone(a))
         list.push(mut drive, clone(a))
     }
-    list.push(mut serve, "\(STATE_ROOT)/\(kit)/\(registry.PLACE_SERVE)")
+    let s = sides(l)?
+    list.push(mut serve, "\(STATE_ROOT)/\(kit)/\(s.server)")
+    for a in s.args {
+        list.push(mut serve, clone(a))
+    }
     let server = "\(instance)-server"
     let unit = measure_unit(server)
     let at = prepare_step(b, clone(server), "/usr/bin/taskset", UNCOUNTED, serve)?
+    let pin = if s.server == registry.QNS_SERVE {
+        Some(place_files(b, at, l.reply_bytes)?)
+    } else {
+        None
+    }
     let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
     if code != 0u8 {
         return Error("systemctl start \(unit) exited \(code): \(out)")
@@ -1165,19 +1327,24 @@ fn load_pair(
     let ran = match reported(b, clone(at), "listening ", deadline) {
         Ok(port) => {
             for a in [
-                "\(STATE_ROOT)/\(kit)/\(registry.PLACE_LOAD)",
+                "\(STATE_ROOT)/\(kit)/\(s.client)",
                 clone(l.mode),
                 port, "\(l.rps)", "\(duration_s)", "\(suites.network.WARMUP_S)",
             ] {
                 list.push(mut drive, clone(a))
             }
+            if l.client == Netload {
+                list.push(mut drive, "\(l.reply_bytes)")
+            }
+            if let Some(p) = pin {
+                list.push(mut drive, clone(p))
+            }
             kit_step(b, "\(instance)-client", "/usr/bin/taskset", UNCOUNTED, drive, deadline)
         },
         Error(why) => Error(why),
     }
-    // The server leaves by itself once its client has; the unit's GNU time then writes last.
     let left = match ran {
-        Ok((_, None)) => reported(b, clone(at), "PEAK_KB ", deadline),
+        Ok((_, None)) => server_left(b, instance, unit, at, s, deadline),
         Ok((_, Some(why))) => Error(clone(why)),
         Error(why) => Error(clone(why)),
     }
@@ -1277,7 +1444,7 @@ fn run_row(
         let files = run_regress(b, kit, instance, row, deadline) ?=> |why| "\(row): \(why)"
         return Ok(control.measure.RowFiles(row: clone(row), files: files))
     }
-    if string.starts_with(row, "systems/") {
+    if string.starts_with(row, "systems/") || string.starts_with(row, "network/") {
         let files = run_load(b, kit, instance, row, deadline) ?=> |why| "\(row): \(why)"
         return Ok(control.measure.RowFiles(row: clone(row), files: files))
     }

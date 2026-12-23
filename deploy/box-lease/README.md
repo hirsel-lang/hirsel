@@ -15,7 +15,7 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), a kit family (Store, AWFY, runtime, compile, systems, flows, synth or regress) and the uploaded kit's manifest digest and commit. The service copies the upload into
+  or `pmu portable`), a kit family (Store, AWFY, runtime, compile, systems, network, flows, synth or regress) and the uploaded kit's manifest digest and commit. The service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
   refused before any row runs.
@@ -46,9 +46,10 @@ handles one request per run:
   `cpuinfo`). Once it has ended, the lease reads the compiler it left for its sizes
   (`artifact`) and for what each section and function holds (`contents`). One job runs on CPU 4 and four jobs on CPUs 4, 6, 8 and 10. An edit row
   first builds once, uncounted, changes one message in the sources, and must reuse units.
-- A Wire or Place load row runs a server (CPUs 4 and 6) and its client (CPUs 12
+- A Wire, Place, QUIC or UDP load row runs a server (CPUs 4 and 6) and its client (CPUs 12
   and 14) as two such units: once under GNU time for latency and CPU, then for one
-  second under `strace -c`, which only counts socket calls.
+  second under `strace -c`, which only counts socket calls. A QUIC or UDP server never
+  leaves by itself, so a third unit runs `/usr/bin/kill -TERM` on it once its client has.
 - A synthetic row runs the Hirsel image and its rustc twin as separate units: an
   untimed check of each, whose decision streams must be equal, then a balanced
   Hirsel, Rust, Rust, Hirsel set of timed batches and, for a caller or framing row, of
