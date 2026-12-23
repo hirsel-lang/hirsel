@@ -33,7 +33,8 @@ There is no weaker mode. macOS has no launcher, so a host there has to refuse.
   given. Memory is 16777216 to 140737488355328 bytes of address space, CPU time 1 to 86400
   seconds and open descriptors 3 to 65536, none above the caller's hard limits.
 * **Environment:** exactly `HIRSEL_CONFINED=1`.
-* **Descriptors:** 0, 1 and 2, which must be pipes or the null device.
+* **Descriptors:** 0, 1 and 2 only. `verify` accepts pipes and the null device. `run` also
+  accepts files, other character devices and Unix sockets, which the helper can then use.
 
 The launcher keeps the process ID and process group, so a signal or an exit code of the
 helper reaches the caller unchanged. When the caller dies, the kernel kills the helper.
