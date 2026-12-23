@@ -20,6 +20,18 @@ fn directory_replay_start(
 // successful open still needs its own segment number for handle fencing.
 const OPEN_SEGMENTS: u64 = 4
 
+type DirectoryBinding = UnboundWriter | BindExisting | BindActivation
+
+type DirectoryCheck = scoped fn(catalog.DeclarationBase, pages.Roots, u64) -> Result[(), Error]
+
+fn no_directory_check(
+    base: catalog.DeclarationBase,
+    roots: pages.Roots,
+    value_limit: u64,
+) -> Result[(), Error] {
+    Ok(())
+}
+
 // Directory open, repairing open and operator cleanup (STORE-SPEC §3.4, §15.6).
 fn disk_start_selected(
     d: Dir,
@@ -31,6 +43,7 @@ fn disk_start_selected(
     take selected: Result[(StoreId, manifest.PageManifest, Option[manifest.ManifestMirror]), Error],
     evolution: Option[EvolutionOpen],
     allow_lazy: bool,
+    check: DirectoryCheck,
 ) -> Result[journal.DiskStartup, Error] waits {
     let mut repaired: Map[u64, ()] = map.new()
     let mut loaded_bundle: (
@@ -426,6 +439,18 @@ fn disk_start_selected(
     let Some(seq) = int.checked_add(last_seq, 1) else {
         return Error(Limit(Ids))
     }
+    check(
+        catalog.DeclarationBase(
+            store: loaded.store,
+            opened: seq,
+            version: state.tips[0].head,
+            stamp: next_node,
+            changes: 0,
+            live: live_bytes,
+        ),
+        state.tips[0].roots,
+        loaded.manifest.limits.value,
+    )?
     let manifest.DiskLoaded(
         store: id,
         manifest: take recovered_record,
@@ -524,10 +549,22 @@ fn selected_directory_lock(
     poll_ns: u64,
     require_existing: bool,
 ) -> Result[HostFile, Error] waits {
-    if !manifest.check_existing_manifest_headers(d)? && require_existing {
+    selected_directory_lock_for(d, clock, wait_ms, poll_ns, require_existing, false)
+}
+
+fn selected_directory_lock_for(
+    d: Dir,
+    clock: Clock,
+    wait_ms: u64,
+    poll_ns: u64,
+    require_existing: bool,
+    check_activation: bool,
+) -> Result[HostFile, Error] waits {
+    let present = manifest.check_existing_manifest_headers(d)?
+    if !present && require_existing {
         return Error(NotFound)
     }
-    let lock = if require_existing {
+    let lock = if require_existing || (check_activation && present) {
         journal.disk_lock_existing(d, clock, wait_ms, poll_ns)?
     } else {
         journal.disk_lock(d, clock, wait_ms, poll_ns)?
@@ -538,10 +575,111 @@ fn selected_directory_lock(
     Ok(take lock)
 }
 
-// Resolve the genesis-dependent journal and writer grants against the same
-// locked MANIFEST used by recovery. A failed bind cannot create a segment.
+/// Opens a Directory writer and creates its journal. A later refusal from
+/// bind_declaration cannot undo that open. Use open_bound to check an existing
+/// Store's schema before recovery cleanup and journal creation.
 pub fn open(tasks: Tasks, d: Dir, c: Clock, r: Random, input: Opening) -> Result[Db, Error] waits {
     open_directory_settings(tasks, d, c, r, input, list.new(), None, None, true)
+}
+
+/// Open an existing Directory writer and bind its Open schema under the same
+/// LOCK. A refused declaration leaves all file names and bytes unchanged.
+pub fn open_bound[H](
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    input: Opening,
+    schema: fn(mut Declare) -> Result[H, Error],
+) -> Result[(Db, H), Error] waits {
+    let (
+        take db,
+        take handles,
+    ) = bind_directory_open(
+        schema,
+        false,
+        scoped fn(check: DirectoryCheck) -> Result[Db, Error] waits {
+            open_directory_check(
+                tasks,
+                d,
+                c,
+                r,
+                input,
+                list.new(),
+                None,
+                None,
+                true,
+                BindExisting,
+                check,
+            )
+        },
+    )?
+    Ok((take db, option.unwrap(take handles)))
+}
+
+/// Runner installs a fresh Place with Migrate. Only an existing activation
+/// has an Open schema to bind.
+pub fn open_activated[H](
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    input: Opening,
+    take trace: Option[journal.WaitOutput],
+    schema: fn(mut Declare) -> Result[H, Error],
+) -> Result[(Db, Option[H]), Error] waits {
+    let mut output = take trace
+    bind_directory_open(
+        schema,
+        true,
+        scoped fn(check: DirectoryCheck) -> Result[Db, Error] waits {
+            open_directory_check(
+                tasks,
+                d,
+                c,
+                r,
+                input,
+                list.new(),
+                None,
+                replace(mut output, None),
+                true,
+                BindActivation,
+                check,
+            )
+        },
+    )
+}
+
+fn bind_directory_open[H](
+    schema: fn(mut Declare) -> Result[H, Error],
+    activated_only: bool,
+    opener: scoped fn(DirectoryCheck) -> Result[Db, Error] waits,
+) -> Result[(Db, Option[H]), Error] waits {
+    let mut checked: Option[(H, OpenBindings)] = None
+    let mut db = opener(
+        scoped fn(
+            base: catalog.DeclarationBase,
+            roots: pages.Roots,
+            limit: u64,
+        ) -> Result[(), Error] {
+            if activated_only
+                && option
+                    .is_none(pages.get_page_row(
+                    roots.catalog,
+                    catalog.table_key("hirsel.runner.activation")?,
+                )) {
+                return Ok(())
+            }
+            let declaration = catalog_declaration(Open, base, roots, limit)
+            checked = Some(check_open_schema(take declaration, schema)?)
+            Ok(())
+        },
+    )?
+    if let Some((take handles, take bindings)) = take checked {
+        install_open_bindings(mut db, take bindings)
+        return Ok((take db, Some(take handles)))
+    }
+    Ok((take db, None))
 }
 
 /// Open one Directory writer with a bounded local durable-wait capture.
@@ -600,6 +738,34 @@ fn open_directory_settings(
     take trace: Option[journal.WaitOutput],
     allow_lazy: bool,
 ) -> Result[Db, Error] waits {
+    open_directory_check(
+        tasks,
+        d,
+        c,
+        r,
+        input,
+        take sources,
+        repair_hooks,
+        take trace,
+        allow_lazy,
+        UnboundWriter,
+        no_directory_check,
+    )
+}
+
+fn open_directory_check(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    input: Opening,
+    take sources: List[RepairSource],
+    repair_hooks: Option[RepairHooks],
+    take trace: Option[journal.WaitOutput],
+    allow_lazy: bool,
+    binding: DirectoryBinding,
+    check: DirectoryCheck,
+) -> Result[Db, Error] waits {
     if let Directory = input.kind {} else {
         return Error(Unsupported(1))
     }
@@ -617,14 +783,25 @@ fn open_directory_settings(
         false
     }
     require_writable_directory(d, "Store directory")?
-    let lock = selected_directory_lock(
+    let (existing, activation) = match binding {
+        UnboundWriter => (false, false),
+        BindExisting => (true, false),
+        BindActivation => (false, true),
+    }
+    let lock = selected_directory_lock_for(
         d,
         c,
         history.size_or(supplied.lock_wait_ms, 0),
         lock_poll(supplied.journal),
-        check_plan,
+        check_plan || existing,
+        activation,
     )?
     let selected = select_page_manifest_file(d)
+    if existing {
+        if let Error(Io(NotFound)) = view selected {
+            return Error(NotFound)
+        }
+    }
     let recovery_gen = match view selected {
         Ok((_, record, _)) => record.generation,
         Error(_) => 0u64,
@@ -654,6 +831,7 @@ fn open_directory_settings(
         repair_hooks,
         take trace,
         allow_lazy,
+        check,
     )
     if prof.enabled() {
         prof.mark(
@@ -687,6 +865,7 @@ fn open_directory_selected(
     repair_hooks: Option[RepairHooks],
     take trace: Option[journal.WaitOutput],
     allow_lazy: bool,
+    check: DirectoryCheck,
 ) -> Result[Db, Error] waits {
     let limits = selected_directory_limits(supplied, expected, selected)?
     let options = bind_selected_directory_writer(input, limits)?
@@ -700,6 +879,7 @@ fn open_directory_selected(
         take selected,
         input.evolution,
         allow_lazy,
+        check,
     )?
     let session = journal.DiskSession(lock: take lock, startup: take startup)
     open_started(
@@ -792,9 +972,17 @@ fn disk_session(
     sources: List[RepairSource],
     repair_hooks: Option[RepairHooks],
     allow_lazy: bool,
+    existing: bool,
+    check: DirectoryCheck,
 ) -> Result[journal.DiskSession, Error] waits {
     require_writable_directory(d, "Store directory")?
-    let lock = selected_directory_lock(d, clock, options.lock_wait_ms, options.lock_poll_ns, false)?
+    let lock = selected_directory_lock(
+        d,
+        clock,
+        options.lock_wait_ms,
+        options.lock_poll_ns,
+        existing,
+    )?
     let startup = disk_start_selected(
         d,
         clock,
@@ -805,6 +993,7 @@ fn disk_session(
         select_page_manifest_file(d),
         None,
         allow_lazy,
+        check,
     )?
     Ok(journal.DiskSession(lock: take lock, startup: take startup))
 }

@@ -11,6 +11,17 @@ An installed Hirsel toolchain supplies `store@1`. In `hirsel.hdata`, add
 
 `memory(clock, random, options)` draws a 16-byte StoreId once.
 
+For an existing Directory, `open_bound(tasks, dir, clock, random, opening, schema)`
+returns `(Db, handles)`. It runs `schema` once in Open mode under the writer lock.
+If the declaration fails, the Store releases the lock and leaves all file names
+and contents unchanged. Use `activate_bound(idle, tasks, clock, random, schema)`
+to reopen a pinned idle Directory with the same guarantee.
+
+A separate `open` creates a journal before `bind_declaration` runs. If that
+declaration fails, the journal remains. Use separate calls for creation and
+Migrate. After `IndexRevision(name)`, run `migrate` to rebuild the saved index
+or aggregate, then retry the checked open.
+
 **One handle per table.** `Table[K, V]` is plain
 `shareable + send` data: the StoreId, the table id, its catalog key, `Key[K]` and the
 shared value Readers. The same handle reads and writes. There is no `Shape` and no

@@ -1890,7 +1890,7 @@ Store file I/O must preserve the durability, cancellation and alignment contract
 ### 3.4 Recovery, step by step (`open`)
 
 0. **Settings.** `group_commits` = 0 is `Missing("store.group_commits")`, and `group_bytes` = 0 is `Missing("store.group_bytes")`. An invalid option ends the open here. For an existing Directory Store, check the first HEADER format word under AP1 before LOCK.
-1. **Lock.** Open `LOCK` (Write) and `try_lock` it. If held, poll the same handle up to the monotonic deadline given by `store.lock_wait_ms`, then return `Held`. A zero wait performs one attempt.
+1. **Lock.** Open `LOCK` and `try_lock` it. A checked reopen uses the existing file (Read). An ordinary open uses Write so it can create the lock at genesis. If held, poll the same handle up to the monotonic deadline given by `store.lock_wait_ms`, then return `Held`. A zero wait performs one attempt.
 2. **Manifest.**
    - Read both redundant manifest slots (`MANIFEST.a` and `MANIFEST.b`; there is no single-`MANIFEST` legacy fallback).
    - If neither slot exists and `create` is set, run genesis:
@@ -1923,6 +1923,8 @@ O1 makes one slot durable, not two. A power cut between a cut's two slot replace
    - **What a damaged END file costs.** Only detection. A flip in the END file, or an END not yet rewritten, falls back to the torn-tail rule over a longer region. It never makes a good store refuse to open.
 6. **Apply.** Apply COMMIT frames in order. The branch must exist, else `Corrupt(Gap)`. The version must be the head + 1. Allocate fresh stamps under AP6 and advance the counter at each FORK under §13.1.
 7. **Account.** Apply AP15 **Open** to the recovered roots.
+   - **Checked Directory open.** `open_bound` requires an existing Store. Under the same `LOCK`, it runs the supplied Open declaration once against the recovered catalog, before completing a mirror, sweeping files or retiring or creating segments. A refused declaration releases the lock and leaves every file name and byte unchanged. On success step 8 assigns a fresh open number and the caller receives the writer and its bound handles. `activate_bound` does the same for a pinned idle Directory. Runner uses `open_activated` to check an existing activation and leaves first installation to Migrate.
+   - A separate `open` followed by `bind_declaration` completes step 8 before the declaration starts. A later refusal leaves the new journal in place. Use this sequence for Migrate, which can publish changes.
 8. **Retire idle segments and rotate.** When recovery found at least four segments and no COMMIT or FORK, the last segment alone suffices for replay. Under LOCK, sync the directory to settle its name and finish any outstanding mirror (§3.4 step 2b). Publish the next MANIFEST generation in both slots with `prev_first` set to the old floor and `first_live` set to the last recovered segment. Keep the same roots, packs, counters and schema. Only after both slot barriers may the ordinary open sweep remove the earlier pairs. A crash before publication leaves the full chain available. A split publication follows the usual selection and mirror rule. No writer lease survives LOCK release and concurrent captures use the generation check in §3.3b.
    - Create the next segment, `j-<last+1>`, and its END file, following the barrier table (`Write` replaces a torn-header file). Its HEADER's `prev_end` is the valid end found in step 5.
    - All new frames go there. No process ever appends after a byte it did not write, so there is no truncate operation and none is needed.

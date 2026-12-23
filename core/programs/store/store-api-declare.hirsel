@@ -203,6 +203,14 @@ pub fn bind_declaration[H](
     schema: fn(mut Declare) -> Result[H, Error],
 ) -> Result[H, Error] waits {
     let mut declaration = declare(db, mode)?
+    if let Open = mode {
+        let (take handles, take bindings) = check_open_schema(take declaration, schema)?
+        if is_overlay(db) && list.len(bindings.projectors) != 0 {
+            return Error(Unsupported(OVERLAY_REFUSED))
+        }
+        install_open_bindings(mut db, take bindings)
+        return Ok(take handles)
+    }
     match schema(mut declaration) {
         Ok(take handles) => {
             let _ = seal(mut db, take declaration)?
@@ -281,7 +289,6 @@ pub fn declare_read_only(source: ReadOnly) -> Declare {
 }
 
 fn declare_read_only_mode(source: ReadOnly, mode: Mode) -> Declare {
-    let (store, _, stamp) = read.read_only_identity(source.inner)
     let roots = match read.read_only_shared(source.inner) {
         Some(shared) => match capture.handle_materialize_catalog_roots(shared) {
             Ok(take materialized) => take materialized,
@@ -289,6 +296,15 @@ fn declare_read_only_mode(source: ReadOnly, mode: Mode) -> Declare {
         },
         None => pages.share_roots(read.read_only_roots(source.inner)),
     }
+    catalog_declaration(mode, read_only_base(source), roots, VALUE_LIMIT)
+}
+
+fn catalog_declaration(
+    mode: Mode,
+    base: catalog.DeclarationBase,
+    roots: pages.Roots,
+    value_limit: u64,
+) -> Declare {
     let plan = SchemaPlan(
         first_table: 0u32,
         row_builds: None,
@@ -296,14 +312,14 @@ fn declare_read_only_mode(source: ReadOnly, mode: Mode) -> Declare {
         minimum_at: 0,
         schema: catalog.schema_plan(
             pages.share_roots(roots),
-            stamp,
+            base.stamp,
             0u32,
             0u64,
             0u64,
             false,
-            VALUE_LIMIT,
+            value_limit,
         ),
-        store: store,
+        store: base.store,
         bindings: indexes.empty_bindings(),
         chunk_freed: None,
         step_rows: list.new(),
@@ -314,7 +330,7 @@ fn declare_read_only_mode(source: ReadOnly, mode: Mode) -> Declare {
         evolution: no_evolution(),
         staged_map: pages.share_page_tree(roots.collections),
     )
-    new_declaration(mode, read_only_base(source), take plan, true)
+    new_declaration(mode, base, take plan, true)
 }
 
 /// Check a schema in Open mode against the mounted catalog. The declaration
@@ -323,13 +339,55 @@ pub fn bind_timeline[H](
     source: ReadOnly,
     schema: fn(mut Declare) -> Result[H, Error],
 ) -> Result[H, Error] {
-    let mut declaration = declare_read_only_mode(source, Open)
+    let (take handles, _) = check_open_schema(declare_read_only_mode(source, Open), schema)?
+    Ok(take handles)
+}
+
+type OpenBindings {
+    indexes: indexes.IndexBindings,
+    retention: List[catalog.LogRetention],
+    projectors: List[DeclaredProjector]
+}
+
+fn check_open_schema[H](
+    take start: Declare,
+    schema: fn(mut Declare) -> Result[H, Error],
+) -> Result[(H, OpenBindings), Error] {
+    let base = catalog.declaration_base_of(start.inner)
+    let mut declaration = take start
     let handles = schema(mut declaration)?
+    if let Open = declaration.mode {} else {
+        return Error(Foreign)
+    }
+    if !catalog.same_declaration_base(declaration.inner, base) {
+        return Error(Foreign)
+    }
     complete_declaration(declaration)?
     if declaration.plan.schema.changed {
         return Error(Changed(string.from("catalog")))
     }
-    Ok(take handles)
+    let Declare(plan: take plan, projectors: take registered, ..) = take declaration
+    let SchemaPlan(bindings: take bindings, schema: take data, ..) = take plan
+    let catalog.SchemaPlan(retention: take retention, ..) = take data
+    Ok((
+        take handles,
+        OpenBindings(
+            indexes: take bindings,
+            retention: take retention,
+            projectors: take registered,
+        ),
+    ))
+}
+
+fn install_open_bindings(mut db: Db, take bound: OpenBindings) {
+    let OpenBindings(
+        indexes: take bindings,
+        retention: take retained,
+        projectors: take registered,
+    ) = take bound
+    indexes.install_declaration(mut db.indexes, take bindings, false)
+    bind_retention(mut db, take retained)
+    install_projectors(mut db, take registered)
 }
 
 pub fn seal_read_only(source: ReadOnly, take d: Declare) -> Result[(), Error] {
@@ -364,33 +422,7 @@ fn snapshot_base(snap: Snapshot) -> catalog.DeclarationBase {
 }
 
 pub fn declare_snapshot(snap: Snapshot) -> Declare {
-    let stamp = pages.tree_stamp(snap.roots.collections)
-    let plan = SchemaPlan(
-        first_table: 0u32,
-        row_builds: None,
-        read_indexes: map.new(),
-        minimum_at: 0,
-        schema: catalog.schema_plan(
-            pages.share_roots(snap.roots),
-            stamp,
-            0u32,
-            0u64,
-            0u64,
-            false,
-            VALUE_LIMIT,
-        ),
-        store: snap.store,
-        bindings: indexes.empty_bindings(),
-        chunk_freed: None,
-        step_rows: list.new(),
-        step_drift: false,
-        migrate_sources: list.new(),
-        pending_indexes: list.new(),
-        pending_rows: list.new(),
-        evolution: no_evolution(),
-        staged_map: pages.share_page_tree(snap.roots.collections),
-    )
-    new_declaration(Follower, snapshot_base(snap), take plan, true)
+    catalog_declaration(Follower, snapshot_base(snap), snap.roots, VALUE_LIMIT)
 }
 
 pub fn seal_snapshot(snap: Snapshot, take d: Declare) -> Result[(), Error] {
@@ -1224,13 +1256,14 @@ pub fn seal(mut db: Db, take d: Declare) -> Result[Ticket, Error] waits {
         install_projectors(mut db, take registered)
         return Ok(committed)
     }
-    indexes.install_declaration(
-        mut db.indexes,
-        replace(mut proposal.bindings, indexes.empty_bindings()),
-        false,
+    install_open_bindings(
+        mut db,
+        OpenBindings(
+            indexes: replace(mut proposal.bindings, indexes.empty_bindings()),
+            retention: take retained,
+            projectors: take registered,
+        ),
     )
-    bind_retention(mut db, take retained)
-    install_projectors(mut db, take registered)
     Ok(Ticket(
         store: db.store,
         open: open_number(db),
