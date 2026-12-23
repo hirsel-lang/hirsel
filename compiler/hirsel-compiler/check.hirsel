@@ -468,12 +468,7 @@ pub type Ctx {
     noalloc: bool,
     in_test: bool, in_kernel: bool, in_finalizer: bool,
     folding: u8,
-    loops: u64,
-    // Per enclosing loop or labeled block: break type so far, expected break type, label token, and kind (0=loop, 1=while/for, 2=block).
-    breaks: List[u32],
-    break_want: List[u32],
-    break_labels: List[u32],
-    break_kind: List[u8],
+    breaks: List[BreakScope],
     lifted: List[Lifted],
     lifted_sigs: List[Signature],
     called: List[(u32, u32)], unread: Unread,
@@ -835,30 +830,26 @@ fn inline_length(
     }
 }
 
+// An enclosing loop or labeled block: its break type so far, the expected break type, its label
+// token, and its kind (0=loop, 1=while/for, 2=block).
+type BreakScope: plain { ty: u32, want: u32, label: u32, kind: u8 }
+
 fn push_break(
     m: source.syntax.Module, mut c: Ctx, label: u32, kind: u8, init_ty: u32, want_ty: u32,
 ) -> Result[(), Refusal] {
     if label != source.syntax.NO_TOKEN {
-        for existing in c.break_labels {
-            if existing != source.syntax.NO_TOKEN && same_name(m, existing, label) {
+        for scope in c.breaks {
+            if scope.label != source.syntax.NO_TOKEN && same_name(m, scope.label, label) {
                 return Error(refuse(m, label, "LANG-15", "label shadows an enclosing active label"))
             }
         }
     }
-    if kind != 2 { c.loops += 1 }
-    ir.push(mut c.breaks, init_ty)
-    ir.push(mut c.break_want, want_ty)
-    ir.push(mut c.break_labels, label)
-    ir.push(mut c.break_kind, kind)
+    ir.push(mut c.breaks, BreakScope(ty: init_ty, want: want_ty, label: label, kind: kind))
     Ok(())
 }
 
 fn pop_break(mut c: Ctx) -> u32 {
-    let kind = option.unwrap_or(ir.pop(mut c.break_kind), 0)
-    if kind != 2 { c.loops -= 1 }
-    let _ = ir.pop(mut c.break_labels)
-    let _ = ir.pop(mut c.break_want)
-    option.unwrap_or(ir.pop(mut c.breaks), types.UNIT)
+    match ir.pop(mut c.breaks) { Some(scope) => scope.ty, None => types.UNIT }
 }
 
 fn find_break(
@@ -868,7 +859,7 @@ fn find_break(
     if label == source.syntax.NO_TOKEN {
         for k in 0u64 .. n {
             let i = n - 1 - k
-            if c.break_kind[i] != 2 {
+            if c.breaks[i].kind != 2 {
                 return Ok(i)
             }
         }
@@ -876,9 +867,9 @@ fn find_break(
     }
     for k in 0u64 .. n {
         let i = n - 1 - k
-        let existing = c.break_labels[i]
+        let existing = c.breaks[i].label
         if existing != source.syntax.NO_TOKEN && same_name(m, existing, label) {
-            if is_continue && c.break_kind[i] == 2 {
+            if is_continue && c.breaks[i].kind == 2 {
                 return Error(refuse(m, t, "LANG-15", "`continue` cannot target a block label"))
             }
             return Ok(i)
@@ -1227,23 +1218,23 @@ fn infer_bare(
         Interval(token: t, ..) => return Error(refuse(m, t, "LANG-16", "a range is only a `for` bound")),
         Break(label: lbl, value: v, token: t) => {
             let top = find_break(m, c, lbl, false, t)?
-            if c.break_kind[top] == 1 && v != None {
+            if c.breaks[top].kind == 1 && v != None {
                 return Error(refuse(m, t, "LANG-15", "`break` with a value is only allowed in `loop` or a labeled block"))
             }
             let vt = match v {
                 Some(x) => {
-                    let hint = c.break_want[top]
+                    let hint = c.breaks[top].want
                     let vt = expr(m, mut c, x, hint)?
                     expect(m, c, x, vt, hint)?
                     vt
                 }
                 None => types.UNIT,
             }
-            if c.breaks[top] == types.NEVER {
-                c.breaks[top] = vt
-                c.break_want[top] = vt
+            if c.breaks[top].ty == types.NEVER {
+                c.breaks[top].ty = vt
+                c.breaks[top].want = vt
             } else {
-                expect(m, c, e, vt, c.breaks[top])?
+                expect(m, c, e, vt, c.breaks[top].ty)?
             }
             types.NEVER
         }
@@ -1595,15 +1586,16 @@ fn constant_item(m: source.syntax.Module, mut c: Ctx, k: u32) -> Result[(), Refu
     let names = replace(mut c.scope.names, ir.empty_list())
     let locals = replace(mut c.scope.locals, ir.empty_list())
     let (noalloc, folding) = (c.noalloc, c.folding)
-    let (loops, argument, view_initializer, column) = (c.loops, c.arg, c.view_initializer, c.column)
+    let (argument, view_initializer, column) = (c.arg, c.view_initializer, c.column)
     let (equality, schema, in_type_argument) = (c.equality, c.generic.schema, c.generic.in_type_argument)
-    let (breaks, break_want) = (list.len(c.breaks), list.len(c.break_want))
+    let breaks = replace(mut c.breaks, ir.empty_list())
     let (floors, captures) = (list.len(c.floors), list.len(c.captures))
     let (writes, frozen) = (list.len(c.writes), list.len(c.frozen))
     let checked = constant_value(m, mut c, m.constants[i], i)
     c.unit = unit
     c.scope.names = take names
     c.scope.locals = take locals
+    c.breaks = take breaks
     c.noalloc = noalloc
     c.folding = folding
     let r = match take checked {
@@ -1614,15 +1606,12 @@ fn constant_item(m: source.syntax.Module, mut c: Ctx, k: u32) -> Result[(), Refu
         Error(take r) => r,
     }
     if !c.inspection.enabled || toolchain_constant(m, m.constants[i]) { return Error(take r) }
-    c.loops = loops
     c.arg = argument
     c.view_initializer = view_initializer
     c.column = column
     c.equality = equality
     c.generic.schema = schema
     c.generic.in_type_argument = in_type_argument
-    ir.truncate(mut c.breaks, breaks)
-    ir.truncate(mut c.break_want, break_want)
     ir.truncate(mut c.floors, floors)
     ir.truncate(mut c.captures, captures)
     ir.truncate(mut c.writes, writes)
