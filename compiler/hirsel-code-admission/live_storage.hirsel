@@ -76,7 +76,8 @@ fn at_least(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64
     charge(mut d, list.len(g.tests))?
     for i in g.tests {
         let inst = view b.instructions[i]
-        if inst.opcode != 6 { continue }
+        // A maximum is at least each of its terms.
+        if inst.opcode != 6 && (inst.opcode != 5 || raw[inst.operands.refs[0].end] != 11) { continue }
         for v in [inst.operands.refs[1].id, inst.operands.refs[2].id] {
             if option.unwrap_or(constants[int.widen(v)], 0u64) < need { continue }
             if at_most(raw, b, g, constants, s, v, goals, mut d)? { return Ok(true) }
@@ -115,6 +116,16 @@ fn live_within(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[
         } else if k == 0 && at_most(raw, b, g, constants, s, v, goals, mut d)? { return Ok(true) }
     }
     let Some(from) = start else { return Ok(false) }
+    if option.is_none(fixed) && !list.is_empty(s.now) {
+        // As many units as a limit leaves after the start.
+        for k in naming(g, from) {
+            let Some(rest) = live_sum(raw, b, g, bi, s.site, k) else { continue }
+            if !rest.minus || rest.right != from { continue }
+            if at_most(raw, b, g, constants, s, v, [rest.result], mut d)?
+                && at_most(raw, b, g, constants, s, from, [rest.left], mut d)?
+                && at_most(raw, b, g, constants, s, rest.left, goals, mut d)? { return Ok(true) }
+        }
+    }
     if fixed == Some(1u64) {
         for q in goals { if guarded_lt(raw, b, g, constants, bi, s.site, from, q) { return Ok(true) } }
     }
@@ -148,6 +159,30 @@ fn live_within(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[
     Ok(false)
 }
 
+// Whether `length` pieces of `stride` bytes from byte `start` lie below one of
+// `goals`. A count at most x >> k takes no more than x bytes at 1 << k each.
+fn pieces_within(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]], s: BoundSite, bi: u64,
+                 start: Option[u32], length: RunLength, stride: u64, goals: List[u32], mut d: Debit) -> Result[bool, AdmissionError] {
+    let fixed = match length { FixedLength(n) => Some(n), ValueLength(v) => constants[int.widen(v)] }
+    if let Some(n) = fixed {
+        let Some(total) = int.checked_mul(n, stride) else { return Ok(false) }
+        return live_within(raw, b, g, constants, s, bi, start, FixedLength(total), goals, mut d)
+    }
+    if stride == 1 { return live_within(raw, b, g, constants, s, bi, start, length, goals, mut d) }
+    let ValueLength(v) = length else { return Ok(false) }
+    if stride == 0 || list.is_empty(s.now) { return Ok(false) }
+    charge(mut d, list.len(g.tests))?
+    for k in 0u64 .. list.len(g.tests) {
+        let inst = view b.instructions[g.tests[k]]
+        let r = view inst.operands.refs
+        if inst.opcode != 5 || raw[r[0].end] != 6 || !completed(b, g, bi, s.site, k) { continue }
+        let Some(by) = constants[int.widen(r[2].id)] else { continue }
+        if by >= 64 || 1u64 << by != stride || !at_most(raw, b, g, constants, s, v, [r[0].id], mut d)? { continue }
+        if live_within(raw, b, g, constants, s, bi, start, ValueLength(r[1].id), goals, mut d)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
 // What a proof about the storage behind carriers reads at one instruction.
 type LiveBody {
     storage: LiveStorage,
@@ -157,10 +192,29 @@ type LiveBody {
     pointers: List[Option[u64]],
 }
 
+// A map holds a count of its entries only where it has storage, so where its
+// capacity isn't zero.
+fn stored_map(raw: Bytes, b: LocalBody, w: WordPaths, facts: SeqFacts, live: List[u64], g: BoundGuards,
+              constants: List[Option[u64]], s: BoundSite, bi: u64, of: LiveCarrier, mut d: Debit) -> Result[bool, AdmissionError] {
+    let Some(carrier) = of.carrier else { return Ok(false) }
+    let mut words: List[u32] = list.new()
+    for fi in 0u64 .. list.len(facts.rows) {
+        let fact = view facts.rows[fi]
+        if fact.word > 3 || fact.carrier != carrier || !contains_slot(live, 0, fi) { continue }
+        if w.paths[carrier].tag == 8 && (of.exact == NO_PATH || fact.exact != of.exact) { continue }
+        list.push(mut words, fact.value)
+    }
+    at_least(raw, b, g, constants, s, bi, 1, words, mut d)
+}
+
 fn verify_live_step(raw: Bytes, b: LocalBody, w: WordPaths, facts: SeqFacts, live: List[u64], g: BoundGuards,
                     constants: List[Option[u64]], s: BoundSite, f: u64, bi: u64, p: LiveStep, mut d: Debit) -> Result[(), AdmissionError] {
     if p.indexed { return Ok(()) }
     let v = p.step.offset
+    if p.step.part == MAP_COUNT {
+        if stored_map(raw, b, w, facts, live, g, constants, s, bi, p.of, mut d)? { return Ok(()) }
+        return Error(invalid_block(f, bi, "a\(p.address): entry count of a map not proven to have storage"))
+    }
     // The groups of a map are read through a view of them.
     if p.step.part == 0 && live_within(raw, b, g, constants, s, bi, Some(v), FixedLength(p.step.width),
         header_values(w, facts, live, option.unwrap_or(p.of.carrier, NO_PATH), p.of.exact, true), mut d)? { return Ok(()) }
@@ -199,7 +253,12 @@ fn verify_live_end(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: List
         let mut hold = Owned
         if let Some(e) = stored_kind(raw, m, kind, mut hold)? { unit = option.unwrap_or(kind_size(raw, m, layouts, e)?, 0u64) }
     }
-    let run = restated(l.constants, l.products, StorageRun(site: s.site, start: start, length: length, limit: 0, unit: unit), stride)
+    if unit == 1 && stride != 1 {
+        if part == 0 && pieces_within(raw, b, g, l.constants, s, bi, start, length, stride,
+            header_values(w, facts, live, option.unwrap_or(of.carrier, NO_PATH), of.exact, true), mut d)? { return Ok(()) }
+        return Error(invalid_block(f, bi, "a\(address): counted access not proven within the storage of its carrier"))
+    }
+    let run = restated(l.constants, l.products, StorageRun(site: s.site, start: start, length: length, limit: 0, unit: unit, window: false), stride)
     let single = match run.length { FixedLength(n) => n <= 1, ValueLength(v) => option.unwrap_or(l.constants[int.widen(v)], 2u64) <= 1 }
     if single && option.is_some(run.start) { return Ok(()) }
     let ok = if option.is_some(start) && option.is_none(run.start) {
@@ -217,6 +276,29 @@ fn verify_live_counted(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
                        facts: SeqFacts, live: List[u64], g: BoundGuards, l: LiveBody, s: BoundSite, f: u64, bi: u64,
                        mut d: Debit) -> Result[(), AdmissionError] {
     let inst = view b.instructions[s.site]
+    if inst.opcode == 17 {
+        let call = view b.calls[int.widen(inst.operands.refs[0].id)]
+        for q in called_reads(raw, b, inst) {
+            let from = call.row.refs[call.args+q.from].id
+            let (length, stride) = read_length(call, q, l.constants)
+            if let Some(a) = l.pointers[int.widen(from)] {
+                verify_live_end(raw, m, b, p, layouts, w, facts, live, g, l, s, f, bi, int.truncate(a), length, stride, mut d)?
+                continue
+            }
+            let Pointer(pt) = value_type(b, from) else { continue }
+            if raw[m.tables.pointees[int.widen(pt)].start] != 3 { continue }
+            // The storage a list named where the body read this pointer from it.
+            let mut ok = false
+            for fi in 0u64 .. list.len(facts.rows) {
+                let fact = view facts.rows[fi]
+                if fact.word != 12 || fact.value != from || !contains_slot(live, 0, fi) { continue }
+                if pieces_within(raw, b, g, l.constants, s, bi, None, length, stride,
+                    header_values(w, facts, live, fact.carrier, fact.exact, true), mut d)? { ok = true; break }
+            }
+            if !ok { return Error(invalid_block(f, bi, "v\(from): counted access not proven within the storage of its carrier")) }
+        }
+        return Ok(())
+    }
     let c = counted_ends(raw, m, b, layouts, l.pointers, inst)?
     for end in [c.to, c.from] {
         let Some(a) = end else { continue }
@@ -238,7 +320,7 @@ fn verify_live_slice(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: E
 }
 
 // Where a body can reach the storage behind a carrier.
-fn live_access(raw: Bytes, inst: Instruction) -> bool { slice_carrier(raw, inst) || counted_access(raw, inst) }
+fn live_access(raw: Bytes, b: LocalBody, inst: Instruction) -> bool { slice_carrier(raw, inst) || counted_access(raw, b, inst) }
 
 fn live_body(raw: Bytes, b: LocalBody, constants: List[Option[u64]], take storage: LiveStorage, mut d: Debit) -> Result[LiveBody, AdmissionError] {
     charge(mut d, list.len(b.values)*32)?

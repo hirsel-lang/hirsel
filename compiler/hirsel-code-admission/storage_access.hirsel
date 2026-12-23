@@ -15,16 +15,22 @@ type StorageStep {
     unit: u64,
 }
 
+// The `part` of a step to the entry count of a map. Its `offset` is the number
+// of steps before it.
+const MAP_COUNT: u32 = 3
+
 type RunLength: key = FixedLength(u64) | ValueLength(u32)
 
 // `length` units from `start`, or from the start of the place, must lie below
-// `limit` where instruction `site` runs.
+// `limit` where instruction `site` runs. A `window` of `length` pieces moves on
+// by 8 bytes for each and is 64 bytes wide.
 type StorageRun: key {
     site: u64,
     start: Option[u32],
     length: RunLength,
     limit: u64,
     unit: u64,
+    window: bool,
 }
 
 fn inline_row(raw: Bytes, start: u64) -> Result[Option[u32], AdmissionError] {
@@ -237,6 +243,7 @@ fn run_within(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u
 // A start of x units of k fits where x and the run, both in those units, do.
 // Then x times k is at most the limit, so the product is exact.
 fn run_fits(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]], products: List[Product], bi: u64, r: StorageRun) -> bool {
+    if r.window { return window_fits(raw, b, g, constants, bi, r) }
     if run_within(raw, b, g, constants, bi, r) { return true }
     let Some(v) = r.start else { return false }
     let Some((x, k)) = scaled(products, v) else { return false }
@@ -244,19 +251,91 @@ fn run_fits(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64
     let Some(n) = fixed else { return false }
     if k == 0 { return false }
     let units = n/k + (if n%k == 0 { 0u64 } else { 1u64 })
-    run_within(raw, b, g, constants, bi, StorageRun(site: r.site, start: Some(x), length: FixedLength(units), limit: r.limit/k, unit: r.unit))
+    run_within(raw, b, g, constants, bi, StorageRun(site: r.site, start: Some(x), length: FixedLength(units), limit: r.limit/k, unit: r.unit, window: false))
 }
 
 fn verify_step(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]], products: List[Product], f: u64, bi: u64, site: u64, s: StorageStep) -> Result[(), AdmissionError] {
     if s.tested || s.carried { return Ok(()) }
-    let run = StorageRun(site: site, start: Some(s.offset), length: FixedLength(s.width), limit: s.limit, unit: s.unit)
+    let run = StorageRun(site: site, start: Some(s.offset), length: FixedLength(s.width), limit: s.limit, unit: s.unit, window: false)
     if run_fits(raw, b, g, constants, products, bi, run) { return Ok(()) }
     let (what, bound) = if s.bytes { ("byte step", "within inline byte") } else { ("index", "below inline") }
     Error(invalid_block(f, bi, "a\(s.address): \(what) v\(s.offset) not proven \(bound) array length \(s.limit)"))
 }
 
-fn counted_access(raw: Bytes, inst: Instruction) -> bool {
+// What a runtime operation reads through its pointer argument `from`: argument
+// `count` pieces of `stride` bytes. A stride of zero is a window, and one with
+// no count is 192 bytes.
+type RuntimeRead {
+    from: u64,
+    count: Option[u64],
+    stride: u64,
+}
+
+fn runtime_reads(t: u8) -> List[RuntimeRead] {
+    match t {
+        17 | 82 => [RuntimeRead(from: 1, count: Some(2), stride: 64)],
+        76 => [RuntimeRead(from: 1, count: Some(2), stride: 128)],
+        38 => [RuntimeRead(from: 0, count: Some(1), stride: 1)],
+        67 | 131 | 151 => [RuntimeRead(from: 1, count: Some(2), stride: 1)],
+        133 => [RuntimeRead(from: 2, count: Some(3), stride: 1)],
+        39 => [RuntimeRead(from: 1, count: Some(3), stride: 64), RuntimeRead(from: 2, count: Some(3), stride: 0)],
+        152 => [RuntimeRead(from: 1, count: Some(3), stride: 1024), RuntimeRead(from: 2, count: None, stride: 1)],
+        _ => list.new(),
+    }
+}
+
+fn called_reads(raw: Bytes, b: LocalBody, inst: Instruction) -> List[RuntimeRead] {
+    if inst.opcode != 17 { return list.new() }
+    runtime_reads(runtime_tag(raw, b.calls[int.widen(inst.operands.refs[0].id)]))
+}
+
+// The length of a read in pieces of its stride. A constant window is a run of
+// bytes, and one of no pieces reads none.
+fn read_length(c: Call, q: RuntimeRead, constants: List[Option[u64]]) -> (RunLength, u64) {
+    let Some(at) = q.count else { return (FixedLength(192), 1) }
+    let v = c.row.refs[c.args+at].id
+    if q.stride != 0 { return (ValueLength(v), q.stride) }
+    let Some(n) = constants[int.widen(v)] else { return (ValueLength(v), 0) }
+    if n == 0 { return (FixedLength(0), 1) }
+    (FixedLength(if n > 24 { 256u64 } else { 8*n+56 }), 1)
+}
+
+// `w` pieces of a window start at `from` where w-1 is a difference top-from
+// shifted right by 3. All of them end by top+64.
+fn window_fits(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]], bi: u64, r: StorageRun) -> bool {
+    let ValueLength(v) = r.length else { return false }
+    let Some(from) = r.start else { return false }
+    if r.limit < 64 || list.is_empty(g.states) || list.is_empty(g.states[bi]) { return false }
+    for k in 0u64 .. list.len(g.tests) {
+        let inst = view b.instructions[g.tests[k]]
+        if inst.opcode == 6 || !completed(b, g, bi, r.site, k) { continue }
+        let q = view inst.operands.refs
+        if inst.opcode == 8 && (inst.results != 1 || raw[q[1].start-2] != 0) { continue }
+        if inst.opcode == 5 && raw[q[0].end] != 0 { continue }
+        if constants[int.widen(q[2].id)] != Some(1u64) { continue }
+        if v != q[0].id && !guarded_le(raw, b, g, constants, bi, r.site, v, Some(q[0].id), None) { continue }
+        for j in naming(g, q[1].id) {
+            let s = view b.instructions[g.tests[j]]
+            let z = view s.operands.refs
+            if s.opcode != 5 || raw[z[0].end] != 6 || z[0].id != q[1].id || !completed(b, g, bi, r.site, j) { continue }
+            if constants[int.widen(z[2].id)] != Some(3u64) { continue }
+            for i in naming(g, z[1].id) {
+                let Some(rest) = live_sum(raw, b, g, bi, r.site, i) else { continue }
+                if !rest.minus || rest.result != z[1].id || rest.right != from { continue }
+                let Some(top) = constants[int.widen(rest.left)] else { continue }
+                if top <= r.limit-64 && known_le(raw, b, g, constants, bi, r.site, from, top) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn counted_access(raw: Bytes, b: LocalBody, inst: Instruction) -> bool {
     let t = inst.opcode
+    if t == 17 {
+        let tag = runtime_tag(raw, b.calls[int.widen(inst.operands.refs[0].id)])
+        return tag == 17 || tag == 38 || tag == 39 || tag == 67 || tag == 76 || tag == 82 || tag == 131 || tag == 133 || tag == 151 || tag == 152
+    }
     if t == 42 { return true }
     let r = view inst.operands.refs
     if t == 22 || t == 44 { return raw[r[1].end] != 0 }
@@ -351,14 +430,42 @@ fn counted_runs(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Loca
     let mut places = absent_ids(0)
     for i in 0u64 .. list.len(b.instructions) {
         let inst = view b.instructions[i]
-        if !counted_access(raw, inst) { continue }
+        if !counted_access(raw, b, inst) { continue }
         let r = view inst.operands.refs
-        if inst.opcode == 41 && list.is_empty(places) {
+        if (inst.opcode == 41 || inst.opcode == 17) && list.is_empty(places) {
             charge(mut d, list.len(b.values)*16)?
             places = absent_ids(list.len(b.values))
             for p in b.instructions {
                 if p.opcode == 18 { places[int.widen(p.operands.refs[0].id)] = Some(int.widen(p.operands.refs[1].id)) }
             }
+        }
+        if inst.opcode == 17 {
+            let call = view b.calls[int.widen(r[0].id)]
+            for q in called_reads(raw, b, inst) {
+                let from = call.row.refs[call.args+q.from].id
+                let (length, stride) = read_length(call, q, constants)
+                let window = stride == 0
+                let mut start: Option[u32] = None
+                let mut size = 0u64
+                let mut unit = 1u64
+                if let Some(a) = places[int.widen(from)] {
+                    let Some((low, limit, each)) = storage_run(raw, m, layouts, b, walked, steps, int.truncate(a), f)? else { continue }
+                    start = low
+                    size = limit
+                    unit = each
+                } else {
+                    let Pointer(p) = value_type(b, from) else { continue }
+                    // The pointer to a list's own storage is checked with its header.
+                    if raw[m.tables.pointees[int.widen(p)].start] == 3 { continue }
+                    let mut hold = Owned
+                    size = option.unwrap_or(kind_size(raw, m, layouts, pointee_base(raw, m, p, f, i, mut hold)?)?, 0u64)
+                }
+                if window && unit != 1 { size = 0 }
+                let run = StorageRun(site: i, start: start, length: length, limit: size, unit: unit, window: window)
+                row(mut d, list.len(runs), 56)?
+                list.push(mut runs, if window { run } else { restated(constants, products, run, stride) })
+            }
+            continue
         }
         let c = counted_ends(raw, m, b, layouts, places, inst)?
         let mut limit: Option[u64] = None
@@ -369,17 +476,17 @@ fn counted_runs(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Loca
             limit = Some(option.unwrap_or(kind_size(raw, m, layouts, pointee_base(raw, m, p, f, i, mut hold)?)?, 0u64))
         }
         if let Some(size) = limit {
-            row(mut d, list.len(runs), 48)?
-            list.push(mut runs, StorageRun(site: i, start: None, length: c.length, limit: size, unit: 1))
+            row(mut d, list.len(runs), 56)?
+            list.push(mut runs, StorageRun(site: i, start: None, length: c.length, limit: size, unit: 1, window: false))
         }
         for end in [c.to, c.from] {
             let Some(a) = end else { continue }
             let Some((start, size, unit)) = storage_run(raw, m, layouts, b, walked, steps, a, f)? else { continue }
-            let run = restated(constants, products, StorageRun(site: i, start: start, length: c.length, limit: size, unit: unit), c.stride)
+            let run = restated(constants, products, StorageRun(site: i, start: start, length: c.length, limit: size, unit: unit, window: false), c.stride)
             // The step into a unit already proves or tests that unit.
             let single = match run.length { FixedLength(n) => n <= 1, ValueLength(v) => option.unwrap_or(constants[int.widen(v)], 2u64) <= 1 }
             if single && option.is_some(run.start) { continue }
-            row(mut d, list.len(runs), 48)?
+            row(mut d, list.len(runs), 56)?
             list.push(mut runs, run)
         }
     }
