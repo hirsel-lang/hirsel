@@ -58,8 +58,7 @@ fn restore_saved_point(selected: RestorePoint, saved: manifest.RestoreOrigin) ->
     point
 }
 
-// Stage the parent under the destination fence. The ordinary writer folds the verified
-// suffix into a checkpoint. Its new segment and any parent journal frames stay private.
+// Stage the parent under the destination fence. Journal frames stay private.
 fn restore_copy_backup(
     from: Dir,
     private_dir: Dir,
@@ -246,41 +245,26 @@ fn restore_fold(
     tasks: Tasks,
     private_dir: Dir,
     c: Clock,
-    r: Random,
     options: OpenPlan,
     point: RestorePoint,
     stamp: ExportStamp,
 ) -> Result[(), DeployError] waits {
-    restore_fold_checked(
-        tasks,
-        private_dir,
-        c,
-        r,
-        options,
-        point,
-        stamp,
-        0,
-        None,
-        None,
-        journal.spawn_log,
-    )
+    restore_fold_checked(tasks, private_dir, c, options, point, stamp, 0, None, None)
 }
 
 fn restore_fold_checked(
     tasks: Tasks,
     private_dir: Dir,
     c: Clock,
-    r: Random,
     options: OpenPlan,
     point: RestorePoint,
     stamp: ExportStamp,
     staged: u64,
     admission: Option[ForkAdmission],
     room: Option[core.Cell[u64]],
-    launch: journal.SpawnLog,
 ) -> Result[(), DeployError] waits {
     // Input remains charged while the fold writes packs and new manifest slots.
-    // END and successor headers are charged separately for the open, cut and close.
+    // The terminal END and the successor's HEADER and END coexist with it.
     restore_debit(room, 3 * (96 + 72))?
     // Keep the staged files charged while the verifier reads their manifest,
     // packs and suffix. Reserve a separate read envelope before opening them.
@@ -320,35 +304,16 @@ fn restore_fold_checked(
             fork_work(
                 tasks,
                 allowance,
-                (tasks, private_dir, c, r, clone(options), point, clone(stamp), allowance),
+                (private_dir, c, clone(options), point, clone(stamp), allowance),
                 fn(
-                    take job: (Tasks, Dir, Clock, Random, OpenPlan, RestorePoint, ExportStamp, u64),
+                    take job: (Dir, Clock, OpenPlan, RestorePoint, ExportStamp, u64),
                 ) -> Result[(), DeployError] waits {
-                    let (
-                        worker_tasks,
-                        d,
-                        clock,
-                        random,
-                        take opening,
-                        chosen,
-                        take captured,
-                        left,
-                    ) = take job
-                    restore_fold_copy(
-                        worker_tasks,
-                        d,
-                        clock,
-                        random,
-                        opening,
-                        chosen,
-                        captured,
-                        Some(left),
-                        journal.spawn_log,
-                    )
+                    let (d, clock, take opening, chosen, take captured, left) = take job
+                    restore_fold_copy(d, clock, opening, chosen, captured, Some(left))
                 },
             )?
         } else {
-            restore_fold_copy(tasks, private_dir, c, r, options, point, stamp, None, launch)?
+            restore_fold_copy(private_dir, c, options, point, stamp, None)?
         }
         // The fold's plan admitted its writes while the whole input was live.
         // Carry any increase in the files left behind into the next phase.
@@ -425,36 +390,273 @@ fn restore_seal_checked(
 }
 
 fn restore_fold_copy(
-    tasks: Tasks,
     private_dir: Dir,
     c: Clock,
-    r: Random,
     options: OpenPlan,
     point: RestorePoint,
     stamp: ExportStamp,
     fold_room: Option[u64],
-    launch: journal.SpawnLog,
 ) -> Result[(), DeployError] waits {
-    let parent = point.token.parent
-    let mut selected_options: OpenPlan = clone(options)
-    selected_options.create = false
-    selected_options.expect = Some(parent)
-    let mut db = transfer
-        .deploy_result(open_funded_with(tasks, private_dir, c, r, selected_options, launch))?
-    // Restore returns every failure below to its caller, so a Db it drops
-    // or closes poisoned hides no fault from the test teardown check.
-    if let Error(e) = restore_fold_cut(mut db, private_dir, point, stamp, fold_room) {
-        allow_unverified_teardown(mut db)
-        return Error(e)
+    let lock = transfer
+        .deploy_result(selected_directory_lock(
+        private_dir,
+        c,
+        options.lock_wait_ms,
+        options.lock_poll_ns,
+        false,
+    ))?
+    let answer = fold_directory_prefix(
+        private_dir,
+        c,
+        options,
+        Some((point, stamp.terminal, stamp.end)),
+        fold_room,
+        manifest.seal_page_manifest_file,
+    )
+    transfer.deploy_result(manifest.disk_io(host.close(take lock)))?
+    take answer
+}
+
+// The caller owns LOCK throughout the verified cut and subsequent cleanup.
+fn fold_stopped_directory(
+    d: Dir,
+    c: Clock,
+    _r: Random,
+    options: OpenPlan,
+) -> Result[(), Error] waits {
+    match fold_directory_prefix(d, c, options, None, None, manifest.seal_page_manifest_file) {
+        Ok(()) => Ok(()),
+        Error(Store(take problem)) | Error(Scratch(take problem)) => Error(take problem),
+        Error(_) => Error(format.disk_fault("MANIFEST", 72, Malformed)),
     }
-    if let Some(_) = observe_teardown_poison(mut db) {
-        allow_unverified_teardown(mut db)
+}
+
+fn fold_directory_prefix(
+    d: Dir,
+    c: Clock,
+    options: OpenPlan,
+    expected: Option[(RestorePoint, u64, u64)],
+    room: Option[u64],
+    write_seal: scoped fn(mut Bytes, format.DiskContext, u32) -> Result[(), Error] waits,
+) -> Result[(), DeployError] waits {
+    let (id, take record, take mirror) = transfer.deploy_result(select_page_manifest_file(d))?
+    transfer.deploy_result(manifest.check_expected_store(options.expect, id))?
+    transfer.deploy_result(check_recorded_open_limits(options, record.limits, record.streams_max))?
+    transfer.deploy_result(manifest.disk_io(host.sync_dir(d)))?
+    let prefix = transfer
+        .deploy_result(select_directory_prefix(d, id, record.first_live, c, options.lock_poll_ns))?
+    let _ = transfer.deploy_result(catalog.stamp_after(prefix.high_stamp))?
+    if let Some((point, terminal, end)) = expected {
+        if id != point.token.parent
+            || list.len(prefix.ends) == 0
+            || terminal != record.first_live + list.len(prefix.ends) - 1
+            || prefix.ends[list.len(prefix.ends) - 1] != end {
+            return Error(ExportMismatch)
+        }
+    } else if prefix.frames == 0 && list.len(prefix.ends) == 1 && prefix.ends[0] == 72 {
+        return Ok(())
     }
-    transfer.deploy_result(close(take db))
+    let validated = transfer.deploy_result(fold_checkpoint(d, id, take record))?
+    let cleanup = transfer
+        .deploy_result(manifest.directory_cleanup_plan(d, id, validated, prefix.introduced))?
+    let locations = transfer.deploy_result(manifest.fold_locations(d, id, validated))?
+    let manifest.LoadedPageStore(
+        manifest: take image,
+        holders: take all,
+        lists: take lists,
+        locations: take known,
+    ) = transfer.deploy_result(history.attach_lazy_page_store(id, take validated, take locations))?
+    let tiered = pages.holders_tiered(all) || image.deferred_frees.stamp != 0
+    if tiered {
+        if !tiered_open_funded(options) {
+            return Error(Store(Missing("cache_bytes")))
+        }
+        transfer.deploy_result(directory_pager_floor_funded(options))?
+    }
+    let initial = transfer.deploy_result(types.capacity(manifest.manifest_state(image, all)))?
+    let replay = transfer.deploy_result(pager.journal_replay_manifest(take initial, image))?
+    let (
+        take completed,
+        account,
+    ) = transfer.deploy_result(recover_directory_prefix_lazy(d, id, take prefix, take replay))?
+    let journal.JournalRecovered(
+        replay: take recovered,
+        seq,
+        end,
+        uncovered,
+        introduced: take introduced,
+        ..,
+    ) = take completed
+    if let Some((point, terminal, limit)) = expected {
+        if seq != terminal || end != limit || recovered.state.tips[0].head != point.main_version {
+            return Error(ExportMismatch)
+        }
+    }
+    transfer
+        .deploy_result(txn.check_stream_quota(
+        recovered.state.tips[0].roots.streams,
+        options.streams_max,
+    ))?
+    let reserve = if tiered {
+        tiered_plan_reserve(options)
+    } else {
+        0u64
+    }
+    let _ = transfer
+        .deploy_result(recovered_keyed_credit(
+        recovered.state.tips[0].roots,
+        account,
+        txn.memory_row_allowance(options.resident_limit, reserve),
+        uncovered,
+        options,
+    ))?
+    let Some(successor) = int.checked_add(seq, 1) else {
+        return Error(Store(Limit(Ids)))
+    }
+    let Some(generation) = int.checked_add(image.generation, 1) else {
+        return Error(Store(Limit(Ids)))
+    }
+    let pager.JournalReplay(
+        state: take state,
+        next_node,
+        forked: take forked,
+        deferred_frees: take deferred,
+        ..,
+    ) = take recovered
+    let mut installed = manifest.recovered_pack_disk(
+        image,
+        take known,
+        take lists,
+        manifest.located_owners(image),
+        take forked,
+    )
+    if list.len(introduced) != 0 {
+        transfer.deploy_result(manifest.seed_direct_packs(mut installed, id, introduced))?
+    }
+    transfer.deploy_result(manifest.carry_checkpoint_pack(mut installed))?
+    let mut db = empty_db(c, id, options)
+    transfer.deploy_result(open_heads(mut db, take state, true))?
+    catalog.restore_fence(mut db.schema, image.fence)
+    catalog.set_next_table(mut db.schema, image.next_table)
+    db.call_streams.streams_max = image.streams_max
+    db.limits = image.limits
+    let mut input = cut_input(db, NoHolderChange)
+    input.origin = image.origin
+    input.swap_receipt = clone(image.swap_receipt)
+    let (
+        take staged,
+        take layout,
+        stamp,
+        _,
+    ) = transfer
+        .deploy_result(plan_fold(
+        input,
+        DirectLocalPages(d, id),
+        installed,
+        next_node,
+        deferred,
+        manifest.pack_allocation_next(installed),
+        options.pack_bytes,
+        Some(account),
+    ))?
+    let size = manifest.cut_manifest_size(input)
+    let mut buffers = transfer
+        .deploy_result(manifest.cut_output_buffers(
+        layout,
+        order.max(size, pager.tiered_output_width(staged.packs)),
+        cut_output_bytes(options.pack_bytes, image.limits),
+    ))?
+    if let Some(allowance) = room {
+        if !admit_fold_layout(allowance, size, staged, layout) {
+            return Error(ForkPhysicalBytes)
+        }
+    }
+    let _ = transfer
+        .deploy_result(manifest.cleanup_page_manifest_for_open(
+        d,
+        image,
+        take cleanup,
+        take mirror,
+        Some(successor),
+    ))?
+    transfer.deploy_result(manifest.disk_io(host.sync_dir(d)))?
+    let (
+        take file,
+        take end_file,
+    ) = transfer
+        .deploy_result(journal.disk_new_segment(d, c, id, successor, end, options.lock_poll_ns))?
+    transfer.deploy_result(manifest.disk_io(host.close(take end_file)))?
+    transfer.deploy_result(manifest.disk_io(host.close(take file)))?
+    let Some(
+        header,
+    ) = transfer.deploy_result(manifest.journal_header(d, id, successor, None))? else {
+        return Error(ExportMismatch)
+    }
+    if header.prev_end != end {
+        return Error(ExportMismatch)
+    }
+    transfer.deploy_result(pager.write_tiered_cut(d, id, staged, mut buffers))?
+    let mut written = transfer
+        .deploy_result(manifest.write_page_cut(d, id, take layout, mut buffers))?
+    let index_pack = written.lists.run_packs.next_pack
+    let Some(frontier) = int.checked_add(index_pack, 1) else {
+        return Error(Store(Limit(Ids)))
+    }
+    let root = transfer
+        .deploy_result(manifest.write_checkpoint_index(
+        d,
+        id,
+        index_pack,
+        written.locations,
+        written.lists.removals,
+    ))?
+    written.locations.checkpoint = Some(root)
+    written.lists.run_packs.next_pack = frontier
+    let tiered_account = transfer.deploy_result(pager.cut_tiered_account(staged.roots))?
+    transfer
+        .deploy_result(manifest.fill_cut_manifest(
+        mut buffers.out,
+        input,
+        staged.roots,
+        generation,
+        successor,
+        image.first_live,
+        written,
+        stamp,
+        account,
+        tiered_account,
+        write_seal,
+    ))?
+    let (
+        seen,
+        take proposed,
+    ) = transfer.deploy_result(disk_read_page_manifest("MANIFEST.tmp", buffers.out))?
+    if seen != id {
+        return Error(Store(Foreign))
+    }
+    let _ = transfer.deploy_result(fold_checkpoint(d, id, take proposed))?
+    transfer.deploy_result(manifest.publish_page_manifest_bytes(d, buffers.out))
+}
+
+fn fold_checkpoint(
+    d: Dir,
+    id: StoreId,
+    take record: manifest.PageManifest,
+) -> Result[manifest.ValidatedPageManifest, Error] waits {
+    let (take lists, take graph, _) = checked_checkpoint_graph(d, id, record, None)?
+    let manifest.ListedPages(packs: take inventory, lineage: take lineage, ..) = take lists
+    Ok(manifest.ValidatedPageManifest(
+        manifest: take record,
+        inventory: take inventory,
+        lineage: take lineage,
+        graph: take graph,
+        allow_tiered: true,
+        checkpoint_cache: None,
+    ))
 }
 
 // The staged terminal segment ends at the stamp's end, which open_copied has
-// just read frame by frame. Its END names that end, so the open that folds the
+// just read frame by frame. Its END names that end, so the fold of the
 // copy reads below it strictly (§3.4 step 5): a byte that rots in the staged
 // copy is Corrupt there, not an early torn tail that drops verified commits.
 fn restore_staged_end(
@@ -473,54 +675,21 @@ fn restore_staged_end(
     manifest.disk_write_synced(private_dir, path, raw)
 }
 
-// The fold's open recovers the staged copy and starts the segment after the
-// last one it read, whose HEADER names where that read ended. Every frame of
-// the copy, on every branch and pin, lies below the stamp's end, so the open
-// must have started segment terminal + 1 at exactly that end. Anything
-// shorter dropped a tail the bounded read verified (a damaged staged END lets
-// recovery take rot there as a torn tail), so the fold is refused.
-fn restore_fold_cut(
-    mut db: Db,
-    private_dir: Dir,
-    point: RestorePoint,
-    stamp: ExportStamp,
-    fold_room: Option[u64],
-) -> Result[(), DeployError] waits {
-    let successor = transfer
-        .deploy_result(manifest.journal_header(
-        private_dir,
-        point.token.parent,
-        stamp.terminal + 1,
-        None,
-    ))?
-    let Some(opened) = successor else {
-        return Error(ExportMismatch)
-    }
-    if opened.prev_end != stamp.end || version(snapshot(db)) != point.main_version {
-        return Error(ExportMismatch)
-    }
-    // Preserve the captured pin set, including any deployment pin. An ordinary
-    // discretionary checkpoint is allowed to retire an orphan deployment pin.
-    let saved = match cut_install(mut db, RestoreFold(fold_room)) {
-        Error(
-            ValidationFailed(label),
-        ) if label == FORK_FOLD_BYTES => return Error(ForkPhysicalBytes),
-        take answer => transfer.deploy_result(take answer)?,
-    }
-    transfer.deploy_result(durable(mut db, saved))?
-    Ok(())
-}
-
 const FORK_FOLD_BYTES: String = "fork fold physical bytes"
 
-fn admit_fold_writes(room: u64, basis: CutBasis, layout: manifest.PagedCutLayout) -> bool {
+fn admit_fold_layout(
+    room: u64,
+    size: u64,
+    stage: pager.TieredCutStage,
+    layout: manifest.PagedCutLayout,
+) -> bool {
     let mut left = room
     // File extents, not the emission buffer: the buffer is allocated from
     // the worker's remaining grant just like its already-live cut plan.
-    if let Error(_) = restore_spend(mut left, basis.manifest_bytes) {
+    if let Error(_) = restore_spend(mut left, size) {
         return false
     }
-    for staged in basis.staged.packs {
+    for staged in stage.packs {
         if let Error(_) = restore_spend(mut left, staged.pack.payload_bytes) {
             return false
         }
@@ -830,7 +999,6 @@ fn restore_directory_locked(
     work: String,
     backup_staging: Option[Dir],
     admission: Option[ForkAdmission],
-    launch: journal.SpawnLog,
 ) -> Result[Restored, DeployError] waits {
     let origin = restore_origin_for(point, attempt)
     let expected = match admission {
@@ -860,14 +1028,12 @@ fn restore_directory_locked(
             tasks,
             private_dir,
             c,
-            r,
             staged_plan,
             point,
             stamp,
             staged,
             admission,
             room,
-            launch,
         )?
         staging.armed = false
         restore_write_foundation_bounded(tasks, private_dir, to, child, point, origin, room)?
@@ -1006,7 +1172,6 @@ pub fn found_directory_restore(
         false,
         None,
         Some(ForkAdmission(child: plan.child, budget, verify)),
-        journal.spawn_log,
     )
 }
 
@@ -1186,17 +1351,7 @@ pub fn restore(
     target: RestoreTarget,
     attempt: Inline[u8, 16],
 ) -> Result[Restored, DeployError] waits {
-    restore_selected(
-        tasks,
-        from,
-        to,
-        c,
-        r,
-        SelectedOpening(clone(input)),
-        target,
-        attempt,
-        journal.spawn_log,
-    )
+    restore_selected(tasks, from, to, c, r, SelectedOpening(clone(input)), target, attempt)
 }
 
 fn restore_funded(
@@ -1209,17 +1364,7 @@ fn restore_funded(
     target: RestoreTarget,
     attempt: Inline[u8, 16],
 ) -> Result[Restored, DeployError] waits {
-    restore_selected(
-        tasks,
-        from,
-        to,
-        c,
-        r,
-        FundedRestore(clone(options)),
-        target,
-        attempt,
-        journal.spawn_log,
-    )
+    restore_selected(tasks, from, to, c, r, FundedRestore(clone(options)), target, attempt)
 }
 
 fn restore_selected(
@@ -1231,7 +1376,6 @@ fn restore_selected(
     options: RestoreFunding,
     target: RestoreTarget,
     attempt: Inline[u8, 16],
-    launch: journal.SpawnLog,
 ) -> Result[Restored, DeployError] waits {
     let RestorePresent(point) = plan_backup_restore(from, target)? else {
         return Error(ExportMismatch)
@@ -1247,7 +1391,6 @@ fn restore_selected(
         point,
         attempt,
         restore_is_pinned(target),
-        launch,
     )
 }
 
@@ -1366,7 +1509,6 @@ fn restore_from_source_selected(
             restore_is_pinned(target),
             Some(staging),
             None,
-            journal.spawn_log,
         )
         let cleared = transfer.scratch_result(manifest.disk_io(manifest.backup_clear_dir(staging)))
         let restored = answer?
@@ -1385,7 +1527,6 @@ fn restore_from_source_selected(
         point,
         attempt,
         restore_is_pinned(target),
-        journal.spawn_log,
     )
 }
 
@@ -1407,7 +1548,6 @@ fn restore_directory(
     selected: RestorePoint,
     attempt: Inline[u8, 16],
     exact_retry: bool,
-    launch: journal.SpawnLog,
 ) -> Result[Restored, DeployError] waits {
     restore_directory_with_staging(
         tasks,
@@ -1421,7 +1561,6 @@ fn restore_directory(
         exact_retry,
         None,
         None,
-        launch,
     )
 }
 
@@ -1437,7 +1576,6 @@ fn restore_directory_with_staging(
     exact_retry: bool,
     backup_staging: Option[Dir],
     admission: Option[ForkAdmission],
-    launch: journal.SpawnLog,
 ) -> Result[Restored, DeployError] waits {
     if let Some(funded) = admission {
         let mut room = funded.budget.reseal
@@ -1505,7 +1643,6 @@ fn restore_directory_with_staging(
         work,
         backup_staging,
         admission,
-        launch,
     )
     transfer.scratch_result(manifest.disk_io(host.close(take lock)))?
     take answer
