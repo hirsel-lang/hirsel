@@ -1161,6 +1161,11 @@ copy is `required` and is not a warning.
 A shorter copy travels in registers or a few moves by design and has no row. An update outside
 every loop has none either.
 
+Functions of the core library and functions the compiler writes, such as a type's decoder,
+have rows too. Where the compiler supplies their text itself, `line` and `col` are 0, because
+no file has those lines. The row still names the function and quotes the expression. Reports
+leave the position out, and keep the same expression in two such functions apart.
+
 | `outcome` | Meaning |
 |---|---|
 | `avoidable` | Nothing changes or keeps the duplicate, so a borrow or a move would do. |
