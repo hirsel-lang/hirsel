@@ -3,7 +3,32 @@ type Worker: send {
     session: remote.client.Session,
 }
 
+// What placement needs of the service: no listener, identity or client token.
+type Placer: send {
+    clock: Clock,
+    approved: remote.client.Approved,
+    workers: List[Worker],
+    up: Sender[Cmd],
+}
+
+// One worker as a placement job sees it.
+type Link: send {
+    worker: Worker,
+    up: Sender[Cmd],
+}
+
 const WORKERS: u64 = 32
+
+// The pause between scans, and how long a scan waits for a probe before it
+// places without that worker.
+const REFRESH_NS: u64 = 250000000
+
+// One probe and one placement for each worker.
+const JOBS: u64 = 2 * WORKERS
+
+const JOB_BYTES: u64 = 8388608
+
+const SCHEDULER_BYTES: u64 = 67108864 + JOBS * (JOB_BYTES + 4096)
 
 const PIN_MS: u64 = 5000
 
@@ -76,13 +101,13 @@ fn ready(w: Worker, generation: String) -> Option[remote.link.Advertisement] wai
 
 // None means this worker did not take the attempt and holds no source for it.
 fn place_on(
-    s: Site,
+    s: Link,
     index: u64,
     up: remote.link.Ready,
     d: remote.client.Descriptor,
     rules: remote.client.Policy,
 ) -> Option[compute.session.Event] waits {
-    let w = view s.workers[index]
+    let w = view s.worker
     let Some(Offered(offer)) = tell(w, remote.link.OFFER_ROUTE, Seek(clone(d))) else {
         return None
     }
@@ -124,120 +149,401 @@ fn place_on(
     }
 }
 
-type Candidate {
-    index: u64,
+type Sample {
     ready: remote.link.Ready,
     until: u64,
-    slack: u64,
+    cordoned: bool,
+    pressed: bool,
+    funded: fleet_resources.vector.Vector,
+    // Less each placement sent since the worker was asked.
+    available: fleet_resources.vector.Vector,
 }
 
-fn place(
-    s: Site,
+type Seat {
+    asked: Option[u64],
+    probing: bool,
+    sample: Option[Sample],
+    // A desk refuses a credit older than the last it saw from the same worker, so
+    // a worker is sent one attempt at a time and the rest wait here in order.
+    line: Deque[Trip],
+    busy: bool,
+    // Attempts sent or in line, and those the outstanding probe may have missed.
+    placing: fleet_resources.vector.Vector,
+    unseen: fleet_resources.vector.Vector,
+}
+
+type Board {
+    seats: List[Seat],
+    // The last sequence accepted from each worker run.
+    seen: Map[(u64, u64), u64],
+    // Attempts sent to a worker or in its line.
+    placing: Map[String, ()],
+}
+
+type Choice = Take(u64) | Hold(String) | Never
+
+type Trip: send {
+    seat: u64,
     d: remote.client.Descriptor,
-    mut samples: Map[(u64, u64), u64],
-) -> compute.session.Event waits {
-    let Ok((_, rules)) = remote.client.review(s.approved, d.role, d) else {
-        return Rejected(Denied)
+    rules: remote.client.Policy,
+    cost: fleet_resources.vector.Vector,
+    // Workers that gave this attempt up since the scan offered it.
+    tried: List[u64],
+}
+
+type News: send =
+    Sampled(u64, Option[remote.link.Advertisement])
+    | Landed(Trip, Option[compute.session.Event])
+
+fn board(workers: u64) -> Board {
+    let none = fleet_resources.vector.zero()
+    let mut seats: List[Seat] = []
+    for _ in 0u64 .. workers {
+        list.push(
+            mut seats,
+            Seat(
+                asked: None,
+                probing: false,
+                sample: None,
+                line: deque.new(),
+                busy: false,
+                placing: none,
+                unseen: none,
+            ),
+        )
     }
-    let Ok(cost) = compute.session.price(d) else {
-        return Rejected(Denied)
+    Board(seats: take seats, seen: map.new(), placing: map.new())
+}
+
+fn less(
+    a: fleet_resources.vector.Vector,
+    b: fleet_resources.vector.Vector,
+) -> fleet_resources.vector.Vector {
+    option.unwrap_or(fleet_resources.vector.debit(a, b), fleet_resources.vector.zero())
+}
+
+fn ask(mut seat: Seat, now: u64) {
+    seat.asked = Some(now)
+    seat.probing = true
+    seat.unseen = seat.placing
+}
+
+// When the last probe worth waiting for stops being so.
+fn patience(b: Board, now: u64) -> Option[u64] {
+    let mut last: Option[u64] = None
+    for seat in b.seats {
+        if let Some(at) = seat.asked && seat.probing {
+            let until = int.saturating_add(at, REFRESH_NS)
+            if now < until && last < Some(until) {
+                last = Some(until)
+            }
+        }
     }
-    let mut candidates: List[Candidate] = []
-    let mut impossible = !list.is_empty(s.workers)
+    last
+}
+
+// An answer counts from when the worker was asked, and only once.
+fn sampled(mut b: Board, i: u64, answer: Option[remote.link.Advertisement]) {
+    let unseen = b.seats[i].unseen
+    b.seats[i].probing = false
+    b.seats[i].sample = None
+    let (Some(ad), Some(asked)) = (view answer, b.seats[i].asked) else {
+        return
+    }
+    let identity = (ad.ready.host, ad.ready.run)
+    if let Some(previous) = map.get(b.seen, identity) && previous >= ad.sequence {
+        return
+    }
+    map.insert(mut b.seen, identity, ad.sequence)
+    let Some(until) = int.checked_add(asked, ad.valid_ns) else {
+        return
+    }
+    b.seats[i]
+        .sample = Some(Sample(
+        ready: clone(ad.ready),
+        until,
+        cordoned: ad.cordoned,
+        pressed: ad.pressed,
+        funded: ad.funded,
+        available: less(ad.available, unseen),
+    ))
+}
+
+fn live(seat: Seat, now: u64) -> bool {
+    match view seat.sample {
+        Some(sample) => now < sample.until,
+        None => false,
+    }
+}
+
+// The tightest fit wins, then the lowest host.
+fn choose(b: Board, cost: fleet_resources.vector.Vector, tried: List[u64], now: u64) -> Choice {
+    let mut impossible = !list.is_empty(b.seats)
     let mut limiting = "telemetry"
-    for i in 0u64 .. list.len(s.workers) {
-        let sent = host.mono_ns(s.clock)
-        let Some(ad) = ready(s.workers[i], s.approved.generation) else {
+    let mut best: Option[(u64, u64, u64)] = None
+    for i in 0u64 .. list.len(b.seats) {
+        let Some(sample) = view b.seats[i].sample else {
             impossible = false
             continue
         }
-        let identity = (ad.ready.host, ad.ready.run)
-        if let Some(previous) = map.get(samples, identity) && previous >= ad.sequence {
+        if now >= sample.until {
             impossible = false
             continue
         }
-        map.insert(mut samples, identity, ad.sequence)
-        let Some(until) = int.checked_add(sent, ad.valid_ns) else {
-            impossible = false
-            continue
-        }
-        if host.mono_ns(s.clock) >= until {
-            impossible = false
-            continue
-        }
-        if fleet_resources.vector.debit(ad.funded, cost.reservation) == None {
+        if fleet_resources.vector.debit(sample.funded, cost) == None {
             continue
         }
         impossible = false
-        if ad.cordoned || ad.pressed {
-            limiting = if ad.cordoned {
+        if sample.cordoned || sample.pressed {
+            limiting = if sample.cordoned {
                 "cordon"
             } else {
                 "pressure"
             }
             continue
         }
-        let Some(rest) = fleet_resources.vector.debit(ad.available, cost.reservation) else {
-            let (_, take dimension) = fleet_resources.vector.fit(ad.available, cost.reservation)
+        if list.contains(tried, i) {
+            continue
+        }
+        let Some(rest) = fleet_resources.vector.debit(sample.available, cost) else {
+            let (_, take dimension) = fleet_resources.vector.fit(sample.available, cost)
             limiting = take dimension
             continue
         }
-        list.push(
-            mut candidates,
-            Candidate(
-                index: i,
-                ready: clone(ad.ready),
-                until,
-                slack: fleet_resources.vector.fit(rest, cost.reservation).0,
-            ),
-        )
+        let next = (fleet_resources.vector.fit(rest, cost).0, sample.ready.host, i)
+        if best == None || Some(next) < best {
+            best = Some(next)
+        }
+    }
+    if let Some((_, _, i)) = best {
+        return Take(i)
     }
     if impossible {
-        return Rejected(Limit)
+        return Never
     }
-    list.sort_stable(
-        mut candidates,
-        scoped fn(a: Candidate, b: Candidate) -> Order {
-            if a.slack == b.slack {
-                order.compare(a.ready.host, b.ready.host)
-            } else {
-                order.compare(a.slack, b.slack)
-            }
-        },
-    )
-    for candidate in candidates {
-        if host.mono_ns(s.clock) >= candidate.until {
-            continue
-        }
+    if !list.is_empty(tried) {
         limiting = "reservation"
-        if let Some(take event) = place_on(s, candidate.index, candidate.ready, d, rules) {
-            return take event
-        }
     }
-    let _ = channel.send(s.up, Blocked(clone(d.attempt), take limiting))
-    Queued
+    Hold(take limiting)
 }
 
-fn schedule(take s: Site) -> Result[(), String] waits {
-    let mut samples: Map[(u64, u64), u64] = map.new()
-    let mut after = 0u64
-    loop {
-        let (
-            tx,
-            rx,
-        ): (
-            Sender[Option[(u64, remote.client.Descriptor)]],
-            Receiver[Option[(u64, remote.client.Descriptor)]],
-        ) = channel.new(1)
-        channel.send(s.up, Next(after, take tx)) ?=> |_| "queue stopped"
-        let Some((seq, take d)) = channel.receive(rx) ?=> |_| "queue stopped" else {
-            after = 0
-            std.clock.sleep_ns(s.clock, 250000000)
+fn depart(mut b: Board, trip: Trip) {
+    let seat = trip.seat
+    b.seats[seat]
+        .placing = option.unwrap(fleet_resources.vector.add(b.seats[seat].placing, trip.cost))
+    b.seats[seat]
+        .unseen = option.unwrap(fleet_resources.vector.add(b.seats[seat].unseen, trip.cost))
+    if let Some(mut sample) = b.seats[seat].sample {
+        sample.available = less(sample.available, trip.cost)
+    }
+    map.insert(mut b.placing, clone(trip.d.attempt), ())
+}
+
+// A worker that did not take an attempt sent to it contradicts its sample.
+fn landed(mut b: Board, trip: Trip, taken: bool) {
+    b.seats[trip.seat].placing = less(b.seats[trip.seat].placing, trip.cost)
+    if !taken {
+        b.seats[trip.seat].sample = None
+    }
+    let _ = map.remove(mut b.placing, trip.d.attempt)
+}
+
+fn link(s: Placer, i: u64) -> Link {
+    let w = view s.workers[i]
+    Link(
+        worker: Worker(name: clone(w.name), session: remote.link.duplicate(w.session)),
+        up: channel.sender(s.up),
+    )
+}
+
+fn hire(mut jobs: TaskSet[News], take h: Task[News]) {
+    let Ok(_) = task.add(mut jobs, take h) else {
+        fail("placement jobs exceed their set")
+    }
+}
+
+fn renew(s: Placer, tasks: Tasks, mut b: Board, mut jobs: TaskSet[News]) {
+    let now = host.mono_ns(s.clock)
+    for i in 0u64 .. list.len(b.seats) {
+        if b.seats[i].probing {
             continue
         }
-        after = seq
-        let event = place(s, d, mut samples)
-        channel.send(s.up, Decision(clone(d.attempt), take event)) ?=> |_| "queue stopped"
+        ask(mut b.seats[i], now)
+        let h = task.spawn(
+            tasks,
+            bytes JOB_BYTES,
+            link(s, i),
+            i,
+            clone(s.approved.generation),
+            fn(take l: Link, i: u64, take generation: String) -> News waits {
+                Sampled(i, ready(l.worker, generation))
+            },
+        )
+        hire(mut jobs, take h)
+    }
+}
+
+// Sends the worker the next attempt in its line, once it is free.
+fn send_next(s: Placer, tasks: Tasks, mut b: Board, mut jobs: TaskSet[News], i: u64) {
+    if b.seats[i].busy {
+        return
+    }
+    let Some(sample) = view b.seats[i].sample else {
+        return
+    }
+    let up = clone(sample.ready)
+    let Some(take trip) = deque.pop_front(mut b.seats[i].line) else {
+        return
+    }
+    b.seats[i].busy = true
+    let h = task.spawn(
+        tasks,
+        bytes JOB_BYTES,
+        link(s, i),
+        take up,
+        take trip,
+        fn(take l: Link, take up: remote.link.Ready, take trip: Trip) -> News waits {
+            let event = place_on(l, trip.seat, up, trip.d, trip.rules)
+            Landed(take trip, take event)
+        },
+    )
+    hire(mut jobs, take h)
+}
+
+// Puts the attempt in the best worker's line, or says why it must wait.
+fn offer(
+    s: Placer,
+    tasks: Tasks,
+    mut b: Board,
+    mut jobs: TaskSet[News],
+    take trip: Trip,
+) -> Result[(), String] waits {
+    let mut trip = take trip
+    match choose(b, trip.cost, trip.tried, host.mono_ns(s.clock)) {
+        Take(i) => {
+            trip.seat = i
+            depart(mut b, trip)
+            deque.push_back(mut b.seats[i].line, take trip)
+            send_next(s, tasks, mut b, mut jobs, i)
+        },
+        Never => decide(s, trip.d.attempt, Rejected(Limit))?,
+        Hold(take limiting) => {
+            channel.send(s.up, Blocked(clone(trip.d.attempt), take limiting))
+                ?=> |_| "queue stopped"
+        },
+    }
+    Ok(())
+}
+
+fn decide(s: Placer, id: String, take event: compute.session.Event) -> Result[(), String] waits {
+    channel.send(s.up, Decision(clone(id), take event)) ?=> |_| "queue stopped"
+    Ok(())
+}
+
+// Takes in one finished job. False when none finished in time.
+fn settle_one(
+    s: Placer,
+    tasks: Tasks,
+    mut b: Board,
+    mut jobs: TaskSet[News],
+    until: Until,
+) -> Result[bool, String] waits {
+    let news = match task.next(mut jobs, until) {
+        Done(_, Ok(take news)) => take news,
+        Done(_, Error(Failed(causes))) | Done(_, Error(Cancelled(causes))) => {
+            return Error(std.task.causes_text(causes))
+        },
+        Empty | TimedOut => return Ok(false),
+    }
+    match take news {
+        Sampled(i, answer) => sampled(mut b, i, answer),
+        Landed(take trip, take event) => {
+            let i = trip.seat
+            b.seats[i].busy = false
+            landed(mut b, trip, option.is_some(event))
+            let mut moved: List[Trip] = []
+            match take event {
+                Some(take event) => decide(s, trip.d.attempt, take event)?,
+                None => {
+                    let mut next = take trip
+                    list.push(mut next.tried, i)
+                    list.push(mut moved, take next)
+                },
+            }
+            if live(b.seats[i], host.mono_ns(s.clock)) {
+                send_next(s, tasks, mut b, mut jobs, i)
+            } else {
+                while let Some(take next) = deque.pop_front(mut b.seats[i].line) {
+                    landed(mut b, next, false)
+                    list.push(mut moved, take next)
+                }
+            }
+            for take next in moved {
+                offer(s, tasks, mut b, mut jobs, take next)?
+            }
+        },
+    }
+    Ok(true)
+}
+
+fn place(
+    s: Placer,
+    tasks: Tasks,
+    mut b: Board,
+    mut jobs: TaskSet[News],
+    d: remote.client.Descriptor,
+) -> Result[(), String] waits {
+    let (
+        Ok((_, rules)),
+        Ok(cost),
+    ) = (remote.client.review(s.approved, d.role, d), compute.session.price(d)) else {
+        return decide(s, d.attempt, Rejected(Denied))
+    }
+    while let Some(until) = patience(b, host.mono_ns(s.clock)) {
+        let _ = settle_one(s, tasks, mut b, mut jobs, At(s.clock, until))?
+    }
+    let trip = Trip(seat: 0, d: clone(d), rules, cost: cost.reservation, tried: [])
+    offer(s, tasks, mut b, mut jobs, take trip)
+}
+
+fn next_waiting(
+    s: Placer,
+    after: u64,
+) -> Result[Option[(u64, remote.client.Descriptor)], String] waits {
+    let (
+        tx,
+        rx,
+    ): (
+        Sender[Option[(u64, remote.client.Descriptor)]],
+        Receiver[Option[(u64, remote.client.Descriptor)]],
+    ) = channel.new(1)
+    channel.send(s.up, Next(after, take tx)) ?=> |_| "queue stopped"
+    Ok(channel.receive(rx) ?=> |_| "queue stopped")
+}
+
+// Scans the queue in order. Each worker is asked at most once a scan, however
+// many requests wait. Probes and placements run as jobs, so a slow worker holds
+// up only what was sent to it.
+fn schedule(take s: Placer, tasks: Tasks) -> Result[(), String] waits {
+    let mut b = board(list.len(s.workers))
+    let mut jobs: TaskSet[News] = task.set(JOBS) ?=> |_| "placement jobs exceed the memory limit"
+    loop {
+        let mut after = 0u64
+        let mut renewed = false
+        while let Some((seq, take d)) = next_waiting(s, after)? {
+            after = seq
+            if map.contains(b.placing, d.attempt) {
+                continue
+            }
+            if !renewed {
+                renew(s, tasks, mut b, mut jobs)
+                renewed = true
+            }
+            place(s, tasks, mut b, mut jobs, d)?
+        }
+        let until = int.saturating_add(host.mono_ns(s.clock), REFRESH_NS)
+        while settle_one(s, tasks, mut b, mut jobs, At(s.clock, until))? {}
+        host.wait_until(s.clock, until) ?=> |_| "scheduler stopped"
     }
 }
 

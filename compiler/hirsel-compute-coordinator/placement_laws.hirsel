@@ -1,0 +1,454 @@
+// Loopback workers that speak the private link protocol over authenticated TLS,
+// so these laws run the service's own owner and scheduler tasks.
+type Shape: send {
+    // Whole jobs of the fixture's size this worker can hold.
+    room: u64,
+    pressed: bool,
+    silent: bool,
+    refuses: bool,
+    offer_ms: u64,
+    valid_ns: u64,
+}
+
+type Fake: send {
+    listener: Listener,
+    clock: Clock,
+    tls: std.https.Server,
+    access: remote.wire.Access,
+    ready: remote.link.Ready,
+    shape: Shape,
+    cost: fleet_resources.vector.Vector,
+    quit: Receiver[()],
+}
+
+type Tally: send {
+    probes: u64,
+    seeks: u64,
+    left: u64,
+    sequence: u64,
+}
+
+type Outcome {
+    elapsed_ms: u64,
+    // The worker name each request was pinned to, or "" while it waits.
+    pins: List[String],
+    tallies: List[Tally],
+}
+
+fn worker_reply(f: Fake, mut t: Tally, req: remote.wire.Request) -> Result[remote.wire.Reply, u16] {
+    if req.path == remote.link.PIN_ROUTE {
+        t.probes += 1
+        t.sequence += 1
+        let ad: std.codec.Codec[remote.link.Advertisement] = std.codec.of()
+        return remote.link.framed(
+            ad,
+            remote.link.Advertisement(
+                ready: clone(f.ready),
+                revision: compute.session.POLICY,
+                sequence: t.sequence,
+                valid_ns: f.shape.valid_ns,
+                cordoned: false,
+                pressed: f.shape.pressed,
+                funded: option.unwrap(fleet_resources.vector.multiply(f.cost, 64)),
+                available: option.unwrap(fleet_resources.vector.multiply(f.cost, t.left)),
+            ),
+        )
+    }
+    let message = remote.link.decode(messages(), req.body) ?=> |_| 400u16
+    let answer: compute.service.Message = match take message {
+        Seek(_) => {
+            t.seeks += 1
+            if f.shape.refuses || t.left == 0 {
+                Refusal(Capacity)
+            } else {
+                t.left -= 1
+                let credit = compute.protocol.Credit(
+                    host: f.ready.host,
+                    run: f.ready.run,
+                    serial: t.seeks,
+                    owner_epoch: 1,
+                    desk_session: SESSION,
+                )
+                Offered(compute.protocol.Offer(credit, class_id: 1, principals: [1]))
+            }
+        },
+        Reserve(
+            _,
+            credit,
+        ) => Confirm(compute.protocol.Checkout(credit, principal: 1, generation: credit.serial)),
+        Return(_) => {
+            t.left += 1
+            return Ok(remote.wire.reply(204))
+        },
+        _ => return Error(400),
+    }
+    remote.link.framed(messages(), answer)
+}
+
+fn fake(take f: Fake) -> Tally waits {
+    let mut f = take f
+    let mut t = Tally(probes: 0, seeks: 0, left: f.shape.room, sequence: 0)
+    let mut parked: List[Socket] = []
+    while let Error(Empty) = channel.try_receive(f.quit) {
+        let soon = std.clock.deadline_after_ms(host.mono_ns(f.clock), 20)
+        let Ok((take socket, _)) = host.accept(mut f.listener, At(f.clock, soon)) else {
+            continue
+        }
+        if f.shape.silent {
+            t.probes += 1
+            list.push(mut parked, take socket)
+            continue
+        }
+        let _ = remote.wire.serve_one(
+            take socket,
+            f.tls,
+            f.access,
+            1048576,
+            f.clock,
+            scoped fn(_req: remote.wire.Request, _n: u64) -> Result[(), u16] {
+                Ok(())
+            },
+            scoped fn(req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+                if req.path == remote.link.OFFER_ROUTE {
+                    std.clock.sleep_ns(f.clock, f.shape.offer_ms * 1000000)
+                }
+                worker_reply(f, mut t, req)
+            },
+        )
+    }
+    take t
+}
+
+fn asked[T: send](
+    up: Sender[Cmd],
+    make: scoped fn(take Sender[T]) -> Cmd,
+) -> Result[T, String] waits {
+    let (reply, answer): (Sender[T], Receiver[T]) = channel.new(1)
+    channel.send(up, make(take reply)) ?=> |_| "owner stopped"
+    Ok(channel.receive(answer) ?=> |_| "owner dropped a reply")
+}
+
+// Queues `burst` equal requests before the scheduler starts, then watches them
+// until `settled` of them are placed or `limit_ms` passes.
+fn scenario(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    r: Random,
+    shapes: List[Shape],
+    burst: u64,
+    settled: u64,
+    limit_ms: u64,
+) -> Result[Outcome, String] waits {
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let tls = option.unwrap(std.https.server([take cert]))
+    let access = remote.wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?
+    let a = approved_fixture()
+    let (sample, _) = declared(a, 1, std.hex.encode(list.filled(16, 0u8)))
+    let cost = result.unwrap(compute.session.price(sample)).reservation
+    let mut workers: List[Worker] = []
+    let mut quits: List[Sender[()]] = []
+    let mut fakes: List[Task[Tally]] = []
+    for i in 0u64 .. list.len(shapes) {
+        let name = "node-\(i)"
+        let (
+            take listener,
+            address,
+        ) = host.listen(n, std.net.localhost(0), 32) ?=> |_| "cannot listen"
+        let token = secret.seal(b"test-bearer", "tls_send(edge.test)") ?=> |_| "cannot bind token"
+        let peer = remote.client.Endpoint(
+            source_audience: None,
+            address,
+            authority: "edge.test:\(address.port)",
+            name: "edge.test",
+            trust: Roots(clone(roots)),
+            token: take token,
+        )
+        list.push(
+            mut workers,
+            Worker(
+                name: clone(name),
+                session: remote.client.Session(
+                    net: n,
+                    clock,
+                    peer: take peer,
+                    limit: 1048576,
+                    deadline: int.U64_MAX,
+                ),
+            ),
+        )
+        let (quit, stop): (Sender[()], Receiver[()]) = channel.new(1)
+        list.push(mut quits, take quit)
+        let f = Fake(
+            listener: take listener,
+            clock,
+            tls: std.https.share(tls),
+            access: clone(access),
+            ready: remote.link.Ready(
+                host: remote.link.host_id(name),
+                run: 7,
+                pin: compute.session.Pin(worker: name, run: "7", generation: clone(a.generation)),
+            ),
+            shape: clone(shapes[i]),
+            cost,
+            quit: take stop,
+        )
+        list.push(mut fakes, task.spawn(tasks, bytes 16777216, take f, fake))
+    }
+    let (up, commands): (Sender[Cmd], Receiver[Cmd]) = channel.new(64)
+    let no_attempts: List[Attempt] = []
+    let desk = task.spawn(
+        tasks,
+        bytes 268435456,
+        clone(a),
+        clock,
+        take commands,
+        take no_attempts,
+        1u64,
+        own,
+    )
+    let mut ids: List[String] = []
+    for i in 0u64 .. burst {
+        let mut nonce: Bytes = []
+        list.put_word_le(mut nonce, i)
+        list.put_word_le(mut nonce, i)
+        let raw = asked(
+            up,
+            scoped fn(take reply: Sender[Option[Bytes]]) -> Cmd {
+                Issue(Test, clone(nonce), take reply)
+            },
+        )?
+        let (d, _) = declared(a, 1, std.hex.encode(option.unwrap(raw)))
+        list.push(mut ids, clone(d.attempt))
+        let Queued = asked(
+            up,
+            scoped fn(take reply: Sender[compute.session.Event]) -> Cmd {
+                Enqueue(Test, clone(d), take reply)
+            },
+        )? else {
+            return Error("request \(i) was not queued")
+        }
+    }
+    let started = host.mono_ns(clock)
+    let site = Placer(clock, approved: clone(a), workers: take workers, up: channel.sender(up))
+    let scheduler = task.spawn(tasks, bytes SCHEDULER_BYTES, take site, tasks, schedule)
+    let until = std.clock.deadline_after_ms(started, limit_ms)
+    let mut pins: List[String] = []
+    let mut elapsed_ms = 0u64
+    loop {
+        pins = []
+        let mut placed = 0u64
+        for id in ids {
+            let event = asked(
+                up,
+                scoped fn(take reply: Sender[compute.session.Event]) -> Cmd {
+                    Status(Test, Status("ci", "owner", clone(id)), take reply)
+                },
+            )?
+            if let Placed(pin) = event {
+                placed += 1
+                list.push(mut pins, clone(pin.worker))
+            } else {
+                list.push(mut pins, "")
+            }
+        }
+        elapsed_ms = (host.mono_ns(clock) - started) / 1000000
+        if placed >= settled || host.mono_ns(clock) >= until {
+            break
+        }
+        std.clock.sleep_ns(clock, 2000000)
+    }
+    let _ = std.task.cancel_join(take scheduler)
+    let _ = std.task.cancel_join(take desk)
+    quits = []
+    let mut tallies: List[Tally] = []
+    for take h in fakes {
+        list.push(mut tallies, task.join(take h) ?=> |_| "worker stopped")
+    }
+    Ok(Outcome(elapsed_ms, pins: take pins, tallies: take tallies))
+}
+
+fn healthy(room: u64) -> Shape {
+    Shape(room, pressed: false, silent: false, refuses: false, offer_ms: 0, valid_ns: 5000000000)
+}
+
+// Places one request at a time on the tightest worker with room, lowest host first.
+fn serial(shapes: List[Shape], burst: u64) -> List[String] {
+    let mut left: List[u64] = []
+    for shape in shapes {
+        let usable = !shape.pressed && !shape.silent && shape.valid_ns > 1
+        list.push(
+            mut left,
+            if usable {
+                shape.room
+            } else {
+                0
+            },
+        )
+    }
+    let mut out: List[String] = []
+    for _ in 0u64 .. burst {
+        let mut best: Option[(u64, u64, u64)] = None
+        for i in 0u64 .. list.len(left) {
+            let next = (left[i], remote.link.host_id("node-\(i)"), i)
+            if left[i] > 0 && (best == None || Some(next) < best) {
+                best = Some(next)
+            }
+        }
+        list.push(
+            mut out,
+            match best {
+                Some((_, _, i)) => {
+                    left[i] -= 1
+                    "node-\(i)"
+                },
+                None => "",
+            },
+        )
+    }
+    take out
+}
+
+@test
+fn a_burst_places_as_if_serial_from_one_sample_of_each_worker(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut stale = healthy(1)
+    stale.valid_ns = 1
+    let mut pressed = healthy(1)
+    pressed.pressed = true
+    let mut silent = healthy(1)
+    silent.silent = true
+    // Each unusable worker would be the tightest fit.
+    let shapes: List[
+        Shape,
+    ] = [stale, pressed, silent, healthy(4), healthy(6), healthy(4), healthy(5)]
+    let o = scenario(n, clock, tasks, r, shapes, 21, 19, PIN_MS - 1000)?
+    assert(o.pins == serial(shapes, 21))
+    assert(o.elapsed_ms < PIN_MS - 1000)
+    let scans = 1 + o.elapsed_ms * 1000000 / REFRESH_NS + 1
+    for i in 0u64 .. list.len(shapes) {
+        let t = view o.tallies[i]
+        assert(t.probes >= 1 && t.probes <= scans)
+        assert(
+            t.seeks
+                == if i < 3 {
+                    0
+                } else {
+                    shapes[i].room
+                },
+        )
+    }
+    Ok(())
+}
+
+@test
+fn a_slow_or_refusing_offer_holds_only_its_own_attempt(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut slow = healthy(1)
+    slow.offer_ms = 4000
+    let mut refusing = healthy(2)
+    refusing.refuses = true
+    let o = scenario(n, clock, tasks, r, [slow, refusing, healthy(8)], 4, 3, 4000)?
+    assert(o.pins == ["", "node-2", "node-2", "node-2"])
+    assert(o.elapsed_ms < 4000)
+    // Two fitted its sample. The first refusal moves both on.
+    assert(o.tallies[1].seeks == 1)
+    Ok(())
+}
+
+fn advertised(
+    cost: fleet_resources.vector.Vector,
+    room: u64,
+    sequence: u64,
+) -> Option[remote.link.Advertisement] {
+    Some(remote.link.Advertisement(
+        ready: remote.link.Ready(
+            host: 1,
+            run: 7,
+            pin: compute.session.Pin(worker: "node", run: "7", generation: "g"),
+        ),
+        revision: compute.session.POLICY,
+        sequence,
+        valid_ns: 1000,
+        cordoned: false,
+        pressed: false,
+        funded: option.unwrap(fleet_resources.vector.multiply(cost, 2)),
+        available: option.unwrap(fleet_resources.vector.multiply(cost, room)),
+    ))
+}
+
+fn takes(b: Board, trip: Trip, now: u64) -> bool {
+    match choose(b, trip.cost, trip.tried, now) {
+        Take(..) => true,
+        _ => false,
+    }
+}
+
+@test
+fn a_sample_counts_once_until_it_expires_less_what_was_sent_since(_c: Clock) -> Result[(), ()] {
+    let a = approved_fixture()
+    let (d, rules) = declared(a, 1, std.hex.encode(list.filled(16, 0u8)))
+    let cost = result.unwrap(compute.session.price(d)).reservation
+    let trip = Trip(seat: 0, d: take d, rules, cost, tried: [])
+    let mut b = board(1)
+    assert(patience(b, 0) == None)
+    ask(mut b.seats[0], 100)
+    assert(patience(b, 100 + REFRESH_NS - 1) == Some(100 + REFRESH_NS))
+    assert(patience(b, 100 + REFRESH_NS) == None)
+    sampled(mut b, 0, advertised(cost, 2, 1))
+    assert(patience(b, 100) == None)
+    assert(takes(b, trip, 1099) && !takes(b, trip, 1100))
+    // Two fit, and the third waits rather than being refused.
+    depart(mut b, trip)
+    assert(takes(b, trip, 200))
+    depart(mut b, trip)
+    let Hold(_) = choose(b, cost, [], 200) else {
+        fail("oversold a sample")
+    }
+    // An answer that may predate both placements is charged for both.
+    ask(mut b.seats[0], 300)
+    landed(mut b, trip, true)
+    sampled(mut b, 0, advertised(cost, 2, 2))
+    assert(!takes(b, trip, 400))
+    // One asked after a placement landed is charged only for the other.
+    ask(mut b.seats[0], 500)
+    sampled(mut b, 0, advertised(cost, 2, 3))
+    assert(takes(b, trip, 600))
+    // The same sequence is never accepted twice.
+    ask(mut b.seats[0], 700)
+    sampled(mut b, 0, advertised(cost, 2, 3))
+    assert(!takes(b, trip, 800))
+    // A worker that gave the attempt up is not asked again without a new sample.
+    ask(mut b.seats[0], 900)
+    sampled(mut b, 0, advertised(cost, 2, 4))
+    landed(mut b, trip, false)
+    assert(!takes(b, trip, 1000))
+    // Only a whole fleet of live samples may refuse a request outright.
+    let huge = option.unwrap(fleet_resources.vector.multiply(cost, 3))
+    let Hold(_) = choose(b, huge, [], 1000) else {
+        fail("refused without a sample")
+    }
+    ask(mut b.seats[0], 1100)
+    sampled(mut b, 0, advertised(cost, 0, 5))
+    let Never = choose(b, huge, [], 1200) else {
+        fail("queued a request that can never fit")
+    }
+    Ok(())
+}

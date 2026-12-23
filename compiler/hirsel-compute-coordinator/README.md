@@ -56,6 +56,11 @@ The issue expires if unused. The caller cannot declare a retired ID again.
 A declaration can return `Queued`. The client resumes the same attempt with
 authenticated `Status` and can cancel a waiting request with `Cancel`. Placement
 scans waiting requests in order, allowing a later fit past a temporary miss.
+A scan asks each worker for a sample at most once and waits at most 250 ms for the
+answers. It picks the tightest fit, then the lowest host, and charges each choice to
+the sample. Workers are sent attempts in parallel, one at a time each, so a slow
+worker delays only the attempts chosen for it. An attempt a worker gives up is
+offered to the others at once.
 Completed results carry the original declaration binding. The worker retains
 the receipt through coordinator acknowledgement. Once a client verifies a
 terminal result it acknowledges the ID at `POST /v1/compute/received`.
