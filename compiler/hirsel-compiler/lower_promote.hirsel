@@ -62,13 +62,17 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
     if threaded {
         let _ = know_flow(w, mut k)
     }
+    let direct = match view k.flow {
+        Some(f) => pr_direct(mut w, f),
+        None => false,
+    }
     let promoted = match view k.flow {
         Some(f) => pr_promote(mut w, f),
         None => false,
     }
     let forwarded = pr_local_slots(mut w)
     let trimmed = pr_trim(mut w)
-    if threaded || promoted || forwarded || trimmed {
+    if threaded || direct || promoted || forwarded || trimmed {
         Some(w)
     } else {
         None
@@ -637,6 +641,150 @@ fn pr_slots(b: ir.Body) -> u64 {
         end
     } else {
         list.len(b.slot_words)
+    }
+}
+
+// A value that is a constant, where `pr_direct` knows the others as places in the frame.
+const PR_CONSTANT: u64 = 18446744073709551614
+
+// Names a word reached through a slot's address as the slot it is, so that the address is no
+// longer taken where nothing else reads it. A field `n` words up lies `n` slots below.
+fn pr_direct(mut w: ir.Body, f: PrFlow) -> bool {
+    // A load of a whole vector covers two slots, and nothing tells its address from a word's.
+    if w.packed != 0 {
+        return false
+    }
+    let mut any = false
+    for inst in w.insts {
+        if let ir.Locate(address: a, ..) = inst && pr_slot_base(w, a) != PR_NONE {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return false
+    }
+    // The slot whose address each value is some bytes past, and how many.
+    let mut top: List[u64] = ir.empty_list()
+    ir.fill(mut top, int.widen(w.values), PR_NONE)
+    let mut past: List[u64] = ir.empty_list()
+    ir.fill(mut past, int.widen(w.values), 0)
+    for t in f.order {
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            match w.insts[k] {
+                ir.Const(result: r, bits: bits) => {
+                    top[ir.value_name(r)] = PR_CONSTANT
+                    past[ir.value_name(r)] = bits
+                }
+                ir.Locate(result: r, address: a) => {
+                    if let Some((s, far)) = pr_place(w, a, top, past) {
+                        top[ir.value_name(r)] = s
+                        past[ir.value_name(r)] = far
+                    }
+                }
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+                    let (a, c) = (ir.value_name(l), ir.value_name(x))
+                    let word = ty == ir.I64 || ty == ir.U64
+                    if !word || top[a] == PR_NONE || top[c] != PR_CONSTANT {
+                        continue
+                    }
+                    let moved = match op {
+                        ir.Add => int.checked_add(past[a], past[c]),
+                        ir.Mul if top[a] == PR_CONSTANT => int.checked_mul(past[a], past[c]),
+                        _ => None,
+                    }
+                    if let Some(far) = moved {
+                        top[ir.value_name(r)] = top[a]
+                        past[ir.value_name(r)] = far
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut changed = false
+    for i in 0u64 .. list.len(w.addresses) {
+        let a = ir.AddressId(id: ir.narrow(i))
+        let ir.ValueBase(_) = w.addresses[i].base else {
+            continue
+        }
+        let Some((s, far)) = pr_place(w, a, top, past) else {
+            continue
+        }
+        let down = far / 8
+        let mut single = far % 8 == 0 && down <= s
+        for at in int.saturating_sub(s, down) .. s + 1 {
+            single = single && !(at < list.len(w.slot_words) && w.slot_words[at] > 1)
+        }
+        if single {
+            let slot = ir.SlotBase(ir.SlotId(id: ir.narrow(s - down)))
+            w.addresses[i] = ir.AddressRow(base: slot, steps: ir.Range(start: 0, len: 0))
+            changed = true
+        }
+    }
+    if !changed {
+        return false
+    }
+    let mut uses = pr_uses(w)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut i = list.len(f.order)
+    while i > 0 {
+        i -= 1
+        let r = w.blocks[f.order[i]].insts
+        let mut k = ir.end(r)
+        while k > int.widen(r.start) {
+            k -= 1
+            match w.insts[k] {
+                ir.Locate(result: r, ..) => {
+                    let v = ir.value_name(r)
+                    gone[k] = top[v] < PR_CONSTANT && uses[v] == 0
+                }
+                ir.Binary(result: r, left: l, right: x, fail: None, ..) => {
+                    let v = ir.value_name(r)
+                    if top[v] < PR_CONSTANT && uses[v] == 0 {
+                        gone[k] = true
+                        uses[ir.value_name(l)] -= 1
+                        uses[ir.value_name(x)] -= 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    pr_apply(mut w, ir.empty_list(), gone)
+    true
+}
+
+fn pr_slot_base(b: ir.Body, a: ir.AddressId) -> u64 {
+    let row = b.addresses[int.widen(a.id)]
+    match row.base {
+        ir.SlotBase(s) if row.steps.len == 0 => int.widen(s.id),
+        _ => PR_NONE,
+    }
+}
+
+// The slot whose address the word at `a` is some bytes past, and how many.
+fn pr_place(b: ir.Body, a: ir.AddressId, top: List[u64], past: List[u64]) -> Option[(u64, u64)] {
+    let s = pr_slot_base(b, a)
+    if s != PR_NONE {
+        return Some((s, 0))
+    }
+    let row = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return None
+    }
+    if top[ir.value_name(v)] >= PR_CONSTANT || row.steps.len != 1 {
+        return None
+    }
+    let far: u64 = match b.steps[int.widen(row.steps.start)] {
+        ir.Field(n) => int.widen(n) * 8,
+        ir.Lane(offset: o, width: 8, ..) => int.widen(o),
+        _ => return None,
+    }
+    match int.checked_add(past[ir.value_name(v)], far) {
+        Some(sum) => Some((top[ir.value_name(v)], sum)),
+        None => None,
     }
 }
 
