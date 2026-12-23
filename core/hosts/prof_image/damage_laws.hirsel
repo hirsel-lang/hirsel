@@ -120,7 +120,7 @@ fn read_everything(p: hprof_format.Hprof, events: List[String]) -> Reading {
 
 fn read_damaged(take job: Damaged) -> Result[Reading, String] waits {
     let Damaged(dir: take dir, files: take files, form: take form, events: take events) = take job
-    let p = read_back(take dir, take files, form)?
+    let p = read_back(take dir, take files, form, events)?
     Ok(read_everything(p, events))
 }
 
@@ -164,7 +164,7 @@ fn reading(
 }
 
 fn all_forms() -> List[String] {
-    ["run", "attach", "runtime", "rolling"]
+    ["run", "attach", "runtime", "rolling", "staged", "exit"]
 }
 
 fn shape_of(form: String) -> Shape {
@@ -421,6 +421,18 @@ fn damage_to_any_runtime_record_is_refused_or_marked(tasks: Tasks) waits {
     all_kept(broken)
 }
 
+// A rolling exit keeps the records as the kernel wrote them: a header of kind and length.
+fn placed_raw(raw: Bytes) -> List[Placed] {
+    let mut out: List[Placed] = []
+    let mut at = 16u64
+    while at < list.len(raw) {
+        let to = at + le_at(raw, at + 6, 2)
+        list.push(mut out, Placed(from: at, to: to, kind: le_at(raw, at, 4)))
+        at = to
+    }
+    out
+}
+
 fn placed_perf(raw: Bytes) -> List[Placed] {
     let mut out: List[Placed] = []
     let mut at = 8u64
@@ -447,29 +459,47 @@ fn perf_damages() -> List[String] {
     ]
 }
 
-fn damaged_perf(raw: Bytes, r: Placed, how: String) -> Bytes {
+fn damaged_perf(raw: Bytes, r: Placed, how: String, form: String) -> Bytes {
     let mut one = clone(list.slice(raw, r.from, r.to))
     let size = list.len(one)
-    let sample = r.kind == 0
+    let own = form == "exit"
+    let sample = !own && r.kind == 0
+    let time = if !own {
+        4u64
+    } else if r.kind == 9 {
+        24
+    } else {
+        size - 16
+    }
+    // Where a record says how long it is, how wide that is, and what it leaves out.
+    let (length, width, outside) = if own {
+        (6u64, 2u64, 0u64)
+    } else {
+        (0u64, 4u64, 4u64)
+    }
     match how {
         "dropped" => return spliced(raw, r.from, r.to, []),
         "repeated" => return spliced(raw, r.from, r.from, one),
         "last before the cut" => return clone(list.slice(raw, 0, r.from)),
         "cut in its middle" => return clone(list.slice(raw, 0, (r.from + r.to) / 2)),
-        "before the start" => put_at(mut one, 4, 8, 1),
-        "after the end" => put_at(mut one, 4, 8, le_at(one, 4, 8) + 1000000000),
-        "of no known kind" => put_at(mut one, 20, 1, 9),
+        "before the start" => put_at(mut one, time, 8, 1),
+        "after the end" => put_at(mut one, time, 8, le_at(one, time, 8) + 1000000000),
+        "of no known kind" => if own {
+            put_at(mut one, 0, 4, 99)
+        } else {
+            put_at(mut one, 20, 1, 9)
+        },
         "of no known event" => if sample {
             put_at(mut one, 21, 4, 77)
         } else {
             return []
         },
         "a byte short" => {
-            put_at(mut one, 0, 4, size - 5)
+            put_at(mut one, length, width, size - 1 - outside)
             one = spliced(one, size - 1, size, [])
         },
         "a byte long" => {
-            put_at(mut one, 0, 4, size - 3)
+            put_at(mut one, length, width, size + 1 - outside)
             list.push(mut one, 0)
         },
         _ => return [],
@@ -482,12 +512,17 @@ fn damage_to_any_kernel_record_is_refused_or_marked(tasks: Tasks) waits {
     let mut broken: Map[String, String] = map.new()
     for seed in 1u64 .. 4 {
         let t = full_syn(seed)
-        for form in ["run", "attach"] {
+        for form in ["run", "attach", "exit"] {
             let good = syn_files(t, shape_of(form))
-            for r in placed_perf(good[3].1) {
+            let places = if form == "exit" {
+                placed_raw(good[3].1)
+            } else {
+                placed_perf(good[3].1)
+            }
+            for r in places {
                 for how in perf_damages() {
                     let mut files = clone(good)
-                    let bad = damaged_perf(good[3].1, r, how)
+                    let bad = damaged_perf(good[3].1, r, how, form)
                     if list.is_empty(bad) {
                         continue
                     }
@@ -502,17 +537,34 @@ fn damage_to_any_kernel_record_is_refused_or_marked(tasks: Tasks) waits {
     all_kept(broken)
 }
 
-// The runtime's records and the bundle, cut at places spread over the whole file.
+// Every file but the program's own images, cut at places spread over the whole of it.
 @test
 fn a_file_cut_anywhere_is_refused_or_marked(tasks: Tasks) waits {
     let mut broken: Map[String, String] = map.new()
     let t = full_syn(1)
-    let kept: List[u64] = [2, 4]
-    for form in ["run", "runtime", "rolling"] {
-        let good = syn_files(t, shape_of(form))
+    let (alone, blocks) = direct_blocks(4, 90)
+    for form in ["run", "runtime", "rolling", "staged", "exit", "heap"] {
+        let (form, good, kept) = match form {
+            "staged" | "exit" => {
+                let kept: List[u64] = [2, 3, 4, 5]
+                (clone(form), syn_files(t, shape_of(form)), kept)
+            },
+            "heap" => {
+                let stream = heap_stream(blocks)
+                let kept: List[u64] = [7]
+                ("staged", staged_files(alone, shape_of("staged"), take stream), kept)
+            },
+            _ => {
+                let kept: List[u64] = [2, 4]
+                (clone(form), syn_files(t, shape_of(form)), kept)
+            },
+        }
+        if let Error(why) = reading(tasks, form, clone(good), form, t.events) {
+            fail("\(form) whole: \(why)")
+        }
         for which in kept {
             let size = list.len(good[which].1)
-            let step = 1 + size / 400
+            let step = 1 + size / 150
             let mut at = 0u64
             while at < size {
                 let mut files = clone(good)
@@ -630,8 +682,8 @@ fn a_stack_cut_short_keeps_its_time_and_is_marked(tasks: Tasks) waits {
         if cut == 0 {
             continue
         }
-        for form in ["run", "attach", "rolling"] {
-            let p = result.unwrap(imported(tasks, syn_files(t, shape_of(form)), form))
+        for form in ["run", "attach", "rolling", "staged", "exit"] {
+            let p = result.unwrap(imported(tasks, syn_files(t, shape_of(form)), form, t.events))
             let mut seen = 0u64
             for s in p.cpu_samples {
                 seen += s.period
@@ -738,5 +790,174 @@ fn a_rolling_stream_is_not_a_finished_run(tasks: Tasks) waits {
     let mut files = syn_files(t, shape_of("run"))
     let rolling = syn_files(t, shape_of("rolling"))
     files[2].1 = clone(rolling[2].1)
-    assert(result.is_err(imported(tasks, take files, "run")))
+    assert(result.is_err(imported(tasks, take files, "run", t.events)))
+}
+
+// --- The same totals in every report ---
+
+fn told(mut out: List[String], report: String, what: String, n: u64) {
+    list.push(mut out, "\(report) \(what) \(n)")
+}
+
+fn all_warn(mut out: List[String], report: String, warnings: List[String]) {
+    for w in warnings {
+        list.push(mut out, "\(report) warns \(w)")
+    }
+}
+
+// The totals and warnings each report gives, one line for each.
+fn reports_of(p: hprof_format.Hprof) -> List[String] {
+    let mut out: List[String] = []
+    let summary = result.unwrap(prof_query.query_summary(p, 100))
+    let total = view summary.hotspots[0].coverage.total
+    told(mut out, "summary", "samples", total.samples)
+    told(mut out, "summary", "period", total.period)
+    all_warn(mut out, "summary", result.unwrap(prof_query.compute_quality(p)).warnings)
+
+    let mut stacks: Map[String, u64] = map.new()
+    let pprof = result.unwrap(prof_export.export_pprof(p))
+    pprof_stacks(mut stacks, pprof)
+    let mut period = 0u64
+    for (_, n) in stacks {
+        period += n
+    }
+    told(mut out, "pprof", "period", period)
+    all_warn(mut out, "pprof", pprof_warnings(pprof))
+
+    let selection = prof_export.TimelineSelection(
+        start_ns: None,
+        end_ns: None,
+        limit: 4096,
+        incident: None,
+    )
+    let timeline = result.unwrap(prof_export.timeline(p, selection))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, timeline))
+        let samples = result.unwrap(std.json.array_field(doc, "samples"))
+        told(mut out, "timeline", "samples", option.unwrap(std.json.array_len(samples)))
+        let counts = result.unwrap(std.json.object_field(doc, "coverage"))
+        let lost = result.unwrap(std.json.text_field(counts, "samples_lost"))
+        told(mut out, "timeline", "lost", result.unwrap(int.parse_uint(lost, 10)))
+        let slices = result.unwrap(std.json.array_field(doc, "slices"))
+        let mut ran = 0u64
+        for i in 0u64 .. option.unwrap(std.json.array_len(slices)) {
+            let one = option.unwrap(std.json.array_get(slices, i))
+            if result.unwrap(std.json.text_field(one, "state")) == "running" {
+                let from = result.unwrap(std.json.text_field(one, "start_ns"))
+                let to = result.unwrap(std.json.text_field(one, "end_ns"))
+                let began = result.unwrap(int.parse_uint(from, 10))
+                ran += result.unwrap(int.parse_uint(to, 10)) - began
+            }
+        }
+        told(mut out, "timeline", "running", ran)
+    }
+    all_warn(mut out, "timeline", timeline_warnings(timeline))
+
+    let exit = result.unwrap(string.from_utf8(result.unwrap(prof_rolling.snapshot_json(p))))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, exit))
+        let quality = result.unwrap(std.json.object_field(doc, "quality"))
+        let said = result.unwrap(std.json.array_field(quality, "warnings"))
+        for i in 0u64 .. option.unwrap(std.json.array_len(said)) {
+            let one = option.unwrap(std.json.array_get(said, i))
+            list.push(mut out, "exit warns \(option.unwrap(std.json.as_text(one)))")
+        }
+        let brief = result.unwrap(std.json.object_field(doc, "summary"))
+        let coverage = result.unwrap(std.json.object_field(brief, "coverage"))
+        let clock = result.unwrap(std.json.object_field(coverage, "cpu-clock"))
+        let whole = result.unwrap(std.json.object_field(clock, "total"))
+        for what in ["samples", "period"] {
+            told(mut out, "exit", what, result.unwrap(std.json.u64_field(whole, what)))
+        }
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+// The same lines from the trace itself. A turn whose beginning is not in the trace has no
+// known length.
+fn reports_wanted(t: Syn, warnings: List[String]) -> List[String] {
+    let mut period = 0u64
+    for s in t.samples {
+        period += s.period
+    }
+    let mut running = 0u64
+    for begin in t.records {
+        if begin.kind != 3 {
+            continue
+        }
+        for end in t.records {
+            let same = end.worker == begin.worker && end.part == begin.part
+            if end.kind == 4 && same && end.words[1] == begin.words[1] {
+                running += end.ts - begin.ts
+            }
+        }
+    }
+    let mut out: List[String] = []
+    for report in ["summary", "timeline", "exit"] {
+        told(mut out, report, "samples", list.len(t.samples))
+    }
+    for report in ["summary", "pprof", "exit"] {
+        told(mut out, report, "period", period)
+    }
+    told(mut out, "timeline", "running", running)
+    let mut lost = 0u64
+    for l in t.losses {
+        lost += l.count
+    }
+    told(mut out, "timeline", "lost", lost)
+    for report in ["summary", "pprof", "timeline", "exit"] {
+        all_warn(mut out, report, warnings)
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+@test
+fn every_report_gives_the_traces_own_totals_and_warnings(tasks: Tasks) waits {
+    for seed in 1u64 .. 13 {
+        let mut whole = random_syn(seed, 8, ["cpu-clock"])
+        list.clear(mut whole.losses)
+        let mut lost = clone(whole)
+        for count in [3u64, 4u64] {
+            let ts = tick(mut lost, SYN_START + 160)
+            list.push(mut lost.losses, SynLoss(ts, worker: 0, count))
+        }
+        let mut gap = clone(whole)
+        let ts = tick(mut gap, gap.end + 10)
+        note(mut gap, ts, 0, 0, 28, [1, 7, ts - 5, ts, 1])
+        let mut unpaired = clone(whole)
+        for i in 0u64 .. list.len(unpaired.records) {
+            if unpaired.records[i].kind == 3 {
+                let _ = list.remove(mut unpaired.records, i)
+                break
+            }
+        }
+        let cases: List[
+            (String, Syn, List[String]),
+        ] = [
+            ("whole", take whole, []),
+            ("lost samples", take lost, ["lost_samples"]),
+            ("lost records", take gap, ["lost_runtime_events"]),
+            ("unpaired", take unpaired, ["unpaired_runtime_events"]),
+        ]
+        for (name, t, warnings) in cases {
+            for form in all_forms() {
+                let label = "seed \(seed) \(name) \(form)"
+                let mut said = clone(warnings)
+                if !list.is_empty(t.losses) {
+                    // A program that samples itself loses the records its samples are in.
+                    if form == "runtime" {
+                        list.push(mut said, "lost_runtime_events")
+                    } else if rolls(form) {
+                        list.push(mut said, "incomplete_cpu_sampling")
+                    }
+                }
+                match captured(tasks, t, shape_of(form)) {
+                    Ok(p) => assert_same_lines(label, reports_wanted(t, said), reports_of(p)),
+                    Error(why) => fail("\(label): refused with \(why)"),
+                }
+            }
+        }
+    }
 }

@@ -1374,9 +1374,9 @@ The observer resolves stacks into the same thread, mapping, callsite and
 Linux arms per-CPU user `cpu-clock` events at exec. The allocation includes
 the perf mappings, copy buffer, live and pinned histories, mapping and
 thread records and sort index. Samples wrap independently of lifetime records. Import
-replays the retained records by timestamp. Separate perf rings protect
-mapping and thread records from sample overflow. A loss in those rings
-increments `cpu_lifetime_dropped` and clears active identities. Exhausting lifetime storage stops CPU recording
+replays the retained records by timestamp. One perf ring per CPU carries
+samples, mappings and thread records, so a loss the kernel reports counts in
+`samples_lost`, as in `prof run`. Exhausting lifetime storage stops CPU recording
 and leaves partial evidence. A failed perf open leaves runtime capture
 active with the host diagnostic in `fallback_reason`.
 
