@@ -1,0 +1,317 @@
+// Recipe rule coverage audit (`docs/spec/launch.md:526` and `841-963`).
+//
+// Reads `proofs/gate/recipe-coverage.json` and checks that:
+//   - every mapped rule has checks covering all of its required kinds;
+//   - synthetic fixtures and synthetic traces never count as implementation or handler coverage;
+//   - on scheduled (`N`) runs, every planned suite and every referenced proof cell actually ran
+//     at least one case (zero-case suites fail).
+
+pub type CheckRef: key {
+    suite: String,
+    name: String,
+    kind: String,
+    cell: String
+}
+
+pub type Rule: key {
+    id: String,
+    lines: String,
+    title: String,
+    owner: String,
+    required_kinds: List[String],
+    checks: List[CheckRef],
+    note: String
+}
+
+pub type Coverage: key {
+    spec: String,
+    rules: List[Rule]
+}
+
+pub type Finding: key {
+    subject: String,
+    reason: String
+}
+
+fn valid_kind(k: String) -> bool {
+    k == "proof"
+        || k == "model"
+        || k == "synthetic_fixture"
+        || k == "synthetic_trace"
+        || k == "implementation_test"
+        || k == "implementation_trace"
+        || k == "handler_e2e"
+}
+
+/// Synthetic fixtures and synthetic traces never satisfy implementation or handler coverage.
+pub fn satisfies(check_kind: String, required_kind: String) -> bool {
+    if (check_kind == "synthetic_fixture" || check_kind == "synthetic_trace")
+        && (
+            required_kind == "implementation_test"
+                || required_kind == "implementation_trace"
+                || required_kind == "handler_e2e"
+        ) {
+        return false
+    }
+    check_kind == required_kind
+}
+
+fn has_string(xs: List[String], want: String) -> bool {
+    for x in xs {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a recipe coverage JSON document.
+pub fn parse(raw: String) -> Result[Coverage, String] {
+    let mut rules: List[Rule] = list.new()
+    let mut seen: List[String] = list.new()
+    let mut spec = string.new()
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "coverage file is not JSON"
+        spec = std.json.text_field(doc, "spec") ?=> |_| "coverage file lacks spec"
+        let Some(arr) = std.json.field(doc, "rules") else {
+            return Error("coverage file lacks rules")
+        }
+        let Some(n) = std.json.array_len(arr) else {
+            return Error("coverage rules is not a list")
+        }
+        if n == 0 {
+            return Error("coverage rules list is empty")
+        }
+        for i in 0u64 .. n {
+            let Some(item) = std.json.array_get(arr, i) else {
+                return Error("coverage rules[\(i)] missing")
+            }
+            let id = std.json.text_field(item, "id") ?=> |_| "rule \(i) lacks id"
+            if id == "" {
+                return Error("rule \(i) has empty id")
+            }
+            if has_string(seen, id) {
+                return Error("duplicate rule id \(id)")
+            }
+            list.push(mut seen, clone(id))
+            let lines = std.json.text_field(item, "lines") ?=> |_| "rule \(id) lacks lines"
+            let title = std.json.text_field(item, "title") ?=> |_| "rule \(id) lacks title"
+            let owner = std.json.text_field(item, "owner") ?=> |_| "rule \(id) lacks owner"
+            let note = std.json.text_field(item, "note") ?=> |_| "rule \(id) lacks note"
+            let Some(req_arr) = std.json.field(item, "required_kinds") else {
+                return Error("rule \(id) lacks required_kinds")
+            }
+            let Some(rn) = std.json.array_len(req_arr) else {
+                return Error("rule \(id) required_kinds is not a list")
+            }
+            if rn == 0 {
+                return Error("rule \(id) has empty required_kinds")
+            }
+            let mut reqs: List[String] = list.new()
+            for j in 0u64 .. rn {
+                let Some(v) = std.json.array_get(req_arr, j) else {
+                    return Error("rule \(id) required_kinds[\(j)] missing")
+                }
+                let Some(k) = std.json.as_text(v) else {
+                    return Error("rule \(id) required_kinds[\(j)] is not a string")
+                }
+                let ks = string.from(k)
+                if !valid_kind(ks) {
+                    return Error("rule \(id) has unknown kind \(ks)")
+                }
+                list.push(mut reqs, take ks)
+            }
+            let Some(chk_arr) = std.json.field(item, "checks") else {
+                return Error("rule \(id) lacks checks")
+            }
+            let Some(cn) = std.json.array_len(chk_arr) else {
+                return Error("rule \(id) checks is not a list")
+            }
+            let mut chks: List[CheckRef] = list.new()
+            for j in 0u64 .. cn {
+                let Some(cv) = std.json.array_get(chk_arr, j) else {
+                    return Error("rule \(id) checks[\(j)] missing")
+                }
+                let suite = std.json.text_field(cv, "suite")
+                    ?=> |_| "rule \(id) check \(j) lacks suite"
+                let name = std.json.text_field(cv, "name")
+                    ?=> |_| "rule \(id) check \(j) lacks name"
+                let kind = std.json.text_field(cv, "kind")
+                    ?=> |_| "rule \(id) check \(j) lacks kind"
+                let cell = std.json.text_field(cv, "cell")
+                    ?=> |_| "rule \(id) check \(j) lacks cell"
+                if !valid_kind(kind) {
+                    return Error("rule \(id) check \(j) has unknown kind \(kind)")
+                }
+                list.push(
+                    mut chks,
+                    CheckRef(suite: take suite, name: take name, kind: take kind, cell: take cell),
+                )
+            }
+            list.push(
+                mut rules,
+                Rule(
+                    id: take id,
+                    lines: take lines,
+                    title: take title,
+                    owner: take owner,
+                    required_kinds: take reqs,
+                    checks: take chks,
+                    note: take note,
+                ),
+            )
+        }
+    }
+    Ok(Coverage(spec: take spec, rules: take rules))
+}
+
+fn find_report(
+    planned: List[String],
+    reports: List[Option[verdict.Report]],
+    cell: String,
+) -> Option[Option[verdict.Report]] {
+    for i in 0u64 .. list.len(planned) {
+        if planned[i] == cell {
+            return Some(clone(reports[i]))
+        }
+    }
+    None
+}
+
+fn rule_gaps(
+    rule: Rule,
+    scheduled: bool,
+    planned: List[String],
+    reports: List[Option[verdict.Report]],
+) -> List[String] {
+    let mut gaps: List[String] = list.new()
+    if list.len(rule.checks) == 0 {
+        let mut req_text = string.new()
+        string.join(mut req_text, rule.required_kinds, ", ")
+        list.push(mut gaps, "no check registered (missing: \(req_text))")
+        return gaps
+    }
+    for req in rule.required_kinds {
+        let mut matched = false
+        let mut cell_problem = string.new()
+        for c in rule.checks {
+            if !satisfies(c.kind, req) {
+                continue
+            }
+            if scheduled && c.cell != "" {
+                match find_report(planned, reports, c.cell) {
+                    None => {
+                        cell_problem = "referenced cell \(c.cell) was not planned"
+                    },
+                    Some(None) => {
+                        cell_problem = "referenced cell \(c.cell) has no report"
+                    },
+                    Some(Some(r)) => if !r.passed {
+                        cell_problem = "referenced cell \(c.cell) failed"
+                    } else if r.cases == 0 {
+                        cell_problem = "referenced cell \(c.cell) ran zero cases"
+                    } else {
+                        matched = true
+                    },
+                }
+            } else {
+                matched = true
+            }
+        }
+        if !matched {
+            if cell_problem != "" {
+                list.push(mut gaps, "\(req): \(cell_problem)")
+            } else {
+                list.push(mut gaps, "missing \(req)")
+            }
+        }
+    }
+    gaps
+}
+
+/// Audit all recipe rules and, on scheduled runs, every planned cell for zero-case suites.
+pub fn audit(
+    cov: Coverage,
+    scheduled: bool,
+    planned: List[String],
+    reports: List[Option[verdict.Report]],
+) -> List[Finding] {
+    let mut out: List[Finding] = list.new()
+    for rule in cov.rules {
+        for g in rule_gaps(rule, scheduled, planned, reports) {
+            list.push(mut out, Finding(subject: clone(rule.id), reason: clone(g)))
+        }
+    }
+    if scheduled {
+        for i in 0u64 .. list.len(planned) {
+            if let Some(r) = reports[i] {
+                if r.passed && r.cases == 0 {
+                    list.push(
+                        mut out,
+                        Finding(
+                            subject: clone(planned[i]),
+                            reason: "scheduled suite ran zero cases",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Render a Markdown summary table of recipe coverage and any missing rules or zero-case suites.
+pub fn summary(
+    cov: Coverage,
+    scheduled: bool,
+    planned: List[String],
+    reports: List[Option[verdict.Report]],
+) -> String {
+    let mut covered = 0u64
+    let mut rows = string.new()
+    for rule in cov.rules {
+        let gaps = rule_gaps(rule, scheduled, planned, reports)
+        let status = if list.len(gaps) == 0 {
+            covered = covered + 1
+            "covered"
+        } else {
+            "**MISSING**"
+        }
+        let mut kinds: List[String] = list.new()
+        for c in rule.checks {
+            if !has_string(kinds, c.kind) {
+                list.push(mut kinds, clone(c.kind))
+            }
+        }
+        let mut kind_text = string.new()
+        if list.len(kinds) == 0 {
+            kind_text = "-"
+        } else {
+            string.join(mut kind_text, kinds, ", ")
+        }
+        let mut gap_text = string.new()
+        if list.len(gaps) > 0 {
+            string.join(mut gap_text, gaps, "; ")
+        } else {
+            gap_text = clone(rule.note)
+        }
+        string.push(
+            mut rows, "| \(rule.id) | \(rule.lines) | \(rule.owner) | \(status) | \(kind_text) | \(gap_text) |\n",
+        )
+    }
+    let total = list.len(cov.rules)
+    let findings = audit(cov, scheduled, planned, reports)
+    let mut out = "### Recipe coverage (\(cov.spec)): \(covered)/\(total) rules covered\n\n"
+    string.push(
+        mut out,
+        "| rule | lines | owner | status | kinds | gaps / notes |\n|---|---|---|---|---|---|\n",
+    )
+    string.push(mut out, rows)
+    if list.len(findings) > 0 {
+        string.push(mut out, "\nMissing or failing coverage items:\n")
+        for f in findings {
+            string.push(mut out, "- `\(f.subject)`: \(f.reason)\n")
+        }
+    }
+    out
+}
