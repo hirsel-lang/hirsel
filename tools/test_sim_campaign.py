@@ -83,8 +83,7 @@ Fail("prop: falsified: sim seed 49; reproduce: prop.replay(cfg, \"AQMHAQQBCAEMAA
             binary = law(Path(scratch), "observed", r'''
 printf 'hirsel-laws-observation 4\nwitness\t100\t6465707468\ncase-coverage\t1\t100\t73697465\t6465707468\nend\n' > "$HIRSEL_LAWS"
 ''')
-            row = campaign["run_seed"](binary, 1, sample=True)
-            self.assertTrue(row["_sample_complete"])
+            row = campaign["run_seed"](binary, 1)
             self.assertEqual(row["witnesses"], {"depth": 100})
             self.assertEqual(row["case_coverage"], [{"site": "site", "label": "depth", "hits": 1, "cases": 100}])
 
@@ -175,6 +174,29 @@ raise SystemExit(subprocess.call(job["command"], shell=True, cwd=manifest.parent
             self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
             row, = ledger(night)
             self.assertEqual((row["kind"], row["seed"], row["status"]), ("deterministic_red", 0, 3))
+
+    def test_sweep_refuses_when_law_binary_changes_between_batches(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            target = root / "mutating"
+            law(root, "mutating", f"""
+if [ "$HIRSEL_TEST_SIM_SEED" = "2" ]; then
+    tmp="{target}.new"
+    printf '#!/bin/sh\\nexit 0\\n' > "$tmp"
+    chmod +x "$tmp"
+    mv "$tmp" "{target}"
+fi
+exit 0
+""")
+            night = root / "night"
+            night.mkdir()
+            ran = subprocess.run([SCRIPT, "sweep", manifest(root, ("mutating",), seeds=2),
+                                  "--nightly", night, "--prefix", "mut", "--minutes", "30",
+                                  "--first-seed", "1", "--stop-seed", "5", "--jobs", "1"],
+                                 cwd=root, capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
+            self.assertIn("immutable executable identity changed during sweep", ran.stderr)
+            self.assertEqual(sorted(path.name for path in night.glob("*.jsonl.gz")), ["mut-001.jsonl.gz"])
 
     def test_reds_first_replays_only_its_inventorys_reds(self):
         with tempfile.TemporaryDirectory() as scratch:
