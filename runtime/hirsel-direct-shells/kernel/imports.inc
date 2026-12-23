@@ -26,6 +26,7 @@ struct IoGroup { drain: u64, woken: u64, idle: u64, armed: u64, fired: u64, next
 struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate: u64, pending: u64, parked: u64, poll_lock: u64, poller: u64,
     providers: u64, calls: u64, sockets: u64, timers: u64, front: u64, spent: u64,
     // @observe trace: u64,
+    // @record local_task: u64, unit_tape: u64,
 }
 struct UnitEntry { bridge: fn(u64, u64, u64) -> u8, adapter: u64, layout: TaskLayout }
 struct UnitSpawn { task: u64, requested: u64, available: u64, status: u8 }

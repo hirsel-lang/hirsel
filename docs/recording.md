@@ -23,13 +23,41 @@ image for [desk replay](#desk-replay), and captures into a new file.
 and no program grants. Use `--set build.recording=true` on a local build or run
 to select the recording shell with capture initially off.
 
-The first standalone entry supports a single task in a program that already uses
-the scoped runtime, with clock reads and virtual clock creation. A launch may
-declare Clock and Tasks. Other grants, sleeping, spawning tasks, native foreign
-code, program arguments and custom runtimes are outside this entry. The compiler
-checks the linked operations before starting the program. The standalone command
-currently accepts raw, same-build tapes. The full runtime contract below also
-describes operations and replay modes outside this initial set.
+The Linux x86-64 standalone entry accepts raw tapes from the same recording
+build. The program must use the scoped runtime. The launcher accepts
+`Clock`, `Tasks` and `Cores=N` (an unsigned 32-bit count). The compiler checks
+the linked operations before starting the program. Secret bindings and other
+grants are refused before opening their sources or touching a recording.
+
+- Local tasks support clock reads, virtual clock creation, monotonic
+  `host.sleep_until`, spawn, cancellation, join and try-join, channels,
+  `Arc` and `Latest`. Each turn identifies the scheduled task and whether
+  the previous slice ended. A replayed sleep waits for its recorded delivery.
+- A program with helper units can spawn shared and dedicated helpers, split
+  cores, cancel, drop and join helpers, and collect completions with
+  `task.try_next`. A helper must be a named function with at most two `u64`
+  parameters and a `u64` result. Each successful spawn has an entry and a
+  separate stream. Replay checks the entry against the program's own function
+  before running that stream on the same worker. Only the parent's recorded
+  takes publish completions, in order. Loans use the recorded count and are
+  returned on consumption. Replay starts no pool or dedicated thread.
+- The standalone entry excludes mixed local and helper spawns, helper step
+  bounds, timed completion waits, handle transfers, native foreign code,
+  wall-clock sleeps, program arguments, custom runtimes and other host
+  effects. Independent selection of a helper, candidate images and partial
+  replay of pruned or opaque streams are outside this entry. Its first
+  unavailable helper is reported as `Truncated`, a pruned epoch as `Pruned`
+  and inconsistent cross-unit history as `Corrupt`. Diagnostics identify the
+  check and position without printing payloads.
+
+The [schedule](../core/front/fixtures/recording/schedule.hirsel) witness
+uses `--grant Clock --grant Tasks`. The
+[cores](../core/front/fixtures/recording/cores.hirsel) witness uses
+`--grant Tasks --grant Cores=1`. Its exit status distinguishes which
+of two helpers the busy parent collected first (0 or 42). Both witnesses
+check their cleanup before returning. Replay compares the recorded status
+and exits 0 on a match. The rest of this chapter also describes the broader
+contract for recording-capable runtimes.
 
 The compiler always applies its
 optimizations. Neither `--release` nor selecting a target or
