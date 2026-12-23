@@ -1660,19 +1660,70 @@ fn name(
 fn unstatic_type(m: source.syntax.Module, c: Ctx, def: source.syntax.Constant, ty: u32, part: u32) -> Refusal {
     let mut why = ir.cat3("constant type outside the subset: `", text(m, c, part), "` is not static")
     if part != ty { why = ir.cat4(why, ", and `", text(m, c, ty), "` holds it") }
+    if let types.ListOf(_) = c.tys[int.widen(part)] {
+        why = ir.cat2(why, ": a Bytes or other List is never static: static bytes are FrozenBytes")
+    }
     refuse(m, type_token(m, def.ty), "LANG-20", take why)
 }
 
-// Check constant `k` once, evaluating its value; a cycle through constants is refused.
+// Check constant `k` once. Inspection records its refusal and goes on, so it hides no other
+// constant's. A constant that reads a refused one adds none.
 fn constant_item(m: source.syntax.Module, mut c: Ctx, k: u32) -> Result[(), Refusal] {
     let i: u64 = int.widen(k)
-    let def = m.constants[i]
     if c.const_state[i] >= MANIFEST {
         return Ok(())
     }
     if c.const_state[i] == 1 {
-        return Error(refuse(m, def.name, "LANG-20", "constant depends on itself"))
+        return Error(constant_cycle(m, c, m.constants[i]))
     }
+    c.const_state[i] = 1
+    let unit = c.unit
+    let names = replace(mut c.scope.names, ir.empty_list())
+    let locals = replace(mut c.scope.locals, ir.empty_list())
+    let (noalloc, folding) = (c.noalloc, c.folding)
+    let (loops, argument, view_initializer, column) = (c.loops, c.arg, c.view_initializer, c.column)
+    let (equality, schema, in_type_argument) = (c.equality, c.generic.schema, c.generic.in_type_argument)
+    let (breaks, break_want) = (list.len(c.breaks), list.len(c.break_want))
+    let (floors, captures) = (list.len(c.floors), list.len(c.captures))
+    let (writes, frozen) = (list.len(c.writes), list.len(c.frozen))
+    let checked = constant_value(m, mut c, m.constants[i], i)
+    c.unit = unit
+    c.scope.names = take names
+    c.scope.locals = take locals
+    c.noalloc = noalloc
+    c.folding = folding
+    let r = match take checked {
+        Ok(state) => {
+            c.const_state[i] = state
+            return Ok(())
+        }
+        Error(take r) => r,
+    }
+    if !c.inspection.enabled || toolchain_constant(m, m.constants[i]) { return Error(take r) }
+    c.loops = loops
+    c.arg = argument
+    c.view_initializer = view_initializer
+    c.column = column
+    c.equality = equality
+    c.generic.schema = schema
+    c.generic.in_type_argument = in_type_argument
+    ir.truncate(mut c.breaks, breaks)
+    ir.truncate(mut c.break_want, break_want)
+    ir.truncate(mut c.floors, floors)
+    ir.truncate(mut c.captures, captures)
+    ir.truncate(mut c.writes, writes)
+    ir.truncate(mut c.frozen, frozen)
+    c.const_state[i] = REFUSED
+    if !replace(mut c.inspection.dependent, false) {
+        ir.push(mut c.inspection.refusals, (ConstantItem(i), take r))
+    }
+    Ok(())
+}
+
+// The state constant `i` ends its check in, its type and any folded value kept.
+fn constant_value(
+    m: source.syntax.Module, mut c: Ctx, def: source.syntax.Constant, i: u64,
+) -> Result[u8, Refusal] {
     if def.value.index == source.syntax.NO_BODY {
         // PROG-6: package check and test listing have no target. Only
         // the compiler's own projection after the program units may be
@@ -1680,19 +1731,19 @@ fn constant_item(m: source.syntax.Module, mut c: Ctx, k: u32) -> Result[(), Refu
         if toolchain_constant(m, def) && def.unit > c.program_units {
             let ty = constant_type(m, mut c, def)?
             c.const_ty[i] = ty
-            c.const_state[i] = MANIFEST
-            return Ok(())
+            return Ok(MANIFEST)
         }
         return Error(refuse(m, def.name, "LANG-20", if toolchain_constant(m, def) { TOOLCHAIN_READ } else { NO_INITIALISER }))
     }
-    c.const_state[i] = 1
-    let saved_unit = c.unit
     c.unit = def.unit
     let assertion = spelled(m, def.name, "_")
     if assertion && def.visibility != source.syntax.MODULE {
         return Error(refuse(m, def.name, "LANG-20", "an assertion (`const _`) cannot be public"))
     }
     let ty = constant_type(m, mut c, def)?
+    if holds_capability(m, c, ty) {
+        return Error(refuse(m, type_token(m, def.ty), "CAP-1", CONSTANT_CAPABILITY))
+    }
     let unit_assertion = assertion && ty == types.UNIT
     let aggregate = aggregate_type(m, c, ty)
     let frozen = c.tys[int.widen(ty)] == types.FrozenBuffer
@@ -1700,55 +1751,29 @@ fn constant_item(m: source.syntax.Module, mut c: Ctx, k: u32) -> Result[(), Refu
         let part = if aggregate { unstatic_part(m, c, ty) } else { Some(ty) }
         if let Some(why) = part { return Error(unstatic_type(m, c, def, ty, why)) }
     }
-    let saved_names = ir.dup(c.scope.names)
-    let saved_locals = ir.dup(c.scope.locals)
-    let saved_noalloc = c.noalloc
-    ir.clear(mut c.scope.names)
-    ir.clear(mut c.scope.locals)
+    c.const_ty[i] = ty
     c.noalloc = false
-    let folding = c.folding
     c.folding = INITIALIZER
-    let checked = expr(m, mut c, def.value, ty)
-    c.folding = folding
-    expect(m, c, def.value, checked?, ty)?
-    c.noalloc = saved_noalloc
-    c.scope.names = take saved_names
-    c.scope.locals = take saved_locals
-    c.unit = saved_unit
-    if deferred_value(m, c, def.value, ty, aggregate) {
-        c.const_ty[i] = ty
-        c.const_state[i] = DEFERRED
-        return Ok(())
-    }
+    let found = expr(m, mut c, def.value, ty)?
+    expect(m, c, def.value, found, ty)?
+    if deferred_value(m, c, def.value, ty, aggregate) { return Ok(DEFERRED) }
     if aggregate && !known_aggregate(m, c, def.value) {
-        return Error(refuse(m, def.name, "LANG-20", "constant needs a value known before run time"))
+        return Error(refuse(m, def.name, "LANG-20", UNKNOWN_CONSTANT))
     }
-    if unit_assertion || aggregate {
-        c.const_ty[i] = ty
-        c.const_state[i] = MANIFEST
-        return Ok(())
-    }
+    if unit_assertion || aggregate { return Ok(MANIFEST) }
     let static_value = match source.syntax.expr(m, def.value) {
         Literal(..) => ty == types.STRING || frozen,
         Name(..) | Field(..) => ty == types.STRING && c.kind[int.widen(def.value.index)] == CONSTANT,
         _ => false,
     }
     if !static_value && !is_constant(c, def.value) {
-        return Error(refuse(m, def.name, "LANG-20", "constant needs a value known before run time"))
+        return Error(refuse(m, def.name, "LANG-20", UNKNOWN_CONSTANT))
     }
-    c.const_ty[i] = ty
-    c.const_bits[i] = if static_value {
-        0
-    } else {
-        bits_of(c, def.value)
-    }
-    c.const_state[i] = if manifest_scalar(m, c, def.value) {
-        MANIFEST
-    } else {
-        COMPUTED
-    }
-    Ok(())
+    c.const_bits[i] = if static_value { 0 } else { bits_of(c, def.value) }
+    Ok(if manifest_scalar(m, c, def.value) { MANIFEST } else { COMPUTED })
 }
+
+const CONSTANT_CAPABILITY: String = "a constant holds no capability: authority enters a program only through main's parameters"
 
 // The type both operands of a binary operator share: an operand whose type comes from
 // its context takes the other's, and two such operands take `want` or `i64`.

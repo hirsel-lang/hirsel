@@ -1,0 +1,238 @@
+// What each constant's initialiser can reach before anything runs (LANG-20): through the functions
+// it names, their bodies and the constants those read. A node is a constant's row, or a
+// function's row past every constant's.
+
+type ConstantReach {
+    constants: u64,
+    // Per node, the nodes it names and the nodes that name it.
+    names: List[List[u32]],
+    named_by: List[List[u32]],
+    // The nodes refused, or that reach one that is.
+    refused: List[bool]
+}
+
+fn constant_reach(m: source.syntax.Module, c: Ctx) -> ConstantReach {
+    let constants = list.len(m.constants)
+    let total = constants + list.len(m.functions)
+    let mut names: List[List[u32]] = ir.empty_list()
+    let mut named_by: List[List[u32]] = ir.empty_list()
+    let mut refused: List[bool] = ir.empty_list()
+    let mut seen: List[bool] = ir.empty_list()
+    for _ in 0u64 .. total {
+        ir.push(mut names, ir.empty_list())
+        ir.push(mut named_by, ir.empty_list())
+        ir.push(mut refused, false)
+        ir.push(mut seen, false)
+    }
+    let mut work: List[u32] = ir.empty_list()
+    for k in 0u64 .. constants {
+        let value = m.constants[k].value
+        if value.index == source.syntax.NO_BODY
+            || c.const_state[k] == REFUSED
+            || is_constant(c, value) {
+            continue
+        }
+        seen[k] = true
+        ir.push(mut work, ir.narrow(k))
+    }
+    while let Some(node) = ir.pop(mut work) {
+        let at: u64 = int.widen(node)
+        let root = if at < constants {
+            m.constants[at].value
+        } else {
+            m.functions[at - constants].body
+        }
+        for next in named_nodes(m, c, root) {
+            let to: u64 = int.widen(next)
+            ir.push(mut names[at], next)
+            ir.push(mut named_by[to], node)
+            if seen[to] || to < constants || signature_only(m.functions[to - constants]) {
+                continue
+            }
+            seen[to] = true
+            ir.push(mut work, next)
+        }
+    }
+    let mut reach = ConstantReach(
+        constants: constants,
+        names: take names,
+        named_by: take named_by,
+        refused: take refused,
+    )
+    take reach
+}
+
+// The nodes expression `root` names.
+fn named_nodes(m: source.syntax.Module, c: Ctx, root: source.syntax.ExprId) -> List[u32] {
+    let constants: u32 = ir.narrow(list.len(m.constants))
+    let mut out: List[u32] = ir.empty_list()
+    let nodes = written_nodes(m, root)
+    for x in nodes.exprs {
+        let at: u64 = int.widen(x)
+        if c.kind[at] == CONSTANT {
+            ir.push(mut out, c.target[at])
+        }
+        if c.kind[at] == FUNCTION || c.kind[at] == FUNCTION_VALUE {
+            ir.push(mut out, constants + c.target[at])
+        }
+        if let Some(plan) = map.get(c.formats, x) {
+            for f in format_helpers(plan) {
+                ir.push(mut out, constants + f)
+            }
+        }
+    }
+    take out
+}
+
+// Mark every constant that reaches `node` refused, adding no refusal of its own.
+fn refuse_reaching(mut c: Ctx, mut reach: ConstantReach, node: u64) {
+    let mut work: List[u64] = [node]
+    while let Some(at) = ir.pop(mut work) {
+        if reach.refused[at] {
+            continue
+        }
+        reach.refused[at] = true
+        if at < reach.constants {
+            c.const_state[at] = REFUSED
+        }
+        for by in reach.named_by[at] {
+            ir.push(mut work, int.widen(by))
+        }
+    }
+}
+
+// Refuse constant `k` for `r`. Outside inspection the first refusal ends the check.
+fn refused_constant(
+    mut c: Ctx,
+    mut reach: ConstantReach,
+    k: u64,
+    take r: Refusal,
+) -> Result[(), Refusal] {
+    if !c.inspection.enabled {
+        return Error(take r)
+    }
+    ir.push(mut c.inspection.refusals, (ConstantItem(k), take r))
+    refuse_reaching(mut c, mut reach, k)
+    Ok(())
+}
+
+// Mark what reaches a refused constant or a partial body, then refuse the first constant of each
+// cycle left.
+fn refuse_cycles(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut reach: ConstantReach,
+) -> Result[(), Refusal] {
+    for k in 0u64 .. reach.constants {
+        if c.const_state[k] == REFUSED {
+            refuse_reaching(mut c, mut reach, k)
+        }
+    }
+    for i in replace(mut c.inspection.partial, ir.empty_list()) {
+        refuse_reaching(mut c, mut reach, reach.constants + i)
+    }
+    for i in 0u64 .. list.len(c.inspection.refusals) {
+        if let FunctionItem(f) = c.inspection.refusals[i].0 {
+            refuse_reaching(mut c, mut reach, reach.constants + f)
+        }
+    }
+    for k in reach_cycles(reach) {
+        if c.const_state[k] == REFUSED {
+            continue
+        }
+        refused_constant(
+            mut c,
+            mut reach,
+            k,
+            refuse(m, m.constants[k].name, "LANG-20", CONSTANT_CYCLE),
+        )?
+    }
+    Ok(())
+}
+
+// The first constant of each cycle that holds one, in declaration order. Nodes finish after all
+// they name, so taking the last to finish first, those that still reach it are its cycle.
+fn reach_cycles(reach: ConstantReach) -> List[u64] {
+    let mut entered: List[bool] = ir.empty_list()
+    ir.fill(mut entered, list.len(reach.names), false)
+    let mut finished: List[u64] = ir.empty_list()
+    let mut path: List[(u64, u64)] = ir.empty_list()
+    for k in 0u64 .. reach.constants {
+        if entered[k] {
+            continue
+        }
+        entered[k] = true
+        ir.push(mut path, (k, 0))
+        while let Some((at, i)) = ir.pop(mut path) {
+            if i == list.len(reach.names[at]) {
+                ir.push(mut finished, at)
+                continue
+            }
+            ir.push(mut path, (at, i + 1))
+            let next: u64 = int.widen(reach.names[at][i])
+            if entered[next] {
+                continue
+            }
+            entered[next] = true
+            ir.push(mut path, (next, 0))
+        }
+    }
+    let mut first: List[u64] = ir.empty_list()
+    let mut work: List[u64] = ir.empty_list()
+    while let Some(last) = ir.pop(mut finished) {
+        if !entered[last] {
+            continue
+        }
+        entered[last] = false
+        ir.push(mut work, last)
+        let mut size = 0u64
+        let mut least = list.len(reach.names)
+        while let Some(at) = ir.pop(mut work) {
+            size += 1
+            least = order.min(least, at)
+            for by in reach.named_by[at] {
+                let back: u64 = int.widen(by)
+                if !entered[back] {
+                    continue
+                }
+                entered[back] = false
+                ir.push(mut work, back)
+            }
+        }
+        if size > 1 && least < reach.constants {
+            ir.push(mut first, least)
+        }
+    }
+    list.sort(mut first, order.compare)
+    take first
+}
+
+const CONSTANT_CYCLE: String = "constant depends on itself"
+
+// Refuse `def`, whose own check reads it again: at the read when its initialiser calls nothing.
+fn constant_cycle(m: source.syntax.Module, c: Ctx, def: source.syntax.Constant) -> Refusal {
+    let mut at = def.name
+    let nodes = written_nodes(m, def.value)
+    for x in nodes.exprs {
+        let e = source.syntax.ExprId(index: x)
+        if calls_function(m, c, e) {
+            return refuse(m, def.name, "LANG-20", CONSTANT_CYCLE)
+        }
+        let i: u64 = int.widen(x)
+        if c.kind[i] == CONSTANT && c.const_state[int.widen(c.target[i])] == 1 {
+            at = operand_start(m, e)
+        }
+    }
+    refuse(m, at, "LANG-20", CONSTANT_CYCLE)
+}
+
+// Why a read of refused constant `k` has no value. What reads it depends on that refusal.
+fn refused_read(mut c: Ctx, k: u32) -> Refusal {
+    c.inspection.dependent = true
+    for row in c.inspection.refusals {
+        if row.0 == ConstantItem(int.widen(k)) {
+            return ir.dup(row.1)
+        }
+    }
+    ir.dup(c.inspection.refusals[0].1)
+}

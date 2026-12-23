@@ -200,15 +200,17 @@ pub fn integer_bits(
             }
             let required = text(m, c, ty)
             let message = ir.cat2("literal out of range for ", required)
-            Error(refuse_compared(at, take message, take found, take required))
+            Error(refuse_compared(at, "LANG-3", take message, take found, take required))
         }
     }
 }
 
 /// A LANG-3 refusal at `at` of a literal operand whose value `found` is not `required`.
-pub fn refuse_compared(at: source.lex.Span, take message: String, take found: String, take required: String) -> Refusal {
+pub fn refuse_compared(
+    at: source.lex.Span, rule: String, take message: String, take found: String, take required: String,
+) -> Refusal {
     let finding = Finding(
-        rule: "LANG-3",
+        rule: ir.dup(rule),
         at: at,
         message: ir.dup(message),
         declared: Some(take found),
@@ -219,8 +221,9 @@ pub fn refuse_compared(at: source.lex.Span, take message: String, take found: St
     Refusal(span: at, message: take message, detail: detail(take finding))
 }
 
-/// The LANG-3 refusal at `at` of a literal operand, `a op b` in integer type `t`, whose
-/// evaluation fails: a zero divisor, a shift count outside the width, or a result outside `t`.
+/// The refusal at `at` of a literal operand, `a op b` in integer type `t`, whose evaluation
+/// fails: a zero divisor, a shift count outside the width, or a result outside `t`. It is
+/// LANG-20's in a constant's initialiser and LANG-3's elsewhere.
 pub fn operation_refusal(
     m: source.syntax.Module,
     c: Ctx,
@@ -230,20 +233,21 @@ pub fn operation_refusal(
     a: u64,
     b: u64,
 ) -> Refusal {
+    let rule = if c.folding == INITIALIZER { "LANG-20" } else { "LANG-3" }
     let (nb, mb) = magnitude(t, b)
     if (op == source.syntax.DIV || op == source.syntax.REM) && b == 0 {
-        return refuse_compared(at, "constant division by zero", "0", "a nonzero divisor")
+        return refuse_compared(at, rule, "constant division by zero", "0", "a nonzero divisor")
     }
     let w = types.width(t)
     if (op == source.syntax.SHL || op == source.syntax.SHR) && (nb || mb >= w) {
         let count = decimal(nb, 0, mb)
         let message = ir.cat3("constant shift count ", count, " is out of range")
-        return refuse_compared(at, take message, take count, ir.cat2("a shift count from 0 to ", ir.int_text(w - 1)))
+        return refuse_compared(at, rule, take message, take count, ir.cat2("a shift count from 0 to ", ir.int_text(w - 1)))
     }
     let found = exact(op, t, a, b)
     let required = text(m, c, t)
     let message = ir.cat4("constant ", found, " does not fit ", required)
-    refuse_compared(at, take message, take found, take required)
+    refuse_compared(at, rule, take message, take found, take required)
 }
 
 /// The source from byte `start` through the end of `e`: an operation from its first operand
@@ -511,6 +515,7 @@ type CtStep: plain =
     | CtBytes
     | CtHost
     | CtDeep
+    | CtClosed
 
 // Take one reference step (MEM-30), or refuse the step past the run's bound.
 fn ct_tick(mut ev: CtEval) -> bool {
@@ -673,7 +678,7 @@ fn ct_called(
     if kind == FUNCTION {
         let f = m.functions[int.widen(c.target[at])]
         if signature_only(f) || f.generics.len > 0 && !f.codec_value {
-            return GoDone(CtNonConst)
+            return ct_unevaluated(m, mut ev, e, args)
         }
         return ct_params(m, c, local_base, mut ev, e, args, 0, list.len(ev.ops), list.len(ev.held), CtUnit)
     }
@@ -729,10 +734,58 @@ fn ct_called(
         0
     }
     if n == 0 {
-        return GoDone(CtNonConst)
+        return ct_unevaluated(m, mut ev, e, args)
     }
     ct_job(mut ev, e, JOB_ARG, 0, list.len(ev.ops), n, CtUnit)
     GoEval(arg(m, args, 0).value)
+}
+
+// The function on LANG-20's closed list that core call `e` names, or None.
+fn closed_call(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[String] {
+    let (q, op) = handle_call_target(m, e.index)?
+    let home = token_text(m, q)
+    let name = token_text(m, op)
+    let closed = match home {
+        "provide" => true,
+        "secret" => name == "seal",
+        "schedule" => name == "quic_initial",
+        "channel" => name == "new" || name == "sender",
+        "conn" => name == "new" || name == "client",
+        "latest" => name == "new" || name == "handle",
+        "flow" | "unique" => name == "new",
+        "runtime" => name == "root_limit",
+        "task" => name == "check_cancel",
+        "code" => name == "revision",
+        _ => false,
+    }
+    if closed { Some(ir.cat3(home, ".", name)) } else { None }
+}
+
+// Core call `e`, which this evaluator gives no value. A code descriptor is carried unread, and a
+// function on the closed list is reached once its arguments are.
+fn ct_unevaluated(
+    m: source.syntax.Module, mut ev: CtEval, e: source.syntax.ExprId, args: source.syntax.Range,
+) -> CtGo {
+    if closed_call(m, e) == None {
+        let described = match handle_call_target(m, e.index) {
+            Some((q, op)) => spelled(m, q, "code") && spelled(m, op, "describe"),
+            None => false,
+        }
+        return GoDone(if described { CtOk(CtFn(lifted: NONE, start: 0, len: 0)) } else { CtNonConst })
+    }
+    ct_closed(m, mut ev, e, args, 0)
+}
+
+// Evaluate closed call `e`'s arguments from `i` for a failure of their own, then stop at the call.
+fn ct_closed(
+    m: source.syntax.Module, mut ev: CtEval, e: source.syntax.ExprId, args: source.syntax.Range, i: u64,
+) -> CtGo {
+    if i < int.widen(args.len) {
+        ct_job(mut ev, e, JOB_CLOSED, i, 0, 0, CtUnit)
+        return GoEval(arg(m, args, i).value)
+    }
+    ev.said = closed_call(m, e)
+    GoDone(CtClosed)
 }
 
 // Whether argument `i` of a core operation of `kind` may be `v`; past one that may not, the
@@ -1266,6 +1319,10 @@ fn run_refused(
     if let Some(why) = ct_host(r) {
         return refuse(m, if spelled(m, def.name, "_") { def.name - 1 } else { def.name }, "LANG-20", ir.dup(why))
     }
+    if let CtClosed = r {
+        let name = option.unwrap_or(ir.dup(ev.said), "")
+        return refuse_run(m, def, ir.dup(ev.trail), ir.cat4("it reaches ", name, ", on the closed list", suffix))
+    }
     if !ev.unknown_text {
         let why = match ct_spent(ev, r) {
             Some(take cause) => Some(take cause),
@@ -1295,7 +1352,7 @@ fn asserted(
     m: source.syntax.Module, c: Ctx, local_base: List[u32], def: source.syntax.Constant, mut plan: CtPlan, b: Comptime,
 ) -> Result[(), Refusal] {
     let runs = ct_runs(m, c, local_base, plan, b, def.value)
-    if let Some(take r) = runs_refused(m, c, def, plan, runs) { return Error(take r) }
+    if let Some(take r) = runs_refused(m, c, def, mut plan, runs) { return Error(take r) }
     charged(m, mut plan, def, runs, b)
 }
 
@@ -1345,7 +1402,7 @@ fn constant_values(
 ) -> Result[List[u64], Refusal] {
     let def = m.constants[k]
     let runs = ct_runs(m, c, local_base, plan, b, def.value)
-    if let Some(take r) = runs_refused(m, c, def, plan, runs) { return Error(take r) }
+    if let Some(take r) = runs_refused(m, c, def, mut plan, runs) { return Error(take r) }
     let run = view runs[built_run(plan, runs)]
     let ty = c.const_ty[k]
     let CtOk(v) = run.answer else { return Error(refuse(m, def.name, "LANG-20", UNKNOWN_CONSTANT)) }
