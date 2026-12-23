@@ -1218,7 +1218,9 @@ fn deployment_law_window(mut r: Rig, history: List[Bytes], images: List[Bytes]) 
         let accepted = count - at <= 8u64
         r.conns += 1u64
         let conn = r.conns
+        let before = catalog_version(r)
         send(mut r, conn, DeploymentRollbackAsk(clone(history[at])))
+        expect(catalog_version(r) == before, "asking for revision \(at) wrote to the Catalog")
         if accepted {
             expect(
                 option
@@ -1249,6 +1251,31 @@ fn deployment_law_window(mut r: Rig, history: List[Bytes], images: List[Bytes]) 
     }
 }
 
+fn deployment_law_install(
+    mut r: Rig,
+    root: operator.DeploymentMember,
+    key: Bytes,
+    version: u64,
+) waits {
+    let conn = deployment_law_send(mut r, root)
+    let a = r.a
+    let admitted: List[
+        launcher.Event,
+    ] = [Admitted(a, clone(key), summary_of(1u64, 1u64, launcher.no_grants()), "")]
+    feed(mut r, take admitted)
+    let old = deployment_law_prepare_after(mut r, "api", a, key, version)
+    answer(mut r, old, CutInstalled(version + 1u64, true))
+    expect(is_installed(phase_on(r, conn)), "the release did not install")
+    answer_opened(mut r, "api", version + 1u64)
+    finish(mut r, old, Code(0i32), None)
+    hang_up(mut r, conn)
+}
+
+fn deployment_law_release(r: Rig, id: u64, key: Bytes) -> operator.DeploymentMember waits {
+    let desired = b"[\"hirsel.deploy.desired.v1\",{\"v\":1}]"
+    deployment_law_root_with(r, "api", id, key, desired, list.new())
+}
+
 @test
 fn deployment_window_accepts_exactly_what_collection_keeps(
     c: Clock,
@@ -1273,18 +1300,7 @@ fn deployment_window_accepts_exactly_what_collection_keeps(
         let plan = deployment_law_window_plan(previous, [clone(root)])
         send(mut r, saving, take plan)
         let saved = deployment_law_saved(r, saving)
-        let conn = deployment_law_send(mut r, root)
-        let a = r.a
-        let admitted: List[
-            launcher.Event,
-        ] = [Admitted(a, clone(key), summary_of(1u64, 1u64, launcher.no_grants()), "")]
-        feed(mut r, take admitted)
-        let old = deployment_law_prepare_after(mut r, "api", a, key, n + 1u64)
-        answer(mut r, old, CutInstalled(n + 2u64, true))
-        expect(is_installed(phase_on(r, conn)), "the release did not install")
-        answer_opened(mut r, "api", n + 2u64)
-        finish(mut r, old, Code(0i32), None)
-        hang_up(mut r, conn)
+        deployment_law_install(mut r, root, key, n + 1u64)
         previous = Some(clone(saved))
         list.push(mut history, take saved)
         list.push(mut images, take key)
@@ -1314,6 +1330,116 @@ fn deployment_window_accepts_exactly_what_collection_keeps(
         "a crash after saving a rollback let collection take its target",
     )
     unplug(mut n)
+    Ok(())
+}
+
+// Removes a saved revision, or puts it back.
+fn deployment_law_swap_revision(mut r: Rig, digest: Bytes, row: Option[DeploymentRevision]) waits {
+    let made = {
+        let t = view r.h.t
+        store.run(
+            mut r.h.db,
+            None,
+            (store.copy_env(digest), store.copy_env(t), store.copy_env(row)),
+            fn(mut tx, call_env) -> Result[(), Refused] {
+                match view call_env.2 {
+                    Some(
+                        saved,
+                    ) => st(store.put(mut tx, call_env.1.deployment_revisions, call_env.0, saved)),
+                    None => {
+                        let _ = st(store.delete(
+                            mut tx,
+                            call_env.1.deployment_revisions,
+                            call_env.0,
+                        ))?
+                        Ok(())
+                    },
+                }
+            },
+        )
+    }
+    must(decided(mut r.h, take made), "rewrite deployment revision")
+}
+
+fn collection_aborts(mut r: Rig) -> bool waits {
+    let from = list.len(r.asked)
+    let go = must(collect(mut r.h), "collect")
+    pump(mut r, take go)
+    let mut aborted = false
+    for at in from .. list.len(r.asked) {
+        match r.asked[at] {
+            Collect(_) => return false,
+            CollectAbort => {
+                aborted = true
+            },
+            _ => (),
+        }
+    }
+    aborted
+}
+
+@test
+fn collection_follows_the_head_and_its_registration(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 8u64)
+    add(mut r, "api", "t")
+    let mut keys: List[Bytes] = list.new()
+    for n in 0 .. 4u64 {
+        list.push(mut keys, bytes_of(32u64, int.truncate(120u64 + n)))
+    }
+    let first = deployment_law_release(r, 871u64, keys[0])
+    send(mut r, 350u64, deployment_law_window_plan(None, [clone(first)]))
+    let rev1 = deployment_law_saved(r, 350u64)
+    deployment_law_install(mut r, first, keys[0], 1u64)
+    // Two releases outside the deployment leave its head the only root of what it replaced.
+    for n in 1 .. 3u64 {
+        let direct = deployment_law_release(r, 871u64 + n, keys[n])
+        deployment_law_install(mut r, direct, keys[n], n + 1u64)
+    }
+    let head = collected_roots(mut r)
+    expect(names_root(head, keys[0]), "the head's own release is not rooted")
+    expect(names_root(head, image()), "the release the head replaced is not rooted")
+    let next = deployment_law_release(r, 874u64, keys[3])
+    send(mut r, 351u64, deployment_law_window_plan(Some(clone(rev1)), [clone(next)]))
+    let _ = deployment_law_saved(r, 351u64)
+    deployment_law_install(mut r, next, keys[3], 4u64)
+    let moved = collected_roots(mut r)
+    expect(
+        names_root(moved, keys[0]) && names_root(moved, keys[2]) && names_root(moved, keys[3]),
+        "a new head dropped a release its window, its member or its group holds",
+    )
+    expect(
+        !names_root(moved, image()) && !names_root(moved, keys[1]),
+        "a release that only an older head replaced, or no revision names, stayed rooted",
+    )
+    let saved = option
+        .unwrap(must(
+        st(store.get(
+            result.unwrap(store.reader(r.h.db)),
+            store.snapshot(r.h.db),
+            r.h.t.deployment_revisions,
+            rev1,
+        )),
+        "read deployment revision",
+    ))
+    deployment_law_swap_revision(mut r, rev1, None)
+    expect(collection_aborts(mut r), "a collection ran without one of the window's revisions")
+    deployment_law_swap_revision(mut r, rev1, Some(take saved))
+    expect(names_root(collected_roots(mut r), keys[0]), "the restored revision roots nothing")
+    let running = last(r, "api")
+    let gone = must(remove(mut r.h, "api", Keep), "remove")
+    pump(mut r, take gone)
+    finish(mut r, running, Code(0i32), Some(None))
+    expect(gone_row(r.h, "api"), "the removed group's rows remain")
+    let after = collected_roots(mut r)
+    for key in keys {
+        expect(!names_root(after, key), "a revision rooted a release of a removed group")
+    }
+    add(mut r, "api", "t")
+    let again = collected_roots(mut r)
+    for key in keys {
+        expect(!names_root(again, key), "a revision rooted a release of an earlier registration")
+    }
+    unplug(mut r)
     Ok(())
 }
 
