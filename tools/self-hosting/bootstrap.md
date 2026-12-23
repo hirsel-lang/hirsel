@@ -49,6 +49,25 @@ A stage run by the compiler it stages links the launcher in its own process. Wit
 `--fresh`, and when the compiler moved, a sealed builder made by the new fixed point
 links it instead. Both must produce the same bytes.
 
+## Self-rebuild checks
+
+`seed-build.yml` runs both on every push to main and in the nightly run. Each build
+starts from its own empty cache, and each command prints one JSON object.
+
+- `tools/compiler-cycle check-fixpoint` takes the pinned seed from its release. It
+  requires a `compared` bootstrap with C2 == C3, then a `reused` one on the unchanged
+  sources. `c1_bytes` is the size of the compiler the seed built. A compiler that
+  reads one of its own literals as one more must be refused, because its C3 differs.
+- `tools/compiler-cycle check-prefix KIT` stages `HEAD` with `--fresh` in a sandbox
+  that holds only the committed sources, an empty cache, the host's C library and
+  `KIT`. The rebuilt compiler must be the one in the `record.json` of `KIT`, and no
+  committed source may change. A kit whose `hirsel` is a link to a path outside it
+  must be refused.
+
+Both need `bwrap`. An equal C2 and C3 show a stable compiler, not a correct one. The
+two digests may differ from each other: the CLI that runs the bootstrap supplies
+`std@1` and the build request, and the seed's are older than the checkout's.
+
 ## Kit of a commit
 
 ```sh
