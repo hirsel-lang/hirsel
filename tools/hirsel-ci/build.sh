@@ -141,7 +141,10 @@ build() {
         grants+=", ReadOnlyDir(\"$HIRSEL_CI_GIT_DIR\")"
     fi
     cat "$native/process.hirsel" "$native/$entry.hirsel" >"$stage/work/ci/process.hirsel"
-    sed -i "s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|; s|@CHECKOUT@|$(pwd -P)|" "$stage/work/ci/process.hirsel"
+    local kit_dir
+    kit_dir=$(realpath --relative-to="$(pwd -P)" "$(dirname "$HIRSEL")")
+    if [[ $kit_dir == . || $kit_dir == ..* ]]; then kit_dir=; fi
+    sed -i "s|@KIT@|$kit_dir|; s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|; s|@CHECKOUT@|$(pwd -P)|" "$stage/work/ci/process.hirsel"
     sed -i "s|Program(module: Some(\"main\"))|Program(module: Some(\"main\"), grants: Some([Stdin, Stdout, Stderr, $grants]))|" "$stage/work/ci/hirsel.hdata"
     mkdir "$stage/compiler"
     cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-compiler} "$stage/compiler/"

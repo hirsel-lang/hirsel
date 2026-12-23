@@ -208,12 +208,38 @@ one that refuses the grant leaves the package `uncovered`, with no test credited
 Exec tests always execute. `untracked=N` counts the packages with Exec tests that the plan did not
 select. They are neither covered nor part of `uncovered`.
 
+### Compiler and library changes
+
+A change to `core/core`, a toolchain library, `compiler/`, `runtime/`, `config/schema/` or
+`tools/self-hosting/` can only be judged by a kit built from it. Stage that kit inside the checkout and
+build the runner with it:
+
+```bash
+tools/compiler-cycle kit target/kit
+export HIRSEL="$PWD/target/kit/hirsel"
+"$HIRSEL" self-host gen-units --write
+tools/hirsel-ci/build.sh linux-x86_64
+```
+
+The kit's `inputs.sha256` lists the digest of every source it was staged from, uncommitted edits
+included. Its first line is the digest of the kit's `record.json`, which names the `hirsel` image and
+the compiler inside it. The plan accepts the kit when the image, the compiler that
+`hirsel version --json` reports and every tracked kit input agree with that list, and a run checks
+them again before it reports a pass. A rebase that leaves those files alone keeps the kit.
+Otherwise each input that differs is `uncovered`, and the plan prints the command that stages the kit
+again. The runner names the kit by path, so a kit staged again in the same place needs no new
+runner. A kit outside the checkout, or one without the list, cannot tell whether it holds the
+change, and the plan says so.
+
+Members of the `compiler/` workspace run in place. Those that use a generated unit need the file
+`gen-units --write` produces, with the digest the kit's record gives.
+
+### Uncovered parts
+
 A run also exits unsuccessfully when part of its plan is `uncovered`: a grant that is not
-approved, Exec tests without a matching approval, tests that need a fixture workspace or a generated fixture, a missing
-lock (the plan prints the command that writes it),
-or a change that the installed kit was built without (`core/core`, toolchain libraries,
-`compiler/` and `runtime/`). Check those parts with the commands above or a kit built from the
-candidate.
+approved, Exec tests without a matching approval, tests that need a fixture workspace or a
+generated fixture, a missing lock (the plan prints the command that writes it), or a changed kit
+input that the kit does not hold. Check those parts with the commands above.
 
 ## Inputs and locks
 

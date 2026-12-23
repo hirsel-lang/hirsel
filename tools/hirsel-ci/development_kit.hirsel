@@ -1,0 +1,163 @@
+const KIT_INPUTS: String = "inputs.sha256"
+
+// What a staged kit says it is: the record its input list binds, the image and driver that record
+// names, and the digest of every source it was built from.
+type StagedKit {
+    record: String,
+    image: String,
+    driver: String,
+    files: List[(String, String)]
+}
+
+fn generated_units() -> List[(String, String)] {
+    [
+        ("compiler/hirsel-cli-args/diag_data.hirsel", "diag_data_sha256"),
+        ("compiler/hirsel-cli-args/lock_witness_data.hirsel", "lock_witness_sha256"),
+        ("compiler/hirsel-cli-args/settings_data.hirsel", "settings_data_sha256"),
+        ("compiler/hirsel-lsp/rule_links.hirsel", "rule_links_sha256"),
+    ]
+}
+
+fn input_list(raw: String) -> Result[(String, List[(String, String)]), String] {
+    let mut record: Option[String] = None
+    let mut files: List[(String, String)] = []
+    let mut at = 0u64
+    while at < string.byte_len(raw) {
+        let Some(end) = list.find_byte(string.as_bytes(raw), at, string.byte_len(raw), 10) else {
+            return Error("the kit's input list is cut short")
+        }
+        let Some((digest, path)) = string.split_once(string.slice(raw, at, end), "  ") else {
+            return Error("the kit's input list has an invalid line")
+        }
+        if !lower_hex(digest, 64) || path == "" {
+            return Error("the kit's input list has an invalid line")
+        }
+        if at > 0 {
+            list.push(mut files, (clone(path), clone(digest)))
+        } else if path == "record.json" {
+            record = Some(clone(digest))
+        }
+        at = end + 1
+    }
+    let Some(digest) = record else {
+        return Error("the kit's input list names no record.json")
+    }
+    if list.is_empty(files) {
+        return Error("the kit's input list is empty")
+    }
+    Ok((clone(digest), take files))
+}
+
+fn record_digest(record: String, name: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, record) ?=> |_| "the kit's record.json is invalid"
+        let digest = std.json.text_field(doc, name) ?=> |_| "the kit's record.json has no \(name)"
+        Ok(clone(digest))
+    }
+}
+
+fn staged_kit(record: Bytes, listing: String) -> Result[StagedKit, String] {
+    let (take bound, take files) = input_list(listing)?
+    if sha256.hex(record) != bound {
+        return Error("the kit's input list belongs to another record.json")
+    }
+    let text = string.lossy_utf8(record)
+    Ok(StagedKit(
+        image: record_digest(text, "digest")?,
+        driver: record_digest(text, "driver_digest")?,
+        record: take text,
+        files: take files,
+    ))
+}
+
+// The kit the approved `hirsel` belongs to, read from beside that image.
+fn read_kit(h: Host) -> Result[StagedKit, String] waits {
+    if h.kit == "" {
+        return Error(
+            "the approved hirsel is outside this checkout; run `tools/compiler-cycle kit target/kit` and build native-ci with HIRSEL=$PWD/target/kit/hirsel",
+        )
+    }
+    let listing = read_text(h.root, "\(h.kit)/\(KIT_INPUTS)")
+        ?=> |_| "\(h.kit) has no \(KIT_INPUTS); run `tools/compiler-cycle kit \(h.kit)` again"
+    let kit = staged_kit(load(h.root, "\(h.kit)/record.json")?, listing)?
+    if sha256.hex(load(h.root, "\(h.kit)/hirsel")?) != kit.image {
+        return Error("\(h.kit)/hirsel is not the image its record.json names")
+    }
+    let Some(now) = installed_kit(h) else {
+        return Error("the approved hirsel has no exact identity")
+    }
+    if now.compiler != kit.driver {
+        return Error("the approved hirsel runs compiler \(now.compiler), not \(kit.driver)")
+    }
+    Ok(take kit)
+}
+
+// Every kit input that differs from the one the kit was built with. `now` holds the tracked kit
+// inputs present in the working tree.
+fn stale_inputs(built: List[(String, String)], now: List[(String, String)]) -> List[String] {
+    let mut left: Map[String, String] = map.new()
+    for (path, digest) in built {
+        map.insert(mut left, clone(path), clone(digest))
+    }
+    let mut out: List[String] = []
+    for (path, digest) in now {
+        match map.remove(mut left, path) {
+            Some(old) if old == digest => (),
+            Some(_) => list.push(mut out, "\(path): the kit was built from other contents"),
+            None => list.push(mut out, "\(path): the kit was built without it"),
+        }
+    }
+    for (path, _) in built {
+        if map.contains(left, path) {
+            list.push(mut out, "\(path): the kit was built with it, and it is not tracked here")
+        }
+    }
+    out
+}
+
+fn kit_gaps(
+    h: Host,
+    g: Graph,
+    files: List[String],
+    kit: StagedKit,
+) -> Result[List[String], String] waits {
+    let mut now: List[(String, String)] = []
+    for file in files {
+        if kit_input(g, file) && option.is_some(regular_file(h, file)) {
+            list.push(mut now, (clone(file), sha256.hex(load(h.root, file)?)))
+        }
+    }
+    let mut built: List[(String, String)] = []
+    for (path, digest) in kit.files {
+        if kit_input(g, path) {
+            list.push(mut built, (clone(path), clone(digest)))
+        }
+    }
+    Ok(stale_inputs(built, now))
+}
+
+// The compiler workspace runs in place once its untracked units are the ones this kit generated.
+fn generated_gap(
+    h: Host,
+    g: Graph,
+    dir: String,
+    kit: Result[StagedKit, String],
+) -> Result[Option[String], String] waits {
+    let members = path_closure(g, dir)
+    for (path, name) in generated_units() {
+        if !list.contains(members, parent(path)) {
+            continue
+        }
+        let staged = match kit {
+            Ok(k) => k,
+            Error(why) => return Ok(Some("cannot check the generated \(path): \(why)")),
+        }
+        let want = record_digest(staged.record, name)?
+        if option.is_none(regular_file(h, path)) || sha256.hex(load(h.root, path)?) != want {
+            return Ok(Some(
+                "needs this kit's \(path): run `\(h.kit)/hirsel self-host gen-units --write`",
+            ))
+        }
+    }
+    Ok(None)
+}
