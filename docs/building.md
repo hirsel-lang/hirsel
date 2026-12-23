@@ -203,9 +203,10 @@ version. [Workspace resolution](spec/packages.md#5-resolution)
 
 `hirsel build DIR -o OUT` builds a native executable from the definitions that
 `main` reaches. `hirsel run DIR [-- arguments...]` builds and runs it.
-Use `--release` for a separate cache identity. It also omits the stack frame of a
-leaf function that cannot fail, calls nothing and uses no stack. Profilers and debuggers
-unwind through such a leaf with its call frame information. You can omit the root limit in either profile. To set a budget
+Use `--release` to omit the stack frame of a leaf function that cannot fail, calls
+nothing and uses no stack. Profilers and debuggers unwind through such a leaf with its
+call frame information. Release and development builds share the saved code of every other
+function, and each profile keeps its own finished executable. You can omit the root limit in either profile. To set a budget
 on a source build, pass `--set build.root_limit=BYTES` or specify it in the
 manifest. The command line wins when both are set. A limit below the entry charge fails with `build root limit below entry charge`.
 

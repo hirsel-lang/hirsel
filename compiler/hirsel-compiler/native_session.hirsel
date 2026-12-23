@@ -141,8 +141,8 @@ pub type Inputs {
     save: u64,
     // Whether the next save keeps what earlier selections of a member's tests compiled.
     carry: bool,
-    // The saved bodies of theirs that this image does not hold.
-    carried: Option[(List[Digest], Members)],
+    // Saved rows this build had no use for, each with its key.
+    carried: List[(Digest, Bytes)],
     // Functions whose code a cache or an earlier link supplied.
     served: List[u32],
     reused: u64
@@ -347,7 +347,7 @@ fn inputs(object: bool) -> Inputs {
         coder: None,
         save: 0,
         carry: false,
-        carried: None,
+        carried: [],
         served: ir.empty_list(),
         reused: 0,
     )
@@ -436,7 +436,7 @@ fn cached_member(
     let Some((fingerprint, _)) = view batch.next.prior else {
         return None
     }
-    let tag = member_tag(batch)
+    let tag = target_tag(batch.target)
     let Some((digest, take callees)) = canonical_digest(m, c, fingerprint, body, id, tag) else {
         return None
     }
@@ -445,27 +445,15 @@ fn cached_member(
     take item
 }
 
-// Members compiled with and without `omit_frames` differ, so their cache keys do too.
-fn member_tag(batch: Batch) -> u8 {
-    code_tag(batch.target, batch.omit_frames)
-}
-
-fn code_tag(target: member.Target, omit_frames: bool) -> u8 {
-    if omit_frames {
-        target_tag(target) | 4
-    } else {
-        target_tag(target)
-    }
-}
-
 // Tags 0 and 4 belong to x86-64 members that expect a runtime routine to change rbx, r12, r13
 // and r15; 1, 2, 5 and 6 to Arm members that do not preserve x19..x27; 8 to 10 and 12 to 14 to
-// members whose copied loops did not number values apart from stack slots.
+// members whose copied loops did not number values apart from stack slots; 16 to 18 and 20 to 22
+// to members that do not say whether they need a frame.
 fn target_tag(target: member.Target) -> u8 {
     match target {
-        member.X86_64Linux => 16u8,
-        member.Aarch64Linux => 17u8,
-        member.Aarch64Darwin => 18u8,
+        member.X86_64Linux => 24u8,
+        member.Aarch64Linux => 25u8,
+        member.Aarch64Darwin => 26u8,
     }
 }
 
@@ -478,9 +466,10 @@ fn stored_member(
     let Some((_, prior)) = view batch.next.prior else {
         return None
     }
-    let Some(loc) = map.get(prior.index, digest) else {
+    let Some(key) = saved_key(prior.index, digest, batch.omit_frames) else {
         return None
     }
+    let loc = option.unwrap(map.get(prior.index, key))
     let page_idx: u64 = int.widen(loc.page)
     if page_idx >= list.len(prior.pages) {
         return None
@@ -498,7 +487,8 @@ fn stored_member(
         batch.target,
         mut ok,
     )
-    if !ok {
+    // A row under another function's key, or in the form this build does not use, is no hit.
+    if !ok || row_key(digest, item) != key {
         return None
     }
     batch.next.reused += 1
@@ -515,7 +505,7 @@ type CheckpointJob {
     row: Bytes,
 }
 
-fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
+fn checkpoint_jobs(s: Session, members: List[member.Member]) -> List[CheckpointJob] {
     let mut jobs: List[CheckpointJob] = list.with_capacity(map.len(s.inputs.index))
     let mut seen: Map[Digest, bool] = map.new()
     for (id, slot) in s.inputs.index {
@@ -531,20 +521,15 @@ fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
             CheckpointJob(
                 id: id,
                 slot: slot + 1,
-                fingerprint: digest,
+                fingerprint: row_key(digest, members[slot + 1]),
                 callees: ir.dup(cs),
                 row: [],
             ),
         )
     }
-    if let Some((digests, members)) = view s.inputs.carried {
-        for digest in digests {
-            if let Some(row) = member_row(members, digest) {
-                let own = ir.dup(row)
-                let job = CheckpointJob(id: 0, slot: 0, fingerprint: digest, callees: [], row: own)
-                ir.push(mut jobs, take job)
-            }
-        }
+    for (key, row) in s.inputs.carried {
+        let job = CheckpointJob(id: 0, slot: 0, fingerprint: key, callees: [], row: ir.dup(row))
+        ir.push(mut jobs, take job)
     }
     take jobs
 }
@@ -552,11 +537,14 @@ fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
 /// How many of the linked bodies have a fingerprint `held` accepts.
 pub fn linked_from(s: Session, held: scoped fn(Digest) -> bool) -> u64 {
     let mut n = 0u64
-    for (id, _) in s.inputs.index {
+    let Some(link) = checked_link(s) else {
+        return 0
+    }
+    for (id, slot) in s.inputs.index {
         let Some((digest, _)) = map.get(s.inputs.slots, id) else {
             continue
         }
-        if held(digest) {
+        if held(row_key(digest, link.members[slot + 1])) {
             n += 1
         }
     }
@@ -589,7 +577,7 @@ pub fn checkpoint(s: Session) -> Members {
     let Some(link) = checked_link(s) else {
         return take next
     }
-    let jobs = checkpoint_jobs(s)
+    let jobs = checkpoint_jobs(s, link.members)
     let mut idxs: List[u64] = list.with_capacity(list.len(jobs))
     for i in 0u64 .. list.len(jobs) {
         ir.push(mut idxs, i)
@@ -618,7 +606,7 @@ pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
     let Some(link) = checked_link(s) else {
         return []
     }
-    let jobs = checkpoint_jobs(s)
+    let jobs = checkpoint_jobs(s, link.members)
     let n = list.len(jobs)
     if n == 0 {
         return []
@@ -704,7 +692,7 @@ pub fn release_program(mut s: Session) {
     s.inputs.slots = map.new()
     s.inputs.proofs = map.new()
     s.inputs.bases = ir.empty_list()
-    s.inputs.carried = None
+    s.inputs.carried = []
 }
 
 fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Definition {
@@ -1219,11 +1207,14 @@ fn publish(
     }
     ready.reused += list.len(shared)
     let prior = replace(mut ready.prior, None)
-    if let Some((_, take members)) = take prior && s.inputs.carry {
-        ready.guard = s.inputs.guard
-        ready.coder = s.inputs.coder
-        ready.save = s.inputs.save
-        carry_code(mut ready, mut s.inputs, take members)
+    if let Some((_, members)) = view prior {
+        carry_leaves(mut ready, members, s.omit_frames)
+        if s.inputs.carry {
+            ready.guard = s.inputs.guard
+            ready.coder = s.inputs.coder
+            ready.save = s.inputs.save
+            carry_code(mut ready, mut s.inputs, members)
+        }
     }
     s.inputs = take ready
     s.work = work
@@ -1237,13 +1228,15 @@ fn publish(
 // each base only as a whole and only within the limit. Then this base's own, all or none. The
 // next build takes a proof on trust when its function has not changed since this one, so
 // `outdated_proofs` have to be gone.
-fn carry_code(mut ready: Inputs, mut last: Inputs, take members: Members) {
+fn carry_code(mut ready: Inputs, mut last: Inputs, members: Members) {
     let mut held: Map[Digest, bool] = map.new()
     for (_, (digest, _)) in ready.slots {
-        ir.map_insert(mut held, digest, true)
+        for key in saved_forms(digest) {
+            ir.map_insert(mut held, key, true)
+        }
     }
     let mut size = 0u64
-    let mut digests: List[Digest] = []
+    let mut rows: List[Digest] = []
     for take saved in replace(mut last.bases, ir.empty_list()) {
         if !keeps_base(list.len(ready.bases), ready.save - saved.save) {
             continue
@@ -1252,21 +1245,15 @@ fn carry_code(mut ready: Inputs, mut last: Inputs, take members: Members) {
         let mut fresh: List[Digest] = []
         for k in 0u64 .. list.len(saved.codes) / 32 {
             let digest = digest_at(saved.codes, 32 * k)
-            if map.contains(held, digest) {
-                continue
-            }
-            if let Some(row) = member_row(members, digest) {
-                more += list.len(row)
-                ir.push(mut fresh, digest)
-            }
+            more += option.unwrap_or(add_rows(mut fresh, held, members, digest), 0)
         }
         if more > CARRIED_BYTES {
             continue
         }
         size = more
-        for digest in fresh {
-            ir.map_insert(mut held, digest, true)
-            ir.push(mut digests, digest)
+        for key in fresh {
+            ir.map_insert(mut held, key, true)
+            ir.push(mut rows, key)
         }
         ir.push(mut ready.bases, take saved)
     }
@@ -1277,13 +1264,13 @@ fn carry_code(mut ready: Inputs, mut last: Inputs, take members: Members) {
         if map.contains(ready.proofs, key) {
             continue
         }
-        if !map.contains(held, saved.fingerprint) {
-            let Some(row) = member_row(members, saved.fingerprint) else {
-                continue
-            }
-            size += list.len(row)
-            ir.map_insert(mut held, saved.fingerprint, true)
-            ir.push(mut fresh, saved.fingerprint)
+        let from = list.len(fresh)
+        let Some(more) = add_rows(mut fresh, held, members, saved.fingerprint) else {
+            continue
+        }
+        size += more
+        for k in from .. list.len(fresh) {
+            ir.map_insert(mut held, fresh[k], true)
         }
         ir.push(mut keys, key)
     }
@@ -1293,9 +1280,13 @@ fn carry_code(mut ready: Inputs, mut last: Inputs, take members: Members) {
                 ir.map_insert(mut ready.proofs, key, ir.dup(saved))
             }
         }
-        ir.extend(mut digests, fresh)
+        ir.extend(mut rows, fresh)
     }
-    ready.carried = Some((take digests, take members))
+    for key in rows {
+        if let Some(row) = member_row(members, key) {
+            ir.push(mut ready.carried, (key, ir.dup(row)))
+        }
+    }
 }
 
 /// Whether a base that went `unused` saves long stays in the row, after `held` that went longer.

@@ -874,8 +874,9 @@ package by the toolchain, so `--locked`, `--offline` and `--frozen` decide only 
 proceeds.
 
 **Native build selection.** The compiler generates
-native code itself. The release profile has a separate cache identity and omits the
-frames of [leaves that need none](packing.md#pack-9-frame-information-and-the-pc-table). The compiler always applies its optimizations. An explicit
+native code itself. The release profile has its own finished executable and omits the
+frames of [leaves that need none](packing.md#pack-9-frame-information-and-the-pc-table). It shares
+the saved code of every other function with development builds. The compiler always applies its optimizations. An explicit
 unsupported optimization goal, target or linker is a request error before cache reuse or execution.
 The linker is selected independently of the code generator.
 
