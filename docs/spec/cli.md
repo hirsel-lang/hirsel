@@ -1944,7 +1944,9 @@ directory only misses.
 its URL (`depot`) and, for a `file://` depot, its directory (`location`), the
 `store_version`, `compiler` identity, `host` and `namespace` that scope its
 catalogs, the `trusted_builders` IDs, `trusted_checkers` IDs, the `signer` ID and the
-transfer `limits`. `store` holds the compiler store's path, files, bytes and capacity.
+transfer `limits`. `remote` holds the state of the remote `client` (`absent`, `offline`,
+`other-compiler` or `ready`) and the `pool_compiler` its configuration records. `store`
+holds the compiler store's path, files, bytes and capacity.
 `restore_prefix` and `export_key`, which appends the `cache_key` below, name a saved
 export for CI. A configuration or signing key it cannot read exits 1.
 
@@ -2076,7 +2078,8 @@ Everything else runs on this machine, as if no pool were configured: a package
 or option the pool does not support, a busy or unreachable pool, a refusal, and
 a failing test run, whose failure is reported from the local run. Default
 offload therefore never exits 75 and never adds a refusal. `hirsel cache info`
-counts the requests that fell back because the pool did not answer.
+counts the requests that fell back because the pool did not answer or runs
+another compiler.
 
 Identical requests that start together on one build cache ask the pool once. This holds for
 `build --release` and for a `test` without `--rerun`, `--grant` or `--sim`, with or without
@@ -2099,8 +2102,9 @@ A build cache does not record which pool configuration received an executable. G
 trust different pools separate caches.
 
 The pool must run this compiler: `client/compiler` records its digest, and a
-different digest turns offload off, leaving Depot lookups on. `HIRSEL_REMOTE=0`
-does the same. `HIRSEL_REMOTE=1` turns offload on without a configured
+different digest turns offload off, leaving Depot lookups on. `hirsel cache info` then
+shows `other-compiler` in place of `ready`, and the pool's digest. `HIRSEL_REMOTE=0`
+also turns offload off. `HIRSEL_REMOTE=1` turns offload on without a configured
 `client` directory.
 
 `--local` compiles and runs one request on this machine, contacting neither the
