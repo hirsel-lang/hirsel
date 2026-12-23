@@ -1596,6 +1596,8 @@ stages of a check are:
 | `ownership` | Move and borrow checking of bodies that did not replay. | Bodies |
 | `constants` | Evaluating constants and the checks of the whole program. | Constants |
 | `proof_write` | Packing proofs to save. | Items |
+| `finish` | Checking the whole program last, and preparing it for lowering. | Function bodies |
+| `release` | Collecting cleanup advice, and freeing the checked program before the next check. | 0 |
 
 A stage that did not run has no row. Within `bodies`, `body_keys`, `proof_decode`,
 `dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`.
