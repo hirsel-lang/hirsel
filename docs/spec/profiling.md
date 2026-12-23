@@ -106,7 +106,8 @@ host-stack sample in `cpu_sample` names the task and source site that called it.
 `kernel_samples`. A capture with CPU sampling adds `cpu_scope_requested` and
 `cpu_scope_achieved`. On Linux it also adds `cpu_period_sampled`,
 `cpu_throttled`, and either `cpu_period_counted` or, with the reason there is no
-count, `cpu_period_uncounted`.
+count, `cpu_period_uncounted`. A Linux attach to a Hirsel program adds
+`compiler_remarks` = `missing` when the profile holds no compiler remarks.
 
 Addresses, timestamps, run times and sample periods are stored as exact
 unsigned 64-bit little-endian integers (`u64`) in nanoseconds or event units.
@@ -331,6 +332,13 @@ files. A directory can contain a `.build-id` tree or files named for the
 image's build ID or digest. Attach checks the selected file against the
 [image identity](#dwarf-and-symbol-resolution). A bundle file can travel
 without the directory.
+
+Compiler remarks are only in the detached debug file, so a `full_dwarf` program can
+lack them. Without `--debug`, a Linux attach looks for that file beside the running
+executable, where `hirsel build` puts it, and uses it only if it matches the image
+identity. If the profile still has no remarks, the report says so and how to get them:
+build with `--report-frames`, which writes the file without changing the program, and
+pass that build's output directory to `--debug`.
 
 The profiler enables mapping, command and task records before it
 reads the target's thread list or mappings. It snapshots the vDSO build ID

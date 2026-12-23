@@ -69,9 +69,14 @@ cp -R core/vendor "$work/vendor"
 (
   cd "$work"
   "$h" build known --frozen --release --prof-markers -o known.bin
-  "$h" build stored --frozen --release --package-store vendor -o stored.bin
+  "$h" build stored --frozen --release --report-frames --package-store vendor -o stored.bin
   id=$(readelf -n known.bin | awk '/Build ID/ { print $3 }')
   cp ".build-id/${id:0:2}/${id:2}.debug" known.debug
+  # A copy of the program with the debug file of another one where its own belongs.
+  other=$(readelf -n stored.bin | awk '/Build ID/ { print $3 }')
+  mkdir -p "copied/.build-id/${id:0:2}"
+  cp known.bin copied/
+  cp ".build-id/${other:0:2}/${other:2}.debug" "copied/.build-id/${id:0:2}/${id:2}.debug"
   HIRSEL_MEMORY_REPORT=points ./known.bin lists
   # The address where `left` loads its own multiplier, which no other function uses.
   pc=$(objdump -d known.bin | awk '/5851f42d4c957f2d|#0x7f2d/ { sub(":", "", $1); print $1; exit }')
@@ -83,6 +88,7 @@ ln -s "$(dirname "$h")/toolchain/libexec/hirsel/prof" "$work/prof"
 printf '#!/bin/sh\nexec taskset -c %s "%s" "$@"\n' "$(taskset -cp $$ | sed 's/.*[^0-9]//')" "$h" > "$work/pinned"
 printf '#!/bin/sh\nexec "%s" "$@" 3> guest.out 4> guest.err\n' "$h" > "$work/reply"
 printf '#!/bin/sh\necho $$\nexec ./known.bin "$@"\n' > "$work/waiting"
+printf '#!/bin/sh\necho $$\ncd copied\nexec ./known.bin "$@"\n' > "$work/alone"
 if [ -r $slow ]; then
   printf '#!/bin/sh\nexec taskset -c %s /bin/sh "%s" "$@"\n' "$(cat $slow)" "$work/waiting" > "$work/slow"
 fi
@@ -90,7 +96,7 @@ fi
 ceiling=$(cat /proc/sys/kernel/perf_event_max_sample_rate)
 echo $((ceiling > 8000 ? 7999 : ceiling - 1)) > "$work/ceiling"
 # A program that its own user could rewrite is refused.
-chmod 0555 "$work"/{known.bin,count}
+chmod 0555 "$work"/{known.bin,copied/known.bin,count}
 if [ "$mode" != quick ]; then
   "$h" build "$d" --frozen --entry local/prof_gate@1/main/workload --grant ReadOnlyDir=/proc/self --grant Stdout --grant Clock -o "$scratch/workload"
   chmod 0555 "$scratch/workload"
@@ -115,7 +121,7 @@ EOF
   cc -g -pthread -I "$scratch" "$d/threads.c" -o "$scratch/threads"
 fi
 policy="$scratch/exec.hdata"
-names=known,count,pinned,reply,waiting,hirsel,prof
+names=known,count,pinned,reply,waiting,alone,hirsel,prof
 [ "$mode" = quick ] || names=$names,workload
 [ ! -r $slow ] || names=$names,slow
 run='[("HOME",Fixed("'$HOME'")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("'$HIRSEL_CACHE_DIR'")), ("HIRSEL_MAX_JOBS",Fixed("'$HIRSEL_MAX_JOBS'"))]'
@@ -130,6 +136,7 @@ count $work/count
 pinned $(realpath /bin/sh) pinned
 reply $(realpath /bin/sh) reply
 waiting $(realpath /bin/sh) waiting
+alone $(realpath /bin/sh) alone
 slow $(realpath /bin/sh) slow
 hirsel $h
 prof $(dirname "$h")/toolchain/libexec/hirsel/prof

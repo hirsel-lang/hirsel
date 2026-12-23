@@ -165,6 +165,9 @@ An explicit `--debug PATH` takes precedence and is independent of
 source remarks in HPROF section 10. A missing automatic candidate leaves
 the image's own symbols available. A mismatched candidate fails capture.
 
+Linux `prof attach` without `--debug` looks beside the running executable too. It ignores
+a candidate that doesn't match, and reports `compiler_remarks=missing` when none does.
+
 ## Opt-in Linux observations
 
 `hirsel prof run --tasks` links the kit's `toolchain/observing-shell`, which
