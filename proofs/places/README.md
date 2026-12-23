@@ -83,6 +83,8 @@ proofs_check places --module PlacesGrants
 | `PlacesGrants` | two launchers, a delegated grant and a sibling, one partition | 1,841,665 | 178,660 | 22 |
 | `PlacesGrantsTakeover` | one launcher, longer validity, a takeover | 149,960 | 25,620 | 18 |
 | `PlacesGrantsProgress` | liveness, a takeover and a partition | 47,969 | 8,403 | 17 |
+| `PlacesRecipe` | two concurrent admissions sharing one object | 7,276 | 2,228 | 29 |
+| `PlacesRecipeProgress` | the same world with fair workers, recovery and input | 7,276 | 2,228 | 29 |
 
 Every world closes with no violation. `Removed` and `Answered` hold in
 `PlacesProgress`, and `Withdrawn` in
@@ -90,6 +92,42 @@ Every world closes with no violation. `Removed` and `Answered` hold in
 the partition and `PlacesGrantsTimeless` never lets time pass, so each must
 violate its law. The `Witness` configurations show that the runs the design must allow
 are reachable.
+
+### Recipe admission and collection
+
+[`PlacesRecipe`](PlacesRecipe.tla) covers [admission](../../docs/spec/launch.md#release-recipe-and-host-assembly)
+through the synced pending record. Two clients each request a recipe containing
+one shared object and one private object. The three objects have listed lengths
+1, 2 and 3. Initially only the shared object is durable. An attempt can reserve
+3 bytes of staging and the host has 5 bytes in total.
+
+The host reserves existing objects under the collection lock before computing
+the missing set. It charges the whole set before answering once. Each byte
+arrives in private staging. After admission, each sync makes one object durable
+and pins it against collection. Publishing transfers the pins to the pending
+record. A refusal or disconnect clears the attempt. A crash can strand a synced
+prefix or lose a reply. Restart reconciles attempts before collection resumes.
+There is at most one crash and one retry across both clients. Published roots
+never expire.
+
+`Complete`, `Reserved` and `Covered` check that every object a published recipe
+needs is durable, pins still refer to durable objects and the reservation and
+missing set together cover the recipe. `Bounded`, `OneRound` and `Released` check staging
+charges, the fixed reply and cleanup. The witnesses exercise shared pins,
+host-wide staging contention, two successful publications and a retry after
+the host crashes before acknowledging publication.
+
+`Finished` requires both attempts eventually to stay closed with their
+resources released. A refusal counts as completion. Restart and each host
+worker are weakly fair. Each continuously incomplete stream must eventually
+deliver a byte or time out. `PlacesRecipeUnfair` drops only this last assumption
+and can stall with both a pin and a staging charge. Neither retry nor collection
+needs fairness.
+
+Keys stand for typed objects. The model abstracts decoding, binding and other
+admission checks to success or refusal. It omits individual filesystem writes,
+assembly internals, image collection, remote storage, activation retention and
+handler execution.
 
 ### Counterexamples
 
@@ -120,6 +158,9 @@ configuration is the name below followed by `Negative.cfg`.
 | `PlacesGrantsForget` | A launcher takes a renewal older than its fence. | `WithdrawnIsQuiet` |
 | `PlacesGrantsOrphan` | A withdrawn grant can still delegate. | `WithdrawnIsQuiet` |
 | `PlacesGrantsSiblings` | A withdrawal closes every grant. | `OthersKeep` |
+| `PlacesRecipeLackFirst` | The host computes the missing set before reserving existing objects. | `Covered` |
+| `PlacesRecipeIgnorePins` | Collection ignores live reservations. | `Reserved` |
+| `PlacesRecipeEarlyPublish` | The pending record is visible before the last object sync. | `Complete` |
 
 ## Replay
 
@@ -172,7 +213,7 @@ For `TracePlacesGrants` it is `hosts`, `validity`, `generation`, `birth` and
 `grants`, each with its `grant`, its `chain` and `absent` if it is delegated
 later.
 
-Every other row is `{"index", "event", "state"}`, counted from 0, and `state` is
+In these two traces each subsequent row is `{"index", "event", "state"}`, counted from 0, and `state` is
 the whole state after the event.
 `receipts` lists only the operations that settled. `event.opcode` is the operation's number above,
 and 0 for a step no guest or manager asked for: `host` (`seat`, `lost`, `cut`,
@@ -182,6 +223,27 @@ event carries the full `binding`: `generation`, `birth`, `grant` and `fence`.
 `registry-late` and `grants-late` are the same runs with one false answer: a retired birth
 told as created, and a refused call told as admitted. Lean must refuse the first
 and TLC both, at that row.
+
+### Recipe traces
+
+[`TracePlacesRecipe`](TracePlacesRecipe.tla) checks ordered host events
+against the same actions as the model. The first row declares the event count,
+object sizes, initial durable keys and each client's closure. Event indices
+start at zero. `Reserve` reports the held keys, `Lack` and `Answer` report the
+requested keys, `Receive` names a key and one byte, and `Sync` and `Collect`
+identify the affected key. Each row's `state` gives the durable keys, union of
+live pins, published clients and staging bytes charged after the event.
+
+The [synthetic example](traces/recipe-model.ndjson) reaches `TraceUnfinished`
+after all 21 events. The [altered collection](traces/recipe-model-collect.ndjson)
+tries to remove the second client's reserved object at index 11 while another
+object is collectible. The [altered publication](traces/recipe-model-publish.ndjson)
+publishes before the last sync at index 16. TLC must stop at depths 12 and 17
+respectively, counting the initial state.
+
+Implementation replay is still missing for host admission and collection and
+for Store publication, lost acknowledgement, retry, reopen, reclaim and restore.
+The synthetic traces exercise only the checker. They give no handler coverage.
 
 ## Limits
 
