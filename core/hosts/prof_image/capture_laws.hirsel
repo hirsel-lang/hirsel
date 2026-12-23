@@ -1,0 +1,1101 @@
+// `prof` figures checked against captures whose truth is known before any reader sees them.
+// A seeded trace lists what a program did. The model below adds that list up by itself, and
+// the same list is written out as the bytes the recorder leaves behind.
+
+type Rng {
+    state: u64
+}
+
+fn draw(mut r: Rng, n: u64) -> u64 {
+    r.state = int.wrapping_add(r.state, 0x9e3779b97f4a7c15u64)
+    let a = int.wrapping_mul(r.state ^ (r.state >> 30), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d049bb133111ebu64)
+    (b ^ (b >> 31)) % n
+}
+
+// --- The program: two images of 256-byte functions with frame pointers ---
+
+const SYN_PID: u64 = 100
+
+const SYN_TEXT: u64 = 4096
+
+const SYN_FN: u64 = 256
+
+const SYN_IN_MAIN: u64 = 8
+
+const SYN_FNS: u64 = 12
+
+const SYN_MAIN_AT: u64 = 0x10000000
+
+const SYN_LIB_AT: u64 = 0x20000000
+
+const SYN_START: u64 = 1000000
+
+// Function 0 starts a task's stack and function 1 a thread's. Even functions are Hirsel's.
+fn syn_name(f: u64) -> String {
+    if f == 0 {
+        return clone("enter_task")
+    }
+    if f == 1 {
+        return clone("host_main")
+    }
+    if f % 2 == 1 {
+        return "lib_\(f)"
+    }
+    let digits = "0123456789abcdef"
+    let mut s = clone("h")
+    for _ in 0u64 .. 64 {
+        string.push(mut s, string.slice(digits, f, f + 1))
+    }
+    s
+}
+
+fn syn_address(f: u64) -> u64 {
+    if f < SYN_IN_MAIN {
+        SYN_MAIN_AT + f * SYN_FN
+    } else {
+        SYN_LIB_AT + (f - SYN_IN_MAIN) * SYN_FN
+    }
+}
+
+fn syn_elf(first: u64, last: u64) -> Bytes {
+    let count = last - first
+    let text = list.filled(count * SYN_FN, 0x90u8)
+    let mut strtab: Bytes = [0u8]
+    let mut symtab = list.filled(24, 0u8)
+    let mut frames: Bytes = []
+    // The caller's frame is above the saved frame pointer and return address.
+    push_eh_entry(mut frames, make_cie(16, [0x0cu8, 6, 16, 0x86, 2, 0x90, 1]))
+    for i in 0u64 .. count {
+        put_le(mut symtab, list.len(strtab), 4)
+        put_le(mut symtab, 0x12, 1)
+        put_le(mut symtab, 0, 1)
+        put_le(mut symtab, 1, 2)
+        put_le(mut symtab, SYN_TEXT + i * SYN_FN, 8)
+        put_le(mut symtab, SYN_FN, 8)
+        push_cstr(mut strtab, syn_name(first + i))
+        let ops: Bytes = if first + i == 1 {
+            [0x07u8, 16]
+        } else {
+            []
+        }
+        let fde = make_fde(list.len(frames), 0, SYN_TEXT + i * SYN_FN, SYN_FN, ops)
+        push_eh_entry(mut frames, fde)
+    }
+    put_le(mut frames, 0, 4)
+    let mut names: Bytes = [0u8]
+    let mut name_at: List[u64] = []
+    for name in [".text", ".symtab", ".strtab", ".eh_frame", ".shstrtab"] {
+        list.push(mut name_at, list.len(names))
+        push_cstr(mut names, name)
+    }
+    // Per section: type, flags, address, link, entry size and bytes.
+    let sections: List[
+        (u64, u64, u64, u64, u64, Bytes),
+    ] = [
+        (1u64, 6u64, SYN_TEXT, 0u64, 0u64, clone(text)),
+        (2u64, 0u64, 0u64, 3u64, 24u64, clone(symtab)),
+        (3u64, 0u64, 0u64, 0u64, 0u64, clone(strtab)),
+        (1u64, 2u64, 0x100000u64, 0u64, 0u64, clone(frames)),
+        (3u64, 0u64, 0u64, 0u64, 0u64, clone(names)),
+    ]
+    let mut out: Bytes = [0x7fu8, b'E', b'L', b'F', 2, 1, 1]
+    pad_to(mut out, 16)
+    put_le(mut out, 2, 2)
+    put_le(mut out, 62, 2)
+    put_le(mut out, 1, 4)
+    pad_to(mut out, 64)
+    for (
+        value,
+        width,
+    ) in [
+        (1u64, 4u64),
+        (5u64, 4u64),
+        (SYN_TEXT, 8u64),
+        (SYN_TEXT, 8u64),
+        (SYN_TEXT, 8u64),
+        (count * SYN_FN, 8u64),
+        (count * SYN_FN, 8u64),
+        (4096u64, 8u64),
+    ] {
+        put_le(mut out, value, width)
+    }
+    pad_to(mut out, SYN_TEXT)
+    let mut placed: List[u64] = []
+    for s in sections {
+        pad_to(mut out, (list.len(out) + 7) / 8 * 8)
+        list.push(mut placed, list.len(out))
+        list.append(mut out, clone(s.5))
+    }
+    pad_to(mut out, (list.len(out) + 7) / 8 * 8)
+    let shoff = list.len(out)
+    pad_to(mut out, shoff + 64)
+    for i in 0u64 .. list.len(sections) {
+        let s = view sections[i]
+        put_le(mut out, name_at[i], 4)
+        put_le(mut out, s.0, 4)
+        put_le(mut out, s.1, 8)
+        put_le(mut out, s.2, 8)
+        put_le(mut out, placed[i], 8)
+        put_le(mut out, list.len(s.5), 8)
+        put_le(mut out, s.3, 8)
+        put_le(mut out, 8, 8)
+        put_le(mut out, s.4, 8)
+    }
+    let mut header: Bytes = []
+    put_le(mut header, 64, 8)
+    put_le(mut header, shoff, 8)
+    put_le(mut header, 0, 4)
+    put_le(mut header, 64, 2)
+    put_le(mut header, 56, 2)
+    put_le(mut header, 1, 2)
+    put_le(mut header, 64, 2)
+    put_le(mut header, 6, 2)
+    put_le(mut header, 5, 2)
+    for i in 0u64 .. list.len(header) {
+        out[32 + i] = header[i]
+    }
+    out
+}
+
+// --- What the program did ---
+
+// A stack is function numbers from the outermost in. `copied` is how many bytes of the stack
+// the kernel saved, and `chained` whether it also listed the return addresses itself. One of
+// the two is always whole, so every stack can be told.
+type SynSample {
+    ts: u64,
+    worker: u64,
+    event: u64,
+    period: u64,
+    stack: List[u64],
+    leaf: u64,
+    copied: u64,
+    chained: bool,
+    task: Option[u64],
+}
+
+// Records of one `part` stay with one writer.
+type SynRec {
+    ts: u64,
+    worker: u64,
+    part: u64,
+    kind: u16,
+    words: List[u64],
+}
+
+// Samples the kernel or the recorder says it dropped on a worker's thread.
+type SynLoss {
+    ts: u64,
+    worker: u64,
+    count: u64,
+}
+
+type Syn {
+    seed: u64,
+    end: u64,
+    workers: u64,
+    events: List[String],
+    samples: List[SynSample],
+    records: List[SynRec],
+    losses: List[SynLoss],
+    used: Map[u64, ()],
+}
+
+fn empty_syn(seed: u64, workers: u64, take events: List[String]) -> Syn {
+    Syn(
+        seed: seed,
+        end: SYN_START + 1000,
+        workers: workers,
+        events: take events,
+        samples: [],
+        records: [],
+        losses: [],
+        used: map.new(),
+    )
+}
+
+// The first unused time at or after `ts`: records at one time have no order across writers.
+fn tick(mut t: Syn, ts: u64) -> u64 {
+    let mut at = ts
+    while map.contains(t.used, at) {
+        at += 1
+    }
+    map.insert(mut t.used, at, ())
+    t.end = std.order.max(t.end, at + 1)
+    at
+}
+
+fn note(mut t: Syn, ts: u64, worker: u64, part: u64, kind: u16, take words: List[u64]) {
+    list.push(mut t.records, SynRec(ts, worker, part, kind, words: take words))
+}
+
+fn unit_of(task: u64) -> u64 {
+    1 + task / 2
+}
+
+fn runtime_of(task: u64) -> u64 {
+    500 + task
+}
+
+fn add_sample(mut t: Syn, mut r: Rng, at: u64, worker: u64, task: Option[u64]) {
+    let mut stack: List[u64] = if option.is_some(task) && draw(mut r, 4) != 0 {
+        [0u64]
+    } else {
+        [1u64]
+    }
+    for _ in 0u64 .. 1 + draw(mut r, 6) {
+        list.push(mut stack, 2 + draw(mut r, SYN_FNS - 2))
+    }
+    let whole = 32 * list.len(stack)
+    let copied = if draw(mut r, 4) == 0 {
+        draw(mut r, whole / 8) * 8
+    } else {
+        whole
+    }
+    let sample = SynSample(
+        ts: tick(mut t, at),
+        worker: worker,
+        event: draw(mut r, list.len(t.events)),
+        period: 1 + draw(mut r, 100000),
+        stack: take stack,
+        leaf: draw(mut r, SYN_FN),
+        copied: copied,
+        chained: copied < whole || draw(mut r, 2) == 0,
+        task: task,
+    )
+    list.push(mut t.samples, take sample)
+}
+
+// Tasks take turns on workers, parking and being readied between turns. A worker is sampled
+// both inside its turns and between them.
+fn random_syn(seed: u64, runs: u64, take events: List[String]) -> Syn {
+    let mut r = Rng(state: seed)
+    let mut t = empty_syn(seed, 1 + draw(mut r, 4), take events)
+    let count = 2 + draw(mut r, 4)
+    let mut clocks = list.filled(t.workers, SYN_START + 100)
+    let mut ready: List[Option[u64]] = []
+    for i in 0u64 .. count {
+        let at = tick(mut t, SYN_START + 10 + draw(mut r, 50))
+        note(mut t, at, 0, 0, 1, [unit_of(i), runtime_of(i), 0, 0])
+        note(mut t, at, 0, 0, 2, [unit_of(i), runtime_of(i), 0, 0, 0])
+        list.push(mut ready, Some(at))
+    }
+    let mut living = count
+    for run in 0u64 .. runs {
+        let task = draw(mut r, count)
+        let Some(from) = ready[task] else {
+            continue
+        }
+        let worker = draw(mut r, t.workers)
+        let ids = [unit_of(task), runtime_of(task)]
+        if draw(mut r, 3) == 0 {
+            add_sample(mut t, mut r, clocks[worker] + 50, worker, None)
+        }
+        let earliest = std.order.max(clocks[worker], from) + 200
+        let begin = tick(mut t, earliest + draw(mut r, 4000))
+        note(mut t, begin, worker, run, 3, [ids[0], ids[1], worker])
+        let length = 5000 + draw(mut r, 20000)
+        for _ in 0u64 .. draw(mut r, 5) {
+            let at = begin + 1 + draw(mut r, length - 200)
+            add_sample(mut t, mut r, at, worker, Some(task))
+        }
+        if draw(mut r, 6) == 0 {
+            let ts = tick(mut t, begin + 1 + draw(mut r, length - 200))
+            let count = 1 + draw(mut r, 1000)
+            list.push(mut t.losses, SynLoss(ts, worker, count))
+        }
+        let end = tick(mut t, begin + length)
+        note(mut t, end, worker, run, 4, [ids[0], ids[1], worker])
+        clocks[worker] = end + 100
+        let parked = tick(mut t, end + 1)
+        if living > 1 && draw(mut r, 8) == 0 {
+            living -= 1
+            note(mut t, parked, worker, run, 2, [ids[0], ids[1], 4, 0, 0])
+            ready[task] = None
+        } else {
+            note(mut t, parked, worker, run, 2, [ids[0], ids[1], 0, 6, 0])
+            ready[task] = Some(parked)
+        }
+    }
+    t.end += 1000
+    t
+}
+
+// --- The same trace as recorded bytes ---
+
+// `form` is how the capture was taken. `segments` splits each worker's records over that many
+// writers, `grouped` drains one writer or thread after another instead of by time, and `padding`
+// lengthens every stack copy.
+type Shape {
+    form: String,
+    segments: u64,
+    grouped: bool,
+    padding: u64,
+}
+
+fn hex_text(x: u64) -> String {
+    let mut s = clone("")
+    for i in 0u64 .. 16 {
+        let digit = (x >> (60 - 4 * i)) & 15
+        string.push(mut s, string.slice("0123456789abcdef", digit, digit + 1))
+    }
+    s
+}
+
+fn put_name(mut out: Bytes, s: String) {
+    put_le(mut out, string.byte_len(s), 4)
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn put_all(mut out: Bytes, width: u64, values: List[u64]) {
+    for v in values {
+        put_le(mut out, v, width)
+    }
+}
+
+// The program counter, then the return addresses outwards.
+fn syn_pcs(s: SynSample) -> List[u64] {
+    let n = list.len(s.stack)
+    let mut out: List[u64] = [syn_address(s.stack[n - 1]) + s.leaf]
+    for k in 1u64 .. n {
+        // A call can be the last instruction, so a return address may be the next function's.
+        list.push(mut out, syn_address(s.stack[n - 1 - k]) + 1 + (s.leaf * k) % SYN_FN)
+    }
+    out
+}
+
+fn raw_sample(s: SynSample, padding: u64) -> Bytes {
+    let tid = 100 + s.worker
+    let pcs = syn_pcs(s)
+    let sp = 0x7f0000000000 + s.worker * 0x100000
+    let mut out: Bytes = []
+    put_le(mut out, pcs[0], 8)
+    put_all(mut out, 4, [SYN_PID, tid])
+    put_le(mut out, s.ts, 8)
+    put_all(mut out, 4, [s.worker, 0])
+    put_le(mut out, s.period, 8)
+    let listed = if s.chained {
+        list.len(pcs)
+    } else {
+        1u64
+    }
+    put_le(mut out, 1 + listed, 8)
+    put_le(mut out, 0xfffffffffffffe00u64, 8)
+    put_all(mut out, 8, list.slice(pcs, 0, listed))
+    put_all(mut out, 8, [2u64, sp + 16, sp, pcs[0], 0])
+    let mut stack: Bytes = []
+    for k in 1u64 .. list.len(pcs) {
+        pad_to(mut stack, 16 + 32 * (k - 1))
+        put_all(mut stack, 8, [sp + 16 + 32 * k, pcs[k]])
+    }
+    pad_to(mut stack, 32 * list.len(pcs) + padding)
+    let copied = if padding > 0 {
+        list.len(stack)
+    } else {
+        s.copied
+    }
+    list.truncate(mut stack, copied)
+    put_le(mut out, copied, 8)
+    if copied > 0 {
+        list.append(mut out, stack)
+        put_le(mut out, copied, 8)
+    }
+    out
+}
+
+type SynImage {
+    at: u64,
+    inode: u64,
+    path: String,
+}
+
+fn syn_images() -> List[SynImage] {
+    [
+        SynImage(at: SYN_MAIN_AT, inode: 11, path: "/syn/main"),
+        SynImage(at: SYN_LIB_AT, inode: 12, path: "/syn/lib"),
+    ]
+}
+
+fn put_syn_mapping(mut out: Bytes, m: SynImage) {
+    put_all(mut out, 8, [m.at, m.at + 4096, SYN_TEXT])
+    put_name(mut out, m.path)
+    put_le(mut out, 1, 1)
+    put_all(mut out, 4, [8u64, 1])
+    put_le(mut out, m.inode, 8)
+}
+
+fn put_perf_frame(mut out: Bytes, ts: u64, tid: u64, tag: u64, body: Bytes) {
+    put_le(mut out, 17 + list.len(body), 4)
+    put_le(mut out, ts, 8)
+    put_all(mut out, 4, [SYN_PID, tid])
+    put_le(mut out, tag, 1)
+    list.append(mut out, body)
+}
+
+fn drained(t: Syn, grouped: bool) -> List[SynSample] {
+    let mut out = clone(t.samples)
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: SynSample, b: SynSample) -> Order {
+            let by_time = order.compare(a.ts, b.ts)
+            if grouped {
+                std.order.then(order.compare(a.worker, b.worker), by_time)
+            } else {
+                by_time
+            }
+        },
+    )
+    out
+}
+
+fn put_library_load(mut out: Bytes, t: Syn) {
+    let mut body: Bytes = []
+    put_syn_mapping(mut body, syn_images()[1])
+    put_perf_frame(mut out, SYN_START + 5, 99 + t.workers, 1, body)
+}
+
+fn perf_stream(t: Syn, shape: Shape) -> Bytes {
+    let mut out: Bytes = list.with_capacity(1000 + list.len(t.samples) * (1000 + shape.padding))
+    list.append(mut out, b"HPERF001")
+    if shape.form == "run" {
+        for m in syn_images() {
+            let mut body: Bytes = []
+            put_syn_mapping(mut body, m)
+            put_perf_frame(mut out, SYN_START, SYN_PID, 1, body)
+        }
+    }
+    // While `prof` is attached the last worker loads the library before any sample, and each
+    // thread has its own ring. Read one ring after another, that news follows other samples.
+    let mut loaded = shape.form != "attach"
+    for s in drained(t, shape.grouped) {
+        if !loaded && (!shape.grouped || s.worker == t.workers - 1) {
+            put_library_load(mut out, t)
+            loaded = true
+        }
+        let mut body: Bytes = []
+        put_le(mut body, s.event, 4)
+        put_le(mut body, 2, 2)
+        list.append(mut body, raw_sample(s, shape.padding))
+        put_perf_frame(mut out, s.ts, 100 + s.worker, 0, body)
+    }
+    if !loaded {
+        put_library_load(mut out, t)
+    }
+    for l in t.losses {
+        let mut body: Bytes = []
+        put_le(mut body, l.count, 8)
+        put_perf_frame(mut out, l.ts, 100 + l.worker, 5, body)
+    }
+    out
+}
+
+// Runtime records with each writer's closing count. A rolling stream starts with the snapshot
+// it was cut for, and a program sampled by its own runtime carries its samples here too.
+fn obs_stream(t: Syn, shape: Shape) -> Bytes {
+    let mut out: Bytes = clone(b"HIRSOBS5")
+    if shape.form == "rolling" {
+        let words: List[u64] = [1u64, 0, 0, 0, 1048576, 600000, 0, 0, 0]
+        push_obs_rec(mut out, t.end, 0, 31, int.U64_MAX, words, b"")
+    }
+    let mut records = clone(t.records)
+    if shape.form == "runtime" {
+        let mut maps = clone("")
+        for m in syn_images() {
+            let base = hex_text(m.at)
+            let last = hex_text(m.at + 4096)
+            string.push(mut maps, "\(base)-\(last) r-xp 00001000 08:01 \(m.inode) \(m.path)\n")
+        }
+        push_obs_rec(mut out, SYN_START, 0, 12, int.U64_MAX, [], string.as_bytes(maps))
+        for s in t.samples {
+            let mut words: List[u64] = [100 + s.worker, s.period, 0]
+            list.append(mut words, syn_pcs(s))
+            list.push(mut records, SynRec(ts: s.ts, worker: s.worker, part: s.ts, kind: 13, words))
+        }
+    }
+    if shape.form == "runtime" {
+        for l in t.losses {
+            let words: List[u64] = [1u64, l.count, l.ts, l.ts, 13]
+            list.push(mut records, SynRec(ts: l.ts, worker: l.worker, part: l.ts, kind: 28, words))
+        }
+    }
+    let writers = t.workers * shape.segments
+    let writer = scoped fn(rec: SynRec) -> u64 {
+        rec.worker * shape.segments + rec.part % shape.segments
+    }
+    std.list.sort_stable(
+        mut records,
+        scoped fn(a: SynRec, b: SynRec) -> Order {
+            let by_time = order.compare(a.ts, b.ts)
+            if shape.grouped {
+                std.order.then(order.compare(writer(b), writer(a)), by_time)
+            } else {
+                by_time
+            }
+        },
+    )
+    let mut kept = list.filled(writers, 0u64)
+    let mut lost = list.filled(writers, 0u64)
+    for rec in records {
+        let w = writer(rec)
+        if rec.kind == 28 {
+            lost[w] += rec.words[1]
+        } else {
+            kept[w] += 1
+        }
+        push_obs_rec(mut out, rec.ts, int.truncate(100 + rec.worker), rec.kind, w, rec.words, b"")
+    }
+    for w in 0u64 .. writers {
+        let tid: u32 = int.truncate(100 + w / shape.segments)
+        push_obs_rec(mut out, t.end + 1, tid, 65535, w, [lost[w], 0, 0, kept[w] + lost[w], 1], b"")
+    }
+    push_obs_rec(mut out, t.end + 2, 0, 65534, int.U64_MAX, [writers, 1, 0], b"")
+    out
+}
+
+fn capture_bundle(t: Syn, shape: Shape) -> Bytes {
+    let sampled = shape.form == "runtime"
+    let mut out: Bytes = clone(b"HCAPT001")
+    put_name(
+        mut out,
+        if shape.form == "attach" {
+            "attach"
+        } else {
+            "run"
+        },
+    )
+    put_le(mut out, SYN_PID, 4)
+    put_all(mut out, 8, [SYN_START, t.end, 997, 8, 1, 11])
+    for s in ["syn", "CLOCK_MONOTONIC", "syn", "main", "", "", "user_only"] {
+        put_name(mut out, s)
+    }
+    put_le(mut out, list.len(t.events), 4)
+    for name in t.events {
+        put_name(mut out, name)
+        put_name(
+            mut out,
+            if name == "cpu-clock" {
+                "nanoseconds"
+            } else {
+                "events"
+            },
+        )
+        put_le(mut out, 0, 8)
+    }
+    put_name(mut out, "")
+    put_name(mut out, "obs")
+    let seeded = if sampled {
+        1u64
+    } else {
+        0u64
+    }
+    put_all(mut out, 1, [1u64, 1, seeded])
+    put_name(mut out, "")
+    put_le(mut out, 0, 1)
+    put_le(mut out, 0, 4)
+    if shape.form == "attach" {
+        put_le(mut out, 1, 1)
+        put_le(mut out, SYN_START, 8)
+        put_le(mut out, t.workers, 4)
+        for w in 0u64 .. t.workers {
+            put_le(mut out, 100 + w, 4)
+            put_name(mut out, "")
+        }
+        put_le(mut out, 1, 4)
+        put_syn_mapping(mut out, syn_images()[0])
+    } else {
+        put_le(mut out, 0, 1)
+    }
+    put_all(mut out, 1, [0u64, 0])
+    put_name(
+        mut out,
+        if sampled {
+            ""
+        } else {
+            "perf"
+        },
+    )
+    put_le(mut out, 1, 4)
+    put_all(mut out, 8, [8u64, 1, 12])
+    for s in ["/syn/lib", "lib", ""] {
+        put_name(mut out, s)
+    }
+    out
+}
+
+fn put_raw_perf(mut out: Bytes, ts: u64, kind: u64, misc: u64, lifetime: bool, body: Bytes) {
+    put_le(mut out, ts, 8)
+    put_le(mut out, kind, 4)
+    put_le(mut out, misc, 2)
+    put_le(
+        mut out,
+        if lifetime {
+            1
+        } else {
+            0
+        },
+        1,
+    )
+    put_le(mut out, list.len(body), 4)
+    list.append(mut out, body)
+}
+
+fn rolling_bundle(t: Syn, shape: Shape) -> Bytes {
+    let mut out: Bytes = clone(b"HROLL001")
+    put_all(mut out, 1, [0u64, 0])
+    put_le(mut out, SYN_PID, 4)
+    put_all(mut out, 8, [SYN_START, 1048576, 997, 1048576])
+    put_all(mut out, 1, [1u64, 1])
+    put_all(mut out, 8, [0u64, 0, t.end, 8, 1, 11])
+    for s in ["syn", "CLOCK_MONOTONIC", "syn", "main", "", ""] {
+        put_name(mut out, s)
+    }
+    list.append(mut out, supervisor.flight_bytes(supervisor.new_flight("syn", SYN_PID, SYN_START)))
+    let images = syn_images()
+    let perf_count = list.len(images) + t.workers + list.len(t.samples) + list.len(t.losses)
+    put_le(mut out, perf_count, 4)
+    let trailer = fn(mut body: Bytes, tid: u64) {
+        put_all(mut body, 4, [SYN_PID, tid])
+        put_le(mut body, SYN_START, 8)
+        put_all(mut body, 4, [0u64, 0])
+    }
+    for w in 0u64 .. t.workers {
+        let mut body: Bytes = []
+        put_all(mut body, 4, [SYN_PID, 100 + w])
+        list.append(mut body, b"syn\0\0\0\0\0")
+        trailer(mut body, 100 + w)
+        put_raw_perf(mut out, SYN_START, 3, 0, true, body)
+    }
+    for m in images {
+        let mut body: Bytes = []
+        put_all(mut body, 4, [SYN_PID, SYN_PID])
+        put_all(mut body, 8, [m.at, 4096, SYN_TEXT])
+        put_all(mut body, 4, [8u64, 1])
+        put_all(mut body, 8, [m.inode, 0, 0])
+        push_cstr(mut body, m.path)
+        pad_to(mut body, (list.len(body) + 7) / 8 * 8)
+        trailer(mut body, SYN_PID)
+        put_raw_perf(mut out, SYN_START, 10, 2, true, body)
+    }
+    for s in drained(t, shape.grouped) {
+        put_raw_perf(mut out, s.ts, 9, 2, false, raw_sample(s, shape.padding))
+    }
+    for l in t.losses {
+        let mut body: Bytes = []
+        put_all(mut body, 8, [1u64, l.count])
+        trailer(mut body, 100 + l.worker)
+        put_raw_perf(mut out, l.ts, 2, 0, false, body)
+    }
+    put_le(mut out, 1, 4)
+    put_all(mut out, 8, [8u64, 1, 12])
+    for s in ["/syn/lib", "lib"] {
+        put_name(mut out, s)
+    }
+    out
+}
+
+fn syn_files(t: Syn, shape: Shape) -> List[(String, Bytes)] {
+    [
+        ("main", syn_elf(0, SYN_IN_MAIN)),
+        ("lib", syn_elf(SYN_IN_MAIN, SYN_FNS)),
+        ("obs", obs_stream(t, shape)),
+        ("perf", perf_stream(t, shape)),
+        (
+            "bundle",
+            if shape.form == "rolling" {
+                rolling_bundle(t, shape)
+            } else {
+                capture_bundle(t, shape)
+            },
+        ),
+    ]
+}
+
+fn write_all(d: Dir, take files: List[(String, Bytes)]) waits {
+    for (name, data) in files {
+        result.unwrap(std.file.write(d, name, data))
+    }
+}
+
+fn read_back(
+    d: Dir,
+    take files: List[(String, Bytes)],
+    form: String,
+) -> Result[hprof_format.Hprof, String] waits {
+    write_all(d, take files)
+    if form == "rolling" {
+        return hprof_format.decode(prof_rolling.build_rolling_hprof(d, "bundle", "obs")?)
+    }
+    let raw = prof_rolling.build_capture_output(d, "bundle")?
+    let mut c = std.cursor.new(raw)
+    result.unwrap(std.cursor.expect_magic(mut c, b"HCAPOUT1"))
+    hprof_format.decode(result.unwrap(std.cursor.take_frame(mut c, U64Le, int.U64_MAX)))
+}
+
+// What `prof` makes of a capture's files once they are on disk.
+fn imported(
+    tasks: Tasks,
+    take files: List[(String, Bytes)],
+    form: String,
+) -> Result[hprof_format.Hprof, String] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 9437184)
+    let server = task.spawn(tasks, bytes 37748736, Disk(port: take port, clock: c), serve_disk)
+    let p = read_back(take d, take files, form)
+    result.unwrap(task.join(take server))
+    p
+}
+
+fn captured(tasks: Tasks, t: Syn, shape: Shape) -> Result[hprof_format.Hprof, String] waits {
+    imported(tasks, syn_files(t, shape), shape.form)
+}
+
+// --- Figures as lines, from the trace and from the profile ---
+
+fn add_to(mut m: Map[String, u64], key: String, n: u64) {
+    let old = option.unwrap_or(option.copied(map.get(m, key)), 0)
+    map.insert(mut m, clone(key), old + n)
+}
+
+fn stack_text(stack: List[u64]) -> String {
+    let mut s = clone("")
+    for i in 0u64 .. list.len(stack) {
+        if i > 0 {
+            string.push(mut s, ";")
+        }
+        string.push(mut s, syn_name(stack[i]))
+    }
+    s
+}
+
+fn lines_of(m: Map[String, u64]) -> List[String] {
+    let mut out: List[String] = []
+    for (key, n) in m {
+        list.push(mut out, "\(key) \(n)")
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+// A function's own weight is that of the samples it was running in, and its inclusive weight
+// that of every sample it appears in, once however often it recurs.
+fn cpu_truth(t: Syn) -> List[String] {
+    let mut m: Map[String, u64] = map.new()
+    for s in t.samples {
+        let event = view t.events[s.event]
+        let n = list.len(s.stack)
+        add_to(mut m, "\(event) total", s.period)
+        add_to(mut m, "\(event) samples", 1)
+        add_to(mut m, "\(event) user", s.period)
+        for f in 0u64 .. SYN_FNS {
+            if std.list.contains(s.stack, f) {
+                add_to(mut m, "\(event) inclusive \(syn_name(f))", s.period)
+                add_to(mut m, "\(event) seen \(syn_name(f))", 1)
+            }
+        }
+        add_to(mut m, "\(event) self \(syn_name(s.stack[n - 1]))", s.period)
+        add_to(mut m, "\(event) leaf \(syn_name(s.stack[n - 1]))", 1)
+        add_to(mut m, "\(event) pprof \(stack_text(s.stack))", s.period)
+        if s.event == 0 {
+            add_to(mut m, "folded \(stack_text(s.stack))", s.period)
+        }
+        match s.task {
+            Some(task) => add_to(mut m, "\(event) task \(runtime_of(task))", s.period),
+            None => add_to(mut m, "\(event) outside tasks", s.period),
+        }
+    }
+    lines_of(m)
+}
+
+// The fields of a protobuf message: number, varint value, and bytes when it has a length.
+fn proto_fields(raw: Bytes) -> List[(u64, u64, Bytes)] {
+    let mut c = std.cursor.new(raw)
+    let mut out: List[(u64, u64, Bytes)] = []
+    while std.cursor.remaining(c) > 0 {
+        let key = result.unwrap(std.cursor.uleb(mut c))
+        let value = result.unwrap(std.cursor.uleb(mut c))
+        match key % 8 {
+            0 => list.push(mut out, (key / 8, value, [])),
+            2 => {
+                let body = clone(result.unwrap(std.cursor.take_bytes(mut c, value)))
+                list.push(mut out, (key / 8, value, take body))
+            },
+            _ => fail("unexpected protobuf wire type"),
+        }
+    }
+    out
+}
+
+fn varints(raw: Bytes) -> List[u64] {
+    let mut c = std.cursor.new(raw)
+    let mut out: List[u64] = []
+    while std.cursor.remaining(c) > 0 {
+        list.push(mut out, result.unwrap(std.cursor.uleb(mut c)))
+    }
+    out
+}
+
+fn pprof_stacks(mut m: Map[String, u64], raw: Bytes) {
+    let fields = proto_fields(raw)
+    let mut strings: List[String] = []
+    for (number, _, body) in fields {
+        if number == 6 {
+            list.push(mut strings, result.unwrap(string.from_utf8(clone(body))))
+        }
+    }
+    let mut functions: Map[u64, String] = map.new()
+    let mut types: List[String] = []
+    for (number, _, body) in fields {
+        if number == 5 {
+            let f = proto_fields(body)
+            map.insert(mut functions, f[0].1, clone(strings[f[1].1]))
+        } else if number == 1 {
+            list.push(mut types, clone(strings[proto_fields(body)[0].1]))
+        }
+    }
+    let mut locations: Map[u64, String] = map.new()
+    for (number, _, body) in fields {
+        if number == 4 {
+            let mut id = 0u64
+            for (part, value, line) in proto_fields(body) {
+                if part == 1 {
+                    id = value
+                } else if part == 4 {
+                    let name = clone(option.unwrap(map.get(functions, proto_fields(line)[0].1)))
+                    map.insert(mut locations, id, take name)
+                }
+            }
+        }
+    }
+    for (number, _, body) in fields {
+        if number != 2 {
+            continue
+        }
+        let sample = proto_fields(body)
+        let mut stack = clone("")
+        for id in varints(sample[0].2) {
+            let name = match map.get(locations, id) {
+                Some(known) => clone(known),
+                None => clone("[unknown]"),
+            }
+            stack = if string.byte_len(stack) == 0 {
+                take name
+            } else {
+                "\(name);\(stack)"
+            }
+        }
+        let weights = varints(sample[1].2)
+        for i in 0u64 .. list.len(weights) {
+            if weights[i] > 0 {
+                add_to(mut m, "\(types[i]) pprof \(stack)", weights[i])
+            }
+        }
+    }
+}
+
+fn cpu_reported(p: hprof_format.Hprof, events: List[String]) -> List[String] {
+    let mut m: Map[String, u64] = map.new()
+    for event in events {
+        for by_inclusive in [false, true] {
+            let Ok(
+                top,
+            ) = prof_query.query_top(p, Some(clone(event)), by_inclusive, true, "*", 1000) else {
+                continue
+            }
+            assert(!top.truncated)
+            let mut last = int.U64_MAX
+            for row in top.rows {
+                let weight = if by_inclusive {
+                    row.inclusive_total
+                } else {
+                    row.self_total
+                }
+                assert(weight <= last)
+                last = weight
+                if by_inclusive {
+                    add_to(mut m, "\(event) inclusive \(row.key)", row.inclusive_total)
+                    add_to(mut m, "\(event) seen \(row.key)", row.sample_count)
+                } else if row.self_total > 0 {
+                    add_to(mut m, "\(event) self \(row.key)", row.self_total)
+                    add_to(mut m, "\(event) leaf \(row.key)", row.self_count)
+                }
+            }
+            if !by_inclusive && top.coverage.total.samples > 0 {
+                add_to(mut m, "\(event) total", top.coverage.total.period)
+                add_to(mut m, "\(event) samples", top.coverage.total.samples)
+                add_to(mut m, "\(event) user", top.coverage.user.period)
+            }
+        }
+    }
+    for s in p.cpu_samples {
+        match s.task_id {
+            Some(id) => {
+                for row in p.tasks {
+                    if row.id == id {
+                        add_to(mut m, "\(s.event) task \(row.runtime_id)", s.period)
+                    }
+                }
+            },
+            None => add_to(mut m, "\(s.event) outside tasks", s.period),
+        }
+    }
+    pprof_stacks(mut m, result.unwrap(prof_export.export_pprof(p)))
+    let mut out = lines_of(m)
+    let folded = result.unwrap(string.from_utf8(result.unwrap(prof_export.export_folded(p))))
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(folded, at) {
+        at = next
+        if string.byte_len(line) > 0 {
+            list.push(mut out, "folded \(line)")
+        }
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+fn assert_same_lines(label: String, want: List[String], got: List[String]) {
+    for i in 0u64 .. std.order.max(list.len(want), list.len(got)) {
+        let a = if i < list.len(want) {
+            clone(want[i])
+        } else {
+            clone("nothing")
+        }
+        let b = if i < list.len(got) {
+            clone(got[i])
+        } else {
+            clone("nothing")
+        }
+        if a != b {
+            fail("\(label): expected \(a), reported \(b)")
+        }
+    }
+}
+
+fn check_cpu(tasks: Tasks, t: Syn, shape: Shape) waits {
+    let label = "seed \(t.seed) \(shape.form) segments \(shape.segments) grouped \(shape.grouped)"
+    match captured(tasks, t, shape) {
+        Ok(p) => {
+            assert_same_lines(label, cpu_truth(t), cpu_reported(p, t.events))
+            if list.len(t.losses) > 0 {
+                assert(result.unwrap(prof_query.compute_quality(p)).verdict == "degraded")
+            }
+        },
+        Error(why) => fail("\(label): refused with \(why)"),
+    }
+}
+
+// --- CPU weights ---
+
+@test
+fn cpu_figures_of_a_worked_trace(tasks: Tasks) waits {
+    let mut t = empty_syn(0, 2, ["cpu-clock"])
+    // Task 500 runs on worker 0 from 100 up to 200 while worker 1 never runs a task.
+    note(mut t, SYN_START + 50, 0, 0, 1, [1, 500, 0, 0])
+    note(mut t, SYN_START + 50, 0, 0, 2, [1, 500, 0, 0, 0])
+    note(mut t, SYN_START + 100, 0, 0, 3, [1, 500, 0])
+    note(mut t, SYN_START + 200, 0, 0, 4, [1, 500, 0])
+    note(mut t, SYN_START + 201, 0, 0, 2, [1, 500, 4, 0, 0])
+    let cases: List[
+        (u64, u64, u64, List[u64]),
+    ] = [
+        (99u64, 0u64, 1u64, [1u64, 3]),
+        (100u64, 0u64, 10u64, [0u64, 3, 5, 3]),
+        (150u64, 1u64, 100u64, [1u64, 5]),
+        (199u64, 0u64, 1000u64, [0u64, 3, 9]),
+        (200u64, 0u64, 10000u64, [1u64, 9]),
+    ]
+    for (at, worker, period, stack) in cases {
+        let copied = 32 * list.len(stack)
+        list.push(
+            mut t.samples,
+            SynSample(
+                ts: SYN_START + at,
+                worker: worker,
+                event: 0,
+                period: period,
+                stack: clone(stack),
+                leaf: 7,
+                copied: copied,
+                chained: false,
+                task: None,
+            ),
+        )
+    }
+    let want: List[
+        String,
+    ] = [
+        "cpu-clock inclusive enter_task 1010",
+        "cpu-clock inclusive host_main 10101",
+        "cpu-clock inclusive lib_3 1011",
+        "cpu-clock inclusive lib_5 110",
+        "cpu-clock inclusive lib_9 11000",
+        "cpu-clock leaf lib_3 2",
+        "cpu-clock leaf lib_5 1",
+        "cpu-clock leaf lib_9 2",
+        "cpu-clock outside tasks 10101",
+        "cpu-clock pprof enter_task;lib_3;lib_5;lib_3 10",
+        "cpu-clock pprof enter_task;lib_3;lib_9 1000",
+        "cpu-clock pprof host_main;lib_3 1",
+        "cpu-clock pprof host_main;lib_5 100",
+        "cpu-clock pprof host_main;lib_9 10000",
+        "cpu-clock samples 5",
+        "cpu-clock seen enter_task 2",
+        "cpu-clock seen host_main 3",
+        "cpu-clock seen lib_3 3",
+        "cpu-clock seen lib_5 2",
+        "cpu-clock seen lib_9 2",
+        "cpu-clock self lib_3 11",
+        "cpu-clock self lib_5 100",
+        "cpu-clock self lib_9 11000",
+        "cpu-clock task 500 1010",
+        "cpu-clock total 11111",
+        "cpu-clock user 11111",
+        "folded enter_task;lib_3;lib_5;lib_3 10",
+        "folded enter_task;lib_3;lib_9 1000",
+        "folded host_main;lib_3 1",
+        "folded host_main;lib_5 100",
+        "folded host_main;lib_9 10000",
+    ]
+    for form in ["run", "attach", "runtime", "rolling"] {
+        let shape = Shape(form: clone(form), segments: 1, grouped: false, padding: 0)
+        let p = result.unwrap(captured(tasks, t, shape))
+        assert_same_lines(form, want, cpu_reported(p, t.events))
+    }
+}
+
+@test
+fn cpu_figures_match_generated_traces_in_every_form(tasks: Tasks) waits {
+    for seed in 1u64 .. 41 {
+        let t = random_syn(seed, 4 + seed, ["cpu-clock"])
+        for form in ["run", "attach", "runtime", "rolling"] {
+            for (segments, grouped) in [(1u64, false), (3u64, true)] {
+                let shape = Shape(form: clone(form), segments, grouped, padding: 0)
+                check_cpu(tasks, t, shape)
+            }
+        }
+        let two = random_syn(1000 + seed, 4 + seed, ["cycles", "instructions"])
+        let shape = Shape(form: "run", segments: 1, grouped: false, padding: 0)
+        check_cpu(tasks, two, shape)
+    }
+}
+
+@test
+fn a_sample_stream_longer_than_one_read_keeps_every_sample(tasks: Tasks) waits {
+    let t = random_syn(77, 140, ["cpu-clock"])
+    assert(list.len(t.samples) * 60000 > 8388608)
+    let shape = Shape(form: "run", segments: 1, grouped: false, padding: 60000)
+    check_cpu(tasks, t, shape)
+}
+
+@test
+fn a_damaged_record_length_in_a_long_stream_is_refused(tasks: Tasks) waits {
+    let t = random_syn(77, 140, ["cpu-clock"])
+    for form in ["run", "attach"] {
+        let shape = Shape(form: clone(form), segments: 1, grouped: false, padding: 60000)
+        let mut files = syn_files(t, shape)
+        for i in 8u64 .. 12 {
+            files[3].1[i] = 255
+        }
+        assert(result.is_err(imported(tasks, take files, form)))
+    }
+}

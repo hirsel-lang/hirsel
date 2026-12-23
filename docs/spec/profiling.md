@@ -185,7 +185,9 @@ Linux enables the events at exec.
 
 ### Sampling and unwinding
 
-Sampling uses `CLOCK_MONOTONIC`, per-CPU mmap rings and a timestamp merge across CPUs. The
+Sampling uses `CLOCK_MONOTONIC`, per-CPU mmap rings and a timestamp merge across CPUs. An
+attached program has a ring per thread instead, and its records are imported in time order, so
+a library one thread loads names the later samples of every thread. The
 capture records kernel-reported losses. The observer binds [CPU frequency](../operator-settings.md#host-prof-cpu-hz) and [Linux stack bytes](../operator-settings.md#host-prof-stack-bytes) at capture start. Linux
 refuses a rate above `/proc/sys/kernel/perf_event_max_sample_rate` before it builds
 or starts the program, naming the setting and the ceiling.

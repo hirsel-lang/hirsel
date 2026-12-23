@@ -372,11 +372,23 @@ fn load_aux_image(d: Dir, spec: CaptureAux, arch: object.Arch) -> Option[image.I
 
 // --- Perf record stream ---
 
-type PerfChunks {
+// Where one record is, and when it was taken.
+type PerfFrame {
+    time: u64,
+    is_sample: bool,
+    at: u64,
+    len: u64,
+}
+
+// The stream as it is read. A launch is written in time order. An attached program has a
+// buffer for each thread, written out one after another, so `sorted` first finds every record
+// and then takes them by time.
+type PerfReader {
     base: u64,
-    cap: u64,
     started: bool,
     eof: bool,
+    sorted: Option[List[PerfFrame]],
+    next: u64,
 }
 
 fn decode_perf_frame(
@@ -428,65 +440,126 @@ fn decode_perf_frame(
     Ok(record.Record(time: time, pid: pid, tid: tid, kind: take kind))
 }
 
-// The next whole records of an HPERF001 stream, read a chunk at a time so a
-// long capture's stacks never sit in memory at once. None at the end.
-fn next_perf_chunk(
+// The next whole frames of an HPERF001 stream, as places in `buf`. It is read a chunk at a
+// time so a long capture is never held in memory at once.
+fn next_perf_frames(
     mut f: HostFile,
-    mut st: PerfChunks,
+    mut st: PerfReader,
+    mut buf: Bytes,
+) -> Result[List[(u64, u64)], String] waits {
+    list.clear(mut buf)
+    let mut eof = false
+    while list.len(buf) < list.capacity(buf) {
+        let at = st.base + list.len(buf)
+        let n = std.file.read_at(mut f, at, mut buf) ?=> |_| "could not read perf record stream"
+        if n == 0 {
+            eof = true
+            break
+        }
+    }
+    let len = list.len(buf)
+    let mut pos = 0u64
+    if !st.started {
+        if len < 8 || !std.list.starts_with(buf, b"HPERF001") {
+            return Error("unsupported perf record stream header, expected HPERF001")
+        }
+        pos = 8
+    }
+    let first = pos
+    let mut out: List[(u64, u64)] = list.new()
+    while let Some(flen) = object.word_at(buf, pos, U32Le) {
+        if pos + 4 + flen > len {
+            break
+        }
+        list.push(mut out, (pos + 4, pos + 4 + flen))
+        pos += 4 + flen
+    }
+    if eof {
+        if pos != len {
+            return Error("truncated perf record stream")
+        }
+        st.eof = true
+    } else if pos == first {
+        // The kernel's record sizes are 16 bits, far below one chunk.
+        return Error("oversized record in perf record stream")
+    }
+    st.base += pos
+    st.started = true
+    Ok(take out)
+}
+
+fn perf_frames_by_time(mut f: HostFile) -> Result[List[PerfFrame], String] waits {
+    let mut st = new_perf_reader()
+    let mut buf: Bytes = list.with_capacity(PERF_CHUNK_BYTES)
+    let mut out: List[PerfFrame] = list.new()
+    while !st.eof {
+        let base = st.base
+        for (lo, hi) in next_perf_frames(mut f, mut st, mut buf)? {
+            if hi - lo < 17 {
+                return Error("truncated capture data")
+            }
+            let Some(time) = object.word_at(buf, lo, U64Le) else {
+                return Error("truncated capture data")
+            }
+            list.push(
+                mut out,
+                PerfFrame(time: time, is_sample: buf[lo + 16] == 0, at: base + lo, len: hi - lo),
+            )
+        }
+    }
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: PerfFrame, b: PerfFrame) -> Order {
+            std.order.then(
+                order.compare(a.time, b.time),
+                std.order.then(order.compare(a.is_sample, b.is_sample), order.compare(a.at, b.at)),
+            )
+        },
+    )
+    Ok(take out)
+}
+
+fn new_perf_reader() -> PerfReader {
+    PerfReader(base: 0, started: false, eof: false, sorted: None, next: 0)
+}
+
+// The next records to import, or None after the last.
+fn next_perf_records(
+    mut f: HostFile,
+    mut st: PerfReader,
     events: List[CaptureEvent],
     arch: object.Arch,
 ) -> Result[Option[List[record.Record]], String] waits {
+    let mut out: List[record.Record] = list.new()
+    if let Some(frames) = st.sorted {
+        let mut bytes_read = 0u64
+        while st.next < list.len(frames) && bytes_read < PERF_CHUNK_BYTES {
+            let place = view frames[st.next]
+            let mut frame: Bytes = list.with_capacity(place.len)
+            while list.len(frame) < place.len {
+                let n = std.file.read_at(mut f, place.at + list.len(frame), mut frame)
+                    ?=> |_| "could not read perf record stream"
+                if n == 0 {
+                    return Error("truncated perf record stream")
+                }
+            }
+            list.push(mut out, decode_perf_frame(list.slice(frame, 0, place.len), events, arch)?)
+            bytes_read += place.len
+            st.next += 1
+        }
+        if list.len(out) == 0 {
+            return Ok(None)
+        }
+        return Ok(Some(take out))
+    }
     if st.eof {
         return Ok(None)
     }
-    loop {
-        let mut buf: Bytes = list.with_capacity(st.cap)
-        let mut eof = false
-        while list.len(buf) < list.capacity(buf) {
-            let n = std.file.read_at(mut f, st.base + list.len(buf), mut buf)
-                ?=> |_| "could not read perf record stream"
-            if n == 0 {
-                eof = true
-                break
-            }
-        }
-        let len = list.len(buf)
-        let mut pos = 0u64
-        if !st.started {
-            if len < 8 || !std.list.starts_with(buf, b"HPERF001") {
-                return Error("unsupported perf record stream header, expected HPERF001")
-            }
-            pos = 8
-        }
-        let first = pos
-        let mut need = 0u64
-        let mut out: List[record.Record] = list.new()
-        while pos + 4 <= len {
-            let Some(flen) = object.word_at(buf, pos, U32Le) else {
-                break
-            }
-            let end = pos + 4 + flen
-            if end > len {
-                need = 4 + flen
-                break
-            }
-            list.push(mut out, decode_perf_frame(list.slice(buf, pos + 4, end), events, arch)?)
-            pos = end
-        }
-        if eof {
-            if pos != len {
-                return Error("truncated perf record stream")
-            }
-            st.eof = true
-        } else if pos == first {
-            // One frame larger than the chunk: read again with room for it.
-            st.cap = std.order.max(st.cap * 2, need + 8)
-            continue
-        }
-        st.base += pos
-        st.started = true
-        return Ok(Some(take out))
+    let mut buf: Bytes = list.with_capacity(PERF_CHUNK_BYTES)
+    for (lo, hi) in next_perf_frames(mut f, mut st, mut buf)? {
+        list.push(mut out, decode_perf_frame(list.slice(buf, lo, hi), events, arch)?)
     }
+    Ok(Some(take out))
 }
 
 // --- Capture import (Import::record) ---
@@ -1779,8 +1852,11 @@ fn assemble_capture(
     if string.byte_len(bundle.perf_file) > 0 {
         let mut f = std.file.open(d, bundle.perf_file, Read)
             ?=> |_| "could not open perf record stream"
-        let mut st = PerfChunks(base: 0, cap: PERF_CHUNK_BYTES, started: false, eof: false)
-        while let Some(records) = next_perf_chunk(mut f, mut st, bundle.events, arch)? {
+        let mut st = new_perf_reader()
+        if bundle.mode == "attach" {
+            st.sorted = Some(perf_frames_by_time(mut f)?)
+        }
+        while let Some(records) = next_perf_records(mut f, mut st, bundle.events, arch)? {
             for i in 0u64 .. list.len(records) {
                 let rec = view records[i]
                 if rec.time > bundle.end_ns {
