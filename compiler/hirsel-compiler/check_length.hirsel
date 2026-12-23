@@ -13,7 +13,7 @@ fn inline_type(
     inferred: Option[u64],
 ) -> Result[u32, Refusal] {
     let (item, length) = args
-    let e = element_type(m, mut c, unit, n, item)?
+    let e = element_type(m, mut c, unit, item)?
     stored_element(m, mut c, n, e)?
     let count = match inferred {
         Some(k) => k,
@@ -22,32 +22,59 @@ fn inline_type(
     Ok(intern(mut c, types.InlineOf(element: e, count: count)))
 }
 
-// The element type `item` of the collection named at token `n`. OWN-19: a resolved type erases
+// The element type `item` of a collection. OWN-19: a resolved type erases
 // View, so a borrowed element is read from its spelling.
-fn element_type(m: source.syntax.Module, mut c: Ctx, unit: u32, n: u32, item: source.syntax.TypeId) -> Result[u32, Refusal] {
+fn element_type(m: source.syntax.Module, mut c: Ctx, unit: u32, item: source.syntax.TypeId) -> Result[u32, Refusal] {
     if !mentions_view(m, item) {
         let e = resolve_type(m, mut c, unit, item)?
         if !is_view_option(c, e) { return Ok(e) }
     }
-    Error(refuse(m, n, "a scoped value is not a collection element"))
+    let mut r = refuse_rule(m, type_token(m, item), "OWN-19", "a scoped value is not a collection element")
+    if let Named(name: v, args: a) = source.syntax.type_expr_of(m, item) && borrowed_view(m, v, a) {
+        let viewed = resolve_type(m, mut c, unit, m.type_args[low(a)])?
+        compare_constraint(m, c, mut r, viewed, NOT_SCOPED)
+        let declared = replace(mut r.detail.rows[0].finding.declared, None)
+        if let Some(take name) = declared {
+            r.detail.rows[0].finding.declared = Some(ir.cat3("View[", name, "]"))
+        }
+    }
+    Error(take r)
 }
+
+const NOT_SCOPED: String = "not scoped"
 
 // Check element `e` of the `Inline` or `Columns` named at token `n`, once every declaration
 // it can reach is resolved.
 fn stored_element(m: source.syntax.Module, mut c: Ctx, n: u32, e: u32) -> Result[(), Refusal] {
     if c.declaring {
-        ir.push(mut c.inline_at, (n, e))
+        ir.push(mut c.inline_at, (n, e, c.generic.current))
         return Ok(())
     }
-    declared_element(m, c, n, e)
+    declared_element(m, c, n, e, c.generic.current)
 }
 
-fn declared_element(m: source.syntax.Module, c: Ctx, n: u32, e: u32) -> Result[(), Refusal] {
+// `item` is the generic instance whose declaration names the element, or NONE.
+fn declared_element(m: source.syntax.Module, c: Ctx, n: u32, e: u32, item: u32) -> Result[(), Refusal] {
     if !spelled(m, n, "Columns") { return inline_element(m, c, n, e) }
     if finalizes(m, c, e) {
-        return Error(refuse_rule(m, n, "FAIL-8", ir.cat3("a `Columns` row cannot run cleanup, and `", types.type_text(m, c.tys, e), "` holds a value whose type declares a finalizer; use `List`")))
+        return Error(refuse_rule(m, finalizer_source(m, c, n, item), "FAIL-8", ir.cat3("a `Columns` row cannot run cleanup, and `", types.type_text(m, c.tys, e), "` holds a value whose type declares a finalizer; use `List`")))
     }
     Ok(())
+}
+
+// The use that supplied a finalizer to instance `item` through its type arguments, or `n`.
+fn finalizer_source(m: source.syntax.Module, c: Ctx, n: u32, item: u32) -> u32 {
+    let mut at = n
+    let mut row = item
+    while row != NONE {
+        let x = c.generic.instances.rows[int.widen(row)]
+        let mut supplied = false
+        for t in args_of(c, x) { supplied = supplied || finalizes(m, c, t) }
+        if !supplied { break }
+        at = x.at
+        row = x.parent
+    }
+    at
 }
 
 // Whether type `t`, or a type it stores at any depth, declares a finalizer.
@@ -303,6 +330,42 @@ fn expansion_of(row: types.TypeRow, costs: List[Expansion]) -> Expansion {
     Expansion(nodes: if nodes > TYPE_NODES { TYPE_NODES + 1 } else { nodes }, depth: depth)
 }
 
+// The refusal of a type over the layout limit: OWN-2 when `count` elements of type `e` have a
+// logical size beyond u64, and a resource limit otherwise.
+fn layout_limit(m: source.syntax.Module, c: Ctx, at: u32, e: u32, count: u64) -> Refusal {
+    if let Some(size) = types.logical_size(m, c.tys, c.field_ty, e) && int.checked_mul(size, count) == None {
+        return refuse_rule(m, at, "OWN-2", LOGICAL_LIMIT)
+    }
+    resource_limit(m, at, ir.numbered("type layout exceeds ", LAYOUT_BYTES, " bytes"))
+}
+
+// Lay out record `i`. OWN-2: when it exceeds the layout limit because its logical size exceeds
+// u64, the field that takes it there is refused.
+fn record_layout(m: source.syntax.Module, c: Ctx, t: u32, i: u64, mut layouts: Map[u32, u64]) -> Result[(), Refusal] {
+    let Error(take r) = layout_words(m, c, t, m.records[i].name, 0, mut layouts) else { return Ok(()) }
+    let fs = m.records[i].fields
+    let mut size = Some(0u64)
+    for k in low(fs) .. high(fs) {
+        let (e, count) = match c.tys[int.widen(c.field_ty[k])] {
+            types.InlineOf(element: e, count: n) => (e, n),
+            _ => (c.field_ty[k], 1u64),
+        }
+        // A part that has no layout may contain itself, so its size is not read.
+        let mut parts: Map[u32, u64] = map.new()
+        let Ok(_) = layout_words(m, c, e, m.fields[k].name, 0, mut parts) else { break }
+        let Some(each) = types.logical_size(m, c.tys, c.field_ty, e) else { break }
+        size = add_logical(size, each, count)
+        if size == None { return Error(refuse_rule(m, m.fields[k].name, "OWN-2", LOGICAL_LIMIT)) }
+    }
+    Error(take r)
+}
+
+fn add_logical(size: Option[u64], each: u64, count: u64) -> Option[u64] {
+    int.checked_add(size?, int.checked_mul(each, count)?)
+}
+
+const LOGICAL_LIMIT: String = "the type's logical size exceeds 2^64 - 1 bytes"
+
 // Validate the by-value graph before any unbounded word count or field
 // walk. Indirect storage ends a path. Repeated fields add their full layout
 // but share its computation. The visiting mark distinguishes a cycle from
@@ -324,7 +387,9 @@ fn layout_words(
             let item = layout_words(m, c, e, at, depth + 1, mut layouts)?
             if e == types.U8 {
                 if n > LAYOUT_BYTES { limit + 1 } else { (n + 7) / 8 }
-            } else if item > 0 && n > limit / item { limit + 1 } else { item * n }
+            } else if item > 0 && n > limit / item {
+                return Error(layout_limit(m, c, at, e, n))
+            } else { item * n }
         }
         types.RecordOf(_) | types.TupleOf(..) | types.SumOf(_) | types.OptionOf(_)
             | types.OptionViewOf(..) | types.ResultOf(..) => {
@@ -368,7 +433,7 @@ fn check_expr_layout(m: source.syntax.Module, c: Ctx, t: u32, at: u32) -> Result
             if int.widen(e) < types.FIRST_COMPOSITE {
                 let item = types.words(m, c.tys, c.field_ty, e)
                 if item > 0 && n > limit / item {
-                    return Error(resource_limit(m, at, ir.numbered("type layout exceeds ", LAYOUT_BYTES, " bytes")))
+                    return Error(layout_limit(m, c, at, e, n))
                 }
                 return Ok(())
             }
