@@ -295,6 +295,9 @@ The results, decided in this order:
 - The work charge, below. When the current bound has too few steps it raises `OutOfTime` at
   the call, having admitted and computed nothing.
 - `Capacity(c)` when the limit refuses the working memory, below, with nothing computed.
+- On Wasm32, `Capacity(c)` when the module's own memory cannot hold the working memory,
+  with the working memory in bytes as `requested` and zero as `available`. Nothing is
+  computed or appended, and the module stays usable.
 - A pooled native Unit needs stackful parking and a bounded host helper before it can
   publish the hash. If it cannot park, it stops with `StackfulUnits`. If no helper can
   service the call, it stops with `HostThreads`. Both stops refund the working memory and
@@ -322,11 +325,10 @@ until a started helper is finished and only appends a tag on a live completion.
 pure computation: it passes no replay point and replay computes it again. The tag is the same
 on every CPU (SEM-8). Argon2id's first half pass addresses memory independently of the
 password, and the rest addresses it by the data, as RFC 9106 §3.4 designs; no further
-constant-time property is required or claimed. The freestanding Wasm32 compute runtime has
-no Argon2id operation, so a Wasm32 build refuses code that reaches `argon2.id`. The native
-pooled and opaque-secret paths and the hosted evaluator use RustCrypto `argon2` 0.6.0 with
-`Algorithm::Argon2id`, `Version::V0x13` and `Argon2::new_with_secret` for a nonempty `key`,
-computing with `hash_password_into_with_memory` over the admitted blocks.
+constant-time property is required or claimed. Wasm32 computes the tag in Hirsel over an
+erased private buffer, into a window of `out` it reserves once every refusal has been
+decided. The native pooled and opaque-secret paths share the native runtime's own kernel,
+and the hosted evaluator runs a copy of core's kernel. Each works over the admitted blocks.
 
 **Std.** `std.argon2` is library code over the kernel. Its `PhcError` has two cases,
 `Malformed` and `Argon2(Argon2Error)`.
@@ -353,6 +355,13 @@ tag shorter than 4 bytes. A well-formed string whose parameters the kernel refus
 `Argon2(Params)`. The salt is the caller's, drawn with `host.random`; `std.argon2` takes no
 capability. `recommended` returns RFC 9106 §4's second recommendation, `m = 65536`, `t = 3`,
 `p = 4`, which costs `196,609` steps and 64 MiB.
+
+**Module memory.** A Wasm32 module takes the working memory from the pages its package
+declares in [`compute.memory_pages`](hdata.md#compute), and that memory never grows. The
+pages must hold the working memory and the module's own stack, cleanup reserve, wire buffer,
+static data and live values. The default 8 MiB is therefore too small for `recommended`. As
+an example, 1,100 pages for `recommended`, or 336 for `m = 19456`, leave some room in a small
+module that keeps the other `compute` defaults. A larger module needs more.
 
 A password sealed as a `Secret[Bytes]` derives a key with `secret.derive_argon2id`
 ([TLS-5](tls.md#tls-5-secrets)). It uses the same Argon2id parameters, block steps

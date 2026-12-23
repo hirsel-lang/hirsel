@@ -464,7 +464,10 @@ functions.
   complete callee frame. Every other activation runs in the engine reserve, whose
   sufficiency is proven for the module when it is built. The
   dispatcher runs its cleanup before it resumes the caller. A physical heap
-  exhaustion after logical admission stops the instance with `HostMemory`.
+  exhaustion after logical admission stops the instance with `HostMemory`, except for the
+  working memory of `argon2.id`, which the call refuses with `Capacity`
+  ([core crypto](core-crypto.md#argon2id)). The module's declared memory is a limit there. A host that
+  runs out of memory is not a limit and is always the run stop `HostMemory` (FAIL-15).
   A logical byte refusal reports the request and the available credit to the guest.
 - **Who catches it.** It is an ordinary failure. FAIL-8's cleanup runs on every exit edge
   it takes. `isolate` catches it like any other cause (FAIL-16). A bound scope does not
