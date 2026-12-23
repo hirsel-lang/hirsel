@@ -3,8 +3,19 @@
 
 pub type Unit: key = Bytes | Count | Nanos
 
-/// What one compiler's side of a row holds. A measured zero is `Measured(0)`.
-pub type Value: key = Measured(u64) | Missing(String) | Refused(String)
+/// What one compiler's side of a row holds. A measured zero is `Measured(0)`. Refused: that side
+/// failed. Incomparable: it ran, but not the same work with the same answer.
+pub type Value: key = Measured(u64) | Missing(String) | Refused(String) | Incomparable(String)
+
+/// How far a figure moved, in millionths of what it was: the middle, and the least and the most it
+/// can have been. More is worse. `noise` is the most the parent's second copy can have moved from
+/// the parent, or None where that was not asked.
+pub type Moved: key {
+    low: i64,
+    delta: i64,
+    high: i64,
+    noise: Option[u64]
+}
 
 /// Noisy is neither a pass nor a loss. Unknown has a value missing on either side.
 pub type Verdict: key = Better | Worse | Same | Noisy | Unknown
@@ -18,7 +29,9 @@ pub type Row: key {
     before: Value,
     after: Value,
     verdict: Verdict,
-    why: String
+    why: String,
+    /// None where either side has no value.
+    moved: Option[Moved]
 }
 
 /// The rows a timed window gives.
@@ -58,6 +71,40 @@ pub fn exact(before: u64, after: u64) -> Verdict {
     }
 }
 
+fn millionths(x: f64) -> i64 {
+    let n: Result[i64, FloatError] = float.to_int(float.round(x * 1000000.0))
+    option.unwrap_or(result.ok(n), 0i64)
+}
+
+/// How far `after` lies above `before`. Something out of nothing counts as the whole of it.
+fn ppm(before: u64, after: u64) -> i64 {
+    if before == 0u64 {
+        return if after == 0u64 {
+            0i64
+        } else {
+            1000000i64
+        }
+    }
+    let (a, b): (f64, f64) = (float.from_int(before), float.from_int(after))
+    millionths(b / a - 1.0)
+}
+
+/// What two exact figures moved.
+fn step_of(before: u64, after: u64) -> Option[Moved] {
+    let n = ppm(before, after)
+    Some(Moved(low: n, delta: n, high: n, noise: None))
+}
+
+fn reach(n: i64) -> u64 {
+    int.truncate(
+        if n < 0i64 {
+            -n
+        } else {
+            n
+        },
+    )
+}
+
 fn middle(xs: List[u64]) -> u64 {
     let mut s = clone(xs)
     list.sort_ordered(mut s)
@@ -71,7 +118,7 @@ fn distance(a: u64, b: u64) -> u64 {
 /// Compares figures the parent itself does not repeat. What the parent's own runs lie apart
 /// bounds the least change that counts, and up to twice that a change is noise. Runs further
 /// apart than `APART_PPM` never show that nothing changed.
-pub fn repeated(parent: List[u64], change: List[u64]) -> (u64, u64, Verdict) {
+pub fn repeated(parent: List[u64], change: List[u64]) -> (u64, u64, Verdict, Moved) {
     let (before, after) = (middle(parent), middle(change))
     let mut low = before
     let mut high = before
@@ -80,17 +127,29 @@ pub fn repeated(parent: List[u64], change: List[u64]) -> (u64, u64, Verdict) {
         high = order.max(high, x)
     }
     let apart = order.max(high - low, share(before, COUNTED_PPM))
-    let moved = distance(before, after)
-    let verdict = if moved <= apart && apart <= share(before, APART_PPM) {
+    let far = distance(before, after)
+    let verdict = if far <= apart && apart <= share(before, APART_PPM) {
         Same
-    } else if moved <= 2u64 * apart {
+    } else if far <= 2u64 * apart {
         Noisy
     } else if after > before {
         Worse
     } else {
         Better
     }
-    (before, after, verdict)
+    let mut least = after
+    let mut most = after
+    for x in change {
+        least = order.min(least, x)
+        most = order.max(most, x)
+    }
+    let moved = Moved(
+        low: ppm(high, least),
+        delta: ppm(before, after),
+        high: ppm(low, most),
+        noise: None,
+    )
+    (before, after, verdict, moved)
 }
 
 /// The memory a program reported of itself over one run.
@@ -279,6 +338,7 @@ fn work_row(name: String, work: List[(String, u64, u64)]) -> Row {
         after: Missing(string.from("the compiler did not count its work")),
         verdict: Unknown,
         why: string.new(),
+        moved: None,
     )
     let mut most = 0u64
     for (what, a, b) in work {
@@ -304,12 +364,17 @@ fn work_row(name: String, work: List[(String, u64, u64)]) -> Row {
             out.after = Measured(b)
             out.verdict = v
             out.why = "\(what) \(a) -> \(b)"
+            out.moved = step_of(from, to)
         }
     }
     out
 }
 
 fn row(name: String, what: String, unit: Unit, a: Value, b: Value, v: Verdict, why: String) -> Row {
+    let moved = match (a, b) {
+        (Measured(x), Measured(y)) => step_of(x, y),
+        _ => None,
+    }
     Row(
         case: clone(name),
         what: string.from(what),
@@ -318,6 +383,7 @@ fn row(name: String, what: String, unit: Unit, a: Value, b: Value, v: Verdict, w
         after: clone(b),
         verdict: v,
         why: clone(why),
+        moved: take moved,
     )
 }
 
@@ -414,7 +480,7 @@ fn untimed_rows(
         (String, Unit, fn(bracket.Run) -> u64),
     ] = [("instructions", Count, instructions_of), ("process memory at most", Bytes, process_of)]
     for (what, unit, read) in readers {
-        let (a, b, verdict) = repeated(each(parent, read), each(change, read))
+        let (a, b, verdict, moved) = repeated(each(parent, read), each(change, read))
         let why = match verdict {
             Worse if c.report
                 && unit == Bytes => string.from("the compiler reports no memory by phase"),
@@ -422,7 +488,9 @@ fn untimed_rows(
             Noisy => string.from("the parent's own runs lie too far apart to tell"),
             _ => string.new(),
         }
-        list.push(mut out, row(c.name, what, unit, Measured(a), Measured(b), verdict, why))
+        let mut r = row(c.name, what, unit, Measured(a), Measured(b), verdict, why)
+        r.moved = Some(moved)
+        list.push(mut out, take r)
     }
     out
 }
@@ -480,18 +548,32 @@ fn timed_row(c: bracket.Case, w: bracket.Window, ci: u64, variant: u64, e: brack
             Measured(middle(each(runs, read)))
         }
     }
-    row(c.name, what, unit, side(parent), side(change), verdict, why)
+    let mut out = row(c.name, what, unit, side(parent), side(change), verdict, why)
+    if out.moved != None {
+        out
+            .moved = Some(Moved(
+            low: millionths(float.expm1(r.low)),
+            delta: millionths(float.expm1(r.delta)),
+            high: millionths(float.expm1(r.high)),
+            noise: None,
+        ))
+    }
+    out
 }
 
 fn value_of_refusal(r: bracket.Refusal) -> Value {
     match r {
         Missing(why) => Missing(clone(why)),
-        Refused(why) | TimedOut(why) | Broken(why) => Refused(clone(why)),
+        Refused(why) | TimedOut(why) => Refused(clone(why)),
+        Broken(why) => Incomparable(clone(why)),
     }
 }
 
 fn absent(c: bracket.Case, r: bracket.Refusal, quit: Option[u64]) -> Row {
-    let v = value_of_refusal(r)
+    let v = match (quit, r) {
+        (Some(_), Broken(why)) => Refused(clone(why)),
+        _ => value_of_refusal(r),
+    }
     let other = Missing(string.from("the other side failed"))
     let (before, after) = match quit {
         Some(0) => (v, other),
@@ -513,6 +595,9 @@ pub fn rows(
     let mut out: List[Row] = list.new()
     for ci in 0u64 .. list.len(p.cases) {
         let c = view p.cases[ci]
+        if c.exe == bracket.HOST_GIT {
+            continue
+        }
         match results[ci] {
             Error(r) => list.push(mut out, absent(c, r, w.quit[ci])),
             Ok(s) => {
@@ -528,6 +613,118 @@ pub fn rows(
         }
     }
     out
+}
+
+/// The change's rows, each held against what the parent's second copy did in the same window. A
+/// difference the same build also shows is noise, whatever the parent's own runs said of it.
+pub fn against(rows: List[Row], again: List[Row]) -> List[Row] {
+    let mut out: List[Row] = list.new()
+    for r in rows {
+        let mut x = clone(r)
+        let Some(moved) = r.moved else {
+            list.push(mut out, take x)
+            continue
+        }
+        let mut twin: Option[Row] = None
+        for t in again {
+            if t.case == r.case && t.what == r.what {
+                twin = Some(clone(t))
+            }
+        }
+        match twin {
+            Some(t) if t.moved != None => {
+                let own = option.unwrap(clone(t.moved))
+                let noise = order.max(reach(own.low), reach(own.high))
+                x
+                    .moved = Some(Moved(
+                    low: moved.low,
+                    delta: moved.delta,
+                    high: moved.high,
+                    noise: Some(noise),
+                ))
+                let hidden = match (r.verdict, t.verdict) {
+                    (Better, _) | (Worse, _) => reach(moved.delta) <= noise,
+                    (Same, Better) | (Same, Worse) => true,
+                    _ => false,
+                }
+                if hidden {
+                    x.verdict = Noisy
+                    x
+                        .why = "a second copy of the parent moved by \(share_text(own.delta)), up to \(share_text(int.truncate(noise)))"
+                }
+            },
+            _ => {
+                x.verdict = Unknown
+                x.why = "a second copy of the parent gave no figure to hold it against"
+            },
+        }
+        list.push(mut out, take x)
+    }
+    out
+}
+
+/// Millionths as a percentage.
+fn share_text(n: i64) -> String {
+    let x: f64 = float.from_int(n)
+    bracket.percent(float.ln(1.0 + x / 1000000.0))
+}
+
+/// Each program the parent wrote otherwise the second time, from the same sources.
+pub fn unrepeated(p: bracket.Plan, w: bracket.Window) -> List[String] {
+    let mut out: List[String] = list.new()
+    for again in 1u64 .. list.len(p.arms) {
+        if p.arms[again].name != AGAIN {
+            continue
+        }
+        for ci in 0u64 .. list.len(p.cases) {
+            if let (
+                Some((a, _)),
+                Some((b, _)),
+            ) = (bracket.product_of(w, ci, 0u64), bracket.product_of(w, ci, again)) {
+                if a != b {
+                    list.push(
+                        mut out, "\(p.cases[ci].name): one compiler wrote two programs from the same source",
+                    )
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a program that runs for long gains for good on each side, in bytes per 1,000 of `bound`'s
+/// units, from the memory points of case `ci`.
+pub fn gained_row(
+    p: bracket.Plan,
+    w: bracket.Window,
+    ci: u64,
+    variant: u64,
+    bound: longlived.Bound,
+) -> Row {
+    let mut sides: List[Value] = list.new()
+    let mut why = string.new()
+    for arm in [0u64, variant] {
+        let runs = runs_of(w, ci, arm, false)
+        list.push(
+            mut sides,
+            match list.first(runs) {
+                Some(r) => match longlived.judge(bound, r.memory) {
+                    Bounded(_) => Measured(0),
+                    Growing(l) => {
+                        why = "\(l.measure) bytes grew by \(l.bytes) in \(l.span)"
+                        Measured(l.bytes * 1000u64 / order.max(l.span, 1u64))
+                    },
+                    Inconclusive(x) => Missing(clone(x)),
+                },
+                None => Missing(string.from("the memory run is missing")),
+            },
+        )
+    }
+    let verdict = match (sides[0], sides[1]) {
+        (Measured(x), Measured(y)) => exact(x, y),
+        _ => Unknown,
+    }
+    row(p.cases[ci].name, "memory gained per 1,000 cycles", Bytes, sides[0], sides[1], verdict, why)
 }
 
 /// What a comparison shows as a whole. Only `Clean` qualifies a commit.
@@ -586,6 +783,7 @@ fn shown(unit: Unit, v: Value) -> String {
         Measured(n) => amount(unit, n),
         Missing(why) => "missing (\(why))",
         Refused(why) => "refused (\(why))",
+        Incomparable(why) => "incomparable (\(why))",
     }
 }
 
@@ -687,7 +885,7 @@ pub fn refusal_text(r: bracket.Refusal) -> String {
         Refused(why) => "refused: \(why)",
         TimedOut(why) => "timed out: \(why)",
         Missing(why) => "missing: \(why)",
-        Broken(why) => "void: \(why)",
+        Broken(why) => "incomparable: \(why)",
     }
 }
 

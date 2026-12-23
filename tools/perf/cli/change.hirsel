@@ -19,7 +19,9 @@ fn change_windows(timed: bool) -> List[String] {
         }
     } else {
         list.push(mut out, string.from(runners.change.CONTROL))
-        list.push(mut out, string.from("counts"))
+        for a in runners.change.apps() {
+            list.push(mut out, "\(runners.change.COUNTS)\(a.name)")
+        }
     }
     out
 }
@@ -48,22 +50,21 @@ fn change_plan(
     a: runners.change.Side,
     b: runners.change.Side,
 ) -> Option[runners.bracket.Plan] {
-    if window == "counts" {
-        return Some(runners.change.counted(id, a, b))
-    }
     if window == runners.change.CONTROL {
         return Some(runners.change.controls(id, a, false))
     }
     if window == OWN {
         return Some(runners.change.own(id, b))
     }
-    let what = std.string.strip_prefix(window, "timed-")?
-    if what == runners.change.CONTROL {
+    if window == "timed-\(runners.change.CONTROL)" {
         return Some(runners.change.controls(id, a, true))
     }
     for app in runners.change.apps() {
-        if app.name == what {
+        if window == "timed-\(app.name)" {
             return Some(runners.change.timed(id, a, b, app))
+        }
+        if window == "\(runners.change.COUNTS)\(app.name)" {
+            return Some(runners.change.counted(id, a, b, app))
         }
     }
     None
@@ -153,7 +154,11 @@ fn newest_window(
 type Shown {
     found: runners.change.Found,
     pending: List[runners.change.Row],
-    windows: List[String]
+    windows: List[String],
+    /// The compilers and sources the windows used.
+    used: Map[String, String],
+    /// How many programs both compilers wrote the same.
+    alike: u64
 }
 
 /// Whether every program of a window came out of both arms the same byte for byte.
@@ -180,7 +185,13 @@ fn change_shown(env: Env, p: runners.change.Pair) -> Result[Shown, Fail] waits {
         alike: false,
         own: None,
     )
-    let mut out = Shown(found: take found, pending: list.new(), windows: list.new())
+    let mut out = Shown(
+        found: take found,
+        pending: list.new(),
+        windows: list.new(),
+        used: map.new(),
+        alike: 0,
+    )
     for timed in [false, true] {
         for window in change_windows(timed) {
             change_seen(env, p, window, timed, mut out)?
@@ -189,7 +200,72 @@ fn change_shown(env: Env, p: runners.change.Pair) -> Result[Shown, Fail] waits {
             change_seen(env, p, OWN, timed, mut out)?
         }
     }
+    out.found.alike = out.alike == list.len(runners.change.apps())
     Ok(out)
+}
+
+/// A side of a comparison as a window that ran has it.
+fn side_in(ran: runners.bracket.Plan, name: String, sha: String) -> runners.change.Side {
+    let mut landed = 0u64
+    for a in ran.arms {
+        if a.commit == sha {
+            landed = option.unwrap_or(a.landed, 0u64)
+        }
+    }
+    runners.change.Side(commit: clone(sha), landed: landed, kit: "\(name).tar.gz")
+}
+
+/// Why the window in `dir` is not the one its comparison asks for, or None.
+fn change_unlike(
+    env: Env,
+    p: runners.change.Pair,
+    window: String,
+    dir: String,
+    ran: runners.bracket.Plan,
+) -> Result[Option[String], Fail] waits {
+    let Some(
+        want,
+    ) = change_plan(
+        window,
+        ran.id,
+        side_in(ran, runners.change.PARENT, p.parent),
+        side_in(ran, runners.change.CHANGE, p.change),
+    ) else {
+        return Ok(Some("no window is named \(window)"))
+    }
+    if let Some(why) = runners.change.unlike(want, ran) {
+        return Ok(Some(why))
+    }
+    for (name, text) in runners.change.inputs() {
+        if read_text(env.data, "\(dir)/bundle/inputs/\(name)", CHANGE_STATE_MAX)?
+            != Some(clone(text)) {
+            return Ok(Some("its input \(name) is not the one the comparison reads"))
+        }
+    }
+    Ok(None)
+}
+
+/// The change's figures of a window, held against the parent's second copy.
+fn change_rows(plan: runners.bracket.Plan, c: Compared, timed: bool) -> List[runners.change.Row] {
+    let mut sides: List[List[runners.change.Row]] = list.new()
+    for variant in [1u64, 2u64] {
+        let mut rows = runners.change.rows(plan, c.window, c.results, variant, timed)
+        for ci in 0u64 .. list.len(plan.cases) {
+            if timed
+                || plan.cases[ci].name != "\(runners.change.SERVICE).run"
+                || !result.is_ok(c.results[ci]) {
+                continue
+            }
+            if let Some(kept) = suites.longlived.case("longlived/service/wire") {
+                list.push(
+                    mut rows,
+                    runners.change.gained_row(plan, c.window, ci, variant, kept.bound),
+                )
+            }
+        }
+        list.push(mut sides, take rows)
+    }
+    runners.change.against(sides[0], sides[1])
 }
 
 /// Adds what the newest window of a kind shows.
@@ -219,6 +295,20 @@ fn change_seen(
         Ok(b) => (Some(clone(b.plan)), clone(b.result)),
         Error(f) => (None, Error(Missing(fail_text(f)))),
     }
+    let mut why: Option[String] = None
+    if let Some(asked) = plan {
+        if let Ok(c) = result {
+            why = change_unlike(env, p, window, dir, asked)?
+            if why == None {
+                why = runners.change.conflict(mut out.used, c.window)
+            }
+        }
+    }
+    ran.open = why != None
+    let result = match why {
+        Some(x) => Error(Broken(clone(x))),
+        None => take result,
+    }
     match (plan, result) {
         (Some(plan), Ok(c)) if control => {
             let failed = runners.change.uncontrolled(plan, c.window, c.results, timed)
@@ -231,19 +321,23 @@ fn change_seen(
             out.found.own = Some(runners.bracket.complete(plan, c.results))
         },
         (Some(plan), Ok(c)) => {
-            for r in runners.change.rows(plan, c.window, c.results, 1, timed) {
+            for r in change_rows(plan, c, timed) {
                 ran.open = ran.open || r.verdict == Noisy
                 list.push(mut out.found.rows, clone(r))
             }
-            if !timed {
-                out.found.alike = same_programs(plan, c.window)
+            for x in runners.change.unrepeated(plan, c.window) {
+                list.push(mut out.found.unproven, "\(window): \(x)")
+            }
+            if !timed && same_programs(plan, c.window) {
+                out.alike += 1u64
             }
         },
         (_, Error(r)) => {
-            ran.open = match r {
-                Broken(_) => false,
-                _ => true,
-            }
+            ran.open = ran.open
+                || match r {
+                    Broken(_) => false,
+                    _ => true,
+                }
             if control {
                 list.push(mut out.found.unproven, "\(window): \(runners.change.refusal_text(r))")
             } else if window != OWN {

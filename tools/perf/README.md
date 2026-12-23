@@ -157,7 +157,18 @@ The newest listed commit is compared with the last qualified one, and the report
 commit that lies between. The first parent is the newest `timed` one before it. A parent that is
 taken off the list is replaced the same way.
 
-1. The windows that need no quiet host run on the build host. When both compilers wrote the same
+Each window has three sides: the parent, the change and a second copy of the parent. A difference
+that is no larger than what the second copy shows is `noisy`, never better or worse. The programs
+are a Git client, the compiler, the store, a simulated fleet, a library check, and `service`, whose
+WebSocket sessions write to one store and read it back for 4,000 cycles in one process. The host's
+own Git must agree with the tree the client writes, and `service` must report every byte it wrote.
+
+A window is read only as the one the comparison asked for. One that ran another commit, program,
+input or setting, or used another compiler than an earlier window did, is `incomparable`, and so is
+a program that printed something else. The report gives the reason, and such a window runs again.
+`missing` is a figure nobody took, and `refused` one a side failed to give.
+
+1. The windows that need no quiet host run on the build host, one program at a time. When both compilers wrote the same
    programs and no figure moved, the comparison ends there as `alike`.
 2. The timed windows follow on the timing host, one program at a time under the box lease. None
    starts that could run into the nightly flight. A window that leaves a figure noisy runs up to
