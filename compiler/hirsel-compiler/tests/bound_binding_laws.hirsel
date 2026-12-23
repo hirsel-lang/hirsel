@@ -243,6 +243,94 @@ fn bb_body(descriptor: u64) -> u64 {
     descriptor + 8 - 1
 }
 
+const BB_JUNK: u64 = 0xBAD0BAD0BAD0BAD0
+
+const BB_CONTEXT: u64 = 0xC0C0C0C0C0C0C0C0
+
+fn bb_params(bodies: List[ir.Body], f: u64) -> u64 {
+    int.widen(bodies[f].blocks[0].params.len)
+}
+
+// Runs the register moves of each target's emitted bridge on one native call and returns the
+// body's first `n` operands. An argument the shell does not pass holds junk.
+fn bb_enter(native_args: List[u64], n: u64) -> List[u64] {
+    let mut call = clone(native_args)
+    while list.len(call) < 7 {
+        list.push(mut call, BB_JUNK)
+    }
+    let code = native.task_prologue()
+    let mut regs: List[u64] = list.new()
+    list.fill(mut regs, 16, BB_JUNK)
+    let order = [7u64, 6u64, 2u64, 1u64, 8u64, 9u64]
+    for i in 0u64 .. 6 {
+        regs[order[i]] = call[i]
+    }
+    let mut sunk = 8u64
+    let mut i = 0u64
+    while i < list.len(code) {
+        let mut rex = 0u64
+        if code[i] & 0xF0 == 0x40 {
+            rex = int.widen(code[i])
+            i += 1
+        }
+        let op = code[i]
+        if op >= 0x50 && op <= 0x57 {
+            sunk += 8
+            i += 1
+            continue
+        }
+        let modrm: u64 = int.widen(code[i + 1])
+        if op == 0x83 && modrm == 0xEC {
+            sunk += int.widen::[u8, u64](code[i + 2])
+            i += 3
+            continue
+        }
+        assert(op == 0x89 || op == 0x8B)
+        let reg = (modrm >> 3) & 7 | (rex & 4) << 1
+        let rm = modrm & 7 | (rex & 1) << 3
+        if modrm >> 6 == 3 {
+            assert(op == 0x89)
+            regs[rm] = regs[reg]
+            i += 2
+            continue
+        }
+        assert(modrm >> 6 < 2 && rm == 4 && code[i + 2] == 0x24)
+        let mut disp = 0u64
+        i += 3
+        if modrm >> 6 == 1 {
+            disp = int.widen(code[i])
+            i += 1
+        }
+        if op == 0x8B {
+            assert(disp == sunk)
+            regs[reg] = call[6]
+        } else {
+            assert(disp < sunk)
+        }
+    }
+    let mut x86: List[u64] = list.new()
+    for k in 0u64 .. n {
+        list.push(mut x86, regs[order[k]])
+    }
+    let words = native.arm_task_callback()
+    let mut arm = clone(call)
+    list.fill(mut arm, 32, BB_JUNK)
+    // The first three words make the entry address and jump over the callback.
+    for k in 3u64 .. list.len(words) / 4 {
+        let w: u32 = list.word_le(words, 4 * k)
+        if w == 0x94000000 {
+            break
+        }
+        if w & 0xFFE0FFE0 == 0xAA0003E0 {
+            arm[int.widen::[u32, u64](w & 31)] = arm[int.widen::[u32, u64]((w >> 16) & 31)]
+        }
+    }
+    for k in 0u64 .. n {
+        assert(arm[k] == x86[k])
+    }
+    x86
+}
+
 fn bb_fact(
     mut vm: RnVm,
     bodies: List[ir.Body],
@@ -252,8 +340,8 @@ fn bb_fact(
     field: u64,
 ) -> Option[u64] {
     let word = rn_alloc(mut vm, 8)
-    // The bridge leaves the fourth native argument in place, so the body sees `row` twice.
-    let got = rn_body(mut vm, bodies, fact, [word, table, row, row, field, 0])
+    let args = bb_enter([BB_CONTEXT, word, table, row, field], bb_params(bodies, fact))
+    let got = rn_body(mut vm, bodies, fact, args)
     let value = rn_load(vm, word)
     rn_free(mut vm, word)
     if got != Some([0]) {
@@ -340,9 +428,16 @@ fn bb_invoke(mut vm: RnVm, bodies: List[ir.Body], op: u64, handle: u64, operand:
     } else {
         return false
     }
-    // The bridge moves Context aside and leaves the fourth native argument in place.
-    let args: List[u64] = [out, rn_load(vm, row + 8), a, a, b, c]
-    rn_body(mut vm, bodies, rn_load(vm, at), args) == Some([0])
+    let entry = rn_load(vm, at)
+    let mut passed: List[u64] = [BB_CONTEXT, out, rn_load(vm, row + 8), a]
+    if op >= 118 {
+        list.push(mut passed, b)
+    }
+    if op >= 118 && op != 123 {
+        list.push(mut passed, c)
+    }
+    let args = bb_enter(passed, bb_params(bodies, entry))
+    rn_body(mut vm, bodies, entry, args) == Some([0])
 }
 
 fn bb_bindings_io(mut vm: RnVm, bodies: List[ir.Body], input: u64, out: u64) -> Option[List[u64]] {
@@ -477,8 +572,6 @@ fn standalone_bindings_adopt_call_every_row_kind_and_release() -> Result[(), ()]
     Ok(())
 }
 
-// The shell resolves a descriptor `d` to `d + load64(d)`. The entry the code
-// computes is the callback, and the word 8 bytes before it must hold 8.
 @test
 // Runner captures its query declarations through a parameter narrower than a
 // shared argument, which has no frame home: the capture lends a copy of its words.
@@ -509,6 +602,9 @@ fn narrow_parameter_capture_lends_its_words() -> Result[(), ()] {
     Ok(())
 }
 
+// The shell resolves a descriptor `d` to `d + load64(d)`. The entry the code
+// computes is the callback, and the word 8 bytes before it must hold 8.
+@test
 fn task_entry_descriptor_word_reaches_its_callback() -> Result[(), ()] {
     let mut b = load("graph v1\nvalues 1\nb0:\n  v0 = call f1 ()\n  return v0\n")
     b.task_base = lower.task_base(0)

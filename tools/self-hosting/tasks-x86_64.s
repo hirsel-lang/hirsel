@@ -86,11 +86,16 @@
 .Ldone\@:
 .endm
 
+# A callback is entered as (Context, a, b, c, d, e, f) and its body takes (a, b, c, d, e, f).
+# The seventh argument is above the return address and the five words ENTER_TASK saves.
 .section .text.task_prologue
     ENTER_TASK
     mov rdi, rsi
     mov rsi, rdx
     mov rdx, rcx
+    mov rcx, r8
+    mov r8, r9
+    mov r9, [rsp+48]
 
 .section .text.task_epilogue
     LEAVE_TASK
