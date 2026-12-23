@@ -1,0 +1,367 @@
+/// The most a listing of an overflow's inputs may hold.
+const INPUTS_LISTED_MAX: u64 = 16777216u64
+
+const ARCHIVE_MAX: u64 = 1073741824u64
+
+/// Time a guest gets beside its parts, for transfer and set-up.
+const OVERFLOW_SPARE_S: u64 = 600u64
+
+/// The longest single wait on a guest. Boat ends a command after ten minutes.
+const OVERFLOW_WAIT_S: u64 = 540u64
+
+/// Moving work costs this much until an overflow on this installation has been measured.
+const OVERFLOW_FIRST_MS: u64 = 60000u64
+
+/// How many recent overflows set the measured cost.
+const OVERFLOW_RECENT: u64 = 9u64
+
+/// The pause between two looks at a full worker pool.
+const POOL_LOOK_MS: u64 = 500u64
+
+/// The longest a worker may take to say whether its slot is free.
+const POOL_LOOK_S: u64 = 15u64
+
+/// The tar arguments that pack the paths listed in `files` below `root`.
+pub fn overflow_pack(archive: String, root: String, files: String) -> List[String] {
+    ["-czf", clone(archive), "-C", clone(root), "--verbatim-files-from", "-T", clone(files)]
+}
+
+type Archive {
+    path: String,
+    digest: String,
+    bytes: u64,
+}
+
+type PartRun: send {
+    code: u64,
+    out: String,
+    err: String,
+    ms: u64,
+}
+
+type Outcome: send {
+    version: String,
+    sent_ms: u64,
+    work_ms: u64,
+    parts: List[PartRun],
+}
+
+fn ms_since(env: Env, from: u64) -> u64 waits {
+    (core.host.mono_ns(env.c) - from) / 1000000
+}
+
+fn archived(env: Env, path: String) -> Result[Archive, Fail] waits {
+    let data = read_bytes(env.data, path, ARCHIVE_MAX)?
+    Ok(Archive(path: clone(path), digest: std.sha256.hex(data), bytes: list.len(data)))
+}
+
+/// The packed kit whose compiler image is `image`. Only the newest kit's archive is kept.
+fn kit_archive(
+    env: Env,
+    dir: Dir,
+    id: String,
+    r: control.boat.Request,
+) -> Result[Archive, Fail] waits {
+    let name = "kit-\(r.image).tar.gz"
+    if let Error(NotFound) = std.dir.stat(dir, name) {
+        let part = "\(id).kit"
+        let _ = exec(env, TAR, ["-czf", "overflow/\(part)", "-C", clone(r.kit), "."], "", 600u64)?
+        let from = std.dir.component(string.into_bytes(take part))
+            ?=> |_| Invalid("bad archive name")
+        let to = std.dir.component(string.into_bytes(clone(name)))
+            ?=> |_| Invalid("bad archive name")
+        std.file.rename_component(dir, from, to)
+            ?=> |e| Unavailable("keep \(name): \(host.durable.io_text(e))")
+        let mut entries: List[std.dir.Entry] = []
+        std.dir.list(dir, mut entries, None) ?=> |_| Unavailable("cannot list overflow archives")
+        for en in entries {
+            if string.starts_with(en.name, "kit-") && en.name != name {
+                absent(std.file.remove(dir, en.name), "remove \(en.name)")?
+            }
+        }
+    }
+    archived(env, "overflow/\(name)")
+}
+
+/// Packs a request's inputs, refusing any name that belongs on this host.
+fn input_archive(env: Env, id: String, r: control.boat.Request) -> Result[Archive, Fail] waits {
+    let path = "overflow/\(id).tar.gz"
+    let _ = exec(env, TAR, overflow_pack(path, r.root, r.files), "", 600u64)?
+    let listed = exec(env, TAR, ["-tzf", clone(path)], "", 600u64)?
+    if string.byte_len(listed) > INPUTS_LISTED_MAX {
+        return Error(Invalid("an overflow's inputs have too many names"))
+    }
+    let mut names: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(listed, at) {
+        at = next
+        list.push(mut names, string.from(line))
+    }
+    if let Some(why) = control.boat.bundle_refusal(names) {
+        return Error(Invalid(why))
+    }
+    archived(env, path)
+}
+
+/// Sends and checks the kit and inputs. Nothing of the request has run when this returns.
+fn stage_overflow(
+    env: Env,
+    vm: String,
+    kit: Archive,
+    inputs: Archive,
+    image: String,
+) -> Result[String, Fail] waits {
+    let _ = guest_exec(env, vm, control.boat.overflow_open(), 60u64)?
+    for (name, path) in [("kit", clone(kit.path)), ("inputs", clone(inputs.path))] {
+        let argv = control.boat.put_args(vm, path, control.boat.overflow_archive(name))
+        let _ = exec(env, BOAT, argv, "", control.queue.TRANSFER_S)?
+    }
+    guest_exec(env, vm, control.boat.overflow_stage(kit.digest, inputs.digest, image), 300u64)
+}
+
+fn run_part(
+    env: Env,
+    vm: String,
+    i: u64,
+    p: control.boat.Part,
+    seconds: u64,
+) -> Result[PartRun, Fail] waits {
+    let from = core.host.mono_ns(env.c)
+    let started = control.boat.detach_args(vm, control.boat.overflow_run(i, p))
+    let _ = exec(env, BOAT, started, "", 60u64)?
+    let mut said = string.new()
+    while string.is_empty(said) {
+        let gone = ms_since(env, from) / 1000
+        if gone >= seconds {
+            return Error(Producer("part \(i) did not end within \(seconds) s"))
+        }
+        let wait = order.min(seconds - gone, OVERFLOW_WAIT_S)
+        said = string
+            .from(string.trim(guest_exec(env, vm, control.boat.overflow_wait(i, wait), wait + 30)?))
+    }
+    let Some(code) = ledger.segment.parse_u64(said) else {
+        return Error(Producer("part \(i) left no exit status"))
+    }
+    let ms = ms_since(env, from)
+    Ok(PartRun(
+        code: code,
+        out: guest_exec(env, vm, control.boat.overflow_read(i, "out"), 300u64)?,
+        err: guest_exec(env, vm, control.boat.overflow_read(i, "err"), 300u64)?,
+        ms: ms,
+    ))
+}
+
+/// Whether the pool took too long to have room, with the milliseconds waited, or why the work
+/// belongs there after all.
+type Waited: key = Full(u64) | Pool(String)
+
+/// Waits for a free test slot, for `most_ms` at the longest. It sends the pool no work: a worker
+/// can answer 429 for work it has already begun, so only a look beforehand is sure to come
+/// before execution. Workers that do not answer count neither way.
+fn pool_wait(env: Env, workers: List[control.plan.Worker], most_ms: u64) -> Waited waits {
+    let from = core.host.mono_ns(env.c)
+    let mut found: Option[Waited] = None
+    while found == None {
+        let mut taken = 0u64
+        for w in workers {
+            let said = exec(env, SSH, control.transport.slot_args(w), "", POOL_LOOK_S)
+            match control.transport.slot_taken(result.unwrap_or(take said, string.new())) {
+                Some(true) => {
+                    taken += 1
+                },
+                Some(false) => return Pool("the worker pool has a free slot"),
+                None => (),
+            }
+        }
+        let waited = ms_since(env, from)
+        if taken == 0 {
+            found = Some(Pool("no pool worker said whether its slot is free"))
+        } else if waited >= most_ms {
+            found = Some(Full(waited))
+        } else {
+            std.clock.sleep_ns(env.c, POOL_LOOK_MS * 1000000)
+        }
+    }
+    option.unwrap_or(found, Pool(string.new()))
+}
+
+type Tried: send = NotRun(String) | Ran(Outcome)
+
+fn run_overflow(
+    env: Env,
+    vm: String,
+    r: control.boat.Request,
+    kit: Archive,
+    inputs: Archive,
+) -> Result[Tried, Fail] waits {
+    let from = core.host.mono_ns(env.c)
+    let version = match stage_overflow(env, vm, kit, inputs, r.image) {
+        Ok(take v) => v,
+        Error(why) => return Ok(NotRun("transfer: \(fail_text(why))")),
+    }
+    let sent = ms_since(env, from)
+    let mut parts: List[PartRun] = []
+    for i in 0u64 .. list.len(r.parts) {
+        let gone = ms_since(env, from) / 1000
+        let left = int.saturating_sub(r.seconds + sent / 1000, gone)
+        list.push(mut parts, run_part(env, vm, i, r.parts[i], left)?)
+    }
+    Ok(Ran(Outcome(
+        version: take version,
+        sent_ms: sent,
+        work_ms: ms_since(env, from) - sent,
+        parts: take parts,
+    )))
+}
+
+/// Runs work on one guest created for it once the worker pool has stayed full for as long as that
+/// costs, and prints the decision and each part's answer as JSON. When the pool has room, or a
+/// limit stops this before any part has started, the answer gives the reason and no parts, and the
+/// caller uses the pool. It has an `id` only if the pool was full. Every later failure is final.
+pub fn overflow(env: Env, o: args.Overflow) -> Result[Report, Fail] waits {
+    let r = control.boat.request(o.request) ?=> |why| Invalid(why)
+    let Some(rate) = control.boat.rate(o.machine) else {
+        return Error(Invalid("unknown Boat machine type \(o.machine)"))
+    }
+    let (d, _) = load(env)?
+    let most = option.unwrap_or(
+        ledger.fold.overflow_ms(read(env)?.state.boat, OVERFLOW_RECENT),
+        OVERFLOW_FIRST_MS,
+    )
+    let waited = pool_wait(env, d.pool, most)
+    let id = "o\(core.host.wall_ms(env.c))-\(core.host.mono_ns(env.c))"
+    let dir = subdir(env.data, "overflow")?
+    let mut row = ledger.fold.Overflow(
+        id: clone(id),
+        lane: clone(r.lane),
+        at: core.host.wall_ms(env.c) / 1000,
+        limit: string.new(),
+        machine: clone(o.machine),
+        wait_ms: 0,
+        ready_ms: 0,
+        sent_ms: 0,
+        work_ms: 0,
+        close_ms: 0,
+        bytes: 0,
+        cost: 0,
+        resumed: 0,
+    )
+    match waited {
+        Full(ms) => {
+            row.wait_ms = ms
+        },
+        Pool(why) => {
+            row.id = string.new()
+            row.limit = clone(why)
+            return Ok(told(row, string.new(), []))
+        },
+    }
+    let packing = core.host.mono_ns(env.c)
+    let packed = pack_overflow(env, dir, id, r)
+    let packed_ms = ms_since(env, packing)
+    let tried = match packed {
+        Ok((kit, inputs)) => {
+            row.bytes = kit.bytes + inputs.bytes
+            let t = on_guest(env, o, r, kit, inputs, rate, mut row)
+            absent(std.file.remove(env.data, inputs.path), "remove \(inputs.path)")?
+            t
+        },
+        Error(why) => Ok(NotRun(fail_text(why))),
+    }
+    match tried? {
+        NotRun(take why) => {
+            row.limit = why
+            let _ = commit(env, [ledger.fold.overflow_record(row)])?
+            Ok(told(row, string.new(), []))
+        },
+        Ran(take done) => {
+            row.sent_ms = packed_ms + done.sent_ms
+            row.work_ms = done.work_ms
+            let _ = commit(env, [ledger.fold.overflow_record(row)])?
+            Ok(told(row, done.version, done.parts))
+        },
+    }
+}
+
+fn pack_overflow(
+    env: Env,
+    dir: Dir,
+    id: String,
+    r: control.boat.Request,
+) -> Result[(Archive, Archive), Fail] waits {
+    let kit = kit_archive(env, dir, id, r)?
+    match input_archive(env, id, r) {
+        Ok(take inputs) => Ok((take kit, take inputs)),
+        Error(why) => {
+            absent(std.file.remove(dir, "\(id).tar.gz"), "remove \(id).tar.gz")?
+            Error(clone(why))
+        },
+    }
+}
+
+fn on_guest(
+    env: Env,
+    o: args.Overflow,
+    r: control.boat.Request,
+    kit: Archive,
+    inputs: Archive,
+    rate: u64,
+    mut row: ledger.fold.Overflow,
+) -> Result[Tried, Fail] waits {
+    let from = core.host.mono_ns(env.c)
+    let ttl = r.seconds + OVERFLOW_SPARE_S
+    // No part has been sent, so whatever stops this leaves the work where it was.
+    let guest = match allocate(env, r.lane, "overflow", o.machine, ttl, Overflow(o.base)) {
+        Ok(take g) => g,
+        Error(why) => return Ok(NotRun(fail_text(why))),
+    }
+    row.ready_ms = ms_since(env, from)
+    let ran = run_overflow(env, guest.id, r, kit, inputs)
+    let closing = core.host.mono_ns(env.c)
+    let done = settle(take ran, remove_guest(env, guest))
+    row.close_ms = ms_since(env, closing)
+    row.cost = (ms_since(env, from) + 999) / 1000 * rate
+    done
+}
+
+fn told(row: ledger.fold.Overflow, version: String, parts: List[PartRun]) -> Report {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "id", row.id)
+    std.json.builder_field_str(mut b, "limit", row.limit)
+    std.json.builder_field_str(mut b, "machine", row.machine)
+    for (
+        name,
+        n,
+    ) in [
+        ("wait_ms", row.wait_ms),
+        ("ready_ms", row.ready_ms),
+        ("sent_ms", row.sent_ms),
+        ("work_ms", row.work_ms),
+        ("close_ms", row.close_ms),
+        ("bytes", row.bytes),
+        ("cost_half_seconds", row.cost),
+    ] {
+        std.json.builder_field_u64(mut b, name, n)
+    }
+    std.json.builder_field_str(mut b, "version", version)
+    std.json.builder_key(mut b, "parts")
+    std.json.begin_array(mut b)
+    for p in parts {
+        std.json.begin_object(mut b)
+        std.json.builder_field_u64(mut b, "code", p.code)
+        std.json.builder_field_u64(mut b, "ms", p.ms)
+        std.json.builder_field_str(mut b, "out", p.out)
+        std.json.builder_field_str(mut b, "err", p.err)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    said("\(std.json.finish_builder(take b))\n")
+}
+
+/// Records that work Boat had no room for has now ended on the worker pool.
+pub fn resumed(env: Env, id: String) -> Result[Report, Fail] waits {
+    let _ = commit(env, [["boat.resumed", clone(id), "\(core.host.wall_ms(env.c) / 1000)"]])?
+    Ok(said(string.new()))
+}

@@ -103,6 +103,40 @@ On completion, failure or a handled stop, check for the deletion receipt
 and confirmed absence. An unverified deletion fails the command. The VM
 has a 900-second TTL in case the operator itself is lost.
 
+# Work the worker pool has no room for
+
+`hirsel-perf boat overflow REQUEST [--machine small|default|large] [--base]` runs test work on one new
+Boat guest when the worker pool stays full. `REQUEST` is the JSON itself:
+
+```json
+{"lane": "direct-pr", "root": "/abs/checkout", "files": "/abs/inputs.txt", "kit": "/abs/kit",
+ "image": "SHA256_OF_KIT/hirsel", "seconds": 600,
+ "parts": [{"cwd": ".", "argv": ["test", "compiler", "--exact", "PKG@1/MODULE/TEST"]}]}
+```
+
+`files` lists checkout paths, one a line. The guest checks both archives and the compiler image before
+it runs a part. `--base` starts from the runner snapshot. The command never changes a snapshot.
+
+It first looks at the test slot of every machine in the deployment's `pool`, each a `destination` and
+a `known_hosts` path. With a free slot, or no machine that answers, it sends the caller to the pool.
+It waits for a full pool as long as recent overflows took to pack, send, start and delete a guest, or
+60 seconds before the first one. It sends the pool nothing itself, because a refusal from the pool
+can also come after the work has begun.
+
+The answer is JSON. With `parts`, the work ran, and each part has its exit code and output. Without
+them nothing ran, `limit` says why, and the caller uses the pool. If there is an `id` too, the pool was
+full and Boat had no room: call `boat resumed ID` when the pool has finished the work, so the ledger
+keeps the delay. A failure after a part was sent is final. Never run that work again unasked.
+
+A part must be a `hirsel test` run whose grants are only Clock, Random, Tasks and `Dir=.`. Tests that
+need the network, host programs, secrets or another directory stay on their own host.
+
+Before the start the whole time limit is reserved in the ledger, and what is left comes back when the
+guest is gone. An overflow is refused when the included time is used up or reserved, at Boat's own
+start and machine limits, and when it would take time or starts from the nightly windows.
+`hirsel-perf boat spend` shows the included time left, what is held, an even daily use, and each
+recent overflow with its times or the limit it hit. The even daily use refuses nothing.
+
 # Comparing two commits
 
 `hirsel-perf change PARENT CHANGE --host HOST` compares the compilers of two landed commits on real

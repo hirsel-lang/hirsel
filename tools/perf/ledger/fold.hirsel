@@ -299,6 +299,28 @@ pub type Hold: key {
     rate: u64
 }
 
+/// Work the worker pool had no room for: what one Boat guest did with it, or the limit that sent
+/// it back to the pool. `resumed` is when that pool run ended, or zero.
+pub type Overflow: key {
+    id: String,
+    lane: String,
+    at: u64,
+    limit: String,
+    machine: String,
+    wait_ms: u64,
+    ready_ms: u64,
+    sent_ms: u64,
+    work_ms: u64,
+    close_ms: u64,
+    bytes: u64,
+    /// Half seconds of a default machine.
+    cost: u64,
+    resumed: u64
+}
+
+/// How many overflow decisions the ledger keeps.
+pub const OVERFLOWS_KEPT: u64 = 256u64
+
 /// The Boat tables shared by every class that starts a sandbox. `released` is the time of the
 /// latest release: a balance read no later than that may miss what the guest used.
 pub type Boat {
@@ -309,7 +331,9 @@ pub type Boat {
     perf: Map[String, Perf],
     starts: List[Start],
     holds: Map[String, Hold],
-    released: u64
+    released: u64,
+    /// Oldest first.
+    overflows: List[Overflow]
 }
 
 pub type State {
@@ -393,6 +417,7 @@ pub fn empty() -> State {
             starts: list.new(),
             holds: map.new(),
             released: 0,
+            overflows: list.new(),
         ),
     )
 }
@@ -1736,6 +1761,34 @@ pub fn pruned(b: Boat, now: u64) -> Boat {
     take out
 }
 
+pub fn overflow_record(x: Overflow) -> List[String] {
+    let mut out: List[String] = ["boat.overflow", clone(x.id), clone(x.lane), "\(x.at)"]
+    list.push(mut out, clone(x.limit))
+    list.push(mut out, clone(x.machine))
+    for n in [x.wait_ms, x.ready_ms, x.sent_ms, x.work_ms, x.close_ms, x.bytes, x.cost, x.resumed] {
+        list.push(mut out, "\(n)")
+    }
+    out
+}
+
+/// The median cost in milliseconds of moving work to a guest and clearing up after it, over the
+/// newest `n` overflows that ran.
+pub fn overflow_ms(b: Boat, n: u64) -> Option[u64] {
+    let mut costs: List[u64] = list.new()
+    let count = list.len(b.overflows)
+    for i in 0u64 .. count {
+        let x = view b.overflows[count - 1 - i]
+        if string.is_empty(x.limit) && list.len(costs) < n {
+            list.push(mut costs, x.ready_ms + x.sent_ms + x.close_ms)
+        }
+    }
+    list.sort_ordered(mut costs)
+    if list.is_empty(costs) {
+        return None
+    }
+    Some(costs[list.len(costs) / 2])
+}
+
 /// Half seconds the held guests may still use after `at`. Boat's balance already counts what a
 /// running guest has used.
 pub fn promised(b: Boat, at: u64) -> u64 {
@@ -1749,8 +1802,8 @@ pub fn promised(b: Boat, at: u64) -> u64 {
     owed
 }
 
-/// Half seconds kept for the nightly windows that may still start in this rolling day.
-pub fn nightly(b: Boat, at: u64) -> u64 {
+/// The nightly windows that may still start in this rolling day.
+fn windows_left(b: Boat, at: u64) -> u64 {
     let from = since(at, DAY_S)
     let mut spent = 0u64
     for (_, x) in b.perf {
@@ -1758,7 +1811,12 @@ pub fn nightly(b: Boat, at: u64) -> u64 {
             spent += 1u64
         }
     }
-    int.saturating_sub(PERF_DAY_STARTS, spent) * PERF_WINDOW_S * 2u64
+    int.saturating_sub(PERF_DAY_STARTS, spent)
+}
+
+/// Half seconds kept for those windows.
+pub fn nightly(b: Boat, at: u64) -> u64 {
+    windows_left(b, at) * PERF_WINDOW_S * 2u64
 }
 
 /// Whether a balance of `seconds`, read at `h.at`, covers `h` beside every other promise.
@@ -1844,6 +1902,12 @@ pub fn decide(b: Boat, class: String, now: u64, l: Limits) -> Result[(), BoatRef
     if class == "vopr" || class == "chaos" {
         if day <= LAW_DAY_RESERVE || tight {
             return Error(Unavailable("Boat VOPR deferred to preserve start capacity for laws"))
+        }
+    }
+    if class == "overflow" {
+        // The worker pool can still do this work; the nightly windows have only Boat.
+        if day <= LAW_DAY_RESERVE + windows_left(p, now) || tight {
+            return Error(Unavailable("the Boat starts left are kept for nightly work"))
         }
     }
     if class == "perf" {
@@ -2010,6 +2074,49 @@ fn on_boat(mut b: Boat, mut r: Rd) -> Result[(), FoldError] {
         done(r)?
         b.released = order.max(b.released, now)
         return Ok(())
+    }
+    if kind == "boat.overflow" {
+        let x = Overflow(
+            id: word(mut r)?,
+            lane: word(mut r)?,
+            at: num(mut r)?,
+            limit: str(mut r)?,
+            machine: word(mut r)?,
+            wait_ms: num(mut r)?,
+            ready_ms: num(mut r)?,
+            sent_ms: num(mut r)?,
+            work_ms: num(mut r)?,
+            close_ms: num(mut r)?,
+            bytes: num(mut r)?,
+            cost: num(mut r)?,
+            resumed: num(mut r)?,
+        )
+        done(r)?
+        if list.any(
+            b.overflows,
+            scoped fn(y: Overflow) -> bool {
+                y.id == x.id
+            },
+        ) {
+            return Error(Duplicate("Boat overflow \(x.id)"))
+        }
+        if list.len(b.overflows) == OVERFLOWS_KEPT {
+            let _ = list.remove(mut b.overflows, 0u64)
+        }
+        list.push(mut b.overflows, take x)
+        return Ok(())
+    }
+    if kind == "boat.resumed" {
+        let id = word(mut r)?
+        let now = num(mut r)?
+        done(r)?
+        for i in 0u64 .. list.len(b.overflows) {
+            if b.overflows[i].id == id {
+                b.overflows[i].resumed = now
+                return Ok(())
+            }
+        }
+        return Error(Missing("Boat overflow \(id)"))
     }
     if kind == "boat.created" {
         let token = word(mut r)?

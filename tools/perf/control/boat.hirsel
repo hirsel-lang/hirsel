@@ -605,38 +605,203 @@ pub fn list_args(label: String) -> List[String] {
     ["--no-update", "--json", "list", "--all", "--label", clone(label)]
 }
 
-/// Creates a guest that lives `ttl` seconds. A private one is reachable only from other guests.
+/// What a guest starts from and who may reach it. A private one is reachable only from other
+/// guests. An overflow one starts at once or not at all, and only from the saved base if told to.
+pub type Start: key = Shared | Private | Overflow(bool)
+
+pub fn starts() -> List[Start] {
+    [Shared, Private, Overflow(false), Overflow(true)]
+}
+
+/// Creates a guest that lives `ttl` seconds.
 pub fn new_args(
     machine: String,
     lane: String,
     ttl: String,
     label: String,
-    private: bool,
+    start: Start,
 ) -> List[String] {
     let mut argv: List[
         String,
-    ] = [
-        "--no-update",
-        "--json",
-        "new",
-        "--type",
-        clone(machine),
-        "--no-env",
-        "--from",
-        SNAPSHOT,
-        "--name",
-        clone(lane),
-        "--ttl",
-        clone(ttl),
-        "--label",
-        clone(label),
-    ]
-    if private {
-        for flag in ["--no-snapshots", "--no-monitoring", "--inbound", "boat-only"] {
-            list.push(mut argv, clone(flag))
-        }
+    ] = ["--no-update", "--json", "new", "--type", clone(machine), "--no-env"]
+    if start != Overflow(false) {
+        list.push(mut argv, "--from")
+        list.push(mut argv, SNAPSHOT)
+    }
+    for w in ["--name", clone(lane), "--ttl", clone(ttl), "--label", clone(label)] {
+        list.push(mut argv, clone(w))
+    }
+    let more: List[String] = match start {
+        Shared => [],
+        Private => ["--no-snapshots", "--no-monitoring", "--inbound", "boat-only"],
+        Overflow(_) => ["--no-snapshots", "--no-monitoring", "--fail-fast"],
+    }
+    for flag in more {
+        list.push(mut argv, clone(flag))
     }
     argv
+}
+
+/// One `hirsel` run of an overflow, in the checkout directory `cwd`.
+pub type Part: key {
+    cwd: String,
+    argv: List[String]
+}
+
+/// Work for the worker pool: `files` is a list of checkout paths, one a line.
+pub type Request: key {
+    lane: String,
+    root: String,
+    files: String,
+    kit: String,
+    image: String,
+    seconds: u64,
+    parts: List[Part]
+}
+
+/// Why a run with these arguments must stay on its own host, if it must.
+pub fn kept_home(argv: List[String]) -> Option[String] {
+    for i in 1u64 .. list.len(argv) {
+        if list.contains(["--dir", "--rebind-dir"], argv[i - 1]) {
+            return Some("a directory of its own host")
+        }
+        if argv[i - 1] != "--grant" {
+            continue
+        }
+        let g = view argv[i]
+        if !list.contains(["Clock", "Random", "Tasks", "Dir=."], g) {
+            let name = match string.split_once(g, "=") {
+                Some((kind, _)) => string.from(kind),
+                None => clone(g),
+            }
+            return Some("the grant \(name) stays on its own host")
+        }
+    }
+    None
+}
+
+fn part_of(x: std.json.Json, at: String) -> Result[Part, String] {
+    plan.closed(x, at, ["cwd", "argv"])?
+    let cwd = plan.text_at(x, "cwd", at)?
+    if cwd != "." && !relative_ok(cwd) {
+        return Error("\(at).cwd must be a directory of the checkout")
+    }
+    let Some(words) = std.json.field(x, "argv") else {
+        return Error("\(at).argv is missing")
+    }
+    let mut argv: List[String] = []
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(words), 0) {
+        let Some(word) = std.json.array_get(words, i) else {
+            break
+        }
+        let Some(w) = std.json.as_text(word) else {
+            return Error("\(at).argv[\(i)] is not a string")
+        }
+        list.push(mut argv, string.from(w))
+    }
+    if list.get(argv, 0) != Some("test") {
+        return Error("\(at).argv is not a hirsel test run")
+    }
+    if let Some(why) = kept_home(argv) {
+        return Error("\(at): \(why)")
+    }
+    Ok(Part(cwd: take cwd, argv: take argv))
+}
+
+fn digest(s: String) -> bool {
+    let b = string.as_bytes(s)
+    list.len(b) == 64
+        && list.all(
+            b,
+            scoped fn(c: u8) -> bool {
+                (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')
+            },
+        )
+}
+
+fn request_of(x: std.json.Json) -> Result[Request, String] {
+    let at = "request"
+    plan.closed(x, at, ["lane", "root", "files", "kit", "image", "seconds", "parts"])?
+    let mut parts: List[Part] = []
+    let Some(rows) = std.json.field(x, "parts") else {
+        return Error("request.parts is missing")
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0) {
+        let Some(row) = std.json.array_get(rows, i) else {
+            break
+        }
+        list.push(mut parts, part_of(row, "request.parts[\(i)]")?)
+    }
+    let r = Request(
+        lane: plan.text_at(x, "lane", at)?,
+        root: plan.text_at(x, "root", at)?,
+        files: plan.text_at(x, "files", at)?,
+        kit: plan.text_at(x, "kit", at)?,
+        image: plan.text_at(x, "image", at)?,
+        seconds: plan.u64_at(x, "seconds", at)?,
+        parts: take parts,
+    )
+    if !lane_ok(r.lane) || list.is_empty(r.parts) || r.seconds == 0 {
+        return Error("request needs a lane, a time limit and at least one part")
+    }
+    for p in [clone(r.root), clone(r.files), clone(r.kit)] {
+        if !plan.absolute(p) {
+            return Error("\(p) is not an absolute path")
+        }
+    }
+    if !digest(r.image) {
+        return Error("request.image is not a SHA-256 digest")
+    }
+    Ok(r)
+}
+
+pub fn request(src: String) -> Result[Request, String] {
+    let decoded = region r {
+        match std.json.parse(r, src) {
+            Ok(doc) => request_of(doc),
+            Error(_) => Error("request is not JSON"),
+        }
+    }
+    match decoded {
+        Ok(x) => Ok(clone(x)),
+        Error(why) => Error(clone(why)),
+    }
+}
+
+/// Where an overflow works on its guest.
+const OVERFLOW: String = "/var/tmp/overflow"
+
+/// Checks both archives, unpacks them, checks the compiler image and prints its version.
+pub fn overflow_stage(kit: String, inputs: String, image: String) -> String {
+    "set -eu; cd \(OVERFLOW); printf '%s  %s\\n' \(kit) kit.tar.gz \(inputs) inputs.tar.gz | sha256sum --check --quiet >&2; mkdir kit inputs cache tmp; tar -xzf kit.tar.gz -C kit & tar -xzf inputs.tar.gz -C inputs; wait $!; echo '\(image)  kit/hirsel' | sha256sum --check --quiet >&2; HOME=\(OVERFLOW) HIRSEL_CACHE_DIR=\(OVERFLOW)/cache kit/hirsel version --json"
+}
+
+pub fn overflow_open() -> String {
+    "mkdir -m 700 \(OVERFLOW)"
+}
+
+pub fn overflow_archive(name: String) -> String {
+    "\(OVERFLOW)/\(name).tar.gz"
+}
+
+/// Runs part `i` and leaves its answer in `i.out`, `i.err` and, last, `i.code`.
+pub fn overflow_run(i: u64, p: Part) -> String {
+    let mut words = string.new()
+    for w in p.argv {
+        string.push(mut words, " ")
+        string.push(mut words, quote(w))
+    }
+    let env = "HOME=\(OVERFLOW) TMPDIR=\(OVERFLOW)/tmp HIRSEL_CACHE_DIR=\(OVERFLOW)/cache HIRSEL_MAX_JOBS=$(nproc)"
+    "cd \(quote("\(OVERFLOW)/inputs/\(p.cwd)")) && ulimit -Sn $(ulimit -Hn); \(env) \(OVERFLOW)/kit/hirsel\(words) > \(OVERFLOW)/\(i).out 2> \(OVERFLOW)/\(i).err; echo $? > \(OVERFLOW)/\(i).part && mv \(OVERFLOW)/\(i).part \(OVERFLOW)/\(i).code"
+}
+
+/// Waits up to `seconds` for part `i`, then prints its exit status if it has ended.
+pub fn overflow_wait(i: u64, seconds: u64) -> String {
+    "cd \(OVERFLOW); timeout \(seconds) sh -c 'until [ -e \(i).code ]; do sleep 0.2; done'; cat \(i).code 2>/dev/null || true"
+}
+
+pub fn overflow_read(i: u64, name: String) -> String {
+    "cat \(OVERFLOW)/\(i).\(name)"
 }
 
 pub fn delete_args(vm: String) -> List[String] {
@@ -760,6 +925,27 @@ fn included(doc: std.json.Json, seconds: u64) -> Result[(ledger.fold.Limits, u64
         return Error("paid overflow must be disabled")
     }
     Ok((limits_of(doc)?, left))
+}
+
+fn balance_of(doc: std.json.Json) -> Result[(u64, String), String] {
+    Ok((
+        plan.u64_at(doc, "subscriptionRemainingSeconds", "limits")?,
+        plan.text_at(doc, "subscriptionCurrentPeriodEnd", "limits")?,
+    ))
+}
+
+/// The included seconds left and when they renew.
+pub fn balance(src: String) -> Result[(u64, String), String] {
+    let decoded = region r {
+        match std.json.parse(r, string.trim(src)) {
+            Ok(doc) => balance_of(doc),
+            Error(_) => Error(string.from("limits are not JSON")),
+        }
+    }
+    match decoded {
+        Ok(x) => Ok(clone(x)),
+        Error(why) => Error(clone(why)),
+    }
 }
 
 pub fn included_limits(src: String, seconds: u64) -> Result[(ledger.fold.Limits, u64), String] {
