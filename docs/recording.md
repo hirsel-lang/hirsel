@@ -49,6 +49,9 @@ grants are refused before opening their sources or touching a recording.
   error.
 - `stdout.is_terminal` and `stdout.size` answer from the recording
   ([terminal bits](#what-a-recording-holds)).
+- `provide.random(seed)` is computed by the program, so a replay computes the same words. The
+  host's `Random`, `provide.random_tape` and a key made with either kind of `Random` are
+  refused.
 - A program with helper units can spawn shared and dedicated helpers, split
   cores, cancel, drop and join helpers, and collect completions with
   `task.try_next`. A helper must be a named function with at most two `u64`
