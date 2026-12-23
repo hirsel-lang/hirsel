@@ -16,10 +16,11 @@ pub type Source: key {
 }
 
 /// How a repository workload ends. The edit `topic` is committed on a branch, `unrelated` on main,
-/// and the branch is rebased onto it. `grants` are what the development run may give the tests.
-/// Nothing is pushed.
+/// and the branch is rebased onto it. `limit_s` bounds the build of its kit and the
+/// development run. `grants` are what that run may give the tests. Nothing is pushed.
 pub type Landing: key {
     topic: String,
+    limit_s: u64,
     unrelated: (String, String, String),
     grants: List[String]
 }
@@ -61,8 +62,10 @@ pub type Work: key {
 }
 
 /// `Main` names the fetched commit main and `Tree` adds the linked worktree. `Stage` builds the
-/// candidate's own kit, `Kit` asks it who it is, `Runner` builds the CI program with it, and
-/// `Planner` and `Ready` are its development plan and run.
+/// candidate's own compiler and `Package` its whole kit, which readiness needs and which takes too
+/// long for a window that is `apart`. `Kit` asks it who it is, `Units` writes
+/// the sources it generates, `Runner` builds the CI program with it, and `Planner` and `Ready` are
+/// its development plan and run.
 pub type Command: key =
     Check
     | Selected
@@ -77,7 +80,9 @@ pub type Command: key =
     | Advance
     | Rebase
     | Stage
+    | Package
     | Kit
+    | Units
     | Runner
     | Planner
     | Ready
@@ -217,6 +222,10 @@ pub fn work_of(raw: String) -> Result[Work, String] {
                 }
                 Some(Landing(
                     topic: topic,
+                    limit_s: option.unwrap_or(
+                        std.json.opt_u64_field(x, "limit_s") ?=> |_| "landing has a bad limit_s",
+                        limit_s,
+                    ),
                     unrelated: (text(other, "file")?, text(other, "from")?, text(other, "to")?),
                     grants: bracket.words_of(x, "grants")?,
                 ))
@@ -288,7 +297,9 @@ pub fn command_name(c: Command) -> String {
         Advance => "advance",
         Rebase => "rebase",
         Stage => "stage",
+        Package => "package",
         Kit => "kit",
+        Units => "units",
         Runner => "runner",
         Planner => "plan",
         Ready => "ready",
@@ -433,7 +444,9 @@ fn command_args(w: Work, c: Command) -> List[String] {
         Advance => return git(["commit", "-qam", "unrelated"]),
         Rebase => return git(["rebase", "-q", "main"]),
         Stage => return ["self-host", "stage", "--out", "target/stage", "--no-refresh-units"],
+        Package => return ["kit", "target/stage"],
         Kit => return ["version", "--json"],
+        Units => return ["self-host", "gen-units", "--write"],
         Runner => return ["linux-x86_64"],
         _ => [
             "--hirsel-exec=@work/\(LINKED)/\(CI)/exec.hdata git,hirsel,rt-build",
@@ -480,17 +493,18 @@ fn command(w: Work, step: Step, place: Option[String]) -> Planned {
             RunDev => "dev",
             RunRelease => "release",
             Main | Tree | Commit | Advance | Rebase => bracket.HOST_GIT,
-            Kit => STAGED,
+            Package => "tools/compiler-cycle",
+            Kit | Units => STAGED,
             Runner => "tools/hirsel-ci/build.sh",
             Planner | Ready => "\(CI)/native-ci",
             _ => bracket.KIT_COMPILER,
         },
-        own: c == Kit || c == Runner || c == Planner || c == Ready,
+        own: c == Package || c == Kit || c == Units || c == Runner || c == Planner || c == Ready,
         args: command_args(w, c),
-        env: if c == Runner {
-            ["HIRSEL=\(linked)/\(STAGED)", "HIRSEL_CI_GIT_DIR=@work/\(w.copy)/.git"]
-        } else {
-            []
+        env: match c {
+            Package => ["HIRSEL_BIN=@work/arm/\(bracket.KIT_COMPILER)", "HIRSEL_OFFLINE=1"],
+            Runner => ["HIRSEL=\(linked)/\(STAGED)", "HIRSEL_CI_GIT_DIR=@work/\(w.copy)/.git"],
+            _ => [],
         },
         place: clone(place),
         after: None,
@@ -561,13 +575,18 @@ fn chain(w: Work, order: String, name: String) -> List[Planned] {
                 list.push(mut todo, (c, clone(here)))
             }
         }
-        if p.state == LANDING && !diagnostic {
-            for c in [Stage, Kit, Runner, Planner, Ready] {
+        if p.state == LANDING && name == w.orders[0] {
+            let asked: List[Command] = if w.apart {
+                [Stage, Kit, Runner, Planner, Ready]
+            } else {
+                [Package, Kit, Units, Runner, Planner, Ready]
+            }
+            for c in asked {
                 list.push(mut todo, (c, clone(here)))
             }
         }
         for (c, place) in todo {
-            let reference = compiles(c) || c == Stage
+            let reference = compiles(c) || c == Stage || (c == Kit && !w.apart)
             let mut x = command(
                 w,
                 Step(
@@ -640,6 +659,9 @@ pub fn cases(w: Work) -> List[Planned] {
         if let Some(l) = w.landing {
             if l.topic == p.state {
                 list.push(mut todo, Stage)
+                if !w.apart {
+                    list.push(mut todo, Kit)
+                }
             }
         }
         for c in todo {
@@ -664,7 +686,11 @@ pub fn cases(w: Work) -> List[Planned] {
                 ),
                 within,
             )
-            x.change = moved(p.change, within)
+            if c == Kit {
+                x.after = Some(cold_name(p.state, Stage))
+            } else {
+                x.change = moved(p.change, within)
+            }
             list.push(mut out, take x)
         }
     }
@@ -713,7 +739,14 @@ fn write_case(mut b: std.json.Builder, w: Work, x: Planned) {
     std.json.builder_field_bool(mut b, "timed", w.apart && !aside)
     std.json.builder_field_str(mut b, "metric", "wall")
     std.json.builder_field_u64(mut b, "jobs", w.jobs)
-    std.json.builder_field_u64(mut b, "limit_s", w.limit_s)
+    std.json.builder_field_u64(
+        mut b,
+        "limit_s",
+        match w.landing {
+            Some(l) if c == Stage || c == Package || c == Ready => l.limit_s,
+            _ => w.limit_s,
+        },
+    )
     std.json.end_object(mut b)
 }
 
@@ -1020,8 +1053,10 @@ pub fn unready(lines: List[String], staged: Option[String], ran: bool) -> List[S
     let mut results: Option[u64] = None
     for line in lines {
         if let Some(rest) = std.string.strip_prefix(line, "kit ") {
-            if let Some((_, compiler)) = std.string.split_once(string.from(rest), " ") {
-                kit = Some(string.from(compiler))
+            if let Some((commit, compiler)) = std.string.split_once(string.from(rest), " ") {
+                if commit != "inputs" {
+                    kit = Some(string.from(compiler))
+                }
             }
         } else if let Some(gap) = std.string.strip_prefix(line, "uncovered ") {
             list.push(mut out, "uncovered \(gap)")
@@ -1136,6 +1171,9 @@ pub fn faults(w: Work, s: Step, d: Did, cold: Option[Did]) -> List[String] {
             Some(c) => {
                 if compiles(s.command) && d.shown != c.shown {
                     list.push(mut out, "its diagnostics differ from the clean ones")
+                }
+                if s.command == Kit && identity(d.lines) != identity(c.lines) {
+                    list.push(mut out, "its compiler differs from the clean one")
                 }
                 if d.product != c.product {
                     list.push(mut out, "its program differs from the clean one")

@@ -323,10 +323,13 @@ fails when any output, diagnostic or test source is wrong.
 
 `suites/workflow/compiler.json` is a day's work on the compiler itself. Its `landing` moves the edits
 to a linked worktree, commits the edit named `topic` there, commits `unrelated` on main, rebases,
-and then asks whether the topic could land: the candidate builds its own kit, and that kit runs
-`hirsel_ci dev plan` and `dev run`. Nothing is pushed. A part the plan leaves uncovered, a required
-test without a result, or a plan made with another kit than the candidate's makes it not ready.
-Its source needs `"history": true`, and its commit should be the kit's.
+and then, in the first order only, asks whether the topic could land: the candidate builds its own
+kit with `tools/compiler-cycle kit`, without the remote cache, and that kit writes its generated
+units and runs `hirsel_ci dev plan` and `dev run`. Nothing is pushed. A part the plan leaves
+uncovered, a required test without a result, or a plan made with another kit than the candidate's
+makes it not ready. The kit's compiler must also be the one a plain `self-host stage` makes of the
+same source in an empty cache. `limit_s` in `landing` bounds those two builds and `dev run`. The
+source needs `"history": true`, and its commit should be the kit's.
 
 `workflow.txt` and `workflow.report.json` give one row per command, and `unknown` or null is a count
 nobody measured, which is not 0. `workflow.txt` also adds up each place of a pass: `first_result_ns`
