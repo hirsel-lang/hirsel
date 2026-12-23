@@ -115,17 +115,14 @@ target/runtime-tools/host target/runtime-tools/driver launcher runtime "$RT_BUIL
 shell=target/launcher/linux-x86_64
 pin=$(sha256sum "$shell" | cut -d' ' -f1)
 "$SEED" self-host stage --launcher-shell "$shell" "$pin" --out target/kit
-program=target/darwin-shell
-"$SEED" self-host stage --no-refresh-units --out target/kit/darwin-arm64 \
-    --launcher-shell "$shell" "$pin" --emit-launcher-object aarch64-apple-darwin \
-    --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)"
+"$t/bootstrap_zero_rust.sh" --cross target/kit "$LIBSYSTEM_TBD"
 "$t/link-prepared-arm64.sh" darwin-arm64 target/kit/darwin-arm64 \
     "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD"
 ```
 
-Supply the Darwin program stub as `target/darwin-shell`. Set `ARCHIVES` to the
-[runtime archive directory](../../runtime/README.md) and `LIBSYSTEM_TBD` to the
-macOS 26 SDK stub. The runtime builder links Darwin itself.
+Set `ARCHIVES` to the [runtime archive directory](../../runtime/README.md) and
+`LIBSYSTEM_TBD` to the macOS 26 SDK stub. The runtime builder links the Darwin CLI,
+and the stage links the Mac helpers that this CLI pins.
 
 The Linux ARM64 CLI pins its own target's Sim and Exec shells, Exec helper,
 profiler, Place client and serving helpers, so its stage needs them built first.

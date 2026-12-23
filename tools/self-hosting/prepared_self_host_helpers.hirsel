@@ -29,6 +29,91 @@ pub type ToolchainStaged {
     secret_tool_hit: bool,
 }
 
+// What a staged helper runs on.
+pub type HelperTarget {
+    shell: Bytes,
+    descriptor: Bytes,
+    // A Mac helper also links the pinned inputs of a toolchain directory.
+    link: Option[(Dir, List[(String, String)])],
+}
+
+fn helper_key(
+    on: HelperTarget,
+    driver_digest: Bytes,
+    label: String,
+    grants: List[String],
+    units: List[(String, Bytes)],
+    extras: List[(String, Bytes)],
+) -> Result[(Bytes, Bytes), String] {
+    let mut flags = clone(grants)
+    if let Some((_, pins)) = view on.link {
+        for (name, pin) in pins {
+            list.push(mut flags, "link \(name) \(pin)")
+        }
+    }
+    let Some(
+        key,
+    ) = cache_auth.derive_component_key(
+        driver_digest,
+        driver_digest,
+        on.descriptor,
+        on.shell,
+        standalone.shell_triple(on.shell),
+        label,
+        flags,
+        units,
+        extras,
+    ) else {
+        return Error("failed to derive \(label) cache key")
+    }
+    Ok(take key)
+}
+
+fn cached_helper(
+    on: HelperTarget,
+    cache: BuildCache,
+    label: String,
+    key: (Bytes, Bytes),
+    limit: u64,
+) -> Result[Option[(Bytes, Bytes, bool)], String] waits {
+    let Some((take cached, _)) = cache_lookup(cache, key.0, key.1)? else {
+        return Ok(None)
+    }
+    if !matches_shell(on.shell, cached, limit) {
+        return Error("cached \(label) image is invalid")
+    }
+    let digest = sha256_vec(cached)
+    Ok(Some((take cached, take digest, true)))
+}
+
+// Runs the compiler for a helper, links its output on a Mac and stores the image.
+fn built_helper(
+    d: Dir,
+    on: HelperTarget,
+    cache: BuildCache,
+    driver_c3: Bytes,
+    label: String,
+    argv: List[String],
+    payload: Bytes,
+    key: (Bytes, Bytes),
+    limit: u64,
+) -> Result[(Bytes, Bytes, bool), String] waits {
+    let mut image = sealed_compile(d, label, driver_c3, argv, payload)?
+    if let Some((tools, pins)) = view on.link {
+        let (
+            take linked,
+            _,
+        ) = prepared_run.link_darwin_build(tools, take image, pins) ?=> |why| "\(label): \(why)"
+        image = take linked
+    }
+    if !matches_shell(on.shell, image, limit) {
+        return Error("\(label) output does not run on its target (\(list.len(image)) bytes)")
+    }
+    let _ = cache_store(cache, key.0, key.1, image)?
+    let digest = sha256_vec(image)
+    Ok((take image, take digest, false))
+}
+
 pub fn write_staged_rel(d: Dir, rel: String, data: Bytes, mode: u64) -> Result[(), String] waits {
     let Some((parent_rel, leaf)) = split_parent_leaf(clone(rel)) else {
         return Error("invalid staged output path: \(rel)")
@@ -61,12 +146,16 @@ fn is_valid_elf_x86_64(data: Bytes, limit: u64) -> bool {
 // A helper runs on the machine of the shell it was linked with.
 fn matches_shell(shell: Bytes, data: Bytes, limit: u64) -> bool {
     let n = list.len(data)
-    n >= 64
-        && n <= limit
-        && list.len(shell) >= 64
-        && std.list.starts_with(data, b"\x7fELF\x02\x01")
-        && data[18] == shell[18]
-        && data[19] == shell[19]
+    if n < 64 || n > limit || list.len(shell) < 64 {
+        return false
+    }
+    if standalone.shell_target(shell) == member.Aarch64Darwin {
+        // An arm64 MH_EXECUTE.
+        return list.word_le::[u32](data, 0) == 0xfeedfacf
+            && list.word_le::[u32](data, 4) == 0x0100000c
+            && list.word_le::[u32](data, 12) == 2
+    }
+    std.list.starts_with(data, b"\x7fELF\x02\x01") && data[18] == shell[18] && data[19] == shell[19]
 }
 
 fn stem_module_prefix(stem: String) -> String {
@@ -167,16 +256,41 @@ pub fn load_package_units(d: Dir, pkg_rel: String) -> Result[List[(String, Bytes
     Ok(take units)
 }
 
-fn compile_via_driver(
+fn sealed_compile(
     d: Dir,
     label: String,
     driver_c3: Bytes,
+    argv: List[String],
+    payload: Bytes,
+) -> Result[Bytes, String] waits {
+    let (
+        status,
+        timed_out,
+        take out_bytes,
+        take err_bytes,
+    ) = match prepared_run.run_sealed_piped(d, driver_c3, argv, payload, STAGE_TIMEOUT_MS) {
+        Ok(take res) => take res,
+        Error(_) => return Error("\(label) sealed compile failed"),
+    }
+    if timed_out {
+        return Error("\(label) compile timed out")
+    }
+    if status != 0u8 || !list.is_empty(err_bytes) {
+        let msg = match string.from_utf8(take err_bytes) {
+            Ok(take s) => take s,
+            Error(_) => "non-utf8 stderr",
+        }
+        return Error("\(label) compile failed (rc \(status)): \(msg)")
+    }
+    Ok(take out_bytes)
+}
+
+fn driver_words(
     shell: Bytes,
     descriptor_hex: String,
     grants: List[String],
     units: List[(String, Bytes)],
-    limit: u64,
-) -> Result[Bytes, String] waits {
+) -> (List[String], Bytes) {
     let mut total_bytes = list.len(shell)
     for u in units {
         total_bytes += list.len(u.1)
@@ -197,25 +311,21 @@ fn compile_via_driver(
         list.push(mut argv, "\(u.0):\(list.len(u.1))")
         list.append(mut payload, u.1)
     }
-    let (
-        status,
-        timed_out,
-        take out_bytes,
-        take err_bytes,
-    ) = match prepared_run.run_sealed_piped(d, driver_c3, argv, payload, STAGE_TIMEOUT_MS) {
-        Ok(take res) => take res,
-        Error(_) => return Error("\(label) sealed compile failed"),
-    }
-    if timed_out {
-        return Error("\(label) compile timed out")
-    }
-    if status != 0u8 || !list.is_empty(err_bytes) {
-        let msg = match string.from_utf8(take err_bytes) {
-            Ok(take s) => take s,
-            Error(_) => "non-utf8 stderr",
-        }
-        return Error("\(label) compile failed (rc \(status)): \(msg)")
-    }
+    (take argv, take payload)
+}
+
+fn compile_via_driver(
+    d: Dir,
+    label: String,
+    driver_c3: Bytes,
+    shell: Bytes,
+    descriptor_hex: String,
+    grants: List[String],
+    units: List[(String, Bytes)],
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    let (argv, payload) = driver_words(shell, descriptor_hex, grants, units)
+    let out_bytes = sealed_compile(d, label, driver_c3, argv, payload)?
     if !matches_shell(shell, out_bytes, limit) {
         return Error(
             "\(label) output is not a valid ELF within \(limit)-byte limit (\(list.len(out_bytes)) bytes)",
@@ -224,13 +334,32 @@ fn compile_via_driver(
     Ok(take out_bytes)
 }
 
+fn compiled_helper(
+    d: Dir,
+    on: HelperTarget,
+    cache: BuildCache,
+    driver_c3: Bytes,
+    driver_digest: Bytes,
+    label: String,
+    grants: List[String],
+    units: List[(String, Bytes)],
+    extras: List[(String, Bytes)],
+    limit: u64,
+) -> Result[(Bytes, Bytes, bool), String] waits {
+    let key = helper_key(on, driver_digest, label, grants, units, extras)?
+    if let Some(take held) = cached_helper(on, cache, label, key, limit)? {
+        return Ok(take held)
+    }
+    let (argv, payload) = driver_words(on.shell, hex_encode(on.descriptor), grants, units)
+    built_helper(d, on, cache, driver_c3, label, argv, payload, key, limit)
+}
+
 pub fn build_secret_tool(
     d: Dir,
     cache: BuildCache,
     driver_c3: Bytes,
     driver_digest: Bytes,
-    shell: Bytes,
-    descriptor: Bytes,
+    on: HelperTarget,
 ) -> Result[(Bytes, Bytes, bool), String] waits {
     let stems: List[
         String,
@@ -280,41 +409,18 @@ pub fn build_secret_tool(
         ),
     )
     let grants: List[String] = ["--grant", "Random"]
-    let Some(
-        (scope, key),
-    ) = cache_auth.derive_component_key(
+    compiled_helper(
+        d,
+        on,
+        cache,
+        driver_c3,
         driver_digest,
-        driver_digest,
-        descriptor,
-        shell,
-        standalone.shell_triple(shell),
         "secret-tool",
         grants,
         units,
         [("grants", sha256_vec(b"Random\n"))],
-    ) else {
-        return Error("failed to derive secret-tool cache key")
-    }
-    if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
-        if !matches_shell(shell, cached, PRODUCER_LIMIT_BYTES) {
-            return Error("cached secret-tool image is invalid")
-        }
-        let digest = sha256_vec(cached)
-        return Ok((take cached, take digest, true))
-    }
-    let img = compile_via_driver(
-        d,
-        "secret-tool",
-        driver_c3,
-        shell,
-        hex_encode(descriptor),
-        grants,
-        units,
         PRODUCER_LIMIT_BYTES,
-    )?
-    let _ = cache_store(cache, scope, key, img)?
-    let digest = sha256_vec(img)
-    Ok((take img, take digest, false))
+    )
 }
 
 pub fn build_place_starter(
@@ -322,8 +428,7 @@ pub fn build_place_starter(
     cache: BuildCache,
     driver_c3: Bytes,
     driver_digest: Bytes,
-    shell: Bytes,
-    descriptor: Bytes,
+    on: HelperTarget,
 ) -> Result[(Bytes, Bytes, bool), String] waits {
     let core_units: List[
         (String, String),
@@ -403,41 +508,18 @@ pub fn build_place_starter(
         ),
     )
     let grants: List[String] = ["--dir", ".", "--grant", "Random"]
-    let Some(
-        (scope, key),
-    ) = cache_auth.derive_component_key(
+    compiled_helper(
+        d,
+        on,
+        cache,
+        driver_c3,
         driver_digest,
-        driver_digest,
-        descriptor,
-        shell,
-        standalone.shell_triple(shell),
         "place-starter",
         grants,
         units,
         [("grants", sha256_vec(b"Dir=.\nRandom\n"))],
-    ) else {
-        return Error("failed to derive place-starter cache key")
-    }
-    if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
-        if !matches_shell(shell, cached, PRODUCER_LIMIT_BYTES) {
-            return Error("cached place-starter image is invalid")
-        }
-        let digest = sha256_vec(cached)
-        return Ok((take cached, take digest, true))
-    }
-    let img = compile_via_driver(
-        d,
-        "place-starter",
-        driver_c3,
-        shell,
-        hex_encode(descriptor),
-        grants,
-        units,
         PRODUCER_LIMIT_BYTES,
-    )?
-    let _ = cache_store(cache, scope, key, img)?
-    let digest = sha256_vec(img)
-    Ok((take img, take digest, false))
+    )
 }
 
 pub fn build_dev_control(
@@ -445,8 +527,7 @@ pub fn build_dev_control(
     cache: BuildCache,
     driver_c3: Bytes,
     driver_digest: Bytes,
-    empty_shell: Bytes,
-    empty_descriptor: Bytes,
+    on: HelperTarget,
 ) -> Result[(Bytes, Bytes, bool), String] waits {
     let pairs: List[
         (String, String),
@@ -473,41 +554,18 @@ pub fn build_dev_control(
     let grants: List[
         String,
     ] = ["--grant", "ReadOnlyDir=.", "--grant", "UnixClient=/proc/self/fd/8", "--grant", "Clock"]
-    let Some(
-        (scope, key),
-    ) = cache_auth.derive_component_key(
-        driver_digest,
-        driver_digest,
-        empty_descriptor,
-        empty_shell,
-        standalone.shell_triple(empty_shell),
-        "dev-control",
-        grants,
-        units,
-        list.new(),
-    ) else {
-        return Error("failed to derive dev-control cache key")
-    }
-    if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
-        if !matches_shell(empty_shell, cached, DEV_CONTROL_LIMIT_BYTES) {
-            return Error("cached dev-control image is invalid")
-        }
-        let digest = sha256_vec(cached)
-        return Ok((take cached, take digest, true))
-    }
-    let img = compile_via_driver(
+    compiled_helper(
         d,
-        "dev-control",
+        on,
+        cache,
         driver_c3,
-        empty_shell,
-        hex_encode(empty_descriptor),
+        driver_digest,
+        "dev-control",
         grants,
         units,
+        [],
         DEV_CONTROL_LIMIT_BYTES,
-    )?
-    let _ = cache_store(cache, scope, key, img)?
-    let digest = sha256_vec(img)
-    Ok((take img, take digest, false))
+    )
 }
 
 fn ordered_upsert(mut entries: List[(String, Bytes)], take key: String, take val: Bytes) {
@@ -548,8 +606,7 @@ pub fn build_hirsel_lsp(
     cache: BuildCache,
     driver_c3: Bytes,
     driver_digest: Bytes,
-    shell: Bytes,
-    descriptor: Bytes,
+    on: HelperTarget,
     std_kit: Bytes,
     diag_data: Bytes,
     rule_links: Bytes,
@@ -625,37 +682,19 @@ pub fn build_hirsel_lsp(
     }
 
     let std_sha = sha256_vec(std_kit)
-    let Some(
-        (scope, key),
-    ) = cache_auth.derive_component_key(
-        driver_digest,
-        driver_digest,
-        descriptor,
-        shell,
-        standalone.shell_triple(shell),
-        "hirsel-lsp",
-        list.new(),
-        files,
-        [("std", clone(std_sha))],
-    ) else {
-        return Error("failed to derive hirsel-lsp cache key")
-    }
-    if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
-        if !matches_shell(shell, cached, LSP_LIMIT_BYTES) {
-            return Error("cached hirsel-lsp image is invalid")
-        }
-        let digest = sha256_vec(cached)
-        return Ok((take cached, take digest, true))
+    let key = helper_key(on, driver_digest, "hirsel-lsp", [], files, [("std", clone(std_sha))])?
+    if let Some(take held) = cached_helper(on, cache, "hirsel-lsp", key, LSP_LIMIT_BYTES)? {
+        return Ok(take held)
     }
 
     let raw_capture = frame_capture(files)
     let cap_sha_hex = hex_encode(sha256_vec(raw_capture))
     let std_sha_hex = hex_encode(std_sha)
-    let desc_hex = hex_encode(descriptor)
+    let desc_hex = hex_encode(on.descriptor)
     let mut payload: Bytes = list.with_capacity(
-        list.len(shell) + list.len(std_kit) + list.len(raw_capture),
+        list.len(on.shell) + list.len(std_kit) + list.len(raw_capture),
     )
-    list.append(mut payload, shell)
+    list.append(mut payload, on.shell)
     list.append(mut payload, std_kit)
     list.append(mut payload, raw_capture)
     let argv: List[
@@ -668,35 +707,11 @@ pub fn build_hirsel_lsp(
         take cap_sha_hex,
         "--std", "\(list.len(std_kit))",
         take std_sha_hex,
-        "--shell", "\(list.len(shell))",
+        "--shell", "\(list.len(on.shell))",
         "--descriptor",
         take desc_hex,
     ]
-    let (
-        status,
-        timed_out,
-        take out_bytes,
-        take err_bytes,
-    ) = match prepared_run.run_sealed_piped(d, driver_c3, argv, payload, STAGE_TIMEOUT_MS) {
-        Ok(take res) => take res,
-        Error(_) => return Error("hirsel-lsp sealed compile failed"),
-    }
-    if timed_out {
-        return Error("hirsel-lsp compile timed out")
-    }
-    if status != 0u8 || !list.is_empty(err_bytes) {
-        let msg = match string.from_utf8(take err_bytes) {
-            Ok(take s) => take s,
-            Error(_) => "non-utf8 stderr",
-        }
-        return Error("hirsel-lsp compile failed (rc \(status)): \(msg)")
-    }
-    if !matches_shell(shell, out_bytes, LSP_LIMIT_BYTES) {
-        return Error("hirsel-lsp output is not a valid ELF (\(list.len(out_bytes)) bytes)")
-    }
-    let _ = cache_store(cache, scope, key, out_bytes)?
-    let digest = sha256_vec(out_bytes)
-    Ok((take out_bytes, take digest, false))
+    built_helper(d, on, cache, driver_c3, "hirsel-lsp", argv, payload, key, LSP_LIMIT_BYTES)
 }
 
 fn stage_installed_dir(
@@ -754,6 +769,13 @@ pub fn stage_toolchain(
     let driver_digest = view boot.digest
     // A Linux machine has one Direct shell, which also serves as its empty shell.
     let (shell, descriptor) = option.unwrap_or(foreign, (clone(boot.shell), clone(boot.descriptor)))
+    let link = if standalone.shell_target(shell) == member.Aarch64Darwin {
+        let tools = ensure_dir_all(d, "\(out_rel)/toolchain")?
+        Some((tools, prepared_run.darwin_program_pins(tools)?))
+    } else {
+        None
+    }
+    let on = HelperTarget(shell: clone(shell), descriptor: clone(descriptor), link: take link)
 
     let (take diag_data, take rule_links) = emit_diag_and_rule_links(d)?
     let lock_witness_data = emit_lock_witness_unit(d)?
@@ -767,38 +789,41 @@ pub fn stage_toolchain(
     let standard_digest = sha256_vec(std_kit)
     let schemas_digest = sha256_vec(schemas_kit)
 
-    let (
-        take lsp_bytes,
-        take lsp_digest,
-        lsp_hit,
-    ) = build_hirsel_lsp(
-        d,
-        cache,
-        driver_c3,
-        driver_digest,
-        shell,
-        descriptor,
-        std_kit,
-        diag_data,
-        rule_links,
-        lock_witness_data,
-        settings_data,
-    )?
+    // The Mac runtime can't create a read-only directory, which the language server needs. A Mac kit
+    // carries none and pins an all-zero digest, which no file matches.
+    let mac = option.is_some(on.link)
+    let unmatched = list.filled(32, 0u8)
+    let (take lsp_bytes, take lsp_digest, lsp_hit) = if mac {
+        (b"", clone(unmatched), false)
+    } else {
+        build_hirsel_lsp(
+            d,
+            cache,
+            driver_c3,
+            driver_digest,
+            on,
+            std_kit,
+            diag_data,
+            rule_links,
+            lock_witness_data,
+            settings_data,
+        )?
+    }
     let (
         take dev_ctrl_bytes,
         take dev_control_digest,
         dev_control_hit,
-    ) = build_dev_control(d, cache, driver_c3, driver_digest, shell, descriptor)?
+    ) = build_dev_control(d, cache, driver_c3, driver_digest, on)?
     let (
         take starter_bytes,
         take place_starter_digest,
         place_starter_hit,
-    ) = build_place_starter(d, cache, driver_c3, driver_digest, shell, descriptor)?
+    ) = build_place_starter(d, cache, driver_c3, driver_digest, on)?
     let (
         take secret_bytes,
         take secret_tool_digest,
         secret_tool_hit,
-    ) = build_secret_tool(d, cache, driver_c3, driver_digest, shell, descriptor)?
+    ) = build_secret_tool(d, cache, driver_c3, driver_digest, on)?
 
     let tools_rel = "\(out_rel)/toolchain"
     write_staged_rel(d, "\(tools_rel)/shell", shell, MODE_STAGE_DATA)?
@@ -835,15 +860,14 @@ pub fn stage_toolchain(
         write_staged_rel(d, "\(tools_rel)/\(file)", data, MODE_STAGE_DATA)?
     }
 
-    let lsp_rel = "\(tools_rel)/lsp"
-    write_staged_rel(d, "\(lsp_rel)/hirsel-lsp", lsp_bytes, MODE_STAGE_EXEC)?
-    let lsp_std_digest = stage_installed_dir(d, clone(lsp_rel), "std@1", std_entries)?
-    let lsp_hdata_schemas_digest = stage_installed_dir(
-        d,
-        lsp_rel,
-        "hdata_schemas@1",
-        hdata_schemas,
-    )?
+    let (take lsp_std_digest, take lsp_hdata_schemas_digest) = if mac {
+        (clone(unmatched), clone(unmatched))
+    } else {
+        let lsp_rel = "\(tools_rel)/lsp"
+        write_staged_rel(d, "\(lsp_rel)/hirsel-lsp", lsp_bytes, MODE_STAGE_EXEC)?
+        let std_digest = stage_installed_dir(d, clone(lsp_rel), "std@1", std_entries)?
+        (std_digest, stage_installed_dir(d, lsp_rel, "hdata_schemas@1", hdata_schemas)?)
+    }
 
     let libexec_rel = "\(tools_rel)/libexec/hirsel"
     write_staged_rel(d, "\(libexec_rel)/dev-control", dev_ctrl_bytes, MODE_STAGE_EXEC)?

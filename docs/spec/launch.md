@@ -5040,6 +5040,12 @@ That is the same limit as the Linux development launcher, stated here for operat
 cgroup inventory a successor recovers, `cgroup.kill` and the `cgroup_lifecycle` law do not
 apply. Directory watches use `EVFILT_VNODE` on directory descriptors where Linux uses inotify.
 
+A Runner Place built for macOS builds, runs, tests and keeps its Store without a launcher. Launch
+inputs that only Linux serves are refused with exit 103 and a line that names them, never ignored:
+launcher sockets, a host's serving start, seat rights, a Unix socket root (which the reload control
+listener needs), and a Store command whose path is matched through the current directory. The
+compiler refuses `place.n_place`, observation and worker selection for macOS.
+
 ### The Telemetry Unit
 
 A host whose `host.telemetry.endpoint` is assigned runs one Telemetry Unit: the

@@ -3264,3 +3264,73 @@
     mov sp, x29
     ldp x29, x30, [sp], #16
     finish
+
+// dir_create_private(dir, path) and dir_create_readonly(dir, path) atomically create a
+// write-only handle beneath a writable Dir. The one openat sets the final mode, subject to
+// umask, and O_EXCL refuses any existing name, a link included.
+.macro create_beneath mode
+    tbnz x0, #32, .Lcb_denied\@
+    ldp x4, x5, [x1]
+    cmp x5, #4096
+    b.hs .Lcb_long\@
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #4096
+    mov x1, sp
+    mov x6, #0
+    mov x7, #0
+1:  cmp x6, x5
+    b.eq 4f
+    ldrb w3, [x4, x6]
+    cbz w3, 5f
+    strb w3, [x1, x6]
+    add x6, x6, #1
+    cmp w3, #47
+    b.eq 3f
+    cmp w3, #46
+    b.ne 2f
+    add x7, x7, #1
+    b 1b
+2:  mov x7, #3
+    b 1b
+3:  cmp x7, #3
+    b.lo 5f
+    mov x7, #0
+    b 1b
+4:  cmp x7, #3
+    b.lo 5f
+    strb wzr, [x1, x6]
+    mov w0, w0
+    movz w2, #0x1b01                // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_RESOLVE_BENEATH
+    movk w2, #0x0100, lsl #16       // O_CLOEXEC
+    mov x9, #\mode
+    str x9, [sp, #-16]!
+    bl openat
+    tbnz w0, #31, .Lcb_errno\@
+    mov w0, w0
+    orr x0, x0, #0x200000000
+.Lcb_done\@:
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish
+.Lcb_errno\@:
+    bl __error
+    ldr w0, [x0]
+    normalize_errno
+    neg x0, x0
+    b .Lcb_done\@
+5:  mov x0, #-13
+    b .Lcb_done\@
+.Lcb_denied\@:
+    mov x0, #-13
+    finish
+.Lcb_long\@:
+    mov x0, #-36
+    finish
+.endm
+
+.section .text.dir_create_private,"ax"
+    create_beneath 384              // 0600
+
+.section .text.dir_create_readonly,"ax"
+    create_beneath 292              // 0444

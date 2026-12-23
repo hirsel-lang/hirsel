@@ -66,8 +66,7 @@ for target in "${targets[@]}"; do
         fi
     else
         bash tools/self-hosting/bootstrap_zero_rust.sh --cross "$work" "$sdk"
-        # Cross staging also built host-only LSP and development executables.
-        install -m400 "$work/$target/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,*.capture,*.sha256} "$t/"
+        cp -R "$work/$target/toolchain/." "$t/"
         bash tools/self-hosting/link-prepared-arm64.sh "$target" "$work/$target" \
             "$work/rt-build" "$work" "$sdk"
         install -m500 "$work/$target/hirsel" "$dest/hirsel"
@@ -80,15 +79,13 @@ for target in "${targets[@]}"; do
         sim=$work/$target/sim
         mac=$t/targets/aarch64-apple-darwin
         mkdir -p "$mac"
-        install -m400 "$work/$target/toolchain/tasks-shell" "$t/tasks-shell"
         cmp "$sim/sim.shell" "$t/tasks-shell"
         install -m400 "$sim/sim.shell" "$mac/tasks-shell"
         install -m400 "$sim/sim.descriptor" "$mac/descriptor"
         install -m400 "$sim/exec.shell" "$mac/exec-shell"
         install -m400 "$sim/exec.descriptor" "$mac/exec-descriptor"
-        install -m400 "$sim/libhirsel_direct_"{sim,exec}_v1.a "$mac/"
+        install -m400 "$sim/libhirsel_direct_exec_v1.a" "$mac/"
         install -m400 "$work/helpers/$target/hirsel-exec-helper" "$mac/"
-        install -m400 "$inputs/downloads/$tbd" "$mac/libSystem.tbd"
         install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
         # Security serves only the runtime, so no archive may declare it.
         mkdir -p "$mac/system"
@@ -99,8 +96,9 @@ for target in "${targets[@]}"; do
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +
     find "$t" -type f -exec chmod 400 {} +
+    chmod 500 "$t/libexec/hirsel/"*
     if [[ $target == linux-* ]]; then
-        chmod 500 "$t/lsp/hirsel-lsp" "$t/libexec/hirsel/"* "$t"/runtime/*/*/hirsel-exec-helper
+        chmod 500 "$t"/lsp/hirsel-lsp "$t"/runtime/*/*/hirsel-exec-helper
     fi
     chmod 500 "$dest/hirsel"
     if [[ $target == linux-x86_64 ]]; then

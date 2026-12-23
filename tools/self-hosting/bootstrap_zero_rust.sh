@@ -101,22 +101,16 @@ if [[ ${1:-} == --cross ]]; then
     asset=$(realpath "${3:?pass the Zig libSystem.tbd}")
     program=$out/program.tbd
     "$cli" self-host darwin-tbd --zig-tbd "$asset" >"$program"
-    descriptor=$(sha256sum "$program" | cut -d' ' -f1)
     # The Darwin CLI pins the Sim shell its native Tasks programs link.
     make -sf runtime/tests/Makefile OUT="$out/rt" HIRSEL="$cli"
     runtime=("$out/rt/host" "$out/rt/driver")
     "${runtime[@]}" direct runtime "$out/rt/rt-build" "$out/sim" "$cli" darwin-arm64 "$asset"
-    [[ $descriptor =~ ^[0-9a-f]{64}$ ]]
+    # The stage links the Mac helpers from these.
+    install -d -m700 "$out/toolchain/targets/$triple"
+    install -m400 "$out/sim/libhirsel_direct_sim_v1.a" "$out/toolchain/targets/$triple/"
+    install -m400 "$asset" "$out/toolchain/targets/$triple/libSystem.tbd"
     "$cli" self-host stage --no-refresh-units --out "$out" --emit-launcher-object "$triple" \
         --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)" --tasks-shell "$out/sim/sim.shell"
-    # The stage writes the build host's shells for a Darwin object.
-    for name in shell empty-shell; do
-        install -m400 "$program" "$out/toolchain/$name"
-    done
-    printf %s "$descriptor" >"$out/descriptor"
-    for name in descriptor empty-shell.descriptor; do
-        install -m400 "$out/descriptor" "$out/toolchain/$name"
-    done
     [[ -n ${4:-} ]] || exit 0
     # CI runs the compiler on Darwin and needs the live Tasks and Exec runtimes.
     dest=$(realpath -m "$4")
@@ -136,6 +130,7 @@ if [[ ${1:-} == --cross ]]; then
     mv "$stage/toolchain/targets/$triple" "$tools/targets/"
     install -m400 "$out/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,tasks-shell,*.capture,*.sha256} "$tools/"
     install -m400 "$out/shells/darwin-arm64" "$tools/launcher-shell"
+    cp -R "$out/toolchain/"{core,libexec} "$tools/"
     exit
 fi
 stage=$(realpath "${1:?pass a prepared stage with hirsel and toolchain}")
