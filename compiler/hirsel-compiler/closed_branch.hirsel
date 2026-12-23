@@ -213,7 +213,7 @@ fn bind_parts(
     }
     let split_owner = w.normal
         && !w.guarding
-        && splits_owner(m, c, ids, p)
+        && splits_owner(m, c, ids, w, p)
         && match row_for(w.move_guards, value) {
             Some(flag) => {
                 let clear = literal(mut w, types.BOOL, 0)?
@@ -222,6 +222,15 @@ fn bind_parts(
             },
             None => false,
         }
+    if w.normal
+        && !w.guarding
+        && kind == patterns.P_RECORD
+        && option.is_some(row_for(w.move_guards, value))
+        && parts_owner(m, c, ids, w, p) {
+        if let Some(res) = resource_layout(c, ids, c.pat_ty[index]) {
+            return destructure_resource(m, c, ids, mut w, p, value, res, site)
+        }
+    }
     pattern_fields(m, c, ids, mut w, p, value, site, false, split_owner)
 }
 
@@ -285,22 +294,10 @@ fn walk_fields(
         let at: u64 = int.widen(part.index)
         if c.pat_kind[at] == patterns.P_WILD
             || split_owner
-                && c.pat_kind[at] == patterns.P_ALT
-                && !pattern_has_bindings(m, c, part) {
-            let ty = c.pat_ty[at]
-            if w.normal
-                && split_owner
-                && !selecting
-                && !empty_type(ty)
-                && types.owns(m, c.tys, c.field_ty, ty, 0)
-                && !scoped_record(m, c, ty) {
-                if let Some(parent) = declared(c, ids, c.pat_ty[index]) {
-                    if let Some(layout) = declared(c, ids, ty) {
-                        let from = declared_place(mut w, 1, value, parent.row)
-                        let dropped = field_place(c, ids, mut w, from, arm, c.pat_field[k], ty)?
-                        drop_projected(mut w, dropped, layout, mut late)
-                    }
-                }
+                && !pattern_has_bindings(m, c, part)
+                && !(w.opening && opens_resource(m, c, ids, part)) {
+            if w.normal && split_owner && !selecting {
+                drop_part(m, c, ids, mut w, p, value, c.pat_field[k], c.pat_ty[at], mut late)?
             }
             continue
         }
@@ -348,10 +345,12 @@ fn walk_fields(
                 bind_row(mut w.move_guards, v, flag)
             }
         }
+        let opened = c.pat_kind[at] == patterns.P_RECORD
+            && option.is_some(resource_layout(c, ids, ty))
         if w.normal
             && split_owner
             && !selecting
-            && c.pat_kind[at] == patterns.P_BIND
+            && (c.pat_kind[at] == patterns.P_BIND || opened)
             && !empty_type(ty)
             && types.owns(m, c.tys, c.field_ty, ty, 0)
             && !scoped_record(m, c, ty) {
@@ -362,7 +361,12 @@ fn walk_fields(
             let Some(home) = row_for(w.origins, held) else {
                 return Error(Expression(site))
             }
-            track_place_owner(mut w, c.pat_target[at], held, ir.dup(home), layout.row)?
+            let local = if opened {
+                check.NONE
+            } else {
+                c.pat_target[at]
+            }
+            track_place_owner(mut w, local, held, ir.dup(home), layout.row)?
             bind_parts(m, c, ids, mut w, part, held, site)?
             continue
         }
@@ -400,6 +404,50 @@ fn walk_fields(
             bind_parts(m, c, ids, mut w, part, held, site)?
         }
     }
+    if w.normal && split_owner && !selecting {
+        let parts = types.payload(m, c.tys, c.field_ty, c.pat_ty[index], arm)
+        for k in 0u64 .. list.len(parts) {
+            let mut named = false
+            for f in check.low(fields) .. check.high(fields) {
+                named = named || int.widen(c.pat_field[f]) == k
+            }
+            if !named {
+                drop_part(m, c, ids, mut w, p, value, ir.narrow(k), parts[k], mut late)?
+            }
+        }
+    }
+    Ok(())
+}
+
+// Drop field `k`, of type `ty`, of the value that `p` splits.
+fn drop_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    value: u32,
+    k: u32,
+    ty: u32,
+    mut late: List[(u32, u32)],
+) -> Result[(), Issue] {
+    let index: u64 = int.widen(p.index)
+    if empty_type(ty) || !types.owns(m, c.tys, c.field_ty, ty, 0) || scoped_record(m, c, ty) {
+        return Ok(())
+    }
+    if let (
+        Some(parent),
+        Some(layout),
+    ) = (declared(c, ids, c.pat_ty[index]), declared(c, ids, ty)) {
+        let arm = if c.pat_kind[index] == patterns.P_TAG {
+            c.pat_target[index]
+        } else {
+            0u32
+        }
+        let from = declared_place(mut w, 1, value, parent.row)
+        let dropped = field_place(c, ids, mut w, from, arm, k, ty)?
+        drop_projected(mut w, dropped, layout, mut late)
+    }
     Ok(())
 }
 
@@ -436,6 +484,7 @@ fn chosen_arm(
     row: u32,
     p: source.syntax.PatId,
     site: u32,
+    opens: bool,
 ) -> Result[(), Issue] {
     let i: u64 = int.widen(p.index)
     if c.pat_kind[i] == patterns.P_WILD {
@@ -450,7 +499,7 @@ fn chosen_arm(
     start(mut w, bad, 0)
     end(mut w, 68)
     start(mut w, yes, 0)
-    bind_parts(m, c, ids, mut w, p, ptr, site)
+    bind_subject(m, c, ids, mut w, p, ptr, site, opens)
 }
 
 fn type_arguments(
@@ -695,16 +744,46 @@ fn arm_guard(
     guard: source.syntax.ExprId,
     next: u32,
     site: u32,
+    opens: bool,
 ) -> Result[(), Issue] {
     w.guarding = false
     let pred = scoped_value(m, c, ids, mut w, guard, check.NONE)?
     let pass = block(mut w)
     split(mut w, pred, pass, next)
     start(mut w, pass, 0)
-    if option.is_some(row_for(w.move_guards, subject)) && pattern_takes_owner(m, c, ids, p) {
-        bind_parts(m, c, ids, mut w, p, subject, site)?
+    if option.is_some(row_for(w.move_guards, subject))
+        && (pattern_takes_owner(m, c, ids, p) || opens && opens_resource(m, c, ids, p)) {
+        bind_subject(m, c, ids, mut w, p, subject, site, opens)?
     }
     Ok(())
+}
+
+// Bind an arm of a match. With `opens` the match owns its subject.
+fn bind_subject(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    subject: u32,
+    site: u32,
+    opens: bool,
+) -> Result[(), Issue] {
+    w.opening = opens
+    let bound = bind_parts(m, c, ids, mut w, p, subject, site)
+    w.opening = false
+    take bound
+}
+
+// The arms up to the first that matches every value.
+fn reachable_arms(m: source.syntax.Module, c: check.Checked, arms: source.syntax.Range) -> u64 {
+    for k in check.low(arms) .. check.high(arms) {
+        let kind = c.pat_kind[int.widen(m.arms[k].pattern.index)]
+        if m.arms[k].guard == None && (kind == patterns.P_WILD || kind == patterns.P_BIND) {
+            return k + 1
+        }
+    }
+    check.high(arms)
 }
 
 fn match_value(
@@ -748,30 +827,30 @@ fn match_value(
     if types.tags(m, c.tys, t) == 0 && arms.len == 1 && is_product {
         let a = m.arms[check.low(arms)]
         if a.guard == None && !has_nested_tag(m, c, a.pattern) {
-            let ptr = if through {
+            let mut ptr = if through {
                 holder_payload(m, c, ids, mut w, subject)?
             } else {
                 expression(m, c, ids, mut w, subject)?
             }
             share_guard(c, mut w, subject, ptr)
-            let split_product = w.normal
-                && !through
-                && owned_temporary(m, c, ids, w, subject)
-                && !single_owned_owner(m, c, t)
-            if w.normal && !through && single_owned_temporary(m, c, ids, w, subject) {
-                let Some(layout) = declared(c, ids, t) else {
-                    return Error(Layout(t))
-                }
-                let home = declared_place(mut w, 1, ptr, layout.row)
-                track_place_owner(mut w, check.NONE, ptr, home, layout.row)?
-            }
+            let owned = w.normal && !through && owned_subject(m, c, ids, w, subject)
             let record = c.pat_kind[int.widen(a.pattern.index)] == patterns.P_RECORD
-            if let Some(res) = resource_layout(c, ids, t) && w.normal && record {
-                destructure_resource(m, c, ids, mut w, a.pattern, ptr, res, x.index)?
-            } else if split_product && record {
-                pattern_fields(m, c, ids, mut w, a.pattern, ptr, x.index, false, true)?
+            let opens = if owned && record {
+                resource_layout(c, ids, t)
             } else {
-                bind_parts(m, c, ids, mut w, a.pattern, ptr, x.index)?
+                None
+            }
+            if let Some(res) = opens {
+                destructure_resource(m, c, ids, mut w, a.pattern, ptr, res, x.index)?
+            } else if owned && record && !single_owned_owner(m, c, t) {
+                w.opening = true
+                pattern_fields(m, c, ids, mut w, a.pattern, ptr, x.index, false, true)?
+                w.opening = false
+            } else {
+                if owned {
+                    ptr = own_subject(c, ids, mut w, t, ptr)?
+                }
+                bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, owned)?
             }
             return expression_to(m, c, ids, mut w, a.body, output)
         }
@@ -783,22 +862,23 @@ fn match_value(
     let Some(layout) = declared(c, ids, t) else {
         return Error(Layout(t))
     }
-    let ptr = if through {
+    let mut ptr = if through {
         holder_payload(m, c, ids, mut w, subject)?
     } else {
         expression(m, c, ids, mut w, subject)?
     }
     share_guard(c, mut w, subject, ptr)
-    if w.normal
-        && !through
-        && (
-            single_owned_temporary(m, c, ids, w, subject) || owned_temporary(m, c, ids, w, subject)
-        ) {
-        let home = declared_place(mut w, 1, ptr, layout.row)
-        track_place_owner(mut w, check.NONE, ptr, home, layout.row)?
+    let owned = w.normal && !through && owned_subject(m, c, ids, w, subject)
+    if owned {
+        ptr = own_subject(c, ids, mut w, t, ptr)?
     }
     let first = check.low(arms)
-    let end_at = check.high(arms)
+    let end_at = reachable_arms(m, c, arms)
+    if arms.len > 1 && end_at == first + 1 {
+        let a = m.arms[first]
+        bind_parts(m, c, ids, mut w, a.pattern, ptr, x.index)?
+        return expression_to(m, c, ids, mut w, a.body, output)
+    }
     if (keyword == "let" || repeating) && arms.len == 2 {
         let a = m.arms[first]
         let other = m.arms[first + 1]
@@ -843,7 +923,7 @@ fn match_value(
         }
         start(mut w, yes, 0)
         if nested {
-            bind_parts(m, c, ids, mut w, a.pattern, ptr, x.index)?
+            bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, owned)?
         } else {
             if repeating {
                 pattern_fields(m, c, ids, mut w, a.pattern, ptr, x.index, true, false)?
@@ -851,7 +931,7 @@ fn match_value(
                 let chosen = block(mut w)
                 jump_to(mut w, chosen)
             }
-            chosen_arm(m, c, ids, mut w, ptr, layout.row, a.pattern, x.index)?
+            chosen_arm(m, c, ids, mut w, ptr, layout.row, a.pattern, x.index, owned)?
         }
         return expression_to(m, c, ids, mut w, a.body, output)
     }
@@ -883,12 +963,12 @@ fn match_value(
             next = block(mut w)
             if nested {
                 test_pattern(m, c, ids, mut w, a.pattern, ptr, next, x.index)?
-                bind_parts(m, c, ids, mut w, a.pattern, ptr, x.index)?
+                bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, owned)?
             } else {
                 let yes = block(mut w)
                 tag_test(mut w, ptr, layout.row, c.pat_target[at], yes, next)?
                 start(mut w, yes, 0)
-                chosen_arm(m, c, ids, mut w, ptr, layout.row, a.pattern, x.index)?
+                chosen_arm(m, c, ids, mut w, ptr, layout.row, a.pattern, x.index, owned)?
             }
         } else if c.pat_kind[at] == patterns.P_ALT {
             let source.syntax.Alt(items: items) = source.syntax.pattern_of(m, a.pattern) else {
@@ -934,7 +1014,7 @@ fn match_value(
                     w.guarding = a.guard != None
                     bind_parts(m, c, ids, mut w, alt, ptr, x.index)?
                     if let Some(guard) = a.guard {
-                        arm_guard(m, c, ids, mut w, alt, ptr, guard, try_next, x.index)?
+                        arm_guard(m, c, ids, mut w, alt, ptr, guard, try_next, x.index, false)?
                     }
                     let dest = if j.scalar {
                         check.NONE
@@ -975,7 +1055,7 @@ fn match_value(
             if nested {
                 test_pattern(m, c, ids, mut w, a.pattern, ptr, next, x.index)?
             }
-            bind_parts(m, c, ids, mut w, a.pattern, ptr, x.index)?
+            bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, owned)?
         } else if c.pat_kind[at] == patterns.P_WILD || c.pat_kind[at] == patterns.P_BIND {
             if a.guard == None && k + 1 != end_at {
                 return Error(Expression(x.index))
@@ -984,13 +1064,13 @@ fn match_value(
                 next = block(mut w)
             }
             if c.pat_kind[at] == patterns.P_BIND {
-                bind_parts(m, c, ids, mut w, a.pattern, ptr, x.index)?
+                bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, owned)?
             }
         } else {
             return Error(Expression(x.index))
         }
         if let Some(guard) = a.guard {
-            arm_guard(m, c, ids, mut w, a.pattern, ptr, guard, next, x.index)?
+            arm_guard(m, c, ids, mut w, a.pattern, ptr, guard, next, x.index, owned)?
         }
         let dest = if j.scalar {
             check.NONE

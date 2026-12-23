@@ -516,16 +516,6 @@ fn match_expr(
     let lent_ok = view_ok_call(m, c, x)
     if lent_ok {
         spilled = hold_error(m, c, mut l, st, v)
-    } else if resource_of(m, c, st) != None {
-        let handle = v[0]
-        let (fields, o, s) = resource_subject(m, c, mut l, st, handle, l.owned)
-        v = fields
-        own = o
-        spilled = s
-        if let Some(p) = origin {
-            let data = read_word(mut l, handle, 0)
-            origin = Some(Place(local: p.local, at: Some(data), offset: 0, byte: false))
-        }
     } else if needs_drop(m, c, mut l, st) {
         if l.owned {
             own = 1
@@ -715,6 +705,7 @@ fn match_expr(
             }
         }
         l.taken = ir.empty_list()
+        l.opened = ir.empty_list()
         if !tests[i].by_key {
             let through = !list.is_empty(holder) && c.pat_ty[int.widen(p.index)] == st
             if through {
@@ -735,6 +726,7 @@ fn match_expr(
             }
         }
         let taken = replace(mut l.taken, ir.empty_list())
+        let opened = replace(mut l.opened, ir.empty_list())
         match a.guard {
             Some(g) => {
                 let ok = one(sub(m, c, mut l, g)?)
@@ -748,25 +740,18 @@ fn match_expr(
             None => {}
         }
         if l.cur != None {
-            for q in 0u64 .. list.len(taken) {
-                let (local, offset, n_words) = taken[q]
-                if !consumed {
-                    zero_part(mut l, spilled, subject, offset, n_words)
-                }
-                if binding(l, local).held == NO_MARK {
-                    hold_owner(mut l, local)
-                }
-            }
+            let moved = settle_taken(m, c, mut l, taken, opened, spilled, subject, !consumed)
             // Unbound parts of a tried local stay held with its spill.
             if own == 1 && !tried_owner && list.is_empty(holder) {
                 if consumed && wild(m, p) {
                     hold_temp(m, c, mut l, v, st)
-                } else {
+                } else if resource_of(m, c, st) == None {
                     drop_omitted(m, c, mut l, p, v, spilled, lent)
                 }
             }
+            drop_opened(m, c, mut l, moved.1)
             if statement {
-                close_initializer(m, c, mut l, p, mark, list.len(taken))
+                close_initializer(m, c, mut l, p, mark, moved.0)
             }
         }
         if want_ptr {
@@ -1624,6 +1609,9 @@ fn test_place(
                 }
                 return Ok(())
             }
+            if resource_of(m, c, ty) != None {
+                return test_resource(m, c, mut l, p, v, fail, own, offset, origin, imm_lend)
+            }
             let ps = if record {
                 patterns.record_payload(m, c.tys, c.field_ty, ty)
             } else {
@@ -1681,6 +1669,7 @@ fn test_place(
                 }
             }
             let matched = block(mut l, list.len(lent))
+            let unopened = list.len(l.opened)
             for i in int.widen(is.start) .. ir.end(ir.Range(start: is.start, len: is.len)) {
                 let next = block(mut l, 0)
                 let alt_lend: u8 = if imm_lend == 2 {
@@ -1709,6 +1698,18 @@ fn test_place(
                     jump(mut l, matched, take ptrs)
                 }
                 l.cur = Some(next)
+            }
+            // An or-pattern leaves a resource whole.
+            while list.len(l.opened) > unopened {
+                let mut locals: List[u64] = ir.empty_list()
+                if let Some(o) = ir.pop(mut l.opened) {
+                    opened_locals(o, mut locals)
+                }
+                if !list.is_empty(locals) {
+                    return Error(
+                        "an or-pattern that takes a field of a resource is outside the native subset",
+                    )
+                }
             }
             jump0(mut l, fail)
             l.cur = Some(matched)
@@ -1739,6 +1740,168 @@ fn test_place(
         }
     }
     Ok(())
+}
+
+// Test the fields that `p` names of the resource whose header is `v`. Its block holds the
+// fields until the arm is chosen. An owned temporary then comes apart (ownership.md, OWN-14),
+// and so does a local whose field `p` takes.
+fn test_resource(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: source.syntax.PatId,
+    v: List[ir.ValueId],
+    fail: u32,
+    own: u8,
+    offset: u64,
+    origin: Option[Place],
+    imm_lend: u8,
+) -> Result[(), String] {
+    let source.syntax.Ctor(fields: fs, ..) = source.syntax.pattern_of(m, p) else {
+        return Ok(())
+    }
+    let ty = c.pat_ty[int.widen(p.index)]
+    let ps = patterns.record_payload(m, c.tys, c.field_ty, ty)
+    let scoped_fields = reader_fields(m, c, ty, 0)
+    let header = lazy_word0(mut l, v, offset, origin)
+    let block = match origin {
+        Some(base) => {
+            let data = read_word(mut l, header, 0)
+            Some(Place(local: base.local, at: Some(data), offset: 0, byte: false))
+        }
+        None => None,
+    }
+    let outer = replace(mut l.taken, ir.empty_list())
+    let beside = replace(mut l.opened, ir.empty_list())
+    for f in check.low(fs) .. check.high(fs) {
+        let q = m.pat_fields[f].pattern
+        if c.pat_kind[int.widen(q.index)] == patterns.P_WILD {
+            continue
+        }
+        let index: u64 = int.widen(c.pat_field[f])
+        let need = words(m, c, ps[index])
+        let part = if option.is_some(block) && need >= SHARED_ARGUMENT {
+            list.with_capacity(0)
+        } else {
+            resource_part(m, c, mut l, ty, header, index, need)
+        }
+        let mode = match scoped_fields {
+            Some(fields) if borrowed_slot(m, c, check.low(fields) + index) => 0u8,
+            _ => own,
+        }
+        let at = offset_of(m, c, ty, index)
+        test_place(m, c, mut l, q, part, fail, false, mode, at, block, imm_lend)?
+    }
+    let taken = replace(mut l.taken, take outer)
+    let opened = replace(mut l.opened, take beside)
+    if own == 1 || !list.is_empty(taken) || !list.is_empty(opened) {
+        list.push(
+            mut l.opened,
+            Opened(
+                pattern: p,
+                header: header,
+                offset: offset,
+                taken: take taken,
+                opened: take opened,
+            ),
+        )
+    }
+    Ok(())
+}
+
+// A resource out of its block: its pattern, its fields and the slots that hold them.
+type Emptied {
+    pattern: source.syntax.PatId,
+    fields: List[ir.ValueId],
+    slot: u32
+}
+
+// Give the chosen arm the locals `taken` and the fields of the resources `opened`. With
+// `kept`, the subject lies in slots at `spilled` or in `local`, and loses what moved.
+// The count is of the locals the scope now holds.
+fn settle_taken(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    taken: List[(u64, u64, u64)],
+    opened: List[Opened],
+    spilled: u32,
+    subject: u64,
+    kept: bool,
+) -> (u64, List[Emptied]) {
+    let mut emptied: List[Emptied] = ir.empty_list()
+    for o in opened {
+        empty_resource(m, c, mut l, o, spilled, subject, kept, mut emptied)
+    }
+    let mut locals: List[u64] = ir.empty_list()
+    for (local, offset, n) in taken {
+        if kept {
+            zero_part(mut l, spilled, subject, offset, n)
+        }
+        ir.push(mut locals, local)
+    }
+    for o in opened {
+        opened_locals(o, mut locals)
+    }
+    for local in locals {
+        if binding(l, local).held == NO_MARK {
+            hold_owner(mut l, local)
+        }
+    }
+    (list.len(locals), take emptied)
+}
+
+fn opened_locals(o: Opened, mut locals: List[u64]) {
+    for (local, _, _) in o.taken {
+        ir.push(mut locals, local)
+    }
+    for q in o.opened {
+        opened_locals(q, mut locals)
+    }
+}
+
+// Move the fields of `o` out of its block and free the block without the finalizer. The
+// scope holds the fields that no local took.
+fn empty_resource(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    o: Opened,
+    spilled: u32,
+    subject: u64,
+    kept: bool,
+    mut emptied: List[Emptied],
+) {
+    let ty = c.pat_ty[int.widen(o.pattern.index)]
+    let v = resource_fields(m, c, mut l, ty, o.header)
+    if kept {
+        zero_part(mut l, spilled, subject, o.offset, 1)
+    }
+    let backing = resource_backing(m, c, ty, o.header, l.program.tasks)
+    release(m, c, mut l, take backing)
+    let slot = if consumes_subject(m, c, o.pattern) {
+        check.NONE
+    } else {
+        resource_slots(m, c, mut l, ty, v)
+    }
+    if slot != check.NONE {
+        for (_, offset, n) in o.taken {
+            zero_part(mut l, slot, 0, offset, n)
+        }
+    }
+    for q in o.opened {
+        empty_resource(m, c, mut l, q, slot, 0, true, mut emptied)
+    }
+    list.push(mut emptied, Emptied(pattern: o.pattern, fields: take v, slot: slot))
+}
+
+// Release the fields that the pattern of each emptied resource does not name.
+fn drop_opened(m: source.syntax.Module, c: check.Checked, mut l: Lower, emptied: List[Emptied]) {
+    for o in emptied {
+        if l.cur != None {
+            drop_omitted(m, c, mut l, o.pattern, o.fields, o.slot, ir.empty_list())
+        }
+    }
 }
 
 fn expect_key(mut l: Lower, t: u32, x: ir.ValueId, key: u64, fail: u32) {
@@ -1777,15 +1940,15 @@ fn take_iteration(
         spill(mut l, row, ty, true)
     }
     l.taken = ir.empty_list()
+    l.opened = ir.empty_list()
     test(m, c, mut l, pt, row, never, true, 1, 0)?
     let taken = replace(mut l.taken, ir.empty_list())
-    for (local, offset, width) in taken {
-        if storage != check.NONE {
-            zero_part(mut l, storage, 0, offset, width)
-        }
-        hold_owner(mut l, local)
+    let opened = replace(mut l.opened, ir.empty_list())
+    let (_, emptied) = settle_taken(m, c, mut l, taken, opened, storage, 0, storage != check.NONE)
+    if resource_of(m, c, ty) == None {
+        drop_omitted(m, c, mut l, pt, row, storage, ir.empty_list())
     }
-    drop_omitted(m, c, mut l, pt, row, storage, ir.empty_list())
+    drop_opened(m, c, mut l, emptied)
     Ok(())
 }
 
