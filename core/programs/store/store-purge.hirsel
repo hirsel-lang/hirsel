@@ -3,13 +3,15 @@
 // on restart is harmless: every completed cut is an ordinary installed cut.
 pub type PurgeScope: send {
     generation: u64,
-    before_pack: u64
+    before_pack: u64,
+    saved_replies: bool,
+    keyed_claims: bool
 }
 
 pub type DirectoryPurge: send =
     PurgeVerified(PurgeScope)
     | PurgeMore(PurgeScope)
-    | PurgeBlocked(List[String])
+    | PurgeBlocked(List[String], Option[PurgeScope])
     | PurgeIndeterminate(String)
 
 type PurgePass {
@@ -49,13 +51,6 @@ fn purge_holds(db: Db) -> Result[List[String], Error] waits {
         if tip.id != 0 {
             list.push(mut holds, "fork \(tip.name) branch \(tip.id) version \(tip.head)")
         }
-        if has_claim_rows(tip.roots) {
-            list.push(mut holds, "branch \(tip.id) keyed claim arguments and saved replies")
-        }
-        let (rows, _) = page_layout.totals(tip.roots.streams.root)
-        if rows != 0 {
-            list.push(mut holds, "branch \(tip.id) stream replay and saved replies")
-        }
     }
     if export_leased(db) {
         list.push(mut holds, "export lease on packs and journal segments")
@@ -86,7 +81,9 @@ fn purge_candidate(db: Db) -> Option[u64] {
     let known = manifest.pack_locations(disk_state(db).packs)
     let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
     while let Some((seq, pack)) = std.omap.next(mut inventory) forever {
-        if pages.below_live_fraction(pack, 1000) {
+        // Retired Memory packs can remain in the location table until
+        // a lease releases them. No live frame can move out of those.
+        if (pack.live != 0 || pack.class >= 3) && pages.below_live_fraction(pack, 1000) {
             return Some(seq)
         }
     }
@@ -117,7 +114,7 @@ fn purge_step(mut db: Db, intent: PurgeIntent) -> Result[DirectoryPurge, Error] 
     if units == 0 {
         let holds = purge_holds(db)?
         if list.len(holds) != 0 {
-            return Ok(PurgeBlocked(take holds))
+            return Ok(PurgeBlocked(take holds, None))
         }
         return Ok(PurgeIndeterminate("purge requires a positive probe budget"))
     }
@@ -136,10 +133,6 @@ fn purge_step(mut db: Db, intent: PurgeIntent) -> Result[DirectoryPurge, Error] 
             pager.prune_leases(mut disk.tiered)
         },
     )
-    let holds = purge_holds(db)?
-    if intent != CleanCopy && list.len(holds) != 0 {
-        return Ok(PurgeBlocked(take holds))
-    }
     let scope = purge_scope(db)
     let mut remaining = 0u64
     let mut selected: Option[u64] = None
@@ -153,30 +146,55 @@ fn purge_step(mut db: Db, intent: PurgeIntent) -> Result[DirectoryPurge, Error] 
         }
         selected = purge_candidate(db)
         if option.is_none(selected) {
+            // Leases can keep retired files out of the removal queue.
+            // Finish relocating unrelated packs before reporting them.
+            let mut holds = purge_holds(db)?
+            let mut leased = option.is_some(manifest.pack_deferred(disk_state(db).packs))
+            let mut retained = false
             for name in db.tend.held {
                 if removal_leased(db, name) {
-                    return Ok(PurgeBlocked([
-                        match name {
-                            RemovePack(seq) => "reader lease on p-\(seq)",
-                            RemoveSegment(seq) => "reader lease on j-\(seq)",
-                        },
-                    ]))
+                    leased = true
+                    if let RemovePack(seq) = name {
+                        if manifest.tiered_leased(
+                            pager.disk_compaction(disk_state(db).tiered).held,
+                            seq,
+                        ) {
+                            list.push(mut holds, "reader lease on p-\(seq)")
+                        }
+                    }
+                } else {
+                    retained = true
                 }
             }
             let installed = disk_state(db).packs
-            let mut retained = false
+            let direct = if leased {
+                leased_segment_packs(
+                    log_directory(db)?,
+                    db,
+                    journal.first_live(disk_state(db).retention),
+                )?
+            } else {
+                map.new()
+            }
             for seq in manifest.pack_carried(installed) {
                 if let Some(index) = manifest.pack_locations(installed).checkpoint {
                     if seq == index.pack {
                         continue
                     }
                 }
-                if removal_leased(db, RemovePack(seq: seq)) {
-                    return Ok(PurgeBlocked(["reader lease on p-\(seq)"]))
+                if removal_leased(db, RemovePack(seq: seq)) || map.contains(direct, seq) {
+                    leased = true
+                    if manifest.tiered_leased(
+                        pager.disk_compaction(disk_state(db).tiered).held,
+                        seq,
+                    ) {
+                        list.push(mut holds, "reader lease on p-\(seq)")
+                    }
+                } else {
+                    retained = true
                 }
-                retained = true
             }
-            if !retained && list.len(db.tend.held) == 0 {
+            if !retained {
                 manifest.disk_io(host.sync_dir(log_directory(db)?))?
                 let report = purge_inventory(db)?
                 if report.deferred {
@@ -190,7 +208,16 @@ fn purge_step(mut db: Db, intent: PurgeIntent) -> Result[DirectoryPurge, Error] 
                         refresh = Some(stamp)
                     }
                 } else {
-                    return Ok(verify_purge(report, scope))
+                    if leased {
+                        return Ok(PurgeBlocked(take holds, None))
+                    }
+                    let mut checked = scope
+                    for tip in pages.holder_heads(db.holders) {
+                        let (rows, _) = page_layout.totals(tip.roots.streams.root)
+                        checked.saved_replies = checked.saved_replies || rows != 0
+                        checked.keyed_claims = checked.keyed_claims || has_claim_rows(tip.roots)
+                    }
+                    return Ok(verify_purge(report, checked, take holds, intent))
                 }
             }
         }
@@ -221,10 +248,15 @@ fn purge_step(mut db: Db, intent: PurgeIntent) -> Result[DirectoryPurge, Error] 
     // As in tend_cut_quantum, a Tiered cut must install before the head
     // serves another write. Memory cuts yield at each existing stage.
     if let Some(stamp) = refresh {
-        if intent == CleanCopy && list.len(holds) != 0 {
-            return Ok(PurgeBlocked(take holds))
+        if !refresh_main_path(mut db, stamp)? {
+            // A divider found only in a protected historical view cannot
+            // be replaced by publishing a new main root.
+            let holds = purge_holds(db)?
+            if list.len(holds) != 0 {
+                return Ok(PurgeBlocked(take holds, None))
+            }
+            return Error(format.disk_fault("MANIFEST", 72, Dangling(stamp)))
         }
-        refresh_main_path(mut db, stamp)?
     } else if db.accounting.tiered != 0 {
         let _ = checkpoint(mut db)?
     } else {
@@ -243,11 +275,14 @@ fn purge_scope(db: Db) -> PurgeScope {
     PurgeScope(
         generation: db.accounting.checkpointed,
         before_pack: manifest.pack_allocation_next(disk_state(db).packs),
+        saved_replies: false,
+        keyed_claims: false,
     )
 }
 
 /// Advance Directory reclamation. Call again on PurgeMore. A blocker or
-/// indeterminate result ends this pass and makes no erasure guarantee.
+/// indeterminate result ends this pass. A scope in PurgeBlocked means
+/// verification found no obsolete data outside the named protected views.
 pub fn purge(mut db: Db) -> Result[DirectoryPurge, Error] waits {
     refuse_overlay(db)?
     healthy(db)?
@@ -282,7 +317,12 @@ fn purge_inventory(db: Db) -> Result[PhysicalBytes, Error] waits {
     physical_capture(mut p)
 }
 
-fn verify_purge(report: PhysicalBytes, scope: PurgeScope) -> DirectoryPurge {
+fn verify_purge(
+    report: PhysicalBytes,
+    scope: PurgeScope,
+    take holds: List[String],
+    intent: PurgeIntent,
+) -> DirectoryPurge {
     if let Some(reason) = report.unknown {
         return PurgeIndeterminate(clone(reason))
     }
@@ -294,10 +334,16 @@ fn verify_purge(report: PhysicalBytes, scope: PurgeScope) -> DirectoryPurge {
     if report.replay != 0 {
         return PurgeIndeterminate("journal replay after the purge boundary")
     }
+    if report.deferred || option.is_some(report.separator) {
+        return PurgeIndeterminate("deferred frees or stale page separators remain")
+    }
+    if intent == Reclaim && list.len(holds) != 0 {
+        return PurgeBlocked(take holds, Some(scope))
+    }
     PurgeVerified(scope)
 }
 
-fn refresh_main_path(mut db: Db, target: u64) -> Result[(), Error] waits {
+fn refresh_main_path(mut db: Db, target: u64) -> Result[bool, Error] waits {
     let known = manifest.pack_locations(disk_state(db).packs)
     if option.is_none(manifest.disk_index_get(known.frames, target)) {
         return Error(format.disk_fault("MANIFEST", 72, Dangling(target)))
@@ -324,7 +370,7 @@ fn refresh_main_path(mut db: Db, target: u64) -> Result[(), Error] waits {
             .page_result(page_layout.refresh_path(mut roots.keyed[i].root, path, target, mut draw))?
     }
     if !found {
-        return Error(format.disk_fault("MANIFEST", 72, Dangling(target)))
+        return Ok(false)
     }
     let replacement = ProposedMain(
         residency: Stay,
@@ -342,5 +388,5 @@ fn refresh_main_path(mut db: Db, target: u64) -> Result[(), Error] waits {
     )
     pages.set_next_node(mut db.holders, draw - 1)
     let _ = cut_install(mut db, ReplaceMain(take replacement, None))?
-    Ok(())
+    Ok(true)
 }

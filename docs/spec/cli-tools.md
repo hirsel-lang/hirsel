@@ -371,15 +371,15 @@ an RFC 3339 instant no finer than a millisecond. On a Bucket Place source (`@pla
 helper's [build-time root allowance](../operator-settings.md#build-store-tool-root-bytes); a
 refusal prints `hirsel store: refused: NAME`.
 
-Run `hirsel store purge DIR --dry-run` with the writer stopped. Read the logical holds and the separate counts for obsolete frames, blobs, retired journal data and replay. The blob count is included in the pack count. Release only holds you intend to give up. Run `hirsel store purge DIR` to completion. If interrupted, repeat the command against the same directory. It continues from the installed checkpoint.
+Run `hirsel store purge DIR --dry-run` with the writer stopped. Read the logical holds and the separate counts for obsolete frames, blobs, retired journal data and replay. The blob count is included in the pack count. Run `hirsel store purge DIR` even if a pin, fork or publication hold protects another view. It reclaims unrelated data. Only a verified pass reports that no other obsolete frames or journal bytes remain. Release only holds you intend to give up. Current stream replay, saved replies and keyed claims can contain copies of deleted values. The command reports these rows and keeps them available for retries. If interrupted, repeat the command against the same directory. It continues from the installed checkpoint.
 
 | Purge exit | Meaning |
 |---|---|
-| 0 | Verified Directory, or successful inspection only with `--dry-run`. A dry run can report pending work. |
+| 0 | Verified Directory, possibly with current replay or claim rows, or successful dry inspection. A dry run can report pending work. |
 | 1 | Operational error or corrupt Store. |
 | 2 | Invalid command or arguments. |
 | 3 | Physical state indeterminate. Inspect the reported file, boundary or memory limit before retrying. |
-| 4 | Blocked by the named writer, pin, lease, fork, publication or replay state. Retrying while the hold remains cannot clear it. |
+| 4 | A named pin, fork, publication or lease remains. A dry run names the holds without writing. An active writer or lock prevents any change. The output says when all other obsolete bytes have been reclaimed. |
 
 The default backup is exact for offset-based repair and may contain deleted bytes. The stopped tool reports the kind and obsolete byte counts for an exact copy when known. With `--clean`, it preserves required state including pinned views, forks, projector results and saved replies. Pack offsets and the journal boundary can change. The kind is not stored. `horizon` inspects a verified plaintext capture by content. A sealed backup requires custody to open it. For an already completed backup, omit `--clean` to retry only the anchor step.
 

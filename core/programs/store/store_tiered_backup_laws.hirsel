@@ -367,10 +367,14 @@ fn test_l96_b_leased_tiered_pack_survives_retiring_cut(
     let mut db2 = open_funded(tasks, s1, c, r, clone(run_opts))?
     let attempt = b"l96b-lease-00001"
     let job = result.unwrap(begin_backup(mut db2, b1, clone(attempt)))
-    let PurgeBlocked(holds) = purge(mut db2)? else {
-        fail("reclamation must respect an active export")
+    match purge_open_to_completion(mut db2, Reclaim)? {
+        PurgeBlocked(
+            holds,
+            _,
+        ) => assert(list.contains(holds, "export lease on packs and journal segments")),
+        PurgeIndeterminate(reason) => fail("export lease: \(reason)"),
+        _ => fail("reclamation must respect an active export"),
     }
-    assert(list.contains(holds, "export lease on packs and journal segments"))
     // First cut after reopen is Tiered-idle: retires every listed class-3/4 pack
     // from MANIFEST while the export lease keeps their files on disk.
     let _ = checkpoint(mut db2)?
@@ -1614,7 +1618,7 @@ fn purge_law_store(
     }
     let _ = checkpoint(mut db)?
     purge_law_scan(source, true)?
-    let PurgeBlocked(reasons) = purge(mut db)? else {
+    let PurgeBlocked(reasons, Some(_)) = purge_open_to_completion(mut db, Reclaim)? else {
         fail("the pin was ignored")
     }
     if !list.contains(reasons, "application pin before-delete branch 0 version \(saved)") {
@@ -1706,7 +1710,7 @@ fn purge_law_store(
             }
             match purge(mut db)? {
                 PurgeMore(_) => continue,
-                PurgeBlocked(reasons) => fail("unexpected hold: \(reasons[0u64])"),
+                PurgeBlocked(reasons, _) => fail("unexpected hold: \(reasons[0u64])"),
                 PurgeIndeterminate(reason) => fail("tiered=\(tiered) unverified: \(reason)"),
                 PurgeVerified(_) => break,
             }
@@ -1779,6 +1783,10 @@ fn purge_separator_law(
     let options = l96_tiered_options(200135528, 65536, 0)?
     let mut db = open_funded(tasks, source, c, r, options)?
     let rows = law_rows_table(mut db)?
+    if !stopped {
+        let empty = snapshot(db)
+        let _ = pin(mut db, "empty", empty)?
+    }
     let Committed(_) = run(
         mut db,
         Some(10000000),
@@ -1833,7 +1841,8 @@ fn purge_separator_law(
         take done
     }
     match take outcome {
-        PurgeVerified(_) => (),
+        PurgeVerified(_) if stopped => (),
+        PurgeBlocked(_, Some(_)) if !stopped => (),
         PurgeIndeterminate(reason) => fail("separator: \(reason)"),
         _ => fail("separator cleanup did not finish"),
     }
@@ -1855,6 +1864,130 @@ fn purge_separator_law(
     close(take checked)
 }
 
+fn purge_retained_rows(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    tiered: bool,
+    stopped: bool,
+) -> Result[(), Error] waits {
+    let source = disk_test_directory(d)
+    let options = l96_tiered_options(200135528, 65536, 0)?
+    let mut db = open_funded(tasks, source, c, r, options)?
+    let rows = law_rows_table(mut db)?
+    l96_put_bytes(mut db, rows, 1, b"protected-before-delete")?
+    if tiered {
+        set_residency(mut db, rows.id, Tiered(compress: false))?
+    }
+    let old = snapshot(db)
+    let version = version(old)
+    let _ = pin(mut db, "saved", old)?
+    let (audit, _) = fork(mut db, "audit", old)?
+    let _ = take old
+    let mut unheld = b"unheld-after-fork"
+    list.fill(mut unheld, 1500, 81u8)
+    l96_put_bytes(mut db, rows, 2, unheld)?
+    l96_put_bytes(mut db, rows, 3, l96_blob_value(97, 1500))?
+    let _ = checkpoint(mut db)?
+    l96_delete_bytes(mut db, rows, 1)?
+    l96_delete_bytes(mut db, rows, 2)?
+    let _ = checkpoint(mut db)?
+    assert(purge_contains(source, b"unheld-after-fork")?)
+    let outcome = if stopped {
+        close(take db)?
+        let PurgeBlocked(_, None) = purge_directory(tasks, source, c, r, 536870912, true)? else {
+            fail("dry run missed the held views")
+        }
+        assert(purge_contains(source, b"unheld-after-fork")?)
+        let done = purge_directory(tasks, source, c, r, 536870912, false)?
+        db = open_funded(tasks, source, c, r, options)?
+        take done
+    } else {
+        purge_open_to_completion(mut db, Reclaim)?
+    }
+    let PurgeBlocked(holds, Some(_)) = outcome else {
+        fail("unheld bytes were not verified with a fork and pin")
+    }
+    assert(list.contains(holds, "application pin saved branch 0 version \(version)"))
+    assert(list.contains(holds, "fork audit branch \(audit.id) version \(version)"))
+    assert(!purge_contains(source, b"unheld-after-fork")?)
+    let rd = reader(db)?
+    assert(
+        get(rd, option.unwrap(pinned(db, "saved")), rows, 1)? == Some(b"protected-before-delete"),
+    )
+    assert(get(rd, snapshot_of(db, audit)?, rows, 1)? == Some(b"protected-before-delete"))
+    assert(get(rd, snapshot(db), rows, 1)? == None)
+    assert(get(rd, snapshot(db), rows, 3)? == Some(l96_blob_value(97, 1500)))
+    drop(take rd)
+    let _ = unpin(mut db, "saved")?
+    let _ = delete_branch(mut db, audit)?
+    let key = claim_law_key(b"keep")
+    let digest = request_digest(b"charge", b"args")
+    let mut policy = claim_law_policy()
+    policy.retention_ms = 3600000
+    let Accepted(claim) = admit_claim(mut db, key, digest, b"args", Some(clone(policy)))? else {
+        fail("claim refused")
+    }
+    let _ = conclude_claim(mut db, take claim, b"keyed-result")?
+    let stream = StreamKey(
+        caller: Caller(issuer: 2, subject: b"replay"),
+        id: StreamId(t: keyed_time(db), n: 1),
+    )
+    let Admitted(take pending) = admit(mut db, stream, 0, digest)? else {
+        fail("stream refused")
+    }
+    let plan = Plan(n_e: 1048576, s_e: 1000000, reply_max: 64, trace: None)
+    let Ok(
+        Committed(done),
+    ) = serve(
+        mut db,
+        take pending,
+        plan,
+        (),
+        fn(mut _tx: Tx, _env: ()) -> Result[Bytes, Bytes] {
+            Ok(b"stream-result")
+        },
+    ) else {
+        fail("stream did not commit")
+    }
+    durable(mut db, done.ticket)?
+    let result = if stopped {
+        close(take db)?
+        let clean = purge_directory(tasks, source, c, r, 536870912, false)?
+        db = open_funded(tasks, source, c, r, options)?
+        take clean
+    } else {
+        purge_open_to_completion(mut db, Reclaim)?
+    }
+    let scope = match result {
+        PurgeVerified(done) => done,
+        PurgeBlocked(holds, _) => fail("replay blocked by \(holds[0u64])"),
+        PurgeIndeterminate(reason) => fail("replay state: \(reason)"),
+        _ => fail("current replay rows blocked purge"),
+    }
+    assert(scope.keyed_claims && scope.saved_replies)
+    assert(!purge_contains(source, b"protected-before-delete")?)
+    claim_law_retry(mut db, key, digest, b"args", take policy, b"keyed-result")?
+    let Duplicate(saved) = admit(mut db, stream, 0, digest)? else {
+        fail("stream was executed twice")
+    }
+    assert(saved.reply == b"stream-result")
+    close(take db)
+}
+
+fn purge_contains(d: Dir, needle: Bytes) -> Result[bool, Error] waits {
+    let mut files: List[std.dir.Entry] = list.new()
+    std.dir.list(d, mut files, None) ?=> |_| Missing("purge fixture directory")
+    for file in files {
+        let raw = manifest.disk_read_paged_file(d, file.name, 33554432)?
+        if option.is_some(list.find_bytes(raw, 0, needle)) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
 @test
 fn purge_removes_unheld_sentinels_from_store_and_clean_backup(
     d: Dir,
@@ -1862,6 +1995,11 @@ fn purge_removes_unheld_sentinels_from_store_and_clean_backup(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] waits {
+    for tiered in [false, true] {
+        for stopped in [false, true] {
+            purge_retained_rows(d, c, r, tasks, tiered, stopped)?
+        }
+    }
     purge_separator_law(d, c, r, tasks, true, false)?
     purge_separator_law(d, c, r, tasks, false, false)?
     purge_separator_law(d, c, r, tasks, true, true)?
@@ -1899,7 +2037,7 @@ fn purge_crash_cut(
     c: Clock,
     r: Random,
     tasks: Tasks,
-    held: bool,
+    clean_copy: bool,
     writer: bool,
 ) -> Result[DirectoryPurge, Error] waits {
     if writer {
@@ -1910,7 +2048,7 @@ fn purge_crash_cut(
         close_without_cut(take db)?
         return take result
     }
-    if held {
+    if clean_copy {
         let lock = journal.disk_lock_existing(d, c, 0, DEFAULT_LOCK_POLL_NS)?
         return purge_exclusive(tasks, d, c, r, 536870912, take lock, CleanCopy)
     }
@@ -1928,13 +2066,17 @@ fn purge_recovers_at_every_barrier(tasks: Tasks) -> Result[(), Error] waits {
         tiered,
         suffix,
         writer,
+        clean_copy,
     ) in [
-        (false, false, false, false),
-        (true, false, false, false),
-        (false, true, false, false),
-        (true, true, false, false),
-        (false, false, true, false),
-        (false, false, false, true),
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (false, true, false, false, false),
+        (true, true, false, false, false),
+        (false, false, true, false, false),
+        (false, false, false, true, false),
+        (true, false, false, false, true),
+        (true, true, false, false, true),
+        (true, false, false, true, false),
     ] {
         let (
             source,
@@ -1973,7 +2115,8 @@ fn purge_recovers_at_every_barrier(tasks: Tasks) -> Result[(), Error] waits {
         if held {
             let PurgeBlocked(
                 reasons,
-            ) = purge_directory(tasks, source, c, r, 536870912, false)? else {
+                None,
+            ) = purge_directory(tasks, source, c, r, 536870912, true)? else {
                 fail("held store was not blocked")
             }
             assert(list.contains(reasons, "application pin saved branch 0 version 2"))
@@ -1989,15 +2132,16 @@ fn purge_recovers_at_every_barrier(tasks: Tasks) -> Result[(), Error] waits {
             fail("dry inspection issued \(stop.op) on \(stop.path)")
         }
         match (held, (take decision)?) {
-            (false, PurgeMore(_)) | (true, PurgeBlocked(_)) => (),
+            (false, PurgeMore(_)) | (true, PurgeBlocked(_, None)) => (),
             _ => fail("dry inspection disagreed with the inventory"),
         }
         let mut k = 0u64
         loop forever {
             let (d, server, gates) = csim_gate_mount(tasks, c, clone(base))
             let hit = csim_arm(gates, k)
-            let completed = match purge_crash_cut(d, c, r, tasks, held, writer) {
-                Ok(PurgeVerified(_)) => true,
+            let completed = match purge_crash_cut(d, c, r, tasks, clean_copy, writer) {
+                Ok(PurgeVerified(_)) if !held || clean_copy => true,
+                Ok(PurgeBlocked(_, Some(_))) if held && !clean_copy => true,
                 Error(Io(Closed)) | Error(Poisoned(Closed)) => false,
                 Error(e) => fail("purge at \(k): \(refusal_text(e))"),
                 _ => fail("unexpected purge result at \(k)"),
@@ -2007,9 +2151,11 @@ fn purge_recovers_at_every_barrier(tasks: Tasks) -> Result[(), Error] waits {
             assert(completed == option.is_none(stopped))
             for keep in [false, true] {
                 let (root, reboot, commands) = csim_gate_mount(tasks, c, csim_persist(image, keep))
-                match purge_crash_cut(root, c, r, tasks, held, false)? {
-                    PurgeVerified(_) => (),
-                    PurgeBlocked(holds) => fail("restart at \(k) blocked by \(holds[0u64])"),
+                match purge_crash_cut(root, c, r, tasks, clean_copy, false)? {
+                    PurgeVerified(_) if !held || clean_copy => (),
+                    PurgeBlocked(_, Some(_)) if held && !clean_copy => (),
+                    PurgeVerified(_) => fail("missing hold on restart"),
+                    PurgeBlocked(holds, _) => fail("restart at \(k) blocked by \(holds[0u64])"),
                     PurgeIndeterminate(
                         why,
                     ) => fail(
