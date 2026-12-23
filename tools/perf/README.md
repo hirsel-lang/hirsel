@@ -127,7 +127,9 @@ bundle/inputs/              files the cases read
 
 The first arm is the parent. `landed` is a Unix time and is left out for a commit
 that has not landed. `want` comes from an independent answer, not from an arm. Without it every
-run must print what the parent's first run printed. `words` limits the check to the first words of
+run must print what the parent's first run printed. These cases are exploratory.
+They retain timings but earn no correctness credit. An entirely exploratory window
+cannot qualify a feature. `words` limits the check to the first words of
 each line, for a program that also prints times.
 `metric` is `cycles` or `wall`. `copy` lists files and directories of `inputs` that each run gets a
 fresh copy of. Set `library_change` when the arms are meant to differ in source as well as compiler.
