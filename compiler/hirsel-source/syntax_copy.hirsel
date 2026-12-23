@@ -381,6 +381,140 @@ pub fn unit_rows(m: Module, u: u64) -> UnitRows {
     )
 }
 
+/// What a unit spells that decides which codecs the toolchain writes.
+pub type UnitFacts: key {
+    // The length of its longest tuple.
+    tuple: u32,
+    // The length of each array literal, and whether its items may own.
+    arrays: List[(u32, bool)],
+    // The count token of each repeated array.
+    repeats: List[u32],
+    // The row of each `Inline` and `Simd` type.
+    vectors: List[u32],
+    // One token of each name, told apart by the name it is selected from.
+    names: List[u32]
+}
+
+fn scan_facts(
+    src: Bytes, toks: List[lex.Token], exprs: ExprTable, args: List[Arg], types: List[TypeExpr],
+    token_rows: Range, expr_rows: Range, type_rows: Range,
+) -> UnitFacts {
+    let mut facts = UnitFacts(tuple: 0, arrays: [], repeats: [], vectors: [], names: [])
+    for i in low(expr_rows) .. high(expr_rows) {
+        match expr_row(exprs, i) {
+            Tuple(items: r, ..) if r.len > facts.tuple => { facts.tuple = r.len }
+            Elements(items: r, ..) if r.len > 0 => {
+                let row = (r.len, !number(toks, expr_row(exprs, int.widen(args[low(r)].value.index))))
+                if !list.contains(facts.arrays, row) { list.push(mut facts.arrays, row) }
+            }
+            Repeat(count: k, ..) => list.push(mut facts.repeats, k),
+            _ => {}
+        }
+    }
+    for i in low(type_rows) .. high(type_rows) {
+        match types[i] {
+            TupleType(items: r, ..) if r.len > facts.tuple => { facts.tuple = r.len }
+            Named(name: t, args: a) if a.len == 2 => {
+                let span = toks[int.widen(t)].span
+                if lex.spelled(src, span, "Inline") || lex.spelled(src, span, "Simd") {
+                    list.push(mut facts.vectors, int.narrow(i))
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen: Map[Bytes, bool] = map.new()
+    for i in low(token_rows) .. high(token_rows) {
+        if toks[i].kind != lex.IDENT { continue }
+        let selected = i >= low(token_rows) + 2 && toks[i - 1].kind == lex.DOT && toks[i - 2].kind == lex.IDENT
+        let from: u64 = int.widen(toks[if selected { i - 2 } else { i }].span.start)
+        let text = list.slice(src, from, lex.end(toks[i].span))
+        if map.contains(seen, text) { continue }
+        map.insert(mut seen, clone(text), true)
+        list.push(mut facts.names, int.narrow(i))
+    }
+    take facts
+}
+
+fn number(toks: List[lex.Token], e: Expr) -> bool {
+    let Literal(token: t) = e else { return false }
+    let kind = toks[int.widen(t)].kind
+    kind == lex.INTEGER || kind == lex.FLOAT
+}
+
+fn rows_from(start: u32, end: u64) -> Range {
+    Range(start: start, len: int.narrow::[u64, u32](end) - start)
+}
+
+/// The facts of unit `u`: those its saved parse holds, or a scan of its rows.
+pub fn unit_facts(m: Module, u: u64) -> UnitFacts {
+    if u < list.len(m.facts) { return clone(m.facts[u]) }
+    let a = m.starts[u]
+    let last = u + 1 == list.len(m.starts)
+    scan_facts(
+        m.source, m.tokens, m.exprs, m.args, m.types,
+        rows_from(a.tokens, if last { list.len(m.tokens) } else { int.widen(m.starts[u + 1].tokens) }),
+        rows_from(a.exprs, if last { m.exprs.len } else { int.widen(m.starts[u + 1].exprs) }),
+        rows_from(a.types, if last { list.len(m.types) } else { int.widen(m.starts[u + 1].types) }),
+    )
+}
+
+/// Give every unit of `m` its facts.
+pub fn hold_facts(mut m: Module) {
+    for u in list.len(m.facts) .. list.len(m.units) {
+        let facts = unit_facts(m, u)
+        list.push(mut m.facts, take facts)
+    }
+}
+
+/// The facts of every unit, once `hold_facts` has run.
+pub fn facts(m: Module) -> View[List[UnitFacts]] in m {
+    assert(list.len(m.facts) >= list.len(m.units))
+    list.slice(m.facts, 0, list.len(m.facts))
+}
+
+fn w_facts(mut out: Bytes, f: UnitFacts) {
+    w_u32(mut out, f.tuple)
+    w_len(mut out, list.len(f.arrays))
+    for (n, owning) in f.arrays {
+        w_u32(mut out, n)
+        w_bool(mut out, owning)
+    }
+    w_rows(mut out, f.repeats)
+    w_rows(mut out, f.vectors)
+    w_rows(mut out, f.names)
+}
+
+fn w_rows(mut out: Bytes, rows: List[u32]) {
+    w_len(mut out, list.len(rows))
+    for i in rows { w_u32(mut out, i) }
+}
+
+fn r_facts(buf: Bytes, mut pos: u64, tokens: Range, types: Range, mut ok: bool) -> UnitFacts {
+    let mut facts = UnitFacts(tuple: r_u32(buf, mut pos, mut ok), arrays: [], repeats: [], vectors: [], names: [])
+    for _ in 0u32 .. r_u32(buf, mut pos, mut ok) {
+        let n = r_u32(buf, mut pos, mut ok)
+        list.push(mut facts.arrays, (n, r_u8(buf, mut pos, mut ok) != 0))
+        if !ok { break }
+    }
+    r_rows(buf, mut pos, tokens, mut facts.repeats, mut ok)
+    r_rows(buf, mut pos, types, mut facts.vectors, mut ok)
+    r_rows(buf, mut pos, tokens, mut facts.names, mut ok)
+    take facts
+}
+
+fn r_rows(buf: Bytes, mut pos: u64, within: Range, mut rows: List[u32], mut ok: bool) {
+    let n = r_u32(buf, mut pos, mut ok)
+    if n > within.len { ok = false }
+    if !ok { return }
+    list.reserve(mut rows, int.widen(n))
+    for _ in 0u32 .. n {
+        let i = r_u32(buf, mut pos, mut ok)
+        ok = ok && i < within.len
+        list.push(mut rows, i + within.start)
+    }
+}
+
 fn empty_paths() -> ModulePaths {
     ModulePaths(
         names: map.new(),
@@ -899,6 +1033,7 @@ fn finish_units(
         tokens: take toks,
         units: take units,
         starts: take starts,
+        facts: list.new(),
         packages: take packages,
         staged: clone(signatures),
         outlives: take outlives,
