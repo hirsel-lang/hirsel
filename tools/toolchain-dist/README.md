@@ -207,15 +207,22 @@ interruption. It keeps two builder worktrees, retains completed host stages,
 and marks the candidate ready only after both exact installer smokes pass.
 Use `cut status TAG` for the stored result.
 
-`cut warm` refreshes canary candidates from origin/main. It resumes the
-active generation and coalesces main updates that arrived while it ran. The builder cools down
+`cut warm` prepares the Developer Build from origin/main. It resumes an
+interrupted generation first and takes at most one new head per invocation.
+Pushes during that build coalesce at the next hourly run. The builder cools down
 an identical reported gate or build failure for six hours while its tracked
 inputs match. Explicit exact preparations can retry it immediately.
-Install the separate `hirsel-release-prepare` user service and timer from
-`deploy/toolchain-canary` with the controller at
-`~/.local/share/hirsel-release-controller`. A main-push notifier may start
-the same service. The preparation service has no signing operation. Set
-`HIRSEL_RELEASE_TOOL` to a trusted verifier for the first warm run. The
+Install the `hirsel-release-prepare` user service and hourly timer from
+`deploy/toolchain-canary` on a Linux builder with the controller at
+`~/.local/share/hirsel-release-controller`. Retire any previously installed
+`hirsel-canary` service, timer and publication drop-in. Set `HIRSEL_RELEASE_TOOL`
+in a service override to an absolute path to a trusted verifier for the first
+warm run. The preparation service uses disposable candidate authority only.
+It never promotes. A failed gate leaves the prior ready directory and the
+public selection intact. Use `cut status TAG` to inspect a preparation.
+For the build age, read `published_at` (Unix seconds), `commit` and `tag`
+from the verified release record named by the canary pointer. Renewal changes
+the pointer's validity interval while the build instant stays fixed. The
 controller derives the rolling version floor from the signed channels,
 and publication refuses a canary that sorts at or below signed pre.
 

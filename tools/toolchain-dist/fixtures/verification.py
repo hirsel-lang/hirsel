@@ -194,7 +194,10 @@ def canary(op, args):
     import release_prepare
 
     root = Path.cwd()
-    os.environ.update(HOME=str(root), TMPDIR=str(root / 'tmp'), HIRSEL_CANARY_PUBLISH='0',
+    if op == 'units':
+        shutil.copytree(DIST.parents[1] / 'deploy/toolchain-canary', root / 'units')
+        return
+    os.environ.update(HOME=str(root), TMPDIR=str(root / 'tmp'),
                       HIRSEL_CANARY_REPOSITORY=str(root / 'origin'), HIRSEL_RELEASE_STATE=str(root / 'state'))
     main = runpy.run_path(str(DIST / 'canary'))['main']
     api = main.__globals__
@@ -246,7 +249,7 @@ def canary(op, args):
             raise RuntimeError(words)
         return run(*words, stdout=subprocess.DEVNULL, **kwargs)
 
-    api['run'] = trace if op == 'install' else local
+    api['run'] = local
     if 'stop' in settings or settings.get('prepared'):
         api['build'] = build
     release_prepare.qualify_host = smoke
