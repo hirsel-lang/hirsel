@@ -1,0 +1,335 @@
+// The text of an uncaught failure's report: the kinds in cause order, nine bytes each, then
+// what goes around their payloads.
+const REPORT_KINDS: String =
+    "Overflow Bounds   Division Unwrap   Fail     CancelledCapacity OutOfTimeStack    "
+
+const REPORT_TEXT: String =
+    "(\"\")\n(requested: , available:  (root limit  bytes; raise it in the launch settings)\nFail(\"assert\")"
+
+const KIND_BYTES: u64 = 9
+
+// The length of each kind's name, and the kind of each failure status, four bits each.
+const KIND_LENGTHS: u64 = 0x598946868
+
+const STATUS_KINDS: u64 = 0x8264431700
+
+const KIND_FAIL: u64 = 4
+
+const KIND_CANCELLED: u64 = 5
+
+const KIND_CAPACITY: u64 = 6
+
+type Uncaught {
+    // The kinds, then the rest of the text.
+    text: ir.ValueId,
+    // The header each write borrows.
+    header: ir.ValueId
+}
+
+fn say(mut l: Lower, r: Uncaught, ptr: ir.ValueId, len: ir.ValueId) {
+    store_word(mut l, r.header, 0, ptr)
+    store_word(mut l, r.header, 1, len)
+    let fd = constant(mut l, 2)
+    let _ = runtime2(mut l, "write_bytes", r.header, fd, 2, false)
+}
+
+// Where `len` bytes from `at` on of `REPORT_TEXT` are.
+fn report_text(mut l: Lower, r: Uncaught, at: u64, len: u64) -> (ir.ValueId, ir.ValueId) {
+    let from = constant(mut l, list.len(string.as_bytes(REPORT_KINDS)) + at)
+    (wrap(mut l, ir.Add, r.text, from), constant(mut l, len))
+}
+
+fn say_text(mut l: Lower, r: Uncaught, at: u64, len: u64) {
+    let (ptr, n) = report_text(mut l, r, at, len)
+    say(mut l, r, ptr, n)
+}
+
+// The four bits of `table` at `i`.
+fn nibble(mut l: Lower, table: u64, i: ir.ValueId) -> ir.ValueId {
+    let bits = constant(mut l, table)
+    let two = constant(mut l, 2)
+    let mask = constant(mut l, 15)
+    let down = binary_op(mut l, ir.Shl, types.U64, i, two)
+    let low = binary_op(mut l, ir.Shr, types.U64, bits, down)
+    binary_op(mut l, ir.BitAnd, types.U64, low, mask)
+}
+
+fn kind_name(mut l: Lower, r: Uncaught, kind: ir.ValueId) -> (ir.ValueId, ir.ValueId) {
+    let size = constant(mut l, KIND_BYTES)
+    let at = wrap(mut l, ir.Mul, kind, size)
+    (wrap(mut l, ir.Add, r.text, at), nibble(mut l, KIND_LENGTHS, kind))
+}
+
+// Writes the bytes of the string at `str_ptr`, escaped, and nothing when there is none.
+fn say_escaped(mut l: Lower, r: Uncaught, str_ptr: ir.ValueId) {
+    let valid = block(mut l, 0)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    let zero = constant(mut l, 0)
+    let one_c = constant(mut l, 1)
+    let word = scratch_words(mut l, 1)
+    branch(mut l, str_ptr, valid, done)
+    l.cur = Some(valid)
+    let data = read_word(mut l, str_ptr, 0)
+    let len = read_word(mut l, str_ptr, 1)
+    jump1(mut l, head, zero)
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, len)
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    let p = wrap(mut l, ir.Add, data, i)
+    let p_addr = byte_at(mut l, p)
+    let b = load(mut l, p_addr)
+    let put = block(mut l, 2)
+    for (
+        raw,
+        code,
+    ) in [(34u64, 34u64), (92u64, 92u64), (10u64, 110u64), (13u64, 114u64), (9u64, 116u64)] {
+        let from = constant(mut l, raw)
+        let same = compare(mut l, ir.Eq, types.U64, b, from)
+        let hit = block(mut l, 0)
+        let miss = block(mut l, 0)
+        branch(mut l, same, hit, miss)
+        l.cur = Some(hit)
+        let pair = constant(mut l, 92 | code << 8)
+        let two = constant(mut l, 2)
+        jump2(mut l, put, pair, two)
+        l.cur = Some(miss)
+    }
+    jump2(mut l, put, b, one_c)
+    l.cur = Some(put)
+    let shown = params_of(l, put)
+    store_word(mut l, word, 0, shown[0])
+    say(mut l, r, word, shown[1])
+    let ni = wrap(mut l, ir.Add, i, one_c)
+    jump1(mut l, head, ni)
+    l.cur = Some(done)
+}
+
+// Writes the failure that ended the program, unless the first cause is that one, then each
+// cause: its kind, payload, place and, for the failure itself, the text it left behind.
+fn report_uncaught_causes(mut l: Lower, chain_hdr: ir.ValueId, st: ir.ValueId, flags: ir.ValueId) {
+    let zero = constant(mut l, 0)
+    let one_c = constant(mut l, 1)
+    let eight = constant(mut l, 8)
+    let r = Uncaught(
+        text: scratch_words(
+            mut l,
+            (string.byte_len(REPORT_KINDS) + string.byte_len(REPORT_TEXT) + 7) / 8,
+        ),
+        header: scratch_words(mut l, 3),
+    )
+    write_literal(mut l, r.text, string.as_bytes(ir.cat2(REPORT_KINDS, REPORT_TEXT)))
+    store_word(mut l, r.header, 2, zero)
+    let causes = read_word(mut l, chain_hdr, 0)
+    let count = read_word(mut l, chain_hdr, 1)
+    // The next cause, a kind, its name, two payload words, a place, a text and a root limit
+    // to end with.
+    let show = block(mut l, 10)
+    let head = block(mut l, 1)
+    let has_prim = binary_op(mut l, ir.BitAnd, types.U64, flags, one_c)
+    let has_cells = compare(mut l, ir.Ne, types.U64, count, zero)
+    let prim_in_chain = binary_op(mut l, ir.BitAnd, types.U64, has_prim, has_cells)
+    let site_st = binary_op(mut l, ir.Shr, types.U64, st, eight)
+    let backfill = block(mut l, 0)
+    let set_site = block(mut l, 0)
+    let first = block(mut l, 0)
+    let start = block(mut l, 0)
+    branch(mut l, prim_in_chain, backfill, first)
+    l.cur = Some(backfill)
+    let site0 = read_word(mut l, causes, 3)
+    branch(mut l, site0, start, set_site)
+    l.cur = Some(set_site)
+    store_word(mut l, causes, 3, site_st)
+    jump0(mut l, start)
+    l.cur = Some(first)
+    show_status(mut l, r, st, site_st, show, start)
+    l.cur = Some(start)
+    jump1(mut l, head, zero)
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, count)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    let size = constant(mut l, 32)
+    let off = wrap(mut l, ir.Mul, i, size)
+    let cell = wrap(mut l, ir.Add, causes, off)
+    let kind = read_word(mut l, cell, 0)
+    let p0 = read_word(mut l, cell, 1)
+    let p1 = read_word(mut l, cell, 2)
+    let site = read_word(mut l, cell, 3)
+    let (name, name_len) = kind_name(mut l, r, kind)
+    let ni = wrap(mut l, ir.Add, i, one_c)
+    jump(mut l, show, [ni, kind, name, name_len, p0, p1, site, zero, zero, zero])
+    show_failure(mut l, r, show, head)
+    l.cur = Some(done)
+}
+
+// Leads to `show` with the failure the status `st` tells of, or to `none` when it tells of no
+// failure.
+fn show_status(mut l: Lower, r: Uncaught, st: ir.ValueId, site: ir.ValueId, show: u32, none: u32) {
+    let zero = constant(mut l, 0)
+    let one_c = constant(mut l, 1)
+    let nine = constant(mut l, 9)
+    let bare = constant(mut l, KIND_CANCELLED)
+    let mask = constant(mut l, 255)
+    let code = binary_op(mut l, ir.BitAnd, types.U64, st, mask)
+    let before = wrap(mut l, ir.Sub, code, one_c)
+    let known = compare(mut l, ir.Lt, types.U64, before, nine)
+    let some = block(mut l, 0)
+    branch(mut l, known, some, none)
+    l.cur = Some(some)
+    let kind = nibble(mut l, STATUS_KINDS, code)
+    let (name, len) = kind_name(mut l, r, kind)
+    // The error an unwrap met, or the message of a `fail`.
+    let text_addr = state_address(mut l, native.FAIL_TEXT)
+    let text = read_word(mut l, text_addr, 0)
+    let is: List[ir.ValueId] = [constant(mut l, 4), constant(mut l, 5), constant(mut l, 6)]
+    let mut on: List[u32] = ir.empty_list()
+    for want in is {
+        let same = compare(mut l, ir.Eq, types.U64, code, want)
+        let hit = block(mut l, 0)
+        let miss = block(mut l, 0)
+        branch(mut l, same, hit, miss)
+        ir.push(mut on, hit)
+        l.cur = Some(miss)
+    }
+    let words = state_address(mut l, native.CAUSE_CHAIN)
+    let p0 = read_word(mut l, words, 2)
+    let p1 = read_word(mut l, words, 3)
+    let bound_addr = state_address(mut l, native.BOUND)
+    let bound = read_word(mut l, bound_addr, 0)
+    let limit_addr = state_address(mut l, native.ROOT_LIMIT)
+    let limit = read_word(mut l, limit_addr, 0)
+    let capacity = constant(mut l, KIND_CAPACITY)
+    let refused = compare(mut l, ir.Eq, types.U64, kind, capacity)
+    let at_root = compare(mut l, ir.Eq, types.U64, bound, zero)
+    let hinted = binary_op(mut l, ir.BitAnd, types.U64, refused, at_root)
+    let hint = wrap(mut l, ir.Mul, limit, hinted)
+    jump(mut l, show, [zero, kind, name, len, p0, p1, site, zero, zero, hint])
+    let plain = block(mut l, 0)
+    let unwrapped = block(mut l, 0)
+    l.cur = Some(on[0])
+    branch(mut l, text, unwrapped, plain)
+    l.cur = Some(unwrapped)
+    let tail = read_word(mut l, text, 0)
+    let tail_len = read_word(mut l, text, 1)
+    jump(mut l, show, [zero, kind, name, len, zero, zero, site, tail, tail_len, zero])
+    l.cur = Some(plain)
+    jump(mut l, show, [zero, bare, name, len, zero, zero, site, zero, zero, zero])
+    let failed = block(mut l, 0)
+    l.cur = Some(on[1])
+    branch(mut l, text, failed, plain)
+    l.cur = Some(failed)
+    let said = read_word(mut l, text, 0)
+    let said_len = read_word(mut l, text, 1)
+    jump(mut l, show, [zero, bare, said, said_len, zero, zero, site, zero, zero, zero])
+    l.cur = Some(on[2])
+    let assertion = state_address(mut l, native.ASSERTION)
+    let shown = read_word(mut l, assertion, 0)
+    let text_at = constant(mut l, 64)
+    let from = wrap(mut l, ir.Add, assertion, text_at)
+    let (assert_text, assert_len) = report_text(mut l, r, 84, 14)
+    jump(mut l, show, [zero, bare, assert_text, assert_len, zero, zero, site, from, shown, zero])
+}
+
+fn show_failure(mut l: Lower, r: Uncaught, show: u32, head: u32) {
+    l.cur = Some(show)
+    let given = params_of(l, show)
+    let (next, kind) = (given[0], given[1])
+    let (site, tail, tail_len, hint) = (given[6], given[7], given[8], given[9])
+    let zero = constant(mut l, 0)
+    let one_c = constant(mut l, 1)
+    let two = constant(mut l, 2)
+    say(mut l, r, given[2], given[3])
+    let quote = block(mut l, 0)
+    let unquoted = block(mut l, 0)
+    let sized = block(mut l, 0)
+    let place = block(mut l, 0)
+    // A number, the text before it and which of three it is.
+    let number = block(mut l, 4)
+    let fails = constant(mut l, KIND_FAIL)
+    let is_fail = compare(mut l, ir.Eq, types.U64, kind, fails)
+    branch(mut l, is_fail, quote, unquoted)
+    l.cur = Some(quote)
+    say_text(mut l, r, 0, 2)
+    say_escaped(mut l, r, given[4])
+    say_text(mut l, r, 2, 2)
+    jump0(mut l, place)
+    l.cur = Some(unquoted)
+    let capacity = constant(mut l, KIND_CAPACITY)
+    let is_capacity = compare(mut l, ir.Eq, types.U64, kind, capacity)
+    branch(mut l, is_capacity, sized, place)
+    l.cur = Some(sized)
+    let (asked, asked_len) = report_text(mut l, r, 5, 12)
+    jump(mut l, number, [given[4], asked, asked_len, zero])
+    l.cur = Some(number)
+    let n = params_of(l, number)
+    say(mut l, r, n[1], n[2])
+    let digits = scratch_words(mut l, 4)
+    let room = constant(mut l, 32)
+    let end = wrap(mut l, ir.Add, digits, room)
+    let from = assert_number(mut l, end, n[0], zero)
+    let len = wrap(mut l, ir.Sub, end, from)
+    say(mut l, r, from, len)
+    let had = block(mut l, 0)
+    let after = block(mut l, 0)
+    let closed = block(mut l, 0)
+    let raised = block(mut l, 0)
+    branch(mut l, n[3], after, had)
+    l.cur = Some(had)
+    let (left, left_len) = report_text(mut l, r, 17, 13)
+    jump(mut l, number, [given[5], left, left_len, one_c])
+    l.cur = Some(after)
+    let is_left = compare(mut l, ir.Eq, types.U64, n[3], one_c)
+    branch(mut l, is_left, closed, raised)
+    l.cur = Some(closed)
+    say_text(mut l, r, 3, 1)
+    jump0(mut l, place)
+    l.cur = Some(raised)
+    say_text(mut l, r, 43, 41)
+    jump1(mut l, head, next)
+    l.cur = Some(place)
+    let ends = binary_op(mut l, ir.BitOr, types.U64, tail_len, hint)
+    let goes_on = compare(mut l, ir.Ne, types.U64, ends, zero)
+    let placed = block(mut l, 0)
+    let unplaced = block(mut l, 0)
+    let newline = block(mut l, 0)
+    let rest = block(mut l, 0)
+    branch(mut l, site, placed, unplaced)
+    l.cur = Some(placed)
+    // A place's text ends its line, which what follows it does then.
+    let row = read_word(mut l, site, 0)
+    let low = constant(mut l, 4294967295)
+    let row_len = binary_op(mut l, ir.BitAnd, types.U64, row, low)
+    let place_len = wrap(mut l, ir.Sub, row_len, goes_on)
+    let four = constant(mut l, 4)
+    let place_at = wrap(mut l, ir.Add, site, four)
+    say(mut l, r, place_at, place_len)
+    jump0(mut l, rest)
+    l.cur = Some(unplaced)
+    branch(mut l, goes_on, rest, newline)
+    l.cur = Some(newline)
+    say_text(mut l, r, 4, 1)
+    jump0(mut l, rest)
+    let trailing = block(mut l, 0)
+    let limited = block(mut l, 0)
+    let over = block(mut l, 0)
+    let quiet = block(mut l, 0)
+    l.cur = Some(rest)
+    branch(mut l, tail_len, trailing, quiet)
+    l.cur = Some(trailing)
+    say(mut l, r, tail, tail_len)
+    jump0(mut l, over)
+    l.cur = Some(quiet)
+    branch(mut l, hint, limited, over)
+    l.cur = Some(limited)
+    let (root, root_len) = report_text(mut l, r, 30, 13)
+    jump(mut l, number, [hint, root, root_len, two])
+    l.cur = Some(over)
+    jump1(mut l, head, next)
+}
