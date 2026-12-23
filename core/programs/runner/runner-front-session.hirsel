@@ -481,6 +481,7 @@ fn receive_front(take job: FrontReceiver) waits {
         return
     }
     let mut service_input = take service_sink
+    let codec: std.codec.Codec[FrontIn] = std.codec.of()
     let mut queued_bytes = 0u64
     while let Some(take raw_frame) = next_front_frame(mut input, maximum) {
         // A decoded Messages batch stays charged to this reader until Serve copies its spans.
@@ -495,7 +496,7 @@ fn receive_front(take job: FrontReceiver) waits {
             }
             queued_bytes = 0u64
         }
-        let Some(take message) = decode_front_input(raw_frame) else {
+        let Ok(take message) = std.codec.decode(codec, raw_frame) else {
             break
         }
         match take message {
@@ -945,7 +946,8 @@ type FrontExchange {
     peer: FrontPeer,
     queued: Bytes,
     credit: u64,
-    reading: Option[Call[NetOp]],
+    // The room its Recv has, or none for a readiness probe.
+    reading: Option[(Option[u64], Call[NetOp])],
     writing: Option[(u64, Call[NetOp])],
     read_closed: bool,
     write_closed: bool,
@@ -1019,7 +1021,7 @@ fn front_net_reply(mut port: Served[NetOp], take request: Call[NetOp], result: N
 fn front_disconnected(mut port: Served[NetOp], mut row: FrontExchange) {
     row.disconnected = true
     row.credit = 0u64
-    if let Some(take c) = replace(mut row.reading, None) {
+    if let Some((_, take c)) = replace(mut row.reading, None) {
         let _ = front_net_reply(mut port, take c, Failed(Reset))
     }
     if let Some((_, take c)) = replace(mut row.writing, None) {
@@ -1033,33 +1035,27 @@ fn front_read(
     output: Sender[Bytes],
     mut port: Served[NetOp],
     mut row: FrontExchange,
+    room: Option[u64],
     take request: Call[NetOp],
 ) -> bool waits {
-    let wanted = match provide.net_op(request) {
-        Ready(..) => 1u64,
-        Recv(room: available, max: limit, ..) => order.min(available, limit),
-        _ => return false,
-    }
+    let wanted = option.unwrap_or(room, 1u64)
     let held = list.len(row.queued)
-    if list.len(row.queued) != 0u64 || row.disconnected {
-        match provide.net_op(request) {
-            Ready(..) => {
-                let _ = front_net_reply(mut port, take request, Done)
-            },
-            _ => {
-                let limit = order.min(wanted, list.len(row.queued))
-                let mut c = take request
-                let count = provide.fill(mut port, mut c, list.slice(row.queued, 0u64, limit))
-                if front_net_reply(mut port, take c, Count(count)) {
-                    list.drop_prefix(mut row.queued, count)
-                    if list.len(row.queued) == 0u64 {
-                        row.queued = list.new()
-                    }
+    if held != 0u64 || row.disconnected {
+        if option.is_none(room) {
+            let _ = front_net_reply(mut port, take request, Done)
+        } else {
+            let limit = order.min(wanted, list.len(row.queued))
+            let mut c = take request
+            let count = provide.fill(mut port, mut c, list.slice(row.queued, 0u64, limit))
+            if front_net_reply(mut port, take c, Count(count)) {
+                list.drop_prefix(mut row.queued, count)
+                if list.len(row.queued) == 0u64 {
+                    row.queued = list.new()
                 }
-            },
+            }
         }
     } else {
-        row.reading = Some(take request)
+        row.reading = Some((room, take request))
     }
     // Grant only when no credit is outstanding. The host's reader takes a new
     // grant only once it has spent the last, and its order queue holds three, so
@@ -1189,8 +1185,16 @@ fn front_chunks(
             row.credit -= count
             if !row.read_closed {
                 list.append(mut row.queued, list.slice(data, at, at + count))
-                if let Some(take reader) = replace(mut row.reading, None) {
-                    if !front_read(id, sessions.maximum, output, mut port, mut row, take reader) {
+                if let Some((room, take reader)) = replace(mut row.reading, None) {
+                    if !front_read(
+                        id,
+                        sessions.maximum,
+                        output,
+                        mut port,
+                        mut row,
+                        room,
+                        take reader,
+                    ) {
                         return false
                     }
                 }
@@ -1267,18 +1271,19 @@ fn front_socket(
     id: u64,
     output: Sender[Bytes],
     mut port: Served[NetOp],
+    op: NetOp,
     take request: Call[NetOp],
 ) -> bool waits {
     let Some(take found) = map.remove(mut sessions.rows, id) else {
         // A retired id's remaining half still reports its drop, which takes no reply.
-        if let Released(..) = provide.net_op(request) {
+        if let Released(..) = op {
             return true
         }
         let _ = front_net_reply(mut port, take request, Failed(Reset))
         return true
     }
     let mut row = take found
-    match provide.net_op(request) {
+    match op {
         PeerAddr(..) => {
             let reply: NetReply = match front_address(row.peer) {
                 Some(address) => Address(address),
@@ -1322,15 +1327,16 @@ fn front_socket(
             row.opening = false
             // Holding this read half proves that a preceding request on it was withdrawn.
             let _ = replace(mut row.reading, None)
-            if !front_read(id, sessions.maximum, output, mut port, mut row, take request) {
+            if !front_read(id, sessions.maximum, output, mut port, mut row, None, take request) {
                 return false
             }
         },
-        Recv(..) => {
+        Recv(room: available, max: limit, ..) => {
             row.opening = false
             // Holding this read half proves that a preceding request on it was withdrawn.
             let _ = replace(mut row.reading, None)
-            if !front_read(id, sessions.maximum, output, mut port, mut row, take request) {
+            let room = Some(order.min(available, limit))
+            if !front_read(id, sessions.maximum, output, mut port, mut row, room, take request) {
                 return false
             }
         },
@@ -1392,6 +1398,7 @@ fn serve_front(take job: FrontService) waits {
         widest: order.min(FRONT_WRITE_BYTES, link_frame - 28u64),
         wide,
     )
+    let codec: std.codec.Codec[FrontIn] = std.codec.of()
     let control_addr = std.net.localhost(1u16)
     let mut attached = false
     let mut requests: Map[u64, Call[NetOp]] = map.new()
@@ -1449,7 +1456,7 @@ fn serve_front(take job: FrontService) waits {
                 if list.len(frame_bytes) != count {
                     return
                 }
-                let Some(take frame_in) = decode_front_input(frame_bytes) else {
+                let Ok(take frame_in) = std.codec.decode(codec, frame_bytes) else {
                     return
                 }
                 match take frame_in {
@@ -1524,7 +1531,7 @@ fn serve_front(take job: FrontService) waits {
                         continue
                     },
                 }
-                if !front_socket(mut sessions, id, output, mut port, take request) {
+                if !front_socket(mut sessions, id, output, mut port, op, take request) {
                     return
                 }
             },
