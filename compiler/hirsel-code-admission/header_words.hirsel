@@ -1,0 +1,278 @@
+// The rules that keep a sequence header true to its storage: the length
+// stays within the capacity, and the capacity is the one allocated.
+
+// The tests of a body that name each value, so a proof reads only those.
+type BoundIndex {
+    starts: List[u64],
+    tests: List[u64],
+}
+
+// What a proof about one instruction may use. `now` holds the state of each
+// test at entry to its block, which starts at instruction `first`.
+type BoundSite {
+    now: Bytes,
+    first: u64,
+    site: u64,
+}
+
+fn bound_index(b: LocalBody, g: BoundGuards, mut d: Debit) -> Result[BoundIndex, AdmissionError] {
+    let n = list.len(b.values)
+    charge(mut d, (n + 1) * 8)?
+    let mut starts = zeros(n + 1)
+    let mut total = 0u64
+    for i in g.tests {
+        for r in b.instructions[i].operands.refs {
+            if r.kind == ValueRef { starts[int.widen(r.id)] += 1; total += 1 }
+        }
+    }
+    charge(mut d, total * 8)?
+    let mut end = 0u64
+    for v in 0u64 .. n + 1 {
+        end += starts[v]
+        starts[v] = end
+    }
+    let mut tests = zeros(total)
+    for k in 0u64 .. list.len(g.tests) {
+        for r in b.instructions[g.tests[k]].operands.refs {
+            if r.kind != ValueRef { continue }
+            let v: u64 = int.widen(r.id)
+            starts[v] -= 1
+            tests[starts[v]] = k
+        }
+    }
+    Ok(BoundIndex(starts: take starts, tests: take tests))
+}
+
+fn positive(constants: List[Option[u64]], v: u32) -> bool {
+    if let Some(c) = constants[int.widen(v)] { return c > 0 }
+    false
+}
+
+// The values test `k` proves at least `v`, or above it when `strict`.
+fn bounds_above(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]], s: BoundSite,
+                k: u64, v: u32, strict: bool, mut out: List[u32]) {
+    let i = g.tests[k]
+    let state = s.now[k]
+    let inst = view b.instructions[i]
+    let r = view inst.operands.refs
+    if inst.opcode == 8 {
+        // The overflow flag is false, so the sum is exact.
+        if inst.results != 2 || state != 2 { return }
+        if r[2].id == v && (!strict || positive(constants, r[3].id)) { list.push(mut out, r[0].id) }
+        if r[3].id == v && (!strict || positive(constants, r[2].id)) { list.push(mut out, r[0].id) }
+        return
+    }
+    let op = raw[r[0].end]
+    if inst.opcode == 5 {
+        if state != 1 && (i < s.first || i >= s.site) { return }
+        if op == 0 || op == 11 {
+            if r[1].id == v && (!strict || (op == 0 && positive(constants, r[2].id))) { list.push(mut out, r[0].id) }
+            if r[2].id == v && (!strict || (op == 0 && positive(constants, r[1].id))) { list.push(mut out, r[0].id) }
+        } else if r[0].id == v {
+            if op == 4 || ((op == 7 || op == 10) && !strict) { list.push(mut out, r[2].id) }
+            if !strict || (op == 1 && positive(constants, r[2].id)) { list.push(mut out, r[1].id) }
+        }
+        return
+    }
+    if state != 1 && state != 2 { return }
+    let test = if state == 1 { op } else {
+        match op { 0 => 1u8, 1 => 0u8, 2 => 5u8, 3 => 4u8, 4 => 3u8, _ => 2u8 }
+    }
+    if test == 1 || (strict && test != 2 && test != 4) { return }
+    if r[1].id == v && test <= 3 { list.push(mut out, r[2].id) }
+    if r[2].id == v && (test >= 4 || test == 0) { list.push(mut out, r[1].id) }
+}
+
+// Whether `from` is proven at most one of `goals`.
+fn at_most(raw: Bytes, b: LocalBody, g: BoundGuards, x: BoundIndex, constants: List[Option[u64]],
+           s: BoundSite, from: u32, goals: List[u32], mut d: Debit) -> Result[bool, AdmissionError] {
+    if constants[int.widen(from)] == Some(0u64) { return Ok(true) }
+    let held = d.decoded
+    let mut seen: Map[u32, ()] = map.new()
+    let mut pending: List[u32] = [from]
+    map.insert(mut seen, from, ())
+    let mut above: List[u32] = list.new()
+    while let Some(v) = list.pop(mut pending) {
+        charge(mut d, 16 + list.len(goals))?
+        for goal in goals {
+            if v == goal { d.decoded = held; return Ok(true) }
+            if let Some(low) = constants[int.widen(v)] {
+                if let Some(high) = constants[int.widen(goal)] {
+                    if low <= high { d.decoded = held; return Ok(true) }
+                }
+            }
+        }
+        if list.is_empty(s.now) { continue }
+        let at: u64 = int.widen(v)
+        charge(mut d, x.starts[at + 1] - x.starts[at])?
+        for j in x.starts[at] .. x.starts[at + 1] {
+            let k = x.tests[j]
+            let i = g.tests[k]
+            let inst = view b.instructions[i]
+            if inst.opcode != 8 || inst.results != 1 {
+                bounds_above(raw, b, g, constants, s, k, v, false, mut above)
+                continue
+            }
+            // A wrapping step by one is exact beside a strict bound.
+            let r = view inst.operands.refs
+            if r[0].id != v || (s.now[k] != 1 && (i < s.first || i >= s.site)) { continue }
+            let add = raw[r[1].start - 2] == 0
+            let mut base = r[1].id
+            let mut by = r[2].id
+            if add && constants[int.widen(base)] == Some(1u64) { base = r[2].id; by = r[1].id }
+            if constants[int.widen(by)] != Some(1u64) { continue }
+            let near: u64 = int.widen(base)
+            charge(mut d, x.starts[near + 1] - x.starts[near])?
+            for h in x.starts[near] .. x.starts[near + 1] {
+                let q = x.tests[h]
+                if add {
+                    bounds_above(raw, b, g, constants, s, q, base, true, mut above)
+                } else if above_zero(raw, b, g, constants, s, q, base) {
+                    list.push(mut above, base)
+                }
+            }
+        }
+        while let Some(z) = list.pop(mut above) {
+            if map.contains(seen, z) { continue }
+            map.insert(mut seen, z, ())
+            list.push(mut pending, z)
+        }
+    }
+    d.decoded = held
+    Ok(false)
+}
+
+fn above_zero(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]], s: BoundSite,
+              k: u64, v: u32) -> bool {
+    let inst = view b.instructions[g.tests[k]]
+    let state = s.now[k]
+    if inst.opcode != 6 || (state != 1 && state != 2) { return false }
+    let r = view inst.operands.refs
+    let op = raw[r[0].end]
+    let test = if state == 1 { op } else {
+        match op { 0 => 1u8, 1 => 0u8, 2 => 5u8, 3 => 4u8, 4 => 3u8, _ => 2u8 }
+    }
+    if test == 2 { return r[2].id == v }
+    if test == 4 { return r[1].id == v }
+    let other = if r[1].id == v { r[2].id } else { r[1].id }
+    test == 1 && constants[int.widen(other)] == Some(0u64)
+}
+
+// The live values of one header's length, with those of its usable capacity
+// when `capacity` is set.
+fn header_values(w: WordPaths, facts: SeqFacts, live: Bytes, carrier: u64, exact: u64, capacity: bool) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    for fi in 0u64 .. list.len(facts.rows) {
+        let fact = view facts.rows[fi]
+        if live[fi] == 0 || fact.carrier != carrier { continue }
+        if w.paths[carrier].tag == 8 && (exact == NO_PATH || fact.exact != exact) { continue }
+        if fact.word == 1 || (capacity && fact.word == 2) { list.push(mut out, fact.value) }
+    }
+    take out
+}
+
+fn same_value(constants: List[Option[u64]], a: u32, z: u32) -> bool {
+    if a == z { return true }
+    let Some(k) = constants[int.widen(a)] else { return false }
+    constants[int.widen(z)] == Some(k)
+}
+
+fn length_store(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], w: WordPaths,
+                facts: SeqFacts, live: Bytes, g: BoundGuards, x: BoundIndex, constants: List[Option[u64]],
+                s: BoundSite, place: Option[SeqWordRef], f: u64, bi: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let r = view b.instructions[s.site].operands.refs
+    let addr = view b.addresses[int.widen(r[0].id)]
+    if addr.refs[0].kind == AddressRef {
+        // Elements without bytes have no storage to run past.
+        if let Some((elem, _)) = sequence_spec(raw, m, b.addresses[int.widen(addr.refs[0].id)])? {
+            if let Some(item) = field_layout(raw, m, layouts, elem)? {
+                if item.size == 0 { return Ok(()) }
+            }
+        }
+    }
+    let goals = if let Some(at) = place { header_values(w, facts, live, at.carrier, at.exact, true) }
+        else { list.new() }
+    charge(mut d, list.len(facts.rows))?
+    if at_most(raw, b, g, x, constants, s, r[1].id, goals, mut d)? { return Ok(()) }
+    Error(invalid_block(f, bi, "a\(r[0].id): length v\(r[1].id) not proven within the capacity or the current length"))
+}
+
+fn block_header(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], g: BoundGuards,
+                x: BoundIndex, constants: List[Option[u64]], made: List[Option[u64]], s: BoundSite, f: u64, bi: u64,
+                mut d: Debit) -> Result[(), AdmissionError] {
+    let r = view b.instructions[s.site].operands.refs
+    let mut allocated = false
+    if let Some(i) = made[int.widen(r[1].id)] {
+        let inst = view b.instructions[i]
+        if inst.opcode == 17 {
+            let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+            if c.row.refs[c.results.start + 1].id == r[3].id && same_value(constants, c.row.refs[c.args + 1].id, r[2].id)
+                && static_length(raw, m, b, constants, made, c.row.refs[c.args].id, r[2].id)? { return Ok(()) }
+            return Error(invalid_block(f, bi, "a\(r[0].id): static length v\(r[2].id) is not proven within its literal"))
+        }
+        if inst.opcode == 19 {
+            let size = view inst.operands.refs[list.len(inst.operands.refs) - 1]
+            // A region states bytes, which count its elements only when each is one byte.
+            allocated = same_value(constants, size.id, r[3].id)
+                && (raw[size.start - 1] == 1 || byte_header(raw, m, b.addresses[int.widen(r[0].id)], layouts)?)
+        }
+    }
+    if !allocated {
+        return Error(invalid_block(f, bi, "a\(r[0].id): block capacity v\(r[3].id) is not the capacity allocated for v\(r[1].id)"))
+    }
+    if at_most(raw, b, g, x, constants, s, r[2].id, [r[3].id], mut d)? { return Ok(()) }
+    Error(invalid_block(f, bi, "a\(r[0].id): block length v\(r[2].id) not proven <= capacity v\(r[3].id)"))
+}
+
+fn byte_header(raw: Bytes, m: Module, header: TableRow, layouts: List[Option[SizeAlign]]) -> Result[bool, AdmissionError] {
+    let Some((elem, _)) = sequence_spec(raw, m, header)? else { return Ok(false) }
+    let Some(item) = field_layout(raw, m, layouts, elem)? else { return Ok(false) }
+    Ok(item.size == 1)
+}
+
+fn static_length(raw: Bytes, m: Module, b: LocalBody, constants: List[Option[u64]], made: List[Option[u64]],
+                 data: u32, len: u32) -> Result[bool, AdmissionError] {
+    let Some(i) = made[int.widen(data)] else { return Ok(false) }
+    let inst = view b.instructions[i]
+    if inst.opcode != 1 { return Ok(false) }
+    let Some(facts) = literal_facts(raw, m.statics[int.widen(inst.operands.refs[1].id)])? else { return Ok(false) }
+    let Some(n) = constants[int.widen(len)] else { return Ok(false) }
+    Ok(n <= facts.size)
+}
+
+// Growth keeps the length and moves exactly the bytes it covers. A set
+// overflow flag refuses the growth, so the proof may take it as clear.
+fn grown_header(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], lengths: List[u32],
+                g: BoundGuards, x: BoundIndex, constants: List[Option[u64]], made: List[Option[u64]],
+                take s: BoundSite, f: u64, bi: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let r = view b.instructions[s.site].operands.refs
+    let flagged = raw[r[3].end] == 1
+    let at = if flagged { 5u64 } else { 4u64 }
+    let cap = r[at].id
+    let moved = r[at + 1].id
+    if flagged && !list.is_empty(s.now) { frame_condition(g.sources, r[4].id, false, 8, mut s.now) }
+    let Some((elem, _)) = sequence_spec(raw, m, b.addresses[int.widen(r[2].id)])? else {
+        return Error(invalid_block(f, bi, "a\(r[2].id): growth of a place that is no sequence"))
+    }
+    let Some(item) = field_layout(raw, m, layouts, elem)? else {
+        return Error(invalid_block(f, bi, "a\(r[2].id): grown element requires a fixed layout"))
+    }
+    let mut count: Option[u32] = None
+    if item.size == 1 { count = Some(moved) }
+    if let Some(i) = made[int.widen(moved)] {
+        let inst = view b.instructions[i]
+        let z = view inst.operands.refs
+        if inst.opcode == 8 && z[0].id == moved && raw[z[inst.results].start - 2] == 2 {
+            if constants[int.widen(z[inst.results + 1].id)] == Some(item.size) { count = Some(z[inst.results].id) }
+            else if constants[int.widen(z[inst.results].id)] == Some(item.size) { count = Some(z[inst.results + 1].id) }
+        }
+    }
+    let Some(n) = count else {
+        return Error(invalid_block(f, bi, "a\(r[2].id): moved bytes v\(moved) are not a count of elements"))
+    }
+    let mut current = false
+    for v in lengths { if same_value(constants, v, n) { current = true } }
+    if !current { return Error(invalid_block(f, bi, "a\(r[2].id): moved elements v\(n) are not the current length")) }
+    if at_most(raw, b, g, x, constants, s, n, [cap], mut d)? { return Ok(()) }
+    Error(invalid_block(f, bi, "a\(r[2].id): current length v\(n) not proven <= grown capacity v\(cap)"))
+}

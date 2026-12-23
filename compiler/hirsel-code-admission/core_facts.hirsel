@@ -553,6 +553,8 @@ type SeqWordRef {
     carrier: u64,
     exact: u64,
     word: u8,
+    // Whether the word is a capacity that bounds the storage as it stands.
+    usable: bool,
 }
 
 // While live, word `word` of the header at `carrier` equals `value`.
@@ -563,11 +565,15 @@ type SeqFact {
     word: u8,
 }
 
-// The facts each instruction establishes on completion.
+// Word 2 is a capacity the storage has. Word 3 is a capacity word that may
+// carry a tag, such as the one of static bytes.
+// The facts each instruction establishes on completion. A fact with a
+// `source` holds only where the source does.
 type SeqFacts {
     rows: List[SeqFact],
     first: List[Option[u64]],
     second: List[Option[u64]],
+    source: List[Option[u64]],
 }
 
 fn span_is_owning(raw: Bytes, m: Module, recipes: Bytes, span: Span, mut d: Debit) -> Result[bool, AdmissionError] {
@@ -810,6 +816,7 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
     let mut reached: List[Option[ElemPlace]] = list.with_capacity(n_addrs)
     // 1: some pointer lies between the element and the place; 2: and the place is plain.
     let mut behind = filled(n_addrs, 0)
+    let mut length_word = filled(n_addrs, 0)
     let mut plain_rows: Bytes = []
     for _ in 0u64 .. n_addrs {
         list.push(mut word_refs, None)
@@ -849,8 +856,11 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
             let t = byte(raw, mut at)?
             let x: u32 = if t == 0 { 0u32 } else if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
             let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
+            if t == 6 && x == 1 && j + 1 == count { length_word[ai] = 1 }
             if t == 6 && (x == 1 || x == 2) && j + 1 == count && list.len(places) == 1 {
-                word_refs[ai] = Some(SeqWordRef(carrier: places[0], exact: here, word: int.truncate(x)))
+                let usable = x == 2 && base.kind == AddressRef && count == 1
+                    && capacity_word(raw, m, b.addresses[int.widen(base.id)])?
+                word_refs[ai] = Some(SeqWordRef(carrier: places[0], exact: here, word: int.truncate(x), usable: usable))
             }
             if t == 0 {
                 if option.is_some(reached[ai]) { behind[ai] = 1 }
@@ -921,7 +931,13 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
             else { elem_of[ai] = Some(ep) }
         }
     }
-    if list.is_empty(seq_accesses) { return Ok(()) }
+    let mut writes = false
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if (inst.opcode == 13 && length_word[int.widen(r[0].id)] == 1) || inst.opcode == 23
+            || (inst.opcode == 55 && raw[r[0].end] == 1) { writes = true; break }
+    }
+    if list.is_empty(seq_accesses) && !writes { return Ok(()) }
 
     // 1. Sequence index bounds (15B-F1)
     let mut carriers: List[u64] = list.new()
@@ -931,15 +947,34 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
         }
     }
     let mut constants = absent_ids(n_vals)
-    for inst in b.instructions {
+    let mut made = absent_ids(n_vals)
+    for i in 0u64 .. list.len(b.instructions) {
+        let inst = view b.instructions[i]
         let r = view inst.operands.refs
+        if inst.opcode == 1 || inst.opcode == 8 || inst.opcode == 19 { made[int.widen(r[0].id)] = Some(i) }
+        if inst.opcode == 17 {
+            let c = view b.calls[int.widen(r[0].id)]
+            if runtime_tag(raw, c) == 102 { made[int.widen(c.row.refs[c.results.start].id)] = Some(i) }
+        }
+        let mut header: Option[u64] = None
+        if inst.opcode == 13 && length_word[int.widen(r[0].id)] == 1 {
+            if let Some(wr) = word_refs[int.widen(r[0].id)] { header = Some(wr.carrier) }
+        } else if inst.opcode == 23 {
+            let names = view w.names[n_vals + int.widen(r[2].id)]
+            if list.len(names) == 1 { header = Some(names[0]) }
+        }
+        if let Some(c) = header {
+            if !list.contains(carriers, c) { list.push(mut carriers, c) }
+        }
         if inst.opcode == 0 { constants[int.widen(r[0].id)] = Some(const_bits(raw, inst)) }
-        if inst.opcode == 39 && raw[r[0].end] == 3 {
+        if inst.opcode == 39 {
             constants[int.widen(r[0].id)] = layout_value(raw, m, layouts, inst)?
         }
     }
     let guards = bound_guards(raw, b, mut d)?
-    let mut facts = SeqFacts(rows: list.new(), first: absent_ids(list.len(b.instructions)), second: absent_ids(list.len(b.instructions)))
+    let index = bound_index(b, guards, mut d)?
+    let mut facts = SeqFacts(rows: list.new(), first: absent_ids(list.len(b.instructions)), second: absent_ids(list.len(b.instructions)), source: absent_ids(list.len(b.instructions)))
+    let mut tagged = absent_ids(n_vals)
     for i in 0u64 .. list.len(b.instructions) {
         let inst = view b.instructions[i]
         let r = view inst.operands.refs
@@ -947,7 +982,10 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
             let place = if inst.opcode == 12 { 1u64 } else { 0u64 }
             if let Some(wr) = word_refs[int.widen(r[place].id)] {
                 if list.contains(carriers, wr.carrier) {
-                    facts.first[i] = Some(push_seq_fact(mut facts.rows, wr.carrier, wr.exact, wr.word, r[1-place].id, mut d)?)
+                    let word = if wr.word == 2 && !wr.usable { 3u8 } else { wr.word }
+                    let fact = push_seq_fact(mut facts.rows, wr.carrier, wr.exact, word, r[1-place].id, mut d)?
+                    facts.first[i] = Some(fact)
+                    if word == 3 { tagged[int.widen(r[1-place].id)] = Some(fact) }
                 }
             }
         } else if inst.opcode == 55 {
@@ -964,6 +1002,17 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
                 facts.first[i] = Some(push_seq_fact(mut facts.rows, c, exact.of[at], 1, r[3].id, mut d)?)
             }
         }
+    }
+    // Asking a tagged capacity word what it holds gives the usable capacity.
+    for i in 0u64 .. list.len(b.instructions) {
+        if b.instructions[i].opcode != 17 { continue }
+        let c = view b.calls[int.widen(b.instructions[i].operands.refs[0].id)]
+        if runtime_tag(raw, c) != 107 || !runtime_byte_row(raw, m, c.row.refs[0].id)? { continue }
+        let Some(from) = tagged[int.widen(c.row.refs[c.args].id)] else { continue }
+        let carrier = facts.rows[from].carrier
+        let path = facts.rows[from].exact
+        facts.first[i] = Some(push_seq_fact(mut facts.rows, carrier, path, 2, c.row.refs[c.results.start].id, mut d)?)
+        facts.source[i] = Some(from)
     }
     let n_facts = list.len(facts.rows)
     let n_blocks = list.len(b.blocks)
@@ -1022,6 +1071,24 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
                     }
                 }
             } else {
+                let sized = inst.opcode == 13 && length_word[int.widen(inst.operands.refs[0].id)] == 1
+                let blocked = inst.opcode == 55 && raw[inst.operands.refs[0].end] == 1
+                if sized || blocked || inst.opcode == 23 {
+                    let site = BoundSite(now: if list.is_empty(guards.states) { b"" } else { clone(guards.states[bi]) },
+                                         first: block.insts.start, site: i)
+                    if sized {
+                        length_store(raw, m, b, layouts, w, facts, live, guards, index, constants, site,
+                                     word_refs[int.widen(inst.operands.refs[0].id)], f, bi, mut d)?
+                    } else if blocked {
+                        block_header(raw, m, b, layouts, guards, index, constants, made, site, f, bi, mut d)?
+                    } else {
+                        let at = n_vals + int.widen(inst.operands.refs[2].id)
+                        let lengths = if list.len(w.names[at]) == 1 {
+                            header_values(w, facts, live, w.names[at][0], exact.of[at], false)
+                        } else { list.new() }
+                        grown_header(raw, m, b, layouts, lengths, guards, index, constants, made, take site, f, bi, mut d)?
+                    }
+                }
                 step_seq_facts(raw, m, b, mut w, exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)?
             }
         }
@@ -1146,6 +1213,14 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
     Ok(())
 }
 
+// Whether the capacity word of this header is a plain element count: an
+// owned sequence of anything but bytes, whose capacity may be tagged.
+fn capacity_word(raw: Bytes, m: Module, header: TableRow) -> Result[bool, AdmissionError] {
+    let Some((field, mode)) = carrier_spec(raw, m, header)? else { return Ok(false) }
+    Ok(mode != ViewStorage && (raw[field.start] == 22
+        || (raw[field.start] == 3 && list.slice(raw, field.start, field.end) != b"\x03\x00\x06")))
+}
+
 fn push_seq_fact(mut rows: List[SeqFact], carrier: u64, exact: u64, word: u8, value: u32, mut d: Debit) -> Result[u64, AdmissionError] {
     let id = list.len(rows)
     row(mut d, id, 24)?
@@ -1168,6 +1243,11 @@ fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: 
         } else {
             kill_seq_facts(w, exact, facts.rows, w.names[n_vals + ai], exact.of[n_vals + ai], 0, mut live)
         }
+    } else if t == 23 {
+        // Growth keeps the length.
+        let at = n_vals + int.widen(r[2].id)
+        kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 2, mut live)
+        kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 3, mut live)
     } else if t == 22 || t == 44 || t == 31 || (t >= 55 && t <= 59) {
         let at = n_vals + int.widen(r[0].id)
         kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 0, mut live)
@@ -1198,7 +1278,9 @@ fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: 
             }
         }
     }
-    if let Some(fi) = facts.first[i] { live[fi] = 1 }
+    if let Some(fi) = facts.first[i] {
+        live[fi] = if let Some(from) = facts.source[i] { live[from] } else { 1 }
+    }
     if let Some(fi) = facts.second[i] { live[fi] = 1 }
     Ok(())
 }
