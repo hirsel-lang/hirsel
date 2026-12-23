@@ -747,3 +747,203 @@ fn seed_clean(mut r: Rig, n: u64, due: u64) waits {
         done = upto
     }
 }
+
+type CutCrash = BeforeSending | BeforeCutover | BeforeAnswer
+
+fn seat_floor(mut r: Rig, place: u64, floor: Option[u64]) waits {
+    let made = {
+        let t = view r.h.t
+        store.run(
+            mut r.h.db,
+            None,
+            (store.copy_env(t), place, floor),
+            fn(mut tx, env) -> Result[(), Refused] {
+                match env.2 {
+                    Some(at) => st(store.put(mut tx, env.0.genesis_floors, env.1, at)),
+                    None => {
+                        let _ = st(store.delete(mut tx, env.0.genesis_floors, env.1))?
+                        Ok(())
+                    },
+                }
+            },
+        )
+    }
+    must(decided(mut r.h, take made), "recovery horizon: write the seat's floor")
+}
+
+fn cutover_horizons(r: Rig, old: launcher.Child) -> List[List[store.horizon.SignedHorizonPolicy]] {
+    let mut out: List[List[store.horizon.SignedHorizonPolicy]] = list.new()
+    for q in r.asked {
+        if let Command(target, HostCutover(_, _, _, _, horizon, _, _)) = q {
+            if target == old {
+                list.push(mut out, clone(horizon))
+            }
+        }
+    }
+    out
+}
+
+fn cutover_acks(r: Rig) -> u64 {
+    let mut n = 0u64
+    for q in r.asked {
+        if let CutoverAck(_, _) = q {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn recovery_horizon_case(
+    c: Clock,
+    rnd: Random,
+    crash: CutCrash,
+    unreadable: bool,
+    label: String,
+) waits {
+    let mut r = bucket_rig(c, rnd)
+    stream_host(mut r)
+    add(mut r, "g", "t")
+    must(enroll(mut r.h, 7u64, join_seed()), "recovery horizon: enroll bucket host")
+    let seated = order_place(mut r, rnd, "g", 99u64)
+    expect(option.is_none(error_on(r, seated)), "recovery horizon: seat the group")
+    let old = last(r, "g")
+    old_says(mut r, old, seat_opened_reply(1u64, 3u64, law_holder(0x11u8), None))
+    let scope = option.unwrap(must(pinned_scope(r.h, "g"), "recovery horizon: pinned scope"))
+    let mut policies: List[store.horizon.SignedHorizonPolicy] = list.new()
+    list.push(mut policies, law16_policy(rnd, clone(scope), 1u64, 7u32))
+    list.push(mut policies, law16_policy(rnd, clone(scope), 2u64, 0u32))
+    let early = prepared(mut r, old)
+    pump(mut r, take early)
+    let Some(release) = horizon_release_need(r.h) else {
+        fail("recovery horizon: the deploy did not ask for its policies")
+    }
+    let mut unsent: List[launcher.Request] = list.new()
+    let _ = must(
+        horizon_release_reply(
+            mut r.h,
+            release.request,
+            HorizonReleaseDecided(law_policy_bytes(clone(policies))),
+            mut unsent,
+        ),
+        "recovery horizon: decide the policies",
+    )
+    match crash {
+        BeforeSending => (),
+        BeforeCutover => {
+            let mut starts: List[launcher.Request] = list.new()
+            for q in unsent {
+                if let Start(_) = q {
+                    list.push(mut starts, clone(q))
+                }
+            }
+            expect(list.len(starts) == 1u64, "recovery horizon: the cut did not start NEW first")
+            pump(mut r, take starts)
+        },
+        BeforeAnswer => {
+            pump(mut r, take unsent)
+            let new = last(r, "g")
+            finish(mut r, new, Code(1i32), None)
+            let _ = observed_cut(mut r, old, CutInstalled(2u64, true))
+            expect(launcher.held(r.f) == 1u64, "recovery horizon: the launcher holds no answer")
+        },
+    }
+    if unreadable {
+        seat_floor(mut r, 99u64, Some(2u64))
+    }
+    let mut n = restart_with(take r, bucket_settings())
+    stream_host(mut n)
+    if unreadable {
+        for round in 0 .. 2u64 {
+            expect(
+                list.len(cutover_horizons(n, old)) == 0u64
+                    && cutover_acks(n)
+                        == 0u64, "\(label): Platform cut over or dropped an answer before it could read the policies",
+            )
+            let asked = clone(n.req)
+            expect(
+                match status_of(mut n, asked) {
+                    Some(PendingPhase(_, _)) => true,
+                    _ => false,
+                }, "\(label): the waiting deploy is not reported pending",
+            )
+            let lines = take_cut_wait_lines(mut n.h)
+            if round == 0u64 {
+                expect(
+                    list.len(lines) == 1u64
+                        && option
+                            .is_some(string.find(lines[0u64], 0u64, "deploy of `g` is waiting"))
+                        && option.is_some(string.find(lines[0u64], 0u64, "its retention policies"))
+                        && option
+                            .is_some(string.find(
+                            lines[0u64],
+                            0u64,
+                            "is retrying",
+                        )), "\(label): the operator was not told once what the deploy waits for",
+                )
+            } else {
+                expect(list.len(lines) == 0u64, "\(label): a failed retry was logged again")
+                seat_floor(mut n, 99u64, None)
+            }
+            let Some(at) = n.h.store_retries.retry_at else {
+                fail("\(label): no retry is scheduled")
+            }
+            at_mono(mut n, at)
+        }
+        let lines = take_cut_wait_lines(mut n.h)
+        expect(
+            list.len(lines) == 1u64
+                && option
+                    .is_some(string.find(
+                    lines[0u64],
+                    0u64,
+                    "`g` is no longer waiting",
+                )), "\(label): the operator was not told once that the wait ended",
+        )
+    }
+    let sent = cutover_horizons(n, old)
+    expect(
+        list.len(sent) == 1u64
+            && sent[0u64]
+                == policies, "\(label): OLD did not get one cutover carrying every retention policy",
+    )
+    match crash {
+        BeforeAnswer => expect(
+            launcher.forwards(n.f) == 1u64, "\(label): the held cutover reached OLD twice",
+        ),
+        _ => answer(mut n, old, CutInstalled(2u64, true)),
+    }
+    finish(mut n, old, Code(0i32), None)
+    for l in serving_launches(n, "g") {
+        if let ServingMode(_, serve) = l.mode {
+            expect(
+                serve.activation == 2u64
+                    && serve.horizon
+                        == policies, "\(label): NEW started without every retention policy",
+            )
+        }
+    }
+    expect(
+        match deploy_outcome(n.h, "g") {
+            Some(Installed(_)) => true,
+            _ => false,
+        }
+            && cutover_acks(n) == 1u64
+            && launcher.held(n.f) == 0u64
+            && list.len(take_cut_wait_lines(mut n.h))
+                == 0u64, "\(label): the cutover's answer did not install the deploy exactly once",
+    )
+    unplug(mut n)
+}
+
+/// fleet.md "Horizon policy": every launch that opens a Store carries the scope's whole list,
+/// so a cut resumed after a restart waits for the list rather than going without it.
+@test
+fn resumed_cut_waits_for_retention_policies(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    recovery_horizon_case(c, rnd, BeforeCutover, false, "NEW started, readable")
+    recovery_horizon_case(c, rnd, BeforeCutover, true, "NEW started, unreadable")
+    recovery_horizon_case(c, rnd, BeforeSending, false, "nothing sent, readable")
+    recovery_horizon_case(c, rnd, BeforeSending, true, "nothing sent, unreadable")
+    recovery_horizon_case(c, rnd, BeforeAnswer, false, "answer held, readable")
+    recovery_horizon_case(c, rnd, BeforeAnswer, true, "answer held, unreadable")
+    Ok(())
+}

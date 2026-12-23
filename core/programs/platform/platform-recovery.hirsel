@@ -1631,129 +1631,29 @@ fn resume_cuts(
         let Ok(Some(g)) = group_row(h, name) else {
             continue
         }
-        if option.is_some(cut_of(h, name)) {
-            let horizon = match launch_seat(h, name, g.incarnation) {
-                Ok(take seat) => clone(seat.horizon),
-                Error(_) => list.new(),
-            }
-            list.push(
-                mut out,
-                cutover_command(
-                    name,
-                    g.incarnation,
-                    d.old,
-                    option.is_some(d.cold_due),
-                    p.attempt,
-                    bytebuf.view_inline(p.digest32, 0, 32),
-                    d.cutover_pause_ms,
-                    option.is_some(d.retry_of) || option.is_some(d.row_history),
-                    take horizon,
-                    clone(d.recipe),
-                    launch_generation(d.assets),
-                ),
-            )
-        } else if run_gen(h, name) == Some(d.old) || vol_read(h, name).control == Some(d.old) {
-            let Ok(cfg) = host_config(h) else {
-                continue
-            }
-            let Ok(take seat) = launch_seat(h, name, g.incarnation) else {
-                continue
-            }
-            if let Error(e) = entries_registered(h, name, d.binding) {
-                if let Denied(why) = e {
-                    if let Ok(()) = fail_deploy(mut h, name, p.attempt, why) {
-                        list.push(
-                            mut out,
-                            Command(
-                                deploy_owner(
-                                    name,
-                                    g.incarnation,
-                                    d.old,
-                                    option.is_some(d.cold_due),
-                                ),
-                                abort_command(p.attempt, None),
-                            ),
-                        )
-                    }
+        let owner = deploy_owner(name, g.incarnation, d.old, option.is_some(d.cold_due))
+        let live = match resume_cut(mut h, name, g, d, p, mut out) {
+            Ok(sent) => sent,
+            Error(blocked) => {
+                if option.is_none(cut_of(h, name)) {
+                    let kept = list.any(
+                        held,
+                        fn(k: launcher.CutoverKey) -> bool {
+                            launcher.same_child(k.old, owner) && same_attempt(k.attempt, p.attempt)
+                        },
+                    )
+                    let cut = recovered_cut(g.incarnation, d, p, true, kept)
+                    set_cut(mut h, name, Some(cut))
                 }
-                continue
-            }
-            let Ok(count) = release_cores(h, d.request, g) else {
-                continue
-            }
-            let cold = g.stream_listen != ""
-                || count != operator.dedicated(g.core_allowances)
-                || bounded_seated_child(g, seat)
-            let cut = recovered_cut(g.incarnation, d, p, cold, false)
-            set_cut(mut h, name, Some(cut))
-            let cutover = cutover_command(
-                name,
-                g.incarnation,
-                d.old,
-                option.is_some(d.cold_due),
-                p.attempt,
-                bytebuf.view_inline(p.digest32, 0, 32),
-                d.cutover_pause_ms,
-                option.is_some(d.retry_of) || option.is_some(d.row_history),
-                clone(seat.horizon),
-                clone(d.recipe),
-                launch_generation(d.assets),
-            )
-            if option.is_some(d.cold_due) || cold {
-                list.push(mut out, take cutover)
-            } else {
-                let launch = serving_launch(
-                    name,
-                    g,
-                    p.candidate,
-                    p.activation,
-                    d.assembly,
-                    d.assets,
-                    cfg.idle_ms,
-                    Some(d.old),
-                    Some(p.activation),
-                    take seat,
-                )
-                list.push(mut out, take launch)
-                list.push(mut out, take cutover)
-            }
-        } else {
-            let made = {
-                let t = view h.t
-                store.run(
-                    mut h.db,
-                    None,
-                    (store.copy_env(name), store.copy_env(t), p.attempt),
-                    fn(mut tx, call_env) -> Result[(), Refused] {
-                        let found_d = st(store.fetch(tx, call_env.1.deploys, call_env.0))?
-                            ?=> |_| Missing("deploy")
-                        let mut row = found_d
-                        let Pending(saved) = view row.outcome else {
-                            return Error(Missing("pending deploy"))
-                        }
-                        if !same_attempt(saved.attempt, call_env.2) {
-                            return Error(Missing("cutover attempt"))
-                        }
-                        row.outcome = Undecided(ProbeNew, saved)
-                        put_deploy(mut tx, call_env.1, call_env.0, row, StoreClass)
-                    },
-                )
-            }
-            if let Error(err) = decided(mut h, take made) {
-                if retryable_store_error(err) {
-                    defer_undecided_resume(mut h, name)
-                }
-            }
-            continue
+                defer_cut_resume(mut h, name, p.attempt, blocked)
+                true
+            },
         }
-        list.push(
-            mut resumed,
-            launcher.CutoverKey(
-                old: deploy_owner(name, g.incarnation, d.old, option.is_some(d.cold_due)),
-                attempt: p.attempt,
-            ),
-        )
+        if live {
+            list.push(mut resumed, launcher.CutoverKey(old: owner, attempt: p.attempt))
+        }
     }
+    end_cut_waits(mut h)
     for k in held {
         let mut live = false
         for r in resumed {
@@ -1767,4 +1667,159 @@ fn resume_cuts(
             list.push(mut out, CutoverAck(clone(k.old), k.attempt))
         }
     }
+}
+
+fn resumed_cutover(
+    name: String,
+    g: GroupRow,
+    d: DeployRow,
+    p: PreparedCut,
+    seat: LaunchSeat,
+) -> launcher.Request {
+    cutover_command(
+        name,
+        g.incarnation,
+        d.old,
+        option.is_some(d.cold_due),
+        p.attempt,
+        bytebuf.view_inline(p.digest32, 0, 32),
+        d.cutover_pause_ms,
+        option.is_some(d.retry_of) || option.is_some(d.row_history),
+        clone(seat.horizon),
+        clone(d.recipe),
+        launch_generation(d.assets),
+    )
+}
+
+fn resume_cut(
+    mut h: Host,
+    name: String,
+    g: GroupRow,
+    d: DeployRow,
+    p: PreparedCut,
+    mut out: List[launcher.Request],
+) -> Result[bool, CutBlock] waits {
+    if option.is_some(cut_of(h, name)) {
+        let seat = launch_seat(h, name, g.incarnation)
+            ?=> |e| CutBlock(read: RETENTION_READ, why: e)
+        list.push(mut out, resumed_cutover(name, g, d, p, seat))
+    } else if run_gen(h, name) == Some(d.old) || vol_read(h, name).control == Some(d.old) {
+        let cfg = host_config(h) ?=> |e| CutBlock(read: "the host settings", why: e)
+        let seat = launch_seat(h, name, g.incarnation)
+            ?=> |e| CutBlock(read: RETENTION_READ, why: e)
+        match entries_registered(h, name, d.binding) {
+            Ok(()) => (),
+            Error(Denied(why)) => {
+                fail_deploy(mut h, name, p.attempt, why)
+                    ?=> |e| CutBlock(read: "its deploy record", why: e)
+                list.push(
+                    mut out,
+                    Command(
+                        deploy_owner(name, g.incarnation, d.old, option.is_some(d.cold_due)),
+                        abort_command(p.attempt, None),
+                    ),
+                )
+                return Ok(false)
+            },
+            Error(e) => return Error(CutBlock(read: "its Places classes", why: e)),
+        }
+        let count = release_cores(h, d.request, g)
+            ?=> |e| CutBlock(read: "its deploy request", why: e)
+        let cold = g.stream_listen != ""
+            || count != operator.dedicated(g.core_allowances)
+            || bounded_seated_child(g, seat)
+        let cut = recovered_cut(g.incarnation, d, p, cold, false)
+        set_cut(mut h, name, Some(cut))
+        let cutover = resumed_cutover(name, g, d, p, seat)
+        if option.is_some(d.cold_due) || cold {
+            list.push(mut out, take cutover)
+        } else {
+            let launch = serving_launch(
+                name,
+                g,
+                p.candidate,
+                p.activation,
+                d.assembly,
+                d.assets,
+                cfg.idle_ms,
+                Some(d.old),
+                Some(p.activation),
+                take seat,
+            )
+            list.push(mut out, take launch)
+            list.push(mut out, take cutover)
+        }
+    } else {
+        let made = {
+            let t = view h.t
+            store.run(
+                mut h.db,
+                None,
+                (store.copy_env(name), store.copy_env(t), p.attempt),
+                fn(mut tx, call_env) -> Result[(), Refused] {
+                    let found_d = st(store.fetch(tx, call_env.1.deploys, call_env.0))?
+                        ?=> |_| Missing("deploy")
+                    let mut row = found_d
+                    let Pending(saved) = view row.outcome else {
+                        return Error(Missing("pending deploy"))
+                    }
+                    if !same_attempt(saved.attempt, call_env.2) {
+                        return Error(Missing("cutover attempt"))
+                    }
+                    row.outcome = Undecided(ProbeNew, saved)
+                    put_deploy(mut tx, call_env.1, call_env.0, row, StoreClass)
+                },
+            )
+        }
+        if let Error(err) = decided(mut h, take made) {
+            if retryable_store_error(err) {
+                defer_undecided_resume(mut h, name)
+            }
+        }
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+fn retry_cut_resume(
+    mut h: Host,
+    name: String,
+    attempt: launcher.Attempt,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), CutBlock] waits {
+    let Some(cut) = cut_of(h, name) else {
+        return Ok(())
+    }
+    if !cut_is_open(cut) || !same_attempt(cut.attempt, attempt) {
+        return Ok(())
+    }
+    let Some(
+        d,
+    ) = class_deploy_row(h, name) ?=> |e| CutBlock(read: "its deploy record", why: e) else {
+        return Ok(())
+    }
+    let Pending(p) = view d.outcome else {
+        return Ok(())
+    }
+    if !same_attempt(p.attempt, attempt) {
+        return Ok(())
+    }
+    let Some(g) = group_row(h, name) ?=> |e| CutBlock(read: "its group record", why: e) else {
+        return Ok(())
+    }
+    let seat = launch_seat(h, name, g.incarnation) ?=> |e| CutBlock(read: RETENTION_READ, why: e)
+    // A held cutover may already have installed, so only its answer may end it.
+    if !cut.held {
+        match entries_registered(h, name, d.binding) {
+            Ok(()) => (),
+            Error(Denied(why)) => {
+                abort_cut(mut h, name, g, take cut, why, now, mut out)
+                return Ok(())
+            },
+            Error(e) => return Error(CutBlock(read: "its Places classes", why: e)),
+        }
+    }
+    list.push(mut out, resumed_cutover(name, g, d, p, seat))
+    Ok(())
 }
