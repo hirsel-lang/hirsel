@@ -465,8 +465,11 @@ fn route_hit(
     }
     let read = node.key.route_position > COVER_MAX
     if (read || !read_only) && end_reaches(node.end, low) {
-        if read || !map.contains(hits, node.key.serial) {
+        if !map.contains(hits, node.key.serial) {
+            map.try_reserve(mut hits, 1u64)?
             map.insert(mut hits, node.key.serial, read)
+        } else if read {
+            map.insert(mut hits, node.key.serial, true)
         }
     }
     route_hit(node.right, low, high, read_only, mut hits)
@@ -1226,22 +1229,26 @@ fn incarnation_hits(
     Ok(())
 }
 
-fn route_min_low(root: Box[Route]) -> Bytes {
+fn route_min_low(root: Box[Route]) -> View[Bytes] in root {
     match view root.left {
         Some(left) => route_min_low(left),
-        None => clone(root.key.low),
+        None => root.key.low,
     }
 }
 
-fn route_max_high(root: Box[Route]) -> Bytes {
-    let high: View[Bytes] = root.max.at
-    if root.max.included {
-        let mut exclusive: Bytes = list.with_capacity(list.len(high) + 1u64)
-        list.append(mut exclusive, high)
-        list.push(mut exclusive, 0u8)
-        return take exclusive
+fn route_bound(key: Bytes, exclusive_after: bool) -> Result[Bytes, store.Error] {
+    let extra = if exclusive_after {
+        1u64
+    } else {
+        0u64
     }
-    clone(high)
+    let mut bound_key: Bytes = list.new()
+    list.try_reserve(mut bound_key, list.len(key) + extra) ?=> |c| Full(Allocation(c))
+    list.append(mut bound_key, key)
+    if exclusive_after {
+        list.push(mut bound_key, 0u8)
+    }
+    Ok(take bound_key)
 }
 
 fn affected_routes[G: send, H: shareable + inert + send](
@@ -1255,13 +1262,19 @@ fn affected_routes[G: send, H: shareable + inert + send](
     }
     runner_mark_reactive_resolve_begin(version)
     let (mut low, high) = match view b.subs.root {
-        Some(root) => (route_min_low(root), route_max_high(root)),
+        Some(
+            root,
+        ) => (
+            route_bound(route_min_low(root), false)?,
+            route_bound(root.max.at, root.max.included)?,
+        ),
         None => {
             if list.len(b.subs.by_session.rows) == 0u64 {
                 runner_mark_reactive_resolve_end(version, 0u64, 0u64, true)
                 return Ok(AffectedRoutes(hits: list.new(), resets: map.new()))
             }
-            let mut end: Bytes = list.with_capacity(4u64)
+            let mut end: Bytes = list.new()
+            list.try_reserve(mut end, 4u64) ?=> |c| Full(Allocation(c))
             list.fill(mut end, 4u64, 255u8)
             (list.new(), take end)
         },
@@ -1295,6 +1308,7 @@ fn affected_routes[G: send, H: shareable + inert + send](
                     runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
                     return Error(take problem)
                 }
+                map.try_reserve(mut hits, list.len(b.subs.indexed.rows)) ?=> |c| Full(Allocation(c))
                 for (serial, _) in b.subs.indexed.rows {
                     map.insert(mut hits, serial, true)
                 }
@@ -1361,10 +1375,12 @@ fn affected_routes[G: send, H: shareable + inert + send](
         let _ = map.remove(mut hits, serial)
         let shared = option.unwrap(seat_value(b.subs.indexed, serial))
         for (_, id) in shared.subscribers.rows {
+            map.try_reserve(mut resets, 1u64) ?=> |c| Full(Allocation(c))
             map.insert(mut resets, id.who, ())
         }
     }
-    let mut ordered: List[(u64, bool)] = list.with_capacity(map.len(hits))
+    let mut ordered: List[(u64, bool)] = list.new()
+    list.try_reserve(mut ordered, map.len(hits)) ?=> |c| Full(Allocation(c))
     for (serial, read) in hits {
         list.push(mut ordered, (serial, read))
     }
@@ -1649,11 +1665,19 @@ fn round[G: send, H: shareable + inert + send](
         return take owes
     }
     let version = store.version(newest)
-    let hits = match affected_routes(b, newest) {
-        Ok(take x) => take x,
-        Error(problem) => {
+    // A discarded staged pass can reach the same oversized page on Release.
+    let room = publisher_read_room()
+    let resolved = bound bytes room {
+        affected_routes(b, newest)
+    }
+    let hits = match take resolved {
+        Ok(Ok(take x)) => take x,
+        take failure => {
             reset_subscriptions(mut b.subs, mut owes, version)
-            let failed = read_failed(problem)
+            let failed = match failure {
+                Ok(Error(problem)) => read_failed(problem),
+                _ => false,
+            }
             let mut i = 0u64
             while i < list.len(owes.rows) {
                 map.insert(mut fenced.sessions, owes.rows[i].session, ())
