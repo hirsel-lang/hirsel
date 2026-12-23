@@ -14,7 +14,9 @@ type Facts {
     exact: List[bool],
     signed: List[bool],
     // The instruction that defines each value.
-    at: List[u64]
+    at: List[u64],
+    // The block each parameter enters, and which of its parameters it is.
+    enters: List[(u64, u64)]
 }
 
 // `low` is below `high`, or at most it.
@@ -34,7 +36,132 @@ fn no_facts(b: ir.Body) -> Facts {
     ir.fill(mut signed, n, false)
     let mut at: List[u64] = ir.empty_list()
     ir.fill(mut at, n, PR_NONE)
-    Facts(top: take top, exact: take exact, signed: take signed, at: take at)
+    let mut enters: List[(u64, u64)] = ir.empty_list()
+    ir.fill(mut enters, n, (PR_NONE, 0))
+    for t in 0u64 .. list.len(b.blocks) {
+        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+            enters[ir.value_name(ir.param(b, t, i))] = (t, i)
+        }
+    }
+    Facts(top: take top, exact: take exact, signed: take signed, at: take at, enters: take enters)
+}
+
+// How many ways into a block a question about its parameter follows.
+const FACT_WAYS: u64 = 4
+
+// What each edge into its block passes for parameter `x`, by the block it leaves, or nothing
+// when some way in isn't known.
+fn passed(b: ir.Body, f: PrFlow, to: List[u64], k: Facts, x: u64) -> List[(u64, u64)] {
+    let mut all: List[(u64, u64)] = ir.empty_list()
+    let (d, n) = k.enters[x]
+    if d == PR_NONE || d == 0 || f.exc[d] || list.len(f.preds[d]) > FACT_WAYS {
+        return take all
+    }
+    let mut edges: List[u64] = ir.empty_list()
+    for p in f.preds[d] {
+        ir.clear(mut edges)
+        rw_term_edges(b, p, mut edges)
+        if list.is_empty(edges) {
+            ir.clear(mut all)
+            return take all
+        }
+        for e in edges {
+            if int.widen::[u32, u64](b.edges[e].target.id) == d {
+                let arg = b.pool[int.widen(b.edges[e].args.start) + n]
+                ir.push(mut all, (p, pr_resolve(to, ir.value_name(arg))))
+            }
+        }
+    }
+    all
+}
+
+// The steps a question about room follows back.
+const GAP_DEPTH: u64 = 4
+
+// The most `g` for which `x + g` is sure to stay within the word `whole` in block `t`. A
+// parameter leaves what every way in leaves, and `whole` is one word on all of them, as the
+// tests that name it come before each.
+fn gap(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    whole: u64,
+    t: u64,
+    depth: u64,
+) -> Option[u64] {
+    let mut best: Option[u64] = None
+    let mut node = t * 2
+    for _ in 0u64 .. FACT_CLIMB {
+        if let Some(o) = edge_order(b, f, s, to, k, node) && o.low == x {
+            let past: u64 = if o.strict {
+                1
+            } else {
+                0
+            }
+            if o.high == whole {
+                best = roomier(best, past)
+            } else if let Some((ir.Sub, from, less)) = exact_parts(b, to, k, o.high) {
+                if from == whole && s.root[less] == PR_NONE {
+                    best = roomier(best, added(s.offset[less], past))
+                }
+            }
+        }
+        if node == 0 || idom[node] == PR_NONE {
+            break
+        }
+        node = idom[node]
+    }
+    if depth == 0 {
+        return best
+    }
+    if k.at[x] != PR_NONE {
+        let ir.Binary(op: ir.Add, ty: ty, left: l, right: r, ..) = b.insts[k.at[x]] else {
+            return best
+        }
+        if ty != ir.U64 && ty != ir.I64 {
+            return best
+        }
+        let l = pr_resolve(to, ir.value_name(l))
+        let r = pr_resolve(to, ir.value_name(r))
+        for (term, step) in [(l, r), (r, l)] {
+            if s.root[term] == PR_NONE {
+                continue
+            }
+            if let Some(g) = gap(b, f, idom, s, to, k, term, whole, t, depth - 1) {
+                let far = most_at(b, f, idom, s, to, k, step, t, depth - 1)
+                if far <= g {
+                    best = roomier(best, g - far)
+                }
+            }
+        }
+        return best
+    }
+    let ways = passed(b, f, to, k, x)
+    let mut least: Option[u64] = None
+    for (p, arg) in ways {
+        let Some(g) = gap(b, f, idom, s, to, k, arg, whole, p, depth - 1) else {
+            return best
+        }
+        least = match least {
+            Some(had) => Some(fewer(had, g)),
+            None => Some(g),
+        }
+    }
+    match least {
+        Some(g) => roomier(best, g),
+        None => best,
+    }
+}
+
+fn roomier(best: Option[u64], g: u64) -> Option[u64] {
+    match best {
+        Some(had) => Some(more(had, g)),
+        None => Some(g),
+    }
 }
 
 // The greatest word an operation of a type can produce without failing.
@@ -479,7 +606,18 @@ fn below(
             }
         }
     }
-    false
+    // A word that moved by small steps since a test left it room.
+    if s.root[q.low] == PR_NONE || s.root[q.high] == PR_NONE {
+        return false
+    }
+    let (whole, less) = match exact_parts(b, to, k, q.high) {
+        Some((ir.Sub, from, x)) if s.root[x] == PR_NONE => (from, s.offset[x]),
+        _ => (q.high, 0),
+    }
+    match gap(b, f, idom, s, to, k, q.low, whole, t, GAP_DEPTH) {
+        Some(g) => g > less || !q.strict && g == less,
+        None => false,
+    }
 }
 
 // Whether `x + y <= target` (or `< target` when `strict`) follows from `o` bounding one term
@@ -576,8 +714,20 @@ fn most_at(
         }
         node = idom[node]
     }
-    if depth == 0 || k.at[x] == PR_NONE {
+    if depth == 0 {
         return top
+    }
+    if k.at[x] == PR_NONE {
+        let ways = passed(b, f, to, k, x)
+        let mut far = 0u64
+        for (p, arg) in ways {
+            far = more(far, most_at(b, f, idom, s, to, k, arg, p, depth - 1))
+        }
+        return if list.is_empty(ways) {
+            top
+        } else {
+            fewer(top, far)
+        }
     }
     let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = b.insts[k.at[x]] else {
         return top
