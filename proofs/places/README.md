@@ -65,6 +65,53 @@ alone. `Places/AxiomAudit.lean` fails the build if a theorem here depends on any
 `Places/Replay.lean` runs the recorded traces through the same definitions
 during the build.
 
+### Release recipe admission
+
+[`Recipe.lean`](Places/Recipe.lean) checks [admission steps 6 and 7](../../docs/spec/launch.md#release-recipe-and-host-assembly)
+on decoded inputs. Each export starts a separate walk. `walk_exact` proves
+that the finite search finds exactly the nodes reachable by paths, including
+on cyclic input. `accepted_exact` equates listed objects with those reached
+at a grant, group, member or slot. The six object kinds have distinct
+constructors. A member selects its body's own annex. Archives include length.
+`sharing_preserves_all` gives one admission entry for a shared object and
+characterises every export and site in that entry. `accepted_slots` checks
+the member's entire binding vector against its body's slots.
+
+The model assumes the following facts at its boundary.
+
+- Steps 1–5 supplied canonical directories, checked hashes and lengths, decoded
+  bodies and paired annexes. Packs and installed groups are expanded. We
+  model the native archive table. Decoding, prepared evidence, Wasm callbacks,
+  the verification cache, resource limits and the later backend and CoreIR
+  checks are outside these theorems.
+- Natural numbers stand for opaque digests. Member and foreign addresses
+  stand for the distinct results of hashing their canonical inputs, including
+  the archive table, identity, header and prefixed symbol for a foreign call.
+  We assume these addresses do not collide. The input supplies trusted
+  builtin identities and signatures, header signatures and interface names,
+  and the partial typed value hash (undefined for an ill-typed value).
+- Identity and closed signature equality are exact. The body facts supply
+  visibility, waiting, the capability parameters in declaration order,
+  the exact zero-argument runner ReplayEntry signature and PACK-15 adapter
+  availability. The model checks grant ordinals, word widths, kinds, interface
+  identities and selected archives. Outside resource approvals, native
+  format and symbol checks and adapter generation are separate checks.
+- `distinct_assemblies` takes injectivity of the assembly hash on the
+  canonical seven-field payload as a hypothesis. The recipe and toolchain
+  digests and the ordered link inputs are supplied. No hash property is
+  introduced as an axiom.
+
+[`RecipeFixtures.lean`](Places/RecipeFixtures.lean) and
+[`recipe_closure_fixtures`](../../compiler/hirsel-code-admission/tests/recipe_fixtures.hirsel)
+read the same rows. Each row specifies a Serve export, an optional call,
+its binding, an optional listed callee and the verdict required by the
+specification. The native law builds fresh loose objects and sends them
+through streaming publication admission. Lean uses symbolic addresses for
+the same groups. Both check every row against the last column. This tests
+agreement on those examples only. **Missing coverage** is the positive
+handler case with a freshly emitted, cleared recipe at version 21 or later.
+These synthetic inputs do not exercise a handler.
+
 ## Models
 
 Run a cell with [the formal checks](../gate/check/README.md):
