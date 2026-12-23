@@ -736,6 +736,7 @@
     // arg_text(stack=x0, skip=x1) -> unmetered List[String] header [ptr_array, n, 0]
     // x0 points to [argc, argv] saved by Darwin start.
     keep 23
+    stp x29, x30, [sp, #-16]!
     mov x19, x0
     mov x20, x1
     ldr x2, [x19]
@@ -780,6 +781,7 @@
     add x5, x5, #1
     b 2b
 5:  mov x0, x22
+    ldp x29, x30, [sp], #16
     finish
 9:  mov w0, #102
     bl _exit
