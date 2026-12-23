@@ -376,6 +376,25 @@ const refusal = (/**
  */
 (value) => ({ tag: 'LocalRefusal', value }));
 /**
+ * @param {RetainedOutcome} [outcome]
+ * @returns {boolean}
+ */
+function incompatibleQuota(outcome) {
+    if (outcome?.tag !== 'Refused' || outcome.value.tag !== 'RoomMembershipQuota')
+        return false;
+    const payload = outcome.value.value;
+    return !payload || !Object.hasOwn(payload, 'limit') || !Number.isInteger(payload.limit)
+        || payload.limit < 0 || payload.limit > 0xffffffff;
+}
+/**
+ * @param {Stored} record
+ * @returns {boolean}
+ */
+function heldForSchema(record) {
+    const outcome = record.retained?.outcome;
+    return outcome?.tag === 'LocalRefusal' && outcome.value === 'SavedRefusalSchema';
+}
+/**
  * @param {NonNullable<Stored['retained']>} retained
  * @returns {FateOutcome}
  */
@@ -1059,7 +1078,12 @@ export class Queues {
             records.sort((a, b) => a.order < b.order ? -1 : 1);
             for (let record of records) {
                 const key = queueKey(token, record.order);
-                if (record.caller === null && caller !== null)
+                if (incompatibleQuota(record.retained?.outcome) || incompatibleQuota(record.delivery?.outcome)) {
+                    // Keep the original in storage until the application acknowledges the intent.
+                    record = { ...record, delivery: undefined, retained: { outcome: refusal('SavedRefusalSchema') } };
+                    fates.push(fateOf(record));
+                }
+                else if (record.caller === null && caller !== null)
                     record = edits[key] = { ...record, caller };
                 const binding = this.host.bindingFor(record.want);
                 /**
@@ -1656,7 +1680,7 @@ export class Queues {
          */
         const updated = [];
         for (const item of this.allIntents())
-            if (item.record.caller === null) {
+            if (item.record.caller === null && !heldForSchema(item.record)) {
                 const record = edits[item.key] = { ...item.record, caller };
                 updated.push([item, record]);
             }
@@ -1683,6 +1707,8 @@ export class Queues {
          */
         const updated = [];
         for (const item of this.allIntents()) {
+            if (heldForSchema(item.record))
+                continue;
             if (item.record.retained || this.waiting(item) || !item.durable) {
                 const record = edits[item.key] = { ...item.record, caller };
                 updated.push([item, record]);

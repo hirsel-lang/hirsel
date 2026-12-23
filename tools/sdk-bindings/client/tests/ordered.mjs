@@ -149,6 +149,32 @@ async function openOrdered(t, wants, credit, settings, clock, storage = new sdk.
   return {client, storage, calls, windows, emit};
 }
 
+test('a saved scalar quota stays intact until acknowledged while another intent sends', async t => {
+  const storage = new sdk.MemoryStorage(), state = sdk.fresh(1n);
+  const old = {queue: 5n, key: 'payments', order: 0n, intent: 7n, caller: null, want, args: bytes(13), at: Date.now(),
+    retained: {outcome: {tag: 'Refused', value: {tag: 'RoomMembershipQuota', value: 8}}, deliveryVersion: 4n}};
+  const key = sdk.queueKey(5n, 0n);
+  state.queue[key] = structuredClone(old);
+  state.queue[sdk.queueKey(5n, 1n)] = {...old, order: 1n, intent: 9n, args: bytes(31), retained: undefined};
+  await storage.write(sdk.decodeState(sdk.encodeState(state)));
+  const first = await openOrdered(t, [want], 8, undefined, undefined, storage);
+  const reason = {tag: 'Retained', value: {tag: 'LocalRefusal', value: 'SavedRefusalSchema'}};
+  await t.waitFor(() => assert.deepEqual(first.calls.map(c => c.arg[0]), [31]));
+  assert.deepEqual(first.client.pending()[0].phase, reason);
+  const {handle, epoch, position, send_id} = first.calls[0];
+  const reply = {handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: bytes(42)}}};
+  first.emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [reply], none, none]});
+  await t.waitFor(() => assert.deepEqual(first.client.pending().map(row => row.phase), [reason]));
+  assert.deepEqual((await storage.read()).queue[key], old);
+  await first.client.close();
+  const second = await openOrdered(t, [want], 8, undefined, undefined, storage);
+  assert.deepEqual(second.client.pending().map(row => row.phase), [reason]);
+  assert.deepEqual((await storage.read()).queue[key], old);
+  await second.client.acknowledge(7n);
+  assert.equal((await storage.read()).queue[key], undefined);
+  assert.deepEqual(second.calls, []);
+});
+
 test('stored count and bytes refill on success but stay charged for a retained error until acknowledgement', async t => {
   const {client, storage, calls, emit} = await openOrdered(t, [want], 8,
     {'client.queue.intents_max': 2, 'client.queue.bytes_max': 3});
