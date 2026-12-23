@@ -1,0 +1,375 @@
+type Sample: codec {
+    op: String,
+    client: u64,
+    durable: List[Hash],
+    held: List[Hash],
+    want: List[Hash],
+    pins: List[Hash],
+    charges: List[(u64, u64)],
+    received: Option[(Hash, u64, u64)],
+}
+
+type Lab {
+    dir: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    run: HostExec,
+    admissions: Admissions,
+    packages: Packages,
+    ready: Map[u64, Ready],
+    uploads: Transfers,
+    log: List[Sample],
+}
+
+type Item = hcompiler.release.Object
+
+fn durable_keys(d: Dir) -> List[Hash] waits {
+    let mut keys: List[Hash] = []
+    for path in ["bodies", "annexes", "groups", "archives", "values", "recipes"] {
+        if let Error(NotFound) = host.stat(d, path) {
+            continue
+        }
+        let mut files: List[std.dir.Entry] = []
+        result.unwrap(std.dir.list(d, mut files, Some(clone(path))))
+        for item in files {
+            list.push(mut keys, result.unwrap(std.digest.from_hex(item.name)))
+        }
+    }
+    take keys
+}
+
+fn snapshot(
+    op: String,
+    id: Attempt,
+    pins: Reservations,
+    uploads: Transfers,
+    durable: List[Hash],
+) -> Sample {
+    let mut keys: List[Hash] = []
+    let mut held: List[Hash] = []
+    let mut charges: List[(u64, u64)] = []
+    for (a, row) in pins {
+        for ((_, h), _) in row {
+            if a == id {
+                list.push(mut held, h)
+            }
+            if !list.contains(keys, h) {
+                list.push(mut keys, h)
+            }
+        }
+    }
+    for (_, t) in uploads.rows {
+        list.push(mut charges, (t.id.attempt.lo, t.reserved))
+    }
+    Sample(
+        op: clone(op),
+        client: id.lo,
+        durable: clone(durable),
+        held: take held,
+        want: [],
+        pins: take keys,
+        charges: take charges,
+        received: None,
+    )
+}
+
+fn issue(mut l: Lab, take request: platform.launcher.Request) -> List[Event] waits {
+    let mut log: List[Sample] = []
+    let durable = durable_keys(l.dir)
+    let ctx = Context(
+        root: l.dir,
+        clock: l.clock,
+        tasks: l.tasks,
+        run: l.run,
+        cli: "",
+        cache: "",
+        toolchain: [0; 32],
+        packed_compiler: [0; 32],
+        observe: scoped fn(
+            point: AdmissionPoint,
+            id: Attempt,
+            pins: Reservations,
+            active: Transfers,
+            keys: List[ObjectKey],
+        ) {
+            let op = match point {
+                Reserved => "Reserve",
+                MissingSet => "Lack",
+                CheckedClosure => "Admit"
+            }
+            let mut s = snapshot(op, id, active.pins, active, durable)
+            if let Some(row) = map.get(pins, id) {
+                for ((_, hash), _) in row {
+                    if !list.contains(s.pins, hash) {
+                        list.push(mut s.pins, hash)
+                    }
+                    if !list.contains(s.held, hash) {
+                        list.push(mut s.held, hash)
+                    }
+                }
+            }
+            for k in keys {
+                list.push(mut s.want, k.digest)
+            }
+            list.push(mut log, take s)
+        },
+    )
+    let events = result
+        .unwrap(dispatch(
+        ctx,
+        mut l.admissions,
+        mut l.packages,
+        mut l.ready,
+        mut l.uploads,
+        take request,
+    ))
+    for take sample in log {
+        list.push(mut l.log, take sample)
+    }
+    take events
+}
+
+fn observe(l: Lab, op: String, id: Attempt) -> Sample waits {
+    snapshot(op, id, l.uploads.pins, l.uploads, durable_keys(l.dir))
+}
+
+fn open_attempt(mut l: Lab, id: Attempt, recipe: Item) waits {
+    let group = platform.launcher.Group(name: "demo", incarnation: 1)
+    let approval = platform.launcher.Approvals(
+        recording: false,
+        foreign: [],
+        exec: [],
+        old: None,
+        packages: [],
+        publish: None,
+        room: None,
+    )
+    let input = platform.launcher.Attested(raw_hash(recipe.digest), clone(recipe.data))
+    let until = host.wall_ms(l.clock) + 60000
+    let events = issue(mut l, Admit(take group, id, take input, take approval, until))
+    let Need(a, keys, true) = view events[0] else {
+        fail("missing Need")
+    }
+    assert(a == id && list.len(events) == 1)
+    let mut sample = observe(l, "Answer", id)
+    for k in keys {
+        let AnnexKey(h) = view k else {
+            fail("unexpected key")
+        }
+        list.push(mut sample.want, result.unwrap(hash_of(h)))
+    }
+    list.push(mut l.log, take sample)
+}
+
+fn chunk(mut l: Lab, id: Attempt, annex: Item, start: u64, end: u64) waits {
+    let mut part: Bytes = []
+    if start == 0 {
+        list.push(mut part, 3)
+        list.append(mut part, raw_hash(annex.digest))
+        list.put_word_le(mut part, list.len(annex.data))
+    }
+    list.append(mut part, list.slice(annex.data, start, end))
+    assert(list.is_empty(issue(mut l, AdmitData(id, take part))))
+    let w = option.unwrap(map.get(l.admissions.workers, id))
+    let t = option.unwrap(map.get(l.uploads.rows, w.serial))
+    let file = "\(t.scratch)/1-\(std.digest.to_hex(annex.digest))"
+    let bytes_at_rest = result.unwrap(get(l.dir, file, end))
+    assert(bytes_at_rest == list.slice(annex.data, 0, end))
+    let mut sample = observe(l, "Receive", id)
+    sample.received = Some((annex.digest, list.len(bytes_at_rest) - start, list.len(bytes_at_rest)))
+    list.push(mut l.log, take sample)
+}
+
+fn released(l: Lab) waits {
+    assert(map.len(l.uploads.pins) == 0 && map.len(l.uploads.rows) == 0)
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(l.dir, mut entries, None))
+    for entry in entries {
+        assert(!string.starts_with(entry.name, ".work-"))
+    }
+}
+
+fn names(items: List[Item], hashes: List[Hash]) -> String {
+    let mut keys: List[String] = []
+    for h in hashes {
+        let name = if h == items[0].digest {
+            "shared"
+        } else if h == items[1].digest {
+            "left"
+        } else if h == items[2].digest {
+            "right"
+        } else {
+            fail("unmodelled key")
+        }
+        list.push(mut keys, "\"\(name)\"")
+    }
+    let mut joined = ""
+    string.join(mut joined, keys, ",")
+    "[\(joined)]"
+}
+
+fn project(items: List[Item], log: List[Sample]) -> String {
+    let mut out = "{\"source\":\"implementation\",\"events\":\(list.len(log)),\"sizes\":{\"shared\":1,\"left\":2,\"right\":3},\"durable\":[\"shared\"],\"closures\":[[\"shared\",\"left\"],[\"shared\",\"right\"]],\"objects\":["
+    for i in 0u64 .. list.len(items) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let obj = view items[i]
+        string.push(
+            mut out, "{\"hash\":\"\(std.digest.to_hex(obj.digest))\",\"kind\":\(obj.kind),\"bytes\":\(list.len(obj.data))}",
+        )
+    }
+    string.push(mut out, "]}\n")
+    let mut offsets: Inline[u64, 3] = [0; 3]
+    let mut parts: Inline[u64, 3] = [0; 3]
+    for i in 0u64 .. list.len(log) {
+        let s = view log[i]
+        let client = s.client
+        assert(client == 1 || client == 2)
+        let mut used = 0u64
+        let mut charged = 0u64
+        for (c, amount) in s.charges {
+            assert((c == 1 || c == 2) && amount == list.len(items[c].data))
+            used += c + 1
+            charged += amount
+        }
+        string.push(mut out, "{\"index\":\(i),\"op\":\"\(s.op)\"")
+        if s.op != "Crash" && s.op != "Restart" {
+            string.push(mut out, ",\"client\":\(client)")
+        }
+        match s.op {
+            "Reserve" => string.push(mut out, ",\"held\":\(names(items, s.held))"),
+            "Lack" | "Answer" => string.push(mut out, ",\"want\":\(names(items, s.want))"),
+            "Receive" => {
+                let Some((hash, n, total)) = s.received else {
+                    fail("missing payload")
+                }
+                assert(n > 0 && hash == items[client].digest)
+                offsets[client] += n
+                assert(offsets[client] == total)
+                parts[client] += 1
+                let full = list.len(items[client].data)
+                assert(total <= full && parts[client] <= client + 1)
+                assert((total == full) == (parts[client] == client + 1))
+                let key = if client == 1 {
+                    "left"
+                } else {
+                    "right"
+                }
+                string.push(
+                    mut out, ",\"key\":\"\(key)\",\"bytes\":1,\"actualBytes\":\(n),\"offset\":\(total)",
+                )
+            },
+            "Admit" => assert(parts[client] == client + 1),
+            "Retry" => {
+                parts[client] = 0;
+                offsets[client] = 0
+            },
+            "Crash" | "Restart" | "Disconnect" | "Refuse" => (),
+            _ => fail("unmodelled admission event"),
+        }
+        string.push(
+            mut out, ",\"actualUsed\":\(charged),\"state\":{\"durable\":\(names(items, s.durable)),\"pins\":\(names(items, s.pins)),\"published\":[],\"used\":\(used)}}\n",
+        )
+    }
+    take out
+}
+
+fn trace(mut l: Lab, mode: String, input: Stdin, output: Stdout) waits {
+    let left = fixture(false)
+    let right = fixture(true)
+    assert(left[0].digest == right[0].digest && left[1].digest != right[1].digest)
+    let items: List[Item] = [clone(left[0]), clone(left[1]), clone(right[1])]
+    let id = platform.launcher.Attempt(hi: 1, lo: 1)
+    let other = platform.launcher.Attempt(hi: 1, lo: 2)
+    if mode == "restart" {
+        l.log = result.unwrap(read(result.unwrap(get(l.dir, "before", 65536))))
+        let mut state = clone(l.log[list.len(l.log) - 1])
+        assert(state.op == "Receive")
+        state.op = "Crash"
+        state.received = None
+        list.push(mut l.log, take state)
+        recover_and_check(mut l)
+        let after = observe(l, "Restart", id)
+        list.push(mut l.log, take after)
+    } else {
+        recover_and_check(mut l)
+        result.unwrap(put(l.dir, object_path(0, left[0].digest), left[0].data))
+        open_attempt(mut l, id, left[2])
+        if mode == "refused" {
+            open_attempt(mut l, other, right[2])
+        }
+        chunk(mut l, id, left[1], 0, 1)
+        if mode == "crash" {
+            result.unwrap(std.file.replace(l.dir, "before", result.unwrap(frame(l.log))))
+            result.unwrap(stdout.write(output, "staged\n"))
+            let mut stop: Bytes = list.with_capacity(1)
+            let _ = stdin.read(input, mut stop, Never)
+            fail("expected process exit")
+        } else if mode == "refused" {
+            let events = issue(mut l, AdmitEnd(id))
+            let AdmissionFailed(a, Invalid("Malformed(truncated object)")) = view events[0] else {
+                fail("expected truncation")
+            }
+            assert(a == id)
+            let refusal = observe(l, "Refuse", a)
+            list.push(mut l.log, take refusal)
+            assert(list.is_empty(issue(mut l, Release(other))))
+            let aborted = observe(l, "Disconnect", other)
+            list.push(mut l.log, take aborted)
+        } else {
+            assert(mode == "aborted")
+            result.unwrap(disconnect(l.dir, mut l.uploads))
+            let aborted = observe(l, "Disconnect", id)
+            list.push(mut l.log, take aborted)
+            l.admissions = admissions(limits())
+        }
+        released(l)
+    }
+    assert(
+        result.unwrap(get(l.dir, object_path(0, left[0].digest), list.len(left[0].data)))
+            == left[0].data,
+    )
+    let retry = observe(l, "Retry", id)
+    list.push(mut l.log, take retry)
+    open_attempt(mut l, id, left[2])
+    chunk(mut l, id, left[1], 0, 1)
+    chunk(mut l, id, left[1], 1, list.len(left[1].data))
+    assert(list.is_empty(issue(mut l, AdmitData(id, b"\x00"))))
+    let reply = issue(mut l, AdmitEnd(id))
+    let Admitted(a, h, _, _) = view reply[0] else {
+        fail("retry did not admit")
+    }
+    assert(a == id && h == raw_hash(left[2].digest))
+    released(l)
+    result.unwrap(stdout.write(output, project(items, l.log)))
+}
+
+fn recover_and_check(mut l: Lab) waits {
+    result.unwrap(recover_uploads(l.dir))
+    released(l)
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    run: HostExec,
+    input: Stdin,
+    output: Stdout,
+) -> Result[(), Exit] waits {
+    let mut l = Lab(
+        dir: root,
+        clock,
+        tasks,
+        run,
+        admissions: admissions(limits()),
+        packages: packages(),
+        ready: map.new(),
+        uploads: Transfers(rows: map.new(), pins: map.new()),
+        log: [],
+    )
+    trace(mut l, option.unwrap(args.get(argv, 0)), input, output)
+    Ok(())
+}

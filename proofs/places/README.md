@@ -288,9 +288,29 @@ object is collectible. The [altered publication](traces/recipe-model-publish.ndj
 publishes before the last sync at index 16. TLC must stop at depths 12 and 17
 respectively, counting the initial state.
 
-Implementation replay is still missing for host admission and collection and
-for Store publication, lost acknowledgement, retry, reopen, reclaim and restore.
-The synthetic traces exercise only the checker. They give no handler coverage.
+The [refusal](traces/recipe-upload-refused.ndjson),
+[disconnect](traces/recipe-upload-aborted.ndjson) and
+[restart](traces/recipe-upload-restart.ndjson) traces come from the assembly
+worker's admission dispatcher. Two recipes share a body and have different
+annexes. The refusal run opens both attempts. The restart run kills the
+worker after the first payload byte reaches staging. Each retry must return
+`Admitted` before the test writes its trace. Replay ends at `Admit`, before
+installation or deployment.
+
+Regenerate them from the repository root with a matching native kit.
+
+```sh
+make -sf runtime/hirsel-serving-linux/tests/Makefile upload-traces HIRSEL="$HIRSEL" TRACES=proofs/places/traces
+proofs_check places --module TracePlacesRecipe
+```
+
+The [recorder](../../runtime/hirsel-serving-linux/tests/assembly/record.hirsel)
+projects the three typed objects to `shared`, `left` and `right` in that order.
+Their hashes, kinds and real lengths are in the header. Each staged chunk
+becomes one model byte. The recorder checks that cumulative bytes reach the
+listed length exactly on the last model byte. It preserves event order, real
+chunk sizes, offsets and staging charges. Replay checks reservation and cleanup
+ordering. The worker tests check byte limits.
 
 ## Limits
 

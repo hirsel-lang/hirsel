@@ -283,7 +283,7 @@ upload:
 	mv "$$ws/program" "$(OUT)/worker"
 	mkdir "$$ws/program"
 	cp $(HERE)/assembly/upload.hdata.in "$$ws/program/hirsel.hdata"
-	cp $(HERE)/assembly/upload.hirsel "$$ws/program/"
+	cp $(HERE)/assembly/{upload,fixture}.hirsel "$$ws/program/"
 	"$(HIRSEL)" lock "$$ws" --offline
 	"$(HIRSEL)" build "$$ws/program" --frozen -o "$(OUT)/probe"
 	cd "$(OUT)"
@@ -313,4 +313,31 @@ upload:
 	        test -z "$$(find store -name '.work-*' -print -quit)"
 	        if [[ $$mode == disconnect ]]; then test -z "$$(ls -A store)"; fi
 	    fi
+	done
+
+.PHONY: upload-traces
+upload-traces:
+	@test -n "$(OUT)" -a -n "$(TRACES)"
+	trap 'rm -rf -- "$(OUT)"' EXIT
+	$(MAKE) -sf tools/pack-host/Makefile assembly-sources OUT="$(OUT)"
+	cat $(HERE)/assembly/{fixture,record}.hirsel > "$(OUT)/assembly/program/entry.hirsel"
+	"$(HIRSEL)" build "$(OUT)/assembly/program" --frozen --grant Exec=host -o "$(OUT)/capture"
+	mkdir -p "$(TRACES)"
+	dest=$$(realpath "$(TRACES)")
+	cd "$(OUT)"
+	for mode in refused aborted restart; do
+	    mkdir "$$mode"
+	    if [[ $$mode == restart ]]; then
+	        coproc RECORDER { cd restart; exec ../capture crash; }
+	        pid=$$RECORDER_PID
+	        read -r -u "$${RECORDER[0]}" point
+	        test "$$point" = staged
+	        test "$$(ps -o comm= -p "$$pid")" = capture
+	        kill -KILL "$$pid"
+	        rc=0
+	        wait "$$pid" || rc=$$?
+	        test "$$rc" = 137
+	        test -n "$$(find restart -type f -path 'restart/.work-*/*' -size 1c -print -quit)"
+	    fi
+	    (cd "$$mode"; exec ../capture "$$mode") > "$$dest/recipe-upload-$$mode.ndjson"
 	done
