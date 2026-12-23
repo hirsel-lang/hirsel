@@ -2571,9 +2571,10 @@ starts it again with the same argv: at once the first time, then with a doubling
 through [`host.restart.max`](../launch-settings.md#host-restart-max).
 A run lasting [`host.restart.healthy_reset`](../launch-settings.md#host-restart-healthy-reset) resets the delay. Groups, listeners, retained
 cutover replies and cgroups stay live across the restart, and the new host's `Hello`
-reconciles them. If the new host cannot read a group's records, that group's running child
-keeps serving with the permission it already had, even if that was revoked just before the
-restart. The host retries the read and stops a revoked child once it succeeds. A host that
+reconciles them. If the new host cannot read whether a running Place may still serve, it
+retries the read once. If that fails too, it suspends that Place alone and leaves its Store as
+it is. Once the permission can be read, the host starts the Place again, or leaves it stopped
+if the permission was revoked. A host that
 ends 64 (usage) or 74 (catalog or installation) is not started again: the launcher ends
 with that status.
 
