@@ -14,9 +14,6 @@ on the shell side of the pipe to pin the release. To move to a newer release, ru
 `hirsel upgrade`. Run `hirsel toolchain self-update` when the upgrade names it,
 and `hirsel toolchain rollback` to select the previous release again.
 
-Some error messages suggest installing with `curl -fsSL https://hirsel.ai/install.sh | sh`.
-That hosted script still installs an older release. Use the install selector instead.
-
 The standalone installer exposes `~/.hirsel/bin/hirsel` by default. Set
 `HIRSEL_INSTALL_DIR` on the shell side of the pipe to install at a specific
 prefix. Use your package manager for an installation that it owns. The shipped

@@ -1378,7 +1378,7 @@ hold verified entries):
 | add, pinned elsewhere | `hirsel: <name>: no eligible registry release`, then `<id> <version> sha256:<Q> is blocked because <binder> -> <id> pins sha256:<P> exactly` and `to move every binding of <id>, run: hirsel update <name>@<version>` |
 | add, alias taken | `hirsel: <manifest>: dependencies.<alias> already binds <id>; pass --as to choose another alias` |
 | add, root absent | `hirsel: sha256:<P> is not in the package store` |
-| add, toolchain | ``hirsel: no toolchain supplier for <id> in <search>. Install the Hirsel toolchain with `<installer>`.`` The command is the [standalone installation command](../building.md#the-installation). The search names the installed prefix or searched prefixes and includes `toolchain_sha256` when a verified installation receipt is available. |
+| add, toolchain | ``hirsel: no toolchain supplier for <id> in <place>. It supplies <ids>. Run `hirsel upgrade` to get a newer toolchain.`` The second sentence lists the other majors of the same package that this toolchain supplies and is absent when there are none. |
 | add, local | `hirsel: <id> has a local name; only a workspace member can have one` |
 | add, not a member | `hirsel: <dir> is not a member of this workspace`, then the SOURCE forms (§11) |
 | add, bad source | `hirsel: <SOURCE> is not a SOURCE form`, then the SOURCE forms (§11), for a `SCHEME://` other than `https://` and `git+https://`; a malformed `sha256:` root or registry version names the part instead |
