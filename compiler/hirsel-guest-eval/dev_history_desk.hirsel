@@ -435,17 +435,128 @@ fn next_row(
     Ok(Some((k, v)))
 }
 
-fn lookup_key(blocks: List[Bytes], target: Bytes) -> Result[Option[Bytes], Refusal] {
+// Answers a Get of one key, which needs no index.
+fn get_row(blocks: List[Bytes], key: Bytes) -> Result[Reply, Refusal] {
     for payload in blocks {
         let mut at = 0u64
         loop forever {
-            let Some((k, v)) = next_row(payload, mut at)? else { break }
-            if bytes_eq(k, target) {
-                return Ok(Some(clone(v)))
+            let Some((k, v)) = next_row(payload, mut at)? else {
+                break
+            }
+            if bytes_eq(k, key) {
+                if saturating_add(list.len(k), list.len(v)) > READ_BYTES_MAX {
+                    return Error(Limits)
+                }
+                return Ok(Got([Some(clone(v))]))
             }
         }
     }
-    Ok(None)
+    Ok(Got([None]))
+}
+
+// Answers a Get in one pass over the rows, whatever the number of keys. `wanted` holds one
+// request position per distinct key, ascending by key, and `slots` maps each request to it.
+// The first row of a key wins. Damage refuses the first request, in order, that no earlier
+// row answered; an earlier byte limit still wins over it.
+fn get_rows(blocks: List[Bytes], keys: List[Bytes]) -> Result[Reply, Refusal] {
+    let n = list.len(keys)
+    if n == 1u64 {
+        return get_row(blocks, keys[0])
+    }
+    let mut sorted: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut sorted, i)
+    }
+    list.sort(
+        mut sorted,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(keys[a], keys[b])
+        },
+    )
+    let mut slots: List[u64] = list.new()
+    list.fill(mut slots, n, 0u64)
+    let mut wanted: List[u64] = list.with_capacity(n)
+    for i in sorted {
+        let m = list.len(wanted)
+        if m == 0u64 || !bytes_eq(keys[wanted[m - 1u64]], keys[i]) {
+            list.push(mut wanted, i)
+        }
+        slots[i] = list.len(wanted) - 1u64
+    }
+    let mut found: List[Option[(u64, u64)]] = list.new()
+    list.fill(mut found, list.len(wanted), None)
+    let damaged = find_rows(blocks, keys, wanted, mut found)
+    let mut read = 0u64
+    let mut out: List[Option[Bytes]] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let Some((block, start)) = found[slots[i]] else {
+            if damaged {
+                return Error(Store("Corrupt"))
+            }
+            list.push(mut out, None)
+            continue
+        }
+        let mut at = start
+        let Some((k, v)) = next_row(blocks[block], mut at)? else {
+            fail("found row is gone")
+        }
+        read = saturating_add(read, list.len(k) + list.len(v))
+        if read > READ_BYTES_MAX {
+            return Error(Limits)
+        }
+        list.push(mut out, Some(clone(v)))
+    }
+    Ok(Got(take out))
+}
+
+// Records the block and offset of the first row of each wanted key, stopping once all are
+// found. Returns whether it met a damaged row first.
+fn find_rows(
+    blocks: List[Bytes],
+    keys: List[Bytes],
+    wanted: List[u64],
+    mut found: List[Option[(u64, u64)]],
+) -> bool {
+    let n = list.len(wanted)
+    let mut left = n
+    // The last row sorted between wanted[gap - 1] and wanted[gap]. Rows normally ascend, so
+    // the next one usually does too; any other order only costs a search.
+    let mut gap = 0u64
+    for b in 0u64 .. list.len(blocks) {
+        let payload = blocks[b]
+        let mut at = 0u64
+        while left > 0u64 {
+            let start = at
+            let Ok(row) = next_row(payload, mut at) else {
+                return true
+            }
+            let Some((k, _)) = row else {
+                break
+            }
+            if (gap == n || bytes_cmp(k, keys[wanted[gap]]) < 0i32)
+                && (gap == 0u64 || bytes_cmp(k, keys[wanted[gap - 1u64]]) > 0i32) {
+                continue
+            }
+            match list.binary_search_by(
+                wanted,
+                fn(i: u64) -> Order {
+                    order.compare(keys[i], k)
+                },
+            ) {
+                Ok(slot) => {
+                    if found[slot] == None {
+                        found[slot] = Some((b, start))
+                        left -= 1u64
+                    }
+                    gap = slot + 1u64
+                },
+                Error(slot) => {
+                    gap = slot
+                },
+            }
+        }
+    }
+    false
 }
 
 // Answers `req` from collections it only borrows, each a name, an encoded Collection and row
@@ -478,19 +589,7 @@ fn answer_read(
             let Some(ci) = find_collection(collections, name) else {
                 return Error(Unknown(take name))
             }
-            let mut read = 0u64
-            let mut out: List[Option[Bytes]] = list.with_capacity(list.len(keys))
-            for key in keys {
-                let got = lookup_key(collections[ci].2, key)?
-                if let Some(val) = got {
-                    read = saturating_add(read, list.len(key) + list.len(val))
-                }
-                if read > READ_BYTES_MAX {
-                    return Error(Limits)
-                }
-                list.push(mut out, take got)
-            }
-            Ok(Got(take out))
+            get_rows(collections[ci].2, keys)
         },
         Page(source: take name, lo: take lo, hi: take hi, limits: take limits, resume: take resume) => {
             let Some(ci) = find_collection(collections, name) else {
