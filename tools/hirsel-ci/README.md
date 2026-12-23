@@ -77,7 +77,7 @@ path is refused and never opened. Without the setting, the build has no Git gran
 beyond the checkout and refuses a linked worktree.
 
 `graph`, `affected` and the other commands read the worktree's own index and staged links.
-The `doc-refs` gate still needs an ordinary clone for its release tags.
+The `doc-refs` gate reads release tags from the approved directory.
 
 Linux ARM64 can run under QEMU user emulation with support for the native
 process syscalls. Cross-link inspection alone does not exercise Darwin.
