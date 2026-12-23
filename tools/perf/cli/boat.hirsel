@@ -1,5 +1,7 @@
 type Guest: send {
     id: String,
+    /// The guest's reservation in the ledger.
+    run: String,
     token: String,
     label: String,
 }
@@ -41,10 +43,17 @@ fn verify_deletion(
     if inventory(env, guest.label)? != None {
         return Error(Producer("guest \(guest.id) still present after delete"))
     }
+    let mut records: List[List[String]] = [released(env, guest.run)]
     if !string.is_empty(guest.token) {
-        let _ = commit(env, [["boat.deleted", clone(guest.token)]])?
+        list.push(mut records, ["boat.deleted", clone(guest.token)])
     }
+    let _ = commit(env, records)?
     Ok(take op)
+}
+
+/// Gives back what the reservation `run` has not used.
+fn released(env: Env, run: String) -> List[String] waits {
+    ["boat.release", clone(run), "\(core.host.wall_ms(env.c) / 1000)"]
 }
 
 fn remove_guest(env: Env, guest: Guest) -> Result[(), Fail] waits {
@@ -103,7 +112,7 @@ fn guest_exec(env: Env, vm: String, command: String, seconds: u64) -> Result[Str
 }
 
 /// How long the guest of one measurement window may live.
-const WINDOW_TTL_S: u64 = 900u64
+const WINDOW_TTL_S: u64 = ledger.fold.PERF_WINDOW_S
 
 /// How long one row may run in its guest.
 const GUEST_ROW_S: u64 = 300u64
@@ -180,6 +189,33 @@ fn guest_rows(
     Ok(out)
 }
 
+/// Reserves a start and the guest's whole TTL in one ledger commit.
+fn reserve(
+    env: Env,
+    run: String,
+    token: String,
+    lane: String,
+    class: String,
+    machine: String,
+    ttl: u64,
+) -> Result[(), Fail] waits {
+    let Some(rate) = control.boat.rate(machine) else {
+        return Error(Invalid("unknown Boat machine type \(machine)"))
+    }
+    let now = core.host.wall_ms(env.c) / 1000
+    let limits = exec(env, BOAT, control.boat.limits_args(), "", 15)?
+    let need = int.saturating_add(int.saturating_mul(rate, ttl), 1) / 2
+    let (lim, left) = control.boat.included_limits(limits, need) ?=> |why| Unavailable(clone(why))
+    let _ = commit(
+        env,
+        [
+            control.boat.reserve_record(run, class, now, ttl, rate, left),
+            control.boat.admit_record(token, class, lane, now, ttl, lim),
+        ],
+    )?
+    Ok(())
+}
+
 fn allocate(
     env: Env,
     lane: String,
@@ -195,16 +231,7 @@ fn allocate(
     } else {
         string.new()
     }
-    let limits = exec(env, BOAT, control.boat.limits_args(), "", 15)?
-    let seconds = if machine == "large" {
-        int.saturating_mul(2u64, ttl)
-    } else {
-        ttl
-    }
-    let lim = control.boat.included_limits(limits, seconds) ?=> |why| Unavailable(clone(why))
-    let now = core.host.wall_ms(env.c) / 1000
-    let admit = control.boat.admit_record(token, class, lane, now, ttl, lim)
-    let _ = commit(env, [take admit])?
+    reserve(env, run, token, lane, class, machine, ttl)?
     let argv = control.boat.new_args(machine, lane, "\(ttl)", label, private)
     let creation = exec(env, BOAT, argv, "", 60)
     let created = match creation {
@@ -215,10 +242,15 @@ fn allocate(
         Error(e) => Error(clone(e)),
     }
     let guest = match created {
-        Ok(id) => Guest(id: clone(id), token: clone(token), label: clone(label)),
+        Ok(id) => Guest(id: clone(id), run: clone(run), token: clone(token), label: clone(label)),
         Error(e) => {
             if let Some(take id) = inventory(env, label)? {
-                remove_guest(env, Guest(id: take id, token: clone(token), label: clone(label)))?
+                remove_guest(
+                    env,
+                    Guest(id: take id, run: clone(run), token: clone(token), label: clone(label)),
+                )?
+            } else if control.boat.nothing_started(fail_text(e)) {
+                let _ = commit(env, [released(env, run)])?
             }
             return Error(clone(e))
         },

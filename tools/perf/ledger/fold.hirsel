@@ -19,6 +19,9 @@ pub const PERF_ACTIVE: u64 = 4u64
 
 pub const PERF_CREATE_GRACE: u64 = 300u64
 
+/// How long the guest of one nightly measurement window may live.
+pub const PERF_WINDOW_S: u64 = 900u64
+
 pub const DAY_S: u64 = 86400u64
 
 pub const HOUR_S: u64 = 3600u64
@@ -286,14 +289,27 @@ pub type Start: key {
     lane: String
 }
 
-/// The six Boat tables shared by every class that starts a sandbox.
+/// Included time promised to one guest until its deletion is confirmed or its TTL ends.
+/// `rate` is in half seconds of a default machine per second.
+pub type Hold: key {
+    id: String,
+    class: String,
+    at: u64,
+    expires: u64,
+    rate: u64
+}
+
+/// The Boat tables shared by every class that starts a sandbox. `released` is the time of the
+/// latest release: a balance read no later than that may miss what the guest used.
 pub type Boat {
     days: Map[String, Option[u64]],
     attempts: List[u64],
     vopr_nights: List[String],
     night_starts: Map[String, u64],
     perf: Map[String, Perf],
-    starts: List[Start]
+    starts: List[Start],
+    holds: Map[String, Hold],
+    released: u64
 }
 
 pub type State {
@@ -375,6 +391,8 @@ pub fn empty() -> State {
             night_starts: map.new(),
             perf: map.new(),
             starts: list.new(),
+            holds: map.new(),
+            released: 0,
         ),
     )
 }
@@ -1708,7 +1726,71 @@ pub fn pruned(b: Boat, now: u64) -> Boat {
         }
     }
     out.perf = perf
+    let mut holds: Map[String, Hold] = map.new()
+    for (k, h) in b.holds {
+        if h.expires > from {
+            map.insert(mut holds, clone(k), clone(h))
+        }
+    }
+    out.holds = holds
     take out
+}
+
+/// Half seconds the held guests may still use after `at`. Boat's balance already counts what a
+/// running guest has used.
+pub fn promised(b: Boat, at: u64) -> u64 {
+    let mut owed = 0u64
+    for (_, h) in b.holds {
+        owed = int.saturating_add(
+            owed,
+            int.saturating_mul(int.saturating_sub(h.expires, at), h.rate),
+        )
+    }
+    owed
+}
+
+/// Half seconds kept for the nightly windows that may still start in this rolling day.
+pub fn nightly(b: Boat, at: u64) -> u64 {
+    let from = since(at, DAY_S)
+    let mut spent = 0u64
+    for (_, x) in b.perf {
+        if x.at > from {
+            spent += 1u64
+        }
+    }
+    int.saturating_sub(PERF_DAY_STARTS, spent) * PERF_WINDOW_S * 2u64
+}
+
+/// Whether a balance of `seconds`, read at `h.at`, covers `h` beside every other promise.
+pub fn covers(b: Boat, h: Hold, seconds: u64) -> Result[(), BoatRefusal] {
+    if h.at <= b.released {
+        return Error(Unavailable("the Boat balance was read before another guest was released"))
+    }
+    let reserve = if h.class == "perf" {
+        0u64
+    } else {
+        nightly(b, h.at)
+    }
+    let own = int.saturating_mul(int.saturating_sub(h.expires, h.at), h.rate)
+    let need = int.saturating_add(int.saturating_add(promised(b, h.at), reserve), own)
+    if int.saturating_mul(seconds, 2u64) < need {
+        return Error(Unavailable("included Boat time is reserved or used up"))
+    }
+    Ok(())
+}
+
+fn held(mut r: Rd) -> Result[Hold, FoldError] {
+    let h = Hold(
+        id: word(mut r)?,
+        class: word(mut r)?,
+        at: num(mut r)?,
+        expires: num(mut r)?,
+        rate: num(mut r)?,
+    )
+    if h.expires <= h.at || h.rate == 0u64 {
+        return Error(Malformed(clone(r.kind)))
+    }
+    Ok(take h)
 }
 
 fn remaining(
@@ -1894,6 +1976,39 @@ fn on_boat(mut b: Boat, mut r: Rd) -> Result[(), FoldError] {
         }
         list.push(mut next.starts, Start(at: now, class: class, lane: lane))
         b = take next
+        return Ok(())
+    }
+    if kind == "boat.reserve" || kind == "boat.hold" {
+        let h = held(mut r)?
+        let balance = if kind == "boat.reserve" {
+            Some(num(mut r)?)
+        } else {
+            None
+        }
+        done(r)?
+        if map.contains(b.holds, h.id) {
+            return Error(Duplicate("Boat reservation \(h.id)"))
+        }
+        if let Some(seconds) = balance {
+            covers(b, h, seconds) ?=> |why| Quota(clone(why))
+        }
+        map.insert(mut b.holds, clone(h.id), take h)
+        return Ok(())
+    }
+    if kind == "boat.release" {
+        let id = word(mut r)?
+        let now = num(mut r)?
+        done(r)?
+        if map.remove(mut b.holds, id) == None {
+            return Error(Missing("Boat reservation \(id)"))
+        }
+        b.released = order.max(b.released, now)
+        return Ok(())
+    }
+    if kind == "boat.released" {
+        let now = num(mut r)?
+        done(r)?
+        b.released = order.max(b.released, now)
         return Ok(())
     }
     if kind == "boat.created" {
