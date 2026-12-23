@@ -473,6 +473,7 @@ A table built by a hop, compaction or seed stores its first incarnation id as fo
 **Evolving rows (SE-R4).** A table whose value type changed in a way SEM-10 cannot resolve keeps its name and its rows through a line of hops. Like `renamed`, each statement is written above the declaration of its table and is keyed by the stored shape, so one release text installs on a fresh store, on a store at any earlier shape the line reads, and again on a store it already rewrote.
 - `evolve(mut d, name, reads, env, hop)` states one hop, a static function from the stored type `O` to the next type `N`, called as `hop(mut lookup, env, old)`; a hop that reads nothing lists `read_list(0, list.new())` ("Reads in a hop or seed", below). Earlier types stay in the source as kept types, `type Old: codec was PATH { ... }`, each naming the paths its rows were stored under.
 - **Which hop runs.** In `Migrate`, when the newest stored schema of `name` is not the declared one, the entry hop is the one whose `O` resolves every stored number of the table (SEM-10, as a reader of each). Each row is decoded at its own number through `O`'s readers and carried through the entry hop, then through the hop whose input schema is the previous hop's output schema, until the declared type. It is written once as `name`'s new incarnation: a new table id, one value schema number, the stored key, and every declared index built over the new rows (I3). Schema bytes hold no `was` paths (SEM-10), so a kept type's bytes are its own and the hop is chosen by resolution, not by byte equality with the stored schema. A store whose newest schema is the declared one, a fresh store and a store no hop reads are left to the declaration (D1).
+- **Giving stored variant arguments names.** Earlier schemas recorded only the types of the arguments. Keep that positional layout under its original paths with `was`, including nested types. Write an explicit `evolve` hop mapping each position to its field. For a single hop adding names to an otherwise unchanged graph, the table must have one value schema that exactly matches the kept input, either at its own paths or at the original paths retained by the output. The check includes removed declarations. A mixed history or an unknown layout refuses the declaration before the rewrite commits. An already converted table needs no rewrite. Ordinary open never assigns names. In a named schema a field reorder reads by name. A positional reader never resolves a named payload, even a single field (SE108).
 - `compact(mut d, name)` states that a table holding more than one stored schema number is rewritten the same way with no hop: every row is read at the declared type and written as one number. With one number or none, it plans nothing.
 - The rewrite is a `Builds` step with cause `evolve` or `compact` and the counts read and written; it shows no `Drops` or `Creates`. A Memory or Directory store builds the new incarnation in the declaration's schema commit (AP13); a hot Tiered store builds it under the build pin (§13.10a). Either is one commit, so a declaration stopped before it commits leaves the table at its stored shape and the next run starts over.
 - **A rewrite breaks provenance.** The new incarnation is a new table, not a new version of the old one. A handle declared before the rewrite reads the states before it, on a pin, a fork, a Snapshot or a restore of an earlier boundary, and is `Stale(old id)` at and after it. The new handle is `Stale(new id)` on every state before it. Nothing maps an old row to the new id, so a reader of the old rows needs a release that declares the old shape. The plan lists each rewrite in `observers` as `ObserverCut(table, before, after, projectors)`, with the old and new ids, and the dry run prints it as `incarnation NAME: table id OLD becomes NEW, a provenance break: …` (law EV-4).
@@ -518,6 +519,7 @@ A table built by a hop, compaction or seed stores its first incarnation id as fo
   | SE105 | `TypeChanged` | the stored type differs from the declared type | keep the stored type and add a field for the new one |
   | SE106 | `KeyChanged` | the stored key schema differs from the declared key | keep the stored key, or state the stored table with `former_table` and seed it under the new key |
   | SE107 | `AmbiguousRename` | a stored field is an earlier name of a field that is also stored | drop the `was NAME` that names the stored field and write `removed NAME: TYPE` for it |
+  | SE108 | `NamingChanged` | only one of the stored and declared variant payloads has field names | declare the former payload as stored and use store.evolve to map each argument explicitly |
   | SE201 | `CollectionNotDeclared` | a stored collection is not declared | declare the collection, or write `store.former(mut d, NAME)` to delete it and its rows, or `store.renamed(mut d, NAME, NEW)` above the declaration of the collection it became |
   | SE202 | `KindChanged` | the stored collection is of another kind | declare the collection under its stored kind, or write `store.former(mut d, NAME)` and declare the new one under another name |
   | SE203 | `FormerDeclared` | a collection stated as former or renamed away is also declared | remove the `store.former` or `store.renamed` line, or declare the collection under another name |
@@ -1118,6 +1120,22 @@ A later attempt with a different fingerprint holds the run at that index before 
 a saved result, or calling the callback. Resending and resolving an in-doubt outside step check
 the original outside callback's contract. A resolution invokes a separate lookup callback after
 that check.
+
+**Upgrading steps with named variants.** A named variant anywhere in `A`, `R` or `E`
+changes the old contract, even for an unused error or a finished step of an unfinished run.
+Drain these runs on the old build before upgrading. Migration retains the fingerprint.
+A mismatching retry holds the run before replay or another send. `steps.recorded` refuses
+a mismatching finished receipt with `ContractMismatch`.
+
+For types you own, a recovery build can keep the original nominal paths, declare the
+arguments positionally in their original order and use the original function, step kind
+and argument. After checking the saved request, use `triggers.release` on that build.
+Resolve an in-doubt send against the provider with `steps.resolve` or `steps.resolve_keyed`
+and the original `steps.outside_key`. Reconcile the effect manually before deciding to
+release or cancel if the lookup cannot establish the result. Never resend on the strength
+of a hold. For types you cannot redeclare, finish on the original build. See the
+[upgrade notes](../../../docs/releases/v0.6.0-pre.md#named-variant-arguments) for the
+affected public types and how to count unfinished runs.
 
 ### 1.14 Projectors: derived state from `changes` (D8★ = A)
 
