@@ -1,0 +1,168 @@
+//! Reads the plan reply that an operator saved and wants to review.
+
+/// The operation a plan belongs to, and its review facts as a JSON object.
+pub type Plan {
+    id: String,
+    review: String,
+}
+
+/// The reply member at fault, empty when the whole reply has another version.
+pub type Fault: key {
+    field: String,
+    message: String,
+}
+
+fn fault(name: String, message: String) -> Result[Plan, Fault] {
+    Error(Fault(field: clone(name), message: clone(message)))
+}
+
+fn number(x: std.json.Json, key: String) -> Option[u64] {
+    std.json.as_u64(std.json.field(x, key)?)
+}
+
+fn text_in(x: std.json.Json, object: String, key: String) -> Option[String] {
+    let inner = std.json.field(x, object)?
+    result.ok(std.json.text_field(inner, key))
+}
+
+fn is_object(x: std.json.Json, key: String) -> bool {
+    match std.json.field(x, key) {
+        Some(Obj(_)) => true,
+        _ => false,
+    }
+}
+
+fn hex(text: String, len: u64, upper: bool) -> bool {
+    for b in string.as_bytes(text) {
+        if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || upper && b >= b'A' && b <= b'F') {
+            return false
+        }
+    }
+    string.byte_len(text) == len
+}
+
+fn store_operation(id: String) -> bool {
+    match string.strip_prefix(id, "store/") {
+        Some(attempt) => hex(attempt, 32, false),
+        None => false,
+    }
+}
+
+fn host_operation(id: String) -> bool {
+    let Some(ids) = string.strip_prefix(id, "host/") else {
+        return false
+    }
+    match string.split_once(ids, "/") {
+        Some((catalog, request)) => hex(catalog, 32, true) && hex(request, 32, true),
+        None => false,
+    }
+}
+
+fn member(mut out: String, key: String, value: Option[View[std.json.Json]]) {
+    std.json.push_quoted(mut out, key)
+    string.push(mut out, ":")
+    match value {
+        Some(v) => std.json.push_json(mut out, v),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, ",")
+}
+
+// Later members replace earlier ones, so each key appears once.
+fn members(mut out: String, x: std.json.Json, skip: List[String]) {
+    let Obj(fields) = x else {
+        return
+    }
+    let index = std.json.index(fields)
+    for i in 0u64 .. seq.len(fields) {
+        if let Some((key, v)) = std.json.shown(index, i) {
+            if !list.contains(skip, key) {
+                member(mut out, key, Some(v))
+            }
+        }
+    }
+}
+
+fn review(facts: std.json.Json, kind: String, digest: String) -> String {
+    let mut out = "{"
+    if kind == "store restore" {
+        if let Some(point) = std.json.field(facts, "point") {
+            members(mut out, point, ["destination", "source", "kind", "plan_digest"])
+        }
+        member(mut out, "destination", std.json.field(facts, "destination"))
+        member(mut out, "source", std.json.field(facts, "source"))
+    } else {
+        members(mut out, facts, ["kind", "plan_digest"])
+    }
+    string.push(mut out, "\"kind\":")
+    std.json.push_quoted(mut out, kind)
+    string.push(mut out, ",\"plan_digest\":")
+    std.json.push_quoted(mut out, digest)
+    string.push(mut out, "}")
+    take out
+}
+
+fn matches_kind(facts: std.json.Json, kind: String) -> bool {
+    match kind {
+        "store restore" => is_object(facts, "point"),
+        "host adopt" => is_object(facts, "recovery"),
+        "host retire" => text_in(facts, "facts", "stage") == Some("retirement"),
+        _ => {
+            let recovers = match std.json.field(facts, "recovery") {
+                None | Some(Null) => false,
+                Some(_) => true,
+            }
+            !recovers && std.json.text_field(facts, "domain") == Ok("hirsel.host.deploy.plan.v2")
+        },
+    }
+}
+
+/// Accepts a reply of schema `version` that holds a host or Store plan awaiting a decision.
+pub fn read(reply: std.json.Json, version: u64) -> Result[Plan, Fault] {
+    if number(reply, "v") != Some(version) {
+        return fault("", "expected a v\(version) plan reply")
+    }
+    if number(reply, "exit") != Some(0) {
+        return fault("exit", "the plan must have succeeded")
+    }
+    if text_in(reply, "outcome", "effect") != Some("none") {
+        return fault("outcome.effect", "the plan must have no effect")
+    }
+    if std.json.text_field(reply, "contract") != Ok("plan") {
+        return fault("contract", "expected a plan reply")
+    }
+    let kind = result.unwrap_or(std.json.text_field(reply, "command"), "")
+    let store = kind == "store restore"
+    if !store && !list.contains(["host adopt", "host retire", "deploy", "rollback"], kind) {
+        return fault("command", "expected a host or Store plan")
+    }
+    let awaiting = if store {
+        "AwaitDecision"
+    } else {
+        "Planned"
+    }
+    if text_in(reply, "outcome", "kind") != Some(awaiting) {
+        return fault("outcome.kind", "expected a plan awaiting decision")
+    }
+    let id = option.unwrap_or(text_in(reply, "operation", "id"), "")
+    if store && !store_operation(id) {
+        return fault("operation.id", "expected store/ATTEMPT with a 32-digit hexadecimal attempt")
+    }
+    if !store && !host_operation(id) {
+        return fault(
+            "operation.id",
+            "expected host/CATALOG/REQUEST with two 32-digit hexadecimal IDs",
+        )
+    }
+    let digest = option.unwrap_or(text_in(reply, "result", "plan_digest"), "")
+    let Some(facts) = std.json.field(reply, "result") else {
+        return fault("result.plan_digest", "expected a SHA-256 plan digest")
+    }
+    if !hex(digest, 64, true) {
+        return fault("result.plan_digest", "expected a SHA-256 plan digest")
+    }
+    if !matches_kind(facts, kind) {
+        return fault("result", "review facts do not match the plan kind")
+    }
+    Ok(Plan(review: review(facts, kind, digest), id: take id))
+}
