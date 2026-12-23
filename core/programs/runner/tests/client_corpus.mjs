@@ -62,7 +62,7 @@ async function roomFull({setup,ready,want,caller,bytes,settle,codec}) {
   const roomWant={...want,recovery:{tag:'None'}};
   const value={decode:raw=>raw,encode:raw=>raw};
   const {sub,limit,ended}=cases.quota;
-  const frame={tag:'Ended',values:[sub,{tag:'Refused',value:{tag:'RoomMembershipQuota',value:limit}}]};
+  const frame={tag:'Ended',values:[sub,{tag:'Refused',value:{tag:'RoomMembershipQuota',value:{limit}}}]};
   assert.deepEqual(codec.decode(unhex(ended)), frame);
   assert.equal(hex(codec.encode(frame)), ended);
   for (const {reason,live} of cases.waiting) {

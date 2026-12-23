@@ -26,7 +26,7 @@ export type CodecShape = [0|1|2|3|4|5|6|7|8|9|10|11|12|13|20] | [14|16, CodecSha
 /** @internal Nominal definition rows produced by the checked codec witness. */
 export type CodecDefinition =
   | {kind: 0; body: {name: string; type: CodecShape; removed?: boolean}[]}
-  | {kind: 1; body: {name: string; fields: CodecShape[]; removed?: boolean}[]}
+  | {kind: 1; body: {name: string; fields: CodecShape[] | {name: string; type: CodecShape}[]; removed?: boolean}[]}
   | {kind: 2; body: CodecShape};
 export const frameDefinitions: unknown[];
 export type Frame = { tag: "Hello"; values: [Array<Want>, WindowWant, Option<StorePosition>, number] } | { tag: "Call"; values: [Array<CallStart>, Array<SettledCursor>] } | { tag: "Subscribe"; values: [number, number, Uint8Array, Option<Uint8Array>, Option<Freshness>, Option<Context>] } | { tag: "Unsubscribe"; value: number } | { tag: "Welcome"; values: [Caller, bigint, CallCredit, number, bigint, Uint8Array, string, bigint, bigint, bigint, StoreId, number, QueueLimits] } | { tag: "Placed"; value: Entry } | { tag: "Batch"; values: [bigint, Server, bigint, Array<Group>, Array<Done>, Array<LocalDone>, Array<QueueReply>, Option<CallCredit>, Option<Round>] } | { tag: "Ended"; values: [number, Outcome] } | { tag: "Reset"; values: [bigint, Server, bigint, Array<Done>, Array<LocalDone>, Array<QueueReply>] } | { tag: "Set"; values: [number, Option<Uint8Array>] } | { tag: "Send"; values: [number, Option<number>, Uint8Array] } | { tag: "Live"; value: Array<Part> } | { tag: "Window"; values: [bigint, WindowWant, bigint, bigint, Array<SettledCursor>] } | { tag: "Credit"; values: [bigint, CallCredit] } | { tag: "WindowRefused"; values: [bigint, number, number] } | { tag: "SubjectTooLong"; values: [bigint, bigint] } | { tag: "SendCredit"; value: bigint } | { tag: "Ping"; value: bigint } | { tag: "Pong"; value: bigint } | { tag: "Latest"; value: StreamId } | { tag: "LatestPosition"; values: [StreamId, Option<[bigint, Uint8Array]>] } | { tag: "RefusedOpen"; value: Refusal } | { tag: "QueueResume"; value: ResumeQueue } | { tag: "QueueReady"; values: [StreamId, bigint, QueuePlacementStatus] } | { tag: "CallPiece"; values: [bigint, number, Uint8Array] } | { tag: "Revoked"; value: bigint } | { tag: "Piece"; values: [bigint, number, number, Uint8Array] };
@@ -119,7 +119,7 @@ export type FrameDef28 = Room;
 export type ReplyOver = { "reply_max": bigint; "size": bigint };
 export const ReplyOver: Codec<ReplyOver>;
 export type FrameDef29 = ReplyOver;
-export type Refusal = { tag: "NoEntry" } | { tag: "Malformed"; value: Bad } | { tag: "Overloaded" } | { tag: "Deadline" } | { tag: "Budget"; value: Room } | { tag: "NotAllowed" } | { tag: "RequestMismatch" } | { tag: "HistoryUnavailable" } | { tag: "StreamFuture"; value: bigint } | { tag: "Behind"; value: StorePosition } | { tag: "RoomMembershipQuota"; value: number };
+export type Refusal = { tag: "NoEntry" } | { tag: "Malformed"; value: Bad } | { tag: "Overloaded" } | { tag: "Deadline" } | { tag: "Budget"; value: Room } | { tag: "NotAllowed" } | { tag: "RequestMismatch" } | { tag: "HistoryUnavailable" } | { tag: "StreamFuture"; value: bigint } | { tag: "Behind"; value: StorePosition } | { tag: "RoomMembershipQuota"; value: { "limit": number } };
 export const Refusal: Codec<Refusal>;
 export type FrameDef30 = Refusal;
 export type Bad = { "kind": number; "at": bigint };

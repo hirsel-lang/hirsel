@@ -161,9 +161,9 @@ pub fn room_full(file: &Path) -> Law {
     let bytes = unhex(quota.get("ended").text().unwrap());
     let expected = Frame::Ended(
         quota.get("sub").u32().unwrap(),
-        Outcome::Refused(Refusal::RoomMembershipQuota(
-            quota.get("limit").u32().unwrap(),
-        )),
+        Outcome::Refused(Refusal::RoomMembershipQuota {
+            limit: quota.get("limit").u32().unwrap(),
+        }),
     );
     require(
         codec(decode::<Frame>(&bytes))? == expected && codec(encode(&expected))? == bytes,

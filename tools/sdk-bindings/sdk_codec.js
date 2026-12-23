@@ -192,20 +192,33 @@ function readChar(r) { const c = r.count(); if (c > 0x10ffff || c >= 0xd800 && c
 function readF32(r) { const at = r.take(4), v = r.view.getFloat32(at, true); if (Number.isNaN(v) && r.view.getUint32(at, true) !== 0x7fc00000) mf('noncanonical NaN'); return v; }
 function readF64(r) { const at = r.take(8), v = r.view.getFloat64(at, true); if (Number.isNaN(v) && r.view.getBigUint64(at, true) !== 0x7ff8000000000000n) mf('noncanonical NaN'); return v; }
 function readParts(ps, r) { const vs = new Array(ps.length); for (let i = 0; i < ps.length; i++) vs[i] = ps[i](r); return vs; }
+function namedPayload(fields) {
+  if (fields.every(Array.isArray)) return false;
+  const names = new Set();
+  for (const f of fields) {
+    if (!f || typeof f.name !== 'string' || !f.name || names.has(f.name) || !Array.isArray(f.type))
+      bad('invalid variant field');
+    names.add(f.name);
+  }
+  return true;
+}
 function compileReader(root, defs, key, bounded = false, borrow = false) {
   const rs = [];
+  function record(fields) {
+    const fs = fields.map(f => [f.name, compile(f.type)]);
+    const shape = Object.fromEntries(fs.map(([n]) => [n, undefined]));
+    return r => { const o = {...shape}; for (let j = 0; j < fs.length; j++) o[fs[j][0]] = fs[j][1](r); return o; };
+  }
   function def(i) {
     if (rs[i]) return rs[i];
     const d = defs[i]; let read; rs[i] = r => read(r);
     if (d.kind === 2) read = compile(d.body);
     else if (d.kind === 0) {
-      const fs = d.body.filter(f => !f.removed).map(f => [f.name, compile(f.type)]);
-      const shape = Object.fromEntries(fs.map(([n]) => [n, undefined]));
-      read = r => { const o = {...shape}; for (let j = 0; j < fs.length; j++) o[fs[j][0]] = fs[j][1](r); return o; };
+      read = record(d.body.filter(f => !f.removed));
     } else {
       const vs = d.body.map(v => {
         if (v.removed) return undefined;
-        const tag = v.name, ps = v.fields.map(compile);
+        const tag = v.name, ps = namedPayload(v.fields) ? [record(v.fields)] : v.fields.map(compile);
         return !ps.length ? () => ({tag}) : ps.length === 1 ? r => ({tag, value: ps[0](r)}) : r => ({tag, values: readParts(ps, r)});
       });
       read = r => { const v = vs[r.count()]; if (!v) mf('variant'); return v(r); };
@@ -264,17 +277,36 @@ function writeF64(v, w) { if (typeof v !== 'number') bad('expected float'); Numb
 function writeNever() { bad('Never has no values'); }
 function compileWriter(root, defs, key, bounded = false) {
   const ws = [];
+  function record(fields, exact) {
+    const fs = fields.map(f => [f.name, compile(f.type)]);
+    return (v, w) => {
+      if (exact && (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).length !== fs.length))
+        bad('expected variant field object');
+      for (let j = 0; j < fs.length; j++) {
+        const [name, write] = fs[j];
+        if (exact && !Object.hasOwn(v, name)) bad('missing variant field');
+        write(v[name], w);
+      }
+    };
+  }
   function def(i) {
     if (ws[i]) return ws[i];
     const d = defs[i]; let fn; ws[i] = (v, w) => fn(v, w);
     if (d.kind === 2) fn = compile(d.body);
     else if (d.kind === 0) {
-      const fs = d.body.filter(f => !f.removed).map(f => [f.name, compile(f.type)]);
-      fn = (v, w) => { for (let j = 0; j < fs.length; j++) fs[j][1](v[fs[j][0]], w); };
+      fn = record(d.body.filter(f => !f.removed), false);
     } else {
       const vs = new Map();
       for (let t = 0; t < d.body.length; t++) {
         const vr = d.body[t]; if (vr.removed) continue;
+        if (namedPayload(vr.fields)) {
+          const write = record(vr.fields, true);
+          vs.set(vr.name, (v, w) => {
+            if (!Object.hasOwn(v, 'value') || Object.hasOwn(v, 'values')) bad('expected named variant');
+            w.count(t); write(v.value, w);
+          });
+          continue;
+        }
         const ps = vr.fields.map(compile), n = ps.length;
         vs.set(vr.name, !n ? (_, w) => w.count(t) : n === 1 ? (v, w) => { w.count(t); ps[0](v.value, w); }
           : (v, w) => { w.count(t); const xs = v.values; if (!Array.isArray(xs) || xs.length !== n) bad('variant arity'); for (let j = 0; j < n; j++) ps[j](xs[j], w); });

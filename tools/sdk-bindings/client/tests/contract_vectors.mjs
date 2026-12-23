@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {Frame} from './protocol/frame.js';
+import {makeCodec} from './protocol/codec.js';
 import {bind, stub, want} from './entries.js';
 import {openPlace} from './place.js';
 import {StepInput, StepEffect, PullResult, clientContractDigest} from './protocol/step.js';
@@ -14,6 +15,18 @@ function vector(codec, value, hex) {
   for (let n = 0; n < bytes.length; ++n) assert.throws(() => codec.decode(bytes.slice(0, n)));
   assert.throws(() => codec.decode(new Uint8Array([...bytes, 0])));
 }
+
+vector(Frame, {tag:'Ended', values:[0x01020304, {tag:'Refused', value:{tag:'RoomMembershipQuota', value:{limit:8}}}]},
+  '07000000 04030201 02000000 0a000000 08000000');
+const payment = fields => makeCodec([19,0], [{kind:1,body:[{name:'Pay',fields}]}]);
+const source = {name:'source',type:[5]}, destination = {name:'destination',type:[5]};
+const pay = payment([source,destination]);
+vector(pay, {tag:'Pay', value:{destination:91,source:17}}, '00000000 11000000 5b000000');
+for (const value of [[17,91], {source:17}, {source:17,destination:91,extra:4}])
+  assert.throws(() => pay.encode({tag:'Pay', value}));
+assert.throws(() => pay.encode({tag:'Pay',value:{source:17,destination:91},values:[91,17]}));
+assert.throws(() => payment([source,source]));
+assert.throws(() => payment([source,[5]]));
 
 // A getter can invoke the same codec while the outer writer holds a partial frame.
 let inner;
