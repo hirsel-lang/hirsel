@@ -1,0 +1,164 @@
+extern fn hirsel_core_pack_current() -> u64 noalloc
+
+// A log record fits PIPE_BUF. Only trusted code writes the diagnostic fd.
+// Prefix every record with the custody operation and channel, and keep the
+// complete formatted stream within the platform's 64 KiB tail per Place.
+@private_kernel
+fn pack_hex(dst: u64, value: u64) noalloc {
+    let mut i = 0
+    while i < 16 {
+        let v = (value >> (60 - 4 * i)) & 15
+        rt.store8(
+            dst + i,
+            if v < 10 {
+                48 + v
+            } else {
+                87 + v
+            },
+        )
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn pack_log(ctx: u64, tag: u64, id: u64, detail: u64, data: u64, n: u64) noalloc {
+    let p = rt.load64(config_of(ctx) + 456)
+    let slot = rt.borrow_mut(PackedSlot, p)
+    let lock = p + rt.offset_of(PackedSlot, output_lock)
+    let line = rt.stack_alloc(4096, 8)
+    rt.store64(line, 0x205b64656b636170)
+    pack_hex(line + 7, slot.op)
+    rt.store16(line + 23, 0x205d)
+    rt.store64(line + 25, tag)
+    let mut prefix = 33
+    if tag != 0x203a74756f647473 && tag != 0x203a727265647473 {
+        pack_hex(line + 33, id)
+        rt.store8(line + 49, 32)
+        pack_hex(line + 50, detail)
+        rt.store8(line + 66, 32)
+        prefix = 67
+    }
+    link_lock(lock)
+    let mut at = 0
+    let mut more = true
+    while more && slot.logged + prefix + 1 < 65536 {
+        let mut size = prefix
+        let mut tail = true
+        while tail && at < n && size < 4095 && slot.logged + size + 1 < 65536 {
+            let b = rt.load8(data + at)
+            at = at + 1
+            if b == 10 {
+                tail = false
+            } else {
+                rt.store8(
+                    line + size,
+                    if b < 32 || b == 127 {
+                        46
+                    } else {
+                        b
+                    },
+                )
+                size = size + 1
+            }
+        }
+        rt.store8(line + size, 10)
+        let wrote = rt.syscall(1, 2, line, size + 1)
+        slot.logged = slot.logged + size + 1
+        more = at < n && wrote == size + 1
+    }
+    link_unlock(lock)
+}
+
+@private_kernel
+fn pack_telemetry(ctx: u64, mode: u64, id: u64, detail: u64, data: u64, n: u64) noalloc {
+    if ctx != 0 && granted(ctx, 20) {
+        pack_log(ctx, 0x20303a6563617274 + (mode << 48), id, detail, data, n)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_pack_telemetry_emit(name: u32, data: u64, n: u64) noalloc {
+    pack_telemetry(c.hirsel_core_pack_current(), 0, rt.u64(name), 0, data, n)
+}
+
+@private_kernel
+pub fn hirsel_core_pack_telemetry_open(span: u64) noalloc {
+    pack_telemetry(c.hirsel_core_pack_current(), 1, span, 0, 0, 0)
+}
+
+@private_kernel
+pub fn hirsel_core_pack_telemetry_close(span: u64, name: u32, data: u64, n: u64) noalloc {
+    pack_telemetry(c.hirsel_core_pack_current(), 2, span, rt.u64(name), data, n)
+}
+
+@private_kernel
+pub fn hirsel_core_pack_telemetry_add(cell: u32, n: u64) noalloc {
+    pack_telemetry(c.hirsel_core_pack_current(), 3, rt.u64(cell), n, 0, 0)
+}
+
+@private_kernel
+pub fn hirsel_core_pack_host_io(
+    ctx: u64,
+    op: u8,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if (op == 12u8 && handle == 5) || (op == 13u8 && handle == 6) {
+        if operand == 0 || !granted(ctx, handle) {
+            denied()
+        } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            cancelled()
+        } else {
+            let tag = if handle == 5 {
+                0x203a74756f647473
+            } else {
+                0x203a727265647473
+            }
+            let n = rt.load64(operand + 8)
+            if n != 0 {
+                pack_log(ctx, tag, 0, 0, rt.load64(operand), n)
+            }
+            result(n, 0, n)
+        }
+    } else {
+        let answer = hirsel_core_host_io(ctx, op, handle, operand, mode, site)
+        if op == 235u8 && answer.error == 0 && mode < 4u8 {
+            let first = rt.load64(operand)
+            if mode == 0u8 {
+                pack_telemetry(ctx, 0, first, 0, rt.load64(operand + 8), rt.load64(operand + 16))
+            } else if mode == 1u8 {
+                pack_telemetry(ctx, 1, first, 0, 0, 0)
+            } else if mode == 2u8 {
+                pack_telemetry(
+                    ctx,
+                    2,
+                    first,
+                    rt.load64(operand + 8),
+                    rt.load64(operand + 16),
+                    rt.load64(operand + 24),
+                )
+            } else {
+                pack_telemetry(ctx, 3, first, rt.load64(operand + 8), 0, 0)
+            }
+        }
+        answer
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_pack_host_op(
+    ctx: u64,
+    op: u8,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if op == 12u8 || op == 13u8 || op == 28u8 {
+        hirsel_core_pack_host_io(ctx, op, handle, operand, mode, site)
+    } else {
+        hirsel_core_host_op(ctx, op, handle, operand, mode, site)
+    }
+}

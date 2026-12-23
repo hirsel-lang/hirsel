@@ -1,0 +1,178 @@
+// The compiler decides whether a grant needs its own process. This worker
+// additionally needs a source for every capability it installs in a slot.
+fn slot_bindings(plan: admit_serving.LaunchPlan) -> Result[Bytes, String] {
+    if let admit_serving.Dedicated(why) = view plan.executor {
+        return Error("\(why) requires a dedicated process")
+    }
+    let mut out: Bytes = []
+    for p in plan.parameters {
+        match p.kind {
+            Secret => return Error("Secret has no packed provider"),
+            Cred => return Error("Cred has no packed provider"),
+            Seed => return Error("Seed has no packed provider"),
+            TelemetrySource => return Error("TelemetrySource has no packed provider"),
+            Ref => return Error("Ref has no packed provider"),
+            Dir => {
+                if list.len(p.values) != 1 {
+                    return Error("unbound Dir")
+                }
+                directory(mut out, p.values[0])?
+            },
+            Net
+                | Clock
+                | Random
+                | Stdout
+                | Stderr
+                | Process
+                | Tasks
+                | Args
+                | Places
+                | Telemetry
+                | Cores => (),
+            _ => return Error("unsupported packed parameter \(p.name)"),
+        }
+        if !p.granted {
+            return Error("unbound parameter \(p.name)")
+        }
+    }
+    let n = list.len(plan.net_rules)
+    list.put_word_le(mut out, n)
+    let base = list.len(out)
+    list.fill(mut out, n * 88, 0u8)
+    for i in 0u64 .. n {
+        network_rule(mut out, base + i * 88, plan.net_rules[i])?
+    }
+    Ok(take out)
+}
+
+fn directory(mut out: Bytes, value: String) -> Result[(), String] {
+    let (mode, path) = if let Some(name) = std.string.strip_prefix(value, "\0ro:\0install:") {
+        (2u64, clone(name))
+    } else if let Some(name) = std.string.strip_prefix(value, "\0ro:") {
+        (1u64, clone(name))
+    } else {
+        (0u64, clone(value))
+    }
+    let n = string.byte_len(path)
+    if n == 0 || n >= 4096 || list.contains(string.as_bytes(path), 0u8) {
+        return Error("invalid Dir")
+    }
+    if path != "." {
+        let mut at = 0u64
+        while let Some((part, next)) = std.string.next_split(path, at, "/") {
+            if part == "" || part == ".." || part == "." {
+                return Error("Dir must stay beneath its supplied root")
+            }
+            at = next
+        }
+    }
+    list.put_word_le(mut out, mode)
+    list.put_word_le(mut out, n)
+    list.append(mut out, string.as_bytes(path))
+    list.push(mut out, 0u8)
+    Ok(())
+}
+
+// The Direct adapter consumes an 88-byte RuleView for each Net row.
+// Pattern references stay offsets until the worker has its private copy.
+fn network_rule(mut out: Bytes, at: u64, row: String) -> Result[(), String] {
+    let fields = std.string.split_words(
+        row,
+        scoped fn(c: char) -> bool {
+            c == ' ' || (c >= '\t' && c <= '\r')
+        },
+    )
+    let count = std.string.piece_count(fields)
+    let (
+        Some(verb),
+        Some(address),
+        Some(ports),
+    ) = (
+        std.string.piece(fields, 0),
+        std.string.piece(fields, 1),
+        std.string.piece(fields, 2),
+    ) else {
+        return Error("Net requires a bound endpoint without a resolver")
+    }
+    let Some((low, high)) = string.split_once(ports, "-") else {
+        return Error("invalid Net ports")
+    }
+    let first: u16 = int.parse(low) ?=> |_| "invalid Net port"
+    let last: u16 = int.parse(high) ?=> |_| "invalid Net port"
+    if last < first || (verb == "Listen" && last == 0) {
+        return Error("invalid Net range")
+    }
+    list.set_word_le(mut out, at + 26, first)
+    list.set_word_le(mut out, at + 28, last)
+    if verb == "Tls" || verb == "TlsClient" {
+        let Some(pin) = std.string.piece(fields, 3) else {
+            return Error("missing Net TLS roots")
+        }
+        if count != 4 {
+            return Error("invalid Net TLS rule")
+        }
+        out[at] = if verb == "Tls" {
+            2
+        } else {
+            8
+        }
+        if pin != "System" || verb == "TlsClient" {
+            let Some(hex) = std.string.strip_prefix(pin, "Roots=sha256:") else {
+                return Error("invalid Net TLS roots")
+            }
+            let digest = std.hex.decode_fixed32(hex) ?=> |_| "invalid Net TLS roots"
+            out[at + 48] = 1
+            for i in 0u64 .. 32 {
+                out[at + 49 + i] = digest[i]
+            }
+        }
+        let offset = list.len(out)
+        list.set_word_le(mut out, at + 32, offset)
+        list.set_word_le(mut out, at + 40, string.byte_len(address))
+        list.append(mut out, string.as_bytes(address))
+        return Ok(())
+    }
+    if verb != "Connect" && verb != "Listen" {
+        return Error("unsupported Net rule \(verb)")
+    }
+    if count == 4 && verb == "Connect" && std.string.piece(fields, 3) == Some("public") {
+        out[at + 25] = 1
+    } else if count != 3 {
+        return Error("invalid Net rule")
+    }
+    let Some((literal, _)) = string.split_once(address, "/") else {
+        return Error("invalid Net address")
+    }
+    let Some(prefix) = std.net.parse_prefix(address) else {
+        return Error("invalid Net prefix")
+    }
+    let ip = std.net.parse_ip(literal) ?=> |_| "invalid Net address"
+    if ip != std.net.network(prefix) {
+        return Error("Net prefix has host bits")
+    }
+    let bits = std.net.prefix_length(prefix)
+    let (family, hi, lo) = if let Some(v4) = std.net.v4_bits(ip) {
+        (0u8, 0u64, int.widen::[u32, u64](v4))
+    } else {
+        let Some((h, l)) = std.net.v6_bits(ip) else {
+            return Error("invalid Net address")
+        }
+        if h >> 54 == 0x3fa || (h == 0 && l >> 32 == 0xffff) {
+            return Error("invalid Net IPv6 address")
+        }
+        (1u8, h, l)
+    }
+    if bits != 0 && hi == 0 && lo == 0 {
+        return Error("invalid Net prefix")
+    }
+    out[at] = if verb == "Listen" {
+        1
+    } else {
+        0
+    }
+    out[at + 1] = family
+    list.set_word_le(mut out, at + 8, hi)
+    list.set_word_le(mut out, at + 16, lo)
+    out[at + 24] = bits
+    Ok(())
+}

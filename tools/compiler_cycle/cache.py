@@ -401,6 +401,7 @@ HOST_IMAGE_KIND = b"hirsel.host.images.v2"
 HOST_IMAGES = ("host-run", "pack-worker", "pack-check", "platform_main", "store_desk", "places_harness")
 HOST_IMAGE_TREES = ("runtime", "core", "compiler/hirsel-runtime-build", "tools/toolchain-dist",
                     "tools/self-hosting/build_helpers.sh", "tools/pack-host", "compiler/hirsel-code-admission",
+                    "compiler/hirsel-packed-place/admit_serving.hirsel",
                     "compiler/hirsel-read-source", "compiler/hirsel-source", "compiler/hirsel-native-archive")
 
 

@@ -23,6 +23,7 @@ packed:
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
 	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture \
 	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(OUT)/project/
+	cp compiler/hirsel-packed-place/admit_serving.hirsel $(OUT)/project/program/
 	sed -i 's/"program"/"fixture", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text"/' $(OUT)/project/hirsel.hdata
 	$(HIRSEL) lock $(OUT)/project --offline
 	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --grant Stdout --grant Stderr -o $(OUT)/make-fixture
@@ -41,12 +42,15 @@ packed:
 	    ./laws
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
 	    cp packed state/dedicated
+	    mkdir -p state/groups/{A,B/data,C}
+	    touch state/groups/{A/a,B/data/b,C/a,B/a}
 	    (cd state && ../make-fixture > keys && mv dedicated "objects/images/$$pin")
 	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
 	    while read -r -t 25 -u "$$channel" line; do
+	        printf '%s\n' "$$line" >> messages
 	        case "$$line" in
 	        W[0-9]*)
 	            pid=$${line:1}
@@ -64,5 +68,14 @@ packed:
 	    done
 	    wait "$$parent"
 	    test "$$passed" = 1
+	    grep -Fxq 'pack-check: Stdin requires a dedicated process' messages
+	    for id in 41 42; do
+	        letter=a
+	        if [[ $$id == 42 ]]; then letter=b; fi
+	        prefix="packed[00000000000000$$id]"
+	        grep -Fxq "$$prefix stdout: $$letter" messages
+	        grep -Fxq "$$prefix stderr: $$letter" messages
+	        grep -Fxq "$$prefix trace:0 0000000000000009 0000000000000000 $$letter" messages
+	    done
 	)
 	echo 'Dedicated and packed custody laws passed'
