@@ -8,11 +8,25 @@ type MemoryTrace {
     pushes: u64,
     pops: u64,
     suspensions: u64,
-    blocks: Inline[u64, 131072]
+    blocks: u64
 }
 
 @private_kernel
 fn memory_state(ks: u64) -> u64 noalloc { ks + rt.offset_of(KernelState, memory) }
+
+// The block index has its own mapping, so KernelState still fits on a stack.
+// The allocator stream lock is held here. A refused mapping stops the process
+// without taking that lock.
+@private_kernel
+fn memory_blocks(s: u64) -> u64 noalloc {
+    let slot = s + rt.offset_of(MemoryTrace, blocks)
+    let mut base = rt.load64(slot)
+    if base == 0 {
+        base = pages(1048576)
+        rt.store64(slot, base)
+    }
+    base
+}
 
 @private_kernel
 fn memory_write(tag: u64, address: u64, size: u64, value: u64) noalloc {
@@ -114,7 +128,7 @@ fn memory_rss() -> u64 noalloc {
 // Count only the intersection of resident pages with the aligned payload.
 @private_kernel
 fn memory_resident(s: u64) -> u64 noalloc {
-    let base = s + rt.offset_of(MemoryTrace, blocks)
+    let base = memory_blocks(s)
     let vec = rt.stack_alloc(256, 8)
     let mut total = 0
     let mut i = 0
@@ -162,7 +176,7 @@ fn memory_sample(s: u64) noalloc {
 
 @private_kernel
 fn memory_slot(s: u64, p: u64, create: bool) -> u64 noalloc {
-    let base = s + rt.offset_of(MemoryTrace, blocks)
+    let base = memory_blocks(s)
     let first = ((p >> 3) * 0x9e3779b97f4a7c15) >> 48
     let mut i = 0
     let mut found = 0
