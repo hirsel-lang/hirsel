@@ -26,7 +26,7 @@ typedef Reply (*Slot)();
 extern struct {
     char magic[16];
     W version, count, pool, code, id;
-    Slot slot[36];
+    Slot slot[37];
 } hirsel_launcher_abi;
 extern void hirsel_core_boot(char **, void *, void *);
 extern W hirsel_core_slot_laws(void);
@@ -51,7 +51,7 @@ static W invoke(int i, W *v) {
     case 3: case 11: ret = fn(); break;
     case 28: case 29: ret = fn(v[0]); break;
     case 4: case 15: ret = fn(ARG(r)); break;
-    case 0: case 5: case 13: case 26: case 27: case 30: case 34:
+    case 0: case 5: case 13: case 26: case 27: case 30: case 34: case 36:
         ret = fn(ARG(r),v[0]); break;
     case 12: case 14: case 22: case 23: case 24: case 31: case 32: case 33:
         ret = fn(ARG(r),v[0],v[1]); break;
@@ -395,18 +395,56 @@ static int home_case(char *prefix, int accepted) {
     return close((int)home);
 }
 
+// Runs where /tests holds one proper space and its near misses. Only the space opens, for writing;
+// the read-only operation still opens the same directory without that right.
+static int space_case(void) {
+    List space = TEXT("/tests/0"), leaf = TEXT("data"), data = TEXT("payload");
+    CALL(13,ARG(space));
+    W reads = ok();
+    assert(reads >> 32 == 1);
+    CALL(17,reads,ARG(leaf),ARG(data),0400);
+    assert(r.tag == 1 && r.a == 1 && access("/tests/0/data",F_OK));
+    CALL(36,ARG(space));
+    W writes = ok();
+    assert(!(writes >> 32) && fcntl((int)writes,F_GETFD) == FD_CLOEXEC);
+    CALL(17,writes,ARG(leaf),ARG(data),0400);
+    assert(!ok() && !access("/tests/0/data",F_OK));
+    close((int)reads);
+    close((int)writes);
+    // Mode 0755, a link to the space, another user's 0700 directory, and names that are not a space.
+    char *near[] = {"/tests/1","/tests/2","/tests/3","/tests/","/tests/0/","/tests/0/x","/tests/0x",
+                    "/tests/0/../0","/tests/x","/tests","tests/0"};
+    for (size_t i = 0; i < sizeof near / sizeof *near; ++i) {
+        struct stat st;
+        assert(!stat(near[i],&st) && S_ISDIR(st.st_mode));
+        List path = {near[i],strlen(near[i]),strlen(near[i])+1};
+        CALL(36,ARG(path));
+        if (r.tag != 1 || r.a != 1) fprintf(stderr,"opened or misreported %s\n",near[i]);
+        assert(r.tag == 1 && r.a == 1);
+    }
+    List absent = TEXT("/tests/9");
+    CALL(36,ARG(absent));
+    assert(r.tag == 1 && !r.a);
+    puts("test spaces passed");
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
     assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI03",16));
-    assert(hirsel_launcher_abi.count == 36 && hirsel_launcher_abi.version == 1);
-    for (int i=0;i<36;i++) assert(hirsel_launcher_abi.slot[i]);
+    assert(hirsel_launcher_abi.count == 37 && hirsel_launcher_abi.version == 1);
+    for (int i=0;i<37;i++) assert(hirsel_launcher_abi.slot[i]);
     char stamp[128] = {7}, digest[32] = {42};
     W failures = hirsel_core_slot_laws();
     if (failures) fprintf(stderr,"Hirsel slot law failures %#lx\n",failures);
     assert(!failures);
-    puts("32/32 bare Hirsel slot checks passed");
+    puts("33/33 bare Hirsel slot checks passed");
     if (argc == 4 && !strcmp(argv[1],"--home")) {
         hirsel_core_boot(envp,stamp,digest);
         return home_case(argv[2],!strcmp(argv[3],"accept"));
+    }
+    if (argc == 2 && !strcmp(argv[1],"--spaces")) {
+        hirsel_core_boot(envp,stamp,digest);
+        return space_case();
     }
     report_cases(stamp,digest);
     hirsel_core_boot(envp,stamp,digest);
@@ -449,6 +487,9 @@ int main(int argc, char **argv, char **envp) {
     assert(!stat(".", &st) && ok() == st.st_dev && r.b == st.st_ino);
     CALL(15);
     close((int)ok());
+    List near = TEXT("/tests/0x");
+    CALL(36,ARG(near));
+    assert(r.tag == 1 && r.a == 1);
     List leaf = TEXT("data"), data = TEXT("payload");
     CALL(17,root,ARG(leaf),ARG(data),0400);
     assert(r.tag == 1 && r.a == 1 && access("data",F_OK));
@@ -508,6 +549,6 @@ int main(int argc, char **argv, char **envp) {
     Result fixture = r;
     assert(ok() >= 3);
     processes(root,fixture);
-    assert(used == 0xfffffffffUL);
-    puts("36/36 table entries exercised");
+    assert(used == 0x1fffffffffUL);
+    puts("37/37 table entries exercised");
 }

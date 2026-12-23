@@ -63,6 +63,7 @@ resource type ActiveTest {
     err: HostFile,
     // The harness of its Places, stopped when this is dropped.
     hosts: List[Proc],
+    room: Room,
 }
 
 // A test always starts in <run>/<round>/<case>, including sweeps and replays. Only declared
@@ -114,6 +115,8 @@ resource type TestRun {
     area: Dir,
     name: String,
     lock: HostFile,
+    // Held for the file systems that its tests have to themselves.
+    spaces: List[HostFile],
 }
 
 // Beneath the user cache root, or beneath the workspace for a user without one.
@@ -177,8 +180,9 @@ fn make_run(area: Dir, back: String, mut p: Prepared) -> Result[TestRun, ExecErr
     if release_file(mut out, dir, b"in", 3, string.as_bytes(way_between(here, back)), 0) != 1 {
         return Error(start_fault_at(dir))
     }
-    p.tests = dir
-    match TestRun(area, name: take name, lock: take lock) {
+    let (take tests, take spaces) = own_spaces(dir, back)?
+    p.tests = take tests
+    match TestRun(area, name: take name, lock: take lock, spaces: take spaces) {
         Ok(take run) => Ok(take run),
         Error(_) => Error(Other(12)),
     }
@@ -330,10 +334,6 @@ fn dir_fault(take e: IoError) -> ExecError {
 }
 
 // The fault of a directory that could not be made. `private_dir` does not say why.
-fn start_fault(p: Prepared) -> ExecError waits {
-    start_fault_at(p.tests)
-}
-
 fn start_fault_at(tests: Dir) -> ExecError waits {
     if tests_full(tests) {
         Other(TESTS_FULL)
@@ -354,10 +354,12 @@ fn tests_full(tests: Dir) -> bool waits {
     }
 }
 
-// The tests of a run share one file system, so a test that fails while it is full may have
-// done nothing wrong. Looks before the directory of the test is removed.
+// Tests that share a file system can fail while it is full though they did nothing wrong. One
+// with its own can fail at the limit that the job set. Looks before the directory of the test is
+// removed.
 fn space_failure(
     p: Prepared,
+    room: Room,
     mut row: evaluator.test_report.TestResult,
     mut progress: Progress,
 ) waits {
@@ -365,11 +367,18 @@ fn space_failure(
         return
     }
     let now = sample_time()
-    if tests_full(p.tests) {
-        progress.full_ns = now
-    }
-    if progress.full_ns == 0 || progress.full_ns + row.elapsed_ns < now {
-        return
+    let is_full = tests_full(room.dir)
+    if room.own {
+        if !is_full {
+            return
+        }
+    } else {
+        if is_full {
+            progress.full_ns = now
+        }
+        if progress.full_ns == 0 || progress.full_ns + row.elapsed_ns < now {
+            return
+        }
     }
     if let Some(kind) = replace(mut row.cause, Some("space_full")) {
         list.insert(
@@ -382,7 +391,13 @@ fn space_failure(
             ),
         )
     }
-    row.detail = Some(SPACE_FULL)
+    row.detail = Some(
+        if room.own {
+            "the test's own file system is full or nearly full; the job gives each test \(p.tests.holds)"
+        } else {
+            SPACE_FULL
+        },
+    )
 }
 
 pub const SPACE_FULL: String =
@@ -392,7 +407,7 @@ const TEST_REPORT: String = ".hirsel-test-control/report"
 
 fn spawn_test(
     p: Prepared,
-    cwd: String,
+    room: Room,
     index: u64,
     name: String,
     argv: List[Bytes],
@@ -401,20 +416,20 @@ fn spawn_test(
     id: u64,
 ) -> Result[(Proc, ActiveTest), ExecError] waits {
     event(mut progress, id, "started")?
-    let (args, take hosts) = placed_launch(p, cwd, argv)?
+    let (args, take hosts) = placed_launch(p, room, argv)?
     let start_ns = sample_time()
     phase(mut progress, "worker_process", start_ns, None, Some(id))?
     let (take proc, take out, take err) = if seeded && list.len(p.images) > 1 {
-        issue_test(p.images[1], p.twin.0, p.twin.1, p.tests, args)?
+        issue_test(p.images[1], p.twin.0, p.twin.1, room.dir, args)?
     } else if !list.is_empty(p.rights) {
-        issue_test_rights(p.images[0], p.tests, args, p.rights, [p.device, p.inode])?
+        issue_test_rights(p.images[0], room.dir, args, p.rights, [p.device, p.inode])?
     } else if list.is_empty(p.fixtures) {
-        issue_test(p.images[0], p.device, p.inode, p.tests, args)?
+        issue_test(p.images[0], p.device, p.inode, room.dir, args)?
     } else {
         let fx = view p.fixtures[0]
         issue_test_fixture(
             p.images[0],
-            p.tests,
+            room.dir,
             args,
             fx.fd,
             [p.device, p.inode, fx.device, fx.inode],
@@ -435,6 +450,7 @@ fn spawn_test(
         out: take out,
         err: take err,
         hosts: take hosts,
+        room: clone(room),
     ) {
         Ok(take active) => Ok((take proc, take active)),
         Error(_) => Error(Other(12)),
@@ -458,6 +474,7 @@ fn finish_active(
         out: take out,
         err: take err,
         hosts: take hosts,
+        room: _,
     ) = take slot
     let _ = take hosts
     phase(mut progress, "body", body_ns, Some(end_ns), Some(id))?
@@ -574,7 +591,7 @@ fn replay_refusal(p: Prepared) -> Option[String] {
 
 fn launch_once(
     p: Prepared,
-    cwd: String,
+    room: Room,
     names: List[String],
     index: u64,
     seed: Option[u64],
@@ -586,7 +603,7 @@ fn launch_once(
     let (
         take proc,
         take slot,
-    ) = spawn_test(p, cwd, index, names[index], argv, seed != None, mut progress, id)?
+    ) = spawn_test(p, room, index, names[index], argv, seed != None, mut progress, id)?
     let mut child = take proc
     let status = exec.wait(mut child, Never)?
     finish_active(take slot, status, sample_time(), None, mut progress, id, false)
@@ -790,7 +807,7 @@ fn replay_rejected(name: String, why: String) -> evaluator.test_report.TestResul
 
 fn replay_test(
     p: Prepared,
-    cwd: String,
+    room: Room,
     opts: driver.TestOptions,
     name: String,
     limit: u64,
@@ -801,7 +818,7 @@ fn replay_test(
     } else {
         let live = timed_test(
             p,
-            cwd,
+            room,
             0,
             name,
             [argument("hirsel+record:run.tape")?],
@@ -818,7 +835,7 @@ fn replay_test(
             return Ok(take failed)
         }
         elapsed = live.elapsed_ns
-        (p.tests, "\(cwd)/run.tape", "run.tape")
+        (room.dir, "\(room.path)/run.tape", "run.tape")
     }
     let Ok(tape) = self_host.product_input(dir, path, 67108864) else {
         return Ok(replay_rejected(name, "cannot read tape"))
@@ -839,7 +856,7 @@ fn replay_test(
         Ok(Stopped(take stop)) => take stop,
         Ok(Ready(_)) => {
             let argv: List[Bytes] = [argument(replay_name(tape, child_path))?]
-            let again = timed_test(p, cwd, 0, name, argv, false, limit, false)?
+            let again = timed_test(p, room, 0, name, argv, false, limit, false)?
             elapsed += again.elapsed_ns
             if again.timed_out {
                 return Ok(take again)
@@ -935,6 +952,10 @@ fn dispatch_suite(
     if option.is_some(opts.controls.reactor) {
         limit = 1
     }
+    let mut free = clone(p.tests.own)
+    if !list.is_empty(free) && limit > list.len(free) {
+        limit = list.len(free)
+    }
     let limit_ns: Option[u64] = match timeout_secs {
         Some(secs) => Some(
             if secs > 86400000u64 {
@@ -953,10 +974,9 @@ fn dispatch_suite(
             event(mut progress, first, "not_run")?
             return Ok(Some([evaluator.test_report.not_run(names[0], None)]))
         }
-        let cwd = "\(root)/0"
-        private_dir(p.tests, cwd) ?=> |_| start_fault(p)
+        let room = open_room(p, root, "0", first_space(p))?
         event(mut progress, first, "started")?
-        let row = replay_test(p, cwd, opts, names[0], option.unwrap_or(limit_ns, int.U64_MAX))?
+        let row = replay_test(p, room, opts, names[0], option.unwrap_or(limit_ns, int.U64_MAX))?
         event(mut progress, first, "executed")?
         if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) {
             progress.stopped = true
@@ -993,33 +1013,35 @@ fn dispatch_suite(
                     continue
                 }
             }
-            let cwd = "\(root)/\(idx)"
-            private_dir(p.tests, cwd) ?=> |_| start_fault(p)
             let base = if list.is_empty(env) {
                 test_argv(p, names, idx, seed_lines(seed))?
             } else {
                 test_argv(p, names, idx, env[idx])?
             }
+            let room = open_room(p, root, "\(idx)", list.pop(mut free))?
             let mut controls: List[String] = []
             if let Some(kind) = view opts.controls.reactor {
                 if seed != None {
                     let why = "--require-reactor-reuse runs only unseeded tests"
                     event(mut progress, first + idx, "executed")?
                     let _ = list.set(mut slots, idx, Some(refused_row(names[idx], why)))
+                    vacate(room, mut free)
                     continue
                 }
-                private_dir(p.tests, "\(cwd)/.hirsel-test-control") ?=> |_| start_fault(p)
+                private_dir(room.dir, "\(room.path)/.hirsel-test-control")
+                    ?=> |_| start_fault_at(room.dir)
                 controls = test_controls.reactor_env(kind, TEST_REPORT)
             } else if let Some(plan) = view opts.controls.sim {
                 // The settings were checked before the first launch, so only the path is new.
-                private_dir(p.tests, "\(cwd)/.hirsel-test-control") ?=> |_| start_fault(p)
+                private_dir(room.dir, "\(room.path)/.hirsel-test-control")
+                    ?=> |_| start_fault_at(room.dir)
                 controls = test_controls.sim_launch(plan, seed, TEST_REPORT) ?=> |_| Denied
             }
             let argv = test_control_args(base, controls)?
             let (
                 take proc,
                 take item,
-            ) = spawn_test(p, cwd, idx, names[idx], argv, seed != None, mut progress, first + idx)?
+            ) = spawn_test(p, room, idx, names[idx], argv, seed != None, mut progress, first + idx)?
             list.push(mut procs, take proc)
             list.push(mut active, take item)
         }
@@ -1075,6 +1097,7 @@ fn dispatch_suite(
             let mut child = take proc
             let status = exec.wait(mut child, Never)?
             let idx = slot.index
+            let room = clone(slot.room)
             let mut row = finish_active(
                 take slot,
                 status,
@@ -1086,7 +1109,7 @@ fn dispatch_suite(
             )?
             collected(
                 p,
-                root,
+                room,
                 opts,
                 names,
                 idx,
@@ -1097,6 +1120,7 @@ fn dispatch_suite(
                 timeout_secs,
                 mut progress,
             )?
+            vacate(room, mut free)
             let _ = list.set(mut slots, idx, Some(take row))
             if list.is_empty(procs) {
                 break
@@ -1143,6 +1167,7 @@ fn dispatch_suite(
             // Dropping `proc` kills its process group and reaps the leader via exec_drop.
             let _ = take proc
             let idx = slot.index
+            let room = clone(slot.room)
             let mut row = finish_active(
                 take slot,
                 Signalled(9u8),
@@ -1154,7 +1179,7 @@ fn dispatch_suite(
             )?
             collected(
                 p,
-                root,
+                room,
                 opts,
                 names,
                 idx,
@@ -1165,6 +1190,7 @@ fn dispatch_suite(
                 timeout_secs,
                 mut progress,
             )?
+            vacate(room, mut free)
             let _ = list.set(mut slots, idx, Some(take row))
         }
     }
@@ -1651,7 +1677,7 @@ fn suite_rounds(
         } else {
             // The outer directory also owns unfinished tests. On cancellation
             // or an error dispatch drops and reaps all children before cleanup.
-            let root = test_root(p.tests)?
+            let root = test_root(p.tests.shared)?
             let mut round_opts = clone(opts)
             if round_sim && option.is_none(round_opts.controls.sim) {
                 round_opts.controls.sim = Some(test_controls.default_sim())
@@ -1670,7 +1696,7 @@ fn suite_rounds(
                 [],
             )
             let ended = native.clock_ns()
-            std.dir.remove_all(p.tests, root) ?=> |_| Other(5)
+            std.dir.remove_all(p.tests.shared, root) ?=> |_| Other(5)
             progress.observed.cleanup_ns += native.clock_ns() - ended
             result?
         }

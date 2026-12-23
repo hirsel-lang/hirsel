@@ -1,0 +1,164 @@
+// The directories in which tests run. A job can bring one file system per test, mounted at
+// /tests/0, /tests/1 and so on. A test then has its space to itself. Without them the tests of a
+// run share the file system of the run's own directory.
+
+// Where one test runs: `path` beneath `dir`. With `own`, no other test uses that file system.
+type Room {
+    dir: Dir,
+    path: String,
+    own: bool,
+}
+
+type TestSpaces {
+    shared: Dir,
+    own: List[Dir],
+    // What each of them holds, for a report.
+    holds: String,
+    // The relative path from each of them to the invoking directory.
+    way: String,
+}
+
+fn shared_space(shared: Dir) -> TestSpaces {
+    TestSpaces(shared, own: [], holds: "", way: "")
+}
+
+// The mounted file systems that no other runner of this job holds, and their locks. A runner
+// that a test starts finds them all held, and shares its own directory.
+fn own_spaces(shared: Dir, back: String) -> Result[(TestSpaces, List[HostFile]), ExecError] waits {
+    let mut spaces = shared_space(shared)
+    let mut locks: List[HostFile] = list.new()
+    let table = mount_table()
+    while let Some(take holds) = space_limits(table, list.len(spaces.own)) {
+        let Ok((dir, _, _)) = open_test_space(string.as_bytes("/tests/\(list.len(spaces.own))")) else {
+            break
+        }
+        let Ok(take file) = host.open(dir, "lock", ReadWrite) else {
+            break
+        }
+        let mut lock = take file
+        if !(host.try_lock(mut lock) ?=> dir_fault) {
+            break
+        }
+        list.push(mut locks, take lock)
+        list.push(mut spaces.own, dir)
+        spaces.holds = take holds
+    }
+    spaces.way = way_between("/tests/0", back)
+    Ok((take spaces, take locks))
+}
+
+// Empty where the system has no such table.
+fn mount_table() -> String waits {
+    let mut table = string.new()
+    if let Ok((process, _, _)) = readonly_dir("/proc/self") {
+        if result.is_err(std.file.read_string_bounded(process, mut table, "mountinfo", 4194304)) {
+            return ""
+        }
+    }
+    take table
+}
+
+// The size and file count of the tmpfs mounted at /tests/<index>. `None` when there is none, or when
+// another file system is mounted beneath it.
+// A row is `ID PARENT DEVICE ROOT PLACE OPTIONS [TAG..] - KIND SOURCE LIMITS`.
+fn space_limits(table: String, index: u64) -> Option[String] {
+    let mut found: Option[String] = None
+    let mut at = 0u64
+    while let Some((row, below)) = string.next_line(table, at) {
+        at = below
+        let Some((mount, kind)) = string.split_once(row, " - ") else {
+            continue
+        }
+        // Emptying the space would also empty what is mounted beneath it.
+        if string.contains(mount, " /tests/\(index)/") {
+            return None
+        }
+        if !string.contains(mount, " / /tests/\(index) ") {
+            continue
+        }
+        // A later mount hides an earlier one.
+        found = None
+        let Some(limits) = string.strip_prefix(kind, "tmpfs ") else {
+            continue
+        }
+        let mut size = "any size"
+        let mut files = "any number of"
+        let Some((_, options)) = string.split_once(limits, " ") else {
+            continue
+        }
+        let mut word = 0u64
+        while let Some((option, after)) = string.next_split(options, word, ",") {
+            word = after
+            if let Some(n) = string.strip_prefix(option, "size=") {
+                size = match string.strip_suffix(n, "k") {
+                    Some(kib) => "\(kib) KiB",
+                    None => "\(n) bytes",
+                }
+            }
+            if let Some(n) = string.strip_prefix(option, "nr_inodes=") {
+                files = "\(n)"
+            }
+        }
+        found = Some("\(size) and \(files) files")
+    }
+    take found
+}
+
+// A new directory for one test beneath `root`: in `own`, emptied first, or else in the run's.
+fn open_room(
+    p: Prepared,
+    root: String,
+    name: String,
+    own: Option[Dir],
+) -> Result[Room, ExecError] waits {
+    let path = "\(root)/\(name)"
+    let Some(dir) = own else {
+        let shared = p.tests.shared
+        private_dir(shared, path) ?=> |_| start_fault_at(shared)
+        return Ok(Room(dir: shared, path: take path, own: false))
+    }
+    empty_space(dir) ?=> dir_fault
+    let mut out: Bytes = []
+    if release_file(mut out, dir, b"in", 3, string.as_bytes(p.tests.way), 0) != 1 {
+        return Error(start_fault_at(dir))
+    }
+    private_dir(dir, root) ?=> |_| start_fault_at(dir)
+    private_dir(dir, path) ?=> |_| start_fault_at(dir)
+    Ok(Room(dir, path: take path, own: true))
+}
+
+// Everything goes but the lock that this runner holds.
+fn empty_space(dir: Dir) -> Result[(), IoError] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(dir, mut entries, None) ?=> |_| Other(5)
+    for entry in entries {
+        if entry.name == "lock" {
+            continue
+        }
+        match entry.kind {
+            Directory => std.dir.remove_all(dir, entry.name)?,
+            _ => std.file.remove(dir, entry.name)?,
+        }
+    }
+    Ok(())
+}
+
+// The room of a test that runs alone.
+fn first_space(p: Prepared) -> Option[Dir] {
+    if list.is_empty(p.tests.own) {
+        None
+    } else {
+        Some(p.tests.own[0])
+    }
+}
+
+// The place, not yet made, of another run of the same test.
+fn beside(room: Room, suffix: String) -> Room {
+    Room(dir: room.dir, path: "\(room.path)-\(suffix)", own: room.own)
+}
+
+fn vacate(room: Room, mut free: List[Dir]) {
+    if room.own {
+        list.push(mut free, room.dir)
+    }
+}

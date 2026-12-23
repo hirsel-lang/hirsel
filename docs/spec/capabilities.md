@@ -211,6 +211,13 @@ The tests of a run share the space of that file system. While it has less than 1
 that fails is reported as `incomplete` with the cause `space_full`, since another test may have
 filled it.
 
+A Compute job can bring one file system per test, mounted at `/tests/0`, `/tests/1` and so on
+([compute](compute.md)). Then each running test has one to itself, and `hirsel test` runs at most as
+many tests at once as there are. It empties a file system before the next test gets it. A test
+that fails with less than 1 MiB left in its own is also `incomplete` with the cause `space_full`,
+and the report names the limit. A file system that another `hirsel test` in the same job holds is
+not used again.
+
 #### Host phases of a driver
 
 A driver release with a host protocol has no `main` to grant. Its typed inventory

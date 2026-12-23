@@ -39,32 +39,32 @@ int main(int argc, char **argv) {
     assert(text.p_flags == (PF_R | PF_X) && pool.p_flags == PF_R);
     assert(text.p_offset + text.p_filesz <= pool.p_offset && pool.p_offset + pool.p_filesz == n);
     uint64_t *abi = memmem(stage, text.p_offset, "HIRSEL_LSH_ABI03", 16);
-    assert(abi && abi[2] == 1 && abi[3] == 36);
+    assert(abi && abi[2] == 1 && abi[3] == 37);
     assert(abi[6] >= ro.p_vaddr && abi[6] + 32 <= ro.p_vaddr + ro.p_filesz);
     unsigned char *code = stage + text.p_offset;
     uint64_t first = 0;
-    for (size_t i = 64; i + 36 * 64 < text.p_filesz; i += 64) {
+    for (size_t i = 64; i + 37 * 64 < text.p_filesz; i += 64) {
         size_t j = 0;
-        for (; j < 36; j++) {
+        for (; j < 37; j++) {
             size_t off = i + 64 * j;
             int32_t rel;
             memcpy(&rel, code + off + 1, 4);
             if (code[off] != 0xe9 || text.p_vaddr + off + 5 + rel != abi[7 + j]) break;
             for (int k = 5; k < 64; ++k) assert(code[off + k] == 0xcc);
         }
-        if (j == 36) {
+        if (j == 37) {
             assert(!first);
             first = i;
         }
     }
     assert(first);
-    for (size_t i = 0; i < 36; ++i) {
+    for (size_t i = 0; i < 37; ++i) {
         unsigned char *slot = code + first + i * 64;
         slot[0] = 15;
         slot[1] = 11;
         memset(slot + 2, 0xcc, 62);
     }
-    uint64_t header[] = {first, first + 36 * 64, text.p_filesz};
+    uint64_t header[] = {first, first + 37 * 64, text.p_filesz};
     emit(&size, 8);
     emit(stage + ro.p_offset + abi[6] - ro.p_vaddr, 32);
     emit(shell, size);

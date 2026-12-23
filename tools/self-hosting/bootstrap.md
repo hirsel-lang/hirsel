@@ -101,7 +101,7 @@ dependency on std. Neither step needs the library repository or network access.
 
 ## Prepared HTTPS launcher
 
-Use a prepared seed that understands the 36-slot launcher ABI and a native
+Use a prepared seed that understands the 37-slot launcher ABI and a native
 `hirsel-runtime-build` executable. The runtime builder compiles the hybrid
 share operation with the same Hirsel sources as the companion PQ archive.
 The host supplies socket I/O, system trust roots, randomness and time.

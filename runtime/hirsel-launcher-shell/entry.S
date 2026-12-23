@@ -113,7 +113,7 @@ compiler_identity:
 .globl hirsel_launcher_abi
 hirsel_launcher_abi:
     .ascii "HIRSEL_LSH_ABI03"
-    .quad 1, 36, pool_address, entry_address, compiler_identity
+    .quad 1, 37, pool_address, entry_address, compiler_identity
     .quad hirsel_core_seal_run
     .quad hirsel_core_issue_run
     .quad hirsel_core_issue_test
@@ -150,3 +150,4 @@ hirsel_launcher_abi:
     .quad hirsel_core_startup_file_metadata
     .quad hirsel_core_startup_inherit
     .quad hirsel_core_issue_test_rights
+    .quad hirsel_core_open_test_space

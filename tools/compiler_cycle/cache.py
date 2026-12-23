@@ -852,4 +852,8 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> None:
                               cwd=root, capture_output=True, text=True)
         if proc.returncode:
             raise Refused(f"bootstrap reader failed ({proc.returncode}): {proc.stderr.strip()}")
+        # A reader from an older seed carries a launcher without the newest slot, and this checkout's beside it.
+        newest = reader / "launcher-shell"
+        if newest.is_file():
+            pins.setdefault("launcher_shell", _read_regular_nofollow(newest, max_bytes=64 << 20))
         stage_hirsel(dest, root=root, seed=reader / "hirsel", **pins)

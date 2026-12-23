@@ -23,7 +23,7 @@ The `--fixtures` and `--verify` modes also build this target. The ARM entry plac
 are literal addresses. The x86 binder uses a pool immediate and a rel32 jump.
 
 The second command takes a trusted prepared x86-64 ELF and its sibling
-toolchain. The test extractor verifies the 36 jumps against the source table,
+toolchain. The test extractor verifies the 37 jumps against the source table,
 restores the compiler's trap slots, and passes the code, pool and identity to
 the repository's Hirsel ELF binder. No code from the old launcher enters the
 shell. The test toolchain contains the core and task shells, descriptors,
@@ -124,7 +124,7 @@ settings rules. Darwin starts no workers, so such a program refuses startup ther
 ## Pinned Place client on Linux
 
 ABI03 `issue_libexec` (zero-based slot 10) reserves flags `5` for
-`libexec/hirsel/place-client`. Both the 36-slot launcher table and the
+`libexec/hirsel/place-client`. Both the 37-slot launcher table and the
 Direct ABI stay unchanged. Darwin refuses this mode.
 
 The prepared caller opens the installed helper, checks its ELF header and
@@ -236,6 +236,13 @@ the read end at fd 7 and `HIRSEL_SECRET_RIGHTS=<launcher pid>:7`, the only
 form the Direct child accepts. Any other version, an empty descriptor or one
 over 64 KiB is refused before spawn.
 
+## Test spaces
+
+`open_test_space(path)` (slot 36) opens the file system that a job mounted for one test, and is the
+only operation that opens an absolute directory for writing. The path is exactly `/tests/<digits>`,
+crosses no link, and names a directory that this user owns with mode 0700. A path that does not
+exist is `NotFound`, and anything else is `Denied`. Only the test runner calls it.
+
 ## Test working directories
 
 The test runner prefixes each launch with two empty spans and a workspace-relative
@@ -303,7 +310,7 @@ Descriptor numbers, inodes and host pointers stay private.
 
 ## Compiler compute units
 
-The private ABI03 table has 36 slots. Pass a 32-byte mutable buffer
+The private ABI03 table has 37 slots. Pass a 32-byte mutable buffer
 starting with the 16 ASCII bytes `HIRSEL_UNITS_V01` to `startup_image`
 (zero-based slot 26). On `Ok(32)`, read two little-endian u64 words at
 offsets 16 and 24. They hold the worker count (slot 11, 1–32) and the

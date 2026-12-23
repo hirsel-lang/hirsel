@@ -51,7 +51,7 @@ hirsel_core_launcher_same_bytes:
 .type hirsel_launcher_abi, %object
 hirsel_launcher_abi:
     .ascii "HIRSEL_LSH_ABI03"
-    .quad 1, 36, .Lpool, .Lentry, generation_compiler_identity
+    .quad 1, 37, .Lpool, .Lentry, generation_compiler_identity
     launcher_slots
 .size hirsel_launcher_abi, .-hirsel_launcher_abi
 .section .note.GNU-stack,"",%progbits

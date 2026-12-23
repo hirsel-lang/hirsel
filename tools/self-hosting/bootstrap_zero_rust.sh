@@ -37,12 +37,32 @@ HDATA
         (cd "$scratch" && "$seed" lock project --offline &&
             "$seed" run project --frozen --dir . --dir compiler/hirsel-git --grant Stderr)
     fi
-    shell=()
+    linux=
+    link() { (cd "$scratch" && HIRSEL=$seed target/rt/host target/rt/driver launcher runtime target/rt/rt-build linux-x86_64 "$1"); }
     if [[ $(uname -sm) == "Linux x86_64" ]]; then
+        linux=1
+        (cd "$scratch" && make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$seed")
+    fi
+    # A seed pins the launcher contract it was built with. One from before the newest slot gets the
+    # contract and launcher without it, and the reader, which runs no tests, a refusal in its place.
+    # The stage that the reader makes needs the whole launcher, so link that too.
+    contract=$scratch/tools/self-hosting/prepared_contract.hirsel
+    pin=$({ sha256sum "$contract" 2>/dev/null || shasum -a 256 "$contract"; } | cut -d' ' -f1)
+    if ! grep -qF "$pin" "$seed"; then
+        [[ -z $linux ]] || link target/newest
+        edit "$contract" '/^fn open_test_space(/d'
+        edit "$contract" '$d'
+        edit "$scratch/runtime/hirsel-launcher-shell/entry.S" '/hirsel_core_open_test_space$/d; s/\.quad 1, 37,/.quad 1, 36,/'
+        edit "$scratch/compiler/hirsel-compiler/native_launcher.hirsel" \
+            '/(0, "open_test_space", true),$/d; s/end != 39$/end != 38/; s/first + 37 \*/first + 36 */'
+        echo 'fn open_test_space(path: Bytes) -> Result[(Dir, u64, u64), IoError] waits { Error(Denied) }' \
+            >>"$scratch/tools/self-hosting/prepared_test_rooms.hirsel"
+    fi
+    shell=()
+    if [[ -n $linux ]]; then
         # The reader runs this checkout's CLI, which can call host operations that
         # the seed's launcher lacks, so link the launcher from this checkout.
-        (cd "$scratch" && make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$seed" &&
-            HIRSEL=$seed target/rt/host target/rt/driver launcher runtime target/rt/rt-build linux-x86_64 target/launcher)
+        link target/launcher
         shell=(--launcher-shell target/launcher/linux-x86_64 "$(sha256sum "$scratch/target/launcher/linux-x86_64" | cut -d' ' -f1)")
     fi
     # An older seed's inventory lacks these runtime modules. The CLI manifest gives them to any seed once.
@@ -59,13 +79,14 @@ HDATA
 &/"
         done
     done <<<$'hirsel-core-rt format36 format36\nhirsel-rt-sim handover simulator.handover'
-    # An older seed's list of runner files lacks these two, so give it their code in one it knows.
-    (cd "$scratch/tools/self-hosting" && cat prepared_{doc_examples,saved_build}.hirsel >>prepared_results.hirsel && tee prepared_{doc_examples,saved_build}.hirsel </dev/null)
+    # An older seed's list of runner files lacks these, so give it their code in one it knows.
+    (cd "$scratch/tools/self-hosting" && cat prepared_{doc_examples,saved_build,test_rooms}.hirsel >>prepared_results.hirsel && tee prepared_{doc_examples,saved_build,test_rooms}.hirsel </dev/null)
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
     echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"
     (cd "$scratch" && "$seed" self-host stage --no-refresh-units --out target/reader ${shell[@]+"${shell[@]}"})
     mv "$scratch/target/reader" "$out"
+    [[ ! -d $scratch/target/newest ]] || install -m400 "$scratch/target/newest/linux-x86_64" "$out/launcher-shell"
     exit
 fi
 if [[ ${1:-} == --cross ]]; then
