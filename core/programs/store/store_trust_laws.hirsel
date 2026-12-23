@@ -315,6 +315,56 @@ fn trust_teardown_fail_case(c: Clock) -> Result[(), Error] waits {
     fail("the law failed first")
 }
 
+// A stopped journal is not a damaged pack. The first failure must reach both callers.
+fn trust_teardown_stopped(c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let W2Gate(
+        root: take root,
+        server: take server,
+        arm: take arm,
+        counts: _,
+    ) = w2_gate(tasks, c, std.sim.fs.new(), 8388608)
+    let mut db = open_funded(tasks, root, c, r, journal_crash_options())?
+    let schema = law_table(mut db, "items", std.codec.key_u64(), std.codec.of_u64())?
+    durable(mut db, schema)?
+    let items = table(mut db, "items", std.codec.key_u64(), std.codec.of_u64())?
+    let hit = w2_arm(arm, 0, WriteOrBarrier)
+    let ticket = journal_put_ticket(mut db, items, 1)?
+    let Error(Poisoned(Closed)) = durable(mut db, ticket) else {
+        fail("store trust: durable missed the stopped journal")
+    }
+    assert(result.unwrap(channel.try_receive(hit)))
+    let Some(Closed) = journal_poison(db) else {
+        fail("store trust: the first failure was not retained")
+    }
+    let Error(Poisoned(Closed)) = close(take db) else {
+        fail("store trust: close lost the journal failure")
+    }
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(())
+}
+
+// A failed acknowledgement must be reported. Reporting it must not hide a bad index.
+fn trust_teardown_broken(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    report: bool,
+) -> Result[(), Error] waits {
+    let (take opened, _) = trust_indexed_directory_fixture(tasks, d, c, r)?
+    let mut db = take opened
+    let (_, by_v) = bind_declaration(mut db, Open, trust_indexed_schema)?
+    walk_edit(mut db, by_v.id, walk_entry(20, Some(2)), None)?
+    let ticket = current_journal(db)
+    let _ = journal_ack(mut db, Broken(Closed))
+    if report {
+        let Error(Poisoned(Closed)) = durable(mut db, ticket) else {
+            fail("store trust: durable hid the failed acknowledgement")
+        }
+    }
+    Ok(())
+}
+
 fn trust_teardown_dir_case(take job: TeardownDirCase) -> Result[(), Error] waits {
     let dir_db = open_funded(job.tasks, job.d, job.c, job.r, disk_crash_options("checkpoint"))?
     manifest.disk_write_synced(job.d, job.pack, job.raw)?
@@ -443,6 +493,28 @@ fn test_teardown_catches_corrupt_live_db(
         ) if trust_causes_contain(causes, "the law failed first")
             && !trust_causes_contain(causes, "store trust teardown") => (),
         _ => fail("store trust: teardown hid the law's own failure"),
+    }
+    trust_teardown_stopped(c, r, tasks)?
+    for report in [false, true] {
+        let broken = task.spawn(
+            tasks,
+            bytes 33554432,
+            tasks,
+            disk_test_directory(d),
+            c,
+            r,
+            report,
+            trust_teardown_broken,
+        )
+        let expected = if report {
+            "index by_v fault Missing"
+        } else {
+            "unreported journal failure"
+        }
+        match task.join(take broken) {
+            Error(Failed(causes)) if trust_causes_contain(causes, expected) => (),
+            _ => fail("store trust: teardown missed \(expected)"),
+        }
     }
     // 2. Live Directory Db with a corrupted pack frame left at close/drop.
     let child = disk_test_directory(d)

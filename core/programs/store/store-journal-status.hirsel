@@ -863,6 +863,16 @@ fn check_recorded_open_limits(
     check_open_journal_floor(options, found.frame)
 }
 
+// Record the error at the return boundary. Consuming Broken alone is insufficient:
+// a drain can acknowledge the requested ticket before finding a later failure.
+fn note_journal_failure[T](mut db: Db, reply: Result[T, Error]) {
+    if let Error(Poisoned(_)) = reply {
+        if option.is_some(journal_poison(db)) {
+            db.journal_failure_reported = true
+        }
+    }
+}
+
 fn journal_poison(db: Db) -> Option[IoError] {
     match db.disk {
         Some(state) => queue_accounting(state).poison,
@@ -958,12 +968,12 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
     // missed removals below it after restoring the MANIFEST mirror (AP21).
     let was_cutting = option.is_some(owned.tend.flight)
     owned.tend.flight = None
-    let was_poisoned = option.is_some(journal_poison(owned))
     let mut failure: Option[Error] = None
     if let Error(take e) = drain_close_journal(mut owned) {
-        // As for a failed cut below: a disk failure poisons the handle.
-        if let Io(_) | Poisoned(_) = e {
-            owned.skip_test_teardown = true
+        if !directory_journal(owned) {
+            if let Io(_) | Poisoned(_) = e {
+                owned.skip_test_teardown = true
+            }
         }
         failure = Some(take e)
     }
@@ -1004,22 +1014,16 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
             match cut_install(mut owned, NoHolderChange) {
                 Ok(_) => (),
                 Error(Full(_)) if result.is_ok(healthy(owned)) => (),
-                Error(Io(err)) => {
-                    owned.skip_test_teardown = true
-                    failure = Some(Io(err))
-                },
-                Error(Poisoned(err)) => {
-                    owned.skip_test_teardown = true
-                    failure = Some(Poisoned(err))
-                },
                 Error(take e) => {
                     failure = Some(take e)
                 },
             }
         }
     }
-    if !was_poisoned && option.is_some(journal_poison(owned)) {
-        owned.skip_test_teardown = true
+    // close_directory always returns the first journal failure, even if the
+    // drain found it on an earlier call. Keep checking the readable state.
+    if directory_journal(owned) && option.is_some(journal_poison(owned)) {
+        owned.journal_failure_reported = true
     }
     teardown_hook(owned)
     let connection = replace(mut owned.disk, None)
@@ -1089,6 +1093,12 @@ pub fn ticket_acknowledged(db: Db, t: Ticket) -> Result[bool, Error] {
 /// already sent, without waiting, so `ticket_acknowledged` answers for any ticket. A
 /// journal that ended without an ack is terminal, as in journal_receive.
 pub fn acknowledge(mut db: Db) -> Result[(), Error] {
+    let reply = acknowledge_groups(mut db)
+    note_journal_failure(mut db, reply)
+    take reply
+}
+
+fn acknowledge_groups(mut db: Db) -> Result[(), Error] {
     if let Some(e) = journal_poison(db) {
         return Error(Poisoned(e))
     }

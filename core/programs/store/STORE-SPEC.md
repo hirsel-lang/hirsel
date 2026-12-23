@@ -1056,6 +1056,8 @@ When the Db is poisoned, step 1 is skipped: anything still queued is dropped by 
 
 **A poisoned Db** returns `Poisoned(e)` from every call except `close`, `identity` and `snapshot`. Snapshots of it stay readable.
 
+**Test teardown.** A Directory journal I/O failure returned to the caller, including by `close`, does not itself fail verification. Dropping a Db with an unreported journal failure fails verification. Reporting the failure leaves the checks of readable packs and live indexes in force. A successful wait for an earlier ticket does not report a later failure observed in the same drain.
+
 ### 1.11 Resident memory and its admission bound
 
 ```hirsel signatures store/store
