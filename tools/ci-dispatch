@@ -33,9 +33,10 @@ Then it runs `gh workflow run WORKFLOW --ref REF`, or tags HEAD and pushes the
 tag. `--dry-run` runs every gate and stops before dispatching.
 
 `-R hirsel-lang/NAME` dispatches a workflow of another hirsel-lang repository,
-which has no checkout here. It refuses release workflows, which stay with this
-repository's gates, and instead requires that WORKFLOW exists at
-REF in that repository and declares workflow_dispatch. A sibling dispatch is
+which has no checkout here. It requires that WORKFLOW exists at REF in that repository
+and declares workflow_dispatch. A release workflow runs only as a trial: REF must be a
+branch, and every job without `if: github.event_name == 'push'` must have no write
+permission, environment or secret, also in the workflows it calls. A sibling dispatch is
 idempotent for each (repository, WORKFLOW, REF's head commit): when any run of
 WORKFLOW already exists at that commit, in flight or completed and however it was
 started, ci-dispatch prints it, exits 0 and dispatches nothing. Only a commit with no
@@ -346,11 +347,50 @@ def tag_library(args, workflow):
     return 0
 
 
+def trial_refusal(repo, commit, path, rights=None):
+    """Why a run of PATH that a person starts could publish, or None. A called workflow gets its caller's RIGHTS."""
+    import yaml
+    workflow = workflow_value(yaml.compose(repo_file(repo, path, commit), yaml.SafeLoader))
+    rights = workflow.get('permissions', rights)
+    if re.search(r'\bsecrets\b', json.dumps(workflow.get('env', '')), re.I):
+        return f'{path} uses a secret'
+    for name, job in workflow['jobs'].items():
+        if job.get('if') == "github.event_name == 'push'":
+            continue
+        granted = job.get('permissions', rights)
+        if granted != 'read-all' and not (isinstance(granted, dict) and set(granted.values()) <= {'read', 'none'}):
+            return f'job {name} of {path} is not limited to read permissions'
+        if 'environment' in job:
+            return f'job {name} of {path} has an environment'
+        if re.search(r'\bsecrets\b', json.dumps(job), re.I):
+            return f'job {name} of {path} uses a secret'
+        if called := job.get('uses'):
+            local = re.fullmatch(r'\./(\.github/workflows/[A-Za-z0-9._-]+)', called)
+            shared = re.fullmatch(r'(hirsel-lang/[A-Za-z0-9._-]+)/(\.github/workflows/[A-Za-z0-9._-]+)@([0-9a-f]{40})', called)
+            if not local and not shared:
+                return f'job {name} of {path} calls {called}, which is not a fixed hirsel-lang commit'
+            target = (repo, commit, local[1]) if local else (shared[1], shared[3], shared[2])
+            if failure := trial_refusal(*target, granted):
+                return failure
+    return None
+
+
+def trial_gate(repo, ref, commit, path):
+    """Check that starting release workflow PATH by hand on REF can only be a trial."""
+    import yaml
+    try:
+        for kind, wanted in ('heads', True), ('tags', False):
+            rows = json.loads(gh_api(f'repos/{repo}/git/matching-refs/{kind}/{quote(ref)}'))
+            if any(row['ref'] == f'refs/{kind}/{ref}' for row in rows) != wanted:
+                return f'a trial of {path} runs on a branch whose name is not also a tag, not on {ref}'
+        return trial_refusal(repo, commit, path)
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError, yaml.YAMLError) as error:
+        return f'cannot tell whether {path} would publish: {error!r}'
+
+
 def dispatch_sibling(args, workflow):
     """Dispatch WORKFLOW of another hirsel-lang repository, which has no checkout here."""
     repo = args.repo
-    if workflow.startswith('release') or workflow == EDITOR_WORKFLOW:
-        return refuse(f'{workflow} is a release workflow; release cuts run from {HOME_REPO}')
     path = f'.github/workflows/{workflow}'
     found = subprocess.run(['gh', 'api', f'repos/{repo}/contents/{path}?ref={quote(args.ref, safe="")}'],
                            cwd=ROOT, capture_output=True, text=True)
@@ -364,6 +404,9 @@ def dispatch_sibling(args, workflow):
     commit = head.stdout.strip()
     if head.returncode or not re.fullmatch(r'[0-9a-f]{40}', commit):
         return refuse(f'cannot resolve {args.ref} in {repo}: {head.stderr.strip()}')
+    if workflow.startswith('release') or workflow == EDITOR_WORKFLOW:
+        if failure := trial_gate(repo, args.ref, commit, path):
+            return refuse(failure)
     print(f'ci-dispatch: {repo} {workflow} at {args.ref} ({commit[:12]})', flush=True)
     if run := run_at(workflow, commit, ('-R', repo), completed=True):
         return reuse(run, workflow, commit, args.field)
