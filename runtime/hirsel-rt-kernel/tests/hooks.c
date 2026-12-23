@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -45,6 +47,7 @@ extern bool hirsel_core_serving_admit(W,W,const W *,const void *,W,W);
 extern W hirsel_core_front_session(W,W), hirsel_core_lifecycle_session(W,W), hirsel_core_startup_scratch(W,W);
 typedef struct { W pointer, requested, available; } Allocation;
 extern Allocation hirsel_core_limit_enter(W,W);
+extern Allocation hirsel_core_alloc(W,W,W,W,W,bool,B);
 
 static W image[2], refs;
 static W bind_code(W d) { return d | 1; }
@@ -236,10 +239,16 @@ static B calls(W ctx,W *result,W *input) {
     pthread_barrier_wait(&both);
     return hirsel_core_foreign_wait(ctx,thread_body,input,0,result,0);
 }
-static B two_units(W ctx,W cfg,B *out) {
-    (void)cfg, (void)out;
+// No address space holds this block.
+static B hoard(W ctx,W *result,W *input) {
+    (void)result, (void)input;
+    pthread_barrier_wait(&both);
+    hirsel_core_alloc(ctx,0,1UL<<60,8,0,false,0);
+    return 0;
+}
+static B two_units(W ctx,UnitBody body) {
     static const Value word = {8,8,8,0};
-    Unit unit = {.bridge=calls,.input=word,.result=word,.inputs={8},.outputs={8}};
+    Unit unit = {.bridge=body,.input=word,.result=word,.inputs={8},.outputs={8}};
     W tasks[2], value = 9;
     for (int i = 0; i < 2; i++) {
         UnitSpawn s = hirsel_core_spawn_unit(ctx,10,4096,&value,&unit,0);
@@ -249,9 +258,29 @@ static B two_units(W ctx,W cfg,B *out) {
     for (int i = 0; i < 2; i++) hirsel_core_join(ctx,tasks[i],&value,0);
     return 0;
 }
+static B two_calls(W ctx,W cfg,B *out) { (void)cfg, (void)out; return two_units(ctx,calls); }
+static B two_blocks(W ctx,W cfg,B *out) { (void)cfg, (void)out; return two_units(ctx,hoard); }
 static B refused_unit(W ctx,W cfg,B *out) {
     refuse();
-    return two_units(ctx,cfg,out);
+    return two_calls(ctx,cfg,out);
+}
+static void *starve(void *input) {
+    pthread_barrier_wait(&both);
+    pthread_barrier_wait(&both);
+    hirsel_core_context_new(1048576);
+    return input;
+}
+// Two hosts make their first contexts when no mapping is left, so neither has
+// kernel state to share.
+static void starved(void) {
+    pthread_t other;
+    struct rlimit limit = {1,1};
+    assert(!pthread_create(&other,NULL,starve,0));
+    pthread_barrier_wait(&both);
+    assert(!setrlimit(RLIMIT_AS,&limit));
+    if (mmap(NULL,4096,PROT_READ,MAP_PRIVATE|MAP_ANONYMOUS,-1,0) != MAP_FAILED) _exit(77);
+    pthread_barrier_wait(&both);
+    hirsel_core_context_new(1048576);
 }
 static void refused(Body body,const char *reason) {
     int fds[2], status;
@@ -262,7 +291,8 @@ static void refused(Body body,const char *reason) {
         alarm(30);
         assert(dup2(fds[1],2) == 2);
         W input[64] = {1048576};
-        hirsel_core_os_run_with_sources(input,0,0,body);
+        if (body) hirsel_core_os_run_with_sources(input,0,0,body);
+        else starved();
         _exit(0);
     }
     close(fds[1]);
@@ -270,13 +300,19 @@ static void refused(Body body,const char *reason) {
     size_t n = 0;
     for (ssize_t rc; (rc = read(fds[0],text+n,sizeof text-1-n)) > 0;) n += rc;
     close(fds[0]);
-    assert(waitpid(child,&status,0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 102);
-    assert(!strcmp(text,reason));
+    assert(waitpid(child,&status,0) == child && WIFEXITED(status));
+    if (!body && WEXITSTATUS(status) == 77) {
+        puts("RLIMIT_AS is not enforced here, first mapping refusal not run");
+        return;
+    }
+    assert(WEXITSTATUS(status) == 102 && !strcmp(text,reason));
 }
 static void refusals(void) {
-    refused(refused_unit,"workers (2 requested): pthread_create 11\n");
     assert(!pthread_barrier_init(&both,NULL,2));
-    for (int i = 0; i < 32; i++) refused(two_units,"foreign helpers: errno 11\n");
+    for (int i = 0; i < 32; i++) refused(0,"run stop: HostMemory\n");
+    refused(refused_unit,"workers (2 requested): pthread_create 11\n");
+    for (int i = 0; i < 32; i++) refused(two_calls,"foreign helpers: errno 11\n");
+    for (int i = 0; i < 32; i++) refused(two_blocks,"run stop: HostMemory\n");
     assert(!pthread_barrier_destroy(&both));
 }
 

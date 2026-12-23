@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <assert.h>
@@ -28,6 +30,7 @@ extern Join hirsel_core_join(Word, Word, Word *, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { Word kind, causes; } Pair;
+extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
 typedef struct { Word kind, limit; } Grant;
 extern Grant hirsel_core_byte_grant(Word, Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
@@ -84,8 +87,11 @@ int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*sta
         return EAGAIN;
     }
     assert(created < width);
+    // The new thread may read the count before this call returns.
+    unsigned slot = created++;
     int rc = __real_pthread_create(id, attr, start, arg);
-    if (!rc) threads[created++] = *id;
+    if (rc) --created;
+    else threads[slot] = *id;
     return rc;
 }
 
@@ -812,7 +818,27 @@ static void dedicated_wakes(void) {
     }
 }
 
-// Every thread the host can refuse after a run starts stops it with one line.
+static void *starve(void *input) {
+    pthread_barrier_wait(&ready);
+    pthread_barrier_wait(&ready);
+    hirsel_core_os_run(input, 0, short_entry);
+    return NULL;
+}
+
+// Two hosts start their first runs when no mapping is left, so neither has
+// kernel state to share.
+static void starved(Word *input) {
+    pthread_t other;
+    struct rlimit limit = {1, 1};
+    assert(!__real_pthread_create(&other, NULL, starve, input));
+    pthread_barrier_wait(&ready);
+    assert(!setrlimit(RLIMIT_AS, &limit));
+    if (mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED) _exit(77);
+    pthread_barrier_wait(&ready);
+    hirsel_core_os_run(input, 0, short_entry);
+}
+
+// Every thread or mapping the host can refuse stops a run with one line.
 static void refused(Word *input, Entry entry, const char *reason) {
     int fds[2], status;
     assert(!pipe(fds));
@@ -822,7 +848,8 @@ static void refused(Word *input, Entry entry, const char *reason) {
         alarm(30);
         assert(dup2(fds[1], 2) == 2);
         created = joined = 0;
-        hirsel_core_os_run(input, 0, entry);
+        if (entry) hirsel_core_os_run(input, 0, entry);
+        else starved(input);
         _exit(0);
     }
     close(fds[1]);
@@ -830,8 +857,35 @@ static void refused(Word *input, Entry entry, const char *reason) {
     size_t n = 0;
     for (ssize_t rc; (rc = read(fds[0], text + n, sizeof text - 1 - n)) > 0;) n += rc;
     close(fds[0]);
-    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 102);
-    assert(!strcmp(text, reason));
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    if (!entry && WEXITSTATUS(status) == 77) {
+        puts("RLIMIT_AS is not enforced here, first mapping refusal not run");
+        return;
+    }
+    assert(WEXITSTATUS(status) == 102 && !strcmp(text, reason));
+}
+
+static void unmapped(void) {
+    Word input[40] = {1048576};
+    assert(!pthread_barrier_init(&ready, NULL, 2));
+    for (unsigned i = 0; i < 32; ++i) refused(input, NULL, "run stop: HostMemory\n");
+    assert(!pthread_barrier_destroy(&ready));
+}
+
+// No address space holds this block.
+static uint8_t hoard(Word ctx, Word *result, Word *input) {
+    (void)result; (void)input;
+    pthread_barrier_wait(&ready);
+    hirsel_core_alloc(ctx, 0, 1UL << 60, 8, 0, false, 0);
+    return 0;
+}
+
+static uint8_t refused_blocks(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word tasks[2];
+    for (unsigned i = 0; i < 2; ++i) tasks[i] = place(ctx, 0, hoard, 0);
+    for (unsigned i = 0; i < 2; ++i) collect(ctx, tasks[i]);
+    return 0;
 }
 
 static uint8_t refused_call(Word ctx, Word config, Word out) {
@@ -877,6 +931,8 @@ static void refusals(void) {
     together = true;
     for (unsigned i = 0; i < 32; ++i) refused(input, refused_units, "workers (1 requested): pthread_create 11\n");
     together = false;
+    refuse = 0;
+    for (unsigned i = 0; i < 32; ++i) refused(input, refused_blocks, "run stop: HostMemory\n");
     assert(!pthread_barrier_destroy(&ready));
     input[36] = (Word)&initial;
     input[37] = refuse = 1;
@@ -886,6 +942,7 @@ static void refusals(void) {
 
 int main(void) {
     initial_thread = pthread_self();
+    unmapped();
     startup();
     core_grants();
     foreign_calls();

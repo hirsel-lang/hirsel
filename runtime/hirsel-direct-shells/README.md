@@ -2013,8 +2013,9 @@ the same again on return from an exclusive one.
 
 Memory and table slots, at 8 bytes each, are charged to the limit in force
 and refunded when the instance ends. A refused charge makes growth return
-`0xffffffff`. A refused initial charge raises Capacity. The process exits
-with status 102 if the host can't supply pages that the limit has granted.
+`0xffffffff`. A refused initial charge raises Capacity. The process
+prints `run stop: HostMemory` and exits with status 102 if the host can't supply
+pages that the limit has granted.
 
 The [probe](tests/contained.c) runs hand-written guest functions through this
 interface on x86-64 and AArch64.
