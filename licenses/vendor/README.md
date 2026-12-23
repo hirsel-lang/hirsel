@@ -9,19 +9,19 @@ is pinned separately in the lock files.
 | --- | --- |
 | assets | [assets](https://github.com/hirsel-lang/assets/tree/d50cc373f48ea020f9faa0a8ac842f881a8c355e) |
 | aws_sigv4 | [aws_sigv4](https://github.com/hirsel-lang/aws_sigv4/tree/427c7582460506d63bef034f1f01390d16ca527b) |
-| bitpack | [bitpack](https://github.com/hirsel-lang/bitpack/tree/a557ddcbe21d4fee1ba4b4615fb9cf69be540ca0) |
+| bitpack | [bitpack](https://github.com/hirsel-lang/bitpack/tree/1f33848e7f2552d5308958957f74b801f6893886) |
 | acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/b9a799e7c0032a60f3a78d2a5279c4d66dc9c00d) |
 | doc | [doc](https://github.com/hirsel-lang/doc/tree/614891f7b7a63f4c99582b07303bb5fb4e657eb4) |
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
 | git | [git](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd) |
 | h2 | [h2](https://github.com/hirsel-lang/h2/tree/fbcc57e20c73def3473c6fe2c4045e6c01b92ccf) |
-| h3 | [h3](https://github.com/hirsel-lang/h3/tree/f4617ffdc1790649a0d9c8e9a9b1e730ff7d045e) |
+| h3 | [h3](https://github.com/hirsel-lang/h3/tree/5e001e3ccb9330c05c3150c6fbe55d5ed44909ea) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
-| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/dff7a6d4288197f3533386d1afbc969e162aacbe) |
+| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/72dbeac7d4a484c5c18391569dcf7122ccc0033e) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
-| parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/af3bd5256752f37252b55556fc45f9899d809ebf) |
-| quic | [quic](https://github.com/hirsel-lang/quic/tree/dcedd01b3e5d1e8cb9ac2b7dcb556c21c844ee93) |
+| parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/b184929b029bacf102e998bccd895ce0138558d9) |
+| quic | [quic](https://github.com/hirsel-lang/quic/tree/0fa779e0a0fe9ab83d7ae131b49a0fd1dd874133) |
 | dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/065b6d002194a1e016120479267d0efb4042a5fd) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/326ffbd483cc7ca13106f6a93445f97442f00656) |
 
