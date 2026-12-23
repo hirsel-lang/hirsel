@@ -18,7 +18,7 @@ hirsel add hirsel.ai/archive@1.0.2
 
 ## Pack a library offline
 
-Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hdata` and creates the `bytesize` directory. Packaging and publishing require a scoped name, and publishing also requires scope enrollment. Set `min_hirsel` to the oldest toolchain the package supports; package encoding 7 on `main` (upcoming `v0.6.0-pre`) requires at least `"0.6.0"` for packing and publishing (released `v0.5.2-pre` uses `"0.5.0"`):
+Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hdata` and creates the `bytesize` directory. Packaging and publishing require a scoped name, and publishing also requires scope enrollment. Set `min_hirsel` to the oldest toolchain the package supports; package encoding 7 requires at least `"0.6.0"` for packing and publishing:
 
 ```hdata
 min_hirsel: "0.6.0",

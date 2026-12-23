@@ -242,7 +242,7 @@ hirsel new app && cd app
 hirsel check && hirsel test --all && hirsel run
 ```
 
-The Place quickstart needs `v0.4.4-pre` or later. Dev generates the browser SDK and prints a local sign-in link.
+Start a Place. Dev generates the browser SDK and prints a local sign-in link.
 
 ```sh
 hirsel new app --place && cd app
@@ -251,7 +251,7 @@ hirsel dev
 
 Open the loopback sign-in link and save a note.
 
-`hirsel new mylib --lib` creates a library. The [first-day guide](docs/FIRST-DAY.md) walks through adding a library, developing a Place and deploying it. Deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)); on `main` (upcoming `v0.6.0`), multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`.
+`hirsel new mylib --lib` creates a library. The [first-day guide](docs/FIRST-DAY.md) walks through adding a library, developing a Place and deploying it. Deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)); multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`.
 
 ### Publish a library
 

@@ -4,7 +4,7 @@ Start with the `notes` project you ran locally in [Places](PLACES.md). You need 
 
 For a single host, run `sudo hirsel up` on a Linux systemd host with cgroup v2. For multiple hosts, select an enrolled host in a Fleet founded on an external bucket from the start — a single-host install cannot add hosts later. See [Bare-box Fleet](fleet-and-scaling.md#bare-box-fleet-found-enroll-place-and-drain), [Starting the host](spec/launch.md#starting-the-host) and [Operator reads and pairing](spec/cli.md#operator-reads).
 
-This guide follows `main` (upcoming `v0.6.0-pre`), where `app.hirsel` declares the App release. With `v0.5.2-pre`, read the guide shipped with your release: `hirsel docs show guide/deploy`. [Status](STATUS.md) lists platform readiness for Places and Fleet.
+`app.hirsel` declares the App release. Your installation carries this guide offline as `hirsel docs show guide/deploy`. [Status](STATUS.md) lists platform readiness for Places and Fleet.
 
 ## Package the application and its web files
 

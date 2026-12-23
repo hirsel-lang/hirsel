@@ -1,6 +1,6 @@
 # Places in ten minutes
 
-A Place runs application code beside a Store. Store owns the durable rows and indexes. Runner handles authenticated calls and pushes updates to subscribers. Start with the notes Place on `v0.4.4-pre` or later (`v0.5.2-pre` is the current published prerelease; starter manifests on `main` declare `min_hirsel: "0.6.0"`). [Install a toolchain](FAQ.md#which-release-do-i-install).
+A Place runs application code beside a Store. Store owns the durable rows and indexes. Runner handles authenticated calls and pushes updates to subscribers. Start with the notes Place, whose manifest declares `min_hirsel: "0.6.0"`. [Install a toolchain](FAQ.md#which-release-do-i-install).
 
 ```sh
 hirsel new notes --place
