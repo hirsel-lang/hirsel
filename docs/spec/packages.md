@@ -196,7 +196,8 @@ store. It refuses, and its first failure is reported in these words:
 
 | refused | first decoding failure |
 |---|---|
-| an encoding version below 7, or above 8 with a satisfied minimum | `unknown version <n>` |
+| an encoding version below 7 | `unknown version <n>; use a release packed by Hirsel 0.6.0 or later` |
+| an encoding version above 8 with a satisfied minimum | `unknown version <n>` |
 | an encoding 8 with an empty `Open` alias and no header declarations | `encoding 8 carries no Open alias or header declarations` |
 | an `Open` alias outside the alias form or `core` | `bad Open alias "<alias>"` |
 | an `Open` alias that is also a binding's alias | `Open alias <alias> is also a closed binding` |
