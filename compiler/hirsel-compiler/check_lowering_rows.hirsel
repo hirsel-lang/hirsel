@@ -7,9 +7,19 @@ const DISPATCHES: u8 = 2
 
 const RECURS: u8 = 4
 
+// Its text doesn't tell which literals it reads, so it is read again however little changed.
+const READS_POOL: u8 = 8
+
 pub opaque type BodyRows: codec {
-    // Everything a body's lowering key reads other than its text and what `reads` holds.
+    // Everything a body's lowering key reads other than its text and what `reads` holds, by the
+    // numbers this program gives it. While it stays the same no other body has to be read.
     bound: Digest,
+    // What the program says of every body at once, and which functions a callable value can name,
+    // in their order. Neither holds a number, nor do the three lists of digests below.
+    shape: Digest,
+    reach: Digest,
+    // Each function's name with what a body that calls it reads of it.
+    functions: List[Digest],
     // The text around the bodies, each file's part of it, and the values of the constants.
     context: Digest,
     files: List[Digest],
@@ -25,6 +35,9 @@ pub opaque type BodyRows: codec {
 pub fn no_body_rows() -> BodyRows {
     BodyRows(
         bound: [0; 8],
+        shape: [0; 8],
+        reach: [0; 8],
+        functions: [],
         context: [0; 8],
         files: [],
         values: [0; 8],
@@ -50,7 +63,7 @@ fn body_rows_bound(
         return [0; 8]
     }
     let n = list.len(c.signatures)
-    let mut buf: Bytes = [0x81, KEY_REVISION]
+    let mut buf: Bytes = [0x82, KEY_REVISION]
     put_digest(mut buf, c.around.outline)
     // Unchanged Runner source can call a different startup in this program.
     put_u32(mut buf, option.unwrap_or(c.startup_target, NONE))
@@ -169,27 +182,234 @@ fn compact_number(m: source.syntax.Module, name: u32) -> u32 {
     NONE
 }
 
-// The values of every constant and literal, as this program numbers them.
-fn constants_digest(m: source.syntax.Module, c: Checked) -> Digest {
+// What each body's row takes from the program: its functions by name, and the types the body has
+// named so far, each with its place among them.
+type RowNames {
+    functions: List[Digest],
+    seen: List[u64],
+    body: u64,
+    types: u64,
+    // Whether the body reads a literal that its text doesn't tell from the others.
+    pooled: bool,
+    // For each type a value was called through, whether its targets' numbers leave none out.
+    spans: Map[u32, u8],
+}
+
+fn named_functions(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    header_counts: List[u64],
+    view_ptrs: List[bool],
+) -> List[Digest] {
+    let n = list.len(c.signatures)
+    let mut out: List[Digest] = list.with_capacity(n)
+    let mut buf: Bytes = list.with_capacity(96)
+    for i in 0u64 .. n {
+        ir.truncate(mut buf, 0)
+        put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, ir.narrow(i))
+        // A call of one without a body may compare the callable values it passes.
+        put_bool(mut buf, i < list.len(m.functions) && signature_only(m.functions[i]))
+        ir.push(mut out, digest_bytes(buf))
+    }
+    take out
+}
+
+fn put_function(mut buf: Bytes, functions: List[Digest], raw: u32) {
+    let i: u64 = int.widen(raw)
+    if i < list.len(functions) {
+        put_u8(mut buf, 1)
+        put_digest(mut buf, functions[i])
+    } else {
+        put_u8(mut buf, 0)
+        put_u32(mut buf, raw)
+    }
+}
+
+// The digest of a type is long, so a body gives it once and then its place.
+fn put_row_type(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    mut names: RowNames,
+    t: u32,
+) {
+    let i: u64 = int.widen(t)
+    if i < types.FIRST_COMPOSITE && !types.is_held(t) || i >= list.len(names.seen) {
+        put_u64(mut buf, i)
+        return
+    }
+    let seen = names.seen[i]
+    if seen >> 32 == names.body {
+        put_u64(mut buf, 1u64 << 32 | seen & 4294967295)
+        return
+    }
+    put_u64(mut buf, 2u64 << 32)
+    put_digest(mut buf, lowering_type_digest(m, c, mut idx, t))
+    names.seen[i] = names.body << 32 | names.types
+    names.types += 1
+}
+
+// What no function's name leads to.
+fn rows_shape(
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    functions: List[Digest],
+) -> Digest {
+    let mut buf: Bytes = [0x83, KEY_REVISION]
+    put_bool(mut buf, idx.numbered)
+    put_u64(mut buf, list.len(idx.owners))
+    for owner in idx.owners {
+        put_str(mut buf, owner)
+    }
+    // Unchanged Runner source can call a different startup, and a test build adds a call to the
+    // hook's body.
+    for id in [option.unwrap_or(c.startup_target, NONE), teardown_verifier(c)] {
+        let at: u64 = int.widen(id)
+        put_bool(mut buf, at < list.len(functions))
+        if at < list.len(functions) {
+            put_digest(mut buf, functions[at])
+        }
+    }
+    for (record, grant) in c.resource_grants {
+        put_record_name(mut buf, m, idx, record)
+        put_u64(mut buf, grant)
+    }
+    digest_bytes(buf)
+}
+
+// The functions and literals a callable value can name, in the order of their numbers, which is
+// the order code tells them apart in.
+fn rows_reach(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    functions: List[Digest],
+) -> Digest {
+    let mut named: List[
+        (u32, u32, bool),
+    ] = list.with_capacity(list.len(c.called) + list.len(c.lifted))
+    for (id, ty) in c.called {
+        ir.push(mut named, (id, ty, false))
+    }
+    for k in 0u64 .. list.len(c.lifted) {
+        ir.push(mut named, (ir.narrow(list.len(m.functions) + k), c.lifted[k].ty, true))
+    }
+    list.sort_ordered(mut named)
+    let mut buf: Bytes = [0x84]
+    for (id, ty, literal) in named {
+        put_function(mut buf, functions, id)
+        put_bool(mut buf, literal)
+        put_bool(mut buf, value_made(c, int.widen(id)))
+        put_type_key(mut buf, m, c, mut idx, ty)
+    }
+    digest_bytes(buf)
+}
+
+// What the key of body `i` takes from its own function, past what its callers read.
+fn put_own_facts(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    functions: List[Digest],
+    inline_loans: List[List[(u64, u64)]],
+    verifier_units: List[bool],
+    i: u64,
+) {
+    put_digest(mut buf, functions[i])
+    put_bool(mut buf, c.entry == Some(ir.narrow(i)))
+    let f = view m.functions[i]
+    let unit: u64 = int.widen(f.unit)
+    let package = m.units[unit].package
+    put_bool(mut buf, package == CORE_PACKAGE)
+    put_bool(mut buf, package <= STD_PACKAGE)
+    put_bool(mut buf, f.unit > program_units(m))
+    put_bool(mut buf, unit < list.len(verifier_units) && verifier_units[unit])
+    if idx.numbered {
+        put_u64(mut buf, task_number(m, c, i))
+    }
+    if i < list.len(inline_loans) {
+        put_u64(mut buf, list.len(inline_loans[i]))
+        for (stride, size) in inline_loans[i] {
+            put_u64(mut buf, stride)
+            put_u64(mut buf, size)
+        }
+    }
+    // A copy of a generic function has no text of its own in `texts`.
+    if i >= list.len(c.texts) || c.texts[i] == [0; 8] {
+        let span = source.syntax.expr_span(m, f.body)
+        put_piece(mut buf, m.source, int.widen(span.start), source.lex.end(span))
+    }
+}
+
+// What every constant holds, its literals by what they are, and the literals that are alike. Which
+// of the others a body names follows from its text.
+fn constants_digest(m: source.syntax.Module, c: Checked, idx: LoweringIndex) -> Digest {
     let mut buf: Bytes = [0x7f]
-    put_u64(mut buf, c.static_count)
-    put_u64(mut buf, list.len(c.statics))
-    ir.extend(mut buf, c.statics)
     put_u64(mut buf, list.len(c.const_words))
     for k in 0u64 .. list.len(c.const_words) {
-        put_words(mut buf, c.const_words[k])
+        let words = view c.const_words[k]
         let value = m.constants[k].value.index
+        let typed = value != source.syntax.NO_BODY
+            && put_constant_words(mut buf, m, c, idx, c.types[int.widen(value)], words)
+        if !typed {
+            // Any of these can be a literal.
+            put_words(mut buf, words)
+            for word in words {
+                put_static_cursor(mut buf, idx, word)
+            }
+        }
         if value != source.syntax.NO_BODY {
-            put_bool(mut buf, c.constant[int.widen(value)])
-            put_u64(mut buf, c.bits[int.widen(value)])
+            let at: u64 = int.widen(value)
+            put_bool(mut buf, c.constant[at])
+            if is_static_checked(m, c, value) {
+                put_static_cursor(mut buf, idx, c.bits[at])
+            } else {
+                put_u64(mut buf, c.bits[at])
+            }
         }
     }
     put_u64(mut buf, map.len(c.const_static))
     for (id, cursor) in c.const_static {
         put_u32(mut buf, id)
-        put_u64(mut buf, cursor)
+        put_static_cursor(mut buf, idx, cursor)
+    }
+    for i in 0u64 .. list.len(idx.literal_alike) {
+        if idx.literal_alike[i] != 0 {
+            put_digest(mut buf, idx.literal_ids[i])
+        }
     }
     digest_bytes(buf)
+}
+
+// The words of a constant of type `ty`, or false if it doesn't say which of them are literals.
+fn put_constant_words(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    ty: u32,
+    words: List[u64],
+) -> bool {
+    if list.is_empty(words) {
+        put_u64(mut buf, 0)
+        return true
+    }
+    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+    if types.stored_leaves(m, c.tys, c.field_ty, ty, words, mut leaves) == None {
+        put_words(mut buf, words)
+        return false
+    }
+    let mut fixed = ir.dup(words)
+    for leaf in leaves {
+        fixed[leaf.leaf] = 0
+        put_static_cursor(mut buf, idx, words[leaf.leaf])
+    }
+    put_words(mut buf, fixed)
+    true
 }
 
 fn put_words(mut buf: Bytes, words: List[u64]) {
@@ -204,92 +424,126 @@ fn put_constant(
     mut buf: Bytes,
     m: source.syntax.Module,
     c: Checked,
-    idx: LoweringIndex,
+    mut idx: LoweringIndex,
+    mut names: RowNames,
     e: u64,
-    values: Digest,
 ) {
     let id = c.target[e]
     let k: u64 = int.widen(id)
     if k >= list.len(c.const_words) {
-        return put_digest(mut buf, values)
+        return put_pool(mut buf, c, mut idx, mut names)
     }
     if let Some(cursor) = ir.map_get(c.const_static, id) {
         put_static_cursor(mut buf, idx, cursor)
     }
     let words = view c.const_words[k]
-    if list.is_empty(words) {
-        let x = m.constants[k].value
-        if !c.constant[e] && x.index != source.syntax.NO_BODY {
-            hash_expr_structure(mut buf, m, x)
-            put_reads(mut buf, m, c, idx, written_nodes(m, x), 0, values)
-        }
-        return
+    if !put_constant_words(mut buf, m, c, idx, c.types[e], words) {
+        put_pool(mut buf, c, mut idx, mut names)
     }
-    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
-    if types.stored_leaves(m, c.tys, c.field_ty, c.types[e], words, mut leaves) == None {
-        return put_digest(mut buf, values)
+    let x = m.constants[k].value
+    if list.is_empty(words) && !c.constant[e] && x.index != source.syntax.NO_BODY {
+        hash_expr_structure(mut buf, m, x)
+        put_reads(mut buf, m, c, mut idx, mut names, written_nodes(m, x), 0)
     }
-    let mut fixed = ir.dup(words)
-    for leaf in leaves {
-        fixed[leaf.leaf] = 0
-        put_static_cursor(mut buf, idx, words[leaf.leaf])
+}
+
+// A literal that the body names itself.
+fn put_text_literal(mut buf: Bytes, idx: LoweringIndex, mut names: RowNames, cursor: u64) {
+    let i = cursor >> 32
+    if i < list.len(idx.literal_alike) && idx.literal_alike[i] != 0 {
+        names.pooled = true
     }
-    put_words(mut buf, fixed)
+    put_static_cursor(mut buf, idx, cursor)
+}
+
+fn put_pool(mut buf: Bytes, c: Checked, mut idx: LoweringIndex, mut names: RowNames) {
+    names.pooled = true
+    put_digest(mut buf, statics_digest(c, mut idx))
 }
 
 fn put_reads(
     mut buf: Bytes,
     m: source.syntax.Module,
     c: Checked,
-    idx: LoweringIndex,
+    mut idx: LoweringIndex,
+    mut names: RowNames,
     nodes: BodyNodes,
     base: u32,
-    values: Digest,
 ) {
     for e in nodes.exprs {
         let at: u64 = int.widen(e)
         let kind = c.kind[at]
         let raw = c.target[at]
-        let target = if is_local_expr(m, e, kind, raw) {
-            int.wrapping_sub(raw, base)
-        } else {
-            raw
-        }
         let mut facts: u64 = int.widen(kind)
         if c.constant[at] {
             facts |= 256
         }
         put_u64(mut buf, facts)
-        put_u64(mut buf, int.widen(c.types[at]) << 32 | int.widen(target))
+        put_row_type(mut buf, m, c, mut idx, mut names, c.types[at])
+        if is_local_expr(m, e, kind, raw) {
+            put_local(mut buf, raw, base)
+        } else if kind == FUNCTION || kind == FUNCTION_VALUE {
+            put_function(mut buf, names.functions, raw)
+        } else if kind == CLOSURE {
+            put_literal_row(mut buf, m, c, mut idx, mut names, raw, base)
+        } else if kind == CALL_VALUE {
+            put_row_type(mut buf, m, c, mut idx, mut names, raw)
+            if types.is_integer(c.types[at]) && !types.is_signed(c.types[at]) {
+                put_u8(mut buf, target_spans(m, c, mut names, raw))
+            }
+        } else if kind == RECORD {
+            put_record_name(mut buf, m, idx, raw)
+        } else if kind != CONSTANT {
+            put_u32(mut buf, raw)
+        }
+        if let Some(plan) = map.get(c.formats, e) {
+            for id in format_helpers(plan) {
+                put_function(mut buf, names.functions, id)
+            }
+        }
+        if kind == HANDLE_TAKE && types.is_held(c.types[at]) {
+            if let source.syntax.Call(
+                args: args,
+                ..,
+            ) = source.syntax.expr(m, source.syntax.ExprId(index: e)) && args.len > 0 {
+                // The key holds this type's number.
+                put_u32(mut buf, c.types[int.widen(m.args[low(args)].value.index)])
+            }
+        }
         if kind == CONSTANT {
-            put_constant(mut buf, m, c, idx, at, values)
+            put_constant(mut buf, m, c, mut idx, mut names, at)
         } else if kind == CODE_REVISION || kind == CODE_IDENTITY {
-            put_digest(mut buf, values)
+            put_pool(mut buf, c, mut idx, mut names)
         }
         if is_static_checked(m, c, e) {
-            put_static_cursor(mut buf, idx, c.bits[at])
+            put_text_literal(mut buf, idx, mut names, c.bits[at])
         } else {
             put_u64(mut buf, c.bits[at])
         }
     }
     for s in nodes.stmts {
-        put_u32(mut buf, int.wrapping_sub(c.binds[int.widen(s)], base))
+        put_local(mut buf, c.binds[int.widen(s)], base)
     }
     for p in nodes.pats {
         let at: u64 = int.widen(p)
         let kind = c.pat_kind[at]
         put_u8(mut buf, kind)
-        put_u32(mut buf, c.pat_ty[at])
-        put_u32(
-            mut buf,
-            if kind == patterns.P_BIND {
-                int.wrapping_sub(c.pat_target[at], base)
-            } else {
-                c.pat_target[at]
-            },
-        )
+        put_row_type(mut buf, m, c, mut idx, mut names, c.pat_ty[at])
+        if kind == patterns.P_RECORD {
+            put_record_name(mut buf, m, idx, c.pat_target[at])
+        } else {
+            put_local(
+                mut buf,
+                c.pat_target[at],
+                if kind == patterns.P_BIND {
+                    base
+                } else {
+                    0
+                },
+            )
+        }
         if kind == patterns.P_VALUE && is_static_bytes_type(c, c.pat_ty[at]) {
-            put_static_cursor(mut buf, idx, c.pat_bits[at])
+            put_text_literal(mut buf, idx, mut names, c.pat_bits[at])
         } else {
             put_u64(mut buf, c.pat_bits[at])
         }
@@ -303,6 +557,72 @@ fn put_reads(
     }
 }
 
+// Whether one range check admits the targets of a call through type `ft`, without the closures and
+// with them.
+fn target_spans(m: source.syntax.Module, c: Checked, mut names: RowNames, ft: u32) -> u8 {
+    if let Some(known) = ir.map_get(names.spans, ft) {
+        return known
+    }
+    let mut out = 0u8
+    if adjacent(callable_ids(m, c, ft, false, false)) {
+        out = 1
+    }
+    if adjacent(callable_ids(m, c, ft, true, false)) {
+        out = out | 2
+    }
+    ir.map_insert(mut names.spans, ft, out)
+    out
+}
+
+// A local by its place in its own body, or that there is none.
+fn put_local(mut buf: Bytes, raw: u32, base: u32) {
+    put_u32(
+        mut buf,
+        if raw == NONE {
+            NONE
+        } else {
+            int.wrapping_sub(raw, base)
+        },
+    )
+}
+
+fn put_record_name(mut buf: Bytes, m: source.syntax.Module, idx: LoweringIndex, raw: u32) {
+    let r: u64 = int.widen(raw)
+    if raw != NONE && r < list.len(m.records) {
+        put_u8(mut buf, 1)
+        put_qualified_name(mut buf, m, idx.owners, m.records[r].unit, m.records[r].name)
+    } else {
+        put_u8(mut buf, 0)
+        put_u32(mut buf, raw)
+    }
+}
+
+fn put_literal_row(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    mut names: RowNames,
+    raw: u32,
+    base: u32,
+) {
+    let k: u64 = int.widen(raw)
+    put_function(mut buf, names.functions, ir.narrow(list.len(m.functions) + k))
+    if k >= list.len(c.lifted) {
+        return
+    }
+    let literal = view c.lifted[k]
+    put_local(mut buf, literal.first, base)
+    put_row_type(mut buf, m, c, mut idx, mut names, literal.ty)
+    put_u64(mut buf, list.len(literal.captures))
+    for local in literal.captures {
+        put_local(mut buf, local, base)
+    }
+    for local in literal.writes {
+        put_local(mut buf, local, base)
+    }
+}
+
 fn teardown_verifier(c: Checked) -> u32 {
     match c.chosen.store_check {
         Some(check) => check.verifier,
@@ -313,7 +633,10 @@ fn teardown_verifier(c: Checked) -> u32 {
 fn put_body_row(
     m: source.syntax.Module,
     c: Checked,
-    idx: LoweringIndex,
+    mut idx: LoweringIndex,
+    mut names: RowNames,
+    inline_loans: List[List[(u64, u64)]],
+    verifier_units: List[bool],
     i: u64,
     known: bool,
     mut rows: BodyRows,
@@ -355,12 +678,19 @@ fn put_body_row(
             }
             let base = c.local_base[i]
             let mut buf: Bytes = list.with_capacity(64 + list.len(nodes.exprs) * 20)
-            put_reads(mut buf, m, c, idx, nodes, base, rows.values)
+            names.body = i + 1
+            names.types = 0
+            names.pooled = false
+            put_own_facts(mut buf, m, c, idx, names.functions, inline_loans, verifier_units, i)
+            put_reads(mut buf, m, c, mut idx, mut names, nodes, base)
             for local in int.widen(base) .. function_local_end(c, i) {
-                put_u32(mut buf, c.local_ty[local])
+                put_row_type(mut buf, m, c, mut idx, mut names, c.local_ty[local])
                 put_bool(mut buf, c.local_mut[local])
             }
             reads = digest_bytes(buf)
+            if names.pooled {
+                flags = flags | READS_POOL
+            }
         }
     }
     // No expression names this call: lowering writes it into the hook.
@@ -372,8 +702,10 @@ fn put_body_row(
     ir.push(mut rows.ends, ir.narrow(list.len(rows.calls)))
 }
 
-fn same_text(c: Checked, saved: BodyRows, i: u64) -> bool {
-    i >= list.len(c.texts) || c.texts[i] == saved.texts[i]
+// Whether body `i` is written as body `old` of `saved` was. One without a text of its own has its
+// text among what it reads.
+fn same_text(c: Checked, saved: BodyRows, i: u64, old: u64) -> bool {
+    i >= list.len(c.texts) || old < list.len(saved.texts) && c.texts[i] == saved.texts[old]
 }
 
 /// What each body reads and the calls it names. While the constants and the text around the
@@ -381,7 +713,7 @@ fn same_text(c: Checked, saved: BodyRows, i: u64) -> bool {
 pub fn body_rows(
     m: source.syntax.Module,
     c: Checked,
-    idx: LoweringIndex,
+    mut idx: LoweringIndex,
     header_counts: List[u64],
     view_ptrs: List[bool],
     inline_loans: List[List[(u64, u64)]],
@@ -392,16 +724,45 @@ pub fn body_rows(
     let n = list.len(c.signatures)
     let known = bound != [0; 8]
     let values = if known {
-        constants_digest(m, c)
+        constants_digest(m, c, idx)
     } else {
         [0; 8]
     }
-    let same = known
-        && saved.bound == bound
-        && saved.values == values
-        && saved.context == c.around.all
+    let held = known && saved.bound == bound
+    let same = held && saved.values == values && saved.context == c.around.all
+    let functions = if held {
+        ir.dup(saved.functions)
+    } else if known {
+        named_functions(m, c, mut idx, header_counts, view_ptrs)
+    } else {
+        []
+    }
+    let mut names = RowNames(
+        functions: functions,
+        seen: [],
+        body: 0,
+        types: 0,
+        pooled: false,
+        spans: map.new(),
+    )
+    ir.fill(mut names.seen, list.len(c.tys), 0u64)
     let mut rows = BodyRows(
         bound: bound,
+        shape: if held {
+            saved.shape
+        } else if known {
+            rows_shape(m, c, idx, names.functions)
+        } else {
+            [0; 8]
+        },
+        reach: if held {
+            saved.reach
+        } else if known {
+            rows_reach(m, c, mut idx, names.functions)
+        } else {
+            [0; 8]
+        },
+        functions: ir.dup(names.functions),
         context: c.around.all,
         files: ir.dup(c.around.files),
         values: values,
@@ -418,11 +779,13 @@ pub fn body_rows(
     let mut from = 0u64
     for i in 0u64 .. n {
         if !same {
-            put_body_row(m, c, idx, i, known, mut rows)
+            put_body_row(m, c, mut idx, mut names, inline_loans, verifier_units, i, known, mut rows)
             continue
         }
         let to: u64 = int.widen(saved.ends[i])
-        if i < list.len(m.functions) && same_text(c, saved, i) {
+        if i < list.len(m.functions)
+            && saved.flags[i] & READS_POOL == 0
+            && same_text(c, saved, i, i) {
             for k in from .. to {
                 ir.push(mut rows.calls, saved.calls[k])
             }
@@ -430,7 +793,7 @@ pub fn body_rows(
             ir.push(mut rows.flags, saved.flags[i] & (OWN_EMBEDS | DISPATCHES))
             ir.push(mut rows.ends, ir.narrow(list.len(rows.calls)))
         } else {
-            put_body_row(m, c, idx, i, true, mut rows)
+            put_body_row(m, c, mut idx, mut names, inline_loans, verifier_units, i, true, mut rows)
         }
         from = to
     }
@@ -483,6 +846,45 @@ pub fn tests_reach(c: Checked, rows: BodyRows) -> List[bool] {
     take out
 }
 
+// Which function of `saved` each of the first `nf` functions was, found by name, or `NONE`. A name
+// that two of them share tells neither.
+fn former_places(rows: BodyRows, saved: BodyRows, nf: u64) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(nf)
+    if rows.bound == saved.bound {
+        for i in 0u64 .. nf {
+            ir.push(mut out, ir.narrow(i))
+        }
+        return out
+    }
+    let mut places: Map[Digest, u32] = map.new()
+    for k in 0u64 .. list.len(saved.functions) {
+        let name = saved.functions[k]
+        let place = if ir.map_contains(places, name) {
+            NONE
+        } else {
+            ir.narrow(k)
+        }
+        ir.map_insert(mut places, name, place)
+    }
+    let mut users: List[u32] = ir.empty_list()
+    ir.fill(mut users, list.len(saved.functions), NONE)
+    for i in 0u64 .. nf {
+        let place = option.unwrap_or(ir.map_get(places, rows.functions[i]), NONE)
+        ir.push(mut out, place)
+        if place == NONE {
+            continue
+        }
+        let user = users[int.widen(place)]
+        if user == NONE {
+            users[int.widen(place)] = ir.narrow(i)
+        } else {
+            out[int.widen(user)] = NONE
+            out[i] = NONE
+        }
+    }
+    take out
+}
+
 /// Mark the bodies whose lowering key, and whose release site, are the ones last saved. A
 /// changed body reaches its callers only while it can be embedded in them, and reaches a
 /// body that dispatches whenever a callable value can name it.
@@ -500,10 +902,12 @@ pub fn settle_bodies(
             rows.flags[i] = rows.flags[i] | RECURS
         }
     }
-    if rows.bound == [0; 8] || saved.bound != rows.bound {
+    if rows.bound == [0; 8] || saved.bound == [0; 8] || saved.shape != rows.shape {
         return
     }
     let nf = list.len(m.functions)
+    let former = former_places(rows, saved, nf)
+    let dispatch = saved.reach == rows.reach
     let mut touched: List[bool] = ir.empty_list()
     // Text that moved within a file moves the lines of the bodies in it.
     let filed = list.len(rows.files) == list.len(m.units)
@@ -519,10 +923,17 @@ pub fn settle_bodies(
         )
     }
     let mut changed: List[u64] = ir.empty_list()
+    // Whether callers can embed each body now, or could when it was saved.
+    let mut embeds: List[bool] = list.with_capacity(nf)
     for i in 0u64 .. nf {
-        if !same_text(c, saved, i) {
+        let old: u64 = int.widen(former[i])
+        let found = former[i] != NONE
+        ir.push(mut embeds, !found || (rows.flags[i] | saved.flags[old]) & OWN_EMBEDS != 0)
+        if !found || !same_text(c, saved, i, old) {
             touched[int.widen(m.functions[i].unit)] = true
-        } else if rows.flags[i] == saved.flags[i] && rows.reads[i] == saved.reads[i] {
+        } else if rows.flags[i] == saved.flags[old]
+            && rows.reads[i] == saved.reads[old]
+            && (dispatch || rows.flags[i] & DISPATCHES == 0) {
             continue
         }
         ir.push(mut changed, i)
@@ -561,8 +972,8 @@ pub fn settle_bodies(
             callers[int.widen(starts[f])] = ir.narrow(i)
         }
     }
-    idx.settled = spared(idx, rows, saved, starts, callers, take changed, nf)
-    idx.placed = spared(idx, rows, saved, starts, callers, take moved, nf)
+    idx.settled = spared(idx, rows, embeds, starts, callers, take changed, nf)
+    idx.placed = spared(idx, rows, embeds, starts, callers, take moved, nf)
     for i in 0u64 .. nf {
         if !idx.settled[i] {
             idx.placed[i] = false
@@ -573,7 +984,7 @@ pub fn settle_bodies(
 fn spared(
     idx: LoweringIndex,
     rows: BodyRows,
-    saved: BodyRows,
+    embeds: List[bool],
     starts: List[u32],
     callers: List[u32],
     take pending: List[u64],
@@ -596,7 +1007,7 @@ fn spared(
                 }
             }
         }
-        if (rows.flags[i] | saved.flags[i]) & OWN_EMBEDS == 0 {
+        if !embeds[i] {
             continue
         }
         for k in starts[i] .. starts[i + 1] {
