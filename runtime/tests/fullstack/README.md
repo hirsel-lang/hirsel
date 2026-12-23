@@ -19,7 +19,7 @@ and the Tasks shell bound at staging time (see below).
 ```bash
 out=$(mktemp -d)
 tools/host/run-consumer-bounded/run-consumer-bounded \
-  --stats -- env LC_ALL=C "$runner/host" "$runner/driver" fullstack \
+  --stats -- "$runner/host" "$runner/driver" fullstack \
     "$kits" "$out/run" "$build" "$qemu"
 ```
 
