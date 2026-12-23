@@ -560,6 +560,54 @@ static Word monotonic(void) {
     return (Word)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+extern Transfer hirsel_core_receive_until(Word, Word, Word *, uint8_t, Word, Word, Word);
+
+enum { WAITERS = 1000 };
+static Channel blocked[WAITERS + 1];
+static Word next_at;
+
+static uint8_t wait_channel(Word ctx, Word *result, Word *input) {
+    Word index = *input, value;
+    Transfer r = hirsel_core_receive_until(ctx, blocked[index].receiver, &value,
+                                          index == WAITERS, 3, next_at, 0);
+    assert(!r.status);
+    if (index == WAITERS) {
+        assert(r.kind == 1 && monotonic() >= next_at);
+    } else {
+        assert(!r.kind && value == index);
+    }
+    *result = index;
+    return 0;
+}
+
+static uint8_t one_deadline(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word tasks[WAITERS + 1];
+    for (Word i = 0; i <= WAITERS; ++i) {
+        blocked[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+        assert(blocked[i].receiver);
+        if (i == WAITERS) next_at = monotonic() + 100000000;
+        Spawn s = hirsel_core_spawn(ctx, 10, 4096, &i, wait_channel, words, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+        assert(hirsel_core_direct_yield(ctx));
+    }
+    // With no runnable task, the dispatcher's first entry must give the deadline.
+    assert(*(Word *)(ctx + 272) == tasks[WAITERS]);
+    assert(collect(ctx, tasks[WAITERS]) == WAITERS);
+    for (Word i = WAITERS; i > 0; --i) {
+        Word index = i - 1;
+        Transfer r = hirsel_core_send(ctx, blocked[index].sender, &index, 0);
+        assert(r.kind == 1 && !r.status);
+        assert(collect(ctx, tasks[index]) == index);
+    }
+    for (Word i = 0; i <= WAITERS; ++i) {
+        hirsel_core_sender_drop(blocked[i].sender);
+        assert(!hirsel_core_receiver_drop(ctx, blocked[i].receiver));
+    }
+    return 0;
+}
+
 static atomic_uint occupied, computing, completed;
 static Word expires, cancel_at;
 static unsigned timer_case;
@@ -1098,6 +1146,9 @@ int main(void) {
     refusals();
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
+    input[0] = 67108864;
+    assert(!hirsel_core_os_run_with_units(input, 0, 0, one_deadline, false));
+    input[0] = 1048576;
     width = input[35] = 2;
     for (timer_case = 0; timer_case < 3; ++timer_case) {
         created = joined = 0;
