@@ -1,0 +1,530 @@
+/// Why `text` returned no JSON: T has no typed JSON profile, or its value cannot be written.
+pub type TextError = Unprepared(TypedError) | Unwritten(TypedWriteError)
+
+/// The `typed()` JSON of one value. Prepare a Format once instead for repeated calls.
+/// Alloc: T's prepared description, then the text's exact length.
+pub fn text[T: codec](value: T) -> Result[String, TextError] {
+    let binary: codec.Codec[T] = codec.of()
+    let description = codec.describe(binary) ?=> |e| Unprepared(CodecFormat(e))
+    let _ = json_schema.prepare_with(take description, Strict, Declared) ?=> Unprepared
+    let mut out = string.new()
+    push_value(mut out, binary, Strict, Declared, value) ?=> Unwritten
+    Ok(take out)
+}
+
+/// Appends one typed JSON value to out. Measures and reserves the entire append
+/// before changing the contents of out, so an error leaves out at its entry length.
+/// Alloc: GROWTH of out by the value's JSON length.
+pub fn push_typed[T: codec](
+    mut out: String,
+    format: Format[T],
+    value: T,
+) -> Result[(), TypedWriteError] {
+    push_value(mut out, format.binary, format.plan.profile, format.naming, value)
+}
+
+/// Streams one typed JSON value to send, one byte at a time, and returns its length.
+/// The length pass checks the whole value before start or send runs. No JSON buffer is allocated.
+pub fn encode_typed[T: codec](
+    format: Format[T],
+    value: T,
+    start: scoped fn(u64),
+    send: scoped fn(u8),
+) -> Result[u64, TypedWriteError] {
+    let length = value_length(format.binary, format.plan.profile, format.naming, value)?
+    start(length)
+    let mut s = writing(format.plan.profile, format.naming, false)
+    visit(
+        value,
+        mut s,
+        TypedWriter(
+            emit: scoped fn(part: Output) {
+                output_octets(part, send)
+            },
+            pass: WriteMeasured,
+        ),
+    )?
+    Ok(length)
+}
+
+/// The JSON of one value in Bytes of its exact length, for a body that owns them.
+pkg fn typed_bytes[T: codec](format: Format[T], value: T) -> Result[Bytes, TypedWriteError] {
+    let length = value_length(format.binary, format.plan.profile, format.naming, value)?
+    Ok(append_value(list.with_capacity(length), format.plan.profile, format.naming, value))
+}
+
+fn push_value[T: codec](
+    mut out: String,
+    binary: codec.Codec[T],
+    profile: Profile,
+    naming: Naming,
+    value: T,
+) -> Result[(), TypedWriteError] {
+    let length = value_length(binary, profile, naming, value)?
+    if let None = int.checked_add(string.byte_len(out), length) {
+        return Error(LengthOverflow)
+    }
+    string.reserve(mut out, length)
+    let raw = string.into_bytes(replace(mut out, string.new()))
+    out = match string.from_utf8(append_value(take raw, profile, naming, value)) {
+        Ok(take text) => take text,
+        Error(_) => fail("typed JSON output is UTF-8"),
+    }
+    Ok(())
+}
+
+// The caller has measured the value and reserved its length, so no visit fails and no
+// append allocates.
+fn append_value[T: codec](take out: Bytes, profile: Profile, naming: Naming, value: T) -> Bytes {
+    let mut raw = take out
+    let mut s = writing(profile, naming, false)
+    result.unwrap(visit(
+        value,
+        mut s,
+        TypedWriter(
+            emit: scoped fn(part: Output) {
+                match part {
+                    Octet(x) => list.push(mut raw, x),
+                    Run(run) => list.append(mut raw, run),
+                }
+            },
+            pass: WriteMeasured,
+        ),
+    ))
+    take raw
+}
+
+fn value_length[T: codec](
+    binary: codec.Codec[T],
+    profile: Profile,
+    naming: Naming,
+    value: T,
+) -> Result[u64, TypedWriteError] {
+    let mut s = writing(profile, naming, true)
+    let silent = TypedWriter(emit: scoped fn(_part: Output) {}, pass: CheckAndWrite)
+    if let Error(e) = visit(value, mut s, silent) {
+        // A count the codec cannot represent refuses the value before any JSON rule does.
+        codec.encoded_len(binary, value) ?=> |_| LengthOverflow
+        return Error(e)
+    }
+    Ok(s.length)
+}
+
+// The state of one pass over a value. A measuring pass counts and checks what a writing
+// pass sends.
+type Writing {
+    external: bool,
+    camel: bool,
+    measuring: bool,
+    // Whether the innermost open object already has a member.
+    comma: bool,
+    depth: u64,
+    length: u64,
+}
+
+fn writing(profile: Profile, naming: Naming, measuring: bool) -> Writing noalloc {
+    Writing(
+        external: json_schema.external_shape(profile),
+        camel: naming == CamelCase,
+        measuring,
+        comma: false,
+        depth: 0,
+        length: 0,
+    )
+}
+
+// SEM-10 resolves `visit` to the traversal of T: one of the functions below, or the one
+// derived beside T's codec. Neither recursive body is an implementation.
+fn visit[T: codec](x: T, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    visit(x, mut s, w)
+}
+
+// A record member named `name`, or `wire` where `renamed`. Its representation decides
+// whether external JSON leaves it out.
+fn visit_field[T: codec](
+    x: T,
+    name: String,
+    wire: String,
+    renamed: bool,
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    visit_field(x, name, wire, renamed, mut s, w)
+}
+
+fn visit_field_value[T: codec](
+    x: T,
+    name: String,
+    wire: String,
+    renamed: bool,
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    if s.comma {
+        put_byte(mut s, w, b',')?
+    }
+    put_name(mut s, w, name, wire, renamed)?
+    put_byte(mut s, w, b':')?
+    visit(x, mut s, w)?
+    s.comma = true
+    Ok(())
+}
+
+fn visit_field_option[T: codec](
+    x: Option[T],
+    name: String,
+    wire: String,
+    renamed: bool,
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    match x {
+        Some(v) => visit_field_value(v, name, wire, renamed, mut s, w),
+        None => if s.external {
+            Ok(())
+        } else {
+            visit_field_value((), name, wire, renamed, mut s, w)
+        },
+    }
+}
+
+fn put_byte(mut s: Writing, w: TypedWriter, b: u8) -> Result[(), TypedWriteError] {
+    if s.measuring {
+        return output_count(mut s.length, 1)
+    }
+    output_byte(w, mut s.length, b)
+}
+
+fn put_run(mut s: Writing, w: TypedWriter, b: Bytes) -> Result[(), TypedWriteError] {
+    if s.measuring {
+        return output_count(mut s.length, list.len(b))
+    }
+    output_run(w, mut s.length, b)
+}
+
+fn put_literal(mut s: Writing, w: TypedWriter, text: String) -> Result[(), TypedWriteError] {
+    put_run(mut s, w, string.as_bytes(text))
+}
+
+fn put_glyphs(
+    mut s: Writing,
+    w: TypedWriter,
+    g: json.glyphs.Glyphs,
+) -> Result[(), TypedWriteError] {
+    put_run(mut s, w, bytebuf.view_inline(g.data, 0, g.len))
+}
+
+fn put_string(mut s: Writing, w: TypedWriter, b: Bytes) -> Result[(), TypedWriteError] {
+    if s.measuring {
+        return output_count(mut s.length, json.glyphs.quoted_size(b, 0)?)
+    }
+    write_quoted(w, mut s.length, b)
+}
+
+// A declared name is an ASCII identifier, so only an explicit wire name can need an escape.
+fn put_name(
+    mut s: Writing,
+    w: TypedWriter,
+    name: String,
+    wire: String,
+    renamed: bool,
+) -> Result[(), TypedWriteError] {
+    if s.external && renamed {
+        return put_string(mut s, w, string.as_bytes(wire))
+    }
+    put_byte(mut s, w, b'"')?
+    if s.external && s.camel {
+        let raw = string.as_bytes(name)
+        let mut i = 0u64
+        while i < list.len(raw) {
+            put_byte(mut s, w, json_schema.camel_byte(raw, mut i))?
+        }
+    } else {
+        put_literal(mut s, w, name)?
+    }
+    put_byte(mut s, w, b'"')
+}
+
+fn open_value(mut s: Writing) -> Result[(), TypedWriteError] noalloc {
+    if s.depth == TYPED_DEPTH {
+        return Error(DepthLimit)
+    }
+    s.depth += 1
+    Ok(())
+}
+
+fn check_count(n: u64) -> Result[(), TypedWriteError] noalloc {
+    match codec_sink.checked_count(n) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(LengthOverflow),
+    }
+}
+
+fn visit_open_record(_name: String, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    open_value(mut s)?
+    s.comma = false
+    put_byte(mut s, w, b'{')
+}
+
+fn visit_close_record(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    s.depth -= 1
+    put_byte(mut s, w, b'}')
+}
+
+fn visit_open_variant(
+    name: String,
+    wire: String,
+    renamed: bool,
+    count: u64,
+    untagged: bool,
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    if untagged && s.external {
+        return match count {
+            0 => put_literal(mut s, w, "null"),
+            1 => Ok(()),
+            _ => visit_open_group(mut s, w),
+        }
+    }
+    if count == 0 {
+        return put_name(mut s, w, name, wire, renamed)
+    }
+    open_value(mut s)?
+    if count > 1 {
+        open_value(mut s)?
+    }
+    put_byte(mut s, w, b'{')?
+    put_name(mut s, w, name, wire, renamed)?
+    put_literal(
+        mut s,
+        w,
+        if count == 1 {
+            ":"
+        } else {
+            ":["
+        },
+    )
+}
+
+fn visit_close_variant(
+    count: u64,
+    untagged: bool,
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    if untagged && s.external {
+        return if count > 1 {
+            visit_close_group(count, mut s, w)
+        } else {
+            Ok(())
+        }
+    }
+    match count {
+        0 => Ok(()),
+        1 => {
+            s.depth -= 1
+            put_byte(mut s, w, b'}')
+        },
+        _ => {
+            s.depth -= 2
+            put_literal(mut s, w, "]}")
+        },
+    }
+}
+
+fn visit_open_group(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    open_value(mut s)?
+    put_byte(mut s, w, b'[')
+}
+
+fn visit_next(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_byte(mut s, w, b',')
+}
+
+fn visit_close_group(_count: u64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    s.depth -= 1
+    put_byte(mut s, w, b']')
+}
+
+fn visit_list[T: codec](x: List[T], mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    check_count(list.len(x))?
+    visit_open_group(mut s, w)?
+    let mut later = false
+    for item in x {
+        if later {
+            visit_next(mut s, w)?
+        }
+        later = true
+        visit(item, mut s, w)?
+    }
+    visit_close_group(list.len(x), mut s, w)
+}
+
+fn visit_option[T: codec](
+    x: Option[T],
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    match x {
+        Some(v) => visit(v, mut s, w),
+        None => put_literal(mut s, w, "null"),
+    }
+}
+
+fn visit_result[A: codec, B: codec](
+    x: Result[A, B],
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    open_value(mut s)?
+    match x {
+        Ok(v) => {
+            put_literal(mut s, w, "{\"ok\":")?
+            visit(v, mut s, w)?
+        },
+        Error(e) => {
+            put_literal(mut s, w, "{\"error\":")?
+            visit(e, mut s, w)?
+        },
+    }
+    s.depth -= 1
+    put_byte(mut s, w, b'}')
+}
+
+fn visit_map[K: key + codec, V: codec](
+    x: Map[K, V],
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    check_count(map.len(x))?
+    visit_open_group(mut s, w)?
+    let mut later = false
+    for (k, v) in x {
+        if later {
+            visit_next(mut s, w)?
+        }
+        later = true
+        visit_open_group(mut s, w)?
+        visit(k, mut s, w)?
+        visit_next(mut s, w)?
+        visit(v, mut s, w)?
+        visit_close_group(2, mut s, w)?
+    }
+    visit_close_group(map.len(x), mut s, w)
+}
+
+// Only a key whose representation is String itself makes an external map an object.
+fn visit_text_map[K: key + codec, V: codec](
+    x: Map[K, V],
+    mut s: Writing,
+    w: TypedWriter,
+) -> Result[(), TypedWriteError] {
+    if !s.external {
+        return visit_map(x, mut s, w)
+    }
+    check_count(map.len(x))?
+    open_value(mut s)?
+    put_byte(mut s, w, b'{')?
+    let mut later = false
+    for (k, v) in x {
+        if later {
+            visit_next(mut s, w)?
+        }
+        later = true
+        visit(k, mut s, w)?
+        put_byte(mut s, w, b':')?
+        visit(v, mut s, w)?
+    }
+    s.depth -= 1
+    put_byte(mut s, w, b'}')
+}
+
+fn visit_capacity(x: Capacity, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    visit_open_record("Capacity", mut s, w)?
+    visit_field_value(x.requested, "requested", "", false, mut s, w)?
+    visit_field_value(x.available, "available", "", false, mut s, w)?
+    visit_close_record(mut s, w)
+}
+
+fn visit_never(x: Never, mut _s: Writing, _w: TypedWriter) -> Result[(), TypedWriteError] {
+    x
+}
+
+fn visit_unit(_x: (), mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_literal(mut s, w, "null")
+}
+
+fn visit_String(x: String, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    check_count(string.byte_len(x))?
+    put_string(mut s, w, string.as_bytes(x))
+}
+
+fn visit_bytes(x: Bytes, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    let n = list.len(x)
+    check_count(n)?
+    if s.measuring {
+        return output_count(mut s.length, ((n + 2) / 3) * 4 + 2)
+    }
+    write_base64(w, mut s.length, x)
+}
+
+fn visit_bool(x: bool, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_literal(
+        mut s,
+        w,
+        if x {
+            "true"
+        } else {
+            "false"
+        },
+    )
+}
+
+fn visit_char(x: char, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_glyphs(mut s, w, json.glyphs.character(x))
+}
+
+fn visit_u8(x: u8, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_glyphs(mut s, w, json.glyphs.unsigned(int.widen(x), false))
+}
+
+fn visit_u16(x: u16, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_glyphs(mut s, w, json.glyphs.unsigned(int.widen(x), false))
+}
+
+fn visit_u32(x: u32, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_glyphs(mut s, w, json.glyphs.unsigned(int.widen(x), false))
+}
+
+fn visit_u64(x: u64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    let shown = json.glyphs.unsigned(x, !s.external)
+    put_glyphs(mut s, w, shown)
+}
+
+fn visit_i8(x: i8, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_glyphs(mut s, w, json.glyphs.signed(int.widen(x), false))
+}
+
+fn visit_i16(x: i16, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_glyphs(mut s, w, json.glyphs.signed(int.widen(x), false))
+}
+
+fn visit_i32(x: i32, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    put_glyphs(mut s, w, json.glyphs.signed(int.widen(x), false))
+}
+
+fn visit_i64(x: i64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    let shown = json.glyphs.signed(x, !s.external)
+    put_glyphs(mut s, w, shown)
+}
+
+fn visit_f32(x: f32, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    let shown = json.glyphs.real32(x, s.external)?
+    put_glyphs(mut s, w, shown)
+}
+
+fn visit_f64(x: f64, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    let shown = json.glyphs.real64(x, s.external)?
+    put_glyphs(mut s, w, shown)
+}

@@ -491,6 +491,18 @@ append use the same emitted words as the ordinary key encoding. The ordered key 
 for `Inline[u8, n]` writes its `n` bytes in index order. Its key schema is the tuple
 of `n` unsigned bytes, including the empty tuple when `n` is zero.
 
+**Typed output.** The typed JSON writers of `std.json` that take a value, and
+[`std.show`](../../core/std/api/show.md), read the value through a traversal the checker
+derives from the declaration its codec is derived from. It visits what the codec encodes, in
+the codec's order: each field and variant with its declared name and its wire name, the
+tuple components, elements and map entries in order, and for a `via` type the `R` that `to`
+returns and nothing else of the value. A removed field or variant is not visited, and a
+zero-width value is. Each output has its own instance of the traversal, called directly, and
+a program that uses no such output has none. The traversal is internal to std: a program can
+neither name nor supply one. It is no part of the codec, so it enters neither the revision
+nor the fingerprint below. One traversal both measures and writes an output, so a value
+that measures is written at that length.
+
 **Revision.** A codec's encoder, decoder and describer are described functions
 ([PROG-9](programs.md#prog-9-code-descriptors)): a hand-made codec is
 `codec.make(code.describe(e), code.describe(d), code.describe(w), least)`, a key codec

@@ -825,21 +825,33 @@ fn typed_input(s: String) -> Bytes {
     string.into_bytes(string.from(s))
 }
 
-fn typed_text[T](format: std.json.Format[T], value: T) -> String {
+fn typed_text[T: codec](format: std.json.Format[T], value: T) -> String {
     let mut text = string.new()
-    let mut scratch: Bytes = list.new()
-    result.unwrap(std.json.push_typed(mut text, format, value, mut scratch))
+    result.unwrap(std.json.push_typed(mut text, format, value))
     take text
 }
 
-fn profile_encode[T](f: std.json.Format[T], v: T) -> String {
-    let mut scratch: Bytes = list.new()
+// The writer for a value already encoded by its codec, which reads bytes, not the value.
+fn walked_text[T](format: std.json.Format[T], binary: Bytes) -> String {
+    let mut out: Bytes = list.new()
+    let length = result.unwrap(std.json.typed_length(format, binary))
+    let written = result.unwrap(std.json.write_typed(
+        format,
+        binary,
+        scoped fn(byte: u8) {
+            list.push(mut out, byte)
+        },
+    ))
+    assert(written == length && length == list.len(out))
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn profile_encode[T: codec](f: std.json.Format[T], v: T) -> String {
     let mut output: Bytes = list.new()
     let mut declared: u64 = 0
     let measured = result.unwrap(std.json.encode_typed(
         f,
         v,
-        mut scratch,
         scoped fn(n: u64) {
             declared = n
         },
@@ -862,7 +874,9 @@ fn profile_law[T: codec](
     let mut expected: Bytes = list.new()
     result.unwrap(std.codec.encode(c, mut expected, v))
     let actual = profile_encode(f, v)
-    if actual != canonical {
+    if actual != canonical
+        || typed_text(f, v) != canonical
+        || walked_text(f, expected) != canonical {
         return false
     }
     let round_trip = result.unwrap(std.json.decode_typed(f, typed_input(actual), 65536))
@@ -1309,7 +1323,6 @@ fn typed_json_profile_refusals() {
     let bad_depth = match std.json.encode_typed(
         f_deep,
         Next(take items),
-        mut wire_value,
         scoped fn(n: u64) {
             starts = n
         },
@@ -1338,8 +1351,7 @@ fn typed_json_buffer_helpers() {
     let format: std.json.Format[String] = result.unwrap(std.json.typed())
     let text = "é\n"
     let mut out = string.from("!")
-    let mut scratch: Bytes = list.new()
-    result.unwrap(std.json.push_typed(mut out, format, text, mut scratch))
+    result.unwrap(std.json.push_typed(mut out, format, text))
     let n = string.byte_len(out) - 1
     let encoded = typed_text(format, text)
     let decoded = result.unwrap(std.json.from_string(format, " \"\\u00e9\\n\" ", 65536))
@@ -1350,7 +1362,7 @@ fn typed_json_buffer_helpers() {
         list.push(mut items, take nested)
         nested = Next(take items)
     }
-    let refused = match std.json.push_typed(mut out, deep, nested, mut scratch) {
+    let refused = match std.json.push_typed(mut out, deep, nested) {
         Error(DepthLimit) => true,
         _ => false,
     }
@@ -1380,6 +1392,152 @@ fn typed_json_buffer_helpers() {
     assert(
         match (take enter, caught(take in_bound)) {
             (Ok(Ok(Ok(true))), Some(c)) => c.available == 0,
+            _ => false,
+        },
+    )
+}
+
+type OutputLabel: codec via String(to: output_text, from: output_label) {
+    seen: u64,
+    text: String
+}
+
+fn output_text(x: OutputLabel) -> View[String] in x {
+    view x.text
+}
+
+fn output_label(take text: String) -> Result[OutputLabel, ()] {
+    Ok(OutputLabel(seen: 0, text: take text))
+}
+
+type OutputKey: key + codec via String(to: output_key_text, from: output_key) {
+    text: String
+}
+
+fn output_key_text(x: OutputKey) -> View[String] in x {
+    view x.text
+}
+
+fn output_key(take text: String) -> Result[OutputKey, ()] {
+    Ok(OutputKey(text: take text))
+}
+
+type OutputTree: codec {
+    name: String,
+    kids: List[OutputTree]
+}
+
+type OutputShapes: codec {
+    empty: Map[String, List[u16]],
+    keyed: Map[OutputKey, u8],
+    label: OutputLabel,
+    row: Inline[u16, 3],
+    lanes: Simd[i32, 4],
+    cell: std.codec.Desc[i16],
+    single: ((),),
+    tree: OutputTree,
+    refused: Capacity
+}
+
+fn output_shapes() -> OutputShapes {
+    let mut keyed: Map[OutputKey, u8] = map.new()
+    map.insert(mut keyed, OutputKey(text: string.from("z\"")), 1)
+    map.insert(mut keyed, OutputKey(text: string.from("a")), 2)
+    let leaf = OutputTree(name: string.from("k"), kids: list.new())
+    OutputShapes(
+        empty: map.new(),
+        keyed: take keyed,
+        label: OutputLabel(seen: 9, text: string.from("a\"b")),
+        row: [1, 2, 3],
+        lanes: simd.from([-1i32, 0i32, 1i32, 2i32]),
+        cell: std.codec.Desc(value: -2),
+        single: ((),),
+        tree: OutputTree(name: string.from("r"), kids: [take leaf]),
+        refused: Capacity(requested: 7, available: 0),
+    )
+}
+
+// B-4 by hand. Maps keep insertion order, and only a String key makes one an object: a type
+// converted to String does not. Desc is written as its value.
+@test
+fn typed_json_output_shapes() {
+    let strict: std.json.Format[OutputShapes] = result.unwrap(std.json.typed())
+    let open: std.json.Format[OutputShapes] = result.unwrap(std.json.interop(RejectUnknown))
+    let c: std.codec.Codec[OutputShapes] = std.codec.of()
+    let mut binary: Bytes = list.new()
+    result.unwrap(std.codec.encode(c, mut binary, output_shapes()))
+    let tail =
+        "\"label\":\"a\\\"b\",\"row\":[1,2,3],\"lanes\":[-1,0,1,2],\"cell\":-2,\"single\":[null],\"tree\":{\"name\":\"r\",\"kids\":[{\"name\":\"k\",\"kids\":[]}]}"
+    let closed_text = "{\"empty\":[],\"keyed\":[[\"z\\\"\",1],[\"a\",2]],\(tail),\"refused\":{\"requested\":\"7\",\"available\":\"0\"}}"
+    let open_text = "{\"empty\":{},\"keyed\":[[\"z\\\"\",1],[\"a\",2]],\(tail),\"refused\":{\"requested\":7,\"available\":0}}"
+    assert(profile_encode(strict, output_shapes()) == closed_text)
+    assert(walked_text(strict, binary) == closed_text)
+    assert(result.unwrap(std.json.text(output_shapes())) == closed_text)
+    assert(profile_encode(open, output_shapes()) == open_text)
+    assert(walked_text(open, binary) == open_text)
+}
+
+// The refused part follows text longer than any output buffer.
+@test
+fn typed_json_refuses_before_any_output() {
+    let format: std.json.Format[
+        (String, List[f64]),
+    ] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let mut lead = string.new()
+    std.string.push_repeat(mut lead, "\n", 20000)
+    let value: (String, List[f64]) = (take lead, [0.5, float.from_bits64(0x7ff8000000000000)])
+    let mut out = string.from("keep")
+    let pushed = match std.json.push_typed(mut out, format, value) {
+        Error(NonFinite) => true,
+        _ => false,
+    }
+    let mut starts = 0u64
+    let mut sends = 0u64
+    let streamed = match std.json.encode_typed(
+        format,
+        value,
+        scoped fn(_length: u64) {
+            starts += 1
+        },
+        scoped fn(_byte: u8) {
+            sends += 1
+        },
+    ) {
+        Error(NonFinite) => true,
+        _ => false,
+    }
+    assert(pushed && out == "keep")
+    assert(streamed && starts == 0 && sends == 0)
+}
+
+fn nested_profile(levels: u64) -> ProfileDepth {
+    let mut nested: ProfileDepth = Stop
+    for _ in 0 .. levels {
+        let mut items: List[ProfileDepth] = list.new()
+        list.push(mut items, take nested)
+        nested = Next(take items)
+    }
+    take nested
+}
+
+// Each Next holds two of the 64 levels.
+@test
+fn typed_json_text_errors() {
+    let mut want = string.new()
+    std.string.push_repeat(mut want, "{\"Next\":[", 32)
+    string.push(mut want, "\"Stop\"")
+    std.string.push_repeat(mut want, "]}", 32)
+    assert(result.unwrap(std.json.text(nested_profile(32))) == want)
+    assert(
+        match std.json.text(nested_profile(33)) {
+            Error(Unwritten(DepthLimit)) => true,
+            _ => false,
+        },
+    )
+    let units: List[()] = [(), ()]
+    assert(
+        match std.json.text(units) {
+            Error(Unprepared(Schema(14, EmptyListElement))) => true,
             _ => false,
         },
     )
@@ -1497,22 +1655,11 @@ fn interop_closed() -> bool {
         _ => false,
     }
     let mut out = string.from("keep")
-    let mut scratch: Bytes = list.new()
-    let inf = match std.json.push_typed(
-        mut out,
-        small,
-        float.from_bits32(0xff800000),
-        mut scratch,
-    ) {
+    let inf = match std.json.push_typed(mut out, small, float.from_bits32(0xff800000)) {
         Error(NonFinite) => true,
         _ => false,
     }
-    let nan = match std.json.push_typed(
-        mut out,
-        real,
-        float.from_bits64(0x7ff8000000000000),
-        mut scratch,
-    ) {
+    let nan = match std.json.push_typed(mut out, real, float.from_bits64(0x7ff8000000000000)) {
         Error(NonFinite) => true,
         _ => false,
     }

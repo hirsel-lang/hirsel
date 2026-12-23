@@ -320,8 +320,9 @@ close. Their numbers also identify the checks used by handlers and bindings.
     §7.1); a HEAD reply has no body to delimit and keeps the connection. An empty flush is
     not a chunk. A body its writer abandons gets no last chunk, and the connection closes.
     A relayed reply takes its length from the upstream decoder (HTTP-10).
-    `response_typed` uses the prepared format and B-5 to measure and write
-    `application/json`. Streams use chunked framing on HTTP/1.1 or close delimiting on
+    `response_typed` measures its value and writes `application/json` into a body of that
+    exact length before it returns. The response owns those bytes, and they count against
+    the memory of its owner until they are sent. Streams use chunked framing on HTTP/1.1 or close delimiting on
     HTTP/1.0, with `Connection: close`.
 12. A proxy can refuse a request. If it forwards one, its client must see the direct
     server's answer for the forwarded bytes, without an extra request crossing the message

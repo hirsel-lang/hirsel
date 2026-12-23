@@ -511,6 +511,9 @@ functions.
     Host refusal stops the run with `HostMemory`. Decoding and authored codecs keep their
     usual charges. Code recipes still use recursive encoding and sizing, so a deep value
     in a recipe can still exhaust the native stack.
+  - The traversals of typed output ([SEM-10](semantics.md#sem-10-codecs)) recurse. Each
+    cycle through a type adds a level, and an output stops at its own fixed nesting, 64
+    levels for typed JSON and 256 for `show`, so the type alone bounds their stack too.
   - Mechanical release still never fails (FAIL-13), and glue that admits still fails only
     with `Capacity` (MEM-21).
 - **Determinism.** Where an activation is refused depends on the build's frame sizes. Every

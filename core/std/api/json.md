@@ -150,19 +150,28 @@ uses that element type's input error, with its index in the JSON Pointer.
 String. `from_string_in_scope(format, input)` uses the caller's current
 allocation budget and raises Capacity if that budget refuses an allocation.
 
-`encode_typed` writes T's codec bytes into reusable caller-owned scratch.
-It measures the JSON, calls the supplied length callback, then streams the JSON
-bytes to the sink. For a value already encoded by the codec, use `typed_length`
-and `write_typed`. Both passes use a fixed 64-entry traversal stack and allocate
-no heap storage. A sink refusal can leave a prefix. The length pass refuses
-nesting over 64 before any output is sent.
+`text(value)` returns the `typed()` JSON of one value in a new String. It
+prepares the format and writes the value, and its `TextError` keeps both errors:
+`Unprepared` holds the `TypedError` of a type with no such profile, `Unwritten`
+the `TypedWriteError` of a value that cannot be written. Prepare a Format once
+for repeated calls or another profile, and use the functions below.
 
-`push_typed(mut out, format, value, mut scratch)` measures the value and
-reserves room for all of it before appending the JSON text to `out`. The
-appended length is `typed_length` of the value's codec bytes. An error leaves
-`out` at its entry length. `scratch` holds the codec bytes; its contents are
-unspecified on entry and exit. A caller that wants a fresh String writes
-`let mut text = string.new()` and passes it.
+`push_typed(mut out, format, value)` measures the value and reserves room for
+all of it before appending the JSON text to `out`. An error leaves `out` at its
+entry length.
+
+`encode_typed(format, value, start, send)` measures the value, passes the length
+to `start`, then passes the JSON to `send` one byte at a time. An error runs
+neither callback. It allocates no heap storage.
+
+These functions read the value itself through a traversal the checker derives
+beside its codec ([SEM-10](../../../docs/spec/semantics.md#sem-10-codecs)), so no codec bytes are
+written. The length pass checks the whole value: a non-finite float, a count the
+codec cannot represent, or nesting over 64 is refused before any output.
+
+For a value already encoded by the codec, `typed_length` and `write_typed`
+measure and write the same JSON from its bytes. Both use a fixed 64-entry
+traversal stack and allocate no heap storage. A sink refusal can leave a prefix.
 
 `encode_wire(mut out, format, value)` appends the value's codec bytes to
 `out` and returns a shared reference to the prepared plan for the measured
