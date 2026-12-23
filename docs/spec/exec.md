@@ -20,9 +20,10 @@ targets, and an embedded start refuses an `Exec` grant ([EMB-7](embed.md#emb-7-c
 ### EXEC-1: An Exec grant confers what its programs can do, and Hirsel does not confine them
 
 A child process is not contained unless its profile is confined (below). An `Exec` grant
-gives the run whatever each named program can do with the argument forms, environment and working directories its profile allows.
-For a general program this is the whole authority of the OS user the run runs as. Hirsel
-promises exactly these things about a child, and nothing else:
+gives the run whatever each named program can do with the argument forms, environment and
+working directories its profile allows. For a general program this is the whole authority of
+the OS user the run runs as. Hirsel promises exactly these things about a child, and nothing
+else:
 
 1. **Image.** The main image that runs is the file at the profile's image path, checked at
    launch and again at each spawn (EXEC-4). The profile names a path, not bytes: whoever may
@@ -80,8 +81,8 @@ the kernel holds its program to the following, from before its first instruction
 - **Files.** It can open for reading only its own image, that image's ELF interpreter and the
   files at or beneath the profile's `read` paths. It can execute none of them again. It cannot
   write, create, truncate, rename or remove a file, or change a mode, owner, time or
-  attribute, even through a descriptor it holds. Each `read` path is opened at spawn and must
-  be a regular file or a directory outside procfs.
+  attribute, even through a descriptor it holds. It has no scratch directory. Each `read`
+  path is opened at spawn and must be a regular file or a directory outside procfs.
 - **Processes.** It may start threads. It cannot start another process, execute another image,
   leave its session or process group, trace, or signal any process but itself. So the group
   kill of promise 4 ends all of it.
@@ -186,7 +187,7 @@ designates a set of launch profiles. A profile has these parts:
   profile, relative to the installation root;
 - a `terminal` permission, which defaults to `false`. A `Terminal` launch requires this
   permission in the effective grant. A `Streams` launch works with either setting;
-- an optional **`confine`** record, which limits what the child can open and use (EXEC-3).
+- an optional **`confine`** record, which limits what the child can open and use (EXEC-1).
 
 A profile file is an `exec_v1.Policy` containing named `Profile` records.
 
@@ -537,23 +538,8 @@ The child receives exactly:
   parent-death signal of SIGKILL, armed during setup (EXEC-6).
 - **search** no `PATH` search and no shell.
 
-**Confined children.** A child of a profile with `confine` also has these limits. They need
-Linux 6.2 or later. If the system cannot apply one of them, the child does not start.
-
-- **files** It can open the `read` paths, its image and its ELF interpreter, all read-only.
-  It cannot create, change, rename or delete a file, and it has no scratch directory.
-- **descriptors** It starts with 0, 1 and 2 only, and holds at most `files`.
-- **sockets** It can create none, so it reaches no network and no local service.
-- **processes** It is one process, which can start threads. It cannot create another process,
-  leave its session or process group, or signal or trace another process.
-- **resources** `memory` bounds its address space and `cpu` its CPU time. It writes no core
-  dump. A child that uses up its CPU time ends as `Signalled(number)`.
-
-Some things stay outside these limits. The profile does not bound the number of threads; the
-process limit of the container or host does. `stat` can still show the names, sizes and times
-of files outside `read`, although their contents cannot be opened. A dynamically linked
-helper in an installed profile needs its libraries installed with it and listed in `read`, so
-prefer a static image.
+**Confined children.** A child of a profile with `confine` also has the limits in EXEC-1. If
+the system cannot apply one of them, the child does not start.
 
 **Linux child setup.** The host creates the child with a pidfd in one step (EXEC-5), so the
 child's identity is pinned before anything can reap it. The child then works only in
