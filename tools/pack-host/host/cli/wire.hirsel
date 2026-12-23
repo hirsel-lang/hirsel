@@ -1,17 +1,7 @@
+const HANDSHAKE_NS: u64 = 5000000000
+
 // A single raw-public-key QUIC stream carries either a pinned operator
 // request or both pairing flights. Do not retry after any application write.
-type Connection {
-    endpoint: quic.Endpoint,
-    socket: UdpSocket,
-    id: quic.ConnectionHandle,
-    stream: quic.StreamId,
-    clock: Clock,
-    deadline: u64,
-    pending: Bytes,
-    at: u64,
-    fin: bool,
-}
-
 fn dial(
     network: Net,
     random: Random,
@@ -20,149 +10,34 @@ fn dial(
     public: Bytes,
     signer: Secret[Bytes],
     protocol: String,
+    limit: platform.operator.StreamLimit,
     until: Until,
     valid: scoped fn(Bytes) -> bool,
-) -> Option[Connection] waits {
+) -> Option[platform.operator.OperatorStream] waits {
     let At(clock, deadline) = until else {
         return None
     }
-    if addr.port == 0 || ed25519.weak_point(pin) || ed25519.weak_point(public) || !valid(pin) {
+    if !valid(pin) {
         return None
     }
-    let mut actual: Bytes = list.with_capacity(32)
-    let _ = result.ok(secret.public_key(signer, Ed25519, mut actual))?
-    if actual != public {
-        return None
-    }
-    let ipv6 = match addr.ip {
-        V6(..) => true,
-        _ => false
-    }
-    let mut socket = result.ok(host.udp_open(network, ipv6, net.udp_defaults()))?
-    let config = quic.EndpointConfig(
-        member: 0,
-        members: 1,
-        cid: quic.cid_defaults(),
-        max_mtu: 1200,
-        retry: quic.retry_defaults(Never),
-        ack: quic.ack_defaults(),
-        path: quic.path_defaults(),
-        reset_key: result.ok(secret.seal(nonce(random), "mac"))?,
-        token_key: result.ok(secret.seal(nonce(random), "kdf"))?,
-        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0),
-    )
-    let mut endpoint = result.ok(quic.endpoint(random, take config, []))?
-    let transport = quic.TransportConfig(
+    let settings = platform.operator.StreamSettings(
+        alpn: clone(protocol),
         max_idle_ms: 30000,
-        initial_max_data: 262144,
-        initial_max_stream_data: 262144,
-        max_streams_bidi: 0,
-        max_streams_uni: 0,
-        max_datagram_frame: 0,
-        send_bytes: 262144,
-        flow: quic.flow_defaults(),
-        alpn: [clone(protocol)],
-        client_pins: None,
+        max_data: 262144,
+        limit,
     )
-    let start = host.mono_ns(clock)
-    let limit = std.order.min(deadline, int.saturating_add(start, 5000000000u64))
-    let id = result
-        .ok(quic.connect_raw(mut endpoint, start, addr, pin, public, signer, take transport))?
-    while host.mono_ns(clock) < limit {
-        let mut events: List[quic.Event] = []
-        let _ = result.ok(quic.drive(mut endpoint, clock, mut socket, mut events, limit))?
-        for event in events {
-            match event {
-                Connected(c: c, alpn: alpn) if c == id && protocol == alpn => {
-                    let stream = result.ok(quic.open(mut endpoint, id, true))?
-                    return Some(Connection(
-                        endpoint: take endpoint,
-                        socket: take socket,
-                        id,
-                        stream,
-                        clock,
-                        deadline: if protocol == PAIR {
-                            limit
-                        } else {
-                            deadline
-                        },
-                        pending: list.with_capacity(16384),
-                        at: 0,
-                        fin: false,
-                    ))
-                },
-                Closed(..) | Connected(..) => return None,
-                _ => (),
-            }
-        }
-    }
-    None
-}
-
-fn step(mut c: Connection) -> Option[()] waits {
-    if host.mono_ns(c.clock) >= c.deadline {
-        return None
-    }
-    let mut events: List[quic.Event] = []
-    let _ = result.ok(quic.drive(mut c.endpoint, c.clock, mut c.socket, mut events, c.deadline))?
-    for e in events {
-        match e {
-            Closed(..) | Reset(..) | Stopped(..) => return None,
-            _ => ()
-        }
-    }
-    Some(())
-}
-
-fn write(mut c: Connection, data: Bytes) -> Option[()] waits {
-    let mut at = 0u64
-    while at < list.len(data) {
-        let n = result
-            .ok(quic.write(
-            mut c.endpoint,
-            c.id,
-            c.stream,
-            list.slice(data, at, list.len(data)),
-            false,
-        ))?
-        at += n
-        if at < list.len(data) {
-            step(mut c)?
-        }
-    }
-    Some(())
-}
-
-fn read(mut c: Connection, size: u64) -> Option[Bytes] waits {
-    let mut out: Bytes = []
-    let _ = result.ok(list.try_reserve(mut out, size))?
-    while list.len(out) < size {
-        if c.at == list.len(c.pending) {
-            if c.fin {
-                return None
-            }
-            list.clear(mut c.pending)
-            c.at = 0
-            c.fin = result.ok(quic.read(mut c.endpoint, c.id, c.stream, mut c.pending))?
-            if list.len(c.pending) == 0 {
-                if c.fin {
-                    return None
-                }
-                step(mut c)?
-                continue
-            }
-        }
-        let end = std.order.min(list.len(c.pending), c.at + size - list.len(out))
-        list.append(mut out, list.slice(c.pending, c.at, end))
-        c.at = end
-    }
-    Some(take out)
-}
-
-fn close(mut c: Connection) waits {
-    quic.close(mut c.endpoint, c.id, 0, b"")
-    let mut events: List[quic.Event] = []
-    let _ = quic.drive(mut c.endpoint, c.clock, mut c.socket, mut events, host.mono_ns(c.clock))
+    result
+        .ok(platform.operator.dial_stream(
+        network,
+        random,
+        addr,
+        pin,
+        public,
+        signer,
+        settings,
+        clock,
+        deadline,
+    ))
 }
 
 pub fn connect_pair(
@@ -181,7 +56,18 @@ pub fn connect_pair(
     }
     let mut public: Bytes = list.with_capacity(32)
     let _ = result.ok(secret.public_key(keys.transport, Ed25519, mut public))?
-    let mut c = dial(network, random, addr, inv.host, public, keys.transport, PAIR, until, valid)?
+    let mut c = dial(
+        network,
+        random,
+        addr,
+        inv.host,
+        public,
+        keys.transport,
+        PAIR,
+        ExchangeWithin(HANDSHAKE_NS),
+        until,
+        valid,
+    )?
     let result1 = pair(
         inv,
         keys,
@@ -189,10 +75,10 @@ pub fn connect_pair(
         now,
         tape,
         fn(raw, size) -> Option[Bytes] waits {
-            write(mut c, raw)?
-            read(mut c, size)
+            result.ok(platform.operator.write_stream(mut c, raw))?
+            result.ok(platform.operator.read_stream(mut c, size))
         },
     )
-    close(mut c)
+    platform.operator.close_stream(take c)
     result1
 }

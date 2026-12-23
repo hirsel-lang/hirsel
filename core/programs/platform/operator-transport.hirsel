@@ -1,24 +1,7 @@
-const OPERATOR_ALPN: String = "hirsel-operator/1"
-
 type Link = UnixLink(ReadHalf, WriteHalf) | WireLink(OperatorStream)
 
-type OperatorStream {
-    endpoint: quic.Endpoint,
-    socket: UdpSocket,
-    connection: quic.ConnectionHandle,
-    stream: quic.StreamId,
-    clock: Clock,
-    deadline: u64,
-    buffer: Bytes,
-    at: u64,
-    fin: bool,
-}
-
-fn network_failure(e: NetError) -> ExchangeFailure {
-    match e {
-        Aborted => Cancelled,
-        _ => Unavailable,
-    }
+fn wire_settings() -> StreamSettings {
+    StreamSettings(alpn: OPERATOR_ALPN, max_idle_ms: 30000, max_data: 262144, limit: CallerDeadline)
 }
 
 fn connect(route: Route, until: Until) -> Result[Link, ExchangeFailure] waits {
@@ -32,178 +15,36 @@ fn connect(route: Route, until: Until) -> Result[Link, ExchangeFailure] waits {
             let At(clock, deadline) = until else {
                 return Error(Unavailable)
             }
-            Ok(WireLink(dial(wire, clock, deadline)?))
+            Ok(WireLink(
+                dial_stream(
+                    wire.network,
+                    wire.random,
+                    wire.peer,
+                    wire.pin,
+                    wire.public,
+                    wire.signer,
+                    wire_settings(),
+                    clock,
+                    deadline,
+                )?,
+            ))
         },
     }
 }
 
-fn client_config(random: Random) -> Result[quic.EndpointConfig, ExchangeFailure] {
-    let mut reset: Bytes = list.with_capacity(32)
-    let mut token: Bytes = list.with_capacity(32)
-    host.random(random, mut reset)
-    host.random(random, mut token)
-    let config = quic.EndpointConfig(
-        member: 0,
-        members: 1,
-        cid: quic.cid_defaults(),
-        max_mtu: 1200,
-        retry: quic.retry_defaults(Never),
-        ack: quic.ack_defaults(),
-        path: quic.path_defaults(),
-        reset_key: secret.seal(take reset, "mac") ?=> |_| Unavailable,
-        token_key: secret.seal(take token, "kdf") ?=> |_| Unavailable,
-        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0),
-    )
-    Ok(take config)
-}
-
-fn client_transport() -> quic.TransportConfig {
-    quic.TransportConfig(
-        max_idle_ms: 30000,
-        initial_max_data: 262144,
-        initial_max_stream_data: 262144,
-        max_streams_bidi: 0,
-        max_streams_uni: 0,
-        max_datagram_frame: 0,
-        send_bytes: 262144,
-        flow: quic.flow_defaults(),
-        alpn: [OPERATOR_ALPN],
-        client_pins: None,
-    )
-}
-
-fn dial(wire: Wire, clock: Clock, deadline: u64) -> Result[OperatorStream, ExchangeFailure] waits {
-    let v6 = match wire.peer.ip {
-        V6(..) => true,
-        V4(..) => false,
-    }
-    let mut socket = host.udp_open(wire.network, v6, net.udp_defaults())
-        ?=> |e| match e {
-            Aborted => Cancelled,
-            _ => WireUnavailable(SocketOpen),
-        }
-    let config = client_config(wire.random)?
-    let mut endpoint = quic.endpoint(wire.random, take config, list.new())
-        ?=> |_| WireUnavailable(EndpointSetup)
-    let transport = client_transport()
-    let connection = quic.connect_raw(
-        mut endpoint,
-        host.mono_ns(clock),
-        wire.peer,
-        wire.pin,
-        wire.public,
-        wire.signer,
-        take transport,
-    )
-        ?=> |e| match e {
-            Config => WireUnavailable(ClientIdentity),
-            Handshake(..) => WireUnavailable(HandshakeSetup),
-            _ => WireUnavailable(EndpointSetup),
-        }
-    loop {
-        if host.mono_ns(clock) >= deadline {
-            return Error(WireUnavailable(DialTimeout))
-        }
-        let mut events: List[quic.Event] = list.new()
-        quic.drive(mut endpoint, clock, mut socket, mut events, deadline)
-            ?=> |e| match e {
-                Aborted => Cancelled,
-                _ => WireUnavailable(HandshakeIO),
-            }
-        for event in events {
-            match event {
-                Connected(c: c, alpn: protocol) if c == connection && protocol == OPERATOR_ALPN => {
-                    let stream = quic.open(mut endpoint, connection, true)
-                        ?=> |_| WireUnavailable(StreamOpen)
-                    return Ok(OperatorStream(
-                        endpoint: take endpoint,
-                        socket: take socket,
-                        connection,
-                        stream,
-                        clock,
-                        deadline,
-                        buffer: list.with_capacity(16384),
-                        at: 0,
-                        fin: false,
-                    ))
-                },
-                Closed(..) | Connected(..) => return Error(WireUnavailable(PeerClosed)),
-                _ => {},
-            }
-        }
-    }
-}
-
-fn drive(mut s: OperatorStream) -> Result[(), ExchangeFailure] waits {
-    if host.mono_ns(s.clock) >= s.deadline {
-        return Error(Unavailable)
-    }
-    let mut events: List[quic.Event] = list.new()
-    quic.drive(mut s.endpoint, s.clock, mut s.socket, mut events, s.deadline)
-        ?=> |e| network_failure(e)
-    for event in events {
-        match event {
-            Closed(..) | Reset(..) | Stopped(..) => return Error(Unavailable),
-            _ => {},
-        }
-    }
-    Ok(())
-}
-
-fn write_wire(mut s: OperatorStream, data: Bytes) -> Result[(), ExchangeFailure] waits {
-    let mut at = 0u64
-    while at < list.len(data) {
-        let n = quic.write(
-            mut s.endpoint,
-            s.connection,
-            s.stream,
-            list.slice(data, at, list.len(data)),
-            false,
-        )
-            ?=> |_| Unavailable
-        at += n
-        if at < list.len(data) {
-            drive(mut s)?
-        }
-    }
-    Ok(())
-}
-
 fn exact(mut link: Link, n: u64, until: Until) -> Result[Bytes, ExchangeFailure] waits {
-    let mut out: Bytes = list.new()
-    list.try_reserve(mut out, n) ?=> |_| ReplyCapacity
     match link {
         UnixLink(mut rd, _) => {
+            let mut out: Bytes = list.new()
+            list.try_reserve(mut out, n) ?=> |_| ReplyCapacity
             let full = std.net.read_exact(mut rd, mut out, n, until) ?=> |e| network_failure(e)
             if !full {
                 return Error(Unavailable)
             }
+            Ok(take out)
         },
-        WireLink(mut s) => {
-            while list.len(out) < n {
-                if s.at == list.len(s.buffer) {
-                    if s.fin {
-                        return Error(Unavailable)
-                    }
-                    list.clear(mut s.buffer)
-                    s.at = 0
-                    s
-                        .fin = quic.read(mut s.endpoint, s.connection, s.stream, mut s.buffer)
-                        ?=> |_| Unavailable
-                    if list.len(s.buffer) == 0 {
-                        if !s.fin {
-                            drive(mut s)?
-                        }
-                        continue
-                    }
-                }
-                let end = order.min(list.len(s.buffer), s.at + n - list.len(out))
-                list.append(mut out, list.slice(s.buffer, s.at, end))
-                s.at = end
-            }
-        },
+        WireLink(mut s) => read_stream(mut s, n),
     }
-    Ok(take out)
 }
 
 fn send_ask(mut link: Link, body: Bytes, until: Until) -> Result[(), ExchangeFailure] waits {
@@ -221,8 +62,8 @@ fn send_ask(mut link: Link, body: Bytes, until: Until) -> Result[(), ExchangeFai
             }
         },
         WireLink(mut s) => {
-            write_wire(mut s, header)?
-            write_wire(mut s, body)?
+            write_stream(mut s, header)?
+            write_stream(mut s, body)?
         },
     }
     Ok(())
@@ -253,9 +94,6 @@ fn converse(
 
 fn hang_up(take link: Link) waits {
     if let WireLink(take held) = take link {
-        let mut s = take held
-        quic.close(mut s.endpoint, s.connection, 0, b"")
-        let mut events: List[quic.Event] = list.new()
-        let _ = quic.drive(mut s.endpoint, s.clock, mut s.socket, mut events, host.mono_ns(s.clock))
+        close_stream(take held)
     }
 }

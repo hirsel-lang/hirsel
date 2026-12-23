@@ -1,0 +1,232 @@
+pub const OPERATOR_ALPN: String = "hirsel-operator/1"
+
+/// CallerDeadline: the caller's deadline bounds the handshake and the exchange.
+/// HandshakeWithin: the handshake also has this many nanoseconds.
+/// ExchangeWithin: the handshake and the exchange together also have this many nanoseconds.
+pub type StreamLimit = CallerDeadline | HandshakeWithin(u64) | ExchangeWithin(u64)
+
+pub type StreamSettings {
+    alpn: String,
+    max_idle_ms: u32,
+    max_data: u64,
+    limit: StreamLimit,
+}
+
+pub opaque type OperatorStream {
+    endpoint: quic.Endpoint,
+    socket: UdpSocket,
+    connection: quic.ConnectionHandle,
+    stream: quic.StreamId,
+    clock: Clock,
+    deadline: u64,
+    buffer: Bytes,
+    at: u64,
+    fin: bool,
+}
+
+fn network_failure(e: NetError) -> ExchangeFailure {
+    match e {
+        Aborted => Cancelled,
+        _ => Unavailable,
+    }
+}
+
+fn usable_peer(peer: Addr, pin: Bytes, public: Bytes) -> bool {
+    peer.port != 0 && !ed25519.weak_point(pin) && !ed25519.weak_point(public)
+}
+
+fn client_config(random: Random) -> Result[quic.EndpointConfig, ExchangeFailure] {
+    let mut reset: Bytes = list.with_capacity(32)
+    let mut token: Bytes = list.with_capacity(32)
+    host.random(random, mut reset)
+    host.random(random, mut token)
+    let config = quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1200,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: secret.seal(take reset, "mac") ?=> |_| Unavailable,
+        token_key: secret.seal(take token, "kdf") ?=> |_| Unavailable,
+        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0),
+    )
+    Ok(take config)
+}
+
+fn client_transport(settings: StreamSettings) -> quic.TransportConfig {
+    quic.TransportConfig(
+        max_idle_ms: settings.max_idle_ms,
+        initial_max_data: settings.max_data,
+        initial_max_stream_data: settings.max_data,
+        max_streams_bidi: 0,
+        max_streams_uni: 0,
+        max_datagram_frame: 0,
+        send_bytes: settings.max_data,
+        flow: quic.flow_defaults(),
+        alpn: [clone(settings.alpn)],
+        client_pins: None,
+    )
+}
+
+/// Opens one bidirectional stream to the holder of `pin`, authenticated as `public`.
+/// Returns only after the peer has proved `pin` and negotiated the exact ALPN.
+pub fn dial_stream(
+    network: Net,
+    random: Random,
+    peer: Addr,
+    pin: Bytes,
+    public: Bytes,
+    signer: Secret[Bytes],
+    settings: StreamSettings,
+    clock: Clock,
+    deadline: u64,
+) -> Result[OperatorStream, ExchangeFailure] waits {
+    if !usable_peer(peer, pin, public) {
+        return Error(Unavailable)
+    }
+    let mut derived: Bytes = list.with_capacity(32)
+    let _ = secret.public_key(signer, Ed25519, mut derived) ?=> |_| WireUnavailable(ClientIdentity)
+    if derived != public {
+        return Error(WireUnavailable(ClientIdentity))
+    }
+    let v6 = match peer.ip {
+        V6(..) => true,
+        V4(..) => false,
+    }
+    let mut socket = host.udp_open(network, v6, net.udp_defaults())
+        ?=> |e| match e {
+            Aborted => Cancelled,
+            _ => WireUnavailable(SocketOpen),
+        }
+    let config = client_config(random)?
+    let mut endpoint = quic.endpoint(random, take config, list.new())
+        ?=> |_| WireUnavailable(EndpointSetup)
+    let transport = client_transport(settings)
+    let start = host.mono_ns(clock)
+    let (dial_deadline, exchange_deadline) = match settings.limit {
+        CallerDeadline => (deadline, deadline),
+        HandshakeWithin(ns) => (order.min(deadline, int.saturating_add(start, ns)), deadline),
+        ExchangeWithin(ns) => {
+            let end = order.min(deadline, int.saturating_add(start, ns))
+            (end, end)
+        },
+    }
+    let connection = quic.connect_raw(
+        mut endpoint,
+        start,
+        peer,
+        pin,
+        public,
+        signer,
+        take transport,
+    )
+        ?=> |e| match e {
+            Config => WireUnavailable(ClientIdentity),
+            Handshake(..) => WireUnavailable(HandshakeSetup),
+            _ => WireUnavailable(EndpointSetup),
+        }
+    loop {
+        if host.mono_ns(clock) >= dial_deadline {
+            return Error(WireUnavailable(DialTimeout))
+        }
+        let mut events: List[quic.Event] = list.new()
+        quic.drive(mut endpoint, clock, mut socket, mut events, dial_deadline)
+            ?=> |e| match e {
+                Aborted => Cancelled,
+                _ => WireUnavailable(HandshakeIO),
+            }
+        for event in events {
+            match event {
+                Connected(c: c, alpn: protocol) if c == connection && protocol == settings.alpn => {
+                    let stream = quic.open(mut endpoint, connection, true)
+                        ?=> |_| WireUnavailable(StreamOpen)
+                    return Ok(OperatorStream(
+                        endpoint: take endpoint,
+                        socket: take socket,
+                        connection,
+                        stream,
+                        clock,
+                        deadline: exchange_deadline,
+                        buffer: list.with_capacity(16384),
+                        at: 0,
+                        fin: false,
+                    ))
+                },
+                Closed(..) | Connected(..) => return Error(WireUnavailable(PeerClosed)),
+                _ => {},
+            }
+        }
+    }
+}
+
+fn drive(mut s: OperatorStream) -> Result[(), ExchangeFailure] waits {
+    if host.mono_ns(s.clock) >= s.deadline {
+        return Error(Unavailable)
+    }
+    let mut events: List[quic.Event] = list.new()
+    quic.drive(mut s.endpoint, s.clock, mut s.socket, mut events, s.deadline)
+        ?=> |e| network_failure(e)
+    for event in events {
+        match event {
+            Closed(..) | Reset(..) | Stopped(..) => return Error(Unavailable),
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+pub fn write_stream(mut s: OperatorStream, data: Bytes) -> Result[(), ExchangeFailure] waits {
+    let mut at = 0u64
+    while at < list.len(data) {
+        let n = quic.write(
+            mut s.endpoint,
+            s.connection,
+            s.stream,
+            list.slice(data, at, list.len(data)),
+            false,
+        )
+            ?=> |_| Unavailable
+        at += n
+        if at < list.len(data) {
+            drive(mut s)?
+        }
+    }
+    Ok(())
+}
+
+/// Reads exactly `n` bytes. A stream that ends sooner is Unavailable.
+pub fn read_stream(mut s: OperatorStream, n: u64) -> Result[Bytes, ExchangeFailure] waits {
+    let mut out: Bytes = list.new()
+    list.try_reserve(mut out, n) ?=> |_| ReplyCapacity
+    while list.len(out) < n {
+        if s.at == list.len(s.buffer) {
+            if s.fin {
+                return Error(Unavailable)
+            }
+            list.clear(mut s.buffer)
+            s.at = 0
+            s
+                .fin = quic.read(mut s.endpoint, s.connection, s.stream, mut s.buffer)
+                ?=> |_| Unavailable
+            if list.len(s.buffer) == 0 {
+                if !s.fin {
+                    drive(mut s)?
+                }
+                continue
+            }
+        }
+        let end = order.min(list.len(s.buffer), s.at + n - list.len(out))
+        list.append(mut out, list.slice(s.buffer, s.at, end))
+        s.at = end
+    }
+    Ok(take out)
+}
+
+pub fn close_stream(take held: OperatorStream) waits {
+    let mut s = take held
+    quic.close(mut s.endpoint, s.connection, 0, b"")
+    let mut events: List[quic.Event] = list.new()
+    let _ = quic.drive(mut s.endpoint, s.clock, mut s.socket, mut events, host.mono_ns(s.clock))
+}
