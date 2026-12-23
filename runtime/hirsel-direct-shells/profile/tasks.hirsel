@@ -65,13 +65,24 @@ fn trace_kernel(p: u64, t: u64, charge: bool) noalloc {
     }
 }
 
+// Charge the kernel's counts for the open dispatch and read its thread's CPU
+// clock. Only the dispatching thread writes these counts, so it does this before
+// it takes the capture lock: every worker waits for that lock.
+@private_kernel
+fn trace_readings(p: u64, item: u64) -> u64 noalloc {
+    if rt.load64(item + rt.offset_of(TraceTask, state)) == 1 {
+        trace_kernel(p, item, true)
+        host_nanos(3)
+    } else {
+        0
+    }
+}
+
 // Charge the open dispatch up to now and restart it there. Dispatch wall time
 // includes OS preemption and blocking calls, so only thread CPU is running.
 @private_kernel
-fn trace_settle(p: u64, item: u64) -> u64 noalloc {
+fn trace_settle(item: u64, cpu: u64) -> u64 noalloc {
     let t = rt.borrow_mut(TraceTask, item)
-    trace_kernel(p, item, true)
-    let cpu = host_nanos(3)
     let ts = now()
     let elapsed = ts - t.since
     let used = if cpu - t.cpu > elapsed {
@@ -105,6 +116,7 @@ fn trace_task(ctx: u64) -> u64 noalloc {
 fn trace_create(parent: u64, ctx: u64) noalloc {
     let p = trace_current()
     if p != 0 {
+        let tid = rt.syscall(186)
         lock(p)
         let state = rt.borrow_mut(Trace, p)
         let ts = now()
@@ -139,18 +151,18 @@ fn trace_create(parent: u64, ctx: u64) noalloc {
                     rt.load64(from + 8)
                 },
             ]
-            trace_emit(p, ts, 1, rt.ptr(start), 4)
+            trace_emit_tid(p, ts, tid, 1, rt.ptr(start), 4)
             let ready = [t.unit, t.id, 0u64, 0u64, 0u64]
-            trace_emit(p, ts, 2, rt.ptr(ready), 5)
+            trace_emit_tid(p, ts, tid, 2, rt.ptr(ready), 5)
         }
         unlock(p)
     }
 }
 
 @private_kernel
-fn trace_counter(p: u64, ts: u64, id: u64, code: u64, value: u64) noalloc {
+fn trace_counter(p: u64, ts: u64, tid: u64, id: u64, code: u64, value: u64) noalloc {
     let words = [code, 3u64, id, value]
-    trace_emit(p, ts, 27, rt.ptr(words), 4)
+    trace_emit_tid(p, ts, tid, 27, rt.ptr(words), 4)
 }
 
 @private_kernel
@@ -158,9 +170,11 @@ fn trace_run(ctx: u64) noalloc {
     let item = trace_task(ctx)
     if item != 0 {
         let p = trace_current()
+        let tid = rt.syscall(186)
         lock(p)
         let t = rt.borrow_mut(TraceTask, item)
         let ts = now()
+        let starts = t.state == 0 || t.state == 2
         if t.state == 0 {
             t.ready = t.ready + ts - t.since
         } else if t.state == 2 {
@@ -174,16 +188,18 @@ fn trace_run(ctx: u64) noalloc {
                 t.unsplit = t.unsplit + ts - t.since
             }
         }
-        if t.state == 0 || t.state == 2 {
+        if starts {
             let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
-            trace_emit(p, ts, 3, rt.ptr(run), 3)
+            trace_emit_tid(p, ts, tid, 3, rt.ptr(run), 3)
             t.since = ts
             t.state = 1
             t.dispatches = t.dispatches + 1
+        }
+        unlock(p)
+        if starts {
             trace_kernel(p, item, false)
             t.cpu = host_nanos(3)
         }
-        unlock(p)
     }
 }
 
@@ -200,10 +216,12 @@ fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
     let mut changed = false
     if item != 0 {
         let p = trace_current()
+        let tid = rt.syscall(186)
+        let cpu = trace_readings(p, item)
         lock(p)
         let t = rt.borrow_mut(TraceTask, item)
         if t.state == 1 {
-            let ts = trace_settle(p, item)
+            let ts = trace_settle(item, cpu)
             let parked = cause == 6 && trace_parked(ctx)
             let state = if parked {
                 2
@@ -218,19 +236,19 @@ fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
             t.state = state
             t.reason = reason
             let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
-            trace_emit(p, ts, 4, rt.ptr(run), 3)
+            trace_emit_tid(p, ts, tid, 4, rt.ptr(run), 3)
             let stop_words = [t.unit, t.id, state, reason, 0u64]
-            trace_emit(p, ts, 2, rt.ptr(stop_words), 5)
+            trace_emit_tid(p, ts, tid, 2, rt.ptr(stop_words), 5)
             if state == 4 {
-                trace_counter(p, ts, t.id, 8, t.allocations)
-                trace_counter(p, ts, t.id, 14, t.allocated)
+                trace_counter(p, ts, tid, t.id, 8, t.allocations)
+                trace_counter(p, ts, tid, t.id, 14, t.allocated)
                 let capture = rt.borrow(Trace, p)
                 if capture.memory_lost == 0 {
-                    trace_counter(p, ts, t.id, 15, t.peak)
-                    trace_counter(p, ts, t.id, 16, t.live)
+                    trace_counter(p, ts, tid, t.id, 15, t.peak)
+                    trace_counter(p, ts, tid, t.id, 16, t.live)
                 }
-                trace_counter(p, ts, t.id, 17, t.running)
-                trace_counter(p, ts, t.id, 18, t.ready)
+                trace_counter(p, ts, tid, t.id, 17, t.running)
+                trace_counter(p, ts, tid, t.id, 18, t.ready)
                 let mut blocked = 0
                 let mut i = 1
                 while i < 8 {
@@ -240,8 +258,8 @@ fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
                     i = i + 1
                 }
                 let timed = rt.load64(item + rt.offset_of(TraceTask, waits) + 32)
-                trace_counter(p, ts, t.id, 19, blocked)
-                trace_counter(p, ts, t.id, 20, t.off_cpu + t.unsplit + timed)
+                trace_counter(p, ts, tid, t.id, 19, blocked)
+                trace_counter(p, ts, tid, t.id, 20, t.off_cpu + t.unsplit + timed)
             }
             changed = true
         }
@@ -255,6 +273,7 @@ fn trace_wake(ctx: u64, source: u64, kind: u64) noalloc {
     let item = trace_task(ctx)
     if item != 0 {
         let p = trace_current()
+        let tid = rt.syscall(186)
         lock(p)
         let t = rt.borrow_mut(TraceTask, item)
         if t.state == 2 {
@@ -290,9 +309,9 @@ fn trace_wake(ctx: u64, source: u64, kind: u64) noalloc {
                 },
                 0u64,
             ]
-            trace_emit(p, ts, 5, rt.ptr(wake), 6)
+            trace_emit_tid(p, ts, tid, 5, rt.ptr(wake), 6)
             let ready = [t.unit, t.id, 0u64, 0u64, 0u64]
-            trace_emit(p, ts, 2, rt.ptr(ready), 5)
+            trace_emit_tid(p, ts, tid, 2, rt.ptr(ready), 5)
         }
         unlock(p)
     }
