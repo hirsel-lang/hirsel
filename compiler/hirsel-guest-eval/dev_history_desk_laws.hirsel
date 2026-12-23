@@ -104,6 +104,56 @@ fn call_answer(store_hi: u64, store_lo: u64, head: u64, name: Bytes, desk: Bytes
     decode_rep(worker(input))
 }
 
+fn expect_page(
+    blocks: List[Bytes],
+    lo: KeyBound,
+    hi: KeyBound,
+    limits: PageLimits,
+    resume: Option[Bytes],
+    expected: List[(Bytes, Bytes)],
+    next: Option[Bytes],
+) {
+    let reply = call_answer(
+        7u64,
+        9u64,
+        42u64,
+        b"items",
+        make_desk_meta("items", 3u64, 10u64),
+        blocks,
+        encode_req(Page(
+            source: "items",
+            lo: clone(lo),
+            hi: clone(hi),
+            limits: PageLimits(rows: limits.rows, byte_limit: limits.byte_limit),
+            resume: clone(resume),
+        )),
+    )
+    let Paged(rows: rows, next: got_next) = reply else {
+        fail("expected Paged")
+    }
+    assert(list.len(rows) == list.len(expected))
+    for i in 0u64 .. list.len(rows) {
+        assert(rows[i].key == expected[i].0 && rows[i].value == expected[i].1)
+    }
+    assert(got_next == next)
+}
+
+fn expect_count(blocks: List[Bytes], lo: KeyBound, hi: KeyBound, expected: u64) {
+    let reply = call_answer(
+        7u64,
+        9u64,
+        42u64,
+        b"items",
+        make_desk_meta("items", 3u64, 10u64),
+        blocks,
+        encode_req(Count(source: "items", lo: clone(lo), hi: clone(hi))),
+    )
+    let Counted(n) = reply else {
+        fail("expected Counted")
+    }
+    assert(n == expected)
+}
+
 fn expect_failure(input: Bytes, expected: String) {
     let run = isolate(fn() -> Bytes { worker(input) })
     let Ok(Error(causes)) = take run else { fail("expected desk failure") }
@@ -240,6 +290,116 @@ fn dev_history_desk_answer_get_page_count_catalog_stats_and_refusals() -> Result
         },
         _ => fail("expected Paged"),
     }
+
+    let ample = PageLimits(rows: 100, byte_limit: 1000)
+    let mut edges: Bytes = list.new()
+    put_row(mut edges, b"", b"e")
+    put_row(mut edges, b"a", b"")
+    put_row(mut edges, b"b", b"22")
+    let split: List[Bytes] = [clone(edges), clone(blk2)]
+
+    // Both ends clip, in either form, with an empty key and an empty value.
+    expect_page(
+        split,
+        Unbounded,
+        Unbounded,
+        ample,
+        None,
+        [(b"", b"e"), (b"a", b""), (b"b", b"22"), (b"c", b"333")],
+        None,
+    )
+    expect_page(split, Excluded(b""), Excluded(b"b"), ample, None, [(b"a", b"")], None)
+    expect_page(split, Included(b""), Included(b""), ample, None, [(b"", b"e")], None)
+    expect_page(split, Excluded(b"a"), Included(b"b"), ample, None, [(b"b", b"22")], None)
+    expect_page(split, Excluded(b"c"), Unbounded, ample, None, [], None)
+    expect_page(split, Unbounded, Excluded(b""), ample, None, [], None)
+
+    // A page resumes at the key it stopped before, whatever lo says.
+    expect_page(
+        split,
+        Excluded(b""),
+        Unbounded,
+        PageLimits(rows: 1, byte_limit: 1000),
+        None,
+        [(b"a", b"")],
+        Some(b"b"),
+    )
+    expect_page(
+        split,
+        Excluded(b"b"),
+        Unbounded,
+        PageLimits(rows: 1, byte_limit: 1000),
+        Some(b"b"),
+        [(b"b", b"22")],
+        Some(b"c"),
+    )
+    expect_page(
+        split,
+        Excluded(b"b"),
+        Included(b"b"),
+        PageLimits(rows: 1, byte_limit: 1000),
+        Some(b"b"),
+        [(b"b", b"22")],
+        None,
+    )
+
+    // Rows from "a" on weigh 1, 3 and 4 bytes; the first is returned at any limit.
+    expect_page(
+        split,
+        Included(b"a"),
+        Unbounded,
+        PageLimits(rows: 100, byte_limit: 3),
+        None,
+        [(b"a", b"")],
+        Some(b"b"),
+    )
+    expect_page(
+        split,
+        Included(b"a"),
+        Unbounded,
+        PageLimits(rows: 100, byte_limit: 4),
+        None,
+        [(b"a", b""), (b"b", b"22")],
+        Some(b"c"),
+    )
+    expect_page(
+        split,
+        Included(b"c"),
+        Unbounded,
+        PageLimits(rows: 100, byte_limit: 1),
+        None,
+        [(b"c", b"333")],
+        None,
+    )
+
+    // A cut row ends only its block. Its key neither opens nor closes the range.
+    let mut cut: Bytes = list.new()
+    put_row(mut cut, b"m", b"xy")
+    let mut around: Bytes = list.new()
+    put_row(mut around, b"a", b"1")
+    put_row(mut around, b"c", b"3")
+    for n in 0u64 .. list.len(cut) {
+        let blocks: List[Bytes] = [clone(list.slice(cut, 0, n)), clone(around)]
+        expect_page(blocks, Excluded(b"a"), Unbounded, ample, None, [(b"c", b"3")], None)
+        expect_page(blocks, Unbounded, Excluded(b"c"), ample, None, [(b"a", b"1")], None)
+        expect_count(blocks, Excluded(b"a"), Unbounded, 1)
+        expect_count(blocks, Unbounded, Excluded(b"c"), 1)
+        let reply = call_answer(
+            7u64,
+            9u64,
+            42u64,
+            b"items",
+            clone(desk),
+            blocks,
+            encode_req(Get(source: "items", keys: [b"m", b"c"])),
+        )
+        let Got(vals) = reply else {
+            fail("expected Got")
+        }
+        assert(vals == [None, Some(b"3")])
+    }
+    let wide: List[Bytes] = [b"\xff\xff\xff\xff", b"\x01\0\0\0m\xff\xff\xff\xff", clone(around)]
+    expect_page(wide, Excluded(b"a"), Unbounded, ample, None, [(b"c", b"3")], None)
 
     // Count in (a, c] -> 2
     let r_cnt = call_answer(
