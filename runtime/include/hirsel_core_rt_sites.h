@@ -4,11 +4,14 @@
 /* FORM #91: Cause remains32 bytes, site@24 is a linked site word: its file's
    start word plus the byte offset into that file; 0 is none. File rows ascend
    by start. Driver binds current source; runtime never re-sites a
-   propagated/joined cause. Callers may supply UTF-8 source. Generated bindings
-   carry compact positions. Each view is a byte range relative to the start of
+   propagated/joined cause. Each view is a byte range relative to the start of
    the files allocation. The file directory and the views it names occupy that
-   one allocation. All storage is borrowed immutably through reporting. No startup parse/index,
-   source copy or successful-run read. Empty table16B on both64-bit targets. */
+   one allocation, and the first row's path starts where the rows end. A source
+   view is byte 255, then for each newline and UTF-8 continuation byte a ULEB128
+   of twice its distance from the previous one, plus 1 for a newline. Any other
+   table or view reports the numeric site. All storage is borrowed immutably
+   through reporting. No startup parse/index, source copy or successful-run
+   read. Empty table16B on both64-bit targets. */
 typedef struct { size_t offset, len; } HirselCoreSourceView;
 typedef struct { HirselCoreSourceView path, source; uint64_t start; uint8_t digest[32]; } HirselCoreSourceFile;
 typedef struct { const HirselCoreSourceFile *files; size_t files_len; } HirselCoreSourceTable;

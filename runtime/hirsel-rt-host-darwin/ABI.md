@@ -55,15 +55,15 @@ It updates the two filters under one token and removes both on failure.
 Cancel the token before dispatch resumes. A cleanup failure returns EIO
 and requires retiring the queue. Wait writes up to 64 packed 12-byte
 events per call with normalized readiness at 0 and token at 4. A token
-may appear twice. Watch_child uses NOTE_EXIT, watch_path uses EVFILT_VNODE,
-timer is one-shot in nanoseconds, and waker/wake use EVFILT_USER with
-EV_CLEAR. The caller serializes registration and wake coalescing.
+may appear twice. Watch_child uses NOTE_EXIT, timer is one-shot in
+nanoseconds, and waker/wake use EVFILT_USER with EV_CLEAR. The caller
+serializes registration and wake coalescing.
 
 Clock writes a Darwin timespec. Mach continuous time returns ticks.
 Use mach_timebase_info's u32 numerator and denominator for checked
 conversion. Getrandom accepts flags zero and fills the entire authorized
-buffer via arc4random_buf. Pthread keys, mutexes and conditions require
-native aligned storage, single initialization and destruction after last use.
+buffer via arc4random_buf. Pthread mutexes require native aligned storage,
+single initialization and destruction after last use.
 
 ## Images and processes
 
