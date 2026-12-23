@@ -8,16 +8,32 @@ const DISPATCHES: u8 = 2
 const RECURS: u8 = 4
 
 pub opaque type BodyRows: codec {
-    // Everything a body's lowering key reads other than the text of ordinary bodies.
+    // Everything a body's lowering key reads other than its text and what `reads` holds.
     bound: Digest,
+    // The text around the bodies, each file's part of it, and the values of the constants.
+    context: Digest,
+    files: List[Digest],
+    values: Digest,
     texts: List[Digest],
+    // What checking made of each body, with the values of the constants and literals in it.
+    reads: List[Digest],
     flags: Bytes,
     ends: List[u32],
     calls: List[u32],
 }
 
 pub fn no_body_rows() -> BodyRows {
-    BodyRows(bound: [0; 8], texts: [], flags: [], ends: [], calls: [])
+    BodyRows(
+        bound: [0; 8],
+        context: [0; 8],
+        files: [],
+        values: [0; 8],
+        texts: [],
+        reads: [],
+        flags: [],
+        ends: [],
+        calls: [],
+    )
 }
 
 fn body_rows_bound(
@@ -35,7 +51,7 @@ fn body_rows_bound(
     }
     let n = list.len(c.signatures)
     let mut buf: Bytes = [0x7e]
-    put_digest(mut buf, c.source_context)
+    put_digest(mut buf, c.around.outline)
     // Unchanged Runner source can call a different startup in this program.
     put_u32(mut buf, option.unwrap_or(c.startup_target, NONE))
     put_u64(mut buf, list.len(m.functions))
@@ -47,26 +63,19 @@ fn body_rows_bound(
     }
     for i in written .. n {
         put_digest(mut buf, idx.fn_ids[i])
-        put_signature(mut buf, c.signatures[i])
+    }
+    // A constant can be a length in a type.
+    for signature in c.signatures {
+        put_signature(mut buf, signature)
+    }
+    put_ids(mut buf, c.field_ty)
+    for (record, grant) in c.resource_grants {
+        put_u32(mut buf, record)
+        put_u64(mut buf, grant)
     }
     put_u64(mut buf, list.len(c.tys))
     for row in c.tys {
         put_str(mut buf, types.row_key(row))
-    }
-    put_u64(mut buf, c.static_count)
-    put_u64(mut buf, list.len(c.statics))
-    ir.extend(mut buf, c.statics)
-    put_u64(mut buf, list.len(c.const_words))
-    for words in c.const_words {
-        put_u64(mut buf, list.len(words))
-        for w in words {
-            put_u64(mut buf, w)
-        }
-    }
-    put_u64(mut buf, map.len(c.const_static))
-    for (id, cursor) in c.const_static {
-        put_u32(mut buf, id)
-        put_u64(mut buf, cursor)
     }
     put_u64(mut buf, list.len(c.called))
     for (id, ty) in c.called {
@@ -102,9 +111,151 @@ fn body_rows_bound(
     digest_bytes(buf)
 }
 
-fn put_body_row(m: source.syntax.Module, c: Checked, i: u64, embeds: bool, mut rows: BodyRows) {
+// The values of every constant and literal, as this program numbers them.
+fn constants_digest(m: source.syntax.Module, c: Checked) -> Digest {
+    let mut buf: Bytes = [0x7f]
+    put_u64(mut buf, c.static_count)
+    put_u64(mut buf, list.len(c.statics))
+    ir.extend(mut buf, c.statics)
+    put_u64(mut buf, list.len(c.const_words))
+    for k in 0u64 .. list.len(c.const_words) {
+        put_words(mut buf, c.const_words[k])
+        let value = m.constants[k].value.index
+        if value != source.syntax.NO_BODY {
+            put_bool(mut buf, c.constant[int.widen(value)])
+            put_u64(mut buf, c.bits[int.widen(value)])
+        }
+    }
+    put_u64(mut buf, map.len(c.const_static))
+    for (id, cursor) in c.const_static {
+        put_u32(mut buf, id)
+        put_u64(mut buf, cursor)
+    }
+    digest_bytes(buf)
+}
+
+fn put_words(mut buf: Bytes, words: List[u64]) {
+    put_u64(mut buf, list.len(words))
+    for w in words {
+        put_u64(mut buf, w)
+    }
+}
+
+// What the constant that `e` names holds. One without words is lowered from its initializer.
+fn put_constant(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    e: u64,
+    values: Digest,
+) {
+    let id = c.target[e]
+    let k: u64 = int.widen(id)
+    if k >= list.len(c.const_words) {
+        return put_digest(mut buf, values)
+    }
+    if let Some(cursor) = ir.map_get(c.const_static, id) {
+        put_static_cursor(mut buf, idx, cursor)
+    }
+    let words = view c.const_words[k]
+    if list.is_empty(words) {
+        let x = m.constants[k].value
+        if !c.constant[e] && x.index != source.syntax.NO_BODY {
+            hash_expr_structure(mut buf, m, x)
+            put_reads(mut buf, m, c, idx, written_nodes(m, x), 0, values)
+        }
+        return
+    }
+    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+    if types.stored_leaves(m, c.tys, c.field_ty, c.types[e], words, mut leaves) == None {
+        return put_digest(mut buf, values)
+    }
+    let mut fixed = ir.dup(words)
+    for leaf in leaves {
+        fixed[leaf.leaf] = 0
+        put_static_cursor(mut buf, idx, words[leaf.leaf])
+    }
+    put_words(mut buf, fixed)
+}
+
+fn put_reads(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    nodes: BodyNodes,
+    base: u32,
+    values: Digest,
+) {
+    for e in nodes.exprs {
+        let at: u64 = int.widen(e)
+        let kind = c.kind[at]
+        let target = c.target[at]
+        put_u8(mut buf, kind)
+        put_u32(mut buf, c.types[at])
+        put_u32(
+            mut buf,
+            if is_local_expr(m, e, kind, target) {
+                int.wrapping_sub(target, base)
+            } else {
+                target
+            },
+        )
+        put_bool(mut buf, c.constant[at])
+        if kind == CONSTANT {
+            put_constant(mut buf, m, c, idx, at, values)
+        } else if kind == CODE_REVISION || kind == CODE_IDENTITY {
+            put_digest(mut buf, values)
+        }
+        if is_static_checked(m, c, e) {
+            put_static_cursor(mut buf, idx, c.bits[at])
+        } else {
+            put_u64(mut buf, c.bits[at])
+        }
+    }
+    for s in nodes.stmts {
+        put_u32(mut buf, int.wrapping_sub(c.binds[int.widen(s)], base))
+    }
+    for p in nodes.pats {
+        let at: u64 = int.widen(p)
+        let kind = c.pat_kind[at]
+        put_u8(mut buf, kind)
+        put_u32(mut buf, c.pat_ty[at])
+        put_u32(
+            mut buf,
+            if kind == patterns.P_BIND {
+                int.wrapping_sub(c.pat_target[at], base)
+            } else {
+                c.pat_target[at]
+            },
+        )
+        if kind == patterns.P_VALUE && is_static_bytes_type(c, c.pat_ty[at]) {
+            put_static_cursor(mut buf, idx, c.pat_bits[at])
+        } else {
+            put_u64(mut buf, c.pat_bits[at])
+        }
+        put_u64(mut buf, c.pat_high[at])
+    }
+    for k in nodes.pat_fields {
+        put_u32(mut buf, c.pat_field[int.widen(k)])
+    }
+    for a in nodes.args {
+        put_u32(mut buf, c.arg_field[int.widen(a)])
+    }
+}
+
+fn put_body_row(
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    i: u64,
+    known: bool,
+    mut rows: BodyRows,
+) {
     let nf = list.len(m.functions)
     let mut flags = 0u8
+    let mut reads: Digest = [0; 8]
     let body = if i < nf {
         if m.functions[i].generics.len > 0 || signature_only(m.functions[i]) {
             None
@@ -117,7 +268,8 @@ fn put_body_row(m: source.syntax.Module, c: Checked, i: u64, embeds: bool, mut r
         None
     }
     if let Some(root) = body {
-        for id in body_expressions(m, root) {
+        let nodes = written_nodes(m, root)
+        for id in nodes.exprs {
             let at: u64 = int.widen(id)
             let kind = c.kind[at]
             if kind == FUNCTION || kind == FUNCTION_VALUE {
@@ -129,10 +281,21 @@ fn put_body_row(m: source.syntax.Module, c: Checked, i: u64, embeds: bool, mut r
                 flags = flags | DISPATCHES
             }
         }
-        if embeds && i < nf && inline_own(m, c, i) {
-            flags = flags | OWN_EMBEDS
+        if known && i < nf {
+            if inline_own(m, c, i) {
+                flags = flags | OWN_EMBEDS
+            }
+            let base = c.local_base[i]
+            let mut buf: Bytes = list.with_capacity(64 + list.len(nodes.exprs) * 20)
+            put_reads(mut buf, m, c, idx, nodes, base, rows.values)
+            for local in int.widen(base) .. function_local_end(c, i) {
+                put_u32(mut buf, c.local_ty[local])
+                put_bool(mut buf, c.local_mut[local])
+            }
+            reads = digest_bytes(buf)
         }
     }
+    ir.push(mut rows.reads, reads)
     ir.push(mut rows.flags, flags)
     ir.push(mut rows.ends, ir.narrow(list.len(rows.calls)))
 }
@@ -141,7 +304,8 @@ fn same_text(c: Checked, saved: BodyRows, i: u64) -> bool {
     i >= list.len(c.texts) || c.texts[i] == saved.texts[i]
 }
 
-/// The calls each body names, read again only for the bodies whose text changed.
+/// What each body reads and the calls it names. While the constants and the text around the
+/// bodies stay the same, only the bodies whose text changed are read again.
 pub fn body_rows(
     m: source.syntax.Module,
     c: Checked,
@@ -155,14 +319,26 @@ pub fn body_rows(
     let bound = body_rows_bound(m, c, idx, header_counts, view_ptrs, inline_loans, verifier_units)
     let n = list.len(c.signatures)
     let known = bound != [0; 8]
-    let same = known && saved.bound == bound
+    let values = if known {
+        constants_digest(m, c)
+    } else {
+        [0; 8]
+    }
+    let same = known
+        && saved.bound == bound
+        && saved.values == values
+        && saved.context == c.around.all
     let mut rows = BodyRows(
         bound: bound,
+        context: c.around.all,
+        files: ir.dup(c.around.files),
+        values: values,
         texts: if known {
             ir.dup(c.texts)
         } else {
             []
         },
+        reads: list.with_capacity(n),
         flags: list.with_capacity(n),
         ends: list.with_capacity(n),
         calls: list.with_capacity(list.len(saved.calls)),
@@ -170,7 +346,7 @@ pub fn body_rows(
     let mut from = 0u64
     for i in 0u64 .. n {
         if !same {
-            put_body_row(m, c, i, known, mut rows)
+            put_body_row(m, c, idx, i, known, mut rows)
             continue
         }
         let to: u64 = int.widen(saved.ends[i])
@@ -178,10 +354,11 @@ pub fn body_rows(
             for k in from .. to {
                 ir.push(mut rows.calls, saved.calls[k])
             }
+            ir.push(mut rows.reads, saved.reads[i])
             ir.push(mut rows.flags, saved.flags[i] & (OWN_EMBEDS | DISPATCHES))
             ir.push(mut rows.ends, ir.narrow(list.len(rows.calls)))
         } else {
-            put_body_row(m, c, i, true, mut rows)
+            put_body_row(m, c, idx, i, true, mut rows)
         }
         from = to
     }
@@ -230,12 +407,24 @@ pub fn settle_bodies(
     }
     let nf = list.len(m.functions)
     let mut touched: List[bool] = ir.empty_list()
-    ir.fill(mut touched, list.len(m.units), false)
+    // Text that moved within a file moves the lines of the bodies in it.
+    let filed = list.len(rows.files) == list.len(m.units)
+        && list.len(saved.files) == list.len(m.units)
+    for u in 0u64 .. list.len(m.units) {
+        ir.push(
+            mut touched,
+            if filed {
+                rows.files[u] != saved.files[u]
+            } else {
+                rows.context != saved.context
+            },
+        )
+    }
     let mut changed: List[u64] = ir.empty_list()
     for i in 0u64 .. nf {
         if !same_text(c, saved, i) {
             touched[int.widen(m.functions[i].unit)] = true
-        } else if rows.flags[i] == saved.flags[i] {
+        } else if rows.flags[i] == saved.flags[i] && rows.reads[i] == saved.reads[i] {
             continue
         }
         ir.push(mut changed, i)
