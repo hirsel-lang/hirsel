@@ -1,0 +1,681 @@
+// Damaged captures through `prof`: each is refused, or its profile says what is missing.
+
+type Damaged: send {
+    dir: Dir,
+    files: List[(String, Bytes)],
+    form: String,
+    events: List[String],
+}
+
+type Reading: send {
+    verdict: String,
+    warnings: List[String],
+    lines: List[String],
+    // Records the profile's loss ledger says a writer lost, left out or evicted.
+    missing: u64,
+}
+
+fn seen[T](mut out: List[String], name: String, r: Result[T, String]) {
+    if let Error(why) = r {
+        list.push(mut out, "\(name) refused: \(why)")
+    }
+}
+
+// Every figure and export of a profile, so none of them can stop on what the import let in.
+fn read_everything(p: hprof_format.Hprof, events: List[String]) -> Reading {
+    let q = result.unwrap(prof_query.compute_quality(p))
+    let mut refused: List[String] = []
+    let selection = prof_export.TimelineSelection(
+        start_ns: None,
+        end_ns: None,
+        limit: 4096,
+        incident: None,
+    )
+    seen(mut refused, "timeline", prof_export.timeline(p, selection))
+    seen(mut refused, "tail", prof_query.query_tail(p, 100))
+    seen(mut refused, "summary", prof_query.query_summary(p, 100))
+    seen(mut refused, "causes", prof_query.query_causes(p, 100))
+    seen(mut refused, "costs", prof_query.query_costs(p, 100))
+    seen(mut refused, "stages", prof_query_joins.query_stages(p, 100))
+    seen(mut refused, "units", prof_query_joins.query_units(p, 100))
+    seen(mut refused, "losses", prof_query_joins.query_losses(p, 100))
+    seen(mut refused, "io", prof_query.io_sites(p))
+    seen(mut refused, "host", prof_query.host_sites(p))
+    let pprof = prof_export.export_pprof(p)
+    let folded = prof_export.export_folded(p)
+    let mut lines = if result.is_ok(pprof) && result.is_ok(folded) {
+        cpu_reported(p, events)
+    } else {
+        []
+    }
+    seen(mut refused, "pprof", take pprof)
+    seen(mut refused, "folded", take folded)
+    for line in refused {
+        list.push(mut lines, clone(line))
+    }
+    let mut missing = 0u64
+    for r in prof_query_joins.derive_loss_ledger(p) {
+        if r.source == "writer" {
+            missing += r.count
+        }
+    }
+    Reading(
+        verdict: clone(q.verdict),
+        warnings: clone(q.warnings),
+        lines: take lines,
+        missing: missing,
+    )
+}
+
+fn read_damaged(take job: Damaged) -> Result[Reading, String] waits {
+    let Damaged(dir: take dir, files: take files, form: take form, events: take events) = take job
+    let p = read_back(take dir, take files, form)?
+    Ok(read_everything(p, events))
+}
+
+fn crash_text(causes: Causes) -> String {
+    for c in causes {
+        let kind = match c.kind {
+            Overflow => "overflow",
+            Bounds => "bounds",
+            Division => "division",
+            Unwrap => "unwrap",
+            Fail(why) => why,
+            Capacity(_) => "out of memory",
+            _ => "other",
+        }
+        return "\(kind) (site \(site_word(c.site)))"
+    }
+    clone("unknown")
+}
+
+// Reads a capture in a task of its own with 24 MiB, so a crash or an allocation the file's
+// size does not justify fails here with the label that repeats it.
+fn reading(
+    tasks: Tasks,
+    label: String,
+    take files: List[(String, Bytes)],
+    form: String,
+    events: List[String],
+) -> Result[Reading, String] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (dir, port) = provide.dir(bytes 9437184)
+    let server = task.spawn(tasks, bytes 12582912, Disk(port: take port, clock: c), serve_disk)
+    let job = Damaged(dir: take dir, files: take files, form: clone(form), events: clone(events))
+    let reader = task.spawn(tasks, bytes 25165824, take job, read_damaged)
+    let ended = task.join(take reader)
+    result.unwrap(task.join(take server))
+    match take ended {
+        Ok(take r) => take r,
+        Error(Failed(take causes)) => Error("CRASH \(crash_text(causes))"),
+        Error(Cancelled(take causes)) => Error("CRASH \(crash_text(causes))"),
+    }
+}
+
+fn all_forms() -> List[String] {
+    ["run", "attach", "runtime", "rolling"]
+}
+
+fn shape_of(form: String) -> Shape {
+    Shape(form: clone(form), segments: 1, grouped: false, padding: 0)
+}
+
+// Any damage to any byte of the files a recorder leaves is survivable. Bytes that hold a
+// count, a length, an address, a time or an identity are all in reach.
+@test
+fn no_damaged_byte_crashes_the_reader_or_makes_it_allocate_without_bound(tasks: Tasks) waits {
+    let values: List[u64] = [0u64, 1, 0x7fffffffffffffff, 0xffffffffffffffff, 0xfffffffffffffff0]
+    let mut crashes: List[String] = []
+    for seed in 1u64 .. 31 {
+        let mut r = Rng(state: 7000 + seed)
+        let t = random_syn(seed, 6, ["cpu-clock"])
+        for form in all_forms() {
+            for _ in 0u64 .. 10 {
+                let mut files = syn_files(t, shape_of(form))
+                let which = 2 + draw(mut r, 3)
+                if form == "rolling" && which == 3 || form == "runtime" && which == 3 {
+                    continue
+                }
+                let size = list.len(files[which].1)
+                let width = 1u64 << draw(mut r, 4)
+                let at = draw(mut r, size - width)
+                let value = values[draw(mut r, list.len(values))]
+                for i in 0u64 .. width {
+                    files[which].1[at + i] = int.truncate(value >> (8 * i))
+                }
+                let label = "seed \(seed) \(form) \(files[which].0) byte \(at) width \(width) value \(value)"
+                if let Error(why) = reading(tasks, label, take files, form, t.events) {
+                    if string.starts_with(why, "CRASH") {
+                        let mut line = clone(why)
+                        string.push(mut line, " <- ")
+                        string.push(mut line, label)
+                        list.push(mut crashes, take line)
+                    }
+                }
+            }
+        }
+    }
+    let mut text = clone("")
+    for c in crashes {
+        string.push(mut text, c)
+        string.push(mut text, "\n")
+    }
+    if string.byte_len(text) > 0 {
+        fail(take text)
+    }
+}
+
+// A trace with every kind of record a recorder without memory sampling writes, and nothing lost.
+fn full_syn(seed: u64) -> Syn {
+    let mut t = random_syn(seed, 5, ["cpu-clock"])
+    list.clear(mut t.losses)
+    let at = t.end + 100
+    let mut step = 0u64
+    let rows: List[
+        (u16, List[u64]),
+    ] = [
+        (1, [900, 901, 0, 0]),
+        (2, [900, 901, 0, 0, 0]),
+        (3, [900, 901, 0]),
+        (5, [900, 901, 3, 0, 0, 7]),
+        (6, [900, 901, 11]),
+        (7, [900, 901, 11]),
+        (24, [5, 1, 3, 901, 1, 0, 0]),
+        (8, [31, 900, 901, 26, 11]),
+        (9, [31, 1, 40]),
+        (10, [31, 60]),
+        (11, [31, 512, 0, 0, 0]),
+        (24, [5, 2, 3, 901, 1, 512, 0]),
+        (25, [3, 901, 2, 900]),
+        (26, [900, 1, 1, 0]),
+        (26, [900, 5, 0, 0]),
+        (27, [5, 2, 900, 64]),
+        (29, [900, 1, 1, 500, 2]),
+        (29, [900, 5, 0, 0, 1]),
+        (4, [900, 901, 0]),
+        (2, [900, 901, 4, 0, 0]),
+    ]
+    for (kind, words) in rows {
+        step += 1
+        let ts = tick(mut t, at + 300 * step)
+        note(mut t, ts, 0, 0, kind, clone(words))
+    }
+    t.end += 1000
+    t
+}
+
+type Placed {
+    from: u64,
+    to: u64,
+    kind: u64,
+}
+
+fn le_at(raw: Bytes, at: u64, width: u64) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. width {
+        n |= int.widen(raw[at + i]) << (8 * i)
+    }
+    n
+}
+
+fn put_at(mut raw: Bytes, at: u64, width: u64, value: u64) {
+    for i in 0u64 .. width {
+        raw[at + i] = int.truncate(value >> (8 * i))
+    }
+}
+
+fn placed_obs(raw: Bytes) -> List[Placed] {
+    let mut out: List[Placed] = []
+    let mut at = 8u64
+    while at < list.len(raw) {
+        let to = at + 28 + 8 * le_at(raw, at + 14, 2) + le_at(raw, at + 16, 4)
+        list.push(mut out, Placed(from: at, to: to, kind: le_at(raw, at + 12, 2)))
+        at = to
+    }
+    out
+}
+
+fn spliced(raw: Bytes, from: u64, to: u64, middle: Bytes) -> Bytes {
+    let mut out = clone(list.slice(raw, 0, from))
+    list.append(mut out, middle)
+    list.append(mut out, clone(list.slice(raw, to, list.len(raw))))
+    out
+}
+
+fn obs_damages() -> List[String] {
+    [
+        "dropped",
+        "repeated",
+        "last before the cut",
+        "cut in its middle",
+        "of another writer",
+        "of another thread",
+        "of another task",
+        "before the start",
+        "after the end",
+        "a word short",
+        "of no known kind",
+    ]
+}
+
+fn damaged_obs(raw: Bytes, r: Placed, how: String) -> Bytes {
+    let mut one = clone(list.slice(raw, r.from, r.to))
+    match how {
+        "dropped" => return spliced(raw, r.from, r.to, []),
+        "repeated" => return spliced(raw, r.from, r.from, one),
+        "last before the cut" => return clone(list.slice(raw, 0, r.from)),
+        "cut in its middle" => return clone(list.slice(raw, 0, (r.from + r.to) / 2)),
+        "of another writer" => put_at(mut one, 20, 8, le_at(one, 20, 8) ^ 1),
+        "of another thread" => put_at(mut one, 8, 4, le_at(one, 8, 4) + 1),
+        "of another task" => if r.kind >= 1 && r.kind <= 11 {
+            put_at(mut one, 28, 8, le_at(one, 28, 8) + 77)
+        } else {
+            return []
+        },
+        "before the start" => put_at(mut one, 0, 8, 1),
+        "after the end" => put_at(mut one, 0, 8, le_at(one, 0, 8) + 1000000000),
+        "a word short" => {
+            let words = le_at(one, 14, 2)
+            if words == 0 {
+                return []
+            }
+            put_at(mut one, 14, 2, words - 1)
+            one = spliced(one, 28, 36, [])
+        },
+        _ => put_at(mut one, 12, 2, 15),
+    }
+    spliced(raw, r.from, r.to, one)
+}
+
+fn lines_text(lines: List[String]) -> String {
+    let mut text = clone("")
+    for line in lines {
+        string.push(mut text, line)
+        string.push(mut text, "; ")
+    }
+    text
+}
+
+// Refused, or marked as partial.
+fn keeps_the_promise(
+    mut broken: Map[String, String],
+    key: String,
+    label: String,
+    r: Result[Reading, String],
+) {
+    let what = match r {
+        Error(why) => if string.starts_with(why, "CRASH") {
+            clone(why)
+        } else {
+            return
+        },
+        Ok(seen) => if seen.verdict == "degraded" {
+            return
+        } else {
+            clone(seen.verdict)
+        },
+    }
+    map.insert(mut broken, clone(key), "\(what): \(label)")
+}
+
+fn all_kept(broken: Map[String, String]) {
+    let mut text = clone("")
+    for (key, label) in broken {
+        string.push(mut text, "\(key) => \(label)\n")
+    }
+    if string.byte_len(text) > 0 {
+        fail(take text)
+    }
+}
+
+@test
+fn damage_to_any_runtime_record_is_refused_or_marked(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    for seed in 1u64 .. 3 {
+        let t = full_syn(seed)
+        for form in ["run", "runtime", "rolling"] {
+            let good = syn_files(t, shape_of(form))
+            let whole = result
+                .unwrap(reading(tasks, "seed \(seed) \(form)", clone(good), form, t.events))
+            if whole.verdict != "healthy" {
+                map.insert(mut broken, "undamaged \(form)", lines_text(whole.warnings))
+                continue
+            }
+            for r in placed_obs(good[2].1) {
+                for how in obs_damages() {
+                    let mut files = clone(good)
+                    let bad = damaged_obs(good[2].1, r, how)
+                    if list.is_empty(bad) {
+                        continue
+                    }
+                    files[2].1 = bad
+                    let label = "seed \(seed) \(form) record at byte \(r.from) of kind \(r.kind) \(how)"
+                    let got = reading(tasks, label, take files, form, t.events)
+                    // Where the program's files are mapped and when the stream closed are not
+                    // figures, so damage there may leave every figure as it was.
+                    if r.kind == 12 || r.kind == 65534 {
+                        if let Ok(same) = got {
+                            if same.verdict == "healthy" && same.lines == whole.lines {
+                                continue
+                            }
+                        }
+                    }
+                    keeps_the_promise(mut broken, "\(how) \(r.kind) \(form)", label, got)
+                }
+            }
+        }
+    }
+    all_kept(broken)
+}
+
+fn placed_perf(raw: Bytes) -> List[Placed] {
+    let mut out: List[Placed] = []
+    let mut at = 8u64
+    while at < list.len(raw) {
+        let to = at + 4 + le_at(raw, at, 4)
+        list.push(mut out, Placed(from: at, to: to, kind: le_at(raw, at + 20, 1)))
+        at = to
+    }
+    out
+}
+
+fn perf_damages() -> List[String] {
+    [
+        "cut in its middle",
+        "before the start",
+        "after the end",
+        "of no known kind",
+        "of no known event",
+        "a byte short",
+        "a byte long",
+    ]
+}
+
+fn damaged_perf(raw: Bytes, r: Placed, how: String) -> Bytes {
+    let mut one = clone(list.slice(raw, r.from, r.to))
+    let size = list.len(one)
+    let sample = r.kind == 0
+    match how {
+        "cut in its middle" => return clone(list.slice(raw, 0, (r.from + r.to) / 2)),
+        "before the start" => put_at(mut one, 4, 8, 1),
+        "after the end" => put_at(mut one, 4, 8, le_at(one, 4, 8) + 1000000000),
+        "of no known kind" => put_at(mut one, 20, 1, 9),
+        "of no known event" => if sample {
+            put_at(mut one, 21, 4, 77)
+        } else {
+            return []
+        },
+        "a byte short" => {
+            put_at(mut one, 0, 4, size - 5)
+            one = spliced(one, size - 1, size, [])
+        },
+        "a byte long" => {
+            put_at(mut one, 0, 4, size - 3)
+            list.push(mut one, 0)
+        },
+        _ => return [],
+    }
+    spliced(raw, r.from, r.to, one)
+}
+
+@test
+fn damage_to_any_kernel_record_is_refused_or_marked(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    for seed in 1u64 .. 4 {
+        let t = full_syn(seed)
+        for form in ["run", "attach"] {
+            let good = syn_files(t, shape_of(form))
+            for r in placed_perf(good[3].1) {
+                for how in perf_damages() {
+                    let mut files = clone(good)
+                    let bad = damaged_perf(good[3].1, r, how)
+                    if list.is_empty(bad) {
+                        continue
+                    }
+                    files[3].1 = bad
+                    let label = "seed \(seed) \(form) record at byte \(r.from) of kind \(r.kind) \(how)"
+                    let got = reading(tasks, label, take files, form, t.events)
+                    keeps_the_promise(mut broken, "\(how) \(r.kind) \(form)", label, got)
+                }
+            }
+        }
+    }
+    all_kept(broken)
+}
+
+// The runtime's records and the bundle, cut at places spread over the whole file.
+@test
+fn a_file_cut_anywhere_is_refused_or_marked(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    let t = full_syn(1)
+    let kept: List[u64] = [2, 4]
+    for form in ["run", "runtime", "rolling"] {
+        let good = syn_files(t, shape_of(form))
+        for which in kept {
+            let size = list.len(good[which].1)
+            let step = 1 + size / 400
+            let mut at = 0u64
+            while at < size {
+                let mut files = clone(good)
+                files[which].1 = clone(list.slice(good[which].1, 0, at))
+                let label = "\(form) \(good[which].0) cut at byte \(at) of \(size)"
+                let got = reading(tasks, label, take files, form, t.events)
+                keeps_the_promise(mut broken, "\(form) \(good[which].0)", label, got)
+                at += step
+            }
+        }
+    }
+    all_kept(broken)
+}
+
+// A beginning that never arrived, or a beginning or end that arrived twice, in a stream whose
+// sequences and footers agree.
+@test
+fn an_unpaired_record_is_marked(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    let begins: List[u16] = [1, 3, 6, 8, 24]
+    let paired: List[u16] = [3, 4, 6, 7, 8, 11, 24]
+    for seed in 1u64 .. 3 {
+        let t = full_syn(seed)
+        for form in ["run", "rolling"] {
+            for i in 0u64 .. list.len(t.records) {
+                let kind = t.records[i].kind
+                for how in ["missing", "twice"] {
+                    let kinds = if how == "missing" {
+                        view begins
+                    } else {
+                        view paired
+                    }
+                    if !list.contains(kinds, kind) {
+                        continue
+                    }
+                    let mut bad = clone(t)
+                    if how == "missing" {
+                        let _ = list.remove(mut bad.records, i)
+                    } else {
+                        let mut again = clone(t.records[i])
+                        again.ts = tick(mut bad, again.ts)
+                        list.push(mut bad.records, take again)
+                    }
+                    let label = "seed \(seed) \(form) record \(i) of kind \(kind) \(how)"
+                    let got = reading(tasks, label, syn_files(bad, shape_of(form)), form, t.events)
+                    keeps_the_promise(mut broken, "\(how) \(kind) \(form)", label, got)
+                }
+            }
+        }
+    }
+    all_kept(broken)
+}
+
+fn warned(r: Reading, warning: String) -> bool {
+    for w in r.warnings {
+        if w == warning {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn every_recorded_gap_is_counted(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    let categories: List[u64] = [1, 5, 13, 16, 24, 25, 26, 27]
+    let causes: List[u64] = [1, 2, 3]
+    let t = full_syn(1)
+    for form in ["run", "runtime", "rolling"] {
+        for category in categories {
+            for cause in causes {
+                let mut bad = clone(t)
+                let ts = tick(mut bad, t.end + 10)
+                note(mut bad, ts, 0, 0, 28, [cause, 7, ts - 5, ts, category])
+                let label = "\(form) gap of cause \(cause) and category \(category)"
+                let got = reading(tasks, label, syn_files(bad, shape_of(form)), form, t.events)
+                if let Ok(r) = got {
+                    let want = match cause {
+                        1 => "lost_runtime_events",
+                        2 => "omitted_runtime_events",
+                        _ => "evicted_runtime_events",
+                    }
+                    let named = warned(r, want) || category == 13 && warned(r, "lost_samples")
+                    if !named || r.missing != 7 {
+                        let seen = "\(r.missing) of 7 counted, warned \(lines_text(r.warnings))"
+                        map.insert(mut broken, clone(label), take seen)
+                        continue
+                    }
+                } else if category != 16 && (cause != 3 || form == "rolling") {
+                    map.insert(mut broken, "refused \(label)", clone(label))
+                    continue
+                }
+                keeps_the_promise(mut broken, clone(label), label, got)
+            }
+        }
+    }
+    all_kept(broken)
+}
+
+// The kernel saved too little of a deep stack to unwind it, and no caller list either.
+@test
+fn a_stack_cut_short_keeps_its_time_and_is_marked(tasks: Tasks) waits {
+    for seed in 1u64 .. 9 {
+        let mut t = full_syn(seed)
+        let mut time = 0u64
+        let mut cut = 0u64
+        for i in 0u64 .. list.len(t.samples) {
+            time += t.samples[i].period
+            if list.len(t.samples[i].stack) > 1 {
+                t.samples[i].copied = 8
+                t.samples[i].chained = false
+                cut += 1
+            }
+        }
+        if cut == 0 {
+            continue
+        }
+        for form in ["run", "attach", "rolling"] {
+            let p = result.unwrap(imported(tasks, syn_files(t, shape_of(form)), form))
+            let mut seen = 0u64
+            for s in p.cpu_samples {
+                seen += s.period
+            }
+            if seen != time {
+                fail("seed \(seed) \(form): \(seen) of \(time) sampled")
+            }
+            let q = result.unwrap(prof_query.compute_quality(p))
+            if q.verdict != "degraded" {
+                fail("seed \(seed) \(form): \(cut) cut stacks, \(q.verdict)")
+            }
+        }
+    }
+}
+
+fn no_crash(
+    tasks: Tasks,
+    mut broken: Map[String, String],
+    label: String,
+    take files: List[(String, Bytes)],
+    form: String,
+) waits {
+    if let Error(why) = reading(tasks, label, take files, form, ["cpu-clock"]) {
+        if string.starts_with(why, "CRASH") {
+            map.insert(mut broken, clone(why), clone(label))
+        }
+    }
+}
+
+// The first record of each kind, with every eight bytes of it in turn at the ends of what
+// a word can hold, or as a length that ends there: every sum and bound stays checked.
+@test
+fn no_field_at_its_limit_crashes_the_reader(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    let t = full_syn(1)
+    let files_of: List[
+        (String, u64),
+    ] = [("run", 2), ("runtime", 2), ("rolling", 2), ("run", 3), ("attach", 3)]
+    for (form, which) in files_of {
+        let whole = syn_files(t, shape_of(form))
+        let places = if which == 2 {
+            placed_obs(whole[which].1)
+        } else {
+            placed_perf(whole[which].1)
+        }
+        let mut done: Map[u64, bool] = map.new()
+        for place in places {
+            if map.contains(done, place.kind) {
+                continue
+            }
+            map.insert(mut done, place.kind, true)
+            // A kernel sample names its event and flags before the record the kernel wrote.
+            let header = if which == 2 {
+                28u64
+            } else if place.kind == 0 {
+                27
+            } else {
+                21
+            }
+            let mut at = place.from + header
+            while at + 8 <= place.to {
+                let ends_last = 0xffffffffffffffffu64 - (at + 8 - place.from - header)
+                let limits: List[u64] = [0x7ffffffffffffff0, 0xffffffffffffffff, ends_last]
+                for limit in limits {
+                    let mut files = clone(whole)
+                    put_at(mut files[which].1, at, 8, limit)
+                    let field = at - place.from
+                    let label = "\(form) \(files[which].0) kind \(place.kind) byte \(field) at \(limit)"
+                    no_crash(tasks, mut broken, label, take files, form)
+                }
+                at += 8
+            }
+        }
+    }
+    all_kept(broken)
+}
+
+// A count claims memory before the entries it counts are read. Every place in a bundle that
+// holds a small number could be one.
+@test
+fn no_count_in_a_bundle_allocates_more_than_the_file_holds(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    let t = full_syn(1)
+    for form in ["run", "rolling"] {
+        let whole = syn_files(t, shape_of(form))
+        for at in 0u64 .. list.len(whole[4].1) - 3 {
+            if le_at(whole[4].1, at, 4) > 255 {
+                continue
+            }
+            let mut files = clone(whole)
+            put_at(mut files[4].1, at, 4, 0xffffff)
+            no_crash(tasks, mut broken, "\(form) bundle byte \(at)", take files, form)
+        }
+    }
+    all_kept(broken)
+}
+
+// A rolling window handed over as the whole run would pass a tail off as everything.
+@test
+fn a_rolling_stream_is_not_a_finished_run(tasks: Tasks) waits {
+    let t = full_syn(1)
+    let mut files = syn_files(t, shape_of("run"))
+    let rolling = syn_files(t, shape_of("rolling"))
+    files[2].1 = clone(rolling[2].1)
+    assert(result.is_err(imported(tasks, take files, "run")))
+}

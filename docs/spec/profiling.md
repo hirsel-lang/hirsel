@@ -1331,6 +1331,30 @@ runtime writer and import use:
 Import refuses every unassigned kind. A new record kind needs a new stream
 version, because an older reader refuses it.
 
+A capture file is untrusted input. A damaged one is refused, or read as far as
+it goes and marked: `quality.verdict` is not `healthy` and a warning says what
+is missing. Reading never crashes, and its memory stays in proportion to the
+size of the file. Import refuses:
+
+- a record whose word count or payload does not fit its kind, and a `Snapshot`
+  outside a rolling stream;
+- a runtime or kernel record timed before the capture began, and in a finished
+  `prof run` a kernel record timed after the program ended;
+- a record or gap timed after its writer's LOSS, an END timed before a LOSS,
+  and a span that ends before it starts;
+- a kernel sample that disagrees with its frame about time or thread, or that
+  leaves bytes over;
+- sample weights, spans, IO, gap, LOSS or allocation figures too large to add
+  up. Stage, counter and Unit totals too large to add are an error of the query
+  that adds them.
+
+An end without a beginning, a second beginning before the end, a reused open
+IO token and, when no gap explains it, a named task without a Task record each
+count in `runtime_unpaired_events` and warn `unpaired_runtime_events`.
+A changed value that is still possible, such as another sample weight, is not
+detected: the streams carry no checksum. A kernel stream cut exactly between
+two frames is not detected either.
+
 For a host-stack sample, import pairs the thread ID and monotonic timestamp
 with the calling task and source site in `host_stack_interval`. Every other
 sample takes the task of the unique closed `running` `task_slice` that covers its
