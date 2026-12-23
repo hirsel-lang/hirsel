@@ -57,7 +57,8 @@ fn enqueue(q: u64, t: u64) noalloc {
     // @live-begin
     let ctx = rt.load64(t + 16)
     if indexed_queue(ctx) {
-        queue_child(q, t, ctx)
+        let state = rt.borrow(IdleTask, idle_task(rt.load64(ctx + 520)))
+        insert_before(q, t, state.blocked)
     } else {
         // @live-end
         append_child(q, t)
@@ -113,9 +114,11 @@ fn unlink_child(q: u64, t: u64) noalloc {
 }
 
 // @live-begin
-// The dispatcher alone edits the queue. Ready tasks precede host deadlines,
-// indefinite waits and finally supplied clocks. The three unused root queue
-// words of a child hold its notice links and a nonzero wait generation.
+// The dispatcher alone edits the queue. Tasks that may run precede host
+// deadlines, indefinite waits and finally supplied clocks. A suspended task
+// starts among the first and moves only if it still waits when its turn comes,
+// so a wake from a sibling before then takes no lock. The three unused root
+// queue words of a child hold its notice links and a nonzero wait generation.
 @private_kernel
 fn child_notices(unit: u64) -> u64 noalloc {
     idle_task(unit) + rt.offset_of(IdleTask, notices)
@@ -175,28 +178,26 @@ fn insert_before(q: u64, t: u64, next: u64) noalloc {
 }
 
 @private_kernel
-fn queue_child(q: u64, t: u64, ctx: u64) noalloc {
+fn park_child(q: u64, t: u64) -> bool noalloc {
+    let ctx = rt.load64(t + 16)
     let unit = rt.load64(ctx + 520)
     let state = rt.borrow_mut(IdleTask, idle_task(unit))
     let due = rt.load64(t + 168)
-    let mut wait = due != 0
-    let virtual = wait && clock_child(t)
-    if wait {
-        let list = child_notices(unit)
-        lock(list + 8)
-        let generation = if virtual {
-            rt.atomic_load64(clock_generation(ctx), Acquire) | 1
-        } else {
-            1
-        }
-        wait = !child_ready(t)
-        if wait {
-            rt.atomic_store64(ctx + 288, generation, Release)
-        }
-        unlock(list + 8)
+    let virtual = clock_child(t)
+    let list = child_notices(unit)
+    lock(list + 8)
+    let generation = if virtual {
+        rt.atomic_load64(clock_generation(ctx), Acquire) | 1
+    } else {
+        1
     }
-    let mut next = state.blocked
+    let wait = !child_ready(t)
     if wait {
+        rt.atomic_store64(ctx + 288, generation, Release)
+    }
+    unlock(list + 8)
+    if wait {
+        let mut next = state.blocked
         if virtual {
             next = 0
             if state.clocks == 0 {
@@ -212,8 +213,35 @@ fn queue_child(q: u64, t: u64, ctx: u64) noalloc {
         if next == state.blocked {
             state.blocked = t
         }
+        if rt.load64(t + 8) != next {
+            unlink_child(q, t)
+            insert_before(q, t, next)
+        }
     }
-    insert_before(q, t, next)
+    wait
+}
+
+// Returns the first task from `start` that can run, or zero, and parks those
+// before it. `start` is zero or a task ahead of the parked ones. A task whose
+// deadline has passed is parked too, and the next dispatch makes it runnable.
+@private_kernel
+fn first_ready(q: u64, unit: u64, start: u64) -> u64 noalloc {
+    let state = rt.borrow(IdleTask, unit)
+    let mut t = start
+    let mut parked = true
+    while parked && t != 0 && rt.load64(t + 168) != 0 {
+        let after = rt.load64(t + 8)
+        let next = if after == state.blocked {
+            0
+        } else {
+            after
+        }
+        parked = park_child(q, t)
+        if parked {
+            t = next
+        }
+    }
+    t
 }
 
 @private_kernel
@@ -240,16 +268,14 @@ fn unpark_child(t: u64) noalloc {
 fn make_runnable(q: u64, t: u64) noalloc {
     let ctx = rt.load64(t + 16)
     unpark_child(t)
+    rt.store64(t + 168, 0)
     unlink_child(q, t)
     let state = rt.borrow(IdleTask, idle_task(rt.load64(ctx + 520)))
     insert_before(q, t, state.blocked)
 }
 
 @private_kernel
-fn dispatch_ready(q: u64, ctx: u64) -> u64 noalloc {
-    let unit = rt.load64(ctx + 520)
-    let state = rt.borrow_mut(IdleTask, idle_task(unit))
-    let list = child_notices(unit)
+fn take_notices(q: u64, list: u64) noalloc {
     let mut node = rt.atomic_load64(list, Acquire)
     while node != 0 {
         let t = rt.load64((node - 272) + 232)
@@ -261,33 +287,57 @@ fn dispatch_ready(q: u64, ctx: u64) -> u64 noalloc {
         }
         node = rt.atomic_load64(list, Acquire)
     }
-    let mut clock = state.clocks
-    if clock != 0 {
-        let generation = rt.atomic_load64(clock_generation(ctx), Acquire) | 1
-        if rt.load64(rt.load64(clock + 16) + 288) != generation {
-            while clock != 0 {
-                let next = rt.load64(clock + 8)
-                if child_ready(clock) {
-                    make_runnable(q, clock)
-                } else {
-                    rt.atomic_store64(rt.load64(clock + 16) + 288, generation, Release)
-                }
-                clock = next
+}
+
+@private_kernel
+fn check_clocks(q: u64, ctx: u64, first: u64) noalloc {
+    let generation = rt.atomic_load64(clock_generation(ctx), Acquire) | 1
+    if rt.load64(rt.load64(first + 16) + 288) != generation {
+        let mut clock = first
+        while clock != 0 {
+            let next = rt.load64(clock + 8)
+            if child_ready(clock) {
+                make_runnable(q, clock)
+            } else {
+                rt.atomic_store64(rt.load64(clock + 16) + 288, generation, Release)
             }
+            clock = next
         }
+    }
+}
+
+@private_kernel
+fn dispatch_ready(q: u64, ctx: u64, now: u64) -> u64 noalloc {
+    let unit = rt.load64(ctx + 520)
+    let state = rt.borrow_mut(IdleTask, idle_task(unit))
+    let head = rt.load64(q)
+    let ready = if head == state.blocked {
+        0
+    } else if rt.load64(head + 168) == 0 {
+        head
+    } else {
+        first_ready(q, idle_task(unit), head)
+    }
+    let list = child_notices(unit)
+    if rt.atomic_load64(list, Acquire) != 0 {
+        take_notices(q, list)
+    }
+    if state.clocks != 0 {
+        check_clocks(q, ctx, state.clocks)
     }
     let first = state.blocked
     if first != 0 {
         let due = rt.load64(first + 168)
-        if (due != 0xffffffffffffffff && due <= host_nanos(1)) || shared_pending(ctx) {
+        if (due != 0xffffffffffffffff && due <= pass_nanos(now)) || shared_pending(ctx) {
             make_runnable(q, first)
         }
     }
-    let head = rt.load64(q)
-    if head == state.blocked {
+    if ready != 0 {
+        ready
+    } else if rt.load64(q) == state.blocked {
         0
     } else {
-        head
+        rt.load64(q)
     }
 }
 // @live-end
@@ -311,31 +361,34 @@ fn promote_task(ctx: u64) noalloc {
             if prev != 0 && t != last {
                 // @live-begin
                 unpark_child(t)
+                rt.store64(t + 168, 0)
                 // @live-end
                 unit.spent = unit.spent + 32
                 unit.front = t
-                unlink_child(q, t)
                 let slot = if last == 0 {
                     q
                 } else {
                     last + 8
                 }
-                let after = rt.load64(slot)
-                rt.store64(t + 8, after)
-                rt.store64(
-                    t + 96,
-                    if last == 0 {
-                        q
+                if rt.load64(slot) != t {
+                    unlink_child(q, t)
+                    let after = rt.load64(slot)
+                    rt.store64(t + 8, after)
+                    rt.store64(
+                        t + 96,
+                        if last == 0 {
+                            q
+                        } else {
+                            last
+                        },
+                    )
+                    if after != 0 {
+                        rt.store64(after + 96, t)
                     } else {
-                        last
-                    },
-                )
-                if after != 0 {
-                    rt.store64(after + 96, t)
-                } else {
-                    rt.store64(q + 8, t)
+                        rt.store64(q + 8, t)
+                    }
+                    rt.store64(slot, t)
                 }
-                rt.store64(slot, t)
             }
         }
     }
@@ -552,7 +605,7 @@ fn note_depth(t: u64) noalloc {
 // Once the woken fibers have spent a quarter of a step window, the oldest other
 // ready sibling gets a turn.
 @private_kernel
-fn take_turn(head: u64, clock: u64) -> u64 noalloc {
+fn take_turn(q: u64, head: u64, clock: u64) -> u64 noalloc {
     let ctx = rt.load64(head + 16)
     let unit = rt.borrow_mut(IdleTask, idle_task(rt.load64(ctx + 520)))
     let mut t = head
@@ -565,10 +618,16 @@ fn take_turn(head: u64, clock: u64) -> u64 noalloc {
         if t == unit.blocked {
             t = 0
         }
-        // @live-end
-        while t != 0 && sleeping(t, clock) {
-            t = rt.load64(t + 8)
+        if indexed_queue(ctx) {
+            t = first_ready(q, idle_task(rt.load64(ctx + 520)), t)
+        } else {
+            // @live-end
+            while t != 0 && sleeping(t, clock) {
+                t = rt.load64(t + 8)
+            }
+            // @live-begin
         }
+        // @live-end
         if t == 0 {
             t = head
         }
@@ -617,7 +676,7 @@ fn run_one(q: u64) -> bool noalloc {
         // @live-begin
         let ctx = rt.load64(head + 16)
         if indexed_queue(ctx) {
-            head = dispatch_ready(q, ctx)
+            head = dispatch_ready(q, ctx, clock)
         } else {
             // @live-end
             head = rotate_sleepers(q, clock)
@@ -629,7 +688,7 @@ fn run_one(q: u64) -> bool noalloc {
         0
     } else {
         if sim == 0 {
-            take_turn(head, clock)
+            take_turn(q, head, clock)
         } else {
             test_choose(sim, q)
         }
