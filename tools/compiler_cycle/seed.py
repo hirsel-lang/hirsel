@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -295,17 +296,14 @@ def native_seed_pin() -> tuple[str, dict]:
     return variable, pin
 
 
-def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, root: Path = ROOT) -> Path:
-    """Stage native_cli_dir from a verified seed archive and move the seed's host helpers beside it.
-
-    `scratch` must share a filesystem with the checkout: the helpers are renamed into place."""
+@contextmanager
+def unpacked_seed(archive: Path, pin: dict, *, scratch: Path):
+    """The verified seed executable, unpacked with its toolchain below `scratch` until the block ends."""
     def staged_mode(member, destination):
         # The launcher requires a private toolchain directory even under umask 0002.
         if not (member.isdir() or member.isfile()):
             raise Refused(f"unexpected native seed member: {member.name}")
         return tarfile.data_filter(member, destination).replace(mode=member.mode & 0o700)
-
-    from . import cache
 
     if archive.is_symlink() or sha256_file(archive) != pin["archive_sha256"]:
         raise Refused("native Hirsel seed archive checksum mismatch")
@@ -315,8 +313,18 @@ def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, ro
         seed = Path(work) / "hirsel"
         if seed.is_symlink() or sha256_file(seed) != pin["executable_sha256"]:
             raise Refused("native Hirsel executable checksum mismatch")
+        check_seed_image(seed, native_host())
+        yield seed
+
+
+def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, root: Path = ROOT) -> Path:
+    """Stage native_cli_dir from a verified seed archive and move the seed's host helpers beside it.
+
+    `scratch` must share a filesystem with the checkout: the helpers are renamed into place."""
+    from . import cache
+
+    with unpacked_seed(archive, pin, scratch=scratch) as seed:
         host = native_host()
-        check_seed_image(seed, host)
         host_helpers = NATIVE_HELPERS.get(host, ())
         destination = cache.native_cli_dir(root)
         helpers = seed.parent / "toolchain/libexec/hirsel"
