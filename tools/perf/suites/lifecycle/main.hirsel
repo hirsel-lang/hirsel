@@ -1,0 +1,257 @@
+// Helper programs through `std.exec.exchange`, one mode per bracket case. Stdout is the
+// answer. Stderr has the times in the one line that `hirsel-perf bracket` keeps.
+
+const LIMIT_NS: u64 = 60000000000
+
+const MIB: u64 = 1048576
+
+type Env {
+    tasks: Tasks,
+    exec: Exec,
+    clock: Clock,
+    answer: Stdout,
+    handles: Dir,
+    figures: Stderr
+}
+
+type Piece: send {
+    tasks: Tasks,
+    exec: Exec,
+    clock: Clock,
+    index: u64,
+    body: Bytes
+}
+
+fn number(argv: Args, i: u64) -> u64 {
+    if let Some(word) = args.get(argv, i) {
+        return result.unwrap(int.parse(word))
+    }
+    0
+}
+
+fn shell(script: String, io: ChildIo) -> Launch {
+    Launch(
+        program: "shell",
+        args: [b"-c", string.into_bytes(string.from(script))],
+        env: [("PATH", b"/usr/bin:/bin"), ("HOME", b"/")],
+        dir: "root",
+        path: "",
+        io: io,
+    )
+}
+
+fn piped(script: String) -> Launch {
+    shell(script, Streams(stdin: Piped, stdout: Piped, stderr: Piped))
+}
+
+fn converted(tasks: Tasks, e: Exec, c: Clock, script: String, take input: Bytes) -> Bytes waits {
+    let size = list.len(input)
+    let due = host.mono_ns(c) + LIMIT_NS
+    let got = result
+        .unwrap(std.exec.exchange(
+        tasks,
+        e,
+        piped(script),
+        take input,
+        bytes size,
+        bytes 4096,
+        c,
+        due,
+    ))
+    let (Some(Exited(0)), None) = (got.termination, got.stop) else {
+        fail("the helper did not finish")
+    }
+    assert(got.written == size)
+    let std.exec.Exchange(stdout: std.exec.Stream(data: take data, ..), ..) = take got
+    take data
+}
+
+fn summary(mut b: std.json.Builder, name: String, mut times: List[u64]) {
+    list.sort(mut times, order.compare)
+    let n = list.len(times)
+    std.json.builder_field_u64(mut b, "\(name)_p50", times[(n - 1) / 2])
+    std.json.builder_field_u64(mut b, "\(name)_max", times[n - 1])
+}
+
+fn figures(env: Env, take b: std.json.Builder) waits {
+    let mut done = take b
+    std.json.end_object(mut done)
+    result
+        .unwrap(stderr.write_line(env.figures, "hirsel-perf \(std.json.finish_builder(take done))"))
+}
+
+/// How many descriptors this process has open. One helper has run by then, so the ones
+/// that the first launch leaves for later launches are always counted.
+fn open_handles(env: Env) -> u64 waits {
+    let mut found: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(env.handles, mut found, None))
+    list.len(found)
+}
+
+fn started() -> std.json.Builder {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    take b
+}
+
+fn empty(env: Env, count: u64) waits {
+    let handles = open_handles(env)
+    let mut spawns: List[u64] = []
+    let mut exits: List[u64] = []
+    let mut exchanges: List[u64] = []
+    for _ in 0u64 .. count {
+        let start = host.mono_ns(env.clock)
+        let launch = shell("exec cat", Streams(stdin: Discard, stdout: Discard, stderr: Discard))
+        let Spawned(take child, _, _, _) = result.unwrap(exec.spawn(env.exec, launch))
+        let mut worker = take child
+        let made = host.mono_ns(env.clock)
+        let Ok(Exited(0)) = exec.wait(mut worker, Never) else {
+            fail("the helper did not finish")
+        }
+        list.push(mut spawns, made - start)
+        list.push(mut exits, host.mono_ns(env.clock) - made)
+        let before = host.mono_ns(env.clock)
+        assert(list.is_empty(converted(env.tasks, env.exec, env.clock, "exec cat", [])))
+        list.push(mut exchanges, host.mono_ns(env.clock) - before)
+    }
+    result.unwrap(stdout.write(env.answer, "\(count) empty\n"))
+    let mut b = started()
+    std.json.builder_field_u64(mut b, "handles_before", handles)
+    std.json.builder_field_u64(mut b, "handles_after", open_handles(env))
+    summary(mut b, "create_ns", mut spawns)
+    summary(mut b, "exit_ns", mut exits)
+    summary(mut b, "exchange_ns", mut exchanges)
+    figures(env, take b)
+}
+
+fn echo(env: Env, take input: Bytes) waits {
+    let size = list.len(input)
+    let start = host.mono_ns(env.clock)
+    let got = converted(env.tasks, env.exec, env.clock, "exec cat", take input)
+    let took = host.mono_ns(env.clock) - start
+    result.unwrap(stdout.write_bytes(env.answer, got))
+    let mut b = started()
+    std.json.builder_field_u64(mut b, "visited_bytes", size)
+    std.json.builder_field_u64(mut b, "returned_bytes", list.len(got))
+    std.json.builder_field_u64(mut b, "exchange_ns", took)
+    figures(env, take b)
+}
+
+fn convert(take p: Piece) -> (u64, u64, Bytes) waits {
+    let start = host.mono_ns(p.clock)
+    let got = converted(p.tasks, p.exec, p.clock, "exec tr a-z A-Z", clone(p.body))
+    (p.index, start, take got)
+}
+
+fn conversions(env: Env, input: Bytes, workers: u64) waits {
+    let count = (list.len(input) + MIB - 1) / MIB
+    let mut done: List[Bytes] = []
+    for _ in 0u64 .. count {
+        list.push(mut done, list.new())
+    }
+    let mut active: TaskSet[(u64, u64, Bytes)] = result.unwrap(task.set(workers))
+    let mut queued: List[u64] = []
+    let mut next = 0u64
+    let mut running = 0u64
+    let mut most = 0u64
+    let handles = open_handles(env)
+    let mut handles_max = handles
+    let start = host.mono_ns(env.clock)
+    let mut last = start
+    while next < count || running != 0 {
+        while next < count && running < workers {
+            let at = next * MIB
+            let piece = Piece(
+                tasks: env.tasks,
+                exec: env.exec,
+                clock: env.clock,
+                index: next,
+                body: clone(list.slice(input, at, std.order.min(at + MIB, list.len(input)))),
+            )
+            let _ = task.add(mut active, task.spawn(env.tasks, bytes 8 * MIB, take piece, convert))
+            next += 1
+            running += 1
+            most = std.order.max(most, running)
+            last = host.mono_ns(env.clock)
+        }
+        let Done(_, Ok((index, began, take body))) = task.next(mut active, Never) else {
+            fail("a conversion failed")
+        }
+        handles_max = std.order.max(handles_max, open_handles(env))
+        running -= 1
+        list.push(mut queued, began - start)
+        done[index] = take body
+    }
+    let end = host.mono_ns(env.clock)
+    for body in done {
+        result.unwrap(stdout.write_bytes(env.answer, body))
+    }
+    let mut b = started()
+    std.json.builder_field_u64(mut b, "visited_bytes", list.len(input))
+    std.json.builder_field_u64(mut b, "active_max", most)
+    std.json.builder_field_u64(mut b, "handles_before", handles)
+    std.json.builder_field_u64(mut b, "handles_max", handles_max)
+    std.json.builder_field_u64(mut b, "handles_after", open_handles(env))
+    std.json.builder_field_u64(mut b, "all_ns", end - start)
+    std.json.builder_field_u64(mut b, "drain_ns", end - last)
+    summary(mut b, "queue_ns", mut queued)
+    figures(env, take b)
+}
+
+fn timeouts(env: Env, count: u64, limit_ms: u64) waits {
+    let handles = open_handles(env)
+    let mut late: List[u64] = []
+    for _ in 0u64 .. count {
+        let due = host.mono_ns(env.clock) + limit_ms * 1000000
+        let launch = piped("sleep 60 & exec sleep 60")
+        let got = result
+            .unwrap(std.exec.exchange(
+            env.tasks,
+            env.exec,
+            launch,
+            [],
+            bytes 4096,
+            bytes 4096,
+            env.clock,
+            due,
+        ))
+        list.push(mut late, host.mono_ns(env.clock) - due)
+        let (Some(Signalled(9)), Some(Deadline)) = (got.termination, got.stop) else {
+            fail("the helper outlived its deadline")
+        }
+    }
+    result.unwrap(stdout.write(env.answer, "\(count) stopped\n"))
+    let mut b = started()
+    std.json.builder_field_u64(mut b, "handles_before", handles)
+    std.json.builder_field_u64(mut b, "handles_after", open_handles(env))
+    summary(mut b, "drain_ns", mut late)
+    figures(env, take b)
+}
+
+fn received(input: Stdin) -> Bytes waits {
+    let mut body: Bytes = list.with_capacity(32 * MIB)
+    while result.unwrap(stdin.read(input, mut body, Never)) != 0 {}
+    take body
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    c: Clock,
+    t: Tasks,
+    e: Exec,
+    handles: Dir,
+) -> Result[(), Exit] waits {
+    let env = Env(tasks: t, exec: e, clock: c, answer: out, handles: handles, figures: err)
+    assert(list.is_empty(converted(t, e, c, "exec cat", [])))
+    match option.unwrap(args.get(argv, 0)) {
+        "empty" => empty(env, number(argv, 1)),
+        "echo" => echo(env, received(input)),
+        "convert" => conversions(env, received(input), number(argv, 1)),
+        "timeouts" => timeouts(env, number(argv, 1), number(argv, 2)),
+        _ => return Error(Exit(status: 64)),
+    }
+    Ok(())
+}
