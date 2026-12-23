@@ -8,6 +8,7 @@ type StorageStep {
     last: bool,
     tested: bool,
     carried: bool,
+    part: u32,
     bytes: bool,
     width: u64,
     limit: u64,
@@ -87,7 +88,7 @@ fn byte_array(raw: Bytes, kind: At) -> bool {
 }
 
 // Whether a place holds only scalars and vectors: no pointer and no case tag.
-fn untagged(raw: Bytes, m: Module, kind: At, mut d: Debit) -> Result[bool, AdmissionError] {
+fn scalars_only(raw: Bytes, m: Module, kind: At, mut d: Debit) -> Result[bool, AdmissionError] {
     let mut root = 0u32
     if let AtDecl(t) = kind { root = t }
     else if let AtArray(start, _) = kind {
@@ -107,7 +108,7 @@ fn untagged(raw: Bytes, m: Module, kind: At, mut d: Debit) -> Result[bool, Admis
 // Check the place a step enters and record what the step must prove.
 fn storage_step(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], a: BodyRow, into: At, t: u8, offset: u32,
                 last: bool, f: u64, i: u64, mut steps: List[StorageStep], mut d: Debit) -> Result[(), AdmissionError] {
-    let mut s = StorageStep(address: int.truncate(i), offset: offset, last: last, tested: t == 4, carried: carrier_storage(into),
+    let mut s = StorageStep(address: int.truncate(i), offset: offset, last: last, tested: t == 4, carried: carrier_storage(into), part: storage_part(raw, into),
         bytes: t == 5, width: 1, limit: 0, unit: 1)
     if t == 5 {
         let enters = match into {
@@ -115,7 +116,7 @@ fn storage_step(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], a: Body
             AtRegion(start, _, part) => raw[start] == 13 && part == 2,
             AtStatic(_) => true,
             AtWord(w) => w >= 13,
-            _ => untagged(raw, m, into, mut d)?,
+            _ => scalars_only(raw, m, into, mut d)?,
         }
         let plain = match storage_type(raw, a.place_at)? {
             Word(_) => true,
@@ -262,17 +263,44 @@ fn counted_access(raw: Bytes, inst: Instruction) -> bool {
     t == 41 && (raw[r[0].end] == 7 || raw[r[0].end] == 18)
 }
 
-// The units a counted access may use from an address: those after its last
-// step, or the bytes of the whole place. None is storage behind a carrier.
-fn storage_run(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: LocalBody, walked: List[LocalPlace],
-               steps: List[StorageStep], address: u32, f: u64) -> Result[Option[(Option[u32], u64, u64)], AdmissionError] {
+// The pieces a counted access moves, the bytes of each, and the addresses it
+// moves them between. A vector load through a pointer may name neither.
+type CountedEnds {
+    length: RunLength,
+    stride: u64,
+    to: Option[u32],
+    from: Option[u32],
+}
+
+fn counted_ends(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], pointers: List[Option[u64]], inst: Instruction) -> Result[CountedEnds, AdmissionError] {
+    let r = view inst.operands.refs
+    if inst.opcode == 41 {
+        let to: Option[u32] = if let Some(a) = pointers[int.widen(r[1].id)] { Some(int.truncate(a)) } else { None }
+        return Ok(CountedEnds(length: FixedLength(word_bytes(b.lanes[int.widen(r[0].id)])), stride: 1, to: to, from: None))
+    }
+    let mut c = CountedEnds(length: ValueLength(r[2].id), stride: 1, to: Some(r[0].id), from: None)
+    if inst.opcode == 42 { return Ok(c) }
+    c.from = Some(r[1].id)
+    if raw[r[1].end] == 1 { c.stride = option.unwrap_or(access_width(raw, m, layouts, b.addresses[int.widen(r[0].id)])?, 18446744073709551615) }
+    Ok(c)
+}
+
+// The address whose steps `address` repeats.
+fn whole_address(b: LocalBody, address: u32) -> u32 {
     let mut a = address
     loop {
         let addr = view b.addresses[int.widen(a)]
         let base = view addr.refs[0]
-        if base.kind != AddressRef || base.end+1 != addr.place_at { break }
+        if base.kind != AddressRef || base.end+1 != addr.place_at { return a }
         a = base.id
     }
+}
+
+// The units a counted access may use from an address: those after its last
+// step, or the bytes of the whole place. None is storage behind a carrier.
+fn storage_run(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: LocalBody, walked: List[LocalPlace],
+               steps: List[StorageStep], address: u32, f: u64) -> Result[Option[(Option[u32], u64, u64)], AdmissionError] {
+    let a = whole_address(b, address)
     let next = first_step(steps, a+1)
     if next > 0 {
         let s = steps[next-1]
@@ -325,38 +353,29 @@ fn counted_runs(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Loca
         let inst = view b.instructions[i]
         if !counted_access(raw, inst) { continue }
         let r = view inst.operands.refs
-        let mut length = if inst.opcode == 41 { FixedLength(word_bytes(b.lanes[int.widen(r[0].id)])) } else { ValueLength(r[2].id) }
-        let mut stride = 1u64
-        let mut from: Option[u32] = None
-        let mut to: Option[u32] = Some(r[0].id)
-        if inst.opcode == 41 {
-            if list.is_empty(places) {
-                charge(mut d, list.len(b.values)*16)?
-                places = absent_ids(list.len(b.values))
-                for p in b.instructions {
-                    if p.opcode == 18 { places[int.widen(p.operands.refs[0].id)] = Some(int.widen(p.operands.refs[1].id)) }
-                }
+        if inst.opcode == 41 && list.is_empty(places) {
+            charge(mut d, list.len(b.values)*16)?
+            places = absent_ids(list.len(b.values))
+            for p in b.instructions {
+                if p.opcode == 18 { places[int.widen(p.operands.refs[0].id)] = Some(int.widen(p.operands.refs[1].id)) }
             }
-            to = if let Some(a) = places[int.widen(r[1].id)] { Some(int.truncate(a)) } else { None }
         }
+        let c = counted_ends(raw, m, b, layouts, places, inst)?
         let mut limit: Option[u64] = None
         if inst.opcode == 42 { limit = Some(word_bytes(b.lanes[int.widen(r[1].id)])) }
-        else if inst.opcode != 41 {
-            from = Some(r[1].id)
-            if raw[r[1].end] == 1 { stride = option.unwrap_or(access_width(raw, m, layouts, b.addresses[int.widen(r[0].id)])?, 18446744073709551615) }
-        } else if option.is_none(to) {
+        else if inst.opcode == 41 && option.is_none(c.to) {
             let Pointer(p) = value_type(b, r[1].id) else { continue }
             let mut hold = Owned
             limit = Some(option.unwrap_or(kind_size(raw, m, layouts, pointee_base(raw, m, p, f, i, mut hold)?)?, 0u64))
         }
         if let Some(size) = limit {
             row(mut d, list.len(runs), 48)?
-            list.push(mut runs, StorageRun(site: i, start: None, length: length, limit: size, unit: 1))
+            list.push(mut runs, StorageRun(site: i, start: None, length: c.length, limit: size, unit: 1))
         }
-        for end in [to, from] {
+        for end in [c.to, c.from] {
             let Some(a) = end else { continue }
             let Some((start, size, unit)) = storage_run(raw, m, layouts, b, walked, steps, a, f)? else { continue }
-            let run = restated(constants, products, StorageRun(site: i, start: start, length: length, limit: size, unit: unit), stride)
+            let run = restated(constants, products, StorageRun(site: i, start: start, length: c.length, limit: size, unit: unit), c.stride)
             // The step into a unit already proves or tests that unit.
             let single = match run.length { FixedLength(n) => n <= 1, ValueLength(v) => option.unwrap_or(constants[int.widen(v)], 2u64) <= 1 }
             if single && option.is_some(run.start) { continue }

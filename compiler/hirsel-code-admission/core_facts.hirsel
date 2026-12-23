@@ -761,18 +761,38 @@ fn guarded_lt_d(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option
                 bi: u64, site: u64, lhs: u32, rhs: u32, depth: u64) -> bool {
     if direct_lt_d(raw, b, g, constants, bi, site, lhs, rhs, depth) { return true }
     if list.is_empty(g.states) || list.is_empty(g.states[bi]) { return false }
-    for mid in g.index.middles {
-        if mid == lhs || mid == rhs { continue }
-        if direct_lt_d(raw, b, g, constants, bi, site, lhs, mid, depth)
-            && guarded_le(raw, b, g, constants, bi, site, mid, Some(rhs), constants[int.widen(rhs)]) {
-            return true
-        }
-        if guarded_le(raw, b, g, constants, bi, site, lhs, Some(mid), constants[int.widen(mid)])
-            && direct_lt_d(raw, b, g, constants, bi, site, mid, rhs, depth) {
-            return true
+    // A value at most another, neither a constant, shares a test with it.
+    if option.is_some(constants[int.widen(rhs)]) {
+        for mid in g.index.middles { if lt_through(raw, b, g, constants, bi, site, lhs, mid, rhs, true, depth) { return true } }
+    } else {
+        for k in naming(g, rhs) {
+            for r in b.instructions[g.tests[k]].operands.refs {
+                if r.kind == ValueRef && lt_through(raw, b, g, constants, bi, site, lhs, r.id, rhs, true, depth) { return true }
+            }
         }
     }
+    for k in naming(g, lhs) {
+        for r in b.instructions[g.tests[k]].operands.refs {
+            if r.kind == ValueRef && lt_through(raw, b, g, constants, bi, site, lhs, r.id, rhs, false, depth) { return true }
+        }
+    }
+    for mid in g.index.middles {
+        if option.is_some(constants[int.widen(mid)]) && lt_through(raw, b, g, constants, bi, site, lhs, mid, rhs, false, depth) { return true }
+    }
     false
+}
+
+// Whether `mid` lies between `lhs` and `rhs`, strictly over `lhs` or, for
+// `below` false, strictly under `rhs`.
+fn lt_through(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]],
+              bi: u64, site: u64, lhs: u32, mid: u32, rhs: u32, below: bool, depth: u64) -> bool {
+    if mid == lhs || mid == rhs { return false }
+    if below {
+        return guarded_le(raw, b, g, constants, bi, site, mid, Some(rhs), constants[int.widen(rhs)])
+            && direct_lt_d(raw, b, g, constants, bi, site, lhs, mid, depth)
+    }
+    guarded_le(raw, b, g, constants, bi, site, lhs, Some(mid), constants[int.widen(mid)])
+        && direct_lt_d(raw, b, g, constants, bi, site, mid, rhs, depth)
 }
 
 fn guarded_lt(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]],
@@ -804,8 +824,8 @@ fn plain_place(raw: Bytes, m: Module, a: BodyRow, mut rows: Bytes, mut d: Debit)
     }
 }
 
-fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: List[Option[SizeAlign]],
-                       recipes: Bytes, mut w: WordPaths, mut exact: ExactPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, steps: List[StorageStep], take known: Option[BoundGuards],
+                       layouts: List[Option[SizeAlign]], recipes: Bytes, mut w: WordPaths, mut exact: ExactPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let n_addrs = list.len(b.addresses)
     let n_vals = list.len(b.values)
     let mut seq_accesses: List[SeqAccess] = list.new()
@@ -817,6 +837,8 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
     // 1: some pointer lies between the element and the place; 2: and the place is plain.
     let mut behind = filled(n_addrs, 0)
     let mut length_word = filled(n_addrs, 0)
+    let mut storage = LiveStorage(steps: list.new(), whole: list.with_capacity(n_addrs))
+    let mut next_step = 0u64
     let mut plain_rows: Bytes = []
     for _ in 0u64 .. n_addrs {
         list.push(mut word_refs, None)
@@ -850,12 +872,27 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
                 seq_access_mode = mode
             }
         }
+        let mut behind_carrier: Option[LiveCarrier] = if base.kind == AddressRef { storage.whole[int.widen(base.id)] } else { None }
         let mut at = base.end
         let count = number(raw, mut at)?
         for j in 0u64 .. count {
             let t = byte(raw, mut at)?
             let x: u32 = if t == 0 { 0u32 } else if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
             let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
+            if t == 0 { behind_carrier = Some(LiveCarrier(carrier: if list.len(places) == 1 { Some(places[0]) } else { None }, exact: here)) }
+            else if t != 1 {
+                while next_step < list.len(steps) && steps[next_step].address == int.truncate(ai) && t >= 3 && t <= 5 {
+                    let s = view steps[next_step]
+                    if s.offset != x || s.bytes != (t == 5) || s.tested != (t == 4) { break }
+                    next_step += 1
+                    if !s.carried { break }
+                    row(mut d, list.len(storage.steps), 96)?
+                    list.push(mut storage.steps, LiveStep(address: ai, of: option.unwrap_or(behind_carrier, LiveCarrier(carrier: None, exact: NO_PATH)),
+                        step: clone(s), indexed: t == 3 && in_seq_deref))
+                    break
+                }
+                behind_carrier = None
+            }
             if t == 6 && x == 1 && j + 1 == count { length_word[ai] = 1 }
             if t == 6 && (x == 1 || x == 2) && j + 1 == count && list.len(places) == 1 {
                 let usable = x == 2 && base.kind == AddressRef && count == 1
@@ -926,6 +963,7 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
             places = take next_places
             if here != NO_PATH { here = exact_step(mut exact, here, t, x, y, mut d)? }
         }
+        list.push(mut storage.whole, behind_carrier)
         if let Some(ep) = reached[ai] {
             if behind[ai] == 1 && plain_place(raw, m, a, mut plain_rows, mut d)? { behind[ai] = 2 }
             else { elem_of[ai] = Some(ep) }
@@ -936,16 +974,24 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
         let r = view inst.operands.refs
         if (inst.opcode == 13 && length_word[int.widen(r[0].id)] == 1) || inst.opcode == 23
             || (inst.opcode == 55 && raw[r[0].end] == 1)
-            || inst.opcode == 56 || inst.opcode == 57 || inst.opcode == 58 { writes = true; break }
+            || inst.opcode == 56 || inst.opcode == 57 || inst.opcode == 58 || live_access(raw, inst) { writes = true; break }
     }
-    if list.is_empty(seq_accesses) && !writes { return Ok(()) }
+    if list.is_empty(seq_accesses) && list.is_empty(storage.steps) && !writes { return Ok(()) }
 
-    // 1. Sequence index bounds (15B-F1)
+    element_holes(raw, b, exact, word_refs, elem_of, reached, behind, f)?
+
+    // Sequence index bounds (15B-F1)
     let mut carriers: List[u64] = list.new()
     for acc in seq_accesses {
         if let Some(c) = acc.carrier {
             if !list.contains(carriers, c) { list.push(mut carriers, c) }
         }
+    }
+    for p in storage.steps {
+        if let Some(c) = p.of.carrier { if !list.contains(carriers, c) { list.push(mut carriers, c) } }
+    }
+    for p in storage.whole {
+        if let Some(o) = p { if let Some(c) = o.carrier { if !list.contains(carriers, c) { list.push(mut carriers, c) } } }
     }
     let mut constants = absent_ids(n_vals)
     let mut made = absent_ids(n_vals)
@@ -963,8 +1009,8 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
         } else if inst.opcode == 23 {
             let names = view w.names[n_vals + int.widen(r[2].id)]
             if list.len(names) == 1 { header = Some(names[0]) }
-        } else if inst.opcode == 56 || inst.opcode == 57 || inst.opcode == 58 {
-            let names = view w.names[n_vals + int.widen(r[0].id)]
+        } else if inst.opcode == 56 || inst.opcode == 57 || inst.opcode == 58 || slice_carrier(raw, inst) {
+            let names = view w.names[n_vals + int.widen(r[if inst.opcode == 55 { 1u64 } else { 0u64 }].id)]
             if list.len(names) == 1 { header = Some(names[0]) }
         }
         if let Some(c) = header {
@@ -975,7 +1021,16 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
             constants[int.widen(r[0].id)] = layout_value(raw, m, layouts, inst)?
         }
     }
-    let guards = bound_guards(raw, b, mut d)?
+    let guards = match known { Some(take g) => take g, None => bound_guards(raw, b, mut d)? }
+    // The nearest address, of this one and its bases, with a step to prove.
+    let mut stepped = absent_ids(n_addrs)
+    for p in storage.steps { stepped[p.address] = Some(p.address) }
+    for acc in seq_accesses { stepped[acc.addr] = Some(acc.addr) }
+    for a in 0u64 .. n_addrs {
+        let base = view b.addresses[a].refs[0]
+        if option.is_none(stepped[a]) && base.kind == AddressRef { stepped[a] = stepped[int.widen(base.id)] }
+    }
+    let body = live_body(raw, b, constants, take storage, mut d)?
     let mut facts = SeqFacts(rows: list.new(), first: absent_ids(list.len(b.instructions)), second: absent_ids(list.len(b.instructions)), source: absent_ids(list.len(b.instructions)))
     let mut tagged = absent_ids(n_vals)
     for i in 0u64 .. list.len(b.instructions) {
@@ -1019,9 +1074,10 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
     }
     let n_facts = list.len(facts.rows)
     let n_blocks = list.len(b.blocks)
-    let mut in_facts: List[Bytes] = list.with_capacity(n_blocks)
-    for _ in 0u64 .. n_blocks { list.push(mut in_facts, b"") }
-    in_facts[0] = filled(n_facts, 0)
+    // The facts that hold on entry, 64 to a word.
+    let mut in_facts: List[List[u64]] = list.with_capacity(n_blocks)
+    for _ in 0u64 .. n_blocks { list.push(mut in_facts, list.new()) }
+    for _ in 0u64 .. (n_facts + 63) / 64 { list.push(mut in_facts[0], 0u64) }
     let mut visited = filled(n_blocks, 0)
     let mut queued = filled(n_blocks, 0)
     visited[0] = 1
@@ -1036,7 +1092,7 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
             if let Some(target) = fail_target(b, b.instructions[i]) {
                 fact_send(target, live, mut in_facts, mut visited, mut queued, mut pending)
             }
-            step_seq_facts(raw, m, b, mut w, exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)?
+            let _ = step_seq_facts(raw, m, b, mut w, exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)?
         }
         for r in block.term.row.refs {
             if r.kind == EdgeRef || r.kind == BlockRef {
@@ -1044,36 +1100,47 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
             }
         }
     }
+    // An address stays proven until some header fact ends.
+    let mut proven = zeros(n_addrs)
+    let mut epoch = 0u64
     for bi in 0u64 .. n_blocks {
         if visited[bi] == 0 { continue }
+        epoch += 1
         let mut live = clone(in_facts[bi])
         let block = view b.blocks[bi]
+        let mut near = BoundSite(now: b"", first: block.insts.start, site: 0)
         for i in block.insts.start .. block.insts.end {
             let inst = view b.instructions[i]
-            if inst.opcode == 11 {
-                let ai: u64 = int.widen(inst.operands.refs[0].id)
-                for acc in seq_accesses {
-                    if acc.addr != ai { continue }
-                    let mut ok = false
-                    if let Some(cid) = acc.carrier {
-                        for fi in 0u64 .. n_facts {
-                            let fact = facts.rows[fi]
-                            if live[fi] == 0 || fact.carrier != cid { continue }
-                            // Elements share a coarse name. Only one exact
-                            // path makes the header and the access agree.
-                            if w.paths[cid].tag == 8 && (acc.exact == NO_PATH || fact.exact != acc.exact) { continue }
-                            if fact.word == 2 && !acc.owning_carrier { continue }
-                            if guarded_lt(raw, b, guards, constants, bi, i, acc.idx, fact.value) {
-                                ok = true
-                                break
-                            }
-                        }
+            let mut named: List[u64] = list.new()
+            for r in if inst.opcode == 17 { view b.calls[int.widen(inst.operands.refs[0].id)].row.refs } else { view inst.operands.refs } {
+                if r.kind != AddressRef { continue }
+                if let Some(a) = stepped[int.widen(r.id)] { if proven[a] != epoch { list.push(mut named, a) } }
+            }
+            if !list.is_empty(named) || live_access(raw, inst) {
+                if list.is_empty(near.now) && !list.is_empty(guards.states) { near.now = clone(guards.states[bi]) }
+                near.site = i
+            }
+            for from in named {
+                let mut next = Some(from)
+                while let Some(a) = next {
+                    if proven[a] == epoch { break }
+                    proven[a] = epoch
+                    let mut k = first_live_step(body.storage.steps, a)
+                    while k < list.len(body.storage.steps) && body.storage.steps[k].address == a {
+                        verify_live_step(raw, b, w, facts, live, guards, body.constants, near, f, bi, body.storage.steps[k], mut d)?
+                        k += 1
                     }
-                    if !ok {
-                        return Error(invalid_block(f, bi, "a\(ai): storage index v\(acc.idx) not proven below carrier length or capacity"))
-                    }
+                    verify_indexes(raw, b, w, facts, live, guards, constants, near, f, bi, seq_accesses, a)?
+                    let base = view b.addresses[a].refs[0]
+                    next = if base.kind == AddressRef { stepped[int.widen(base.id)] } else { None }
                 }
-            } else {
+            }
+            if slice_carrier(raw, inst) {
+                verify_live_slice(raw, m, b, w, exact, facts, live, guards, body.constants, near, f, bi, mut d)?
+            } else if counted_access(raw, inst) {
+                verify_live_counted(raw, m, b, p, layouts, w, facts, live, guards, body, near, f, bi, mut d)?
+            }
+            if inst.opcode != 11 {
                 let sized = inst.opcode == 13 && length_word[int.widen(inst.operands.refs[0].id)] == 1
                 let blocked = inst.opcode == 55 && raw[inst.operands.refs[0].end] == 1
                 let seq_op = inst.opcode == 56 || inst.opcode == 57 || inst.opcode == 58
@@ -1095,12 +1162,18 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: 
                         seq_length_proof(raw, b, w, exact, facts, live, guards, constants, take site, f, bi, mut d)?
                     }
                 }
-                step_seq_facts(raw, m, b, mut w, exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)?
+                if step_seq_facts(raw, m, b, mut w, exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)? { epoch += 1 }
             }
         }
     }
+    Ok(())
+}
 
-    // 2. Owning sequence element holes (15B-F2)
+// Owning sequence element holes (15B-F2).
+fn element_holes(raw: Bytes, b: LocalBody, exact: ExactPaths, word_refs: List[Option[SeqWordRef]], elem_of: List[Option[ElemPlace]],
+                 reached: List[Option[ElemPlace]], behind: Bytes, f: u64) -> Result[(), AdmissionError] {
+    let n_vals = list.len(b.values)
+    let n_blocks = list.len(b.blocks)
     let mut any_elem = false
     for ep in elem_of { if option.is_some(ep) { any_elem = true; break } }
     if !any_elem { return Ok(()) }
@@ -1239,7 +1312,7 @@ fn push_seq_fact(mut rows: List[SeqFact], carrier: u64, exact: u64, word: u8, va
 // header fact of the one carrier the sequence place resolves to; the fact dies at
 // the operation (step_seq_facts), so a later change can't lean on this proof.
 fn seq_length_proof(raw: Bytes, b: LocalBody, w: WordPaths, exact: ExactPaths, facts: SeqFacts,
-                    live: Bytes, g: BoundGuards, constants: List[Option[u64]], take s: BoundSite,
+                    live: List[u64], g: BoundGuards, constants: List[Option[u64]], take s: BoundSite,
                     f: u64, bi: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let n_vals = list.len(b.values)
     let inst = view b.instructions[s.site]
@@ -1262,7 +1335,7 @@ fn seq_length_proof(raw: Bytes, b: LocalBody, w: WordPaths, exact: ExactPaths, f
             for lv in lengths {
                 for fi in 0u64 .. list.len(facts.rows) {
                     let fact = view facts.rows[fi]
-                    if live[fi] == 0 || fact.carrier != carrier || fact.word != 2 { continue }
+                    if fact.carrier != carrier || !contains_slot(live, 0, fi) || fact.word != 2 { continue }
                     if w.paths[carrier].tag == 8 && (exact.of[at] == NO_PATH || fact.exact != exact.of[at]) { continue }
                     if guarded_lt(raw, b, g, constants, bi, s.site, lv, fact.value) { return Ok(()) }
                 }
@@ -1274,33 +1347,61 @@ fn seq_length_proof(raw: Bytes, b: LocalBody, w: WordPaths, exact: ExactPaths, f
     Error(invalid_block(f, bi, "a\(carrier_addr): truncate length v\(inst.operands.refs[1].id) not proven within the current length"))
 }
 
+fn verify_indexes(raw: Bytes, b: LocalBody, w: WordPaths, facts: SeqFacts, live: List[u64], g: BoundGuards, constants: List[Option[u64]],
+                  s: BoundSite, f: u64, bi: u64, accesses: List[SeqAccess], a: u64) -> Result[(), AdmissionError] {
+    for acc in accesses {
+        if acc.addr != a { continue }
+        let mut ok = false
+        if let Some(cid) = acc.carrier {
+            for fi in 0u64 .. list.len(facts.rows) {
+                let fact = facts.rows[fi]
+                if fact.carrier != cid || !contains_slot(live, 0, fi) { continue }
+                // Elements share a coarse name. Only one exact
+                // path makes the header and the access agree.
+                if w.paths[cid].tag == 8 && (acc.exact == NO_PATH || fact.exact != acc.exact) { continue }
+                if fact.word == 2 && !acc.owning_carrier { continue }
+                if guarded_lt(raw, b, g, constants, bi, s.site, acc.idx, fact.value) {
+                    ok = true
+                    break
+                }
+            }
+        }
+        if !ok {
+            return Error(invalid_block(f, bi, "a\(a): storage index v\(acc.idx) not proven below carrier length or capacity"))
+        }
+    }
+    Ok(())
+}
+
+// Applies one instruction. Says whether a fact ended.
 fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: ExactPaths,
                   word_refs: List[Option[SeqWordRef]], guards: BoundGuards, constants: List[Option[u64]],
-                  facts: SeqFacts, bi: u64, i: u64, mut live: Bytes, mut d: Debit) -> Result[(), AdmissionError] {
+                  facts: SeqFacts, bi: u64, i: u64, mut live: List[u64], mut d: Debit) -> Result[bool, AdmissionError] {
     let n_vals = list.len(b.values)
     let inst = view b.instructions[i]
     let t = inst.opcode
     let r = view inst.operands.refs
+    let mut ended = false
     if t == 13 {
         let ai: u64 = int.widen(r[0].id)
         if let Some(wr) = word_refs[ai] {
-            kill_seq_facts(w, exact, facts.rows, [wr.carrier], wr.exact, wr.word, false, mut live)
+            if kill_seq_facts(w, exact, facts.rows, [wr.carrier], wr.exact, wr.word, false, mut live) { ended = true }
         } else {
-            kill_seq_facts(w, exact, facts.rows, w.names[n_vals + ai], exact.of[n_vals + ai], 0, false, mut live)
+            if kill_seq_facts(w, exact, facts.rows, w.names[n_vals + ai], exact.of[n_vals + ai], 0, false, mut live) { ended = true }
         }
     } else if t == 23 {
         // Growth keeps the length.
         let at = n_vals + int.widen(r[2].id)
-        kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 2, false, mut live)
-        kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 3, false, mut live)
+        if kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 2, false, mut live) { ended = true }
+        if kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 3, false, mut live) { ended = true }
     } else if t == 56 || t == 57 || t == 58 {
         // Push, pop and truncate move the length within a fixed allocation; the
         // capacity words stay, so only the length word (1) is dropped.
         let at = n_vals + int.widen(r[0].id)
-        kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 1, true, mut live)
+        if kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 1, true, mut live) { ended = true }
     } else if t == 22 || t == 44 || t == 31 || t == 55 || t == 59 {
         let at = n_vals + int.widen(r[0].id)
-        kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 0, false, mut live)
+        if kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 0, false, mut live) { ended = true }
         if t == 55 && raw[r[0].end] == 0 && list.len(w.names[at]) == 1 {
             // A fact bounds its header word from below. Every word is at
             // least a value proven zero, so this arm of `if n == 0` keeps
@@ -1309,12 +1410,12 @@ fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: 
                 let fact = facts.rows[fi]
                 if fact.carrier != w.names[at][0] { continue }
                 if w.paths[fact.carrier].tag == 8 && (fact.exact == NO_PATH || fact.exact != exact.of[at]) { continue }
-                if guarded_eq_zero(raw, b, guards, constants, bi, fact.value) { live[fi] = 1 }
+                if guarded_eq_zero(raw, b, guards, constants, bi, fact.value) { insert_slot(mut live, 0, fi) }
             }
         }
     } else if t == 14 || t == 15 {
         let root = intern_word(mut w, int.widen(r[0].id), 255, 0, 0, mut d)?
-        kill_seq_facts(w, exact, facts.rows, [root], NO_PATH, 0, false, mut live)
+        if kill_seq_facts(w, exact, facts.rows, [root], NO_PATH, 0, false, mut live) { ended = true }
     } else if t == 17 {
         let c = view b.calls[int.widen(r[0].id)]
         let sig = call_sig(m, c)
@@ -1324,22 +1425,27 @@ fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: 
         for ai in 0u64 .. list.len(args) {
             if call_arg_is_mut(sig, dest, skip, ai, args[ai]) {
                 let at = local_id(b, args[ai])
-                kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 0, false, mut live)
+                if kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 0, false, mut live) { ended = true }
             }
         }
     }
     if let Some(fi) = facts.first[i] {
-        live[fi] = if let Some(from) = facts.source[i] { live[from] } else { 1 }
+        if option.is_none(facts.source[i]) || contains_slot(live, 0, option.unwrap_or(facts.source[i], 0)) { insert_slot(mut live, 0, fi) } else { end_fact(mut live, fi) }
     }
-    if let Some(fi) = facts.second[i] { live[fi] = 1 }
-    Ok(())
+    if let Some(fi) = facts.second[i] { insert_slot(mut live, 0, fi) }
+    Ok(ended)
 }
 
-// A `word` other than zero names the one header word written.
-fn kill_seq_facts(w: WordPaths, exact: ExactPaths, rows: List[SeqFact], targets: List[u64], target: u64, word: u8, moved: bool, mut live: Bytes) {
-    for fi in 0u64 .. list.len(rows) {
+// A `word` other than zero names the one header word written. Says whether
+// a fact ended.
+fn kill_seq_facts(w: WordPaths, exact: ExactPaths, rows: List[SeqFact], targets: List[u64], target: u64, word: u8, moved: bool, mut live: List[u64]) -> bool {
+    let mut ended = false
+    let mut fi = 0u64
+    while fi < list.len(rows) {
+        let left = live[fi / 64] >> (fi % 64)
+        if left == 0 { fi = (fi / 64 + 1) * 64; continue }
+        fi += int.widen(int.trailing_zeros(left))
         let fact = rows[fi]
-        if live[fi] == 0 { continue }
         for tw in targets {
             // For a non-moving kill, keep every word but the one written. A
             // move (push, pop, truncate) can replace the storage beneath the
@@ -1347,14 +1453,19 @@ fn kill_seq_facts(w: WordPaths, exact: ExactPaths, rows: List[SeqFact], targets:
             // carrier's own header; every word of anything nested under it goes.
             if word != 0 && fact.word != word && (!moved || (fact.carrier == tw && (w.paths[tw].tag != 8 || (target != NO_PATH && fact.exact == target)))) { continue }
             if word_under(w, uncut(w, tw), fact.carrier) && !spares_header(exact, target, fact.exact) {
-                live[fi] = 0
+                end_fact(mut live, fi)
+                ended = true
                 break
             }
         }
+        fi += 1
     }
+    ended
 }
 
-fn fact_send(target: u64, live: Bytes, mut in_facts: List[Bytes], mut visited: Bytes, mut queued: Bytes,
+fn end_fact(mut live: List[u64], fi: u64) { live[fi / 64] = live[fi / 64] & ~(1u64 << (fi % 64)) }
+
+fn fact_send(target: u64, live: List[u64], mut in_facts: List[List[u64]], mut visited: Bytes, mut queued: Bytes,
              mut pending: List[u64]) {
     if visited[target] == 0 {
         visited[target] = 1
@@ -1364,10 +1475,10 @@ fn fact_send(target: u64, live: Bytes, mut in_facts: List[Bytes], mut visited: B
         return
     }
     let mut changed = false
-    for fi in 0u64 .. list.len(live) {
-        let nv = in_facts[target][fi] & live[fi]
-        if nv != in_facts[target][fi] {
-            in_facts[target][fi] = nv
+    for k in 0u64 .. list.len(live) {
+        let nv = in_facts[target][k] & live[k]
+        if nv != in_facts[target][k] {
+            in_facts[target][k] = nv
             changed = true
         }
     }
@@ -1377,14 +1488,14 @@ fn fact_send(target: u64, live: Bytes, mut in_facts: List[Bytes], mut visited: B
     }
 }
 
-fn core_facts_check(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: List[Option[SizeAlign]],
-                    recipes: Bytes, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+fn core_facts_check(raw: Bytes, m: Module, b: LocalBody, p: Places, steps: List[StorageStep], take known: Option[BoundGuards],
+                    layouts: List[Option[SizeAlign]], recipes: Bytes, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let held = d.decoded
     let mut w = word_paths(raw, m, b, p, mut d)?
     let mut exact = exact_paths(raw, b, p, mut d)?
     check_call_aliasing(raw, m, b, w, exact, f)?
     check_variant_cases(raw, m, b, mut w, mut exact, f, mut d)?
-    check_seq_and_holes(raw, m, b, p, layouts, recipes, mut w, mut exact, f, mut d)?
+    check_seq_and_holes(raw, m, b, p, steps, take known, layouts, recipes, mut w, mut exact, f, mut d)?
     d.decoded = held
     Ok(())
 }

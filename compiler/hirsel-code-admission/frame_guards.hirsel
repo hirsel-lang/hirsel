@@ -8,7 +8,9 @@ type BoundGuards {
     index: BoundIndex,
 }
 
-type GuardSource: key = NoGuard | GuardFact(u64) | GuardNot(u32) | GuardAnd(u32, u32) | GuardOr(u32, u32)
+// `GuardStorage` tests a storage pointer against null. The flag it names is
+// false wherever the pointer is not null.
+type GuardSource: key = NoGuard | GuardFact(u64) | GuardStorage(u32, bool) | GuardNot(u32) | GuardAnd(u32, u32) | GuardOr(u32, u32)
 
 // Match the depth budget of the CoreIR branch analysis, including
 // the comparison itself. Neither arm of a disjunction is forced true.
@@ -17,6 +19,9 @@ fn frame_condition(sources: List[GuardSource], v: u32, truth: bool, depth: u64, 
     match sources[int.widen(v)] {
         NoGuard => {},
         GuardFact(k) => { states[k] = if truth { 1u8 } else { 2u8 } },
+        GuardStorage(flag, held) => {
+            if truth == held { frame_condition(sources, flag, false, depth-1, mut states) }
+        },
         GuardNot(a) => frame_condition(sources, a, !truth, depth-1, mut states),
         GuardAnd(a, z) => {
             if truth {
@@ -70,6 +75,23 @@ fn flow_order(b: LocalBody, mut d: Debit) -> Result[List[u64], AdmissionError] {
     Ok(take order)
 }
 
+// The overflow flag of a request for list storage. A request whose flag is
+// set yields null.
+fn storage_flag(raw: Bytes, inst: Instruction) -> Option[(u32, u32)] {
+    let r = view inst.operands.refs
+    if inst.opcode == 23 {
+        if raw[r[3].end] != 1 { return None }
+        return Some((r[0].id, r[4].id))
+    }
+    if inst.opcode != 19 { return None }
+    let at = alloc_kind_at(inst)
+    if raw[at] != 0 || raw[at+1] != 3 || raw[inst.operands.place_at] != 0 { return None }
+    let mut i = inst.results
+    while r[i].start < inst.operands.place_at { i += 1 }
+    if i + 3 != list.len(r) || raw[r[i].end] != 1 { return None }
+    Some((r[0].id, r[i+1].id))
+}
+
 fn bound_guards(raw: Bytes, b: LocalBody, mut d: Debit) -> Result[BoundGuards, AdmissionError] {
     let n = list.len(b.blocks)
     let values = list.len(b.values)
@@ -77,6 +99,8 @@ fn bound_guards(raw: Bytes, b: LocalBody, mut d: Debit) -> Result[BoundGuards, A
     let mut defined = zeros(values)
     let mut sources: List[GuardSource] = list.with_capacity(values)
     for _ in 0u64 .. values { list.push(mut sources, NoGuard) }
+    let mut flags = absent_ids(values)
+    let mut zero = filled(values, 0)
     let mut tests: List[u64] = list.new()
     for bi in 0u64 .. n {
         let block = view b.blocks[bi]
@@ -85,6 +109,8 @@ fn bound_guards(raw: Bytes, b: LocalBody, mut d: Debit) -> Result[BoundGuards, A
             for arg in result_refs(b, i) { defined[int.widen(arg.id)] = bi }
             let inst = view b.instructions[i]
             let t = inst.opcode
+            if t == 0 && const_bits(raw, inst) == 0 { zero[int.widen(inst.operands.refs[0].id)] = 1 }
+            if let Some((pointer, flag)) = storage_flag(raw, inst) { flags[int.widen(pointer)] = Some(int.widen(flag)) }
             // The overflow flag of an unsigned add: false where the sum is exact.
             // Also track wrapping u64 Add/Sub (results == 1) for sound guarded index relations.
             if t == 8 {
@@ -110,6 +136,13 @@ fn bound_guards(raw: Bytes, b: LocalBody, mut d: Debit) -> Result[BoundGuards, A
             if t == 5 && value_type(b, r[0].id) == Word(0) {
                 if op == 7 { sources[v] = GuardAnd(r[1].id, r[2].id) }
                 if op == 8 { sources[v] = GuardOr(r[1].id, r[2].id) }
+            }
+            if t == 6 && op <= 1 {
+                let other = if option.is_some(flags[int.widen(r[1].id)]) { r[2].id } else { r[1].id }
+                let pointer = if other == r[2].id { r[1].id } else { r[2].id }
+                if let Some(flag) = flags[int.widen(pointer)] {
+                    if zero[int.widen(other)] == 1 { sources[v] = GuardStorage(int.truncate(flag), op == 1) }
+                }
             }
             if t == 4 || value_type(b, r[1].id) != Word(9) { continue }
             if t == 5 && op != 0 && op != 1 && op != 4 && op != 6 && op != 7 && op != 10 && op != 11 { continue }
