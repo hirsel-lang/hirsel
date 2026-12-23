@@ -727,7 +727,7 @@ bytes unless stated:
 
 | Key | Meaning |
 | --- | --- |
-| `charged_bytes` | Reserved against the root limit (MEM-19) |
+| `charged_bytes` | Reserved against the root limit (MEM-19). A running task or an open bound scope counts its whole limit, used or not |
 | `live_bytes` | Requested sizes of the blocks allocated and not yet freed |
 | `retained_bytes` | The part of `live_bytes` allocated since the previous point. If that interval's work has ended, this is what it left behind |
 | `allocations`, `allocated_bytes`, `frees`, `freed_bytes` | Churn since the start, as counts and bytes |
@@ -757,6 +757,11 @@ These figures add up:
 bound that includes logical costs, and a held page may never have been touched.
 The mapped totals are read just after the others, so with several workers a line
 can miss a mapping made in between.
+
+A program that gives a task nearly all of a large root limit reports a
+`peak_charged_bytes` near that limit, however little the task allocates. That
+peak says how much of the root limit was taken. For the memory that blocks used,
+read `peak_live_bytes`.
 
 A program without `Tasks` counts less, and its report leaves out what it does not
 count. It has `charged_bytes`, `region_slack_bytes`, `resident_bytes`, the
