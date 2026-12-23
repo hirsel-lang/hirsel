@@ -1,0 +1,826 @@
+// Navigation of a recording for `hirsel debug show|step|find` (docs/recording.md, "Debugging a
+// tape"). A moment `UNIT@N` is the unit's state once it has consumed frame N, folded from its
+// own frames, so any path to a moment gives the same state. Recorded bytes are shown as their
+// length and xxh3-64 digest unless `full`.
+
+pub type Motion: plain + key = In | Over | Continue
+
+pub type Question: key = Failure | Frames(String)
+
+pub type Debug: key =
+    Show(Option[String])
+    | Step(String, Motion, bool)
+    | Find(Question, Option[String], Option[String])
+
+type Doing: plain + key = Running | Ready | Parked
+
+type TaskRow: plain {
+    doing: Doing,
+    // The operation it issued and the frame that issued it, until the answer arrives.
+    issue: Option[(u8, u64)],
+}
+
+type HelperRow {
+    name: String,
+    spawned: u64,
+    ended: Option[(u64, u8)],
+}
+
+type Walk {
+    tasks: Map[u64, TaskRow],
+    running: Option[u64],
+    helpers: List[HelperRow],
+}
+
+// What one frame did. `note` holds an outcome, never a recorded value.
+type Event {
+    task: Option[u64],
+    op: Option[u8],
+    issued: Option[u64],
+    helper: Option[u64],
+    failed: bool,
+    note: String,
+}
+
+type Line {
+    stream: u32,
+    name: String,
+    frames: List[Frame],
+    // The position of its first frame. The root's entry is position 0 and is not a frame.
+    base: u64,
+    // The names of the helpers it spawned, in spawn order, and the helper each end's ordinal is.
+    children: List[String],
+    ends: Map[u64, u64],
+}
+
+fn operation_name(op: u8) -> String {
+    let name = match op {
+        0 => "OPEN",
+        1 => "READ",
+        2 => "WRITE",
+        3 => "CLOSE",
+        4 => "TRY_LOCK",
+        5 => "UNLOCK",
+        6 => "MKDIR",
+        7 => "MKDTEMP",
+        8 => "REMOVE",
+        9 => "REMOVE_TREE",
+        10 => "WALL_MS",
+        11 => "MONO_NS",
+        12 => "STDOUT",
+        13 => "STDERR",
+        14 => "RENAME",
+        15 => "SLEEP_UNTIL",
+        16 => "SYNC",
+        17 => "SYNC_DIR",
+        18 => "RANDOM",
+        19 => "CONNECT",
+        20 => "LISTEN",
+        21 => "ACCEPT",
+        22 => "TLS_CONNECT",
+        23 => "SEND_SECRET",
+        26 => "SEND_PAIR",
+        27 => "RECV_BOUNDED",
+        28 => "STOPPED",
+        32 => "STDIN_READ",
+        37 => "READ_AT",
+        38 => "WRITE_AT",
+        39 => "SECRET_MAC",
+        40 => "RESOLVE",
+        43 => "OPEN_DIR",
+        44 => "ENTRIES",
+        45 => "NEXT_ENTRIES",
+        46 => "STAT",
+        47 => "STAT_FILE",
+        48 => "CLOSE_ENTRIES",
+        54 => "CLOCK_IDLE",
+        59 => "PORT_NEXT",
+        66 => "RELEASE",
+        72 => "EXEC_SPAWN",
+        73 => "EXEC_WAIT",
+        74 => "EXEC_SIGNAL",
+        75 => "EXEC_NARROW",
+        77 => "SLEEP_UNTIL_WALL",
+        78 => "RECV_READY",
+        79 => "SECRET_KDF",
+        80 => "CRED_FETCH",
+        106 => "UNIX_CONNECT",
+        107 => "UNIX_LISTEN",
+        108 => "UNIX_ACCEPT",
+        109 => "DATAGRAM_OPEN",
+        110 => "DATAGRAM_BIND",
+        111 => "DATAGRAM_CONNECT",
+        112 => "DATAGRAM_SEND",
+        113 => "DATAGRAM_SEND_TO",
+        114 => "DATAGRAM_RECV",
+        116 => "LOCAL_ADDR",
+        117 => "PEER_ADDR",
+        119 => "MKSTEMP",
+        133 => "UDP_OPEN",
+        134 => "UDP_BIND",
+        136 => "UDP_RECV",
+        137 => "UDP_SEND",
+        138 => "UDP_LOCAL_ADDR",
+        164 => "UNIT_SPAWN",
+        165 => "CONN_SEND",
+        166 => "CONN_TRY_SEND",
+        167 => "UNIT_CANCEL",
+        172 => "TRY_LOCK_SHARED",
+        174 => "TLS_HELLO",
+        175 => "TLS_ACCEPT",
+        181 => "TERM_SIZE",
+        182 => "STDIN_SECRET",
+        184 => "BOOT_NS",
+        202 => "UDP_TRY_RECV",
+        213 => "EXEC_RESIZE",
+        245 => "POST_PUBLISH",
+        _ => "",
+    }
+    if name == "" {
+        "\(op)"
+    } else {
+        name
+    }
+}
+
+fn cause_name(kind: u8) -> String {
+    let names = [
+        "Overflow",
+        "Bounds",
+        "Division",
+        "Unwrap",
+        "Fail",
+        "Cancelled",
+        "Capacity",
+        "OutOfTime",
+        "Stack",
+    ]
+    clone(names[int.widen::[u8, u64](kind)])
+}
+
+fn how_name(how: u8) -> String {
+    match how {
+        0 => "returned",
+        1 => "failed",
+        2 => "cancelled",
+        _ => "exited",
+    }
+}
+
+fn arrival_name(tag: u8) -> String {
+    match tag {
+        0 => "item",
+        1 => "close",
+        2 => "seal answer",
+        3 => "settlement",
+        4 => "helper end",
+        6 => "last release",
+        7 => "shared release",
+        8 => "cancel",
+        9 => "refund",
+        12 => "posted read",
+        13 => "posted release",
+        _ => "arrival \(tag)",
+    }
+}
+
+fn line(data: Bytes, index: Index, stream: u32, name: String) -> Result[Line, Fault] {
+    let mut refs: List[Bytes] = []
+    let frames = history_frames(data, index, stream, mut refs)?
+    let mut names: Map[u32, String] = map.new()
+    for row in named_units(index) {
+        map.insert(mut names, row.unit.stream, clone(row.name))
+    }
+    let mut children: List[String] = []
+    let mut ordinals: List[u64] = []
+    for f in frames {
+        if f.tag == 3 && f.request[0] == 164 {
+            let mut at = 1u64
+            let child: u32 = int.narrow(varint(f.answer, mut at)?)
+            let Some(name) = map.get(names, child) else {
+                return Error(Corrupt)
+            }
+            list.push(mut children, clone(name))
+        } else if f.tag & 15 == 14 {
+            let body = join_body(f.answer, 0)?
+            if body[0] == 4 {
+                let mut at = 1u64
+                list.push(mut ordinals, varint(body, mut at)?)
+            }
+        }
+    }
+    // Helpers take their object ordinals in spawn order, and every helper ends.
+    list.sort_stable(mut ordinals, order.compare)
+    let mut ends: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(ordinals) {
+        map.insert(mut ends, ordinals[i], i)
+    }
+    Ok(Line(
+        stream,
+        name: clone(name),
+        frames,
+        base: if stream == 0 {
+            1u64
+        } else {
+            0u64
+        },
+        children: take children,
+        ends: take ends,
+    ))
+}
+
+fn last_position(l: Line) -> u64 {
+    list.len(l.frames) + l.base - 1
+}
+
+fn row_of(w: Walk, task: u64) -> TaskRow {
+    option.unwrap_or(option.copied(map.get(w.tasks, task)), TaskRow(doing: Ready, issue: None))
+}
+
+fn run_task(mut w: Walk, task: u64) {
+    if let Some(before) = w.running {
+        if before != task {
+            let mut row = row_of(w, before)
+            if row.doing == Running {
+                row.doing = Parked
+                map.insert(mut w.tasks, before, row)
+            }
+        }
+    }
+    let mut row = row_of(w, task)
+    row.doing = Running
+    map.insert(mut w.tasks, task, row)
+    w.running = Some(task)
+}
+
+// Reads the status an operation ended with.
+fn outcome(b: Bytes, mut e: Event) -> Result[(), Fault] {
+    let mut at = 0u64
+    let status = octet(b, mut at)?
+    let _ = varint(b, mut at)?
+    if status == 0 {
+        e.note = "ok"
+    } else if status == 1 {
+        e.note = "error \(octet(b, mut at)?)"
+        e.failed = true
+    } else {
+        e.note = "aborted"
+    }
+    Ok(())
+}
+
+fn causes(body: Bytes) -> Result[String, Fault] {
+    let mut at = 0u64
+    let n = varint(body, mut at)?
+    let mut out = ""
+    for i in 0u64 .. n {
+        let kind = flag(body, mut at, 8)?
+        let _ = fixed(body, mut at, 8)?
+        if kind == 4 {
+            let _ = read_field(body, mut at)?
+            let _ = varint(body, mut at)?
+        } else if kind == 6 {
+            let _ = fixed(body, mut at, 16)?
+        }
+        if i != 0 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, cause_name(kind))
+    }
+    Ok(take out)
+}
+
+fn ending(l: Line, f: Frame, mut e: Event) -> Result[(), Fault] {
+    let how = f.request[1]
+    e.note = how_name(how)
+    e.failed = how == 1
+    if l.stream != 0 {
+        if how == 1 || how == 2 {
+            e.note = "\(how_name(how)): \(causes(join_body(f.request, 2)?)?)"
+        }
+        return Ok(())
+    }
+    // A program's exit status is its four-byte result, or the payload of `how` 3.
+    let mut status = 0u64
+    let mut at = 2u64
+    if how == 3 {
+        let payload = read_field(f.request, mut at)?
+        at = 0
+        status = varint(payload, mut at)?
+    } else if how == 0 && f.request[2] == 4 {
+        for i in 0u64 .. 4 {
+            status = status | int.widen::[u8, u64](f.request[3 + i]) << 8 * i
+        }
+    } else {
+        return Ok(())
+    }
+    e.note = "exited \(status)"
+    e.failed = status != 0
+    Ok(())
+}
+
+fn arrive(l: Line, f: Frame, at: u64, mut w: Walk, mut e: Event) -> Result[(), Fault] {
+    let body = join_body(f.answer, 0)?
+    let tag = body[0]
+    e.note = arrival_name(tag)
+    let mut pos = 1u64
+    if tag == 3 {
+        let issued = varint(body, mut pos)?
+        let sender = l.frames[issued - l.base].task
+        let mut row = row_of(w, sender)
+        row.issue = None
+        if row.doing == Parked {
+            row.doing = Ready
+        }
+        map.insert(mut w.tasks, sender, row)
+        e.task = Some(sender)
+        e.op = Some(165)
+        e.issued = Some(issued)
+    } else if tag == 4 {
+        let ordinal = varint(body, mut pos)?
+        let how = octet(body, mut pos)?
+        let helper = option.unwrap(option.copied(map.get(l.ends, ordinal)))
+        w.helpers[helper].ended = Some((at, how))
+        e.helper = Some(helper)
+        e.note = "\(l.children[helper]) \(how_name(how))"
+        e.failed = how == 1
+    }
+    Ok(())
+}
+
+// Consumes the frame at index `i`.
+fn advance(l: Line, i: u64, mut w: Walk) -> Result[Event, Fault] {
+    let f = l.frames[i]
+    let at = l.base + i
+    let kind = f.tag & 15
+    let mut e = Event(task: None, op: None, issued: None, helper: None, failed: false, note: "")
+    if kind == 1 || kind == 3 {
+        let op = f.request[0]
+        run_task(mut w, f.task)
+        e.op = Some(op)
+        if kind == 1 {
+            let mut row = row_of(w, f.task)
+            row.issue = Some((op, at))
+            map.insert(mut w.tasks, f.task, row)
+        } else {
+            outcome(f.answer, mut e)?
+            if op == 164 {
+                let helper = list.len(w.helpers)
+                let name = clone(l.children[helper])
+                e.note = "spawned \(name)"
+                e.helper = Some(helper)
+                list.push(mut w.helpers, HelperRow(name: take name, spawned: at, ended: None))
+            }
+        }
+    } else if kind == 2 {
+        let mut row = row_of(w, f.task)
+        if let Some((op, issued)) = row.issue {
+            e.op = Some(op)
+            e.issued = Some(issued)
+        }
+        row.issue = None
+        if row.doing == Parked {
+            row.doing = Ready
+        }
+        map.insert(mut w.tasks, f.task, row)
+        outcome(f.answer, mut e)?
+    } else if kind == 4 || kind == 5 {
+        let mut row = row_of(w, f.task)
+        row.doing = Ready
+        map.insert(mut w.tasks, f.task, row)
+    } else if kind == 11 {
+        run_task(mut w, f.task)
+        let mut row = row_of(w, f.task)
+        row.doing = Parked
+        map.insert(mut w.tasks, f.task, row)
+    } else if kind == 15 {
+        if f.tag & 32 != 0 {
+            if let Some(before) = w.running {
+                let mut row = row_of(w, before)
+                row.doing = Ready
+                map.insert(mut w.tasks, before, row)
+            }
+            e.note = "slice end"
+        }
+        run_task(mut w, f.task)
+    } else if kind == 14 {
+        arrive(l, f, at, mut w, mut e)?
+    } else if kind == 10 {
+        ending(l, f, mut e)?
+    }
+    if e.task == None {
+        e.task = if kind >= 1 && kind <= 5 || kind == 8 || kind == 11 || kind == 13 || kind == 15 {
+            Some(f.task)
+        } else {
+            w.running
+        }
+    }
+    Ok(take e)
+}
+
+const XXH3_HEX: u64 = 16
+
+// The bytes as their length and digest, or in full. No bytes are null.
+fn shown_bytes(b: Bytes, full: bool) -> (String, String) {
+    if list.is_empty(b) {
+        return ("none", "null")
+    }
+    let n = list.len(b)
+    if full {
+        let hex = std.hex.encode(b)
+        return ("\(hex)", "{\"bytes\":\(n),\"hex\":\"\(hex)\"}")
+    }
+    let mut digest = ""
+    string.push_uint(mut digest, std.check.xxh3(b, 0, n), 16, XXH3_HEX, '0')
+    ("\(n) bytes xxh3 \(digest)", "{\"bytes\":\(n),\"xxh3\":\"\(digest)\"}")
+}
+
+fn place(l: Line, at: u64) -> String {
+    "\(l.name)@\(at)"
+}
+
+fn or_null(text: Option[String]) -> String {
+    match text {
+        Some(s) => quoted(s),
+        None => "null",
+    }
+}
+
+// One frame as a line and as a JSON object.
+fn shown_frame(l: Line, i: u64, e: Event, full: bool) -> (String, String) {
+    let f = l.frames[i]
+    let kind = frame_name(f.tag)
+    let mut text = clone(kind)
+    let mut json = "{\"kind\":\"\(kind)\",\"task\":"
+    match e.task {
+        Some(task) => {
+            string.push(mut text, " task \(task)")
+            string.push(mut json, "\(task)")
+        },
+        None => string.push(mut json, "null"),
+    }
+    let mut op: Option[String] = None
+    if let Some(code) = e.op {
+        let name = operation_name(code)
+        string.push(mut text, " \(name)")
+        op = Some(take name)
+    }
+    let mut issued: Option[String] = None
+    if let Some(at) = e.issued {
+        let from = place(l, at)
+        string.push(mut text, " issued at \(from)")
+        issued = Some(take from)
+    }
+    let mut helper: Option[String] = None
+    if let Some(at) = e.helper {
+        helper = Some(clone(l.children[at]))
+    }
+    if e.note != "" {
+        string.push(mut text, ": \(e.note)")
+    }
+    let (request_text, request) = shown_bytes(f.request, full)
+    let (answer_text, answer) = shown_bytes(f.answer, full)
+    string.push(mut text, "; request \(request_text), answer \(answer_text)")
+    string.push(
+        mut json, ",\"operation\":\(or_null(op)),\"issued\":\(or_null(issued)),\"helper\":\(or_null(helper)),\"outcome\":\(quoted(e.note)),\"failure\":\(e.failed),\"request\":\(request),\"answer\":\(answer)}",
+    )
+    (take text, take json)
+}
+
+fn doing_name(row: TaskRow) -> String {
+    match row.doing {
+        Running => "running",
+        Ready => "ready",
+        Parked => if row.issue == None {
+            "parked"
+        } else {
+            "waiting"
+        },
+    }
+}
+
+fn start() -> Walk {
+    Walk(tasks: map.new(), running: None, helpers: [])
+}
+
+// The state of a unit once it has consumed the frame at `at`.
+fn show(l: Line, id: String, at: u64, full: bool) -> Result[Shown, Fault] {
+    let mut w = start()
+    let mut frame: Option[(String, String)] = None
+    for i in 0u64 .. at + 1 - l.base {
+        let e = advance(l, i, mut w)?
+        if i + l.base == at {
+            frame = Some(shown_frame(l, i, e, full))
+        }
+    }
+    let here = place(l, at)
+    let last = place(l, last_position(l))
+    let mut text = "\(here) of \(last)\n"
+    let mut json = "{\"moment\":\"\(here)\",\"exact\":true,\"bound\":null,\"tape_id\":\"\(id)\",\"last\":\"\(last)\",\"frame\":"
+    if let Some((line, object)) = frame {
+        string.push(mut text, "\(line)\n")
+        string.push(mut json, object)
+    } else {
+        string.push(mut text, "ENTRY\n")
+        string.push(mut json, "null")
+    }
+    string.push(mut json, ",\"tasks\":[")
+    let mut names: List[u64] = []
+    for (task, _) in w.tasks {
+        list.push(mut names, task)
+    }
+    list.sort_stable(mut names, order.compare)
+    for i in 0u64 .. list.len(names) {
+        let task = names[i]
+        let row = row_of(w, task)
+        let state = doing_name(row)
+        if i != 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut text, "task \(task) \(state)")
+        string.push(mut json, "{\"task\":\(task),\"state\":\"\(state)\"")
+        if let Some((op, issued)) = row.issue {
+            let name = operation_name(op)
+            let from = place(l, issued)
+            string.push(mut text, ", \(name) issued at \(from)")
+            string.push(mut json, ",\"operation\":\"\(name)\",\"issued\":\"\(from)\"")
+        } else {
+            string.push(mut json, ",\"operation\":null,\"issued\":null")
+        }
+        string.push(mut text, "\n")
+        string.push(mut json, "}")
+    }
+    string.push(mut json, "],\"helpers\":[")
+    for i in 0u64 .. list.len(w.helpers) {
+        let row = w.helpers[i]
+        let from = place(l, row.spawned)
+        if i != 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut text, "helper \(row.name) spawned at \(from)")
+        string.push(mut json, "{\"unit\":\"\(row.name)\",\"spawned\":\"\(from)\",\"ended\":")
+        if let Some((end, how)) = row.ended {
+            let word = how_name(how)
+            let taken = place(l, end)
+            string.push(mut text, ", \(word) at \(taken)")
+            string.push(mut json, "\"\(taken)\",\"outcome\":\"\(word)\"}")
+        } else {
+            string.push(mut json, "null,\"outcome\":null}")
+        }
+        string.push(mut text, "\n")
+    }
+    string.push(mut json, "]}")
+    Ok(Shown(text: take text, json: take json))
+}
+
+// `UNIT@N`, `UNIT@N+0` or either after `TAPE-ID:`.
+fn parse_moment(text: String, id: String) -> Result[(String, u64), String] {
+    let mut rest = clone(text)
+    if let Some((tape, moment)) = string.split_once(text, ":") {
+        if tape != id {
+            return Error("moment \(text) is of another tape")
+        }
+        rest = clone(moment)
+    }
+    let Some((unit, position)) = string.split_once(rest, "@") else {
+        return Error("expected a moment UNIT@N, not \(text)")
+    }
+    let mut frame = clone(position)
+    if let Some((n, k)) = string.split_once(position, "+") {
+        if k != "0" {
+            return Error(
+                "moment \(text) is inside a frame; the debugger stops only at recorded frames",
+            )
+        }
+        frame = clone(n)
+    }
+    let at: u64 = int.parse(frame) ?=> |_| "expected a moment UNIT@N, not \(text)"
+    Ok((clone(unit), at))
+}
+
+fn unit_line(data: Bytes, index: Index, name: String) -> Result[Line, String] {
+    for row in named_units(index) {
+        if row.name == name {
+            if row.unit.flags != 2 {
+                return Error("unit \(name) is \(state_name(row.unit.flags))")
+            }
+            let l = line(data, index, row.unit.stream, name) ?=> fault_text
+            return Ok(take l)
+        }
+    }
+    Error("unknown unit \(name)")
+}
+
+fn accepts(q: Question, l: Line, i: u64, e: Event) -> bool {
+    match q {
+        Failure => e.failed,
+        Frames(what) => {
+            if frame_name(l.frames[i].tag) == what {
+                return true
+            }
+            match e.op {
+                Some(op) => operation_name(op) == what || "\(op)" == what,
+                None => false,
+            }
+        },
+    }
+}
+
+fn known(what: String) -> bool {
+    for tag in 0u8 .. 16 {
+        if tag != 9 && tag != 12 && frame_name(tag) == what {
+            return true
+        }
+    }
+    for op in 0u64 .. 256 {
+        let name = operation_name(int.narrow(op))
+        if name == what || "\(op)" == what {
+            return true
+        }
+    }
+    false
+}
+
+fn in_unit(l: Line, at: u64) -> Result[(), String] {
+    if at > last_position(l) {
+        return Error(
+            "\(place(l, at)) is past \(place(l, last_position(l))), the unit's last moment",
+        )
+    }
+    Ok(())
+}
+
+// Where one step from `at` stops, or None at that end of the unit.
+fn destination(l: Line, at: u64, motion: Motion, back: bool) -> Result[Option[u64], Fault] {
+    let end = if back {
+        0u64
+    } else {
+        last_position(l)
+    }
+    if at == end {
+        return Ok(None)
+    }
+    if motion == In {
+        return Ok(Some(
+            if back {
+                at - 1
+            } else {
+                at + 1
+            },
+        ))
+    }
+    let mut w = start()
+    let mut from: Option[u64] = None
+    let mut before: Option[u64] = None
+    let mut hits: List[(u64, Option[u64])] = []
+    for i in 0u64 .. list.len(l.frames) {
+        let e = advance(l, i, mut w)?
+        let here = l.base + i
+        if here == at {
+            from = e.task
+        }
+        if motion == Continue && !e.failed {
+            continue
+        }
+        list.push(mut hits, (here, e.task))
+    }
+    for (here, task) in hits {
+        if here == at || motion == Over && task != from {
+            continue
+        }
+        if back && here < at {
+            before = Some(here)
+        }
+        if !back && here > at {
+            return Ok(Some(here))
+        }
+    }
+    Ok(Some(option.unwrap_or(before, end)))
+}
+
+fn last_failure(l: Line) -> Result[u64, Fault] {
+    let mut w = start()
+    let mut at = last_position(l)
+    for i in 0u64 .. list.len(l.frames) {
+        let e = advance(l, i, mut w)?
+        if e.failed {
+            at = l.base + i
+        }
+    }
+    Ok(at)
+}
+
+fn find(
+    data: Bytes,
+    index: Index,
+    question: Question,
+    lo: Option[(String, u64)],
+    hi: Option[(String, u64)],
+    full: bool,
+) -> Result[Option[Shown], String] {
+    let mut unit: Option[String] = None
+    for bound in [clone(lo), clone(hi)] {
+        if let Some((name, at)) = bound {
+            if unit != None && unit != Some(clone(name)) {
+                return Error("--from and --to name different units")
+            }
+            in_unit(unit_line(data, index, name)?, at)?
+            unit = Some(clone(name))
+        }
+    }
+    let mut text = ""
+    let mut json = "{\"exact\":true,\"bound\":null,\"matches\":["
+    let mut found = false
+    for row in named_units(index) {
+        if row.unit.flags != 2 || unit != None && unit != Some(clone(row.name)) {
+            continue
+        }
+        let l = unit_line(data, index, row.name)?
+        let mut w = start()
+        for i in 0u64 .. list.len(l.frames) {
+            let e = advance(l, i, mut w) ?=> fault_text
+            let at = l.base + i
+            let mut within = true
+            if let Some((_, n)) = lo {
+                within = at >= n
+            }
+            if let Some((_, n)) = hi {
+                within = within && at <= n
+            }
+            if !within || !accepts(question, l, i, e) {
+                continue
+            }
+            if found {
+                string.push(mut json, ",")
+            }
+            found = true
+            let (line, object) = shown_frame(l, i, e, full)
+            string.push(mut text, "\(place(l, at)) \(line)\n")
+            string.push(mut json, "{\"moment\":\"\(place(l, at))\",\"frame\":\(object)}")
+            if string.byte_len(text) + string.byte_len(json) > MAX_DETAIL_BYTES {
+                return Error("the answers exceed 64 MiB; narrow them with --from and --to")
+            }
+        }
+    }
+    string.push(mut json, "]}")
+    Ok(
+        if found {
+            Some(Shown(text: take text, json: take json))
+        } else {
+            None
+        },
+    )
+}
+
+// Answers one navigation of an undamaged tape. None means no moment answers it.
+pub fn offline_debug(data: Bytes, ask: Debug, full: bool) -> Result[Option[Shown], String] {
+    intact(data)?
+    let index = scan(data) ?=> fault_text
+    let id = std.hex.encode(header(index).id)
+    match ask {
+        Show(moment) => {
+            let mut unit = "root"
+            let mut asked: Option[u64] = None
+            if let Some(text) = moment {
+                let (name, at) = parse_moment(text, id)?
+                unit = take name
+                asked = Some(at)
+            }
+            let l = unit_line(data, index, unit)?
+            let at = match asked {
+                Some(n) => n,
+                None => last_failure(l) ?=> fault_text,
+            }
+            in_unit(l, at)?
+            let shown = show(l, id, at, full) ?=> fault_text
+            Ok(Some(take shown))
+        },
+        Step(moment, motion, back) => {
+            let (unit, at) = parse_moment(moment, id)?
+            let l = unit_line(data, index, unit)?
+            in_unit(l, at)?
+            let next = destination(l, at, motion, back) ?=> fault_text
+            let Some(to) = next else {
+                return Ok(None)
+            }
+            let shown = show(l, id, to, full) ?=> fault_text
+            Ok(Some(take shown))
+        },
+        Find(question, from, to) => {
+            if let Frames(what) = question {
+                if !known(what) {
+                    return Error("unknown frame or operation \(what)")
+                }
+            }
+            let mut lo: Option[(String, u64)] = None
+            let mut hi: Option[(String, u64)] = None
+            if let Some(text) = from {
+                lo = Some(parse_moment(text, id)?)
+            }
+            if let Some(text) = to {
+                hi = Some(parse_moment(text, id)?)
+            }
+            find(data, index, question, lo, hi, full)
+        },
+    }
+}

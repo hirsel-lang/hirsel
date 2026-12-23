@@ -736,12 +736,37 @@ recorded outcome.
 
 ## Debugging a tape
 
-Specified; not built. `hirsel debug` and every surface in this section are the contract for
-the lanes that build them ([CLI](spec/cli.md#debug-commands)).
-
 A tape is debugged by replaying it. There is no other debugger: nothing attaches to a
-process, and a run that was not recorded cannot be debugged. A debugging session reads a
-tape and a [debug bundle](#the-debug-bundle) and changes neither.
+process, and a run that was not recorded cannot be debugged.
+
+### Moving through recorded events
+
+`hirsel debug show`, `step` and `find` ([CLI](spec/cli-tools.md#debug-commands)) move through a
+`hirsel run --record` tape at the granularity of its frames. Every call replays the tape first,
+exactly as [`hirsel tape replay`](#desk-replay) does, and reads the moments only from a tape whose
+replay was `Sealed`. It then derives each state from the unit's own frames, from its entry up to the
+moment, so any path to a moment shows the same state. A call keeps nothing between runs and changes
+neither the tape nor the release store.
+
+At a moment it shows the last frame and, for each task of the unit, one state:
+
+| State | Meaning |
+|---|---|
+| `running` | The frame left this task holding the unit's turn. |
+| `ready` | An operation or a wait of this task was answered and the task has not run since. |
+| `waiting` | An operation of this task is outstanding. |
+| `parked` | The task left its turn with nothing outstanding. It waits for another task, or it ended: a tape does not record which. |
+
+It also shows each helper stream the unit spawned so far, and its outcome once the unit has taken it.
+A helper has its own stream and its own moments under its unit name.
+
+It does not show source lines, stacks, bindings or the instructions between two frames. The rest of
+this section is the contract for the lanes that build those.
+
+### Source-level debugging
+
+Specified; not built, except `hirsel debug bundle`. A source-level session reads a tape and a
+[debug bundle](#the-debug-bundle) and changes neither.
 
 **Nothing reaches serving.** An ordinary build and a recording build are byte-for-byte the
 builds they are without the debugger: no instruction, field, charge, step, frame or object-key
@@ -773,6 +798,9 @@ A stop is a **moment**, written `UNIT@N+K` and in full `TAPE-ID:UNIT@N+K`.
 | `UNIT` | The unit's spawn-path name, for example `root.2.0`. |
 | `N` | The index of the last frame the unit consumed. It is the number `hirsel tape replay` prints. |
 | `K` | The number of CoreIR instructions the unit has executed since it consumed frame `N`, over all its tasks, in the order the replay runs them. |
+
+The event-level commands above read `UNIT@N`, the moment the unit consumed frame `N`, which is
+`UNIT@N+0`, and refuse any other `K`.
 
 `K` counts CoreIR instructions and not lowered operations, so a moment is a function of the
 tape and the code revision. Two sessions that open the same tape with the same code revision
