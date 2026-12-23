@@ -136,25 +136,6 @@ The worker checks a Held cleanup function against its own text and scopes live h
 
 The program has native process authority. Use a private working directory. File publication accepts a leaf in that directory or a direct child and never replaces an existing output. The unstamped build reports `0.0.0-dev`. Unsupported commands fail explicitly.
 
-## Historical production coverage before Wave 5
-
-Physical lines at the Wave 2 and 3 base, including comments and whitespace. The counts omit tests, fixtures, fault laws and inline test sections. The launcher count comes from the Wave 2 module inventory below. Host LOC counts production sources under `host` once. Shared LOC counts canonical modules staged from `compiler/hirsel-cli-args` separately. The counts describe source ownership and do not measure behavioral parity.
-
-| Rust crate | Rust | Host | Shared | Implemented and remaining |
-| --- | ---: | ---: | ---: | --- |
-| hirsel-cli-launcher | 64,454 | 7,687 | – | Supervision, admission, session, replacement and recovery plus `cli/` deployment, dev, fleet, operator, toolchain and tape policies. Live owner services remain. |
-| hirsel-pack | 2,281 | 548 | – | `binding`, `instance`, `pools` check activation, Transact members, candidate ownership, frozen layout, wake, dispatch, publication and worker borrows. Runtime still owns code and guest memory. |
-| CLI argument grammar | 3,636 | 184 | 10,263 | `main` uses the full command, flag, option and schema tables. Many parsed requests still need handlers. |
-| hirsel-cli-output | 852 | 213 | 915 | `output`, shared render and startup commands handle usage, refusal, settings, plans, quoting and version. Remaining command-specific edits, diagnostics and follow-up actions need their producers. |
-| hirsel-launch | 682 | 472 | – | `launch` and `image` check ELF64, Mach-O and slab sections, services, seed frames, argument handoff and termination. Process launch, signal forwarding and live Places and resolver channels remain. |
-| hirsel-host-tools | 1,227 | 100 | – | `paths` handles program lookup, runtime directory and boot identity. Descriptor and image operations use Runtime. OS process, installation, accounting and filesystem operations remain. |
-| hirsel-dirs | 52 | 32 | – | `paths.resolve` selects absolute XDG and home paths from supplied environment values. The native CLI has no ambient environment grant. |
-| hirsel-config-schema | 2,367 | 381 | 1,541 | `configure`, `settings`, resident settings and startup version check assignments, budgets, handover, runtime slots and registration. Host file decoding, user configuration, package projection and installed discovery remain. |
-| hirsel-durable-publish | 137 | 70 | – | `durable` syncs staged files and trees, replaces files and creates directories without replacement. File no-replace and replacing empty directories still need equivalent rename operations. |
-| **Total** | **75,688** | **9,687** | **12,719** | Excludes the source preparer, generated settings text, evaluator, Unicode and Runtime dependencies. |
-
-This checkout still contains the historical `hirsel-cli-operator` manifest. Its files are outside this migration. The `operator_cli` entries below belong to `hirsel-cli-launcher`.
-
 ## Host contract
 Use one serialized `Supervisor` across destinations and one `Host` per locked pool with a fresh worker identity on each restart. Bind each child before starting it and unbind on refusal or retirement. `spawn_worker` uses the sealed handle, requires descriptor 3 and reserves one slot. `reap_worker` retains that slot until wait, group cleanup and destination release all succeed.
 
@@ -171,39 +152,4 @@ For Hub sources the worker seals a package view before compilation. It verifies 
 1. **Worker execution.** Up to 32 HostPool classes each have an 8 MiB class budget and share a worker within the class. Compute and Granted calls use forked children with a parent-death signal and a 250 ms deadline. Guest heap changes therefore cannot persist. In-process preemption, installed-binding handoff and LaunchPlan delivery through the [order-stream owner](host/native_slot.hirsel) remain open.
 2. **PACK-14 and PACK-16.** [Typed laws](host/tests/typed.hirsel) exercise signatures, activation and Held. Automatic delivery covers the shared-pool reply ABI, image-backed literals and recorded literal causes, and Held owners created before or after fork across classes. General child-heap extraction and formatted causes need a wider typed transport. Table leases still use the explicit API.
 3. **Command owners.** The on-disk mount covers the result cell and a byte-keyed table. General Store databases, durable pending jobs, coordinated multi-mount commits, escrow, Front, fleet, operator and socket activation beyond `PACK_HOST_LISTENER_FD` remain open. Resolve the matrix above and connect verified compiler results to worker receipts, link proof and publication before switching the installed entrypoint.
-4. **Build consumers.** On this base, consumers outside the nine include cli, cli-bin, cli-operator, cli-package, distribution, bundled, code-admission, compiler, core-check, core-driver, core-net, driver-fixtures, meter, pkg, pkg-registry, prof, rt-reactor, sdk, store, test-runner and working-sets. Migrate remaining imports, manifests, build targets, lock entries and fixtures as one coordinated cut. The historical inventory below describes an older migration snapshot.
-
-## Conditional single-pass deletion
-
-Do not run this while the gates above are open. Once all owners and non-deleted consumers have migrated and the replacement entrypoint passes the full product suite, stage the eight directories together from the repository root. Review the remaining references and validate the resulting workspace before committing the cut.
-
-```sh
-git rm -r -- \
-  crates/hirsel-cli-launcher \
-  crates/hirsel-cli-output crates/hirsel-launch crates/hirsel-host-tools \
-  crates/hirsel-dirs crates/hirsel-config-schema crates/hirsel-durable-publish
-git diff --cached --check
-git grep -nE 'hirsel[-_](cli[-_]launcher|pack|cli[-_]args|cli[-_]output|launch|host[-_]tools|dirs|config[-_]schema|durable[-_]publish)\b' \
-  -- 'Cargo.toml' '**/Cargo.toml' 'Cargo.lock' '**/BUCK' '**/*.bzl' '**/*.rs'
-```
-
-## Wave 2 launcher inventory
-200 files retain 64,454 physical lines of 117,223 under `crates/hirsel-cli-launcher/src`. Follow module declarations from `lib.rs` on both platforms, omit test, fixture and fault-law items and retain comments and whitespace. Generated operator wire outside this directory is excluded. These classifications record the starting point before unification. A has an existing Hirsel owner in Platform launcher wire, Runner rooms, Store writable-directory checks or plan rendering. B needs Hirsel wiring or policy using existing APIs. C needs one or more host capabilities below, directly or through its service. Mixed files use the remaining work. This source classification does not establish behavioral parity.
-
-| Source prefix (omit `.rs`) | A · reuse (11) | B · implement (64) | C · host dependency (125) |
-| --- | --- | --- | --- |
-| `.` | — | `dev_client` `incident` `launch_settings` `lib` `native_kit` `offline_preflight` `packed_place` `tape_desk` `tape_prune` `toolchain` | `checked_file` `child_env` `describe` `dev_telemetry` `fd_message` `inspection` `operator` `operator_cli` `owner_publications` `packed_writer` `replay_outputs` `sealed_store` `secret_cli` `tape_cli` `tape_portable` `tape_telemetry` |
-| `driver_release` | — | — | `boundary` `installed` `linked` `mod` |
-| `host` | `wsl_storage` | `secret_prompt` | `fleet_clock` `mod` `packed_writer` `sealing` |
-| `host/linux` | — | — | `cross_kernel` `cross_kernel_supervision` `platform_image` `spawn` |
-| `host/darwin` | — | — | `platform_image` `spawn` |
-| `launcher` | `admission` `frame` `grants` `protocol` `session_child_wire` `session_codec` `session_event_wire` `session_room` `wanted` | `admission_summary` `admit_work` `admitting` `code_job` `cores_settings` `cutovers` `deleting` `dev_catalog` `dev_desk` `dev_history` `dev_history_wire` `dev_images` `dev_stage` `embedded_host` `flight` `hub_calls` `lifecycle` `local_opener` `open_publish` `package_staging` `places` `published_source` `recovery` `recovery_code` `restoring` `session` `session_calls` `session_execution` `session_host` `session_mode` `store_open` | `activation` `admit` `assemble` `assets` `bootstrap` `bounded` `capture` `cgroup` `cli` `code_publication` `control_session` `dev` `dev_approval` `dev_packed` `envelope` `fork_claim` `fork_job` `fork_point` `fork_target` `found` `gate` `group_dir` `handover` `ingress` `joining` `journal` `link` `local_bucket` `loopback` `mod` `objects` `operator_remote` `pack_host` `place_dir` `ready` `reaping` `sealed` `seat` `seat_erasure` `secret_rights` `spawn` `stderr_tail` `stores` `supervision` `telemetry` `up` |
-| `launcher/assets` | — | `collect` | `generation` |
-| `launcher/ingress` | — | `site` | `order` |
-| `launcher/pack_host` | — | `admitted` `candidate/supplier/hub` `packed_place` `wire` | `candidate` `candidate/supplier` `candidate/supplier/bind` `describe` `dev_control` `dev_control/relay` `dev_module` `front` `notices` `prepare` `workspace` |
-| `launcher/spawn` | — | — | `inspection` `journal` `layout` `packed_prepare` |
-| `launcher/supervision` | — | `pack_slots` `packed_replacement` `places_input` `stderr` | `control` `custody` `dev` `front` `front/inventory` `front/relay` `front/service` `handover` `listening` `packed` `pending` `places` `start` `start/ownership` `tail` |
-| `launcher/up` | — | `ready` | `reconcile` `runner` `runner/revision` |
-| `operator` | — | `wire` | — |
-| `operator_cli` | `plan_render` | `bounds` `config` `config/lower` `execution` `helper_output` `operators` `pairing` `transport` `transport/tls` | `bucket` `context` `control_bucket` `pairing/invitation` `pitr` `pitr_decision` `receipt` `store_desk` `store_export` `store_horizon` `store_process` `store_served` `wait` |
-| `native_kit` | — | — | `installed` |
+4. **Build consumers.** On this base, consumers outside the nine include cli, cli-bin, cli-operator, cli-package, distribution, bundled, code-admission, compiler, core-check, core-driver, core-net, driver-fixtures, meter, pkg, pkg-registry, prof, rt-reactor, sdk, store, test-runner and working-sets. Migrate remaining imports, manifests, build targets, lock entries and fixtures as one coordinated cut.

@@ -1,8 +1,7 @@
 # Small-class table format
 
 `hirsel run compiler/hirsel-size-class` writes the table to standard output. The
-checked-in copy at `runtime/size_class/small_classes.bin` must pass
-validation and match the pinned SHA-256.
+package's laws pin its SHA-256.
 
 All integers are little-endian.
 
@@ -24,5 +23,5 @@ non-decreasing; a row's bin changes exactly when its stride does, and row `W` is
 the exceptional 1,088-byte slot. Native layout of the decoded rows is not part of
 the encoding.
 
-To change the table, change the generator, regenerate the file, and update the
-pinned digest in both the runtime validator and this package's laws.
+To change the table, change the generator and update the pinned digest in this
+package's laws.
