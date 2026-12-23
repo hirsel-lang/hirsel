@@ -5359,9 +5359,7 @@ patterns, under the launcher, `hirsel run` and `hirsel test` alike: `HIRSEL_` na
 the toolchain's own (its child protocol and operator credentials), `LISTEN_` names are the
 activation's, and `LD_` and `DYLD_` names steer the dynamic loader before program code
 runs. So `Env=*` is every other name. The exceptions are the two names `hirsel test`
-hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md)), and the four
-`hirsel dev` hands a development tool, `HIRSEL_DEV_READY`, `HIRSEL_DEV_SESSION`, `HIRSEL_DEV_GENERATION`
-and `HIRSEL_DEV_INPUT` ([app](app.md#app-6-local-execution-and-tools)). `hirsel dev` runs the program in the developer's session and passes that session's
+hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md)). `hirsel dev` runs the program in the developer's session and passes that session's
 environment, as `hirsel run` does, less every `HIRSEL_` and `LISTEN_` name but
 `HIRSEL_NETWORK_SETTINGS`: those belong to whatever started the session (its launcher's
 descriptors, scratch, asset tree, tape and activation), and `hirsel dev` sets its child's
