@@ -208,6 +208,10 @@ exported slots in ascending order, one per line, and `sim.abi` holds the
 Tasks ABI text. A final `loader.o` makes an Exec shell. An unfilled shell
 exits 103.
 
+A link keeps only what its entry and exports reach. A shell also keeps the
+functions in [shell_marks.hirsel](../hirsel-source/shell_marks.hirsel). The
+compiler reads their names from the shell to learn what it supports.
+
 Shells and programs run on glibc 2.28 and later, whatever the build machine has. `glibc_version` in [shell.hirsel](shell.hirsel)
 pins the symbol version of each import, and any other import is refused. Bind the
 oldest version, never one newer than `GLIBC_2.28`. Before 2.34 the `pthread_*` imports
