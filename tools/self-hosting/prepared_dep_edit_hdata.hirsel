@@ -71,8 +71,8 @@ fn dep_read_optional(
     }
     match host.stat(d, clone(rel)) {
         Ok(meta) => match meta.kind {
-            File => {
-                if meta.size > limit {
+            File | Symlink => {
+                if let File = meta.kind && meta.size > limit {
                     return Error("\(rel): exceeds size limit")
                 }
                 let mut buf: Bytes = list.new()
@@ -192,7 +192,12 @@ fn dep_parse_member(
         version: take ver_str,
         parsed: (major, minor, patch, take pre),
         minimum: minimum,
-    ) = check.package_header(doc, node) ?=> |why| "\(manifest_rel): \(why)"
+    ) = check.package_header(doc, node)
+        ?=> |why| if string.starts_with(why, ":") {
+            "\(manifest_rel)\(why)"
+        } else {
+            "\(manifest_rel): \(why)"
+        }
     pkg_resolve.member(
         doc,
         node,
@@ -299,11 +304,55 @@ fn member_fault(d: Dir, base: String, dir: String) -> Option[String] waits {
     }
 }
 
+/// Reads `path` under its enclosing package directory from `files` when `contained` holds,
+/// enforcing package-boundary containment for source symlinks.
+pub fn read_captured_file(
+    d: Dir,
+    path: String,
+    files: List[String],
+    contained: bool,
+    mut data: Bytes,
+) -> bool waits {
+    if !contained {
+        return result.is_ok(std.file.read(d, mut data, clone(path)))
+    }
+    let mut dir_walk = clone(path)
+    let mut pkg_dir = ""
+    while let Some(take at) = dep_parent_dir_rel(dir_walk) {
+        if list.contains(files, dep_join_rel(at, "hirsel.hdata")) {
+            pkg_dir = take at
+            break
+        }
+        dir_walk = take at
+    }
+    let opened = if string.is_empty(pkg_dir) {
+        Ok(d)
+    } else {
+        host.open_dir(d, clone(pkg_dir))
+    }
+    let Ok(base_dir) = opened else {
+        return false
+    }
+    result.is_ok(std.file.read(base_dir, mut data, dep_relative_path(pkg_dir, path)))
+}
+
 /// Why a capture of `member` could not read `path`: a workspace that does not load, or a
 /// path its manifest gives wrongly. `files` holds the manifests already read.
 pub fn unread(d: Dir, member: String, path: String, files: List[String]) -> String waits {
-    if let Error(why) = ops_discover_at(d, map.new(), member, true) {
-        return why
+    let ws = match ops_discover_at(d, map.new(), member, true) {
+        Ok(take loaded) => loaded,
+        Error(why) => return why,
+    }
+    if path == dep_join_rel(ws.root_rel, "hirsel.lock") {
+        // No lock is derived for a workspace that lists a faulty source.
+        for listed in ws.members {
+            for (source, _) in listed.sources {
+                if let Some(why) = path_fault(d, listed.dir_rel, source, "package") {
+                    let manifest = dep_join_rel(listed.dir_rel, "hirsel.hdata")
+                    return "\(manifest): \(listed_path(source)) \(why)"
+                }
+            }
+        }
     }
     let mut dir = clone(path)
     while let Some(take at) = dep_parent_dir_rel(dir) {
@@ -403,9 +452,9 @@ fn dep_load_workspace_doc(
                 }
             }
             let mraw = (take read)?
-            let mdoc = match source.hdata.read(take mraw, syntax) {
+            let mdoc = match source.hdata.read(clone(mraw), syntax) {
                 Ok(take p) => take p,
-                Error(_) => return Error("invalid manifest \(mrel)"),
+                Error(r) => return Error(source.hdata.format_refusal(mrel, mraw, r)),
             }
             let mpkg = dep_parse_member(
                 mdoc,
@@ -459,9 +508,9 @@ fn dep_load_workspace_doc(
                     return Error(why)
                 },
             }
-            let mdoc = match source.hdata.read(take mraw, syntax) {
+            let mdoc = match source.hdata.read(clone(mraw), syntax) {
                 Ok(take p) => take p,
-                Error(_) => return Error("invalid manifest \(mrel)"),
+                Error(r) => return Error(source.hdata.format_refusal(mrel, mraw, r)),
             }
             let mpkg = dep_parse_member(
                 mdoc,
@@ -1580,4 +1629,125 @@ pub fn review_locks(d: Dir, prior: Option[Dir]) -> Result[(Bytes, Bytes), String
         list.push(mut locks, take lock)
     }
     Ok((clone(locks[0]), clone(locks[1])))
+}
+
+fn collect_convention_sources(
+    d: Dir,
+    rel_prefix: String,
+    mod_prefix: String,
+    mut out: List[(String, String)],
+) waits {
+    let mut entries: List[std.dir.ByteEntry] = []
+    if let Error(_) = std.dir.list_components(d, mut entries) {
+        return
+    }
+    for entry in entries {
+        let Some(name_view) = string.view_utf8(std.dir.name_bytes(entry.name)) else {
+            continue
+        }
+        let name = clone(name_view)
+        if string.starts_with(name, ".") {
+            continue
+        }
+        match entry.kind {
+            File => {
+                if let Some(stem) = string.strip_suffix(name, ".hirsel") {
+                    if !string.is_empty(stem) {
+                        let rel = if string.is_empty(rel_prefix) {
+                            clone(name)
+                        } else {
+                            "\(rel_prefix)/\(name)"
+                        }
+                        let module = if string.is_empty(mod_prefix) {
+                            clone(stem)
+                        } else {
+                            "\(mod_prefix).\(stem)"
+                        }
+                        list.push(mut out, (take rel, take module))
+                    }
+                }
+            },
+            Directory => {
+                if let Ok(sub) = host.open_dir(d, clone(name)) {
+                    let next_rel = if string.is_empty(rel_prefix) {
+                        clone(name)
+                    } else {
+                        "\(rel_prefix)/\(name)"
+                    }
+                    let next_mod = if string.is_empty(mod_prefix) {
+                        clone(name)
+                    } else {
+                        "\(mod_prefix).\(name)"
+                    }
+                    collect_convention_sources(sub, take next_rel, take next_mod, mut out)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn directory_convention_manifest(d: Dir) -> Option[Bytes] waits {
+    let mut sources: List[(String, String)] = []
+    collect_convention_sources(d, "", "", mut sources)
+    if list.is_empty(sources) {
+        return None
+    }
+    let n = list.len(sources)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && order.compare(sources[j].0, sources[j - 1].0) == Less {
+            let tmp = clone(sources[j])
+            sources[j] = clone(sources[j - 1])
+            sources[j - 1] = take tmp
+            j -= 1
+        }
+    }
+    let mut text =
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: ["
+    for i in 0u64 .. n {
+        if i > 0 {
+            string.push(mut text, ", ")
+        }
+        let (rel, module) = view sources[i]
+        string.push(mut text, "(\"\(rel)\", \"\(module)\")")
+    }
+    string.push(
+        mut text,
+        "], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n",
+    )
+    Some(string.into_bytes(take text))
+}
+
+/// Whether `d` has no manifest at all and holds the sources of a convention package.
+pub fn has_directory_convention(d: Dir) -> bool waits {
+    let Error(NotFound) = host.stat(d, "hirsel.hdata") else {
+        return false
+    }
+    option.is_some(directory_convention_manifest(d))
+}
+
+pub fn read_manifest_or_convention(
+    d: Dir,
+    member: String,
+    label: String,
+    limit: u64,
+) -> Result[(Bytes, bool), String] waits {
+    let mut raw: Bytes = []
+    if let Ok(()) = std.file.read_bounded(d, mut raw, "hirsel.hdata", limit) {
+        return Ok((take raw, false))
+    }
+    if member == "." && has_directory_convention(d) {
+        if let Some(take synth) = directory_convention_manifest(d) {
+            return Ok((take synth, true))
+        }
+    }
+    Error("cannot read \(label)")
+}
+
+/// The lock `hirsel lock` would derive for the convention package `manifest` of `d`.
+pub fn directory_convention_lock(d: Dir, manifest: Bytes) -> Result[Bytes, String] waits {
+    let mut overrides: Map[String, Bytes] = map.new()
+    map.insert(mut overrides, "hirsel.hdata", clone(manifest))
+    production_lock(d, ops_discover_at(d, overrides, "", false)?, None, None)
 }

@@ -13,7 +13,9 @@ pkg type CheckReport {
     cwd: Dir,
     metrics: Option[String],
     report: compiler_flags_core.Report,
-    trace: Option[String]
+    trace: Option[String],
+    entry: Option[String],
+    root_limit: Option[u64],
 }
 
 pkg type Goal =
@@ -36,6 +38,7 @@ pkg type Goal =
 pub type RunPlan {
     arguments: List[String],
     grants: List[String],
+    entry: Option[String],
     root_limit: Option[u64],
     install_root: Option[String],
     native: compiler_flags_core.NativePlan,
@@ -112,6 +115,7 @@ pub type Handoff =
         capture: Bytes,
         arguments: List[String],
         grants: List[String],
+        entry: Option[String],
         root_limit: Option[u64],
         install_root: Option[String],
         rebinds: List[test_controls.Rebind],
@@ -290,6 +294,17 @@ pub fn grant_refusal(
             Some(test_grant_refusal(spec))
         }
     }
+    if let Some(dir_val) = string.strip_prefix(spec, "Dir=") {
+        for prefix in ["xdg-config:", "xdg-cache:", "xdg-data:", "xdg-state:"] {
+            if let Some(app) = string.strip_prefix(dir_val, prefix) {
+                if !source.hdata.application_name(app) {
+                    return Some(
+                        "invalid scoped directory grant `\(dir_val)`: app name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+                    )
+                }
+            }
+        }
+    }
     if string.starts_with(spec, "Cred:") && !credential(spec) {
         return Some(CRED_SYNTAX)
     }
@@ -325,6 +340,33 @@ pub fn test_dir_refusal(path: String) -> Option[String] {
     None
 }
 
+// A `--set` of `check` or `run`. `require_native` has already read a run's worker count.
+fn validate_set_flag(
+    commands: List[table.Command],
+    request: parse.Request,
+    value: String,
+    mut root_limit: Option[u64],
+    charge: u64,
+) -> Result[(), String] {
+    if value == "build.recording=false" {
+        return Ok(())
+    }
+    if string.starts_with(value, "build.workers=") {
+        if commands[request.command].name == "check" {
+            return Error("build.workers requires a local executable build or run")
+        }
+        return Ok(())
+    }
+    if string.starts_with(value, "host.remote.") {
+        let _ = depot_cache.given(commands, request)?
+        return Ok(())
+    }
+    if let Some(raw) = string.strip_prefix(value, "build.root_limit=") {
+        return compiler_flags_core.set_root_limit(mut root_limit, raw, charge)
+    }
+    Error("unknown setting `\(value)`")
+}
+
 pkg fn goal(
     cwd: Dir,
     commands: List[table.Command],
@@ -350,6 +392,7 @@ pkg fn goal(
         let json = parse.has_option(commands, request, "--json")
         let mut grants: List[String] = []
         let mut root: Option[String] = None
+        let mut entry: Option[String] = None
         let mut root_limit: Option[u64] = None
         let rebinds = match entry_rebinds(commands, request) {
             Ok(take rows) => take rows,
@@ -369,36 +412,31 @@ pkg fn goal(
                 continue
             }
             if flag == "--set" {
-                if let Some(
-                    value,
-                ) = view option
-                    .value && (
-                    value == "build.recording=false" || string.starts_with(value, "build.workers=")
-                ) {
-                    continue
+                let Some(value) = view option.value else {
+                    return None
                 }
-                if let Some(value) = view option.value {
-                    if let Some(raw) = string.strip_prefix(value, "build.root_limit=") {
-                        if let Error(
-                            why,
-                        ) = compiler_flags_core.set_root_limit(mut root_limit, raw, charge) {
-                            return Some(InvalidBuild(compiler_flags_core.invalid_output(
-                                "run",
-                                "execute",
-                                json,
-                                Some("request"),
-                                why,
-                            )))
-                        }
-                        continue
-                    }
+                if let Error(
+                    why,
+                ) = validate_set_flag(commands, request, value, mut root_limit, charge) {
+                    return Some(InvalidBuild(compiler_flags_core.invalid_output(
+                        "run",
+                        "execute",
+                        json,
+                        Some("request"),
+                        why,
+                    )))
                 }
+                continue
+            }
+            if flag == "--entry" {
+                entry = clone(option.value)
+                continue
             }
             if flag == "--install-root" {
                 root = clone(option.value)
                 continue
             }
-            if flag == "--source-core" || flag == "--libraries" {
+            if flag == "--source-core" || flag == "--libraries" || flag == "--store" {
                 continue
             }
             if flag == "--dir" || flag == "--grant" {
@@ -437,6 +475,7 @@ pkg fn goal(
         return Some(Main(RunPlan(
             arguments: clone(request.arguments),
             grants: take grants,
+            entry: take entry,
             root_limit: root_limit,
             install_root: take root,
             native: take plan,
@@ -453,6 +492,8 @@ pkg fn goal(
         let mut metrics: Option[String] = None
         let mut report = compiler_flags_core.Report(phases: false, frames: false, profile: false)
         let mut trace: Option[String] = None
+        let mut entry: Option[String] = None
+        let mut root_limit: Option[u64] = None
         for option in request.options {
             let flag = view commands[request.command].options[option.option].names[0]
             // Core is compiled into this toolchain, so a published core product cache is never read.
@@ -461,9 +502,11 @@ pkg fn goal(
                 || flag == "--store"
                 || flag == "--libraries"
                 || flag == "--source-core"
-                || flag == "--core-product" {
-                continue
-            } else if flag == "--package-store" {
+                || flag == "--core-product"
+                || flag == "--package-store"
+                || flag == "--frozen"
+                || flag == "--locked"
+                || flag == "--offline" {
                 continue
             } else if flag == "--report-phases" {
                 report.phases = true
@@ -502,6 +545,23 @@ pkg fn goal(
                     )))
                 }
                 trace = Some(take path)
+            } else if flag == "--set" {
+                let Some(value) = view option.value else {
+                    return None
+                }
+                if let Error(
+                    why,
+                ) = validate_set_flag(commands, request, value, mut root_limit, charge) {
+                    return Some(InvalidBuild(compiler_flags_core.invalid_output(
+                        "check",
+                        "read",
+                        json,
+                        Some("request"),
+                        why,
+                    )))
+                }
+            } else if flag == "--entry" {
+                entry = clone(option.value)
             } else if flag == "--metrics" {
                 let Some(given) = view option.value else {
                     return None
@@ -516,8 +576,6 @@ pkg fn goal(
                     )))
                 }
                 metrics = Some(take path)
-            } else if flag == "--frozen" || flag == "--locked" || flag == "--offline" {
-                continue
             } else {
                 return None
             }
@@ -531,10 +589,26 @@ pkg fn goal(
                 "--workspace cannot be combined with --metrics",
             )))
         }
+        if entry != None && parse.has_option(commands, request, "--workspace") {
+            return Some(InvalidBuild(compiler_flags_core.invalid_output(
+                "check",
+                "read",
+                json,
+                Some("arguments"),
+                "--workspace cannot be combined with --entry",
+            )))
+        }
         return Some(Check(
             json,
             compiler_flags_core.package_source(commands, request),
-            CheckReport(cwd: cwd, metrics: take metrics, report: report, trace: take trace),
+            CheckReport(
+                cwd: cwd,
+                metrics: take metrics,
+                report: report,
+                trace: take trace,
+                entry: take entry,
+                root_limit: root_limit,
+            ),
         ))
     }
     if name == "test" {
@@ -1090,7 +1164,10 @@ fn listing(
             options.trace = Some(take path)
             continue
         }
-        if flag == "--set" || flag == "--libraries" || flag == "--store" {
+        if flag == "--set"
+            || flag == "--libraries"
+            || flag == "--store"
+            || flag == "--core-product" {
             list.push(mut repro, clone(flag))
             list.push(mut repro, clone(option.value)?)
             continue

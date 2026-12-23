@@ -847,10 +847,10 @@ fn failures_key(store: TestStore) -> Bytes {
 
 pub fn recorded_failures(
     store: TestStore,
-) -> Result[List[(String, Option[u64])], PrepareError] waits {
+) -> Result[List[(String, Option[u64], bool)], PrepareError] waits {
     let prior = self_host.cache_lookup_quiet(store.cache, store.scope, failures_key(store))
         ?=> |why| CheckFailed(clone(why))
-    let mut out: List[(String, Option[u64])] = []
+    let mut out: List[(String, Option[u64], bool)] = []
     let Some((body, _)) = prior else {
         return Ok(take out)
     }
@@ -863,21 +863,13 @@ pub fn recorded_failures(
     let mut at = string.byte_len(FAILURES_HEADER)
     while let Some((line, next)) = string.next_line(text, at) {
         at = next
-        let Some((seed, name)) = string.split_once(line, "\t") else {
+        let Some(entry) = test_controls.parse_failure_line(line) else {
             return Error(CheckFailed("invalid test history"))
         }
-        let seed = if seed == "-" {
-            None
-        } else {
-            match int.parse_uint(seed, 10) {
-                Ok(n) => Some(n),
-                Error(_) => return Error(CheckFailed("invalid test history")),
-            }
-        }
-        if string.is_empty(name) || list.contains(out, (clone(name), seed)) {
+        if list.contains(out, entry) {
             return Error(CheckFailed("invalid test history"))
         }
-        list.push(mut out, (clone(name), seed))
+        list.push(mut out, take entry)
     }
     Ok(take out)
 }
@@ -885,22 +877,22 @@ pub fn recorded_failures(
 // Every executed definition's failure set becomes the instances of it that failed here.
 fn remember_failures(
     store: TestStore,
-    rows: List[evaluator.test_report.TestResult],
+    rows: List[(evaluator.test_report.TestResult, bool)],
 ) -> Result[(), ExecError] waits {
     if !store.write {
         return Ok(())
     }
     let prior = recorded_failures(store) ?=> |_| Other(5)
     let mut executed: List[String] = []
-    let mut failed: List[(String, Option[u64])] = []
-    for row in rows {
+    let mut failed: List[(String, Option[u64], bool)] = []
+    for (row, sim) in rows {
         if row.cause == Some("not_run") {
             continue
         }
         if !list.contains(executed, row.name) {
             list.push(mut executed, clone(row.name))
         }
-        let instance = (clone(row.name), row.seed)
+        let instance = (clone(row.name), row.seed, sim)
         if !evaluator.test_report.succeeded(row) && !list.contains(failed, instance) {
             list.push(mut failed, take instance)
         }
@@ -909,25 +901,18 @@ fn remember_failures(
         return Ok(())
     }
     let mut body = clone(FAILURES_HEADER)
-    for (name, seed) in prior {
+    for (name, seed, sim) in prior {
         if !list.contains(executed, name) {
-            string.push(mut body, failure_line(name, seed))
+            string.push(mut body, test_controls.format_failure_line(name, seed, sim))
         }
     }
-    for (name, seed) in failed {
-        string.push(mut body, failure_line(name, seed))
+    for (name, seed, sim) in failed {
+        string.push(mut body, test_controls.format_failure_line(name, seed, sim))
     }
     let key = failures_key(store)
     let _ = self_host.cache_store(store.cache, store.scope, key, string.as_bytes(body))
         ?=> |_| Other(5)
     Ok(())
-}
-
-fn failure_line(name: String, seed: Option[u64]) -> String {
-    match seed {
-        Some(n) => "\(n)\t\(name)\n",
-        None => "-\t\(name)\n",
-    }
 }
 
 // A `--failed` selection whose history holds both seeded and unseeded failures replays the
@@ -987,23 +972,23 @@ fn seeded_twin(
 // The rounds a `--failed` run repeats: each recorded seed once, in the order of its first
 // recorded failure, with the selected definitions that failed under it.
 fn failed_rounds(
-    recorded: List[(String, Option[u64])],
+    recorded: List[(String, Option[u64], bool)],
     names: List[String],
-) -> List[(Option[u64], List[String])] {
-    let mut rounds: List[(Option[u64], List[String])] = []
-    for (name, seed) in recorded {
+) -> List[(Option[u64], List[String], bool)] {
+    let mut rounds: List[(Option[u64], List[String], bool)] = []
+    for (name, seed, sim) in recorded {
         if !list.contains(names, name) {
             continue
         }
         let mut placed = false
         for i in 0u64 .. list.len(rounds) {
-            if rounds[i].0 == seed {
+            if rounds[i].0 == seed && rounds[i].2 == sim {
                 list.push(mut rounds[i].1, clone(name))
                 placed = true
             }
         }
         if !placed {
-            list.push(mut rounds, (seed, [clone(name)]))
+            list.push(mut rounds, (seed, [clone(name)], sim))
         }
     }
     take rounds
@@ -1100,7 +1085,7 @@ fn run_suite_inner(
     let Tests(_, _, opts) = view p.invocation else {
         return Error(Denied)
     }
-    let mut rounds: List[(Option[u64], List[String])] = []
+    let mut rounds: List[(Option[u64], List[String], bool)] = []
     let mut image_seeded = opts.runs != evaluator.remote_test_client_plan.Once
     if opts.failed {
         if let Some(store) = view p.store {
@@ -1109,14 +1094,15 @@ fn run_suite_inner(
             rounds = failed_rounds(recorded, names)
         }
     } else {
+        let sim = option.is_some(opts.controls.sim)
         for round in 0u64 .. evaluator.remote_test_client_plan.rounds(opts.runs) {
             let seed = evaluator.remote_test_client_plan.round_seed(opts.runs, round)
-            list.push(mut rounds, (seed, clone(names)))
+            list.push(mut rounds, (seed, clone(names), sim))
         }
     }
-    let mut executed: List[evaluator.test_report.TestResult] = []
-    for (seed, names) in rounds {
-        if (seed != None) != image_seeded && list.len(p.images) < 2 {
+    let mut executed: List[(evaluator.test_report.TestResult, bool)] = []
+    for (seed, names, round_sim) in rounds {
+        if (seed != None || round_sim) != image_seeded && list.len(p.images) < 2 {
             let why = match seed {
                 Some(n) => "a seeded failure reruns alone with --seed \(n)",
                 None => "an unseeded failure reruns alone without --seed",
@@ -1124,7 +1110,7 @@ fn run_suite_inner(
             for name in names {
                 let mut row = refused_row(name, why)
                 row.seed = seed
-                list.push(mut executed, clone(row))
+                list.push(mut executed, (clone(row), round_sim))
                 list.push(mut rows, take row)
             }
             continue
@@ -1214,10 +1200,14 @@ fn run_suite_inner(
             // The outer directory also owns unfinished tests. On cancellation
             // or an error dispatch drops and reaps all children before cleanup.
             let root = test_root(p.workspace)?
+            let mut round_opts = clone(opts)
+            if round_sim && option.is_none(round_opts.controls.sim) {
+                round_opts.controls.sim = Some(test_controls.default_sim())
+            }
             let result = dispatch_suite(
                 p,
                 root,
-                opts,
+                round_opts,
                 mut progress,
                 seed,
                 names,
@@ -1239,7 +1229,11 @@ fn run_suite_inner(
             false
         }
         if let Some(store) = view p.store {
-            if seed == None && !sweeping && !option.is_some(opts.controls.reactor) {
+            // The pass key holds the request's simulation, not one a recorded failure restored.
+            if seed == None
+                && !sweeping
+                && !option.is_some(opts.controls.reactor)
+                && round_sim == option.is_some(opts.controls.sim) {
                 remember_passes(store, results, seed)?
             }
         }
@@ -1268,7 +1262,7 @@ fn run_suite_inner(
         }
         for result in results {
             if !sweeping {
-                list.push(mut executed, clone(result))
+                list.push(mut executed, (clone(result), round_sim))
             }
             list.push(mut rows, clone(result))
         }

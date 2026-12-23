@@ -59,13 +59,282 @@ fn configured_freshness(doc: source.hdata.Document) -> Result[u64, String] {
     Ok(int.widen(seconds))
 }
 
+pub type GitCredentialSpec = BearerFile(String) | BasicTokenFile(user: String, file: String)
+
+pub type GitAuthRoute {
+    repository: String,
+    credential: GitCredentialSpec,
+}
+
+fn config_site(doc: source.hdata.Document, path: String, id: source.hdata.NodeId) -> String {
+    let n = source.hdata.node(doc, id)
+    source.hdata.span_site(path, doc.source, n.span)
+}
+
+fn label_text(doc: source.hdata.Document, label: source.hdata.Node) -> String {
+    let sp = source.hdata.token(doc, label.token).span
+    string.lossy_utf8(list.slice(doc.source, int.widen(sp.start), int.widen(source.lex.end(sp))))
+}
+
+fn valid_https_git_url(url: String) -> bool {
+    if !string.starts_with(url, "https://") {
+        return false
+    }
+    let Ok(uri) = std.uri.parse(url) else {
+        return false
+    }
+    if option.is_some(uri.query)
+        || option.is_some(uri.fragment)
+        || option.is_some(uri.userinfo)
+        || option.is_none(uri.host)
+        || uri.path.start == uri.path.end {
+        return false
+    }
+    let prefix = string.slice(url, 0, uri.path.start)
+    let raw = string.as_bytes(prefix)
+    for b in raw {
+        if b >= b'A' && b <= b'Z' {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_abs_cred_path(p: String) -> bool {
+    if !string.starts_with(p, "/") {
+        return false
+    }
+    !list.contains(string.as_bytes(p), 0u8)
+}
+
+fn valid_basic_user(u: String) -> bool {
+    let raw = string.as_bytes(u)
+    if list.is_empty(raw) {
+        return false
+    }
+    for b in raw {
+        if b == b':' || b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+fn decode_git_credential(
+    doc: source.hdata.Document,
+    path: String,
+    node: source.hdata.NodeId,
+) -> Result[GitCredentialSpec, String] {
+    let site = config_site(doc, path, node)
+    if dep_edit_core.dep_cfg_is(doc, node, source.hdata.CALL, "BearerFile") {
+        if source.hdata.node(doc, node).count != 1 {
+            return Error("\(site): BearerFile expects one path argument")
+        }
+        let arg = source.hdata.child(doc, node, 0)
+        let val = if source.hdata.node(doc, arg).kind == source.hdata.LABELLED {
+            source.hdata.child(doc, arg, 0)
+        } else {
+            arg
+        }
+        let Some(take file) = dep_edit_core.dep_cfg_text(doc, val) else {
+            return Error("\(config_site(doc, path, val)): BearerFile expects a string path")
+        }
+        if !valid_abs_cred_path(file) {
+            return Error("\(config_site(doc, path, val)): credential file path must be absolute")
+        }
+        return Ok(BearerFile(take file))
+    }
+    if dep_edit_core.dep_cfg_is(doc, node, source.hdata.CALL, "BasicTokenFile") {
+        let count = source.hdata.node(doc, node).count
+        let mut user: Option[String] = None
+        let mut file: Option[String] = None
+        for i in 0u32 .. count {
+            let arg = source.hdata.child(doc, node, i)
+            let n = source.hdata.node(doc, arg)
+            if n.kind != source.hdata.LABELLED {
+                return Error(
+                    "\(config_site(doc, path, arg)): BasicTokenFile requires named fields `user` and `file`",
+                )
+            }
+            let name = label_text(doc, n)
+            let val = source.hdata.child(doc, arg, 0)
+            let Some(take s) = dep_edit_core.dep_cfg_text(doc, val) else {
+                return Error("\(config_site(doc, path, val)): expected a string for `\(name)`")
+            }
+            if name == "user" {
+                if option.is_some(user) {
+                    return Error("\(config_site(doc, path, arg)): duplicate field `user`")
+                }
+                if !valid_basic_user(s) {
+                    return Error("\(config_site(doc, path, val)): invalid BasicTokenFile username")
+                }
+                user = Some(take s)
+            } else if name == "file" {
+                if option.is_some(file) {
+                    return Error("\(config_site(doc, path, arg)): duplicate field `file`")
+                }
+                if !valid_abs_cred_path(s) {
+                    return Error(
+                        "\(config_site(doc, path, val)): credential file path must be absolute",
+                    )
+                }
+                file = Some(take s)
+            } else {
+                return Error(
+                    "\(config_site(doc, path, arg)): unknown field `\(name)` in BasicTokenFile",
+                )
+            }
+        }
+        let Some(take u) = take user else {
+            return Error("\(site): BasicTokenFile requires `user`")
+        }
+        let Some(take f) = take file else {
+            return Error("\(site): BasicTokenFile requires `file`")
+        }
+        return Ok(BasicTokenFile(user: take u, file: take f))
+    }
+    Error("\(site): expected BearerFile or BasicTokenFile")
+}
+
+fn decode_git_auth_list(
+    doc: source.hdata.Document,
+    path: String,
+    list_node: source.hdata.NodeId,
+) -> Result[List[GitAuthRoute], String] {
+    if source.hdata.node(doc, list_node).kind != source.hdata.LIST {
+        return Error("\(config_site(doc, path, list_node)): `git_auth` must be a list")
+    }
+    let mut out: List[GitAuthRoute] = []
+    let mut seen: List[String] = []
+    let size = source.hdata.node(doc, list_node).count
+    for i in 0u32 .. size {
+        let row = source.hdata.child(doc, list_node, i)
+        let site = config_site(doc, path, row)
+        if !dep_edit_core.dep_cfg_is(doc, row, source.hdata.CALL, "GitAuth") {
+            return Error("\(site): expected GitAuth(...)")
+        }
+        let count = source.hdata.node(doc, row).count
+        let mut repo: Option[String] = None
+        let mut cred: Option[GitCredentialSpec] = None
+        for j in 0u32 .. count {
+            let arg = source.hdata.child(doc, row, j)
+            let n = source.hdata.node(doc, arg)
+            if n.kind != source.hdata.LABELLED {
+                return Error(
+                    "\(config_site(doc, path, arg)): GitAuth requires named fields `repository` and `credential`",
+                )
+            }
+            let fname = label_text(doc, n)
+            let val = source.hdata.child(doc, arg, 0)
+            if fname == "repository" {
+                if option.is_some(repo) {
+                    return Error("\(config_site(doc, path, arg)): duplicate field `repository`")
+                }
+                let Some(take url) = dep_edit_core.dep_cfg_text(doc, val) else {
+                    return Error("\(config_site(doc, path, val)): `repository` must be a string")
+                }
+                if !valid_https_git_url(url) {
+                    return Error(
+                        "\(config_site(doc, path, val)): `git_auth` repository must be a canonical https:// Git URL",
+                    )
+                }
+                if list.contains(seen, url) {
+                    return Error(
+                        "\(config_site(doc, path, val)): duplicate git_auth route for `\(url)`",
+                    )
+                }
+                list.push(mut seen, clone(url))
+                repo = Some(take url)
+            } else if fname == "credential" {
+                if option.is_some(cred) {
+                    return Error("\(config_site(doc, path, arg)): duplicate field `credential`")
+                }
+                cred = Some(decode_git_credential(doc, path, val)?)
+            } else {
+                return Error("\(config_site(doc, path, arg)): unknown field `\(fname)` in GitAuth")
+            }
+        }
+        let Some(take r) = take repo else {
+            return Error("\(site): GitAuth requires `repository`")
+        }
+        let Some(take c) = take cred else {
+            return Error("\(site): GitAuth requires `credential`")
+        }
+        list.push(mut out, GitAuthRoute(repository: take r, credential: take c))
+    }
+    Ok(take out)
+}
+
+/// Validates top-level fields and `git_auth` entries of `user_v1.Config` with `path:line:column`.
+pub fn validate_user_config(
+    doc: source.hdata.Document,
+    path: String,
+) -> Result[List[GitAuthRoute], String] {
+    let root = source.hdata.root()
+    if !dep_edit_core.document_root(doc, "user_v1", "Config") {
+        return Error("\(config_site(doc, path, root)): expected user_v1.Config")
+    }
+    let legal = "host, routes, cache, store_capacity_bytes, image_capacity_bytes, foreign, git_auth"
+    let allowed: List[
+        String,
+    ] = [
+        "host",
+        "routes",
+        "cache",
+        "store_capacity_bytes",
+        "image_capacity_bytes",
+        "foreign",
+        "git_auth",
+    ]
+    let mut seen: List[String] = []
+    let mut git_auth_node: Option[source.hdata.NodeId] = None
+    let count = source.hdata.node(doc, root).count
+    for i in 0u32 .. count {
+        let arg = source.hdata.child(doc, root, i)
+        let n = source.hdata.node(doc, arg)
+        if n.kind != source.hdata.LABELLED {
+            return Error("\(config_site(doc, path, arg)): user_v1.Config fields must be named")
+        }
+        let fname = label_text(doc, n)
+        if !list.contains(allowed, fname) {
+            let site = config_site(doc, path, arg)
+            if fname == "contexts" || fname == "default_context" {
+                return Error(
+                    "\(site): unknown field `\(fname)` in user_v1.Config\n  hint: operator contexts were removed from user_v1.Config; remove `\(fname)` from config.hdata (legal fields: \(legal))",
+                )
+            }
+            return Error(
+                "\(site): unknown field `\(fname)` in user_v1.Config\n  hint: legal fields: \(legal)",
+            )
+        }
+        if list.contains(seen, fname) {
+            return Error(
+                "\(config_site(doc, path, arg)): duplicate field `\(fname)` in user_v1.Config",
+            )
+        }
+        list.push(mut seen, clone(fname))
+        if fname == "git_auth" {
+            git_auth_node = Some(source.hdata.child(doc, arg, 0))
+        }
+    }
+    match git_auth_node {
+        Some(node) => decode_git_auth_list(doc, path, node),
+        None => Ok([]),
+    }
+}
+
+/// The `git_auth` routes in one user's `hirsel/config.hdata`.
+pub fn configured_git_auth(data: Bytes, path: String) -> Result[List[GitAuthRoute], String] {
+    let doc = source.hdata.read(clone(data), source.hdata.limits())
+        ?=> |r| source.hdata.format_refusal(path, data, r)
+    validate_user_config(doc, path)
+}
+
 /// The routes in one user's `hirsel/config.hdata`. An empty prefix is the global route.
 pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
     let doc = source.hdata.read(clone(data), source.hdata.limits())
-        ?=> |_| "config.hdata: invalid document"
-    if !dep_edit_core.document_root(doc, "user_v1", "Config") {
-        return Error("config.hdata: expected user_v1.Config")
-    }
+        ?=> |r| source.hdata.format_refusal("config.hdata", data, r)
+    let _ = validate_user_config(doc, "config.hdata")?
     let mut entries: List[(String, Trust)] = []
     let Some(
         rows,

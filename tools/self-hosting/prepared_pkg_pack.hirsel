@@ -958,6 +958,7 @@ pub fn serve_pack(
 pub type Acquisition {
     registry_reads: bool,
     routes: Option[pkg_registry.Routes],
+    git_auth: Option[List[pkg_registry.GitAuthRoute]],
     histories: Map[String, pkg_registry.History],
     pending: List[pkg_registry.PendingHistory],
     snapshots: Map[(String, String), pkg_git.Snapshot],
@@ -991,6 +992,7 @@ pub fn acquisition(
     Acquisition(
         registry_reads,
         routes: None,
+        git_auth: None,
         histories: map.new(),
         pending: [],
         network: clone(network),
@@ -1296,18 +1298,95 @@ fn known_origin(state: Acquisition, url: String) -> Option[pkg_git.Origin] {
     }
 }
 
+fn read_git_token_file(path: String) -> Result[String, String] waits {
+    let Some((parent, name)) = string.rsplit_once(path, "/") else {
+        return Error("\(path): credential file path must be absolute")
+    }
+    let parent_path = if string.is_empty(parent) {
+        "/"
+    } else {
+        parent
+    }
+    let Ok((dir, _, _)) = prepared_run.readonly_dir(parent_path) else {
+        return Error("\(path): cannot open credential directory")
+    }
+    let data = read_regular_bounded(dir, path, name, 16384) ?=> |why| "\(path): \(why)"
+    let mut end = list.len(data)
+    if end > 0 && data[end - 1] == b'\n' {
+        end -= 1
+        if end > 0 && data[end - 1] == b'\r' {
+            end -= 1
+        }
+    }
+    if end == 0 {
+        return Error("\(path): Git credential file is empty")
+    }
+    for i in 0u64 .. end {
+        let b = data[i]
+        if b < 0x21u8 || b > 0x7eu8 {
+            return Error("\(path): Git credential must be printable ASCII without whitespace")
+        }
+    }
+    let Some(token) = string.view_utf8(list.slice(data, 0, end)) else {
+        return Error("\(path): invalid Git credential")
+    }
+    Ok(clone(token))
+}
+
+fn ensure_git_auth(d: Dir, mut state: Acquisition) -> Result[(), String] waits {
+    if option.is_none(state.git_auth) {
+        let mut configured: List[pkg_registry.GitAuthRoute] = []
+        if let Some(data) = self_host.config_at(prepared_run.workspace_config_home(d))? {
+            configured = pkg_registry.configured_git_auth(data, "config.hdata")?
+        }
+        state.git_auth = Some(take configured)
+    }
+    Ok(())
+}
+
+fn git_auth_for_request(
+    routes: List[pkg_registry.GitAuthRoute],
+    repo_url: String,
+    request_url: String,
+) -> Result[Option[String], String] waits {
+    if !string.starts_with(request_url, "\(repo_url)/") {
+        return Ok(None)
+    }
+    for entry in routes {
+        if entry.repository == repo_url {
+            match view entry.credential {
+                BearerFile(path) => {
+                    let token = read_git_token_file(clone(path))?
+                    return Ok(Some("Bearer \(token)"))
+                },
+                BasicTokenFile(user, file) => {
+                    let token = read_git_token_file(clone(file))?
+                    let encoded = std.base64.encode_string(string.as_bytes("\(user):\(token)"))
+                    return Ok(Some("Basic \(encoded)"))
+                },
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn exchanged(
     network: prepared_run.Network,
+    routes: List[pkg_registry.GitAuthRoute],
+    repo_url: String,
     ask: pkg_git.Ask,
     mut answer: pkg_git.Answer,
 ) -> Result[(), String] waits {
+    let auth = git_auth_for_request(routes, repo_url, ask.url)?
+    let sent_auth = option.is_some(auth)
     prepared_run.git_exchange(
         network,
         ask.url,
         ask.body,
+        take auth,
         scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] waits {
             if opening {
-                return pkg_git.answered(mut answer, data, head)
+                return pkg_git.answered_with_auth(mut answer, data, head, sent_auth)
             }
             Ok(!pkg_git.received(mut answer, data)?)
         },
@@ -1317,6 +1396,7 @@ fn exchanged(
 /// The branch or tag `wanted` names, HEAD's branch when it is None. One acquisition asks for a
 /// name once, so every binding of it gets the same commit.
 pub fn git_tip(
+    d: Dir,
     mut state: Acquisition,
     url: String,
     wanted: Option[String],
@@ -1328,6 +1408,8 @@ pub fn git_tip(
     let Some(network) = state.network else {
         return Error("git:\(url): this command cannot reach the network")
     }
+    ensure_git_auth(d, mut state)?
+    let routes = option.unwrap_or(clone(state.git_auth), [])
     let mut origin = known_origin(state, url)
     let mut budget = git.wire.budget("git:\(url)")
     let tip = pkg_git.resolve(
@@ -1336,7 +1418,7 @@ pub fn git_tip(
         mut origin,
         mut budget,
         scoped fn(ask: pkg_git.Ask, mut answer: pkg_git.Answer) -> Result[(), String] waits {
-            exchanged(network, ask, mut answer)
+            exchanged(network, routes, url, ask, mut answer)
         },
     )?
     if let Some(take found) = take origin {
@@ -1419,6 +1501,8 @@ pub fn git_bundle(
             let Some(network) = state.network else {
                 return Error("\(spelling): this command cannot fetch it; run hirsel fetch first")
             }
+            ensure_git_auth(d, mut state)?
+            let routes = option.unwrap_or(clone(state.git_auth), [])
             let mut origin = known_origin(state, url)
             let named = match map.get(state.named, key) {
                 Some(name) => Some(clone(name)),
@@ -1437,7 +1521,7 @@ pub fn git_bundle(
                     ask: pkg_git.Ask,
                     mut answer: pkg_git.Answer,
                 ) -> Result[(), String] waits {
-                    exchanged(network, ask, mut answer)
+                    exchanged(network, routes, url, ask, mut answer)
                 },
             )?
         }
