@@ -111,6 +111,7 @@ fn listen_requests[S: shareable + send](
     take state: S,
 ) -> (Task[()], Addr) waits {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let memory = 262144 + 2 * config.handler_bytes
     let job = RequestServer(
         listener: take listener,
         clock: c,
@@ -121,7 +122,7 @@ fn listen_requests[S: shareable + send](
         state: take state,
     )
     let serve: fn(take RequestServer[S]) waits = serve_requests
-    (task.spawn(tasks, bytes 262144, take job, serve), addr)
+    (task.spawn(tasks, bytes memory, take job, serve), addr)
 }
 
 fn exchange(n: Net, c: Clock, addr: Addr, head: Bytes, tail: Bytes) -> Bytes waits {
@@ -558,23 +559,23 @@ fn disk_file_handler(
         span.length = 30u64
         return Ok(Reply(std.http.response_file(206, take span)?))
     }
-    if range != None {
+    if let Some(wanted) = std.http.field(req, b"x-length") {
+        let text = result.unwrap(string.from_utf8(std.http.copy_bytes(wanted)))
         span.offset = 32773u64
-        span.length = 59228u64
-        let mut reply = std.http.response_file(206, take span)?
-        std.http.header(mut reply, b"Content-Range", b"bytes 32773-92000/2056192")?
-        return Ok(Reply(take reply))
+        span.length = result.unwrap(std.int.parse_uint(text, 10))
+        return Ok(Reply(std.http.response_file(206, take span)?))
     }
     Ok(Reply(std.http.response_file(200, take span)?))
 }
 
-fn receive_file(n: Net, c: Clock, address: Addr, ranged: bool) -> bool waits {
+// The whole file, or `part` bytes of it from an unaligned offset.
+fn receive_file(n: Net, c: Clock, address: Addr, part: Option[u64]) -> bool waits {
     let mut headers: List[std.http_client.Header] = list.new()
     list.push(mut headers, std.http_client.Header(name: "Connection", value: Public(b"close")))
-    if ranged {
+    if let Some(length) = part {
         list.push(
             mut headers,
-            std.http_client.Header(name: "Range", value: Public(b"bytes=32773-92000")),
+            std.http_client.Header(name: "X-Length", value: Public(string.into_bytes("\(length)"))),
         )
     }
     let req = std.http_client.Request(
@@ -587,19 +588,14 @@ fn receive_file(n: Net, c: Clock, address: Addr, ranged: bool) -> bool waits {
     let mut client = result
         .unwrap(std.http_client.dial(n, address, "example.test", c, req, deadline))
     result.unwrap(std.http_client.finish_request(mut client, 2056192))
-    let status: u16 = if ranged {
-        206
-    } else {
-        200
+    let (status, start, length): (u16, u64, u64) = match part {
+        Some(wanted) => (206, 32773, wanted),
+        None => (200, 0, 2056192),
     }
     if std.http_client.status(std.http_client.head(client)) != status {
         return false
     }
-    let mut position: u64 = if ranged {
-        32773
-    } else {
-        0
-    }
+    let mut position = start
     let mut chunk: Bytes = list.with_capacity(8192)
     loop {
         list.clear(mut chunk)
@@ -614,18 +610,11 @@ fn receive_file(n: Net, c: Clock, address: Addr, ranged: bool) -> bool waits {
         }
     }
     std.http_client.close(take client)
-    position
-        == (
-            if ranged {
-                92001u64
-            } else {
-                2056192u64
-            }
-        )
+    position == start + length
 }
 
-// A span that fits beside the head ends the response at its last byte.
-fn receive_short_range(n: Net, c: Clock, address: Addr) -> bool waits {
+// A span that fits beside the head ends the response at its last byte. Returns the head's size.
+fn receive_short_range(n: Net, c: Clock, address: Addr) -> Option[u64] waits {
     let received = exchange(
         n,
         c,
@@ -638,13 +627,45 @@ fn receive_short_range(n: Net, c: Clock, address: Addr) -> bool waits {
         list.push(mut expected, int.narrow(position % 251))
     }
     let size = list.len(received)
-    size > 34 && list.slice(received, size - 34, size) == expected
+    if size <= 34 || list.slice(received, size - 34, size) != expected {
+        return None
+    }
+    Some(size - 30)
 }
 
-fn serve_disk_fixture(d: Dir, n: Net, c: Clock, tasks: Tasks) -> bool waits {
+// The head and the start of a span share the first block. Spans that end just before, at and
+// just after the end of the first or second block arrive whole.
+fn receive_block_edges(n: Net, c: Clock, address: Addr, short_head: u64) -> bool waits {
+    for (
+        block,
+        digits,
+    ) in [
+        (8192u64, 4u64),
+        (16384u64, 5u64),
+        (32768u64, 5u64),
+        (65536u64, 5u64),
+        (126976u64, 6u64),
+        (131072u64, 6u64),
+        (262144u64, 6u64),
+    ] {
+        let first = block - (short_head - 2 + digits)
+        for edge in [first, first + block] {
+            for length in edge - 1 .. edge + 2 {
+                if !receive_file(n, c, address, Some(length)) {
+                    fail("a span of \(length) bytes did not arrive whole")
+                }
+            }
+        }
+    }
+    true
+}
+
+fn serve_disk_fixture(d: Dir, n: Net, c: Clock, tasks: Tasks, handler_bytes: u64) -> bool waits {
     let stat = result.unwrap(std.dir.stat(d, "film.mp4"))
     let mut routes: std.router.Builder[(Dir, u64, i64, u64)] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/film.mp4", std.router.raw(disk_file_handler)))
+    let mut config = request_config()
+    config.handler_bytes = handler_bytes
     let (
         _server,
         address,
@@ -653,17 +674,19 @@ fn serve_disk_fixture(d: Dir, n: Net, c: Clock, tasks: Tasks) -> bool waits {
         c,
         tasks,
         discard_diagnostics(),
-        request_config(),
+        take config,
         take routes,
         (host.read_only(d), stat.size, stat.modified_ns, stat.inode),
     )
-    receive_short_range(n, c, address)
-        && receive_file(n, c, address, false)
-        && receive_file(n, c, address, true)
+    let Some(head) = receive_short_range(n, c, address) else {
+        return false
+    }
+    receive_file(n, c, address, None) && receive_block_edges(n, c, address, head)
 }
 
-// The file is 502 times the 4096-byte handler budget. The client verifies every byte
-// of the full file response, an unaligned span and a short one.
+// The file is 502 times the smallest handler budget. The client verifies every byte of the
+// full file response, a short span and unaligned spans around each block size. The budget
+// decides whether a connection sends from its own buffer or a larger block.
 fn http_disk_file_budget(d: Dir, tasks: Tasks) -> bool waits {
     let mut chunk: Bytes = list.with_capacity(8032)
     for i in 0u64 .. 8032 {
@@ -674,12 +697,17 @@ fn http_disk_file_budget(d: Dir, tasks: Tasks) -> bool waits {
         result.unwrap(std.file.write_all(mut dest, chunk))
     }
     result.unwrap(std.file.close(take dest))
-    coalesced_wire(
-        tasks,
-        scoped fn(n: Net, c: Clock, t: Tasks) -> bool waits {
-            serve_disk_fixture(d, n, c, t)
-        },
-    )
+    for handler_bytes in [4096u64, 65536u64, 131072u64, 262144u64] {
+        if !coalesced_wire(
+            tasks,
+            scoped fn(n: Net, c: Clock, t: Tasks) -> bool waits {
+                serve_disk_fixture(d, n, c, t, handler_bytes)
+            },
+        ) {
+            return false
+        }
+    }
+    true
 }
 
 // Replaces the file after the reply names its version, the way a release tool renames a

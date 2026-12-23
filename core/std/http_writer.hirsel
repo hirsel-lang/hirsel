@@ -416,7 +416,18 @@ pub fn pump_file(
     mut block: Bytes,
     flush: scoped fn(Bytes) -> bool waits,
 ) -> bool waits {
-    let mut sent = 0u64
+    pump_from(mut source, span, 0, mut block, flush)
+}
+
+// `pump_file` for the rest of the span, from its byte `start` on.
+fn pump_from(
+    mut source: HostFile,
+    span: FileSpan,
+    start: u64,
+    mut block: Bytes,
+    flush: scoped fn(Bytes) -> bool waits,
+) -> bool waits {
+    let mut sent = start
     while sent < span.length {
         list.clear(mut block)
         let capacity = list.capacity(block)
@@ -436,9 +447,9 @@ pub fn pump_file(
     true
 }
 
-// Appends the whole span after the head, which leaves with it in one send.
-fn append_span(mut source: HostFile, span: FileSpan, mut out: Bytes) -> bool waits {
-    let end = list.len(out) + span.length
+// Appends the span's first `length` bytes after the head, which leaves with them in one send.
+fn append_span(mut source: HostFile, span: FileSpan, length: u64, mut out: Bytes) -> bool waits {
+    let end = list.len(out) + length
     let mut offset = span.offset
     while list.len(out) < end {
         match file.read_at(mut source, offset, mut out) {
@@ -454,14 +465,28 @@ fn append_span(mut source: HostFile, span: FileSpan, mut out: Bytes) -> bool wai
 
 const FILE_BLOCK_BYTES: u64 = 32768
 
+// The largest block whose pages the allocator keeps for the next one.
+const FILE_WHOLE_BYTES: u64 = 126976
+
 const FILE_BLOCK_MARGIN: u64 = 16384
 
-// A larger block than the connection's own, when its grant has that room to spare.
+// Room for a head and its whole file, or for one part of a longer one, as far as the connection's
+// grant can spare it.
 fn file_block(length: u64) -> Bytes {
     let mut margin: Bytes = list.new()
     let mut block: Bytes = list.new()
     if let Ok(()) = list.try_reserve(mut margin, FILE_BLOCK_MARGIN) {
-        let _ = list.try_reserve(mut block, order.min(length, FILE_BLOCK_BYTES))
+        let mut size = if length <= FILE_WHOLE_BYTES {
+            length
+        } else {
+            FILE_BLOCK_BYTES
+        }
+        while size > 0 {
+            if let Ok(()) = list.try_reserve(mut block, size) {
+                break
+            }
+            size /= 2
+        }
     }
     take block
 }
@@ -477,7 +502,7 @@ pub fn append_file(span: FileSpan, mut out: Bytes) -> bool waits {
         return false
     }
     let mut source = take handle
-    if !append_span(mut source, span, mut out) {
+    if !append_span(mut source, span, span.length, mut out) {
         list.truncate(mut out, held)
         return false
     }
@@ -504,19 +529,47 @@ pub fn guarded_file(
             return Error(Reset)
         },
     }
-    let whole = span.length <= list.capacity(out) - list.len(out)
-    let current = if whole {
-        append_span(mut source, span, mut out)
-    } else {
-        span_version(mut source, span)
+    let head = list.len(out)
+    if span.length > list.capacity(out) - head {
+        let mut block = file_block(int.saturating_add(head, span.length))
+        if list.capacity(block) > list.capacity(out) {
+            list.append(mut block, out)
+            return send_span(
+                mut writer,
+                mut source,
+                span,
+                mut block,
+                c,
+                deadline,
+                signal,
+                check,
+                mut started,
+            )
+        }
     }
-    if !current {
+    send_span(mut writer, mut source, span, mut out, c, deadline, signal, check, mut started)
+}
+
+// `block` holds the head. The span follows it, and each later read reuses the block.
+fn send_span(
+    mut writer: WriteHalf,
+    mut source: HostFile,
+    span: FileSpan,
+    mut block: Bytes,
+    c: Clock,
+    deadline: u64,
+    signal: Option[http.DrainSignal],
+    check: Option[stream_watch.Guard],
+    mut started: bool,
+) -> Result[(), NetError] waits {
+    let first = order.min(span.length, list.capacity(block) - list.len(block))
+    if !append_span(mut source, span, first, mut block) {
         let _ = reply_error_until(mut writer, 500, c, deadline, signal)
         return Error(Reset)
     }
     write_guarded_progress(
         mut writer,
-        out,
+        block,
         string.as_bytes(""),
         c,
         deadline,
@@ -524,18 +577,11 @@ pub fn guarded_file(
         check,
         mut started,
     )?
-    if whole {
-        return Ok(())
-    }
-    let mut other = file_block(span.length)
-    let wide = list.capacity(other) > list.capacity(out)
-    if wide {
-        other = replace(mut out, take other)
-    }
-    let sent = pump_file(
+    let sent = pump_from(
         mut source,
         span,
-        mut out,
+        first,
+        mut block,
         scoped fn(chunk: Bytes) -> bool waits {
             if let Error(
                 _,
@@ -545,9 +591,6 @@ pub fn guarded_file(
             true
         },
     )
-    if wide {
-        out = take other
-    }
     if !sent {
         return Error(Reset)
     }
