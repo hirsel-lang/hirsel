@@ -20,7 +20,6 @@ export interface Item {
     durable: boolean;
     withdrawn?: true;
     issueWhenStored?: true;
-    local?: bigint;
     memorySlot?: MemorySlot;
 }
 export interface Claim {
@@ -225,7 +224,6 @@ export declare class Queues {
     dispatched(items: readonly Item[], count?: number): void;
     waitingCalls(calls?: Fifo<QueuedCall>): QueuedCall[];
     item(call: QueuedCall | Waiter | undefined): Item | undefined;
-    sent(item: Item, id: bigint): void;
     private expiry;
     private waiting;
     private schedule;
@@ -247,9 +245,8 @@ export declare class Queues {
     forgetMemoryDirect(item: Item): void;
     private returnedError;
     publish(item: Item, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void;
-    finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void>;
-    refuse(call: QueuedCall, why: string | Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Promise<void>;
-    lost(call: QueuedCall): void;
+    finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome]>): Promise<void>;
+    refuse(call: QueuedCall, why: string | Outcome<Uint8Array>): Promise<void>;
     bind(caller: Caller): Settlement;
     move(caller: Caller): Settlement;
     release(error: unknown): Promise<void>;

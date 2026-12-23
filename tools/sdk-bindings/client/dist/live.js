@@ -236,14 +236,8 @@ export class Client extends Session {
                     this.ordered.close();
                     this.absent.clear();
                     this.nextLocal = 0n;
-                    for (const [id, call] of this.local) {
-                        if (!call.queueItem)
-                            void this.finishLocal(id, { tag: 'LocallyUnknown' });
-                        else {
-                            this.local.delete(id);
-                            this.queues.lost(call);
-                        }
-                    }
+                    for (const id of this.local.keys())
+                        void this.finishLocal(id, { tag: 'LocallyUnknown' });
                     for (const lane of this.lanes.values()) {
                         lane.abort?.abort();
                         lane.abort = undefined;
@@ -1197,8 +1191,7 @@ export class Client extends Session {
         const local = [];
         const defaultDeadline = this.settings.deadlineMs;
         for (const call of waiting) {
-            const item = this.queues.item(call);
-            if (!item && !this.calls.delete(call))
+            if (!this.calls.delete(call))
                 continue;
             const remaining = call.deadlineAt === undefined ? defaultDeadline : Math.ceil(call.deadlineAt - this.clock.now());
             if (remaining <= 0) {
@@ -1211,8 +1204,6 @@ export class Client extends Session {
             }
             const id = ++this.nextLocal;
             this.local.set(id, call);
-            if (item)
-                this.queues.sent(item, id);
             updates.push({ intent: call.intent, phase: { tag: 'Sent', value: 0n } });
             local.push({ id, slot: (/**
                  * @type {Binding}
@@ -1506,10 +1497,7 @@ export class Client extends Session {
         if (!call)
             return;
         this.local.delete(id);
-        if (call.queueItem)
-            await this.queues.refuse(call, outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt' ? { tag: 'LocallyUnknown' } : outcome, deliveryVersion);
-        else
-            this.publications.record({ call, fate: { intent: call.intent, outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } });
+        this.publications.record({ call, fate: { intent: call.intent, outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } });
     }
     /**
      * @param {Lane} lane

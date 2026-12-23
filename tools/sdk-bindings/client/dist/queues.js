@@ -34,7 +34,7 @@ import { callsMax } from './credit.js';
  */
 import { intentBytes } from './publication-driver.js';
 /**
- * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; readonly once: boolean; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; issueWhenStored?: true; local?: bigint; memorySlot?: MemorySlot }} Item
+ * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; readonly once: boolean; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; issueWhenStored?: true; memorySlot?: MemorySlot }} Item
  */
 /**
  * @implements {Item}
@@ -61,10 +61,6 @@ class QueueItem {
      * @type {(true) | undefined}
      */
     withdrawn;
-    /**
-     * @type {(bigint) | undefined}
-     */
-    local;
     /**
      * @type {(MemorySlot) | undefined}
      */
@@ -1176,7 +1172,7 @@ export class Queues {
         const heads = [];
         for (const { items } of this.held) {
             const head = items.first;
-            if (head?.durable && head.local === undefined)
+            if (head?.durable)
                 heads.push(head.call);
         }
         calls?.appendTo(heads);
@@ -1192,15 +1188,6 @@ export class Queues {
          */
         (call)))?.queueItem;
         return item?.call === call ? item : undefined;
-    }
-    /**
-     * @param {Item} item
-     * @param {bigint} id
-     * @returns {void}
-     */
-    sent(item, id) {
-        item.local = id;
-        this.schedule(item);
     }
     // Why a waiting intent ends now: its own deadline, or the age bound (CLIENT-SPEC §6).
     /**
@@ -1219,7 +1206,7 @@ export class Queues {
      * @returns {boolean}
      */
     waiting(item) {
-        return item.durable && item.local === undefined && item.record.position === undefined && !item.record.sent && !item.record.retained;
+        return item.durable && item.record.position === undefined && !item.record.sent && !item.record.retained;
     }
     /**
      * @param {Item} item
@@ -1312,7 +1299,7 @@ export class Queues {
             // An intent whose submission write is still running is refused by that write.
             if (item.record.retained || !item.durable)
                 continue;
-            if (item.local !== undefined || item.record.sent || item.record.position !== undefined)
+            if (item.record.sent || item.record.position !== undefined)
                 this.detach(item, undefined, unknown);
             else
                 this.detach(item, error);
@@ -1448,7 +1435,6 @@ export class Queues {
                              */
                             (record.retained))) } }] });
         }
-        item.local = undefined;
         this.forget(item);
     }
     /**
@@ -1465,7 +1451,6 @@ export class Queues {
         if (retained) {
             this.host.reduce({ tag: 'IntentPhases', updates: [{ intent: item.record.intent, phase: { tag: 'Retained', value: fateOutcome(retained) } }] });
         }
-        item.local = undefined;
         this.forget(item);
     }
     /**
@@ -1474,7 +1459,6 @@ export class Queues {
      */
     forgetMemoryDirect(item) {
         item.memorySlot = undefined;
-        item.local = undefined;
         this.forget(item, true);
     }
     /**
@@ -1496,7 +1480,7 @@ export class Queues {
     }
     // Settles intents that hold no stream position, in one write, and publishes their Fates.
     /**
-     * @param {ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>} ended
+     * @param {ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome]>} ended
      * @returns {Promise<void>}
      */
     async finish(ended) {
@@ -1504,10 +1488,10 @@ export class Queues {
          * @type {Record<string, Stored | null>}
          */
         const edits = Object.create(null);
-        const settled = ended.filter(([item, outcome, version]) => this.settleItem(edits, item, outcome, version));
+        const settled = ended.filter(([item, outcome]) => this.settleItem(edits, item, outcome));
         if (settled.length === 0 || !await this.host.locked(() => this.host.patch({}, edits)))
             return;
-        for (const [item, outcome, version] of settled) {
+        for (const [item, outcome] of settled) {
             this.applySettlement(item, edits);
             /**
              * @type {Fate}
@@ -1516,35 +1500,20 @@ export class Queues {
                 : { intent: item.record.intent, outcome: (/**
                      * @type {Outcome<Uint8Array>}
                      */
-                    (outcome)), ...(version !== undefined && { deliveryVersion: version }) };
+                    (outcome)) };
             this.host.record({ call: item.call, fate });
         }
         this.host.pump();
     }
-    // Ends one intent that holds no stream position, with a local refusal or the Place's answer.
+    // Ends one intent that holds no stream position, with a local refusal.
     /**
      * @param {QueuedCall} call
-     * @param {string | Outcome<Uint8Array> | RetainedOutcome} why
-     * @param {bigint} [deliveryVersion]
+     * @param {string | Outcome<Uint8Array>} why
      * @returns {Promise<void>}
      */
-    refuse(call, why, deliveryVersion) {
+    refuse(call, why) {
         const item = this.item(call);
-        if (item)
-            item.local = undefined;
-        return item ? this.finish([[item, typeof why === 'string' ? refusal(why) : why, deliveryVersion]]) : Promise.resolve();
-    }
-    // The reply to a LocalItem was lost with its connection.
-    /**
-     * @param {QueuedCall} call
-     * @returns {void}
-     */
-    lost(call) {
-        const item = this.item(call);
-        if (!item)
-            return;
-        item.local = undefined;
-        this.host.enqueueVoid(() => this.finish([[item, unknown]]));
+        return item ? this.finish([[item, typeof why === 'string' ? refusal(why) : why]]) : Promise.resolve();
     }
     // Unbound intents take the Caller of the first Welcome in the write that records it.
     /**
@@ -1605,10 +1574,8 @@ export class Queues {
                 for (const queue of this.held)
                     queue.stream = undefined;
                 for (const item of ended) {
-                    const ordered = item.record.position !== undefined || item.record.sent;
                     this.applySettlement(item, edits);
-                    if (ordered)
-                        this.host.record({ fate: { intent: item.record.intent, outcome: unknown }, call: item.call });
+                    this.host.record({ fate: { intent: item.record.intent, outcome: unknown }, call: item.call });
                 }
                 for (const [item, record] of updated) {
                     item.record = item.record.retained ? { ...item.record, caller } : record;
