@@ -298,10 +298,12 @@ fn f(take p: P) { let q = p; p.a = 1 }                    // refused: OWN-5, at 
 ### OWN-6: let, take and copy
 
 `let y = x` moves `x` when its type moves (OWN-3), and copies it otherwise. `take p` moves
-the place `p`, which must be a whole slot, at an argument, field or `replace` position;
-`take` is written exactly where a place of a moving type is moved, and a fresh value (a
-call, a construction, a literal) is passed bare. `take` of an expression that is not a
-place is refused. `copy x` copies a value whose type is plain or has the `plain` bound.
+the place `p`, which must be a whole slot, at an argument, field or `replace` position.
+`take` is required where a place of a moving type is moved. It is allowed on a whole owned
+variable of a copyable type, wherever a value is consumed: it ends the variable's use until
+the whole variable is assigned again, while the bare variable is copied and stays live. A
+fresh value (a call, a construction, a literal, a constant) is passed bare. `take` of an expression that
+is not a place is refused. `copy x` copies a value whose type is plain or has the `plain` bound.
 Whether `e?` consumes `e`, reads it in place or copies its payload is
 [LANG-18](language.md#lang-18-errors).
 Moving a place that is not a whole slot is [OWN-14](#own-14-no-partial-moves).
@@ -313,6 +315,10 @@ fn keep(take xs: List[u64]) -> List[u64] { let ys = xs; ys }
 fn dup[T: plain](x: T) -> (T, T) { (copy x, copy x) }
 ```
 ```hirsel
+fn keep(take n: u64) -> u64 { n }
+fn f(n: u64) -> u64 { let x = n + 1; keep(take x) + x }  // refused: OWN-5, x was moved
+```
+```hirsel
 fn dup[T](x: T) -> (T, T) { (copy x, copy x) }          // refused: OWN-6, T is not plain
 ```
 
@@ -321,7 +327,8 @@ fn dup[T](x: T) -> (T, T) { (copy x, copy x) }          // refused: OWN-6, T is 
 A parameter is a view for the call when unmarked, lent for the call when marked `mut`,
 and owned by the callee when marked `take`. An argument for a `mut` parameter is written
 `mut p`; an argument for a `take` parameter is written `take p` when it is a place of a
-moving type and bare otherwise. Write `bytes e` for a `bytes` parameter and `steps e` for
+moving type. A whole owned variable of a copyable type may be written either way
+([OWN-6](#own-6-let-take-and-copy)), and any other argument for it is bare. Write `bytes e` for a `bytes` parameter and `steps e` for
 a `steps` parameter ([MEM-30](budgets.md#mem-30-step-bounds)). Every other argument is bare.
 A constructor's payloads are `take` parameters. A missing or extra `mut`, `take`, `bytes`
 or `steps` mark is refused at the argument. `view p` and `copy p` are expressions, not marks; like
@@ -676,8 +683,9 @@ fn pop_name(mut p: Person) -> String { replace(mut p.name, string.new()) }
 
 ### OWN-14: No partial moves
 
-`take r.f` where `r.f` is not copyable is refused: use `replace` or a whole destructure.
-The refusal names the part, as a read of `r.f` that would move it (a tuple `(a.x, a.y)`
+`take` of a part (`r.f`, `t.0`, `xs[i]`) is refused. A part that copies is written bare. For
+one that moves, use `replace` or a whole destructure:
+the refusal names the part, as a read of `r.f` that would move it (a tuple `(a.x, a.y)`
 built from moving fields), and offers its copy `clone(r.f)` or a view of it.
 `let T(a, b, ..) = take r` (whole destructure) marks `r` moved, makes each bound field an
 owner of the enclosing scope in pattern order, then drops the omitted fields in
@@ -704,6 +712,10 @@ fn name_of(take p: Person) -> String { let Person(name: n, ..) = take p; n }
 ```hirsel
 type Person { name: String, age: u64 }
 fn name_of(take p: Person) -> String { take p.name }      // refused: OWN-14
+```
+```hirsel
+type Person { name: String, age: u64 }
+fn age_of(p: Person) -> u64 { take p.age }                // refused: OWN-14, p.age copies
 ```
 
 ### OWN-15: Match on an owned value
@@ -944,8 +956,7 @@ observable except through cleanup.
 
 A **scoped** value (OWN-3) carries an **anchor set**: the places or regions it reads from.
 It may be bound, passed as an argument, matched, compared and `?`-propagated while its
-anchors are live and frozen. `take` before a fresh scoped value leaves its anchor set as it
-is without the `take`. It may not be:
+anchors are live and frozen. It may not be:
 
 - a type argument of a user-declared generic (built-in `Option`, `Result` and tuples
   accept it);
