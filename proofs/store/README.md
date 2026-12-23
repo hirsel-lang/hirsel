@@ -17,7 +17,7 @@ pins both by sha256 and the checker refuses any other jar; `formal-proofs.yml` d
 checker is `proofs/gate/check` (its README defines `proofs_check`). `--module M` runs one module's
 checks and `--list` names them all.
 Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification inputs
-change since the tested base; Linux full runs all cells nightly. The four largest
+change since the tested base; a Linux full run covers every cell. The four largest
 StoreRetention baselines are cells of their own
 (`StoreRetention-count3157`, `-v2164`, `-build`, `-tail`, `own_cell` in `proofs/gate/check/store.hirsel`), so no
 Linux CI cell runs past the 34 min of count3157. The `--deep` baselines are the cells
@@ -43,12 +43,13 @@ implementation lane starts.
 | `StoreBucketFollower.tla` | Conditional checkpoint publication, retained and leased closures, and Cold reads across observed MARK eviction (§§12.5–12.6, 13.5). |
 | `StoreBucketResidency.tla` | A bound Bucket residency cycle using `StoreRetention.Cut` and the HEAD, MARK and read rules shared with the Follower in `StoreBucketCheckpoint.tla`. |
 | `StoreHorizon.tla` | The reclaim horizon of a Bucket Place (§12.6 "The reclaim horizon", §12.3 "Retiring a Place with a window", §15.3 "A retired Place as a source"): policy revisions installed r + 1 over r, scoped Fleet time, the run and its selection, residuals of a shortened window, the base index trimmed by whole chunk, reclaim after the publish only, a claim, late DELETEs, and removal with a receipt before the terminal CAS and an erase gated on the end of every window. See "The reclaim horizon" below. |
+| `StoreSequence.tla` | A collection rebuilt under a new id beside its writers: the cut that installs it keeps every live row, loses no issued sequence number, revives no erased row, and refuses writes through the old handle. |
 | `StoreForkJournal.tla` | A live-head fork's journal durability, apart from checkpoint publication (`store-fork.hirsel` `fork_live`): prepare, send, sync, install and return, a crash between any two (a lost acknowledgement), reopen from the MANIFEST and the journal's durable prefix, cuts and `delete_branch`. See "Fork journal durability" below. |
 | `TraceStoreRetention.tla` | Trace validation: each row of a crash-sim retention trace is one `StoreRetention` action whose result equals what the sim observed, with every head's presence and reach at each publication (below). |
 | `TraceStoreForkJournal.tla` | Trace validation of the crash sim's fork trace against `StoreForkJournal` (below). |
 | `mutants.txt` | The seeded one-rule mutants and the invariant that must catch each. |
 | `traces/` | TLC counterexamples for the v2.157 holes and the two park wake checks that read too little (`park-wake-*.txt`), written by `--save-traces`, and `idle-predicts-drain-f1.txt`, review 3177 F1's broken idle reading. `retention-trace-green.ndjson` is the crash sim's retention trace; `retention-trace-f1.ndjson` is the same trace hand-edited into F1's behaviour. `fork-trace-green.ndjson` is the crash sim's fork trace. |
-| `models/` | The §3.9 executable models, Hirsel laws run by `hirsel test`. `journal.hirsel` and `cuts.hirsel`: journal, checkpoint, damage, activation and install cuts, with mutants M1–M4. `packs.hirsel`: v2.5 pack naming and crash cleanup. `refusal.hirsel`: v2.9 refused cut. `streams.hirsel`: v2.21 streams (laws A–H). `scope.hirsel`: v2.21 key scopes, AE4 (a)–(e). Each `*_laws.hirsel` checks that the rules hold and that each one-rule mutant breaks its named law. |
+| `models/` | The §3.9 executable models, Hirsel laws run by `hirsel test`. `journal.hirsel` and `cuts.hirsel`: journal, checkpoint, damage, activation and install cuts over the two mirrored MANIFEST slots, and idle-segment retirement (§3.4 step 8), each with one-rule mutants. `packs.hirsel`: v2.5 pack naming and crash cleanup. `refusal.hirsel`: v2.9 refused cut. `streams.hirsel`: v2.21 streams (laws A–H). `scope.hirsel`: v2.21 key scopes, AE4 (a)–(e). Each `*_laws.hirsel` checks that the rules hold and that each one-rule mutant breaks its named law. |
 | `proofs/gate/check/store.hirsel` | Runs the retention traces, the baselines, the known holes and the mutants. A check passes only on its expected outcome: "No error has been found", or `Invariant <name> is violated` for the named invariant. |
 
 ## Rules under check
@@ -67,7 +68,7 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
   - `lease_head`: the text as built (§12.11.16). The lease takes the park entry, then one head GET issued after it must return the entry's bytes. The register read is not a gate.
   - `head_lease`: the head GET comes before the lease. Fails.
   - `reg`: the lease, then a register body with no row for the Place admits the wake. Fails.
-  - `reg_drop`: as `reg`, and the service voids the park entry whenever a register body shows it a row for the parked Place. Holds in the model; not the text.
+  - `reg_drop`: as `reg`, and the service voids the park entry whenever a register body shows it a row for the parked Place. Holds in the model; the text uses `lease_head`.
 
 ## Invariants
 
@@ -114,17 +115,16 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 ## Results (bounds in `store.hirsel` `store_bounds`)
 
 Counts are from one run with 8 workers unless a row says otherwise. The checker prints them and never asserts them.
-Rows marked † were last run before `Cut`'s drain could take the rows the same cut added
-(§13.6a T8, "Retention traces" below). That change only adds behaviour, so their mutants and
-witnesses still hold, but their state counts predate it.
+The row marked † was run once by hand, before `Cut`'s drain could take the rows the same cut added
+(§13.6a T8, "Retention traces" below), so its state count predates that change.
 
 | Check | Outcome |
 |---|---|
 | `StoreRetention` v2164 (retention bounds) | no error; 424,196 distinct states, depth 21, about 26 min on 2 workers |
-| `StoreRetention` v2164, fork row on, one key, no crash (`--deep`, `retention_fork`) † | no error; 1,634,153 distinct states, depth 26, about 25 min |
+| `StoreRetention` v2164, fork row on, one key, no crash (`--deep`, `retention_fork`) | no error; 1,248,350 distinct states, depth 24, about 58 min |
 | `StoreRetention` v2164, fork row on, one key, one crash, three stamps, three packs (run once by hand, not in the runner) † | no error; 3,662,469 distinct states, depth 26, about 60 min |
 | `StoreRetention` v2164, fork row on, one key, one crash, two stamps, two packs (`retention_fork_crash`) | no error; 23,175 distinct states, depth 16, about 45 s on 2 workers. Witness `NoForkCrashDelete` reached at depth 5: a published fork, main's divergence, a crash and reopen with the child durable, then the child's deletion |
-| `StoreRetention` v2164, export lease on (`--deep`) | not rerun since the v2.164 fold (1,403,440 distinct states under the v2161 model) |
+| `StoreRetention` v2164, export lease on (`--deep`) | no error; 3,089,058 distinct states, depth 23, about 98 min |
 | `StoreRetention` v2164, build pin on (`retention_build`) | no error; 310,203 distinct states, depth 21, about 16 min on 2 workers |
 | `StoreRetention` v2164, tail base on (`retention_tail`) | no error; 270,388 distinct states, depth 22, about 6 min on 2 workers |
 | `StoreRetention` count3157 (3157's rejected rule) | no error; 610,802 distinct states, depth 22, about 34 min on 2 workers |
@@ -151,9 +151,10 @@ witnesses still hold, but their state counts predate it.
 | `StoreHorizon` removal (`horizon_retire`: 3 bases, revisions of 1 then 2 days, a removal, pool home) | no error; 15,682,993 distinct states, depth 22, about 6 min on 2 workers |
 | `StoreHorizon` removal across three revisions (`horizon_retire3`: 2 bases, 1, 3 then 1 days, own home) | no error; 1,865,098 distinct states, depth 20, about 32 s on 2 workers |
 | `StoreHorizon` mutants and witnesses | 14 of 14 caught, each in under 25 s, and 9 of 9 reached, each in under 3 s |
-| Mutants | 74 of 74 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 8 each `StoreStreamPark` and `StoreInPlace`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
-| Reachability witnesses | 69 of 69 reached with `Track = TRUE`, each in under 8 s: 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
-| §3.9 models (`models/`) | 37 of 37 laws pass, about 25 s |
+| `StoreSequence` (`sequence`) | no error; 6,748 distinct states, depth 16 |
+| Mutants | 80 of 80 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 8 each `StoreStreamPark` and `StoreInPlace`, 6 `StoreSequence`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
+| Reachability witnesses | 73 of 73 reached with `Track = TRUE`, each in under 8 s: 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
+| §3.9 models (`models/`) | 40 of 40 laws pass, about 30 s |
 | Whole default run | 2,020 s on 2026-11-30 (shared host; the two retention baselines are most of it). Hosted CI splits it into one cell per module |
 
 **The Tiered-idle hole (v2157).** A plain cut writes pack P1 with two frames. Overwrite the second row, then capture Snapshot S.
@@ -204,7 +205,7 @@ STORE-SPEC §12.11.16 says that an idle stop of an attached Place parks it (clos
 - **Witnesses** (`Track = TRUE`, each `No…` violated): a woken Place's commit is acked; a rival's H applies on the parked bytes; a wake is refused; a wake is admitted under a Held row, and settles, is unheld by (a) and acked; rule (b) clears an abandoned row of a parked Place; a parked Place reopens under a later incarnation by the no-hold claim; a deposed service admits a wake; a sealed cutoff ends a stalled frame `Ok`; a claim completes between a wake's lease and its head GET; a second claim clears a dead claimant's row on a parked Place; rule (f) runs; a woken holder dies with frames in its live tail.
 - **Outside the model.** One Place and one stream, so batches hold only its frames and the rival's stream is not modelled. The park and each settle are one action each, so a crash between a park's head writes, M6's sealed cursor, a refused cut and the `max_parked` bound are stated in §12.11.16 and not checked. Retirement and the Collecting election's pin rebuild are `StoreJanitor`'s and the text's. Two concurrent starts are one wake and one claimant. A claimant always moves `live` off the stream, so a second start on the same host, whose claim keeps `live` on the same incarnation while the woken start's slot is still served, is not checked: it is §12.11.5's claim against an open attached Place, which A4's janitor open (no slot served) does not cover, and L90-PK case (vi) is its executable check, with the rule that a tail is read at the epoch that wrote it. No head write happens at the parked pair, so the model does not tell a wake check on the head's bytes from one on its pair. A latch between a wake's lease and its admission ends the wake (witness `NoWakeLatched`). §12.11.16 "Checked and argued" lists what rests on the text. Only safety is checked.
 
-## The reclaim horizon (text only, not yet built)
+## The reclaim horizon
 
 `StoreHorizon.tla` models STORE-SPEC §12.6 "The reclaim horizon", §12.3 "Retiring a Place with a
 window" and §15.3 "A retired Place as a source". Run it alone:
@@ -283,7 +284,7 @@ only check once code exists:
   candidate never installs, superseded by a second candidate), not a crash action. The reverse
   order is `cas_before_receipt`.
 
-## The tail base (text only, not yet built)
+## The tail base
 
 §13.3 "The captured read roots" lets a Snapshot whose primary is Memory read a Tiered projector image as a tail base, and §13.5 "Tail bases are protected too" extends the Snapshot's lease to it. `StoreRetention` models it under `WithTail` (bound `retention_tail`: one key, three stamps, two packs, one crash; three packs did not finish in 25 minutes):
 - **Ops.**

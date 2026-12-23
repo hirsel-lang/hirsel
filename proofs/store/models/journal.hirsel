@@ -9,7 +9,9 @@
 //     seals when that write completes, and an acknowledgement covers the sealed commits only;
 //   * unknown frames: MUST=0 payload limit 64 KiB, MUST=1 refuses Unsupported;
 //   * packs are named in the manifest and must exist and decode, or the open is Corrupt;
-//   * a FENCE frame in the manifest refuses Unsupported on a reader whose level is lower.
+//   * a FENCE frame in the manifest refuses Unsupported on a reader whose level is lower;
+//   * a MANIFEST generation is published to its own slot and then to the other slot, each replaced
+//     by a synced rename; the valid slot with the highest generation is selected (§3.4 step 2).
 // The power cut keeps synced bytes and synced directory entries (W2's loss model): a directory
 // entry names an inode, so a rename that was not dir-synced reopens under its old name.
 //
@@ -24,6 +26,9 @@ pub type Mutant: key =
     | NoEnd // M3: the v1 rule: no END bound, a last-segment bad frame is torn
     | RemoveBeforeRename // M4: retired files removed (and dir synced) before the manifest rename
     | NoOpenSync // reopen cleans up without first syncing the renamed manifest
+    | SkipEqualSync // reopen skips that sync when both slots hold the same bytes
+    | NoMirror // reopen cleans up without completing the other slot
+    | OneSlot // a cut replaces only its generation's own slot
     | SplitAm2 // the fence arrives in a later, separately durable checkpoint
     | FenceOptional // the fence frame is MUST=0
     | NoLevelCheck // a level-1 reader accepts a level-2 fence
@@ -55,7 +60,14 @@ pub const K_MANIFEST: u16 = 48u16
 
 pub const K_FENCE: u16 = 112u16
 
-pub type Path: key = Seg(u64) | SegEnd(u64) | Pack(u64) | PackTmp(u64) | Manifest | ManifestTmp
+pub type Path: key =
+    Seg(u64)
+    | SegEnd(u64)
+    | Pack(u64)
+    | PackTmp(u64)
+    | ManifestA
+    | ManifestB
+    | ManifestTmp
 
 pub type Activation: key {
     current: String,
@@ -112,6 +124,10 @@ pub type Op: key =
     | AckAt(u64)
     | AckLatest
     | ManifestWrite(u64, Option[(u32, bool)])
+    | SlotRename
+    | SiblingCreate
+    | MirrorWrite
+    | MirrorRename
     | CpSegWrite
     | CpSegSync
     | CpEndWrite
@@ -124,6 +140,8 @@ pub type Op: key =
     | CpRemovals
     | CpAck
     | OpenRotate(u64)
+    | RetireManifest
+    | RetireRemovals
 
 pub type Step: key {
     name: String,
@@ -258,6 +276,18 @@ pub fn remove(mut fs: Fs, p: Path) {
     fs.names = take rest
 }
 
+// These new names reach the disk before any sync settles the directory.
+pub fn persist_names(mut fs: Fs, names: List[Path]) {
+    for p in names {
+        let Some(i) = lookup(fs.names, p) else {
+            fail(string.from("persisting a missing name"))
+        }
+        let mut rest = without(fs.durable, p)
+        list.push(mut rest, (clone(p), i))
+        fs.durable = take rest
+    }
+}
+
 // Power cut: the synced directory entries survive, less any removal that reached the disk, and
 // each surviving inode keeps its synced bytes.
 pub fn crash(mut fs: Fs, persisted_removals: List[Path]) {
@@ -355,6 +385,7 @@ fn u64s(mut p: Bytes, xs: List[u64]) {
 }
 
 pub type Man: key {
+    gen: u64,
     first_live: u64,
     prev_first: u64,
     packs: List[u64],
@@ -425,6 +456,7 @@ fn decode(kind: u16, b: Bytes) -> Result[Parsed, Recovery] {
         let _ = word32(b, 0)?
         return Ok(PNode)
     }
+    let gen = word64(b, 0)?
     let first_live = word64(b, 8)?
     let prev_first = word64(b, 16)?
     let snap = word32(b, 32)?
@@ -433,6 +465,7 @@ fn decode(kind: u16, b: Bytes) -> Result[Parsed, Recovery] {
     let mut retired: List[u64] = list.new()
     let _ = read_u64s(b, at, mut retired)?
     Ok(PManifest(Man(
+        gen: gen,
         first_live: first_live,
         prev_first: prev_first,
         packs: take packs,
@@ -560,17 +593,32 @@ fn durable_end(fs: Fs, n: u64, rule: Mutant) -> Result[Option[u64], Recovery] {
     }
 }
 
-// §3.4 v2.
-pub fn recover(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Recovery {
-    match recover_inner(fs, fence_support, rule) {
-        Ok(snap) => Opened(snap),
-        Error(r) => r,
+// Generation g's own slot, and the other one.
+pub fn slot_of(gen: u64) -> Path {
+    if gen % 2 == 0 {
+        ManifestA
+    } else {
+        ManifestB
     }
 }
 
-fn recover_inner(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Result[Snap, Recovery] {
-    let Some(m) = read(fs, Manifest) else {
-        return Error(NotFound)
+pub fn other_slot(p: Path) -> Path {
+    if p == ManifestA {
+        ManifestB
+    } else {
+        ManifestA
+    }
+}
+
+pub type Selected: key {
+    slot: Path,
+    man: Man,
+    level: Option[u32]
+}
+
+fn read_slot(fs: Fs, slot: Path, fence_support: Option[u32]) -> Result[Option[Selected], Recovery] {
+    let Some(m) = read(fs, slot) else {
+        return Ok(None)
     }
     let mut man: Option[Man] = None
     let mut level: Option[u32] = None
@@ -592,6 +640,49 @@ fn recover_inner(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Result[Sna
     let Some(man) = man else {
         return Error(Corrupt(string.from("no manifest frame")))
     }
+    Ok(Some(Selected(slot: clone(slot), man: man, level: level)))
+}
+
+// §3.4 step 2: the valid slot with the highest generation. A missing or corrupt slot falls back to
+// the other; an unsupported frame refuses the open.
+pub fn select(fs: Fs, fence_support: Option[u32]) -> Result[Selected, Recovery] {
+    let mut best: Option[Selected] = None
+    let mut bad: Option[Recovery] = None
+    for slot in [ManifestA, ManifestB] {
+        match read_slot(fs, slot, fence_support) {
+            Ok(Some(got)) => {
+                let newer = match best {
+                    Some(b) => got.man.gen > b.man.gen,
+                    None => true,
+                }
+                if newer {
+                    best = Some(clone(got))
+                }
+            },
+            Ok(None) => (),
+            Error(Corrupt(why)) => {
+                bad = Some(Corrupt(why))
+            },
+            Error(other) => return Error(other),
+        }
+    }
+    match (best, bad) {
+        (Some(got), _) => Ok(got),
+        (None, Some(why)) => Error(why),
+        (None, None) => Error(NotFound),
+    }
+}
+
+// §3.4 v2.
+pub fn recover(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Recovery {
+    match recover_inner(fs, fence_support, rule) {
+        Ok(snap) => Opened(snap),
+        Error(r) => r,
+    }
+}
+
+fn recover_inner(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Result[Snap, Recovery] {
+    let Selected(man: man, level: level, ..) = select(fs, fence_support)?
     for p in man.packs {
         let Some(raw) = read(fs, Pack(p)) else {
             return Error(Corrupt(string.from("pack p-\(p) named but missing")))
@@ -605,6 +696,9 @@ fn recover_inner(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Result[Sna
     let mut ver = fs.snaps[man.snap].ver
     let mut segs: List[u64] = list.new()
     let mut n = man.first_live
+    if read(fs, Seg(n)) == None {
+        return Error(Corrupt(string.from("first segment j-\(n) missing")))
+    }
     while read(fs, Seg(n)) != None {
         list.push(mut segs, n)
         n += 1
@@ -744,16 +838,35 @@ pub fn genesis_steps() -> List[Step] {
     )
     list.push(mut out, step("end sync", Sync(SegEnd(1))))
     list.push(mut out, step("dir sync", SyncDir))
-    extend(mut out, manifest_steps(1, None))
+    extend(mut out, slot_steps(1, None))
+    list.push(mut out, step("sibling create", SiblingCreate))
+    list.push(mut out, step("sibling sync", Sync(other_slot(slot_of(1)))))
+    list.push(mut out, step("sibling dir sync", SyncDir))
+    out
+}
+
+fn slot_steps(first_live: u64, fence: Option[(u32, bool)]) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("manifest tmp write", ManifestWrite(first_live, fence)))
+    list.push(mut out, step("manifest sync", Sync(ManifestTmp)))
+    list.push(mut out, step("manifest rename", SlotRename))
+    list.push(mut out, step("manifest dir sync", SyncDir))
+    out
+}
+
+// The second slot replacement: the published slot's bytes, onto the other slot.
+fn mirror_steps() -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("mirror tmp write", MirrorWrite))
+    list.push(mut out, step("mirror sync", Sync(ManifestTmp)))
+    list.push(mut out, step("mirror rename", MirrorRename))
+    list.push(mut out, step("mirror dir sync", SyncDir))
     out
 }
 
 pub fn manifest_steps(first_live: u64, fence: Option[(u32, bool)]) -> List[Step] {
-    let mut out: List[Step] = list.new()
-    list.push(mut out, step("manifest tmp write", ManifestWrite(first_live, fence)))
-    list.push(mut out, step("manifest sync", Sync(ManifestTmp)))
-    list.push(mut out, step("manifest rename", Rename(ManifestTmp, Manifest)))
-    list.push(mut out, step("manifest dir sync", SyncDir))
+    let mut out = slot_steps(first_live, fence)
+    extend(mut out, mirror_steps())
     out
 }
 
@@ -801,8 +914,11 @@ pub fn checkpoint_steps(
         list.push(mut out, step("retired removal", CpRemovals))
         list.push(mut out, step("removal dir sync", SyncDir))
     }
-    list.push(mut out, step("manifest rename", Rename(ManifestTmp, Manifest)))
+    list.push(mut out, step("manifest rename", SlotRename))
     list.push(mut out, step("manifest dir sync", SyncDir))
+    if mutant != OneSlot {
+        extend(mut out, mirror_steps())
+    }
     if mutant == RenameBeforePackDirSync {
         list.push(mut out, step("pack rename", PackRename))
         list.push(mut out, step("pack dir sync", SyncDir))
@@ -811,6 +927,40 @@ pub fn checkpoint_steps(
         list.push(mut out, step("retired removal", CpRemovals))
     }
     list.push(mut out, step("checkpoint ack", CpAck))
+    out
+}
+
+// An open that finds only idle segments keeps the last one (§3.4 step 8): settle the names, publish
+// a generation that starts there in both slots, then remove the earlier ones.
+pub fn retire_steps(mutant: Mutant) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("retire dir sync", SyncDir))
+    if mutant == RemoveBeforeRename {
+        list.push(mut out, step("idle removal", RetireRemovals))
+        list.push(mut out, step("idle removal dir sync", SyncDir))
+    }
+    list.push(mut out, step("retire tmp write", RetireManifest))
+    list.push(mut out, step("retire sync", Sync(ManifestTmp)))
+    list.push(mut out, step("retire rename", SlotRename))
+    list.push(mut out, step("retire manifest dir sync", SyncDir))
+    extend(mut out, mirror_steps())
+    if mutant != RemoveBeforeRename {
+        list.push(mut out, step("idle removal", RetireRemovals))
+        list.push(mut out, step("idle removal dir sync", SyncDir))
+    }
+    out
+}
+
+// One open's new segment and END after `valid` bytes of the last one.
+pub fn rotate_steps(seg: u64, valid: u64) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("rotate header write", OpenRotate(valid)))
+    let hdr = list.len(header(2u32, seg, valid))
+    list.push(mut out, step("rotate end write", Write(SegEnd(seg), end_file(seg, hdr))))
+    let mut rsync = step("rotate sync", Sync(Seg(seg)))
+    list.push(mut rsync.ops, Sync(SegEnd(seg)))
+    list.push(mut out, take rsync)
+    list.push(mut out, step("rotate dir sync", SyncDir))
     out
 }
 
@@ -900,6 +1050,20 @@ fn manifest(
     write(mut s.fs, ManifestTmp, out)
 }
 
+fn live_floor(fs: Fs) -> u64 {
+    match select(fs, None) {
+        Ok(got) => got.man.first_live,
+        Error(why) => fail(string.from("no manifest: \(describe(why))")),
+    }
+}
+
+pub fn copy_slot(mut fs: Fs, from: Path, to: Path) {
+    let Some(raw) = read(fs, from) else {
+        fail(string.from("copy of a missing slot"))
+    }
+    write(mut fs, to, raw)
+}
+
 pub fn exec(mut s: Store, op: Op) {
     match op {
         Nop => (),
@@ -945,6 +1109,22 @@ pub fn exec(mut s: Store, op: Op) {
             let cut = snap(s)
             let none: List[u64] = list.new()
             manifest(mut s, first_live, first_live, none, none, cut, fence)
+        },
+        SlotRename => {
+            let slot = slot_of(s.gen)
+            rename(mut s.fs, ManifestTmp, slot)
+        },
+        SiblingCreate => {
+            let slot = slot_of(s.gen)
+            copy_slot(mut s.fs, slot, other_slot(slot))
+        },
+        MirrorWrite => {
+            let slot = slot_of(s.gen)
+            copy_slot(mut s.fs, slot, ManifestTmp)
+        },
+        MirrorRename => {
+            let slot = other_slot(slot_of(s.gen))
+            rename(mut s.fs, ManifestTmp, slot)
         },
         CpSegWrite => {
             let old = s.seg
@@ -1056,8 +1236,22 @@ pub fn exec(mut s: Store, op: Op) {
             s.packs_live = clone(s.cp.packs)
         },
         OpenRotate(valid) => {
-            write(mut s.fs, Seg(2), header(2u32, 2, valid))
-            s.seg = 2
+            let next = s.seg + 1
+            write(mut s.fs, Seg(next), header(2u32, next, valid))
+            s.seg = next
+        },
+        RetireManifest => {
+            let floor = live_floor(s.fs)
+            let packs = clone(s.packs_live)
+            let cut = snap(s)
+            let last = s.seg
+            manifest(mut s, last, floor, packs, list.new(), cut, None)
+        },
+        RetireRemovals => {
+            for seg in 1u64 .. s.seg {
+                remove(mut s.fs, Seg(seg))
+                remove(mut s.fs, SegEnd(seg))
+            }
         },
     }
 }

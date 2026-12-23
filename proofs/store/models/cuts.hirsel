@@ -10,9 +10,10 @@ pub type Family: key =
     | FFork
     | FSchema
     | FOpen
+    | FRetire
 
 pub fn families() -> List[Family] {
-    [FGenesis, FCommit, FGroup, FCheckpoint, FCompaction, FPin, FFork, FSchema, FOpen]
+    [FGenesis, FCommit, FGroup, FCheckpoint, FCompaction, FPin, FFork, FSchema, FOpen, FRetire]
 }
 
 pub type Scenario: key {
@@ -132,13 +133,7 @@ pub fn scenario(family: Family, mutant: Mutant, compact_checkpoint: bool) -> Sce
             list.push(mut steps, step("pack read", Nop))
             list.push(mut steps, step("journal read", Nop))
             list.push(mut steps, step("apply", Nop))
-            list.push(mut steps, step("rotate header write", OpenRotate(valid)))
-            let hdr = list.len(header(2u32, 2, valid))
-            list.push(mut steps, step("rotate end write", Write(SegEnd(2), end_file(2, hdr))))
-            let mut rsync = step("rotate sync", Sync(Seg(2)))
-            list.push(mut rsync.ops, Sync(SegEnd(2)))
-            list.push(mut steps, take rsync)
-            list.push(mut steps, step("rotate dir sync", SyncDir))
+            extend(mut steps, rotate_steps(2, valid))
             list.push(mut steps, step("task start", Nop))
             // X is version 2: the torn version 2 is dropped.
             commit(mut s, "X", 5)
@@ -147,6 +142,23 @@ pub fn scenario(family: Family, mutant: Mutant, compact_checkpoint: bool) -> Sce
             list.push(mut steps, step("commit X write", Append(Seg(2), fr)))
             list.push(mut steps, step("commit X sync", Sync(Seg(2))))
             list.push(mut steps, step("commit X ack", AckLatest))
+        },
+        FRetire => {
+            // A checkpoint covers every commit, then three idle opens leave four segments.
+            run_checkpoint(mut s, NoChange, true, None)
+            for seg in 3u64 .. 6 {
+                let Some(last) = read(s.fs, Seg(seg - 1)) else {
+                    fail(string.from("no last segment"))
+                }
+                run_steps(mut s, rotate_steps(seg, list.len(last)))
+            }
+            steps = retire_steps(mutant)
+            let Some(last) = read(s.fs, Seg(5)) else {
+                fail(string.from("no last segment"))
+            }
+            extend(mut steps, rotate_steps(6, list.len(last)))
+            list.push(mut steps, step("commit after retirement", Commit(string.from("z"), 7)))
+            extend(mut steps, group_steps(mutant, true))
         },
     }
     Scenario(store: take s, steps: take steps)
@@ -163,6 +175,7 @@ pub fn family_name(f: Family) -> String {
         FFork => string.from("fork"),
         FSchema => string.from("schema"),
         FOpen => string.from("open"),
+        FRetire => string.from("retire"),
     }
 }
 
@@ -171,15 +184,16 @@ pub fn family_name(f: Family) -> String {
 // durable there is no store.
 fn check_cut(family: Family, mutant: Mutant, i: u64) -> Option[String] {
     let mut sc = scenario(family, mutant, false)
-    let count = list.len(sc.steps)
+    let mut published = false
     for j in 0u64 .. i + 1 {
         for op in sc.steps[j].ops {
             exec(mut sc.store, op)
         }
+        published = published || sc.steps[j].name == "manifest dir sync"
     }
     crash(mut sc.store.fs, list.new())
     let got = recover(sc.store.fs, Some(1u32), mutant)
-    if family == FGenesis && got == NotFound && (sc.store.gen == 0 || i + 1 < count) {
+    if family == FGenesis && got == NotFound && !published {
         return None
     }
     match got {
@@ -218,59 +232,82 @@ fn path_name(p: Path) -> String {
         SegEnd(n) => string.from("j-\(n).end"),
         Pack(n) => string.from("p-\(n)"),
         PackTmp(n) => string.from("p-\(n).tmp"),
-        Manifest => string.from("MANIFEST"),
+        ManifestA => string.from("MANIFEST.a"),
+        ManifestB => string.from("MANIFEST.b"),
         ManifestTmp => string.from("MANIFEST.tmp"),
     }
 }
 
-// A compacting checkpoint whose process crashes right after the MANIFEST rename. The reopen syncs
-// the directory, then removes the retired files, and power is cut with each subset of those
-// removals persisted. Every cut must reopen to the acknowledged state. The failures, with what they
-// recovered.
+// A compacting checkpoint whose process dies after any step of its MANIFEST publication. The reopen
+// settles the directory, completes the other slot and then removes the retired files (§3.4 step 2b).
+// Power is cut before the first removal and after each one, with each subset of the removals
+// persisted. Every cut must reopen to the acknowledged state, and must still do so when the slot it
+// selected is then damaged: whichever generation the other slot holds has all its files. The
+// failures, with what they recovered.
 pub fn reopen_failures(mutant: Mutant) -> List[(String, Recovery)] {
+    let mut out: List[(String, Recovery)] = list.new()
+    let mut equal = 0u64
+    for died in [
+        "manifest rename",
+        "manifest dir sync",
+        "mirror tmp write",
+        "mirror sync",
+        "mirror rename",
+        "mirror dir sync",
+    ] {
+        if reopen_after(died, mutant, mut out) {
+            equal += 1
+        }
+    }
+    // Both images of the slots were met: different, and equal with the second rename unsynced.
+    assert(mutant == OneSlot || equal == 2)
+    out
+}
+
+fn reopen_after(died: String, mutant: Mutant, mut out: List[(String, Recovery)]) -> bool {
     let mut sc = scenario(FCheckpoint, mutant, true)
     for st in sc.steps {
         for op in st.ops {
             exec(mut sc.store, op)
         }
-        if st.name == "manifest rename" {
+        if st.name == died {
             break
         }
     }
     // The process and its tasks are gone; the live file system stays as it was.
     let expected = clone(sc.store.history[sc.store.durable_index])
     let mut fs = clone(sc.store.fs)
-    let Some(m) = read(fs, Manifest) else {
-        fail(string.from("no manifest"))
+    let chosen = match select(fs, Some(1u32)) {
+        Ok(got) => got,
+        Error(why) => fail(string.from("no manifest: \(describe(why))")),
     }
-    let fr = match frames_of(m) {
-        Some(fr) => fr,
-        None => fail(string.from("the manifest does not parse")),
-    }
+    let man = clone(chosen.man)
     let mut cleanup: List[Path] = list.new()
-    for f in fr {
-        match f {
-            PManifest(man) => {
-                for p in man.retired {
-                    list.push(mut cleanup, Pack(p))
-                }
-                for seg in man.prev_first .. man.first_live {
-                    list.push(mut cleanup, Seg(seg))
-                    list.push(mut cleanup, SegEnd(seg))
-                }
-            },
-            _ => (),
-        }
+    for p in man.retired {
+        list.push(mut cleanup, Pack(p))
+    }
+    for seg in man.prev_first .. man.first_live {
+        list.push(mut cleanup, Seg(seg))
+        list.push(mut cleanup, SegEnd(seg))
     }
     // The cut must leave something to clean up, or this checks nothing.
     assert(list.len(cleanup) > 2)
     for p in cleanup {
         assert(read(fs, p) != None)
     }
-    if mutant != NoOpenSync {
+    let other = other_slot(chosen.slot)
+    let equal = read(fs, chosen.slot) == read(fs, other)
+    if mutant != NoOpenSync && !(equal && mutant == SkipEqualSync) {
         sync_dir(mut fs)
     }
-    let mut out: List[(String, Recovery)] = list.new()
+    if !equal && mutant != NoMirror {
+        copy_slot(mut fs, chosen.slot, ManifestTmp)
+        sync(mut fs, ManifestTmp)
+        rename(mut fs, ManifestTmp, other)
+        if mutant != NoOpenSync {
+            sync_dir(mut fs)
+        }
+    }
     for n in 0u64 .. list.len(cleanup) + 1 {
         for mask in 0u64 .. (1u64 << int.narrow(n)) {
             let mut cut = clone(fs)
@@ -285,23 +322,103 @@ pub fn reopen_failures(mutant: Mutant) -> List[(String, Recovery)] {
                 }
             }
             crash(mut cut, kept)
+            let at = string.from("\(died), cleanup@\(n), persisted removals [\(names) ]")
             let got = recover(cut, Some(1u32), mutant)
             if got != Opened(clone(expected)) {
-                list.push(
-                    mut out,
-                    (string.from("cleanup@\(n), persisted removals [\(names) ]"), got),
-                )
+                list.push(mut out, (clone(at), got))
+                continue
             }
+            let mut damaged = cut
+            let slot = match select(damaged, Some(1u32)) {
+                Ok(s) => s.slot,
+                Error(_) => continue,
+            }
+            let Some(raw) = read(damaged, slot) else {
+                fail(string.from("no selected slot"))
+            }
+            flip(mut damaged, slot, list.len(raw) - 2)
+            let fell = recover(damaged, Some(1u32), mutant)
+            if fell != Opened(clone(expected)) {
+                list.push(mut out, (string.from("\(at), then its slot damaged"), fell))
+            }
+        }
+    }
+    equal
+}
+
+// Two openers of an idle Store each create a segment and die before its directory sync. Power is cut
+// with every subset of the names no sync settled. The next writer acknowledges a commit in the segment
+// it creates and dies; recovery must return it (§3.4 steps 2b and 8). The failures, with what they
+// recovered.
+pub fn dead_opener_failures(mutant: Mutant) -> List[(String, Recovery)] {
+    let mut out: List[(String, Recovery)] = list.new()
+    let mut sc = scenario(FCheckpoint, mutant, true)
+    run_steps(mut sc.store, sc.steps)
+    let mut fs = clone(sc.store.fs)
+    let mut pending: List[Path] = list.new()
+    for _ in 0u64 .. 2 {
+        if mutant != NoOpenSync && mutant != SkipEqualSync {
+            sync_dir(mut fs)
+            list.clear(mut pending)
+        }
+        let seg = create_segment(mut fs)
+        list.push(mut pending, Seg(seg))
+        list.push(mut pending, SegEnd(seg))
+    }
+    for mask in 0u64 .. (1u64 << int.narrow(list.len(pending))) {
+        let mut cut = clone(fs)
+        let mut kept: List[Path] = list.new()
+        let mut names = string.new()
+        for i in 0u64 .. list.len(pending) {
+            if (mask & (1u64 << int.narrow(i))) != 0 {
+                list.push(mut kept, pending[i])
+                string.push(mut names, " ")
+                string.push(mut names, path_name(pending[i]))
+            }
+        }
+        persist_names(mut cut, kept)
+        crash(mut cut, [])
+        let at = string.from("names kept [\(names) ]")
+        let mut want = match recover(cut, Some(1u32), mutant) {
+            Opened(got) => clone(got),
+            other => {
+                list.push(mut out, (at, other))
+                continue
+            },
+        }
+        want.ver += 1
+        put(mut want.state.main, "late", 9)
+        let seg = create_segment(mut cut)
+        sync_dir(mut cut)
+        append(mut cut, Seg(seg), commit_frame(want.ver, "late", 9))
+        sync(mut cut, Seg(seg))
+        crash(mut cut, [])
+        let got = recover(cut, Some(1u32), mutant)
+        if got != Opened(take want) {
+            list.push(mut out, (at, got))
         }
     }
     out
 }
 
-fn frames_of(m: Bytes) -> Option[List[Parsed]] {
-    match parse(m, None, false, Some(1u32)) {
-        Ok((fr, _)) => Some(fr),
-        Error(_) => None,
+// The next segment and its END, both synced, after the last segment recovery reads.
+fn create_segment(mut fs: Fs) -> u64 {
+    let mut seg = match select(fs, Some(1u32)) {
+        Ok(got) => got.man.first_live,
+        Error(why) => fail(string.from("no manifest: \(describe(why))")),
     }
+    let mut valid = 0u64
+    while let Some(raw) = read(fs, Seg(seg)) {
+        valid = list.len(raw)
+        seg += 1
+    }
+    let head = header(2u32, seg, valid)
+    let size = list.len(head)
+    write(mut fs, Seg(seg), take head)
+    sync(mut fs, Seg(seg))
+    write(mut fs, SegEnd(seg), end_file(seg, size))
+    sync(mut fs, SegEnd(seg))
+    seg
 }
 
 // ---- damage: each case's verdict is the spec's (§3.4)
@@ -319,6 +436,13 @@ fn judge(name: String, got: Recovery, want: Expect, mut out: List[String]) {
     if !ok {
         list.push(mut out, string.from("\(name): got \(describe(got))"))
     }
+}
+
+fn flip_end(mut fs: Fs, slot: Path) {
+    let Some(raw) = read(fs, slot) else {
+        fail(string.from("no MANIFEST slot"))
+    }
+    flip(mut fs, slot, list.len(raw) - 2)
 }
 
 pub fn damage_failures(mutant: Mutant) -> List[String] {
@@ -441,14 +565,29 @@ pub fn damage_failures(mutant: Mutant) -> List[String] {
     flip(mut s.fs, Pack(1), list.len(p) - 2)
     crash(mut s.fs, list.new())
     judge("D11 flip in a pack", recover(s.fs, Some(1u32), mutant), IsCorrupt, mut out)
-    // D12: a flip in MANIFEST.
-    s = based(mutant, true)
-    let Some(m) = read(s.fs, Manifest) else {
-        fail(string.from("no MANIFEST"))
+    // D12: after a cut, a flip in either MANIFEST slot falls back to the other, at the same state.
+    for slot in [ManifestA, ManifestB] {
+        s = based(mutant, true)
+        run_checkpoint(mut s, NoChange, true, None)
+        commit(mut s, "y", 2)
+        run_group(mut s, true)
+        run_checkpoint(mut s, NoChange, true, None)
+        sync_dir(mut s.fs)
+        flip_end(mut s.fs, slot)
+        crash(mut s.fs, list.new())
+        judge(
+            "D12 flip in \(path_name(slot))",
+            recover(s.fs, Some(1u32), mutant),
+            AtVersion(2),
+            mut out,
+        )
     }
-    flip(mut s.fs, Manifest, list.len(m) - 2)
+    // D13: a flip in both slots.
+    s = based(mutant, true)
+    flip_end(mut s.fs, ManifestA)
+    flip_end(mut s.fs, ManifestB)
     crash(mut s.fs, list.new())
-    judge("D12 flip in MANIFEST", recover(s.fs, Some(1u32), mutant), IsCorrupt, mut out)
+    judge("D13 flip in both MANIFEST slots", recover(s.fs, Some(1u32), mutant), IsCorrupt, mut out)
     // L10: torn tail, reopen with rotation, a new commit X made durable, crash: X is present.
     s = based(mutant, true)
     commit(mut s, "torn", 2)
@@ -515,7 +654,10 @@ fn rename_cuts(name: String) -> List[bool] {
 }
 
 fn is_after(name: String) -> bool {
-    name == "manifest dir sync" || name == "retired removal" || name == "checkpoint ack"
+    name == "manifest dir sync"
+        || string.starts_with(name, "mirror ")
+        || name == "retired removal"
+        || name == "checkpoint ack"
 }
 
 pub fn activation_failures(mutant: Mutant) -> List[String] {

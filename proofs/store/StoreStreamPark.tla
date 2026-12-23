@@ -1,7 +1,7 @@
 --------------------------- MODULE StoreStreamPark ---------------------------
 (*
  * Bounded model of one attached Place on one host stream (STORE-SPEC §12.11.4
- * to §12.11.7 and §12.11.11) with the proposed idle park (§12.11.16).
+ * to §12.11.7 and §12.11.11) with the idle park (§12.11.16).
  *
  * One stream S on host A, one Place X that starts open and attached to S, and
  * MaxHold claimants on other hosts. A claimant stands for a rival host and for
@@ -24,7 +24,7 @@
  *
  * Rules picks the wake check:
  *   lease_head   the slot is leased, then one head GET must return the park
- *                record's bytes (the proposed rule; the register read is not
+ *                record's bytes (§12.11.16's rule; the register read is not
  *                a gate)
  *   head_lease   the head GET comes before the slot is leased
  *   reg          the slot is leased, then a register body with no row admits

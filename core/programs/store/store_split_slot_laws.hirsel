@@ -628,6 +628,70 @@ fn ss_guard(
     ] {
         ss_refuse(tasks, c, r, options, split, rows, entry, sites[k], op)?
     }
+    ss_unsettled_mirror(tasks, c, r, options, split, rows, entry, images[rename + 1])
+}
+
+// A recovery that died between the mirror's rename and its barrier leaves
+// equal slots, the second not yet durable. The next entry removes nothing
+// durably before that slot is: at every stop, a power cut that keeps any one
+// pending name change keeps G's files while the slot still holds G. A refused
+// O1 changes nothing.
+fn ss_unsettled_mirror(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    split: SsSplit,
+    rows: Table[u64, u64],
+    entry: SsEntry,
+    unsettled: std.sim.fs.Fs,
+) -> Result[(), String] waits {
+    let equal = SsSplit(
+        image: clone(unsettled),
+        files: ss_mounted_files(tasks, c, clone(unsettled))?,
+        primary: clone(split.primary),
+        sibling: clone(split.sibling),
+        winner: clone(split.winner),
+        gone: clone(split.gone),
+    )
+    let mut settled = false
+    let mut refused = false
+    for k in 0u64 .. 64 {
+        let Some(take stop) = ss_stop(tasks, c, r, options, clone(unsettled), entry, k)? else {
+            break
+        }
+        if !refused && ss_probe(tasks, c, r, options, equal, entry, stop.site)? == "sync_dir" {
+            ss_refuse(tasks, c, r, options, equal, rows, entry, stop.site, "sync_dir")?
+            refused = true
+        }
+        for kept in 0u64 .. 16 {
+            let mut image: std.sim.fs.Fs = clone(stop.image)
+            let mut cut = nc_cut(Some(kept), 16)
+            std.sim.fs.crash(mut image, mut cut)
+            let now = ss_mounted_files(tasks, c, take image)?
+            if ss_get(now, split.sibling) == Some(clone(split.winner)) {
+                settled = true
+                continue
+            }
+            for name in split.gone {
+                if ss_get(now, name) == None {
+                    return Error(ss_named(
+                        ss_at("the other slot still holds G after a cut, without", k),
+                        name,
+                    ))
+                }
+            }
+        }
+        if stop.finished {
+            break
+        }
+    }
+    if !refused {
+        return Error("split slot: the open of equal slots has no sync_dir")
+    }
+    if !settled {
+        return Error("split slot: no cut kept the unsettled mirror")
+    }
     Ok(())
 }
 
@@ -805,4 +869,87 @@ fn test_store_split_slot_recovery(tasks: Tasks, c: Clock) -> Result[(), String] 
         return Error("split slot: the cases did not cover both slot parities")
     }
     Ok(())
+}
+
+// Two openers in turn die at any barrier or rename, so each may leave names
+// that no sync_dir settled. Power is then cut with any one of the pending
+// name edits kept. The next writer's acknowledged row survives its own death:
+// no segment name a dead opener left can bound or hide the one it writes.
+fn ss_dead_openers(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    base: std.sim.fs.Fs,
+    what: String,
+) -> Result[(), String] waits {
+    for i in 0u64 .. 64 {
+        let Some(take first) = ss_stop(tasks, c, r, options, clone(base), SsServing, i)? else {
+            break
+        }
+        for j in 0u64 .. 64 {
+            let Some(
+                take second,
+            ) = ss_stop(tasks, c, r, options, clone(first.image), SsServing, j)? else {
+                break
+            }
+            for kept in 0u64 .. 8 {
+                let mut image: std.sim.fs.Fs = clone(second.image)
+                let mut cut = nc_cut(Some(kept), 8)
+                std.sim.fs.crash(mut image, mut cut)
+                let at = "\(what), openers dead at \(i) and \(j), name edit \(kept) kept"
+                ss_acknowledged_row(tasks, c, r, options, take image, at)?
+            }
+            if second.finished {
+                break
+            }
+        }
+        if first.finished {
+            break
+        }
+    }
+    Ok(())
+}
+
+fn ss_acknowledged_row(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+    what: String,
+) -> Result[(), String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(5), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> |_| "split slot: the store directory is gone after a cut"
+    let mut db = open_funded(tasks, dir, c, r, clone(options)) ?=> |e| ss_text(what, e)
+    let rows = ss_schema(mut db) ?=> |e| ss_text(what, e)
+    let mut edits: List[(u64, u64)] = list.new()
+    list.push(mut edits, (50, 777))
+    ss_put(mut db, rows, edits)?
+    trust_opt_out("crash-sim/fault", mut db)
+    drop(take db)
+    let again = open_funded(tasks, dir, c, r, clone(options)) ?=> |e| ss_text(what, e)
+    let rd = reader(again) ?=> |e| ss_text(what, e)
+    if get(rd, snapshot(again), rows, 50) ?=> |e| ss_text(what, e) != Some(777u64) {
+        return Error(ss_named(what, "lost an acknowledged row"))
+    }
+    close(take again) ?=> |e| ss_text(what, e)
+    let _ = sim_disk_unmount(take d, take server)
+    Ok(())
+}
+
+@test
+fn test_store_dead_openers_lose_no_acknowledged_row(
+    tasks: Tasks,
+    c: Clock,
+) -> Result[(), String] waits {
+    let r = provide.random(1)
+    let options = st_options(None)
+    let (cut, _) = ss_base(tasks, c, r, options, 1)?
+    ss_dead_openers(tasks, c, r, options, cut, "after a checkpoint")?
+    let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), CSIM_ROOM)
+    host.mkdir(d, "s") ?=> |_| "split slot: setup mkdir failed"
+    host.sync_dir(d) ?=> |_| "split slot: setup sync_dir failed"
+    let empty = sim_disk_unmount(take d, take server)
+    ss_dead_openers(tasks, c, r, options, empty, "a Store being created")
 }
