@@ -1,0 +1,501 @@
+// Whether a long-lived process keeps its memory. The process repeats a cycle and is sampled at
+// quiet points, when nothing a cycle opened is still in use.
+//
+// The last sample, at L, is read against those up to L/2 and up to L/4. A leak into storage that
+// doubles is flat between doublings, but not across both of those windows. Each window counts
+// at its lowest sample, because memory that was freed even once has not leaked.
+
+const BYTES_MAX: u64 = 1125899906842624u64
+
+const SAMPLES_MAX: u64 = 100000u64
+
+/// What a sample's `at` counts since the process started.
+pub type Unit: key = Cycles | Seconds
+
+/// Something the program is meant to keep, and the most it may hold.
+pub type Kept: key {
+    name: String,
+    cap_bytes: u64
+}
+
+/// What the program is meant to keep, stated before any result is read. By `warm` every kept
+/// thing is full. `jitter_bytes` is how far two quiet points may differ for a known reason. The
+/// run must be able to see a leak of `sees_bytes` in every `sees_per` units.
+pub type Bound: key {
+    unit: Unit,
+    warm: u64,
+    keeps: List[Kept],
+    jitter_bytes: u64,
+    sees_bytes: u64,
+    sees_per: u64
+}
+
+pub type Named: key {
+    name: String,
+    bytes: u64
+}
+
+pub type Reading: key = Known(u64) | Unavailable(String)
+
+/// A cache the program reports is part of its live bytes; one the runtime keeps is not.
+pub type Cache: key {
+    name: String,
+    program: bool,
+    bytes: u64
+}
+
+/// One memory point. `at` is the count the program gave it.
+pub type Sample: key {
+    at: u64,
+    live: Reading,
+    charged: Reading,
+    resident: Reading,
+    churn: Reading,
+    caches: List[Cache]
+}
+
+/// `bytes` gained over `span` units. `caches` are the named caches that gained.
+pub type Leak: key {
+    measure: String,
+    bytes: u64,
+    span: u64,
+    caches: List[Named]
+}
+
+/// `slack_bytes` is what resident memory gained and `churn_bytes` what the program allocated
+/// over `span` units, while live bytes stayed level. `unchecked` names each figure the samples
+/// lack.
+pub type Level: key {
+    slack_bytes: u64,
+    churn_bytes: u64,
+    span: u64,
+    unchecked: List[String]
+}
+
+pub type Verdict: key = Bounded(Level) | Growing(Leak) | Inconclusive(String)
+
+type Measure: key = Live | Charged | Resident | Churn
+
+// ---- record -------------------------------------------------------------------------------
+
+fn unavailable(j: std.json.Json, k: String) -> Result[String, String] {
+    if let Some(reasons) = std.json.field(j, "unavailable") {
+        if let Ok(Some(why)) = std.json.opt_text_field(reasons, k) {
+            return Ok(string.from(why))
+        }
+    }
+    Error("\(k) is absent without a reason")
+}
+
+fn reading(j: std.json.Json, k: String) -> Result[Reading, String] {
+    match std.json.opt_u64_field(j, k) {
+        Ok(Some(n)) => if n <= BYTES_MAX {
+            Ok(Known(n))
+        } else {
+            Error("\(k) is out of range")
+        },
+        Ok(None) => Ok(Unavailable(unavailable(j, k)?)),
+        Error(_) => Error("\(k) is not a whole number"),
+    }
+}
+
+fn caches_of(j: std.json.Json) -> Result[List[Cache], String] {
+    let mut out: List[Cache] = list.new()
+    let Some(xs) = std.json.field(j, "caches") else {
+        unavailable(j, "caches")?
+        return Ok(out)
+    }
+    let Some(n) = std.json.array_len(xs) else {
+        return Error(string.from("caches is not a list"))
+    }
+    for i in 0u64 .. n {
+        let Some(x) = std.json.array_get(xs, i) else {
+            break
+        }
+        let name = match std.json.opt_text_field(x, "name") {
+            Ok(Some(s)) => string.from(s),
+            _ => return Error("cache \(i) has no name"),
+        }
+        let program = match std.json.opt_text_field(x, "owner") {
+            Ok(Some("program")) => true,
+            Ok(Some("runtime")) => false,
+            _ => return Error("cache \(name) has no owner"),
+        }
+        let size = match std.json.opt_u64_field(x, "bytes") {
+            Ok(Some(b)) => b,
+            _ => return Error("cache \(name) has no bytes"),
+        }
+        if size > BYTES_MAX || held(out, name) != None {
+            return Error("cache \(name) is out of range or listed twice")
+        }
+        list.push(mut out, Cache(name: name, program: program, bytes: size))
+    }
+    Ok(out)
+}
+
+/// None is the line a normal exit writes.
+fn sample_of(line: String) -> Result[Option[Sample], String] {
+    region g {
+        let Ok(j) = std.json.parse(g, line) else {
+            return Error(string.from("not JSON"))
+        }
+        match std.json.opt_text_field(j, "kind") {
+            Ok(Some("memory_point")) => {},
+            _ => return Error(string.from("not a memory point")),
+        }
+        if let Ok(Some("exit")) = std.json.opt_text_field(j, "point") {
+            return Ok(None)
+        }
+        let at = match std.json.opt_u64_field(j, "count") {
+            Ok(Some(n)) => n,
+            _ => return Error(string.from("count is missing or not a whole number")),
+        }
+        if at > BYTES_MAX {
+            return Error(string.from("count is out of range"))
+        }
+        Ok(Some(Sample(
+            at: at,
+            live: reading(j, "live_bytes")?,
+            charged: reading(j, "charged_bytes")?,
+            resident: reading(j, "resident_bytes")?,
+            churn: reading(j, "allocated_bytes")?,
+            caches: caches_of(j)?,
+        )))
+    }
+}
+
+/// One JSON object per line, in the order the process wrote them, closed by its exit.
+fn samples_of(raw: String) -> Result[List[Sample], String] {
+    let mut out: List[Sample] = list.new()
+    let mut at = 0u64
+    let mut last: Option[u64] = None
+    let mut exited = false
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if string.is_empty(line) {
+            continue
+        }
+        let n = list.len(out) + 1u64
+        if exited {
+            return Error("a line follows the exit")
+        }
+        if n > SAMPLES_MAX {
+            return Error("more than \(SAMPLES_MAX) samples")
+        }
+        match sample_of(line) ?=> |e| "sample \(n): \(e)" {
+            Some(s) => {
+                if let Some(before) = last {
+                    if s.at <= before {
+                        return Error("sample \(n) at \(s.at) follows one at \(before)")
+                    }
+                }
+                last = Some(s.at)
+                list.push(mut out, take s)
+            },
+            None => {
+                exited = true
+            },
+        }
+    }
+    if !exited {
+        return Error(string.from("the run was cut short"))
+    }
+    Ok(out)
+}
+
+// ---- verdict ------------------------------------------------------------------------------
+
+fn held(xs: List[Cache], name: String) -> Option[u64] {
+    for x in xs {
+        if x.name == name {
+            return Some(x.bytes)
+        }
+    }
+    None
+}
+
+fn unit_name(u: Unit) -> String {
+    match u {
+        Cycles => "cycles",
+        Seconds => "seconds",
+    }
+}
+
+fn measure_name(m: Measure) -> String {
+    match m {
+        Live => "live",
+        Charged => "charged",
+        Resident => "resident",
+        Churn => "allocated",
+    }
+}
+
+fn read(s: Sample, m: Measure) -> Reading {
+    match m {
+        Live => clone(s.live),
+        Charged => clone(s.charged),
+        Resident => clone(s.resident),
+        Churn => clone(s.churn),
+    }
+}
+
+/// A window's lowest value and the sample it came from.
+type Low: key {
+    bytes: u64,
+    sample: u64
+}
+
+type Lows: key {
+    a: Low,
+    b: Low,
+    c: Low
+}
+
+/// 0, 1 or 2 for the windows up to a quarter, up to a half and up to the end; None in warm-up.
+fn window(at: u64, warm: u64, end: u64) -> Option[u64] {
+    if at < warm {
+        None
+    } else if at <= end / 4u64 {
+        Some(0u64)
+    } else if at <= end / 2u64 {
+        Some(1u64)
+    } else {
+        Some(2u64)
+    }
+}
+
+fn lows(samples: List[Sample], values: List[u64], warm: u64) -> Option[Lows] {
+    let end = samples[list.len(samples) - 1u64].at
+    let mut found: List[Option[Low]] = [None, None, None]
+    for i in 0u64 .. list.len(samples) {
+        if let Some(w) = window(samples[i].at, warm, end) {
+            let lower = match found[w] {
+                Some(l) => values[i] < l.bytes,
+                None => true,
+            }
+            if lower {
+                found[w] = Some(Low(bytes: values[i], sample: i))
+            }
+        }
+    }
+    match (clone(found[0]), clone(found[1]), clone(found[2])) {
+        (Some(a), Some(b), Some(c)) => Some(Lows(a: a, b: b, c: c)),
+        _ => None,
+    }
+}
+
+fn real(n: u64) -> f64 {
+    float.from_int(n)
+}
+
+fn over(a: u64, b: u64) -> u64 {
+    if a > b {
+        a - b
+    } else {
+        0u64
+    }
+}
+
+fn leak(samples: List[Sample], measure: String, a: u64, c: u64, gained: u64) -> Leak {
+    let mut caches: List[Named] = list.new()
+    for y in samples[c].caches {
+        let gain = over(y.bytes, option.unwrap_or(held(samples[a].caches, y.name), 0u64))
+        if gain > 0u64 {
+            list.push(mut caches, Named(name: clone(y.name), bytes: gain))
+        }
+    }
+    Leak(
+        measure: clone(measure),
+        bytes: gained,
+        span: samples[c].at - samples[a].at,
+        caches: caches,
+    )
+}
+
+/// What one figure does once `spared` bytes of growth are allowed for kept things the samples
+/// do not name. None is level.
+fn trend(
+    b: Bound,
+    samples: List[Sample],
+    values: List[u64],
+    name: String,
+    spared: u64,
+) -> Option[Verdict] {
+    let Some(l) = lows(samples, values, b.warm) else {
+        return Some(Inconclusive(string.from("a window has no sample")))
+    }
+    let unit = unit_name(b.unit)
+    let first = over(l.b.bytes, l.a.bytes)
+    let second = over(l.c.bytes, l.b.bytes)
+    let total = over(l.c.bytes, l.a.bytes)
+    let first_span = samples[l.b.sample].at - samples[l.a.sample].at
+    let second_span = samples[l.c.sample].at - samples[l.b.sample].at
+    if second <= b.jitter_bytes {
+        if total > b.jitter_bytes + spared {
+            return Some(Inconclusive(
+                "\(name) bytes rose by \(total) after warm-up and then stopped: warm-up is too short, or they grow in steps",
+            ))
+        }
+        if real(b.jitter_bytes + 1u64) * real(b.sees_per) > real(b.sees_bytes) * real(second_span) {
+            return Some(Inconclusive(
+                "\(second_span) \(unit) cannot show a leak of \(b.sees_bytes) bytes in \(b.sees_per) past a jitter of \(b.jitter_bytes) bytes",
+            ))
+        }
+        return None
+    }
+    if total <= spared + b.jitter_bytes {
+        return Some(Inconclusive(
+            "\(name) bytes rose by \(total), within the \(spared) bytes that kept things the samples do not name may hold",
+        ))
+    }
+    let early = real(first) * real(second_span)
+    let late = real(second) * real(first_span)
+    if first <= b.jitter_bytes && late > 2.0 * early {
+        return Some(Inconclusive("\(name) bytes rose by \(second), but only in the last window"))
+    }
+    if 2.0 * late < early {
+        return Some(Inconclusive(
+            "\(name) bytes rose by \(first) in \(first_span) \(unit), then by \(second) in \(second_span): still slowing down",
+        ))
+    }
+    Some(Growing(leak(samples, name, l.a.sample, l.c.sample, total)))
+}
+
+type Series: key = Values(List[u64]) | Lacking(String)
+
+/// One figure at every sample, less the program's caches that `named` lists.
+fn series(samples: List[Sample], m: Measure, named: List[String]) -> Series {
+    let mut out: List[u64] = list.new()
+    for s in samples {
+        match read(s, m) {
+            Known(n) => {
+                let mut kept = 0u64
+                for c in s.caches {
+                    if c.program && list.contains(named, c.name) {
+                        kept += c.bytes
+                    }
+                }
+                if kept > n {
+                    return Lacking(
+                        "the caches hold more than the \(n) \(measure_name(m)) bytes at \(s.at)",
+                    )
+                }
+                list.push(mut out, n - kept)
+            },
+            Unavailable(why) => return Lacking(why),
+        }
+    }
+    Values(out)
+}
+
+/// The verdict on samples of one process in the order they were taken.
+fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
+    let unit = unit_name(b.unit)
+    if list.is_empty(samples) {
+        return Inconclusive(string.from("no samples"))
+    }
+    if b.sees_bytes == 0u64 || b.sees_per == 0u64 {
+        return Inconclusive(string.from("the bound does not say what leak the run must see"))
+    }
+    let end = samples[list.len(samples) - 1u64].at
+    let mut found = [false, false, false]
+    for s in samples {
+        if let Some(w) = window(s.at, b.warm, end) {
+            found[w] = true
+        }
+    }
+    if !found[0] || !found[1] || !found[2] {
+        return Inconclusive(
+            "a run of \(end) \(unit) with \(b.warm) to warm up needs samples up to a quarter, up to a half and at its end",
+        )
+    }
+
+    let mut named: List[String] = list.new()
+    let mut spared = 0u64
+    let mut filling: Option[Verdict] = None
+    for k in b.keeps {
+        let mut sizes: List[u64] = list.new()
+        for i in 0u64 .. list.len(samples) {
+            if let Some(n) = held(samples[i].caches, k.name) {
+                if n > k.cap_bytes {
+                    return Growing(Leak(
+                        measure: "\(k.name) past its cap of \(k.cap_bytes)",
+                        bytes: n,
+                        span: order.max(samples[i].at, 1u64),
+                        caches: [Named(name: clone(k.name), bytes: n)],
+                    ))
+                }
+                list.push(mut sizes, n)
+            }
+        }
+        if list.len(sizes) < list.len(samples) {
+            spared += k.cap_bytes
+            continue
+        }
+        list.push(mut named, clone(k.name))
+        if let Some(l) = lows(samples, sizes, b.warm) {
+            if over(l.c.bytes, l.b.bytes) > b.jitter_bytes && l.c.bytes < k.cap_bytes {
+                filling = Some(Inconclusive(
+                    "\(k.name) is still filling: \(l.c.bytes) of \(k.cap_bytes) bytes",
+                ))
+            }
+        }
+    }
+
+    let mut unchecked: List[String] = list.new()
+    let mut doubt: Option[Verdict] = clone(filling)
+    for m in [Live, Charged] {
+        // A cache's overhead is charged but may not be in its own figure.
+        if m == Charged && filling != None {
+            break
+        }
+        match series(samples, m, named) {
+            Lacking(why) => if m == Live {
+                return Inconclusive(
+                    "no live bytes (\(why)), and resident memory alone cannot tell a leak from slack",
+                )
+            } else {
+                list.push(mut unchecked, "\(measure_name(m)): \(why)")
+            },
+            Values(vs) => match trend(b, samples, vs, measure_name(m), spared) {
+                Some(Growing(l)) => return Growing(l),
+                Some(v) => if doubt == None {
+                    doubt = Some(v)
+                },
+                None => {},
+            },
+        }
+    }
+    if let Some(v) = take doubt {
+        return v
+    }
+    let mut level = Level(slack_bytes: 0u64, churn_bytes: 0u64, span: 0u64, unchecked: unchecked)
+    match series(samples, Resident, []) {
+        Lacking(why) => list.push(mut level.unchecked, "resident: \(why)"),
+        Values(vs) => if let Some(l) = lows(samples, vs, b.warm) {
+            level.slack_bytes = over(l.c.bytes, l.a.bytes)
+            level.span = samples[l.c.sample].at - samples[l.a.sample].at
+        },
+    }
+    match series(samples, Churn, []) {
+        Lacking(why) => list.push(mut level.unchecked, "churn: \(why)"),
+        Values(vs) => if let Some(l) = lows(samples, vs, b.warm) {
+            level.churn_bytes = over(l.c.bytes, l.a.bytes)
+            level.span = samples[l.c.sample].at - samples[l.a.sample].at
+        },
+    }
+    Bounded(level)
+}
+
+/// The verdict on a record of samples. A record that cannot be read is inconclusive.
+pub fn judge(b: Bound, raw: String) -> Verdict {
+    match samples_of(raw) {
+        Ok(samples) => judge_samples(b, samples),
+        Error(e) => Inconclusive("the record is unusable: \(e)"),
+    }
+}
+
+/// Bytes gained per unit.
+pub fn rate(l: Leak) -> f64 {
+    real(l.bytes) / real(order.max(l.span, 1u64))
+}
