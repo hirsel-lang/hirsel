@@ -1026,3 +1026,345 @@ fn skew_cannot_jump_past_horizon() -> Result[(), std.cursor.Error] {
     assert(sim.step(mut w) == HorizonExceeded(20, None) && sim.now(w) == 20)
     Ok(())
 }
+
+fn schedule_order(mut w: sim.World, witness: bool) -> sim.Observation {
+    let owner = sim.register(mut w)
+    sim.enqueue(mut w, HelperCancel(owner), 2)
+    sim.enqueue(mut w, SharedRefund(1, owner), 3)
+    let mut order: Bytes = []
+    for _ in 0u64 .. 3 {
+        match sim.step(mut w) {
+            Dispatch(u) => {
+                assert(u == owner)
+                assert(sim.cross(
+                    mut w,
+                    u,
+                    sim.Point(kind: StepSlice, object: None, phase: After),
+                    Done,
+                ))
+                list.push(mut order, 1)
+            },
+            Arrival(_, tag) => list.push(mut order, int.narrow(tag)),
+            _ => fail("missing scheduler action"),
+        }
+    }
+    assert(sim.step(mut w) == Complete)
+    let cause = if witness && order == [2, 3, 1] {
+        Some("late owner")
+    } else {
+        None
+    }
+    sim.Observation(output: take order, cause: take cause)
+}
+
+fn orders(delays: u64, trials: u64, witness: bool) -> sim.Campaign waits {
+    sim.explore(
+        8,
+        sim.profile(8, Some(Uniform), Some(SkewOff)),
+        1,
+        delays,
+        trials,
+        scoped fn(mut w: sim.World) -> sim.Observation waits {
+            schedule_order(mut w, witness)
+        },
+    )
+}
+
+@test
+fn systematic_six_orders() -> Result[(), ()] waits {
+    let all = orders(2, 6, false)
+    assert(all.verdict == Closed && all.schedules == 6 && all.pending == 0)
+    assert(
+        all.observations
+            == [
+                (0, [1, 2, 3]),
+                (1, [2, 1, 3]),
+                (1, [3, 1, 2]),
+                (1, [1, 3, 2]),
+                (2, [2, 3, 1]),
+                (2, [3, 2, 1]),
+            ],
+    )
+    Ok(())
+}
+
+@test
+fn systematic_bounds_and_witness() -> Result[(), ()] waits {
+    let zero = orders(0, 1, true)
+    assert(zero.verdict == Bound && zero.observations == [(0, [1, 2, 3])] && zero.pending == 3)
+    let one = orders(1, 4, true)
+    assert(one.verdict == Bound && one.schedules == 4 && one.pending == 2)
+    let short = orders(2, 4, true)
+    assert(short.verdict == Cutoff && short.schedules == 4 && short.pending == 2)
+    let found = orders(2, 6, true)
+    assert(found.schedules == 5 && found.observations[4] == (2, [2, 3, 1]))
+    assert(
+        found.verdict
+            == Failure("late owner", "hsim1:0000000000000001:0000000000000008:off:aeaqeaabaeaqa"),
+    )
+    Ok(())
+}
+
+@test
+fn systematic_overdue_is_free_and_fifo() -> Result[(), ()] waits {
+    let config = sim.profile(8, Some(Uniform), Some(SkewOff))
+    assert(config.deferral == 6)
+    let found = sim.explore(
+        8,
+        config,
+        1,
+        0,
+        1,
+        scoped fn(mut w: sim.World) -> sim.Observation waits {
+            let owner = sim.register(mut w)
+            let lane: sim.Lane = HelperCancel(owner)
+            sim.enqueue(mut w, lane, 7)
+            sim.enqueue(mut w, lane, 9)
+            let point = sim.Point(kind: StepSlice, object: None, phase: After)
+            for _ in 0u64 .. 6 {
+                assert(sim.step(mut w) == Dispatch(owner))
+                assert(sim.cross(mut w, owner, point, Ready))
+            }
+            assert(sim.step(mut w) == Arrival(lane, 7))
+            assert(sim.step(mut w) == Arrival(lane, 9))
+            assert(sim.step(mut w) == Dispatch(owner))
+            assert(sim.cross(mut w, owner, point, Done) && sim.step(mut w) == Complete)
+            sim.Observation(output: [7, 9], cause: Some("guard"))
+        },
+    )
+    let Failure("guard", token) = view found.verdict else {
+        fail("missing overdue replay")
+    }
+    let script = result.unwrap(sim.parse(token))
+    assert(map.len(script.script.choices) == 2 && found.observations == [(0, [7, 9])])
+    assert(option.copied(map.get(script.script.choices, 6)) == Some(1))
+    assert(option.copied(map.get(script.script.choices, 7)) == Some(1))
+    Ok(())
+}
+
+@test
+fn systematic_prefix_checks_identities() -> Result[(), ()] {
+    let mut s: search.Search[u64] = search.new(1, 2)
+    let first = result.unwrap(search.next(mut s))
+    assert(search.record(mut s, first, [search.Turn(legal: [8, 9], preferred: 0, selected: 0)]))
+    let next = result.unwrap(search.next(mut s))
+    assert(!search.record(mut s, next, [search.Turn(legal: [8, 10], preferred: 0, selected: 1)]))
+    assert(!search.record(mut s, next, []))
+    Ok(())
+}
+
+fn helper_race(mut w: sim.World) -> sim.Observation waits {
+    let mut tasks: kernel.scheduler.Run[u64] = kernel.scheduler.new(1, 100, 1000)
+    assert(kernel.scheduler.dispatch(mut tasks) == Some(0))
+    let child = result.unwrap(kernel.scheduler.spawn(mut tasks, 60))
+    let mut ledger = kernel.funding.new(2, 80)
+    let root = kernel.funding.root(ledger)
+    let payer = result.unwrap(kernel.funding.enter(mut ledger, root, child, 48))
+    result.unwrap(kernel.funding.charge(mut ledger, payer, 32))
+    let owner = sim.register(mut w)
+    sim.enqueue(mut w, HelperCancel(child), 1)
+    sim.enqueue(mut w, HelperEnd(child, owner), 2)
+    sim.enqueue(mut w, SharedRefund(child, owner), 32)
+    let point = sim.Point(kind: StepSlice, object: None, phase: After)
+    let mut turns = 0u64
+    let mut cancel = false
+    let mut ended = false
+    let mut refunded = false
+    let mut interrupted = false
+    let mut seen: Bytes = []
+    loop {
+        match sim.step(mut w) {
+            Dispatch(u) if sim.now(w) == 0 => {
+                if u == owner {
+                    turns += 1
+                }
+                if turns == 7 && u == owner {
+                    assert(cancel && ended && refunded)
+                    let _ = sim.register(mut w)
+                }
+                assert(sim.cross(
+                    mut w,
+                    u,
+                    point,
+                    if turns < 7 {
+                        Ready
+                    } else {
+                        Sleep(10)
+                    },
+                ))
+            },
+            Arrival(HelperCancel(id), 1) => {
+                assert(!cancel && id == child && turns <= 6)
+                kernel.scheduler.cancel(mut tasks, child)
+                cancel = true
+                list.push(mut seen, 1)
+            },
+            Arrival(HelperEnd(id, to), 2) => {
+                assert(!ended && id == child && to == owner && turns <= 6)
+                kernel.scheduler.yield_now(mut tasks)
+                assert(kernel.scheduler.dispatch(mut tasks) == Some(child))
+                interrupted = kernel.scheduler.check_cancel(tasks)
+                assert(interrupted == cancel)
+                kernel.scheduler.finish(
+                    mut tasks,
+                    if interrupted {
+                        CancelledTask
+                    } else {
+                        Returned(42)
+                    },
+                )
+                assert(kernel.scheduler.dispatch(mut tasks) == Some(0))
+                assert(kernel.funding.leave(mut ledger, payer, child) == root)
+                ended = true
+                list.push(mut seen, 2)
+            },
+            Arrival(SharedRefund(id, to), amount) => {
+                assert(id == child && to == owner && amount == 32 && !refunded && turns <= 6)
+                kernel.funding.refund(mut ledger, payer, child, amount)
+                refunded = true
+                list.push(mut seen, 3)
+            },
+            Due(10, events) => {
+                assert(
+                    list.len(events) == 2 && events[0].domain == Timer && events[1].domain == Timer,
+                )
+                assert(events[0].object != events[1].object)
+                list.push(mut seen, int.narrow(events[0].object))
+            },
+            Dispatch(u) => {
+                assert(sim.now(w) == 10 && sim.cross(mut w, u, point, Done))
+                list.push(mut seen, int.narrow(u))
+            },
+            Complete => break,
+            _ => fail("unexpected helper action"),
+        }
+        kernel.funding.drain(mut ledger, root, owner)
+        assert(
+            kernel.scheduler.room(tasks)
+                == (
+                    if ended {
+                        100
+                    } else {
+                        40
+                    }
+                ),
+        )
+        let room = if !ended {
+            32u64
+        } else if refunded {
+            80
+        } else {
+            48
+        }
+        assert(kernel.funding.room(ledger, root) == room)
+    }
+    assert(cancel && ended && refunded && list.len(seen) == 6)
+    match kernel.scheduler.try_join(mut tasks, child) {
+        Joined(CancelledTask) => assert(interrupted),
+        Joined(Returned(42)) => assert(!interrupted),
+        _ => fail("lost helper completion"),
+    }
+    kernel.scheduler.finish(mut tasks, Returned(1))
+    let Returned(1) = kernel.scheduler.outcome(take tasks) else {
+        fail("lost parent")
+    }
+    sim.Observation(output: take seen, cause: None)
+}
+
+@test
+fn systematic_helper_cleanup() -> Result[(), ()] waits {
+    let all = sim.explore(8, sim.profile(8, Some(Uniform), Some(SkewOff)), 1, 5, 2016, helper_race)
+    assert(all.verdict == Closed && all.schedules == 2016 && all.pending == 0)
+    let mut costs: List[u64] = [0, 0, 0, 0, 0, 0]
+    for (cost, _) in all.observations {
+        costs[cost] += 1
+    }
+    assert(costs == [1, 23, 189, 649, 818, 336])
+    let mut late = false
+    let mut reversed = false
+    for (_, order) in all.observations {
+        late = late || order == [2, 1, 3, 0, 1, 0]
+        reversed = reversed || order == [1, 2, 3, 1, 1, 0]
+    }
+    assert(late && reversed)
+    Ok(())
+}
+
+@test
+fn systematic_unfinished_world_is_incomplete() -> Result[(), ()] waits {
+    for cut in [false, true] {
+        let run = sim.explore(
+            8,
+            sim.profile(8, Some(Uniform), Some(SkewOff)),
+            1,
+            2,
+            10,
+            scoped fn(mut w: sim.World) -> sim.Observation waits {
+                sim.set_horizon(mut w, 5)
+                let owner = sim.register(mut w)
+                if cut {
+                    assert(sim.step(mut w) == Dispatch(owner))
+                    assert(sim.cross(
+                        mut w,
+                        owner,
+                        sim.Point(kind: StepSlice, object: None, phase: After),
+                        Sleep(9),
+                    ))
+                    assert(sim.step(mut w) == HorizonExceeded(5, Some(9)))
+                }
+                sim.Observation(output: [], cause: None)
+            },
+        )
+        assert(run.verdict == Cutoff && run.schedules == 1 && list.is_empty(run.observations))
+    }
+    Ok(())
+}
+
+@test
+fn systematic_rejects_state_leaking_between_worlds() -> Result[(), ()] waits {
+    for field in 0u64 .. 4 {
+        let visited = cell.new(false)
+        let found = sim.explore(
+            8,
+            sim.profile(8, Some(Uniform), Some(SkewOff)),
+            1,
+            1,
+            4,
+            scoped fn(mut w: sim.World) -> sim.Observation waits {
+                let again = cell.replace(visited, true)
+                let tag = if field == 0 && again {
+                    2u64
+                } else {
+                    1u64
+                }
+                sim.enqueue(mut w, HelperCancel(0), tag)
+                assert(sim.step(mut w) == Arrival(HelperCancel(0), tag))
+                assert(sim.step(mut w) == Complete)
+                sim.record_provider(
+                    mut w,
+                    0,
+                    b"read",
+                    if field == 1 && again {
+                        b"b"
+                    } else {
+                        b"a"
+                    },
+                )
+                sim.Observation(
+                    output: if field == 2 && again {
+                        b"late"
+                    } else {
+                        b"early"
+                    },
+                    cause: if field == 3 && again {
+                        Some("other")
+                    } else {
+                        Some("failed")
+                    },
+                )
+            },
+        )
+        assert(found.verdict == Drift && found.schedules == 1)
+    }
+    Ok(())
+}

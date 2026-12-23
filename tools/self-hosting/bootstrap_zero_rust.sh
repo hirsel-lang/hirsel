@@ -14,6 +14,9 @@ if [[ ${1:-} == --reader ]]; then
     cd "$root"
     "$seed" lock compiler --frozen --package-store core/vendor
     cp -R compiler core runtime tools docs config proofs "$scratch/"
+    # The seed reads the CLI manifest before it knows the simulator source inventory.
+    cp runtime/hirsel-rt-sim/search.hirsel "$scratch/compiler/hirsel-cli-args/search.hirsel"
+    sed -i '/("test_controls.hirsel", "test_controls"),/a\        ("search.hirsel", "search"),' "$scratch/compiler/hirsel-cli-args/hirsel.hdata"
     if [[ ${4:-} == --project ]]; then
         mkdir "$scratch/compiler/hirsel-git" "$scratch/project"
         cp compiler/hirsel-read-source/{archive,content}.hirsel tools/self-hosting/seed_store.hirsel "$scratch/project/"

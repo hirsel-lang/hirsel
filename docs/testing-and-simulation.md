@@ -67,6 +67,7 @@ Running `hirsel test --all --sim` links the test-only `sim-world` runtime (produ
 
 ```sh
 hirsel test --all --sim --seeds 64
+hirsel test --all --sim --explore --seed 8 --max-delays 2
 hirsel test --all --sim --seed 42 --sim-strategy pct3 --sim-skew bounded
 hirsel test --all --sim --sim-replay hsim1:<build_digest_short>:<root_seed_hex>:<skew_mode>:<overrides>
 ```
@@ -78,6 +79,9 @@ Key `--sim` flags:
 | `--sim` | Run under single-worker `SimCoordinator` with a virtual entry `Clock` and `HIRSEL_TEST_SIM_SEED` |
 | `--seed S`, `--seeds N`, `--seed-base K` | Select an exact root seed or sweep `N` seeds starting at `K` (default `0`) |
 | `--sim-strategy pct\|pct2\|pct3\|pct4\|uniform\|adversarial` | Override the seed's swarm-selected cross-Unit scheduling strategy (`PCT-d`, uniform, or adversarial arrival delay) |
+| `--explore` | Explore one fixed simulation seed per test, starting on the default schedule. Local deterministic tests only |
+| `--max-delays N` | With `--explore`, cover through N deviations from the legal default (default 2). Zero follows just the default path |
+| `--max-schedules N` | With `--explore`, run at most N schedules per test (default 2000, minimum 1). Replay checks are separate |
 | `--sim-skew off\|bounded\|adversarial` | Override the crossing-point clock skew mode |
 | `--sim-minimize` / `--no-sim-minimize` | Search up to five seconds for a shorter schedule and skew script after a failure (default on). Disabling reduction still verifies a script before publishing it |
 | `--sim-fail-on-starvation` | Fail a closed simulation if a ready Unit or task never ran. A run that returned success ran them all |
@@ -85,6 +89,36 @@ Key `--sim` flags:
 | `--sim-replay TOKEN` | Run an `hsim1:...` script using its embedded seed and skew mode. The script replaces the strategy. Keep the other test settings. Incompatible with `--sim-skew`, `--sim-strategy` and `--sim-minimize` |
 | `--allow-build-drift` | With `--sim-replay`, permit replaying a token from a different build digest for diagnostics |
 | `--allow-host-grants` | Admit real host dependencies for a diagnostic run. Incompatible with replay |
+
+### Exploring small schedules
+
+Use `--sim --explore` with an ordinary test and a single seed (default 0).
+Keep the scenario, provider inputs, fault plan and skew policy fixed. Use
+`--seeds` and `--sim-strategy` separately for random campaigns. Host grants,
+script replay and minimization cannot be combined with exploration.
+
+Each test starts in a fresh child for each path. The runner follows the
+ready queue by default. It records the eligible task identities in queue
+order at each choice, including the forced oldest waiter every 32nd turn.
+A replayed prefix must see exactly those identities again. The
+[in-process simulator](../runtime/hirsel-rt-sim/README.md) also offers
+typed Unit, lane and event choices. Both use the same search. It finishes
+all schedules at a lower deviation count before visiting the next count.
+A different legal selection costs one, regardless of its position. A
+forced decision costs zero even if a replay must encode it.
+
+The JSON row's `sim.exploration` reports the seed, skew, bounds,
+schedules executed, last deviation count and number of pending branches.
+Each pending branch can contain many schedules. The trace and provider
+digests describe the last run. Exploration bypasses pass caching.
+
+| Outcome | Meaning |
+| --- | --- |
+| `closed` | Every path in the finite choice tree for this scenario finished successfully |
+| `bound_completed` | All paths within the requested deviation bound passed. Further alternatives remain |
+| `incomplete` | A resource or trial limit stopped the search. No pass or witness is issued |
+| `reproducible_failure` | The first failing deviation level has a verified `hsim1` witness. Run the printed `sim_replay` command |
+| `replay_drift` | Choice identities, script consumption, observations, digests or failure cause disagreed. No witness is issued |
 
 ### Fail-closed `--sim` boundaries
 

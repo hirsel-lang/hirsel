@@ -561,11 +561,15 @@ fn collected(
     seed: Option[u64],
     mut row: evaluator.test_report.TestResult,
     replaying: bool,
+    cancel: scoped fn() -> bool waits,
     timeout_secs: Option[u64],
     mut progress: Progress,
 ) -> Result[(), ExecError] waits {
     observed(mut row, opts, mut progress)
     finish_test_dir(p.workspace, "\(root)/\(idx)", opts, mut row)?
+    if let Some(plan) = view opts.controls.sim && plan.explore != None {
+        explore_test(p, root, opts, plan, names, idx, seed, mut row, timeout_secs, cancel)?
+    }
     if replaying && option.is_some(row.sim) {
         let Some(plan) = view opts.controls.sim else {
             return Error(Other(5))
@@ -664,7 +668,9 @@ fn sim_again(
     let mut procs: List[Proc] = list.new()
     list.push(mut procs, take proc)
     let ms = limit_ns / 1000000 + 1
-    let wait: i64 = if ms > 2147483647 {
+    let wait: i64 = if limit_ns == int.U64_MAX {
+        -1i64
+    } else if ms > 2147483647 {
         2147483647
     } else {
         int.narrow(ms)
@@ -831,7 +837,10 @@ fn reduce_failures(
     let Some(plan) = view opts.controls.sim else {
         return Ok(())
     }
-    if seed == None || option.is_some(plan.replay) || list.len(p.image) != 32 {
+    if plan.explore != None
+        || seed == None
+        || option.is_some(plan.replay)
+        || list.len(p.image) != 32 {
         return Ok(())
     }
     for i in 0u64 .. list.len(rows) {
@@ -1977,4 +1986,186 @@ fn reused_cases(
         wrappers = run_wrappers(input, m)
     }
     prepare_cases(request, input, standard, shell, wrappers)
+}
+
+fn schedule_path(run: evaluator.test_report.SimRun) -> Option[List[search.Turn[u64]]] {
+    let Some(sets) = view run.eligible else {
+        return None
+    }
+    let mut path: List[search.Turn[u64]] = []
+    let mut at = 0u64
+    for i in 0u64 .. list.len(sets) {
+        let mut selected = 0u64
+        if at < list.len(run.overrides) && run.overrides[at].0 == i {
+            selected = run.overrides[at].1
+            if selected == 0 || selected >= list.len(sets[i]) {
+                return None
+            }
+            at += 1
+        }
+        list.push(mut path, search.Turn(legal: clone(sets[i]), preferred: 0, selected))
+    }
+    if at != list.len(run.overrides) {
+        return None
+    }
+    Some(take path)
+}
+
+fn schedule_script(prefix: List[search.Turn[u64]]) -> test_controls.Script {
+    let mut overrides: List[(u64, u64)] = []
+    for i in 0u64 .. list.len(prefix) {
+        if prefix[i].selected != 0 {
+            list.push(mut overrides, (i, prefix[i].selected))
+        }
+    }
+    test_controls.Script(overrides: take overrides, skews: [], explicit: false)
+}
+
+fn explore_test(
+    p: Prepared,
+    root: String,
+    opts: driver.TestOptions,
+    plan: test_controls.Sim,
+    names: List[String],
+    idx: u64,
+    seed: Option[u64],
+    mut row: evaluator.test_report.TestResult,
+    timeout_secs: Option[u64],
+    cancel: scoped fn() -> bool waits,
+) -> Result[(), ExecError] waits {
+    let Some((delays, trials)) = plan.explore else {
+        return Ok(())
+    }
+    let mut s: search.Search[u64] = search.new(delays, trials)
+    let mut prefix = result.unwrap(search.next(mut s))
+    let mut outcome: evaluator.test_report.SearchOutcome = Cutoff
+    let mut why = "simulation did not finish"
+    let cwd = "\(root)/\(idx)-explore"
+    let mut elapsed = row.elapsed_ns
+    let mut executed = 1u64
+    loop {
+        if row.timed_out || row.cause == Some("horizon_exceeded") || row.sim == None {
+            break
+        }
+        let run = option.unwrap(clone(row.sim))
+        if run.exited == Some(102u8)
+            || row.cause == Some("sim_capture")
+            || row.cause == Some("unobserved")
+            || test_controls.output_clipped(row.stdout, opts.inputs.laws)
+            || test_controls.output_clipped(row.stderr, false) {
+            why = "missing or incomplete simulation observations"
+            break
+        }
+        if !run.matched || Some(run.root_seed) != seed {
+            outcome = Drift
+            break
+        }
+        let Some(take path) = schedule_path(run) else {
+            outcome = Drift
+            break
+        }
+        if !search.record(mut s, prefix, take path) {
+            outcome = Drift
+            break
+        }
+        if !evaluator.test_report.succeeded(row) {
+            let exact = test_controls.Script(
+                overrides: clone(run.overrides),
+                skews: clone(run.skews),
+                explicit: true,
+            )
+            let Some(
+                (take token, take replay),
+            ) = test_controls.script_plan(p.image, plan, run, exact) else {
+                why = "failure exceeds replay token capacity"
+                break
+            }
+            let limit = verify_limit(row, timeout_secs)
+            let again = match sim_tried(p, cwd, opts, replay, names, idx, seed, limit)? {
+                Ok(take again) => take again,
+                Error(take reason) => {
+                    why = take reason;
+                    break
+                },
+            }
+            elapsed += again.elapsed_ns
+            if again.timed_out || again.cause == Some("horizon_exceeded") {
+                why = "witness replay did not finish"
+                break
+            }
+            test_controls.verify_replay(mut row, Ok(take again))
+            let verified = option.unwrap(clone(row.sim))
+            if !verified.verified {
+                outcome = Drift
+                break
+            }
+            test_controls.publish_script(mut row, Ok((take token, take verified)), false)
+            outcome = Failure
+            break
+        }
+        prefix = match search.next(mut s) {
+            Ok(take next) => take next,
+            Error(Closed) => {
+                outcome = Closed;
+                break
+            },
+            Error(Bound) => {
+                outcome = Bound;
+                break
+            },
+            Error(_) => {
+                why = "reached --max-schedules with unvisited alternatives";
+                break
+            },
+        }
+        if cancel() {
+            why = "schedule search cancelled";
+            break
+        }
+        let Some(
+            (_, take trial),
+        ) = test_controls.script_plan(p.image, plan, run, schedule_script(prefix)) else {
+            why = "prefix exceeds replay token capacity"
+            break
+        }
+        let limit = match timeout_secs {
+            Some(secs) => int.saturating_mul(secs, 1000000000),
+            None => int.U64_MAX,
+        }
+        row = match sim_tried(p, cwd, opts, trial, names, idx, seed, limit)? {
+            Ok(take next) => take next,
+            Error(take reason) => {
+                why = take reason;
+                break
+            },
+        }
+        elapsed += row.elapsed_ns
+        executed += 1
+    }
+    row.elapsed_ns = elapsed
+    if outcome == Drift {
+        row.status = Exited(1u8)
+        row.cause = Some("replay_diverged")
+        if row.detail == None {
+            row.detail = Some("eligible identities, script or observations changed")
+        }
+    } else if outcome == Cutoff && !row.timed_out && row.cause != Some("horizon_exceeded") {
+        row.status = Exited(1u8)
+        row.cause = Some("schedule_cutoff")
+        let detail = option.unwrap_or(clone(row.detail), "")
+        row.detail = Some("\(why) \(detail)")
+    }
+    if let Some(mut run) = row.sim {
+        run
+            .exploration = Some(evaluator.test_report.Exploration(
+            outcome,
+            delays,
+            trials,
+            schedules: executed,
+            deviations: search.cost(s),
+            pending: search.pending(s),
+        ))
+        run.eligible = None
+    }
+    Ok(())
 }

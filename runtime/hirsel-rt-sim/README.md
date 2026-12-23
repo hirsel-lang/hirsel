@@ -27,6 +27,29 @@ join the servers at quiescence.
   and telemetry stamps read the scheduler's virtual time. The launcher
   may attach an in-memory observer. Without one telemetry writes are discarded.
 
+## Systematic schedules
+
+`sim.explore(seed, config, build, delays, trials, run)` starts a fresh
+traced world for each schedule. The callback recreates its inputs,
+drives the world and returns `sim.Observation(output, cause)`. Include
+the externally visible results in `output` and return a specific cause
+for a failed invariant. Keep the provider and fault setup fixed.
+
+At each turn the chooser exposes ready Units and FIFO lane heads, or
+only overdue heads when the profile requires delivery. The previous
+Unit is preferred when ready and eligible. Otherwise the first legal
+move is preferred. Each remaining position in a simultaneous event
+group is a separate choice, including timer and wall-clock ties.
+A branch changes one choice after the last deviation and follows legal
+defaults thereafter. The queue visits paths in increasing deviation order.
+
+`Closed` means the finite tree ended. `Bound` leaves branches above the
+declared deviation limit. `Cutoff` means the search did not finish.
+`Failure(cause, token)` requires a fresh exact replay with matching
+observations, legal choices, provider evidence, trace and complete script.
+`Drift` withholds the token. Raw sparse replay follows explicit overrides,
+so it alone cannot establish that a path obeys the profile.
+
 ## Child controls
 
 The [child contract](../hirsel-rt-kernel/bare/test_hooks.hirsel) reserves
