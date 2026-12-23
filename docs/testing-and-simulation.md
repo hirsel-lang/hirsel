@@ -214,9 +214,11 @@ On Linux x86-64, `hirsel run PACKAGE --record PATH` records a qualified
 standalone program to a new tape and retains its image. `hirsel tape replay PATH`
 runs that image on the recorded observations with no program grants, and exits 0
 when the run matches. The program must use the scoped runtime and take only
-`Clock`, `Tasks` and `Cores=N` grants. Other grants, Secret bindings and foreign
+`Clock`, `Tasks`, `Stdout` and `Cores=N` grants. Other grants, Secret bindings and foreign
 code are refused. `hirsel test PACKAGE --all --replay` records and replays each
-selected scoped test under the same limits. See
+selected scoped test under the same limits, and `hirsel test PACKAGE --all --exact NAME
+--record PATH` keeps the tape of one. `hirsel tape replay PATH --outputs DIR` also writes what
+the program printed to `DIR/stdout`. See
 [Recording builds](recording.md#recording-builds) for the supported operations and
 exact refusals.
 

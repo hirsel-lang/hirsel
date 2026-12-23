@@ -160,24 +160,24 @@ fn observe_answer(ctx: u64, answer: Outcome) noalloc {
     }
 }
 
+// Records the issue of `op` on the grant it uses, or checks it against the tape. Answers the
+// tape, or 0 without one.
 @private_kernel
-fn clock_issue(ctx: u64, op: u8, at: u64) -> u64 noalloc {
+fn issue_frame(ctx: u64, op: u8, data: u64, size: u64) -> u64 noalloc {
     let state = task_tape(ctx)
     if state != 0 {
         let t = rt.borrow(TapeRun, state)
+        let object = if op == 12u8 || op == 181u8 {
+            t.stdout
+        } else {
+            t.grant
+        }
         let p = t.block + 36
         rt.store8(p, 17)
         let code = put_varint(p + 1, tape_id(ctx))
         rt.store8(code, rt.u64(op))
-        let args = put_varint(code + 1, t.grant)
-        let end = if op == 15u8 {
-            rt.store8(args, 8)
-            rt.store64(args + 1, at)
-            args + 9
-        } else {
-            rt.store8(args, 0)
-            args + 1
-        }
+        let args = put_varint(code + 1, object)
+        let end = tape_args(args, data, size)
         if t.mode == 2 {
             let raw = replay_payload(state)
             let n = rt.load32(raw - 4)
@@ -185,11 +185,29 @@ fn clock_issue(ctx: u64, op: u8, at: u64) -> u64 noalloc {
                 replay_difference(state, 0)
             } else if !equal(raw, p, code - p) {
                 replay_difference(state, 6)
-            } else if n < args - p || rt.load8(raw + code - p + 1) != t.grant {
+            } else if n < args - p || rt.load8(raw + code - p + 1) != object {
                 replay_difference(state, 1)
             }
         }
         checked_frame(state, end, 2)
+    }
+    state
+}
+
+@private_kernel
+fn clock_issue(ctx: u64, op: u8, at: u64) -> u64 noalloc {
+    let word = [at]
+    let state = issue_frame(
+        ctx,
+        op,
+        rt.ptr(word),
+        if op == 15u8 {
+            8
+        } else {
+            0
+        },
+    )
+    if state != 0 {
         observe_clock(ctx, op)
     }
     state
@@ -277,4 +295,119 @@ fn sleep_sample(ctx: u64, p: u64, handle: u64, op: u8, at: u64) -> u64 noalloc {
             0
         }
     }
+}
+
+// The grant frame of a replay answers for the stream that the recorded run had.
+@private_kernel
+fn stdout_terminal(state: u64) -> u64 noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let modes = rt.stack_alloc(80, 8)
+    t.terminal = if t.mode == 2 {
+        if t.end - t.next > 23 {
+            rt.load8(t.next + 23) & 1
+        } else {
+            0
+        }
+    } else if rt.syscall(16, rt.load32(t.input + 48), 0x5401, modes) == 0 {
+        1
+    } else {
+        0
+    }
+    t.terminal
+}
+
+/// 0 without a tape, 1 when the run's stdout is not a terminal and 2 when it is one.
+@private_kernel
+pub fn hirsel_core_tape_terminal(ctx: u64) -> u64 noalloc {
+    let state = task_tape(ctx)
+    if state == 0 {
+        0
+    } else {
+        let t = rt.borrow(TapeRun, state)
+        t.terminal + 1
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_tape_write(ctx: u64, data: u64, n: u64) -> u64 noalloc {
+    issue_frame(ctx, 12u8, data, n)
+}
+
+@private_kernel
+fn export_output(state: u64, data: u64, n: u64) noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    if t.exports != 0 && n != 0 {
+        if n > t.room {
+            stop(18)
+        }
+        t.room = t.room - n
+        if !transfer_bytes(1, data, n, true) {
+            stop(19)
+        }
+    }
+}
+
+// A write that failed after some bytes reports both. Replay takes how many the recorded host
+// accepted from the tape, and the bytes from the program.
+@private_kernel
+pub fn hirsel_core_tape_wrote(ctx: u64, operand: u64, done: u64, error: u64) -> Outcome noalloc {
+    let state = task_tape(ctx)
+    let t = rt.borrow(TapeRun, state)
+    let p = t.block + 36
+    let size = rt.load64(operand + 8)
+    rt.store16(p, 82)
+    let body = put_varint(p + 2, tape_id(ctx))
+    let mut sent = done
+    let mut code = error >> 32
+    let mut failed = error != 0
+    if t.mode == 2 {
+        let raw = replay_payload(state)
+        let n = rt.load32(raw - 4)
+        if n < body - p + 3 || !equal(raw, p, body - p) {
+            replay_difference(state, 6)
+        }
+        let pos = rt.stack_alloc(8, 8)
+        let start = raw + body - p
+        let end = raw + n
+        failed = rt.load8(start) == 1
+        rt.store64(pos, start + 1)
+        let value = tape_number(pos, end)
+        code = 0
+        if failed {
+            rt.store64(pos, rt.load64(pos) + 1)
+            code = tape_number(pos, end)
+        }
+        sent = tape_number(pos, end)
+        if value != sent || sent > size || (!failed && sent != size) || (code >> 32) != 0 {
+            replay_difference(state, 5)
+        }
+    }
+    rt.store8(
+        body,
+        if failed {
+            1
+        } else {
+            0
+        },
+    )
+    let mut end = put_varint(body + 1, sent)
+    if failed {
+        rt.store8(end, 5)
+        end = put_varint(end + 1, code)
+    }
+    checked_frame(state, put_varint(end, sent), 5)
+    if t.mode == 2 {
+        export_output(state, rt.load64(operand), sent)
+    }
+    Outcome(
+        value: sent,
+        error: if failed {
+            (code << 32) | 5
+        } else {
+            0
+        },
+        written: sent,
+        status: 0u8,
+        kind: 0u8,
+    )
 }

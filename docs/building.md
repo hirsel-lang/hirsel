@@ -298,7 +298,8 @@ target.
 ## Record and replay
 
 On Linux x86-64, `hirsel run PACKAGE --record PATH` captures a tape of a qualified
-standalone program and `hirsel tape replay PATH` replays it. On a local build or run,
+standalone program, `hirsel test … --record PATH` one selected test, and
+`hirsel tape replay PATH` replays either. On a local build or run,
 `--set build.recording=true` selects the recording shell with capture initially off.
 Neither `--release` nor a runtime path enables recording. See
 [recording builds](recording.md#recording-builds) for supported programs, exit codes

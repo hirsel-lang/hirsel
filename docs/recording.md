@@ -25,7 +25,7 @@ to select the recording shell with capture initially off.
 
 The Linux x86-64 standalone entry accepts raw tapes from the same recording
 build. The program must use the scoped runtime. The launcher accepts
-`Clock`, `Tasks` and `Cores=N` (an unsigned 32-bit count). The compiler checks
+`Clock`, `Tasks`, `Stdout` and `Cores=N` (an unsigned 32-bit count). The compiler checks
 the linked operations before starting the program. Secret bindings and other
 grants are refused before opening their sources or touching a recording.
 
@@ -36,6 +36,14 @@ grants are refused before opening their sources or touching a recording.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that
   the program caught is caught again. With helper units, `isolate` is refused.
+- Each `stdout.write`, `stdout.write_line` and `stdout.write_bytes` is recorded with its
+  bytes or their digest and how many of them the host accepted, so a partial write, a
+  failed write and a closed pipe replay as they ran. A replay opens no Stdout and prints
+  nothing on it. [Exporting the output](#export-replayed-output) writes the replayed bytes
+  to a file. The runtime's own report of a failed run still goes to the replay's standard
+  error.
+- `stdout.is_terminal` and `stdout.size` answer from the recording
+  ([terminal bits](#what-a-recording-holds)).
 - A program with helper units can spawn shared and dedicated helpers, split
   cores, cancel, drop and join helpers, and collect completions with
   `task.try_next`. A helper must be a named function with at most two `u64`
@@ -58,7 +66,9 @@ uses `--grant Clock --grant Tasks`. The
 [cores](../core/front/fixtures/recording/cores.hirsel) witness uses
 `--grant Tasks --grant Cores=1`. Its exit status distinguishes which
 of two helpers the busy parent collected first (0 or 42). Both witnesses
-check their cleanup before returning. Replay compares the recorded status
+check their cleanup before returning. The
+[stdout](../core/front/fixtures/recording/stdout.hirsel) witness adds
+`--grant Stdout` and exits 3 or 4 when the host accepted none or part of its last write. Replay compares the recorded status
 and exits 0 on a match. The rest of this chapter also describes the broader
 contract for recording-capable runtimes.
 
@@ -74,6 +84,9 @@ the manifest. An explicit value fails package checking.
 | `run --record PATH` with an unsupported explicit grant | 75 | `recording refuses an unsupported grant` |
 | `run --record PATH` when the program links an operation this entry cannot record, such as any use of a `Secret` | 70 | `unqualified recording operation: NAME` |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
+| `test --record PATH` with more than one selected test | 2 | `--record requires one selected test` |
+| `test --record PATH` with an unsupported explicit grant | 2 | `recording refuses an unsupported grant` |
+| `test --record PATH` or `test --replay` when a selected test takes an unsupported grant | 1 | `recording refuses an unsupported grant` in that test's row |
 | `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
 | `test --all --tape FILE` | 2 | `--tape requires --replay` |
 | `test --all --debug` | 2 | `--debug requires bounded failure tapes for determined tests; the standalone entry supports only scoped recording` |
@@ -85,9 +98,15 @@ usual. The runner checks a passing run against its private tape on one
 worker, then removes the tape. A failed live run always fails the row.
 The report gives the replay verdict for each replayed test.
 
-A replay checks the grants that each selected test takes, not those of its package's
-other tests. A selected test with an unsupported grant is refused before its sources open
-or the test starts.
+`hirsel test PACKAGE --all --exact NAME --record PATH` runs one selected test, reports it
+as usual and leaves its tape at PATH, a new file, whether the test passed or failed.
+It retains the test's image as `hirsel run --record` does, so `hirsel tape replay PATH`
+replays it.
+
+Both commands check the grants that the selected test takes, including any its fixture
+adds. A test that takes `Clock`, `Tasks` or `Stdout` can be recorded in a package whose
+other tests take a `Dir` or a `Secret`. A selected test with any other grant is refused
+before its sources open, the test starts or a tape is created.
 
 Use `--replay --tape FILE` with one selected test and no grants to check
 an existing raw test tape. A different image is refused before entry with
@@ -484,7 +503,7 @@ by its recorded executable digest. `--state DIR` selects the local replay store.
 Without that flag, replay and capture use `HIRSEL_REPLAY_STATE`, then
 `$XDG_STATE_HOME/hirsel/replay` or `$HOME/.local/state/hirsel/replay`.
 
-A standalone `run --record` retains the exact image and a local recording record before
+A standalone `run --record` or `test --record` retains the exact image and a local recording record before
 entering the program. The directory is private to the user (0700). Each object is published
 atomically, mode 0600, under the image's SHA-256 with suffix `.image` or `.record`.
 Identical objects can be reused. A conflicting object prevents the launch. The record
@@ -610,10 +629,17 @@ verdict or the order, names, ids and payloads of regenerated records.
 
 ### Export replayed output
 
-`hirsel tape replay PACKAGE --tape TAPE --outputs DIR` writes the bytes the
-program recomputed and committed. The operator can also request this on
-`hirsel tape replay --state STATE`, including with `--unit`, if the pinned image supports
-output export. DIR must be new. Hirsel publishes it with owner-only access
+`hirsel tape replay TAPE --outputs DIR` writes the bytes the program recomputed and
+committed, up to what the recorded host accepted of each write. On the native kit it exports
+the root's `stdout` of a standalone program or single test. A run that printed nothing
+leaves an empty DIR.
+
+On a recording-capable runtime `hirsel tape replay PACKAGE --tape TAPE --outputs DIR` does the
+same. The operator can also request this on `hirsel tape replay --state STATE`, including
+with `--unit`, if the pinned image supports output export. The native kit refuses `--outputs`
+with `--tape`, `--unit` or `--candidate`.
+
+DIR must be new. Hirsel publishes it with owner-only access
 after all selected streams seal. A divergence, unsupported image, or export
 failure leaves the destination absent. A pre-existing destination is preserved.
 
@@ -627,11 +653,13 @@ all selected streams. With `--outputs DIR`, set `--outputs-max-bytes N` or
 `--outputs-max-files N` to replace either limit. Both take nonnegative integers.
 Zero allows none of that resource. Appending to an existing file uses bytes
 without using another file slot. A pinned image must support the requested
-limits before Hirsel can publish its output.
+limits before Hirsel can publish its output. A replay whose output passes either limit
+exits 2 and leaves DIR absent. Either limit without `--outputs` is refused.
 
 ### Example: replay keeps the recorded inputs
 
-This walk-through records a run, changes an input on disk, and replays the tape. The
+This walk-through needs a recording-capable runtime with directory grants. The native kit
+refuses `Dir`. It records a run, changes an input on disk, and replays the tape. The
 replay reproduces the recorded output byte for byte and leaves the edited file alone.
 
 `hirsel new lengths` creates the package. Replace its `main.hirsel` with a program that

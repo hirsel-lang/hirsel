@@ -1364,7 +1364,8 @@ assembly or `test --entry`. It cannot add recording support.
 `--set build.recording=false` is valid for local source builds and runs.
 On Linux x86-64, `--set build.recording=true` selects the recording shell for
 [supported programs](../recording.md#recording-builds). `hirsel run PACKAGE --record PATH`
-also enables capture. Replay the retained image with `hirsel tape replay PATH`.
+also enables capture, as `hirsel test … --record PATH` does for one selected test. Replay the
+retained image with `hirsel tape replay PATH`.
 
 Use `--code-store DIR` to reuse authenticated native members. The checker
 still discovers the definitions for the current request. `DIR` may be absolute or

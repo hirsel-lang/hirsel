@@ -1894,6 +1894,123 @@ pub fn replay_standalone(
     }
 }
 
+pub type OutputLimits {
+    bytes: u64,
+    files: u64,
+}
+
+const NEW_OUTPUTS: String = "--outputs requires a new directory"
+
+/// Replays the tape at `path` as `replay_standalone` does and leaves what the program printed in
+/// the new directory `out`, which exists only once the replay is sealed. Also answers what the
+/// replay reported on its own standard error.
+pub fn export_standalone(
+    launcher: Launcher,
+    path: String,
+    state: Option[String],
+    entry: Option[String],
+    out: String,
+    limits: OutputLimits,
+) -> (Result[ReplayStatus, String], String) waits {
+    let mut report = ""
+    let ran = scoped fn() -> Result[ReplayStatus, String] waits {
+        match host.stat(launcher.workspace, clone(out)) {
+            Error(NotFound) => (),
+            Ok(_) => return Error(NEW_OUTPUTS),
+            Error(e) => return Error("\(out): \(pkg_archive_core.io_message(e))"),
+        }
+        let (image, tape) = match admit_replay(launcher, path, state, entry)? {
+            Replayable(take image, _, take tape) => (take image, take tape),
+            Stopped(take status) => return Ok(take status),
+        }
+        let (
+            code,
+            _,
+            printed,
+            errors,
+        ) = run_sealed_bounded(
+            launcher.workspace,
+            image,
+            ["hirsel+export:\(limits.bytes:016x):\(std.sha256.hex(tape)):\(path)"],
+            b"",
+            -1,
+            limits.bytes,
+            1048576,
+        )
+            ?=> |_| "could not execute the sealed recording image"
+        report = string.lossy_utf8(errors)
+        if code == 18u8 {
+            return Error("the replayed output exceeds --outputs-max-bytes \(limits.bytes)")
+        }
+        if code == 19u8 {
+            return Error("could not capture the replayed output")
+        }
+        let status = replay_status(code)?
+        if let MatchedTape = view status {
+            let mut files: List[(String, Bytes)] = []
+            if !list.is_empty(printed) {
+                if limits.files == 0 {
+                    return Error("the replayed output exceeds --outputs-max-files 0")
+                }
+                list.push(mut files, ("stdout", clone(printed)))
+            }
+            publish_dir(launcher.workspace, out, files, NEW_OUTPUTS)?
+        }
+        Ok(take status)
+    }
+    let answer = ran()
+    (take answer, take report)
+}
+
+/// Writes `files` in the new directory `out`, which appears whole or not at all.
+pub fn publish_dir(
+    d: Dir,
+    out: String,
+    files: List[(String, Bytes)],
+    taken: String,
+) -> Result[(), String] waits {
+    let (parent, leaf) = match std.string.rsplit_once(out, "/") {
+        Some(("", l)) => ("/", string.from(l)),
+        Some((p, l)) => (string.from(p), string.from(l)),
+        None => ("", clone(out)),
+    }
+    let base = if string.is_empty(parent) {
+        d
+    } else {
+        host.open_dir(d, clone(parent)) ?=> |e| "\(parent): \(pkg_archive_core.io_message(e))"
+    }
+    let mut temp = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, ".hirsel-export-")
+    let stage = host.mkdtemp(base, mut temp) ?=> |e| "\(out): \(pkg_archive_core.io_message(e))"
+    let written = scoped fn() -> Result[(), String] waits {
+        for (name, data) in files {
+            let named = scoped fn(e: IoError) -> String {
+                "\(name): \(pkg_archive_core.io_message(e))"
+            }
+            let mut f = host.open(stage, clone(name), CreateNew) ?=> |e| named(e)
+            host.write(mut f, data) ?=> |_| "\(name): write failed"
+            host.sync(mut f) ?=> |e| named(e)
+            host.close(take f) ?=> |e| named(e)
+        }
+        host.sync_dir(stage) ?=> |e| "\(out): \(pkg_archive_core.io_message(e))"
+        match host.rename_dir(base, clone(temp), clone(leaf)) {
+            Ok(()) => Ok(()),
+            Error(Exists) => Error(clone(taken)),
+            Error(e) => Error("\(out): \(pkg_archive_core.io_message(e))"),
+        }
+    }
+    match written() {
+        Ok(()) => {
+            let _ = host.sync_dir(base)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = host.remove_tree(base, temp)
+            Error(clone(why))
+        },
+    }
+}
+
 pub type Navigated = Unsealed(ReplayStatus) | Moments(Option[format36.Shown])
 
 /// Answers `ask` over the tape at `path` once `replay_standalone` finds that tape sealed.
