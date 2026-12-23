@@ -46,23 +46,26 @@ def tag_on_origin(queue, tag):
     return commit
 
 
-def catalog_env():
-    if "AWS_ACCESS_KEY_ID" in os.environ:
-        return os.environ.copy()
-    path = Path.home() / ".config/hirsel/cloudflare.env"
+def cloudflare_r2_env(path, user_agent):
     values = {}
-    for line in path.read_text().splitlines():
+    for line in Path(path).read_text().splitlines():
         name, sep, value = line.partition("=")
         if sep and not name.startswith("#"):
             values[name.strip().removeprefix("export ")] = value.strip().strip("'\"")
     token = values["CLOUDFLARE_API_TOKEN"]
     account = values["CLOUDFLARE_ACCOUNT_ID"]
     request = Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/tokens/verify",
-                      headers={"Authorization": f"Bearer {token}", "User-Agent": "Hirsel-Release/1"})
+                      headers={"Authorization": f"Bearer {token}", "User-Agent": user_agent})
     with urlopen(request, timeout=60) as response:
         access = json.load(response)["result"]["id"]
     return dict(os.environ, CLOUDFLARE_ACCOUNT_ID=account, AWS_ACCESS_KEY_ID=access,
                 AWS_SECRET_ACCESS_KEY=hashlib.sha256(token.encode()).hexdigest())
+
+
+def catalog_env():
+    if "AWS_ACCESS_KEY_ID" in os.environ:
+        return os.environ.copy()
+    return cloudflare_r2_env(Path.home() / ".config/hirsel/cloudflare.env", "Hirsel-Release/1")
 
 
 def rolling_channels(queue, verifier):

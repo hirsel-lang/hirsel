@@ -2,7 +2,7 @@
 """Build a read-only Linux x86_64 kit from a full origin/main SHA for Figments.
 
 The caller supplies a Figments commit containing the repin source and lock.
-Run with the normal Buck2 pool configuration and a lane-owned TMPDIR.
+Run with a lane-owned TMPDIR.
 Only the verified receipt goes to stdout. The build and checks log to stderr.
 """
 

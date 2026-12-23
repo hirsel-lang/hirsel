@@ -52,15 +52,15 @@ def write_bytes(path, body):
             temp.unlink(missing_ok=True)
 
 
-def write_json(path, value):
-    write_bytes(path, (json.dumps(value, sort_keys=True) + "\n").encode())
+def write_json(path, value, *, indent=None):
+    write_bytes(path, (json.dumps(value, indent=indent, sort_keys=True) + "\n").encode())
 
 
-def read_json(path):
+def read_json(path, default=None):
     try:
         return json.loads(path.read_bytes())
     except FileNotFoundError:
-        return None
+        return default
 
 
 def failure_record(repository, commit, directory, gate, error, inputs, failed_at):
