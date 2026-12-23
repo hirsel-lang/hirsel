@@ -475,7 +475,7 @@ fn schema_start(m: source.syntax.Module, mut l: Lets, path: String, g: source.sy
 // A `frames` record reaches itself and decodes through `frame_decode`.
 fn record_codec(
     m: source.syntax.Module, mut out: String, r: u64, base: String, path: String, pkg: String,
-    frames: bool, payloads: Map[String, List[Part]],
+    iterative: bool, frames: bool, payloads: Map[String, List[Part]],
 ) {
     let rec = m.records[r]
     let Some((params, name)) = codec_parameters(m, rec.generics, base) else { return }
@@ -483,11 +483,17 @@ fn record_codec(
     let Some(parts) = parts_of(m, rec.fields, true) else { return }
     let Some(removed) = parts_of(m, rec.removed_fields, true) else { return }
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
-    let mut body = ir.empty_text()
-    for p in parts {
-        ir.put_text(mut body, "    \(codec_put(mut l, p.shape, "d_x.\(p.label)"))\n")
+    let body = if iterative && frames && (!map.is_empty(payloads) || walk_parts(parts, name)) {
+        let whole = Case(name: ir.dup(base), wire: ir.empty_text(), previous: ir.empty_text(), removed: false, parts: ir.dup(parts))
+        frame_encode(mut l, name, [whole], false, payloads)
+    } else {
+        let mut body = ir.empty_text()
+        for p in parts {
+            ir.put_text(mut body, "    \(codec_put(mut l, p.shape, "d_x.\(p.label)"))\n")
+        }
+        ir.put_text(mut body, "    Ok(())\n")
+        body
     }
-    ir.put_text(mut body, "    Ok(())\n")
     emit_function(mut out, mut l,
         ir.cat6("fn codec_encode_", key, params, "(d_x: ", name, ", d_out: std.codec.Sink) -> Result[(), std.codec.EncodeError]"), body)
     let body = if frames {
@@ -624,7 +630,7 @@ fn sum_decode(mut l: Lets, cases: List[Case]) -> String {
 // A `frames` sum reaches itself and decodes through `frame_decode`.
 fn sum_codec(
     m: source.syntax.Module, mut out: String, s: u64, base: String, path: String, pkg: String,
-    frames: bool, payloads: Map[String, List[Part]],
+    iterative: bool, frames: bool, payloads: Map[String, List[Part]],
 ) {
     let sum = m.sums[s]
     let Some((params, name)) = codec_parameters(m, sum.generics, base) else { return }
@@ -644,22 +650,27 @@ fn sum_codec(
         ))
     }
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
-    let mut body = "    match d_x {\n"
-    for tag in 0u64 .. list.len(cases) {
-        if cases[tag].removed { continue }
-        let mut binds = ir.empty_text()
-        let mut steps = ir.cat3("            std.codec_sink.write_u32(", ir.int_text(tag), ", d_out)\n")
-        let parts = view cases[tag].parts
-        for i in 0u64 .. list.len(parts) {
-            if i > 0 { ir.put_text(mut binds, ", ") }
-            if !string.is_empty(parts[i].label) { ir.put_text2(mut binds, parts[i].label, ": ") }
-            ir.put_text2(mut binds, "d_p", ir.int_text(i))
-            ir.put_text(mut steps, "            \(codec_put(mut l, parts[i].shape, "d_p\(i)"))\n")
+    let body = if iterative && frames && (!map.is_empty(payloads) || walk_cases(cases, name)) {
+        frame_encode(mut l, name, cases, true, payloads)
+    } else {
+        let mut body = "    match d_x {\n"
+        for tag in 0u64 .. list.len(cases) {
+            if cases[tag].removed { continue }
+            let mut binds = ir.empty_text()
+            let mut steps = ir.cat3("            std.codec_sink.write_u32(", ir.int_text(tag), ", d_out)\n")
+            let parts = view cases[tag].parts
+            for i in 0u64 .. list.len(parts) {
+                if i > 0 { ir.put_text(mut binds, ", ") }
+                if !string.is_empty(parts[i].label) { ir.put_text2(mut binds, parts[i].label, ": ") }
+                ir.put_text2(mut binds, "d_p", ir.int_text(i))
+                ir.put_text(mut steps, "            \(codec_put(mut l, parts[i].shape, "d_p\(i)"))\n")
+            }
+            let pattern = if list.is_empty(parts) { ir.dup(cases[tag].name) } else { ir.cat4(cases[tag].name, "(", binds, ")") }
+            ir.put_text5(mut body, "        ", pattern, " => {\n", steps, "            Ok(())\n        },\n")
         }
-        let pattern = if list.is_empty(parts) { ir.dup(cases[tag].name) } else { ir.cat4(cases[tag].name, "(", binds, ")") }
-        ir.put_text5(mut body, "        ", pattern, " => {\n", steps, "            Ok(())\n        },\n")
+        ir.put_text(mut body, "    }\n")
+        body
     }
-    ir.put_text(mut body, "    }\n")
     emit_function(mut out, mut l,
         ir.cat6("fn codec_encode_", key, params, "(d_x: ", name, ", d_out: std.codec.Sink) -> Result[(), std.codec.EncodeError]"), body)
     let count = list.len(cases)
@@ -1048,7 +1059,7 @@ pub fn standard_codec_source(m: source.syntax.Module, u: u32) -> String {
     let groups = codec_rows(m)
     let mut visits = 0u64
     let mut work = codec_graph_work()
-    standard_codecs(m, u, groups[int.widen(u)], map.new(), mut visits, mut work)
+    standard_codecs(m, true, u, groups[int.widen(u)], map.new(), mut visits, mut work)
 }
 
 // The record and sum visits, cycle check work and generated bytes of deriving every unit's
@@ -1060,13 +1071,13 @@ pub fn standard_codec_work(m: source.syntax.Module) -> (u64, CodecGraphWork, u64
     let mut names: List[String] = ir.empty_list()
     let mut owners: List[source.syntax.Owner] = ir.empty_list()
     let mut ends: List[u64] = ir.empty_list()
-    derive_standard_units(m, mut generated, mut visits, mut work, mut names, mut owners, mut ends)
+    derive_standard_units(m, true, mut generated, mut visits, mut work, mut names, mut owners, mut ends)
     (visits, work, list.len(generated))
 }
 
 // The derived codec source of unit `u`'s codec declarations.
 fn standard_codecs(
-    m: source.syntax.Module, u: u32, rows: CodecRows, reached: Map[String, bool], mut visits: u64,
+    m: source.syntax.Module, iterative: bool, u: u32, rows: CodecRows, reached: Map[String, bool], mut visits: u64,
     mut work: CodecGraphWork,
 ) -> String {
     let mut out = ir.empty_text()
@@ -1088,14 +1099,14 @@ fn standard_codecs(
                 if unsupported { continue }
                 let path = definition_path(m, u, name)
                 if let Some(payloads) = map.get(graph.payloads, name) {
-                    record_codec(m, mut out, r, name, path, package_of(m, u), true, payloads)
+                    record_codec(m, mut out, r, name, path, package_of(m, u), iterative, true, payloads)
                     continue
                 }
                 if frames {
                     let Some((_, applied)) = codec_parameters(m, rec.generics, name) else { continue }
                     if !frame_group(m, applied, [rec.fields], map.new(), false, false, map.new()) { continue }
                 }
-                record_codec(m, mut out, r, name, path, package_of(m, u), frames, map.new())
+                record_codec(m, mut out, r, name, path, package_of(m, u), iterative, frames, map.new())
             }
         }
         // A record that reaches itself does so through a part no key admits.
@@ -1118,7 +1129,7 @@ fn standard_codecs(
         if unsupported { continue }
         let path = definition_path(m, u, name)
         if let Some(payloads) = map.get(graph.payloads, name) {
-            sum_codec(m, mut out, s, name, path, package_of(m, u), true, payloads)
+            sum_codec(m, mut out, s, name, path, package_of(m, u), iterative, true, payloads)
             continue
         }
         let mut ranges: List[source.syntax.Range] = ir.empty_list()
@@ -1127,7 +1138,7 @@ fn standard_codecs(
             let Some((_, applied)) = codec_parameters(m, sum.generics, name) else { continue }
             if !frame_group(m, applied, ranges, map.new(), true, false, map.new()) { continue }
         }
-        sum_codec(m, mut out, s, name, path, package_of(m, u), frames, map.new())
+        sum_codec(m, mut out, s, name, path, package_of(m, u), iterative, frames, map.new())
     }
     if std_pkg { in_std(out) } else { out }
 }
@@ -1386,6 +1397,7 @@ const STD_DERIVED: String = "<std_codecs>"
 // of the declarations the program reaches; std keeps its own makers for `via` codecs.
 fn derive_standard_units(
     m: source.syntax.Module,
+    iterative: bool,
     mut generated: Bytes,
     mut visits: u64,
     mut work: CodecGraphWork,
@@ -1398,7 +1410,7 @@ fn derive_standard_units(
     for u in 0u64 .. list.len(m.units) {
         let unit = m.units[u]
         if unit.name == LIBRARY_START || codec_unit(unit) { continue }
-        let code = standard_codecs(m, ir.narrow(u), groups[u], reached, mut visits, mut work)
+        let code = standard_codecs(m, iterative, ir.narrow(u), groups[u], reached, mut visits, mut work)
         if !string.is_empty(code) {
             ir.extend(mut generated, string.as_bytes(code))
             ir.push(mut names, if unit.name == PRELUDE_UNIT { "<core_codecs>" } else if unit.package == STD_PACKAGE { STD_DERIVED } else { ir.dup(unit.name) })

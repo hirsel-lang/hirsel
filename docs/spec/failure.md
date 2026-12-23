@@ -495,6 +495,12 @@ functions.
     ([LANG-8](language.md#lang-8-signatures)).
     The host refusing it is the run stop `HostMemory`. A failure inside the walk, such as
     its depth step under a bound (MEM-30), leaves the worklist as it was before the walk.
+  - In Direct builds, generated codec encoding and `encoded_len` use the same engine
+    bookkeeping. Each unfinished node on the current path needs at most one borrowed
+    view and three position words. Every exit restores the worklist to its entry state.
+    Host refusal stops the run with `HostMemory`. Decoding and authored codecs keep their
+    usual charges. Code recipes still use recursive encoding and sizing, so a deep value
+    in a recipe can still exhaust the native stack.
   - Mechanical release still never fails (FAIL-13), and glue that admits still fails only
     with `Capacity` (MEM-21).
 - **Determinism.** Where an activation is refused depends on the build's frame sizes. Every

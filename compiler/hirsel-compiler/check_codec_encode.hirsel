@@ -1,0 +1,187 @@
+// A removed field or variant can close a schema cycle without an encoder edge.
+fn walk_parts(parts: List[Part], name: String) -> bool {
+    for p in parts {
+        if let Seq(item: t) | Table(value: t, ..) = p.shape && t == name {
+            return true
+        }
+    }
+    false
+}
+
+fn walk_cases(cases: List[Case], name: String) -> bool {
+    for c in cases {
+        if !c.removed && walk_parts(c.parts, name) {
+            return true
+        }
+    }
+    false
+}
+
+// Keep the first continuation in locals. Further ones store the previous
+// node kind last, so the top kind always determines the width to pop.
+fn walk_save(parent: u64, field: u64, next: String) -> String {
+    "if d_top == 0 {\nd_first\(parent) = Some(view d_node)\nd_field = \(field)\nd_item = \(next)\n} else {\nstd.codec.walk_push(mut d_stack, d_node, \(field), \(next), d_top)\n}\nd_top = \(parent)\n"
+}
+
+fn walk_visit(child: u64, value: String, save: String) -> String {
+    "\(save)d_at\(child) = Some(view \(value))\nd_kind = \(child)\nd_pc = 0\ncontinue\n"
+}
+
+fn walk_arm(mut l: Lets, targets: Map[String, u64], t: String, tag: u64, save: String) -> String {
+    let code = if let Some(child) = map.get(targets, t) {
+        walk_visit(child, "d_value", save)
+    } else {
+        "std.codec.emit_with(d_value, \(codec_let(mut l, t)), d_out)?\n"
+    }
+    "std.codec_sink.write_u32(\(tag), d_out)\n\(code)"
+}
+
+fn walk_field(
+    mut l: Lets,
+    targets: Map[String, u64],
+    parent: u64,
+    field: u64,
+    last: bool,
+    s: Shape,
+    x: String,
+) -> String {
+    let tail = if last {
+        ir.empty_text()
+    } else {
+        walk_save(parent, field + 1, "0")
+    }
+    match s {
+        Seq(item: t) if map.contains(targets, t) => {
+            let child = option.unwrap(map.get(targets, t))
+            let mut save = walk_save(parent, field, "d_index + 1")
+            if last {
+                save = "if d_index + 1 < d_len {\n\(save)}\n"
+            }
+            let visit = walk_visit(child, "\(x)[d_index]", save)
+            return "let d_len = list.len(\(x))\nif d_pc < \(field) { std.codec_sink.write_u32(std.codec_sink.checked_count(d_len)?, d_out) }\nlet d_index = if d_pc == \(field) { d_pos } else { 0u64 }\nif d_index < d_len {\n\(visit)}\n"
+        }
+        Table(key: k, value: t) if map.contains(targets, t) => {
+            let child = option.unwrap(map.get(targets, t))
+            let visit = walk_visit(child, "d_value", walk_save(parent, field, "d_after"))
+            let key = codec_let(mut l, k)
+            return "if d_pc < \(field) { std.codec_sink.write_u32(std.codec_sink.checked_count(map.len(\(x)))?, d_out) }\nlet d_index = if d_pc == \(field) { d_pos } else { 0u64 }\nif let Some((d_after, d_key, d_value)) = std.codec.walk_entry(\(x), d_index) {\nstd.codec.emit_with(d_key, \(key), d_out)?\n\(visit)}\n"
+        }
+        With(ty: t) if map.contains(targets, t) => {
+            return walk_visit(option.unwrap(map.get(targets, t)), x, tail)
+        }
+        Maybe(item: t) if map.contains(targets, t) => {
+            let some = walk_arm(mut l, targets, t, 1, tail)
+            return "match \(x) { Some(d_value) => {\n\(some)}, None => { std.codec_sink.write_u32(0, d_out) } }\n"
+        }
+        Outcome(ok: a, err: b) if map.contains(targets, a) || map.contains(targets, b) => {
+            let ok = walk_arm(mut l, targets, a, 0, tail)
+            let err = walk_arm(mut l, targets, b, 1, tail)
+            return "match \(x) { Ok(d_value) => {\n\(ok)}, Error(d_value) => {\n\(err)} }\n"
+        }
+        _ => {}
+    }
+    "\(codec_put(mut l, s, x))\n"
+}
+
+// Odd positions resume an item after the count. Even positions start a field.
+fn walk_fields(
+    mut l: Lets,
+    targets: Map[String, u64],
+    parent: u64,
+    parts: List[Part],
+    sum: bool,
+) -> String {
+    let mut body = ir.empty_text()
+    for k in 0u64 .. list.len(parts) {
+        let x = if sum {
+            "d_p\(k)"
+        } else {
+            "d_node.\(parts[k].label)"
+        }
+        let code = walk_field(
+            mut l,
+            targets,
+            parent,
+            2 * k + 1,
+            k + 1 == list.len(parts),
+            parts[k].shape,
+            x,
+        )
+        ir.put_text(mut body, "if d_pc <= \(2 * k + 1) {\n\(code)}\n")
+    }
+    body
+}
+
+fn frame_encode(
+    mut l: Lets,
+    name: String,
+    cases: List[Case],
+    sum: bool,
+    payloads: Map[String, List[Part]],
+) -> String {
+    let mut targets: Map[String, u64] = map.new()
+    ir.map_insert(mut targets, ir.dup(name), 1)
+    for (record, _) in payloads {
+        let id = map.len(targets) + 1
+        ir.map_insert(mut targets, ir.dup(record), id)
+    }
+    let mut init =
+        "let mut d_stack: List[u64] = []\nlet mut d_top = 0u64\nlet mut d_field = 0u64\nlet mut d_item = 0u64\nlet mut d_kind = 1u64\nlet mut d_pc = 0u64\nlet mut d_pos = 0u64\n"
+    let mut body = "loop {\n"
+    let mut resume = "if d_top == 0 { return Ok(()) }\n"
+    for (ty, id) in targets {
+        let first = if id == 1 {
+            "Some(view d_x)"
+        } else {
+            "std.codec.walk_empty::[\(ty), \(name)](d_x)"
+        }
+        ir.put_text(
+            mut init, "let mut d_at\(id): Option[View[\(ty)]] = \(first)\nlet mut d_first\(id): Option[View[\(ty)]] = \(first)\n",
+        )
+        ir.put_text(
+            mut body, "if d_kind == \(id) {\nlet Some(d_node) = d_at\(id) else { fail(\"missing codec node\") }\n",
+        )
+        if id != 1 {
+            let fields = option.unwrap(map.get(payloads, ty))
+            ir.put_text(mut body, walk_fields(mut l, targets, id, fields, false))
+        } else if !sum {
+            ir.put_text(mut body, walk_fields(mut l, targets, id, cases[0].parts, false))
+        } else {
+            ir.put_text(mut body, "match d_node {\n")
+            for tag in 0u64 .. list.len(cases) {
+                let v = view cases[tag]
+                if v.removed {
+                    continue
+                }
+                let mut binds: List[String] = ir.empty_list()
+                for k in 0u64 .. list.len(v.parts) {
+                    let label = view v.parts[k].label
+                    ir.push(
+                        mut binds,
+                        if string.is_empty(label) {
+                            "d_p\(k)"
+                        } else {
+                            "\(label): d_p\(k)"
+                        },
+                    )
+                }
+                let pat = if list.is_empty(binds) {
+                    ir.dup(v.name)
+                } else {
+                    frame_fields("\(v.name)(", binds)
+                }
+                ir.put_text(
+                    mut body, "\(pat) => {\nif d_pc == 0 { std.codec_sink.write_u32(\(tag), d_out) }\n",
+                )
+                ir.put_text(mut body, walk_fields(mut l, targets, id, v.parts, true))
+                ir.put_text(mut body, "},\n")
+            }
+            ir.put_text(mut body, "}\n")
+        }
+        ir.put_text(mut body, "}\n")
+        ir.put_text(
+            mut resume, "if d_top == \(id) {\nif list.is_empty(d_stack) {\nd_at\(id) = d_first\(id)\nd_pc = d_field\nd_pos = d_item\nd_top = 0\n} else {\nlet (d_v, d_f, d_i, d_t) = std.codec.walk_pop::[\(ty), \(name)](mut d_stack, d_x)\nd_at\(id) = Some(view d_v)\nd_pc = d_f\nd_pos = d_i\nd_top = d_t\n}\nd_kind = \(id)\ncontinue\n}\n",
+        )
+    }
+    ir.cat4(init, body, resume, "}\n")
+}
