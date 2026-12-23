@@ -30,8 +30,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = Path(__file__).with_name("fixtures") / "front.tar.gz"
-REVISION = "3603cd07a6eeef550051a168a973c31c15740dbe"
-SHA256 = "dfc6840857ed72fd6c8b1bdcf51247cb2dfd1e28a1cbf405a4de6c200979b2d9"
+REVISION = "6c9cdb5087dad69302c61441a2ff70752aa30b9e"
+SHA256 = "5c0e0d700f967bb2c48f0a63c898dfad7de67baa40bbce7ee0628e2bf3126d42"
 
 
 def input_path(name):
@@ -39,11 +39,11 @@ def input_path(name):
 
 
 @contextmanager
-def front_source():
+def front_source(parent=None):
     data = ARCHIVE.read_bytes()
     if hashlib.sha256(data).hexdigest() != SHA256:
         raise ValueError(f"{ARCHIVE} does not match the pinned SHA-256")
-    with tempfile.TemporaryDirectory(prefix="front-source-") as directory:
+    with tempfile.TemporaryDirectory(prefix="front-source-", dir=parent) as directory:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             if archive.pax_headers.get("comment") != REVISION:
                 raise ValueError(f"{ARCHIVE} is not a git archive of hirsel-lang/front@{REVISION}")
@@ -54,7 +54,8 @@ def front_source():
 def laws(hirsel):
     with front_source() as front:
         run = subprocess.run(
-            [hirsel, "test", "--all", ".", "--frozen", "--package-store", "vendor", "--fixture", "files=fixtures",
+            [hirsel, "test", "--all", ".", "--frozen", "--package-store", "vendor",
+             "--grant", "Clock", "--grant", "Tasks", "--grant", "Fs", "--grant", "Net",
              "--rerun", "--test-timeout", "300"],
             cwd=front, capture_output=True, text=True)
     sys.stdout.write(run.stdout + run.stderr)
@@ -64,9 +65,9 @@ def laws(hirsel):
 
 
 def native(hirsel):
-    with front_source() as front, tempfile.TemporaryDirectory(prefix="front-gate-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="front-gate-") as scratch, front_source(scratch) as front:
         subprocess.run([sys.executable, front / "tests/native_reload.py", hirsel,
-                        Path(scratch) / "hirsel-front"], check=True)
+                        Path(scratch) / "hirsel-front"], cwd=scratch, env={**os.environ, "TMPDIR": scratch}, check=True)
 
 
 ENTRY = "hirsel.ai/front@1/main/main"
@@ -239,7 +240,7 @@ def direct(hirsel, scratch):
         package.mkdir()
         (package / "hirsel.hdata").write_text(DIRECT_MANIFEST)
         (package / "main.hirsel").write_text(source)
-        return build(hirsel, package, scratch / f"{name}-front", grants)
+        return build(hirsel, package, scratch / f"{name}-front", grants, cwd=scratch)
 
     image = product("reserved", DIRECT_FRONT)
     service = Service(image, "--serve")
@@ -721,12 +722,13 @@ def hup(hirsel, package, work):
 
 
 def signal_path(hirsel):
-    with front_source() as front, tempfile.TemporaryDirectory(prefix="front-signal-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="front-signal-") as scratch:
         scratch = Path(scratch)
         (scratch / "direct").mkdir()
         (scratch / "hup").mkdir()
         direct(hirsel, scratch / "direct")
-        hup(hirsel, front, scratch / "hup")
+        with front_source(scratch / "hup") as front:
+            hup(hirsel, front, scratch / "hup")
 
 
 def main():
