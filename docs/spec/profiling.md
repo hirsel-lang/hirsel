@@ -1426,25 +1426,13 @@ scheduler-local runtime ID and a profile-wide ID. A causal edge records
 the witnessed source, destination and object. Timer, external and unresolved
 wakes end the measured chain. Latest reads and publishes do not park.
 
-In ordinary capture, each worker starts with two preallocated host chunks outside the program's
-memory budget. `HIRSEL_PROFILE_CHUNK_BYTES` sets each chunk's size in
-bytes for ordinary runtime streams, from 65,536 bytes to 67,108,864 bytes.
-Live memory defaults to 524,288 bytes. Other streams default to 65,536 bytes.
-A drain thread writes sealed chunks, and sealing a chunk wakes it. A finite
-task writer without memory tracing can splice another chunk into its ring
-when the next one is still sealed. It reuses these chunks until retirement.
-Each writer can hold up to 32 additional chunks. The drain copies sealed
-prefixes into ordered 1 MiB blocks for a separate file writer, returning
-the chunks without waiting for each file write. Blocks and extra chunks
-share the same 64 MiB payload limit across the run. At that limit the
-drain can wait for a returned block. The worker never waits for the drain.
-On Linux the file writer requests incremental writeback and advises the
-kernel to discard clean pages behind the stream. Neither hint establishes
-durability. Finishing waits for the file writer and reports write failures.
-A worker that cannot obtain space drops the new record, and so does a record emitted while its
-thread's writer is already in use, such as from an allocation inside it.
-Each registration receives a zero-based sequence number. The drain writes
-one LOSS footer for each retired writer. It carries the producer loss total,
+A `--tasks` program keeps its runtime records in one buffer of 67,108,864
+bytes, mapped at startup and shared by up to 256 threads. The size is fixed.
+The program writes the buffer to the capture once, as it finishes. When a
+record does not fit, the program drops it and every later one and counts them.
+It never overwrites a stored record. A write that fails leaves out END.
+Each registration receives a zero-based sequence number. The program
+writes one LOSS footer for each writer. It carries the producer loss total,
 memory attempts, evictions, payload attempts and retirement bit. `runtime_loss_footer` retains every
 received footer, including zeroes, keyed by stream ID and file ordinal.
 `worker_coverage` separates losses by writer sequence and category even
