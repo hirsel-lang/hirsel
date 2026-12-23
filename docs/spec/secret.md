@@ -148,15 +148,33 @@ An approval does not cover the compiler version or the emitted machine code, and
 vouch for the compiler itself. A build that refuses a kernel prints the compiler's identity
 beside the difference for that reason.
 
-Three files in `core/core` record the approvals. A build only reads them.
+`compiler/hirsel-compiler/check_core_reviews.hirsel` is the only copy of the approvals. The
+toolchain is compiled with it. A build only reads it, and no command writes it.
 
-| File | Each line |
+| Constant | Each line |
 | --- | --- |
-| `protected.qualified` | The contract and the approved identity of one kernel, for one target, feature set and profile. |
-| `protected.components` | One part, and the kernels that reach it. A reviewer reads this to see what changed. |
-| `protected.receivers` | One function or operation outside the kernels that receives a protected value, with the types it takes and returns and the runtime routines that it hands the value to. |
+| `QUALIFIED_KERNELS` | A build, a contract with its charges, or one part, and the kernels it approves. A build is a target, a feature set and a profile. |
+| `AUTHORIZED_CONTRACTS` | What one protected contract may do, behind its identity. |
+| `QUALIFIED_RECEIVERS` | One function or operation outside the kernels that receives a protected value, with the types it takes and returns and the runtime routines that it hands the value to. |
 
-`protected.receivers` starts with four shared lines. Each names its members one by one and
+A kernel is approved for a build when its contract is authorized and the lines that name it
+are exactly its build, its contract and charges, and the parts it reaches. A line that is
+missing, left over or repeated refuses it. A contract without a kernel line authorizes no
+code.
+
+To approve a changed kernel:
+
+1. Build the compiler from the edited tree, then a program that uses the kernel. The refusal
+   names the kernel, says what changed and prints the lines to remove behind `-` and to add
+   behind `+`.
+2. Read the changed source. A new contract needs its own line in `AUTHORIZED_CONTRACTS`.
+3. Edit the lines by hand. A line names all of its kernels, so add or remove the kernel's name
+   where other kernels keep the line.
+4. Build the compiler again and run the law `every_linked_kernel_is_the_reviewed_one`. It
+   compares the whole table for every target and profile, and prints what still differs.
+5. A person other than the author reviews the edit and the source change together.
+
+`QUALIFIED_RECEIVERS` starts with four shared lines. Each names its members one by one and
 gives the reason.
 
 - `every open type` names the opaque types of core that hold nothing protected. Every other
@@ -186,12 +204,12 @@ approval is refused.
 An operation that the compiler or its runtime supplies is trusted by its name and signature,
 even where the source shows a body for it. `core.ct.opaque_word` and
 `core.ct.require_shape` are examples. **A change to what such an operation does changes no
-line in these files.** The laws below cover its behaviour instead. An operation that no
+line in this file.** The laws below cover its behaviour instead. An operation that no
 line names is refused. A routine with numbered operations is approved for each number; a
 number that is computed as the program runs is refused.
 
 A native build refuses a kernel whose approval is missing or differs, and a receiver without
-an approved line. The refusal names it, says what differs and prints the lines that a
+an approved line. The refusal names it, says what differs and prints the change that a
 reviewer would have to approve. It shows no protected data, and the build never writes the
 lines itself. A cached kernel is used only under the approval it was compiled with.
 
@@ -207,6 +225,8 @@ Laws:
 
 - a changed helper two calls away in another module changes the identity, and a comment, a
   moved line or an unrelated function does not;
+- a kernel is refused by name for each part that its approval lacks, repeats or keeps after the
+  kernel no longer reaches it;
 - a kernel compiled under an old approval is compiled again before it is linked;
 - a new function that reads a protected value is refused by name in any module, including one
   that only holds values;
@@ -300,7 +320,7 @@ The validator discloses one byte that says whether the reply was valid, then fiv
 account, payer, scope, expiry and generation. It discloses them only when all 104 public
 bytes of the reply equal the caller's expectation, so the caller already holds each fact.
 A refused reply gives a result of zeros. The `facts` of its line in
-`core/core/protected.authority` permit these 41 bytes.
+`AUTHORIZED_CONTRACTS` permit these 41 bytes.
 
 The issuer holds both children and all facts privately until it has verified
 the two distinct transitions and rechecked the live account, generation,
