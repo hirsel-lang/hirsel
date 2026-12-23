@@ -14,6 +14,12 @@ pub const CHECK_TARGET_NS: u64 = 50000000
 
 pub const TEST_TARGET_NS: u64 = 200000000
 
+/// How late the driver may write a request. Past it the driver, not the toolchain, set the
+/// latency. Recorded runs stay within 0.1 ms.
+pub const MAX_LAG_NS: u64 = 1000000
+
+pub const TIMING: String = "intended-to-exit, each request written within 1 ms of its time"
+
 /// Witnesses the toolchain does not report yet; a summary that lacks one is incomplete.
 pub fn missing_witnesses() -> List[String] {
     [
@@ -141,25 +147,22 @@ pub fn mix_of(id: String) -> Option[Mix] {
 pub fn rows() -> List[model.catalog.Row] {
     let mut specs: List[table.Spec] = list.new()
     for c in cells() {
-        list.push(
-            mut specs,
-            table.spec(
-                c.id,
-                "i9",
-                list.new(),
-                600u64,
-                [
-                    runners.decl.wall_ns("p50_ns"),
-                    runners.decl.wall_ns("p95_ns"),
-                    runners.decl.wall_ns("p99_ns"),
-                    runners.decl.wall_ns("cpu_ns"),
-                    runners.decl.peak_rss(),
-                    runners.decl.tally("errors"),
-                    runners.decl.optional(runners.decl.instructions()),
-                    runners.decl.optional(runners.decl.cycles()),
-                ],
-            ),
-        )
+        let mut metrics: List[
+            model.wire.MetricDecl,
+        ] = [
+            runners.decl.wall_ns("p50_ns"),
+            runners.decl.wall_ns("p95_ns"),
+            runners.decl.wall_ns("p99_ns"),
+            runners.decl.wall_ns("cpu_ns"),
+            runners.decl.peak_rss(),
+            runners.decl.tally("errors"),
+            runners.decl.optional(runners.decl.instructions()),
+            runners.decl.optional(runners.decl.cycles()),
+        ]
+        if has_target(c) {
+            list.push(mut metrics, runners.decl.faults("targets_missed"))
+        }
+        list.push(mut specs, table.spec(c.id, "i9", list.new(), 600u64, take metrics))
     }
     for m in mixes() {
         let mut metrics: List[
@@ -246,7 +249,8 @@ pub type Summary: key {
     avoided: u64,
     executed: u64,
     first_failure: Option[String],
-    met: Option[bool]
+    /// What the cell's target asks for and did not get, for a cell that has one.
+    missed: Option[List[String]]
 }
 
 fn number(s: String) -> Result[u64, String] {
@@ -549,6 +553,43 @@ pub fn target_ns(c: Cell) -> Option[u64] {
     }
 }
 
+pub fn has_target(c: Cell) -> bool {
+    c.cache == "cold" || option.is_some(target_ns(c))
+}
+
+fn missed(c: Cell, s: Summary) -> List[String] {
+    let mut out: List[String] = list.new()
+    if s.failed > 0u64 {
+        list.push(mut out, "\(s.failed) failed")
+    }
+    if let Some(t) = target_ns(c) {
+        if s.p95_ns >= t {
+            list.push(mut out, "p95 \(ms(s.p95_ns)) ms is not below \(ms(t)) ms")
+        }
+    }
+    if c.cache == "fresh" && s.forced != c.width {
+        list.push(mut out, "\(s.forced) of \(c.width) ran afresh")
+    }
+    if c.cache == "cached" && s.hits != c.width {
+        list.push(mut out, "\(s.hits) of \(c.width) were cached")
+    }
+    if c.cache == "cold" && s.executed != 1u64 {
+        list.push(mut out, "one key ran \(s.executed) times")
+    }
+    out
+}
+
+/// Refuses a request the driver wrote too long after its time.
+fn prompt(id: String, k: Client) -> Result[(), String] {
+    let lag = k.sent_ns - k.due_ns
+    if lag > MAX_LAG_NS {
+        return Error(
+            "\(id): the driver, not the toolchain, set the latency: it wrote request \(k.i) \(lag) ns late, past \(MAX_LAG_NS)",
+        )
+    }
+    Ok(())
+}
+
 /// One answered request: its driver record, answer and usage.
 pub type Reply: key {
     client: Client,
@@ -598,7 +639,7 @@ pub fn summarize(c: Cell, p: Probe, replies: List[Reply]) -> Result[Summary, Str
         avoided: 0u64,
         executed: 0u64,
         first_failure: None,
-        met: None,
+        missed: None,
     )
     let mut latency: List[u64] = list.new()
     let mut all: List[Client] = list.new()
@@ -611,6 +652,7 @@ pub fn summarize(c: Cell, p: Probe, replies: List[Reply]) -> Result[Summary, Str
         if k.sent_ns < k.due_ns || k.done_ns < k.sent_ns {
             return Error("\(c.id): request \(k.i) has unordered times")
         }
+        prompt(c.id, k)?
         list.push(mut latency, k.done_ns - k.due_ns)
         list.push(mut all, clone(k))
         if k.sent_ns - k.due_ns > s.lag_ns {
@@ -657,19 +699,25 @@ pub fn summarize(c: Cell, p: Probe, replies: List[Reply]) -> Result[Summary, Str
     s.p99_ns = percentile(latency, 99u64)
     s.max_ns = percentile(latency, 100u64)
     s.inflight = inflight(all)
-    s.met = match target_ns(c) {
-        Some(
-            t,
-        ) => Some(
-            s.failed == 0u64
-                && s.p95_ns < t
-                && (c.cache != "fresh" || s.forced == c.width)
-                && (c.cache != "cached" || s.hits == c.width),
-        ),
-        None if c.cache == "cold" => Some(s.failed == 0u64 && s.executed == 1u64),
-        None => None,
+    if has_target(c) {
+        s.missed = Some(missed(c, s))
     }
     Ok(s)
+}
+
+pub fn metrics(s: Summary) -> List[model.wire.Metric] {
+    let mut out: List[model.wire.Metric] = [
+        runners.decl.whole("p50_ns", s.p50_ns),
+        runners.decl.whole("p95_ns", s.p95_ns),
+        runners.decl.whole("p99_ns", s.p99_ns),
+        runners.decl.whole("cpu_ns", int.saturating_mul(s.cpu_ms, 1000000u64)),
+        runners.decl.whole("peak_rss_bytes", int.saturating_mul(s.rss_kb, 1024u64)),
+        runners.decl.whole("errors", s.failed),
+    ]
+    if let Some(why) = s.missed {
+        list.push(mut out, runners.decl.whole("targets_missed", list.len(why)))
+    }
+    out
 }
 
 fn ms(ns: u64) -> String {
@@ -678,10 +726,15 @@ fn ms(ns: u64) -> String {
 
 /// One summary line; every summary is incomplete until the missing witnesses are reported.
 pub fn line(s: Summary) -> String {
-    let met = match s.met {
-        Some(true) => "met",
-        Some(false) => "missed",
-        None => "none",
+    let target = match s.missed {
+        Some(why) => if list.is_empty(why) {
+            string.from("met")
+        } else {
+            let mut text = string.new()
+            string.join(mut text, why, "; ")
+            "missed (\(text))"
+        },
+        None => string.from("none"),
     }
     let mut missing = string.new()
     for w in missing_witnesses() {
@@ -694,7 +747,7 @@ pub fn line(s: Summary) -> String {
         Some(f) => " first_error=\"\(f)\"",
         None => string.new(),
     }
-    "\(s.id) offered=\(s.offered) errors=\(s.failed) hits=\(s.hits) misses=\(s.misses) forced=\(s.forced) ran=\(s.ran) p50_ms=\(ms(s.p50_ns)) p95_ms=\(ms(s.p95_ns)) p99_ms=\(ms(s.p99_ns)) max_ms=\(ms(s.max_ns)) submit_lag_ms=\(ms(s.lag_ns)) inflight=\(s.inflight) cpu_ms=\(s.cpu_ms) major_faults=\(s.major) minor_faults=\(s.minor) peak_rss_kb=\(s.rss_kb) switches=\(s.switches) avoided=\(s.avoided) executed=\(s.executed) target=\(met) incomplete=\(missing)\(first)\n"
+    "\(s.id) offered=\(s.offered) errors=\(s.failed) hits=\(s.hits) misses=\(s.misses) forced=\(s.forced) ran=\(s.ran) p50_ms=\(ms(s.p50_ns)) p95_ms=\(ms(s.p95_ns)) p99_ms=\(ms(s.p99_ns)) max_ms=\(ms(s.max_ns)) submit_lag_ms=\(ms(s.lag_ns)) inflight=\(s.inflight) cpu_ms=\(s.cpu_ms) major_faults=\(s.major) minor_faults=\(s.minor) peak_rss_kb=\(s.rss_kb) switches=\(s.switches) avoided=\(s.avoided) executed=\(s.executed) target=\(target) incomplete=\(missing)\(first)\n"
 }
 
 /// One part of a mixed cell. Latency runs from the intended submission. `wait_ms` is the part
@@ -779,6 +832,7 @@ pub fn summarize_mix(m: Mix, p: Probe, replies: List[Reply]) -> Result[List[Part
         if k.sent_ns < k.due_ns || k.done_ns < k.sent_ns {
             return Error("\(m.id): request \(k.i) has unordered times")
         }
+        prompt(m.id, k)?
     }
     let mut out: List[PartSummary] = list.new()
     let mut from = 0u64
