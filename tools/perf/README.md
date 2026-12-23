@@ -412,6 +412,11 @@ Memory a program keeps by design until a limit ends is `growing` too. Such a row
 states a price: each cycle must charge exactly that many bytes, and live bytes
 may not gain more than the charge did.
 
+A `Peaks` row covers a program assembled from a recipe. It is run once per count,
+and its peak resident memory is compared between the runs. That sees only a leak
+that passes `resident_bytes` in the longest run. The runner checks the answer each
+run prints, not the program.
+
 The `longlived/control` rows have a known answer: two leaks, a cache that fills,
 heavy churn and slack. If one of them gets a different verdict, every other row
 of that run is refused as unproven.
