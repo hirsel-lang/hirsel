@@ -29,7 +29,7 @@ def workspace():
     for src in packages:
         shutil.copytree(ROOT / 'tools' / src, work / src)
     (work / 'hirsel.hdata').write_text('pkg_v1.Workspace(members: ' + json.dumps(packages) + ')\n')
-    subprocess.run([compiler(), 'lock', '.', '--offline'], cwd=work, check=True)
+    subprocess.run([compiler(), 'lock', '.', '--offline'], cwd=work, stdout=sys.stderr, check=True)
     return scratch
 
 
@@ -39,7 +39,7 @@ def policy(destination=None):
     subprocess.run([compiler(), 'build', 'toolchain-dist/product', '--frozen', '--grant', 'Stdin', '--grant', 'Stdout',
                     '--grant', 'Stderr', '--grant', 'ReadOnlyDir=.', '--grant',
                     f'Dir={destination}' if destination else 'ReadOnlyDir=.', '-o', 'policy'],
-                   cwd=work, check=True)
+                   cwd=work, stdout=sys.stderr, check=True)
     return work / 'policy'
 
 
@@ -47,7 +47,7 @@ def policy(destination=None):
 def verifier():
     work = Path(workspace().name)
     subprocess.run([compiler(), 'build', 'toolchain-dist/verification', '--frozen', '--grant', 'Stdin',
-                    '--grant', 'Stdout', '--grant', 'Stderr', '-o', 'verify'], cwd=work, check=True)
+                    '--grant', 'Stdout', '--grant', 'Stderr', '-o', 'verify'], cwd=work, stdout=sys.stderr, check=True)
     return work / 'verify'
 
 
