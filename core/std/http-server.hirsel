@@ -129,8 +129,10 @@ fn read_head(
     cfg: Config,
     inbox: Sender[ConnectionSignal],
     slot: u64,
+    turn: u64,
     signal: Option[DrainSignal],
     mut active: bool,
+    mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> HeadResult waits {
     let mut deadline = clock.deadline_after_ms(start, cfg.first_head_ms)
     if !first {
@@ -160,7 +162,7 @@ fn read_head(
             HeadNeeds => {},
         }
         // A whole head commits with its route claim, a partial one before the next wait.
-        if list.len(b) != 0 && !commit_active(inbox, slot, mut active) {
+        if list.len(b) != 0 && !commit_active(inbox, slot, turn, mut active, mut claim_rx) {
             return PeerClosed
         }
         match receive_head(mut r, mut b, c, until, cfg) {
@@ -319,7 +321,8 @@ fn reject(mut b: WireBody, status: u16) -> Step waits {
     if b.committed || b.output_failed {
         return CloseConnection(PeerLost)
     }
-    if !commit_active(b.read_control.inbox, b.read_control.slot, mut b.active) {
+    let mut one: Option[Receiver[ClaimReply]] = None
+    if !commit_active(b.read_control.inbox, b.read_control.slot, b.turn, mut b.active, mut one) {
         return CloseConnection(PeerLost)
     }
     match http_writer.reply_error_until(
@@ -800,32 +803,116 @@ type Answer: send =
     | Budget(http_diagnostics.HandlerBudget)
     | Rendered
 
+type HandlerChannels: send {
+    requests: Sender[Demand],
+    commands: Receiver[Demand],
+    answers: Sender[Pull],
+    replies: Receiver[Pull],
+}
+
+// A request's head stays in one block for the whole connection.
+type HeadBox: send {
+    head: http1.Head
+}
+
+type ConnPool: send {
+    head: Option[Box[HeadBox]],
+    channels: Option[HandlerChannels],
+    claim_rx: Option[Receiver[ClaimReply]],
+}
+
+// The worker's channel ends, handed back once a handler leaves its body alone.
+type WorkerEnds: send {
+    requests: Sender[Demand],
+    replies: Receiver[Pull]
+}
+
+type ChildDone[E: send]: send {
+    state: E,
+    reply: Result[Answer, HandlerError],
+    binding: RequestBinding,
+    head: Box[HeadBox],
+    ends: Option[WorkerEnds],
+}
+
 type Worker[S: send, E: send]: send {
-    head: http1.Head,
+    head: Box[HeadBox],
     invocation: Invocation[S],
     state: E,
     invoke: fn(
         take Invocation[S],
-        http1.Head,
+        Box[HeadBox],
         E,
         mut RequestBinding,
+        mut Option[WorkerEnds],
     ) -> Result[Answer, HandlerError] waits,
 }
 
-fn handle_in_child[S: send, E: send](
-    take job: Worker[S, E],
-) -> (E, Result[Answer, HandlerError], RequestBinding) waits {
-    let Worker(head, invocation: take invocation, state: take state, invoke) = take job
+fn handle_in_child[S: send, E: send](take job: Worker[S, E]) -> ChildDone[E] waits {
+    let Worker(head: take head, invocation: take invocation, state: take state, invoke) = take job
     let mut binding: RequestBinding = Unattempted
-    let reply = invoke(take invocation, head, state, mut binding)
-    (take state, take reply, binding)
+    let mut ends: Option[WorkerEnds] = None
+    let reply = invoke(take invocation, head, state, mut binding, mut ends)
+    ChildDone(state: take state, reply: take reply, binding, head: take head, ends: take ends)
+}
+
+// Separate from run_handler so that the handler never runs above this frame.
+fn conclude[S: send](
+    take handled: Result[Outcome, HandlerError],
+    now: u64,
+    req: Request,
+    mut responder: Body,
+    routes: router.Router[S],
+    meta: http_connection_fields.RequestHead,
+    entry: router.Entry[S],
+    clock: Clock,
+    stop: Option[DrainSignal],
+    deadline: u64,
+    cfg: Config,
+) -> Result[Answer, HandlerError] waits {
+    let outcome = (take handled)?
+    let end = clamp_deadline(stop, deadline)
+    if now >= end {
+        return if end == deadline {
+            Ok(Budget(HandlerTime(int.saturating_add(cfg.handler_ms, (now - deadline) / 1000000))))
+        } else {
+            Ok(Refusal(503))
+        }
+    }
+    match take outcome {
+        // A 2xx answer to CONNECT opens a tunnel (RFC 9110 §9.3.6). Only upgrade.tunnel does.
+        Reply(take reply) => if meta.connect && reply.status >= 200 && reply.status < 300 {
+            Error(InvalidUpgrade)
+        } else {
+            let mut selected = take reply
+            if let Some(field) = router.response_field(routes) {
+                if has_media_type(selected, field.media) {
+                    header(mut selected, clone(field.name), clone(field.value))?
+                }
+            }
+            let worker = match selected.body {
+                MeasuredBody(n, _) => WorkerBody(n, None),
+                TrailerBody(sink, _) => WorkerBody(None, Some(share_trailer_plan(sink.plan))),
+                _ => return Ok(Ordinary(take selected)),
+            }
+            let producer = replace(mut selected.body, take worker)
+            responder.used = true
+            render_body(take selected, take producer, responder)
+        },
+        Stream(_) if meta.connect => Error(InvalidUpgrade),
+        Upgrade(take spec) => prepare_upgrade(req, take spec, entry.route.upgrade_bytes, clock),
+        Stream(
+            take spec,
+        ) => prepare_stream(take spec, entry.route.stream_bytes, routes, clock, now, end),
+    }
 }
 
 fn run_handler[S: send](
     take job: Invocation[S],
-    head: http1.Head,
+    held: Box[HeadBox],
     state: S,
     mut binding: RequestBinding,
+    mut ends: Option[WorkerEnds],
 ) -> Result[Answer, HandlerError] waits {
     let Invocation(
         input: take input,
@@ -852,12 +939,14 @@ fn run_handler[S: send](
             n,
         ) if !meta.expect_continue
             && n <= cfg.body_inline
-            && n <= list.len(input) - head.end => Some(list.slice(input, head.end, head.end + n)),
+            && n
+                <= list.len(input) -
+                    held.head.end => Some(list.slice(input, held.head.end, held.head.end + n)),
         _ => None,
     }
     let req = Request(
         input: view input,
-        head: view head,
+        held: view held,
         meta,
         frame,
         segments: take normalized,
@@ -872,68 +961,61 @@ fn run_handler[S: send](
         state_max: cfg.state_max,
         out_cap: cfg.out_cap,
     )
-    let mut responder = Body(
-        requests: take requests,
-        replies: take replies,
-        clock,
-        stop: share_signal(stop),
-        handler_deadline: deadline,
-        relay_end,
-        write_ms: cfg.write_ms,
-        remaining: match frame {
-            ContentLength(n) => Some(n),
-            Empty => Some(0u64),
-            _ => None
-        },
-        body_max,
-        read_control: view control,
-        binding: Unattempted,
-        trailers: if frame == Chunked {
-            Pending
-        } else {
-            NoTrailers
-        },
-    )
-    let handler = entry.route.handler
-    let handled = region scratch {
-        handler(req, scratch, mut responder, state)
+    let mut used = false
+    let reply = {
+        let mut responder = Body(
+            requests: view requests,
+            replies: view replies,
+            clock,
+            stop: share_signal(stop),
+            handler_deadline: deadline,
+            relay_end,
+            write_ms: cfg.write_ms,
+            remaining: match frame {
+                ContentLength(n) => Some(n),
+                Empty => Some(0u64),
+                _ => None
+            },
+            body_max,
+            read_control: view control,
+            input: view input,
+            held: view held,
+            binding: Unattempted,
+            trailers: if frame == Chunked {
+                Pending
+            } else {
+                NoTrailers
+            },
+            used: false,
+        )
+        let handler = entry.route.handler
+        let handled = region scratch {
+            handler(req, scratch, mut responder, state)
+        }
+        let now = host.mono_ns(clock)
+        let answer = conclude(
+            take handled,
+            now,
+            req,
+            mut responder,
+            routes,
+            meta,
+            entry,
+            clock,
+            stop,
+            deadline,
+            cfg,
+        )
+        binding = responder.binding
+        used = responder.used
+        take answer
     }
-    binding = responder.binding
-    let outcome = (take handled)?
-    let now = host.mono_ns(clock)
-    let end = clamp_deadline(stop, deadline)
-    if now >= end {
-        return if end == deadline {
-            Ok(Budget(HandlerTime(int.saturating_add(cfg.handler_ms, (now - deadline) / 1000000))))
-        } else {
-            Ok(Refusal(503))
+    if !used {
+        if let Ok(()) = channel.send(requests, HandlerDone) {
+            ends = Some(WorkerEnds(requests: take requests, replies: take replies))
         }
     }
-    match take outcome {
-        // A 2xx answer to CONNECT opens a tunnel (RFC 9110 §9.3.6). Only upgrade.tunnel does.
-        Reply(take reply) => if meta.connect && reply.status >= 200 && reply.status < 300 {
-            Error(InvalidUpgrade)
-        } else {
-            let mut selected = take reply
-            if let Some(field) = router.response_field(routes) {
-                if has_media_type(selected, field.media) {
-                    header(mut selected, clone(field.name), clone(field.value))?
-                }
-            }
-            let worker = match selected.body {
-                MeasuredBody(n, _) => WorkerBody(n, None),
-                TrailerBody(sink, _) => WorkerBody(None, Some(share_trailer_plan(sink.plan))),
-                _ => return Ok(Ordinary(take selected)),
-            }
-            let producer = replace(mut selected.body, take worker)
-            render_body(take selected, take producer, responder)
-        },
-        Stream(_) if meta.connect => Error(InvalidUpgrade),
-        Upgrade(take spec) => prepare_upgrade(req, take spec, entry.route.upgrade_bytes, clock),
-        Stream(
-            take spec,
-        ) => prepare_stream(take spec, entry.route.stream_bytes, routes, clock, now, end),
-    }
+    take reply
 }
 
 fn prepare_upgrade(
@@ -1122,20 +1204,22 @@ fn write_worker_body(
 
 fn invoke_shared[S: shareable + send](
     take job: Invocation[S],
-    head: http1.Head,
+    held: Box[HeadBox],
     state: Arc[S],
     mut binding: RequestBinding,
+    mut ends: Option[WorkerEnds],
 ) -> Result[Answer, HandlerError] waits {
-    run_handler(take job, head, state, mut binding)
+    run_handler(take job, held, state, mut binding, mut ends)
 }
 
 fn invoke_owned[S: send](
     take job: Invocation[S],
-    head: http1.Head,
+    held: Box[HeadBox],
     state: Box[S],
     mut binding: RequestBinding,
+    mut ends: Option[WorkerEnds],
 ) -> Result[Answer, HandlerError] waits {
-    run_handler(take job, head, state, mut binding)
+    run_handler(take job, held, state, mut binding, mut ends)
 }
 
 fn finish_shared[S: shareable + send](hook: fn(S), state: Arc[S]) {
@@ -1165,7 +1249,8 @@ fn route_lease[S: send](entry: router.Entry[S]) -> RouteLease noalloc {
 fn handle[S: send, E: send, P: shareable + send](
     take wire_body: WireBody,
     mut trace: Option[RequestTrace],
-    head: http1.Head,
+    mut pool: ConnPool,
+    turn: u64,
     meta: http_connection_fields.RequestHead,
     frame: Framing,
     peer: TransportPeer,
@@ -1180,9 +1265,10 @@ fn handle[S: send, E: send, P: shareable + send](
     tasks: Tasks,
     invoke: fn(
         take Invocation[S],
-        http1.Head,
+        Box[HeadBox],
         E,
         mut RequestBinding,
+        mut Option[WorkerEnds],
     ) -> Result[Answer, HandlerError] waits,
     notify: fn(fn(S), E),
     mut note: Option[http_diagnostics.Note],
@@ -1194,14 +1280,22 @@ fn handle[S: send, E: send, P: shareable + send](
     }
     match decoded {
         Ok(Ok(())) => {},
-        Ok(Error(BadTarget)) => return (reject(mut b, 400), take b),
-        Ok(
-            Error(TargetCapacity(requested, available)),
-        ) => return (BudgetRefused(TargetBytes(Capacity(requested, available))), take b),
-        Error(c) => return (BudgetRefused(TargetBytes(c)), take b),
+        Ok(Error(BadTarget)) => {
+            return (reject(mut b, 400), take b)
+        },
+        Ok(Error(TargetCapacity(requested, available))) => {
+            return (BudgetRefused(TargetBytes(Capacity(requested, available))), take b)
+        },
+        Error(c) => {
+            return (BudgetRefused(TargetBytes(c)), take b)
+        },
     }
     let backing = arc.share(b.input)
-    let verb = part(backing, head.method)
+    let (method_span, version, head_end) = match view pool.head {
+        Some(h) => (h.head.method, h.head.version, h.head.end),
+        None => fail("missing head"),
+    }
+    let verb = part(backing, method_span)
     let star = part(b.input, meta.path) == b"*"
     let suppress = verb == b"HEAD"
     let selected: Option[View[router.Entry[S]]] = if star {
@@ -1230,14 +1324,25 @@ fn handle[S: send, E: send, P: shareable + send](
         let Some(generation) = plan else {
             fail("missing head plan")
         }
+        let Some(head_ref) = view pool.head else {
+            fail("missing head")
+        }
         let guarded = isolate(
             fn() -> Result[Result[BodyDecision, OutOfTime], Capacity] {
                 bound bytes bytes_left {
                     bound steps policy.steps {
-                        let canonical = canonical_target(backing, head, meta, normalized)
-                        let origin = match view canonical {
-                            Some(s) => Some(view s),
-                            None => None,
+                        let fast = canonical_target_view(backing, view head_ref.head, meta)
+                        let owned: Option[String] = if option.is_some(fast) || meta.connect {
+                            None
+                        } else {
+                            canonical_target_build(backing, view head_ref.head, meta, normalized)
+                        }
+                        let origin: Option[View[String]] = match fast {
+                            Some(s) => Some(s),
+                            None => match view owned {
+                                Some(s) => Some(view s),
+                                None => None,
+                            },
                         }
                         let authority = match meta.authority {
                             Some(span) => Some(part(backing, span)),
@@ -1259,7 +1364,9 @@ fn handle[S: send, E: send, P: shareable + send](
         )
         let decision = match take guarded {
             Ok(Ok(value)) => value,
-            Error(c) => return (BudgetRefused(TargetBytes(c)), take b),
+            Error(c) => {
+                return (BudgetRefused(TargetBytes(c)), take b)
+            },
             Ok(Error(take causes)) => {
                 for cause in causes {
                     if let Capacity(c) = cause.kind {
@@ -1279,9 +1386,15 @@ fn handle[S: send, E: send, P: shareable + send](
             Ok(Ok(LowerCap(n))) => {
                 effective = order.min(limit, n)
             },
-            Ok(Ok(RefuseBody)) => return (reject(mut b, 413), take b),
-            Error(c) => return (BudgetRefused(TargetBytes(c)), take b),
-            Ok(Error(_)) => return (reject(mut b, 503), take b),
+            Ok(Ok(RefuseBody)) => {
+                return (reject(mut b, 413), take b)
+            },
+            Error(c) => {
+                return (BudgetRefused(TargetBytes(c)), take b)
+            },
+            Ok(Error(_)) => {
+                return (reject(mut b, 503), take b)
+            },
         }
     }
     if let ContentLength(n) = frame {
@@ -1305,7 +1418,13 @@ fn handle[S: send, E: send, P: shareable + send](
             Ok(take reply) => take reply,
             Error(c) => return (BudgetRefused(TargetBytes(c)), take b),
         }
-        if !commit_active(b.read_control.inbox, b.read_control.slot, mut b.active) {
+        if !commit_active(
+            b.read_control.inbox,
+            b.read_control.slot,
+            turn,
+            mut b.active,
+            mut pool.claim_rx,
+        ) {
             return (CloseConnection(PeerLost), take b)
         }
         let no_finish: Option[fn(S)] = None
@@ -1314,7 +1433,7 @@ fn handle[S: send, E: send, P: shareable + send](
                 mut b,
                 mut out,
                 take unmatched,
-                head.version,
+                version,
                 suppress,
                 meta.close,
                 cfg,
@@ -1337,7 +1456,14 @@ fn handle[S: send, E: send, P: shareable + send](
             None
         }
         let max = entry.admission.requests_max
-        match claim(b.read_control.inbox, b.read_control.slot, take route, max) {
+        match claim(
+            b.read_control.inbox,
+            b.read_control.slot,
+            turn,
+            take route,
+            max,
+            mut pool.claim_rx,
+        ) {
             Granted => {
                 b.active = true
                 b.route_claimed = counted
@@ -1346,11 +1472,26 @@ fn handle[S: send, E: send, P: shareable + send](
                 b.active = true
                 return (reject(mut b, 503), take b)
             },
-            Stopping => return (CloseConnection(PeerLost), take b),
+            Stopping => {
+                return (CloseConnection(PeerLost), take b)
+            },
         }
     }
-    let (requests, commands): (Sender[Demand], Receiver[Demand]) = channel.new(1)
-    let (answers, replies): (Sender[Pull], Receiver[Pull]) = channel.new(1)
+    let (
+        take requests,
+        take commands,
+        take answers,
+        take replies,
+    ) = match replace(mut pool.channels, None) {
+        Some(
+            HandlerChannels(requests: take r, commands: take c, answers: take a, replies: take p),
+        ) => (take r, take c, take a, take p),
+        None => {
+            let (r, c): (Sender[Demand], Receiver[Demand]) = channel.new(1)
+            let (a, p): (Sender[Pull], Receiver[Pull]) = channel.new(1)
+            (take r, take c, take a, take p)
+        },
+    }
     let invocation = Invocation(
         input: arc.share(b.input),
         meta,
@@ -1375,14 +1516,12 @@ fn handle[S: send, E: send, P: shareable + send](
         replies: take replies,
     )
     let job = Worker(
-        head,
+        head: option.unwrap(replace(mut pool.head, None)),
         invocation: take invocation,
         state: option.unwrap(replace(mut state, None)),
         invoke: invoke,
     )
-    let run: fn(
-        take Worker[S, E],
-    ) -> (E, Result[Answer, HandlerError], RequestBinding) waits = handle_in_child
+    let run: fn(take Worker[S, E]) -> ChildDone[E] waits = handle_in_child
     let started = if let Some(n) = entry.route.steps {
         match (
             bound steps n {
@@ -1411,6 +1550,7 @@ fn handle[S: send, E: send, P: shareable + send](
     let mut timed_out = false
     let mut timed_out_by_handler = false
     let mut timed_out_at = 0u64
+    let mut handler_done = false
     loop {
         let next = if option.is_some(rendered) {
             channel.receive_until(commands, Never)
@@ -1431,6 +1571,10 @@ fn handle[S: send, E: send, P: shareable + send](
             Error(_) => break,
         }
         match take command {
+            HandlerDone => {
+                handler_done = true
+                break
+            },
             LendBody(take boxed) => {
                 let BodyLoan(
                     source: take loan,
@@ -1469,8 +1613,8 @@ fn handle[S: send, E: send, P: shareable + send](
                     break
                 }
             },
-            WatchTrailers(take capture) => {
-                let watched = attach_trailers(mut b.decoder, b.input, head, take capture)
+            WatchTrailers(take capture, forbidden) => {
+                let watched = attach_trailers_checked(mut b.decoder, forbidden, take capture)
                 if let Error(_) = channel.send(answers, Watching(watched)) {
                     break
                 }
@@ -1509,7 +1653,7 @@ fn handle[S: send, E: send, P: shareable + send](
                     mut b,
                     mut out,
                     Ok(take reply),
-                    head.version,
+                    version,
                     suppress,
                     meta.close,
                     cfg,
@@ -1528,9 +1672,12 @@ fn handle[S: send, E: send, P: shareable + send](
     }
     let joined = task.join(take child)
     if timed_out {
-        if let Ok((take back, _, binding)) = take joined {
+        if let Ok(
+            ChildDone(state: take back, binding, head: take returned_head, ..),
+        ) = take joined {
             b.binding = binding
             state = Some(take back)
+            pool.head = Some(take returned_head)
         }
         if let Some(take held) = take permit {
             let mut active_permit = take held
@@ -1553,9 +1700,29 @@ fn handle[S: send, E: send, P: shareable + send](
         return (reject(mut b, 503), take b)
     }
     let answer = match take joined {
-        Ok((take back, take answer, binding)) => {
+        Ok(
+            ChildDone(
+                state: take back,
+                reply: take answer,
+                binding,
+                head: take returned_head,
+                ends: take ends,
+            ),
+        ) => {
             b.binding = binding
-            state = Some(take back);
+            state = Some(take back)
+            pool.head = Some(take returned_head)
+            if handler_done {
+                if let Some(WorkerEnds(requests: take req_tx, replies: take rep_rx)) = take ends {
+                    pool
+                        .channels = Some(HandlerChannels(
+                        requests: take req_tx,
+                        commands: take commands,
+                        answers: take answers,
+                        replies: take rep_rx,
+                    ))
+                }
+            }
             take answer
         },
         Error(Cancelled(_)) => return (CloseConnection(PeerLost), take b),
@@ -1609,7 +1776,7 @@ fn handle[S: send, E: send, P: shareable + send](
     if let ContentLength(n) = frame {
         if !meta.expect_continue
             && n <= cfg.body_inline
-            && n <= list.len(b.input) - head.end
+            && n <= list.len(b.input) - head_end
             && b.decoder.state == Fixed {
             let remaining = b.decoder.remaining
             b.input_at += remaining
@@ -1623,7 +1790,7 @@ fn handle[S: send, E: send, P: shareable + send](
             mut b,
             mut out,
             Ok(take reply),
-            head.version,
+            version,
             suppress,
             meta.close,
             cfg,
@@ -1651,7 +1818,7 @@ fn handle[S: send, E: send, P: shareable + send](
                 mut out,
                 take spec,
                 b.clock,
-                head.version,
+                version,
                 suppress,
                 at,
                 b.handler_deadline,

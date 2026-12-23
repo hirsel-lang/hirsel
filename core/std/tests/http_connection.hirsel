@@ -1518,3 +1518,147 @@ fn http_handler_steps(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     ))
     Ok(())
 }
+
+fn reuse_probe(
+    req: std.http.Request,
+    scratch: Region,
+    mut b: std.http.Body,
+    state: EchoState,
+) -> Result[std.http.Outcome, std.http.ResponseError] waits {
+    let mut text = string.new()
+    match std.http.origin_target(req) {
+        Some(target) => string.push(mut text, target),
+        None => string.push(mut text, "<none>"),
+    }
+    string.push(mut text, "|")
+    let segs = std.http.segments(req)
+    for i in 0 .. list.len(segs) {
+        if i != 0 {
+            string.push(mut text, ",")
+        }
+        string.push(mut text, segs[i])
+    }
+    string.push(mut text, "|")
+    if let Some(secret) = std.http.field(req, b"x-secret") {
+        if let Some(v) = string.view_utf8(secret) {
+            string.push(mut text, v)
+        }
+    }
+    string.push(mut text, "|")
+    if std.http.method(req) == b"POST" {
+        let mut body: Bytes = list.with_capacity(64)
+        loop {
+            match std.http.read(mut b, mut body) {
+                Ok(0) => break,
+                Ok(_) => {},
+                Error(_) => break,
+            }
+        }
+        if let Some(v) = string.view_utf8(body) {
+            string.push(mut text, v)
+        }
+    }
+    Ok(Reply(std.http.response(200, string.into_bytes(take text), false)?))
+}
+
+fn read_keep_alive_body(
+    mut input: ReadHalf,
+    mut buf: Bytes,
+    c: Clock,
+    until: u64,
+) -> Result[String, ()] waits {
+    let mut h = std.http1.head()
+    let mut cur = std.http1.response_cursor()
+    loop {
+        match std.http1.resume(buf, mut h, mut cur) {
+            Complete => break,
+            Partial => {
+                match host.recv_bounded(mut input, mut buf, 1024, At(c, until)) {
+                    Ok(0) => return Error(()),
+                    Ok(_) => {},
+                    Error(_) => return Error(()),
+                }
+            },
+            _ => return Error(()),
+        }
+    }
+    if h.status != 200 {
+        return Error(())
+    }
+    let mut cl: u64 = 0
+    for i in 0 .. h.count {
+        let f = h.fields[i]
+        let name = list.slice(buf, f.name.start, f.name.end)
+        if std.http1.equal_ascii(name, b"content-length") {
+            let val = list.slice(buf, f.value.start, f.value.end)
+            cl = result.unwrap(int.parse_decimal_span(val, 0, list.len(val), 65536))
+        }
+    }
+    let need = h.end + cl
+    while list.len(buf) < need {
+        match host.recv_bounded(mut input, mut buf, 1024, At(c, until)) {
+            Ok(0) => return Error(()),
+            Ok(_) => {},
+            Error(_) => return Error(()),
+        }
+    }
+    let body = string.from(option.unwrap(string.view_utf8(list.slice(buf, h.end, need))))
+    list.drop_prefix(mut buf, need)
+    Ok(take body)
+}
+
+// Per-connection reused head, segments, and body channels must never leak data
+// across requests on one keep-alive connection.
+@test
+fn http_keep_alive_reuse_isolation(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let mut routes: std.router.Builder[EchoState] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/seg/{rest...}", std.router.raw(reuse_probe)))
+    result.unwrap(std.router.add(mut routes, "POST", "/seg/{rest...}", std.router.raw(reuse_probe)))
+    let (
+        server,
+        addr,
+    ) = listen_with_routes(
+        n,
+        c,
+        tasks,
+        test_config(),
+        result.unwrap(std.router.build(take routes)),
+        262144,
+        None,
+    )
+    let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut input = take r
+    let mut output = take w
+    let until = after_ms(host.mono_ns(c), 200)
+    let mut buf: Bytes = list.with_capacity(1024)
+    for (
+        req,
+        expected,
+    ) in [
+        (
+            "GET /seg/alpha/beta/gamma?k=1 HTTP/1.1\r\nHost: a\r\nX-Secret: topsecret\r\n\r\n",
+            "/seg/alpha/beta/gamma?k=1|seg,alpha,beta,gamma|topsecret|",
+        ),
+        ("GET /seg/x HTTP/1.1\r\nHost: a\r\n\r\n", "/seg/x|seg,x||"),
+        (
+            "POST /seg/body HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello",
+            "/seg/body|seg,body||hello",
+        ),
+        (
+            "GET /seg/after%20body?q=2 HTTP/1.1\r\nHost: a\r\n\r\n",
+            "/seg/after%20body?q=2|seg,after body||",
+        ),
+        ("GET http://a/seg/abs/?z=9 HTTP/1.1\r\nHost: a\r\n\r\n", "/seg/abs/?z=9|seg,abs,||"),
+        (
+            "GET /seg/plain HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            "/seg/plain|seg,plain||",
+        ),
+    ] {
+        if !client_send(mut output, string.as_bytes(req), At(c, until)) {
+            return Error(())
+        }
+        let got = read_keep_alive_body(mut input, mut buf, c, until)?
+        assert(got == expected)
+    }
+    Ok(())
+}
