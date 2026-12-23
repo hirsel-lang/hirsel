@@ -356,6 +356,173 @@ fn visitor_tx_next(tx: Tx, env: (Table[u64, u64], bool, u64)) -> Result[(), Erro
     Ok(())
 }
 
+fn i8_entry_key(_k: u64, _v: List[i8]) -> Result[List[()], Capacity] {
+    let mut keys: List[()] = list.new()
+    list.push(mut keys, ())
+    Ok(take keys)
+}
+
+fn i8_entry_code(k: u64, v: List[i8]) -> Result[List[i8], Capacity] {
+    let _ = k
+    Ok(clone(v))
+}
+
+// The law's code for `k`: `k % 5` signed bytes counting down from -1.
+fn i8_law_code(k: u64) -> List[i8] {
+    let mut code: List[i8] = list.new()
+    for j in 0 .. k % 5 {
+        list.push(mut code, int.truncate(18446744073709551615u64 - j))
+    }
+    take code
+}
+
+fn i8_code_matches(k: u64, code: I8Code) -> bool {
+    let expected = i8_law_code(k)
+    match code {
+        Lent(raw) => {
+            if list.len(raw) != list.len(expected) {
+                return false
+            }
+            for j in 0 .. list.len(raw) {
+                let byte: i8 = int.truncate(raw[j])
+                if byte != expected[j] {
+                    return false
+                }
+            }
+            true
+        },
+        Owned(_) => false,
+    }
+}
+
+// Reads the first `limit` entries, by the visitor or by steps. The keys are the multiples of
+// three below 3000 but 1500, which is deleted, and 1501, which is staged.
+fn i8_entries_body(
+    tx: Tx,
+    env: (Index[(), u64, List[i8], List[i8]], bool, u64),
+) -> Result[u64, Error] {
+    let (ix, visitor, limit) = view env
+    let mut seen = 0u64
+    let mut expected = 0u64
+    let check = scoped fn(k: u64, matches: bool) -> Result[Visit, Error] {
+        if k != expected || !matches {
+            fail("an i8 entry scan must lend each row's code in key order")
+        }
+        seen += 1
+        expected = if k == 1497 {
+            1501
+        } else if k == 1501 {
+            1503
+        } else {
+            k + 3
+        }
+        if seen == limit {
+            Ok(Stop)
+        } else {
+            Ok(Continue)
+        }
+    }
+    if visitor {
+        visit_i8_entries(
+            tx,
+            ix,
+            scoped fn(take k: u64, code: I8Code) -> Result[Visit, Error] {
+                check(k, i8_code_matches(k, code))
+            },
+        )??
+    } else {
+        let mut rows = entries(tx, ix, Unbounded, Unbounded)?
+        while let Some(
+            (k, matches),
+        ) = next_i8_entry(
+            mut rows,
+            fn(take k: u64, code: I8Code) -> (u64, bool) {
+                (k, i8_code_matches(k, code))
+            },
+        )? forever {
+            if check(k, matches)? == Stop {
+                break
+            }
+        }
+    }
+    Ok(seen)
+}
+
+// The visitor and the stepped scan match one model across leaves, and read the same keys.
+@test
+fn i8_entry_scans(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut schema = declare(db, Migrate)?
+    let value: std.codec.Codec[List[i8]] = std.codec.of_list()
+    let payload: std.codec.Codec[List[i8]] = std.codec.of_list()
+    let mut decl = declare_table_with(mut schema, "codes", std.codec.key_u64(), take value)?
+    let ix: Index[
+        (),
+        u64,
+        List[i8],
+        List[i8],
+    ] = covering(
+        mut schema,
+        mut decl,
+        "by_code",
+        Many,
+        i8_entry_key,
+        std.codec.key_of(),
+        i8_entry_code,
+        take payload,
+    )?
+    let t = finish(mut schema, take decl)?
+    let _ = seal(mut db, take schema)?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        t,
+        fn(mut tx: Tx, rows: Table[u64, List[i8]]) -> Result[(), Error] {
+            for i in 0u64 .. 1000 {
+                put(mut tx, rows, 3 * i, i8_law_code(3 * i))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("the code fixture did not commit")
+    }
+    for limit in [1u64, 700u64, 5000u64] {
+        for visitor in [true, false] {
+            let Committed(
+                done,
+            ) = run(
+                mut db,
+                None,
+                (copy_env(t), (copy_env(ix), visitor, limit)),
+                fn(mut tx, env) -> Result[u64, Error] {
+                    let _ = delete(mut tx, env.0, 1500)?
+                    put(mut tx, env.0, 1501, i8_law_code(1501))?
+                    i8_entries_body(tx, env.1)
+                },
+            )? else {
+                fail("the code scan did not commit")
+            }
+            if done.value != order.min(limit, 1000) {
+                fail("an i8 entry scan must visit every row up to its Stop")
+            }
+            // The 700th row is 2097, as 1501 stands in for 1500.
+            let last = if limit == 5000 {
+                4000u64
+            } else {
+                3 * (limit - 1)
+            }
+            for k in [0u64, 1u64, 2096u64, 2097u64, 2098u64, 2999u64, 4000u64] {
+                if any_read_covers(done.reads, law_read_key(ix.id, k, None)) != (k <= last) {
+                    fail("an i8 entry scan must read exactly the keys it passed")
+                }
+            }
+        }
+    }
+    close(take db)
+}
+
 @test
 fn test_scoped_leaf_visitor_zero_copy(c: Clock) -> Result[(), Error] waits {
     let mut db = test_db(c, 1073741824)

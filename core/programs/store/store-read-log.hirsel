@@ -1,0 +1,190 @@
+// The read set of one attempt (STORE-SPEC §1.3 "Read spans and key order"). Entries are never
+// removed. A scan's own span only widens, so a failure keeps every gap observed before it.
+pkg opaque type ReadLog[Event: inert + shareable + send] {
+    entries: core.Cell[List[Event]]
+}
+
+/// How a span of the log is made. `widen` replaces its start (`true`) or end (`false`) and
+/// returns the bound it replaced.
+pkg type SpanOps[Event] {
+    span: fn(take Bytes, take Bytes) -> Event,
+    widen: fn(mut Event, bool, take Bytes) -> Bytes
+}
+
+/// The span a scan has open in the log, and the spare buffer its next bound is built in.
+pkg opaque type ScanSpan: send {
+    at: Option[u64],
+    spare: Option[Bytes]
+}
+
+pkg fn new_read_log[Event: inert + shareable + send]() -> ReadLog[Event] {
+    ReadLog(entries: cell.new(list.new()))
+}
+
+pkg fn note[Event: inert + shareable + send](reads: ReadLog[Event], take seen: Event) {
+    let _ = cell.with(reads.entries, take seen, push_event)
+}
+
+pkg fn finish_reads[Event: inert + shareable + send](take reads: ReadLog[Event]) -> List[Event] {
+    let ReadLog(entries: take entries) = take reads
+    cell.into_inner(take entries)
+}
+
+pkg fn scan_span() -> ScanSpan {
+    ScanSpan(at: None, spare: None)
+}
+
+/// Records the gap a scan crossed up to and including the row `id ‖ prefix ‖ suffix`. `edge` is
+/// the bound the scan started from.
+pkg fn note_row[Event: inert + shareable + send](
+    reads: View[ReadLog[Event]],
+    ops: SpanOps[Event],
+    mut scan: ScanSpan,
+    reverse: bool,
+    edge: Bytes,
+    id: u32,
+    prefix: Bytes,
+    suffix: Bytes,
+) {
+    let mut bound = match replace(mut scan.spare, None) {
+        Some(take spare) => take spare,
+        None => list.with_capacity(list.len(prefix) + list.len(suffix) + 5),
+    }
+    set_row_bound(mut bound, reverse, id, prefix, suffix)
+    reach(reads, ops, mut scan, reverse, edge, take bound)
+}
+
+/// The same for a cursor, which also moves `edge` past the row.
+pkg fn step_row[Event: inert + shareable + send](
+    reads: Option[View[ReadLog[Event]]],
+    ops: SpanOps[Event],
+    mut scan: ScanSpan,
+    reverse: bool,
+    mut edge: Bytes,
+    id: u32,
+    suffix: Bytes,
+) {
+    if let Some(logged) = reads {
+        if option.is_none(scan.at) {
+            let mut bound: Bytes = list.with_capacity(list.len(suffix) + 5)
+            set_row_bound(mut bound, reverse, id, b"", suffix)
+            let next = clone(bound)
+            cell.with(logged.entries, 1u64, reserve_events)
+            let from = replace(mut edge, take next)
+            open_span(logged, ops, mut scan, reverse, take from, take bound)
+            return
+        }
+        note_row(logged, ops, mut scan, reverse, edge, id, b"", suffix)
+    }
+    set_row_bound(mut edge, reverse, id, b"", suffix)
+}
+
+/// Records what is left of an exhausted scan of `[low, high)`.
+pkg fn note_rest[Event: inert + shareable + send](
+    reads: Option[View[ReadLog[Event]]],
+    ops: SpanOps[Event],
+    mut scan: ScanSpan,
+    reverse: bool,
+    low: Bytes,
+    high: Bytes,
+) {
+    let Some(logged) = reads else {
+        return
+    }
+    if option.is_none(scan.at) && low >= high {
+        return
+    }
+    if reverse {
+        note_end(logged, ops, mut scan, reverse, high, low)
+    } else {
+        note_end(logged, ops, mut scan, reverse, low, high)
+    }
+}
+
+fn note_end[Event: inert + shareable + send](
+    logged: ReadLog[Event],
+    ops: SpanOps[Event],
+    mut scan: ScanSpan,
+    reverse: bool,
+    edge: Bytes,
+    end: Bytes,
+) {
+    let bound = match replace(mut scan.spare, None) {
+        Some(take spare) => {
+            let mut reused = take spare
+            list.clear(mut reused)
+            list.append(mut reused, end)
+            take reused
+        },
+        None => clone(end),
+    }
+    reach(logged, ops, mut scan, reverse, edge, take bound)
+}
+
+// Every allocation precedes the change it is for, so a refused one leaves the log as it was.
+fn reach[Event: inert + shareable + send](
+    logged: ReadLog[Event],
+    ops: SpanOps[Event],
+    mut scan: ScanSpan,
+    reverse: bool,
+    edge: Bytes,
+    take bound: Bytes,
+) {
+    if let Some(at) = scan.at {
+        scan
+            .spare = Some(cell.with(
+            logged.entries,
+            (at, reverse, take bound, ops.widen),
+            widen_event,
+        ))
+        return
+    }
+    let from = clone(edge)
+    open_span(logged, ops, mut scan, reverse, take from, take bound)
+}
+
+fn open_span[Event: inert + shareable + send](
+    logged: ReadLog[Event],
+    ops: SpanOps[Event],
+    mut scan: ScanSpan,
+    reverse: bool,
+    take from: Bytes,
+    take bound: Bytes,
+) {
+    let seen = if reverse {
+        (ops.span)(take bound, take from)
+    } else {
+        (ops.span)(take from, take bound)
+    }
+    scan.at = Some(cell.with(logged.entries, take seen, push_event))
+}
+
+// A forward scan's bound is just past the row, a reverse one's is the row itself.
+fn set_row_bound(mut out: Bytes, reverse: bool, id: u32, prefix: Bytes, suffix: Bytes) {
+    list.clear(mut out)
+    list.reserve(mut out, list.len(prefix) + list.len(suffix) + 5)
+    list.put_word_be(mut out, id)
+    list.append(mut out, prefix)
+    list.append(mut out, suffix)
+    if !reverse {
+        list.push(mut out, 0u8)
+    }
+}
+
+fn reserve_events[Event: inert + shareable + send](mut entries: List[Event], take n: u64) {
+    list.reserve(mut entries, n)
+}
+
+fn push_event[Event: inert + shareable + send](mut entries: List[Event], take seen: Event) -> u64 {
+    let at = list.len(entries)
+    list.push(mut entries, take seen)
+    at
+}
+
+fn widen_event[Event: inert + shareable + send](
+    mut entries: List[Event],
+    take step: (u64, bool, Bytes, fn(mut Event, bool, take Bytes) -> Bytes),
+) -> Bytes {
+    let (at, reverse, take bound, widen) = take step
+    widen(mut entries[at], reverse, take bound)
+}

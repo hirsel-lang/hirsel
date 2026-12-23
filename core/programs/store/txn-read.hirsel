@@ -112,43 +112,29 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
     take low: Bytes,
     take high: Bytes,
     reverse: bool,
-    span: fn(take Bytes, take Bytes) -> Event,
+    ops: read.SpanOps[Event],
     visit: scoped fn(Bytes, Bytes, Bytes) -> Result[bool, E],
 ) -> Result[Result[bool, E], store.Error] {
     let reads = tx_reads(tx)
-    let low_bound = clone(low)
-    let high_bound = clone(high)
-    let mut start = take low
-    let mut end = take high
+    let mut scan = read.scan_span()
+    let edge = clone(
+        if reverse {
+            high
+        } else {
+            low
+        },
+    )
+    let start = clone(low)
+    let end = clone(high)
+    let noted = scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
+        if let Some(logged) = reads {
+            read.note_row(logged, ops, mut scan, reverse, edge, id, prefix, suffix)
+        }
+        visit(prefix, suffix, raw)
+    }
     let result = if let Some(shared) = tx.shared {
-        let leading = catalog.prefix(id)?
-        capture.shared_visit_rows(
-            shared,
-            id,
-            low_bound,
-            high_bound,
-            reverse,
-            scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
-                if let Some(logged) = reads {
-                    let mut key: Bytes = list.with_capacity(
-                        list.len(leading) + list.len(prefix) + list.len(suffix) + 1,
-                    )
-                    list.append(mut key, leading)
-                    list.append(mut key, prefix)
-                    list.append(mut key, suffix)
-                    if reverse {
-                        let old = replace(mut end, clone(key))
-                        log.append(logged, span(take key, take old))
-                    } else {
-                        list.push(mut key, 0u8)
-                        let old = replace(mut start, clone(key))
-                        log.append(logged, span(take old, take key))
-                    }
-                }
-                visit(prefix, suffix, raw)
-            },
-        )?
-    } else if let Some(take tiered_cursor) = tx_tiered_rows(tx, id, start, end, true)? {
+        capture.shared_visit_rows(shared, id, low, high, reverse, noted)?
+    } else if let Some(take tiered_cursor) = tx_tiered_rows(tx, id, low, high, true)? {
         let mut cursor = take tiered_cursor
         let mut outcome: Result[bool, E] = Ok(true)
         while let Some(
@@ -163,26 +149,10 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
             mut cursor.to,
             reverse,
         )? forever {
-            let suffix = list.slice(key, 4, list.len(key))
-            if let Some(logged) = reads {
-                let mut bound = clone(key)
-                if reverse {
-                    let old = replace(mut end, clone(bound))
-                    log.append(logged, span(take bound, take old))
-                } else {
-                    list.push(mut bound, 0u8)
-                    let old = replace(mut start, clone(bound))
-                    log.append(logged, span(take old, take bound))
-                }
-            }
-            match visit(b"", suffix, raw) {
+            match noted(b"", list.slice(key, 4, list.len(key)), raw) {
                 Ok(true) => (),
-                Ok(false) => {
-                    outcome = Ok(false)
-                    break
-                },
-                Error(take problem) => {
-                    outcome = Error(take problem)
+                take other => {
+                    outcome = take other
                     break
                 },
             }
@@ -190,41 +160,16 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
         take outcome
     } else {
         let tree = transaction_collection_pages(tx)?
-        let opened = catalog.collection_cursor(tree, id, start, end, reverse)?
+        let opened = catalog.collection_cursor(tree, id, low, high, reverse)?
         if let Some(take rows) = take opened {
-            let pages.CollectionCursor(walk: take walk, leading: take leading) = take rows
-            page_layout.visit_leaves(
-                take walk,
-                scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
-                    if let Some(logged) = reads {
-                        let mut key: Bytes = list.with_capacity(
-                            list.len(leading) + list.len(prefix) + list.len(suffix) + 1,
-                        )
-                        list.append(mut key, leading)
-                        list.append(mut key, prefix)
-                        list.append(mut key, suffix)
-                        if reverse {
-                            let old = replace(mut end, clone(key))
-                            log.append(logged, span(take key, take old))
-                        } else {
-                            list.push(mut key, 0u8)
-                            let old = replace(mut start, clone(key))
-                            log.append(logged, span(take old, take key))
-                        }
-                    }
-                    visit(prefix, suffix, raw)
-                },
-            )
+            let pages.CollectionCursor(walk: take walk, ..) = take rows
+            page_layout.visit_leaves(take walk, noted)
         } else {
             Ok(true)
         }
     }
     if let Ok(true) = result {
-        if let Some(logged) = reads {
-            if start < end {
-                log.append(logged, span(take start, take end))
-            }
-        }
+        read.note_rest(reads, ops, mut scan, reverse, start, end)
     }
     Ok(take result)
 }
@@ -270,33 +215,32 @@ pkg fn open_lookup[Event: inert + shareable + send](
     ))
 }
 
-pkg fn next_shared_index_page[K, V, R: shareable + send](
+pkg fn next_shared_index_page[Event: inert + shareable + send, K, V, R: shareable + send](
     shared: capture.SharedState,
     mut walk: capture.SharedCursor,
-    leading: Bytes,
     decoder: read.RowDecoder[K, R],
     data: pages.PageTree,
     tiered: Option[IndexTieredView],
-    low: Bytes,
-    high: Bytes,
+    reads: Option[View[read.ReadLog[Event]]],
+    ops: read.SpanOps[Event],
+    mut scan: read.ScanSpan,
+    mut low: Bytes,
     decode: fn(R, u32, Bytes) -> Result[V, store.Error],
-    record_span: scoped[view] fn(take Bytes, take Bytes),
-    record_point: scoped[view] fn(take Bytes),
-) -> Option[Result[(Bytes, Result[Option[(K, V)], store.Error]), store.Error]] {
+    point_event: fn(take Bytes) -> Event,
+) -> Option[Result[Option[(K, V)], store.Error]] {
+    let id: u32 = list.word_be(low, 0)
     capture.shared_cursor_read(
         shared,
         mut walk,
-        scoped fn(
-            suffix: Bytes,
-            raw: Bytes,
-        ) -> Result[(Bytes, Result[Option[(K, V)], store.Error]), store.Error] {
-            let key = pages.collection_row_key(leading, suffix)
-            let mut boundary: Bytes = clone(low)
-            read.note_index_step(record_span, mut boundary, high, Some(view key))?
+        scoped fn(suffix: Bytes, raw: Bytes) -> Result[Option[(K, V)], store.Error] {
+            read.step_row(reads, ops, mut scan, false, mut low, id, suffix)
+            let key = list.slice(low, 0, list.len(low) - 1)
             let seen: scoped[view] fn(
                 Bytes,
             ) -> Result[(), store.Error] = scoped fn(observed: Bytes) -> Result[(), store.Error] {
-                record_point(clone(observed))
+                if let Some(logged) = reads {
+                    read.note(logged, point_event(clone(observed)))
+                }
                 Ok(())
             }
             let row = match tiered {
@@ -312,41 +256,40 @@ pkg fn next_shared_index_page[K, V, R: shareable + send](
                 },
                 None => read.tx_shared_advance_rows(decoder, shared, key, raw, None, decode, seen),
             }
-            let value: Result[Option[(K, V)], store.Error] = match take row {
+            match take row {
                 Ok(Some((take found, _))) => Ok(Some(take found)),
                 Ok(None) => Ok(None),
                 Error(take problem) => Error(take problem),
             }
-            Ok((take boundary, take value))
         },
     )
 }
 
-pkg fn next_index_page[K, V, R: shareable + send](
+pkg fn next_index_page[Event: inert + shareable + send, K, V, R: shareable + send](
     mut walk: page_layout.Cursor,
     leading: Bytes,
     decoder: read.RowDecoder[K, R],
     data: pages.PageTree,
     tiered: Option[IndexTieredView],
-    low: Bytes,
-    high: Bytes,
+    reads: Option[View[read.ReadLog[Event]]],
+    ops: read.SpanOps[Event],
+    mut scan: read.ScanSpan,
+    mut low: Bytes,
     decode: fn(R, u32, Bytes) -> Result[V, store.Error],
-    record_span: scoped[view] fn(take Bytes, take Bytes),
-    record_point: scoped[view] fn(take Bytes),
-) -> Option[Result[(Bytes, Result[Option[(K, V)], store.Error]), store.Error]] {
+    point_event: fn(take Bytes) -> Event,
+) -> Option[Result[Option[(K, V)], store.Error]] {
+    let id: u32 = list.word_be(leading, 0)
     let stepped = page_layout.cursor_read(
         mut walk,
-        scoped fn(
-            suffix: Bytes,
-            raw: Bytes,
-        ) -> Result[(Bytes, Result[Option[(K, V)], store.Error]), store.Error] {
-            let key = pages.collection_row_key(leading, suffix)
-            let mut boundary: Bytes = clone(low)
-            read.note_index_step(record_span, mut boundary, high, Some(view key))?
+        scoped fn(suffix: Bytes, raw: Bytes) -> Result[Option[(K, V)], store.Error] {
+            read.step_row(reads, ops, mut scan, false, mut low, id, suffix)
+            let key = list.slice(low, 0, list.len(low) - 1)
             let seen: scoped[view] fn(
                 Bytes,
             ) -> Result[(), store.Error] = scoped fn(observed: Bytes) -> Result[(), store.Error] {
-                record_point(clone(observed))
+                if let Some(logged) = reads {
+                    read.note(logged, point_event(clone(observed)))
+                }
                 Ok(())
             }
             let row = match tiered {
@@ -355,17 +298,16 @@ pkg fn next_index_page[K, V, R: shareable + send](
                 ) => tx_tiered_index_row(attempt, decoder, data, key, raw, decode, seen),
                 None => read.advance_rows(decoder, data, key, raw, None, decode, seen),
             }
-            let value: Result[Option[(K, V)], store.Error] = match take row {
+            match take row {
                 Ok(Some((take found, _))) => Ok(Some(take found)),
                 Ok(None) => Ok(None),
                 Error(take problem) => Error(take problem),
             }
-            Ok((take boundary, take value))
         },
     )
     // A missed Cold primary demands the rest of the leaf's and its window's
     // primaries with it (§13.3 "Batched index primaries").
-    if let Some(Ok((_, Error(Missed)))) = view stepped {
+    if let Some(Error(Missed)) = view stepped {
         if let Some(attempt) = tiered {
             gather_index_page(
                 mut walk,

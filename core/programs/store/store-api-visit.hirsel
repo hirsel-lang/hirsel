@@ -306,13 +306,7 @@ fn visit_range_ordered[K, V, E](
     visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
 ) -> Result[Result[(), E], Error] {
     check_table_read(tx, t)?
-    if let Some(shared) = txn.tx_shared(tx.inner) {
-        if capture.shared_collection_is_tiered(shared, catalog.prefix(t.id)?) {
-            return Error(Tiered(Scan))
-        }
-    } else {
-        check_visitor_residency(txn.tx_roots(tx.inner), t.id)?
-    }
+    check_tx_visitor_residency(tx, t.id)?
     let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
     let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
     let scratch: core.Cell[Bytes] = cell.new(list.with_capacity(page_layout.COLLECTION_KEY_MAX))
@@ -322,14 +316,70 @@ fn visit_range_ordered[K, V, E](
         take low,
         take high,
         reverse,
-        fn(take start: Bytes, take end: Bytes) -> Read {
-            Span(take start, take end)
-        },
+        span_ops(),
         scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
             visit_row(t, scratch, prefix, suffix, raw, visit)
         },
     )?
     Ok(finish_visit(take result))
+}
+
+type EntryRefusal[E] = Row(Error) | Visitor(E)
+
+/// Passes every entry of an index whose payload is `List[i8]` to `visit`, a leaf at a time.
+/// Rows, order, lending and the read set are those of `next_i8_entry` stepped as far. A Tiered
+/// index is `Tiered(Scan)`, as a Tiered table is to `visit_range`.
+pub fn visit_i8_entries[K, V, E](
+    tx: Tx,
+    ix: Index[(), K, V, List[i8]],
+    visit: scoped fn(take K, I8Code) -> Result[Visit, E],
+) -> Result[Result[(), E], Error] {
+    check_index_read(tx, ix)?
+    check_tx_visitor_residency(tx, ix.id)?
+    let mut key = catalog.prefix(ix.id)?
+    let result = txn.visit_range_rows(
+        tx.inner,
+        ix.id,
+        lower_bytes(ix.id, Unbounded, false)?,
+        lower_bytes(ix.id, Unbounded, true)?,
+        false,
+        span_ops(),
+        scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, EntryRefusal[E]] {
+            list.truncate(mut key, 4)
+            append_row_key(prefix, suffix, mut key)
+            let (
+                _,
+                take k,
+                start,
+            ) = read.entry_parts(ix.kind == Unique, ix.key, ix.primary, key, raw) ?=> Row
+            let passed = pass_i8_code(
+                ix.payload,
+                ix.payload_codec,
+                ix.lendable,
+                ix.id,
+                take k,
+                list.slice(raw, start, list.len(raw)),
+                visit,
+            )
+                ?=> Row
+            Ok((passed ?=> Visitor) == Continue)
+        },
+    )?
+    match take result {
+        Ok(_) => Ok(Ok(())),
+        Error(Row(take problem)) => Error(take problem),
+        Error(Visitor(take problem)) => Ok(Error(take problem)),
+    }
+}
+
+fn check_tx_visitor_residency(tx: Tx, id: u32) -> Result[(), Error] {
+    let Some(shared) = txn.tx_shared(tx.inner) else {
+        return check_visitor_residency(txn.tx_roots(tx.inner), id)
+    }
+    if capture.shared_collection_is_tiered(shared, catalog.prefix(id)?) {
+        return Error(Tiered(Scan))
+    }
+    Ok(())
 }
 
 fn check_snapshot_visitor_residency(s: Snapshot, id: u32) -> Result[(), Error] {
