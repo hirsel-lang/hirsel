@@ -617,6 +617,19 @@ type CrossOwnerDeliveryPayload: codec + send {
     reader_age: Option[u64],
 }
 
+type CrossReturnedKey: cross = StreamPosition(Bytes, u64) | LocalId(u64)
+
+type CrossReturnedPayload: cross {
+    row_id: u64,
+    version: u64,
+    key: CrossReturnedKey,
+    value: Bytes,
+    encoded: bool,
+    request: u64,
+    exact: bool,
+    reader_age: Option[u64],
+}
+
 type CrossQueueReplyPayload: codec + cross {
     row_id: u64,
     send_id: u64,
@@ -770,6 +783,7 @@ type CrossPubIn: cross =
 type CrossReleaseBody: cross =
     ReleaseOnly
     | ReleasedOrdered(CrossQueueReplyPayload)
+    | ReleasedReturned(CrossReturnedPayload)
     | ReleasedGroup(Bytes)
 
 type WatchProbeAnswer: cross {
@@ -1138,24 +1152,114 @@ fn encode_cross_released_payload(take p: CrossReleasedPayload) -> Bytes {
     take raw
 }
 
-fn decode_cross_released_payload(body: CrossReleaseBody) -> Option[CrossReleasedPayload] {
-    let ReleasedGroup(raw) = view body else {
-        let ReleasedOrdered(reply) = view body else {
-            return None
+fn plain_cross_outcome(outcome: CrossDeliveryOutcomePayload) -> bool {
+    match outcome {
+        CrossEncoded(_) => true,
+        CrossImmediate(Returned(_)) => true,
+        CrossImmediate(_) => false,
+    }
+}
+
+fn release_cross_delivery(take delivery: CrossOwnerDeliveryPayload) -> CrossReleaseBody {
+    let mut one = take delivery
+    let plain = option.is_none(one.content)
+        && list.len(one.outcomes) == 1u64
+        && match view one.outcomes[0u64] {
+            CrossStreamDone(_, _, outcome, _) => plain_cross_outcome(outcome),
+            CrossLocalDone(_, outcome, _) => plain_cross_outcome(outcome),
         }
-        // Local mail retains its sender's charge. Own the reply in Serve before
-        // acknowledging consumption, so the relay can receive another full inbox.
-        return Some(CrossReleasedPayload(
+    if plain {
+        let mut outcomes = replace(mut one.outcomes, list.new())
+        let (
+            take key,
+            take outcome,
+            request,
+        ): (
+            CrossReturnedKey,
+            CrossDeliveryOutcomePayload,
+            u64,
+        ) = match take option.unwrap(list.pop(mut outcomes)) {
+            CrossStreamDone(
+                take stream,
+                p,
+                take done,
+                request,
+            ) => (StreamPosition(take stream, p), take done, request),
+            CrossLocalDone(id, take done, request) => (LocalId(id), take done, request),
+        }
+        let (take value, encoded): (Bytes, bool) = match take outcome {
+            CrossEncoded(take raw) => (take raw, true),
+            CrossImmediate(Returned(take value)) => (take value, false),
+            CrossImmediate(_) => fail("runner: a plain reply changed form"),
+        }
+        return ReleasedReturned(CrossReturnedPayload(
+            row_id: one.row_id,
+            version: one.version,
+            key: take key,
+            value: take value,
+            encoded,
+            request,
+            exact: one.exact,
+            reader_age: one.reader_age,
+        ))
+    }
+    ReleasedGroup(encode_cross_released_payload(CrossReleasedPayload(
+        room_grants: list.new(),
+        ordered: list.new(),
+        deliveries: [take one],
+        wake_rows: list.new(),
+    )))
+}
+
+// Local mail retains its sender's charge. Own a typed reply in Serve before
+// acknowledging consumption, so the relay can receive another full inbox.
+fn decode_cross_released_payload(body: CrossReleaseBody) -> Option[CrossReleasedPayload] {
+    match view body {
+        ReleaseOnly => None,
+        ReleasedOrdered(
+            reply,
+        ) => Some(CrossReleasedPayload(
             room_grants: list.new(),
             ordered: [clone(reply)],
             deliveries: list.new(),
             wake_rows: list.new(),
-        ))
-    }
-    let codec: std.codec.Codec[CrossReleasedPayload] = std.codec.of()
-    match std.codec.decode(codec, raw) {
-        Ok(take decoded) => Some(take decoded),
-        Error(_) => None,
+        )),
+        ReleasedReturned(reply) => {
+            let outcome: CrossDeliveryOutcomePayload = if reply.encoded {
+                CrossEncoded(clone(reply.value))
+            } else {
+                CrossImmediate(Returned(clone(reply.value)))
+            }
+            let row = match view reply.key {
+                StreamPosition(
+                    stream,
+                    p,
+                ) => CrossStreamDone(clone(stream), p, take outcome, reply.request),
+                LocalId(id) => CrossLocalDone(id, take outcome, reply.request),
+            }
+            Some(CrossReleasedPayload(
+                room_grants: list.new(),
+                ordered: list.new(),
+                deliveries: [
+                    CrossOwnerDeliveryPayload(
+                        row_id: reply.row_id,
+                        version: reply.version,
+                        content: None,
+                        outcomes: [take row],
+                        exact: reply.exact,
+                        reader_age: reply.reader_age,
+                    ),
+                ],
+                wake_rows: list.new(),
+            ))
+        },
+        ReleasedGroup(raw) => {
+            let codec: std.codec.Codec[CrossReleasedPayload] = std.codec.of()
+            match std.codec.decode(codec, raw) {
+                Ok(take decoded) => Some(take decoded),
+                Error(_) => None,
+            }
+        },
     }
 }
 
