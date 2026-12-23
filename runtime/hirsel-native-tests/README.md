@@ -49,7 +49,7 @@ cp -R core/hosts/prof_image "$d/prof_image"
 ## Run
 
 Choose a mode from the table. Use the installed development CLI for
-`programs` and `recipes`.
+`programs`, `recipe-inputs` and `recipes`.
 
 ```sh
 "$d/launch" "$d/driver" "$d" archives "$H"
@@ -64,6 +64,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [programs](programs.hirsel) | Link bare and native object probes, then build and run each program in development and release builds. Check exit status, diagnostics and output. |
 | [direct-crypto](direct.hirsel) | Check P-256, Ed25519 and ML-DSA-65 signing, key agreement and HMAC against published vectors. Pass `x86_64`. |
 | [rsa-fuzz, rsa-fault](direct_rsa.hirsel) | [Compare the RSA signer with OpenSSL 3.5.5](../hirsel-direct-shells/README.md#rsa-signer-checks) and inject faults into it. |
+| [recipe-inputs](recipes.hirsel) | Emit into isolated and shared code stores. Check body sharing, edits, reverts, target and grant changes without assembly. |
 | [recipes](programs.hirsel) | Build programs through `--emit recipe` and `build --recipe`, then check their exit status. [moves](../hirsel-rt-kernel/tests/programs/moves.hirsel) reuses freed buffers, so a value freed twice fails it. [cleanup](../hirsel-rt-kernel/tests/programs/cleanup.hirsel) checks that a failed finalizer leaves no owner behind. [owners](../hirsel-rt-kernel/tests/programs/owners.hirsel) counts each value sent, handed to a task, updated, viewed, inserted, matched, read, mapped or built into another: it must be released once, also when a later part fails. It also checks that `prof.memory_point` and `prof.memory_cache` evaluate their arguments once, in order, and keep nothing. [causes](../hirsel-rt-kernel/tests/programs/causes.hirsel) fails in each way, inside `isolate` and inside a task, and must be told the right reason. [lanes](../hirsel-rt-kernel/tests/programs/lanes.hirsel) writes lanes of every width at several indexes and reads each element back. [base64](../hirsel-rt-kernel/tests/programs/base64.hirsel) checks both encoders against RFC 4648. [http](../hirsel-rt-kernel/tests/programs/http.hirsel) serves HTTP. Its recipe is written but not built, because no recipe that serves HTTP assembles yet. |
 | [host](../hirsel-rt-host/ABI.md) | Linux file, network, process and cgroup operations. Only ENOSYS and EPERM skip the io_uring probe. |
 | [reactor](../hirsel-rt-reactor/README.md) | Static epoll and io_uring consumers. Both backends must work. |
