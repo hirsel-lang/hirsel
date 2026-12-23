@@ -59,33 +59,40 @@ fn tell(
 }
 
 // A worker is used only while it names itself and the approved generation.
-fn ready(w: Worker, generation: String) -> Option[remote.link.Ready] waits {
-    let codec: std.codec.Codec[remote.link.Ready] = std.codec.of()
+fn ready(w: Worker, generation: String) -> Option[remote.link.Advertisement] waits {
+    let codec: std.codec.Codec[remote.link.Advertisement] = std.codec.of()
     let body = call(w.session, "GET", remote.link.PIN_ROUTE, [], [], PIN_MS)?
-    let r = result.ok(remote.link.decode(codec, body))?
-    if r.host != remote.link.host_id(w.name)
-        || r.pin.worker != w.name
-        || r.pin.generation != generation {
+    let ad = result.ok(remote.link.decode(codec, body))?
+    if ad.revision != compute.session.POLICY
+        || ad.sequence == 0
+        || ad.valid_ns == 0
+        || ad.ready.host != remote.link.host_id(w.name)
+        || ad.ready.pin.worker != w.name
+        || ad.ready.pin.generation != generation {
         return None
     }
-    Some(take r)
+    Some(take ad)
 }
 
 // None means this worker did not take the attempt and holds no source for it.
 fn place_on(
     s: Site,
     index: u64,
+    up: remote.link.Ready,
     d: remote.client.Descriptor,
     rules: remote.client.Policy,
 ) -> Option[compute.session.Event] waits {
     let w = view s.workers[index]
-    let up = ready(w, s.approved.generation)?
     let Some(Offered(offer)) = tell(w, remote.link.OFFER_ROUTE, Seek(clone(d))) else {
         return None
     }
     let give_back: compute.service.Message = Return(offer.credit)
+    if offer.credit.host != up.host || offer.credit.run != up.run {
+        let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+        return None
+    }
     let (reply, answer): (Sender[Opened], Receiver[Opened]) = channel.new(1)
-    let sent = channel.send(s.up, Open(clone(d), rules, index, take up, offer, take reply))
+    let sent = channel.send(s.up, Open(clone(d), rules, index, clone(up), offer, take reply))
     if !result.is_ok(sent) {
         return Some(Undecided)
     }
@@ -117,29 +124,121 @@ fn place_on(
     }
 }
 
+type Candidate {
+    index: u64,
+    ready: remote.link.Ready,
+    until: u64,
+    slack: u64,
+}
+
 fn place(
     s: Site,
-    role: compute.session.Role,
     d: remote.client.Descriptor,
+    mut samples: Map[(u64, u64), u64],
 ) -> compute.session.Event waits {
-    let (_, rules) = match remote.client.review(s.approved, role, d) {
-        Ok(take reviewed) => take reviewed,
-        Error(why) => {
-            let _ = channel.send(s.up, Denied)
-            return Rejected(why)
-        },
+    let Ok((_, rules)) = remote.client.review(s.approved, d.role, d) else {
+        return Rejected(Denied)
     }
-    let count = list.len(s.workers)
-    let digest = std.sha256.hash(string.as_bytes(d.attempt))
-    let first = list.word_le::[u64](bytebuf.view_inline(digest, 0, 32), 0) % count
-    // The second round retries an offer that a concurrent one overtook.
-    for step in 0u64 .. 2 * count {
-        if let Some(take event) = place_on(s, (first + step) % count, d, rules) {
+    let Ok(cost) = compute.session.price(d) else {
+        return Rejected(Denied)
+    }
+    let mut candidates: List[Candidate] = []
+    let mut impossible = !list.is_empty(s.workers)
+    let mut limiting = "telemetry"
+    for i in 0u64 .. list.len(s.workers) {
+        let sent = host.mono_ns(s.clock)
+        let Some(ad) = ready(s.workers[i], s.approved.generation) else {
+            impossible = false
+            continue
+        }
+        let identity = (ad.ready.host, ad.ready.run)
+        if let Some(previous) = map.get(samples, identity) && previous >= ad.sequence {
+            impossible = false
+            continue
+        }
+        map.insert(mut samples, identity, ad.sequence)
+        let Some(until) = int.checked_add(sent, ad.valid_ns) else {
+            impossible = false
+            continue
+        }
+        if host.mono_ns(s.clock) >= until {
+            impossible = false
+            continue
+        }
+        if fleet_resources.vector.debit(ad.funded, cost.reservation) == None {
+            continue
+        }
+        impossible = false
+        if ad.cordoned || ad.pressed {
+            limiting = if ad.cordoned {
+                "cordon"
+            } else {
+                "pressure"
+            }
+            continue
+        }
+        let Some(rest) = fleet_resources.vector.debit(ad.available, cost.reservation) else {
+            let (_, take dimension) = fleet_resources.vector.fit(ad.available, cost.reservation)
+            limiting = take dimension
+            continue
+        }
+        list.push(
+            mut candidates,
+            Candidate(
+                index: i,
+                ready: clone(ad.ready),
+                until,
+                slack: fleet_resources.vector.fit(rest, cost.reservation).0,
+            ),
+        )
+    }
+    if impossible {
+        return Rejected(Limit)
+    }
+    list.sort_stable(
+        mut candidates,
+        scoped fn(a: Candidate, b: Candidate) -> Order {
+            if a.slack == b.slack {
+                order.compare(a.ready.host, b.ready.host)
+            } else {
+                order.compare(a.slack, b.slack)
+            }
+        },
+    )
+    for candidate in candidates {
+        if host.mono_ns(s.clock) >= candidate.until {
+            continue
+        }
+        limiting = "reservation"
+        if let Some(take event) = place_on(s, candidate.index, candidate.ready, d, rules) {
             return take event
         }
     }
-    let _ = channel.send(s.up, Exhausted)
-    Rejected(Capacity)
+    let _ = channel.send(s.up, Blocked(clone(d.attempt), take limiting))
+    Queued
+}
+
+fn schedule(take s: Site) -> Result[(), String] waits {
+    let mut samples: Map[(u64, u64), u64] = map.new()
+    let mut after = 0u64
+    loop {
+        let (
+            tx,
+            rx,
+        ): (
+            Sender[Option[(u64, remote.client.Descriptor)]],
+            Receiver[Option[(u64, remote.client.Descriptor)]],
+        ) = channel.new(1)
+        channel.send(s.up, Next(after, take tx)) ?=> |_| "queue stopped"
+        let Some((seq, take d)) = channel.receive(rx) ?=> |_| "queue stopped" else {
+            after = 0
+            std.clock.sleep_ns(s.clock, 250000000)
+            continue
+        }
+        after = seq
+        let event = place(s, d, mut samples)
+        channel.send(s.up, Decision(clone(d.attempt), take event)) ?=> |_| "queue stopped"
+    }
 }
 
 fn relay(
@@ -176,6 +275,51 @@ fn relay(
         source,
         RELAY_MS,
     )
+    finish(s, target, up, answer)
+}
+
+fn lookup(
+    s: Site,
+    role: compute.session.Role,
+    request: compute.session.Request,
+) -> Option[compute.session.Event] waits {
+    let (
+        reply,
+        rx,
+    ): (
+        Sender[Option[(Relay, remote.link.Upload)]],
+        Receiver[Option[(Relay, remote.link.Upload)]],
+    ) = channel.new(1)
+    result.ok(channel.send(s.up, Locate(role, clone(request), take reply)))?
+    let (target, up) = result.ok(channel.receive(rx))??
+    let response = call(
+        s.workers[target.worker].session,
+        "POST",
+        remote.link.RESULT_ROUTE,
+        remote.link.upload_fields(up),
+        [],
+        PIN_MS,
+    )
+    let event = finish(s, target, up, response)
+    if let Terminal(_) = view event {
+        let _ = call(
+            s.workers[target.worker].session,
+            "POST",
+            remote.link.ACK_ROUTE,
+            remote.link.upload_fields(up),
+            [],
+            PIN_MS,
+        )
+    }
+    Some(take event)
+}
+
+fn finish(
+    s: Site,
+    target: Relay,
+    up: remote.link.Upload,
+    answer: Option[Bytes],
+) -> compute.session.Event waits {
     let event: compute.session.Event = match view answer {
         Some(body) => match remote.link.decode(events(), body) {
             Ok(take e) => take e,
@@ -184,6 +328,7 @@ fn relay(
         None => Undecided,
     }
     match take event {
+        Queued => Queued,
         Terminal(take data) => {
             let verified = remote.client.receipt_matches(target.d, data)
             let (

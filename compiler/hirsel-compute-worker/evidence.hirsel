@@ -58,7 +58,16 @@ fn record[T: codec](d: Dir, path: String) -> Option[T] waits {
 
 fn metric(d: Dir, path: String) -> Option[String] waits {
     let mut raw = string.new()
-    result.ok(std.file.read_string_bounded(d, mut raw, path, 16384))?
+    result.ok(std.file.read_string_bounded(
+        d,
+        mut raw,
+        path,
+        if path == "stat" {
+            1048576
+        } else {
+            16384
+        },
+    ))?
     Some(take raw)
 }
 
@@ -127,13 +136,206 @@ fn retained(b: Broker, held: Option[(String, Bytes)]) -> Option[Bytes] waits {
     Some(clone(known))
 }
 
-fn sample(d: Dir, b: Broker) -> Option[Sample] waits {
+fn unsigned(raw: String) -> Option[u64] {
+    result.ok(int.parse::[u64](string.trim_ascii(raw)))
+}
+
+fn left(d: Dir, base: String, kind: String) -> Option[u64] waits {
+    let top = metric(d, "\(base)/\(kind).max")?
+    if string.trim_ascii(top) == "max" {
+        return Some(int.U64_MAX)
+    }
+    int.checked_sub(unsigned(top)?, unsigned(metric(d, "\(base)/\(kind).current")?)?)
+}
+
+fn cpu_set(raw: String) -> Option[Map[u64, ()]] {
+    let mut ids: Map[u64, ()] = map.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(string.trim_ascii(raw), at, ",") {
+        let (lo, hi) = if let Some((a, b)) = string.split_once(part, "-") {
+            (unsigned(a)?, unsigned(b)?)
+        } else {
+            (unsigned(part)?, unsigned(part)?)
+        }
+        if hi < lo || hi >= 65536 {
+            return None
+        }
+        for i in lo .. hi + 1 {
+            map.insert(mut ids, i, ())
+        }
+        at = next
+    }
+    Some(take ids)
+}
+
+fn ticks(raw: String, ids: Map[u64, ()]) -> Option[(u64, u64)] {
+    let mut idle = 0u64
+    let mut total = 0u64
+    let mut found = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(raw, at, "\n") {
+        at = next
+        let Some(rest) = string.strip_prefix(line, "cpu") else {
+            break
+        }
+        let (name, counts) = string.split_once(rest, " ")?
+        if string.is_empty(name) || !map.contains(ids, unsigned(name)?) {
+            continue
+        }
+        found += 1
+        let mut i = 0u64
+        let mut field = 0u64
+        while let Some((part, end)) = string.next_split(counts, i, " ") {
+            i = end
+            if string.is_empty(part) {
+                continue
+            }
+            let n = unsigned(part)?
+            if field == 3 {
+                idle = int.checked_add(idle, n)?
+            }
+            total = int.checked_add(total, n)?
+            field += 1
+            if field == 8 {
+                break
+            }
+        }
+        if field != 8 {
+            return None
+        }
+    }
+    if found != map.len(ids) || found == 0 {
+        return None
+    }
+    Some((idle, total))
+}
+
+fn usage(d: Dir, base: String) -> Option[u64] waits {
+    let raw = metric(d, "\(base)/cpu.stat")?
+    let (line, _) = string.split_once(raw, "\n")?
+    unsigned(string.strip_prefix(line, "usage_usec ")?)
+}
+
+fn sample(
+    s: Setup,
+    held: Map[String, Held],
+    charged: fleet_resources.vector.Vector,
+) -> Option[Sample] waits {
+    let d = s.feed
+    let b = view s.broker
     let grant = record::[Allocation](d, "capacity.json")?
+    if fleet_resources.vector.debit(
+        grant.funded,
+        fleet_resources.vector.metadata(s.capacity.history_bytes),
+    )
+        != Some(s.pool)
+        || remote.link.host_id(grant.name) != s.ready.host {
+        return None
+    }
+    let run = incarnation(d)?
+    if s.ready.pin.run != "\(run)" {
+        return None
+    }
     let pressure = pressure100(metric(d, "cpu-pressure")?)?
-    let mut free = grant.funded
-    free.memory_bytes = order.min(free.memory_bytes, available_memory(metric(d, "meminfo")?)?)
+    let mut free = s.pool
+    let raw = metric(d, "cgroup-path")?
+    let mut path = "cgroup"
+    let mut at = 0u64
+    let started = host.mono_ns(b.clock)
+    let mut limits: List[(String, u64, u64, u64)] = []
+    while let Some((part, next)) = string.next_split(string.trim_ascii(raw), at, "/") {
+        if string.is_empty(part) || part == "." || part == ".." {
+            return None
+        }
+        path = "\(path)/\(part)"
+        let quota = metric(d, "\(path)/cpu.max")?
+        let (amount, period) = string.split_once(string.trim_ascii(quota), " ")?
+        if amount != "max" {
+            let duration = unsigned(period)?
+            if duration == 0 {
+                return None
+            }
+            let cpu = int.checked_mul(unsigned(amount)?, 1000)? / duration
+            list.push(mut limits, (clone(path), cpu, host.mono_ns(b.clock), usage(d, path)?))
+        } else {
+            list.push(mut limits, (clone(path), int.U64_MAX, 0, 0))
+        }
+        at = next
+    }
+    if list.is_empty(limits) {
+        return None
+    }
+    let ids = cpu_set(metric(d, "\(path)/cpuset.cpus.effective")?)?
+    let mut baseline: Map[String, u64] = map.new()
+    let (idle, total) = ticks(metric(d, "stat")?, ids)?
+    for (id, row) in held {
+        if option.is_some(row.checkout) {
+            if let Some(before) = usage(d, "\(path)/\(id)") {
+                map.insert(mut baseline, clone(id), before)
+            }
+        }
+    }
+    std.clock.sleep_ns(b.clock, 50000000)
+    let mut usage_deltas: List[(u64, u64)] = []
+    for (id, row) in held {
+        if let Some(before) = map.get(baseline, id) {
+            if let Some(after) = usage(d, "\(path)/\(id)") {
+                let delta = int.checked_sub(after, before)?
+                list.push(mut usage_deltas, (row.d.resources.cpu, delta))
+            }
+        }
+    }
+    let (now_idle, now_total) = ticks(metric(d, "stat")?, ids)?
+    let elapsed = int.checked_sub(now_total, total)?
+    if elapsed == 0 {
+        return None
+    }
+    free.cpu = int.checked_mul(int.checked_sub(now_idle, idle)?, map.len(ids) * 1000)? / elapsed
+    free.memory_bytes = available_memory(metric(d, "meminfo")?)?
+    free.tasks = int.U64_MAX
+    for (base, quota, then, before) in limits {
+        free.memory_bytes = order.min(free.memory_bytes, left(d, base, "memory")?)
+        free.tasks = order.min(free.tasks, left(d, base, "pids")?)
+        if quota != int.U64_MAX {
+            let delta = int.checked_sub(usage(d, base)?, before)?
+            let span = int.checked_sub(host.mono_ns(b.clock), then)?
+            if span == 0 {
+                return None
+            }
+            let used = int.checked_add(int.checked_mul(delta, 1000000)?, span - 1)? / span
+            free.cpu = order.min(free.cpu, int.checked_sub(quota, used)?)
+        }
+    }
+    let mut promised = charged
+    let interval = int.checked_sub(host.mono_ns(b.clock), started)?
+    if interval == 0 {
+        return None
+    }
+    for (cap, delta) in usage_deltas {
+        let used = int.checked_mul(delta, 1000000)? / interval
+        promised.cpu = int.checked_sub(promised.cpu, order.min(cap, used))?
+    }
+    for (id, row) in held {
+        if option.is_none(row.checkout) {
+            continue
+        }
+        if let Some(bytes_now) = metric(d, "\(path)/\(id)/memory.current") {
+            promised
+                .memory_bytes = int.checked_sub(
+                promised.memory_bytes,
+                order.min(unsigned(bytes_now)?, row.d.resources.memory_bytes),
+            )?
+        }
+        if let Some(tasks_now) = metric(d, "\(path)/\(id)/pids.current") {
+            promised
+                .tasks = int.checked_sub(
+                promised.tasks,
+                order.min(unsigned(tasks_now)?, row.d.resources.tasks),
+            )?
+        }
+    }
     let (cordoned, _) = shield(b, false)?
-    Some(Sample(free, cordoned, pressed: pressure >= grant.pressure_limit100))
+    Some(Sample(free, promised, cordoned, pressed: pressure >= grant.pressure_limit100))
 }
 
 fn incarnation(d: Dir) -> Option[u64] waits {

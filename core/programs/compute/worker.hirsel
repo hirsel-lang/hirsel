@@ -1,8 +1,6 @@
 pub type Class: codec + send {
     shard: u64,
-    cost: fleet_resources.vector.Vector,
     warm_cost: fleet_resources.vector.Vector,
-    window: u64
 }
 
 pub type Escrow: codec + send {
@@ -39,8 +37,7 @@ pub type Config[H: key + shareable]: codec + send {
     classes: List[Class],
     owners: List[DeskOwner[H]],
     escrows: List[Escrow],
-    max_sessions: u64,
-    max_attempts: u64
+    history_bytes: u64
 }
 
 type Custody: codec = Closed | Fenced(u64) | Open
@@ -56,6 +53,7 @@ type Occupancy: codec {
 type HoldPhase: codec = Free | Offered | Busy(Occupancy)
 
 type Hold: codec {
+    cost: fleet_resources.vector.Vector,
     class_id: u64,
     serial: u64,
     generation: u64,
@@ -99,7 +97,6 @@ pub type State[H: key + shareable, R: key + shareable]: codec {
     spare: List[u64],
     stock: List[u64],
     owners: List[Owner[H]],
-    windows: List[u64],
     escrows: Map[u64, EscrowBalance],
     sessions: Map[Session, Attempts[H, R]],
     occupied: u64,
@@ -124,7 +121,7 @@ pub type Event[
     | IncreaseCommitted(R, u64, u64, u64, u64)
     | Warm(R, u64)
     | Evict(R, u64)
-    | Mint(R, u64)
+    | Mint(R, u64, fleet_resources.vector.Vector)
     | OfferExpired(protocol.Credit[H, R])
     | Withdraw(protocol.Credit[H, R])
     | OfferSendRefused(protocol.Credit[H, R])
@@ -187,7 +184,7 @@ pub fn keys[H: key + shareable, R: key + shareable](ev: Event[H, R]) -> List[Key
         Evict(_, index) => {
             list.push(mut out, CreditKey(index))
         },
-        Mint(_, index) => {
+        Mint(_, index, _) => {
             list.push(mut out, CreditKey(index))
         },
         OfferExpired(credit) => {
@@ -261,17 +258,10 @@ pub fn init[H: key + shareable, R: key + shareable](
     for desk in cfg.owners {
         list.push(mut owners, Owner(desk: clone(desk), epoch: 1, send_blocked: false))
     }
-    let mut windows: List[u64] = list.with_capacity(list.len(cfg.classes))
     for profile in cfg.classes {
-        if profile.shard >= list.len(owners)
-            || profile.cost.starts == 0
-            || profile.warm_cost.starts != 0
-            || profile.cost.metadata_bytes == 0
-            || profile.warm_cost.metadata_bytes >= profile.cost.metadata_bytes
-            || fleet_resources.vector.debit(profile.cost, profile.warm_cost) == None {
-            fail("compute class needs a shard, positive start charge and a valid warm vector")
+        if profile.shard >= list.len(owners) || profile.warm_cost.starts != 0 {
+            fail("invalid warm class")
         }
-        list.push(mut windows, 0)
     }
     let escrows = initial_escrows(cfg.escrows)
     let pool = cfg.pool
@@ -286,7 +276,6 @@ pub fn init[H: key + shareable, R: key + shareable](
         spare: list.new(),
         stock: take stock,
         owners: take owners,
-        windows: take windows,
         escrows: take escrows,
         sessions: map.new(),
         occupied: 0,
@@ -328,26 +317,25 @@ pub fn available[H: key + shareable, R: key + shareable](
     s.available
 }
 
-pub fn class_capacity[H: key + shareable, R: key + shareable](
+pub fn incremental[H: key + shareable, R: key + shareable](
     s: State[H, R],
     class_id: u64,
-) -> u64 {
-    if !s.serving || class_id >= list.len(s.config.classes) {
-        return 0
+    cost: fleet_resources.vector.Vector,
+) -> Option[fleet_resources.vector.Vector] {
+    if !s.serving
+        || class_id >= list.len(s.config.classes)
+        || cost.starts == 0
+        || cost.metadata_bytes == 0 {
+        return None
     }
     let profile = s.config.classes[class_id]
     if s.owners[profile.shard].send_blocked {
-        return 0
+        return None
     }
-    let warm = s.stock[class_id]
-    let increment = hold_cost(profile, true)
-    let converted = order.min(warm, fleet_resources.vector.capacity(s.available, increment))
-    let used = option.unwrap(fleet_resources.vector.multiply(increment, converted))
-    let remaining = option.unwrap(fleet_resources.vector.debit(s.available, used))
-    order.min(
-        int.saturating_sub(profile.window, s.windows[class_id]),
-        converted + fleet_resources.vector.capacity(remaining, profile.cost),
-    )
+    if s.stock[class_id] > 0 {
+        return fleet_resources.vector.debit(cost, profile.warm_cost)
+    }
+    Some(cost)
 }
 
 fn session_of(attempt: protocol.Attempt) -> Session noalloc {
@@ -413,12 +401,14 @@ fn freeze_decrease[H: key + shareable, R: key + shareable](
     }
 }
 
-fn return_right(mut balance: EscrowBalance) -> Option[(u64, u64)] noalloc {
+fn return_right(mut balance: EscrowBalance, amount: u64) -> Option[(u64, u64)] noalloc {
     let pending: TransferProgress = balance.progress
     if let Frozen(frozen) = pending {
         if frozen.held < frozen.amount {
             let mut updated = frozen
-            updated.held += 1
+            let frozen_bytes = order.min(amount, frozen.amount - frozen.held)
+            updated.held += frozen_bytes
+            balance.free += amount - frozen_bytes
             balance.progress = Frozen(updated)
             if updated.held == updated.amount {
                 return Some((updated.transfer, updated.epoch))
@@ -426,7 +416,7 @@ fn return_right(mut balance: EscrowBalance) -> Option[(u64, u64)] noalloc {
             return None
         }
     }
-    balance.free += 1
+    balance.free += amount
     None
 }
 
@@ -489,14 +479,6 @@ fn commit_assignment[H: key + shareable, R: key + shareable](
     }
 }
 
-fn hold_cost(profile: Class, warm: bool) -> fleet_resources.vector.Vector noalloc {
-    if warm {
-        option.unwrap(fleet_resources.vector.debit(profile.cost, profile.warm_cost))
-    } else {
-        profile.cost
-    }
-}
-
 fn stage_stock[H: key + shareable, R: key + shareable](
     mut s: State[H, R],
     class_id: u64,
@@ -524,25 +506,21 @@ fn stage_stock[H: key + shareable, R: key + shareable](
 fn mint[H: key + shareable, R: key + shareable](
     mut s: State[H, R],
     class_id: u64,
+    demand: fleet_resources.vector.Vector,
     mut out: List[Action[H, R]],
 ) {
-    if !s.serving || class_id >= list.len(s.config.classes) {
+    let Some(cost) = incremental(s, class_id, demand) else {
         return
     }
     let profile = s.config.classes[class_id]
-    if s.owners[profile.shard].send_blocked {
-        return
-    }
     let warm = s.stock[class_id] > 0
-    let cost = hold_cost(profile, warm)
-    if s.windows[class_id] >= profile.window
-        || fleet_resources.vector.debit(s.available, cost) == None
+    if fleet_resources.vector.debit(s.available, cost) == None
         || s.last_credit == 18446744073709551615 {
         return
     }
     let mut principals: List[u64] = list.new()
     for escrow in s.config.escrows {
-        if right(s.escrows, escrow.principal) > 0 {
+        if right(s.escrows, escrow.principal) >= demand.metadata_bytes {
             list.push(mut principals, escrow.principal)
         }
     }
@@ -553,12 +531,12 @@ fn mint[H: key + shareable, R: key + shareable](
     let member: H = clone(owner.desk.member)
     let epoch = owner.epoch
     s.available = option.unwrap(fleet_resources.vector.debit(s.available, cost))
-    s.windows[class_id] += 1
     s.last_credit += 1
     if warm {
         s.stock[class_id] -= 1
     }
     let row = Hold(
+        cost: demand,
         class_id,
         serial: s.last_credit,
         generation: s.last_credit,
@@ -644,9 +622,47 @@ fn release_offer[H: key + shareable, R: key + shareable](
         .unwrap(fleet_resources.vector.refund(
         s.config.pool,
         s.available,
-        hold_cost(profile, s.holds[index].warm),
+        if s.holds[index].warm {
+            option.unwrap(fleet_resources.vector.debit(s.holds[index].cost, profile.warm_cost))
+        } else {
+            s.holds[index].cost
+        },
     ))
-    s.windows[class_id] -= 1
+}
+
+fn history_fits[H: key + shareable, R: key + shareable](
+    s: State[H, R],
+    append: Option[Session],
+) -> bool {
+    let count = map.len(s.sessions)
+        + if append == None {
+            1u64
+        } else {
+            0u64
+        }
+    let Some(
+        mut used,
+    ) = charge.map(bytes[Session], bytes[Attempts[H, R]], order.max(4, count * 2)) else {
+        return false
+    }
+    for (id, row) in s.sessions {
+        let n = map.len(row.accepted)
+            + if append == Some(id) {
+                1u64
+            } else {
+                0u64
+            }
+        if n != 0 {
+            let Some(size) = charge.map(bytes[u64], bytes[Cached[H, R]], order.max(4, n * 2)) else {
+                return false
+            }
+            let Some(total) = int.checked_add(used, size) else {
+                return false
+            }
+            used = total
+        }
+    }
+    used <= s.config.history_bytes
 }
 
 fn prior_admission[H: key + shareable, R: key + shareable](
@@ -670,7 +686,7 @@ fn prior_admission[H: key + shareable, R: key + shareable](
             Some(Refused(DigestConflict))
         }
     }
-    if map.len(old.accepted) >= s.config.max_attempts {
+    if !history_fits(s, Some(session)) {
         return Some(Refused(BoundExhausted))
     }
     None
@@ -724,12 +740,13 @@ fn admit[H: key + shareable, R: key + shareable](
         return Refused(Capacity)
     }
     let unspent = right(s.escrows, attempt.principal)
-    if unspent == 0 {
+    let debit = s.holds[index].cost.metadata_bytes
+    if unspent < debit {
         withdraw(mut s, index, mut out)
         return Refused(Limit)
     }
     let mut balance = option.unwrap(map.remove(mut s.escrows, attempt.principal))
-    balance.free = unspent - 1
+    balance.free = unspent - debit
     map.insert(mut s.escrows, attempt.principal, take balance)
     let generation = credit.serial
     let checkout: protocol.Checkout[
@@ -782,16 +799,22 @@ fn retire_attempts[H: key + shareable, R: key + shareable](
 ) {
     if let Some(old) = map.remove(mut s.sessions, session) {
         let mut row = take old
-        if floor > row.floor {
+        let mut through = floor
+        for (seq, cached) in row.accepted {
+            if seq < through && current(s, cached.checkout.credit) {
+                through = seq
+            }
+        }
+        if through > row.floor {
             let mut retained: Map[u64, Cached[H, R]] = map.new()
             for (seq, cached) in row.accepted {
-                if seq >= floor {
+                if seq >= through {
                     let prior: Cached[H, R] = clone(cached)
                     let id: u64 = seq
                     map.insert(mut retained, id, take prior)
                 }
             }
-            row.floor = floor
+            row.floor = through
             row.accepted = take retained
         }
         map.insert(mut s.sessions, session, take row)
@@ -842,11 +865,9 @@ fn return_index[H: key + shareable, R: key + shareable](
     occ: Occupancy,
     mut out: List[Action[H, R]],
 ) {
-    let class_id = s.holds[index].class_id
-    let cost = s.config.classes[class_id].cost
+    let cost = s.holds[index].cost
     if let Starting = occ.phase {
         s.available = option.unwrap(fleet_resources.vector.refund(s.config.pool, s.available, cost))
-        s.windows[class_id] -= 1
     } else {
         s
             .available = option
@@ -858,7 +879,7 @@ fn return_index[H: key + shareable, R: key + shareable](
     }
     let principal = occ.attempt.principal
     let mut balance = option.unwrap(map.remove(mut s.escrows, principal))
-    if let Some((transfer, epoch)) = return_right(mut balance) {
+    if let Some((transfer, epoch)) = return_right(mut balance, cost.metadata_bytes) {
         list.push(mut out, DecreaseFrozen(principal, transfer, epoch))
     }
     map.insert(mut s.escrows, principal, take balance)
@@ -930,9 +951,6 @@ fn reset_after_reap[H: key + shareable, R: key + shareable](
     for i in 0 .. list.len(s.stock) {
         s.stock[i] = 0
     }
-    for class_id in 0 .. list.len(s.windows) {
-        s.windows[class_id] = 0
-    }
     for shard in 0 .. list.len(s.owners) {
         let desk: DeskOwner[H] = clone(s.config.owners[shard])
         list.push(mut out, AssumeOwner(clone(desk), clone(s.config.host), clone(s.run), shard, 1))
@@ -991,7 +1009,7 @@ pub fn step[H: key + shareable, R: key + shareable](
                 list.push(mut out, WorkerRefused((LateUnknownId : protocol.Refusal)))
             } else if map.contains(s.sessions, session) {
                 list.push(mut out, SessionOpened(session))
-            } else if map.len(s.sessions) >= s.config.max_sessions {
+            } else if !history_fits(s, None) {
                 list.push(mut out, WorkerRefused((BoundExhausted : protocol.Refusal)))
             } else {
                 map.insert(mut s.sessions, session, Attempts(floor: 0, accepted: map.new()))
@@ -1032,9 +1050,9 @@ pub fn step[H: key + shareable, R: key + shareable](
                 }
             }
         },
-        Mint(run, index) => {
+        Mint(run, index, cost) => {
             if run == s.run {
-                mint(mut s, index, mut out)
+                mint(mut s, index, cost, mut out)
             }
         },
         Withdraw(credit) => {
@@ -1128,13 +1146,11 @@ pub fn step[H: key + shareable, R: key + shareable](
             if let Some(take found) = take entry {
                 let mut occ = take found
                 if let Starting = occ.phase {
-                    let class_id = s.holds[index].class_id
                     let mut starts = fleet_resources.vector.zero()
-                    starts.starts = s.config.classes[class_id].cost.starts
+                    starts.starts = s.holds[index].cost.starts
                     s
                         .available = option
                         .unwrap(fleet_resources.vector.refund(s.config.pool, s.available, starts))
-                    s.windows[class_id] -= 1
                     occ.phase = if occ.retry == (Effectful : protocol.RetryClass) {
                         Inert
                     } else {
@@ -1197,11 +1213,12 @@ pub fn request[H: key + shareable, R: key + shareable](
     mut state: State[H, R],
     class_id: u64,
     principal: u64,
+    cost: fleet_resources.vector.Vector,
 ) -> Result[List[Action[H, R]], protocol.Refusal] {
-    if right(state.escrows, principal) == 0 {
+    if right(state.escrows, principal) < cost.metadata_bytes {
         return Error(Limit)
     }
     let mut out: List[Action[H, R]] = []
-    mint(mut state, class_id, mut out)
+    mint(mut state, class_id, cost, mut out)
     Ok(take out)
 }

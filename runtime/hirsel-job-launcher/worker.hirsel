@@ -7,18 +7,9 @@ const scratch_dir: Inline[u64, 1] = [0x0068637461726373]
 // "tmpfs"
 const tmpfs_name: Inline[u64, 1] = [0x007366706d74]
 
-// "mode=1777,size=1073741824,nr_inodes=65536"
-const scratch_opts: Inline[
-    u64,
-    6,
-] = [
-    0x3737313d65646f6d,
-    0x313d657a69732c37,
-    0x3238313437333730,
-    0x6f6e695f726e2c34,
-    0x333535363d736564,
-    0x0036,
-]
+const scratch_prefix: Inline[u64, 2] = [0x3737313d65646f6d, 0x3d657a69732c37]
+
+const inode_prefix: Inline[u64, 2] = [0x646f6e695f726e2c, 0x3d7365]
 
 // "+memory +cpu +pids"
 const controllers: Inline[u64, 3] = [0x2079726f6d656d2b, 0x69702b207570632b, 0x007364]
@@ -35,27 +26,74 @@ const cpu_max: Inline[u64, 1] = [0x0078616d2e757063]
 // "pids.max"
 const tasks_max: Inline[u64, 2] = [0x78616d2e73646970, 0x00]
 
-// "2147483648"
-const mem_cap: Inline[u64, 2] = [0x3633383437343132, 0x003834]
-
-// "0"
 const swap_cap: Inline[u64, 1] = [0x0030]
 
-// "200000 100000"
-const cpu_cap: Inline[u64, 2] = [0x3120303030303032, 0x003030303030]
-
-// "128"
-const tasks_cap: Inline[u64, 1] = [0x00383231]
-
-// "worker"
 const job_name: Inline[u64, 1] = [0x0072656b726f77]
 
+const period: Inline[u64, 1] = [0x30303030303120]
+
+// Decimal without leading zeroes, up to 48 bits.
 @private_kernel
-fn controls(group: u64) -> bool noalloc {
-    write_control(group, rt.global(mem_max), rt.global(mem_cap), 10)
-        && write_control(group, rt.global(mem_swap), rt.global(swap_cap), 1)
-        && write_control(group, rt.global(cpu_max), rt.global(cpu_cap), 13)
-        && write_control(group, rt.global(tasks_max), rt.global(tasks_cap), 3)
+fn write_number(dst: u64, value: u64) noalloc {
+    let text = rt.stack_alloc(24, 8)
+    let mut x = value
+    let mut at = 23
+    let mut more = true
+    while more {
+        // Divide in two 24-bit limbs, because the target has no u64 divide.
+        let high = x >> 24
+        let high_ten = (high * 0xcccccccd) >> 35
+        let rest = ((high - high_ten * 10) << 24) | (x & 0xffffff)
+        let low_ten = (rest * 0xcccccccd) >> 35
+        rt.store8(text + at, 48 + rest - low_ten * 10)
+        x = (high_ten << 24) + low_ten
+        more = x != 0
+        at = at - 1
+    }
+    rt.copy(dst, text + at + 1, 23 - at)
+    rt.store8(dst + 23 - at, 0)
+}
+
+@private_kernel
+fn enforced(group: u64, key: u64, value: u64) -> bool noalloc {
+    let n = length(value)
+    let buf = rt.stack_alloc(64, 8)
+    let mut ok = false
+    if n < 63 && write_control(group, key, value, n) {
+        let fd = opened(group, key, 0)
+        if !bad(fd) {
+            ok = rt.syscall(0, fd, buf, 64) == n + 1
+                && rt.load8(buf + n) == 10
+                && equal(buf, value, n)
+            close_fd(fd)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn controls(group: u64, cfg: u64) -> bool noalloc {
+    let memory = rt.stack_alloc(24, 8)
+    let cpu = rt.stack_alloc(32, 8)
+    let tasks = rt.stack_alloc(24, 8)
+    write_number(memory, rt.load64(cfg + 120))
+    write_number(cpu, rt.load64(cfg + 112) * 100)
+    rt.copy(cpu + length(cpu), rt.global(period), 8)
+    write_number(tasks, rt.load64(cfg + 128))
+    enforced(group, rt.global(mem_max), memory)
+        && enforced(group, rt.global(mem_swap), rt.global(swap_cap))
+        && enforced(group, rt.global(cpu_max), cpu)
+        && enforced(group, rt.global(tasks_max), tasks)
+}
+
+@private_kernel
+fn mount_options(opts: u64, cfg: u64) noalloc {
+    let size = rt.load64(cfg + 136)
+    rt.copy(opts, rt.global(scratch_prefix), 15)
+    write_number(opts + 15, size)
+    let next = opts + length(opts)
+    rt.copy(next, rt.global(inode_prefix), 11)
+    write_number(next + 11, size >> 14)
 }
 
 // "lib"
@@ -174,10 +212,12 @@ fn has_toolchain(cfg: u64) -> bool noalloc {
 @private_kernel
 fn isolate_worker(cfg: u64, uid: u64) -> bool noalloc {
     let previous = c.umask(0)
+    let opts = rt.stack_alloc(80, 8)
+    mount_options(opts, cfg)
     let fs = rt.global(tmpfs_name)
     let scratch = rt.global(scratch_dir)
     rt.i32(c.mount(0, rt.global(root_path), 0, 0x44000, 0)) == 0i32
-        && rt.i32(c.mount(fs, scratch, fs, 6, rt.global(scratch_opts))) == 0i32
+        && rt.i32(c.mount(fs, scratch, fs, 6, opts)) == 0i32
         && rt.i32(c.chdir(scratch)) == 0i32
         && worker_libraries()
         && (rt.load64(cfg + 16) != 2 || test_mounts(cfg, uid))
@@ -231,7 +271,7 @@ fn spawn_job(cfg: u64, child: u64, input: u64, output: u64) -> bool noalloc {
             if rt.syscall(292, input, 0, 0) == 0
                 && rt.syscall(292, output, 1, 0) == 1
                 && rt.syscall(292, sink, 2, 0) == 2
-                && controls(rt.load64(child + 16))
+                && controls(rt.load64(child + 16), cfg)
                 && child_setup(cfg, rt.load64(cfg + 48)) {
                 let image = if testing {
                     verify_kit(rt.global(kit_mount), rt.load64(cfg + 88), rt.load64(cfg + 96))

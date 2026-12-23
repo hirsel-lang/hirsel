@@ -16,15 +16,17 @@ host paths, UIDs or pins from uploaded content. Use a cgroup v2 service with
 launcher outside the worker's failure and cancellation domain.
 
 ```text
-job-launcher build   ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD WORKER WORKER_SHA256 [TOOLCHAIN]
-job-launcher r1build ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD WORKER WORKER_SHA256 [TOOLCHAIN]
-job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD KIT TEST_WORKER_SHA256 HIRSEL_SHA256
+job-launcher build   ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH WORKER WORKER_SHA256 [TOOLCHAIN]
+job-launcher r1build ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH WORKER WORKER_SHA256 [TOOLCHAIN]
+job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH KIT TEST_WORKER_SHA256 HIRSEL_SHA256
 ```
 
 * ID is the unique 32-character lowercase hex attempt name. DEADLINE is
   the original absolute Linux CLOCK_BOOTTIME deadline in milliseconds,
   at most 30 minutes ahead. LIMIT is 1 through 134217728 output bytes.
-  Use positive decimal numbers without leading zeroes.
+  CPU is in millicores. MEMORY and SCRATCH are page-aligned bytes. TASKS
+  bounds all descendants in the job leaf. Use positive decimal numbers
+  without leading zeroes. A missing or unrepresentable bound refuses the job.
 * Use distinct nonzero UIDs for the Compute worker, isolated job and
   selected publisher. Reserve the job identity until drain. Pass one
   connected private Unix SOCK_SEQPACKET channel per service, fd 3 for
@@ -33,10 +35,11 @@ job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD KIT TE
   r1build, `hirsel-test-publisher.service` for test. Configure distinct
   publisher identities and keep each service's rights confined to its role.
 * SHIELD is the absolute directory containing the existing regular
-  `box.lock` shared with timing clients. All workers on a host must use
+  `compute.lease` for publisher and process custody. All workers on a host must use
   the same stable inode. Never remove or replace it. Create `box.cordon`
   there before draining, withdraw unspent credits and take the exclusive
-  lock only after drain. Check independently for surviving cgroups. Clear
+  custody lease only after drain. Timing clients must hold it throughout a measurement.
+  Ordinary jobs never acquire the measurement lock. Check for surviving cgroups. Clear
   the cordon after exclusive release, reconciliation and a fresh health check.
 * Use absolute paths and lowercase SHA-256 pins. WORKER is a root-owned
   single-link 0755 native build worker. TOOLCHAIN is a root-owned read-only
@@ -86,15 +89,19 @@ descriptors with SCM_RIGHTS. Use a new pair of channels for every ID.
 
 The persistent record named ID starts with three little-endian u64 words
 for role, deadline and limit. Each synced ASCII `1` appended records a
-checkpoint, first child drain and then publisher confirmation. Fence old
+checkpoint, first child drain and then publisher confirmation. After drain
+a failed job with measured cgroup exhaustion instead appends a one-byte
+resource tag (1 for an OOM kill, 2 for PID exhaustion) followed by the
+six-byte little-endian peak. This record never authorizes publication.
+Fence old
 launchers and reconcile incomplete records, leaves and publisher evidence
 before reopening admission after restart. Never reuse consumed IDs.
 
 The job starts in its own cgroup leaf and PID, IPC, network and mount
 namespaces. It receives stdin, stdout, a null stderr and an empty environment.
-The launcher sets a 2 GiB memory cap, zero swap, two CPUs of quota, 128 tasks,
-512 descriptors, the output file limit and zero core size before exec. The
-root is a private 1 GiB tmpfs with 65536 inodes and read-only native loader,
+Before exec the launcher writes and reads back memory, zero swap, CPU quota
+and task bounds, sets descriptor, file and core limits and mounts a private
+tmpfs with SCRATCH bytes and one inode per 16384 bytes. It binds a read-only native loader,
 libc, libpthread and libdl. Tests also have a private procfs, /dev/null, /kit and fresh /work.
 
 ## Isolated qualification

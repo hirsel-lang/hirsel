@@ -11,7 +11,7 @@ job-broker serve SOCKET CONTROL_UID JOB_UID SHIELD LAUNCHER LAUNCHER_SHA256 \
     BUILD_SOCKET BUILD_PUB_UID BUILD_WORKER BUILD_SHA256 \
     RELEASE_SOCKET RELEASE_PUB_UID RELEASE_WORKER RELEASE_SHA256 TOOLCHAIN \
     TEST_SOCKET TEST_PUB_UID KIT TEST_WORKER_SHA256 HIRSEL_SHA256
-job-broker request SOCKET build|r1build|test ID LIFETIME_MS LIMIT
+job-broker request SOCKET build|r1build|test ID LIFETIME_MS LIMIT CPU MEMORY TASKS SCRATCH
 job-broker request SOCKET record ID
 job-broker request SOCKET status|drain
 job-broker publish SOCKET build|test OUTBOX|- -- PUBLISHER ARG...
@@ -38,6 +38,8 @@ launcher's checkpoints. `status` and `drain` answer tag 7, whether `box.cordon` 
 for `drain`, whether the exclusive lease was free. Ask for `drain` only with nothing in
 flight.
 
+The broker validates the four resource arguments and sends them in order to the launcher.
+CPU is in millicores, memory and scratch in bytes, and tasks include descendants.
 LIMIT also caps every file the job writes, so a test attempt needs room for the native test
 binary it links, not only for its result. The Compute worker passes the launcher's maximum
 for tests and checks the result against the declared bound itself.

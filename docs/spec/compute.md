@@ -69,35 +69,45 @@ routing misses are accounted distinctly in COMP-3 and COMP-4).
 
 ### Physical ledger
 
-The worker keeps one **residual vector** `residual[d]` per physical dimension `d` of
-`compute_pool`: memory bytes, virtual address space, map count, file descriptors,
-connection-table entries, CPU, disk IOPS, concurrently mounted async stacks, and start
-concurrency. Each staged compute class `k` declares a demand vector `need[k][d]`. Warm stock for
-`k` already holds a part `warm[k][d]` of that vector; a slot's **incremental vector** is
-`need[k][d] - warm[k][d]` for a slot drawn from warm stock and `need[k][d]` otherwise. Every
-class on the host draws on the same residual vector, so admissible capacity is derived, never
-stored: `capacity[k]` is the largest `n_warm + n_fresh` with `n_warm <= warm_slots[k]` and, for
-every dimension `d`,
+A declaration includes a typed `Resources(cpu, memory_bytes, tasks, scratch_bytes)`
+value. CPU is in millicores. The action binds this value, input and output bounds,
+policy revision, options, grants, isolation and source digest. Both ends validate the
+same policy with checked arithmetic. The worker binds the reviewed vector to the
+principal, attempt, host, run, generation and expiring credit. Choosing a host or
+taking a new sample cannot change the action digest.
+
+All builds and tests draw on a single Compute allocation disjoint from Place.
+For every dimension, admission requires a fresh local observation and
 
 ```text
-n_warm * (need[k][d] - warm[k][d]) + n_fresh * need[k][d] <= residual[d]
+available = min(funded - charged, observed_free - safety - promised)
 ```
 
-so warm and fresh slots draw on one residual and are never counted twice.
+A missing required measurement, underflow, hard pressure, cordon or expired
+sample stops new reservations. Retirement continues. Holds and occupants are
+charged in full. Promised demand is the part that can still consume observed
+headroom. The worker serializes observation and Mint, debits the new promise
+immediately and refreshes the sample before reusing returned capacity. With
+10 GiB funded, 4 GiB charged, 1 GiB resident, 8 GiB observed free and 1 GiB
+safety, only 4 GiB is available.
 
-- **Warm stock.** **Warm** debits `warm[k]` from `residual` and adds one warm slot of `k`;
-  **Evict** removes an idle warm slot and returns `warm[k]`. A Mint from a warm slot consumes
-  that warm slot. A slot's occupancy is its whole `need[k]` (the warm part plus its hold), and
-  its retirement returns all of `need[k]` to `residual`; the slot is not warm again until a new
-  **Warm**.
-
-- **One hold per slot, reserved at Mint.** **Mint** (COMP-3) debits the slot's incremental vector
-  from `residual` atomically across all dimensions and records it as that slot's **hold**. A
-  class is offered only while its incremental vector fits; two classes can never both be offered
-  the last unit of a shared dimension. **Redeem** converts the hold into occupancy without a
-  second physical check and without a second debit. **Withdraw** returns exactly that hold.
-  Downstream exhaustion paths (unit stack mapping, Wasm `HostMemory`, or launcher descriptor
-  exhaustion) are unreachable from compute.
+- **Warm stock.** A class names compatible warm artifacts and a routing shard.
+  Warm debits the retained vector. Only that already charged amount may reduce a
+  matching request. Withdraw restores the warm artifact and refunds only the
+  increment. Evict releases an idle artifact. Retirement refunds the entire
+  occupied vector including the converted artifact.
+- **Mint.** The worker reserves every dimension atomically, recording the exact
+  demand in the hold. Redeem converts that hold to occupancy once. Start
+  completion returns the transient start debit. Two claims for the last bytes
+  cannot both succeed.
+- **Enforcement.** The launcher must write and verify the job's cgroup CPU,
+  memory, swap and PID controls before guest exec. Scratch bytes and inodes
+  bound a private tmpfs. Enforcement failure prevents guest execution. An
+  ordinary job shares a custody lease through publication and takes no timing
+  lock. A timing client cordons the host and verifies empty custody first.
+  A drained failure with a measured memory or PID exhaustion event returns
+  `ResourceExceeded(field, limit, peak)`. The client cannot enlarge and
+  resubmit the job. A missing drain proof leaves custody unresolved.
 - **Per-create checks at Redeem.** Redeem re-checks everything that can change after Mint: caller
   authentication, principal authorization and grants, the principal's free right (below), host
   cordon state, [FLT-6](fleet.md#flt-6-code-trust-revocation-clearance-transport-and-bucket-boundaries)
@@ -113,11 +123,13 @@ so warm and fresh slots draw on one residual and are never counted twice.
   and control work. Limit refusals are reported distinctly from host saturation
   (`Refused(Limit)` vs. `Refused(Capacity)`, COMP-4).
 
-### Hard per-principal concurrency limits
+### Hard per-principal resource limits
 
-Each principal `p` has a concurrency limit: the number of its executions that may be live at
-once. Limits are **hard**: zero overshoot, including during partitions, restarts, rebalancing,
-and desk failover. They are enforced by **escrowed rights**, which keep two ledgers apart:
+Each principal has an independent escrow in metadata bytes. A job spends the
+metadata component of its reviewed reservation, including retained descriptors.
+The full physical vector remains independently binding. The same principal uses
+the same escrow for both roles. Epoch-fenced transfers preserve the limit through
+partitions, restarts and desk failover.
 
 | Ledger | Owner | Fields per principal `p` | Durability |
 |---|---|---|---|
@@ -125,12 +137,12 @@ and desk failover. They are enforced by **escrowed rights**, which keep two ledg
 | Spending | worker `w`, per process `run` | `free[p]`, `charged[p]` (a set of `(slot, generation)`), `frozen[p]` | volatile (K11-V), rebuilt only by COMP-5 |
 
 - **Local balance.** At every stable state of a run,
-  `free[p] + count(charged[p]) + frozen[p] = assigned[p]` (`EscrowBalance`). The desk and the escrow
+  `free[p] + sum(charged[p].metadata_bytes) + frozen[p] = assigned[p]` (`EscrowBalance`). The desk and the escrow
   table see only `assigned`; `free` is never reported as, or installed over, an assignment.
-- **Debit with the slot.** Redeem moves one right from `free[p]` to `charged[p]` under the new
+- **Debit with the slot.** Redeem moves the requested metadata bytes from `free[p]` to `charged[p]` under the new
   slot's `(slot, generation)` in the same atomic step that converts the hold. With
-  `free[p] = 0` the worker refuses before running (`WorkerLimitRefusal`, a definitive first-send
-  refusal). Offers (COMP-3) carry the principals with `free[p] > 0`, and the desk grants an offer
+  `free[p] < requested_bytes` the worker refuses before running (`WorkerLimitRefusal`, a definitive first-send
+  refusal). Offers (COMP-3) carry the principals with `free[p] >= requested_bytes`, and the desk grants an offer
   to a create for `p` only from such an offer.
 - **Return on matching retirement.** A right leaves `charged[p]` only through the retirement
   transition of COMP-3 whose `(host, run, slot, generation, principal)` matches its charge, and
@@ -200,12 +212,41 @@ and safety invariants are encapsulated in this section.
 All creates use the same credit desk. A worker reserves capacity before funding an
 offer. The desk assigns neither slots from capacity reports nor overcommitted slots.
 
+### Compute sessions
+
+The coordinator authenticates a declaration before queueing it. Test plans
+bind the snapshot's parallelism, file count and safe grants. The receiving
+services check the plan again against the actual bytes before execution. It tries
+fresh compatible workers in fit order, with stable host tie-breaking.
+A fresh advertisement names the worker run, policy revision, monotonic sample
+sequence, remaining lifetime, pressure, cordon and available vector. Measure
+receipt age locally. A miss or stale offer leaves the same attempt queued.
+Only a proven enrollment mismatch can establish that placement is impossible.
+A pass visits older requests first and can backfill a smaller request.
+Queue reports expose the oldest wait and limiting resource. A fixed cohort
+of HTTP handlers limits simultaneous transfers only. Queued and running
+jobs release their connections between status exchanges.
+
+A response ending in `Queued` resumes with authenticated `Status`. Caller,
+principal, role and attempt must all match. Cancellation before assignment
+withdraws the request. The deadline bounds the wait. Only confirmed checkout
+and a matching generation authorize source upload. After upload, status can
+recover the bound result. Ambiguous execution stays `Undecided` and cannot
+authorize another upload. A session status exchange does not spend a new
+create retry or create new retry authority.
+
+The coordinator reserves terminal storage before admission. Workers charge
+session and replay map storage in bytes, retain unacknowledged results, and
+advance a retirement floor only through a contiguous retired prefix. An
+out-of-order acknowledgement cannot discard a live hole. Metadata pressure
+closes intake while settlement, status and retirement remain available.
+
 ### Roles and exclusive credit protocol
 
 Three reducers own the placement state:
 
 - **Worker.** Owns its physical slots and mints exact, single-use credits only for capacity it
-  has reserved (COMP-2 hold), within the per-class `offer_window`. Credit ordinals are drawn
+  has reserved (COMP-2 hold). Credit ordinals are drawn
   from a per-`run` counter that only increases: every minted ordinal is fresh for its `run`, each
   credit `CreditId { worker_run, ordinal }` names one slot, an `Offer` may batch credits with
   consecutive ordinals, and each ordinal redeems at most once. A worker whose counter would wrap stops
@@ -228,7 +269,7 @@ Three reducers own the placement state:
   A principal returning from idle starts at `V`. Tags are exact rationals (pairs of integers,
   FLT-7 K4). The enrolled roster supplies desk team membership.
 - **Dispatcher.** Runs in the trusted host process (never inside untrusted user code). Parks
-  waiting creates within a bounded per-principal pending cap until a grant arrives or the caller's
+  waiting creates in funded metadata until a grant arrives or the caller's
   deadline expires; sends the create directly to the granted worker and returns the handle.
   Workers hold no queue. A create with no deadline receives an immediate `PlaceNoCredit` when the
   desk holds no matching-class offer, and `PlaceNoRight` when it holds matching-class offers but
@@ -350,6 +391,9 @@ add no transport messages.
 
 ### Worker slot machine and retirement
 
+Here a slot is a reusable ledger record for a funded hold. Its index identifies
+a record and never grants execution capacity.
+
 Worker transitions are serialized per worker and clock-free for safety; timers enter only as
 typed `Timeout` events (FLT-7 K5). Each worker maintains a monotone per-shard
 `owner_epoch: u64` and at most **one** active desk owner `(member, owner_epoch, desk_session)`
@@ -358,17 +402,17 @@ start-concurrency term, and "right" its COMP-2 charge `(slot, generation)` of pr
 
 | Transition | From | Guard | Effect |
 |---|---|---|---|
-| **Mint** | `SlotFree` | in-flight offers and starts for the class below `offer_window`; not cordoned, overloaded, or closed; incremental vector fits `residual` | debit the hold; draw a fresh ordinal `o`; `SlotOffered(o, owner_epoch, desk_session)`; emit `Offer(class, slot, CreditId { local_run, o }, owner_epoch, desk_session, principals with free > 0)` to the sole active desk owner |
-| **Redeem** | `SlotOffered(o, _, _)` | caller authenticated; grant names `CreditId { local_run, o }`; every other COMP-2 per-create check passes, including `free[p] > 0` | advance the slot's `generation`; convert the hold to occupancy; move one right of `p` from `free` to `charged` under `(slot, generation)`; `SlotStarting(generation, p, inert)` with `inert` true for an `effectful` create; send the launch command to the launcher (`OneLiveCredit`, `SingleUse`) |
-| **RedeemRefused** | `SlotOffered(o, _, _)` | caller authenticated; grant names `CreditId { local_run, o }`; another COMP-2 per-create check fails | as **Withdraw**; answer the matching definitive refusal (`WorkerLimitRefusal` when `free[p] = 0`) |
+| **Mint** | `SlotFree` | not cordoned, overloaded, or closed; incremental vector fits `residual` | debit the hold; draw a fresh ordinal `o`; `SlotOffered(o, owner_epoch, desk_session)`; emit `Offer(class, slot, CreditId { local_run, o }, owner_epoch, desk_session, principals with sufficient free bytes)` to the sole active desk owner |
+| **Redeem** | `SlotOffered(o, _, _)` | caller authenticated; grant names `CreditId { local_run, o }`; every other COMP-2 per-create check passes, including `free[p] >= requested_bytes` | advance the slot's `generation`; convert the hold to occupancy; move the metadata debit of `p` from `free` to `charged` under `(slot, generation)`; `SlotStarting(generation, p, inert)` with `inert` true for an `effectful` create; send the launch command to the launcher (`OneLiveCredit`, `SingleUse`) |
+| **RedeemRefused** | `SlotOffered(o, _, _)` | caller authenticated; grant names `CreditId { local_run, o }`; another COMP-2 per-create check fails | as **Withdraw**; answer the matching definitive refusal (`WorkerLimitRefusal` when `free[p] < requested_bytes`) |
 | **Withdraw** | `SlotOffered(o, e, s)` | stream reset of session `s`; `Abandon(slot, CreditId { local_run, o }, s)`; drain; overload; owner **Handoff**; or `offer_hold_time` expires after Mint (the worker then mints a fresh credit at once if the slot is still fundable) | return the hold; `SlotFree`; ordinal `o` is permanently invalid (`WithdrawIsFinal`) |
 | **Started** | `SlotStarting(g, p, inert)` | launcher reports the child of `(slot, g)` started | return the start term; `SlotInert(g, p)` if `inert`, else `SlotActive(g, p)` |
 | **Activate** | `SlotInert(g, p)` | authenticated activation naming the live `(run, slot, g)` and passing COMP-6 checks | start user code holding grants; `SlotActive(g, p)` |
 | **ActivateReplay** | `SlotActive(g, p)` | activation naming the live `(run, slot, g)` | no state change; answer `Activated` (idempotent; user code never starts twice) |
 | **InertExpire** | `SlotInert(g, p)` | the inert checkout's bounded activation hold `a` expires | kill the child; `SlotRetiring(g, p)` |
 | **Kill** | `SlotInert(g, p)` or `SlotActive(g, p)` | authenticated `kill` on the live handle, revocation, or drain | kill the child; `SlotRetiring(g, p)` |
-| **StartFailed** | `SlotStarting(g, p, _)` | the launcher answers that the launch of `(slot, g)` produced no child and never will (COMP-5 custody class) | return occupancy (`need[k]`) and the start term to `residual`; return the right of `(slot, g)` (COMP-2); `SlotFree` |
-| **Retire** | `SlotStarting(g, p, _)` (a child that ended before its start report), `SlotInert(g, p)`, `SlotActive(g, p)`, or `SlotRetiring(g, p)` | the launcher acknowledges the end of the child of `(host, run, slot, g)` with its descendants gone | return occupancy (`need[k]`, and the start term if still held) to `residual`; return the right of `(slot, g)` (COMP-2); `SlotFree`; remember a bounded last outcome per slot |
+| **StartFailed** | `SlotStarting(g, p, _)` | the launcher answers that the launch of `(slot, g)` produced no child and never will (COMP-5 custody class) | return occupancy (`need[attempt]`) and the start term to `residual`; return the right of `(slot, g)` (COMP-2); `SlotFree` |
+| **Retire** | `SlotStarting(g, p, _)` (a child that ended before its start report), `SlotInert(g, p)`, `SlotActive(g, p)`, or `SlotRetiring(g, p)` | the launcher acknowledges the end of the child of `(host, run, slot, g)` with its descendants gone | return occupancy (`need[attempt]`, and the start term if still held) to `residual`; return the right of `(slot, g)` (COMP-2); `SlotFree`; retain the outcome through acknowledgement |
 | **Handoff** | — | worker transfers shard ownership from current owner `A` to reachable team member `B` | atomically **Withdraw** every `SlotOffered` credit granted to `A`, advance `owner_epoch += 1`, set the active owner to `(B, owner_epoch, B's desk_session)`, and emit `AssumeOwner(shard, owner_epoch)` and fresh offers to `B` |
 
 Every retirement event names `(host, run, slot, generation, principal)` and acts only on the slot
@@ -380,11 +424,11 @@ state with exactly that `generation`; any other event of these kinds is a no-op
 ### Dead dispatchers, partition handoff, and recovery bounds
 
 - **Dead or stalled dispatchers.** The desk records outstanding grants per dispatcher connection
-  and caps outstanding grants per connection and per principal. On disconnect, the desk clears that
+  and charges the storage for each active connection and credit. On disconnect, the desk clears that
   dispatcher's demand and sends `Abandon(slot, credit, desk_session)` to each affected worker; the
   worker Withdraws only if the slot is still `SlotOffered` with exactly that ordinal and session,
   and ignores `Abandon` otherwise. After redemption, withdrawal, or refusal, an idempotent
-  settlement keyed by grant releases the connection's outstanding-grant allowance and nothing
+  settlement keyed by grant releases the grant record and nothing
   else. A create that fails caller authentication or names no live credit is dropped without
   touching any slot, so a guessed credit cannot burn an offer. A live but stalled dispatcher that stops redeeming is covered by the offer's bounded
   local hold (**Withdraw**). A dispatcher that dies after Redeem but before delivering an
@@ -486,7 +530,13 @@ pub type CreateOutcome: codec + key + send =
 
 ### Attempt identity and restart fence
 
-Attempt identity is owned by the **caller**, distinct from any placement grant (COMP-3):
+Attempt identity is scoped to an authenticated caller and is distinct from
+any placement grant (COMP-3). For Compute sessions the coordinator syncs a
+new epoch before issuing IDs. Each ID binds an epoch, increasing ordinal
+and caller nonce. Only an outstanding ID issued to the same role can start a
+new declaration. A duplicate with the same action resumes the existing row.
+After retirement or restart a missing ID conveys no authority to execute.
+Acknowledgements are scoped to role, caller, principal and attempt.
 
 - Each logical attempt is bound to `(caller, principal, non-reusable session, sequence, request
   digest)` and, when dispatched to a worker, to the target worker's live `(host, run)`
@@ -535,6 +585,12 @@ a worker is unanswered, no fresh worker is ever chosen for an `effectful` reques
 definitive first-send refusal from the worker permits a new attempt within budget.
 
 ### Coordinator exchange budget and total outcomes
+
+The following budget is for an individual dispatcher invocation. A Compute
+session can wait through multiple pre-checkout placement misses until its
+deadline. A miss does not terminate the session or authorize a second
+source upload. A session status exchange cannot renew dispatcher retry
+authority.
 
 - **One budget per invocation.** Each coordinator invocation can issue at most
   `worker_exchange_limit` worker exchanges, including failed sends, status lookups
@@ -746,7 +802,6 @@ lists the safety obligations and placement oracles.
 
 | Setting | Default or required input | Owner |
 |---|---|---|
-| `offer_window` | Class profile input | COMP-3 |
 | `placement_park_time` | Placement profile input | COMP-3 |
 | `offer_hold_time` | Placement profile input subject to COMP-3's delivery bound | COMP-3 |
 | `worker_exchange_limit` | 3 exchanges per invocation | COMP-4 |

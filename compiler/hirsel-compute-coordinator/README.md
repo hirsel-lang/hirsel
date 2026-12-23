@@ -32,5 +32,35 @@ hirsel build hirsel-compute-coordinator --release \
     --grant "Secret:link=file:link tls_send($WORKER)" -o compute-coordinator
 ```
 
+The client may supply a typed `Resources` value in its configuration directory
+as `resources.json`. For example, a test with 1500 millicores can request
+
+```json
+{"cpu":"1500","memory_bytes":"805306368","tasks":"16","scratch_bytes":"268435456"}
+```
+
+The client reads test parallelism, file count and safe grants from the selected
+snapshot. The coordinator and worker check the declared minimum and compare
+these fields with the actual upload. Single build partitions use the build
+policy and their declared transfer bounds. The request and policy revision
+enter the action digest. The coordinator and
+worker validate each declaration against the same policy. Worker advertisements
+carry the process incarnation and a sample sequence. Only a redeemed worker
+credit authorizes source transfer.
+
+Run one coordinator per identity directory. Before accepting requests it
+advances and syncs `attempt-epoch` there. An authenticated client obtains
+an attempt ID for its role with `POST /v1/compute/attempt` and a 16-byte nonce.
+The issue expires if unused. The caller cannot declare a retired ID again.
+
+A declaration can return `Queued`. The client resumes the same attempt with
+authenticated `Status` and can cancel a waiting request with `Cancel`. Placement
+scans waiting requests in order, allowing a later fit past a temporary miss.
+Completed results carry the original declaration binding. The worker retains
+the receipt through coordinator acknowledgement. Once a client verifies a
+terminal result it acknowledges the ID at `POST /v1/compute/received`.
+Unacknowledged results stay charged. `queue.json` reports the number waiting,
+the oldest wait in milliseconds and the last limiting dimension or reason.
+
 Attempts live in memory. After a restart a `Status` for an earlier attempt answers
 `Undecided`, and the client reports it as unavailable without retrying.

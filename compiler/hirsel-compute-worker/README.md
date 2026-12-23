@@ -10,13 +10,22 @@ qualification that [Fleet](../../core/programs/fleet/COMPUTE-VERIFICATION.md) re
 * `chain.pem`, the service's certificate chain.
 * `depot.addr` and `depot.name`.
 * `broker.socket`, the absolute path of the broker's socket.
-* `worker.json`, with the cost vectors `build`, `test_cost` and `safety` and the counts
-  `build_slots` and `test_slots`. JSON here is strict: every field is present and integers
-  are strings.
+* `worker.json` with a `safety` vector, `history_bytes` for sessions, replay and
+  receipts and `supervisor_bytes` for concurrent broker tasks. JSON integers are strings.
+  Both roles draw from the same funded vector.
 
-`feed` is the Fleet node's `STATE/fleet`. The worker reads `capacity.json`, `cpu-pressure`,
-`meminfo`, `incarnation` and `rollout/`, and replaces `qualification.json`. `outbox` is the
-test publisher's result directory.
+The worker reads `capacity.json`, `cpu-pressure`, `meminfo`, `stat`, `incarnation` and
+`rollout/` under `feed` and replaces `qualification.json`. Expose live Linux procfs
+CPU pressure, memory and CPU time files under those names. Expose the cgroup v2
+hierarchy read-only at `feed/cgroup`. Set `feed/cgroup-path` to the relative path
+of the job delegation root. Each non-root ancestor must expose its memory, PID
+and CPU controls. Missing headroom closes new admission. The worker verifies the Fleet incarnation again at checkout, takes two
+CPU readings and subtracts outstanding promises from the resulting headroom.
+Scratch is private tmpfs charged to the guest memory controller. Scratch and inode
+budgets come from the dedicated allocation. `outbox` is the test publisher's
+result directory. A drained cgroup failure with a recorded memory or task
+peak becomes a declaration-bound resource failure. An unknown drain
+retains occupancy and cannot authorize another execution.
 
 ```bash
 hirsel build hirsel-compute-worker --release \
@@ -45,7 +54,7 @@ exec_v1.Policy(profiles: [
 ```
 
 The built program carries its Exec helper, so the worker host needs no toolchain to start
-the broker client. With a stopped broker the worker exits with `cannot reach the job broker`.
+the broker client. Startup requires an uncordoned broker and an exclusive custody probe.
 
 ## Evidence
 

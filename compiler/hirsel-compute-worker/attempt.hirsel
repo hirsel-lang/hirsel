@@ -3,6 +3,7 @@
 type Step: send = Go | Source(Bytes, Sender[compute.session.Event], bool)
 
 type Evidence: send {
+    drained: bool,
     ok: bool,
     record: Bytes,
     tests_passed: bool,
@@ -68,8 +69,24 @@ fn invoke(b: Broker, words: List[String], input: bool) -> Result[Spawned, String
     Ok(exec.spawn(b.e, launch) ?=> |_| "cannot start the broker client")
 }
 
-fn lease(b: Broker, kind: String, id: String, ms: u64, limit: u64) -> Option[Lease] waits {
-    let started = invoke(b, [clone(kind), clone(id), "\(ms)", "\(limit)"], true)
+fn lease(
+    b: Broker,
+    kind: String,
+    id: String,
+    ms: u64,
+    limit: u64,
+    r: compute.session.Resources,
+) -> Option[Lease] waits {
+    let started = invoke(
+        b,
+        [
+            clone(kind),
+            clone(
+                id,
+            ), "\(ms)", "\(limit)", "\(r.cpu)", "\(r.memory_bytes)", "\(r.tasks)", "\(r.scratch_bytes)",
+        ],
+        true,
+    )
     let Ok(Spawned(take process, Some(take input), Some(take output), _)) = take started else {
         return None
     }
@@ -161,7 +178,14 @@ fn job_limit(d: remote.client.Descriptor) -> u64 {
 }
 
 fn nothing() -> Evidence {
-    Evidence(ok: false, record: [], tests_passed: false, depot: false, refused: false)
+    Evidence(
+        drained: true,
+        ok: false,
+        record: [],
+        tests_passed: false,
+        depot: false,
+        refused: false,
+    )
 }
 
 // The checked test result, or the partition's own signed Depot record.
@@ -207,7 +231,9 @@ fn wrong_role(job: Job, source: Bytes) -> bool waits {
     let mut nonce: Bytes = list.with_capacity(16)
     host.random(job.random, mut nonce)
     let id = std.hex.encode(nonce)
-    let Some(take held) = lease(job.broker, "build", id, 120000, remote.fleet.MAX_RECORD) else {
+    let Some(
+        take held,
+    ) = lease(job.broker, "build", id, 120000, remote.fleet.MAX_RECORD, job.d.resources) else {
         return false
     }
     let Some(take done) = execute(job.broker, take held, source, 120000) else {
@@ -222,7 +248,7 @@ fn wrong_role(job: Job, source: Bytes) -> bool waits {
 fn conduct(job: Job) -> Evidence waits {
     let clock = job.broker.clock
     let (kind, _) = role_of(job.d)
-    let held = lease(job.broker, kind, job.d.attempt, ATTEMPT_MS, job_limit(job.d))
+    let held = lease(job.broker, kind, job.d.attempt, ATTEMPT_MS, job_limit(job.d), job.d.resources)
     let ready = option.is_some(held)
     if !result.is_ok(channel.send(job.up, Leased(clone(job.d.attempt), ready))) {
         return nothing()
@@ -244,11 +270,27 @@ fn conduct(job: Job) -> Evidence waits {
     }
     let Some(take done) = execute(job.broker, take ticket, source, ATTEMPT_MS) else {
         let _ = channel.send(reply, Undecided)
-        return nothing()
+        let mut unknown = nothing()
+        unknown.drained = false
+        return take unknown
+    }
+    let (_, role) = role_of(job.d)
+    let drained = list.len(done.record) >= 25
+        && done.record[24] == b'1'
+        && list.word_le::[u64](done.record, 0) == role
+        && list.word_le::[u64](done.record, 16) == job_limit(job.d)
+    if drained && done.status == 75 && list.len(done.record) == 32 {
+        let peak = list.word_le::[u64](done.record, 24) >> 16
+        if let Ok(take detail) = remote.client.exceeded(job.d, done.record[25], peak) {
+            let _ = channel.send(reply, Terminal(take detail))
+            return nothing()
+        }
     }
     let Some((take answer, take known)) = verify(job, source, take done) else {
         let _ = channel.send(reply, Undecided)
-        return nothing()
+        let mut failed = nothing()
+        failed.drained = drained
+        return take failed
     }
     let mut proof = take known
     let event: compute.session.Event = match remote.client.receipt(job.d, answer) {

@@ -8,11 +8,6 @@ pub type Config: codec + send {
     workers: u64,
     metadata_bytes: u64,
     initial_ns: List[u64],
-    connections: u64,
-    pending_per_connection: u64,
-    pending_per_principal: u64,
-    grants_per_connection: u64,
-    grants_per_principal: u64,
     shares: List[Share]
 }
 
@@ -82,7 +77,9 @@ pub type State[H: key + shareable, R: key + shareable]: codec {
     workers: Map[H, Worker[R]],
     entries: List[Option[Entry[H, R]]],
     spare: List[u64],
-    record_limit: u64,
+    connection_bytes: u64,
+    credit_bytes: u64,
+    usable_bytes: u64,
     ready: Map[(u64, u64), Ready],
     seed: (u64, u64),
     connections: Map[u64, Connection],
@@ -214,19 +211,21 @@ pub fn init[H: key + shareable, R: key + shareable](take config: Config) -> Stat
     let timing = int.saturating_mul(config.workers, classes)
     let asks = int.saturating_mul(list.len(config.shares), classes)
     let rows = int.saturating_add(int.saturating_add(timing, asks), 1)
-    let fixed = int.saturating_add(
+    let connection_bytes = int.saturating_mul(rows, 128)
+    let credit_bytes = int.saturating_add(384, int.saturating_mul(list.len(config.shares), 128))
+    let usable_bytes = int.saturating_sub(
+        config.metadata_bytes,
         int.saturating_mul(config.workers, 256),
-        int.saturating_mul(config.connections, int.saturating_mul(rows, 128)),
     )
-    let per_credit = int.saturating_add(384, int.saturating_mul(list.len(config.shares), 128))
-    let record_limit = int.saturating_sub(config.metadata_bytes, fixed) / per_credit
     State(
         seed: (config.session, 0),
         config: take config,
         workers: map.new(),
         entries: list.new(),
         spare: list.new(),
-        record_limit,
+        connection_bytes,
+        credit_bytes,
+        usable_bytes,
         ready: map.new(),
         connections: map.new(),
         last_connection: 0,
@@ -400,6 +399,19 @@ fn entry_index[H: key + shareable, R: key + shareable](
     option.copied(map.get(worker.active, serial))
 }
 
+fn room[H: key + shareable, R: key + shareable](s: State[H, R], added: u64) -> bool noalloc {
+    let Some(connections) = int.checked_mul(map.len(s.connections), s.connection_bytes) else {
+        return false
+    }
+    let Some(records) = int.checked_mul(list.len(s.entries), s.credit_bytes) else {
+        return false
+    }
+    let Some(used) = int.checked_add(connections, records) else {
+        return false
+    }
+    added <= int.saturating_sub(s.usable_bytes, used)
+}
+
 fn update_offer[H: key + shareable, R: key + shareable](
     mut s: State[H, R],
     take credit: protocol.Credit[H, R],
@@ -424,7 +436,7 @@ fn update_offer[H: key + shareable, R: key + shareable](
     let id = match list.pop(mut s.spare) {
         Some(id) => id,
         None => {
-            if list.len(s.entries) >= s.record_limit {
+            if !room(s, s.credit_bytes) {
                 map.insert(mut s.workers, clone(credit.host), take worker)
                 list.push(mut out, Abandon(take credit))
                 list.push(mut out, Refused((BoundExhausted : protocol.Refusal)))
@@ -535,9 +547,7 @@ fn set_demand[H: key + shareable, R: key + shareable](
             }
         } else if ask.version > old.version {
             let waiting_left = s.waiting_count - old.count
-            let refused = ask.count > s.config.pending_per_connection - left
-                || ask.count > s.config.pending_per_principal - pending_left
-                || ask.count > 18446744073709551615 - waiting_left
+            let refused = ask.count > int.U64_MAX - waiting_left
             let count = if refused {
                 list.push(mut out, Refused((BoundExhausted : protocol.Refusal)))
                 0u64
@@ -569,8 +579,7 @@ fn waiting[H: key + shareable, R: key + shareable](
     principal: u64,
 ) -> Option[Ask] noalloc {
     let bucket = (class_id, principal)
-    let granted: u64 = grant_count(s.outstanding, principal)
-    if !map.contains(s.ready, bucket) || granted >= s.config.grants_per_principal {
+    if !map.contains(s.ready, bucket) {
         return None
     }
     let Some(held) = map.get(s.demanders, bucket) else {
@@ -582,21 +591,19 @@ fn waiting[H: key + shareable, R: key + shareable](
         let Some(conn) = map.get(s.connections, id) else {
             fail("a demanding connection is not connected")
         }
-        if map.len(conn.grants) < s.config.grants_per_connection {
-            let demand = option.unwrap(map.get(conn.asks, bucket))
-            let earlier = match choice {
-                Some(old) => id < old.connection,
-                None => true,
-            }
-            if earlier {
-                choice = Some(Ask(
-                    connection: id,
-                    class_id: class_id,
-                    principal: principal,
-                    version: demand.version,
-                    count: 1,
-                ))
-            }
+        let demand = option.unwrap(map.get(conn.asks, bucket))
+        let earlier = match choice {
+            Some(old) => id < old.connection,
+            None => true,
+        }
+        if earlier {
+            choice = Some(Ask(
+                connection: id,
+                class_id: class_id,
+                principal: principal,
+                version: demand.version,
+                count: 1,
+            ))
         }
     }
     choice
@@ -864,7 +871,7 @@ pub fn try_pop_observed[H: key + ordered + shareable, R: key + shareable, T](
 }
 
 fn acquire_group[H: key + shareable, R: key + shareable](mut s: State[H, R]) -> Option[u64] {
-    if s.record_limit == 0 {
+    if s.usable_bytes < s.credit_bytes {
         return None
     }
     if map.len(s.workers) < s.config.workers {
@@ -980,9 +987,7 @@ pub fn step_observed[H: key + ordered + shareable, R: key + shareable](
         ),
         Withdraw(credit, stream) => withdraw(mut s, credit, stream, Returned, mut trace),
         Connect(conn) => {
-            if s.record_limit != 0
-                && conn > s.last_connection
-                && map.len(s.connections) < s.config.connections {
+            if conn > s.last_connection && room(s, s.connection_bytes) {
                 map.insert(
                     mut s.connections,
                     conn,

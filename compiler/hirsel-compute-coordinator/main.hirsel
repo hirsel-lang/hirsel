@@ -15,7 +15,7 @@ type Connection: send {
     site: Site,
 }
 
-// Every placed attempt can hold one upload open while lookups still get in.
+// Uploads release their connection while the guest runs.
 const CONNECTIONS: u64 = 20
 
 const CONNECTION_BYTES: u64 = 335544320
@@ -32,7 +32,11 @@ fn role(s: Site, req: remote.wire.Request) -> Option[compute.session.Role] {
 }
 
 fn admit(req: remote.wire.Request, length: u64) -> Result[(), u16] {
-    if req.method == "POST" && req.path == remote.client.SESSION_ROUTE {
+    if req.method == "POST" && req.path == remote.client.ISSUE_ROUTE && length == 16 {
+        return Ok(())
+    }
+    if req.method == "POST"
+        && (req.path == remote.client.SESSION_ROUTE || req.path == remote.client.RECEIVED_ROUTE) {
         if map.get(req.fields, "content-type") != Some(view remote.client.SESSION_TYPE) {
             return Error(415)
         }
@@ -60,11 +64,59 @@ fn dispatch(s: Site, req: remote.wire.Request) -> Result[remote.wire.Reply, u16]
         }
         return remote.link.framed(events(), relay(s, who, up, req.body))
     }
+    if req.path == remote.client.ISSUE_ROUTE {
+        let (tx, rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
+        channel.send(s.up, Issue(who, clone(req.body), take tx)) ?=> |_| 503u16
+        let Ok(Some(take body)) = channel.receive(rx) else {
+            return Error(503)
+        }
+        return Ok(remote.wire.Reply(
+            status: 200,
+            headers: [("Cache-Control", "no-store")],
+            body: take body,
+        ))
+    }
     let codec: std.codec.Codec[compute.session.Request] = std.codec.of()
     let request = remote.link.decode(codec, req.body) ?=> |_| 400u16
+    if req.path == remote.client.RECEIVED_ROUTE {
+        let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+        channel.send(s.up, Received(who, take request, take tx)) ?=> |_| 503u16
+        if let Ok(true) = channel.receive(rx) {
+            return Ok(remote.wire.reply(200))
+        }
+        return Error(403)
+    }
     let event: compute.session.Event = match view request {
-        Declare(d) => place(s, who, d),
+        Declare(d) => {
+            let (
+                tx,
+                rx,
+            ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+            channel.send(s.up, Enqueue(who, clone(d), take tx)) ?=> |_| 503u16
+            channel.receive(rx) ?=> |_| 503u16
+        },
+        Cancel(..) => {
+            let (
+                tx,
+                rx,
+            ): (
+                Sender[(compute.session.Event, Option[(u64, compute.service.Credit)])],
+                Receiver[(compute.session.Event, Option[(u64, compute.service.Credit)])],
+            ) = channel.new(1)
+            channel.send(s.up, Stop(who, clone(request), take tx)) ?=> |_| 503u16
+            let (take event, target) = channel.receive(rx) ?=> |_| 503u16
+            if let Some((index, credit)) = target {
+                let _ = tell(s.workers[index], remote.link.RETURN_ROUTE, Return(credit))
+            }
+            take event
+        },
         Status(..) => {
+            {
+                std.clock.sleep_ns(s.clock, 200000000)
+                if let Some(take event) = lookup(s, who, request) {
+                    return remote.link.framed(events(), event)
+                }
+            }
             let (
                 reply,
                 answer,
@@ -194,6 +246,7 @@ fn run(
         workers: fleet(config, n, c, link)?,
         up: channel.sender(up),
     )
+    let epoch = new_epoch(feed)?
     let previous = inherited(feed, approved.generation)
     let reporting = channel.sender(up)
     let mut owner = Some(task.spawn(
@@ -203,8 +256,10 @@ fn run(
         c,
         take commands,
         take previous,
+        epoch,
         own,
     ))
+    let mut scheduler = Some(task.spawn(tasks, bytes 67108864, share(site), schedule))
     let mut reporter = Some(task.spawn(tasks, bytes 67108864, feed, c, take reporting, report))
     remote.service.crowd(
         n,
@@ -219,6 +274,7 @@ fn run(
         converse,
         scoped fn() -> Result[(), String] waits {
             running(mut owner)?
+            running(mut scheduler)?
             running(mut reporter)
         },
     )

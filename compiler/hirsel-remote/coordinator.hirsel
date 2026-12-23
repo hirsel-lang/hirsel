@@ -1,3 +1,7 @@
+pub const ISSUE_ROUTE: String = "/v1/compute/attempt"
+
+pub const RECEIVED_ROUTE: String = "/v1/compute/received"
+
 pub const SESSION_ROUTE: String = "/v1/compute/session"
 
 pub const RUN_ROUTE: String = "/v1/compute/run"
@@ -15,6 +19,7 @@ pub type Descriptor = compute.session.Descriptor
 pub type Policy = compute.dispatcher.ReleasePolicy
 
 pub type Binding: send {
+    resources: Option[compute.session.Resources],
     caller: String,
     principal: String,
     compiler: String,
@@ -90,7 +95,7 @@ fn action(d: Descriptor) -> Result[String, String] {
     anonymous.attempt = ""
     let framed = compute.session.frame(requests(), Declare(take anonymous))
         ?=> |_| "declaration exceeds the session frame"
-    let mut scope = clone(string.as_bytes("hirsel.compute.action.v1\n"))
+    let mut scope = clone(string.as_bytes("hirsel.compute.action.v2\n"))
     list.append(mut scope, framed)
     Ok(std.sha256.hex(scope))
 }
@@ -108,7 +113,12 @@ pub fn declaration(
         return Error("invalid attempt")
     }
     let rules = policy(e)
+    let Some(defaults) = compute.session.defaults(role, list.len(source), output_bytes) else {
+        return Error("resource request overflow")
+    }
     let mut d = compute.session.Descriptor(
+        policy: compute.session.POLICY,
+        resources: option.unwrap_or(b.resources, defaults),
         action: "",
         caller: clone(b.caller),
         principal: clone(b.principal),
@@ -130,6 +140,7 @@ pub fn declaration(
         retry: compute.dispatcher.classify(rules),
     )
     d.action = action(d)?
+    let _ = compute.session.price(d)?
     compute.session.authorize(Declare(clone(d)), d, b.caller, b.principal, rules)
         ?=> |_| "incomplete declaration"
     Ok((take d, rules))
@@ -138,7 +149,7 @@ pub fn declaration(
 fn binding(d: Descriptor) -> Result[Bytes, Refusal] {
     let framed = compute.session.frame(requests(), Declare(clone(d)))
         ?=> |_| Invalid("declaration exceeds the session frame")
-    let mut scope = clone(string.as_bytes("hirsel.compute.terminal.v1\n"))
+    let mut scope = clone(string.as_bytes("hirsel.compute.terminal.v2\n"))
     list.append(mut scope, framed)
     let hash = std.sha256.hash(scope)
     Ok(clone(bytebuf.view_inline(hash, 0, 32)))
@@ -147,15 +158,38 @@ fn binding(d: Descriptor) -> Result[Bytes, Refusal] {
 /// The coordinator's terminal bytes: the declaration binding, then the result.
 pub fn receipt(d: Descriptor, result: Bytes) -> Result[Bytes, Refusal] {
     let mut out = binding(d)?
+    list.push(mut out, 0u8)
     list.append(mut out, result)
     Ok(take out)
 }
 
+pub fn exceeded(d: Descriptor, tag: u8, peak: u64) -> Result[Bytes, Refusal] {
+    if (tag != 1 && tag != 2) || peak == 0 {
+        return Error(Invalid("invalid resource evidence"))
+    }
+    let mut out = binding(d)?
+    list.push(mut out, tag)
+    list.put_word_le(mut out, peak)
+    Ok(take out)
+}
+
 fn verified(d: Descriptor, data: Bytes) -> Result[Bytes, Refusal] {
-    if list.len(data) < 32 || list.slice(data, 0, 32) != binding(d)? {
+    if list.len(data) < 33 || list.slice(data, 0, 32) != binding(d)? {
         return Error(Invalid("terminal result is not bound to this declaration"))
     }
-    let result = list.slice(data, 32, list.len(data))
+    if data[32] != 0 {
+        if list.len(data) == 41 {
+            let peak: u64 = list.word_le(data, 33)
+            if data[32] == 1 && peak != 0 {
+                return Error(ResourceExceeded("memory_bytes", d.resources.memory_bytes, peak))
+            }
+            if data[32] == 2 && peak != 0 {
+                return Error(ResourceExceeded("tasks", d.resources.tasks, peak))
+            }
+        }
+        return Error(Invalid("invalid resource evidence"))
+    }
+    let result = list.slice(data, 33, list.len(data))
     if list.len(result) > d.output_bytes || d.role == Build && !list.is_empty(result) {
         return Error(Invalid("terminal result exceeds its declared bound"))
     }
@@ -199,6 +233,9 @@ fn events(
         }
         at += used
         if let Queued = event {
+            if at == list.len(body) {
+                return Ok(Queued)
+            }
             continue
         }
         if at != list.len(body) {
@@ -242,6 +279,27 @@ fn post(
         REPLY_LIMIT,
         s.deadline,
     ))
+}
+
+fn resumed(
+    s: Session,
+    d: Descriptor,
+    take initial: compute.session.Event,
+) -> Result[compute.session.Event, Refusal] waits {
+    let mut answer = take initial
+    while let Queued = answer {
+        if std.clock.deadline_after_ms(host.mono_ns(s.clock), 1000) >= s.deadline {
+            let _ = post(s, Cancel(clone(d.caller), clone(d.principal), clone(d.attempt)))
+            return Error(undecided())
+        }
+        let Ok(
+            next,
+        ) = post(s, Status(clone(d.caller), clone(d.principal), clone(d.attempt)))? else {
+            return Error(undecided())
+        }
+        answer = decision(next)?
+    }
+    Ok(take answer)
 }
 
 /// The single recovery lookup. A loss is never turned into a fresh execution.
@@ -289,7 +347,8 @@ pub fn run(
     let Ok(opened) = post(s, Declare(clone(d)))? else {
         return recover(s, d)
     }
-    let pin = match decision(opened)? {
+    let answer = resumed(s, d, decision(opened)?)?
+    let pin = match take answer {
         Placed(pin) => pin,
         event => return settle(d, event),
     }
@@ -322,5 +381,59 @@ pub fn run(
     if answer.status >= 502 && answer.status <= 504 {
         return recover(s, d)
     }
-    settle(d, decision(answer)?)
+    settle(d, resumed(s, d, decision(answer)?)?)
+}
+
+pub fn issue(s: Session, r: Random) -> Result[String, Refusal] waits {
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(r, mut nonce)
+    let reply = exchange(
+        s.net,
+        s.clock,
+        s.peer,
+        "POST",
+        ISSUE_ROUTE,
+        [],
+        nonce,
+        REPLY_LIMIT,
+        s.deadline,
+    )
+        ?=> |_| Unavailable("cannot obtain an attempt id")
+    if reply.status != 200 || list.len(reply.body) != 16 {
+        return Error(Unavailable("coordinator cannot allocate an attempt id"))
+    }
+    Ok(std.hex.encode(reply.body))
+}
+
+pub fn submit(
+    s: Session,
+    generation: String,
+    d: Descriptor,
+    rules: Policy,
+    source: Bytes,
+) -> Result[Bytes, Refusal] waits {
+    let answer = run(s, generation, d, rules, source)
+    match view answer {
+        Ok(_) | Error(ResourceExceeded(..)) => (),
+        _ => return take answer,
+    }
+    let acknowledged: compute.session.Request = Status(
+        clone(d.caller),
+        clone(d.principal),
+        clone(d.attempt),
+    )
+    let body = compute.session.frame(requests(), acknowledged)
+        ?=> |_| Invalid("invalid acknowledgement")
+    let _ = exchange(
+        s.net,
+        s.clock,
+        s.peer,
+        "POST",
+        RECEIVED_ROUTE,
+        [("content-type", SESSION_TYPE)],
+        body,
+        REPLY_LIMIT,
+        s.deadline,
+    )
+    take answer
 }

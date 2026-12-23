@@ -1,0 +1,287 @@
+fn approved_fixture() -> remote.client.Approved {
+    remote.client.Approved(
+        caller: "ci",
+        principal: "owner",
+        compiler: std.sha256.hex(b"compiler"),
+        kit: std.sha256.hex(b"kit"),
+        generation: std.sha256.hex(b"generation"),
+        build_identity: std.sha256.hex(b"build"),
+        test_identity: std.sha256.hex(b"test"),
+        profile: "release",
+        trust: std.sha256.hex(b"roots"),
+        audience: "https://example.test",
+        isolation: "approved",
+        release: None,
+    )
+}
+
+fn fixture(
+    mut o: Owner,
+    a: remote.client.Approved,
+    i: u64,
+) -> (remote.client.Descriptor, remote.client.Policy) {
+    let build = i % 2 == 0
+    let mut id: Bytes = []
+    list.put_word_le(mut id, i)
+    list.put_word_le(mut id, i)
+    let b = remote.client.Binding(
+        caller: clone(a.caller),
+        principal: clone(a.principal),
+        compiler: clone(a.compiler),
+        kit: clone(a.kit),
+        generation: clone(a.generation),
+        target: "x86_64-unknown-linux-gnu",
+        identity: if build {
+            clone(a.build_identity)
+        } else {
+            clone(a.test_identity)
+        },
+        profile: clone(a.profile),
+        trust: clone(a.trust),
+        audience: clone(a.audience),
+        isolation: clone(a.isolation),
+        resources: Some(compute.session.Resources(
+            cpu: 250,
+            memory_bytes: 268435456,
+            tasks: 4,
+            scratch_bytes: 268435456,
+        )),
+    )
+    result.unwrap(remote.client.declaration(
+        b,
+        std.hex.encode(option.unwrap(issue(
+            mut o,
+            if build {
+                Build
+            } else {
+                Test
+            },
+            id,
+        ))),
+        if build {
+            Build
+        } else {
+            Test
+        },
+        remote.client.Effects(
+            grants: [],
+            single_handle: false,
+            deterministic: build,
+            proven: false,
+            publishes: build,
+        ),
+        if build {
+            []
+        } else {
+            result
+                .unwrap(remote
+                .client
+                .requirements(remote.client.TestWork(parallelism: 1, files: 1, grants: [])))
+        },
+        b"input",
+        if build {
+            remote.fleet.MAX_RECORD
+        } else {
+            remote.client.RESULT_LIMIT
+        },
+    ))
+}
+
+@test
+fn waiting_attempts_authenticate_backfill_and_cancel(c: Clock) -> Result[(), ()] {
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let (d, _) = fixture(mut o, a, 1)
+    let (later, _) = fixture(mut o, a, 2)
+    let Queued = enqueue(mut o, Test, d) else {
+        fail("missing queue")
+    }
+    let Queued = enqueue(mut o, Build, later) else {
+        fail("missing backfill")
+    }
+    let (seq, oldest) = option.unwrap(next_fit(o, 0))
+    assert(oldest.attempt == d.attempt)
+    assert(option.unwrap(next_fit(o, seq)).1.attempt == later.attempt)
+    let request: compute.session.Request = Status(
+        clone(a.caller),
+        clone(a.principal),
+        clone(d.attempt),
+    )
+    let Rejected(Denied) = status(mut o, Build, request) else {
+        fail("cross-role status")
+    }
+    let Rejected(Denied) = status(mut o, Test, Cancel("ci", "foreign", clone(d.attempt))) else {
+        fail("foreign cancel")
+    }
+    let Queued = status(mut o, Test, request) else {
+        fail("missing resume")
+    }
+    let Rejected(
+        LateUnknownId,
+    ) = status(mut o, Test, Cancel("ci", "owner", clone(d.attempt))) else {
+        fail("cancel")
+    }
+    assert(option.unwrap(next_fit(o, 0)).1.attempt == later.attempt)
+    Ok(())
+}
+
+@test
+fn mixed_placements_retain_receipts_past_512(c: Clock) -> Result[(), ()] {
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let ready = remote.link.Ready(
+        host: 1,
+        run: 7,
+        pin: compute.session.Pin(worker: "node", run: "7", generation: clone(a.generation)),
+    )
+    let mut first: Option[remote.client.Descriptor] = None
+    let mut last: Option[remote.client.Descriptor] = None
+    for i in 1u64 .. 518 {
+        let (d, rules) = fixture(mut o, a, i)
+        if i == 1 {
+            first = Some(clone(d))
+        }
+        if i == 517 {
+            last = Some(clone(d))
+        }
+        let Queued = enqueue(mut o, d.role, d) else {
+            fail("intake \(i)")
+        }
+        let credit = compute.protocol.Credit(
+            host: 1u64,
+            run: 7u64,
+            serial: i,
+            owner_epoch: 1,
+            desk_session: SESSION,
+        )
+        let offer = compute.protocol.Offer(credit, class_id: i % 2, principals: [1])
+        let Assigned(_) = open(mut o, d, rules, 0, ready, offer) else {
+            fail("assignment \(i)")
+        }
+        let checkout = compute.protocol.Checkout(credit, principal: 1, generation: i)
+        let Placed(pin) = confirmed(mut o, d.attempt, checkout) else {
+            fail("checkout \(i)")
+        }
+        decision(mut o, d.attempt, Placed(clone(pin)))
+        let up = remote.link.Upload(
+            action: clone(d.action),
+            attempt: clone(d.attempt),
+            pin: clone(pin),
+        )
+        assert(option.is_some(begin_relay(mut o, d.role, up)))
+        assert(option.is_none(begin_relay(mut o, d.role, up)))
+        if i > 24 {
+            let receipt = result.unwrap(remote.client.receipt(d, []))
+            let Terminal(
+                answer,
+            ) = publish(
+                mut o,
+                d.attempt,
+                clone(receipt),
+                remote.client.receipt_matches(d, receipt),
+            ) else {
+                fail("publication \(i)")
+            }
+            assert(answer == receipt)
+        }
+    }
+    let first = option.unwrap(take first)
+    let last = option.unwrap(take last)
+    let Undecided = enqueue(mut o, Test, first) else {
+        fail("lost live attempt")
+    }
+    let Terminal(data) = status(mut o, Test, Status("ci", "owner", clone(last.attempt))) else {
+        fail("lost last result")
+    }
+    assert(remote.client.receipt_matches(last, data))
+    assert(!received(mut o, Build, Status("ci", "owner", clone(last.attempt))))
+    assert(option.unwrap(map.get(o.rows, last.attempt)).awaiting_ack)
+    assert(received(mut o, Test, Status("ci", "owner", clone(last.attempt))))
+    assert(!option.unwrap(map.get(o.rows, last.attempt)).awaiting_ack)
+    assert(option.is_some(map.get(o.rows, first.attempt)))
+    Ok(())
+}
+
+@test
+fn restart_fences_previously_issued_attempts(root: Dir, c: Clock) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = std.dir.create_temp(root, mut name) ?=> |_| "cannot create fixture"
+    let a = approved_fixture()
+    let mut before = owner(a, c, [])
+    before.epoch = new_epoch(d)?
+    let (old, _) = fixture(mut before, a, 1)
+    let mut after = owner(a, c, [])
+    after.epoch = new_epoch(d)?
+    let (new, _) = fixture(mut after, a, 1)
+    assert(old.attempt != new.attempt)
+    let Rejected(LateUnknownId) = enqueue(mut after, Test, old) else {
+        fail("old attempt was reusable")
+    }
+    let Queued = enqueue(mut after, Test, new) else {
+        fail("fresh attempt refused")
+    }
+    std.dir.remove_all(root, name) ?=> |_| "cannot remove fixture"
+    Ok(())
+}
+
+@test
+fn cancel_only_withdraws_before_source(c: Clock) -> Result[(), ()] {
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let ready = remote.link.Ready(
+        host: 1,
+        run: 7,
+        pin: compute.session.Pin(worker: "node", run: "7", generation: clone(a.generation)),
+    )
+    for i in 1u64 .. 4 {
+        let (d, rules) = fixture(mut o, a, i)
+        let Queued = enqueue(mut o, d.role, d) else {
+            fail("missing demand")
+        }
+        let credit = compute.protocol.Credit(
+            host: 1u64,
+            run: 7u64,
+            serial: i,
+            owner_epoch: 1,
+            desk_session: SESSION,
+        )
+        let offer = compute.protocol.Offer(credit, class_id: i % 2, principals: [1])
+        let Assigned(_) = open(mut o, d, rules, 0, ready, offer) else {
+            fail("missing credit")
+        }
+        let checkout = compute.protocol.Checkout(credit, principal: 1, generation: i)
+        let up = remote.link.Upload(
+            action: clone(d.action),
+            attempt: clone(d.attempt),
+            pin: clone(ready.pin),
+        )
+        if i >= 2 {
+            let Placed(_) = confirmed(mut o, d.attempt, checkout) else {
+                fail("missing checkout")
+            }
+        }
+        if i == 3 {
+            assert(option.is_some(begin_relay(mut o, d.role, up)))
+        }
+        let (
+            Rejected(Denied),
+            None,
+        ) = stop(mut o, d.role, Cancel("ci", "foreign", clone(d.attempt))) else {
+            fail("wrong owner")
+        }
+        let (answer, target) = stop(mut o, d.role, Cancel("ci", "owner", clone(d.attempt)))
+        if i == 3 {
+            let Undecided = answer else {
+                fail("released after upload")
+            }
+            assert(target == None && map.contains(o.rows, d.attempt))
+        } else {
+            let Rejected(LateUnknownId) = answer else {
+                fail("did not withdraw")
+            }
+            assert(target == Some((0, credit)) && !map.contains(o.rows, d.attempt))
+        }
+        assert(option.is_none(begin_relay(mut o, d.role, up)))
+    }
+    Ok(())
+}

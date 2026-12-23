@@ -1,17 +1,20 @@
 type Sample: send {
     free: fleet_resources.vector.Vector,
+    promised: fleet_resources.vector.Vector,
     cordoned: bool,
     pressed: bool,
 }
 
 type Cmd: send =
-    Seek(remote.client.Descriptor, Sample, Sender[compute.service.Message])
+    Seek(remote.client.Descriptor, Sender[compute.service.Message])
     | Leased(String, bool)
     | Reserve(remote.client.Descriptor, compute.service.Credit, Sender[compute.service.Message])
     | Return(compute.service.Credit)
     | Run(remote.link.Upload, Bytes, Sender[compute.session.Event])
     | Ended(String, Evidence)
     | Inspect(Sender[Known])
+    | ResultOf(remote.link.Upload, bool, Sender[compute.session.Event])
+    | Advertise(Sender[Option[remote.link.Advertisement]])
 
 // What this process has itself executed and verified.
 type Known: send {
@@ -24,16 +27,14 @@ type Known: send {
     busy: bool,
 }
 
-/// `slots` attempts of each role may hold their class cost at once.
 type Capacity: codec {
-    build: fleet_resources.vector.Vector,
-    test_cost: fleet_resources.vector.Vector,
     safety: fleet_resources.vector.Vector,
-    build_slots: u64,
-    test_slots: u64,
+    history_bytes: u64,
+    supervisor_bytes: u64,
 }
 
 type Setup: send {
+    feed: Dir,
     tasks: Tasks,
     commands: Receiver[Cmd],
     up: Sender[Cmd],
@@ -58,7 +59,16 @@ type Held {
     handle: Task[()],
 }
 
+type Receipt {
+    action: String,
+    seq: u64,
+    bytes: u64,
+    rx: Receiver[compute.session.Event],
+    event: Option[compute.session.Event],
+}
+
 type Owner {
+    receipts: Map[String, Receipt],
     state: Option[compute.service.Worker],
     budget: compute.service.Budget,
     observed: u64,
@@ -67,48 +77,34 @@ type Owner {
     known: Known,
 }
 
-const ATTEMPT_BYTES: u64 = 671088640
-
 const VALID_NS: u64 = 5000000000
 
 fn owner_bytes(c: Capacity) -> Option[u64] {
-    if c.build_slots == 0 || c.test_slots == 0 {
+    if c.history_bytes == 0 || c.supervisor_bytes == 0 {
         return None
     }
-    let slots = int.checked_add(c.build_slots, c.test_slots)?
-    int.checked_add(int.checked_mul(slots, ATTEMPT_BYTES)?, 268435456)
-}
-
-fn class(cost: fleet_resources.vector.Vector, window: u64) -> compute.worker.Class {
-    compute.worker.Class(shard: 0, cost, warm_cost: fleet_resources.vector.zero(), window)
-}
-
-fn admits(cost: fleet_resources.vector.Vector, pool: fleet_resources.vector.Vector) -> bool {
-    cost.starts > 0 && cost.metadata_bytes > 0 && fleet_resources.vector.debit(pool, cost) != None
+    int.checked_add(int.checked_add(c.history_bytes, c.supervisor_bytes)?, 268435456)
 }
 
 fn open(s: Setup) -> Option[Owner] {
     let (host, run) = (s.ready.host, s.ready.run)
-    let mut escrows: List[compute.worker.Escrow] = []
-    for (principal, rights) in [(1u64, s.capacity.build_slots), (2u64, s.capacity.test_slots)] {
-        list.push(
-            mut escrows,
-            compute.worker.Escrow(principal, rights, epoch: 1, installed_transfer: None),
-        )
-    }
+    let class = compute.worker.Class(shard: 0, warm_cost: fleet_resources.vector.zero())
     let config: compute.worker.Config[
         u64,
     ] = compute.worker.Config(
         host,
         pool: s.pool,
-        classes: [
-            class(s.capacity.build, s.capacity.build_slots),
-            class(s.capacity.test_cost, s.capacity.test_slots),
-        ],
+        classes: [class, class],
         owners: [compute.worker.DeskOwner(member: 1, session: 1)],
-        escrows: take escrows,
-        max_sessions: 2,
-        max_attempts: s.capacity.build_slots + s.capacity.test_slots,
+        escrows: [
+            compute.worker.Escrow(
+                principal: 1,
+                rights: s.pool.metadata_bytes,
+                epoch: 1,
+                installed_transfer: None,
+            ),
+        ],
+        history_bytes: s.capacity.history_bytes / 2,
     )
     let mut state: compute.service.Worker = compute.worker.init(take config, run)
     let events: List[
@@ -117,11 +113,13 @@ fn open(s: Setup) -> Option[Owner] {
         LauncherFenced(run, 1),
         CustodyEmpty(run, 1),
         OpenSession(run, compute.worker.Session(caller: 1, principal: 1, id: 1)),
-        OpenSession(run, compute.worker.Session(caller: 1, principal: 2, id: 1)),
     ]
     for take event in events {
         let (next, _) = compute.worker.step(take state, take event)
         state = take next
+    }
+    if map.is_empty(state.sessions) {
+        return None
     }
     let none = fleet_resources.vector.zero()
     let budget = compute.service.budget(
@@ -137,6 +135,7 @@ fn open(s: Setup) -> Option[Owner] {
         VALID_NS,
     )?
     Some(Owner(
+        receipts: map.new(),
         state: Some(take state),
         budget: take budget,
         observed: 0,
@@ -164,49 +163,102 @@ fn advance(mut o: Owner, take event: compute.worker.Event[u64, u64]) {
     o.state = Some(take next)
 }
 
+fn refresh(mut o: Owner, s: Setup) -> Option[remote.link.Advertisement] waits {
+    let now = host.mono_ns(s.broker.clock)
+    let Some(state) = view o.state else {
+        return None
+    }
+    let charged = fleet_resources.vector.debit(s.pool, state.available)?
+    let seen = sample(s, o.held, charged)?
+    o.observed = int.checked_add(o.observed, 1)?
+    let measurement = compute.service.Observation(
+        host: s.ready.host,
+        run: s.ready.run,
+        revision: compute.session.POLICY,
+        sequence: o.observed,
+        free: seen.free,
+        safety: s.capacity.safety,
+        promised: seen.promised,
+        cordoned: seen.cordoned,
+        hard_pressure: seen.pressed,
+    )
+    if !compute.service.observe(mut o.budget, state, measurement, now) {
+        return None
+    }
+    let elapsed = int.checked_sub(host.mono_ns(s.broker.clock), now)?
+    let available = if compute.service.eligible(o.budget, state, host.mono_ns(s.broker.clock)) {
+        fleet_resources.vector.margin(s.pool, charged, seen.free, s.capacity.safety, seen.promised)?
+    } else {
+        fleet_resources.vector.zero()
+    }
+    Some(remote.link.Advertisement(
+        ready: clone(s.ready),
+        revision: compute.session.POLICY,
+        sequence: o.observed,
+        valid_ns: int.checked_sub(VALID_NS, elapsed)?,
+        cordoned: seen.cordoned,
+        pressed: seen.pressed,
+        funded: s.pool,
+        available,
+    ))
+}
+
+fn receipt_bytes(d: remote.client.Descriptor) -> u64 {
+    4096
+        + 32
+        + if d.role == Test {
+            d.output_bytes
+        } else {
+            0
+        }
+}
+
+fn receipt_room(o: Owner, room: u64, d: remote.client.Descriptor) -> Option[u64] {
+    let mut left = int.checked_sub(room, receipt_bytes(d))?
+    for (id, row) in o.held {
+        if !map.contains(o.receipts, id) {
+            left = int.checked_sub(left, receipt_bytes(row.d))?
+        }
+    }
+    for (_, receipt) in o.receipts {
+        left = int.checked_sub(left, receipt.bytes)?
+    }
+    Some(left)
+}
+
 fn seek(
     mut o: Owner,
     s: Setup,
     d: remote.client.Descriptor,
-    sample: Sample,
     take reply: Sender[compute.service.Message],
-) -> Result[(), (compute.protocol.Refusal, Sender[compute.service.Message])] {
+) -> Result[(), (compute.protocol.Refusal, Sender[compute.service.Message])] waits {
     let now = host.mono_ns(s.broker.clock)
     let (want, rules) = match remote.client.review(s.approved, d.role, d) {
         Ok(take reviewed) => take reviewed,
         Error(why) => return Error((why, take reply)),
     }
-    if map.contains(o.held, d.attempt) {
+    if map.contains(o.held, d.attempt) || map.contains(o.receipts, d.attempt) {
         return Error((DigestConflict, take reply))
     }
-    o.observed += 1
+    if option.is_none(receipt_room(o, s.capacity.history_bytes / 2, d))
+        || o.seq >= int.U64_MAX - 1 {
+        return Error((Capacity, take reply))
+    }
+    if option.is_none(refresh(mut o, s)) {
+        return Error((Capacity, take reply))
+    }
     let mut state = state_of(mut o)
-    let _ = compute.service.observe(
-        mut o.budget,
-        state,
-        compute.service.Observation(
-            host: s.ready.host,
-            run: s.ready.run,
-            revision: 1,
-            sequence: o.observed,
-            free: sample.free,
-            safety: s.capacity.safety,
-            promised: fleet_resources.vector.zero(),
-            cordoned: sample.cordoned,
-            hard_pressure: sample.pressed,
-        ),
-        now,
-    )
-    let principal = if d.role == Test {
-        2u64
-    } else {
-        1u64
+    let principal = 1u64
+    let Ok(cost) = compute.session.price(want) else {
+        o.state = Some(take state)
+        return Error((Denied, take reply))
     }
     o.seq += 1
     let digest = std.sha256.hash(string.as_bytes(want.action))
     let words = bytebuf.view_inline(digest, 0, 32)
     let review = compute.service.Review(
         expected: take want,
+        reservation: cost.reservation,
         caller: clone(s.approved.caller),
         principal: clone(s.approved.principal),
         attempt: compute.protocol.Attempt(
@@ -217,7 +269,11 @@ fn seek(
             digest: (list.word_le(words, 0), list.word_le(words, 8)),
         ),
         policy: take rules,
-        class_id: principal - 1,
+        class_id: if d.role == Test {
+            1
+        } else {
+            0
+        },
         deadline: std.clock.deadline_after_ms(now, ATTEMPT_MS),
         pin: clone(s.ready.pin),
         host: s.ready.host,
@@ -229,7 +285,7 @@ fn seek(
         mut state,
         review,
         d,
-        now,
+        host.mono_ns(s.broker.clock),
         2 * OFFER_MS * 1000000,
     )
     o.state = Some(take state)
@@ -248,7 +304,7 @@ fn seek(
         up: channel.sender(s.up),
         inbox: take steps,
     )
-    let spawned = task.try_spawn(s.tasks, bytes ATTEMPT_BYTES, take job, attempt)
+    let spawned = task.try_spawn(s.tasks, bytes cost.supervisor_bytes, take job, attempt)
     let Ok(take handle) = take spawned else {
         advance(mut o, Withdraw(compute.service.offered(lease).credit))
         return Error((Capacity, take reply))
@@ -290,14 +346,52 @@ fn leased(mut o: Owner, id: String, ready: bool) waits {
 
 fn reserve(
     mut o: Owner,
-    now: u64,
+    s: Setup,
     d: remote.client.Descriptor,
     credit: compute.service.Credit,
 ) -> compute.service.Message waits {
+    {
+        let Some(row) = map.get(o.held, d.attempt) else {
+            return Refusal(UnknownCredit)
+        }
+        if compute.service.offered(row.lease).credit != credit {
+            return Refusal(UnknownCredit)
+        }
+        if option.is_none(row.inbox) && option.is_none(row.checkout) {
+            return Refusal(UnknownCredit)
+        }
+        if row.d.action != d.action
+            || !result.is_ok(remote.client.review(s.approved, row.d.role, d)) {
+            return Refusal(DigestConflict)
+        }
+    }
+    let Some(ad) = refresh(mut o, s) else {
+        abandon(mut o, credit)
+        return Refusal(Capacity)
+    }
+    let eligible = if let Some(state) = view o.state {
+        compute.service.eligible(o.budget, state, host.mono_ns(s.broker.clock))
+    } else {
+        false
+    }
+    if !eligible || ad.cordoned || ad.pressed || ad.valid_ns == 0 {
+        abandon(mut o, credit)
+        return Refusal(Capacity)
+    }
+    let now = host.mono_ns(s.broker.clock)
     let Some(take row) = map.remove(mut o.held, d.attempt) else {
         return Refusal(UnknownCredit)
     }
     let mut held = take row
+    if let Some(checkout) = held.checkout {
+        let same = checkout.credit == credit && held.d.action == d.action
+        map.insert(mut o.held, clone(d.attempt), take held)
+        return if same {
+            Confirm(checkout)
+        } else {
+            Refusal(SpentCredit)
+        }
+    }
     let (next, actions) = compute.service.redeem(state_of(mut o), held.lease, d, credit, now)
     o.state = Some(take next)
     let mut answer: compute.service.Message = Refusal(UnknownCredit)
@@ -314,8 +408,7 @@ fn reserve(
         }
     }
     let mut sent = false
-    if let (Some(checkout), Some(inbox)) = (held.checkout, view held.inbox) {
-        advance(mut o, Started(checkout))
+    if let (Some(_), Some(inbox)) = (held.checkout, view held.inbox) {
         sent = result.is_ok(channel.send(inbox, Go))
     }
     if !sent {
@@ -342,9 +435,7 @@ fn abandon(mut o: Owner, credit: compute.service.Credit) {
         return
     }
     let mut held = take row
-    if option.is_none(held.checkout) {
-        held.inbox = None
-    }
+    held.inbox = None
     map.insert(mut o.held, take id, take held)
 }
 
@@ -364,18 +455,88 @@ fn start(
     let mut accepted = false
     if up.action == held.d.action && remote.link.same_pin(up.pin, s.ready.pin) {
         if let (Some(checkout), Some(take inbox)) = (held.checkout, replace(mut held.inbox, None)) {
+            advance(mut o, Started(checkout))
             advance(mut o, Activate(checkout, held.principal, true))
-            accepted = true
-            let _ = channel.send(inbox, Source(take source, channel.sender(reply), probe))
+            let (
+                answer,
+                rx,
+            ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+            accepted = result.is_ok(channel.send(inbox, Source(take source, take answer, probe)))
+            if accepted {
+                map.insert(
+                    mut o.receipts,
+                    clone(up.attempt),
+                    Receipt(
+                        action: clone(up.action),
+                        seq: held.seq,
+                        bytes: receipt_bytes(held.d),
+                        rx: take rx,
+                        event: None,
+                    ),
+                )
+            }
         }
     }
     map.insert(mut o.held, clone(up.attempt), take held)
-    if !accepted {
-        let _ = channel.send(reply, Rejected(Denied))
+    let _ = channel.send(
+        reply,
+        if accepted {
+            Queued
+        } else {
+            Rejected(Denied)
+        },
+    )
+}
+
+fn advance_floor(mut o: Owner, s: Setup, principal: u64) {
+    let mut floor = o.seq + 1
+    for (_, other) in o.held {
+        if other.principal == principal {
+            floor = order.min(floor, other.seq)
+        }
     }
+    for (_, receipt) in o.receipts {
+        floor = order.min(floor, receipt.seq)
+    }
+    advance(
+        mut o,
+        RetireAttempts(s.ready.run, compute.worker.Session(caller: 1, principal, id: 1), floor),
+    )
+}
+
+fn result_of(mut o: Owner, s: Setup, up: remote.link.Upload, ack: bool) -> compute.session.Event {
+    if !remote.link.same_pin(up.pin, s.ready.pin) {
+        return Rejected(Denied)
+    }
+    let Some(take held) = map.remove(mut o.receipts, up.attempt) else {
+        return Undecided
+    }
+    let mut receipt = take held
+    if receipt.action != up.action {
+        map.insert(mut o.receipts, clone(up.attempt), take receipt)
+        return Rejected(Denied)
+    }
+    if option.is_none(receipt.event) {
+        if let Ok(take event) = channel.try_receive(receipt.rx) {
+            receipt.event = Some(take event)
+        }
+    }
+    let event: compute.session.Event = match view receipt.event {
+        Some(answer) => clone(answer),
+        None => Queued,
+    }
+    if ack && option.is_some(receipt.event) {
+        advance_floor(mut o, s, 1)
+    } else {
+        map.insert(mut o.receipts, clone(up.attempt), take receipt)
+    }
+    take event
 }
 
 fn ended(mut o: Owner, s: Setup, id: String, take proof: Evidence) waits {
+    if !proof.drained {
+        return
+    }
     let Some(take row) = map.remove(mut o.held, id) else {
         return
     }
@@ -385,16 +546,7 @@ fn ended(mut o: Owner, s: Setup, id: String, take proof: Evidence) waits {
         Some(spent) => advance(mut o, Retire(spent)),
         None => advance(mut o, Withdraw(compute.service.offered(lease).credit)),
     }
-    let mut floor = o.seq + 1
-    for (_, other) in o.held {
-        if other.principal == principal {
-            floor = order.min(floor, other.seq)
-        }
-    }
-    advance(
-        mut o,
-        RetireAttempts(s.ready.run, compute.worker.Session(caller: 1, principal, id: 1), floor),
-    )
+    advance_floor(mut o, s, principal)
     if !proof.ok {
         return
     }
@@ -419,19 +571,25 @@ fn own(take s: Setup) -> Result[(), String] waits {
     let mut o = take opened
     while let Ok(take command) = channel.receive(s.commands) {
         match take command {
-            Seek(take d, sample, take reply) => {
-                if let Error((why, take waiting)) = seek(mut o, s, d, sample, take reply) {
+            Seek(take d, take reply) => {
+                if let Error((why, take waiting)) = seek(mut o, s, d, take reply) {
                     let _ = channel.send(waiting, Refusal(why))
                 }
             },
             Leased(id, ready) => leased(mut o, id, ready),
             Reserve(d, credit, reply) => {
-                let answer = reserve(mut o, host.mono_ns(s.broker.clock), d, credit)
+                let answer = reserve(mut o, s, d, credit)
                 let _ = channel.send(reply, take answer)
             },
             Return(credit) => abandon(mut o, credit),
             Run(up, take source, take reply) => start(mut o, s, up, take source, take reply),
             Ended(id, take proof) => ended(mut o, s, id, take proof),
+            Advertise(reply) => {
+                let _ = channel.send(reply, refresh(mut o, s))
+            },
+            ResultOf(up, ack, reply) => {
+                let _ = channel.send(reply, result_of(mut o, s, up, ack))
+            },
             Inspect(reply) => {
                 let mut known = clone(o.known)
                 if let Some(state) = view o.state {

@@ -37,6 +37,13 @@ fn admit(req: remote.wire.Request, length: u64) -> Result[(), u16] {
         return Ok(())
     }
     if req.method == "POST"
+        && (req.path == remote.link.RESULT_ROUTE || req.path == remote.link.ACK_ROUTE) {
+        if length != 0 || option.is_none(remote.link.upload(req)) {
+            return Error(400)
+        }
+        return Ok(())
+    }
+    if req.method == "POST"
         && (
             req.path == remote.link.OFFER_ROUTE
                 || req.path == remote.link.RESERVE_ROUTE
@@ -51,21 +58,29 @@ fn admit(req: remote.wire.Request, length: u64) -> Result[(), u16] {
 }
 
 fn offer(c: Site, take d: remote.client.Descriptor) -> Result[compute.service.Message, u16] waits {
-    let Some(take now) = sample(c.feed, c.broker) else {
-        return Ok(Refusal(Capacity))
-    }
     let (
         reply,
         rx,
     ): (Sender[compute.service.Message], Receiver[compute.service.Message]) = channel.new(1)
-    channel.send(c.up, Seek(take d, take now, take reply)) ?=> |_| 503u16
+    channel.send(c.up, Seek(take d, take reply)) ?=> |_| 503u16
     Ok(channel.receive(rx) ?=> |_| 503u16)
 }
 
 fn dispatch(c: Site, req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
     if req.method == "GET" {
-        let codec: std.codec.Codec[remote.link.Ready] = std.codec.of()
-        return remote.link.framed(codec, c.ready)
+        let (
+            reply,
+            rx,
+        ): (
+            Sender[Option[remote.link.Advertisement]],
+            Receiver[Option[remote.link.Advertisement]],
+        ) = channel.new(1)
+        channel.send(c.up, Advertise(take reply)) ?=> |_| 503u16
+        let Ok(Some(take ad)) = channel.receive(rx) else {
+            return Error(503)
+        }
+        let codec: std.codec.Codec[remote.link.Advertisement] = std.codec.of()
+        return remote.link.framed(codec, ad)
     }
     if req.method == "PUT" {
         let Some(take up) = remote.link.upload(req) else {
@@ -76,6 +91,19 @@ fn dispatch(c: Site, req: remote.wire.Request) -> Result[remote.wire.Reply, u16]
             rx,
         ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
         channel.send(c.up, Run(take up, clone(req.body), take reply)) ?=> |_| 503u16
+        let event = channel.receive(rx) ?=> |_| 503u16
+        return remote.link.framed(events(), event)
+    }
+    if req.path == remote.link.RESULT_ROUTE || req.path == remote.link.ACK_ROUTE {
+        let Some(take up) = remote.link.upload(req) else {
+            return Error(400)
+        }
+        let (
+            reply,
+            rx,
+        ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+        channel.send(c.up, ResultOf(take up, req.path == remote.link.ACK_ROUTE, take reply))
+            ?=> |_| 503u16
         let event = channel.receive(rx) ?=> |_| 503u16
         return remote.link.framed(events(), event)
     }
@@ -142,19 +170,25 @@ fn setup(
     let Some(take capacity) = record::[Capacity](config, "worker.json") else {
         return Error("cannot read worker.json")
     }
-    if !admits(capacity.build, grant.funded) || !admits(capacity.test_cost, grant.funded) {
-        return Error("a role's cost does not fit the funded capacity")
+    let Some(
+        pool,
+    ) = fleet_resources.vector.debit(
+        grant.funded,
+        fleet_resources.vector.metadata(capacity.history_bytes),
+    ) else {
+        return Error("replay storage exceeds the metadata budget")
     }
     let Some(run) = incarnation(feed) else {
         return Error("Fleet has not published this node's incarnation")
     }
     let broker = Broker(e, clock: c, socket: remote.fleet.setting(config, "broker.socket")?)
-    if option.is_none(shield(broker, false)) {
-        return Error("cannot reach the job broker")
+    if shield(broker, true) != Some((false, true)) {
+        return Error("cannot prove uncordoned, empty broker custody")
     }
     let mut nonce: Bytes = list.with_capacity(8)
     host.random(r, mut nonce)
     Ok(Setup(
+        feed,
         tasks,
         commands: take commands,
         up: channel.sender(up),
@@ -168,7 +202,7 @@ fn setup(
             ),
         ),
         approved: take approved,
-        pool: grant.funded,
+        pool,
         capacity: take capacity,
         broker: take broker,
         outbox,
@@ -238,10 +272,10 @@ fn run(
         up: channel.sender(up),
     )
     let Some(room) = owner_bytes(s.capacity) else {
-        return Error("worker.json needs a slot for each role")
+        return Error("invalid worker byte budgets")
     }
     let Ok(take first) = task.try_spawn(tasks, bytes room, take s, own) else {
-        return Error("worker.json slots exceed the memory limit")
+        return Error("worker byte budgets exceed the memory limit")
     }
     let mut owner = Some(take first)
     let mut reporter = Some(task.spawn(tasks, bytes 16777216, take report_job, report))

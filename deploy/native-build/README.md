@@ -78,8 +78,10 @@ Use lowercase hex throughout.
   `cache` tokens, each restricted to its peer with `tls_send`. Match Connect
   and TLS rules to the addresses, names, ports and SHA-256 of the roots file.
   Keep all private material outside the workspace and the worker kit.
-* The client declares each action once, sends its source only to the pinned
-  worker run, and makes at most one `Status` lookup when custody is lost.
+* The client obtains a fresh attempt ID and declares each action once.
+  An optional `resources.json` in its configuration sets the guest envelope.
+  It resumes `Queued` with authenticated `Status`, sends source only after
+  checkout and makes at most one recovery lookup when custody is lost.
   `generation` is the approved generation the rollout writes with the
   coordinator's pointer. A placement on any other generation exits as
   unavailable before any source byte is sent.

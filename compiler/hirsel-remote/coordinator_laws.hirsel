@@ -31,6 +31,7 @@ fn comp4_net_or_single_handle_forces_effectful_retry() {
 
 fn binding_for(caller: String) -> Binding {
     Binding(
+        resources: None,
         caller: clone(caller),
         principal: std.sha256.hex(b"principal"),
         compiler: std.sha256.hex(b"compiler"),
@@ -120,10 +121,15 @@ fn attempt_once(
     take rules: Policy,
     take source: Bytes,
 ) -> Result[Bytes, String] waits {
-    match run(s, generation, d, rules, source) {
+    let Ok(id) = issue(s, provide.random(901)) else {
+        return Error("issue failed")
+    }
+    assert(id == d.attempt)
+    match submit(s, generation, d, rules, source) {
         Ok(data) => Ok(data),
         Error(Unavailable(why)) => Error("unavailable: \(why)"),
         Error(Invalid(why)) => Error("invalid: \(why)"),
+        Error(ResourceExceeded(field, _, peak)) => Error("\(field) peak \(peak)"),
     }
 }
 
@@ -154,6 +160,9 @@ fn expected(
     if req.method != step.method || req.path != step.path {
         return false
     }
+    if req.path == ISSUE_ROUTE {
+        return list.len(req.body) == 16
+    }
     if req.method == "PUT" {
         return req.body == source
             && map.get(req.fields, "hirsel-action") == Some(view d.action)
@@ -178,6 +187,7 @@ fn expected(
             }
             got == want
         },
+        Cancel(..) => false,
         Status(
             caller,
             principal,
@@ -217,7 +227,20 @@ fn serve(
         clone(source),
         attempt_once,
     )
+    let mut steps: List[
+        Step,
+    ] = [
+        Step(
+            method: "POST",
+            path: ISSUE_ROUTE,
+            status: 200,
+            body: result.unwrap(std.hex.decode_string(d.attempt)),
+        ),
+    ]
     for step in script {
+        list.push(mut steps, clone(step))
+    }
+    for step in steps {
         let (
             take socket,
             _,
@@ -330,9 +353,29 @@ fn coordinator_session(n: Net, clock: Clock, tasks: Tasks, r: Random) -> Result[
         rules,
         pin,
         source,
-        [declare_step(200, clone(placed)), run_step(200, clone(done))],
+        [
+            declare_step(200, stream([Queued])),
+            declare_step(200, clone(placed)),
+            run_step(200, stream([Queued])),
+            declare_step(200, clone(done)),
+            Step(method: "POST", path: RECEIVED_ROUTE, status: 200, body: []),
+        ],
     )?
     assert(ok == Ok(b"passed"))
+    let capped = stream([Terminal(result.unwrap(exceeded(d, 2, 128)))])
+    let exhausted = serve(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        [
+            declare_step(200, clone(placed)),
+            run_step(200, take capped),
+            Step(method: "POST", path: RECEIVED_ROUTE, status: 200, body: []),
+        ],
+    )?
+    assert(exhausted == Error("tasks peak 128"))
 
     // A lost run is recovered by exactly one Status lookup, never a second Declare.
     let recovered = serve(
@@ -341,7 +384,12 @@ fn coordinator_session(n: Net, clock: Clock, tasks: Tasks, r: Random) -> Result[
         rules,
         pin,
         source,
-        [declare_step(200, clone(placed)), run_step(503, []), declare_step(200, clone(done))],
+        [
+            declare_step(200, clone(placed)),
+            run_step(503, []),
+            declare_step(200, clone(done)),
+            Step(method: "POST", path: RECEIVED_ROUTE, status: 503, body: []),
+        ],
     )?
     assert(recovered == Ok(b"passed"))
 
@@ -428,7 +476,16 @@ fn declared_test(b: Binding) -> Descriptor {
     let (
         take d,
         _,
-    ) = result.unwrap(declaration(b, attempt, Test, rules, [], b"source", RESULT_LIMIT))
+    ) = result
+        .unwrap(declaration(
+        b,
+        attempt,
+        Test,
+        rules,
+        result.unwrap(requirements(TestWork(parallelism: 1, files: 1, grants: []))),
+        b"source",
+        RESULT_LIMIT,
+    ))
     take d
 }
 
@@ -482,4 +539,79 @@ fn a_service_places_only_its_own_approved_declaration() {
     oversized.output_bytes = RESULT_LIMIT + 1
     oversized.action = result.unwrap(action(oversized))
     assert(!result.is_ok(review(ours, Test, oversized)))
+}
+
+@test
+fn resources_are_checked_and_bound_on_both_sides() {
+    let a = own_configuration()
+    let mut b = binding_for("ci")
+    let original = declared_test(b)
+    let mut custom = original.resources
+    custom.cpu = 1500
+    custom.memory_bytes = 805306368
+    custom.tasks = 16
+    custom.scratch_bytes = 268435456
+    b.resources = Some(custom)
+    let changed = declared_test(b)
+    assert(changed.action != original.action)
+    assert(result.is_ok(review(a, Test, changed)))
+    for field in 0u64 .. 5 {
+        let mut d = clone(changed)
+        match field {
+            0 => {
+                d.resources.cpu = 0
+            },
+            1 => {
+                d.resources.memory_bytes = 4096
+            },
+            2 => {
+                d.resources.tasks = 0
+            },
+            3 => {
+                d.resources.scratch_bytes = int.U64_MAX
+            },
+            _ => {
+                d.policy += 1
+            },
+        }
+        d.action = result.unwrap(action(d))
+        assert(!result.is_ok(review(a, Test, d)))
+    }
+    let mut repriced = clone(changed)
+    repriced.resources.cpu += 1
+    assert(!result.is_ok(review(a, Test, repriced)))
+    let mut overflow = clone(changed)
+    overflow.input_bytes = int.U64_MAX
+    assert(!result.is_ok(compute.session.price(overflow)))
+}
+
+@test
+fn snapshot_determines_parallelism_and_authority() {
+    let a = own_configuration()
+    let mut b = binding_for("ci")
+    let snapshot = evaluator.remote_test_client_plan.Snapshot(
+        member: ".",
+        options: ["--all", "-j", "5", "--grant", "Clock"],
+        files: [("hirsel.hdata", b"fixture")],
+    )
+    let raw = result
+        .unwrap(evaluator.remote_test_client_plan.upload(
+        snapshot,
+        result.unwrap(std.hex.decode_string(a.compiler)),
+    ))
+    let id = "0123456789abcdef0123456789abcdef"
+    let (d, _) = result.unwrap(test_declaration(b, id, raw))
+    assert(d.resources.cpu == 5000 && d.grants == b"Clock\n")
+    assert(result.is_ok(review(a, Test, d)) && source_matches(a, d, raw))
+    let mut wrong = clone(d)
+    wrong.options = result.unwrap(requirements(TestWork(parallelism: 1, files: 1, grants: [])))
+    wrong.action = result.unwrap(action(wrong))
+    assert(!source_matches(a, wrong, raw) && !result.is_ok(review(a, Test, wrong)))
+    let mut small = d.resources
+    small.tasks = 7
+    b.resources = Some(small)
+    let Error(reason) = test_declaration(b, id, raw) else {
+        fail("accepted insufficient tasks")
+    }
+    assert(reason == "tasks must be at least 8 for this test plan")
 }
