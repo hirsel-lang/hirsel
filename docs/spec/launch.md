@@ -394,7 +394,8 @@ reads only selected Store facts from the frozen `StartupPlan` and never invokes 
 named factory builds `runner.InstalledBase` or `runner.HostedBase`, performs any waiting argument or
 slot preparation outside `provide`, and serves through `runner.serve_installed` or
 `runner.serve_checked` with the same `code.describe(startup)` descriptor and a named non-waits
-`provide(plan: runner.Closed, take inputs: P) -> Result[runner.StartupLive[G, H, S, A], Exit]`. A
+`provide(plan: runner.Closed, take inputs: P) -> Result[runner.StartupLive[G, H, S, A], Exit]`.
+Nothing checks today that these calls name the same startup descriptor. A
 launch that only works on the store runs `configure` or `store_hosted` and never the factory: a
 standalone, hosted or predecessor install, a store operation (launch word 20) or a prepare. Any
 other launch of that `main` is refused `Missing("serving startup")`. A place whose factory requires
