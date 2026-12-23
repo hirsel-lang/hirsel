@@ -168,6 +168,12 @@ row naming one is reported as uncovered.
 * Packages follow `affected`. A change also selects every package whose directory encloses it.
   Selected packages get lock, check and test runs. Each line names the
   changed file, client edge or global input that selected it.
+* A run takes the packages that own a changed file first, then the other selected packages. Each
+  gets its copy, lock, check and tests before the next one starts, and its `pass`, `fail` or
+  `uncovered` line at once. A package that fails does not stop the later ones.
+* Each `hirsel check` and `hirsel test` command may take 15 minutes, or `--limit DURATION`, such as
+  `--limit 30m`. The run prints each command's work before starting it. A command that runs out of
+  time leaves its package `uncovered`, with the phase it stopped in, and the run goes on.
 * The formatter checks the package sources, manifests and core headers the change edits, not
   the rest of their packages.
 * A package outside every workspace can only lock itself. When it has path dependencies, the run
@@ -240,8 +246,8 @@ Members of the `compiler/` workspace run in place. Those that use a generated un
 
 ### Uncovered parts
 
-A run also exits unsuccessfully when part of its plan is `uncovered`: a grant that is not
-approved, Exec tests without a matching approval, tests that need a generated fixture or a missing
+A run also exits unsuccessfully when part of its plan is `uncovered`: a command that ran out of
+time, a grant that is not approved, Exec tests without a matching approval, tests that need a generated fixture or a missing
 input (the plan names it), a missing lock (the plan prints the command that writes it), or a changed
 kit input that the kit does not hold. Check those parts with the commands above.
 

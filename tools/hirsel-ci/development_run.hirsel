@@ -1,0 +1,554 @@
+// What the caller of `dev` approves and requires.
+type Options {
+    kinds: List[String],
+    execs: List[ExecApproval],
+    needs: List[String],
+    // How long one `hirsel` command may take.
+    limit: String
+}
+
+type Work {
+    p: Package,
+    why: String,
+    // Whether the change reaches the package itself, or only files its tests read.
+    compile: bool,
+    all: List[Law],
+    laws: List[Law],
+    refusals: u64
+}
+
+const DEV_USAGE: String =
+    "dev plan|run BASE [--limit DURATION] [--grant Fs|Net|Telemetry|Foreign]... [--exec 'PACKAGE COMMIT COMPILER SHA256 FILE NAMES']... [--need DEFINITION]..."
+
+// A positive count with a unit. `none` would let one package hold up every later one.
+fn time_limit(word: String) -> bool {
+    let mut digits = 0u64
+    let mut positive = false
+    for c in string.as_bytes(word) {
+        if c < 48 || c > 57 {
+            break
+        }
+        digits += 1
+        positive = positive || c != 48
+    }
+    let unit = string.slice(word, digits, string.byte_len(word))
+    positive && digits < 10 && (unit == "ms" || unit == "s" || unit == "m" || unit == "h")
+}
+
+fn dev_options(argv: List[String]) -> Result[Options, String] {
+    let mut out = Options(kinds: [], execs: [], needs: [], limit: "15m")
+    let mut i = 0u64
+    while i < list.len(argv) {
+        if i + 1 >= list.len(argv) {
+            return Error(clone(DEV_USAGE))
+        }
+        let value = argv[i + 1]
+        if argv[i] == "--grant" && needs_approval(value) {
+            add(mut out.kinds, value)
+        } else if argv[i] == "--exec" {
+            let row = exec_approval(value)?
+            for old in out.execs {
+                if old.dir == row.dir {
+                    return Error("repeated --exec for \(row.dir)")
+                }
+            }
+            list.push(mut out.execs, take row)
+        } else if argv[i] == "--need" && value != "" {
+            add(mut out.needs, value)
+        } else if argv[i] == "--limit" && time_limit(value) {
+            out.limit = clone(value)
+        } else {
+            return Error(clone(DEV_USAGE))
+        }
+        i += 2
+    }
+    Ok(take out)
+}
+
+// The packages that own a changed file come before every other selected package. Both groups keep
+// the order given, in which a package follows its dependencies.
+fn run_order(g: Graph, changes: List[String], dirs: List[String]) -> List[String] {
+    let mut owners: List[String] = []
+    for file in changes {
+        let mut owner = ""
+        for p in g.nodes {
+            if under(file, p.dir) && string.byte_len(p.dir) > string.byte_len(owner) {
+                owner = clone(p.dir)
+            }
+        }
+        add(mut owners, owner)
+    }
+    let mut out: List[String] = []
+    for first in [true, false] {
+        for dir in dirs {
+            if list.contains(owners, dir) == first {
+                list.push(mut out, clone(dir))
+            }
+        }
+    }
+    out
+}
+
+fn test_words(g: Graph, p: Package, root: String, tail: List[String]) -> List[String] {
+    let (_, take dir) = work_dirs(g, root, p.dir, true)
+    let mut words: List[String] = ["test", take dir, "--frozen", "--package-store"]
+    list.push(mut words, package_store(root))
+    if let Some(fixture) = test_fixture(p.dir) {
+        list.push(mut words, "--fixture")
+        list.push(mut words, take fixture)
+    }
+    for word in tail {
+        list.push(mut words, clone(word))
+    }
+    words
+}
+
+fn exec_unchanged(h: Host, p: Package, execs: List[ExecApproval]) -> Result[(), Stop] waits {
+    match exec_blocked(h, p, execs) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Error(Uncovered(take why)),
+        Error(why) => Error(Failed(take why)),
+    }
+}
+
+fn step(h: Host, line: String) -> Result[(), Stop] waits {
+    show(h, "  \(line)") ?=> |why| Failed(why)
+    Ok(())
+}
+
+fn run_laws(
+    h: Host,
+    g: Graph,
+    item: Work,
+    options: Options,
+    mut total: Tally,
+) -> Result[(), Stop] waits {
+    let p = view item.p
+    let root = workspace(g, p.dir)
+    step(h, "list tests")?
+    let listing = native_report(
+        h,
+        test_words(g, p, root, ["--all", "--list", "--json", "--timeout", clone(options.limit)]),
+    )?
+    listed_laws(listing, item.all) ?=> |why| Failed(why)
+    let mut exec = ""
+    if list.contains(p.test_grants, "Exec") {
+        let at = relative(p.dir, "hirsel.hdata") ?=> |why| Failed(why)
+        let doc = document(h.root, at) ?=> |why| Failed(why)
+        exec = exec_grant(doc) ?=> |why| Uncovered(why)
+    }
+    let mut pending = item.refusals
+    // A grant on the command line forces every selected test to execute, so grant-free laws
+    // run apart from live ones.
+    for live in [false, true] {
+        let mut part: List[Law] = []
+        for law in item.laws {
+            if law.live == live {
+                list.push(mut part, clone(law))
+            }
+        }
+        if list.is_empty(part) {
+            continue
+        }
+        let kind = if live {
+            "tests that take a capability"
+        } else {
+            "grant-free tests"
+        }
+        step(h, "build and run \(list.len(part)) \(kind), for at most \(options.limit)")?
+        let mut words: List[
+            String,
+        ] = [
+            "--all",
+            "--json",
+            "-j",
+            "4",
+            "--test-timeout",
+            "300",
+            "--timeout",
+            clone(options.limit),
+        ]
+        for law in part {
+            list.push(mut words, "--exact")
+            list.push(mut words, clone(law.name))
+        }
+        if live {
+            for grant in p.test_grants {
+                list.push(mut words, "--grant")
+                list.push(
+                    mut words,
+                    if grant == "Exec" {
+                        "Exec=\(exec)"
+                    } else {
+                        clone(grant)
+                    },
+                )
+            }
+        }
+        if pending > 0 {
+            list.push(mut words, "--refusals")
+        }
+        let words = test_words(g, p, root, words)
+        let report = if exec == "" {
+            native_report(h, words)?
+        } else {
+            exec_checked(h, p, options.execs, words, exec_unchanged, native_report)?
+        }
+        let tally = development_verdict(report, part, pending) ?=> |why| Failed(why)
+        pending = 0
+        step(
+            h, "passed executed=\(tally.executed) reused=\(tally.reused) refusals=\(tally.refusals)",
+        )?
+        total.executed += tally.executed
+        total.reused += tally.reused
+        total.refusals += tally.refusals
+    }
+    Ok(())
+}
+
+// Stage or lock a root once. Every package in it shares the outcome, which is "" for success.
+fn prepare_root(
+    h: Host,
+    g: Graph,
+    plan: Locks,
+    mut done: Map[String, String],
+    root: String,
+    stage: bool,
+) -> Result[(), Stop] waits {
+    let (place, _) = work_dirs(g, root, root, true)
+    let kind = if stage {
+        "stage"
+    } else {
+        "lock"
+    }
+    let key = "\(kind) \(root)"
+    if option.is_none(map.get(done, key)) {
+        let ended = if stage {
+            step(h, key)?
+            restage(h, g, root, list.contains(plan.tracked, root))
+        } else {
+            command(
+                h,
+                false,
+                ["lock", clone(place), "--frozen", "--package-store", package_store(root)],
+            )
+        }
+        let why = match ended {
+            Ok(()) => "",
+            Error(text) => "\(key): \(text)",
+        }
+        map.insert(mut done, clone(key), take why)
+    }
+    match map.get(done, key) {
+        Some("") | None => Ok(()),
+        Some(why) => Error(Failed(clone(why))),
+    }
+}
+
+fn check_package(
+    h: Host,
+    g: Graph,
+    plan: Locks,
+    p: Package,
+    root: String,
+    limit: String,
+) -> Result[(), Stop] waits {
+    let mut runs: List[List[String]] = []
+    if toolchain_root(g, p.dir) {
+        verify_toolchain(h, g, plan, p.dir, false) ?=> |why| Failed(why)
+        for user in toolchain_users(g, plan, p.dir) {
+            list.push(mut runs, library_check(p.name, p.dir, user) ?=> |why| Failed(why))
+        }
+    } else {
+        let (_, take dir) = work_dirs(g, root, p.dir, true)
+        list.push(mut runs, ["check", take dir, "--frozen", "--package-store", package_store(root)])
+    }
+    for run in runs {
+        let mut words = clone(run)
+        list.push(mut words, "--timeout")
+        list.push(mut words, clone(limit))
+        step(h, "hirsel \(joined(words))")?
+        let _ = native_report(h, words)?
+    }
+    Ok(())
+}
+
+fn run_package(
+    h: Host,
+    g: Graph,
+    plan: Locks,
+    mut prepared: Map[String, String],
+    item: Work,
+    options: Options,
+    mut total: Tally,
+) -> Result[(), Stop] waits {
+    let p = view item.p
+    let root = workspace(g, p.dir)
+    let (place, _) = work_dirs(g, root, p.dir, true)
+    if place != root {
+        prepare_root(h, g, plan, mut prepared, root, true)?
+    }
+    if item.compile {
+        if !toolchain_root(g, p.dir) {
+            prepare_root(h, g, plan, mut prepared, root, false)?
+        }
+        check_package(h, g, plan, p, root, options.limit)?
+    }
+    if list.is_empty(item.laws) {
+        return Ok(())
+    }
+    run_laws(h, g, item, options, mut total)
+}
+
+fn development(
+    h: Host,
+    mut checkout: Checkout,
+    tracked: List[String],
+    files: List[String],
+    argv: List[String],
+) -> Result[(), String] waits {
+    if list.len(argv) < 3 || (argv[1] != "plan" && argv[1] != "run") {
+        return Error(clone(DEV_USAGE))
+    }
+    let options = dev_options(list.slice(argv, 3, list.len(argv)))?
+    let base = base_commit(h, argv[2])?
+    let changes = paths(
+        h,
+        ["diff", "--merge-base", "--no-renames", "--name-only", "-z", clone(base), "--"],
+    )?
+    show(h, "base \(base) changed=\(list.len(changes))")?
+    let version = version_report(h)
+    match kit_identity(version) {
+        Some(kit) => show(h, "kit \(kit.commit) \(kit.compiler)")?,
+        None => match kit_compiler(version) {
+            Some(compiler) => show(h, "kit uncommitted \(compiler)")?,
+            None => show(h, "kit unknown")?,
+        },
+    }
+    if list.is_empty(changes) {
+        return Error("no changes against \(base)")
+    }
+
+    let g = read_graph(h, mut checkout, files)?
+    for row in options.execs {
+        if !contains_dir(g.nodes, row.dir) {
+            return Error("unknown package \(row.dir)")
+        }
+    }
+    let mut reads: List[(String, List[Reads])] = []
+    for p in g.nodes {
+        if p.tests {
+            let items = test_reads(document(h.root, relative(p.dir, "hirsel.hdata")?)?)?
+            if !list.is_empty(items) {
+                list.push(mut reads, (clone(p.dir), items))
+            }
+        }
+    }
+    let mut gaps: List[String] = []
+    let kit = read_kit(h)
+    let mut inputs = 0u64
+    for file in changes {
+        if kit_input(g, file) {
+            inputs += 1
+        }
+    }
+    if inputs > 0 {
+        match kit {
+            Error(
+                why,
+            ) => list.push(
+                mut gaps, "cannot tell whether the kit holds \(inputs) changed kit inputs: \(why)",
+            ),
+            Ok(staged) => {
+                let stale = kit_gaps(h, g, tracked, staged)?
+                for why in stale {
+                    list.push(mut gaps, clone(why))
+                }
+                if list.is_empty(stale) {
+                    show(h, "kit inputs match \(h.kit), changed=\(inputs)")?
+                } else {
+                    show(h, "prepare tools/compiler-cycle kit \(h.kit)")?
+                }
+            },
+        }
+    }
+    let judged = inputs > 0 && list.is_empty(gaps)
+    let choices = choose(g, changes, reads)
+    let mut chosen: List[String] = []
+    for choice in choices {
+        list.push(mut chosen, clone(choice.dir))
+    }
+    let mut compiled = 0u64
+    let mut tested = 0u64
+    let mut work: List[Work] = []
+    let mut planned: List[Law] = []
+    for dir in run_order(g, changes, chosen) {
+        for choice in choices {
+            if choice.dir != dir {
+                continue
+            }
+            show(h, "select \(dir): \(choice.why)")?
+            for p in g.nodes {
+                if p.dir != dir {
+                    continue
+                }
+                let compile = option.is_none(choice.only)
+                let blocked = unprovable(h, g, files, p, options, kit)?
+                if compile {
+                    if let Some(why) = view blocked {
+                        list.push(mut gaps, "\(dir): \(why)")
+                        continue
+                    }
+                    compiled += 1
+                }
+                let root = workspace(g, dir)
+                let (place, _) = work_dirs(g, root, dir, true)
+                if option.is_none(blocked) && place != root {
+                    show(h, "  runs in a fresh copy at \(place)")?
+                }
+                let mut item = Work(
+                    p: clone(p),
+                    why: clone(choice.why),
+                    compile: compile,
+                    all: [],
+                    laws: [],
+                    refusals: 0,
+                )
+                if !p.tests {
+                    show(h, "  no tests declared")?
+                    list.push(mut work, take item)
+                    continue
+                }
+                let doc = document(h.root, relative(dir, "hirsel.hdata")?)?
+                match required_laws(h.root, files, dir, doc) {
+                    Error(why) => list.push(mut gaps, "\(dir): \(why)"),
+                    Ok(all) => {
+                        item
+                            .laws = chosen_laws(
+                            all,
+                            choice.only,
+                            list.contains(p.test_grants, "Exec"),
+                        )
+                        item.all = take all
+                    },
+                }
+                if !compile && list.is_empty(item.laws) {
+                    show(
+                        h,
+                        "  no test with that grant takes a directory or starts a program, so none can read it",
+                    )?
+                    continue
+                }
+                if let Some(why) = view blocked {
+                    list.push(mut gaps, "\(dir): \(why)")
+                    continue
+                }
+                if !list.is_empty(item.laws) {
+                    if compile {
+                        item.refusals = refusal_cases(doc)?
+                    }
+                    let mut live = 0u64
+                    for law in item.laws {
+                        list.push(mut planned, clone(law))
+                        if law.live {
+                            live += 1
+                        }
+                    }
+                    tested += 1
+                    show(
+                        h, "  tests=\(list.len(item.laws)) of \(list.len(item.all)) live=\(live) refusals=\(item.refusals)",
+                    )?
+                }
+                list.push(mut work, take item)
+            }
+        }
+    }
+    let mut untracked = 0u64
+    for p in g.nodes {
+        if list.contains(p.test_grants, "Exec") && !list.contains(chosen, p.dir) {
+            untracked += 1
+            show(
+                h, "untracked \(p.dir): its tests start programs, and no declared read reaches this change",
+            )?
+        }
+    }
+    let mut names: List[String] = []
+    for gate in gate_registry() {
+        if option.is_some(gate_home(gate)) && relevant(gate, changes) {
+            list.push(mut names, gate_name(gate))
+        }
+    }
+    show(h, "gates \(joined(names))")?
+    let absent = missing_needs(options.needs, planned)
+    for need in absent {
+        list.push(mut gaps, "\(need): required test is not in this plan")
+    }
+    for gap in gaps {
+        show(h, "uncovered \(gap)")?
+    }
+    show(
+        h, "plan compiled=\(compiled) tested=\(tested) tests=\(list.len(planned)) gates=\(list.len(names)) uncovered=\(list.len(gaps)) untracked=\(untracked)",
+    )?
+    if argv[1] == "plan" {
+        if !list.is_empty(gaps) {
+            return Error("incomplete plan")
+        }
+        return Ok(())
+    }
+    if !list.is_empty(absent) {
+        return Error("a required test is not in this plan")
+    }
+
+    let mut failed: List[String] = []
+    if let Error(why) = check_format(h, g, changes) {
+        show(h, "fail fmt: \(why)")?
+        list.push(mut failed, "fmt")
+    }
+    let plan = lock_plan(g, files)
+    let mut prepared: Map[String, String] = map.new()
+    let mut total = Tally(executed: 0, reused: 0, refusals: 0)
+    for i in 0u64 .. list.len(work) {
+        let item = work[i]
+        let dir = view item.p.dir
+        show(h, "start \(i + 1)/\(list.len(work)) \(dir): \(item.why)")?
+        match run_package(h, g, plan, mut prepared, item, options, mut total) {
+            Error(Failed(why)) => {
+                show(h, "fail \(dir): \(why)")?
+                list.push(mut failed, clone(dir))
+            },
+            Error(Uncovered(why)) => {
+                show(h, "uncovered \(dir): \(why)")?
+                list.push(mut gaps, "\(dir): \(why)")
+            },
+            Ok(()) => show(h, "pass \(dir) tests=\(list.len(item.laws))")?,
+        }
+    }
+    let mut list_arg = string.new()
+    string.join(mut list_arg, names, ",")
+    if let Error(
+        why,
+    ) = specialized(h, mut checkout, files, ["gate", take list_arg, "--base", clone(base)]) {
+        show(h, "fail gates: \(why)")?
+        list.push(mut failed, "gates")
+    }
+    if judged {
+        let same = match read_kit(h) {
+            Ok(staged) => kit_gaps(h, g, tracked, staged)? == [],
+            Error(_) => false,
+        }
+        if !same {
+            show(h, "fail kit: the kit or its inputs changed during the run")?
+            list.push(mut failed, "kit")
+        }
+    }
+    show(
+        h, "dev executed=\(total.executed) reused=\(total.reused) refusals=\(total.refusals) failed=\(list.len(failed)) uncovered=\(list.len(gaps)) untracked=\(untracked)",
+    )?
+    if !list.is_empty(failed) {
+        return Error("development checks failed: \(joined(failed))")
+    }
+    if !list.is_empty(gaps) {
+        return Error("development evidence is incomplete")
+    }
+    Ok(())
+}
