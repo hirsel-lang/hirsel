@@ -3,7 +3,8 @@
 //
 // The last sample, at L, is read against those up to L/2 and up to L/4. A leak into storage that
 // doubles is flat between doublings, but not across both of those windows. Each window counts
-// at its lowest sample, because memory that was freed even once has not leaked.
+// at its lowest sample, because memory that was freed even once has not leaked. The low samples
+// before a step would hide it, so a rise that the last samples hold is looked for by itself.
 
 const BYTES_MAX: u64 = 1125899906842624u64
 
@@ -24,7 +25,7 @@ pub type Kept: key {
 /// What the program is meant to keep, stated before any result is read. By `warm` every kept
 /// thing is full. `jitter_bytes` is how far two quiet points may differ for a known reason. The
 /// run must be able to see a leak of `sees_bytes` in every `sees_per` units. `resident_bytes` and
-/// `disk_bytes` are the most each may gain after warm-up; None leaves that figure unjudged.
+/// `disk_bytes` are the most each may gain after warm-up. A program with no disk states None.
 pub type Bound: key {
     unit: Unit,
     warm: u64,
@@ -32,7 +33,7 @@ pub type Bound: key {
     jitter_bytes: u64,
     sees_bytes: u64,
     sees_per: u64,
-    resident_bytes: Option[u64],
+    resident_bytes: u64,
     disk_bytes: Option[u64]
 }
 
@@ -72,9 +73,9 @@ pub type Leak: key {
     caches: List[Named]
 }
 
-/// `slack_bytes` is what resident memory gained and `churn_bytes` what the program allocated
-/// over `span` units, while live bytes stayed level. `unchecked` names each figure the samples
-/// lack.
+/// `slack_bytes` is what resident memory gained within its limit and `churn_bytes` what the
+/// program allocated over `span` units, while live bytes stayed level. `unchecked` names each
+/// figure the samples lack.
 pub type Level: key {
     slack_bytes: u64,
     churn_bytes: u64,
@@ -356,6 +357,33 @@ fn leak(samples: List[Sample], measure: String, a: u64, c: u64, gained: u64) -> 
     )
 }
 
+/// How much the last samples stay above every sample between warm-up and them. One sample alone
+/// may be a peak, so it takes two.
+fn held_rise(samples: List[Sample], values: List[u64], warm: u64) -> u64 {
+    let end = list.len(samples)
+    let mut before: List[u64] = list.new()
+    let mut high = 0u64
+    for i in 0u64 .. end {
+        list.push(mut before, high)
+        if samples[i].at >= warm {
+            high = order.max(high, values[i])
+        }
+    }
+    let mut rise = 0u64
+    let mut low = int.U64_MAX
+    for back in 1u64 .. end {
+        let i = end - back
+        if window(samples[i].at, warm, samples[end - 1u64].at) != Some(2u64) {
+            break
+        }
+        low = order.min(low, values[i])
+        if back > 1u64 {
+            rise = order.max(rise, over(low, before[i]))
+        }
+    }
+    rise
+}
+
 /// What one figure does once `spared` bytes of growth are allowed for kept things the samples
 /// do not name. None is level.
 fn trend(
@@ -383,6 +411,12 @@ fn trend(
         if real(b.jitter_bytes + 1u64) * real(b.sees_per) > real(b.sees_bytes) * real(second_span) {
             return Some(Inconclusive(
                 "\(second_span) \(unit) cannot show a leak of \(b.sees_bytes) bytes in \(b.sees_per) past a jitter of \(b.jitter_bytes) bytes",
+            ))
+        }
+        let rise = held_rise(samples, values, b.warm)
+        if rise > b.jitter_bytes + spared {
+            return Some(Inconclusive(
+                "\(name) bytes rose by \(rise) near the end and did not come back: a longer run must show whether they keep rising",
             ))
         }
         return None
@@ -497,12 +531,6 @@ fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
         }
         match series(samples, m, named) {
             Lacking(why) => {
-                // Without live bytes only a level charge and a stated resident limit can clear it.
-                if m == Live && b.resident_bytes == None {
-                    return Inconclusive(
-                        "no live bytes (\(why)), and resident memory alone cannot tell a leak from slack",
-                    )
-                }
                 if m == Charged && !counted {
                     return Inconclusive("neither live nor charged bytes (\(why))")
                 }
@@ -537,7 +565,7 @@ fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
             None => {},
         }
     }
-    for (m, limit) in [(Resident, b.resident_bytes), (Disk, b.disk_bytes)] {
+    for (m, limit) in [(Resident, Some(b.resident_bytes)), (Disk, b.disk_bytes)] {
         let Some(most) = limit else {
             continue
         }
@@ -550,12 +578,20 @@ fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
         }
         match series(samples, m, []) {
             Lacking(why) => return Inconclusive("no \(measure_name(m)) bytes: \(why)"),
-            Values(vs) => match trend(allowed, samples, vs, measure_name(m), 0u64) {
-                Some(Growing(l)) => return Growing(l),
-                Some(v) => if doubt == None {
-                    doubt = Some(v)
-                },
-                None => {},
+            Values(vs) => {
+                if let Some(l) = lows(samples, vs, b.warm) {
+                    let gained = over(l.c.bytes, l.a.bytes)
+                    if gained > most {
+                        return Growing(
+                            leak(samples, measure_name(m), l.a.sample, l.c.sample, gained),
+                        )
+                    }
+                }
+                if let Some(v) = trend(allowed, samples, vs, measure_name(m), 0u64) {
+                    if doubt == None {
+                        doubt = Some(v)
+                    }
+                }
             },
         }
     }
@@ -597,9 +633,6 @@ pub type Peak: key {
 /// The verdict on separate runs, shortest first, of a program that cannot report its own points.
 /// It shows only growth past the resident limit, which must be small enough to show the leak.
 pub fn judge_peaks(b: Bound, runs: List[Peak]) -> Verdict {
-    let Some(most) = b.resident_bytes else {
-        return Inconclusive(string.from("peaks need a resident limit"))
-    }
     if list.is_empty(runs) {
         return Inconclusive(string.from("no runs"))
     }
@@ -629,7 +662,7 @@ pub fn judge_peaks(b: Bound, runs: List[Peak]) -> Verdict {
         )
     }
     let mut allowed = clone(b)
-    allowed.jitter_bytes = most
+    allowed.jitter_bytes = b.resident_bytes
     if let Some(v) = trend(allowed, samples, values, "peak resident", 0u64) {
         return v
     }

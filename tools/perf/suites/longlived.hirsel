@@ -18,10 +18,24 @@ const BROKEN: String = "broken"
 
 const CONTROL: String = "longlived/control/"
 
+/// What the driver of the editor rows writes as their program: 192 numbered functions, the two
+/// that call them, and a test. Every digest is over all its files.
+const SMALL_DEFINITIONS: u64 = 195
+
+const SMALL_SHA256: String = "7c0b052ea3d8a688a2eda510507f2a4625d4f2701b574af23f4ec87a80613388"
+
+/// The same program with the error the refused row starts from.
+const BROKEN_SHA256: String = "b3bdc6087f51dc7752a98d0ef8d56d70df520a67fbf5e417a2303b281eeea0bc"
+
+/// The most resident memory may gain after warm-up while live bytes stay level: four times the
+/// most that a level program was seen to gain.
+const RESIDENT_BYTES: u64 = 262144
+
 /// What a case must be judged. A level case must have allocated at least the bytes given, so an
-/// idle program does not pass; growth is in bytes per 1,000 units, from least to most. A priced
-/// case keeps memory by design: each unit charges exactly the bytes given and holds no more.
-pub type Want: key = Levels(u64) | Grows(u64, u64) | Slack(u64) | Priced(u64)
+/// idle program does not pass; growth is in bytes per 1,000 units, from least to most. A case that
+/// swells does so in resident memory alone. A priced case keeps memory by design: each unit
+/// charges exactly the bytes given and holds no more.
+pub type Want: key = Levels(u64) | Grows(u64, u64) | Swells(u64, u64) | Priced(u64)
 
 /// `Points` is an ordinary build, run once, whose memory points are judged. `Peaks(counts, each)`
 /// is published as a recipe and assembled from it, then run once for every count, given as its
@@ -53,7 +67,7 @@ fn keeps_nothing(warm: u64) -> runners.longlived.Bound {
         jitter_bytes: 0,
         sees_bytes: 1,
         sees_per: 1,
-        resident_bytes: None,
+        resident_bytes: RESIDENT_BYTES,
         disk_bytes: None,
     )
 }
@@ -95,7 +109,7 @@ fn editor(name: String, words: List[String], want: Want) -> Case {
     list.insert(mut args, 1u64, string.from(KIT))
     let mut bound = keeps_nothing(14)
     bound.sees_bytes = 262144
-    bound.resident_bytes = Some(1048576)
+    bound.resident_bytes = 1048576
     bound.disk_bytes = Some(0)
     Case(
         id: "longlived/editor/\(name)",
@@ -115,7 +129,7 @@ fn editor(name: String, words: List[String], want: Want) -> Case {
 fn assembled(name: String) -> Case {
     let mut bound = keeps_nothing(1000)
     bound.sees_bytes = 4096
-    bound.resident_bytes = Some(1048576)
+    bound.resident_bytes = 1048576
     Case(
         id: "longlived/assembled/\(name)",
         package: "longlived/assembled",
@@ -234,8 +248,9 @@ pub fn cases() -> List[Case] {
         control("cache", kept, Levels(65536)),
         // 3,000 cycles of 32 blocks, which every 12 cycles take each size 32 times.
         control("churn", keeps_nothing(1000), Levels(2096640000)),
-        // Its most at once goes from 4,096,000 to 16,384,000 bytes. Half of that must show.
-        control("slack", keeps_nothing(1000), Slack(6144000)),
+        // Its most at once goes from 4,096,000 to 16,384,000 bytes, and none of it is live at a
+        // point. Half of that must show, and at most twice.
+        control("slack", keeps_nothing(1000), Swells(2048000, 8192000)),
         // 6,144 bytes of values written a cycle.
         service("wire", 300, 18432000),
         // Four reply rows a cycle, of 94 bytes each.
@@ -285,6 +300,7 @@ pub fn rows() -> List[model.catalog.Row] {
                 f,
                 c.id,
                 [
+                    runners.decl.faults("bounds_missed"),
                     runners.decl.ruled("leaked_bytes_per_1000"),
                     runners.decl.optional(runners.decl.ruled("slack_bytes")),
                     churn,
@@ -313,10 +329,16 @@ pub type Ran: key {
 
 pub const OK: String = "exited 0"
 
+/// The sizes of a verdict the case accepts, which has missed no bound.
 fn figures(v: runners.longlived.Verdict) -> List[model.wire.Metric] {
     match v {
         Bounded(l) => {
-            let mut out: List[model.wire.Metric] = [runners.decl.whole("leaked_bytes_per_1000", 0)]
+            let mut out: List[
+                model.wire.Metric,
+            ] = [
+                runners.decl.whole("bounds_missed", 0),
+                runners.decl.whole("leaked_bytes_per_1000", 0),
+            ]
             for (
                 name,
                 size,
@@ -338,6 +360,7 @@ fn figures(v: runners.longlived.Verdict) -> List[model.wire.Metric] {
         Growing(
             l,
         ) => [
+            runners.decl.whole("bounds_missed", 0),
             runners.decl.whole(
                 "leaked_bytes_per_1000",
                 l.bytes * 1000u64 / order.max(l.span, 1u64),
@@ -373,7 +396,27 @@ fn peaks(
     Ok(out)
 }
 
-/// The memory points of an editor row, once its first check is seen to have gone the row's way.
+/// The digest of the program an editor row must start from.
+fn program_of(c: Case) -> String {
+    if list.contains(c.args, BROKEN) {
+        BROKEN_SHA256
+    } else {
+        SMALL_SHA256
+    }
+}
+
+/// What else a result of the row depends on: the program it edits and the limit it is held to.
+pub fn subject(c: Case) -> String {
+    let limit = "longlived-bound, resident \(c.bound.resident_bytes)"
+    if option.is_some(c.report) {
+        "\(limit), program \(program_of(c))"
+    } else {
+        limit
+    }
+}
+
+/// The memory points of an editor row, once its first check is seen to have been of the declared
+/// program and to have gone the row's way.
 fn after_first_check(c: Case, report: String) -> Result[String, String] {
     let Some((first, points)) = string.split_once(report, "\n") else {
         return Error("no first check of the program")
@@ -388,17 +431,20 @@ fn after_first_check(c: Case, report: String) -> Result[String, String] {
         let Ok(clean) = std.json.bool_field(doc, "accepted") else {
             return Error("the first check has no verdict")
         }
-        for (
-            key,
-            known,
-        ) in [
-            ("program_sha256", result.is_ok(std.json.text_field(doc, "program_sha256"))),
-            ("definitions", result.is_ok(std.json.u64_field(doc, "definitions"))),
-            ("reused", result.is_ok(std.json.u64_field(doc, "reused"))),
-        ] {
-            if !known {
-                return Error("the first check has no \(key)")
-            }
+        let Ok(digest) = std.json.text_field(doc, "program_sha256") else {
+            return Error("the first check has no program_sha256")
+        }
+        let Ok(definitions) = std.json.u64_field(doc, "definitions") else {
+            return Error("the first check has no definitions")
+        }
+        if !result.is_ok(std.json.u64_field(doc, "reused")) {
+            return Error("the first check has no reused")
+        }
+        let declared = program_of(c)
+        if digest != declared || definitions != SMALL_DEFINITIONS {
+            return Error(
+                "the program is `\(digest)` with \(definitions) definitions, not the declared \(declared) with \(SMALL_DEFINITIONS)",
+            )
         }
         match (clean, list.contains(c.args, BROKEN)) {
             (false, false) => return Error("the kit refuses the program before any edit"),
@@ -482,12 +528,7 @@ pub fn settle(c: Case, v: runners.longlived.Verdict) -> Result[(), String] {
         } else {
             Error("bounded, but it allocated only \(l.churn_bytes) bytes of \(churn)")
         },
-        (Slack(least), Bounded(l)) => if l.slack_bytes >= least {
-            Ok(())
-        } else {
-            Error("bounded, but resident memory rose only \(l.slack_bytes) bytes of \(least)")
-        },
-        (Grows(_, _), Bounded(_)) => Error("bounded, but it leaks"),
+        (Grows(_, _) | Swells(_, _), Bounded(_)) => Error("bounded, but it grows"),
         (Priced(_), Bounded(_)) => Error("bounded, but each cycle must charge for what it keeps"),
         (Priced(price), Growing(l)) => match l.charged {
             Known(charged) => if charged != price * l.span {
@@ -499,7 +540,11 @@ pub fn settle(c: Case, v: runners.longlived.Verdict) -> Result[(), String] {
             },
             Unavailable(why) => Error("no charged bytes: \(why)"),
         },
-        (Grows(least, most), Growing(l)) => {
+        (Grows(least, most) | Swells(least, most), Growing(l)) => {
+            let resident = l.measure == "resident"
+            if resident != (c.want == Swells(least, most)) {
+                return Error("\(l.measure) bytes grew, which is not what this case grows")
+            }
             let per = l.bytes * 1000u64 / order.max(l.span, 1u64)
             if per >= least && per <= most {
                 Ok(())

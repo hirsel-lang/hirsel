@@ -63,6 +63,8 @@ Before the first edit, the kit's own `hirsel check` must accept the program, and
 it is a workspace. If it does not, the run stops with the errors and records nothing: edits of a
 refused program cost something else. The first line of `server.jsonl` says that the check passed,
 the SHA-256 of the program's files, how many definitions it has and how many came from the cache.
+`tools/perf/suites/longlived.hirsel` declares the first two for the small program and refuses a run
+of any other, so change them there when you change what `subject.write_small` writes.
 
 A last argument `broken` is the other case, under its own name: it puts an error in the second
 source, requires the first check to refuse it, and expects a refusal after every edit.

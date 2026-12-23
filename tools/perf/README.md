@@ -517,12 +517,22 @@ what the program is meant to keep, before reading a result:
   two and four times it, or at more counts. A leak into storage that doubles can
   look level between two samples, but not across all three.
 - `jitter_bytes` is how far two quiet points may differ, for a reason you can name.
+- `resident_bytes` is the most resident memory may gain after warm-up. Every row
+  states it, since memory the runtime does not count is in no other figure.
+- `disk_bytes` limits a cache on disk the same way.
 
-Live and charged bytes decide the verdict. Resident memory that rises while live
-bytes stay level is reported as `slack_bytes`, not as a leak, unless the bound
-says how much it may gain in `resident_bytes`. `disk_bytes` limits a cache on
-disk the same way. A figure read from outside the process has no live bytes: it
-needs a level charge and a `resident_bytes` limit, or the run is inconclusive.
+Live and charged bytes are judged first. If they are level, resident memory past
+its limit is `growing` too, and a gain within the limit is shown as
+`slack_bytes`. A figure read from outside the process has no live bytes: it needs
+a level charge and a `resident_bytes` limit that would show the leak, or the run
+is inconclusive.
+
+Two leaks can still pass:
+
+- One that only resident memory shows, while it stays within the limit. At
+  262,144 bytes over 3,000 cycles that is 87 bytes a cycle.
+- A rise at the last sample alone, which may be a peak. A rise that the last two
+  samples or more hold is inconclusive.
 
 Memory a program keeps by design until a limit ends is `growing` too. Such a row
 states a price: each cycle must charge exactly that many bytes, and live bytes
@@ -533,8 +543,11 @@ and its peak resident memory is compared between the runs. That sees only a leak
 that passes `resident_bytes` in the longest run. The runner checks the answer each
 run prints, not the program.
 
+An editor row states the digest and the number of definitions of the program it
+edits. A run that starts from another program is refused, with both named.
+
 The `longlived/control` rows have a known answer: two leaks, a cache that fills,
-heavy churn and slack. If one of them gets a different verdict, every other row
+heavy churn, and growth that only resident memory shows. If one of them gets a different verdict, every other row
 of that run is refused as unproven.
 
 The nightly run builds each package once and runs every row on one box, controls
@@ -542,4 +555,5 @@ first. `hirsel-perf run longlived` does the same by hand. Run the whole suite:
 rows measured without the controls are refused. A row whose verdict is not the
 one it states is refused with the reason, and so is a row whose package does not
 build. The others are recorded. Only `churn_bytes` is compared with the base.
-`leaked_bytes_per_1000` and `slack_bytes` are shown, and the bound judges them.
+`leaked_bytes_per_1000` and `slack_bytes` are shown, and the bound judges them:
+`bounds_missed` is 0 on every run that is recorded.
