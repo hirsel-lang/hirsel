@@ -853,7 +853,8 @@ environment, or expects a failure, has no covering test. A case without one fail
 cause `run_case` and the reason. An unreadable suite, or one without a run line, fails as
 one row named by its file. Under `--json` each round ends with a row `run-case coverage`
 that passes only when every case has exactly one freshly passed row; a cached, skipped or
-failed case keeps it failed.
+failed case keeps it failed. Such a run executes the covering tests again and may reuse the
+passes of the others.
 
 ## Registry publication and routing
 
