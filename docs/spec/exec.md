@@ -19,8 +19,8 @@ targets, and an embedded start refuses an `Exec` grant ([EMB-7](embed.md#emb-7-c
 
 ### EXEC-1: An Exec grant confers what its programs can do, and Hirsel does not confine them
 
-A child process is not contained. An `Exec` grant gives the run whatever each named program
-can do with the argument forms, environment and working directories its profile allows.
+A child process is not contained unless its profile is confined (below). An `Exec` grant
+gives the run whatever each named program can do with the argument forms, environment and working directories its profile allows.
 For a general program this is the whole authority of the OS user the run runs as. Hirsel
 promises exactly these things about a child, and nothing else:
 
@@ -73,6 +73,41 @@ The program can direct a child through its arguments and its stdin. So a run gra
 for a general program has, through that program, the authority of its OS user. Argument forms,
 environment rules and cwd labels bound what reaches the image. They do not bound what the
 image does with it.
+
+**Confined profiles.** A profile whose policy confines it (EXEC-2) is the exception. On Linux
+the kernel holds its program to the following, from before its first instruction:
+
+- **Files.** It can open for reading only its own image, that image's ELF interpreter and the
+  files at or beneath the profile's `read` paths. It can execute none of them again. It cannot
+  write, create, truncate, rename or remove a file, or change a mode, owner, time or
+  attribute, even through a descriptor it holds. Each `read` path is opened at spawn and must
+  be a regular file or a directory outside procfs.
+- **Processes.** It may start threads. It cannot start another process, execute another image,
+  leave its session or process group, trace, or signal any process but itself. So the group
+  kill of promise 4 ends all of it.
+- **Communication.** It can create no socket of any family, no System V or POSIX queue and no
+  memory file. What it was given is its argv, its environment and descriptors 0, 1 and 2.
+- **Limits.** The profile sets its address space in bytes, its CPU time in seconds and its open
+  descriptors. It cannot change a limit. An allocation past the first fails in the program.
+  Passing the second ends it with SIGKILL, so the caller sees `Signalled`. It leaves no core
+  dump.
+- **System calls.** Calls outside a fixed list fail with `EPERM`, or with `ENOSYS` for a call
+  newer than the list and for `clone3`. A call for another architecture ends the process.
+
+The program sees none of this in `Launch` or `std.process.spawn`, and cannot ask for it,
+weaken it or remove it. These limits remain:
+
+- It needs Linux 6.2 or later (Landlock ABI 3). EXEC-7 gives the refusals. Nothing runs
+  unconfined instead.
+- The number of threads is not bounded by the profile. The process limit of the container or
+  the OS user bounds it.
+- `stat` can still show the names, sizes and times of files outside `read`. Their contents
+  cannot be opened.
+- A `read` directory shows all that is mounted beneath it, except that the kernel still
+  refuses the memory, environment and descriptors of other processes.
+- A limit above the hard limit that the run inherited refuses the spawn with `EPERM`.
+- A dynamically linked helper of an installed profile needs its libraries installed with it
+  and listed in `read`. Prefer a static image.
 
 A native CLI entry may take an `Exec` parameter. So may a served Place, a native
 entry that reaches the toolchain Runner, including when assembled from a release
@@ -713,6 +748,11 @@ descendant still in that group. The limits below hold for it unchanged: an abrup
 the run, a descendant that leaves the group, and a process that an outside service starts
 for the helper are outside this cleanup.
 
+A confined program (EXEC-1) has no descendants and cannot leave its group, so releasing its
+`Proc` ends all of it. It cannot clear its parent-death signal or change its user or group ID
+either. So when the host kills the run, the kernel ends the program too, whatever its threads
+are doing.
+
 **Linux orphans.** The Linux supervisor is a child subreaper. Its scans exclude direct
 launches, pending launches and runtime helpers. It opens a candidate pidfd and verifies
 unreaped parental custody before querying the process group. A live, continuously resident
@@ -773,6 +813,17 @@ set, so all three are empty. User ID 0 is refused in the run's own user namespac
 user remapped in a container is refused too. A capability in the bounding set is not one the
 run holds, and it is not checked. A run that fails the check does not start, and its one line
 says `Exec requires an unprivileged run`. The run then makes itself non-dumpable.
+
+If any granted profile is confined (EXEC-1), the run next tries each kernel feature that
+confinement needs, in a child that then exits. A run that lacks one does not start, and its
+one line names it:
+
+- `A confined Exec profile requires Landlock ABI 3 (Linux 6.2 or later)`;
+- `A confined Exec profile requires a seccomp filter with a listener`;
+- `A confined Exec profile requires Linux`.
+
+A container's own filter can cause either of the first two. If a later spawn cannot apply every
+part, it fails with the errno and the program does not run.
 
 Credentials belong to each thread, and a child inherits those of the thread that creates
 it. The supervisor thread creates every child, and the runtime never changes any thread's

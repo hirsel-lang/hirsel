@@ -1713,6 +1713,16 @@ refusal writes one line to stderr and returns 103 ([EXEC-7](../../docs/spec/exec
 
 The helper repeats these checks for itself.
 
+If the policy confines a profile, the entry then calls `hirsel_core_host_confine_ready`, with
+the same result for a refusal. On Linux a probe child applies each feature and exits.
+
+| Verdict | Cause | Line |
+|---:|---|---|
+| 0 | None. | none |
+| 3 | Landlock is absent, off, refused or older than ABI 3. | `A confined Exec profile requires Landlock ABI 3 (Linux 6.2 or later)` |
+| 4 | A seccomp filter with a listener is refused. | `A confined Exec profile requires a seccomp filter with a listener` |
+| 5 | The host is macOS. | `A confined Exec profile requires Linux` |
+
 The launcher checks the exact `--hirsel-exec=FILE NAME[,NAME]` approval
 before enabling the grant. At offsets 176, 184 and 192 of `OsConfig` it
 sets the binding pointer, count 1 and table pointer. The 64-byte entry
@@ -1737,7 +1747,11 @@ The base concatenates these fields without padding or terminators.
    or truncated image is `Denied`.
 4. The [canonical policy](../../compiler/hirsel-compiler/native_process.hirsel)
    starting with `hirsel.exec-policy.v3`, including the target and file
-   table for an installed policy.
+   table for an installed policy. If a selected profile is confined, the domain is
+   `hirsel.exec-policy.v4` and each profile has a further part after its terminal
+   byte: a byte 0 or 1, and after 1 the counted `read` paths, then memory, CPU
+   seconds and descriptors as u64. The loader refuses a record that breaks a bound,
+   that confines a terminal, or that has the wrong domain for its profiles.
 
 * `prepare(binding, fields, mask, plan)` receives the binding pointer,
   five borrowed buffer headers by pointer (program, args, env, dir, path),
@@ -1770,7 +1784,9 @@ loaded, so `finish` removes the file or clone after the handshake. A failed
 
 The [dispatch probe](tests/exec.c) uses the real loader, helper and a
 worker. It also starts a run as user ID 0 and one that holds capabilities, each in its own
-user namespace, and prints a line for each case that the host cannot set up. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86_64`.
+user namespace, and prints a line for each case that the host cannot set up. The
+[hostile program](tests/exec_hostile.c) makes each escape attempt unconfined and then confined, and the
+probe judges the effect from outside. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86_64`.
 The next argument selects an existing build-host helper image. Pass an
 empty string to build the helper locally. On ARM64 the following argument
 selects the emulator, as in the [dispatch command](#linux-arm64).
