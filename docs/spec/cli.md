@@ -1646,9 +1646,10 @@ was read), `serialization_ns` (packing and signing), `upload_ns` (requests that 
 `hirsel test` reports the phases `plan`, `lookup` (reading recorded passes), `wait` (for another
 run of the same tests), `inputs`, `parse`, `check`, `case_check`, `setup` (choosing the image's
 runtime and grants), `keys` (working out what each test depends on and which passes still hold),
-`lower`, `codegen`, `link`, `prepare` and `run`, once per package it builds, and one row per name
-in `result.stages`. Reading the sources and choosing the tests is `plan`. A plan that has to parse
-reports that as `parse`, with `plan` before and after it. Within `run`, `test_startup` and `test_body` sum the time the test processes
+`lower`, `codegen`, `link`, `prepare` and `run`. `result.phases`, `result.profile` and
+`result.stages` have one row per name, which adds up every package it builds, and the trace has
+each phase where it ran. Reading the sources and choosing the tests is `plan`. A plan that has to
+parse reports that as `parse`, and the trace shows `plan` before and after it. Within `run`, `test_startup` and `test_body` sum the time the test processes
 took to start and to run, and `cleanup` is the time spent removing their directories. Counters
 cover the compiler and not those processes.
 
