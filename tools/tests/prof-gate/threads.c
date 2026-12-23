@@ -1,7 +1,9 @@
 // More threads than rings per thread can cover, all in a function whose line
 // table is so long that the reader must not copy it for every lookup. The
 // process reports the whole run as one event on the profiler's socket.
+#define _GNU_SOURCE
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,14 +13,14 @@
 #include <time.h>
 #include <unistd.h>
 
-static long now_ns(void) {
+static long clock_ns(clockid_t clock) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    clock_gettime(clock, &t);
     return t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-static long now_ms(void) {
-    return now_ns() / 1000000;
+static long now_ns(void) {
+    return clock_ns(CLOCK_MONOTONIC);
 }
 
 static void request(FILE *socket, char *line, char *reply, int size) {
@@ -52,7 +54,14 @@ __attribute__((noinline)) unsigned long thread_spin(volatile unsigned long x) {
 static void *work(void *seed) {
     volatile unsigned long x = (unsigned long)seed;
     const struct timespec nap = {0, 5000000};
-    while (now_ms() < end) {
+    // Linux counts a thread's sampling period on each CPU separately. On one CPU, each
+    // thread uses two periods at 99 Hz, however busy the machine.
+    cpu_set_t here;
+    CPU_ZERO(&here);
+    CPU_SET(sched_getcpu(), &here);
+    if (sched_setaffinity(0, sizeof here, &here))
+        abort();
+    while (now_ns() < end || clock_ns(CLOCK_THREAD_CPUTIME_ID) < 21000000) {
         x = thread_spin(x);
         nanosleep(&nap, 0);
     }
@@ -80,7 +89,7 @@ int main(void) {
              "\"thread_start_ns\":%ld}\n",
              identity, start, syscall(SYS_gettid), start);
     request(events, line, reply, sizeof reply);
-    end = now_ms() + 1500;
+    end = now_ns() + 1500000000;
     for (long i = 0; i < 200; i++)
         if (pthread_create(&t[i], 0, work, (void *)i))
             abort();

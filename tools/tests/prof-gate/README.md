@@ -6,7 +6,8 @@ The driver checks CPU samples from attach, a launch with 201 threads and an
 80,000-row function, ten readers against a spin capture, a self diff, the HTML
 view, pprof and folded exports, and allocation estimates with a sampling rate of
 one. The threaded program also reports one event, so its capture carries the
-timeline check.
+timeline check. Every thread stays on one CPU for two sampling periods, and the timed copy
+run lasts long enough to be sampled. The nightly support job runs the block below.
 
 It first profiles three marker builds of `spin`: one compiled from empty caches, one
 restored from that builder's disk, and one another user restored from a signed remote
@@ -55,11 +56,13 @@ cat > "$policy" <<EOF
 exec_v1.Policy(profiles: [
   ("hirsel", Profile(image: "$h", argv0: "$h",
     args: [[Lit("prof"), Rest]], env: [("HOME",Fixed("$HOME")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("$HIRSEL_CACHE_DIR"))], dirs: [("work", "$work")])),
+  ("prof", Profile(image: "$(dirname "$h")/toolchain/libexec/hirsel/prof", argv0: "prof",
+    args: [[Lit("exec"), Rest]], env: [("HOME",Fixed("$HOME")), ("PATH",Fixed("/usr/bin:/bin"))], dirs: [("work", "$work")])),
   ("workload", Profile(image: "$work/workload", argv0: "workload",
     args: [[]], env: [], dirs: [("work", "$work")]))])
 EOF
-"$h" build "$d" --frozen --grant "Exec=$policy hirsel,workload" --dir "$work" --grant Clock --grant Stderr -o "$scratch/gate"
-"$scratch/gate" "--hirsel-exec=$policy hirsel,workload"
+"$h" build "$d" --frozen --grant "Exec=$policy hirsel,prof,workload" --dir "$work" --grant Clock --grant Stderr -o "$scratch/gate"
+"$scratch/gate" "--hirsel-exec=$policy hirsel,prof,workload"
 ```
 
 The command prints the scratch path. Keep `run.hprof` and `mem.hprof`

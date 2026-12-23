@@ -333,6 +333,10 @@ The profiler opens per-CPU events until the CPU count times the target's
 thread count plus one reaches 1000, when it uses one set of events per thread
 that follows the thread across CPUs.
 
+With per-CPU events, Linux counts a thread's sampling period on each CPU
+separately. A thread that runs briefly and moves between CPUs can leave fewer
+samples than its CPU time suggests, or none.
+
 ### Rolling capture
 
 Rolling capture requires a task-profiling runtime. The native `hirsel prof run`
