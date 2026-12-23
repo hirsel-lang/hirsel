@@ -58,7 +58,6 @@ extern Outcome hirsel_core_host_wait_until(Word, Word, Word, Word);
 extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_idle(Word, Word, Word);
 extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
-extern Outcome hirsel_core_kernel_clock(Word, uint8_t, Word, Word, uint8_t, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern uint8_t hirsel_core_cancel_visible(Word);
 typedef struct { Word ptr, requested, available; } Allocation;
@@ -240,7 +239,7 @@ static uint8_t timer(Word ctx, Word *result, Word *input) {
     Outcome r = hirsel_core_host_io(ctx, 248, *input, 73, 0, 17);
     if (!r.status) {
         assert(!r.error && !hirsel_core_causes_take(ctx));
-        *result = hirsel_core_kernel_clock(ctx, 11, *input, 0, 0, 0).value;
+        *result = hirsel_core_host_clock(ctx, 11, *input, 0, 0, 0).value;
         ++ran;
     }
     return r.status;

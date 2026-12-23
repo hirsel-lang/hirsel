@@ -30,14 +30,30 @@ fn capacity(needed: u64, available: u64) -> Outcome noalloc {
 
 @private_kernel
 fn drop_cells(ctx: u64) noalloc {
-    let mut p = rt.load64(ctx + 336)
-    while p != 0 {
-        let cell = rt.borrow(Cell, p)
-        let next = cell.next
-        release(rt.load64(p - 32), rt.load64(p - 24) & 0x7fffffffffffffff)
-        p = next
-    }
+    drop_providers(ctx)
     rt.store64(ctx + 336, 0)
+    let slab = rt.load64(ctx + 192)
+    rt.store64(ctx + 192, 0)
+    if slab != 0 { release_slab(slab) }
+}
+
+// Word 24 of a cell counts its users. Ports, streams and process capabilities
+// are priced per kind, whatever this header takes.
+@private_kernel
+fn create_provider(ctx: u64, kind: u64, room: u64, size: u64) -> Outcome noalloc {
+    let price = if kind >= 5 && kind <= 7 { 672 } else { 448 }
+    let r = hirsel_core_alloc(ctx, 0, bytes[Cell], 8, price + room, room > 0x7fffffffffffff00, 0u8)
+    if r.ptr == 0 { capacity(r.requested, r.available) } else {
+        rt.zero(r.ptr, bytes[Cell])
+        let cell = rt.borrow_mut(Cell, r.ptr)
+        cell.family = 0x636f7265
+        cell.kind = kind
+        cell.a = room
+        cell.b = size
+        cell.boot = room
+        publish_cell(ctx, r.ptr)
+        success(cell.id, cell.hand)
+    }
 }
 
 @private_kernel
@@ -86,22 +102,40 @@ fn create_cell(ctx: u64, kind: u64, a: u64, b: u64, len: u64) -> Outcome noalloc
 }
 
 @private_kernel
-fn held(ctx: u64, hand: u64, kind: u64) -> u64 noalloc {
-    let mut p = if ctx != 0 && hand != 0 { rt.atomic_load64(rt.load64(ctx + 344) + 336, Acquire) } else { 0 }
-    while p != 0 && (rt.load64(p + 8) != 0x636f7265 || rt.load64(p + rt.offset_of(Cell, hand)) != hand || rt.load64(p + 56) != 0) { p = rt.load64(p) }
-    if p != 0 && (rt.load64(p + rt.offset_of(Cell, kind)) == kind || (kind == 5 && rt.load64(p + rt.offset_of(Cell, kind)) >= 5 && rt.load64(p + rt.offset_of(Cell, kind)) <= 9)) { p } else { 0 }
+fn pin_held(ctx: u64, hand: u64, kind: u64) -> u64 noalloc {
+    let mut p = 0
+    if ctx != 0 && hand != 0 {
+        let root = rt.load64(ctx + 344)
+        lock(root + 352)
+        p = rt.load64(root + 336)
+        while p != 0 && (rt.load64(p + 8) != 0x636f7265 || rt.load64(p + rt.offset_of(Cell, hand)) != hand || rt.load64(p + 56) != 0) { p = rt.load64(p) }
+        let found = if p == 0 { 0 } else { rt.load64(p + rt.offset_of(Cell, kind)) }
+        if found == kind || (kind == 5 && found >= 5 && found <= 9) {
+            rt.store64(cell_users(p), rt.load64(cell_users(p)) + 1)
+        } else { p = 0 }
+        unlock(root + 352)
+    }
+    p
+}
+
+// A server's hand is its provider's number under a tag of its own. One that
+// names no cell outlived the limit that paid for it.
+@private_kernel
+fn no_hand(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
+    if hand >> 48 == 3 { withdrawn(ctx, site) } else { refused(ctx, site) }
 }
 
 @private_kernel
 pub fn hirsel_core_provide_process(ctx: u64, site: u64) -> Outcome noalloc {
-    create_cell(ctx, 3, 0, 0, 0)
+    create_provider(ctx, 3, 0, 0)
 }
 
 @private_kernel
 pub fn hirsel_core_process_trigger(ctx: u64, trigger: u64, site: u64) -> Outcome noalloc {
-    let p = held(ctx, trigger, 3)
-    if p == 0 { refused(ctx, site) } else {
+    let p = pin_held(ctx, trigger, 3)
+    if p == 0 { no_hand(ctx, trigger, site) } else {
         rt.atomic_store64(p + rt.offset_of(Cell, a), 1, Release)
+        unpin_cell(ctx, p)
         success(0, 0)
     }
 }
@@ -138,50 +172,56 @@ pub fn hirsel_core_entry_sim_fs(ctx: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_provide_dir(ctx: u64, n: u64, site: u64) -> Outcome noalloc {
-    create_cell(ctx, 5, n, 0, 0)
+    create_provider(ctx, 5, n, 0)
 }
 
 @private_kernel
 pub fn hirsel_core_provide_net(ctx: u64, n: u64, site: u64) -> Outcome noalloc {
-    create_cell(ctx, 6, n, 0, 0)
+    create_provider(ctx, 6, n, 0)
 }
 
 @private_kernel
 pub fn hirsel_core_provide_exec(ctx: u64, n: u64, site: u64) -> Outcome noalloc {
-    create_cell(ctx, 7, n, 0, 0)
+    create_provider(ctx, 7, n, 0)
 }
 
 @private_kernel
 pub fn hirsel_core_provide_stdout(ctx: u64, n: u64, size: u64, site: u64) -> Outcome noalloc {
-    create_cell(ctx, 8, n, size, 0)
+    create_provider(ctx, 8, n, size)
 }
 
 @private_kernel
 pub fn hirsel_core_provide_stderr(ctx: u64, n: u64, size: u64, site: u64) -> Outcome noalloc {
-    create_cell(ctx, 9, n, size, 0)
+    create_provider(ctx, 9, n, size)
 }
 
 @private_kernel
 pub fn hirsel_core_port_next(ctx: u64, served: u64, site: u64) -> Outcome noalloc {
-    let p = held(ctx, served, 5)
-    if p == 0 { refused(ctx, site) } else {
+    let p = pin_held(ctx, served, 5)
+    if p == 0 { no_hand(ctx, served, site) } else {
         let port = rt.borrow_mut(Cell, p)
-        if port.pending == 0 { success(0, 0) } else {
-            let at = port.pending
+        let at = port.pending
+        let mut id = 0
+        if at != 0 {
             let row = rt.borrow_mut(RequestRow, at)
+            id = hirsel_core_dest_id()
             port.pending = row.next
-            row.id = hirsel_core_dest_id()
+            row.id = id
             row.next = port.held
             port.held = at
-            success(row.id, 1)
         }
+        unpin_cell(ctx, p)
+        success(id, if at == 0 { 0 } else { 1 })
     }
 }
 
 @private_kernel
 fn call_link(ctx: u64, served: u64, id: u64) -> u64 noalloc {
-    let mut p = if ctx != 0 && id != 0 { rt.atomic_load64(rt.load64(ctx + 344) + 336, Acquire) } else { 0 }
     let mut found = 0
+    let live = ctx != 0 && id != 0
+    let root = if live { rt.load64(ctx + 344) } else { 0 }
+    if live { lock(root + 352) }
+    let mut p = if live { rt.load64(root + 336) } else { 0 }
     while p != 0 && found == 0 {
         let port = rt.borrow(Cell, p)
         if port.family == 0x636f7265 && port.closed == 0 && port.kind >= 5 && port.kind <= 9 && (served == 0 || port.hand == served) {
@@ -191,6 +231,7 @@ fn call_link(ctx: u64, served: u64, id: u64) -> u64 noalloc {
         }
         p = port.next
     }
+    if live { unlock(root + 352) }
     found
 }
 
@@ -258,7 +299,8 @@ pub fn hirsel_core_port_reply(ctx: u64, served: u64, id: u64, tag: u64, a: u64, 
 
 @private_kernel
 pub fn hirsel_core_udp_fill_packets(ctx: u64, served: u64, id: u64, packets: u64, site: u64) -> Outcome noalloc {
-    let p = held(ctx, served, 6)
+    let p = pin_held(ctx, served, 6)
+    unpin_cell(ctx, p)
     if p == 0 || packets == 0 || rt.load64(packets + 8) != 0 { refused(ctx, site) } else {
         hirsel_core_port_fill(ctx, served, id, packets, site)
     }

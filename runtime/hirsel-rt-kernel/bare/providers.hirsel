@@ -18,17 +18,88 @@ fn outcome(value: u64, written: u64, status: u8) -> Outcome noalloc {
 
 @private_kernel
 fn provide(ctx: u64, kind: u64, size: u64) -> Allocation noalloc {
-    let r = hirsel_core_alloc(ctx, 0, 80 + size, 8, 32 + size, size > 0xffffffffffffffaf, 0u8)
+    let r = hirsel_core_alloc(ctx, 0, 80 + size, 8, 448 + size, size > 0x7fffffffffffff00, 0u8)
     if r.ptr != 0 {
         rt.zero(r.ptr, 80)
         rt.store64(r.ptr + 8, kind)
-        let root = rt.load64(ctx + 344)
-        lock(root + 352)
-        rt.store64(r.ptr, rt.load64(root + 336))
-        rt.store64(root + 336, r.ptr)
-        unlock(root + 352)
+        publish_cell(ctx, r.ptr)
     }
     r
+}
+
+// A provider's handle is its number under a tag that no other designation
+// carries. The run never reuses it, so a copy that outlives the cell finds
+// nothing.
+@private_kernel
+fn issued(handle: u64) -> bool noalloc { handle >> 48 == 1 }
+
+// Word 64 of a cell is its handle, word 72 of a core cell its server's hand, and
+// word 168 of the root counts the numbers.
+@private_kernel
+fn publish_cell(ctx: u64, p: u64) noalloc {
+    let root = rt.load64(ctx + 344)
+    lock(root + 352)
+    let next = rt.load64(root + 168) + 1
+    if next >> 48 != 0 { stop(102) }
+    rt.store64(root + 168, next)
+    rt.store64(p + 64, next | (1 << 48))
+    if rt.load64(p + 8) == 0x636f7265 { rt.store64(p + 72, next | (3 << 48)) }
+    rt.store64(p, rt.load64(root + 336))
+    rt.atomic_store64(root + 336, p, Release)
+    unlock(root + 352)
+}
+
+// The word that counts the operations inside a cell. The list lock guards it.
+@private_kernel
+fn cell_users(p: u64) -> u64 noalloc { if rt.load64(p + 8) == 0x636f7265 { p + 24 } else { p + 72 } }
+
+@private_kernel
+fn unpin_cell(ctx: u64, p: u64) noalloc {
+    if p != 0 {
+        let root = rt.load64(ctx + 344)
+        lock(root + 352)
+        let users = rt.load64(cell_users(p)) - 1
+        rt.store64(cell_users(p), users)
+        let last = users == 0 && rt.load64(p + 56) == 2
+        unlock(root + 352)
+        if last { hirsel_core_free(p, rt.load64(p - 16)) }
+    }
+}
+
+// End every provider this account paid for. The last operation still inside a
+// cell frees it. The root's own records have the kinds 0 and 10 and stay.
+@private_kernel
+fn withdraw_providers(ctx: u64, payer: u64) noalloc {
+    let root = rt.load64(ctx + 344)
+    if rt.atomic_load64(root + 336, Acquire) != 0 {
+        let mut gone = 0
+        lock(root + 352)
+        let mut link = root + 336
+        while rt.load64(link) != 0 {
+            let p = rt.load64(link)
+            let kind = if rt.load64(p + 8) == 0x636f7265 { rt.load64(p + 80) } else { 2 }
+            if rt.load64(p - 8) == payer && kind != 0 && kind != 10 {
+                rt.atomic_store64(link, rt.load64(p), Release)
+                rt.atomic_store64(p + 56, 2, Release)
+                if rt.load64(cell_users(p)) == 0 {
+                    rt.store64(p, gone)
+                    gone = p
+                }
+            } else { link = p }
+        }
+        unlock(root + 352)
+        while gone != 0 {
+            let next = rt.load64(gone)
+            hirsel_core_free(gone, rt.load64(gone - 16))
+            gone = next
+        }
+    }
+}
+
+@private_kernel
+fn close_account(ctx: u64, payer: u64) noalloc {
+    withdraw_providers(ctx, payer)
+    settle(payer, 0, true)
 }
 
 @private_kernel
@@ -42,53 +113,81 @@ fn drop_providers(root: u64) noalloc {
 }
 
 @private_kernel
-fn cell_of(ctx: u64, handle: u64) -> u64 noalloc {
-    let root = rt.load64(ctx + 344)
-    lock(root + 352)
-    let mut p = rt.load64(root + 336)
-    while p != 0 && p != handle { p = rt.load64(p) }
-    unlock(root + 352)
+fn pin_cell(ctx: u64, handle: u64) -> u64 noalloc {
+    let mut p = 0
+    if issued(handle) {
+        let root = rt.load64(ctx + 344)
+        lock(root + 352)
+        p = rt.load64(root + 336)
+        while p != 0 && (rt.load64(p + 64) != handle || rt.load64(p + 8) == 0x636f7265) { p = rt.load64(p) }
+        if p != 0 { rt.store64(p + 72, rt.load64(p + 72) + 1) }
+        unlock(root + 352)
+    }
     p
 }
 
 @private_kernel
 pub fn hirsel_core_hostfile_drop(ctx: u64, handle: u64) noalloc {
-    let p = cell_of(ctx, handle)
-    if p == 0 {
+    let p = pin_cell(ctx, handle)
+    if p == 0 && !issued(handle) {
         let status = hirsel_core_host_op(ctx, 3u8, handle, 0, 0u8, 0)
         if status.error == 2 {
             let listing = hirsel_core_host_op(ctx, 48u8, handle, 0, 0u8, 0)
             if listing.error == 2 { stop(102) }
         }
-    } else { rt.atomic_store64(p + 56, 1, Release) }
+    } else if p != 0 {
+        let old = rt.atomic_cas64(p + 56, 0, 1, AcqRel)
+        unpin_cell(ctx, p)
+    }
 }
 
+// Zero means the clock is withdrawn. The caller unpins any other answer.
 @private_kernel
 fn virtual_clock(ctx: u64, handle: u64) -> u64 noalloc {
-    let p = cell_of(ctx, handle)
-    if p == 0 || rt.load64(p + 8) != 2 { stop(102) }
+    let p = pin_cell(ctx, handle)
+    if !issued(handle) || (p != 0 && rt.load64(p + 8) != 2) { stop(102) }
     p
 }
 
 @private_kernel
-fn advance_clock(ctx: u64, hand: u64, mono: u64, boot: u64, explicit: bool) -> Outcome noalloc {
+fn withdrawn(ctx: u64, site: u64) -> Outcome noalloc { outcome(0, 0, bounds(ctx, site)) }
+
+@private_kernel
+fn clock_word(p: u64, op: u8) -> u64 noalloc {
+    rt.atomic_load64(p + (if op == 10u8 { 40 } else if op == 184u8 { 32 } else { 24 }), Acquire)
+}
+
+// A deadline on a withdrawn clock has passed.
+@private_kernel
+fn until_time(ctx: u64, clock: u64, virtual: u64) -> u64 noalloc {
+    if clock == 0 { now() }
+    else if clock == 3 { clock_read(ctx, clock, 11u8) }
+    else if virtual == 0 || rt.atomic_load64(virtual + 56, Acquire) == 2 { 0xffffffffffffffff }
+    else { clock_word(virtual, 11u8) }
+}
+
+@private_kernel
+fn advance_clock(ctx: u64, hand: u64, mono: u64, boot: u64, explicit: bool, site: u64) -> Outcome noalloc {
     let p = virtual_clock(ctx, hand)
-    lock(p + 16)
-    let before = rt.load64(p + 24)
-    let after = if mono > before { mono } else { before }
-    let old = rt.load64(p + 32)
-    let mut next = old
-    if explicit {
-        if boot > old { next = boot }
-        if after > next { next = after }
-    } else {
-        next = old + (after - before)
-        if next < old { next = 0xffffffffffffffff }
+    if p == 0 { withdrawn(ctx, site) } else {
+        lock(p + 16)
+        let before = rt.load64(p + 24)
+        let after = if mono > before { mono } else { before }
+        let old = rt.load64(p + 32)
+        let mut next = old
+        if explicit {
+            if boot > old { next = boot }
+            if after > next { next = after }
+        } else {
+            next = old + (after - before)
+            if next < old { next = 0xffffffffffffffff }
+        }
+        rt.atomic_store64(p + 24, after, Release)
+        rt.atomic_store64(p + 32, next, Release)
+        unlock(p + 16)
+        unpin_cell(ctx, p)
+        outcome(0, 0, 0u8)
     }
-    rt.atomic_store64(p + 24, after, Release)
-    rt.atomic_store64(p + 32, next, Release)
-    unlock(p + 16)
-    outcome(0, 0, 0u8)
 }
 
 @private_kernel
@@ -103,9 +202,8 @@ fn clock_read(ctx: u64, handle: u64, op: u8) -> u64 noalloc {
         let nanos = rt.load64(ts) * 1000000000 + rt.load64(ts + 8)
         if op == 10u8 { quotient(nanos, 1000000) } else { nanos }
     } else {
-        let p = virtual_clock(ctx, handle)
-        let off = if op == 10u8 { 40 } else if op == 184u8 { 32 } else { 24 }
-        rt.atomic_load64(p + off, Acquire)
+        stop(102)
+        0
     }
 }
 
@@ -147,22 +245,21 @@ fn retire(handle: u64, ticket: u64) noalloc {
 @private_kernel
 fn clock_wait(ctx: u64, handle: u64, at: u64, site: u64, wall: bool) -> Outcome noalloc {
     let ticket = rt.stack_alloc(16, 8)
-    let p = cell_of(ctx, handle)
+    let p = pin_cell(ctx, handle)
     let op = if wall { 10u8 } else { 11u8 }
     if p != 0 && !wall { arm(p, ticket, at) }
     let mut status = hirsel_core_check_cancel(ctx, site)
+    if status == 0u8 && p == 0 && issued(handle) { status = bounds(ctx, site) }
     let simulated = handle == 3 && granted(ctx, handle) && test_sim(ctx) != 0
     if status == 0u8 && simulated { test_sleep(ctx, at, wall) }
-    while status == 0u8 && !simulated && clock_read(ctx, handle, op) < at {
-        if p != 0 && rt.atomic_load64(p + 56, Acquire) != 0 {
-            hirsel_core_raise_builtin(ctx, 1u8, site)
-            status = 1u8
-        } else {
+    while status == 0u8 && !simulated && (if p != 0 { clock_word(p, op) } else { clock_read(ctx, handle, op) }) < at {
+        if p != 0 && rt.atomic_load64(p + 56, Acquire) != 0 { status = bounds(ctx, site) } else {
             turn(ctx)
             status = hirsel_core_check_cancel(ctx, site)
         }
     }
     if p != 0 && !wall { retire(p, ticket) }
+    unpin_cell(ctx, p)
     outcome(0, 0, status)
 }
 
@@ -182,23 +279,26 @@ pub fn hirsel_core_host_wait_until(ctx: u64, handle: u64, at: u64, site: u64) ->
 }
 
 // SplitMix64 for deterministic test providers. A short last chunk consumes
-// a full step. Exhaustion of a tape changes neither output nor cursor.
+// a full step. Exhaustion of a tape changes neither output nor cursor, and a
+// withdrawn provider fails the same way.
 @private_kernel
 fn random_draw(ctx: u64, handle: u64, buffer: u64, site: u64) -> Outcome noalloc {
-    let p = cell_of(ctx, handle)
-    if p == 0 { stop(102) }
+    let p = pin_cell(ctx, handle)
+    if p == 0 && !issued(handle) { stop(102) }
     let data = rt.load64(buffer)
     let n = rt.load64(buffer + 16)
-    lock(p + 16)
-    let mut cursor = rt.load64(p + 24)
+    let kind = if p == 0 { 0 } else { rt.load64(p + 8) }
     let mut ok = true
-    if rt.load64(p + 8) == 131 {
+    if p != 0 { lock(p + 16) }
+    if kind == 131 {
+        let cursor = rt.load64(p + 24)
         ok = n <= rt.load64(p + 32) - cursor
         if ok {
             rt.copy(data, p + 80 + cursor, n)
-            cursor = cursor + n
+            rt.store64(p + 24, cursor + n)
         }
-    } else if rt.load64(p + 8) == 18 {
+    } else if kind == 18 {
+        let mut cursor = rt.load64(p + 24)
         let mut i = 0
         while i < n {
             cursor = cursor + 0x9e3779b97f4a7c15
@@ -212,17 +312,15 @@ fn random_draw(ctx: u64, handle: u64, buffer: u64, site: u64) -> Outcome noalloc
                 i = i + 1
             }
         }
+        rt.store64(p + 24, cursor)
     } else { ok = false }
-    rt.store64(p + 24, cursor)
-    unlock(p + 16)
+    if p != 0 { unlock(p + 16) }
+    unpin_cell(ctx, p)
     if rt.load64(ctx + 472) != 0 {
-        test_random_result(ctx, p, data, n, ok)
+        test_random_result(ctx, handle, kind, data, n, ok)
     }
     if ok {
         rt.store64(buffer + 8, n)
         outcome(0, n, 0u8)
-    } else {
-        hirsel_core_raise_builtin(ctx, 1u8, site)
-        outcome(0, 0, 1u8)
-    }
+    } else { withdrawn(ctx, site) }
 }

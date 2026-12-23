@@ -14,7 +14,6 @@ typedef HirselCoreContext Context;
 typedef HirselCoreChannel Channel;
 typedef uintptr_t Word;
 extern Word hirsel_core_io_wait(Context *, Word, Word, Word, Word, Word, bool);
-extern HirselCoreHostOutcome hirsel_core_kernel_clock(Context *, uint8_t, Word, Word, uint8_t, Word);
 
 static Word nanos(clockid_t clock) {
     struct timespec t;
@@ -474,7 +473,7 @@ static uint8_t supply(Context *ctx, void *result, void *input) {
 }
 
 static void port_limits(Context *ctx) {
-    const Word room = 131072, cost = room + 32;
+    const Word room = 131072, cost = room + 672;
     assert(hirsel_core_limit_enter(ctx, 300000).pointer);
     Word stale = 0;
     for (unsigned i = 0; i < 8; ++i) {
@@ -639,7 +638,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     assert(write(2, "warm\n", 5) == 5);
     for (unsigned i = 0; i < 256; ++i) {
         HirselCoreHostOutcome a = hirsel_core_host_clock(ctx, 11, clock, NULL, 0, 0);
-        HirselCoreHostOutcome b = hirsel_core_kernel_clock(ctx, 11, clock, 0, 0, 0);
+        HirselCoreHostOutcome b = hirsel_core_host_clock(ctx, 11, clock, NULL, 0, 0);
         assert(!a.status && !a.error.tag && !b.status && !b.error.tag);
         assert(last <= a.value && a.value <= b.value);
         last = b.value;
