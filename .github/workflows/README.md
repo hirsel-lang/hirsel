@@ -35,7 +35,7 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
   `h3spec` step runs h3spec 0.1.15 (`//:core-h3spec`) on the same paths; each
   real red is its own `//:core-h3spec-<slug>` leaf with a known-reds entry.
 
-`store-apfs.yml` accepts an explicit public-repository dispatch. The default runs one cycle. The deep mode runs three 180-minute shards from an exact release ref or through the macOS release call, with all checkouts pinned to the planned source SHA.
+`store-apfs.yml` accepts an explicit public-repository dispatch. The default runs one cycle. The deep mode runs three 180-minute shards from an exact release ref or through the macOS release call, with all checkouts pinned to the planned source SHA. A Mac cannot build its own compiler, so the Linux job cross-builds the kit with `.github/actions/build-mac-kit`, and the Mac jobs here and in `mac-ci.yml` check its digest and signature with `.github/actions/mac-kit`. GitHub takes both actions from the commit being tested, so a run whose `source_commit` is older than these actions fails.
 
 Secret scanning runs on pull requests and pushes to `main`. On Linux x86-64,
 install the CI scanner with `tools/install-gitleaks ~/.local/bin`. With
