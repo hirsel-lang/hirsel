@@ -24,8 +24,19 @@ The worker reads `capacity.json`, `cpu-pressure`, `meminfo`, `stat`, `incarnatio
 `rollout/` under `feed` and replaces `qualification.json`. Expose live Linux procfs
 CPU pressure, memory and CPU time files under those names. Expose the cgroup v2
 hierarchy read-only at `feed/cgroup`. Set `feed/cgroup-path` to the relative path
-of the job delegation root. Each non-root ancestor must expose its memory, PID
-and CPU controls. Missing headroom closes new admission. The worker verifies the Fleet incarnation again at checkout, takes two
+of the job delegation root, which the
+[broker](../../runtime/hirsel-job-broker/README.md) creates when it starts. For a broker in
+`/var/lib/jobs` under `system.slice/job-broker.service`:
+
+```bash
+printf 'system.slice/job-broker.service/hirsel-%s' \
+    "$(printf %s /var/lib/jobs | sha256sum | cut -d' ' -f1)" >feed/cgroup-path
+```
+
+Each non-root ancestor must expose its memory, PID and CPU controls. A group without a
+cpuset controller uses the CPUs of its nearest ancestor that has one. Missing headroom closes
+new admission. A resource that runs short is offered as short on its own, so the coordinator's
+`limiting` names it. A cordon or CPU pressure over the limit offers nothing. The worker verifies the Fleet incarnation again at checkout, takes two
 CPU readings and subtracts outstanding promises from the resulting headroom.
 Scratch is private tmpfs charged to the guest memory controller. Scratch and inode
 budgets come from the dedicated allocation. `outbox` is the test publisher's
