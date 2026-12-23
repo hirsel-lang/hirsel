@@ -38,6 +38,8 @@ type Writer {
     result_slot: u32,
     returned_local: u32,
     source_steps: bool,
+    // Core bodies pay for the turns of their loops as source bodies do.
+    metered: bool,
     frames: Map[u32, u32],
     move_flags: Map[u32, u32],
     move_guards: Map[u32, u32],
@@ -151,12 +153,15 @@ fn op(mut w: Writer, code: u8) {
     return
 }
 
-// Source calls pay after evaluating the arguments. A loop pays only
-// after a completed iteration, including when the next test is false.
+// Source calls pay after evaluating the arguments.
 fn step(mut w: Writer) {
-    if !w.source_steps {
-        return
+    if w.source_steps {
+        pay_step(mut w)
     }
+    return
+}
+
+fn pay_step(mut w: Writer) {
     op(mut w, 37)
     failure_edge(mut w)
     return
@@ -364,6 +369,7 @@ fn writer(base: u32) -> Writer {
         result_slot: check.NONE,
         returned_local: check.NONE,
         source_steps: true,
+        metered: true,
         frames: map.new(),
         move_flags: map.new(),
         move_guards: map.new(),
@@ -643,6 +649,7 @@ fn lower_body(
         }
     } else {
         w.source_steps = source_body(m, number, ids)
+        w.metered = ids.steps[int.widen(number)].turns
     }
     if w.source_steps {
         op(
@@ -796,9 +803,9 @@ fn prepared_call(
     } else {
         callee
     }
-    // The step and the call unwind the same loans. Indirect calls
-    // pay their callback step even in core functions.
-    if kind != 0 || w.source_steps {
+    // The step and the call unwind the same loans. An indirect call always
+    // pays. A direct call pays the entry step of the body it names.
+    if kind != 0 || pays_entry(ids, w, callee) {
         let unwind = cleanup_target(mut w)
         w.call_cleanup = unwind
         op(mut w, 37)
@@ -1158,6 +1165,7 @@ fn expression_value(
             tag_is(m, c, ids, mut w, check.arg(m, args, 0), c.target[i])
         },
         Call(..) if c.kind[i] == check.STATIC_TEXT => {
+            step(mut w)
             let at = if output == check.NONE {
                 declared_slot(mut w, ids.text, 24)
             } else {
@@ -1379,6 +1387,13 @@ fn expression_value(
                 ir.truncate(mut w.owned_text, mark)
                 return Ok(check.NONE)
             }
+            if w.metered {
+                let Some(size) = types.logical_size(m, c.tys, c.field_ty, t) else {
+                    return Error(Layout(t))
+                }
+                let units = literal(mut w, types.U64, size)?
+                work_steps(mut w, ids, units, 12, 1)?
+            }
             let res = clone_value(m, c, ids, mut w, t, ptr, output, input)?
             if w.terminated {
                 ir.truncate(mut w.owned_text, mark)
@@ -1389,7 +1404,6 @@ fn expression_value(
         },
         Call(args: args, ..) if c.kind[i] == check.UNWRAP || c.kind[i] == check.UNWRAP_VIEW => {
             let v = operand(m, c, ids, mut w, check.arg(m, args, 0).value)?
-            step(mut w)
             unwrap_value(c, ids, mut w, x, check.arg(m, args, 0).value, v, output)
         },
         Call(callee: f, args: args, ..) if c.kind[i] == check.FLOAT_CALL => {
@@ -1401,7 +1415,6 @@ fn expression_value(
                 return Error(Expression(x.index))
             }
             let v = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
-            step(mut w)
             let mode: u8 = if kind == 12 || kind == 13 {
                 6u8
             } else {
@@ -1425,13 +1438,11 @@ fn expression_value(
             let arg = check.arg(m, args, 0).value
             let v = expression(m, c, ids, mut w, arg)?
             take_bytes(c, mut w, arg)?
-            step(mut w)
             Ok(v)
         },
         Call(args: args, ..) if c.kind[i] == check.INTO_BYTES => {
             let arg = check.arg(m, args, 0).value
             let v = expression(m, c, ids, mut w, arg)?
-            step(mut w)
             if w.normal {
                 let Some(held) = declared(c, ids, c.types[i]) else {
                     return Error(Layout(c.types[i]))
@@ -1446,7 +1457,6 @@ fn expression_value(
                 return Error(Layout(c.types[int.widen(arg.index)]))
             }
             let v = expression(m, c, ids, mut w, arg)?
-            step(mut w)
             let base = declared_place(mut w, 1, v, fl.row)
             let dst = if output == check.NONE {
                 declared_slot(mut w, 0, 24)
@@ -1479,7 +1489,6 @@ fn expression_value(
         Call(args: args, ..) if c.kind[i] == check.CODE_CALLABLE => {
             let input = check.arg(m, args, 0).value
             let desc = expression(m, c, ids, mut w, input)?
-            step(mut w)
             callable(mut w, ids, t, desc)
         },
         Call(
@@ -1545,7 +1554,6 @@ fn expression_value(
         },
         Call(..) if w.normal && c.kind[i] == check.UNIQUE_NEW => {
             // DestId: no arguments, one u64 identity from the Program runtime.
-            step(mut w)
             op(mut w, 17)
             byte(mut w, 4)
             byte(mut w, 14)
@@ -1571,7 +1579,6 @@ fn expression_value(
                     return Error(Layout(t))
                 }
                 let count = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
-                step(mut w)
                 return with_sequence_capacity(
                     mut w,
                     ids,
@@ -1583,7 +1590,7 @@ fn expression_value(
                 )
             }
             if w.normal && args.len == 0 && t == types.UNIT && is_cancel_check(m, f) {
-                step(mut w)
+                metered_step(mut w)
                 op(mut w, 17)
                 byte(mut w, 4)
                 byte(mut w, 3)
@@ -1599,7 +1606,6 @@ fn expression_value(
                 return Error(Expression(x.index))
             }
             let site: u64 = int.widen(check.arg(m, args, 0).value.index)
-            step(mut w)
             describe(mut w, ids, t, ft, c.target[site])
         },
         Match(subject: v, arms: arms, token: token) => {
@@ -1648,7 +1654,7 @@ fn expression_value(
             let key = c.target[int.widen(message.index)]
             let tracked = c.kind[int.widen(message.index)] == check.LOCAL
                 && option.is_some(row_for(w.move_flags, key))
-            if w.source_steps {
+            if w.metered {
                 if !tracked {
                     ir.push(mut w.owned_text, text)
                 }
@@ -1807,7 +1813,6 @@ fn expression_value(
                 return Error(Expression(x.index))
             }
             let site: u64 = int.widen(m.args[check.low(args) + 1].value.index)
-            step(mut w)
             describe(mut w, ids, t, ft, c.target[site])
         },
         Call(args: args, ..) if c.kind[i] == check.FUNCTION => {
@@ -1907,7 +1912,7 @@ fn expression_value(
             args: args,
             ..,
         ) if c.kind[i] == check.COMPARE_ORDER || c.kind[i] == check.COMPARE_BYTES => {
-            order_compare_call(m, c, ids, mut w, args, t, output)
+            order_compare_call(m, c, ids, mut w, x, args, output)
         },
         Call(args: args, ..) if w.normal && c.kind[i] == check.BOX_NEW => {
             box_new_call(m, c, ids, mut w, args, t, output)
@@ -1948,7 +1953,6 @@ fn expression_value(
             if args.len == 1 || args.len == 2 {
                 let count = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
                 let align = backing_align(m, c, args)
-                step(mut w)
                 let item = if let Some(storage) = ir.map_get(ids.owned_items, t) {
                     ir.dup(storage)
                 } else {
@@ -1959,7 +1963,6 @@ fn expression_value(
             if args.len != 0 {
                 return Error(Expression(x.index))
             }
-            step(mut w)
             Ok(empty_sequence(mut w, output, layout.row))
         },
         Call(
@@ -1969,7 +1972,6 @@ fn expression_value(
             if args.len != 0 {
                 return Error(Expression(x.index))
             }
-            step(mut w)
             map_new(c, ids, mut w, t, output)
         },
         Call(args: args, ..) if c.kind[i] == check.LIST_LEN => {

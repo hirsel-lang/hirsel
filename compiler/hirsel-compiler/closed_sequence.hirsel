@@ -34,7 +34,7 @@ fn repeat_body(
     }
     w.iteration = outer
     if !w.terminated {
-        step(mut w)
+        metered_step(mut w)
         if w.normal {
             op(mut w, 50)
         }
@@ -53,7 +53,7 @@ fn leave_iteration(mut w: Writer, x: source.syntax.ExprId, again: bool) -> Resul
     }
     let mut target = frame.exit
     if again {
-        step(mut w)
+        metered_step(mut w)
         if w.normal {
             op(mut w, 50)
         }
@@ -204,7 +204,7 @@ fn list_iteration(
     bind_parts(m, c, ids, mut w, p, elem, r.index)?
     iterated_body(m, c, ids, mut w, body, step_next, done, iter_mark)?
     start(mut w, step_next, 0)
-    step(mut w)
+    metered_step(mut w)
     let cur = read(mut w, cursor, types.U64)?
     let one = literal(mut w, types.U64, 1)?
     let (next, _) = arithmetic(mut w, 0, cur, one, false)?
@@ -288,7 +288,7 @@ fn inline_iteration(
         edge(mut w, step_next)
     }
     start(mut w, step_next, 0)
-    step(mut w)
+    metered_step(mut w)
     let cur = read(mut w, cursor, types.U64)?
     let one = literal(mut w, types.U64, 1)?
     let (next, _) = arithmetic(mut w, 0, cur, one, false)?
@@ -372,7 +372,7 @@ fn causes_iteration(
         edge(mut w, step_next)
     }
     start(mut w, step_next, 0)
-    step(mut w)
+    metered_step(mut w)
     let next = pointer(mut w, CAUSE_TOKEN)
     op(mut w, 17)
     byte(mut w, 7)
@@ -484,7 +484,7 @@ fn interval(
             edge(mut w, step_next)
         }
         start(mut w, step_next, 0)
-        step(mut w)
+        metered_step(mut w)
         let cur = read(mut w, cursor, it)?
         if inclusive {
             let at_end = binary(mut w, source.syntax.EQ, it, cur, to)?
@@ -504,7 +504,7 @@ fn interval(
         end(mut w, 64)
         edge(mut w, head)
     } else if !w.terminated {
-        step(mut w)
+        metered_step(mut w)
         let one = literal(mut w, it, 1)?
         let (next, _) = arithmetic(mut w, 0, index, one, false)?
         write(mut w, cursor, next)
@@ -719,10 +719,37 @@ fn scalar_element_place(
     sequence_place(c, ids, mut w, base, at, item)
 }
 
+// The call and work row of an operation on `count` elements of type `item`.
+fn element_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    item: u32,
+    count: u32,
+) -> Result[(), Issue] {
+    let Some(unit) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return Error(Layout(item))
+    }
+    if w.metered {
+        charge_row(mut w, ids, count, unit, 1)?
+    }
+    Ok(())
+}
+
 // MEM-30 charges the logical size of the copy, saturating on overflow.
 fn charge_elements(mut w: Writer, ids: Indices, count: u32, unit: u64) -> Result[(), Issue] {
+    charge_row(mut w, ids, count, unit, 0)
+}
+
+fn charge_row(mut w: Writer, ids: Indices, count: u32, unit: u64, fixed: u64) -> Result[(), Issue] {
+    let extent = scaled(mut w, count, unit)?
+    work_steps(mut w, ids, extent, 12, fixed)
+}
+
+fn scaled(mut w: Writer, count: u32, unit: u64) -> Result[u32, Issue] {
     if unit == 1 {
-        return copy_steps(mut w, ids, count)
+        return Ok(count)
     }
     let stride = literal(mut w, types.U64, unit)?
     let extent = register(mut w, types.U64)?
@@ -733,7 +760,50 @@ fn charge_elements(mut w: Writer, ids: Indices, count: u32, unit: u64) -> Result
     byte(mut w, 1)
     id(mut w, count)
     id(mut w, stride)
-    copy_steps(mut w, ids, extent)
+    Ok(extent)
+}
+
+// The work of one `==` or ordering of the values at `a` and `b`, as `comparison_work`
+// charges it: once for the operator, whatever the walk then visits.
+fn comparison_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    a: u32,
+    b: u32,
+) -> Result[(), Issue] {
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, t) else {
+        return Ok(())
+    }
+    if !w.metered || !composite(t) && t != types.STRING {
+        return Ok(())
+    }
+    if t == types.STRING || octets(c, t) {
+        let x = header_word(mut w, a, 1)?
+        let y = header_word(mut w, b, 1)?
+        let total = binary(mut w, source.syntax.ADD, types.U64, x, y)?
+        return work_steps(mut w, ids, total, 12, 0)
+    }
+    if let types.ListOf(item) = c.tys[int.widen(t)] {
+        let Some(width) = types.logical_size(m, c.tys, c.field_ty, item) else {
+            return Ok(())
+        }
+        let x = header_word(mut w, a, 1)?
+        let y = header_word(mut w, b, 1)?
+        let shorter = pick_ordered(mut w, types.U64, source.syntax.LT, x, y)?
+        let items = scaled(mut w, shorter, width + 1)?
+        let own = literal(mut w, types.U64, size + 1)?
+        let units = binary(mut w, source.syntax.ADD, types.U64, items, own)?
+        return work_steps(mut w, ids, units, 5, 0)
+    }
+    if size + 1 <= 32 {
+        pay_step(mut w)
+        return Ok(())
+    }
+    let units = literal(mut w, types.U64, size + 1)?
+    work_steps(mut w, ids, units, 5, 0)
 }
 
 fn extend(
@@ -781,7 +851,9 @@ fn extend(
     } else {
         v
     }
-    step(mut w)
+    if kind != check.LIST_PUSH {
+        metered_step(mut w)
+    }
     let count = if kind == check.LIST_APPEND {
         header_word(mut w, v, 1)?
     } else if kind == check.LIST_FILL {
@@ -927,7 +999,9 @@ fn extend_empty_list(
         }
         literal(mut w, types.U64, 1)?
     }
-    step(mut w)
+    if kind != check.LIST_PUSH {
+        metered_step(mut w)
+    }
     let base = declared_place(mut w, 1, ptr, layout.row)
     let old = header_word(mut w, base, 1)?
     let (next, _) = arithmetic(mut w, 0, old, count, false)?
@@ -972,7 +1046,7 @@ fn extend_owned(
         ir.truncate(mut w.owned_text, mark)
         return Ok(check.NONE)
     }
-    step(mut w)
+    metered_step(mut w)
     let count = if kind == check.LIST_APPEND {
         header_word(mut w, v, 1)?
     } else {
@@ -994,7 +1068,6 @@ fn extend_owned(
     let commit = block(mut w)
     if kind == check.LIST_APPEND {
         let mut j = range_head(mut w, zero, count, commit)?
-        step(mut w)
         let (pos, _) = arithmetic(mut w, 0, old, j.result, false)?
         let src_el = sequence_place(c, ids, mut w, v, j.result, item)?
         let dst_el = sequence_place(c, ids, mut w, base, pos, item)?
@@ -1007,7 +1080,6 @@ fn extend_owned(
         advance(mut w, mut j, one)?
     } else {
         let mut j = range_head(mut w, old, next, commit)?
-        step(mut w)
         let dst_el = sequence_place(c, ids, mut w, base, j.result, item)?
         settle(c, ids, mut w, item, dst_el, fill_val)
         advance(mut w, mut j, one)?
@@ -1163,7 +1235,6 @@ fn push_owned(
     let mark = list.len(w.owned_text)
     let ptr = expression(m, c, ids, mut w, target)?
     let src = element_input(m, c, ids, mut w, value, item)?
-    step(mut w)
     let one = literal(mut w, types.U64, 1)?
     reserve_sequence(mut w, ids, ptr, one, layout.row, storage)?
     let base = declared_place(mut w, 1, ptr, layout.row)
@@ -1391,7 +1462,7 @@ fn clone_box_value(
     item: u32,
     at: source.syntax.ExprId,
 ) -> Result[u32, Issue] {
-    step(mut w)
+    metered_step(mut w)
     let node = holder_word(mut w, base, layout.row + 1, false)
     let (logical, price) = payload_price(m, c, item)?
     let row = node_payload_row(c, ids, item)
@@ -1456,8 +1527,17 @@ fn clone_list_value(
     item: u32,
     at: source.syntax.ExprId,
 ) -> Result[u32, Issue] {
-    step(mut w)
     let n = header_word(mut w, base, 1)?
+    let plain = types.plain(m, c.tys, c.field_ty, item)
+    if w.metered {
+        let Some(unit) = types.logical_size(m, c.tys, c.field_ty, item) else {
+            return Error(Layout(item))
+        }
+        charge_elements(mut w, ids, n, unit)?
+        if !plain {
+            work_steps(mut w, ids, n, 2, 0)?
+        }
+    }
     if empty_type(item) {
         let _ = empty_sequence(mut w, to, layout.row)
         let length = place(mut w, 2, to, Some(1), types.U64)?
@@ -1492,12 +1572,11 @@ fn clone_list_value(
     let more = binary(mut w, source.syntax.LT, types.U64, idx, n)?
     split(mut w, more, body, done)
     start(mut w, body, 0)
-    step(mut w)
     let from_base = declared_place(mut w, 1, src, layout.row)
     let dst_base = declared_place(mut w, 1, dst_ptr, layout.row)
     let src_el = sequence_place(c, ids, mut w, from_base, idx, item)?
     let dst_el = sequence_place(c, ids, mut w, dst_base, idx, item)?
-    if types.plain(m, c.tys, c.field_ty, item) {
+    if plain {
         if option.is_some(declared(c, ids, item)) {
             transfer(mut w, dst_el, src_el)
         } else {
@@ -1534,7 +1613,6 @@ fn clone_octets(
     src: u32,
     output: u32,
 ) -> Result[u32, Issue] {
-    step(mut w)
     let from_header = declared_place(mut w, 1, src, row)
     let n = header_word(mut w, from_header, 1)?
     let zero = literal(mut w, types.U64, 0)?
@@ -1631,7 +1709,6 @@ fn list_capacity_call(
         } else {
             operand(m, c, ids, mut w, input)?
         }
-        step(mut w)
         let cap = header_word(mut w, base, 2)?
         release_text(mut w, mark)
         return Ok(cap)
@@ -1645,7 +1722,6 @@ fn list_capacity_call(
     } else {
         expression(m, c, ids, mut w, input)?
     }
-    step(mut w)
     // A byte view of a text has a header of its own, but reports the text's capacity.
     let header = option.unwrap_or(row_for(w.lent_texts, ptr), ptr)
     let cap = byte_capacity(mut w, ids, header)?
@@ -1682,7 +1758,6 @@ fn list_reserve_call(
     }
     let ptr = expression(m, c, ids, mut w, first)?
     let extra = expression(m, c, ids, mut w, second)?
-    step(mut w)
     let out_ty = c.types[int.widen(x.index)]
     if out_ty == types.UNIT {
         reserve_sequence(mut w, ids, ptr, extra, layout.row, elem)?
@@ -1733,7 +1808,6 @@ fn list_set_call(
     } else {
         expression(m, c, ids, mut w, third)?
     }
-    step(mut w)
     let base = declared_place(mut w, 1, ptr, layout.row)
     let n = header_word(mut w, base, 1)?
     let valid = binary(mut w, source.syntax.LT, types.U64, at_idx, n)?
@@ -1796,7 +1870,6 @@ fn list_swap_call(
     let ptr = expression(m, c, ids, mut w, first)?
     let i_val = index_u64(m, c, ids, mut w, second)?
     let j_val = index_u64(m, c, ids, mut w, third)?
-    step(mut w)
     let base = declared_place(mut w, 1, ptr, layout.row)
     let n = header_word(mut w, base, 1)?
     let ok_i = binary(mut w, source.syntax.LT, types.U64, i_val, n)?
@@ -1873,7 +1946,6 @@ fn list_pop_call(
         return Error(Layout(out_ty))
     }
     let ptr = expression(m, c, ids, mut w, first)?
-    step(mut w)
     let dst = if output == check.NONE {
         declared_slot(mut w, out_layout.row, out_layout.size)
     } else {

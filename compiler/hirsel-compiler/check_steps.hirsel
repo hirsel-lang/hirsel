@@ -1,0 +1,149 @@
+// Which steps a core body takes for itself (MEM-30). The ordinary lowering and
+// the recipe writer both read this, so that one source revision takes the same
+// steps in either build.
+pub type BodySteps {
+    // One step when the body is entered.
+    entry: bool,
+    // The entry step falls to a caller that pays for its own work.
+    caller: bool,
+    // One step for each completed turn of a loop, and the body's work rows.
+    turns: bool,
+    // The caller already paid for each visit of a map probe.
+    probe: bool,
+}
+
+// The units whose public entries charge a fixed row for a whole verification.
+pub fn verifier_units(m: source.syntax.Module) -> List[bool] {
+    let mut pinned: List[bool] = ir.empty_list()
+    for u in m.units {
+        ir.push(mut pinned, pinned_verifier(u.package, u.module, m.source, u.start, u.len))
+    }
+    pinned
+}
+
+pub fn body_steps(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    pinned: List[bool],
+) -> BodySteps {
+    let unit = view m.units[int.widen(f.unit)]
+    if pinned[int.widen(f.unit)] {
+        // MEM-30 charges the public call and its work row. Private verifier
+        // calls and loops implement that row. Leading zeroes precede the key
+        // size check, so their unbounded scan keeps its own steps.
+        // weak_point is public and also runs inside verify's fixed charge.
+        let weak = spelled(m, f.name, "weak_point")
+        return BodySteps(
+            entry: f.visibility == source.syntax.PUBLIC && !weak,
+            caller: weak,
+            turns: spelled(m, f.name, "skip_zeros"),
+            probe: false,
+        )
+    }
+    let probe = unit.package == CORE_PACKAGE
+        && unit.name == "core.map"
+        && (spelled(m, f.name, "ordinal_probe") || spelled(m, f.name, "ordinal_key"))
+    BodySteps(
+        entry: !probe && !work_helper(m, f),
+        caller: false,
+        turns: !probe && !counted_scan(m, f),
+        probe: probe,
+    )
+}
+
+// The scan pays one row for the whole text before its first turn.
+fn counted_scan(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let u = view m.units[int.widen(f.unit)]
+    u.package == CORE_PACKAGE
+        && f.unit > program_units(m)
+        && u.name == RECIPE_OPS_UNIT
+        && spelled(m, f.name, "scalar_count")
+}
+
+// Opening or settling a work row is part of the operation being charged.
+fn work_helper(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let u = view m.units[int.widen(f.unit)]
+    u.package == CORE_PACKAGE
+        && f.unit > program_units(m)
+        && (
+            u.name == "core.int"
+                && listed(
+                    " work_progress work_reject work_open_rsa work_open_ed25519 work_open_p256 work_open_p384 ",
+                    token_text(m, f.name),
+                )
+                || u.name == "core.string" && spelled(m, f.name, "utf8_head")
+        )
+}
+
+// FAIL-17 permits small leaves to use the engine reserve. Bound both the
+// incoming words and the whole expression tree, including both branch arms.
+// Only word operations qualify. Calls, loops and work rows keep their MEM-30
+// steps, and checked arithmetic still has its ordinary failure edge.
+pub fn small_task_leaf(m: source.syntax.Module, c: Checked, index: u64) -> bool {
+    if index >= list.len(m.functions) || m.functions[index].waits || m.functions[index].test {
+        return false
+    }
+    let sig = view c.signatures[index]
+    if list.len(sig.params) > 16 || !leaf_word(sig.result) {
+        return false
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] != source.syntax.PLAIN || !leaf_word(sig.params[k]) {
+            return false
+        }
+    }
+    let mut remaining = 64u64
+    leaf_expression(m, c, m.functions[index].body, mut remaining)
+}
+
+// Whether a direct call of `index` takes no step. Its body may stand in the
+// caller, and the count cannot depend on whether it does. A call through a value
+// takes the step where it is made, whichever functions the value can name.
+pkg fn free_call(m: source.syntax.Module, c: Checked, index: u64) -> bool {
+    small_task_leaf(m, c, index) || inlined(m, c, index) != None
+}
+
+fn leaf_word(t: u32) -> bool {
+    types.is_integer(t) || t == types.BOOL
+}
+
+pub fn leaf_expression(
+    m: source.syntax.Module,
+    c: Checked,
+    e: source.syntax.ExprId,
+    mut remaining: u64,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    if remaining == 0 || !leaf_word(c.types[at]) {
+        return false
+    }
+    remaining -= 1
+    if c.constant[at] {
+        return true
+    }
+    match source.syntax.expr(m, e) {
+        Name(..) => c.kind[at] == LOCAL,
+        Literal(..) => true,
+        Unary(operand: x, ..) => leaf_expression(m, c, x, mut remaining),
+        Binary(left: a, right: b, ..) => {
+            leaf_expression(m, c, a, mut remaining) && leaf_expression(m, c, b, mut remaining)
+        }
+        If(condition: x, yes: y, no: Some(n), ..) => {
+            leaf_expression(m, c, x, mut remaining)
+                && leaf_expression(m, c, y, mut remaining)
+                && leaf_expression(m, c, n, mut remaining)
+        }
+        Block(stmts: stmts, tail: Some(t), ..) => {
+            for i in 0u64 .. int.widen(stmts.len) {
+                let Let(mutable: false, value: v, ..) = m.stmts[int.widen(stmts.start) + i] else {
+                    return false
+                }
+                if !leaf_expression(m, c, v, mut remaining) {
+                    return false
+                }
+            }
+            leaf_expression(m, c, t, mut remaining)
+        }
+        _ => false,
+    }
+}

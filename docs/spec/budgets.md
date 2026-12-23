@@ -473,21 +473,21 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
 
   | operation | units | quantum | weight |
   |---|---|---|---|
-  | runtime array repeat `[value; count]`; `list.append`, `copy_from_slice`, `copy_within`, `fill`, `fill_slice`, `compare_bytes`; `inline.copy_from_slice`, `copy_within`; `string.push`; `==` and ordering on `List[u8]`, `String` and `Bytes` | bytes moved, filled or compared (both operands for a comparison) | 4096 | 0 |
+  | runtime array repeat `[value; count]`; `list.append`, `copy_from_slice`, `copy_within`, `fill`, `fill_within`, `fill_slice`, `compare_bytes`; `inline.copy_from_slice`, `copy_within`; `string.push`; the text an interpolation makes and text copied into a document; `==` and ordering on `List[u8]`, `String` and `Bytes` | bytes moved, filled, made or compared (both operands for a comparison) | 4096 | 0 |
   | a clone, at the call | the value's own bytes | 4096 | 0 |
   | a clone, for each sequence, `Bytes` or column set it copies | its element (row) bytes | 4096 | 0 |
   | a clone, for each such sequence whose elements own storage | its length | 4 | 0 |
   | a clone, for each box it copies | 1 | 4 | 0 |
-  | structural `==` and ordering (derived) | the value's bytes plus one, and for a list, `min` of the lengths times (element bytes plus one); a zero-sized element counts one | 32 | 0 |
+  | structural `==` and ordering (derived), `order.compare` | the value's bytes plus one, and for a list, `min` of the lengths times (element bytes plus one); a zero-sized element counts one | 32 | 0 |
   | `list.sum`, the elements `deque.remove` shifts | elements | 32 | 0 |
   | `columns.fill` | elements times (row bytes plus one) | 64 | 0 |
   | `std.data.decode`, compiler witness | witness bytes | 32 | 1 |
   | `std.data.decode`, source | input bytes if within `input_bytes`, otherwise zero | 1 | 0 |
   | `int.parse` | input bytes | 16 | 0 |
-  | `string.from_utf8`, its ASCII prefix | bytes | 256 | 0 |
-  | `string.from_utf8`, past the prefix | bytes | 8 | 0 |
+  | `string.from_utf8`, `view_utf8`, its ASCII prefix | bytes | 256 | 0 |
+  | `string.from_utf8`, `view_utf8`, past the prefix | bytes | 8 | 0 |
   | base64 encoding | input bytes | 8 | 0 |
-  | ASCII case mapping | bytes | 64 | 0 |
+  | ASCII case mapping, `string.scalar_count` | bytes | 64 | 0 |
   | `crc32c.update` | `input` | 4096 | 0 |
   | `crc64nvme.update`, `check.xxh3_stripes` | `input`, `b` | 2048 | 0 |
   | `sha1.blocks`, `sha1.compress`, `sha256.blocks` | bytes (`64 × count` for blocks) | 256 | 0 |
@@ -643,7 +643,9 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   for example by inlining a call or merging loop heads before its engines compile the code,
   so no program or test may rely on an exact count. The builds one toolchain makes of one
   code revision take the same steps and reach the same turn points on every engine and
-  at every optimisation level. Each engine takes one step at each step instruction
+  at every optimisation level. A direct call of a small function takes no step in
+  any of them: the checked source alone decides which functions are small, a function that
+  reaches itself never is, and a call through a value always takes its step. Each engine takes one step at each step instruction
   it is given and neither adds nor drops one. Replay on another build relies on this ([recording](../recording.md#replay)). Every build takes at least one step for each
   iteration of a loop in user code and each call into user code that recursion reaches, and
   the extra steps of
