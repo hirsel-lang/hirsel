@@ -1376,6 +1376,7 @@ hirsel audit --since origin/main --release --frozen
 ```text
 hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--mem] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
+hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--json]
 hirsel prof snapshot <FILE.hprof>
 hirsel prof timeline <FILE.hprof> [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N] [--json]
 hirsel prof view <FILE.hprof> -o FILE.html [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N]
@@ -1404,9 +1405,10 @@ hirsel prof export <FILE.hprof> --format pprof|folded --out <PATH>
 refuses `--grant`, `--tasks` and `--record` as unknown options,
 and refuses other `--set` keys such as
 `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns` (exit 2 with
-`unsupported profiling setting KEY=VALUE`). Task capture, rolling capture
-(including `prof snapshot`) and profiling a replay require a kit with a
-task-profiling or recording-capable runtime rather than the native `prof run`; see
+`unsupported profiling setting KEY=VALUE`). `prof replay` profiles one
+[sealed replay](profiling.md#tape-replay) of a recorded run and captures its tasks.
+Task capture of a live run and rolling capture (including `prof snapshot`) require a kit
+with a task-profiling runtime rather than the native `prof run`; see
 [rolling capture](profiling.md#rolling-capture) and
 [producer events](profiling.md#producer-events-and-retained-incidents).
 For [the offline timeline](profiling.md#offline-timeline), `prof timeline`

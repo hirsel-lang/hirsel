@@ -342,8 +342,7 @@ while the program keeps running.
 On such a kit, `host.prof.recorder_bytes` selects rolling capture and caps
 all of its memory at that many bytes, at least 1048576. The cap covers
 producer buffers, retained history, bookkeeping and snapshot working space.
-Rolling capture refuses `--mem`, `--pmu`, `--kernel`, `prof replay` and
-`prof attach`. The recorder settings come from `--set` only.
+Rolling capture refuses `--mem`, `--pmu`, `--kernel` and `prof attach`. The recorder settings come from `--set` only.
 
 Add `--set host.prof.cpu_hz=HZ` to retain CPU stacks. Without this explicit
 option rolling capture does no sampling. Only a sampled Linux run accepts
@@ -537,8 +536,7 @@ selection only after reviewing its identifiers and symbols.
 
 ## Memory and budgets
 
-On a recording-capable kit, `prof replay --mem` observes a serial replay using
-the recorded tape's divergence check. A bare `--mem` selects sampled mode. `--mem=sampled` samples
+A bare `--mem` selects sampled mode. `--mem=sampled` samples
 backing allocations with a geometric byte interval whose mean is the
 [memory sampling rate](../operator-settings.md#host-prof-mem-rate), 512 KiB by
 default. Set it with `--set host.prof.mem_rate=BYTES`. An allocation of `n`
@@ -1338,21 +1336,20 @@ Keep this representation out of persistent data and external interfaces.
 
 ## Tape replay
 
-Hirsel cannot replay tapes. On a recording-capable kit,
-`hirsel prof replay --tape TAPE` executes the tape serially with the combined
-profiling and recording runtime. `--tasks` captures runtime task observations.
-For an executable built with `--inputs MANIFEST --entry DEFINITION`, pass the
-same two options to replay.
-The entry is a full definition path. The regular replay verifier checks
-revision, event positions and outcome. Its
-[verdict](../recording.md#replay) determines the command's exit status. A
-refusal or divergence leaves no profile. Replay records no CPU samples.
-Its I/O timing describes the
-replay callbacks and passes through the tape provider.
+`hirsel prof replay --tape TAPE --out FILE.hprof` replays a `hirsel run --record` tape
+once and writes an ordinary profile of that replay. It runs the image retained with the
+tape, as [desk replay](../recording.md#desk-replay) does, with the same admission,
+verdicts and exit statuses, on one worker and with no program grants or live providers.
+`--state DIR` names the release store and `--entry DEFINITION` checks the recorded entry.
 
-Replay starts with executable mappings from `/proc/self/maps`. FFI-8
-refuses programs that reach Foreign code before replay, and the replay
-runtime does not dynamically load libraries.
+The profile holds the replay's [task observations](#task-host-stack-and-io-observations)
+and one I/O row for each recorded clock operation. A row's length is the time the tape took
+to answer, and it has no pending or callback time. All times are the replay's own, not the
+recorded run's: a replayed sleep does not wait. The output says so, and the profile records
+`timing_source` as `sealed_replay`. Replay takes no CPU samples and observes no memory.
+
+Only a `Sealed` replay writes `FILE`. Any other verdict, and a tape that is refused, leaves
+no profile. Neither the output nor the profile holds a recorded answer.
 
 ## Task latency
 
