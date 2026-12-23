@@ -66,6 +66,10 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `lib/libhirsel_pq_*.a` | the Hirsel post-quantum key exchange archive for this host | Hirsel |
 | `toolchain/*` | the compiler's program shells, standard library, schemas, sources and confined helpers | Hirsel |
 | `libexec/hirsel/host-run` | the Hirsel Direct confined program runner | Hirsel |
+| `libexec/hirsel/pack-worker` | the Linux worker for packed Places | Hirsel |
+| `libexec/hirsel/assembly-worker` | the confined serving assembly worker | Hirsel |
+| `libexec/hirsel/packed-place` | the packed Place compiler | Hirsel |
+| `libexec/hirsel/pack-check` | the serving recipe and packed image checker | Hirsel |
 | `libexec/hirsel/host-units` | the Hirsel renderer of a host's systemd units | Hirsel |
 | `libexec/hirsel/job-launcher` | the Hirsel Direct job launcher | Hirsel |
 | `libexec/hirsel/platform_main` | the Hirsel launcher that serves Places, linked with the shipped runtime archive | Hirsel |
@@ -352,6 +356,22 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
   {
    "contents": "the Hirsel Direct confined program runner",
    "path": "libexec/hirsel/host-run"
+  },
+  {
+   "contents": "the Linux worker for packed Places",
+   "path": "libexec/hirsel/pack-worker"
+  },
+  {
+   "contents": "the confined serving assembly worker",
+   "path": "libexec/hirsel/assembly-worker"
+  },
+  {
+   "contents": "the packed Place compiler",
+   "path": "libexec/hirsel/packed-place"
+  },
+  {
+   "contents": "the serving recipe and packed image checker",
+   "path": "libexec/hirsel/pack-check"
   },
   {
    "contents": "the Hirsel renderer of a host's systemd units",
