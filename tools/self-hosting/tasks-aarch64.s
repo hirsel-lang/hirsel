@@ -594,8 +594,6 @@
     IMPORT
     ldr x0, [sp, #16]
     cbz x0, .Ltln_oom
-    stp xzr, xzr, [x0]
-    stp xzr, xzr, [x0, #16]
     ldr x30, [sp], #48
     RETURN
 .Ltln_oom:
@@ -609,13 +607,11 @@
     ret
 
 .section .text.task_map_alloc
-    stp x30, x19, [sp, #-64]!
-    stp x20, x21, [sp, #16]
-    mov x19, x0
+    stp x30, x20, [sp, #-48]!
     mov x20, x1
     adds x2, x0, #16
     b.cs .Ltma_ovf
-    add x8, sp, #32
+    add x8, sp, #16
     mov x0, x28
     mov x1, xzr
     mov x3, #16
@@ -623,40 +619,23 @@
     mov x5, xzr
     mov x6, xzr
     IMPORT
-    ldr x0, [sp, #32]
+    ldr x0, [sp, #16]
     cbz x0, .Ltma_oom
-    stp x20, xzr, [x0]
-    add x0, x0, #16
-    mov x9, x0
-    mov x10, x19
-.Ltma_z8:
-    cmp x10, #8
-    b.lo .Ltma_z1
-    str xzr, [x9], #8
-    sub x10, x10, #8
-    b .Ltma_z8
-.Ltma_z1:
-    cbz x10, .Ltma_ok
-    strb wzr, [x9], #1
-    sub x10, x10, #1
-    b .Ltma_z1
-.Ltma_ok:
-    ldp x20, x21, [sp, #16]
-    ldp x30, x19, [sp], #64
+    str x20, [x0], #16
+    ldp x30, x20, [sp], #48
     RETURN
 .Ltma_ovf:
     mov x2, #-1
     mov x3, xzr
     b .Ltma_raise
 .Ltma_oom:
-    ldr x2, [sp, #40]
-    ldr x3, [sp, #48]
+    ldr x2, [sp, #24]
+    ldr x3, [sp, #32]
 .Ltma_raise:
     mov x0, x28
     mov x1, xzr
     IMPORT
-    ldp x20, x21, [sp, #16]
-    ldp x30, x19, [sp], #64
+    ldp x30, x20, [sp], #48
     mov w1, #255
     ret
 
@@ -818,14 +797,6 @@
     ldr x22, [sp, #48]
     cbz x22, .Ltsh_oom
     mov x9, x22
-    mov x10, x21
-.Ltsh_z8:
-    cbz x10, .Ltsh_cp
-    str xzr, [x9], #8
-    sub x10, x10, #8
-    b .Ltsh_z8
-.Ltsh_cp:
-    mov x9, x22
     mov x10, x19
     mov x11, x20
 .Ltsh_c1:
@@ -877,7 +848,6 @@
     IMPORT
     ldr x0, [sp, #48]
     cbz x0, .Ltsh_oom
-    stp xzr, xzr, [x0]
     add x0, x0, #16
     add x9, sp, #80
     mov x10, xzr
@@ -1027,9 +997,8 @@
 
 .section .text.task_map_try_alloc
     # Native (physical=x0, charge=x1, overflow=x2, out_cap=x3) -> ptr+16 or 0.
-    stp x30, x19, [sp, #-80]!
-    stp x20, x21, [sp, #16]
-    mov x19, x0
+    stp x30, x20, [sp, #-64]!
+    str x21, [sp, #16]
     mov x20, x1
     mov x21, x3
     cbnz x2, .Ltmta_ovf
@@ -1051,25 +1020,10 @@
     IMPORT
     ldr x0, [sp, #32]
     cbz x0, .Ltmta_oom
-    str x20, [x0]
-    str xzr, [x0, #8]
-    add x0, x0, #16
-    mov x9, x0
-    mov x10, x19
-.Ltmta_z8:
-    cmp x10, #8
-    b.lo .Ltmta_z1
-    str xzr, [x9], #8
-    sub x10, x10, #8
-    b .Ltmta_z8
-.Ltmta_z1:
-    cbz x10, .Ltmta_ret
-    strb wzr, [x9], #1
-    sub x10, x10, #1
-    b .Ltmta_z1
+    str x20, [x0], #16
 .Ltmta_ret:
-    ldp x20, x21, [sp, #16]
-    ldp x30, x19, [sp], #80
+    ldr x21, [sp, #16]
+    ldp x30, x20, [sp], #64
     RETURN
 .Ltmta_oom:
     ldr x9, [sp, #40]

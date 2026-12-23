@@ -428,6 +428,32 @@ static void verify_extended_bins_and_slabs(void) {
 #endif
 }
 
+// A new block reads as zero whatever its pages held before: a first or returned slot, a slot
+// in a slab another round retired, and a kept or fresh mapping.
+static void verify_new_blocks_are_zero(void) {
+    static const struct { size_t n, align, count; } shapes[] = {
+        {1, 8, 200}, {32, 8, 200}, {96, 16, 200}, {224, 16, 200}, {225, 8, 100}, {512, 8, 100},
+        {1000, 16, 60}, {4096, 8, 20}, {48, 64, 6}, {5000, 8, 6}, {60000, 16, 6},
+        {300000, 8, 6}, {3000000, 16, 3},
+    };
+    Context *ctx = hirsel_core_context_new(64UL << 20);
+    hirsel_core_task_bind(ctx);
+    for (int round = 0; round < 3; ++round) {
+        for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
+            unsigned char *held[200];
+            size_t n = shapes[s].n;
+            for (size_t i = 0; i < shapes[s].count; ++i) {
+                held[i] = hirsel_core_alloc(ctx, NULL, n, shapes[s].align, n, false, 0).pointer;
+                assert(held[i]);
+                for (size_t k = 0; k < n; ++k) assert(!held[i][k]);
+                memset(held[i], 0xa5, n);
+            }
+            for (size_t i = 0; i < shapes[s].count; ++i) hirsel_core_free(held[i], n);
+        }
+    }
+    hirsel_core_context_free(ctx);
+}
+
 int main(int argc, char **argv) {
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
     if (argc == 2 && !memory) {
@@ -437,6 +463,7 @@ int main(int argc, char **argv) {
     }
     verify_alloc_observer(memory);
     verify_extended_bins_and_slabs();
+    verify_new_blocks_are_zero();
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;
         hirsel_core_counted_init(&count, atomic);

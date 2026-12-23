@@ -654,6 +654,7 @@
 
 .section .text.task_list_new
     # Allocates 32-byte list header [data=0, len=0, cap=0, charge=0] with 0 logical charge.
+    # The runtime clears every block it hands out, here and in the functions below.
     sub rsp, 56
     mov QWORD PTR [rsp], 0
     mov QWORD PTR [rsp+8], 0
@@ -667,11 +668,6 @@
     mov rax, [rsp+16]
     test rax, rax
     je .Ltln_oom
-    xor ecx, ecx
-    mov [rax], rcx
-    mov [rax+8], rcx
-    mov [rax+16], rcx
-    mov [rax+24], rcx
     add rsp, 56
     xor edx, edx
     ret
@@ -688,7 +684,6 @@
 .section .text.task_map_alloc
     # Native (physical, charge) -> ptr + 16; stores charge at [ptr].
     sub rsp, 72
-    mov [rsp+48], rdi
     mov [rsp+56], rsi
     mov rcx, rdi
     add rcx, 16
@@ -706,26 +701,7 @@
     je .Ltma_oom
     mov rcx, [rsp+56]
     mov [rax], rcx
-    xor edx, edx
-    mov [rax+8], rdx
     add rax, 16
-    mov rdi, rax
-    mov rcx, [rsp+48]
-.Ltma_z8:
-    cmp rcx, 8
-    jb .Ltma_z1
-    mov [rdi], rdx
-    add rdi, 8
-    sub rcx, 8
-    jmp .Ltma_z8
-.Ltma_z1:
-    test rcx, rcx
-    je .Ltma_ok
-    mov BYTE PTR [rdi], dl
-    add rdi, 1
-    sub rcx, 1
-    jmp .Ltma_z1
-.Ltma_ok:
     add rsp, 72
     xor edx, edx
     ret
@@ -942,18 +918,7 @@
     test rdi, rdi
     je .Ltsh_oom
     mov [rsp+72], rdi
-    # Zero whole padded buffer, copy input, write 0x80 and big-endian bit length.
-    mov rcx, [rsp+64]
-    mov r9, rdi
-    xor edx, edx
-.Ltsh_z8:
-    test rcx, rcx
-    je .Ltsh_cp
-    mov [r9], rdx
-    add r9, 8
-    sub rcx, 8
-    jmp .Ltsh_z8
-.Ltsh_cp:
+    # Copy input, write 0x80 and big-endian bit length.
     mov rsi, [rsp+48]
     mov r9, rdi
     mov rcx, [rsp+56]
@@ -1007,9 +972,6 @@
     mov rax, [rsp+16]
     test rax, rax
     je .Ltsh_oom
-    xor edx, edx
-    mov [rax], rdx
-    mov [rax+8], rdx
     add rax, 16
     lea rsi, [rsp+80]
     xor ecx, ecx
@@ -1171,7 +1133,6 @@
     # Native (physical=rdi, charge=rsi, overflow=rdx, out_cap=rcx) -> ptr+16 or 0.
     # Never raises or touches context.primary; writes (requested, available) to out_cap on refusal.
     sub rsp, 72
-    mov [rsp+48], rdi
     mov [rsp+56], rsi
     mov [rsp+64], rcx
     test rdx, rdx
@@ -1198,26 +1159,7 @@
     je .Ltmta_oom
     mov rcx, [rsp+56]
     mov [rax], rcx
-    xor edx, edx
-    mov [rax+8], rdx
     add rax, 16
-    mov rdi, rax
-    mov rcx, [rsp+48]
-.Ltmta_z8:
-    cmp rcx, 8
-    jb .Ltmta_z1
-    mov [rdi], rdx
-    add rdi, 8
-    sub rcx, 8
-    jmp .Ltmta_z8
-.Ltmta_z1:
-    test rcx, rcx
-    je .Ltmta_ok
-    mov BYTE PTR [rdi], dl
-    add rdi, 1
-    sub rcx, 1
-    jmp .Ltmta_z1
-.Ltmta_ok:
     add rsp, 72
     xor edx, edx
     ret
