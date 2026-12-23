@@ -1,0 +1,329 @@
+// What lowering read of each body, kept so a later program can tell which bodies would be
+// read the same way without reading them.
+
+const OWN_EMBEDS: u8 = 1
+
+const DISPATCHES: u8 = 2
+
+const RECURS: u8 = 4
+
+pub opaque type BodyRows: codec {
+    // Everything a body's lowering key reads other than the text of ordinary bodies.
+    bound: Digest,
+    texts: List[Digest],
+    flags: Bytes,
+    ends: List[u32],
+    calls: List[u32],
+}
+
+pub fn no_body_rows() -> BodyRows {
+    BodyRows(bound: [0; 8], texts: [], flags: [], ends: [], calls: [])
+}
+
+fn body_rows_bound(
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    header_counts: List[u64],
+    view_ptrs: List[bool],
+    inline_loans: List[List[(u64, u64)]],
+    verifier_units: List[bool],
+) -> Digest {
+    let written = list.len(c.texts)
+    if written == 0 || !map.is_empty(c.revision_errors) || list.is_empty(idx.fn_ids) {
+        return [0; 8]
+    }
+    let n = list.len(c.signatures)
+    let mut buf: Bytes = [0x79]
+    put_digest(mut buf, c.source_context)
+    put_u64(mut buf, list.len(m.functions))
+    put_u64(mut buf, n)
+    put_u64(mut buf, written)
+    put_bool(mut buf, option.is_some(c.entry))
+    if let Some(id) = c.entry {
+        put_u32(mut buf, id)
+    }
+    for i in written .. n {
+        put_digest(mut buf, idx.fn_ids[i])
+        put_signature(mut buf, c.signatures[i])
+    }
+    put_u64(mut buf, list.len(c.tys))
+    for row in c.tys {
+        put_str(mut buf, types.row_key(row))
+    }
+    put_u64(mut buf, c.static_count)
+    put_u64(mut buf, list.len(c.statics))
+    ir.extend(mut buf, c.statics)
+    put_u64(mut buf, list.len(c.const_words))
+    for words in c.const_words {
+        put_u64(mut buf, list.len(words))
+        for w in words {
+            put_u64(mut buf, w)
+        }
+    }
+    put_u64(mut buf, map.len(c.const_static))
+    for (id, cursor) in c.const_static {
+        put_u32(mut buf, id)
+        put_u64(mut buf, cursor)
+    }
+    put_u64(mut buf, list.len(c.called))
+    for (id, ty) in c.called {
+        put_u32(mut buf, id)
+        put_u32(mut buf, ty)
+    }
+    put_u64(mut buf, list.len(c.test_callbacks))
+    for flag in c.test_callbacks {
+        put_bool(mut buf, flag)
+    }
+    put_u64(mut buf, list.len(idx.held_takes))
+    for (outer, inner) in idx.held_takes {
+        put_u32(mut buf, outer)
+        put_u32(mut buf, inner)
+    }
+    for count in header_counts {
+        put_u64(mut buf, count)
+    }
+    for flag in view_ptrs {
+        put_bool(mut buf, flag)
+    }
+    put_u64(mut buf, list.len(inline_loans))
+    for loans in inline_loans {
+        put_u64(mut buf, list.len(loans))
+        for (stride, size) in loans {
+            put_u64(mut buf, stride)
+            put_u64(mut buf, size)
+        }
+    }
+    for flag in verifier_units {
+        put_bool(mut buf, flag)
+    }
+    digest_bytes(buf)
+}
+
+fn put_body_row(m: source.syntax.Module, c: Checked, i: u64, embeds: bool, mut rows: BodyRows) {
+    let nf = list.len(m.functions)
+    let mut flags = 0u8
+    let body = if i < nf {
+        if m.functions[i].generics.len > 0 || signature_only(m.functions[i]) {
+            None
+        } else {
+            Some(m.functions[i].body)
+        }
+    } else if i - nf < list.len(c.lifted) {
+        Some(c.lifted[i - nf].body)
+    } else {
+        None
+    }
+    if let Some(root) = body {
+        for id in body_expressions(m, root) {
+            let at: u64 = int.widen(id)
+            let kind = c.kind[at]
+            if kind == FUNCTION || kind == FUNCTION_VALUE {
+                ir.push(mut rows.calls, c.target[at])
+            } else if kind == CLOSURE {
+                ir.push(mut rows.calls, ir.narrow(nf + int.widen(c.target[at])))
+            } else if kind == CALL_VALUE {
+                flags = flags | DISPATCHES
+            }
+        }
+        if embeds && i < nf && inline_own(m, c, i) {
+            flags = flags | OWN_EMBEDS
+        }
+    }
+    ir.push(mut rows.flags, flags)
+    ir.push(mut rows.ends, ir.narrow(list.len(rows.calls)))
+}
+
+fn same_text(c: Checked, saved: BodyRows, i: u64) -> bool {
+    i >= list.len(c.texts) || c.texts[i] == saved.texts[i]
+}
+
+/// The calls each body names, read again only for the bodies whose text changed.
+pub fn body_rows(
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    header_counts: List[u64],
+    view_ptrs: List[bool],
+    inline_loans: List[List[(u64, u64)]],
+    verifier_units: List[bool],
+    saved: BodyRows,
+) -> BodyRows {
+    let bound = body_rows_bound(m, c, idx, header_counts, view_ptrs, inline_loans, verifier_units)
+    let n = list.len(c.signatures)
+    let known = bound != [0; 8]
+    let same = known && saved.bound == bound
+    let mut rows = BodyRows(
+        bound: bound,
+        texts: if known {
+            ir.dup(c.texts)
+        } else {
+            []
+        },
+        flags: list.with_capacity(n),
+        ends: list.with_capacity(n),
+        calls: list.with_capacity(list.len(saved.calls)),
+    )
+    let mut from = 0u64
+    for i in 0u64 .. n {
+        if !same {
+            put_body_row(m, c, i, known, mut rows)
+            continue
+        }
+        let to: u64 = int.widen(saved.ends[i])
+        if i < list.len(m.functions) && same_text(c, saved, i) {
+            for k in from .. to {
+                ir.push(mut rows.calls, saved.calls[k])
+            }
+            ir.push(mut rows.flags, saved.flags[i] & (OWN_EMBEDS | DISPATCHES))
+            ir.push(mut rows.ends, ir.narrow(list.len(rows.calls)))
+        } else {
+            put_body_row(m, c, i, true, mut rows)
+        }
+        from = to
+    }
+    take rows
+}
+
+/// The functions each body names, without the body itself, and whether it names itself.
+pub fn named_calls(rows: BodyRows, i: u64) -> (List[u64], bool) {
+    let mut out: List[u64] = ir.empty_list()
+    let mut own = false
+    let from: u64 = if i == 0 {
+        0
+    } else {
+        int.widen(rows.ends[i - 1])
+    }
+    for k in from .. int.widen(rows.ends[i]) {
+        let callee: u64 = int.widen(rows.calls[k])
+        if callee == i {
+            own = true
+        } else if callee < list.len(rows.ends) {
+            ir.push(mut out, callee)
+        }
+    }
+    (take out, own)
+}
+
+/// Mark the bodies whose lowering key, and whose release site, are the ones last saved. A
+/// changed body reaches its callers only while it can be embedded in them, and reaches a
+/// body that dispatches whenever a callable value can name it.
+pub fn settle_bodies(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    mut rows: BodyRows,
+    recursive: List[bool],
+    saved: BodyRows,
+) {
+    let n = list.len(rows.flags)
+    for i in 0u64 .. list.len(recursive) {
+        if recursive[i] {
+            rows.flags[i] = rows.flags[i] | RECURS
+        }
+    }
+    if rows.bound == [0; 8] || saved.bound != rows.bound {
+        return
+    }
+    let nf = list.len(m.functions)
+    let mut touched: List[bool] = ir.empty_list()
+    ir.fill(mut touched, list.len(m.units), false)
+    let mut changed: List[u64] = ir.empty_list()
+    for i in 0u64 .. nf {
+        if !same_text(c, saved, i) {
+            touched[int.widen(m.functions[i].unit)] = true
+        } else if rows.flags[i] == saved.flags[i] {
+            continue
+        }
+        ir.push(mut changed, i)
+    }
+    let mut moved: List[u64] = ir.empty_list()
+    for i in 0u64 .. nf {
+        if touched[int.widen(m.functions[i].unit)] {
+            ir.push(mut moved, i)
+        }
+    }
+    // For each function, where its callers start.
+    let mut starts: List[u32] = ir.empty_list()
+    ir.fill(mut starts, n + 1, 0u32)
+    let mut callers: List[u32] = ir.empty_list()
+    for f in rows.calls {
+        starts[int.widen(f)] += 1
+    }
+    let mut total = 0u32
+    for f in 0u64 .. n + 1 {
+        total += starts[f]
+        starts[f] = total
+    }
+    ir.fill(mut callers, list.len(rows.calls), 0u32)
+    let mut k = list.len(rows.calls)
+    for back in 0u64 .. n {
+        let i = n - 1 - back
+        let from: u64 = if i == 0 {
+            0
+        } else {
+            int.widen(rows.ends[i - 1])
+        }
+        while k > from {
+            k -= 1
+            let f: u64 = int.widen(rows.calls[k])
+            starts[f] -= 1
+            callers[int.widen(starts[f])] = ir.narrow(i)
+        }
+    }
+    idx.settled = spared(idx, rows, saved, starts, callers, take changed, nf)
+    idx.placed = spared(idx, rows, saved, starts, callers, take moved, nf)
+    for i in 0u64 .. nf {
+        if !idx.settled[i] {
+            idx.placed[i] = false
+        }
+    }
+}
+
+fn spared(
+    idx: LoweringIndex,
+    rows: BodyRows,
+    saved: BodyRows,
+    starts: List[u32],
+    callers: List[u32],
+    take pending: List[u64],
+    nf: u64,
+) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, nf, true)
+    for i in pending {
+        out[i] = false
+    }
+    let mut work = take pending
+    let mut dispatched = false
+    while let Some(i) = ir.pop(mut work) {
+        if !dispatched && idx.in_called[i] {
+            dispatched = true
+            for k in 0u64 .. nf {
+                if out[k] && rows.flags[k] & DISPATCHES != 0 {
+                    out[k] = false
+                    ir.push(mut work, k)
+                }
+            }
+        }
+        if (rows.flags[i] | saved.flags[i]) & OWN_EMBEDS == 0 {
+            continue
+        }
+        for k in starts[i] .. starts[i + 1] {
+            let user: u64 = int.widen(callers[int.widen(k)])
+            if user < nf && out[user] {
+                out[user] = false
+                ir.push(mut work, user)
+            }
+        }
+    }
+    take out
+}
+
+pub fn body_settled(idx: LoweringIndex, i: u64) -> bool {
+    i < list.len(idx.settled) && idx.settled[i]
+}
+
+pub fn body_placed(idx: LoweringIndex, i: u64) -> bool {
+    i < list.len(idx.placed) && idx.placed[i]
+}
