@@ -254,8 +254,20 @@ the compiler inside it. The plan accepts the kit when the image, the compiler th
 them again before it reports a pass. A rebase that leaves those files alone keeps the kit.
 Otherwise each input that differs is `uncovered`, and the plan prints the command that stages the kit
 again. The runner names the kit by path, so a kit staged again in the same place needs no new
-runner. A kit outside the checkout, or one without the list, cannot tell whether it holds the
-change, and the plan says so.
+runner.
+
+An installed kit gives the same evidence once the runner may read it. Build the runner with
+`HIRSEL_CI_KIT_DIR` set to the directory that holds `HIRSEL`, which grants that directory read-only:
+
+```bash
+kit=$(realpath ~/.cache/hirsel/self-host)
+HIRSEL="$kit/hirsel" HIRSEL_CI_KIT_DIR="$kit" tools/hirsel-ci/build.sh linux-x86_64
+```
+
+An installed kit covers a change only when it was built from the same files, so a change that is not
+in it yet still needs a staged kit. A kit the runner may not read, or one without the list, cannot
+tell whether it holds the change. The plan then reports the kit inputs as `uncovered` and says how to
+stage a kit.
 
 Members of the `compiler/` workspace run in place. Those that use a generated unit need the file
 `gen-units --write` produces, with the digest the kit's record gives.

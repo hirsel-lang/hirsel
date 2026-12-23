@@ -5,6 +5,7 @@
 #
 #   build.sh TARGET|all [KIT_DIR RT_BUILD [LIBSYSTEM_TBD]]   build target/hirsel-ci/TARGET/native-ci
 #       HIRSEL_CI_GIT_DIR=COMMON_GIT_DIR approves that directory, read-only, for a linked worktree
+#       HIRSEL_CI_KIT_DIR=KIT approves the installed kit that holds HIRSEL, read-only, as evidence for `dev`
 #   build.sh workspace DIR                                    stage the laws workspace at DIR
 #   build.sh inspect TARGET                                   check the linked image's linkage
 #   build.sh runner                                           expose `hirsel-ci` on a GitHub runner
@@ -134,17 +135,24 @@ build() {
     RT_BUILD=$PWD/$work/rt-build
     mv -f "$stage/rt-build" "$RT_BUILD"
     workspace "$stage/work"
-    local entry=clone grants='Dir(".")'
+    local git_dir=. kit_grant=. kit kit_at
     if [[ -n ${HIRSEL_CI_GIT_DIR:-} ]]; then
-        entry=linked
         HIRSEL_CI_GIT_DIR=$(realpath "$HIRSEL_CI_GIT_DIR")
-        grants+=", ReadOnlyDir(\"$HIRSEL_CI_GIT_DIR\")"
+        git_dir=$HIRSEL_CI_GIT_DIR
     fi
-    cat "$native/process.hirsel" "$native/$entry.hirsel" >"$stage/work/ci/process.hirsel"
-    local kit_dir
-    kit_dir=$(realpath --relative-to="$(pwd -P)" "$(dirname "$HIRSEL")")
-    if [[ $kit_dir == . || $kit_dir == ..* ]]; then kit_dir=; fi
-    sed -i "s|@KIT@|$kit_dir|; s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|; s|@CHECKOUT@|$(pwd -P)|" "$stage/work/ci/process.hirsel"
+    kit=$(realpath --relative-to="$(pwd -P)" "$(dirname "$HIRSEL")")
+    kit_at=$kit
+    if [[ $kit == . || $kit == ..* ]]; then
+        kit=
+        if [[ -n ${HIRSEL_CI_KIT_DIR:-} ]]; then
+            kit=$(realpath "$HIRSEL_CI_KIT_DIR")
+            [[ $kit == "$(dirname "$HIRSEL")" ]] || { echo "HIRSEL_CI_KIT_DIR is not the directory of $HIRSEL" >&2; exit 1; }
+            kit_at=. kit_grant=$kit
+        fi
+    fi
+    local grants="Dir(\".\"), ReadOnlyDir(\"$git_dir\"), ReadOnlyDir(\"$kit_grant\")"
+    sed "s|@KIT@|$kit|g; s|@KIT_AT@|$kit_at|; s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|g; s|@CHECKOUT@|$(pwd -P)|" \
+        "$native/process.hirsel" >"$stage/work/ci/process.hirsel"
     sed -i "s|Program(module: Some(\"main\"))|Program(module: Some(\"main\"), grants: Some([Stdin, Stdout, Stderr, $grants]))|" "$stage/work/ci/hirsel.hdata"
     mkdir "$stage/compiler"
     cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-compiler} "$stage/compiler/"
