@@ -105,14 +105,6 @@ uint8_t hirsel_core_compare_work(HirselCoreContext *, const uint8_t *a, uint64_t
     const uint8_t *b, uint64_t b_len, int8_t *out, uint64_t site);
 uint8_t hirsel_core_crc32_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
     uint64_t bytes, uint64_t site);
-uint8_t hirsel_core_crc32c_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
-    uint64_t bytes, uint64_t site);
-uint8_t hirsel_core_crc64nvme_work(HirselCoreContext *, uint64_t *state, const uint8_t *data,
-    uint64_t bytes, uint64_t site);
-uint8_t hirsel_core_sha1_blocks_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
-    uint64_t bytes, uint64_t site);
-uint8_t hirsel_core_sha1_compress_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
-    uint64_t blocks, uint64_t site);
 uint8_t hirsel_core_sha256_blocks_work(HirselCoreContext *, uint32_t *state, const uint8_t *data,
     uint64_t blocks, uint64_t site);
 uint8_t hirsel_core_sha512_blocks_work(HirselCoreContext *, uint64_t *state, const uint8_t *data,
@@ -150,10 +142,6 @@ void hirsel_core_map_strong_start(const HirselCoreContext *, void *);
 void hirsel_core_map_hash_add_word(void *, uint64_t);
 void hirsel_core_map_hash_add_bytes(void *, const uint8_t *, uint64_t);
 uint64_t hirsel_core_map_hash_finish(const void *);
-/* rt.sha1_blocks: RFC 3174 compression of the byte span and its padding. */
-void hirsel_core_sha1_blocks(uint32_t *state, const uint8_t *data, uint64_t len);
-/* rt.sha1_compress: RFC 3174 compression of complete blocks without padding. */
-void hirsel_core_sha1_compress(uint32_t *state, const uint8_t *data, uint64_t blocks);
 /* rt.zero_bytes: zero len bytes at at, inside the storage block that starts at
    block; pages the kernel never backed are already zero and stay untouched. */
 void hirsel_core_zero_bytes(uint8_t *block, uint8_t *at, uint64_t len);
@@ -172,9 +160,6 @@ uint32_t hirsel_core_crc32(uint32_t crc, const uint8_t *data, uint64_t len);
 uint32_t hirsel_core_crc32c(uint32_t crc, const uint8_t *data, uint64_t len);
 uint64_t hs_ct_barrier(uint64_t value);
 void hirsel_core_ct_erase(uint8_t *storage, uint64_t len);
-bool hirsel_core_try_aes_round(uint8_t *state, const uint8_t *key, bool last);
-bool hirsel_core_try_clmul(uint8_t *out, uint64_t x, uint64_t y);
-uint64_t hirsel_core_crc64nvme(uint64_t crc, const uint8_t *data, uint64_t len);
 
 /* The telemetry sink of the executing unit (TEL-1). Each returns nothing and
    never fails; without an attached reader each is one load and a return.
@@ -327,13 +312,6 @@ static inline uint8_t hirsel_core_cause_kind(const HirselCoreCause *cause) {
     uint64_t word = cause->message.capacity;
     return word < HIRSEL_CORE_CAUSE_KIND_START ? HIRSEL_CORE_CAUSE_FAIL
                                                : (uint8_t)(word - HIRSEL_CORE_CAUSE_KIND_START);
-}
-/* A cause of a kind other than Fail. */
-static inline HirselCoreCause hirsel_core_cause_new(uint8_t kind, uint64_t site) {
-    HirselCoreCause cause = {0};
-    cause.message.capacity = HIRSEL_CORE_CAUSE_KIND_START + kind;
-    cause.site = site;
-    return cause;
 }
 typedef struct HirselCoreCauseCell HirselCoreCauseCell;
 /* Transfers the inline String backing; capacity zero owns no storage. */
