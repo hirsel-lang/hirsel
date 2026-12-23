@@ -112,6 +112,8 @@ pub type CheckRow: key {
     attempts: u64,
     proofs_decoded: u64,
     proof_bytes: u64,
+    // Of what the check proved, or `None` when it kept no proofs.
+    proof_digest: Option[Inline[u32, 8]],
 }
 
 pub type Lap: key {
@@ -158,6 +160,11 @@ pub type CheckStats: key {
     // Work summed over the threads, and the wall time beyond the slowest of them.
     bodies: Option[(u64, u64)],
     ownership: Option[(u64, u64)],
+    // How many bodies the last round came to. Kept without an account too.
+    met: Option[u64],
+    // The size of the proofs made, and the digest of all the check has.
+    packed: Option[u64],
+    proof_digest: Option[Inline[u32, 8]],
 }
 
 /// A row of the report. The laps are read against the counter samples and not reported.
@@ -222,6 +229,15 @@ pub fn instant(mut s: Sections) -> u64 {
     now
 }
 
+/// The sections of a compile that began at `started`, which is now.
+pub fn sections_from(on: bool, started: u64) -> Sections {
+    let mut s = sections(on)
+    if on {
+        clocked(mut s, started, native.process_cpu_ns())
+    }
+    take s
+}
+
 /// The CPU time the process used between two of those instants, when both read it.
 pub fn cpu_between(s: Sections, from: u64, to: u64) -> Option[u64] {
     cpu_during(clock_map(s), [(from, to)])
@@ -262,12 +278,13 @@ pub fn enter(mut s: Sections) {
 /// of its own and leaves any open one open.
 pub fn retried(mut s: Sections, from: u64, count: u64) {
     if s.enabled {
+        let now = instant(mut s)
         ir.push(
             mut s.done,
             Section(
                 name: ONE_THREAD_RETRY,
                 from: from,
-                to: native.clock_ns(),
+                to: now,
                 byte_count: 0,
                 count: count,
             ),
@@ -312,6 +329,9 @@ pub fn no_check_stats() -> CheckStats {
         paths: ir.empty_list(),
         bodies: None,
         ownership: None,
+        met: None,
+        packed: None,
+        proof_digest: None,
     )
 }
 
@@ -545,7 +565,20 @@ pub fn rechecked_bodies(s: CheckStats) -> u64 {
     tally(s.known).1
 }
 
-fn check_row(name: String, reused: u64, rechecked: u64, words: List[u64]) -> CheckRow {
+/// How many bodies the joined checks took as an earlier check proved them: all they came to but
+/// the `rechecked` ones, or `None` when no check came to its end. One of the checks comes to every
+/// body of the others.
+pub fn reused_bodies(s: CheckStats, rechecked: u64) -> Option[u64] {
+    Some(int.saturating_sub(s.met?, rechecked))
+}
+
+fn check_row(
+    name: String,
+    reused: u64,
+    rechecked: u64,
+    words: List[u64],
+    proofs: Option[Inline[u32, 8]],
+) -> CheckRow {
     CheckRow(
         name: ir.dup(name),
         reused: reused,
@@ -553,6 +586,7 @@ fn check_row(name: String, reused: u64, rechecked: u64, words: List[u64]) -> Che
         attempts: words[3 * BODY_CHECK + 1],
         proofs_decoded: words[3 * BODY_DECODE + 1],
         proof_bytes: words[3 * BODY_DECODE + 2],
+        proof_digest: proofs,
     )
 }
 
@@ -602,11 +636,14 @@ pub fn join(mut s: CheckStats, take other: CheckStats, name: String) {
         s = check_stats(true)
     }
     join_bodies(mut s, other)
+    if let Some(n) = other.met {
+        s.met = Some(order.max(n, option.unwrap_or(s.met, 0u64)))
+    }
     if !other.enabled {
         return
     }
     let (reused, rechecked) = tally(other.known)
-    ir.push(mut s.checks, check_row(name, reused, rechecked, other.words))
+    ir.push(mut s.checks, check_row(name, reused, rechecked, other.words, other.proof_digest))
     ir.extend(mut s.laps, other.laps)
     for x in other.sections.done {
         ir.push(mut s.sections.done, ir.dup(x))
@@ -618,6 +655,7 @@ pub fn join(mut s: CheckStats, take other: CheckStats, name: String) {
     for i in 0u64 .. WORDS {
         s.words[i] += other.words[i]
     }
+    s.packed = plus(s.packed, other.packed)
     if let Some((work, queue)) = other.bodies {
         add_section(mut s.bodies, work, queue)
     }
@@ -941,6 +979,9 @@ fn check_rows(
         let whole = elapsed == total
         if whole {
             r.count = Some(s.counts[stage])
+            if stage == PROOF_WRITE {
+                r.byte_count = s.packed
+            }
             let section = if stage == BODIES {
                 s.bodies
             } else if stage == OWNERSHIP {
@@ -1045,11 +1086,38 @@ pub fn invalidation_of(s: CheckStats) -> Invalidation {
     }
     let (reused, rechecked) = tally(s.known)
     Invalidation(
-        total: check_row("", reused, rechecked, s.words),
+        total: check_row("", reused, rechecked, s.words, None),
         reasons: take reasons,
         paths: ir.dup(s.paths),
         checks: ir.dup(s.checks),
     )
+}
+
+// The bytes of a stage that reads them from storage. Each byte is in the one row that read it.
+fn bytes_read(r: StageRow) -> Option[u64] {
+    for name in [
+        "source_read_parse",
+        "parse_read",
+        "image_read",
+        "history_read",
+        "body_hash_read",
+        "checkpoint_read",
+        "code_read",
+    ] {
+        if r.name == name {
+            return r.byte_count
+        }
+    }
+    None
+}
+
+// The same for a stage that writes them to storage.
+fn bytes_written(r: StageRow) -> Option[u64] {
+    if r.name == "parse_write" || r.name == "object_write" || r.name == "history_write" {
+        r.byte_count
+    } else {
+        None
+    }
 }
 
 fn number(v: Option[u64]) -> String {
@@ -1057,6 +1125,18 @@ fn number(v: Option[u64]) -> String {
         Some(n) => "\(n)",
         None => "null",
     }
+}
+
+fn hex(digest: Inline[u32, 8]) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    for word in digest {
+        for k in 0u32 .. 8 {
+            let d: u64 = int.widen(word >> (28 - 4 * k) & 15)
+            string.push(mut out, string.slice(digits, d, d + 1))
+        }
+    }
+    take out
 }
 
 fn signed(x: u64) -> String {
@@ -1123,7 +1203,10 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         string.push(mut out, ",\"cpu_ns\":\(number(r.cpu_ns))")
         string.push(mut out, ",\"instructions_u\":\(number(r.instructions))")
         string.push(mut out, ",\"heap_bytes\":\(heap)")
-        string.push(mut out, ",\"bytes\":\(number(r.byte_count)),\"count\":\(number(r.count))}")
+        string.push(mut out, ",\"bytes\":\(number(r.byte_count))")
+        string.push(mut out, ",\"bytes_read\":\(number(bytes_read(r)))")
+        string.push(mut out, ",\"bytes_written\":\(number(bytes_written(r)))")
+        string.push(mut out, ",\"count\":\(number(r.count))}")
     }
     if !list.is_empty(rows) {
         string.push(mut out, "]")
@@ -1171,7 +1254,14 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
                 string.push(mut out, ",")
             }
             let c = view v.checks[i]
-            string.push(mut out, "{\"name\":\(quoted(c.name)),\(counts_json(c))}")
+            let digest = match c.proof_digest {
+                Some(d) => quoted(hex(d)),
+                None => "null",
+            }
+            string.push(
+                mut out,
+                "{\"name\":\(quoted(c.name)),\(counts_json(c)),\"proof_digest\":\(digest)}",
+            )
         }
         string.push(mut out, "]}")
     }
@@ -1210,6 +1300,12 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         if let Some(n) = r.byte_count {
             string.push(mut out, " bytes=\(n)")
         }
+        if let Some(n) = bytes_read(r) {
+            string.push(mut out, " bytes_read=\(n)")
+        }
+        if let Some(n) = bytes_written(r) {
+            string.push(mut out, " bytes_written=\(n)")
+        }
         if let Some(n) = r.count {
             string.push(mut out, " count=\(n)")
         }
@@ -1237,7 +1333,11 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
             string.push(mut out, "\n")
         }
         for c in v.checks {
-            string.push(mut out, "check \(c.name) \(counts_text(c))\n")
+            string.push(mut out, "check \(c.name) \(counts_text(c))")
+            if let Some(d) = c.proof_digest {
+                string.push(mut out, " proof_digest=\(hex(d))")
+            }
+            string.push(mut out, "\n")
         }
     }
     take out

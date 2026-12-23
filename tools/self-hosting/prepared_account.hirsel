@@ -21,6 +21,8 @@ pub type Observed {
     programs: List[Account],
     // Whether the last of them is still at work.
     open: bool,
+    // What the command chose to test, as `plan_digest` hashes it.
+    plan: Bytes,
 }
 
 pub type Progress {
@@ -44,6 +46,7 @@ pub fn unobserved() -> Observed {
         all: account(0, compile_stats.no_check_stats()),
         programs: [],
         open: false,
+        plan: [],
     )
 }
 
@@ -125,14 +128,14 @@ fn observe_dispatch(mut o: Observed, from: u64, ended: u64) {
     }
 }
 
-/// Starts the account of a test run when it is reported or written to a file, and the
-/// launcher's record when `report` or `trace` needs it.
+/// Starts the account of a test run and the launcher's record of it, when it is reported or
+/// written to a file.
 pub fn observe_tests(
     report: compiler_flags_core.Report,
     trace: bool,
     metrics: bool,
 ) -> Observed waits {
-    if report.profile || trace {
+    if report.profile || report.phases || trace || metrics {
         let _ = generation_platform.start_trace(trace)
     }
     let mut out = unobserved()
@@ -370,6 +373,65 @@ fn account_rows(
     (take rows, elapsed, cpu)
 }
 
+fn put_plan(mut plan: Bytes, text: String) {
+    list.put_word_le(mut plan, string.byte_len(text))
+    list.append(mut plan, string.as_bytes(text))
+}
+
+/// Adds what the command chose to test to its account: the settings and fixtures by name, and the
+/// tests of each launch in order. A saved pass, the cache and the number of jobs are no part of it.
+pub fn observe_requests(mut o: Observed, settings: List[String], requests: List[Request]) {
+    if !o.on {
+        return
+    }
+    for text in settings {
+        // These choose how the run reuses earlier work, and nothing about what it tests.
+        if !list.contains(["--no-cache", "--rerun"], text) {
+            put_plan(mut o.plan, text)
+        }
+    }
+    for request in requests {
+        let Tests(names, fixtures, options) = view request.invocation else {
+            continue
+        }
+        put_plan(mut o.plan, "launch")
+        put_plan(mut o.plan, request.member)
+        put_plan(mut o.plan, compiler_flags_core.native_identity(request.native))
+        let runs = match options.runs {
+            Once => "once",
+            Seeded(first: first, count: count) => "seeds \(first) \(count)",
+        }
+        put_plan(mut o.plan, "\(runs) \(request.include_cases) \(options.inputs.fail_fast)")
+        if let Some(n) = request.native.workers {
+            put_plan(mut o.plan, "workers \(n)")
+        }
+        for name in names {
+            put_plan(mut o.plan, name)
+        }
+        put_plan(mut o.plan, "fixtures")
+        for name in fixtures {
+            put_plan(mut o.plan, name)
+        }
+    }
+}
+
+/// Adds every test, case and seed the command reported on, in the order of the report and without
+/// what came of it.
+pub fn observe_results(mut o: Observed, results: List[evaluator.test_report.TestResult]) {
+    if !o.on {
+        return
+    }
+    put_plan(mut o.plan, "results")
+    for result in results {
+        put_plan(mut o.plan, result.name)
+        let seed = match result.seed {
+            Some(n) => "\(n)",
+            None => "",
+        }
+        put_plan(mut o.plan, "\(seed) \(result.suite) \(option.is_some(view result.refusal))")
+    }
+}
+
 // The JSON members of one account, each led by a comma, and its text.
 fn account_report(o: Account, rows: List[compile_stats.StageRow]) -> (String, String) {
     let why = Some(compile_stats.invalidation_of(o.check))
@@ -433,24 +495,27 @@ pub fn finish_observed(
         list.push(mut programs, (clone(one), take rows, took, used))
     }
     let mut profile: List[build_trace.Phase] = []
-    if report.profile || trace != None {
-        let Some((take data, dropped)) = generation_platform.read_trace() else {
-            return Error("this launcher cannot record a compile")
-        }
-        let Some(take log) = build_trace.read(data, dropped) else {
+    let mut record: Option[build_trace.Log] = None
+    if let Some((take data, dropped)) = generation_platform.read_trace() {
+        record = build_trace.read(data, dropped)
+        if option.is_none(view record) && (report.profile || trace != None) {
             return Error("the launcher's compile record is unreadable")
         }
+    } else if report.profile || trace != None {
+        return Error("this launcher cannot record a compile")
+    }
+    if let Some(log) = view record {
         let phases = build_trace.profile(log, all.started, all.phases)
         if let Some(path) = view trace {
             let relative = self_host.workspace_relative(launcher.workspace, clone(path))?
             let text = build_trace.document(log, all.started, phases)
             self_host.atomic_write_rel(launcher.workspace, relative, string.as_bytes(text))?
         }
+        measure_rows(log, mut stages)
+        for i in 0u64 .. list.len(programs) {
+            measure_rows(log, mut programs[i].1)
+        }
         if report.profile {
-            measure_rows(log, mut stages)
-            for i in 0u64 .. list.len(programs) {
-                measure_rows(log, mut programs[i].1)
-            }
             profile = build_trace.by_name(phases)
         }
     }
@@ -463,8 +528,10 @@ pub fn finish_observed(
     for (name, ns) in build_report.by_name(all.phases) {
         string.push(mut text, "phase \(name) \(ns) ns\n")
     }
+    let plan = std.sha256.hex(progress.observed.plan)
     string.push(mut json, "\(members_json),\"total\":{\(total_json(elapsed, cpu))}")
-    string.push(mut text, "\(members_text)total \(total_text(elapsed, cpu))")
+    string.push(mut json, ",\"plan_digest\":\"\(plan)\"")
+    string.push(mut text, "\(members_text)total \(total_text(elapsed, cpu))plan_digest=\(plan)\n")
     string.push(mut json, ",\"programs\":[")
     for i in 0u64 .. list.len(programs) {
         let (one, rows, took, used) = view programs[i]
