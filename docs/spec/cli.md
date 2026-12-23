@@ -1454,8 +1454,9 @@ that line number is compiled again.
 each phase as `profile NAME instructions_u=N heap_bytes=N` lines and `result.profile`, an
 array of `{"name", "instructions_u", "heap_bytes"}`. `instructions_u` counts the user-space
 instructions of all the compiler's threads. It is null in JSON and left out of the line where
-the host does not allow the count. `heap_bytes` is the change in the bytes the compiler's
-main thread holds, so it can be negative, and leaves out what its workers hold.
+the host does not allow the count or did not take it for the whole phase. `heap_bytes` is the
+change in the bytes the compiler's main thread holds, so it can be negative, and leaves out
+what its workers hold.
 
 `hirsel build --generate-trace FILE` writes the compile as Trace Event JSON, which Perfetto
 and `chrome://tracing` open. Times are microseconds from the start of the trace. `pid` is the

@@ -4122,7 +4122,7 @@
     finish
 
 .section .text.parallel_init,"ax"
-    cmp rdi, 2
+    cmp rdi, 1
     jb .Linit_zero
     cmp rdi, 32
     ja .Linit_zero
