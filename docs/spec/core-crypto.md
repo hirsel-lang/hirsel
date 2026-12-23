@@ -326,12 +326,11 @@ until a started helper is finished and only appends a tag on a live completion.
 pure computation: it passes no replay point and replay computes it again. The tag is the same
 on every CPU (SEM-8). Argon2id's first half pass addresses memory independently of the
 password, and the rest addresses it by the data, as RFC 9106 §3.4 designs; no further
-constant-time property is required or claimed. Wasm32 computes the tag in Hirsel over an
-erased private buffer, into a window of `out` it reserves once every refusal has been
-decided. The native pooled and opaque-secret paths and the hosted evaluator use
-RustCrypto `argon2` 0.6.0 with `Algorithm::Argon2id`, `Version::V0x13` and
-`Argon2::new_with_secret` for a nonempty `key`, computing with
-`hash_password_into_with_memory` over the admitted blocks.
+constant-time property is required or claimed. The freestanding Wasm32 compute runtime has
+no Argon2id operation, so a Wasm32 build refuses code that reaches `argon2.id`. The native
+pooled and opaque-secret paths and the hosted evaluator use RustCrypto `argon2` 0.6.0 with
+`Algorithm::Argon2id`, `Version::V0x13` and `Argon2::new_with_secret` for a nonempty `key`,
+computing with `hash_password_into_with_memory` over the admitted blocks.
 
 **Std.** `std.argon2` is library code over the kernel. Its `PhcError` has two cases,
 `Malformed` and `Argon2(Argon2Error)`.
