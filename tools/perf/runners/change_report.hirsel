@@ -1,0 +1,693 @@
+// What a change did, one row for each thing measured of each program. A row has a verdict only
+// when both compilers gave it a value; otherwise it says what is missing.
+
+pub type Unit: key = Bytes | Count | Nanos
+
+/// What one compiler's side of a row holds. A measured zero is `Measured(0)`.
+pub type Value: key = Measured(u64) | Missing(String) | Refused(String)
+
+/// Noisy is neither a pass nor a loss. Unknown has a value missing on either side.
+pub type Verdict: key = Better | Worse | Same | Noisy | Unknown
+
+/// `why` names the stage and the largest contributor when Worse, and otherwise says why there
+/// is no verdict.
+pub type Row: key {
+    case: String,
+    what: String,
+    unit: Unit,
+    before: Value,
+    after: Value,
+    verdict: Verdict,
+    why: String
+}
+
+/// A change below this share of the parent's value is none, for figures that repeat exactly.
+const EXACT_PPM: u64 = 5000
+
+/// The same for counted instructions and a process's peak memory, which no run repeats exactly.
+const COUNTED_PPM: u64 = 10000
+
+/// The same for times.
+const TIMED: f64 = 0.01
+
+fn share(n: u64, ppm: u64) -> u64 {
+    n / 1000000u64 * ppm + n % 1000000u64 * ppm / 1000000u64
+}
+
+/// Whether `after` lies further than `ppm` above `before`.
+fn above(before: u64, after: u64, ppm: u64) -> bool {
+    after > before && after - before > share(before, ppm)
+}
+
+/// Compares two exact figures of which less is better.
+pub fn exact(before: u64, after: u64) -> Verdict {
+    if above(before, after, EXACT_PPM) {
+        Worse
+    } else if above(after, before, EXACT_PPM) {
+        Better
+    } else {
+        Same
+    }
+}
+
+fn middle(xs: List[u64]) -> u64 {
+    let mut s = clone(xs)
+    list.sort_ordered(mut s)
+    s[(list.len(s) - 1u64) / 2u64]
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    order.max(a, b) - order.min(a, b)
+}
+
+/// Compares figures the parent itself does not repeat. What the parent's own runs lie apart
+/// bounds the least change that counts, and up to twice that a change is noise.
+pub fn repeated(parent: List[u64], change: List[u64]) -> (u64, u64, Verdict) {
+    let (before, after) = (middle(parent), middle(change))
+    let mut low = before
+    let mut high = before
+    for x in parent {
+        low = order.min(low, x)
+        high = order.max(high, x)
+    }
+    let apart = order.max(high - low, share(before, COUNTED_PPM))
+    let moved = distance(before, after)
+    let verdict = if moved <= apart {
+        Same
+    } else if moved <= 2u64 * apart {
+        Noisy
+    } else if after > before {
+        Worse
+    } else {
+        Better
+    }
+    (before, after, verdict)
+}
+
+/// The memory a program reported of itself over one run.
+pub type Memory: key {
+    /// The most bytes in use at once.
+    peak: u64,
+    /// What every interval between two points left in use, added up.
+    retained: u64,
+    /// The largest interval's part of `retained`, with the point that ends it.
+    most: (String, u64),
+    /// Every cache's bytes at the last point that names it.
+    caches: List[(String, u64)]
+}
+
+fn memory_field(j: std.json.Json, k: String) -> Result[u64, String] {
+    if let Ok(Some(n)) = std.json.opt_u64_field(j, k) {
+        return Ok(n)
+    }
+    if let Some(reasons) = std.json.field(j, "unavailable") {
+        if let Ok(Some(why)) = std.json.opt_text_field(reasons, k) {
+            return Error("\(k) was not measured: \(why)")
+        }
+    }
+    Error("\(k) was not measured")
+}
+
+/// Reads the memory points of one run, oldest first.
+pub fn memory_of(raw: String) -> Result[Memory, String] {
+    let mut out = Memory(peak: 0, retained: 0, most: (string.new(), 0u64), caches: list.new())
+    let mut at = 0u64
+    let mut points = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if string.is_empty(line) {
+            continue
+        }
+        region g {
+            let Ok(j) = std.json.parse(g, line) else {
+                return Error(string.from("a memory point is not JSON"))
+            }
+            let point = match std.json.opt_text_field(j, "point") {
+                Ok(Some(s)) => string.from(s),
+                _ => return Error(string.from("a memory point has no name")),
+            }
+            let retained = memory_field(j, "retained_bytes")?
+            out.peak = order.max(out.peak, memory_field(j, "peak_live_bytes")?)
+            out.retained += retained
+            if retained > out.most.1 {
+                out.most = (point, retained)
+            }
+            if let Some(caches) = std.json.field(j, "caches") {
+                for i in 0u64 .. option.unwrap_or(std.json.array_len(caches), 0u64) {
+                    let Some(c) = std.json.array_get(caches, i) else {
+                        break
+                    }
+                    if let (
+                        Ok(Some(name)),
+                        Ok(Some(held)),
+                    ) = (std.json.opt_text_field(c, "name"), std.json.opt_u64_field(c, "bytes")) {
+                        put_last(mut out.caches, name, held)
+                    }
+                }
+            }
+        }
+        points += 1u64
+    }
+    if points == 0u64 {
+        return Error(string.from("the program wrote no memory report"))
+    }
+    Ok(out)
+}
+
+fn put_last(mut xs: List[(String, u64)], name: String, n: u64) {
+    for i in 0u64 .. list.len(xs) {
+        if xs[i].0 == name {
+            xs[i].1 = n
+            return
+        }
+    }
+    list.push(mut xs, (string.from(name), n))
+}
+
+/// The name whose value rose the most, with both values.
+fn riser(before: List[(String, u64)], after: List[(String, u64)]) -> Option[(String, u64, u64)] {
+    let mut out: Option[(String, u64, u64)] = None
+    let mut most = 0u64
+    for (name, n) in after {
+        let mut old = 0u64
+        for (was, m) in before {
+            if was == name {
+                old = m
+            }
+        }
+        if n > old && n - old > most {
+            most = n - old
+            out = Some((clone(name), old, n))
+        }
+    }
+    out
+}
+
+fn runs_of(w: bracket.Window, ci: u64, arm: u64, timed: bool) -> List[bracket.Run] {
+    let mut out: List[bracket.Run] = list.new()
+    for b in w.blocks {
+        if b.case == ci && (b.round > 0u64) == timed {
+            for r in b.runs {
+                if r.arm == arm {
+                    list.push(mut out, clone(r))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Each compiler phase's middle time over an arm's timed runs.
+fn phases_of(runs: List[bracket.Run]) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    let Some(first) = list.first(runs) else {
+        return out
+    }
+    for (name, _) in first.phases {
+        let mut xs: List[u64] = list.new()
+        for r in runs {
+            for (n, ns) in r.phases {
+                if n == name {
+                    list.push(mut xs, ns)
+                }
+            }
+        }
+        list.push(mut out, (clone(name), middle(xs)))
+    }
+    out
+}
+
+fn stage(parent: List[bracket.Run], change: List[bracket.Run]) -> String {
+    match riser(phases_of(parent), phases_of(change)) {
+        Some((name, a, b)) => "most in \(name), \(amount(Nanos, a)) -> \(amount(Nanos, b))",
+        None => string.from("no compiler phase took longer"),
+    }
+}
+
+/// The counter that moved furthest the wrong way, or the first one when none did.
+fn work_row(name: String, work: List[(String, u64, u64)]) -> Row {
+    let mut out = Row(
+        case: clone(name),
+        what: string.from("compiler work"),
+        unit: Count,
+        before: Missing(string.from("the compiler did not count its work")),
+        after: Missing(string.from("the compiler did not count its work")),
+        verdict: Unknown,
+        why: string.new(),
+    )
+    let mut most = 0u64
+    for (what, a, b) in work {
+        let (from, to) = if what == "reused" {
+            (b, a)
+        } else {
+            (a, b)
+        }
+        let v = exact(from, to)
+        let moved = distance(a, b)
+        let further = match (v, out.verdict) {
+            (Worse, Worse) => moved > most,
+            (Worse, _) => true,
+            (Better, Worse) => false,
+            (Better, Better) => moved > most,
+            (Better, _) => true,
+            (_, Unknown) => true,
+            _ => false,
+        }
+        if further {
+            most = moved
+            out.before = Measured(a)
+            out.after = Measured(b)
+            out.verdict = v
+            out.why = "\(what) \(a) -> \(b)"
+        }
+    }
+    out
+}
+
+fn row(name: String, what: String, unit: Unit, a: Value, b: Value, v: Verdict, why: String) -> Row {
+    Row(
+        case: clone(name),
+        what: string.from(what),
+        unit: unit,
+        before: clone(a),
+        after: clone(b),
+        verdict: v,
+        why: clone(why),
+    )
+}
+
+fn value_of(m: Result[Memory, String], read: fn(Memory) -> u64) -> Value {
+    match m {
+        Ok(x) => Measured(read(x)),
+        Error(why) => Missing(clone(why)),
+    }
+}
+
+fn peak_of(m: Memory) -> u64 {
+    m.peak
+}
+
+fn retained_of(m: Memory) -> u64 {
+    m.retained
+}
+
+fn grown(a: Memory, b: Memory) -> String {
+    let (point, kept) = b.most
+    let mut out = "most kept at \(point), \(amount(Bytes, kept))"
+    if let Some((name, old, new)) = riser(a.caches, b.caches) {
+        string.push(mut out, "; cache \(name) \(amount(Bytes, old)) -> \(amount(Bytes, new))")
+    }
+    out
+}
+
+fn memory_rows(name: String, w: bracket.Window, ci: u64, variant: u64) -> List[Row] {
+    let mut sides: List[Result[Memory, String]] = list.new()
+    for arm in [0u64, variant] {
+        let runs = runs_of(w, ci, arm, false)
+        list.push(
+            mut sides,
+            match list.first(runs) {
+                Some(r) => memory_of(r.memory),
+                None => Error(string.from("the memory run is missing")),
+            },
+        )
+    }
+    let mut out: List[Row] = list.new()
+    let readers: List[
+        (String, fn(Memory) -> u64),
+    ] = [("memory in use at most", peak_of), ("memory kept", retained_of)]
+    for (what, read) in readers {
+        let (a, b) = (value_of(sides[0], read), value_of(sides[1], read))
+        let verdict = match (view a, view b) {
+            (Measured(x), Measured(y)) => exact(x, y),
+            _ => Unknown,
+        }
+        let why = match (sides[0], sides[1]) {
+            (Ok(x), Ok(y)) if verdict == Worse => grown(x, y),
+            _ => string.new(),
+        }
+        list.push(mut out, row(name, what, Bytes, a, b, verdict, why))
+    }
+    out
+}
+
+/// Everything about a case that needs no quiet host.
+fn untimed_rows(
+    c: bracket.Case,
+    w: bracket.Window,
+    ci: u64,
+    variant: u64,
+    e: bracket.Effect,
+) -> List[Row] {
+    let mut out: List[Row] = list.new()
+    let (parent, change) = (runs_of(w, ci, 0u64, true), runs_of(w, ci, variant, true))
+    if c.report {
+        list.push(mut out, work_row(c.name, e.work))
+    }
+    if let Some(((_, a), (_, b))) = e.product {
+        let verdict = exact(a, b)
+        let mut why = string.new()
+        if verdict == Worse {
+            std.string.join(mut why, e.grew, "; ")
+        }
+        list.push(
+            mut out,
+            row(c.name, "program size", Bytes, Measured(a), Measured(b), verdict, why),
+        )
+    }
+    if c.memory {
+        for r in memory_rows(c.name, w, ci, variant) {
+            list.push(mut out, clone(r))
+        }
+    }
+    if list.is_empty(parent) || list.is_empty(change) {
+        return out
+    }
+    let readers: List[
+        (String, Unit, fn(bracket.Run) -> u64),
+    ] = [("instructions", Count, instructions_of), ("process memory at most", Bytes, process_of)]
+    for (what, unit, read) in readers {
+        let (a, b, verdict) = repeated(each(parent, read), each(change, read))
+        let why = match verdict {
+            Worse if c.report => stage(parent, change),
+            Noisy => string.from("within twice what the parent's own runs lie apart"),
+            _ => string.new(),
+        }
+        list.push(mut out, row(c.name, what, unit, Measured(a), Measured(b), verdict, why))
+    }
+    out
+}
+
+fn each(runs: List[bracket.Run], read: fn(bracket.Run) -> u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for r in runs {
+        list.push(mut out, read(r))
+    }
+    out
+}
+
+fn instructions_of(r: bracket.Run) -> u64 {
+    r.instructions
+}
+
+fn process_of(r: bracket.Run) -> u64 {
+    r.peak_bytes
+}
+
+fn wall_of(r: bracket.Run) -> u64 {
+    r.wall_ns
+}
+
+fn cycles_of(r: bracket.Run) -> u64 {
+    r.cycles
+}
+
+fn timed_row(c: bracket.Case, w: bracket.Window, ci: u64, variant: u64, e: bracket.Effect) -> Row {
+    let (parent, change) = (runs_of(w, ci, 0u64, true), runs_of(w, ci, variant, true))
+    let (what, unit, read): (String, Unit, fn(bracket.Run) -> u64) = match c.metric {
+        Wall => ("time", Nanos, wall_of),
+        Cycles => ("cycles", Count, cycles_of),
+    }
+    let r = view e.reading
+    let near = r.low > -TIMED && r.high < TIMED && r.rounds > 0u64
+    let verdict: Verdict = match r.verdict {
+        Inconclusive(FewRounds(_)) => Noisy,
+        Same => Same,
+        _ if near => Same,
+        Faster => Better,
+        Slower => Worse,
+        Inconclusive(_) => Noisy,
+    }
+    let bounds = "\(bracket.percent(r.low)) to \(bracket.percent(r.high)) over \(r.rounds) rounds"
+    let why = match verdict {
+        Worse if c.report => "\(bounds); \(stage(parent, change))",
+        Noisy => "\(bounds); the parent differed from itself by up to \(bracket.percent(r.control))",
+        _ => bounds,
+    }
+    let side = fn(runs: List[bracket.Run]) -> Value {
+        if list.is_empty(runs) {
+            Missing(string.from("no timed run"))
+        } else {
+            Measured(middle(each(runs, read)))
+        }
+    }
+    row(c.name, what, unit, side(parent), side(change), verdict, why)
+}
+
+fn value_of_refusal(r: bracket.Refusal) -> Value {
+    match r {
+        Missing(why) => Missing(clone(why)),
+        Refused(why) | TimedOut(why) | Broken(why) => Refused(clone(why)),
+    }
+}
+
+fn absent(c: bracket.Case, r: bracket.Refusal) -> Row {
+    let v = value_of_refusal(r)
+    row(c.name, "every figure", Count, v, v, Unknown, string.new())
+}
+
+/// One variant's rows from one window, in plan order: its times when `timed`, and otherwise
+/// everything else.
+pub fn rows(
+    p: bracket.Plan,
+    w: bracket.Window,
+    results: List[Result[bracket.Scored, bracket.Refusal]],
+    variant: u64,
+    timed: bool,
+) -> List[Row] {
+    let mut out: List[Row] = list.new()
+    for ci in 0u64 .. list.len(p.cases) {
+        let c = view p.cases[ci]
+        match results[ci] {
+            Error(r) => list.push(mut out, absent(c, r)),
+            Ok(s) => {
+                let e = view s.effects[variant - 1u64]
+                if timed {
+                    list.push(mut out, timed_row(c, w, ci, variant, e))
+                } else {
+                    for r in untimed_rows(c, w, ci, variant, e) {
+                        list.push(mut out, clone(r))
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// What a comparison shows as a whole. Only `Clean` qualifies a commit.
+pub type Standing: key = Regressed | Open | Clean
+
+pub fn standing(rows: List[Row]) -> Standing {
+    let mut out: Standing = if list.is_empty(rows) {
+        Open
+    } else {
+        Clean
+    }
+    for r in rows {
+        match r.verdict {
+            Worse => return Regressed,
+            Noisy | Unknown => {
+                out = Open
+            },
+            Better | Same => (),
+        }
+    }
+    out
+}
+
+fn fixed(x: f64, unit: String) -> String {
+    let mut s = string.new()
+    std.float.push_fixed64(mut s, x, 2u64)
+    "\(s) \(unit)"
+}
+
+/// A figure at a readable scale.
+pub fn amount(unit: Unit, n: u64) -> String {
+    let x: f64 = float.from_int(n)
+    match unit {
+        Bytes => if n >= 1048576u64 {
+            fixed(x / 1048576.0, "MiB")
+        } else if n >= 1024u64 {
+            fixed(x / 1024.0, "KiB")
+        } else {
+            "\(n) B"
+        },
+        Nanos => if n >= 1000000000u64 {
+            fixed(x / 1e9, "s")
+        } else {
+            fixed(x / 1e6, "ms")
+        },
+        Count => if n >= 1000000u64 {
+            fixed(x / 1e6, "M")
+        } else {
+            "\(n)"
+        },
+    }
+}
+
+fn shown(unit: Unit, v: Value) -> String {
+    match v {
+        Measured(n) => amount(unit, n),
+        Missing(why) => "missing (\(why))",
+        Refused(why) => "refused (\(why))",
+    }
+}
+
+fn moved(r: Row) -> String {
+    match (r.before, r.after) {
+        (Measured(a), Measured(b)) if a > 0u64 && b > 0u64 => {
+            let (x, y): (f64, f64) = (float.from_int(a), float.from_int(b))
+            bracket.percent(float.ln(y / x))
+        },
+        _ => string.from("-"),
+    }
+}
+
+pub fn word_of(v: Verdict) -> String {
+    string.from(
+        match v {
+            Better => "better",
+            Worse => "WORSE",
+            Same => "same",
+            Noisy => "noisy",
+            Unknown => "no verdict",
+        },
+    )
+}
+
+/// The rows as text, one line each. Equal missing values are said once.
+pub fn text(rows: List[Row]) -> String {
+    let mut out = string.new()
+    let mut last = string.new()
+    for r in rows {
+        if r.case != last {
+            string.push(mut out, "\n\(r.case)\n")
+            last = clone(r.case)
+        }
+        let values = if r.before == r.after {
+            shown(r.unit, r.before)
+        } else {
+            "\(shown(r.unit, r.before)) -> \(shown(r.unit, r.after)), \(moved(r))"
+        }
+        string.push(mut out, "  \(word_of(r.verdict)): \(r.what) \(values)")
+        if !string.is_empty(r.why) {
+            string.push(mut out, "; \(r.why)")
+        }
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+/// The rows of a controls window that did not come out as they must. While there is one, the
+/// comparisons beside it prove nothing.
+pub fn uncontrolled(
+    p: bracket.Plan,
+    w: bracket.Window,
+    results: List[Result[bracket.Scored, bracket.Refusal]],
+    timed: bool,
+) -> List[String] {
+    let mut out: List[String] = list.new()
+    for variant in 1u64 .. list.len(p.arms) {
+        let name = view p.arms[variant].name
+        let found = rows(p, w, results, variant, timed)
+        if name == IDENTICAL {
+            for r in found {
+                let absent = r.what == "memory in use at most" || r.what == "memory kept"
+                if r.verdict != Same && !(absent && r.verdict == Unknown) {
+                    list.push(
+                        mut out, "\(name): \(r.case) \(r.what) came out \(word_of(r.verdict))",
+                    )
+                }
+            }
+            continue
+        }
+        let (case, what) = if name == ENLARGED {
+            ("\(CONTROL).cold", "program size")
+        } else if name == HUNGRY {
+            ("\(CONTROL).run", "process memory at most")
+        } else if timed {
+            ("\(CONTROL).run", "cycles")
+        } else {
+            ("\(CONTROL).run", "instructions")
+        }
+        if timed && name != SLOWED {
+            continue
+        }
+        let mut seen = string.from("absent")
+        for r in found {
+            if r.case == case && r.what == what {
+                seen = word_of(r.verdict)
+            }
+        }
+        if seen != word_of(Worse) {
+            list.push(mut out, "\(name): \(case) \(what) came out \(seen)")
+        }
+    }
+    out
+}
+
+pub fn refusal_text(r: bracket.Refusal) -> String {
+    match r {
+        Refused(why) => "refused: \(why)",
+        TimedOut(why) => "timed out: \(why)",
+        Missing(why) => "missing: \(why)",
+        Broken(why) => "void: \(why)",
+    }
+}
+
+/// A window that has not run.
+pub fn unrun(window: String) -> Row {
+    failed(window, Missing(string.from("this window has not run")))
+}
+
+/// A window that ran and gave no scores.
+pub fn failed(window: String, r: bracket.Refusal) -> Row {
+    let v = value_of_refusal(r)
+    row(window, "every figure", Count, v, v, Unknown, string.new())
+}
+
+/// The whole comparison as text, its verdict first.
+pub fn report(
+    parent: String,
+    change: String,
+    rows: List[Row],
+    unproven: List[String],
+    windows: List[String],
+) -> String {
+    let mut worse = 0u64
+    let mut open = 0u64
+    for r in rows {
+        match r.verdict {
+            Worse => {
+                worse += 1u64
+            },
+            Noisy | Unknown => {
+                open += 1u64
+            },
+            _ => (),
+        }
+    }
+    let head = if !list.is_empty(unproven) {
+        string.from("UNPROVEN: a control did not come out as it must")
+    } else {
+        match standing(rows) {
+            Regressed => "REGRESSED: \(worse) figures are worse, \(open) have no verdict",
+            Open => "OPEN: nothing is worse, \(open) figures have no verdict",
+            Clean => string.from("CLEAN: no figure is worse"),
+        }
+    }
+    let mut out = "\(head)\nparent \(parent)\nchange \(change)\n"
+    for x in unproven {
+        string.push(mut out, "control \(x)\n")
+    }
+    if list.is_empty(unproven) {
+        string.push(mut out, "controls came out as they must\n")
+    }
+    string.push(mut out, text(rows))
+    string.push(mut out, "\n")
+    for w in windows {
+        string.push(mut out, "window \(w)\n")
+    }
+    out
+}

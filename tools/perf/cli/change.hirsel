@@ -1,0 +1,223 @@
+// `change PARENT CHANGE` compares the compilers of two commits on real programs. Its windows and
+// its report stay in DATA/changes/PARENT-CHANGE. The report is always made again from the
+// newest window of each kind, so what one window lacks a later one fills in.
+
+const CHANGES: String = "changes"
+
+/// The windows that need no quiet host, and then those that do.
+fn change_windows(timed: bool) -> List[String] {
+    let mut out: List[String] = list.new()
+    if timed {
+        list.push(mut out, "timed-\(runners.change.CONTROL)")
+        for a in runners.change.apps() {
+            list.push(mut out, "timed-\(a.name)")
+        }
+    } else {
+        list.push(mut out, string.from(runners.change.CONTROL))
+        list.push(mut out, string.from("counts"))
+    }
+    out
+}
+
+type Pair {
+    parent: String,
+    change: String
+}
+
+fn pair_dir(p: Pair) -> String {
+    "\(CHANGES)/\(string.slice(p.parent, 0, 12))-\(string.slice(p.change, 0, 12))"
+}
+
+/// The compile kit of a commit as one arm of a comparison.
+fn change_side(env: Env, name: String, sha: String) -> Result[runners.change.Side, Fail] waits {
+    let _ = ensure_kit(env, registry.COMPILE, sha)?
+    let mut repo = checkout_repo(env.data, CHECKOUT) ?=> |why| Unavailable(clone(why))
+    let Some(at) = landed_at(mut repo, sha) else {
+        return Error(Unavailable("cannot read when \(sha) landed"))
+    }
+    Ok(runners.change.Side(commit: clone(sha), landed: at, kit: "\(name).tar.gz"))
+}
+
+fn change_plan(
+    window: String,
+    id: String,
+    a: runners.change.Side,
+    b: runners.change.Side,
+) -> Option[runners.bracket.Plan] {
+    if window == "counts" {
+        return Some(runners.change.counted(id, a, b))
+    }
+    if window == runners.change.CONTROL {
+        return Some(runners.change.controls(id, a, false))
+    }
+    let what = std.string.strip_prefix(window, "timed-")?
+    if what == runners.change.CONTROL {
+        return Some(runners.change.controls(id, a, true))
+    }
+    for app in runners.change.apps() {
+        if app.name == what {
+            return Some(runners.change.timed(id, a, b, app))
+        }
+    }
+    None
+}
+
+/// Runs one planned window in its own directory.
+fn change_window(
+    env: Env,
+    dir: String,
+    plan: runners.bracket.Plan,
+    host_name: String,
+) -> Result[(), Fail] waits {
+    let home = subdir(env.data, dir)?
+    put(home, "plan.json", runners.bracket.plan_text(plan))?
+    let kits = "\(dir)/bundle/kits"
+    let _ = subdir(env.data, kits)?
+    let given = subdir(env.data, "\(dir)/bundle/inputs")?
+    for (name, text) in runners.change.inputs() {
+        put(given, name, text)?
+    }
+    let mut kept: List[String] = list.new()
+    for a in plan.arms {
+        let arm = "\(dir)/bundle/arms/\(a.name)"
+        let _ = subdir(env.data, arm)?
+        if plan.cases[0].name == "\(runners.change.CONTROL).cold" {
+            let program = subdir(env.data, "\(arm)/\(runners.change.CONTROL)")?
+            for (name, text) in runners.change.control_files(a.name) {
+                put(program, name, text)?
+            }
+        }
+        if let Some(kit) = a.kit {
+            if !list.contains(kept, kit) {
+                list.push(mut kept, clone(kit))
+                let raw = read_bytes(
+                    env.data, "kits/\(a.commit)/\(registry.COMPILE)/toolchain.tar.gz",
+                    KIT_ARCHIVE_MAX,
+                )?
+                std.file.write(env.data, "\(kits)/\(kit)", raw)
+                    ?=> |e| Unavailable("write \(kits)/\(kit): \(host.durable.io_text(e))")
+            }
+        }
+    }
+    let ran = bracketed(env, dir, Some(clone(host_name)))
+    absent(std.dir.remove_all(env.data, kits), "remove \(kits)")?
+    let _ = ran?
+    Ok(())
+}
+
+/// The newest directory of a window kind that holds a plan.
+fn newest_window(env: Env, base: String, window: String) -> Result[Option[String], Fail] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    match std.dir.list(env.data, mut entries, Some(clone(base))) {
+        Ok(()) => (),
+        Error(Io(NotFound)) => return Ok(None),
+        Error(_) => return Error(Unavailable("cannot list \(base)")),
+    }
+    let mut last: Option[(u64, String)] = None
+    for en in entries {
+        let Some(rest) = std.string.strip_prefix(en.name, "\(window)-") else {
+            continue
+        }
+        let Some(at) = ledger.segment.parse_u64(rest) else {
+            continue
+        }
+        let newer = match last {
+            Some((t, _)) => at > t,
+            None => true,
+        }
+        if newer {
+            last = Some((at, "\(base)/\(en.name)"))
+        }
+    }
+    Ok(
+        match last {
+            Some((_, dir)) => Some(clone(dir)),
+            None => None,
+        },
+    )
+}
+
+/// What a comparison shows so far.
+type Shown {
+    rows: List[runners.change.Row],
+    unproven: List[String],
+    windows: List[String]
+}
+
+fn change_rows(env: Env, p: Pair) -> Result[Shown, Fail] waits {
+    let mut out = Shown(rows: list.new(), unproven: list.new(), windows: list.new())
+    for timed in [false, true] {
+        for window in change_windows(timed) {
+            let control = std.string.ends_with(window, runners.change.CONTROL)
+            let Some(dir) = newest_window(env, pair_dir(p), window)? else {
+                if control {
+                    list.push(mut out.unproven, "the \(window) window has not run")
+                } else {
+                    list.push(mut out.rows, runners.change.unrun(window))
+                }
+                continue
+            }
+            let b = bracketed(env, dir, None)?
+            list.push(mut out.windows, clone(dir))
+            match b.result {
+                Error(
+                    r,
+                ) if control => list.push(
+                    mut out.unproven, "\(window): \(runners.change.refusal_text(r))",
+                ),
+                Error(r) => list.push(mut out.rows, runners.change.failed(window, r)),
+                Ok(c) if control => {
+                    for x in runners.change.uncontrolled(b.plan, c.window, c.results, timed) {
+                        list.push(mut out.unproven, "\(window): \(x)")
+                    }
+                },
+                Ok(c) => {
+                    for r in runners.change.rows(b.plan, c.window, c.results, 1, timed) {
+                        list.push(mut out.rows, clone(r))
+                    }
+                },
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn change_report(env: Env, p: Pair) -> Result[String, Fail] waits {
+    let shown = change_rows(env, p)?
+    let text = runners.change.report(p.parent, p.change, shown.rows, shown.unproven, shown.windows)
+    put(subdir(env.data, pair_dir(p))?, "report.txt", text)?
+    Ok(text)
+}
+
+/// Runs every window of one kind on a host, or none without a host, and makes the report again.
+pub fn change(
+    env: Env,
+    parent: String,
+    commit: String,
+    host_name: Option[String],
+    timed: bool,
+) -> Result[Report, Fail] waits {
+    for sha in [clone(parent), clone(commit)] {
+        if !model.wire.is_commit(sha) {
+            return Error(Invalid("\(sha) is not a full commit"))
+        }
+    }
+    let p = Pair(parent: clone(parent), change: clone(commit))
+    if let Some(h) = host_name {
+        let a = change_side(env, runners.change.PARENT, parent)?
+        let b = change_side(env, runners.change.CHANGE, commit)?
+        let mut held: Option[std.file.Lock] = None
+        if timed {
+            held = Some(hold_boxes(env)?)
+        }
+        for window in change_windows(timed) {
+            let id = "\(string.slice(commit, 0, 12))-\(window)-\(env.now)"
+            let Some(plan) = change_plan(window, id, a, b) else {
+                return Error(Invalid("no window named \(window)"))
+            }
+            change_window(env, "\(pair_dir(p))/\(window)-\(env.now)", plan, h)?
+        }
+        drop(take held)
+    }
+    Ok(said(change_report(env, p)?))
+}

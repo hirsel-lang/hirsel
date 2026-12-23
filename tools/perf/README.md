@@ -45,20 +45,49 @@ own missing private carrier or fixture before reserving any machines.
 No topology inherits another's result. A transport check gives no verdict
 on enrollment, recovery, co-located placement or installer qualification.
 
+# Comparing two commits
+
+`hirsel-perf change PARENT CHANGE --host HOST` compares the compilers of two landed commits on real
+programs: the Git client, the compiler, Store and the fleet simulator. It takes each commit's
+compile kit, building one that is not there yet, and needs full commit names.
+
+Without `--timed` it measures what needs no quiet host: the compiler's own work counts,
+instructions, program sizes and memory, for a cold build, a build after one edit and a run of the
+program. With `--timed` it holds the box lease and measures times, eight rounds for each program.
+Without `--host` it reads the windows that have already run again.
+
+Both compilers build the same sources with the same arguments on the same host: the parent's own
+tree, and the Git client as it stood when the parent landed. Every window is a comparison as
+described below and keeps its own directory, `changes/PARENT-CHANGE/WINDOW-TIME`. `report.txt`
+beside them joins the newest window of each kind.
+
+Each row has one verdict:
+
+| Verdict | Meaning |
+| --- | --- |
+| better, worse, same | both compilers were measured |
+| noisy | the change lies within what the parent does by itself; run the window again |
+| no verdict | a value is missing or refused, and the row says why |
+
+The report opens with `CLEAN` only when every row is better or same. A worse compile row names the
+phase and a worse size the packages that grew most.
+
+Every run of the command first runs its controls, five builds of one small program by the parent's
+compiler. An identical one must come out as the same, and a slower, a larger and a hungrier one
+each as worse. When one does not, the report opens with `UNPROVEN` and its other rows show nothing.
+
 # Comparing variants with a parent
 
-`hirsel-perf bracket DIR --host HOST` compares one to three variants with their
-common parent on one benchmark host, in one window of at most 20 minutes. `DIR` is below the ledger's data directory and holds:
+`hirsel-perf bracket DIR --host HOST` compares one to four variants with their
+common parent on one benchmark host, in one window of at most 40 minutes. `DIR` is below the ledger's data directory and holds:
 
 ```text
 plan.json
 bundle/arms/ARM/EXE         the executables, the same names in every arm
 bundle/arms/ARM/EXE.json    what `hirsel build --release --json` printed for EXE
+bundle/kits/KIT             compiler kits, which need no build response
 bundle/inputs/              files the cases read
 ```
-
-A compiler kit goes in whole, for example as `arms/ARM/kit`. Its `record.json`
-stands in for the build response.
 
 ```json
 {"id": "dispatch-1", "cpus": "2", "rounds": 8, "budget_s": 1200, "owner": "runtime",
@@ -71,29 +100,40 @@ stands in for the build response.
 ```
 
 The first arm is the parent. `landed` is a Unix time and is left out for a commit
-that has not landed. `want` comes from an independent answer, not from an arm.
-`metric` is `cycles` or `wall`. A case can name a directory of `inputs` in
-`copy`, which each run gets a fresh copy of, and in `then` a program the timed
-command writes, whose output is checked instead. Set `library_change` when the
-arms are meant to differ in source as well as compiler.
+that has not landed. `want` comes from an independent answer, not from an arm. Without it every
+run must print what the parent's first run printed. `words` limits the check to the first words of
+each line, for a program that also prints times.
+`metric` is `cycles` or `wall`. `copy` lists files and directories of `inputs` that each run gets a
+fresh copy of. Set `library_change` when the arms are meant to differ in source as well as compiler.
+With `rounds` 0, or for a case marked `once`, only the untimed first round runs.
 
-A case that times a build after an edit starts from a fresh `copy` and gives the first build in
-`before`, which is not timed. The files of the `edit` directory are then written over the work directory, so here
-`inputs/app-edited/app/main.hirsel` replaces `app/main.hirsel`:
+An arm with a `kit` runs that compiler as `kit/hirsel`. A case names the program it writes as its
+`product`, whose size is then compared. A later case goes on in the same work directory with
+`after`, and can run the product or change a file first:
 
 ```json
-{"name": "rebuild", "exe": "kit/hirsel", "copy": "app", "edit": "app-edited",
- "before": ["build", "app", "--release", "-o", "app/out"],
- "args": ["build", "app", "--release", "-o", "app/out"], "then": "app/out",
- "want": "SHA256_OF_EXPECTED_STDOUT", "metric": "wall", "limit_s": 120}
+{"name": "cold", "exe": "kit/hirsel", "copy": ["app"], "report": true, "product": "out",
+ "args": ["build", "app", "--release", "--json", "-o", "out"], "metric": "wall", "limit_s": 120},
+{"name": "run", "exe": "out", "after": "cold", "metric": "cycles", "limit_s": 60},
+{"name": "edit", "exe": "kit/hirsel", "after": "cold", "report": true, "product": "out2",
+ "edit": {"file": "app/main.hirsel", "from": "hello", "to": "goodbye"},
+ "args": ["build", "app", "--release", "--json", "-o", "out2"], "metric": "wall", "limit_s": 120}
 ```
+
+`edit` replaces every occurrence of `from`. When a case fails, the cases after it have no result
+and the others keep theirs.
+
+`sources` names public repositories the host fetches to `inputs/NAME` for every arm: `repo`, the
+`commit` or `by`, a Unix time whose newest commit on main is taken, the `paths` to fetch, and
+`packages`, a directory for what the lock names.
 
 A case that times the compiler sets `jobs`, how many jobs it may run (2 when left out), and
 picks the profile with its own arguments: `build`, `build --release`, `check` or `test`.
 `"report": true` says the command prints a compiler's `--json` response. Its work counts, and its
-phase times when a build passes `--report-phases`, are then compared too, and without `then` its diagnostics are the output
+phase times when a build passes `--report-phases`, are then compared too, and its diagnostics are the output
 checked. The compiler never uses a resident process, and every arm builds under one
 `HIRSEL_FORCE_BUILD_ID`, so arms that generate the same code do the same cache work.
+`"memory": true` records in the first round what the program says of its own memory.
 
 `owner` is optional and names who follows an inconclusive result up. `seed` is optional and fixes
 the order of the runs, so the same plan always runs in the same order.
@@ -117,7 +157,7 @@ The report says why and what to retry:
 | interval includes zero | 0 | the paired runs disagree on the direction |
 | parent drifted | 0 | the parent moved as much across the window |
 | parent differs from itself | 0 | the parent moved as much within a block |
-| too few rounds | 0 | one variant needs six, two need seven, three need eight |
+| too few rounds | 0 | one variant needs six, two or three need seven, four need eight |
 | same executable | 0 | the variant is a byte copy, which checks the host |
 | timed out | 75 | a run passed `limit_s`, or the window its own limit |
 | data missing | 75 | no build record or kit, or a lost run, count or end record |
