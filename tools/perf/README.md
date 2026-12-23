@@ -178,6 +178,14 @@ whose test came from another source than expected does. The comparison ends when
 has its median or no more windows are allowed, and the next starts from its later commit. The
 board's section gives each figure, or says what it still lacks.
 
+Each window also runs every compiler command once more with its stages. `PARENT-CHANGE-stages.txt`
+beside the report matches the two compilers' runs stage by stage: the main thread's time in each
+stage without the stages in it, what no stage accounts for, the time of threads, and the work and
+cache misses behind them. These times are never set beside the timed ones. A run that lacks a stage
+it should have gives no pair, and a stage only one compiler has is not counted as zero. A difference
+takes 20 pairs and says where to look; the timed figures decide. Under each table are the runs it
+comes from, and the file on the site that holds every command of their window.
+
 # Comparing variants with a parent
 
 `hirsel-perf bracket DIR --host HOST` compares one to four variants with their

@@ -1,0 +1,529 @@
+// Where the compiler spent the time after an edit, stage by stage. These numbers come only from
+// the diagnostic runs, one of each compiler in a window, and are never set beside a timed run's.
+// Two runs are compared only when both gave all their stages. The parent's always ran first.
+
+const WHOLE: String = "(whole command)"
+
+/// The stages one diagnostic command gave in the windows of two commits, the parent's first.
+/// `runs` says which runs of which window those were, and `lacks` why the newest window without
+/// a pair has none.
+pub type Drilled: key {
+    scenario: String,
+    command: String,
+    pairs: List[(workflow.Drill, workflow.Drill)],
+    runs: List[(String, u64, u64)],
+    without: u64,
+    lacks: Option[String]
+}
+
+/// One number of one stage in both runs of each pair. `alone` counts the pairs in which only one
+/// run had it: the other's is not zero but unknown.
+pub type Cost: key {
+    path: String,
+    runs: List[(u64, u64)],
+    alone: u64
+}
+
+fn drill_of(
+    rows: List[workflow.Row],
+    case: String,
+    arm: String,
+) -> Result[(workflow.Drill, u64), String] {
+    for r in rows {
+        if r.arm != arm || r.step.case != case {
+            continue
+        }
+        if let Some(why) = unsound(r) {
+            return Error(why)
+        }
+        let (Some(run), Some(did)) = (r.run, r.did) else {
+            return Error("\(arm) \(case) did not run")
+        }
+        let Some(d) = did.drill else {
+            return Error("\(arm) \(case) gave no stages")
+        }
+        if let Some(why) = d.error {
+            return Error("\(arm) \(case): \(why)")
+        }
+        if !d.complete {
+            let mut names = string.new()
+            string.join(mut names, d.missing, ", ")
+            return Error(
+                "\(arm) \(case) lacks \(if string.is_empty(names) { "its own time" } else { names })",
+            )
+        }
+        return Ok((clone(d), run))
+    }
+    Error("\(arm) \(case) did not run")
+}
+
+fn drill_pair(
+    rows: List[workflow.Row],
+    case: String,
+) -> Result[(workflow.Drill, workflow.Drill, u64, u64), String] {
+    let (a, i) = drill_of(rows, case, change.PARENT)?
+    let (b, j) = drill_of(rows, case, change.CHANGE)?
+    if list.is_empty(a.stages) != list.is_empty(b.stages) {
+        return Error("\(case) came whole from a cache in one run only")
+    }
+    Ok((a, b, i, j))
+}
+
+/// The stages of every diagnostic command of a workload, in the order of its places.
+pub fn drilled(p: Pool, w: workflow.Work) -> List[Drilled] {
+    let mut out: List[Drilled] = list.new()
+    for x in workflow.cases(w) {
+        if x.step.diagnoses == None || !workflow.compiles(x.step.command) {
+            continue
+        }
+        let Some(name) = workflow.scenario(w, x.step) else {
+            continue
+        }
+        let mut d = Drilled(
+            scenario: name,
+            command: workflow.command_name(x.step.command),
+            pairs: list.new(),
+            runs: list.new(),
+            without: 0u64,
+            lacks: None,
+        )
+        for v in p.windows {
+            let got = match v.rows {
+                Ok(rows) => drill_pair(rows, x.step.case),
+                Error(why) => Error(clone(why)),
+            }
+            match got {
+                Ok((a, b, i, j)) => {
+                    list.push(mut d.pairs, (clone(a), clone(b)))
+                    list.push(mut d.runs, (clone(v.dir), i, j))
+                },
+                Error(why) => {
+                    d.without += 1u64
+                    d.lacks = Some(clone(why))
+                },
+            }
+        }
+        list.push(mut out, take d)
+    }
+    out
+}
+
+/// The main thread's time: the command's, each stage's without the stages in it, and what no
+/// stage accounts for. All but the first add up to the first where every stage has its own.
+pub fn own_times(d: workflow.Drill) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    if let Some(ns) = d.wall_ns {
+        list.push(mut out, (string.from(WHOLE), ns))
+    }
+    for x in workflow.ranked(d) {
+        list.push(mut out, clone(x))
+    }
+    out
+}
+
+fn told(d: workflow.Drill, read: fn(workflow.Stage) -> Option[u64]) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    for s in d.stages {
+        if let Some(n) = read(s) {
+            list.push(mut out, (clone(s.path), n))
+        }
+    }
+    out
+}
+
+fn thread_work(d: workflow.Drill) -> List[(String, u64)] {
+    told(
+        d,
+        fn(s: workflow.Stage) -> Option[u64] {
+            s.worker_work_ns
+        },
+    )
+}
+
+fn waiting(d: workflow.Drill) -> List[(String, u64)] {
+    told(
+        d,
+        fn(s: workflow.Stage) -> Option[u64] {
+            s.queue_ns
+        },
+    )
+}
+
+fn processor(d: workflow.Drill) -> List[(String, u64)] {
+    told(
+        d,
+        fn(s: workflow.Stage) -> Option[u64] {
+            s.cpu_ns
+        },
+    )
+}
+
+/// Time of stages whose own part is unknown, with everything in them.
+fn undivided(d: workflow.Drill) -> List[(String, u64)] {
+    told(
+        d,
+        fn(s: workflow.Stage) -> Option[u64] {
+            if s.exclusive_ns == None {
+                s.elapsed_ns
+            } else {
+                None
+            }
+        },
+    )
+}
+
+fn value_of(xs: List[(String, u64)], name: String) -> Option[u64] {
+    for (n, x) in xs {
+        if n == name {
+            return Some(x)
+        }
+    }
+    None
+}
+
+/// Each number `read` gives, matched by its stage's whole path, the largest first.
+pub fn costs(d: Drilled, read: fn(workflow.Drill) -> List[(String, u64)]) -> List[Cost] {
+    let mut out: List[Cost] = list.new()
+    for (a, b) in d.pairs {
+        let (before, after) = (read(a), read(b))
+        let mut names: List[String] = list.new()
+        for (n, _) in before {
+            list.push(mut names, clone(n))
+        }
+        for (n, _) in after {
+            if !list.contains(names, n) {
+                list.push(mut names, clone(n))
+            }
+        }
+        for n in names {
+            let mut at = list.len(out)
+            for i in 0u64 .. list.len(out) {
+                if out[i].path == n {
+                    at = i
+                }
+            }
+            if at == list.len(out) {
+                list.push(mut out, Cost(path: clone(n), runs: list.new(), alone: 0u64))
+            }
+            match (value_of(before, n), value_of(after, n)) {
+                (Some(x), Some(y)) => list.push(mut out[at].runs, (x, y)),
+                _ => {
+                    out[at].alone += 1u64
+                },
+            }
+        }
+    }
+    list.sort_stable(
+        mut out,
+        scoped fn(a: Cost, b: Cost) -> Order {
+            order.compare(middle(b), middle(a))
+        },
+    )
+    out
+}
+
+fn arm_of(c: Cost, later: bool) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for (a, b) in c.runs {
+        list.push(
+            mut out,
+            if later {
+                b
+            } else {
+                a
+            },
+        )
+    }
+    out
+}
+
+fn middle(c: Cost) -> u64 {
+    match bracket.level(arm_of(c, true)) {
+        Some(l) => l.p50,
+        None => 0u64,
+    }
+}
+
+/// How the later compiler's number differs, once there are pairs enough to say.
+pub type Moved: key = More | Less | Level | Early(u64)
+
+/// `figures` is how many numbers are judged side by side.
+pub fn moved(c: Cost, same: bool, figures: u64) -> (Moved, Option[bracket.Reading]) {
+    let n = list.len(c.runs)
+    if n < PAIRS {
+        return (Early(n), None)
+    }
+    let mut runs: List[(u64, u64, u64)] = list.new()
+    for (a, b) in c.runs {
+        // A ratio takes a number above zero.
+        let base = order.max(a, 1u64)
+        list.push(mut runs, (base, order.max(b, 1u64), base))
+    }
+    let r = bracket.paired(runs, same, figures)
+    let m: Moved = match r.verdict {
+        Faster => Less,
+        Slower => More,
+        _ => Level,
+    }
+    (m, Some(take r))
+}
+
+fn millis(ns: u64) -> String {
+    let hundredths = (ns + 5000u64) / 10000u64
+    let rest = hundredths % 100u64
+    "\(hundredths / 100u64).\(if rest < 10u64 { "0" } else { "" })\(rest) ms"
+}
+
+/// The median of what each pair differs by.
+fn step_text(c: Cost) -> String {
+    let mut fell: List[u64] = list.new()
+    let mut rose: List[u64] = list.new()
+    for (a, b) in c.runs {
+        if b < a {
+            list.push(mut fell, a - b)
+        } else {
+            list.push(mut rose, b - a)
+        }
+    }
+    list.sort_ordered(mut fell)
+    list.sort_ordered(mut rose)
+    let at = (list.len(c.runs) - 1u64) / 2u64
+    if at < list.len(fell) {
+        "-\(millis(fell[list.len(fell) - 1u64 - at]))"
+    } else {
+        "+\(millis(rose[at - list.len(fell)]))"
+    }
+}
+
+fn tail_ms(xs: List[u64]) -> String {
+    match bracket.level(xs) {
+        Some(l) => match l.p95 {
+            Some(ns) => millis(ns),
+            None => "missing with \(list.len(xs)) runs",
+        },
+        None => "missing",
+    }
+}
+
+fn cost_text(c: Cost, same: bool, figures: u64) -> String {
+    let (before, after) = (arm_of(c, false), arm_of(c, true))
+    let n = list.len(c.runs)
+    let apart = if c.alone == 0u64 {
+        ""
+    } else {
+        ", \(c.alone) more in which one compiler had no such stage"
+    }
+    let (Some(a), Some(b)) = (bracket.level(before), bracket.level(after)) else {
+        return "\(c.path)\tno pair\(apart)"
+    }
+    let (m, reading) = moved(c, same, figures)
+    let Some(r) = reading else {
+        return "\(c.path)\t\(n) of the \(PAIRS) pairs a median takes\(apart)"
+    }
+    let found = match m {
+        More => "more",
+        Less => "less",
+        _ => "no difference found",
+    }
+    "\(c.path)\t\(millis(a.p50))\t\(millis(b.p50))\t\(step_text(c))\t\(bracket.percent(r.delta)) within \(bracket.percent(r.low)) and \(bracket.percent(r.high))\t\(found)\t\(tail_ms(before))\t\(tail_ms(after))\t\(a.spread_ppm / 10000u64)%\t\(n)\(apart)"
+}
+
+/// Why windows gave no pair, or nothing when all did.
+fn without_text(d: Drilled) -> String {
+    match d.lacks {
+        Some(why) => "; \(d.without) windows gave no pair, the last because \(why)",
+        None => "",
+    }
+}
+
+fn cache_text(t: workflow.Tier) -> String {
+    let mut out = clone(t.lookup)
+    if let Some(n) = t.misses {
+        string.push(mut out, " with \(n) misses")
+    }
+    if let Some(why) = t.reason {
+        string.push(mut out, " because of \(why)")
+    } else if option.unwrap_or(t.misses_unexplained, 0u64) > 0u64 {
+        string.push(mut out, " for no given reason")
+    }
+    out
+}
+
+fn rechecked_text(d: workflow.Drill) -> String {
+    let Some(n) = d.rechecked else {
+        return "unknown"
+    }
+    let mut out = "\(n) bodies"
+    for (why, k) in d.reasons {
+        string.push(mut out, ", \(k) for \(why)")
+    }
+    if let Some(k) = d.reasons_unknown {
+        if k > 0u64 {
+            string.push(mut out, ", \(k) for no given reason")
+        }
+    }
+    out
+}
+
+/// What one compiler's runs did besides taking time: a label and what each run said.
+fn work_of_runs(d: Drilled, later: bool) -> List[(String, List[String])] {
+    let mut out: List[(String, List[String])] = list.new()
+    for (a, b) in d.pairs {
+        let x = if later {
+            view b
+        } else {
+            view a
+        }
+        let mut said: List[(String, String)] = [("rechecked", rechecked_text(x))]
+        for t in x.cache {
+            list.push(mut said, ("cache \(t.cache) \(t.tier)", cache_text(t)))
+        }
+        for s in x.stages {
+            for (
+                name,
+                n,
+            ) in [
+                ("count", s.count),
+                ("bytes read", s.bytes_read),
+                ("bytes written", s.bytes_written),
+                ("bytes", s.bytes_unclassified),
+            ] {
+                if let Some(k) = n {
+                    list.push(mut said, ("\(s.path) \(name)", "\(k)"))
+                }
+            }
+        }
+        for (label, text) in said {
+            let mut at = list.len(out)
+            for i in 0u64 .. list.len(out) {
+                if out[i].0 == label {
+                    at = i
+                }
+            }
+            if at == list.len(out) {
+                list.push(mut out, (clone(label), list.new()))
+            }
+            list.push(mut out[at].1, clone(text))
+        }
+    }
+    out
+}
+
+/// The page of every stage of two commits, with the runs each number comes from.
+pub fn stage_page(parent: String, later: String, pools: List[(Pool, workflow.Work)]) -> String {
+    let mut out = "Stages of the compiler's edit loop, \(parent) to \(later)\n\nThese are diagnostic runs, which the edit loop's times do not come from. The parent's run always came first, so a difference says where to look and is no verdict. A stage's time leaves out the stages in it. Time of threads adds up all of them, waits included. A 95th percentile takes 59 runs, and the spread is the parent's between its quartiles.\n"
+    for (p, w) in pools {
+        for d in drilled(p, w) {
+            string.push(
+                mut out, "\n\(p.workload), \(d.scenario), \(d.command): \(list.len(d.pairs)) pairs\(without_text(d))\n",
+            )
+            if list.is_empty(d.pairs) {
+                continue
+            }
+            for (
+                title,
+                read,
+            ) in [
+                ("time of the main thread", own_times),
+                ("time of the main thread, with the stages in it", undivided),
+                ("time of threads, waits included", thread_work),
+                ("time threads waited", waiting),
+                ("processor time", processor),
+            ] {
+                let xs = costs(d, read)
+                if list.is_empty(xs) {
+                    string.push(mut out, "\(title): unknown\n")
+                    continue
+                }
+                string.push(
+                    mut out, "\(title)\tparent p50\tlater p50\tchange\tin per cent\tfound\tparent p95\tlater p95\tspread\tpairs\n",
+                )
+                for c in xs {
+                    string.push(mut out, "  \(cost_text(c, p.same, list.len(xs)))\n")
+                }
+            }
+            let (before, after) = (work_of_runs(d, false), work_of_runs(d, true))
+            string.push(mut out, "work\tparent\tlater\n")
+            for (label, xs) in before {
+                let mut other = "unknown"
+                for (l, ys) in after {
+                    if l == label {
+                        other = tally(ys)
+                    }
+                }
+                string.push(mut out, "  \(label)\t\(tally(xs))\t\(other)\n")
+            }
+            for (label, ys) in after {
+                let mut seen = false
+                for (l, _) in before {
+                    seen = seen || l == label
+                }
+                if !seen {
+                    string.push(mut out, "  \(label)\tunknown\t\(tally(ys))\n")
+                }
+            }
+            string.push(mut out, "runs\tparent\tlater\n")
+            for (dir, i, j) in d.runs {
+                string.push(mut out, "  \(dir).json\t\(i)\t\(j)\n")
+            }
+        }
+    }
+    out
+}
+
+/// The board's lines for the stages: what takes the most of each check, and every stage of any
+/// command in which the later compiler took more or less time.
+pub fn stage_lines(p: Pool, w: workflow.Work) -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    let mut changed: List[String] = list.new()
+    let mut judged = 0u64
+    let check = workflow.command_name(Check)
+    for d in drilled(p, w) {
+        let xs = costs(d, own_times)
+        let mut most = string.new()
+        let mut shown = 0u64
+        for c in xs {
+            let (m, _) = moved(c, p.same, list.len(xs))
+            if let Early(_) = m {
+                continue
+            }
+            judged += 1u64
+            if c.path != WHOLE && shown < 3u64 {
+                string.push(
+                    mut most, "\(if shown == 0u64 { "" } else { ", " })\(c.path) \(millis(middle(c)))",
+                )
+                shown += 1u64
+            }
+            let word = match m {
+                More => "more",
+                Less => "less",
+                _ => continue,
+            }
+            list.push(
+                mut changed, "\(word) in \(d.command) after \(d.scenario), \(c.path) \(step_text(c))",
+            )
+        }
+        if d.command != check {
+            continue
+        }
+        let text = if string.is_empty(most) {
+            "\(list.len(d.pairs)) of the \(PAIRS) pairs a median takes"
+        } else {
+            "most in \(most)"
+        }
+        list.push(
+            mut out,
+            ("\(p.workload): stages of \(check), \(d.scenario)", "\(text)\(without_text(d))"),
+        )
+    }
+    let mut said = string.new()
+    if judged == 0u64 {
+        said = "missing: no stage has the \(PAIRS) pairs a median takes"
+    } else if list.is_empty(changed) {
+        said = "no difference found in \(judged) times"
+    } else {
+        string.join(mut said, changed, "; ")
+    }
+    list.push(mut out, ("\(p.workload): stages that differ", take said))
+    out
+}
