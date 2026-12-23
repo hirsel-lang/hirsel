@@ -1,15 +1,21 @@
 // The first bank of names follows pointers across edges. The second
-// starts at joins and follows projections only. A dereference reads its
-// holder and stops naming the storage beyond it.
+// starts at joins and follows projections only. Storage behind a pointer
+// is a step below the place that holds it, or a root of its own when
+// only a value names it.
 type DropNames {
     words: WordPaths,
     bank: u64,
     tracked: List[u64],
+    index: Map[u64, u64],
+    below: List[List[u64]],
     hits: List[List[u64]],
     shadow: List[List[u64]],
     expanded: List[List[u64]],
     transfers: List[List[PlaceTransfer]],
     cleans: Bytes,
+    // Addresses that name one place, reached without reading a pointer
+    // that may have changed since.
+    fixed: Bytes,
 }
 
 type PlaceTransfer {
@@ -33,7 +39,7 @@ fn show_drop(w: WordPaths, id: u64) -> String {
     let root = drop_root(w, id)
     let mut out = match root.x {
         0 => "s\(root.parent)",
-        3 => "*v\(root.parent)",
+        3 | 4 => "*v\(root.parent)",
         _ => "parameter \(root.parent)",
     }
     let mut path: Inline[u64, 17] = [0; 17]
@@ -48,6 +54,7 @@ fn show_drop(w: WordPaths, id: u64) -> String {
         size -= 1
         let part = view w.paths[path[size]]
         match part.tag {
+            0 => string.push(mut out, ".*"),
             1 => string.push(mut out, ".\(part.x)"),
             2 => string.push(mut out, ".case\(part.x).\(part.y)"),
             8 => string.push(mut out, "[..]"),
@@ -57,18 +64,39 @@ fn show_drop(w: WordPaths, id: u64) -> String {
     take out
 }
 
-fn name_address(raw: Bytes, a: TableRow, base: u64, dest: u64, deref: u64, mut w: WordPaths, mut d: Debit) -> Result[bool, AdmissionError] {
-    let mut at = a.refs[0].end
-    let count = number(raw, mut at)?
-    let mut here = base
-    for _ in 0u64 .. count {
-        let t = byte(raw, mut at)?
-        if t == 0 { return add_word(mut w.names[deref], here, mut d) }
-        let x: u32 = if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
-        let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
-        here = intern_word(mut w, here, t, x, y, mut d)?
+const MAX_TRACKED: u64 = 16384
+
+fn exact_name(w: WordPaths, node: u64) -> bool { w.paths[node].tag != 8 }
+
+fn track(mut n: DropNames, node: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+    if option.is_some(map.get(n.index, node)) { return Ok(false) }
+    let q = list.len(n.tracked)
+    if q >= MAX_TRACKED { return Error(InvalidCoreIr("a body follows more than \(MAX_TRACKED) owned places")) }
+    row(mut d, q, 8)?
+    charge(mut d, 32)?
+    map.insert(mut n.index, node, q)
+    list.push(mut n.tracked, node)
+    Ok(true)
+}
+
+fn read_pointer(w: WordPaths, node: u64) -> bool {
+    let mut at = node
+    while w.paths[at].tag != 255 {
+        if w.paths[at].tag == 0 { return true }
+        at = w.paths[at].parent
     }
-    add_word(mut w.names[dest], here, mut d)
+    false
+}
+
+// Whether a pointer read from storage, or storage only a value names,
+// is on the way to this place. Such a place can be another one later.
+fn through_pointer(w: WordPaths, node: u64) -> bool {
+    read_pointer(w, node) || drop_root(w, node).x == 4
+}
+
+fn plain_load(raw: Bytes, b: LocalBody, inst: Instruction) -> bool {
+    let r = view inst.operands.refs
+    inst.opcode == 12 && raw[r[1].end] == 0 && b.lanes[int.widen(r[0].id)] == 12
 }
 
 fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: Debit) -> Result[(), AdmissionError] {
@@ -80,23 +108,32 @@ fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: De
             let a = view b.addresses[i]
             let base = view a.refs[0]
             let dest = off+n+i
-            let deref = dest+list.len(b.addresses)
             if base.kind == SlotRef {
-                if off != 0 || !list.is_empty(w.names[dest]) || !list.is_empty(w.names[deref]) { continue }
+                if off != 0 || !list.is_empty(w.names[dest]) { continue }
                 let root = intern_word(mut w, int.widen(base.id), 255, 0, 0, mut d)?
-                if name_address(raw, a, root, dest, deref, mut w, mut d)? { changed = true }
+                let node = word_projection(raw, a, root, mut w, mut d)?
+                if add_word(mut w.names[dest], node, mut d)? { changed = true }
             } else {
                 let src = off+local_id(b, base)
                 for k in 0u64 .. list.len(w.names[src]) {
                     let root = w.names[src][k]
-                    if name_address(raw, a, root, dest, deref, mut w, mut d)? { changed = true }
+                    let node = word_projection(raw, a, root, mut w, mut d)?
+                    if add_word(mut w.names[dest], node, mut d)? { changed = true }
                 }
             }
         }
         for inst in b.instructions {
-            if inst.opcode != 18 { continue }
             let r = view inst.operands.refs
-            if spread_words(mut w, off+local_id(b, r[0]), off+local_id(b, r[1]), mut d)? { changed = true }
+            if inst.opcode == 18 {
+                if spread_words(mut w, off+local_id(b, r[0]), off+local_id(b, r[1]), mut d)? { changed = true }
+            } else if plain_load(raw, b, inst) {
+                let src = off+local_id(b, r[1])
+                for k in 0u64 .. list.len(w.names[src]) {
+                    let node = w.names[src][k]
+                    let held = intern_word(mut w, node, 0, 0, 0, mut d)?
+                    if add_word(mut w.names[off+int.widen(r[0].id)], held, mut d)? { changed = true }
+                }
+            }
         }
         if off != 0 { continue }
         for edge in b.edges {
@@ -116,7 +153,7 @@ fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: De
     Ok(())
 }
 
-fn seed_joins(b: LocalBody, p: Places, mut w: WordPaths, bank: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+fn seed_joins(raw: Bytes, b: LocalBody, p: Places, mut w: WordPaths, bank: u64, mut d: Debit) -> Result[bool, AdmissionError] {
     charge(mut d, list.len(b.values))?
     let mut joined = filled(list.len(b.values), 0)
     let mut changed = true
@@ -124,7 +161,7 @@ fn seed_joins(b: LocalBody, p: Places, mut w: WordPaths, bank: u64, mut d: Debit
     while changed {
         changed = false
         for inst in b.instructions {
-            if inst.opcode != 18 { continue }
+            if inst.opcode != 18 && !plain_load(raw, b, inst) { continue }
             let r = view inst.operands.refs
             let to: u64 = int.widen(r[0].id)
             let Some(v) = p.addresses[int.widen(r[1].id)].base else { continue }
@@ -141,7 +178,7 @@ fn seed_joins(b: LocalBody, p: Places, mut w: WordPaths, bank: u64, mut d: Debit
                 let to: u64 = int.widen(params[i].id)
                 if b.lanes[to] != 12 || joined[to] != 0 || list.is_empty(w.names[to]) { continue }
                 let src: u64 = int.widen(r[i+1].id)
-                if list.len(w.names[to]) == 1 && !list.is_empty(w.names[src]) && joined[src] == 0 { continue }
+                if list.len(w.names[to]) == 1 && !list.is_empty(w.names[src]) && joined[src] == 0 && !through_pointer(w, w.names[to][0]) { continue }
                 let root = intern_word(mut w, to, 255, 3, 0, mut d)?
                 let _ = add_word(mut w.names[bank+to], root, mut d)?
                 joined[to] = 1
@@ -158,9 +195,8 @@ fn routed_index(n: DropNames, id: u64) -> u64 {
     if list.is_empty(n.words.names[n.bank+id]) { id } else { n.bank+id }
 }
 
-fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, sig: TableRow, recipes: Bytes, mut d: Debit) -> Result[DropNames, AdmissionError] {
-    let size = list.len(b.values)+list.len(b.addresses)
-    let bank = size+list.len(b.addresses)
+fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[PointerMode], sig: TableRow, recipes: Bytes, mut d: Debit) -> Result[DropNames, AdmissionError] {
+    let bank = list.len(b.values)+list.len(b.addresses)
     charge(mut d, bank*72+list.len(b.edges)*24+list.len(b.addresses))?
     let mut w = WordPaths(paths: list.new(), depths: list.new(), ids: map.new(), names: adjacency(bank*2))
     let off = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
@@ -182,43 +218,160 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, sig: TableRow, rec
         let _ = add_word(mut w.names[int.widen(c.row.refs[c.results.start].id)], root, mut d)?
         next += 1
     }
-    spread_places(raw, b, mut w, 0, mut d)?
-    if seed_joins(b, p, mut w, bank, mut d)? { spread_places(raw, b, mut w, bank, mut d)? }
-    let mut n = DropNames(words: take w, bank: bank, tracked: list.new(), hits: adjacency(bank),
-        shadow: list.new(), expanded: list.new(), transfers: list.with_capacity(list.len(b.edges)), cleans: filled(list.len(b.addresses), 0))
-    for inst in b.instructions {
-        let r = view inst.operands.refs
-        let t = inst.opcode
-        if t == 22 || t == 44 {
-            for j in 0u64 .. 2 {
-                let a: u64 = int.widen(r[j].id)
-                let Declared(ty) = storage_type(raw, b.addresses[a].place_at)? else { continue }
-                let held = d.decoded
-                if recipes[int.widen(ty)] == 3 || row_buffer(raw, m, int.widen(ty), mut d)? { n.cleans[a] = 1 }
-                d.decoded = held
-            }
+    for i in 0u64 .. list.len(b.instructions) {
+        let inst = view b.instructions[i]
+        if inst.opcode == 0 || inst.opcode == 18 || plain_load(raw, b, inst) { continue }
+        for r in result_refs(b, i) {
+            let v: u64 = int.widen(r.id)
+            if b.lanes[v] != 12 || !list.is_empty(w.names[v]) { continue }
+            let root = intern_word(mut w, v, 255, 4, 0, mut d)?
+            let _ = add_word(mut w.names[v], root, mut d)?
         }
-        let mut id = 0u64
-        if t == 31 { id = local_id(b, r[0]) }
-        else if (t == 12 && raw[r[1].end] == 1) || (t == 22 && raw[inst.operands.end-1] == 1) {
-            id = local_id(b, r[1])
-        } else if t == 17 {
-            let c = view b.calls[int.widen(r[0].id)]
-            let cs = call_sig(m, c)
-            if !has_result_anchors(cs) { continue }
-            if option.is_some(cs.dest) { id = local_id(b, c.row.refs[c.args]) }
-            else if !list.is_empty(cs.returns) { id = local_id(b, c.row.refs[c.results.start]) }
-            else { continue }
-        } else { continue }
-        for offset in [0u64, bank] {
-            for node in n.words.names[offset+id] {
-                if t != 17 && n.words.paths[node].tag == 8 { continue }
-                let _ = add_word(mut n.tracked, node, mut d)?
+    }
+    spread_places(raw, b, mut w, 0, mut d)?
+    if seed_joins(raw, b, p, mut w, bank, mut d)? { spread_places(raw, b, mut w, bank, mut d)? }
+    let mut n = DropNames(words: take w, bank: bank, tracked: list.new(), index: map.new(), below: list.new(), hits: adjacency(bank),
+        shadow: list.new(), expanded: list.new(), transfers: list.with_capacity(list.len(b.edges)), cleans: owning_places(raw, m, b, recipes, mut d)?, fixed: filled(list.len(b.addresses), 0))
+    let mut joins: List[(u64, u64)] = list.new()
+    for inst in b.instructions {
+        let act = owner_act(raw, b, p, n.cleans, modes, inst)?
+        match act {
+            Copies(..) | Moves(..) | Holds(..) | Takes(..) => copy_ends(b, p, act, mut n, mut joins, mut d)?,
+            Releases(r) | Drops(r) => track_named(mut n, local_id(b, r), mut d)?,
+            Exchanges(x, y) => {
+                track_named(mut n, local_id(b, x), mut d)?
+                track_named(mut n, local_id(b, y), mut d)?
+            },
+            Calls(id) => track_call(raw, m, b, p, id, mut n, mut d)?,
+            _ => {},
+        }
+    }
+    // A release of a part counts at the same part of every copy.
+    let mut across: Map[u64, List[u64]] = map.new()
+    for (x, y) in joins {
+        charge(mut d, 128)?
+        for (s, e) in [(x, y), (y, x)] {
+            let mut ends = if let Some(take old) = map.remove(mut across, s) { take old } else { list.new() }
+            if !has_node(ends, e) { list.push(mut ends, e) }
+            map.insert(mut across, s, take ends)
+        }
+    }
+    let mut q = 0u64
+    while q < list.len(n.tracked) {
+        let node = n.tracked[q]
+        q += 1
+        let mut at = node
+        loop {
+            if let Some(ends) = map.get(across, at) {
+                for e in ends {
+                    let x = copy_projection(mut n.words, node, at, e, mut d)?
+                    if exact_name(n.words, x) { let _ = track(mut n, x, mut d)? }
+                }
             }
+            if n.words.paths[at].tag == 255 { break }
+            at = n.words.paths[at].parent
         }
     }
     index_join_places(raw, b, mut n, mut d)?
+    for i in 0u64 .. list.len(b.addresses) {
+        let base = view b.addresses[i].refs[0]
+        let at: u64 = int.widen(base.id)
+        let steady = match base.kind {
+            SlotRef => true,
+            AddressRef => n.fixed[at] != 0,
+            _ => !list.is_empty(n.words.names[bank+at]) || (list.len(n.words.names[at]) == 1 && !read_pointer(n.words, n.words.names[at][0])),
+        }
+        let index = routed_index(n, list.len(b.values)+i)
+        if steady && list.len(n.words.names[index]) == 1 && exact_name(n.words, n.words.names[index][0]) { n.fixed[i] = 1 }
+    }
     Ok(take n)
+}
+
+// The places whose value has something to release.
+fn owning_places(raw: Bytes, m: Module, b: LocalBody, recipes: Bytes, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let mut out = filled(list.len(b.addresses), 0)
+    charge(mut d, list.len(m.tables.shapes))?
+    let mut known = filled(list.len(m.tables.shapes), 0)
+    for a in 0u64 .. list.len(b.addresses) {
+        let Declared(ty) = storage_type(raw, b.addresses[a].place_at)? else { continue }
+        let t: u64 = int.widen(ty)
+        if known[t] == 0 {
+            let held = d.decoded
+            known[t] = if recipes[t] == 3 || row_buffer(raw, m, t, mut d)? { 2u8 } else { 1u8 }
+            d.decoded = held
+        }
+        if known[t] == 2 { out[a] = 1 }
+    }
+    Ok(take out)
+}
+
+fn track_named(mut n: DropNames, id: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    for offset in [0u64, n.bank] {
+        for k in 0u64 .. list.len(n.words.names[offset+id]) {
+            let node = n.words.names[offset+id][k]
+            if exact_name(n.words, node) { let _ = track(mut n, node, mut d)? }
+        }
+    }
+    Ok(())
+}
+
+fn track_call(raw: Bytes, m: Module, b: LocalBody, p: Places, id: u32, mut n: DropNames, mut d: Debit) -> Result[(), AdmissionError] {
+    let c = view b.calls[int.widen(id)]
+    let sig = call_sig(m, c)
+    let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+    let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+    for i in c.args+dest .. c.results.start {
+        let arg = view c.row.refs[i]
+        if given_argument(p, n.cleans, sig.params[i-c.args-dest+skip], arg) { track_named(mut n, local_id(b, arg), mut d)? }
+    }
+    if !has_result_anchors(sig) || (dest == 0 && list.is_empty(sig.returns)) { return Ok(()) }
+    let at = local_id(b, c.row.refs[if dest == 1 { c.args } else { c.results.start }])
+    for offset in [0u64, n.bank] {
+        for k in 0u64 .. list.len(n.words.names[offset+at]) {
+            let node = n.words.names[offset+at][k]
+            let _ = track(mut n, node, mut d)?
+        }
+    }
+    Ok(())
+}
+
+// The two ends of a copy, for every place either side may name. A held
+// block is one step below its holder.
+fn copy_nodes(b: LocalBody, act: OwnerAct) -> Option[(u64, u64, u8)] {
+    let values = list.len(b.values)
+    match act {
+        Copies(a, s) | Moves(a, s) => Some((values+int.widen(s), values+int.widen(a), 0u8)),
+        Holds(a, v) => Some((int.widen(v), values+int.widen(a), 2u8)),
+        Takes(v, a) => Some((values+int.widen(a), int.widen(v), 1u8)),
+        _ => None,
+    }
+}
+
+fn copy_ends(b: LocalBody, p: Places, act: OwnerAct, mut n: DropNames, mut joins: List[(u64, u64)], mut d: Debit) -> Result[(), AdmissionError] {
+    let Some((from, to, held)) = copy_nodes(b, act) else { return Ok(()) }
+    track_named(mut n, from, mut d)?
+    track_named(mut n, to, mut d)?
+    for x in end_nodes(mut n, from, held == 1, mut d)? {
+        for y in end_nodes(mut n, to, held == 2, mut d)? {
+            row(mut d, list.len(joins), 16)?
+            list.push(mut joins, (x, y))
+        }
+    }
+    Ok(())
+}
+
+fn end_nodes(mut n: DropNames, id: u64, held: bool, mut d: Debit) -> Result[List[u64], AdmissionError] {
+    let mut out: List[u64] = list.new()
+    for offset in [0u64, n.bank] {
+        for k in 0u64 .. list.len(n.words.names[offset+id]) {
+            let mut node = n.words.names[offset+id][k]
+            if held { node = intern_word(mut n.words, node, 0, 0, 0, mut d)? }
+            if !exact_name(n.words, node) { continue }
+            let _ = track(mut n, node, mut d)?
+            list.push(mut out, node)
+        }
+    }
+    Ok(take out)
 }
 
 fn append_place(mut w: WordPaths, base: u64, suffix: u64, mut d: Debit) -> Result[u64, AdmissionError] {
@@ -250,7 +403,7 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
                 let x = append_place(mut n.words, base, node, mut d)?
                 for q in 0u64 .. list.len(n.tracked) {
                     if overlaps(n.words, n.tracked[q], x) {
-                        let _ = add_word(mut n.tracked, node, mut d)?
+                        let _ = track(mut n, node, mut d)?
                         break
                     }
                 }
@@ -276,7 +429,7 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
                         let root = drop_root(n.words, node)
                         if root.x != 3 || root.parent != v { continue }
                         let x = append_place(mut n.words, base, node, mut d)?
-                        if add_word(mut n.tracked, uncut(n.words, x), mut d)? { changed = true }
+                        if track(mut n, uncut(n.words, x), mut d)? { changed = true }
                     }
                 }
             }
@@ -326,14 +479,37 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
         }
         list.push(mut n.transfers, take moves)
     }
+    index_below(mut n, mut d)?
     for id in 0u64 .. bank {
         let index = routed_index(n, id)
-        for node in n.words.names[index] {
-            for q in 0u64 .. count {
-                if overlaps(n.words, node, n.tracked[q]) {
-                    let _ = add_word(mut n.hits[id], q, mut d)?
+        for k in 0u64 .. list.len(n.words.names[index]) {
+            let node = uncut(n.words, n.words.names[index][k])
+            for q in n.below[node] { let _ = add_word(mut n.hits[id], q, mut d)? }
+            let mut at = node
+            while n.words.paths[at].tag != 255 {
+                at = n.words.paths[at].parent
+                if let Some(q) = map.get(n.index, at) { let _ = add_word(mut n.hits[id], q, mut d)? }
+                if let Some(cut) = map.get(n.words.ids, Projection(parent: at, tag: 8, x: 0, y: 0)) {
+                    if let Some(q) = map.get(n.index, cut) { let _ = add_word(mut n.hits[id], q, mut d)? }
                 }
             }
+        }
+        list.sort_ordered(mut n.hits[id])
+    }
+    Ok(())
+}
+
+// Every tracked place at or inside each path.
+fn index_below(mut n: DropNames, mut d: Debit) -> Result[(), AdmissionError] {
+    charge(mut d, list.len(n.words.paths)*24)?
+    n.below = adjacency(list.len(n.words.paths))
+    for q in 0u64 .. list.len(n.tracked) {
+        let mut at = uncut(n.words, n.tracked[q])
+        loop {
+            row(mut d, list.len(n.below[at]), 8)?
+            list.push(mut n.below[at], q)
+            if n.words.paths[at].tag == 255 { break }
+            at = n.words.paths[at].parent
         }
     }
     Ok(())
