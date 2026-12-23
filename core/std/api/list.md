@@ -19,6 +19,11 @@ value for inline recovery. Plain elements may be passed as `x` without `take`.
 `list.starts_with` compares the list with a prefix of the same element type.
 `list.ends_with` compares a suffix. `list.find_slice` finds the first contiguous
 match and returns its element index. The empty needle matches at index zero.
+`list.find_bytes(xs: Bytes, start: u64, needle: Bytes) -> Option[u64]` returns the
+absolute index of the first match in `Bytes` at or after `start`. Any byte value may
+occur in either argument. The empty needle matches at `start`, and `start` past the end
+raises `Bounds`. It takes time linear in the bytes searched plus the needle, whatever
+they hold; `string.find` is the same search over text.
 These searches allocate nothing.
 
 `list.is_empty` checks the length. `list.filled(n, x)` admits room for n plain
