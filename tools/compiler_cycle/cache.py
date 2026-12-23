@@ -93,8 +93,9 @@ def find_hirsel_seed(root: Path = ROOT) -> Path:
     env_bin = os.environ.get("HIRSEL_BIN")
     if env_bin:
         cand = Path(env_bin).absolute()
-        if _has_self_host_seed(cand):
-            return cand
+        if not _has_self_host_seed(cand):
+            raise Refused(f"HIRSEL_BIN names {cand}, which is not an executable hirsel with its toolchain/ beside it")
+        return cand
     # The checkout's own native CLI runs this source's `self-host` verbs; an older seed may stage fewer tools.
     for cand in (native_cli_dir(root) / "hirsel", staged_hirsel(root=root), cache_root() / "self-host/hirsel"):
         if _has_self_host_seed(cand):

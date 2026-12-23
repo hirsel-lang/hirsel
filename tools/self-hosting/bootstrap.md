@@ -61,6 +61,10 @@ publishes it. A checkout that edits a kit source has no key and only stages. `OU
 holds the commit in `revision` and the compiler in `record.json` as `driver_digest`,
 with its size as `driver_bytes`.
 
+The seed is the kit executable `HIRSEL_BIN` names. A path that cannot be used is an
+error. Without `HIRSEL_BIN` it is the checkout's own native or staged CLI, the one in
+the user's cache, or `hirsel` on `PATH`, in that order.
+
 The key is the SHA-256 over the digest of the seed's compiler, the `git ls-tree`
 entries of `KIT_TREES` in `tools/compiler_cycle/cache.py`, the remote client's digest
 and `HIRSEL_EDGE_UDP_PEERS`. Its signed catalog has the domain `kit:<triple>:<key>`.
