@@ -298,7 +298,7 @@ static byte root(void *ctx, word *cfg, byte *out) {
     hirsel_buffer source=BUFFER("source"), guest=BUFFER("guest");
     const hirsel_publication_grant *installed=&__hirsel_publication_grant_v1;
     hirsel_publication_grant copy=*installed;
-    byte data[49] = "HIRRECIP\0\021\0\020\0";
+    byte data[49] = "HIRRECIP\0\021\0\021\0";
     hirsel_buffer recipe = {data,sizeof data,0};
     hirsel_publication_request request = {.kind=3,.recipe_bytes=sizeof data,.digest={
         0x31,0x6e,0xd0,0xca,0x8d,0xa9,0xdb,0xac,0x00,0x1e,0x8b,0xaf,0xbb,0x33,0x3d,0x35,0xca,0x0b,0x3c,0x07,0x5b,0xe3,0x2a,0xed,0x35,0x3d,0xba,0x06,0x69,0xb9,0x8e,0x8a}};
