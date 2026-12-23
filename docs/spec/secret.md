@@ -133,13 +133,76 @@ All rights on one slot must agree on its layout. The existing `ikm kdf` role
 requires the independent review of its meaning and retains its exact derivation
 and replay rules.
 
-Qualification binds that contract to the closed implementation including
-helpers, referenced data, actual call target, engine, target, CPU and profile.
-Changed code requires new evidence. Grants survive requalification for the same
-contract. Changed powers, roles, disclosures or result rights require new
-authorization even under the same name. Missing evidence, a stale dependency
-or an unaccounted target denies access. No caller-supplied callback, generic
+**Qualification.** The contract says what a kernel may do. The approval says which checked
+code does it. The compiler derives each kernel's parts from the checked program: the
+kernel, every function, constant, type, cleanup and named operation that it can reach, and
+its contract. A part that the compiler cannot name, such as a call without one fixed
+target, is refused.
+
+An approval covers exactly four things: the source structure of those parts, the target, the
+CPU features that the kernel is compiled for, and the build profile. Its identity is a
+digest of them. Changing a helper at any depth changes the identity. Comments, line
+positions and unrelated code do not.
+
+An approval does not cover the compiler version or the emitted machine code, and it does not
+vouch for the compiler itself. A build that refuses a kernel prints the compiler's identity
+beside the difference for that reason.
+
+Three files in `core/core` record the approvals. A build only reads them.
+
+| File | Each line |
+| --- | --- |
+| `protected.qualified` | The contract and the approved identity of one kernel, for one target, feature set and profile. |
+| `protected.components` | One part, and the kernels that reach it. A reviewer reads this to see what changed. |
+| `protected.receivers` | One function or operation outside the kernels that receives a protected value, with the types it takes and returns and the runtime routines that it hands the value to. |
+
+`protected.receivers` starts with three shared lines. Each names its members one by one and
+gives the reason.
+
+- `every receiver` names the storage routines that any receiver may use. The bytes of a
+  protected value are overwritten before its storage is freed or reused, and the line says
+  what overwrites them.
+- `every mover` names the routines that pass a designation on, count its holders or narrow
+  its uses. They read none of its bytes.
+- `every holder` names the operations that take a value of any type, or a designation of any
+  payload. They may use only the routines of the first two lines.
+
+Every other receiver needs its own line. No module is exempt. A function with a body needs
+no line for holding, passing, sharing or narrowing a value, because each step in the body is
+checked. A step that hands the value to a routine, an operation or a protected call without
+approval is refused.
+
+An operation that the compiler or its runtime supplies is trusted by its name and signature,
+even where the source shows a body for it. `core.ct.opaque_word` and
+`core.ct.require_shape` are examples. **A change to what such an operation does changes no
+line in these files.** The laws below cover its behaviour instead. An operation that no
+line names is refused.
+
+A native build refuses a kernel whose approval is missing or differs, and a receiver without
+an approved line. The refusal names it, says what differs and prints the lines that a
+reviewer would have to approve. It shows no protected data, and the build never writes the
+lines itself. A cached kernel is used only under the approval it was compiled with.
+
+Grants survive requalification for the same contract. Changed powers, roles, disclosures or
+result rights require new authorization even under the same name. Missing evidence, a stale
+dependency or an unaccounted target denies access. No caller-supplied callback, generic
 reveal, or application-issued qualification is admitted.
+
+Laws:
+
+- a changed helper two calls away in another module changes the identity, and a comment, a
+  moved line or an unrelated function does not;
+- a kernel compiled under an old approval is compiled again before it is linked;
+- a new function that reads a protected value is refused by name in any module, including one
+  that only holds values;
+- an operation or routine that is removed from a shared line is refused by name;
+- the last release of a block that the program owns leaves none of the value in it;
+- no key operation of the runtime leaves a secret in a freed block or dead stack frame, on
+  success or refusal ([secrets.c](../../runtime/hirsel-direct-shells/tests/secrets.c));
+- the credential comparisons accept only equal values, in a number of steps that does not
+  depend on where two values differ;
+- a protected call with the wrong role, length, issuer or holder reaches no kernel
+  ([protected.c](../../runtime/hirsel-direct-shells/tests/protected.c)).
 
 Before any private access or draw, check the recording class, evidence, complete
 request, every live issuer and current holder in role order, requested result
@@ -218,6 +281,12 @@ The first has the access role and the second the renewal role. Neither can
 serve as the issuer's comparison reference. No ordinary caller chooses the
 reference, policy or destination.
 
+The validator discloses one byte that says whether the reply was valid, then five facts:
+account, payer, scope, expiry and generation. It discloses them only when all 104 public
+bytes of the reply equal the caller's expectation, so the caller already holds each fact.
+A refused reply gives a result of zeros. The `facts` of its line in
+`core/core/protected.authority` permit these 41 bytes.
+
 The issuer holds both children and all facts privately until it has verified
 the two distinct transitions and rechecked the live account, generation,
 attempt, expiry, cancellation and authorization. A failure at either transition
@@ -289,6 +358,9 @@ reviewed contract discloses:
   discloses the values of at most four `public_names`, each at most 256 bytes, or that a name
   is absent. Any other line stays private. A repeated name, a longer value or a NUL byte in a
   value refuses the frame, and nothing from it is disclosed.
+  A frame that is damaged or cut short follows the same rules. Lines decide what is public: a
+  sender that writes an unescaped line feed inside a secret, followed by a public name and
+  `=`, has written a public line.
 
 **Delivery.** `stdout.send_secret` and `exec.send_secret` take a `delivery.Message`: public
 bytes and the secrets inserted at given marks. Every secret and every mark is checked before
