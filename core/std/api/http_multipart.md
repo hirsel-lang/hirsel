@@ -1,7 +1,8 @@
 # HTTP multipart form data
 
-The multipart decoder checks the aggregate body, part headers, and each
-part against the limits supplied by the HTTP handler.
+The multipart decoder passes each part's payload on as it arrives. It
+checks the aggregate body, the number of parts, part headers and each part
+against the limits supplied by the HTTP handler.
 
 `http_multipart.writer(boundary)` validates the boundary under RFC 2046.
 Choose a boundary that cannot appear as a delimiter in a part body.

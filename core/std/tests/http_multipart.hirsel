@@ -1,58 +1,58 @@
-// RFC 7578 section 4 and RFC 2046 section 5.1.1.
-@test
-fn multipart_preserves_body_across_every_split() {
-    let raw =
-        b"preamble\r\n--a:b \t\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nX\r\n--a:bX\r\n--a:b\r\ncontent-disposition: form-data; name=f; filename=\"a; b\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\xff\r\n--a:b--"
-    for split in 0u64 .. list.len(raw) + 1 {
-        let limits = std.http.MultipartLimits(total: list.len(raw), headers: 128, part: 9)
-        let Ok(
-            take state,
-        ) = std.http.multipart(b"Multipart/Form-Data; boundary=\"a:b\"", limits) else {
-            fail("unexpected result")
+type Heard = List[(std.http.MultipartPart, Bytes)]
+
+// Feeds the first `cut` bytes in one block and the rest in blocks of `width`.
+fn hear(
+    take form: std.http.Multipart,
+    wire: Bytes,
+    cut: u64,
+    width: u64,
+) -> Result[Heard, std.http.MultipartError] waits {
+    let mut state = take form
+    let mut heard: Heard = list.new()
+    let mut open = false
+    let sink = scoped fn(event: std.http.MultipartEvent) -> Result[(), ()] {
+        match event {
+            PartStart(part) => {
+                assert(!open)
+                open = true
+                list.push(mut heard, (clone(part), list.new()))
+            },
+            PartData(data) => {
+                assert(open)
+                list.append(mut heard[list.len(heard) - 1].1, data)
+            },
+            PartEnd => {
+                assert(open)
+                open = false
+            },
         }
-        let mut form = take state
-        let mut good = true
-        let mut seen: u64 = 0
-        let accept = scoped fn(metadata: std.http.MultipartPart, body: Bytes) {
-            if seen == 0 {
-                good = good
-                    && metadata.name == b"n"
-                    && list.len(metadata.headers) == 1
-                    && body == b"X\r\n--a:bX"
-                if let Some(_) = metadata.filename {
-                    good = false
-                }
-            } else if seen == 1 {
-                good = good
-                    && metadata.name == b"f"
-                    && list.len(metadata.headers) == 2
-                    && body == b"\x00\xff"
-                if let Some(filename) = metadata.filename {
-                    good = good && filename == b"a; b"
-                } else {
-                    good = false
-                }
-            }
-            seen += 1
-        }
-        if std.http.multipart_feed(mut form, list.slice(raw, 0, split), accept) != Ok(())
-            || std.http.multipart_feed(mut form, list.slice(raw, split, list.len(raw)), accept)
-                != Ok(())
-            || std.http.multipart_finish(take form, accept) != Ok(())
-            || !good
-            || seen != 2 {
-            fail("unexpected result")
-        }
+        Ok(())
     }
+    let mut at: u64 = 0
+    let mut end = cut
+    loop {
+        match std.http.multipart_feed(mut state, list.slice(wire, at, end), sink) {
+            Ok(_) => {},
+            Error(Form(e)) => return Error(e),
+            Error(Sink(_)) => fail("the sink never fails"),
+        }
+        if end == list.len(wire) {
+            break
+        }
+        at = end
+        end = order.min(at + width, list.len(wire))
+    }
+    match std.http.multipart_finish(take state, sink) {
+        Ok(_) => {},
+        Error(Form(e)) => return Error(e),
+        Error(Sink(_)) => fail("the sink never fails"),
+    }
+    assert(!open)
+    Ok(take heard)
 }
 
-fn form_error(take form: std.http.Multipart, wire: Bytes) -> Option[std.http.MultipartError] {
-    let mut state = take form
-    let accept = scoped fn(_: std.http.MultipartPart, _: Bytes) {}
-    if let Error(e) = std.http.multipart_feed(mut state, wire, accept) {
-        return Some(e)
-    }
-    match std.http.multipart_finish(take state, accept) {
+fn form_error(take form: std.http.Multipart, wire: Bytes) -> Option[std.http.MultipartError] waits {
+    match hear(take form, wire, list.len(wire), 1) {
         Error(e) => Some(e),
         Ok(_) => None,
     }
@@ -66,11 +66,114 @@ fn form_of(boundary: Bytes, limits: std.http.MultipartLimits) -> std.http.Multip
     result.unwrap(std.http.multipart(media, limits))
 }
 
+// RFC 7578 section 4 and RFC 2046 section 5.1.1.
+@test
+fn multipart_preserves_body_across_every_split() waits {
+    let raw =
+        b"preamble\r\n--a:b \t\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nX\r\n--a:bX\r\n--a:b\r\ncontent-disposition: form-data; name=f; filename=\"a; b\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\xff\r\n--a:b--"
+    let limits = std.http.MultipartLimits(total: list.len(raw), headers: 128, part: 9, parts: 2)
+    for split in 0u64 .. list.len(raw) + 1 {
+        for width in [1u64, list.len(raw)] {
+            let heard = result.unwrap(hear(form_of(b"a:b", limits), raw, split, width))
+            assert(list.len(heard) == 2)
+            assert(heard[0].0.name == b"n" && heard[0].0.filename == None)
+            assert(list.len(heard[0].0.headers) == 1)
+            assert(heard[0].1 == b"X\r\n--a:bX")
+            assert(heard[1].0.name == b"f" && heard[1].0.filename == Some(b"a; b"))
+            assert(list.len(heard[1].0.headers) == 2)
+            assert(heard[1].1 == b"\x00\xff")
+        }
+    }
+}
+
+// The payload, fed one byte at a time and never more than `held` bytes late.
+fn by_single_bytes(
+    take form: std.http.Multipart,
+    wire: Bytes,
+    start: u64,
+    len: u64,
+    held: u64,
+) -> Bytes waits {
+    let mut state = take form
+    let mut got: Bytes = list.new()
+    let sink = scoped fn(event: std.http.MultipartEvent) -> Result[(), ()] {
+        if let PartData(data) = event {
+            list.append(mut got, data)
+        }
+        Ok(())
+    }
+    for at in 0u64 .. list.len(wire) {
+        result.unwrap(std.http.multipart_feed(mut state, list.slice(wire, at, at + 1), sink))
+        if at >= start && at < start + len {
+            assert(at + 1 - start - list.len(got) <= held)
+        }
+    }
+    result.unwrap(std.http.multipart_finish(take state, sink))
+    take got
+}
+
+// Lines that miss the longest boundary by their last byte, or complete it and
+// then spoil the padding, are content. Only one such line may be held back.
+@test
+fn multipart_near_boundaries_stream_with_bounded_retention() waits {
+    let boundary = std.list.filled(70, b'x')
+    let mut content: Bytes = list.new()
+    for _ in 0u64 .. 400 {
+        list.append(mut content, b"\r\n--")
+        list.append(mut content, list.slice(boundary, 0, 69))
+        list.append(mut content, b"\r\r\n--")
+        list.append(mut content, boundary)
+        list.append(mut content, b"-- \t \t \t \t\r-")
+    }
+    let mut wire: Bytes = list.new()
+    list.append(mut wire, b"--")
+    list.append(mut wire, boundary)
+    list.append(mut wire, b"\r\nContent-Disposition: form-data; name=n\r\n\r\n")
+    let start = list.len(wire)
+    list.append(mut wire, content)
+    list.append(mut wire, b"\r\n--")
+    list.append(mut wire, boundary)
+    list.append(mut wire, b"--")
+    let n = list.len(wire)
+    let limits = std.http.MultipartLimits(total: n, headers: 64, part: list.len(content), parts: 1)
+    // A CRLF, two dashes, the boundary, two dashes, eight of padding and a CR.
+    let longest: u64 = 2 + 2 + 70 + 2 + 8 + 1
+    let got = bound steps(n * 48) {
+        by_single_bytes(form_of(boundary, limits), wire, start, list.len(content), longest)
+    }
+    assert(result.unwrap(take got) == content)
+}
+
+@test
+fn multipart_sink_error_ends_the_decoder() waits {
+    let limits = std.http.MultipartLimits(total: 4096, headers: 64, part: 64, parts: 4)
+    let mut form = form_of(b"a", limits)
+    let refuse = scoped fn(event: std.http.MultipartEvent) -> Result[(), u8] {
+        match event {
+            PartData(_) => Error(7),
+            _ => Ok(()),
+        }
+    }
+    let accept = scoped fn(_: std.http.MultipartEvent) -> Result[(), u8] {
+        fail("an event after the end")
+    }
+    let wire = b"--a\r\nContent-Disposition: form-data; name=n\r\n\r\nx\r\n--a--"
+    let Error(Sink(7)) = std.http.multipart_feed(mut form, wire, refuse) else {
+        fail("the sink's error")
+    }
+    let Error(Form(MultipartStopped)) = std.http.multipart_feed(mut form, wire, accept) else {
+        fail("a stopped decoder reads on")
+    }
+    let Error(Form(MultipartStopped)) = std.http.multipart_finish(take form, accept) else {
+        fail("a stopped decoder finishes")
+    }
+}
+
 // golang/go 203c30e5a71d src/mime/multipart/multipart_test.go parseTests and
 // TestVariousTextLineEndings. BSD-3-Clause, see vectors/go-LICENSE. RFC 7578 requires
 // a form-data name on each part, so rows with other headers carry one here.
 @test
-fn go_multipart_rows() {
+fn go_multipart_rows() waits {
     let rows: List[
         (String, Bytes, Bytes, List[(Bytes, Bytes)]),
     ] = [
@@ -220,23 +323,17 @@ fn go_multipart_rows() {
             [(b"value", b"\x00\x01\x02\t\n\x0b\x0c\r\x0e\x0f\x10")],
         ),
     ]
+    let limits = std.http.MultipartLimits(total: 8192, headers: 1024, part: 2048, parts: 10)
     for (label, boundary, wire, expected) in rows {
-        let limits = std.http.MultipartLimits(total: 8192, headers: 1024, part: 2048)
-        let mut form = form_of(boundary, limits)
-        let mut seen: u64 = 0
-        let mut good = true
-        let accept = scoped fn(part: std.http.MultipartPart, body: Bytes) {
-            good = good
-                && seen < list.len(expected)
-                && part.name == expected[seen].0
-                && body == expected[seen].1
-            seen += 1
-        }
-        if std.http.multipart_feed(mut form, wire, accept) != Ok(())
-            || std.http.multipart_finish(take form, accept) != Ok(())
-            || !good
-            || seen != list.len(expected) {
-            fail(string.from(label))
+        for split in 0u64 .. list.len(wire) + 1 {
+            let heard = result.unwrap(hear(form_of(boundary, limits), wire, split, list.len(wire)))
+            let mut good = list.len(heard) == list.len(expected)
+            for i in 0u64 .. order.min(list.len(heard), list.len(expected)) {
+                good = good && heard[i].0.name == expected[i].0 && heard[i].1 == expected[i].1
+            }
+            if !good {
+                fail(string.from(label))
+            }
         }
     }
 }
@@ -245,8 +342,8 @@ fn go_multipart_rows() {
 // characters, no trailing space, CRLF line breaks), RFC 7578 §4.2 (one form-data
 // disposition with a name) and each limit one byte below its need.
 @test
-fn multipart_refusals() {
-    let limits = std.http.MultipartLimits(total: 4096, headers: 64, part: 4)
+fn multipart_refusals() waits {
+    let limits = std.http.MultipartLimits(total: 4096, headers: 64, part: 4, parts: 2)
     let long = std.list.filled(70, b'x')
     let longer = std.list.filled(71, b'x')
     let medias: List[
@@ -317,13 +414,30 @@ fn multipart_refusals() {
     list.append(mut whole, b"x\r\n--a--")
     let n = list.len(whole)
     let fields = list.len(head) - 5
-    let exact = std.http.MultipartLimits(total: n, headers: fields, part: 1)
-    let total = std.http.MultipartLimits(total: n - 1, headers: fields, part: 1)
-    let headers = std.http.MultipartLimits(total: n, headers: fields - 1, part: 1)
+    let exact = std.http.MultipartLimits(total: n, headers: fields, part: 1, parts: 1)
+    let total = std.http.MultipartLimits(total: n - 1, headers: fields, part: 1, parts: 1)
+    let headers = std.http.MultipartLimits(total: n, headers: fields - 1, part: 1, parts: 1)
     assert(too_long)
     assert(result.is_ok(std.http.multipart(b"multipart/form-data; boundary=a", limits)))
     assert(form_error(form_of(long, limits), b"") == Some(MissingFinalBoundary))
     assert(form_error(form_of(b"a", exact), whole) == None)
     assert(form_error(form_of(b"a", total), whole) == Some(MultipartTotalLimit))
     assert(form_error(form_of(b"a", headers), whole) == Some(MultipartHeaderLimit))
+    let mut three: Bytes = list.new()
+    for _ in 0u64 .. 3 {
+        list.append(mut three, head)
+        list.append(mut three, b"x\r\n")
+    }
+    list.append(mut three, b"--a--")
+    assert(form_error(form_of(b"a", limits), three) == Some(MultipartCountLimit))
+    let paddings: List[
+        (u64, Option[std.http.MultipartError]),
+    ] = [(64, None), (65, Some(MultipartHeaderLimit))]
+    for (spaces, expected) in paddings {
+        let mut padded: Bytes = list.new()
+        list.append(mut padded, head)
+        list.append(mut padded, b"x\r\n--a--")
+        list.append(mut padded, std.list.filled(spaces, b' '))
+        assert(form_error(form_of(b"a", limits), padded) == expected)
+    }
 }

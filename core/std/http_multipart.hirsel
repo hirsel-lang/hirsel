@@ -4,6 +4,8 @@ type MultipartError = http.MultipartError
 
 type MultipartPart = http.MultipartPart
 
+type MultipartFeedError[E] = http.MultipartFeedError[E]
+
 type MultipartPhase: key = FormPreamble | FormHeaders | FormBody | FormClosed
 
 type MultipartTail: key =
@@ -18,12 +20,13 @@ pub opaque type Multipart {
     delimiter: Bytes,
     limits: MultipartLimits,
     total: u64,
+    parts: u64,
+    size: u64,
+    padding: u64,
     phase: MultipartPhase,
     tail: MultipartTail,
     previous_cr: bool,
-    line_start: u64,
-    buffer: Bytes,
-    part: Option[MultipartPart],
+    held: Bytes,
     fault: Option[MultipartError]
 }
 
@@ -67,12 +70,13 @@ pub fn multipart(
         delimiter: take delimiter,
         limits,
         total: 0,
+        parts: 0,
+        size: 0,
+        padding: 0,
         phase: FormPreamble,
         tail: FormPrefix(0),
         previous_cr: false,
-        line_start: 0,
-        buffer: list.new(),
-        part: None,
+        held: list.new(),
         fault: None,
     ))
 }
@@ -143,117 +147,206 @@ fn form_kind(value: Bytes, mut at: u64) -> View[Bytes] in value noalloc {
     form_trim(value, 0, at)
 }
 
-/// Feeds decoded HTTP body bytes. Each callback borrows the part and its body
-/// slice until it returns. The decoder retains at most the current part.
-/// An error is sticky. Earlier callbacks have already observed their parts.
-pub fn multipart_feed(
+/// Feeds decoded HTTP body bytes. Body bytes reach the sink in order as they
+/// arrive. The decoder keeps one header block or one possible delimiter line.
+/// Any error ends the decoder. The sink has already observed earlier events.
+pub fn multipart_feed[E](
     mut form: Multipart,
     block: Bytes,
-    on_part: scoped fn(MultipartPart, Bytes),
-) -> Result[(), MultipartError] {
+    sink: scoped fn(http.MultipartEvent) -> Result[(), E] waits,
+) -> Result[(), MultipartFeedError[E]] waits {
     if let Some(e) = form.fault {
-        return Error(e)
+        return Error(Form(e))
     }
-    if list.len(block) > form.limits.total - form.total {
-        form.fault = Some(MultipartTotalLimit)
-        return Error(MultipartTotalLimit)
+    let outcome = form_block(mut form, block, sink)
+    if let Error(e) = outcome {
+        form.fault = Some(
+            match e {
+                Form(fault) => fault,
+                Sink(_) => MultipartStopped,
+            },
+        )
     }
-    form.total += list.len(block)
-    for byte in block {
-        if let Error(e) = form_byte(mut form, byte, on_part) {
-            form.fault = Some(e)
-            return Error(e)
-        }
-    }
-    Ok(())
+    take outcome
 }
 
 /// Consumes the decoder at HTTP body EOF and requires a closing delimiter.
 /// A closing delimiter at EOF can omit its final CRLF.
-pub fn multipart_finish(
+pub fn multipart_finish[E](
     take form: Multipart,
-    on_part: scoped fn(MultipartPart, Bytes),
-) -> Result[(), MultipartError] {
+    sink: scoped fn(http.MultipartEvent) -> Result[(), E] waits,
+) -> Result[(), MultipartFeedError[E]] waits {
     if let Some(e) = form.fault {
-        return Error(e)
+        return Error(Form(e))
     }
     if form.phase == FormClosed {
         return Ok(())
     }
-    if form.tail == FormPadding(true) {
-        return form_emit(form, on_part)
+    if form.tail != FormPadding(true) {
+        return Error(Form(MissingFinalBoundary))
     }
-    Error(MissingFinalBoundary)
+    if form.phase == FormBody {
+        sink(PartEnd) ?=> Sink
+    }
+    Ok(())
 }
 
-fn form_byte(
+fn form_block[E](
     mut form: Multipart,
-    byte: u8,
-    on_part: scoped fn(MultipartPart, Bytes),
-) -> Result[(), MultipartError] {
-    match form.phase {
-        FormClosed => Ok(()),
-        FormHeaders => {
-            let n = list.len(form.buffer)
-            if n == form.limits.headers {
-                return Error(MultipartHeaderLimit)
+    block: Bytes,
+    sink: scoped fn(http.MultipartEvent) -> Result[(), E] waits,
+) -> Result[(), MultipartFeedError[E]] waits {
+    let n = list.len(block)
+    if n > form.limits.total - form.total {
+        return Error(Form(MultipartTotalLimit))
+    }
+    form.total += n
+    let mut at: u64 = 0
+    while at < n {
+        if form.phase == FormClosed {
+            return Ok(())
+        }
+        if form.phase == FormHeaders {
+            if let Some(take part) = (form_header_byte(mut form, block[at]) ?=> Form) {
+                sink(PartStart(take part)) ?=> Sink
             }
-            list.push(mut form.buffer, byte)
-            if n == 1 && list.starts_with(form.buffer, b"\r\n") {
-                return Error(InvalidPartHeaders)
+            at += 1
+            continue
+        }
+        if form.tail == FormLine && !form.previous_cr {
+            let end = match list.find_byte(block, at, n, b'\r') {
+                Some(i) => i,
+                None => n,
             }
-            if byte == b'\n' && n >= 3 && list.starts_with_at(form.buffer, n - 3, b"\r\n\r\n") {
-                form.part = Some(form_headers(list.slice(form.buffer, 0, n - 1))?)
-                list.clear(mut form.buffer)
-                form.phase = FormBody
+            if end > at {
+                form_data(mut form, list.slice(block, at, end), sink)?
+            }
+            if end == n {
+                return Ok(())
+            }
+            form_hold(mut form, b'\r')
+            form.previous_cr = true
+            at = end + 1
+            continue
+        }
+        let byte = block[at]
+        if form.previous_cr && byte == b'\n' {
+            if let FormCR(close) = form.tail {
+                form_delimiter(mut form, close, sink)?
+            } else {
+                form_hold(mut form, byte)
                 form.tail = FormPrefix(0)
-                form.line_start = 0
                 form.previous_cr = false
             }
-            Ok(())
-        },
-        _ => {
-            if form.phase == FormBody {
-                list.push(mut form.buffer, byte)
+            at += 1
+            continue
+        }
+        let next = form_tail(form.delimiter, form.tail, byte)
+        if next == FormLine {
+            form_release(mut form, sink)?
+            continue
+        }
+        if form_space(byte) && form_padded(next) {
+            if form.padding == form.limits.headers {
+                return Error(Form(MultipartHeaderLimit))
             }
-            let n = list.len(form.buffer)
-            let newline = form.previous_cr && byte == b'\n'
-            if let FormCR(close) = form.tail {
-                if newline {
-                    form_emit(form, on_part)?
-                    list.clear(mut form.buffer)
-                    form.part = None
-                    form.phase = if close {
-                        FormClosed
-                    } else {
-                        FormHeaders
-                    }
-                    form.tail = FormLine
-                    return Ok(())
-                }
-            }
-            form.tail = if newline {
-                form.line_start = n
-                FormPrefix(0)
-            } else {
-                form_tail(form.delimiter, form.tail, byte)
-            }
-            form.previous_cr = byte == b'\r'
-            if form.phase == FormBody {
-                let confirmed = if form.tail != FormLine {
-                    form_body_end(form)
-                } else if form.previous_cr {
-                    n - 1
-                } else {
-                    n
-                }
-                if confirmed > form.limits.part {
-                    return Error(MultipartPartLimit)
-                }
-            }
-            Ok(())
-        },
+            form.padding += 1
+        }
+        form_hold(mut form, byte)
+        form.previous_cr = byte == b'\r'
+        form.tail = next
+        at += 1
     }
+    Ok(())
+}
+
+fn form_header_byte(
+    mut form: Multipart,
+    byte: u8,
+) -> Result[Option[MultipartPart], MultipartError] {
+    let n = list.len(form.held)
+    if n == form.limits.headers {
+        return Error(MultipartHeaderLimit)
+    }
+    list.push(mut form.held, byte)
+    if n == 1 && list.starts_with(form.held, b"\r\n") {
+        return Error(InvalidPartHeaders)
+    }
+    if byte != b'\n' || n < 3 || !list.starts_with_at(form.held, n - 3, b"\r\n\r\n") {
+        return Ok(None)
+    }
+    let part = form_headers(list.slice(form.held, 0, n - 1))?
+    list.clear(mut form.held)
+    form.phase = FormBody
+    form.tail = FormPrefix(0)
+    form.previous_cr = false
+    form.size = 0
+    Ok(Some(take part))
+}
+
+fn form_hold(mut form: Multipart, byte: u8) {
+    if form.phase == FormBody {
+        list.push(mut form.held, byte)
+    }
+}
+
+// The held bytes turned out to be content. None of them but the first can be a
+// CR, so the byte that ended the match is the only one to look at again.
+fn form_release[E](
+    mut form: Multipart,
+    sink: scoped fn(http.MultipartEvent) -> Result[(), E] waits,
+) -> Result[(), MultipartFeedError[E]] waits {
+    form.tail = FormLine
+    form.previous_cr = false
+    form.padding = 0
+    let mut held = replace(mut form.held, list.new())
+    if list.len(held) != 0 {
+        form_data(mut form, held, sink)?
+    }
+    list.clear(mut held)
+    form.held = take held
+    Ok(())
+}
+
+fn form_data[E](
+    mut form: Multipart,
+    data: Bytes,
+    sink: scoped fn(http.MultipartEvent) -> Result[(), E] waits,
+) -> Result[(), MultipartFeedError[E]] waits {
+    if form.phase != FormBody {
+        return Ok(())
+    }
+    if list.len(data) > form.limits.part - form.size {
+        return Error(Form(MultipartPartLimit))
+    }
+    form.size += list.len(data)
+    sink(PartData(view data)) ?=> Sink
+    Ok(())
+}
+
+fn form_delimiter[E](
+    mut form: Multipart,
+    close: bool,
+    sink: scoped fn(http.MultipartEvent) -> Result[(), E] waits,
+) -> Result[(), MultipartFeedError[E]] waits {
+    let open = form.phase == FormBody
+    list.clear(mut form.held)
+    form.padding = 0
+    form.previous_cr = false
+    form.tail = FormLine
+    if open {
+        sink(PartEnd) ?=> Sink
+    }
+    if close {
+        form.phase = FormClosed
+        return Ok(())
+    }
+    if form.parts == form.limits.parts {
+        return Error(Form(MultipartCountLimit))
+    }
+    form.parts += 1
+    form.phase = FormHeaders
+    Ok(())
 }
 
 fn form_tail(delimiter: Bytes, previous: MultipartTail, byte: u8) -> MultipartTail noalloc {
@@ -292,27 +385,12 @@ fn form_padding(close: bool, byte: u8) -> MultipartTail noalloc {
     }
 }
 
-// RFC 2046 §5.1.1: the blank line after the headers can be the delimiter's CRLF.
-fn form_body_end(form: Multipart) -> u64 noalloc {
-    if form.line_start == 0 {
-        0
-    } else {
-        form.line_start - 2
+// A boundary may itself hold spaces, so only the padding after it is counted.
+fn form_padded(tail: MultipartTail) -> bool noalloc {
+    match tail {
+        FormPadding(_) => true,
+        _ => false,
     }
-}
-
-fn form_emit(
-    form: Multipart,
-    on_part: scoped fn(MultipartPart, Bytes),
-) -> Result[(), MultipartError] {
-    if let Some(metadata) = form.part {
-        let end = form_body_end(form)
-        if end > form.limits.part {
-            return Error(MultipartPartLimit)
-        }
-        on_part(metadata, list.slice(form.buffer, 0, end))
-    }
-    Ok(())
 }
 
 fn form_headers(raw_head: Bytes) -> Result[MultipartPart, MultipartError] {
