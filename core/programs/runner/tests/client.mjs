@@ -1143,7 +1143,8 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
     const malformed={tag:'Refused',value:{tag:'Malformed',value:{kind:1,at:0n}}};
     const first=h.client.call(want,bytes(7),x=>x);await settle();
     const [sent]=h.server.calls;
-    h.server.answer(sent.socket,sent.frame.stream,0n,malformed);
+    h.server.answer(sent.socket,sent.frame.stream,0n,malformed);await settle();
+    assert.equal(savedQueues(h.storage.raw)[0].ordered.settled,0n,'a decided refusal settles its position');
     assert.deepEqual(await first,malformed);
     for(const n of [8,9]){
       const answer=h.client.call(want,bytes(n),x=>x);await settle();
@@ -1268,6 +1269,9 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
     const h=await setup();await ready(h);
     const b=await setup(h.storage);await ready(b);assert.notEqual(h.storage.raw.directory[0],h.storage.raw.directory[1]);
     const a=h.client.call(want,bytes(7),x=>x);await settle();
+    const d=await setup(h.storage);await ready(d);await settle();
+    assert.equal(d.server.calls.length,0,'a queue whose owner is open is not adopted');
+    await d.client.close();
     await h.client.close();await a;await settle();
     const recoveredId=savedQueues(h.storage.raw)[0].id;
     const c=await setup(h.storage);await ready(c);
@@ -2144,8 +2148,10 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
       if(streamKey(f.values[0])===streamKey(old))f.values[2]={tag:'HistoryMissing'};
       h.server.emit(s,f);
     };
-    h.server.close(h.server.sockets[0],1001);await settle();await h.time.advance(50);
-    assert.deepEqual(await a,{tag:'LocallyUnknown'});assert.equal(h.client.state,'Ready');
+    h.server.close(h.server.sockets[0],1001);await settle();
+    let answer;void a.then(outcome=>{answer=outcome;});
+    await h.time.advance(50);await settle();
+    assert.deepEqual(answer,{tag:'LocallyUnknown'});assert.equal(h.client.state,'Ready');
     assert(h.storage.raw.streams[streamKey(old)].retired);
     const c=h.client.call(want,bytes(9),x=>x);await settle();
     const fresh=h.server.calls[2].frame.stream;

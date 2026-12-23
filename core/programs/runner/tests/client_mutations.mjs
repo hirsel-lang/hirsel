@@ -4,7 +4,8 @@ import {pathToFileURL} from 'node:url';
 function replace(text, from, to) {
   const pattern = from.trim().split(/\s+/).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
   const sites = text.match(new RegExp(pattern, 'g')) ?? [];
-  assert.equal(sites.length, 1, 'mutation must name exactly one source site');
+  // Not an AssertionError: a stale edit must not count as the law rejecting it.
+  if (sites.length !== 1) throw new Error(`mutation must name exactly one source site, found ${sites.length}`);
   return text.replace(sites[0], to);
 }
 
@@ -13,26 +14,16 @@ export const controls = {
     '    if (state.installation !== this.scope.installation || state.generation !== this.scope.generation) return;',
     '    if (state.generation !== this.scope.generation) return state;'), 'recovery-driver'],
   shared_stream: ['stream_lease', text => replace(text,
-    'const lease = await storage.lock(streamLock(state, n), false);',
-    'let lease = await storage.lock(streamLock(state, n), false);\n      if (!lease) lease = {lost: new Promise<void>(() => {}), release: async () => {}};'), 'persistence'],
-  new_work_before_recovery: ['stream_lease', text => replace(text,
-    'const idle = [...this.lanes.values()].filter(lane => !lane.record.pending && !lane.call && !kept.has(lane));',
-    'const idle = [...this.lanes.values()].filter(lane => !lane.call && !kept.has(lane));')],
+    'const lease = await this.host.storage.lock(queueLock(state, token), false); if (!lease) continue;',
+    'const lease = await this.host.storage.lock(queueLock(state, token), false) ?? {lost: new Promise<void>(() => {}), release: async () => {}};'),
+    'queues', /a queue whose owner is open is not adopted/],
   treat_as_superseded: ['history_unavailable_retires', text => replace(text,
-    "            else await this.retire(lane, 'LocallyUnknown');",
-    "            else await this.completeCalls([{lane, outcome: {tag: 'LocallyUnknown'}, advance: true}]);")],
+    'this.settle(ambiguous, new Map(), undefined, claim)', 'this.settle(ambiguous, new Map())'), 'ordered'],
   drop_pending_answer: ['history_unavailable_retires', text => replace(text,
-    "            else await this.retire(lane, 'LocallyUnknown');",
-    "            else continue;")],
-  retire_on_stale: ['history_unavailable_retires', text => replace(text,
-    '      const lane = owner(this.streams, row);\n      if (!lane) continue;\n      const pending',
-    "      const lane = owner(this.streams, row);\n      const first = this.lanes.values().next().value;\n      if (!lane && first && row.outcome.tag === 'Refused' && row.outcome.value.tag === 'HistoryUnavailable') { await this.retire(first, 'LocallyUnknown'); continue; }\n      if (!lane) continue;\n      const pending")],
+    'this.settle(ambiguous, new Map(), undefined, claim)', 'this.settle([], new Map(), undefined, claim)'), 'ordered'],
   no_directory: ['lost_stream_fences_generation', text => replace(text,
     '  return state && intact(state) ? {state, reset: false}',
     '  if (state) state.directory = Object.keys(state.streams);\n  return state ? {state, reset: false}'), 'lanes'],
-  advance_on_refusal: ['refused_p_reused', text => replace(text,
-    'if (advance && p !== maxU64) record.next = p + 1n;',
-    'if (p !== maxU64) record.next = p + 1n;'), 'lanes', /refused_p_reused/],
   send_then_commit: ['commit_before_send', text => {
     const send = 'for (const frame of window.frames(saved, room => access.cursors(room, false))) host.send(frame);';
     const patch = '    const committed = host.patch(records, edits);\n    return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);';
@@ -41,9 +32,6 @@ export const controls = {
   settle_each_reply: ['adjacent_replies_share_a_durable_completion', text => replace(text,
     '      adjacent.push(frame);',
     '      adjacent.push(frame);\n      const settled = receive.settle(adjacent);\n      if (settled instanceof Promise) return settled.then(() => { empty(adjacent); return this.drain(batch, i + 1); });\n      empty(adjacent);'), 'inbox', /adjacent_replies_share_a_durable_completion/],
-  delay_invalidation_until_loss_recorded: ['L_D1e_invalidate_before_replacement', text => replace(text,
-    "          ...teardown, {tag: 'RecordLoss'});",
-    "          ...teardown.filter(action => action.tag !== 'ClearSubscriptions'), {tag: 'RecordLoss'});"), 'state'],
   backoff_reset_at_welcome: ['backoff_requires_stable_session', text => replace(text,
     'const accepted = {...phase, credential:',
     'const accepted = {...phase, backoff: initialBackoff, credential:'), 'state'],
@@ -53,21 +41,21 @@ export const controls = {
     'ordered', /adjacent_replies_share_a_durable_completion/],
   reuse_decided_refusal: ['refused_p_reused', text => replace(text,
     '          through.set(claim, row.position);',
-    "          if (outcome.tag !== 'Refused') through.set(claim, row.position);"), 'ordered'],
+    "          if (outcome.tag !== 'Refused') through.set(claim, row.position);"), 'ordered', /a decided refusal settles its position/],
   publish_valid_prefix: ['batch_complete', text => replace(text,
     '        if ((!sub.image || sub.restored) && !initialized.has(sub)) return;',
     '        if ((!sub.image || sub.restored) && !initialized.has(sub)) continue;'), 'subscriptions'],
   resend_on_mismatch: ['request_mismatch_fences', text => replace(text,
-    "if (refusal.tag === 'RequestMismatch') await this.fence('RequestMismatch', lane, this.phase.epoch, deliveryVersion);",
-    "if (refusal.tag === 'RequestMismatch') await this.retryPending(lane, true);")],
+    '{ if (this.mismatch) return false; this.mismatch = send; } continue;', '{} continue;'),
+    'ordered', /mismatched bytes must never be resent/],
   mask_marked_refusal: ['http_403_forbidden_keeps_key_and_credential', text => replace(text,
     "  if (reply.status === 403 && refusal === 'not_allowed')",
     "  if (reply.status === 403 && reply.body === '') return {tag: 'Forbidden'};\n  if (reply.status === 403 && refusal === 'not_allowed')"), 'delivery'],
   resend_forbidden: ['http_403_forbidden_keeps_key_and_credential', text => replace(text,
     'if (!row || lane.forbidden || ', 'if (!row || '), 'lanes'],
   advance_on_mismatch: ['request_mismatch_fences', text => replace(text,
-    "if (refusal.tag === 'RequestMismatch') await this.fence('RequestMismatch', lane, this.phase.epoch, deliveryVersion);",
-    "if (refusal.tag === 'RequestMismatch') await this.completeCalls([{lane, outcome, deliveryVersion, advance: true}]);")],
+    '{ if (this.mismatch) return false; this.mismatch = send; } continue;',
+    '{ through.set(claim, row.position); terminal.push({claim, item, outcome: result.value}); } continue;'), 'ordered'],
 };
 
 export const corpusControls = {
