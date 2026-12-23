@@ -8,7 +8,6 @@
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
 # Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
-.equ SMALL_CLASSES, 128
 .equ LAST_CLASS, 184
 # A list header takes 32 bytes, so its blocks wait on this class's list.
 .equ HEADER_CLASS, 2
@@ -20,6 +19,31 @@
 .equ CACHE, 1552
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 33554432
+
+# Whole pages inside free blocks of 8 KiB or more go back to the system once enough of them
+# were freed and the heap holds four times what is charged. A free block's first word is its
+# class, with the bytes it gave back above. Those bytes may read as anything afterwards.
+.equ RETURN_CLASS, 144
+.equ RETURN_STEP, 67108864
+.equ LOOK_STEP, 4194304
+# Every second allows a return of 16 MiB, so the time a program loses to fetching pages
+# again stays a small share of its run, whatever it does with them. Seconds not used add up
+# to CREDIT. A return waits for what is free, or for WORTH seconds when more is.
+# So the first large drops after a long idle time pay for it, once: using up CREDIT (2 GiB)
+# took about 1 s longer on x86-64 Linux and 0.14 s on an M4 Mac, up to 0.14 s of it in one
+# refill of 300 MB. Dropping 2.4 GB at once took 0.2 to 0.35 s on Linux and 0.1 s on the Mac.
+.equ PACE_SHIFT, 24
+.equ CREDIT, 128
+.equ WORTH, 8
+# Bytes such blocks freed since the last return, and the count that looks again.
+.equ FREED, 2080
+.equ LOOK, 2088
+# The second since which returns are allowed for, at first that of the first look.
+.equ WHEN, 2096
+# Bytes given back and not reused.
+.equ AWAY, 2104
+# Bytes of heap mappings, without the unused ends of the ones before the current.
+.equ MAPPED, 2112
 
 # The native observer writes (time, address, payload, class, caller) atomically.
 # OBSERVE holds the native text start. The caller is relative to it, tagged in bit 63.
@@ -146,21 +170,11 @@
     mov r9, rsi
     shr r9, 4
     cmp rsi, 2048
-    jbe .Lclass\@
-    lea rax, [rsi - 1]
-    bsr rcx, rax
-    sub ecx, 3
-    shr rax, cl
-    add rax, 1
-    lea r9, [8*rcx + rax + 56]
-    shl rax, cl
-    mov r8, rax
-.Lclass\@:
+    ja .Lsteps\@
     lea r10, [rdi + 8*r9 + 64]
     mov rax, [r10]
     test rax, rax
-    je .Lempty\@
-.Ltake\@:
+    je .Lbump\@
     mov rdx, [rax + 8]
     mov [r10], rdx
 .Lreused\@:
@@ -186,26 +200,40 @@
     jne .Lclear_block\@
     .endif
     jmp .Lcommit\@
+.Lsteps\@:
+    lea rax, [rsi - 1]
+    bsr rcx, rax
+    sub ecx, 3
+    shr rax, cl
+    add rax, 1
+    lea r9, [8*rcx + rax + 56]
+    shl rax, cl
+    mov r8, rax
     # A free block of up to twice the size serves before new memory does, or blocks of
     # near sizes would each wait for an exact match.
-.Lempty\@:
-    cmp r9, SMALL_CLASSES
-    jbe .Lbump\@
     lea rcx, [r9 + 8]
     mov edx, LAST_CLASS
     cmp rcx, rdx
     cmova rcx, rdx
     mov rdx, r9
-.Labove\@:
-    cmp rdx, rcx
-    jae .Lbump\@
-    add rdx, 1
+.Lseek_block\@:
     lea r10, [rdi + 8*rdx + 64]
     mov rax, [r10]
     test rax, rax
-    je .Labove\@
+    jne .Ltake\@
+    add rdx, 1
+    cmp rdx, rcx
+    jbe .Lseek_block\@
+    jmp .Lbump\@
+.Ltake\@:
     mov r9, rdx
-    jmp .Ltake\@
+    mov rdx, [rax + 8]
+    mov [r10], rdx
+    mov rdx, [rax]
+    shr rdx, 8
+    je .Lreused\@
+    sub [rdi + AWAY], rdx
+    jmp .Lreused\@
 .Lbump\@:
     mov rax, [rdi]
     lea r10, [r8 + 16]
@@ -232,6 +260,10 @@
     cmp rax, rcx
     ja .Lrefused\@
     load_state rdi, rdx, rcx, r8
+    mov rcx, [rdi]
+    sub rcx, [rdi + 8]
+    add rcx, rsi
+    add [rdi + MAPPED], rcx
     mov edx, STATE
     cmp rdi, rdx
     je .Lmmap_main\@
@@ -344,9 +376,125 @@
     observe rax, rsi, r9, \caller
 .endm
 
+# rdx is the count at FREED and r11 the state.
+.macro give_back
+    lea rax, [rdx + LOOK_STEP]
+    mov [r11 + LOOK], rax
+    cmp rdx, RETURN_STEP
+    jb .Lgiven\@
+    push r9
+    push r12
+    push r13
+    push r14
+    sub rsp, 24
+    mov r12, r11
+    mov edi, 1
+    mov rsi, rsp
+    mov eax, 228
+    syscall
+    mov r13, [rsp]
+    mov r9, [r12 + WHEN]
+    test r9, r9
+    je .Lstart\@
+    # What the heap holds against the charge of the outermost bound or the root.
+    mov rax, [r12 + MAPPED]
+    sub rax, [r12 + 8]
+    add rax, [r12]
+    sub rax, [r12 + AWAY]
+    mov rcx, [r12 + 24]
+    mov rdx, [r12 + 32]
+.Louter\@:
+    test rdx, rdx
+    je .Lcharge\@
+    mov rcx, [rdx]
+    mov rdx, [rdx + 8]
+    jmp .Louter\@
+.Lcharge\@:
+    mov rdx, [r12 + 2248]
+    test rdx, rdx
+    je .Lcompare\@
+    lea rcx, [rcx + rdx + 1]
+.Lcompare\@:
+    mov rdx, rax
+    shr rdx, 2
+    cmp rdx, rcx
+    jb .Lkept\@
+    sub rax, rcx
+    shr rax, PACE_SHIFT
+    mov edx, WORTH
+    cmp rax, rdx
+    cmova rax, rdx
+    mov rcx, r13
+    sub rcx, r9
+    cmp rax, rcx
+    jae .Lkept\@
+    mov edx, CREDIT
+    cmp rcx, rdx
+    cmova rcx, rdx
+    sub r13, rcx
+    mov [r12 + WHEN], r13
+    shl rcx, PACE_SHIFT
+    mov [rsp + 16], rcx
+    mov ecx, RETURN_STEP
+    mov [r12 + LOOK], rcx
+    xor r13d, r13d
+    mov [r12 + FREED], r13
+    mov r14d, LAST_CLASS
+.Lgive_class\@:
+    block_size r9, r14
+    mov r8, [r12 + 8*r14 + 64]
+    jmp .Lgive_check\@
+.Lgive\@:
+    mov rcx, [r8]
+    cmp rcx, 255
+    ja .Lgive_next\@
+    lea rdi, [r8 + 4111]
+    and rdi, -4096
+    lea rsi, [r8 + r9 + 16]
+    and rsi, -4096
+    sub rsi, rdi
+    jbe .Lgive_next\@
+    lea rcx, [r13 + rsi]
+    cmp rcx, [rsp + 16]
+    ja .Lspent\@
+    mov edx, 4
+    mov eax, 28
+    syscall
+    test rax, rax
+    jne .Lgive_next\@
+    add r13, rsi
+    shl rsi, 8
+    or rsi, r14
+    mov [r8], rsi
+.Lgive_next\@:
+    mov r8, [r8 + 8]
+.Lgive_check\@:
+    test r8, r8
+    jne .Lgive\@
+    sub r14, 1
+    cmp r14, RETURN_CLASS
+    jae .Lgive_class\@
+.Lspent\@:
+    add [r12 + AWAY], r13
+    add r13, (1 << PACE_SHIFT) - 1
+    shr r13, PACE_SHIFT
+    add [r12 + WHEN], r13
+    jmp .Lkept\@
+.Lstart\@:
+    mov [r12 + WHEN], r13
+.Lkept\@:
+    add rsp, 24
+    pop r14
+    pop r13
+    pop r12
+    pop r9
+.Lgiven\@:
+.endm
+
 # The low byte names the size class. An allocation predating a still-open
 # bound refunds through that bound's saved parent word. Closed frames are gone.
-.macro release known=0
+# Only a release with give=1 looks whether to give pages back. The others count for it.
+.macro release known=0, give=0
     .if \known == 0
     test rdi, rdi
     je .Ldone\@
@@ -389,6 +537,16 @@
 .Lstore\@:
     mov [rdx], r8
 .Lrefunded\@:
+    mov r10d, RETURN_CLASS
+    cmp rax, r10
+    jae .Llarge\@
+    mov [rdi], rax
+    lea r10, [r11 + 8*rax + 64]
+    mov rcx, [r10]
+    mov [rdi + 8], rcx
+    mov [r10], rdi
+    jmp .Ldone\@
+.Llarge\@:
     mov r10d, DIRECT_CLASS
     cmp rax, r10
     je .Lunmap\@
@@ -397,6 +555,14 @@
     mov rcx, [r10]
     mov [rdi + 8], rcx
     mov [r10], rdi
+    block_size rdx, rax
+    add rdx, [r11 + FREED]
+    mov [r11 + FREED], rdx
+    .if \give
+    cmp rdx, [r11 + LOOK]
+    jb .Ldone\@
+    give_back
+    .endif
     jmp .Ldone\@
 .Lunmap\@:
     sub rdi, 16
@@ -653,7 +819,7 @@
     finish .Ldenied, rbx, r12, r13, r15
 
 .section .text.free,"ax"
-    release
+    release give=1
     xor eax, eax
     xor edx, edx
     ret
@@ -663,7 +829,7 @@
     je .Lempty
     mov r9, rdi
     mov rdi, [r9]
-    release
+    release give=1
     mov rdi, r9
     release known=1
 .Lempty:

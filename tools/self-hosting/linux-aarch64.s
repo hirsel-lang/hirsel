@@ -10,8 +10,29 @@
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 33554432
 
+// Whole pages inside free blocks of 8 KiB or more go back to the system once enough of them
+// were freed and the heap holds four times what is charged. A free block's first word is its
+// class, with the bytes it gave back above. Those bytes may read as anything afterwards.
+.equ RETURN_CLASS, 144
+.equ RETURN_STEP, 67108864
+.equ LOOK_STEP, 4194304
+// Every second allows a return of 16 MiB, so the time a program loses to fetching pages
+// again stays a small share of its run, whatever it does with them. Seconds not used add up
+// to CREDIT. A return waits for what is free, or for WORTH seconds when more is.
+.equ PACE_SHIFT, 24
+.equ CREDIT, 128
+.equ WORTH, 8
+// Bytes such blocks freed since the last return, and the count that looks again.
+.equ FREED, 2080
+.equ LOOK, 2088
+// The second since which returns are allowed for, at first that of the first look.
+.equ WHEN, 2096
+// Bytes given back and not reused.
+.equ AWAY, 2104
+// Bytes of heap mappings, without the unused ends of the ones before the current.
+.equ MAPPED, 2112
+
 // Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
-.equ SMALL_CLASSES, 128
 .equ LAST_CLASS, 184
 
 // A list header takes 32 bytes, so its blocks wait on this class's list.
@@ -467,21 +488,10 @@
     mov x11, x6
     lsr x12, x6, #4
     cmp x6, #2048
-    b.ls .Lclass\@
-    sub x13, x6, #1
-    clz x14, x13
-    mov x15, #60
-    sub x14, x15, x14
-    lsr x11, x13, x14
-    add x11, x11, #1
-    add x12, x11, x14, lsl #3
-    add x12, x12, #56
-    lsl x11, x11, x14
-.Lclass\@:
+    b.hi .Lsteps\@
     add x13, x9, x12, lsl #3
     ldr x0, [x13, #64]
-    cbz x0, .Lempty\@
-.Ltake\@:
+    cbz x0, .Lbump\@
     ldr x14, [x0, #8]
     str x14, [x13, #64]
 .Lreused\@:
@@ -506,25 +516,42 @@
     b.ne .Lclear_block\@
     .endif
     b .Lcommit\@
+.Lsteps\@:
+    sub x13, x6, #1
+    clz x14, x13
+    mov x15, #60
+    sub x14, x15, x14
+    lsr x11, x13, x14
+    add x11, x11, #1
+    add x12, x11, x14, lsl #3
+    add x12, x12, #56
+    lsl x11, x11, x14
     // A free block of up to twice the size serves before new memory does, or blocks of
     // near sizes would each wait for an exact match.
-.Lempty\@:
-    cmp x12, #SMALL_CLASSES
-    b.ls .Lbump\@
     add x15, x12, #8
     mov x14, #LAST_CLASS
     cmp x15, x14
     csel x15, x15, x14, lo
     mov x14, x12
-.Labove\@:
-    cmp x14, x15
-    b.hs .Lbump\@
-    add x14, x14, #1
+.Lseek_block\@:
     add x13, x9, x14, lsl #3
     ldr x0, [x13, #64]
-    cbz x0, .Labove\@
+    cbnz x0, .Ltake\@
+    add x14, x14, #1
+    cmp x14, x15
+    b.ls .Lseek_block\@
+    b .Lbump\@
+.Ltake\@:
     mov x12, x14
-    b .Ltake\@
+    ldr x14, [x0, #8]
+    str x14, [x13, #64]
+    ldr x14, [x0]
+    lsr x14, x14, #8
+    cbz x14, .Lreused\@
+    ldr x13, [x9, #AWAY]
+    sub x13, x13, x14
+    str x13, [x9, #AWAY]
+    b .Lreused\@
 .Lbump\@:
     ldp x0, x13, [x9]
     add x14, x11, #16
@@ -544,6 +571,12 @@
     svc #0
     cmn x0, #4095
     b.cs .Lrefused\@
+    ldp x2, x3, [x9]
+    sub x2, x2, x3
+    add x2, x2, x1
+    ldr x3, [x9, #MAPPED]
+    add x2, x2, x3
+    str x2, [x9, #MAPPED]
     add x13, x0, x1
     str x13, [x9, #8]
     add x15, x0, x14
@@ -623,8 +656,153 @@
     observe 0, \kept
 .endm
 
+// The size of the blocks of \class, 129 or more.
+.macro block_size size, class, scratch
+    sub \scratch, \class, #65
+    and \size, \scratch, #7
+    add \size, \size, #9
+    lsr \scratch, \scratch, #3
+    lsl \size, \size, \scratch
+.endm
+
+// x5 is the count at FREED and x4 the state.
+// Of the scratch registers only x11 survives.
+.macro give_back
+    mov x6, #LOOK_STEP
+    add x7, x5, x6
+    str x7, [x4, #LOOK]
+    mov x6, #RETURN_STEP
+    cmp x5, x6
+    b.lo .Lgiven\@
+    stp x29, x30, [sp, #-96]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    str x11, [sp, #64]
+    mov x19, x4
+    mov x0, #1
+    add x1, sp, #72
+    mov x8, #113
+    svc #0
+    ldr x21, [sp, #72]
+    ldr x22, [x19, #WHEN]
+    cbz x22, .Lstart\@
+    // What the heap holds against the charge of the outermost bound or the root.
+    ldp x8, x9, [x19]
+    ldr x6, [x19, #MAPPED]
+    sub x6, x6, x9
+    add x6, x6, x8
+    ldr x7, [x19, #AWAY]
+    sub x6, x6, x7
+    ldr x7, [x19, #24]
+    ldr x8, [x19, #32]
+.Louter\@:
+    cbz x8, .Lcharge\@
+    ldp x7, x8, [x8]
+    b .Louter\@
+.Lcharge\@:
+    ldr x8, [x19, #2248]
+    cbz x8, .Lcompare\@
+    add x7, x7, x8
+    add x7, x7, #1
+.Lcompare\@:
+    cmp x7, x6, lsr #2
+    b.hi .Lkept\@
+    sub x6, x6, x7
+    lsr x6, x6, #PACE_SHIFT
+    mov x7, #WORTH
+    cmp x6, x7
+    csel x6, x6, x7, lo
+    sub x7, x21, x22
+    cmp x7, x6
+    b.ls .Lkept\@
+    mov x6, #CREDIT
+    cmp x7, x6
+    csel x7, x7, x6, lo
+    sub x21, x21, x7
+    str x21, [x19, #WHEN]
+    lsl x7, x7, #PACE_SHIFT
+    str x7, [sp, #80]
+    mov x6, #RETURN_STEP
+    str x6, [x19, #LOOK]
+    str xzr, [x19, #FREED]
+    // An empty range is refused only when its start is not on a page. Pages are 4, 16 or 64 KiB.
+    mov x23, #4096
+.Lpage\@:
+    add x0, x19, x23
+    mov x1, #0
+    mov x2, #4
+    mov x8, #233
+    svc #0
+    cbz x0, .Lpaged\@
+    lsl x23, x23, #2
+    cmp x23, #16, lsl #12
+    b.lo .Lpage\@
+.Lpaged\@:
+    sub x23, x23, #1
+    mov x21, #0
+    mov x22, #LAST_CLASS
+.Lgive_class\@:
+    block_size x24, x22, x6
+    add x6, x19, x22, lsl #3
+    ldr x20, [x6, #64]
+    b .Lgive_check\@
+.Lgive\@:
+    ldr x6, [x20]
+    cmp x6, #255
+    b.hi .Lgive_next\@
+    add x0, x20, #16
+    add x1, x0, x24
+    add x0, x0, x23
+    bic x0, x0, x23
+    bic x1, x1, x23
+    subs x1, x1, x0
+    b.ls .Lgive_next\@
+    add x6, x21, x1
+    ldr x7, [sp, #80]
+    cmp x6, x7
+    b.hi .Lspent\@
+    str x1, [sp, #88]
+    mov x2, #4                      // MADV_DONTNEED
+    mov x8, #233
+    svc #0
+    cbnz x0, .Lgive_next\@
+    ldr x1, [sp, #88]
+    add x21, x21, x1
+    orr x6, x22, x1, lsl #8
+    str x6, [x20]
+.Lgive_next\@:
+    ldr x20, [x20, #8]
+.Lgive_check\@:
+    cbnz x20, .Lgive\@
+    sub x22, x22, #1
+    cmp x22, #RETURN_CLASS
+    b.hs .Lgive_class\@
+.Lspent\@:
+    ldr x6, [x19, #AWAY]
+    add x6, x6, x21
+    str x6, [x19, #AWAY]
+    mov x6, #(1 << PACE_SHIFT) - 1
+    add x6, x6, x21
+    lsr x6, x6, #PACE_SHIFT
+    ldr x7, [x19, #WHEN]
+    add x6, x6, x7
+    str x6, [x19, #WHEN]
+    b .Lkept\@
+.Lstart\@:
+    str x21, [x19, #WHEN]
+.Lkept\@:
+    ldr x11, [sp, #64]
+    ldp x23, x24, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #96
+.Lgiven\@:
+.endm
+
 // Refund to the nearest still-open payer at or before the block's epoch.
-.macro release known=0
+// Only a release with give=1 looks whether to give pages back. The others count for it.
+.macro release known=0, give=0
     .if \known == 0
     cbz x0, .Ldone\@
     .endif
@@ -650,12 +828,30 @@
     str x7, [x5]
 .Lrefunded\@:
     and x2, x2, #255
-    cmp x2, #255
-    b.eq .Lunmap\@
+    cmp x2, #RETURN_CLASS
+    b.hs .Llarge\@
     add x4, x4, x2, lsl #3
     ldr x3, [x4, #64]
     stp x2, x3, [x0]
     str x0, [x4, #64]
+    b .Ldone\@
+.Llarge\@:
+    cmp x2, #255
+    b.eq .Lunmap\@
+    add x5, x4, x2, lsl #3
+    ldr x3, [x5, #64]
+    stp x2, x3, [x0]
+    str x0, [x5, #64]
+    block_size x5, x2, x3
+    ldr x3, [x4, #FREED]
+    add x5, x5, x3
+    str x5, [x4, #FREED]
+    .if \give
+    ldr x3, [x4, #LOOK]
+    cmp x5, x3
+    b.lo .Ldone\@
+    give_back
+    .endif
     b .Ldone\@
 .Lunmap\@:
     ldr x1, [x0, #-16]!
@@ -757,7 +953,7 @@
 9:  allocation_failure
 
 .section .text.free,"ax"
-    release
+    release give=1
     mov x0, #0
     finish
 
@@ -765,7 +961,7 @@
     cbz x0, 1f
     mov x11, x0
     ldr x0, [x0]
-    release
+    release give=1
     mov x0, x11
     release known=1
 1:  mov x0, #0
