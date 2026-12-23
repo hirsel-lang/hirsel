@@ -1,0 +1,489 @@
+const STAGING: String = ".work-a"
+
+type Shelf {
+    c: admission.publication.Candidate,
+    recipe: Hash,
+    image: Bytes,
+    record: Bytes,
+}
+
+// The recipe comes first, so a publisher that keeps this order fails.
+fn shelf() -> Shelf {
+    let mut frame: Bytes = []
+    let mut rows: List[admission.publication.MemberRange] = []
+    for (
+        kind,
+        data,
+    ) in [
+        (3u8, b"recipe"),
+        (0u8, b"shared body"),
+        (0u8, b"body"),
+        (1u8, b"annex"),
+        (2u8, b"group"),
+        (4u8, b"archive"),
+        (5u8, b"value"),
+    ] {
+        let start = list.len(frame)
+        list.append(mut frame, data)
+        list.push(
+            mut rows,
+            admission.publication.MemberRange(
+                key: admission.publication.Key(kind, digest: std.sha256.hash(data)),
+                start,
+                end: list.len(frame),
+            ),
+        )
+    }
+    let recipe = admission.publication.Recipe(
+        exports: [],
+        groups: [],
+        inline_groups: [],
+        packs: [],
+        bodies: [],
+        sources: [],
+        values: [],
+        foreign_modules: [],
+        archives: [],
+        root_reaches_native: false,
+        opaque_spawns: [],
+        toolchain: [],
+        prepared: [],
+        launch: admission.publication.Launch(
+            backend: 0,
+            target: "",
+            root_limit: 0,
+            n_place: 0,
+            unit: true,
+            exit_status: false,
+            accepts_place_links: false,
+            grants: [],
+            sizing: None,
+        ),
+    )
+    let image: Bytes = b"image"
+    let mut record = raw_hash(rows[0].key.digest)
+    list.append(mut record, raw_hash([0; 32]))
+    list.append(mut record, raw_hash(std.sha256.hash(image)))
+    Shelf(
+        recipe: rows[0].key.digest,
+        c: admission.publication.Candidate(frame: take frame, rows: take rows, recipe: take recipe),
+        image: take image,
+        record: take record,
+    )
+}
+
+fn payload(s: Shelf, i: u64) -> Bytes {
+    clone(list.slice(s.c.frame, s.c.rows[i].start, s.c.rows[i].end))
+}
+
+fn place(s: Shelf, i: u64) -> String {
+    object_path(s.c.rows[i].key.kind, s.c.rows[i].key.digest)
+}
+
+fn gated(
+    take port: Served[DirOp],
+    take image: std.sim.fs.Fs,
+    c: Clock,
+    take gates: Receiver[std.sim.fs.ServeGate],
+) -> std.sim.fs.Fs waits {
+    let mut fs = take image
+    let mut plan = std.sim.world.plan(0)
+    let (tap, _): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    std.sim.fs.serve_tapped_gated(mut fs, mut plan, c, take port, take tap, take gates, take ops)
+    take fs
+}
+
+// Runs `work` over the disk. With `stop`, the worker dies before that write, sync or rename, and
+// what it wrote stays in the page cache. Returns whether `work` finished.
+fn worked(
+    tasks: Tasks,
+    wall: u64,
+    take image: std.sim.fs.Fs,
+    stop: Option[u64],
+    work: scoped fn(Dir) -> Result[(), String] waits,
+) -> (std.sim.fs.Fs, bool) waits {
+    let (c, _) = provide.clock(1, wall)
+    let (d, port) = provide.dir(bytes 65536)
+    let (
+        arm,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let (fired, _): (Sender[bool], Receiver[bool]) = channel.new(1)
+    if let Some(after) = stop {
+        let armed = channel.try_send(arm, ArmStop(after, scope: WriteOrBarrier, fired: take fired))
+        assert(result.is_ok(armed))
+    }
+    let server = task.spawn(tasks, bytes 4194304, take port, take image, c, take gates, gated)
+    let done = work(d)
+    drop(d)
+    let left = result.unwrap(task.join(take server))
+    let finished = option.is_none(stop) || option.is_none(std.sim.fs.stopped_at(left))
+    if finished {
+        result.unwrap(done)
+    }
+    (take left, finished)
+}
+
+// `cut` 0 keeps only what was synced; 1 also keeps every write. `names` 0, 1 and 2 keep no,
+// every and some unsynced names.
+fn power_cut(take image: std.sim.fs.Fs, cut: u64, names: u64, seed: u64) -> std.sim.fs.Fs {
+    let mut fs = take image
+    let third = 0xffffffffffffffffu64 / 3
+    let words: List[u64] = [cut * 0xffffffffffffffff, names * third + third / 2]
+    let mut plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: Some(seed), streams: [take words]),
+        0,
+    )
+    std.sim.fs.crash(mut fs, mut plan)
+    take fs
+}
+
+// Cuts the power before every write, sync and rename of `work`, and after the last, and
+// returns the first fault `check` finds on the disk that is left.
+fn cuts(
+    tasks: Tasks,
+    base: std.sim.fs.Fs,
+    work: scoped fn(Dir) -> Result[(), String] waits,
+    check: scoped fn(Dir) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut stop = 0u64
+    loop {
+        let (image, finished) = worked(tasks, 5000, clone(base), Some(stop), work)
+        for (
+            cut,
+            names,
+            seed,
+        ) in [
+            (0u64, 0u64, 0u64),
+            (1u64, 0u64, 0u64),
+            (1u64, 1u64, 0u64),
+            (1u64, 2u64, 1u64),
+            (1u64, 2u64, 2u64),
+        ] {
+            let mut fault: Result[(), String] = Ok(())
+            let _ = worked(
+                tasks,
+                9000,
+                power_cut(clone(image), cut, names, seed),
+                None,
+                scoped fn(d: Dir) -> Result[(), String] waits {
+                    fault = check(d)
+                    Ok(())
+                },
+            )
+            fault ?=> |why| "stop \(stop), cut \(cut), names \(names): \(why)"
+        }
+        if finished {
+            return Ok(())
+        }
+        stop += 1
+    }
+}
+
+// Every file a reader can name. Each must hold the bytes its name says.
+fn readable(d: Dir) -> Result[Map[String, Bytes], String] waits {
+    let mut out: Map[String, Bytes] = map.new()
+    for parent in [
+        "bodies",
+        "annexes",
+        "groups",
+        "recipes",
+        "archives",
+        "values",
+        "images",
+        "assemblies",
+    ] {
+        if let Error(NotFound) = host.stat(d, parent) {
+            continue
+        }
+        let mut entries: List[std.dir.Entry] = []
+        std.dir.list(d, mut entries, Some(clone(parent))) ?=> |_| "cannot list \(parent)"
+        for entry in entries {
+            if (parent == "images" || parent == "assemblies")
+                && string.starts_with(entry.name, ".hirsel-tmp-") {
+                continue
+            }
+            let path = "\(parent)/\(entry.name)"
+            let data = get(d, path, 4096)?
+            if std.digest.to_hex(std.sha256.hash(data)) != entry.name {
+                return Error("\(path) does not hold what it names")
+            }
+            map.insert(mut out, take path, take data)
+        }
+    }
+    Ok(take out)
+}
+
+fn complete(s: Shelf, files: Map[String, Bytes]) -> Result[(), String] {
+    if map.contains(files, object_path(3, s.recipe)) {
+        for i in 0u64 .. list.len(s.c.rows) {
+            if !map.contains(files, place(s, i)) {
+                return Error("the recipe is there without \(place(s, i))")
+            }
+        }
+    }
+    for (path, data) in files {
+        if !string.starts_with(path, "assemblies/") {
+            continue
+        }
+        let image = std.digest.to_hex(hash_of(list.slice(data, 64, 96))?)
+        for need in ["images/\(image)", object_path(3, hash_of(list.slice(data, 0, 32))?)] {
+            if !map.contains(files, need) {
+                return Error("the record is there without \(need)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_objects(d: Dir, s: Shelf) -> Result[(), String] waits {
+    std.dir.create_dir(d, STAGING) ?=> |_| "cannot create staging"
+    let dir = host.open_dir(d, STAGING) ?=> |_| "cannot open staging"
+    for i in 0u64 .. list.len(s.c.rows) {
+        if s.c.rows[i].key.kind != 3 && i != 1 {
+            std.file.write(dir, staged(s.c.rows[i].key), payload(s, i)) ?=> |_| "cannot stage"
+        }
+    }
+    prepare_install(d, STAGING, s.c)?
+    let _ = install(d, s.c, Some(STAGING))?
+    Ok(())
+}
+
+fn clear(d: Dir) -> Result[(), String] waits {
+    discard(d, STAGING) ?=> |_| "cannot clear staging"
+    Ok(())
+}
+
+fn admit_objects(d: Dir, s: Shelf) -> Result[(), String] waits {
+    stage_objects(d, s)?
+    let dir = host.open_dir(d, STAGING) ?=> |_| "cannot open staging"
+    host.remove(dir, "pending") ?=> |_| "cannot commit"
+    host.sync_dir(dir) ?=> |_| "cannot sync staging"
+    clear(d)
+}
+
+fn assemble_image(d: Dir, s: Shelf, linked: bool) -> Result[(), String] waits {
+    std.dir.create_dir(d, STAGING) ?=> |_| "cannot create staging"
+    let path = "\(STAGING)/image"
+    std.file.write(d, path, s.image) ?=> |_| "cannot stage image"
+    publish_assembly(
+        d,
+        if linked {
+            Some(path)
+        } else {
+            None
+        },
+        std.sha256.hash(s.image),
+        s.image,
+        std.sha256.hash(s.record),
+        s.record,
+        scoped fn() -> Result[(), Failure] {
+            Ok(())
+        },
+    )
+        ?=> |_| "cannot publish the assembly"
+    clear(d)
+}
+
+// A disk whose synced state is only what `work` leaves. Nothing is pending on it.
+fn settled(
+    tasks: Tasks,
+    take image: std.sim.fs.Fs,
+    work: scoped fn(Dir) -> Result[(), String] waits,
+) -> std.sim.fs.Fs waits {
+    let (made, _) = worked(tasks, 1000, take image, None, work)
+    power_cut(take made, 0, 0, 0)
+}
+
+fn stocked(tasks: Tasks, s: Shelf) -> std.sim.fs.Fs waits {
+    settled(
+        tasks,
+        std.sim.fs.new(),
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            put(d, place(s, 1), payload(s, 1))
+        },
+    )
+}
+
+@test
+fn a_power_cut_leaves_only_complete_objects_images_and_records(tasks: Tasks) waits {
+    let s = shelf()
+    let base = stocked(tasks, s)
+    let kept = place(s, 1)
+    let mut before: Option[(u64, i64)] = None
+    let _ = worked(
+        tasks,
+        1000,
+        clone(base),
+        None,
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            let at = host.stat(d, kept) ?=> |_| "missing body"
+            before = Some((at.inode, at.modified_ns))
+            Ok(())
+        },
+    )
+    let check = scoped fn(d: Dir) -> Result[(), String] waits {
+        let files = readable(d)?
+        complete(s, files)?
+        let at = host.stat(d, kept) ?=> |_| "lost the present body"
+        if (at.inode, at.modified_ns) != option.unwrap(before) {
+            return Error("rewrote the present body")
+        }
+        recover_uploads(d) ?=> |_| "cannot recover"
+        let after = readable(d)?
+        complete(s, after)?
+        let mut new = 0u64
+        for i in 0u64 .. list.len(s.c.rows) {
+            if i != 1 && map.contains(after, place(s, i)) {
+                new += 1
+            }
+        }
+        if new != 0 && new != list.len(s.c.rows) - 1 {
+            return Error("recovery kept part of a closure")
+        }
+        Ok(())
+    }
+    for linked in [true, false] {
+        result.unwrap(cuts(
+            tasks,
+            base,
+            scoped fn(d: Dir) -> Result[(), String] waits {
+                admit_objects(d, s)?
+                assemble_image(d, s, linked)
+            },
+            check,
+        ))
+    }
+    result.unwrap(cuts(
+        tasks,
+        base,
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            stage_objects(d, s)?
+            clear(d)
+        },
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            recover_uploads(d) ?=> |_| "cannot recover"
+            if map.len(readable(d)?) != 1 {
+                return Error("a refused upload left an object")
+            }
+            Ok(())
+        },
+    ))
+}
+
+@test
+fn a_retry_after_a_dead_worker_syncs_the_image_before_its_record(tasks: Tasks) waits {
+    let s = shelf()
+    let base = settled(
+        tasks,
+        stocked(tasks, s),
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            admit_objects(d, s)
+        },
+    )
+    for linked in [true, false] {
+        let mut stop = 0u64
+        loop {
+            let (
+                dead,
+                finished,
+            ) = worked(
+                tasks,
+                5000,
+                clone(base),
+                Some(stop),
+                scoped fn(d: Dir) -> Result[(), String] waits {
+                    assemble_image(d, s, linked)
+                },
+            )
+            if finished {
+                break
+            }
+            result.unwrap(cuts(
+                tasks,
+                dead,
+                scoped fn(d: Dir) -> Result[(), String] waits {
+                    recover_uploads(d) ?=> |_| "cannot recover"
+                    assemble_image(d, s, linked)
+                },
+                scoped fn(d: Dir) -> Result[(), String] waits {
+                    complete(s, readable(d)?)
+                },
+            ))
+            stop += 1
+        }
+    }
+}
+
+// Publishes in the right order except that one file's sync, or the sync of its name, comes last.
+fn misordered(d: Dir, s: Shelf, name: bool, late: String) -> Result[(), String] waits {
+    let mut files: List[(String, Bytes)] = []
+    for i in 1u64 .. list.len(s.c.rows) {
+        list.push(mut files, (place(s, i), payload(s, i)))
+    }
+    list.push(mut files, (place(s, 0), payload(s, 0)))
+    for (parent, data) in [("images", clone(s.image)), ("assemblies", clone(s.record))] {
+        list.push(mut files, ("\(parent)/\(std.digest.to_hex(std.sha256.hash(data)))", clone(data)))
+    }
+    for last in [false, true] {
+        for (path, data) in files {
+            let slipped = string.starts_with(path, late)
+            if last && !slipped {
+                continue
+            }
+            let dir = std.dir.create_dir_all(d, option.unwrap(std.path.parent(path)))
+                ?=> |_| "cannot create a directory"
+            if !last {
+                host.sync_dir(d) ?=> |_| "cannot sync the root"
+                std.file.write(d, "staged", data) ?=> |_| "cannot stage"
+            }
+            if last == (slipped && !name) {
+                let from = if last {
+                    clone(path)
+                } else {
+                    "staged"
+                }
+                let mut f = host.open(d, from, Read) ?=> |_| "cannot open"
+                host.sync(mut f) ?=> |_| "cannot sync"
+                host.close(take f) ?=> |_| "cannot close"
+            }
+            if !last {
+                host.rename(d, "staged", path) ?=> |_| "cannot rename"
+            }
+            if last == (slipped && name) {
+                host.sync_dir(dir) ?=> |_| "cannot sync a directory"
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_barrier_out_of_order_is_caught(tasks: Tasks) waits {
+    let s = shelf()
+    for (
+        name,
+        late,
+        caught,
+    ) in [
+        (false, "nothing", false),
+        (false, "annexes/", true),
+        (true, "annexes/", true),
+        (false, "images/", true),
+        (true, "images/", true),
+    ] {
+        let found = cuts(
+            tasks,
+            std.sim.fs.new(),
+            scoped fn(d: Dir) -> Result[(), String] waits {
+                misordered(d, s, name, late)
+            },
+            scoped fn(d: Dir) -> Result[(), String] waits {
+                complete(s, readable(d)?)
+            },
+        )
+        assert(result.is_err(found) == caught)
+    }
+}
