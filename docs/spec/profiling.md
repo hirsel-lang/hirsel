@@ -217,16 +217,17 @@ the same stacks, frequency and event selection. Rolling captures use their
 own recorder budget.
 
 When present, the `perf_buffers` JSON value in `run_meta` appears as an
-object in summary quality. It reports target and actual data bytes per ring,
-the growth budget and limiting reason, peak simultaneous rings and mapped
-bytes, and the highest pending byte count and fill fraction observed at a
-drain. A burst can fill a ring between observations. The `losses` list
+object in summary quality. It reports the data bytes per ring, peak
+simultaneous rings and mapped bytes, the highest pending byte count observed
+at a drain, and `limited_by`: what kept the rings smaller than planned, or
+null when they had their full size. A burst can fill a ring between observations. The `losses` list
 groups kernel-reported lost records by ring CPU and event. A migrating
 thread's ring has a null CPU because the reporting CPU can differ from
 the CPU that lost records. A ring may also carry metadata. Its event
 identifies the stream, not the contents of each missing record.
 `samples_lost` remains the sum. When there is loss, `perf_loss_advice`
-describes ways to reduce pressure and the risk of stack truncation.
+says what limited the rings and what to change. If nothing did, other work kept
+the profiler off the CPU until a ring filled.
 
 The default event is `cycles`. The profiler uses `cpu-clock` if the PMU lacks
 hardware cycles and records the reason in `fallback_reason`. Each `--pmu`
@@ -572,6 +573,11 @@ backing lifetime and tracks the peak membership in bounded runtime storage.
 The offline importer unwinds the captured registers and stack bytes with
 the same CFI evaluator as CPU profiles, then aggregates by callsite.
 
+Both modes record every allocation and free on Linux, so `--mem` is slow for a program that
+allocates a lot, and `--mem=sampled` is no faster. An allocation and its free take about 3 µs more.
+A program that did nothing else, 400,000 of them, ran 80 to 160 times slower: 8 to 14 ms without
+`--mem` and 1.1 to 1.5 s with it. Take CPU and time figures from a capture without `--mem`.
+
 Memory uses metric version 2. `charged_bytes` counts MEM-19 reservations
 from the root, including bounds, tasks, grants and startup. `retained_bytes`
 counts live backing requests. `slack_bytes` counts unassigned region chunk
@@ -770,12 +776,21 @@ excludes the in-process runtime recorder and the kernel's PMU interrupt
 cost, which the target pays. A host-root stack is a successful
 unwind, whether it ends at a native thread's root or at a host stack
 boundary. Its share describes how much of the capture reached host roots.
-A share is null when no samples were captured. Query results encode
+A share is null when no samples were captured.
+
+`exit_status` is the program's exit status, an integer, and `exit_signal` the number of the
+signal that killed it. At most one has a value. Both are null when the end was not seen, as in
+an attach, a rolling snapshot or a macOS capture. The summary's text says when a program failed
+and when its end is unknown.
+
+Query results encode
 unsigned integers above 2^53 as decimal strings.
 The `truncated_stacks` warning applies when more than 0.5% of received CPU
 samples have truncated stacks (`stacks_truncated` divided by `samples_total`).
-Every truncated stack remains in the count. Any quality warning makes the
-verdict `degraded`.
+Every truncated stack remains in the count. The `unresolved_symbols` and
+`unwind_failures` warnings apply when more than 1% of samples, and more than one,
+have no name or no complete stack. Any quality warning makes the verdict
+`degraded`.
 
 `quality.cpu_classes` gives, for each event, the samples and the summed period
 of the `total` and of each `class`: `user`, `kernel`, `contradictory` and
@@ -792,7 +807,15 @@ they rank: the `total` and `attributable` samples and periods, the
 `attributable_fraction`, the `required_fraction`, and whether the `ranking`
 is `shown`, `withheld`, or `empty` because the event has no sample.
 
-A ranking needs at least half of the event's period to be attributable. Below
+A ranking needs the evidence of at least 20 samples of equal period. With unequal periods, that
+is the square of their sum divided by the sum of their squares, so the tiny samples at the
+start of a capture add almost nothing. With fewer, chance often puts the wrong function first.
+`reason` says how many samples there were, and the summary warns with `few_cpu_samples`. An
+event with no sample is `empty` and has no warning. A program that sleeps or ends at once is such
+a program, not a faulty capture. `prof top` and `prof summary` use the same rules. Task records
+let the summary rank waits with fewer samples.
+
+A ranking also needs at least half of the event's period to be attributable. Below
 half, the period that has no name outweighs every listed row together, so one
 hidden function could outrank the whole table and no order among the rows can
 be trusted. The rows are then empty, `reason` says why, and the summary warns

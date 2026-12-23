@@ -8,8 +8,17 @@
 const INLINE_DEBITS: String =
     "Inline debits have refill or scope attribution. A Capacity raise from an elided bound may appear as capacity_unattributed with no parent or limit. Exact source-scope coverage requires exact-logical observation."
 
-pub const PERF_LOSS_ADVICE: String =
-    "Loss counts kernel records, which can include metadata. Try fewer --pmu events or a lower host.prof.cpu_hz. Check available memory and the perf locked-memory allowance. Smaller host.prof.stack_bytes can truncate stacks. Check stacks_truncated and unwind_failed."
+// Why sample buffers overflowed, and what helps. `buffers` is the `perf_buffers` value.
+pub fn perf_loss_advice(buffers: String) -> String {
+    let limit = if string.contains(buffers, "\"limited_by\":\"locked memory\"") {
+        "The locked-memory allowance kept the buffers smaller than planned: raise RLIMIT_MEMLOCK"
+    } else if string.contains(buffers, "\"limited_by\":\"group cap\"") {
+        "The number of buffers kept each smaller than planned: use fewer --pmu events"
+    } else {
+        "The buffers had their full size, so other work kept the profiler off the CPU until one filled: use a less busy host"
+    }
+    "Loss counts kernel records, which can include metadata. \(limit), or a lower host.prof.cpu_hz. Smaller host.prof.stack_bytes also helps but can truncate stacks. Check stacks_truncated and unwind_failed."
+}
 
 // --- Shared helpers ---
 
@@ -111,6 +120,9 @@ pub type EventClasses {
     by_address: ClassWeight,
     by_neither: ClassWeight,
     attributable: ClassWeight,
+    // Its sample count if every sample had the same period, so that the tiny
+    // first periods the kernel takes to find the rate add next to nothing.
+    evidence: f64,
     // For the primary event of a capture that kept them.
     totals: Option[CpuTotals],
 }
@@ -148,6 +160,7 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
         by_address: clone(none),
         by_neither: clone(none),
         attributable: clone(none),
+        evidence: 0.0,
         totals: if hprof_format.meta_get(p, "primary_event") == Some(clone(event)) {
             cpu_totals(p)?
         } else {
@@ -155,11 +168,14 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
         },
     )
     let mut named: Map[u64, bool] = map.new()
+    let mut squares: f64 = 0.0
     for s in p.cpu_samples {
         if s.event != event {
             continue
         }
         add_class(mut out.total, s.period)?
+        let period: f64 = float.from_int(s.period)
+        squares += period * period
         let mut placed = false
         match s.class {
             hprof_format.UserClass => {
@@ -191,6 +207,10 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
                 add_class(mut out.attributable, s.period)?
             }
         }
+    }
+    if float.gt(squares, 0.0) {
+        let whole: f64 = float.from_int(out.total.period)
+        out.evidence = whole * whole / squares
     }
     Ok(take out)
 }
@@ -254,6 +274,11 @@ pub type QualityReport {
     classes: List[EventClasses],
 }
 
+// One stray sample says nothing about the rest, however few there are.
+fn over_one_percent(part: u64, total: u64) -> bool noalloc {
+    part > 1 && part > total / 100
+}
+
 pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     let Some(primary) = hprof_format.meta_get(p, "primary_event") else {
         return Error("profile primary event is missing")
@@ -272,10 +297,10 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     if truncated > total / 200 {
         push_unique_str(mut warnings, "truncated_stacks")
     }
-    if unwind_failed != 0 {
+    if over_one_percent(unwind_failed, total) {
         push_unique_str(mut warnings, "unwind_failures")
     }
-    if unresolved != 0 {
+    if over_one_percent(unresolved, total) {
         push_unique_str(mut warnings, "unresolved_symbols")
     }
     if hprof_format.meta_u64(p, "mem_complete")? == Some(0) {
@@ -314,7 +339,11 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         if c.attributable.period < c.total.period - c.attributable.period {
             push_unique_str(mut warnings, "low_cpu_coverage")
         }
-        if sampled_below(c, SAMPLED_HEALTHY) {
+        if few_samples(c) {
+            if c.total.samples != 0 {
+                push_unique_str(mut warnings, "few_cpu_samples")
+            }
+        } else if sampled_below(c, SAMPLED_HEALTHY) {
             push_unique_str(mut warnings, "cpu_sampling_shortfall")
         }
         if let Some(t) = c.totals {
@@ -456,7 +485,10 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         if e.key == "perf_buffers" && lost != 0 {
             list.push(
                 mut entries,
-                QualityEntry(key: "perf_loss_advice", value: QualityText(PERF_LOSS_ADVICE)),
+                QualityEntry(
+                    key: "perf_loss_advice",
+                    value: QualityText(perf_loss_advice(e.value)),
+                ),
             )
         }
     }
@@ -470,6 +502,11 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     }
     if !has_sidecar {
         list.push(mut entries, QualityEntry(key: "sidecar_sha256", value: QualityMissing))
+    }
+    for key in ["exit_status", "exit_signal"] {
+        if option.is_none(hprof_format.meta_get(p, key)) {
+            list.push(mut entries, QualityEntry(key: string.from(key), value: QualityMissing))
+        }
     }
     list.push(
         mut entries,

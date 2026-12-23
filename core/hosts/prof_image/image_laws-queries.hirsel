@@ -317,7 +317,8 @@ fn hirsobs5_import_and_all_14_queries_match_rust_oracle() {
     assert(writer_gap)
 
     // 8. top
-    let Ok(q_top) = prof_query.query_top(p, None, false, false, "*", 10) else {
+    let busy = with_leaf_samples(p, c4, 30, c2, 10)
+    let Ok(q_top) = prof_query.query_top(busy, None, false, false, "*", 10) else {
         fail("top")
     }
     let mut leaf_self = 0u64
@@ -326,10 +327,10 @@ fn hirsobs5_import_and_all_14_queries_match_rust_oracle() {
             leaf_self = row.self_total
         }
     }
-    assert(leaf_self == 50 && !q_top.truncated && list.len(q_top.rows) > 1)
+    assert(leaf_self == 30 && !q_top.truncated && list.len(q_top.rows) > 1)
     // A limit below the matching functions keeps the costliest and says so,
     // in the typed result and in its machine view.
-    let Ok(capped) = prof_query.query_top(p, None, false, false, "*", 1) else {
+    let Ok(capped) = prof_query.query_top(busy, None, false, false, "*", 1) else {
         fail("capped top")
     }
     assert(
@@ -2834,6 +2835,16 @@ fn weighs(w: prof_query.ClassWeight, samples: u64, period: u64) -> bool noalloc 
     w.samples == samples && w.period == period
 }
 
+fn repeated(cases: List[ClassCase], times: u64) -> List[ClassCase] {
+    let mut out: List[ClassCase] = []
+    for _ in 0u64 .. times {
+        for c in cases {
+            list.push(mut out, clone(c))
+        }
+    }
+    out
+}
+
 // Decodes each record as perf wrote it, classifies it and stores it under a
 // function named for its class.
 fn classed_profile(cases: List[ClassCase], kernel_requested: bool) -> hprof_format.Hprof {
@@ -2965,9 +2976,10 @@ fn cpu_classes_add_up_to_every_recorded_period() {
     assert(weighs(c.by_neither, 2, 10) && weighs(c.attributable, 2, 1500))
     assert(hprof_format.meta_get(p, "cpu_scope_requested") == Some("user_only"))
     assert(hprof_format.meta_get(p, "cpu_scope_achieved") == Some("user_only"))
-    let top = result.unwrap(prof_query.query_top(p, None, false, false, "*", 10))
+    let often = classed_profile(repeated(cases, 20), false)
+    let top = result.unwrap(prof_query.query_top(often, None, false, false, "*", 10))
     assert(list.len(top.rows) == 1 && top.rows[0].key == "app_loop")
-    assert(top.rows[0].self_total == 1500)
+    assert(top.rows[0].self_total == 30000)
     let folded = result.unwrap(string.from_utf8(result.unwrap(prof_export.export_folded(p))))
     assert(folded == "[contradictory] 430\n[unknown] 15\napp_loop 1500\n")
 
@@ -2984,17 +2996,17 @@ fn cpu_classes_add_up_to_every_recorded_period() {
 fn a_ranking_needs_half_the_period_attributed() {
     // The 445 outside user code outweighs 444 and only equals 445.
     for (user_period, ranked) in [(444u64, false), (445u64, true)] {
-        let p = classed_profile(
-            [
-                ClassCase(misc: 2, pc: 0x401234, mapped: true, period: user_period),
-                ClassCase(misc: 1, pc: 0xffffffff81000000, mapped: false, period: 445),
-            ],
-            false,
-        )
+        let pair: List[
+            ClassCase,
+        ] = [
+            ClassCase(misc: 2, pc: 0x401234, mapped: true, period: user_period),
+            ClassCase(misc: 1, pc: 0xffffffff81000000, mapped: false, period: 445),
+        ]
+        let p = classed_profile(repeated(pair, 20), false)
         let top = result.unwrap(prof_query.query_top(p, None, false, false, "*", 10))
         assert(list.is_empty(top.rows) == !ranked)
-        assert(weighs(top.coverage.attributable, 1, user_period))
-        assert(weighs(top.coverage.total, 2, user_period + 445))
+        assert(weighs(top.coverage.attributable, 20, 20 * user_period))
+        assert(weighs(top.coverage.total, 40, 20 * (user_period + 445)))
         let mut shown = std.json.builder()
         prof_query.write_top(mut shown, top)
         let text = std.json.finish_builder(take shown)
@@ -3010,6 +3022,67 @@ fn a_ranking_needs_half_the_period_attributed() {
     }
 }
 
+@test
+fn a_handful_of_samples_ranks_nothing() {
+    // The kernel's first periods are tiny: forty of them beside eight full ones are eight samples.
+    let start: List[ClassCase] = [ClassCase(misc: 2, pc: 0x401234, mapped: true, period: 1)]
+    let full: List[ClassCase] = [ClassCase(misc: 2, pc: 0x401234, mapped: true, period: 1000000)]
+    for (
+        count,
+        ranking,
+        reason,
+    ) in [
+        (0u64, "empty", "No CPU sample was taken"),
+        (8u64, "withheld", "Only 48 CPU samples to rank"),
+        (20u64, "shown", ""),
+    ] {
+        let mut cases = if count == 0 {
+            []
+        } else {
+            repeated(start, 40)
+        }
+        list.append(mut cases, repeated(full, count))
+        let p = classed_profile(cases, false)
+        let top = result.unwrap(prof_query.query_top(p, None, false, false, "*", 10))
+        assert(list.is_empty(top.rows) == (ranking != "shown"))
+        let mut shown = std.json.builder()
+        prof_query.write_top(mut shown, top)
+        assert(has_sub(std.json.finish_builder(take shown), "\"ranking\":\"\(ranking)\""))
+        let causes = result.unwrap(prof_query.query_causes(p, 5))
+        if ranking != "shown" {
+            assert(has_sub(option.unwrap(clone(causes.withheld)), reason))
+        }
+    }
+}
+
+// Wait statuses as wait(2) gives them, with bit 32 for a program seen to end.
+@test
+fn a_failed_program_is_told_from_an_unknown_end() {
+    for (
+        ended,
+        status,
+        signal,
+        said,
+    ) in [
+        (0u64, "null", "null", "How the program ended was not recorded."),
+        (0x100000000u64, "0", "null", ""),
+        (0x100000300u64, "3", "null", "The program failed with exit status 3."),
+        (0x100000009u64, "null", "9", "The program failed: signal 9 killed it."),
+        (0x10000008bu64, "null", "11", "The program failed: signal 11 killed it."),
+    ] {
+        let mut p = classed_profile([], false)
+        prof_rolling.note_end(mut p.meta, ended)
+        let mut b = std.json.builder()
+        result.unwrap(prof_query.write_quality(mut b, result.unwrap(prof_query.compute_quality(p))))
+        let text = std.json.finish_builder(take b)
+        assert(has_sub(text, "\"exit_status\":\(status)"))
+        assert(has_sub(text, "\"exit_signal\":\(signal)"))
+        let causes = prof_query.causes_text(result.unwrap(prof_query.query_causes(p, 5)))
+        assert(has_sub(causes, said) && has_sub(causes, "ended was") == (ended == 0))
+        assert(has_sub(causes, "failed") == (status != "0" && ended != 0))
+    }
+}
+
 // Megacycles perf sampled and counted on one core of a host with a 1000 Hz ceiling.
 @test
 fn a_throttled_sampler_does_not_rank_what_it_missed() {
@@ -3019,12 +3092,10 @@ fn a_throttled_sampler_does_not_rank_what_it_missed() {
         throttled,
         ranked,
     ) in [(7942u64, 14052u64, 997u64, false), (12243u64, 12777u64, 99u64, true)] {
-        let mut p = classed_profile(
-            [ClassCase(misc: 2, pc: 0x401234, mapped: true, period: sampled)],
-            false,
-        )
-        hprof_format.meta_set(mut p.meta, "cpu_period_sampled", "\(sampled)", true)
-        hprof_format.meta_set(mut p.meta, "cpu_period_counted", "\(counted)", true)
+        let one: List[ClassCase] = [ClassCase(misc: 2, pc: 0x401234, mapped: true, period: sampled)]
+        let mut p = classed_profile(repeated(one, 20), false)
+        hprof_format.meta_set(mut p.meta, "cpu_period_sampled", "\(20 * sampled)", true)
+        hprof_format.meta_set(mut p.meta, "cpu_period_counted", "\(20 * counted)", true)
         hprof_format.meta_set(mut p.meta, "cpu_throttled", "\(throttled)", true)
         let top = result.unwrap(prof_query.query_top(p, None, false, false, "*", 10))
         assert(list.is_empty(top.rows) == !ranked)

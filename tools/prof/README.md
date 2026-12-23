@@ -132,8 +132,11 @@ to size the rings. A launch opens one ring per online CPU and selected event,
 and every thread of the program shares them. The launcher merges those rings
 by time as it writes the capture. Attach opens one ring per thread and event,
 starting from the target's tasks, and so does a launch whose CPUs do not fit
-at the smallest ring size. Each ring includes a metadata page. The planner
-uses the smaller of 64 MiB and the locked-memory allowance, and counts
+at the smallest ring size. Each ring includes a metadata page. A ring per CPU
+holds 120 ms of samples, so the launcher can be kept off a busy CPU that long
+without loss, and a ring per thread holds 30 ms, so that more threads fit. No
+ring is larger than 4 MiB. The planner uses the smaller of the locked-memory
+allowance and 130 MiB for rings per CPU or 64 MiB for rings per thread, and counts
 available descriptors after the launcher's open files and a rescan slot. With
 rings per thread, new threads must fit with every event at the chosen size. An
 insufficient minimum refuses capture. The kernel can still refuse a mapping if
