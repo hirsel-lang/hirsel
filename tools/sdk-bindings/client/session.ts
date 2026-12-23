@@ -19,7 +19,7 @@ import {subprotocol, Frame as protocolFrame, type Done, type Frame, type Want, t
 import {CallWriter, type OrderedFrameScratch} from './credit.js';
 import {callDemand, LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
   KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall} from './lanes.js';
-import {Queues, type Item} from './queues.js';
+import {Queues} from './queues.js';
 import {credentialUsable, HttpAuthority, ReleaseObserver} from './delivery.js';
 import type {Outcome} from './outcome.js';
 import {LinkProbe} from './round-trip.js';
@@ -243,7 +243,7 @@ export abstract class Session {
       withdrawn: () => this.intentsChanged(),
       enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
       idle: () => this.workIdle(),
-      pump: () => this.schedulePump(), issue: () => this.scheduleIssue(), expired: item => this.expire(item),
+      pump: () => this.schedulePump(), issue: () => this.scheduleIssue(),
       timeout: call => this.drop(call, {}),
       leaseLost: () => this.apply({tag: 'LeaseLost', value: this.kernel.lease ?? 0n})});
     this.ordered = new OrderedDispatch({
@@ -333,7 +333,6 @@ export abstract class Session {
     this.lanesEpoch++;
     this.streams.delete(lane.stream);
     this.pendingLanes.remove(lane);
-    this.queues.dropped(lane);
   }
   protected watchLease(lane: Lane, lease: Lease): void {
     void lease.lost.then(() => this.enqueue(async () => {
@@ -778,7 +777,6 @@ export abstract class Session {
     return this.ordered.pump(this.window);
   };
   protected drop(_call: QueuedCall, _why: {error?: unknown}): Promise<void> { return absent(); }
-  protected expire(_item: Item): Promise<void> { return absent(); }
   protected bindCaller(_state: Installation, _caller: Caller): Promise<void> { return absent(); }
   reconnect(): void { return absent(); }
 }

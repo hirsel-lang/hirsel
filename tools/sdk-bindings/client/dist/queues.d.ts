@@ -2,7 +2,7 @@ import { Fifo } from './fifo.js';
 import { Deadlines } from './deadlines.js';
 import { type Clock } from './browser.js';
 import type { KernelEvent, Transition } from './kernel.js';
-import { type Binding, type Lane, type QueuedCall, type Waiter } from './lanes.js';
+import { type Binding, type QueuedCall, type Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
 import { type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger, type Lease, type MemorySlot, type OwedDelivery, type QueueHeader, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord } from './persistence.js';
 import { type OrderedFrameScratch } from './credit.js';
@@ -20,7 +20,6 @@ export interface Item {
     durable: boolean;
     withdrawn?: true;
     issueWhenStored?: true;
-    lane?: Lane;
     local?: bigint;
     memorySlot?: MemorySlot;
 }
@@ -98,7 +97,6 @@ export interface Queue {
     records: number;
     width: number;
     ownKey?: string;
-    lane?: Lane;
     heldIndex?: number;
     claim?: Claim;
 }
@@ -166,7 +164,6 @@ interface Host {
     enqueue(fn: () => void | Promise<void>): Promise<void>;
     enqueueVoid(fn: () => void | Promise<void>): void;
     idle(): boolean;
-    expired(item: Item): Promise<void>;
     timeout(call: QueuedCall): Promise<void>;
     pump(): void;
     issue(): void;
@@ -221,18 +218,14 @@ export declare class Queues {
     private store;
     private lease;
     private watch;
-    adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted>;
+    adopt(state: Installation): Promise<Adopted>;
     private pendingIntent;
     get directDispatch(): boolean;
     dispatchedOne(item: Item): void;
     dispatched(items: readonly Item[], count?: number): void;
-    attach(lane: Lane): boolean;
     waitingCalls(calls?: Fifo<QueuedCall>): QueuedCall[];
     item(call: QueuedCall | Waiter | undefined): Item | undefined;
-    selectLanes(calls: readonly QueuedCall[], lanes: ReadonlyMap<number, Lane>, selected: (Lane | undefined)[]): void;
-    bound(call: QueuedCall, lane: Lane): void;
     sent(item: Item, id: bigint): void;
-    dropped(lane: Lane): void;
     private expiry;
     private waiting;
     private schedule;
@@ -241,10 +234,8 @@ export declare class Queues {
     detachAll(error: unknown): void;
     rejectDispatched(error: Error): void;
     unwait(item: Item): void;
-    deadlineAt(call: Waiter | undefined): number | undefined;
     private withdraw;
     private forget;
-    settle(edits: Record<string, Stored | null>, key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Item | undefined;
     settleItem(edits: Record<string, Stored | null>, item: Item | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Item | undefined;
     retainedFailure(item: Item, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): {
         readonly outcome: RetainedOutcome;

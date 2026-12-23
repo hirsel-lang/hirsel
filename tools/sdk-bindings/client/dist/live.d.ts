@@ -7,7 +7,6 @@ export { CorruptState, RECOVERY_VERSION, intact, validCaller, validHttpRequest }
 export type { Clock, Socket } from './browser.js';
 export type { Caller, HttpRequest, Installation, Lease, Pending, QueueEdits, RetainedOutcome, Storage, Stored, StreamId, StreamRecord } from './persistence.js';
 import { type CallOptions, type Subscription, type SubscriptionCodec } from './image.js';
-import type { Item } from './queues.js';
 import type { PendingCall, Publication } from './publication.js';
 export type { Fate, PendingCall, Publication, Publications } from './publication.js';
 import { type LiveRoom, type RoomCodec, type RoomHandlers } from './room.js';
@@ -76,7 +75,6 @@ export declare class Client extends Session implements EventTransport {
     protected drop(call: Waiter, why: {
         error?: unknown;
     }, locked?: boolean): Promise<void>;
-    protected expire(item: Item): Promise<void>;
     private readonly windowCursors;
     private readonly fillWindowCursors;
     private refuseWindow;

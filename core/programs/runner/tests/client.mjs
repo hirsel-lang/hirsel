@@ -1307,6 +1307,31 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
     };
     let cutAt;
     for(const at of ['before','after','send'])for(let n=1;;n++){cutAt=`${at} ${n}`;if(!await run({at,n}))break;}
+    // A saved stream position bound to the first of two stored intents. Only a call that was never
+    // sent may still run; the other may have run at that position, so it ends LocallyUnknown.
+    for(const [bound,ran] of [[{inflight:true,untouched:true},false],[{inflight:false,untouched:false},false],[{inflight:false,untouched:true},true]]){
+      const storage=new Memory(),applied=[];
+      const offline=await setup(storage,{prepare:server=>{server.welcome=false;}});
+      const calls=[1,2].map(n=>offline.client.call(want,bytes(n),x=>x));
+      for(const stored of calls){void stored.catch(()=>{});await stored.stored;}
+      await offline.client.close();await settle();
+      const [key,row]=Object.entries(storage.raw.queue).find(([,r])=>r.intent===calls[0].intent);
+      const id={t:birth,n:9n};
+      storage.raw.caller=caller;for(const stream of Object.values(storage.raw.streams))stream.caller=caller;
+      storage.raw.directory.push(streamKey(id));
+      storage.raw.streams[streamKey(id)]={caller,id,minter:2n,next:0n,retired:false,sent:!ran,
+        pending:{p:0n,intent:row.intent,order:row.order,want:row.want,args:row.args,slot:0,remintsLeft:1,queue:key,...bound}};
+      const h=await setup(storage);await ready(h);
+      await settle();
+      for(let i=0;i<h.server.calls.length;i++){
+        const {frame:{stream,p,arg},socket}=h.server.calls[i];
+        applied.push(arg[0]);h.server.answer(socket,stream,p,returned(arg[0]));await settle();
+      }
+      assert.deepEqual(applied,ran?[1,2]:[2],JSON.stringify(bound));
+      assert.deepEqual(h.events,[ran?returned(1):{tag:'LocallyUnknown'},returned(2)]);
+      assert.deepEqual(Object.values(storage.raw.queue).map(r=>[r.intent,r.retained.outcome]),ran?[]:[[calls[0].intent,{tag:'LocallyUnknown'}]]);
+      h.server.check();await h.client.close();
+    }
   };
   tests.stream_lease=async()=>{
     const h=await setup();await ready(h);

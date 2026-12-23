@@ -47,9 +47,6 @@ import { CallWriter } from './credit.js';
  * @import {Binding, Completion, FindBinding, Lane, Leased, QueuedCall} from './lanes.js'
  */
 import { callDemand, LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes, KeyedTime } from './lanes.js';
-/**
- * @import {Item} from './queues.js'
- */
 import { Queues } from './queues.js';
 import { credentialUsable, HttpAuthority, ReleaseObserver } from './delivery.js';
 /**
@@ -511,7 +508,7 @@ export class Session {
             withdrawn: () => this.intentsChanged(),
             enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
             idle: () => this.workIdle(),
-            pump: () => this.schedulePump(), issue: () => this.scheduleIssue(), expired: item => this.expire(item),
+            pump: () => this.schedulePump(), issue: () => this.scheduleIssue(),
             timeout: call => this.drop(call, {}),
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
         this.ordered = new OrderedDispatch({
@@ -616,7 +613,6 @@ export class Session {
         this.lanesEpoch++;
         this.streams.delete(lane.stream);
         this.pendingLanes.remove(lane);
-        this.queues.dropped(lane);
     }
     /**
      * @param {Lane} lane
@@ -1445,11 +1441,6 @@ export class Session {
      * @returns {Promise<void>}
      */
     drop(_call, _why) { return absent(); }
-    /**
-     * @param {Item} _item
-     * @returns {Promise<void>}
-     */
-    expire(_item) { return absent(); }
     /**
      * @param {Installation} _state
      * @param {Caller} _caller

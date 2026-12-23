@@ -62,6 +62,8 @@ export const controls = {
     'next: advance && p !== maxU64 ? p + 1n : next', 'next'), 'lanes'],
   accept_head_refusal: ['head_refusal_of_a_compute_call_is_incompatible', text => replace(text,
     " || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag))", ''), 'lanes', /^(Batch|Reset) RequestMismatch/],
+  rerun_bound_call: ['queue_exactly_once_in_order', text => replace(text,
+    '{...intent, sent: true}', 'intent'), 'persistence', /inflight/],
 };
 
 export const corpusControls = {

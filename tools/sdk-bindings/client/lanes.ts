@@ -22,9 +22,9 @@ export interface Binding { readonly slot: number; readonly kind: EntryKind; read
 export type Leased = readonly [stream: string, lease: Lease, binding?: Binding];
 export interface QueuedCall extends Waiter {
   want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest;
-  // A stored intent: its queue item, optional string key for legacy streams, and whether a returned Result carries `Error`.
+  // A stored intent: its queue item, and whether a returned Result carries `Error`.
   slotIndex?: number; alarmAt?: number; alarmIndex?: number;
-  queue?: string; queueItem?: import('./queues.js').Item; pendingRow?: PendingIntent; failed?: (bytes: Uint8Array) => boolean;
+  queueItem?: import('./queues.js').Item; pendingRow?: PendingIntent; failed?: (bytes: Uint8Array) => boolean;
 }
 function domainError(value: unknown): boolean {
   return value !== null && typeof value === 'object' && 'tag' in value && value.tag === 'Error';
@@ -46,7 +46,6 @@ export class TypedCall<R> implements QueuedCall {
   alarmAt?: number = undefined;
   alarmIndex?: number = undefined;
   deadlineAt?: number = undefined;
-  queue?: string = undefined;
   queueItem?: import('./queues.js').Item = undefined;
   private accept!: (outcome: Outcome<R>) => void;
   reject!: (error: unknown) => void;
@@ -225,6 +224,17 @@ export class CallSelection {
     }
   }
 
+  // A lane without a pending call for each stored call, while there are any.
+  takeLanes(lanes: Iterable<Lane>): void {
+    this.free.length = this.stored.length;
+    this.free.fill(undefined);
+    let i = 0;
+    for (const lane of lanes) {
+      if (i === this.free.length) return;
+      if (!lane.record.pending && !lane.call) this.free[i++] = lane;
+    }
+  }
+
   needsDirectory(installation: bigint, now: bigint, age: bigint): boolean {
     for (const lane of this.free) if (!lane?.record.id || needsRemint(lane.record, installation, now, age)) return true;
     for (const lane of this.ready) if (needsRemint(lane.record, installation, now, age)) return true;
@@ -360,14 +370,11 @@ export function owner(lanes: LeasedStreams, row: Done): Lane | undefined {
   if (pending?.inflight && !pending.http && pending.p === row.p) return lane;
 }
 // A new call at the stream's next position. It is untouched while only this installation has held its key.
-export const pendingFor = (record: StreamRecord, call: QueuedCall, installation: bigint, managed = false): Pending => {
-  const queue = call.queueItem?.key ?? call.queue;
-  return {
-    ...(managed && {managed: true}),
-    p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
-    untouched: record.minter === installation, remintsLeft: 1, ...(call.http && {http: call.http}), ...(queue && {queue}),
-  };
-};
+export const pendingFor = (record: StreamRecord, call: QueuedCall, installation: bigint, managed = false): Pending => ({
+  ...(managed && {managed: true}),
+  p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
+  untouched: record.minter === installation, remintsLeft: 1, ...(call.http && {http: call.http}),
+});
 export function settledRecord({lane, advance, retire}: Completion): StreamRecord {
   const {id, caller, pending, next, retired, minter, sent} = lane.record, p = pending!.p;
   return {...(id && {id}), caller, minter, sent, next: advance && p !== maxU64 ? p + 1n : next,

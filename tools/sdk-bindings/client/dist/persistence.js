@@ -798,6 +798,26 @@ export const sameCaller = (/**
  * @param {Caller | null} b
  */
 (a, b) => a === b || (a !== null && b !== null && a.issuer === b.issuer && equal(a.subject, b.subject)));
+// A stored intent bound to a stream position goes back to its queue, which alone sends stored
+// intents. If the position may have been sent, the queue reports the intent LocallyUnknown.
+/**
+ * @param {Installation} state
+ * @param {string} stream
+ * @returns {boolean}
+ */
+function requeue(state, stream) {
+    const { pending, ...record } = state.streams[stream], key = pending?.queue;
+    const intent = key === undefined ? undefined : state.queue[key];
+    if (!pending || !intent || intent.retained)
+        return false;
+    if (pending.inflight || !pending.untouched)
+        state.queue[(/**
+         * @type {string}
+         */
+        (key))] = { ...intent, sent: true };
+    state.streams[stream] = { ...record, retired: true };
+    return true;
+}
 // Leases the first free stream of the last bound Caller, and every other free stream of that
 // Caller that still holds a call, so each recovered call resumes on its own lane; else a new
 // empty stream. Empty when none can be leased.
@@ -811,6 +831,7 @@ export async function leaseStreams(storage, state) {
      * @type {Array<[string, Lease]>}
      */
     const leased = [];
+    let requeued = false;
     try {
         for (const n of state.directory) {
             const record = state.streams[n];
@@ -820,8 +841,15 @@ export async function leaseStreams(storage, state) {
             const lease = await storage.lock(streamLock(state, n), false);
             if (!lease)
                 continue;
-            leased.push([n, lease]);
+            if (requeue(state, n)) {
+                requeued = true;
+                await lease.release();
+            }
+            else
+                leased.push([n, lease]);
         }
+        if (requeued)
+            await storage.write(state);
         if (leased.length === 0) {
             /**
              * @type {string}

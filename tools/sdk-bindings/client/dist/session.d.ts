@@ -16,7 +16,7 @@ import { Inbox } from './inbox.js';
 import { type Done, type Frame, type Want, type WindowWant } from './protocol/frame.js';
 import { CallWriter, type OrderedFrameScratch } from './credit.js';
 import { LeasedStreams, PendingLanes, KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall } from './lanes.js';
-import { Queues, type Item } from './queues.js';
+import { Queues } from './queues.js';
 import { HttpAuthority, ReleaseObserver } from './delivery.js';
 import type { Outcome } from './outcome.js';
 import type { Sub } from './image.js';
@@ -190,7 +190,6 @@ export declare abstract class Session {
     protected drop(_call: QueuedCall, _why: {
         error?: unknown;
     }): Promise<void>;
-    protected expire(_item: Item): Promise<void>;
     protected bindCaller(_state: Installation, _caller: Caller): Promise<void>;
     reconnect(): void;
 }

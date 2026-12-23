@@ -33,7 +33,6 @@ export interface QueuedCall extends Waiter {
     slotIndex?: number;
     alarmAt?: number;
     alarmIndex?: number;
-    queue?: string;
     queueItem?: import('./queues.js').Item;
     pendingRow?: PendingIntent;
     failed?: (bytes: Uint8Array) => boolean;
@@ -53,7 +52,6 @@ export declare class TypedCall<R> implements QueuedCall {
     alarmAt?: number;
     alarmIndex?: number;
     deadlineAt?: number;
-    queue?: string;
     queueItem?: import('./queues.js').Item;
     private accept;
     reject: (error: unknown) => void;
@@ -115,6 +113,7 @@ export declare class CallSelection {
     select(recovery: Iterable<Lane>, waiting: readonly QueuedCall[], window: SendWindow, phase: Extract<Phase, {
         tag: 'Ready';
     }>): void;
+    takeLanes(lanes: Iterable<Lane>): void;
     needsDirectory(installation: bigint, now: bigint, age: bigint): boolean;
     clear(): void;
 }

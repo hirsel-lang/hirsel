@@ -50,7 +50,7 @@ import { laneAttempt } from './state.js';
  * @typedef {readonly [stream: string, lease: Lease, binding?: Binding]} Leased
  */
 /**
- * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queue?: string; queueItem?: import('./queues.js').Item; pendingRow?: PendingIntent; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
+ * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queueItem?: import('./queues.js').Item; pendingRow?: PendingIntent; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
  */
 /**
  * @param {unknown} value
@@ -117,10 +117,6 @@ export class TypedCall {
      * @type {(number) | undefined}
      */
     deadlineAt = undefined;
-    /**
-     * @type {(string) | undefined}
-     */
-    queue = undefined;
     /**
      * @type {(import('./queues.js').Item) | undefined}
      */
@@ -479,6 +475,22 @@ export class CallSelection {
             (unrecovered(call.want) ? this.local : this.stored).push(call);
         }
     }
+    // A lane without a pending call for each stored call, while there are any.
+    /**
+     * @param {Iterable<Lane>} lanes
+     * @returns {void}
+     */
+    takeLanes(lanes) {
+        this.free.length = this.stored.length;
+        this.free.fill(undefined);
+        let i = 0;
+        for (const lane of lanes) {
+            if (i === this.free.length)
+                return;
+            if (!lane.record.pending && !lane.call)
+                this.free[i++] = lane;
+        }
+    }
     /**
      * @param {bigint} installation
      * @param {bigint} now
@@ -738,14 +750,11 @@ export const pendingFor = (/**
  * @param {bigint} installation
  * @returns {Pending}
  */
-(record, call, installation, managed = false) => {
-    const queue = call.queueItem?.key ?? call.queue;
-    return {
-        ...(managed && { managed: true }),
-        p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
-        untouched: record.minter === installation, remintsLeft: 1, ...(call.http && { http: call.http }), ...(queue && { queue }),
-    };
-});
+(record, call, installation, managed = false) => ({
+    ...(managed && { managed: true }),
+    p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
+    untouched: record.minter === installation, remintsLeft: 1, ...(call.http && { http: call.http }),
+}));
 /**
  * @param {Completion} arg0
  * @returns {StreamRecord}

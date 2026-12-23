@@ -3,7 +3,7 @@ import {Deadlines} from './deadlines.js';
 import {defaultClock, type Clock} from './browser.js';
 import {ClientError} from './client-api.js';
 import type {KernelEvent, Transition} from './kernel.js';
-import {deadlineRefused, unrecovered, type Binding, type Lane, type QueuedCall, type Waiter} from './lanes.js';
+import {deadlineRefused, unrecovered, type Binding, type QueuedCall, type Waiter} from './lanes.js';
 import type {Outcome} from './outcome.js';
 import {memoryLedger, queueKey, queueLock, randomGeneration, sameCaller, type Caller, type Installation, type InstallationRows, type InstallationScope, type MemoryLedger,
   type Lease, type MemorySlot, type OwedDelivery, type QueueHeader, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord} from './persistence.js';
@@ -18,8 +18,8 @@ export interface Item {
   record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; readonly once: boolean;
   // The submission write has committed. Nothing is dispatched before it.
   slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; issueWhenStored?: true;
-  // The lane whose stream position the intent is bound to, or the LocalItem id of its one send.
-  lane?: Lane; local?: bigint;
+  // The LocalItem id of its one send.
+  local?: bigint;
   // Direct slot handle in un-overridden MemoryStorage.
   memorySlot?: MemorySlot;
 }
@@ -28,7 +28,6 @@ class QueueItem implements Item {
   slotIndex?: number;
   inFlight?: bigint;
   withdrawn?: true;
-  lane?: Lane;
   local?: bigint;
   memorySlot?: MemorySlot;
   constructor(public record: Stored, readonly queue: Queue, readonly call: QueuedCall, public durable: boolean, readonly once: boolean, key?: string) {
@@ -174,8 +173,8 @@ export function idle(claim: Claim): boolean {
 }
 
 // A queue this client owns or has adopted (CLIENT-SPEC §6 "Queues"). `items` are its unsettled
-// intents in order. `lane` is the stream it keeps while it holds one.
-export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; lane?: Lane; heldIndex?: number; claim?: Claim }
+// intents in order.
+export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; width: number; ownKey?: string; heldIndex?: number; claim?: Claim }
 export interface Settlement { readonly edits: QueueEdits; applied(): void }
 export interface Adopted { readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }
 
@@ -224,8 +223,6 @@ interface Host {
   enqueueVoid(fn: () => void | Promise<void>): void;
   // No host operation that a submission write must follow is queued or running.
   idle(): boolean;
-  // The own deadline of a dispatched, unsettled intent passed.
-  expired(item: Item): Promise<void>;
   timeout(call: QueuedCall): Promise<void>;
   pump(): void;
   issue(): void;
@@ -608,13 +605,9 @@ export class Queues {
     } });
   }
 
-  // Takes the lease of every queue of the last bound Caller whose owner holds none. `leased`
-  // names the streams this client holds: a queue bound to a stream held elsewhere has an owner.
-  async adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted> {
-    const groups = new Map<bigint, Stored[]>(), bound = new Map<string, string>();
-    for (const [name, {pending, retired}] of Object.entries(state.streams)) {
-      if (pending?.queue && !retired) bound.set(pending.queue, name);
-    }
+  // Takes the lease of every queue of the last bound Caller whose owner holds none.
+  async adopt(state: Installation): Promise<Adopted> {
+    const groups = new Map<bigint, Stored[]>();
     const scope = this.host.managedScope(), caller = this.host.caller();
     for (const record of Object.values(state.queue)) {
       if (record.managedScope !== scope || (record.caller !== null && !sameCaller(record.caller, caller))) continue;
@@ -625,7 +618,6 @@ export class Queues {
     for (const [token, records] of groups) {
       if ([...this.held].some(queue => queue.token === token)) continue;
       if (scope !== undefined && records.some(record => !this.host.bindingFor(record.want))) continue;
-      if (records.some(record => { const stream = bound.get(queueKey(token, record.order)); return stream !== undefined && !leased.has(stream); })) continue;
       const lease = await this.host.storage.lock(queueLock(state, token), false);
       if (!lease) continue;
       const owed = records.find(record => record.delivery)?.delivery;
@@ -643,7 +635,7 @@ export class Queues {
         } else if (record.caller === null && caller !== null) record = edits[key] = {...record, caller};
         const binding = this.host.bindingFor(record.want);
         const call: QueuedCall = {want: record.want, args: record.args, intent: record.intent, order: record.order,
-          binding, queue: key, resolve: silent, reject: silent};
+          binding, resolve: silent, reject: silent};
         const item = new QueueItem(record, queue, call, true, binding ? binding.once : unrecovered(record.want), key);
         call.queueItem = item;
         queue.records++;
@@ -651,16 +643,15 @@ export class Queues {
         this.intents.add(call);
         if (record.retained) this.retained.set(record.intent, item);
         if (record.delivery || !record.retained) { queue.items.add(item); this.tally(queue); this.schedule(item); }
-        const pending = state.streams[bound.get(key) ?? '']?.pending;
-        restore.push(this.pendingIntent(item, record.position ?? pending?.p, record.position !== undefined || !!pending?.inflight));
+        restore.push(this.pendingIntent(item));
       }
     }
     return {edits, restore, fates};
   }
   // A durable position is written at dispatch, so the intent it names may be on the wire already.
-  private pendingIntent({record}: Item, p: bigint | undefined, dispatched: boolean): PendingIntent {
+  private pendingIntent({record}: Item): PendingIntent {
     const phase: IntentPhase = !record.delivery && record.retained ? {tag: 'Retained', value: fateOutcome(record.retained)}
-      : p === undefined ? record.sent ? {tag: 'Preparing'} : {tag: 'Queued'} : dispatched || record.sent ? {tag: 'Sent', value: p} : {tag: 'Persisted', value: p};
+      : record.position !== undefined ? {tag: 'Sent', value: record.position} : {tag: record.sent ? 'Preparing' : 'Queued'};
     return {intent: intentBytes(record.intent), queue: intentBytes(record.queue), order: record.order, entry: record.want,
       arguments: record.args, phase};
   }
@@ -695,22 +686,12 @@ export class Queues {
     this.host.reduce({tag: 'IntentPhases', updates});
     for (let i = 0; i < count; i++) if (items[i].record.deadlineMs !== undefined) this.schedule(items[i]);
   }
-  // Attaches a recovered lane to the intent its position is bound to.
-  attach(lane: Lane): boolean {
-    const item = this.byKey.get(lane.record.pending?.queue ?? '');
-    if (!item || item.record.retained) return false;
-    item.lane = item.queue.lane = lane;
-    lane.call = item.call;
-    this.schedule(item);
-    return true;
-  }
-
   // The head of each queue that can be dispatched now.
   waitingCalls(calls?: Fifo<QueuedCall>): QueuedCall[] {
     const heads: QueuedCall[] = [];
     for (const {items} of this.held) {
       const head = items.first;
-      if (head?.durable && !head.lane && head.local === undefined) heads.push(head.call);
+      if (head?.durable && head.local === undefined) heads.push(head.call);
     }
     calls?.appendTo(heads);
     return heads;
@@ -719,38 +700,9 @@ export class Queues {
     const item = (call as QueuedCall | undefined)?.queueItem;
     return item?.call === call ? item : undefined;
   }
-  selectLanes(calls: readonly QueuedCall[], lanes: ReadonlyMap<number, Lane>, selected: (Lane | undefined)[]): void {
-    selected.length = calls.length;
-    let pool: IterableIterator<Lane> | undefined, reserved: Set<Lane> | undefined;
-    for (let i = 0; i < calls.length; i++) {
-      const own = this.item(calls[i])?.queue.lane;
-      if (own && !own.record.pending) { selected[i] = own; continue; }
-      selected[i] = undefined;
-      if (!pool) {
-        pool = lanes.values();
-        reserved = new Set();
-        for (const queue of this.held) if (queue.lane) reserved.add(queue.lane);
-      }
-      for (let row = pool.next(); !row.done; row = pool.next()) {
-        const lane = row.value;
-        if (!lane.record.pending && !lane.call && !reserved!.has(lane)) { selected[i] = lane; break; }
-      }
-    }
-  }
-  bound(call: QueuedCall, lane: Lane): void {
-    const item = this.item(call);
-    if (item) {
-      item.lane = item.queue.lane = lane;
-      this.byKey.set(item.key, item);
-      this.schedule(item);
-    }
-  }
   sent(item: Item, id: bigint): void {
     item.local = id;
     this.schedule(item);
-  }
-  dropped(lane: Lane): void {
-    for (const queue of this.held) if (queue.lane === lane) queue.lane = undefined;
   }
 
   // Why a waiting intent ends now: its own deadline, or the age bound (CLIENT-SPEC §6).
@@ -759,7 +711,7 @@ export class Queues {
     if (now >= record.at + this.host.ageMs) return 'QueueAge';
   }
   private waiting(item: Item): boolean {
-    return item.durable && !item.lane && item.local === undefined && item.record.position === undefined && !item.record.sent && !item.record.retained;
+    return item.durable && item.local === undefined && item.record.position === undefined && !item.record.sent && !item.record.retained;
   }
   private schedule(item: Item): void {
     const {call, record} = item;
@@ -798,7 +750,7 @@ export class Queues {
       else if (why === 'Deadline' && !item.record.retained && item.durable) late.push(item);
     }
     if (ended.length) await this.finish(ended);
-    for (const item of late) await this.host.expired(item);
+    for (const item of late) this.unwait(item);
   }
 
   private detach(item: Item, error: unknown, outcome?: Outcome<Uint8Array>): void {
@@ -806,13 +758,12 @@ export class Queues {
     if (outcome) call.resolve(outcome); else call.reject(error);
     call.resolve = call.reject = silent;
   }
-  // The session ended. Every intent stays stored. A caller whose intent holds a stream position
-  // gets that lane's outcome from the session, one whose single send left may have run, and one
-  // that still waits is refused with `error`.
+  // The session ended. Every intent stays stored. A caller whose intent may have been sent gets
+  // LocallyUnknown, and one that still waits is refused with `error`.
   detachAll(error: unknown): void {
     for (const item of this.allIntents()) {
       // An intent whose submission write is still running is refused by that write.
-      if (item.record.retained || item.lane || !item.durable) continue;
+      if (item.record.retained || !item.durable) continue;
       if (item.local !== undefined || item.record.sent || item.record.position !== undefined) this.detach(item, undefined, unknown);
       else this.detach(item, error);
     }
@@ -824,11 +775,6 @@ export class Queues {
   }
   // A caller whose deadline passes after the send stops waiting. The queue still waits.
   unwait(item: Item): void { this.detach(item, undefined, unknown); }
-  // The clock time at which a stored intent's own deadline ends, when the host gave one.
-  deadlineAt(call: Waiter | undefined): number | undefined {
-    const record = this.item(call)?.record;
-    return record?.deadlineMs === undefined ? undefined : record.at + record.deadlineMs;
-  }
 
   // A signal aborted: before dispatch the intent is withdrawn and nothing is retained.
   private async withdraw(item: Item, reason: unknown): Promise<void> {
@@ -847,14 +793,12 @@ export class Queues {
     queue.items.delete(item);
     this.tally(queue);
     if (item.record.deadlineMs !== undefined) this.deadlines.remove(item.call);
-    item.lane = undefined;
     if (remove) {
       if (this.byKey.size) this.byKey.delete(item.key);
       if (item.record.retained) this.retained.delete(item.record.intent);
       if (this.intents.delete(item.call)) queue.records--;
     } else this.retained.set(item.record.intent, item);
     if (queue.items.first) return;
-    queue.lane = undefined;
     if (queue.records !== 0 || (queue.stream && queue.ownKey !== undefined)) return;
     this.removeHeld(queue);
     if (queue.ownKey !== undefined) {
@@ -865,11 +809,6 @@ export class Queues {
   }
 
   // Stage all outcomes in the same patch. Only commit the in-memory items after storage succeeds.
-  settle(edits: Record<string, Stored | null>, key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome,
-    deliveryVersion?: bigint): Item | undefined {
-    const item = key === undefined ? undefined : this.byKey.get(key);
-    return this.settleItem(edits, item, outcome, deliveryVersion);
-  }
   settleItem(edits: Record<string, Stored | null>, item: Item | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome,
     deliveryVersion?: bigint): Item | undefined {
     const retained = item ? this.retainedFailure(item, outcome, deliveryVersion) : undefined;

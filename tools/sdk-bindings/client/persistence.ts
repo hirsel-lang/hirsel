@@ -16,7 +16,7 @@ export interface Pending {
   readonly managed?: true;
   p: bigint; readonly intent: bigint; readonly order: bigint; readonly want: Want; readonly args: Uint8Array; slot: number; readonly http?: HttpRequest;
   inflight: boolean; untouched: boolean; remintsLeft: 0 | 1;
-  // The key of the stored intent this position is bound to (CLIENT-SPEC §6 "Position").
+  // The key of a stored intent. No longer written; `leaseStreams` returns the intent to its queue.
   readonly queue?: string;
 }
 // The outcome a failed stored intent is retained with until the host acknowledges it.
@@ -535,11 +535,22 @@ export async function leaseIdleStream(storage: Storage, state: Installation, cal
 
 export const sameCaller = (a: Caller | null, b: Caller | null) =>
   a === b || (a !== null && b !== null && a.issuer === b.issuer && equal(a.subject, b.subject));
+// A stored intent bound to a stream position goes back to its queue, which alone sends stored
+// intents. If the position may have been sent, the queue reports the intent LocallyUnknown.
+function requeue(state: Installation, stream: string): boolean {
+  const {pending, ...record} = state.streams[stream], key = pending?.queue;
+  const intent = key === undefined ? undefined : state.queue[key];
+  if (!pending || !intent || intent.retained) return false;
+  if (pending.inflight || !pending.untouched) state.queue[key!] = {...intent, sent: true};
+  state.streams[stream] = {...record, retired: true};
+  return true;
+}
 // Leases the first free stream of the last bound Caller, and every other free stream of that
 // Caller that still holds a call, so each recovered call resumes on its own lane; else a new
 // empty stream. Empty when none can be leased.
 export async function leaseStreams(storage: Storage, state: Installation): Promise<Array<[string, Lease]>> {
   const leased: Array<[string, Lease]> = [];
+  let requeued = false;
   try {
     for (const n of state.directory) {
       const record = state.streams[n];
@@ -547,8 +558,12 @@ export async function leaseStreams(storage: Storage, state: Installation): Promi
       if (record.ordered || record.retired || record.pending?.managed || !own || (leased.length > 0 && !record.pending)) continue;
       const lease = await storage.lock(streamLock(state, n), false);
       if (!lease) continue;
-      leased.push([n, lease]);
+      if (requeue(state, n)) {
+        requeued = true;
+        await lease.release();
+      } else leased.push([n, lease]);
     }
+    if (requeued) await storage.write(state);
     if (leased.length === 0) {
       let stream: string;
       do { stream = 'pending-' + hex(randomGeneration(), 32); } while (Object.hasOwn(state.streams, stream));
