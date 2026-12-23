@@ -20,9 +20,19 @@ const TEXT_BYTES: u64 = 16777216
 
 const OP_MS: u64 = 30000
 
+// STORE-SPEC 1.1: the least resident limit of a Tiered writer, and what one
+// Reader reserves of its cache.
+const TIERED_FLOOR: u64 = 182375272
+
+const READER_BYTES: u64 = 17760256
+
+const CLAIMER_BYTES: u64 = 234881024
+
 const STREAM_ROOT: String = "streams"
 
 const PLACE_PREFIX: String = "p1/"
+
+const RESTORED_PREFIX: String = "p2/"
 
 pub type Row: codec + shareable + send {
     code: u64,
@@ -63,7 +73,7 @@ type Entries: send {
 }
 
 pub type Link: send =
-    SimLink(s3.sim.Endpoint)
+    SimLink(s3.sim.Endpoint, String)
     | RealLink(Net, s3.Bucket, String, Secret[Bytes], Bytes)
 
 pub type Site =
@@ -72,6 +82,12 @@ pub type Site =
     | Simulated(Option[(Dir, Task[std.sim.fs.Fs])])
     | Cloud(Link, Option[store.JournalService])
 
+/// `usurp` names a line that commits or checkpoints. In a Bucket the next
+/// writer opens while that commit or checkpoint is still under way.
+/// `cache` gives a Tiered Store only so many bytes of cache to spare, and each
+/// state is then read twice. `readers` tasks hold snapshots while the run goes on.
+/// `backup` names a line whose commit is copied after the file's next checkpoint
+/// and restored to a Directory, and from a Bucket also to a new prefix.
 pub type Place {
     tasks: Tasks,
     clock: Clock,
@@ -79,7 +95,33 @@ pub type Place {
     tiered: bool,
     streamed: bool,
     opens: u64,
+    hazard: Hazard,
+    usurp: Option[u64],
+    cache: Option[u64],
+    readers: u64,
+    backup: Option[u64],
     site: Site
+}
+
+/// What a place may do besides answer. `Failing` may refuse a call, and then
+/// the run opens the Store again and goes on. `Damaged` and `Spoilt` hold bytes
+/// that Store did not write, and a refusal that says so ends the run. They close
+/// where the file says `crash`: STORE-SPEC 3.4 lets damage and a crash together
+/// lose the commits since the last END. `Spoilt` damages the closed files there.
+pub type Hazard: key = Calm | Failing | Damaged | Spoilt(Spot)
+
+/// The byte `back` places before the last one in use, in every 4 KiB of the page
+/// files or once in the newest journal segment.
+pub type Spot: key {
+    pages: bool,
+    back: u64
+}
+
+fn damaged(p: Place) -> bool noalloc {
+    match p.hazard {
+        Damaged | Spoilt(_) => true,
+        _ => false,
+    }
 }
 
 /// Where a run starts and what it may find: an empty Store, or one whose last
@@ -90,6 +132,24 @@ pub type Start {
     floor: u64,
     ceiling: u64,
     crashes: u64
+}
+
+/// Why a run stopped: Store refused a call, or it broke a promise or gave an
+/// answer the file does not.
+pub type Trouble: send = Refused(String, store.Error) | Wrong(String)
+
+pub fn trouble_text(t: Trouble) -> String {
+    match t {
+        Refused(what, e) => "\(what): \(store.refusal_text(e))",
+        Wrong(text) => clone(text),
+    }
+}
+
+fn within(at: String, take t: Trouble) -> Trouble {
+    match take t {
+        Refused(what, take e) => Refused("\(at), \(what)", take e),
+        Wrong(text) => Wrong("\(at), \(text)"),
+    }
 }
 
 pub type Voice = Quiet | Aloud(Stdout, Stdin)
@@ -108,12 +168,23 @@ pub type Report {
     crashes: u64,
     rewound: u64,
     fenced: u64,
+    troubles: u64,
+    ended: Option[String],
     faults: u64,
-    first_faults: u64
+    first_faults: u64,
+    /// Frames read again when a state was read a second time at once.
+    refaults: u64,
+    /// States that a reader's own task checked, and the readers among them that
+    /// held their snapshot through a later commit and a checkpoint.
+    watched: u64,
+    outlived: u64,
+    restored: u64,
+    /// When each line began, on the place's clock.
+    begun: List[(u64, u64)]
 }
 
 pub fn report_text(r: Report) -> String {
-    "commits=\(r.commits) refused=\(r.refused) states=\(r.states) reads=\(r.reads) snapshots=\(r.snapshots) snapshots_lost=\(r.snapshots_lost) opens=\(r.opens) crashes=\(r.crashes) rewound=\(r.rewound) fenced=\(r.fenced) cold_faults=\(r.faults) first_open_faults=\(r.first_faults)"
+    "commits=\(r.commits) refused=\(r.refused) states=\(r.states) reads=\(r.reads) snapshots=\(r.snapshots) snapshots_lost=\(r.snapshots_lost) opens=\(r.opens) crashes=\(r.crashes) rewound=\(r.rewound) fenced=\(r.fenced) troubles=\(r.troubles) cold_faults=\(r.faults) first_open_faults=\(r.first_faults)"
 }
 
 fn speak(v: Voice, text: String) waits {
@@ -122,10 +193,10 @@ fn speak(v: Voice, text: String) waits {
     }
 }
 
-fn told[T](what: String, take got: Result[T, store.Error]) -> Result[T, String] {
+fn told[T](what: String, take got: Result[T, store.Error]) -> Result[T, Trouble] {
     match take got {
         Ok(take value) => Ok(take value),
-        Error(take e) => Error("\(what): \(store.refusal_text(e))"),
+        Error(take e) => Error(Refused(string.from(what), take e)),
     }
 }
 
@@ -237,6 +308,17 @@ fn settings_for(p: Place, create: bool) -> store.Settings {
         s.resident_limit = Some(268435456)
         s.writer_pin_bytes = Some(34471936)
         s.cache_bytes = Some(83886080)
+        if let Some(spare) = p.cache {
+            s.resident_limit = Some(TIERED_FLOOR + spare)
+            s.shared_cache_bytes = Some(spare)
+            s.writer_pin_bytes = None
+            s.cache_bytes = None
+        }
+        let room = p.readers * READER_BYTES
+        s.resident_limit = Some(option.unwrap(s.resident_limit) + room)
+        if let Some(cached) = s.cache_bytes {
+            s.cache_bytes = Some(cached + room)
+        }
     }
     take s
 }
@@ -253,14 +335,14 @@ fn cloud_client(
 ) -> Result[s3.Client, store.Error] waits {
     let deadline = std.clock.deadline_after_ms(host.mono_ns(p.clock), OP_MS)
     let started = match link {
-        SimLink(endpoint) => {
+        SimLink(endpoint, host) => {
             let raw = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
             let key = result.unwrap(secret.seal(take raw, "kdf"))
             s3.start_simulated(
                 endpoint,
                 p.tasks,
                 s3.Bucket(
-                    endpoint: "http://s3.test:8080",
+                    endpoint: "http://\(host):8080",
                     aws_region: "us-east-1",
                     bucket: "bucket",
                     prefix: string.from(prefix),
@@ -339,25 +421,12 @@ fn stream_service(p: Place, link: Link) -> Result[store.JournalService, store.Er
     )
 }
 
-fn open_cloud(
+fn open_claimed(
     p: Place,
-    link: Link,
-    mut service: Option[store.JournalService],
+    take authority: store.Authority,
+    kind: store.Kind,
     create: bool,
 ) -> Result[store.Db, store.Error] waits {
-    let (take authority, kind): (store.Authority, store.Kind) = if p.streamed {
-        if option.is_none(service) {
-            service = Some(stream_service(p, link)?)
-        }
-        let slot = match service {
-            Some(mut running) => store.journal_slot(mut running, PLACE_PREFIX)?,
-            None => return Error(Missing("stream service")),
-        }
-        (store.streamed(p.tasks, p.clock, p.random, take slot, s3.relayed)?, Bucket(Relayed(false)))
-    } else {
-        let client = cloud_client(p, link, PLACE_PREFIX, lanes())?
-        (store.object_authority(take client, "bucket", OP_MS), Bucket(Lanes(lanes())))
-    }
     let mut opening = store.writer_opening(kind, 2147483648, settings_for(p, create))
     opening
         .claim_auth = Some(store.ClaimAuth(
@@ -370,6 +439,37 @@ fn open_cloud(
         store.open_authority(p.tasks, take authority, p.clock, p.random, opening)
             ?=> |refused| clone(refused.error),
     )
+}
+
+fn open_plain(
+    p: Place,
+    link: Link,
+    prefix: String,
+    create: bool,
+) -> Result[store.Db, store.Error] waits {
+    let client = cloud_client(p, link, prefix, lanes())?
+    let authority = store.object_authority(take client, "bucket", OP_MS)
+    open_claimed(p, take authority, Bucket(Lanes(lanes())), create)
+}
+
+fn open_cloud(
+    p: Place,
+    link: Link,
+    mut service: Option[store.JournalService],
+    create: bool,
+) -> Result[store.Db, store.Error] waits {
+    if !p.streamed {
+        return open_plain(p, link, PLACE_PREFIX, create)
+    }
+    if option.is_none(service) {
+        service = Some(stream_service(p, link)?)
+    }
+    let slot = match service {
+        Some(mut running) => store.journal_slot(mut running, PLACE_PREFIX)?,
+        None => return Error(Missing("stream service")),
+    }
+    let authority = store.streamed(p.tasks, p.clock, p.random, take slot, s3.relayed)?
+    open_claimed(p, take authority, Bucket(Relayed(false)), create)
 }
 
 fn open_dir(p: Place, d: Dir, create: bool, patient: bool) -> Result[store.Db, store.Error] waits {
@@ -399,14 +499,59 @@ fn open_place(mut p: Place, create: bool) -> Result[store.Db, store.Error] waits
     take opened
 }
 
+// Damages the page files, or the newest journal segment, of a closed Store.
+fn spoil(d: Dir, spot: Spot) -> Result[(), Trouble] waits {
+    let failed = "the closed files could not be damaged"
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(d, mut entries, None) ?=> |_| Wrong(failed)
+    let mut names: List[String] = list.new()
+    let mut newest = 0u64
+    for e in entries {
+        if spot.pages {
+            if string.starts_with(e.name, "p-") {
+                list.push(mut names, string.from(e.name))
+            }
+        } else if string.starts_with(e.name, "j-") && !string.ends_with(e.name, ".end") {
+            newest = order.max(newest, number(string.slice(e.name, 2, string.byte_len(e.name)))?)
+        }
+    }
+    if !spot.pages {
+        list.push(mut names, "j-\(newest)")
+    }
+    for name in names {
+        let mut all: Bytes = list.new()
+        std.file.read_bounded(d, mut all, name, 1048576) ?=> |_| Wrong(failed)
+        let unit: u64 = if spot.pages {
+            4096
+        } else {
+            1048576
+        }
+        let mut f = std.file.open(d, name, ReadWrite) ?=> |_| Wrong(failed)
+        for block in 0 .. (list.len(all) + unit - 1) / unit {
+            let first = block * unit
+            let mut end = order.min(first + unit, list.len(all))
+            while end > first && all[end - 1] == 0 {
+                end -= 1
+            }
+            if end > first + spot.back {
+                let at = end - 1 - spot.back
+                std.file.write_at(mut f, at, [all[at] ^ 1]) ?=> |_| Wrong(failed)
+            }
+        }
+    }
+    Ok(())
+}
+
 // A simulated power cut, or the loss of a Bucket's writer and its stream service.
-fn crash_site(mut p: Place) -> Result[(), String] waits {
+fn crash_site(mut p: Place) -> Result[(), Trouble] waits {
     match replace(mut p.site, Ram) {
         Simulated(Some((take d, take server))) => {
             drop(take d)
-            let cut = std.sim.world.plan(7000 + p.opens)
-            let image = std.sim.fs.power_cut(take server, take cut)
-                ?=> |_| "the simulated disk ended"
+            let image = std.sim.fs.power_cut(take server, std.sim.world.plan(7000 + p.opens))
+                ?=> |_| Wrong("the simulated disk ended")
+            if p.hazard == Failing {
+                p.hazard = Calm
+            }
             p
                 .site = Simulated(Some(std.sim.fs.mount(
                 p.tasks,
@@ -418,11 +563,21 @@ fn crash_site(mut p: Place) -> Result[(), String] waits {
         },
         Cloud(take link, take service) => {
             drop(take service)
-            p.site = Cloud(take link, None)
+            // The one partition a run may have cuts off the first address only.
+            let next: Link = match take link {
+                SimLink(take endpoint, _) if p.hazard == Failing => {
+                    SimLink(take endpoint, string.from("spare.test"))
+                },
+                take same => take same,
+            }
+            if p.hazard == Failing {
+                p.hazard = Calm
+            }
+            p.site = Cloud(take next, None)
         },
         take other => {
             p.site = take other
-            return Error("this place has no crash")
+            return Error(Wrong("this place has no crash"))
         },
     }
     Ok(())
@@ -524,7 +679,7 @@ fn seen_entries(
     tags: bool,
     lo: store.Bound[u64],
     hi: store.Bound[u64],
-) -> Result[Entries, String] waits {
+) -> Result[Entries, Trouble] waits {
     let ix = if tags {
         clone(h.by_tag)
     } else {
@@ -548,7 +703,7 @@ fn seen_entries(
     )?
     match take looked {
         Seen(take seen) => told("index entries", clone(seen.value)),
-        _ => Error("index entries: the look did not finish"),
+        _ => Error(Wrong("index entries: the look did not finish")),
     }
 }
 
@@ -558,7 +713,7 @@ fn seen_rows(
     h: Handles,
     lo: store.Bound[u64],
     hi: store.Bound[u64],
-) -> Result[Entries, String] waits {
+) -> Result[Entries, Trouble] waits {
     let looked = told(
         "range",
         store.look(
@@ -577,7 +732,7 @@ fn seen_rows(
     )?
     match take looked {
         Seen(take seen) => told("range", clone(seen.value)),
-        _ => Error("range: the look did not finish"),
+        _ => Error(Wrong("range: the look did not finish")),
     }
 }
 
@@ -622,9 +777,9 @@ fn paged(
     }
 }
 
-fn agree(what: String, got: (u64, String), count: u64, wanted: String) -> Result[(), String] {
+fn agree(what: String, got: (u64, String), count: u64, wanted: String) -> Result[(), Trouble] {
     if got.0 != count || got.1 != wanted {
-        return Error("\(what): got \(got.0) \(got.1), expected \(count) \(wanted)")
+        return Error(Wrong("\(what): got \(got.0) \(got.1), expected \(count) \(wanted)"))
     }
     Ok(())
 }
@@ -638,7 +793,7 @@ fn check_scan(
     count: u64,
     forward: String,
     backward: String,
-) -> Result[u64, String] waits {
+) -> Result[u64, Trouble] waits {
     let ranged = seen_rows(rd, s, h, lo, hi)?
     agree("range", (ranged.count, clone(ranged.digest)), count, forward)?
     let found = told("scan", store.scan(rd, s, h.rows, lo, hi))?
@@ -647,7 +802,7 @@ fn check_scan(
     agree("reverse scan", told("reverse scan", drained(rd, take found))?, count, backward)?
     agree("paged scan", told("paged scan", paged(rd, s, h, lo, hi))?, count, forward)?
     if told("count", store.count_at(rd, s, h.rows, lo, hi))? != count {
-        return Error("count differs from the rows")
+        return Error(Wrong("count differs from the rows"))
     }
     Ok(ranged.faults)
 }
@@ -662,7 +817,7 @@ fn check_find(
     count: u64,
     rows: String,
     pairs: String,
-) -> Result[u64, String] waits {
+) -> Result[u64, Trouble] waits {
     let what = if tags {
         "by_tag"
     } else {
@@ -682,7 +837,7 @@ fn check_find(
     Ok(seen.faults)
 }
 
-fn commit_at(rd: store.Reader, s: store.Snapshot, h: Handles) -> Result[u64, String] waits {
+fn commit_at(rd: store.Reader, s: store.Snapshot, h: Handles) -> Result[u64, Trouble] waits {
     Ok(option.unwrap_or(told("the commit number", store.get(rd, s, h.meta, 0))?, 0))
 }
 
@@ -691,10 +846,10 @@ fn check_state(
     s: store.Snapshot,
     h: Handles,
     wanted: String,
-) -> Result[u64, String] waits {
+) -> Result[u64, Trouble] waits {
     let parts = string.split(wanted, ".")
     if string.piece_count(parts) != 8 {
-        return Error("a state has eight parts")
+        return Error(Wrong("a state has eight parts"))
     }
     let mut part: List[String] = list.with_capacity(8)
     for i in 0u64 .. 8 {
@@ -721,20 +876,20 @@ fn check_state(
     agree("\(at), commit and counts", (0, short(head)), 0, part[0])?
     agree("\(at), names", (0, short(raw)), 0, part[7])?
     let mut faults = check_scan(rd, s, h, Unbounded, Unbounded, rows, part[1], part[2])
-        ?=> |e| "\(at), \(e)"
+        ?=> |take e| within(at, take e)
     let tags = seen_entries(rd, s, h, true, Unbounded, Unbounded)?.count
     faults += check_find(rd, s, h, true, Unbounded, Unbounded, tags, part[3], part[4])
-        ?=> |e| "\(at), \(e)"
+        ?=> |take e| within(at, take e)
     faults += check_find(rd, s, h, false, Unbounded, Unbounded, rows, part[5], part[6])
-        ?=> |e| "\(at), \(e)"
+        ?=> |take e| within(at, take e)
     Ok(faults)
 }
 
-fn number(text: View[String]) -> Result[u64, String] {
-    Ok(int.parse_uint(text, 10u32) ?=> |_| "not a number: \(text)")
+fn number(text: View[String]) -> Result[u64, Trouble] {
+    Ok(int.parse_uint(text, 10u32) ?=> |_| Wrong("not a number: \(text)"))
 }
 
-fn bound(text: View[String]) -> Result[store.Bound[u64], String] {
+fn bound(text: View[String]) -> Result[store.Bound[u64], Trouble] {
     if text == "*" {
         return Ok(Unbounded)
     }
@@ -745,16 +900,16 @@ fn bound(text: View[String]) -> Result[store.Bound[u64], String] {
     if string.starts_with(text, "x") {
         return Ok(Excluded(number(edge)?))
     }
-    Error("not a bound: \(text)")
+    Error(Wrong("not a bound: \(text)"))
 }
 
 type Line {
     words: List[String]
 }
 
-fn word(l: Line, i: u64) -> Result[View[String], String] in l {
+fn word(l: Line, i: u64) -> Result[View[String], Trouble] in l {
     if i >= list.len(l.words) {
-        return Error("a line is short")
+        return Error(Wrong("a line is short"))
     }
     Ok(view l.words[i])
 }
@@ -774,7 +929,7 @@ fn read_lines(text: String) -> List[Line] {
     take out
 }
 
-fn read_edit(l: Line) -> Result[Edit, String] {
+fn read_edit(l: Line) -> Result[Edit, Trouble] {
     let verb = word(l, 0)?
     if verb == "put" {
         let mut tags: List[u64] = list.new()
@@ -821,11 +976,11 @@ fn read_edit(l: Line) -> Result[Edit, String] {
             string.from(word(l, 5)?),
         ))
     }
-    Error("unknown edit \(verb)")
+    Error(Wrong("unknown edit \(verb)"))
 }
 
 // The line after commit `n`, and the state the file gives for it.
-fn after_commit(lines: List[Line], n: u64) -> Result[(u64, Option[String]), String] {
+fn after_commit(lines: List[Line], n: u64) -> Result[(u64, Option[String]), Trouble] {
     if n == 0 {
         return Ok((2, None))
     }
@@ -839,7 +994,18 @@ fn after_commit(lines: List[Line], n: u64) -> Result[(u64, Option[String]), Stri
             return Ok((i + 1, take state))
         }
     }
-    Error("the file has no commit \(n)")
+    Error(Wrong("the file has no commit \(n)"))
+}
+
+// A simulated power cut of the Store's disk waits until nothing runs, and that
+// also ends every other mount. So this disk is mounted once a backup begins.
+type Saving {
+    job: store.ExportCopy,
+    commit: u64,
+    wanted: String,
+    into: Dir,
+    child: Dir,
+    disk: (Dir, Task[std.sim.fs.Fs])
 }
 
 type Run {
@@ -847,10 +1013,212 @@ type Run {
     handles: Handles,
     at: u64,
     commit: u64,
+    tried: u64,
     acked: u64,
     last: Option[store.Ticket],
     held: List[(String, store.Snapshot)],
+    watchers: List[Watcher],
+    saving: Option[Saving],
     report: Report
+}
+
+type Watch: send {
+    rd: store.Reader,
+    snapshot: store.Snapshot,
+    handles: Handles,
+    wanted: String,
+    ticks: Receiver[()]
+}
+
+type Watcher {
+    commit: u64,
+    cuts: u64,
+    ticks: Sender[()],
+    done: Task[Result[u64, Trouble]]
+}
+
+// Reads one commit's whole state again at each tick, and once more at the end.
+fn watch(take w: Watch) -> Result[u64, Trouble] waits {
+    let mut checks = 0u64
+    while let Ok(()) = channel.receive(w.ticks) forever {
+        let _ = check_state(w.rd, w.snapshot, w.handles, w.wanted)?
+        checks += 1
+    }
+    let _ = check_state(w.rd, w.snapshot, w.handles, w.wanted)?
+    Ok(checks + 1)
+}
+
+fn tick(run: Run) {
+    for w in run.watchers {
+        let _ = channel.try_send(w.ticks, ())
+    }
+}
+
+fn end_watcher(mut run: Run, take w: Watcher) -> Result[(), Trouble] waits {
+    let Watcher(commit, cuts, ticks: take ticks, done: take done) = take w
+    drop(take ticks)
+    let checked = task.join(take done) ?=> |_| Wrong("a reader's task ended")
+    run.report.watched += checked ?=> |take e| within("a reader of commit \(commit)", take e)
+    if cuts > 0 && run.commit > commit {
+        run.report.outlived += 1
+    }
+    Ok(())
+}
+
+fn end_watchers(mut run: Run) -> Result[(), Trouble] waits {
+    for take w in replace(mut run.watchers, list.new()) {
+        end_watcher(mut run, take w)?
+    }
+    Ok(())
+}
+
+// Every third commit gets a reader of its own. The oldest makes room for it.
+fn start_watcher(mut run: Run, p: Place, wanted: String) -> Result[(), Trouble] waits {
+    if p.readers == 0 || run.commit % 3 != 0 {
+        return Ok(())
+    }
+    if list.len(run.watchers) == p.readers {
+        let oldest = list.remove(mut run.watchers, 0)
+        end_watcher(mut run, take oldest)?
+    }
+    let Some(db) = view run.db else {
+        return Error(Wrong("no Store is open"))
+    }
+    let (ticks, heard): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let w = Watch(
+        rd: told("reader", store.reader(db))?,
+        snapshot: store.snapshot(db),
+        handles: clone(run.handles),
+        wanted: string.from(wanted),
+        ticks: take heard,
+    )
+    let done = task.spawn(p.tasks, bytes 33554432, take w, watch)
+    list.push(
+        mut run.watchers,
+        Watcher(commit: run.commit, cuts: 0, ticks: take ticks, done: take done),
+    )
+    Ok(())
+}
+
+fn deployed[T](what: String, take got: Result[T, store.DeployError]) -> Result[T, Trouble] {
+    match take got {
+        Ok(take value) => Ok(take value),
+        Error(Store(take e)) => Error(Refused(string.from(what), take e)),
+        Error(Scratch(take e)) => Error(Refused(string.from(what), take e)),
+        Error(_) => Error(Wrong("\(what) was refused")),
+    }
+}
+
+fn backup_attempt() -> Bytes {
+    b"a-store-workload"
+}
+
+fn begin_copy(mut run: Run, p: Place, wanted: String) -> Result[(), Trouble] waits {
+    if p.backup != Some(run.at + 1) {
+        return Ok(())
+    }
+    let disk = std.sim.fs.mount(p.tasks, p.clock, std.sim.fs.new(), 1048576, bytes 67108864)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let into = host.mkdtemp(disk.0, mut name) ?=> |_| Wrong("no directory for the backup")
+    let mut other = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let child = host.mkdtemp(disk.0, mut other) ?=> |_| Wrong("no directory for the restore")
+    let commit = run.commit
+    let job = match run.db {
+        Some(mut db) => deployed("backup", store.begin_backup(mut db, into, backup_attempt()))?,
+        None => return Error(Wrong("no Store is open")),
+    }
+    run
+        .saving = Some(Saving(
+        job: take job,
+        commit,
+        wanted: string.from(wanted),
+        into,
+        child,
+        disk: take disk,
+    ))
+    Ok(())
+}
+
+// The restored Store must be the commit that the backup began at.
+fn check_restored(take opened: store.Db, commit: u64, wanted: String) -> Result[(), Trouble] waits {
+    let mut child = take opened
+    let (handles, _) = told("the restored schema", declare_all(mut child, Open))?
+    {
+        let rd = told("reader", store.reader(child))?
+        let _ = check_state(rd, store.snapshot(child), handles, wanted)
+            ?=> |take e| within("the restored commit \(commit)", take e)
+    }
+    told("close the restored Store", store.close(take child))
+}
+
+// Copies the backup's commit out of a Store that has gone on since, restores
+// it, and reads the new Store.
+fn end_copy(mut run: Run, p: Place) -> Result[(), Trouble] waits {
+    let Some(take saving) = replace(mut run.saving, None) else {
+        return Ok(())
+    }
+    if run.commit == saving.commit {
+        run.saving = Some(take saving)
+        return Ok(())
+    }
+    let Saving(
+        job: take job,
+        commit,
+        wanted: take wanted,
+        into,
+        child,
+        disk: take disk,
+    ) = take saving
+    let _ = deployed("backup", store.export_copy(take job))?
+    match run.db {
+        Some(mut db) => store.release_export(mut db, backup_attempt()),
+        None => return Error(Wrong("no Store is open")),
+    }
+    let settings = settings_for(p, true)
+    let _ = deployed(
+        "restore",
+        store.restore(
+            p.tasks,
+            into,
+            child,
+            p.clock,
+            p.random,
+            store.writer_opening(Directory, 2147483648, settings),
+            Latest,
+            [42; 16],
+        ),
+    )?
+    check_restored(told("the restored Store", open_dir(p, child, false, true))?, commit, wanted)?
+    run.report.restored += 1
+    if let Cloud(link, _) = p.site {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let scratch = host.mkdtemp(disk.0, mut name) ?=> |_| Wrong("no scratch directory")
+        let mut to = told("the restore's client", cloud_client(p, link, RESTORED_PREFIX, lanes()))?
+        let _ = deployed(
+            "restore to a Bucket",
+            store.restore_to_bucket(
+                p.tasks,
+                StampedBackup(into),
+                mut to,
+                "bucket",
+                store.RestoreNamespaces(source_place: None, host_stream: None),
+                scratch,
+                p.clock,
+                p.random,
+                store.writer_opening(Directory, 2147483648, settings_for(p, true)),
+                Latest,
+                [43; 16],
+                OP_MS,
+                store.plain_restore_release,
+            ),
+        )?
+        drop(take to)
+        let opened = told("the restored Bucket", open_plain(p, link, RESTORED_PREFIX, false))?
+        check_restored(take opened, commit, wanted)?
+        run.report.restored += 1
+    }
+    drop(take disk)
+    Ok(())
 }
 
 fn same_error(outcome: String, halt: Halt) -> bool {
@@ -870,18 +1238,25 @@ fn halt_text(halt: Halt) -> String {
     }
 }
 
-fn check_head(mut run: Run, wanted: String) -> Result[(), String] waits {
+fn check_head(mut run: Run, p: Place, wanted: String) -> Result[(), Trouble] waits {
     let Some(db) = view run.db else {
-        return Error("no Store is open")
+        return Error(Wrong("no Store is open"))
     }
-    let rd = told("reader", store.reader(db))?
-    let faults = check_state(rd, store.snapshot(db), run.handles, wanted)?
+    let s = store.snapshot(db)
+    let faults = {
+        let rd = told("reader", store.reader(db))?
+        check_state(rd, s, run.handles, wanted)?
+    }
+    if option.is_some(p.cache) {
+        let rd = told("reader", store.reader(db))?
+        run.report.refaults += check_state(rd, s, run.handles, wanted)?
+    }
     run.report.states += 1
     run.report.faults += faults
     Ok(())
 }
 
-fn settled(mut run: Run, voice: Voice) -> Result[(), String] waits {
+fn settled(mut run: Run, voice: Voice) -> Result[(), Trouble] waits {
     if run.acked < run.commit {
         run.acked = run.commit
         speak(voice, "ACK \(run.acked)")
@@ -889,17 +1264,23 @@ fn settled(mut run: Run, voice: Voice) -> Result[(), String] waits {
     Ok(())
 }
 
-fn settle(mut run: Run, voice: Voice) -> Result[(), String] waits {
+fn settle(mut run: Run, voice: Voice) -> Result[(), Trouble] waits {
     if let Some(ticket) = replace(mut run.last, None) {
         match run.db {
             Some(mut db) => told("durable", store.durable(mut db, ticket))?,
-            None => return Error("no Store is open"),
+            None => return Error(Wrong("no Store is open")),
         }
     }
     settled(mut run, voice)
 }
 
-fn transact(mut run: Run, lines: List[Line], voice: Voice) -> Result[(), String] waits {
+fn transact(
+    mut run: Run,
+    mut p: Place,
+    lines: List[Line],
+    voice: Voice,
+) -> Result[(), Trouble] waits {
+    tick(run)
     let l = view lines[run.at]
     let outcome = string.from(word(l, 1)?)
     let sync = word(l, 2)? == "sync"
@@ -914,6 +1295,7 @@ fn transact(mut run: Run, lines: List[Line], voice: Voice) -> Result[(), String]
     let work = Work(handles: clone(run.handles), commit, edits: take edits)
     if outcome == "ok" {
         speak(voice, "TRY \(commit)")
+        run.tried = commit
     }
     let ran = match run.db {
         Some(
@@ -922,30 +1304,45 @@ fn transact(mut run: Run, lines: List[Line], voice: Voice) -> Result[(), String]
             "commit \(commit)",
             store.run(mut db, Some(STEPS), store.copy_env(work), work_body),
         )?,
-        None => return Error("no Store is open"),
+        None => return Error(Wrong("no Store is open")),
     }
     match take ran {
         Committed(take done) => {
             if outcome != "ok" {
-                return Error("a transaction committed where \(outcome) was expected")
+                return Error(Wrong("a transaction committed where \(outcome) was expected"))
             }
             run.commit = commit
             run.last = Some(done.ticket)
             run.report.commits += 1
+            if p.usurp == Some(run.at + 1) {
+                overtaken(mut run, mut p, lines, Some(done.ticket))?
+                run.at -= 1
+                return Ok(())
+            }
         },
         Aborted(take undone) => {
+            if let Broke(e) = undone.value {
+                if outcome == "ok" {
+                    return Error(Refused("commit \(commit)", clone(e)))
+                }
+            }
             if !same_error(outcome, undone.value) {
-                return Error("expected \(outcome), got \(halt_text(undone.value))")
+                return Error(Wrong("expected \(outcome), got \(halt_text(undone.value))"))
             }
             run.report.refused += 1
         },
-        _ => return Error("a transaction neither committed nor aborted"),
+        _ => return Error(Wrong("a transaction neither committed nor aborted")),
     }
     if sync {
         settle(mut run, voice)?
     }
+    check_head(mut run, p, wanted)?
+    if outcome == "ok" {
+        begin_copy(mut run, p, wanted)?
+        start_watcher(mut run, p, wanted)?
+    }
     run.at = at
-    check_head(mut run, wanted)
+    Ok(())
 }
 
 // Opens the Store again, reads which commit it holds, and continues after it.
@@ -955,7 +1352,7 @@ fn resume(
     lines: List[Line],
     floor: u64,
     ceiling: u64,
-) -> Result[(), String] waits {
+) -> Result[(), Trouble] waits {
     let mut db = told("reopen", open_place(mut p, false))?
     let (handles, _) = told("the schema after reopen", declare_all(mut db, Open))?
     run.handles = handles
@@ -965,29 +1362,87 @@ fn resume(
     }
     run.db = Some(take db)
     if found < floor {
-        return Error("commit \(floor) was acknowledged, but the Store reopened at \(found)")
+        return Error(Wrong("commit \(floor) was acknowledged, but the Store reopened at \(found)"))
     }
     if found > ceiling {
-        return Error("the Store reopened at commit \(found), past the last attempt \(ceiling)")
+        return Error(Wrong(
+            "the Store reopened at commit \(found), past the last attempt \(ceiling)",
+        ))
     }
     run.report.rewound += run.commit - order.min(run.commit, found)
     run.commit = found
+    run.tried = found
     run.acked = found
     run.last = None
     let (_, wanted) = after_commit(lines, found)?
     if let Some(state) = wanted {
-        check_head(mut run, state)?
+        check_head(mut run, p, state)?
     }
     Ok(())
 }
 
-fn forget_snapshots(mut run: Run) {
+fn forget_snapshots(mut run: Run) -> Result[(), Trouble] waits {
     list.clear(mut run.held)
+    end_watchers(mut run)
+}
+
+type Second: send {
+    tasks: Tasks,
+    dir: Dir,
+    clock: Clock,
+    tiered: bool
+}
+
+fn open_second(take s: Second) -> Result[(), store.Error] waits {
+    let place = Place(
+        tasks: s.tasks,
+        clock: s.clock,
+        random: provide.random(6),
+        tiered: s.tiered,
+        streamed: false,
+        opens: 0,
+        hazard: Calm,
+        usurp: None,
+        cache: None,
+        readers: 0,
+        backup: None,
+        site: Ram,
+    )
+    let mut db = open_dir(place, s.dir, false, false)?
+    store.allow_unverified_teardown(mut db)
+    Ok(())
+}
+
+// The lock refuses a second writer before it waits for anything. One that got
+// past the lock waits for the first writer's journal, on its own clock.
+fn second_writer(p: Place, d: Dir) -> Result[Result[(), store.Error], Trouble] waits {
+    if let Held(_) = p.site {
+        return Ok(
+            match open_dir(p, d, false, false) {
+                Ok(_) => Ok(()),
+                Error(take e) => Error(take e),
+            },
+        )
+    }
+    let (own, given) = provide.clock(0, 0)
+    let mut hand = take given
+    let opening = task.spawn(
+        p.tasks,
+        bytes 33554432,
+        Second(tasks: p.tasks, dir: d, clock: own, tiered: p.tiered),
+        open_second,
+    )
+    if option.is_some(clock.idle(mut hand)) {
+        return Error(Wrong(
+            "a second writer got past the Directory's lock and waits for the first one's journal",
+        ))
+    }
+    Ok(task.join(take opening) ?=> |_| Wrong("the second writer's task ended"))
 }
 
 // A second writer. A Directory refuses it while the first is open. A Bucket
 // lets it take over, and then the first can acknowledge nothing more.
-fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[(), String] waits {
+fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[(), Trouble] waits {
     settle(mut run, voice)?
     let dir: Option[Dir] = match p.site {
         Ram => return Ok(()),
@@ -996,41 +1451,155 @@ fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[
         _ => None,
     }
     if let Some(d) = dir {
-        match open_dir(p, d, false, false) {
+        match second_writer(p, d)? {
             Error(Held) => (),
-            Error(take e) => return Error("a second writer got \(store.refusal_text(e))"),
-            Ok(_) => return Error("a Directory opened for two writers"),
+            Error(take e) => return Error(Refused("a second writer", take e)),
+            Ok(()) => return Error(Wrong("a Directory opened for two writers")),
         }
         run.report.fenced += 1
         return Ok(())
     }
     let commit = run.commit
     let Some(take old) = replace(mut run.db, None) else {
-        return Error("no Store is open")
+        return Error(Wrong("no Store is open"))
     }
     let old_handles = clone(run.handles)
-    forget_snapshots(mut run)
+    forget_snapshots(mut run)?
     resume(mut run, mut p, lines, commit, commit)?
+    refuse_loser(take old, take old_handles, false)?
+    run.report.fenced += 1
+    let (_, wanted) = after_commit(lines, commit)?
+    check_head(mut run, p, option.unwrap(wanted))
+}
+
+// A writer that lost the Store to another can acknowledge nothing more.
+fn refuse_loser(
+    take old: store.Db,
+    take handles: Handles,
+    unsure: bool,
+) -> Result[(), Trouble] waits {
     let mut loser = take old
     store.allow_unverified_teardown(mut loser)
     let mut edits: List[Edit] = list.new()
     list.push(mut edits, Remove(0))
     list.push(mut edits, Name("the-old-writer", 1))
-    let late = Work(handles: take old_handles, commit: 999999, edits: take edits)
+    let late = Work(handles: take handles, commit: 999999, edits: take edits)
     let wrote = match store.run(mut loser, Some(STEPS), store.copy_env(late), work_body) {
         Ok(Committed(take done)) => store.durable(mut loser, done.ticket),
-        Ok(_) => return Error("the old writer's transaction did not run"),
+        Ok(_) => return Error(Wrong("the old writer's transaction did not run")),
         Error(take e) => Error(take e),
     }
     match take wrote {
         Error(Fenced(_)) => (),
-        Error(take e) => return Error("the old writer got \(store.refusal_text(e))"),
-        Ok(()) => return Error("the old writer was not fenced: its write was acknowledged"),
+        Error(Undecided | Latched(Superseded)) if unsure => (),
+        Error(take e) => return Error(Refused("the old writer", take e)),
+        Ok(()) => return Error(Wrong("the old writer was not fenced: its write was acknowledged")),
     }
     drop(take loser)
+    Ok(())
+}
+
+// Takes the stream service away, so that the next writer starts its own, as one
+// in another process would.
+fn part_service(mut p: Place) -> Option[store.JournalService] {
+    match replace(mut p.site, Ram) {
+        Cloud(take link, take service) => {
+            p.site = Cloud(take link, None)
+            take service
+        },
+        take other => {
+            p.site = take other
+            None
+        },
+    }
+}
+
+// Lets the old writer's requests reach the Bucket before the next writer starts.
+const UNDER_WAY_NS: u64 = 20000000
+
+type Claimer: send {
+    tasks: Tasks,
+    clock: Clock,
+    tiered: bool,
+    streamed: bool,
+    link: Link
+}
+
+fn claim(take c: Claimer) -> Result[(), store.Error] waits {
+    std.clock.sleep_ns(c.clock, UNDER_WAY_NS)
+    let Claimer(tasks, clock, tiered, streamed, link: take link) = take c
+    let mut place = Place(
+        tasks,
+        clock,
+        random: provide.random(6),
+        tiered,
+        streamed,
+        opens: 77,
+        hazard: Calm,
+        usurp: None,
+        cache: None,
+        readers: 0,
+        backup: None,
+        site: Cloud(take link, None),
+    )
+    store.close(open_place(mut place, false)?)
+}
+
+// Another writer opens and closes the Store while the last commit of this one is
+// still on its way, or while it is in the middle of a checkpoint when there is no
+// `ticket`. Each may win. What this writer acknowledged must be there afterwards,
+// and its next commit must fail. STORE-SPEC 12.3 also lets it end undecided.
+fn overtaken(
+    mut run: Run,
+    mut p: Place,
+    lines: List[Line],
+    ticket: Option[store.Ticket],
+) -> Result[(), Trouble] waits {
+    p.usurp = None
+    let link = match p.site {
+        Cloud(SimLink(endpoint, name), _) => SimLink(endpoint, clone(name)),
+        _ => return Error(Wrong("only a simulated Bucket has this takeover")),
+    }
+    let (acked, ceiling) = (run.acked, run.commit)
+    let Some(take held) = replace(mut run.db, None) else {
+        return Error(Wrong("no Store is open"))
+    }
+    let mut old = take held
+    store.allow_unverified_teardown(mut old)
+    let old_handles = clone(run.handles)
+    forget_snapshots(mut run)?
+    let next = task.spawn(
+        p.tasks,
+        bytes CLAIMER_BYTES,
+        Claimer(
+            tasks: p.tasks,
+            clock: p.clock,
+            tiered: p.tiered,
+            streamed: p.streamed,
+            link: take link,
+        ),
+        claim,
+    )
+    let ended = match ticket {
+        Some(t) => store.durable(mut old, t),
+        None => match store.checkpoint(mut old) {
+            Ok(t) => store.durable(mut old, t),
+            Error(take e) => Error(take e),
+        },
+    }
+    let claimed = task.join(take next) ?=> |_| Wrong("the next writer's task ended")
+    told("the next writer", take claimed)?
+    let floor = match take ended {
+        Ok(()) => ceiling,
+        Error(Fenced(_) | Undecided) => acked,
+        Error(take e) => return Error(Refused("the overtaken writer", take e)),
+    }
+    refuse_loser(take old, take old_handles, true)?
+    drop(part_service(mut p))
     run.report.fenced += 1
-    let (_, wanted) = after_commit(lines, commit)?
-    check_head(mut run, option.unwrap(wanted))
+    resume(mut run, mut p, lines, floor, ceiling)?
+    run.at = after_commit(lines, run.commit)?.0
+    Ok(())
 }
 
 fn step(
@@ -1040,7 +1609,8 @@ fn step(
     mut crashes: u64,
     fired: u64,
     voice: Voice,
-) -> Result[(), String] waits {
+) -> Result[(), Trouble] waits {
+    list.push(mut run.report.begun, (run.at + 1, host.mono_ns(p.clock)))
     let l = view lines[run.at]
     let verb = word(l, 0)?
     let ram = match p.site {
@@ -1048,13 +1618,13 @@ fn step(
         _ => false,
     }
     if verb == "tx" {
-        transact(mut run, lines, voice)?
+        transact(mut run, mut p, lines, voice)?
     } else if verb == "state" {
         let wanted = string.from(word(l, 1)?)
-        check_head(mut run, wanted)?
+        check_head(mut run, p, wanted)?
     } else if verb == "scan" || verb == "find" {
         let Some(db) = view run.db else {
-            return Error("no Store is open")
+            return Error(Wrong("no Store is open"))
         }
         let rd = told("reader", store.reader(db))?
         let s = store.snapshot(db)
@@ -1086,20 +1656,20 @@ fn step(
         run.report.faults += faults
     } else if verb == "snap" {
         let Some(db) = view run.db else {
-            return Error("no Store is open")
+            return Error(Wrong("no Store is open"))
         }
         list.push(mut run.held, (string.from(word(l, 1)?), store.snapshot(db)))
     } else if verb == "check" {
         let name = word(l, 1)?
         let Some(db) = view run.db else {
-            return Error("no Store is open")
+            return Error(Wrong("no Store is open"))
         }
         let mut found = false
         for (held, s) in run.held {
             if held == name {
                 let rd = told("reader", store.reader(db))?
                 let _ = check_state(rd, s, run.handles, word(l, 2)?)
-                    ?=> |e| "snapshot \(name): \(e)"
+                    ?=> |take e| within("snapshot \(name)", take e)
                 found = true
             }
         }
@@ -1118,15 +1688,24 @@ fn step(
         }
         run.held = take kept
     } else if verb == "cut" {
+        tick(run)
+        if p.usurp == Some(run.at + 1) {
+            return overtaken(mut run, mut p, lines, None)
+        }
+        let cut = match run.db {
+            Some(mut db) => told("checkpoint", store.checkpoint(mut db))?,
+            None => return Error(Wrong("no Store is open")),
+        }
         match run.db {
-            Some(mut db) => {
-                let cut = told("checkpoint", store.checkpoint(mut db))?
-                told("checkpoint", store.durable(mut db, cut))?
-            },
-            None => return Error("no Store is open"),
+            Some(mut db) => told("checkpoint", store.durable(mut db, cut))?,
+            None => return Error(Wrong("no Store is open")),
         }
         run.last = None
         settled(mut run, voice)?
+        for i in 0 .. list.len(run.watchers) {
+            run.watchers[i].cuts += 1
+        }
+        end_copy(mut run, p)?
     } else if verb == "flip" {
         if p.tiered {
             match run.db {
@@ -1135,20 +1714,27 @@ fn step(
                     told("flip", store.set_residency(mut db, id, Memory))?
                     told("flip", store.set_residency(mut db, id, Tiered(compress: true)))?
                 },
-                None => return Error("no Store is open"),
+                None => return Error(Wrong("no Store is open")),
             }
         }
     } else if verb == "rival" {
         rival(mut run, mut p, lines, voice)?
-    } else if verb == "reopen" {
+    } else if verb == "reopen" || verb == "crash" && damaged(p) {
         if !ram {
             settle(mut run, voice)?
-            forget_snapshots(mut run)
+            forget_snapshots(mut run)?
             let commit = run.commit
-            let Some(take db) = replace(mut run.db, None) else {
-                return Error("no Store is open")
+            let Some(take held) = replace(mut run.db, None) else {
+                return Error(Wrong("no Store is open"))
             }
+            let mut db = take held
+            expect_damage(p, mut db)
             told("close", store.close(take db))?
+            if let Spoilt(spot) = p.hazard {
+                if let Simulated(Some((d, _))) = p.site {
+                    spoil(d, spot)?
+                }
+            }
             resume(mut run, mut p, lines, commit, commit)?
         }
     } else if verb == "crash" {
@@ -1158,12 +1744,12 @@ fn step(
                 speak(voice, "CRASH \(crashes)")
                 let mut ignored: Bytes = list.with_capacity(1)
                 let _ = stdin.read(input, mut ignored, Never)
-                return Error("the program was not stopped")
+                return Error(Wrong("the program was not stopped"))
             }
-            forget_snapshots(mut run)
+            forget_snapshots(mut run)?
             let (floor, ceiling) = (run.acked, run.commit)
             let Some(take held) = replace(mut run.db, None) else {
-                return Error("no Store is open")
+                return Error(Wrong("no Store is open"))
             }
             let mut db = take held
             store.allow_unverified_teardown(mut db)
@@ -1178,13 +1764,117 @@ fn step(
             }
         }
     } else {
-        return Error("unknown line \(verb)")
+        return Error(Wrong("unknown line \(verb)"))
     }
     run.at += 1
     Ok(())
 }
 
-fn crashes_before(lines: List[Line], at: u64) -> Result[u64, String] {
+fn admitted(p: Place, e: store.Error) -> bool {
+    let cloud = match p.site {
+        Cloud(..) => true,
+        _ => false,
+    }
+    match p.hazard {
+        Calm => false,
+        Failing => match e {
+            Io(_) | Poisoned(_) => true,
+            Remote(_) | Undecided => cloud,
+            _ => false,
+        },
+        Damaged | Spoilt(_) => match e {
+            Corrupt(_) => true,
+            _ => false,
+        },
+    }
+}
+
+// Gives up a Store that refused a call, opens it again and goes on from the
+// commit it holds.
+fn recover(
+    mut run: Run,
+    mut p: Place,
+    lines: List[Line],
+    take why: Trouble,
+) -> Result[(), Trouble] waits {
+    let poisoned = match why {
+        Refused(_, e) if admitted(p, e) => match e {
+            Poisoned(_) => true,
+            _ => false,
+        },
+        _ => return Error(take why),
+    }
+    run.report.troubles += 1
+    forget_snapshots(mut run)?
+    if let Some(take held) = replace(mut run.db, None) {
+        let mut db = take held
+        expect_damage(p, mut db)
+        if poisoned {
+            match store.checkpoint(mut db) {
+                Error(Poisoned(_)) => (),
+                _ => return Error(Wrong("a poisoned Store took a checkpoint")),
+            }
+            match store.close(take db) {
+                Error(Poisoned(_)) => (),
+                _ => return Error(Wrong("a poisoned Store closed without saying so")),
+            }
+        } else {
+            store.allow_unverified_teardown(mut db)
+        }
+    }
+    if damaged(p) {
+        run.report.ended = Some(trouble_text(why))
+        run.at = list.len(lines)
+        return Ok(())
+    }
+    let (floor, ceiling) = (run.acked, order.max(run.commit, run.tried))
+    crash_site(mut p)?
+    resume(mut run, mut p, lines, floor, ceiling)?
+    run.at = after_commit(lines, run.commit)?.0
+    Ok(())
+}
+
+fn declare_first(mut db: store.Db, p: Place, fresh: bool) -> Result[Handles, Trouble] waits {
+    let (handles, sealed) = told(
+        "schema",
+        declare_all(
+            mut db,
+            if fresh {
+                Migrate
+            } else {
+                Open
+            },
+        ),
+    )?
+    if fresh {
+        told("schema", store.durable(mut db, sealed))?
+        match p.site {
+            Ram => {},
+            _ => told("residency", set_places(mut db, p.tiered))?,
+        }
+    }
+    Ok(take handles)
+}
+
+fn first_open(mut p: Place, fresh: bool) -> Result[(store.Db, Handles), Trouble] waits {
+    let mut db = told("open", open_place(mut p, fresh))?
+    match declare_first(mut db, p, fresh) {
+        Ok(take handles) => Ok((take db, take handles)),
+        Error(take why) => {
+            store.allow_unverified_teardown(mut db)
+            Error(take why)
+        },
+    }
+}
+
+// A test program's Store checks its files as it goes, and stops at a damaged one.
+fn expect_damage(p: Place, mut db: store.Db) {
+    if damaged(p) {
+        store.allow_unverified_teardown(mut db)
+    }
+}
+
+fn crashes_before(lines: List[Line], at: u64) -> Result[u64, Trouble] {
     let mut n = 0u64
     for i in 0 .. at {
         if word(lines[i], 0)? == "crash" {
@@ -1199,29 +1889,22 @@ pub fn run_workload(
     text: String,
     start: Start,
     voice: Voice,
-) -> Result[Report, String] waits {
+) -> Result[Report, Trouble] waits {
     let lines = read_lines(text)
     if list.len(lines) < 3 || word(lines[0], 0)? != "store-workload" || word(lines[0], 1)? != "1" {
-        return Error("not a version 1 workload")
+        return Error(Wrong("not a version 1 workload"))
     }
-    let mut db = told("open", open_place(mut p, start.fresh))?
-    let (handles, sealed) = told(
-        "schema",
-        declare_all(
-            mut db,
-            if start.fresh {
-                Migrate
-            } else {
-                Open
-            },
-        ),
-    )?
+    let mut troubles = 0u64
+    let (db, handles) = match first_open(mut p, start.fresh) {
+        Ok(take opened) => take opened,
+        Error(Refused(_, e)) if start.fresh && p.hazard == Failing && admitted(p, e) => {
+            troubles = 1
+            crash_site(mut p)?
+            first_open(mut p, true)?
+        },
+        Error(take why) => return Error(take why),
+    }
     if start.fresh {
-        told("schema", store.durable(mut db, sealed))?
-        match p.site {
-            Ram => {},
-            _ => told("residency", set_places(mut db, p.tiered))?,
-        }
         speak(voice, "ACK 0")
     }
     let mut run = Run(
@@ -1229,9 +1912,12 @@ pub fn run_workload(
         handles,
         at: 2,
         commit: 0,
+        tried: 0,
         acked: 0,
         last: None,
         held: list.new(),
+        watchers: list.new(),
+        saving: None,
         report: Report(
             commits: 0,
             refused: 0,
@@ -1243,13 +1929,20 @@ pub fn run_workload(
             crashes: 0,
             rewound: 0,
             fenced: 0,
+            troubles,
+            ended: None,
             faults: 0,
             first_faults: 0,
+            refaults: 0,
+            watched: 0,
+            outlived: 0,
+            restored: 0,
+            begun: list.new(),
         ),
     )
     if !start.fresh {
         let Some(take first) = replace(mut run.db, None) else {
-            return Error("no Store is open")
+            return Error(Wrong("no Store is open"))
         }
         told("close", store.close(take first))?
         resume(mut run, mut p, lines, start.floor, start.ceiling)?
@@ -1260,14 +1953,18 @@ pub fn run_workload(
     while run.at < list.len(lines) forever {
         let mut crashes = crashes_before(lines, run.at)?
         let at = run.at
-        step(mut run, mut p, lines, mut crashes, fired, voice) ?=> |e| "line \(at + 1): \(e)"
+        if let Error(take why) = step(mut run, mut p, lines, mut crashes, fired, voice) {
+            recover(mut run, mut p, lines, within("line \(at + 1)", take why))?
+        }
         fired = order.max(fired, crashes)
         if p.opens == 1 {
             run.report.first_faults = run.report.faults
         }
     }
-    if let Some(take db) = replace(mut run.db, None) {
-        forget_snapshots(mut run)
+    if let Some(take held) = replace(mut run.db, None) {
+        let mut db = take held
+        forget_snapshots(mut run)?
+        expect_damage(p, mut db)
         told("close", store.close(take db))?
     }
     if let Cloud(_, take service) = replace(mut p.site, Ram) {
@@ -1275,7 +1972,7 @@ pub fn run_workload(
             told("close the stream service", store.close_journal_service(take running))?
         }
     }
-    let mut report = run.report
-    report.opens = p.opens
+    run.report.opens = p.opens
+    let Run(report: take report, ..) = take run
     Ok(take report)
 }

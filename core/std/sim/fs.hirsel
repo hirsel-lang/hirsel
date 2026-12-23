@@ -934,6 +934,80 @@ fn refused_write(
     (0, 0)
 }
 
+fn used(fs: Fs) -> u64 {
+    let mut held = 0u64
+    let mut dirs: List[u64] = [0]
+    while let Some(dir) = list.pop(mut dirs) forever {
+        for (_, node) in current(fs.nodes[dir]).names {
+            if fs.nodes[node].directory {
+                list.push(mut dirs, node)
+            } else {
+                held += sim.fs_disk.size(current(fs.nodes[node]), true)
+            }
+        }
+    }
+    held
+}
+
+// How many of the `n` bytes at `at` the disk has room for.
+fn fitting(fs: Fs, plan: sim.world.Plan, f: OpenFile, at: u64, n: u64) -> u64 {
+    let Some(limit) = sim.world.space(plan) else {
+        return n
+    }
+    let size = sim.fs_disk.size(current(fs.nodes[f.node]), true)
+    if at + n <= size {
+        return n
+    }
+    let end = size + int.saturating_sub(limit, used(fs))
+    let fit = order.min(n, int.saturating_sub(end, at))
+    if f.direct && fit < n {
+        fit - fit % 4096
+    } else {
+        fit
+    }
+}
+
+fn write_what_fits(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    id: u64,
+    offset: Option[u64],
+    take staged: sim.fs_disk.Version,
+    at: u64,
+    data: Bytes,
+    fit: u64,
+    mut s: Served[DirOp],
+    take c: Call[DirOp],
+) {
+    let f = file_handle(session, id)
+    emit(mut fs, session, "write", f.node, (at, list.len(data), at), None, Refused)
+    if fit != 0 {
+        let mut v = take staged
+        let _ = sim.fs_disk.write(mut v, at, list.slice(data, 0, fit), None, mut plan)
+        list.reserve(mut fs.nodes[f.node].history, 1)
+        if f.durable {
+            pend(mut fs, session, f.node, take v, at, fit)
+        } else {
+            fs.sequence = v.sequence
+            edit(mut fs, f.node, take v)
+        }
+        if let Some(mut trace) = session.io_trace {
+            list.push(mut trace, FileChanged(f.node))
+        }
+        if offset == None {
+            let _ = map.update(
+                mut session.files,
+                id,
+                scoped fn(mut file: OpenFile) {
+                    file.cursor = at + fit
+                },
+            )
+        }
+    }
+    let _ = answer(mut s, take c, WriteFailed(WriteError(written: fit, error: Other(28))))
+}
+
 fn write(
     mut fs: Fs,
     mut session: Session,
@@ -954,6 +1028,23 @@ fn write(
             let _ = answer(mut s, take c, r)
             return
         }
+    }
+    let fit = fitting(fs, plan, f, at, n)
+    if fit < n {
+        write_what_fits(
+            mut fs,
+            mut session,
+            mut plan,
+            id,
+            offset,
+            take staged,
+            at,
+            data,
+            fit,
+            mut s,
+            take c,
+        )
+        return
     }
     let mut v = take staged
     let effect = match fault {
@@ -1864,6 +1955,9 @@ fn request(
                 // Past the largest file offset: EFBIG, as the host answers.
                 // ZeroAt has no WriteFailed reply, so write() never sees it.
                 refuse(mut s, take c, Other(27))
+            } else if fitting(fs, plan, file, at, len) < len {
+                emit(mut fs, session, "write", file.node, (at, len, at), None, Refused)
+                refuse(mut s, take c, Other(28))
             } else {
                 let mut zeros: Bytes = list.with_capacity(len)
                 list.fill(mut zeros, len, 0u8)

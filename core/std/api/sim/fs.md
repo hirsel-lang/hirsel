@@ -96,7 +96,8 @@ its tap for each fault it delivers and each damaged read it answers, before
 the reply. A receipt names the serve (`mount`, counted per image), the fault
 site, the operation, the inode and its path, the requested range and, for a
 write, where its bytes landed, plus the image's operation count and crash
-count for ordering. `Refused` is an Eio refusal, `Barrier(advanced)` a failed
+count for ordering. `Refused` is an Eio refusal or, without a
+fault, a write a full disk refused, `Barrier(advanced)` a failed
 sync, `Acknowledged` a damaging write, and `DamagedRead` a read or stat whose
 answer differs from the intended bytes, reported once per inode version per
 serve. When a reply that would show a fault is not delivered, an

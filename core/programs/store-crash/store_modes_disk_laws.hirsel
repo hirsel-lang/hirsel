@@ -1,0 +1,283 @@
+// The workload files on a simulated disk that fails. A refused write, sync or
+// read may stop the Store, and the reopened Store must hold a commit between
+// the last acknowledged and the last attempted, exactly as the file gives it.
+const DISK_BYTES: u64 = 67108864
+
+const DISK_PORT: u64 = 1048576
+
+type Drive: send {
+    plan: std.sim.world.Plan,
+    clock: Clock,
+    port: Served[DirOp],
+    tap: Sender[std.sim.world.Receipt],
+    gates: Receiver[std.sim.fs.ServeGate],
+    served: Sender[List[std.sim.fs.ServedOp]]
+}
+
+type Mounted {
+    disk: (Dir, Task[std.sim.fs.Fs]),
+    tap: Receiver[std.sim.world.Receipt],
+    served: Receiver[List[std.sim.fs.ServedOp]]
+}
+
+fn serve_drive(take d: Drive) -> std.sim.fs.Fs waits {
+    let Drive(
+        plan: take given,
+        clock,
+        port: take port,
+        tap: take tap,
+        gates: take gates,
+        served: take served,
+    ) = take d
+    let mut plan = take given
+    let mut image = std.sim.fs.new()
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take counts,
+    )
+    let _ = channel.try_send(served, std.sim.fs.served_ops(image))
+    take image
+}
+
+fn mount_drive(tasks: Tasks, clock: Clock, take plan: std.sim.world.Plan, record: bool) -> Mounted {
+    let (d, port) = provide.dir(bytes DISK_PORT)
+    let (
+        tap,
+        hits,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(64)
+    let (
+        gate,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let (
+        served,
+        list_of,
+    ): (Sender[List[std.sim.fs.ServedOp]], Receiver[List[std.sim.fs.ServedOp]]) = channel.new(1)
+    if record {
+        assert(result.is_ok(channel.try_send(gate, Record(scope: AllOps))))
+    }
+    let server = task.spawn(
+        tasks,
+        bytes DISK_BYTES,
+        Drive(
+            plan: take plan,
+            clock,
+            port: take port,
+            tap: take tap,
+            gates: take gates,
+            served: take served,
+        ),
+        serve_drive,
+    )
+    Mounted(disk: (d, take server), tap: take hits, served: take list_of)
+}
+
+type DiskRun {
+    report: Result[Report, Trouble],
+    hits: List[std.sim.world.Receipt],
+    served: List[std.sim.fs.ServedOp]
+}
+
+fn disk_run(
+    tasks: Tasks,
+    name: String,
+    tiered: bool,
+    hazard: Hazard,
+    take plan: std.sim.world.Plan,
+    record: bool,
+) -> DiskRun waits {
+    let (clock, _hand) = provide.clock(0, 1000)
+    let Mounted(
+        disk: take disk,
+        tap: take tap,
+        served: take served,
+    ) = mount_drive(tasks, clock, take plan, record)
+    let mut p = Place(
+        tasks,
+        clock,
+        random: provide.random(5),
+        tiered,
+        streamed: false,
+        opens: 0,
+        hazard,
+        usurp: None,
+        cache: None,
+        readers: 0,
+        backup: None,
+        site: Simulated(Some(take disk)),
+    )
+    let start = Start(fresh: true, floor: 0, ceiling: 0, crashes: 0)
+    let report = run_workload(mut p, option.unwrap(workload(name)), start, Quiet)
+    drop(take p)
+    let mut hits: List[std.sim.world.Receipt] = list.new()
+    while let Ok(take hit) = channel.try_receive(tap) forever {
+        list.push(mut hits, take hit)
+    }
+    let ops = match channel.try_receive(served) {
+        Ok(take ops) => take ops,
+        Error(_) => list.new(),
+    }
+    DiskRun(report: take report, hits: take hits, served: take ops)
+}
+
+// A `path` leaves out the END files: STORE-SPEC 3.4 lets damage there hide
+// damage to the frames.
+fn sites(ops: List[std.sim.fs.ServedOp], kind: String, path: String) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for op in ops {
+        let end = path != "" && string.ends_with(op.stop.path, ".end")
+        if op.stop.op == kind && string.starts_with(op.stop.path, path) && !end {
+            list.push(mut out, op.stop.index)
+        }
+    }
+    take out
+}
+
+type DiskCase {
+    kind: String,
+    path: String,
+    fault: Option[std.sim.world.Fault],
+    hazard: Hazard,
+    count: u64
+}
+
+fn failures(kind: String, fault: Option[std.sim.world.Fault], count: u64) -> DiskCase {
+    DiskCase(kind: string.from(kind), path: string.new(), fault, hazard: Failing, count)
+}
+
+fn damages(path: String, fault: std.sim.world.Fault, count: u64) -> DiskCase {
+    DiskCase(
+        kind: string.from("write"),
+        path: string.from(path),
+        fault: Some(fault),
+        hazard: Damaged,
+        count,
+    )
+}
+
+fn fault_name(fault: Option[std.sim.world.Fault]) -> String {
+    match fault {
+        Some(Eio) => "an I/O error",
+        Some(SyncUnknown) => "an uncertain sync",
+        Some(Corrupt) => "a corrupted write",
+        Some(Rot) => "a rotten byte",
+        Some(_) => "a fault",
+        None => "a full disk",
+    }
+}
+
+// Task order moves an operation by a place or two between runs, so a planned
+// site can miss its kind. A case of failures needs one run that stopped the
+// Store. Damage to one write may go unread, so only `mode_spoilt` demands a stop.
+fn disk_case(
+    tasks: Tasks,
+    name: String,
+    tiered: bool,
+    c: DiskCase,
+    served: List[std.sim.fs.ServedOp],
+) waits {
+    let at = sites(served, c.kind, c.path)
+    let what = fault_name(c.fault)
+    let mut stopped = 0u64
+    for i in 0 .. c.count {
+        let site = at[(2 * i + 1) * list.len(at) / (2 * c.count)]
+        let mut plan = std.sim.world.plan(site)
+        let room = 10000 * (i + 1)
+        match c.fault {
+            Some(fault) => std.sim.world.script(mut plan, site, fault),
+            None => std.sim.world.set_space(mut plan, Some(room)),
+        }
+        let run = disk_run(tasks, name, tiered, c.hazard, take plan, false)
+        match run.report {
+            Ok(report) => {
+                stopped += report.troubles
+            },
+            Error(why) => {
+                let mut hits = string.new()
+                for hit in run.hits {
+                    string.push(mut hits, " \(hit.site) \(hit.op) \(hit.path) \(hit.at)+\(hit.len)")
+                }
+                fail(
+                    "\(name) tiered=\(tiered), \(what), \(c.kind) \(site), room \(room),\(hits): \(trouble_text(why))",
+                )
+            },
+        }
+    }
+    if stopped == 0 && c.hazard == Failing {
+        fail(
+            "\(name) tiered=\(tiered), \(what), \(c.kind): none of \(c.count) sites stopped the Store",
+        )
+    }
+}
+
+// Bytes damaged while the Store is closed: whatever it then reads, it refuses.
+fn mode_spoilt(tasks: Tasks, name: String, tiered: bool) waits {
+    for pages in [false, true] {
+        let mut stopped = 0u64
+        for back in [4u64, 40u64, 200u64] {
+            let hazard = Spoilt(Spot(pages, back))
+            let run = disk_run(tasks, name, tiered, hazard, std.sim.world.plan(back), false)
+            match run.report {
+                Ok(report) => {
+                    stopped += report.troubles
+                },
+                Error(
+                    why,
+                ) => fail(
+                    "\(name) tiered=\(tiered), pages=\(pages), \(back) bytes from the end: \(trouble_text(why))",
+                ),
+            }
+        }
+        if stopped == 0 {
+            fail("\(name) tiered=\(tiered), pages=\(pages): no damage stopped the Store")
+        }
+    }
+}
+
+fn mode_disk(tasks: Tasks, name: String, tiered: bool) waits {
+    let clean = disk_run(tasks, name, tiered, Calm, std.sim.world.plan(0), true)
+    if let Error(why) = clean.report {
+        fail("\(name) tiered=\(tiered), no fault: \(trouble_text(why))")
+    }
+    let mut cases: List[
+        DiskCase,
+    ] = [failures("sync", Some(Eio), 1), failures("write", None, 1), damages("/j-", Rot, 3)]
+    if name == "mixed_1" {
+        for kind in ["write", "sync_dir", "rename", "remove"] {
+            list.push(mut cases, failures(kind, Some(Eio), 1))
+        }
+        list.push(mut cases, failures("other", Some(Eio), 4))
+        list.push(mut cases, failures("sync", Some(SyncUnknown), 2))
+        list.push(mut cases, damages("/j-", Corrupt, 2))
+        list.push(mut cases, damages("/p-", Corrupt, 2))
+        mode_spoilt(tasks, name, tiered)
+    }
+    for c in cases {
+        disk_case(tasks, name, tiered, c, clean.served)
+    }
+}
+
+@test
+fn test_modes_disk_trouble(tasks: Tasks) waits {
+    for name in MODE_WORKLOADS {
+        mode_disk(tasks, name, false)
+    }
+}
+
+@test
+fn test_modes_disk_trouble_tiered(tasks: Tasks) waits {
+    mode_disk(tasks, "mixed_1", true)
+    mode_disk(tasks, "mixed_2", true)
+}
+
+@test
+fn test_modes_disk_trouble_tiered_wide(tasks: Tasks) waits {
+    mode_disk(tasks, "wide_3", true)
+}

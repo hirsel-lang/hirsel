@@ -117,6 +117,16 @@ request is served. It must be at most 10,000. `rest_fault(mut plan)` draws
 it; with a zero chance it consumes no draws. `Rot` can also be scripted at a
 site, where it rots once without a draw.
 
+`set_space(mut plan, Some(limit))` limits the bytes that a simulated disk's
+named files may hold together; plans start with no limit. A write past it stores
+the part that fits and fails with ENOSPC (`Other(28)`) and that length, a whole
+number of 4096-byte blocks on a `Direct` handle. `ZeroAt` past it fails and
+stores nothing. Removing or truncating a file gives its bytes back. Creating a
+file or directory takes no space. The limit draws nothing, so setting it leaves
+the plan's other choices as they were. A `Script` holds draws only: like the
+fault chances, the limit is the law's own setting, so report it with the seed.
+`space(plan)` reads it back.
+
 `set_latencies(mut plan, Latencies(read, write, flush))` sets the service
 times `std.sim.fs.serve_scheduled` draws for reads, writes, and
 `sync`/`sync_dir`; `latencies(plan)` reads them back, and plans start with
