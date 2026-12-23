@@ -864,7 +864,9 @@ objects it lacks.
 5. Every group, body, annex and value of the closure decodes within the limits under PROG-10's
    encoding rules, each annex against its own body, before any of it is put into a map.
    A body in a different normal-form version is `Unsupported`. Republish from source.
-   Invalid frames are `Malformed`. A launcher may keep a pass for a fully verified recipe
+   An instruction, operator, runtime operation or host operation whose tag the format does not
+   have is `Unsupported`. Bytes that end early, a mode or kind the format does not have and
+   other invalid frames are `Malformed`. A launcher may keep a pass for a fully verified recipe
    in its private memory. A pass is keyed by R, the verifier in the launcher's immutable
    toolchain and the configured per-attempt limits in steps 1–4, including the timeout.
    Only the launcher that performed the checks
