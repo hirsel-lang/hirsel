@@ -639,6 +639,10 @@ encapsulation require a live OS Random. A virtual or recorded Random returns
 the result of `mlkem.decapsulate` are KDF-only Secret designations. A ciphertext
 of the wrong length returns `Invalid`. For a ciphertext of the correct length,
 decapsulation uses FIPS 203 implicit rejection. The cached matrix is public.
+Each secret returned is admitted from the caller's current limit as
+[`secret.seal`](tls.md#tls-5-secrets) admits one, `round_up_8(len + 32)`: 2,432
+bytes for the 2,400-byte decapsulation key and 64 for a shared secret. A refusal
+returns `Capacity(c)` with that charge and the available space, and appends nothing.
 The decapsulation key, seed buffer and arithmetic workspace occupy private
 allocations erased on release. The freestanding Wasm32 core accepts deterministic
 vector inputs and has no production Random provider.
