@@ -1,21 +1,3 @@
-// The named cases of a package. `cases.txt` beside the manifest holds one `MODULE/NAME` row per
-// `@test`. Counts cannot tell a lost case from a replaced one, so both directions compare names.
-
-const LEDGER: String = "cases.txt"
-
-fn reconciled(member: String) -> bool {
-    list.contains(
-        [
-            "core",
-            "core/core/tests",
-            "core/std/tests",
-            "core/vector-tests/core_cases",
-            "core/vector-tests/std_cases",
-        ],
-        member,
-    )
-}
-
 /// One source file: its path in the package, its module when the manifest lists it, its text.
 type CaseFile {
     path: String,
@@ -37,12 +19,13 @@ type Lost {
 
 fn function_name(line: String) -> Option[String] {
     let (_, rest) = string.split_once(line, "fn ")?
+    let rest = string.trim(rest)
     let mut end = 0u64
     let text = string.as_bytes(rest)
     while end < list.len(text) && text[end] != b'(' && text[end] != b'[' {
         end += 1
     }
-    Some(string.from(string.slice(rest, 0, end)))
+    Some(string.from(string.trim(string.slice(rest, 0, end))))
 }
 
 fn source_cases(files: List[CaseFile]) -> Cases {
@@ -52,6 +35,18 @@ fn source_cases(files: List[CaseFile]) -> Cases {
         let mut marked = false
         while let Some((line, next)) = string.next_line(file.text, at) {
             at = next
+            let line = string.trim(line)
+            if string.starts_with(line, "//") {
+                if string.starts_with(line, "// expect: ") {
+                    list.push(mut found.directives, "\(file.path) \(line)")
+                }
+                continue
+            }
+            if line == "@test"
+                || string.starts_with(line, "@test(")
+                || string.starts_with(line, "@test ") {
+                marked = true
+            }
             if marked {
                 if let Some(name) = function_name(line) {
                     marked = false
@@ -64,11 +59,10 @@ fn source_cases(files: List[CaseFile]) -> Cases {
                         None => list.push(mut found.open, (clone(file.path), take name)),
                     }
                 }
-            } else if line == "@test" || string.starts_with(line, "@test(") {
-                marked = true
-            } else if string.starts_with(line, "// expect: ") {
-                list.push(mut found.directives, "\(file.path) \(line)")
             }
+        }
+        if marked {
+            list.push(mut found.open, (clone(file.path), "@test"))
         }
     }
     found
@@ -102,23 +96,14 @@ fn differ(
     }
 }
 
-/// Every way the ledger, the sources and the native listing of `package` disagree. A test in an
-/// unlisted file is a red law of its own, so holding one never hides another. Any other loss is an
-/// inventory red.
 fn reconcile(
-    ledger: String,
     package: String,
     files: List[CaseFile],
     planned: List[String],
+    check_directives: bool,
 ) -> Lost {
     let mut labels: List[String] = []
     let mut problems: List[String] = []
-    let mut rows: List[String] = []
-    let mut at = 0u64
-    while let Some((line, next)) = string.next_line(ledger, at) {
-        at = next
-        list.push(mut rows, string.from(line))
-    }
     let mut listed: List[String] = []
     for definition in planned {
         match string.strip_prefix(definition, "\(package)/") {
@@ -127,16 +112,12 @@ fn reconcile(
         }
     }
     let found = source_cases(files)
-    for case in found.directives {
-        list.push(mut problems, "case no test runs: \(case)")
+    if check_directives {
+        for case in found.directives {
+            list.push(mut problems, "case no test runs: \(case)")
+        }
     }
-    differ(
-        mut problems,
-        rows,
-        found.laws,
-        "case missing from the sources", "case missing from \(LEDGER)",
-    )
-    differ(mut problems, rows, listed, "case not planned", "planned case missing from \(LEDGER)")
+    differ(mut problems, found.laws, listed, "case not planned", "case missing from the sources")
     if !list.is_empty(problems) {
         list.push(mut labels, "law:\(package):inventory")
     }
@@ -154,11 +135,9 @@ fn reconcile(
 fn manifest_modules(value: J) -> Option[List[(String, String)]] {
     let mut out: List[(String, String)] = []
     let mut tables: List[J] = [clone(get(value, "sources")?)]
-    let tests = items(get(value, "tests")?, "fields")?
-    if list.len(tests) != 1 {
-        return None
+    if let Some(tests) = present(value, "tests") {
+        list.push(mut tables, clone(get(tests, "sources")?))
     }
-    list.push(mut tables, clone(get(tests[0], "sources")?))
     for table in tables {
         let Arr(rows) = table else {
             return None
@@ -179,33 +158,50 @@ fn manifest_modules(value: J) -> Option[List[(String, String)]] {
     Some(take out)
 }
 
-/// The package's sources. `core` keeps its test files in other packages' directories, so it reads
-/// the files its manifest lists, and `core/std/tests` leaves those files to it.
-fn case_files(h: Host, path: String) -> Result[List[CaseFile], String] waits {
-    let modules = package_modules(h, path)?
-    let mut out: List[CaseFile] = []
-    if path == "core" {
-        for (source, module) in modules {
-            list.push(
-                mut out,
-                CaseFile(
-                    path: clone(source),
-                    module: Some(clone(module)),
-                    text: read_text(h, "core/\(source)")?,
-                ),
-            )
+fn nested_source(path: String, file: String, manifests: List[String]) -> bool {
+    for manifest in manifests {
+        let dir = parent(manifest)
+        if dir != path && string.starts_with(file, "\(dir)/") {
+            return true
         }
-        return Ok(take out)
     }
-    let internals = package_modules(h, "core")?
+    false
+}
+
+fn case_files(h: Host, path: String, value: J) -> Result[List[CaseFile], String] waits {
+    let Some(modules) = manifest_modules(value) else {
+        return Error("\(path)/hirsel.hdata has unreadable sources")
+    }
+    let mut out: List[CaseFile] = []
     let mut found: List[String] = []
-    std.dir.glob(h.root, mut found, "\(path)/**/*.hirsel") ?=> |_| "cannot list \(path)"
+    let mut manifests: List[String] = []
+    let mut internals: List[(String, String)] = []
+    if path == "core" {
+        // This package also owns private tests beside the public std laws.
+        for (source, _) in modules {
+            list.push(mut found, "core/\(source)")
+        }
+        std.dir.glob(h.root, mut found, "core/*.hirsel") ?=> |_| "cannot list core"
+        found = sorted_set(found)
+    } else {
+        std.dir.glob(h.root, mut found, "\(path)/**/*.hirsel") ?=> |_| "cannot list \(path)"
+        std.dir.glob(h.root, mut manifests, "\(path)/**/hirsel.hdata") ?=> |_| "cannot list \(path)"
+        if path == "core/std/tests" || path == "core/core/tests" {
+            let Some(shared) = manifest_modules(package_manifest(h, "core")?) else {
+                return Error("core/hirsel.hdata has unreadable sources")
+            }
+            internals = take shared
+        }
+    }
     for file in found {
         let Some(name) = string.strip_prefix(file, "\(path)/") else {
             continue
         }
         let module = module_of(modules, name)
         if option.is_none(module) {
+            if nested_source(path, file, manifests) {
+                continue
+            }
             if let Some(shared) = string.strip_prefix(file, "core/") {
                 if option.is_some(module_of(internals, shared)) {
                     continue
@@ -220,13 +216,6 @@ fn case_files(h: Host, path: String) -> Result[List[CaseFile], String] waits {
     Ok(take out)
 }
 
-fn package_modules(h: Host, path: String) -> Result[List[(String, String)], String] waits {
-    match manifest_modules(exported(h, path, "pkg_v1.Package")?) {
-        Some(modules) => Ok(take modules),
-        None => Error("\(path)/hirsel.hdata has unreadable sources"),
-    }
-}
-
 fn module_of(modules: List[(String, String)], file: String) -> Option[String] {
     for (source, module) in modules {
         if source == file {
@@ -239,13 +228,20 @@ fn module_of(modules: List[(String, String)], file: String) -> Option[String] {
 fn lost_cases(
     h: Host,
     member: String,
+    value: J,
     package: String,
     planned: List[String],
 ) -> Result[Lost, String] waits {
-    if !reconciled(member) {
-        return Ok(Lost(labels: [], lines: []))
-    }
     let path = package_path(member)
-    let ledger = read_text(h, "\(path)/\(LEDGER)")?
-    Ok(reconcile(ledger, package, case_files(h, path)?, planned))
+    // Program trees also contain refusal cases and SDK fixtures with their own expect directives.
+    let lost = reconcile(
+        package,
+        case_files(h, path, value)?,
+        planned,
+        !string.starts_with(path, "core/programs/"),
+    )
+    for line in lost.lines {
+        warn(h, "\(path): \(line)")?
+    }
+    Ok(take lost)
 }

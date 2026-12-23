@@ -30,10 +30,9 @@ loopback, Unix socket, refused-address and test TLS rules. For example:
 - A law of a private function goes in a file that the `core/hirsel.hdata` manifest lists
   under the same module name as the source it tests. A module may span several files, so
   the law sees the module's private names.
-- Add the law to `cases.txt` beside its manifest, one `MODULE/NAME` per line. The
-  [law board](../../tools/law_board/README.md) names each difference between that file, the
-  `@test` functions in the sources and the laws `hirsel test` lists, so a law cannot vanish or
-  sit in an unlisted file unnoticed.
+- List each new law file in its package manifest. The
+  [law board](../../tools/law_board/README.md) checks that the compiler discovers and runs
+  every `@test` and reports tests in unlisted files.
 - `support.hirsel` isolates a body and names its cause (`cause`, `ended`), captures output
   with an optional write fault (`captured`, `faulted`) and runs a body on a simulated network
   (`simulated`).

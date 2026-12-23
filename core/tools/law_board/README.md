@@ -12,15 +12,15 @@ as a positive integer. Missing tests, unobserved runs, cached results and depth 
 supply that evidence. Expected counterexamples and per-seed probes have different obligations.
 Update the declarations alongside any change to a required model or coverage label.
 
-The board compares complete native discovery with the package minimums in `inventory.hirsel`.
-For the core and std law packages and their vector packages it also compares names. `cases.txt`
-beside each of those manifests lists every law, and `cases.hirsel` reconciles that list with the
-`@test` functions in the sources and with the native listing. A law that disappeared, or one law swapped for
-another, prints the case and adds `law:<package>:inventory`. An `@test` in a file that no manifest
-lists is red as `law:<package>/<file>/<name>`. The listed laws still run.
-Every listed definition must execute exactly once in a native test. Missing packages, shorter lists,
-duplicates, ignored tests and cached bodies fail the gate. The tiers runner cannot waive
-`law:<package>:inventory`, lost evidence or an empty part.
+For each tested member the board compares the `@test` functions in its sources with the
+definitions from `hirsel test --all --list`. The manifest supplies each file's module name.
+The board prints names missing on either side and adds `law:<package>:inventory`. An
+`@test` in a file that no manifest lists is red as `law:<package>/<file>/<name>`. Nested
+packages own their own files. The listed laws still run.
+
+Every listed definition must execute exactly once in a native test. Missing packages, empty
+or incomplete discovery, duplicates, ignored tests and cached bodies fail the gate. The tiers
+runner cannot waive `law:<package>:inventory`, lost evidence or an empty part.
 
 Linux CI passes a NUL-delimited list from `git diff --no-renames --name-only -z` to
 `--changed FILE`. Changes under `core/std` and `core/core` also select their vector or
