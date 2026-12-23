@@ -305,6 +305,8 @@ place is refused. `copy x` copies a value whose type is plain or has the `plain`
 Whether `e?` consumes `e`, reads it in place or copies its payload is
 [LANG-18](language.md#lang-18-errors).
 Moving a place that is not a whole slot is [OWN-14](#own-14-no-partial-moves).
+A resource or an opaque owner has no copy (OWN-2), so a use that would need a second one is
+refused at that use: move the value with `take`, or keep a `View` of it.
 
 ```hirsel
 fn keep(take xs: List[u64]) -> List[u64] { let ys = xs; ys }
