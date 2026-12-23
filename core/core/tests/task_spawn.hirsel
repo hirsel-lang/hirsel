@@ -526,6 +526,176 @@ fn nonwaiting_admission(tasks: Tasks) waits {
     }
 }
 
+// Releasing a token sends its id, so a missed or repeated release changes the sum.
+resource type Token: send {
+    to: Sender[u64],
+    id: u64
+} drop(item) {
+    result.unwrap(channel.try_send(item.to, item.id))
+}
+
+type Load: send {
+    first: Token,
+    label: String,
+    second: Token
+}
+
+fn token(to: Sender[u64], id: u64) -> Token {
+    result.unwrap(Token(to: channel.sender(to), id: id))
+}
+
+fn load(to: Sender[u64]) -> Load {
+    Load(first: token(to, 1), label: string.from("load"), second: token(to, 10))
+}
+
+fn enter_empty() -> u64 {
+    7
+}
+
+fn enter_sender(take to: Sender[u64]) -> u64 {
+    result.unwrap(channel.try_send(to, 1000))
+    7
+}
+
+fn enter_pair(take a: Token, take b: Token) -> u64 {
+    result.unwrap(channel.try_send(a.to, 1000))
+    b.id - 3
+}
+
+fn enter_load(take l: Load) -> u64 {
+    result.unwrap(channel.try_send(l.first.to, 1000))
+    string.byte_len(l.label) + 3
+}
+
+fn enter_mixed(take to: Sender[u64], take l: Load, n: u64, take t: Token) -> u64 {
+    result.unwrap(channel.try_send(to, 1000))
+    n + l.first.id + t.id - 101
+}
+
+fn start_worker(tasks: Tasks, shape: u64, attempt: bool, to: Sender[u64]) -> Task[u64] {
+    let a = channel.sender(to)
+    match (shape, attempt) {
+        (0, false) => task.spawn(tasks, bytes 4096, enter_empty),
+        (0, true) => result.unwrap(task.try_spawn(tasks, bytes 4096, enter_empty)),
+        (1, false) => task.spawn(tasks, bytes 4096, take a, enter_sender),
+        (1, true) => result.unwrap(task.try_spawn(tasks, bytes 4096, take a, enter_sender)),
+        (2, false) => task.spawn(tasks, bytes 4096, token(to, 1), token(to, 10), enter_pair),
+        (
+            2,
+            true
+        ) => result
+            .unwrap(task.try_spawn(tasks, bytes 4096, token(to, 1), token(to, 10), enter_pair)),
+        (3, false) => task.spawn(tasks, bytes 4096, load(to), enter_load),
+        (3, true) => result.unwrap(task.try_spawn(tasks, bytes 4096, load(to), enter_load)),
+        (
+            _,
+            false
+        ) => task.spawn(tasks, bytes 4096, take a, load(to), 7u64, token(to, 100), enter_mixed),
+        (
+            _,
+            true
+        ) => result
+            .unwrap(task.try_spawn(
+            tasks,
+            bytes 4096,
+            take a,
+            load(to),
+            7u64,
+            token(to, 100),
+            enter_mixed,
+        )),
+    }
+}
+
+type Stop: plain = Run | CancelTask | CancelSet
+
+@test
+fn cancelled_before_entry_cleans_once(tasks: Tasks) waits {
+    for (
+        shape,
+        inputs,
+    ) in [(0u64, 0u64), (1u64, 0u64), (2u64, 11u64), (3u64, 11u64), (4u64, 111u64)] {
+        for attempt in [false, true] {
+            for stop in [Run, CancelTask, CancelSet] {
+                let (to, rx): (Sender[u64], Receiver[u64]) = channel.new(8)
+                let mut h = start_worker(tasks, shape, attempt, to)
+                drop(take to)
+                let outcome = match stop {
+                    Run => task.join(take h),
+                    CancelTask => {
+                        task.cancel(mut h)
+                        task.join(take h)
+                    }
+                    CancelSet => {
+                        let mut members = result.unwrap(task.set::[u64](1))
+                        let _ = result.unwrap(task.add(mut members, take h))
+                        task.cancel_all(mut members)
+                        let Done(_, take got) = task.next(mut members, Never) else {
+                            fail("missing end")
+                        }
+                        take got
+                    }
+                }
+                let mut sum = 0u64
+                while let Ok(n) = channel.try_receive(rx) {
+                    sum += n
+                }
+                let Error(Closed) = channel.try_receive(rx) else {
+                    fail("input kept")
+                }
+                match (stop, take outcome) {
+                    (Run, Ok(7)) => assert(
+                        sum
+                            == inputs
+                                + if shape == 0 {
+                                    0u64
+                                } else {
+                                    1000u64
+                                },
+                    ),
+                    (CancelTask | CancelSet, Error(Cancelled(_))) => assert(sum == inputs),
+                    _ => fail("wrong end"),
+                }
+            }
+        }
+    }
+}
+
+type Post: cross {
+    first: Client[u64],
+    label: String,
+    second: Client[u64]
+}
+
+fn enter_helper(take p: Post, n: u64) -> u64 {
+    result.unwrap(conn.try_send(p.first, n))
+    string.byte_len(p.label)
+}
+
+// A helper can start before its parent's request, except in a simulated run, where it
+// waits for its parent to yield.
+@test
+fn cancelled_helper_runs_whole_or_never(tasks: Tasks, seed_grant: Env) waits {
+    for cancel in [false, true] {
+        let (a, x): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
+        let (b, y): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
+        let post = Post(first: take a, label: string.from("post"), second: take b)
+        let mut h = result.unwrap(task.spawn_unit(tasks, bytes 8192, take post, 5u64, enter_helper))
+        if cancel {
+            task.cancel(mut h)
+        }
+        match task.join(take h) {
+            Ok(n) => {
+                assert(n == 4 && result.unwrap(conn.receive(x)) == 5)
+                assert(!cancel || std.sim.world.test_seed(seed_grant) == None)
+            }
+            Error(Cancelled(_)) => assert(cancel),
+            Error(Failed(_)) => fail("helper failed"),
+        }
+        assert(result.is_err(conn.receive(x)) && result.is_err(conn.receive(y)))
+    }
+}
+
 fn cancelled_ready(tasks: Tasks, take ready: Sender[()], take gate: Receiver[()]) waits {
     let (mono, h) = provide.clock(0, 0)
     let mut hand = take h
