@@ -106,8 +106,10 @@ has a 900-second TTL in case the operator itself is lost.
 # Comparing two commits
 
 `hirsel-perf change PARENT CHANGE --host HOST` compares the compilers of two landed commits on real
-programs: the Git client, the compiler, Store and the fleet simulator. It takes each commit's
-compile kit, building one that is not there yet, and needs full commit names.
+programs: the Git client, the compiler, Store and the fleet simulator. It also has each kit's
+sealed library checker check a small library, whose peak memory a published library's limit must
+cover. It takes each commit's compile kit, building one that is not there yet, and needs full
+commit names.
 
 Without `--timed` it measures what needs no quiet host: the compiler's own work counts,
 instructions, program sizes and memory, for a cold build, a build after one edit and a run of the
