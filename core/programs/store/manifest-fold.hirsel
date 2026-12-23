@@ -1,0 +1,987 @@
+// The list trees are already resident. The other old rows needed by the
+// planner are exactly the roots and edges where a new path meets the index.
+pkg fn fold_inventory(
+    validated: ValidatedPageManifest,
+) -> Result[PageLocations, store.Error] waits {
+    let mut known = checkpoint_pack_inventory(validated.manifest, validated.inventory)?
+    for stamp in validated.graph.postorder {
+        let place = option.unwrap(map.get(validated.graph.stamps, stamp))
+        if option.unwrap(map.get(validated.inventory, place.pack)).class != 2 {
+            continue
+        }
+        let Some(ReadPage(image, kids, blobs)) = map.get(validated.graph.frames, stamp) else {
+            return Error(format.disk_fault("MANIFEST", 72, Malformed))
+        }
+        let mut links: List[u64] = list.new()
+        for child in kids {
+            if child != 0 {
+                list.push(mut links, child)
+            }
+        }
+        list.append(mut links, blobs)
+        add_location(mut known, place, 2, image_width(image), take links)?
+    }
+    add_page_source(mut known, validated.manifest.pack_root.stamp, ListSource(0))?
+    add_page_source(mut known, validated.manifest.deferred_frees.stamp, ListSource(2))?
+    add_page_source(mut known, validated.manifest.lineage.stamp, ListSource(3))?
+    Ok(take known)
+}
+
+pkg opaque type FoldReader {
+    file: HostFile,
+    path: String,
+    frames: page_layout.CheckpointExtent,
+    end: u64,
+    limit: u64,
+    live: Map[u64, bool],
+    nodes: Map[u64, CheckpointNode],
+    parents: Map[u64, FrameLocation]
+}
+
+pkg fn fold_reader(
+    d: Dir,
+    id: store.StoreId,
+    validated: ValidatedPageManifest,
+    funded: bool,
+) -> Result[Option[FoldReader], store.Error] waits {
+    let image = view validated.manifest
+    let Some(root) = image.checkpoint else {
+        if list.len(validated.graph.postorder) == 0 {
+            return Ok(None)
+        }
+        return Ok(Some(fold_foundation(d, id, validated, funded)?))
+    }
+    let mut file = open_checkpoint_index(d, id, root)?
+    let path = paged_pack_path(root.pack)?
+    let tables = checkpoint_tables(mut file, path, root)?
+    Ok(Some(FoldReader(
+        file: take file,
+        path: take path,
+        frames: tables.frames,
+        end: root.node.offset,
+        limit: image.next_stamp,
+        live: map.new(),
+        nodes: map.new(),
+        parents: map.new(),
+    )))
+}
+
+fn close_fold_reader(take reader: FoldReader) -> Result[(), store.Error] waits {
+    let FoldReader(file: take opened, ..) = take reader
+    disk_io(host.close(take opened))
+}
+
+fn fold_record(mut reader: FoldReader, stamp: u64) -> Result[CheckpointRecord, store.Error] waits {
+    let mut extent = reader.frames
+    let mut end = reader.end
+    let mut lower = 0u64
+    let mut expected: Option[(u8, u64)] = None
+    loop forever {
+        if !map.contains(reader.nodes, extent.offset) {
+            let node = read_checkpoint_node(
+                CHECKPOINT_LEAF_WIDTH,
+                mut reader.file,
+                reader.path,
+                extent,
+                end,
+                lower,
+                expected,
+            )?
+            if map.len(reader.nodes) >= 32 {
+                map.clear(mut reader.nodes)
+            }
+            map.insert(mut reader.nodes, extent.offset, take node)
+        }
+        let node = option.unwrap(map.get(reader.nodes, extent.offset))
+        let Some(
+            (at, upper, leaf),
+        ) = reader_search_node(
+            node.raw,
+            node.level,
+            node.count,
+            node.stride,
+            stamp,
+            mut lower,
+        ) else {
+            return Error(format.disk_fault(reader.path, end, Dangling(stamp)))
+        }
+        if leaf {
+            if upper != stamp {
+                return Error(format.disk_fault(reader.path, end, Dangling(stamp)))
+            }
+            return Ok(checkpoint_record(node.raw, at))
+        }
+        end = extent.offset
+        extent = checkpoint_child(node.raw, at)
+        expected = Some((node.level - 1, upper))
+    }
+}
+
+fn fold_lookup(mut reader: FoldReader, stamp: u64) -> Result[FrameLocation, store.Error] waits {
+    let record = fold_record(mut reader, stamp)?
+    checkpoint_location(mut reader.file, reader.path, record, reader.end)
+}
+
+fn fold_old_edge(
+    mut reader: FoldReader,
+    mut known: PageLocations,
+    stamp: u64,
+    blob: bool,
+) -> Result[(), store.Error] waits {
+    if stamp == 0 || map_has_location(known, stamp) {
+        return Ok(())
+    }
+    let mut row = fold_lookup(mut reader, stamp)?
+    if (blob && row.class != 1 && row.class != 4) || (!blob && row.class != 0) {
+        return Error(format.disk_fault(reader.path, reader.end, Malformed))
+    }
+    // record_fresh_tree appends the new parents. The ordered merge brings
+    // forward surviving old parents, including those beneath a pinned root.
+    row.incoming = list.new()
+    row.outgoing = list.new()
+    types.capacity(disk_index_put(mut known.frames, stamp, take row, frame_edge_charge))?
+    Ok(())
+}
+
+fn fold_edges(
+    mut reader: FoldReader,
+    mut known: PageLocations,
+    root: Arc[page_layout.Page],
+) -> Result[(), store.Error] waits {
+    let image = page_layout.image_of(root)
+    let stamp = page_layout.stamp(image)
+    if stamp < reader.limit {
+        return fold_old_edge(mut reader, mut known, stamp, false)
+    }
+    for slot in 0 .. page_layout.count(image) {
+        match page_layout.owning_edge(image, slot) {
+            Some(
+                PageEdge(ptr),
+            ) if ptr.stamp != 0 && page_layout.tiered_root_at(image, slot) == None => {
+                if ptr.stamp < reader.limit {
+                    fold_old_edge(mut reader, mut known, ptr.stamp, false)?
+                } else {
+                    let Some(child) = page_layout.child(root, slot) else {
+                        return Error(format.disk_fault(
+                            reader.path,
+                            reader.end,
+                            Dangling(ptr.stamp),
+                        ))
+                    }
+                    fold_edges(mut reader, mut known, child)?
+                }
+            },
+            Some(BlobEdge(body)) if body.stamp < reader.limit => {
+                fold_old_edge(mut reader, mut known, body.stamp, true)?
+            },
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+pkg fn fold_frontier(
+    mut reader: FoldReader,
+    mut installed: PackDiskState,
+    held: List[HeldPage],
+) -> Result[(), store.Error] waits {
+    for item in held {
+        fold_edges(mut reader, mut installed.locations, item.root)?
+    }
+    installed.owners = map.new()
+    Ok(())
+}
+
+// A retained old frame either has a new edge or reaches one through old
+// parents. Bound the memo independently of the size of a deletion. Every
+// parent is physically later than its child and each tree has at most 65 levels.
+fn fold_live(
+    mut reader: FoldReader,
+    known: PageLocations,
+    stamp: u64,
+    depth: u64,
+) -> Result[bool, store.Error] waits {
+    if map_has_location(known, stamp) {
+        return Ok(true)
+    }
+    if let Some(live) = map.get(reader.live, stamp) {
+        return Ok(live)
+    }
+    if depth > 131 {
+        return Error(format.disk_fault(reader.path, reader.end, Malformed))
+    }
+    let row = fold_lookup(mut reader, stamp)?
+    let mut live = false
+    for edge in row.incoming {
+        if let PageSource(parent) = edge {
+            if fold_live(mut reader, known, parent, depth + 1)? {
+                live = true
+                break
+            }
+        }
+    }
+    if map.len(reader.live) >= 1024 {
+        map.clear(mut reader.live)
+    }
+    map.insert(mut reader.live, stamp, live)
+    Ok(live)
+}
+
+fn fold_row(
+    mut reader: FoldReader,
+    known: PageLocations,
+    record: CheckpointRecord,
+    end: u64,
+) -> Result[Option[FrameLocation], store.Error] waits {
+    let mut row = checkpoint_location(mut reader.file, reader.path, record, end)?
+    let stamp = row.place.stamp
+    let Some(pack) = disk_index_get(known.packs, row.place.pack) else {
+        return Error(format.disk_fault(reader.path, end, Dangling(stamp)))
+    }
+    if row.class != pack.class || stamp >= reader.limit {
+        return Error(format.disk_fault(reader.path, end, Malformed))
+    }
+    if row.class == 2 {
+        if let Some(updated) = disk_index_get(known.frames, stamp) {
+            if updated.place != row.place {
+                return Error(format.disk_fault(reader.path, end, Malformed))
+            }
+            row.incoming = clone(updated.incoming)
+            row.outgoing = clone(updated.outgoing)
+            return Ok(Some(take row))
+        }
+        return Ok(None)
+    }
+    let parents = replace(mut row.incoming, list.new())
+    for edge in parents {
+        if let PageSource(parent) = edge {
+            if fold_live(mut reader, known, parent, 0)? {
+                list.push(mut row.incoming, PageSource(parent))
+            }
+        }
+    }
+    if let Some(updated) = disk_index_get(known.frames, stamp) {
+        if updated.place != row.place || updated.class != row.class {
+            return Error(format.disk_fault(reader.path, end, Malformed))
+        }
+        list.append(mut row.incoming, updated.incoming)
+    }
+    if list.len(row.incoming) == 0 {
+        return Ok(None)
+    }
+    Ok(Some(take row))
+}
+
+type FoldLevel {
+    node: CheckpointNode,
+    offset: u64,
+    lower: u64,
+    slot: u64
+}
+
+fn fold_cursor(mut reader: FoldReader) -> Result[List[FoldLevel], store.Error] waits {
+    let root = reader.frames
+    let node = read_checkpoint_node(
+        CHECKPOINT_LEAF_WIDTH,
+        mut reader.file,
+        reader.path,
+        root,
+        reader.end,
+        0,
+        None,
+    )?
+    Ok([FoldLevel(node: take node, offset: root.offset, lower: 0, slot: 0)])
+}
+
+fn fold_next(
+    mut reader: FoldReader,
+    mut path: List[FoldLevel],
+) -> Result[Option[(CheckpointRecord, u64)], store.Error] waits {
+    while list.len(path) != 0 forever {
+        let i = list.len(path) - 1
+        if path[i].slot == path[i].node.count {
+            let _ = list.pop(mut path)
+            continue
+        }
+        let at = 1 + path[i].slot * path[i].node.stride
+        let end = path[i].offset
+        let level = path[i].node.level
+        path[i].slot += 1
+        if level == 0 {
+            return Ok(Some((checkpoint_record(path[i].node.raw, at), end)))
+        }
+        let lower = path[i].lower
+        let upper: u64 = list.word_le(path[i].node.raw, at)
+        path[i].lower = upper
+        let child = checkpoint_child(path[i].node.raw, at)
+        let node = read_checkpoint_node(
+            CHECKPOINT_LEAF_WIDTH,
+            mut reader.file,
+            reader.path,
+            child,
+            end,
+            lower,
+            Some((level - 1, upper)),
+        )?
+        list.push(mut path, FoldLevel(node: take node, offset: child.offset, lower, slot: 0))
+    }
+    Ok(None)
+}
+
+fn fold_direct_losses(
+    mut reader: FoldReader,
+    after: PageLocations,
+    stamp: u64,
+    branch: u32,
+    origin: u64,
+    promoted: Map[u64, ()],
+    holders: LineageHolders,
+    mut lineage: Lineage,
+    mut packs: DiskIndex[u64, pages.PagePack],
+    depth: u64,
+) -> Result[(), store.Error] waits {
+    if stamp == 0 || branch_reaches(after, stamp, HolderSource(0, int.widen(branch), 0)) {
+        return Ok(())
+    }
+    if depth > 131 {
+        return Error(format.disk_fault(reader.path, reader.end, Malformed))
+    }
+    let frame = fold_lookup(mut reader, stamp)?
+    if frame.class == 4 {
+        if stamp >= origin && (branch != 0 || !map.contains(promoted, stamp)) {
+            file_lineage_kill(mut lineage, holders, mut packs, branch, replaced_frame(frame.place))?
+        }
+    } else {
+        for child in frame.outgoing {
+            fold_direct_losses(
+                mut reader,
+                after,
+                child,
+                branch,
+                origin,
+                promoted,
+                holders,
+                mut lineage,
+                mut packs,
+                depth + 1,
+            )?
+        }
+    }
+    Ok(())
+}
+
+// Each incoming edge must have a distinct reverse slot. Equal totals
+// then cover every outgoing slot, including links inside retired subtrees.
+fn fold_check_parent(
+    mut reader: FoldReader,
+    row: FrameLocation,
+    parent: u64,
+    index: u64,
+) -> Result[(), store.Error] waits {
+    if !map.contains(reader.parents, parent) {
+        let frame = fold_lookup(mut reader, parent)?
+        if map.len(reader.parents) >= 8 {
+            map.clear(mut reader.parents)
+        }
+        map.insert(mut reader.parents, parent, take frame)
+    }
+    let from = option.unwrap(map.get(reader.parents, parent))
+    let class = if row.class == 2 {
+        2u8
+    } else {
+        0u8
+    }
+    if from.class != class {
+        return Error(format.disk_fault(reader.path, reader.end, Malformed))
+    }
+    if row.class == 0 || row.class == 2 {
+        format.page_edge_order(
+            reader.path,
+            page_layout.page_place(from.place),
+            page_layout.page_place(row.place),
+        )?
+    }
+    let mut previous = 0u64
+    for i in 0 .. index {
+        if row.incoming[i] == PageSource(parent) {
+            previous += 1
+        }
+    }
+    for child in from.outgoing {
+        if child == row.place.stamp {
+            if previous == 0 {
+                return Ok(())
+            }
+            previous -= 1
+        }
+    }
+    Error(format.disk_fault(reader.path, reader.end, Dangling(row.place.stamp)))
+}
+
+pkg fn fold_retire[in current, in change](
+    mut reader: FoldReader,
+    installed: PackDiskState,
+    mut known: PageLocations,
+    promoted: Map[u64, ()],
+    input: CutInput[in current, in change],
+    mut lineage: Lineage,
+) -> Result[(), store.Error] waits {
+    let Some(image) = view installed.locations.pending else {
+        return Ok(())
+    }
+    let mut cursor = fold_cursor(mut reader)?
+    let mut direct = false
+    let mut incoming = 0u64
+    let mut outgoing = 0u64
+    let mut roots: Map[u64, ()] = map.new()
+    for (_, stamp) in located_owners(image) {
+        if stamp != 0 {
+            map.insert(mut roots, stamp, ())
+        }
+    }
+    for ptr in [image.pack_root, image.deferred_frees, image.lineage] {
+        if ptr.stamp != 0 {
+            map.insert(mut roots, ptr.stamp, ())
+        }
+    }
+    while let Some((record, end)) = fold_next(mut reader, mut cursor)? forever {
+        let row = checkpoint_location(mut reader.file, reader.path, record, end)?
+        let stamp = row.place.stamp
+        let Some(pack) = disk_index_get(installed.locations.packs, row.place.pack) else {
+            return Error(format.disk_fault(reader.path, end, Dangling(stamp)))
+        }
+        if row.class != pack.class
+            || stamp >= reader.limit
+            || (list.len(row.incoming) == 0 && !map.contains(roots, stamp)) {
+            return Error(format.disk_fault(reader.path, end, Malformed))
+        }
+        let _ = map.remove(mut roots, stamp)
+        incoming += list.len(row.incoming)
+        outgoing += list.len(row.outgoing)
+        let mut live = map_has_location(known, stamp)
+        for i in 0 .. list.len(row.incoming) {
+            let PageSource(parent) = row.incoming[i] else {
+                return Error(format.disk_fault(reader.path, end, Malformed))
+            }
+            fold_check_parent(mut reader, row, parent, i)?
+            if !live {
+                live = fold_live(mut reader, known, parent, 0)?
+            }
+        }
+        if row.class == 4 {
+            direct = true
+        }
+        if row.class >= 2 {
+            continue
+        }
+        if !live {
+            let place = record.frame.place
+            let bytes_out: u64 = int.widen(place.wire)
+            let Some(pack) = disk_index_get(known.packs, place.pack) else {
+                return Error(format.disk_fault(reader.path, end, Dangling(place.stamp)))
+            }
+            if pack.live < bytes_out {
+                return Error(format.disk_fault(reader.path, end, Malformed))
+            }
+            let _ = types
+                .capacity(disk_index_update(
+                mut known.packs,
+                place.pack,
+                pack_edge_charge,
+                fn(mut current: pages.PagePack) {
+                    current.live -= bytes_out
+                },
+            ))?
+        }
+    }
+    if incoming != outgoing || map.len(roots) != 0 {
+        return Error(format.disk_fault(reader.path, reader.end, Malformed))
+    }
+    if direct {
+        let holders = cut_lineage_holders(input, lineage)?
+        let after = share_page_locations(known)
+        for tip in image.branches {
+            let origin = match map.get(installed.lists.rows.forks, tip.id) {
+                Some(row) => row.watermark,
+                None => 0u64,
+            }
+            fold_direct_losses(
+                mut reader,
+                after,
+                tip.roots.collections.stamp,
+                tip.id,
+                origin,
+                promoted,
+                holders,
+                mut lineage,
+                mut known.packs,
+                0,
+            )?
+        }
+    }
+    Ok(())
+}
+
+pkg const FOLD_WORKSPACE: String = "fork fold physical bytes"
+
+type FoldOutput {
+    funded: bool,
+    file: Option[HostFile],
+    raw: Bytes,
+    base: u64,
+    levels: List[List[CheckpointChild]],
+    rows: List[CheckpointRecord],
+    last: u64
+}
+
+fn fold_write(mut out: FoldOutput) -> Result[(), store.Error] waits {
+    if out.funded {
+        if let Error(_) = task.give_back(bytes list.len(out.raw)) {
+            return Error(ValidationFailed(FOLD_WORKSPACE))
+        }
+    }
+    checkpoint_flush(mut out.file, mut out.raw, mut out.base)
+}
+
+fn fold_flush(mut out: FoldOutput) -> Result[(), store.Error] waits {
+    if list.len(out.raw) >= 65536 {
+        fold_write(mut out)?
+    }
+    Ok(())
+}
+
+// Interleave completed nodes with their siblings. Each child and link
+// extent precedes its parent, with at most one unfinished node per level.
+fn fold_parent(mut out: FoldOutput, level: u64) -> Result[CheckpointChild, store.Error] {
+    let children = replace(mut out.levels[level], list.new())
+    let start = list.len(out.raw)
+    list.push(mut out.raw, int.narrow(level + 1))
+    for child in children {
+        list.put_word_le(mut out.raw, child.last)
+        append_checkpoint_extent(mut out.raw, child.extent)?
+    }
+    let mut extent = finish_checkpoint_node(out.raw, start)
+    extent.offset += out.base
+    Ok(CheckpointChild(last: option.unwrap(list.last(children)).last, extent))
+}
+
+fn fold_push(
+    mut out: FoldOutput,
+    level: u64,
+    child: CheckpointChild,
+) -> Result[(), store.Error] waits {
+    if level > 13 {
+        return Error(Limit(Ids))
+    }
+    if list.len(out.levels) == level {
+        list.push(mut out.levels, list.new())
+    }
+    list.push(mut out.levels[level], child)
+    if list.len(out.levels[level]) == CHECKPOINT_BRANCH_FANOUT {
+        let parent = fold_parent(mut out, level)?
+        fold_push(mut out, level + 1, parent)?
+    }
+    fold_flush(mut out)
+}
+
+fn fold_table(mut out: FoldOutput) -> Result[page_layout.CheckpointExtent, store.Error] waits {
+    let mut level = 0u64
+    while level < list.len(out.levels) limit 15 {
+        if list.len(out.levels[level]) != 0 {
+            if level + 1 == list.len(out.levels) && list.len(out.levels[level]) == 1 {
+                let root = out.levels[level][0].extent
+                list.clear(mut out.levels)
+                return Ok(root)
+            }
+            let parent = fold_parent(mut out, level)?
+            fold_push(mut out, level + 1, parent)?
+        }
+        level += 1
+    }
+    Error(Limit(Ids))
+}
+
+fn fold_leaf(mut out: FoldOutput) -> Result[(), store.Error] waits {
+    let mut leaf: List[CheckpointChild] = list.new()
+    append_checkpoint_leaf(
+        mut out.raw,
+        out.rows,
+        0,
+        list.len(out.rows),
+        out.base,
+        mut leaf,
+        mut out.last,
+    )?
+    list.clear(mut out.rows)
+    fold_push(mut out, 0, leaf[0])
+}
+
+fn fold_emit(
+    mut out: FoldOutput,
+    row: FrameLocation,
+    digest: Inline[u8, 32],
+) -> Result[(), store.Error] waits {
+    let mut links = append_checkpoint_links(mut out.raw, row.place.stamp, row)?
+    links.offset += out.base
+    let frame = CheckpointFrame(place: row.place, class: row.class, digest)
+    list.push(mut out.rows, CheckpointRecord(frame, links))
+    if list.len(out.rows) == CHECKPOINT_LEAF_FANOUT {
+        fold_leaf(mut out)?
+    }
+    Ok(())
+}
+
+fn fold_pack_leaf(
+    mut out: FoldOutput,
+    mut rows: Bytes,
+    last: u64,
+) -> Result[(), store.Error] waits {
+    let mut leaf: List[CheckpointChild] = list.new()
+    append_pack_leaf(mut out.raw, mut leaf, last, rows, out.base)?
+    list.clear(mut rows)
+    fold_push(mut out, 0, leaf[0])
+}
+
+fn fold_members(
+    mut reader: FoldReader,
+    mut out: FoldOutput,
+    known: PageLocations,
+    seq: u64,
+    pack: pages.PagePack,
+    root: page_layout.CheckpointRoot,
+) -> Result[page_layout.CheckpointExtent, store.Error] waits {
+    let mut io = (0u64, 0u64)
+    let (old, extent) = checkpoint_pack_entry(mut io, mut reader.file, reader.path, root, seq)?
+    if old.class != pack.class
+        || old.payload_bytes != pack.payload_bytes
+        || old.frames != pack.frames
+        || old.index != pack.index
+        || int.widen(extent.width) % CHECKPOINT_MEMBER_WIDTH != 0 {
+        return Error(format.disk_fault(reader.path, extent.offset, Malformed))
+    }
+    let start = out.base + list.len(out.raw)
+    let mut before = std.sha256.start()
+    let mut after = std.sha256.start()
+    let size: u64 = int.widen(extent.width)
+    let mut offset = 0u64
+    let mut total = 0u64
+    while offset < size limit size {
+        let n = order.min(65536u64, size - offset)
+        let raw = read_disk_bytes(mut reader.file, reader.path, extent.offset + offset, n)?
+        std.sha256.add(mut before, raw, 0, n)
+        let mut from = 0u64
+        for i in 0 .. n / CHECKPOINT_MEMBER_WIDTH {
+            let at = i * CHECKPOINT_MEMBER_WIDTH
+            let stamp: u64 = list.word_le(raw, at + 24)
+            let width: u32 = list.word_le(raw, at + 12)
+            let frame = fold_record(mut reader, stamp)?.frame
+            if frame.place.pack != seq
+                || frame.place.offset != list.word_le(raw, at)
+                || frame.place.logical != list.word_le(raw, at + 8)
+                || frame.place.wire != width
+                || frame.place.checksum != list.word_le(raw, at + 16) {
+                return Error(format.disk_fault(reader.path, extent.offset + offset + at, Malformed))
+            }
+            if (old.live != pack.live || pack.class == 4)
+                && !fold_live(mut reader, known, stamp, 0)? {
+                list.append(mut out.raw, list.slice(raw, from, at))
+                std.sha256.add(mut after, raw, from, at)
+                from = at + CHECKPOINT_MEMBER_WIDTH
+            } else {
+                total += int.widen(width)
+            }
+        }
+        list.append(mut out.raw, list.slice(raw, from, n))
+        std.sha256.add(mut after, raw, from, n)
+        offset += n
+        fold_flush(mut out)?
+    }
+    if std.sha256.finish(before) != extent.digest || (pack.class < 2 && total != pack.live) {
+        return Error(format.disk_fault(reader.path, extent.offset, Checksum))
+    }
+    Ok(page_layout.CheckpointExtent(
+        offset: start,
+        width: int.narrow(out.base + list.len(out.raw) - start),
+        digest: std.sha256.finish(after),
+    ))
+}
+
+fn fold_pack_table(
+    mut reader: FoldReader,
+    mut out: FoldOutput,
+    known: PageLocations,
+    removals: List[u64],
+    image: PageManifest,
+) -> Result[page_layout.CheckpointExtent, store.Error] waits {
+    let mut cursor = std.omap.range(known.packs.values, Unbounded, Unbounded)
+    let mut rows: Bytes = list.new()
+    let mut last = 0u64
+    while let Some((seq, pack)) = std.omap.next(mut cursor) forever {
+        if let Ok(_) = list.binary_search(removals, seq) {
+            continue
+        }
+        let members = if seq < image.next_pack && pack.class != 2 {
+            if let Some(root) = image.checkpoint {
+                fold_members(mut reader, mut out, known, seq, pack, root)?
+            } else {
+                fold_foundation_members(mut reader, mut out, known, seq)?
+            }
+        } else {
+            let mut extent = append_pack_members(mut out.raw, known, seq)?
+            extent.offset += out.base
+            extent
+        }
+        list.put_word_le(mut rows, seq)
+        list.append(mut rows, encode_pack_row(pack))
+        append_checkpoint_extent(mut rows, members)?
+        last = seq
+        if list.len(rows) == CHECKPOINT_PACK_FANOUT * CHECKPOINT_PACK_WIDTH {
+            fold_pack_leaf(mut out, mut rows, last)?
+        }
+        fold_flush(mut out)?
+    }
+    if list.len(rows) != 0 || list.len(out.levels) == 0 {
+        fold_pack_leaf(mut out, mut rows, last)?
+    }
+    fold_table(mut out)
+}
+
+pkg fn write_fold_index(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    image: PageManifest,
+    take index: Option[FoldReader],
+    funded: bool,
+    known: PageLocations,
+    removals: List[u64],
+) -> Result[page_layout.CheckpointRoot, store.Error] waits {
+    let Some(take source) = take index else {
+        return write_checkpoint_index(d, id, seq, known, removals)
+    }
+    let mut reader = take source
+    let mut cursor = fold_cursor(mut reader)?
+    let path = paged_pack_path(seq)?
+    let tmp = types.capacity(disk_path("p-", seq, ".tmp"))?
+    let context = format.DiskContext(store: id, role: 3, seq)
+    let mut out = FoldOutput(
+        funded,
+        file: Some(disk_io(host.open(d, tmp, Write))?),
+        raw: types.capacity(format.disk_header_bytes(context, 0, 0, 2))?,
+        base: 0,
+        levels: list.new(),
+        rows: list.new(),
+        last: 0,
+    )
+    while let Some((record, end)) = fold_next(mut reader, mut cursor)? forever {
+        if let Some(take row) = fold_row(mut reader, known, record, end)? {
+            fold_emit(mut out, row, record.frame.digest)?
+        }
+    }
+    let mut zstd = zstd_slot()
+    let mut fresh = std.omap.range(known.frames.values, Included(image.next_stamp), Unbounded)
+    while let Some((_, row)) = std.omap.next(mut fresh) forever {
+        let digest = match row.wire_digest {
+            Some(found) => found,
+            None => unindexed_frame_digest(d, id, row, mut zstd)?,
+        }
+        fold_emit(mut out, row, digest)?
+    }
+    if list.len(out.rows) != 0 || list.len(out.levels) == 0 {
+        fold_leaf(mut out)?
+    }
+    let table = fold_table(mut out)?
+    let packs = fold_pack_table(mut reader, mut out, known, removals, image)?
+    close_fold_reader(take reader)?
+    let start = list.len(out.raw)
+    append_checkpoint_extent(mut out.raw, table)?
+    append_checkpoint_extent(mut out.raw, packs)?
+    let mut node = finish_checkpoint_node(out.raw, start)
+    node.offset += out.base
+    fold_write(mut out)?
+    let FoldOutput(file: take written, base, ..) = take out
+    disk_sync_written(option.unwrap(take written), base)?
+    disk_io(host.rename(d, tmp, path))?
+    Ok(page_layout.CheckpointRoot(pack: seq, node))
+}
+
+// An unindexed foundation has only forward pointers. Form the same ordered
+// input in an unlinked file, retaining one stamp window and one path.
+type FoldWindow {
+    low: u64,
+    high: u64,
+    next: u64,
+    seen: Bytes,
+    rows: PageLocations
+}
+
+fn fold_window_row(
+    mut window: FoldWindow,
+    place: page_layout.LocatedFrame,
+    class: u8,
+    take links: List[u64],
+) -> Result[(), store.Error] {
+    for stamp in links {
+        if stamp >= window.low && stamp < window.high {
+            add_page_source(mut window.rows, stamp, PageSource(place.stamp))?
+        }
+    }
+    if place.stamp >= window.high {
+        window.next = order.min(window.next, place.stamp)
+    } else if place.stamp >= window.low {
+        insert_location(mut window.rows, place, class, 0, take links, None)?
+    }
+    Ok(())
+}
+
+fn fold_seen(mut window: FoldWindow, stamp: u64) -> bool {
+    let mask: u8 = 1u8 << int.truncate(stamp % 8)
+    let at = stamp / 8
+    if window.seen[at] & mask != 0 {
+        return true
+    }
+    window.seen[at] = window.seen[at] | mask
+    false
+}
+
+fn fold_window_tree(
+    mut source: CheckpointReader,
+    mut window: FoldWindow,
+    packs: Map[u64, pages.PagePack],
+    ptr: page_layout.PagePtr,
+) -> Result[(), store.Error] waits {
+    if ptr.stamp == 0 || fold_seen(mut window, ptr.stamp) {
+        return Ok(())
+    }
+    let image = recovery_page_image(mut source, ptr, Collection)?
+    let mut links: List[u64] = list.new()
+    for slot in 0 .. page_layout.count(image) {
+        match page_layout.owning_edge(image, slot) {
+            Some(PageEdge(child)) if child.stamp != 0 => {
+                fold_window_tree(mut source, mut window, packs, child)?
+                list.push(mut links, child.stamp)
+            },
+            Some(BlobEdge(body)) => {
+                if !fold_seen(mut window, body.stamp) {
+                    let Some(pack) = map.get(packs, body.pack) else {
+                        return Error(format.disk_fault("MANIFEST", 72, Dangling(body.stamp)))
+                    }
+                    fold_window_row(
+                        mut window,
+                        page_layout.blob_frame(body),
+                        pack.class,
+                        list.new(),
+                    )?
+                }
+                list.push(mut links, body.stamp)
+            },
+            _ => (),
+        }
+    }
+    fold_window_row(mut window, page_layout.page_frame(ptr), 0, take links)
+}
+
+fn fold_foundation(
+    d: Dir,
+    id: store.StoreId,
+    validated: ValidatedPageManifest,
+    funded: bool,
+) -> Result[FoldReader, store.Error] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let output = disk_io(host.mkstemp(d, mut name))?
+    let input = host.open(d, name, Read)
+    disk_io(host.remove(d, name))?
+    let file = disk_io(take input)?
+    let mut out = FoldOutput(
+        funded,
+        file: Some(take output),
+        raw: list.new(),
+        base: 0,
+        levels: list.new(),
+        rows: list.new(),
+        last: 0,
+    )
+    let limit_stamp = validated.manifest.next_stamp
+    let mut source = open_checkpoint_reader(d, id, checked_index(validated.manifest), limit_stamp)?
+    let mut zstd = zstd_slot()
+    let mut low = 1u64
+    while low < limit_stamp forever {
+        let mut seen: Bytes = list.new()
+        list.fill(mut seen, limit_stamp / 8 + 1, 0u8)
+        let mut window = FoldWindow(
+            low,
+            high: int.saturating_add(low, 1024),
+            next: limit_stamp,
+            seen: take seen,
+            rows: new_page_locations(),
+        )
+        for stamp in validated.graph.postorder {
+            let place = option.unwrap(map.get(validated.graph.stamps, stamp))
+            let class = option.unwrap(map.get(validated.inventory, place.pack)).class
+            let mut links: List[u64] = list.new()
+            if let ReadPage(
+                image,
+                kids,
+                bodies,
+            ) = option.unwrap(map.get(validated.graph.frames, stamp)) {
+                for i in 0 .. list.len(kids) {
+                    if kids[i] == 0 {
+                        continue
+                    }
+                    if !map.contains(validated.graph.stamps, kids[i]) {
+                        let Some(PageEdge(ptr)) = page_layout.owning_edge(image, i) else {
+                            return Error(format.disk_fault("MANIFEST", 72, Malformed))
+                        }
+                        fold_window_tree(mut source, mut window, validated.inventory, ptr)?
+                    }
+                    list.push(mut links, kids[i])
+                }
+                list.append(mut links, bodies)
+            }
+            fold_window_row(mut window, place, class, take links)?
+        }
+        let mut cursor = std.omap.range(window.rows.frames.values, Unbounded, Unbounded)
+        while let Some((_, row)) = std.omap.next(mut cursor) forever {
+            let digest = unindexed_frame_digest(d, id, row, mut zstd)?
+            fold_emit(mut out, row, digest)?
+        }
+        low = window.next
+    }
+    close_checkpoint_reader(take source)?
+    if list.len(out.rows) != 0 || list.len(out.levels) == 0 {
+        fold_leaf(mut out)?
+    }
+    let frames = fold_table(mut out)?
+    fold_write(mut out)?
+    let FoldOutput(file: take written, base, ..) = take out
+    disk_io(host.close(option.unwrap(take written)))?
+    Ok(FoldReader(
+        file: take file,
+        path: take name,
+        frames,
+        end: base,
+        limit: limit_stamp,
+        live: map.new(),
+        nodes: map.new(),
+        parents: map.new(),
+    ))
+}
+
+fn fold_foundation_members(
+    mut reader: FoldReader,
+    mut out: FoldOutput,
+    known: PageLocations,
+    seq: u64,
+) -> Result[page_layout.CheckpointExtent, store.Error] waits {
+    let mut cursor = fold_cursor(mut reader)?
+    let mut members = new_page_locations()
+    while let Some((record, _)) = fold_next(mut reader, mut cursor)? forever {
+        let place = record.frame.place
+        if place.pack == seq && fold_live(mut reader, known, place.stamp, 0)? {
+            insert_location(mut members, place, record.frame.class, 0, list.new(), None)?
+        }
+    }
+    let mut extent = append_pack_members(mut out.raw, members, seq)?
+    extent.offset += out.base
+    Ok(extent)
+}
