@@ -145,7 +145,9 @@ unchanged. See
 Use `codec.emit_with` with a component codec, or `emit_list`, `emit_map`, `emit_option`
 and `emit_result` with their element codecs. Decode with `take_X`, `take_with` and
 `take_via`. The schema writer uses `define`, `record`, `sum`, `via`, `field`,
-`removed_field`, `variant`, `removed_variant` and `close`.
+`removed_field`, `variant`, `removed_variant` and `close`. A variant that names its fields is
+written with `named_variant` in place of `variant`, `removed_variant` and `variant_was`, and
+`payload` before each field's type.
 `record_was`, `sum_was` and `was_path` declare a definition's former paths, and `field_was`,
 `variant_was` and `was` an entry's earlier names (SEM-10); they add nothing to the schema's bytes.
 `need` checks that bytes remain, `skip_scalar` steps over a scalar or String of a schema

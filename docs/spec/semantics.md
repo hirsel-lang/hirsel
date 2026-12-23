@@ -434,7 +434,10 @@ little-endian, as compact layout fixes them ([MEM-9](memory.md#mem-9-compact-typ
 float round-trips exactly, since SEM-2 has one NaN. A variant's **tag** is its position
 among its declaration's variants, removed ones included, counting from 0, encoded as a
 `u32` whatever the number of variants, so a variant appended later leaves every earlier
-tag, and the bytes that carry it, unchanged.
+tag, and the bytes that carry it, unchanged. A variant's fields follow its tag in declared
+order, whether or not it names them. When it names them (`Transfer(from: String, to:
+String)`, one field included), its schema holds each name before that field's type, and
+the names say which field is which wherever the value is read back or written as text.
 
 **Defaults.** A field of a record whose definition declares `codec` may give a **default**
 after its type, such as `pinned: bool = false`. It can be `None` for an `Option[T]`, a literal, or `-` and an integer literal
@@ -507,8 +510,8 @@ of `n` unsigned bytes, including the empty tuple when `n` is zero.
 **Typed output.** The typed JSON writers of `std.json` that take a value, and
 [`std.show`](../../core/std/api/show.md), read the value through a traversal the checker
 derives from the declaration its codec is derived from. It visits what the codec encodes, in
-the codec's order: each field and variant with its declared name and its wire name, the
-tuple components, elements and map entries in order, and for a `via` type the `R` that `to`
+the codec's order: each field and variant with its declared name and its wire name, a variant's
+own fields with their names when it names them, the tuple components, elements and map entries in order, and for a `via` type the `R` that `to`
 returns and nothing else of the value. A removed field or variant is not visited, and a
 zero-width value is. Each output has its own instance of the traversal, called directly, and
 a program that uses no such output has none. The traversal is internal to std: a program can
@@ -586,7 +589,11 @@ newer major declares.
 
 An entry that declares earlier names is written with `2` in place of `0`, or `3` in place of
 `1`, and after its name (for a variant, after its payload count) the count of its earlier
-names and then the names as texts in ascending byte order. A definition that declares no
+names and then the names as texts in ascending byte order. A variant that names its fields
+is written with `4`, `5`, `6` or `7` in place of `0`, `1`, `2` or `3`, and each of its payload
+references then follows its field's name, a text. So renaming or reordering those fields
+changes the fingerprint, and a variant that does not name its fields has the entry it always
+had. A definition that declares no
 former path and no earlier name therefore has the node, and the fingerprint, it had before
 it could declare one, and adding, removing or changing one changes the fingerprint. These
 entry forms extend `record` and `sum` without a version increment (below): no node that
@@ -683,7 +690,8 @@ so a rule change without its version increment shows up there.
 **Old data.** Bytes are decoded against the **writer's schema**, the schema of the
 declaration that encoded them, which the library keeps with them. Decoding resolves the
 writer's schema against the reading declaration's, matching fields and variants by name,
-so the order of fields may differ, and resolving each matched type in the same way at every
+so the order of fields may differ, in a record and in a variant that names its fields, and
+resolving each matched type in the same way at every
 depth. Exactly four changes survive old data:
 
 - a field added with a default: a field the writer's schema lacks, or records as removed,
@@ -701,7 +709,11 @@ Every other difference refuses the writer's schema: a field without a default th
 writer lacks, a writer's field or variant that the reader neither has, removed nor names
 `was`, a matched variant at another position, a definition path the reader neither has nor
 names `was`, a type argument that is not the reader's (below), and a matched type that does
-not resolve. So retyping a field, renaming one
+not resolve. The fields a variant names match by name alone, never by position, and take no
+default, tombstone or `was`: both sides must have the same names. A variant that names its
+fields does not match one that leaves them unnamed, even with one field, because their
+order alone would decide which is which. Fields that neither side names match by position, in
+equal number. So retyping a field, renaming one
 without `was`, removing one without a tombstone, and reordering variants or inserting one
 before the last need an explicit migration program that decodes with the old declaration
 and builds values of the new one. An `Option[T]` field has no implicit default: one that the
@@ -809,7 +821,12 @@ names `was` is `FieldNotDeclared`; `path` ends in its name. A writer's field tha
 reader's field by an earlier name, when another of the writer's fields already does or has
 that field's current name, is `AmbiguousRename`: `path` ends in the writer's name, `stored`
 is that name and `declared` is the reader's. A writer's variant whose name the reader's
-variant at its index neither has nor names `was` is `VariantMoved`.
+variant at its index neither has nor names `was` is `VariantMoved`. A matched variant whose
+fields only one side names is `NamingChanged` at the variant, and `stored` and `declared` are
+its fields on each side, `(String, String)` and `(from: String, to: String)`. Of two that both
+name them, a field only the writer has is `FieldNotDeclared` at its name and one only the
+reader has is `FieldNotStored` at the variant; `path` ends in the variant's name and the
+field's, `Action.Transfer.from`.
 
 **Decoding.** A decode returns `Result[T, DecodeError]`, where
 `DecodeError = Truncated(u64) | Invalid(u64) | Utf8(u64) | Duplicate(u64) | Trailing(u64) |
@@ -876,6 +893,9 @@ fn check(take w: RangeWire) -> Result[Range, ()] { if w.lo <= w.hi { Ok(Range(w:
 ```hirsel
 pub type Row: codec { id: u64, removed note: String, name: String, pinned: bool = false }
 pub type Shape: codec = Circle(u64) | removed Square(u64) | Line(u64, u64)   // Line has tag 2
+```
+```hirsel
+pub type Action: codec = Transfer(to: String, from: String) | Close   // reads what Transfer(from: String, to: String) wrote
 ```
 ```hirsel
 pub type Tag: codec { id: u64, removed note: String, note: u64 }   // refused: SEM-10, note is removed

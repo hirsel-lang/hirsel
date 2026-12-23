@@ -5,7 +5,8 @@
 
 The text is written from the value itself, through a traversal the checker derives
 beside its codec. It uses declared field and variant names and shows a `via` codec's
-representation, never the type's other fields. It is intended for diagnostics, and
+representation, never the type's other fields. A variant that names its fields is
+shown with the names, as a record is. It is intended for diagnostics, and
 its form is not a format to parse. A value nested over 256 levels deep panics.
 
 ```hirsel

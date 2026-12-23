@@ -99,12 +99,14 @@ fn wrap_raw(raw_value: String, count: u64, note: Option[String]) -> Result[Strin
 initial and converts single underscores before lower-case letters to word
 boundaries. `json.interop(policy)` uses declared names. An explicit
 `@wire("externalName")` on a live codec field or tagged variant takes
-precedence in both external formats. Preparation refuses colliding names.
+precedence in both external formats. `CamelCase` also converts the names a
+variant gives its fields, which take no `@wire`. Preparation refuses colliding names.
 Decode errors and JSON Schema use the same external names as the writer.
 
 An external format for a codec sum declared with `= @json(untagged)` selects
-one variant from the input's JSON kind. A unit case is null, a one-field case
-uses the field directly, and a multi-field case uses a tuple array. The
+one variant from the input's JSON kind. A unit case is null, and a case that
+names its fields is an object of them. Without names, a one-field case uses
+the field directly and a multi-field case uses a tuple array. The
 prepared table refuses overlapping kinds and cycles that inspect the same
 input position. For example, two numeric cases overlap even when their
 integer ranges differ. Strict `json.typed()` uses the declared names and
@@ -305,8 +307,12 @@ Record schemas from `typed()` and `interop(RejectUnknown)` set
 for records. String maps in either external plan still use the map value's
 schema for `additionalProperties`. Fields with a
 declared default and optional fields may be absent. Unit variants are tag
-strings. Payload variants are single-member objects keyed by the tag, and
-multi-field payloads are fixed-length arrays in declaration order. A Result
+strings. Payload variants are single-member objects keyed by the tag. The value
+is an object when the variant names its fields, even one:
+`{"Transfer": {"from": "a", "to": "b"}}` for `Transfer(from: String, to: String)`,
+under the same rules for unknown, missing and repeated members as a record,
+and none of them has a default. Without names, one field is the value itself and
+several are a fixed-length array in declaration order. A Result
 uses an `ok` or `error` member. Tuple schemas use `prefixItems` and fix
 `minItems` and `maxItems` to the tuple arity. Recursive and shared shapes use
 local references. A pointer to a reference can give that occurrence its own

@@ -41,8 +41,8 @@ fn type_text(p: Plan, at: u64) -> String {
     take out
 }
 
-fn variant_text(p: Plan, fields_at: u64) -> String {
-    codec_mismatch.variant_text(p.all, p.wlen, p.wdefs, p.rdefs, fields_at)
+fn variant_text(p: Plan, name_at: u64) -> String {
+    codec_mismatch.variant_text(p.all, p.wlen, p.wdefs, p.rdefs, name_at)
 }
 
 // The path of task t's type from the root (SKIP: the root itself).
@@ -157,6 +157,31 @@ fn type_end(b: Bytes, at: u64, end: u64, defs: u64) -> Result[u64, u64] noalloc 
     Ok(i)
 }
 
+// The end of the `n` named fields at `at`, each its name, no two the same, then its type;
+// Error: the offset at fault.
+fn payload_end(b: Bytes, at: u64, end: u64, defs: u64, n: u64) -> Result[u64, u64] noalloc {
+    let mut i = at
+    for _ in 0 .. n {
+        let Some(after) = name_end(b, i, end) else {
+            return Error(i)
+        }
+        let mut earlier = at
+        while earlier < i {
+            if same_name(b, earlier, i) {
+                return Error(i)
+            }
+            earlier = skip(b, payload_type(b, earlier))
+        }
+        i = type_end(b, after, end, defs)?
+    }
+    Ok(i)
+}
+
+// The type of the named field at `at`.
+fn payload_type(b: Bytes, at: u64) -> u64 noalloc {
+    at + 4 + count_at(b, at)
+}
+
 // The end of the definition at `at`; Error: the offset at fault.
 fn def_end(b: Bytes, at: u64, end: u64, defs: u64) -> Result[u64, u64] noalloc {
     let mut i = match name_end(b, at, end) {
@@ -185,9 +210,10 @@ fn def_end(b: Bytes, at: u64, end: u64, defs: u64) -> Result[u64, u64] noalloc {
     let n = count_at(b, i)
     i += 4
     for _ in 0 .. n {
-        if i >= end || b[i] > 1 {
+        if i >= end || b[i] > kind * 2 + 1 {
             return Error(i)
         }
+        let entry = i
         let Some(after) = name_end(b, i + 1, end) else {
             return Error(i)
         }
@@ -200,6 +226,14 @@ fn def_end(b: Bytes, at: u64, end: u64, defs: u64) -> Result[u64, u64] noalloc {
             }
             let fields = count_at(b, i)
             i += 4
+            if b[entry] > 1 {
+                // A variant without fields has none to name.
+                if fields == 0 {
+                    return Error(entry)
+                }
+                i = payload_end(b, i, end, defs, fields)?
+                continue
+            }
             for _ in 0 .. fields {
                 i = type_end(b, i, end, defs)?
             }
@@ -263,12 +297,17 @@ fn same_name(b: Bytes, x: u64, y: u64) -> bool noalloc {
     n == count_at(b, y) && list.slice(b, x + 4, x + 4 + n) == list.slice(b, y + 4, y + 4 + n)
 }
 
+// Whether the variant named at `name_at` names its fields.
+fn names_fields(b: Bytes, name_at: u64) -> bool noalloc {
+    b[name_at - 1] > 1
+}
+
 // The entries of the record or sum whose kind byte is at k: (live, name, type or fields).
 fn entries(b: Bytes, k: u64, mut out: List[(bool, u64, u64)]) {
     let n = count_at(b, k + 1)
     let mut i = k + 5
     for _ in 0 .. n {
-        let live = b[i] == 0
+        let live = b[i] & 1 == 0
         let at_name = i + 1
         i = at_name + 4 + count_at(b, at_name)
         list.push(mut out, (live, at_name, i))
@@ -278,6 +317,9 @@ fn entries(b: Bytes, k: u64, mut out: List[(bool, u64, u64)]) {
             let fields = count_at(b, i)
             i += 4
             for _ in 0 .. fields {
+                if names_fields(b, at_name) {
+                    i = payload_type(b, i)
+                }
                 i = skip(b, i)
             }
         }
@@ -757,10 +799,84 @@ fn default_of(p: Plan, def: u64, name_at: u64) -> u64 noalloc {
     SKIP
 }
 
+// The writer's named variant `w` as the reader's `r`, each an entry (live, name, fields).
+// Their fields pair by name alone and both must name the same ones, because a variant's
+// field has no default, no earlier name and no tombstone. In the writer's order they are
+// read as unnamed ones; in another they are one record node, returned as its slot and its
+// fields: (the reader's position, the writer's type, the reader's type, the writer's name).
+fn payload_node(
+    mut p: Plan,
+    w: (bool, u64, u64),
+    r: (bool, u64, u64),
+) -> Option[(u64, List[(u64, u64, u64, u64)])] {
+    let before = list.len(p.faults)
+    let mut wanted: List[(bool, u64, u64)] = list.new()
+    payload_entries(p.all, r.2, mut wanted)
+    let mut stored: List[(bool, u64, u64)] = list.new()
+    payload_entries(p.all, w.2, mut stored)
+    let mut pairs: List[(u64, u64, u64, u64)] = list.with_capacity(list.len(stored))
+    let mut ordered = true
+    for (_, label, type_at) in stored {
+        let q = find(p.all, wanted, label)
+        if q == SKIP {
+            let path = payload_place(p, w.1, label)
+            let text = type_text(p, type_at)
+            fault(mut p, label, take path, FieldNotDeclared, take text, string.new())
+            continue
+        }
+        ordered = ordered && q == list.len(pairs)
+        list.push(mut pairs, (q, type_at, wanted[q].2, label))
+    }
+    for (_, label, type_at) in wanted {
+        if find(p.all, stored, label) == SKIP {
+            let path = payload_place(p, w.1, label)
+            let text = type_text(p, type_at)
+            fault(mut p, w.1 - 1, take path, FieldNotStored, string.new(), take text)
+        }
+    }
+    if list.len(p.faults) != before {
+        return None
+    }
+    if ordered {
+        emit(mut p, list.len(pairs))
+        let base = list.len(p.ops)
+        for _ in pairs {
+            emit(mut p, 0)
+        }
+        for (k, wt, rt, label) in pairs {
+            task(mut p, wt, rt, base + k, 11, w.1, label)
+        }
+        return None
+    }
+    emit(mut p, 1)
+    let slot = list.len(p.ops)
+    emit(mut p, 0)
+    Some((slot, take pairs))
+}
+
+// The named fields of the variant whose field count is at `at`, as record entries.
+fn payload_entries(b: Bytes, at: u64, mut out: List[(bool, u64, u64)]) {
+    let mut i = at + 4
+    for _ in 0 .. count_at(b, at) {
+        let type_at = payload_type(b, i)
+        list.push(mut out, (true, i, type_at))
+        i = skip(b, type_at)
+    }
+}
+
+// The path of the field named at `label` of the variant named at `name_at`.
+fn payload_place(p: Plan, name_at: u64, label: u64) -> String {
+    let mut out = entry_place(p, name_at)
+    string.push(mut out, ".")
+    string.push(mut out, codec_mismatch.name_text(p.all, label))
+    take out
+}
+
 // Variants keep their declared index, so tags pass through. A writer's variant the reader
 // removed resolves, and a value holding it is Schema at the writer's entry for it; a
 // variant the writer removed resolves whatever the reader has, and a value holding it is
-// Invalid at its tag. The reader may append variants.
+// Invalid at its tag. The reader may append variants. A variant that names its fields never
+// resolves against one that does not: their order alone would decide which is which.
 fn sum_node(
     mut p: Plan,
     wk: u64,
@@ -773,7 +889,7 @@ fn sum_node(
     let mut extra = rn
     while extra < wn {
         let path = entry_place(p, ws[extra].1)
-        let stored = variant_text(p, ws[extra].2)
+        let stored = variant_text(p, ws[extra].1)
         fault(mut p, wk, take path, VariantNotDeclared, take stored, string.new())
         extra += 1
     }
@@ -785,6 +901,8 @@ fn sum_node(
         emit(mut p, 0)
         t += 1
     }
+    // Named payloads in another order, each a record node after the variants.
+    let mut moved: List[(u64, List[(u64, u64, u64, u64)], u64)] = list.new()
     t = 0
     for (live, name_at, fields_at) in ws {
         if t >= rn {
@@ -807,11 +925,17 @@ fn sum_node(
             // reader's; a value holding a variant the reader removed is Schema at the
             // writer's entry for it.
             let m = count_at(p.all, fields_at)
-            if m != count_at(p.all, rfields) {
+            let named = names_fields(p.all, name_at)
+            if named != names_fields(p.all, rname) || (!named && m != count_at(p.all, rfields)) {
                 let path = entry_place(p, name_at)
-                let stored = variant_text(p, fields_at)
-                let declared = variant_text(p, rfields)
-                fault(mut p, name_at - 1, take path, TypeChanged, take stored, take declared)
+                let stored = variant_text(p, name_at)
+                let declared = variant_text(p, rname)
+                let kind: MismatchKind = if named == names_fields(p.all, rname) {
+                    TypeChanged
+                } else {
+                    NamingChanged
+                }
+                fault(mut p, name_at - 1, take path, kind, take stored, take declared)
                 t += 1
                 continue
             }
@@ -820,6 +944,13 @@ fn sum_node(
             } else {
                 emit(mut p, 1)
                 emit(mut p, name_at - 1)
+            }
+            if named {
+                if let Some((slot, take pairs)) = payload_node(mut p, ws[t], rs[t]) {
+                    list.push(mut moved, (slot, take pairs, name_at))
+                }
+                t += 1
+                continue
             }
             emit(mut p, m)
             let base = list.len(p.ops)
@@ -839,6 +970,30 @@ fn sum_node(
             emit(mut p, 0)
         }
         t += 1
+    }
+    for (slot, pairs, name_at) in moved {
+        let node = list.len(p.ops)
+        let n = list.len(pairs)
+        let _ = list.set(mut p.ops, slot, node)
+        emit(mut p, 6)
+        emit(mut p, 0)
+        emit(mut p, n)
+        for (q, wt, rt, label) in pairs {
+            emit(mut p, q)
+            let at = list.len(p.ops)
+            emit(mut p, 0)
+            task(mut p, wt, rt, at, 11, name_at, label)
+        }
+        emit(mut p, n)
+        let base = list.len(p.ops)
+        for _ in pairs {
+            emit(mut p, 0)
+        }
+        let mut k: u64 = 0
+        for (q, _, _, _) in pairs {
+            let _ = list.set(mut p.ops, base + q, k)
+            k += 1
+        }
     }
     index
 }
