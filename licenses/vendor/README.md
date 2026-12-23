@@ -14,8 +14,8 @@ is pinned separately in the lock files.
 | doc | [doc](https://github.com/hirsel-lang/doc/tree/614891f7b7a63f4c99582b07303bb5fb4e657eb4) |
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
-| git | [git](https://github.com/hirsel-lang/git/tree/aba2f16cab9156cc0d9b8909ade0cf3eb4880538) |
-| h2 | [h2](https://github.com/hirsel-lang/h2/tree/7a395dc412c3b6563e2db16bc6fb5f164c234431) |
+| git | [git](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd) |
+| h2 | [h2](https://github.com/hirsel-lang/h2/tree/fbcc57e20c73def3473c6fe2c4045e6c01b92ccf) |
 | h3 | [h3](https://github.com/hirsel-lang/h3/tree/f4617ffdc1790649a0d9c8e9a9b1e730ff7d045e) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
 | multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/dff7a6d4288197f3533386d1afbc969e162aacbe) |
@@ -23,7 +23,7 @@ is pinned separately in the lock files.
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/af3bd5256752f37252b55556fc45f9899d809ebf) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/dcedd01b3e5d1e8cb9ac2b7dcb556c21c844ee93) |
 | dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/065b6d002194a1e016120479267d0efb4042a5fd) |
-| s3 | [s3](https://github.com/hirsel-lang/s3/tree/d13d8166dbf06f49bf3b1bcb4cccd83cd9ddd008) |
+| s3 | [s3](https://github.com/hirsel-lang/s3/tree/326ffbd483cc7ca13106f6a93445f97442f00656) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The
 standalone Git client is outside this distribution. Multipath and path_keys
