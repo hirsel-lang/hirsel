@@ -327,7 +327,7 @@ def _host_images_extra() -> list[bytes]:
 
 
 def build_host_images(cli: Path, out: Path, root: Path = ROOT) -> Path:
-    """The Linux x86-64 HOST_IMAGES that `hirsel host`, `hirsel store` and `hirsel test` start, built below `out`
+    """The Linux x86-64 HOST_IMAGES that `hirsel dev`, `host`, `store` and `test` start, built below `out`
     with the kit of `cli` or from the user cache. Return their directory."""
     key = _kit_image_key(HOST_IMAGE_KIND, cli, root, HOST_IMAGE_TREES, *_host_images_extra())
     cached = cache_root() / "host-images" / key
@@ -398,7 +398,7 @@ SHELL_INPUTS = "shell.inputs.json"
 
 # The serving helpers a staged kit pins, and every source they are built from. A release pins them all.
 HOST_IMAGE_KIND = b"hirsel.host.images.v2"
-HOST_IMAGES = ("host-run", "pack-worker", "pack-check", "platform_main", "store_desk", "places_harness")
+HOST_IMAGES = ("host-run", "pack-worker", "pack-check", "platform_main", "fleet_ask", "store_desk", "places_harness")
 HOST_IMAGE_TREES = ("runtime", "core", "compiler/hirsel-runtime-build", "tools/toolchain-dist",
                     "tools/self-hosting/build_helpers.sh", "tools/pack-host", "compiler/hirsel-code-admission",
                     "compiler/hirsel-packed-place/admit_serving.hirsel",
