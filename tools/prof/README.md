@@ -241,6 +241,30 @@ contribute to the loss ledger. The `worker_searches` table counts claims,
 empty searches, fresh work on recheck, shutdown and park attempts per
 worker. A park attempt does not measure sleep time.
 
+`worker_totals` has one row per worker number, summed over every pool the
+process ran. A maximum is the largest of any pool.
+
+| Column | Meaning |
+| --- | --- |
+| `posts` | Units queued on this worker, by any thread |
+| `queue_depth_sum`, `queue_depth_max` | Units on its queue just after each post, summed and at most. Divide the sum by `posts` for the mean |
+| `local_pops`, `remote_pops` | Units this worker claimed from its own queue and from another worker's |
+| `wakes_useful`, `wakes_unused` | Wakes after which it ran a unit, or prepared to park again without one |
+| `wake_to_run_ns`, `wake_to_run_max_ns` | Time from the pool's latest wake, read when this worker woke, to its next unit, summed over useful wakes and at most |
+| `dispatch_cpu_ns`, `run_cpu_ns`, `search_cpu_ns`, `park_cpu_ns` | The worker thread's CPU time while running the scheduler loop and picking its next unit, running units, searching after it found none or was woken, and parking, which includes giving back idle stacks |
+
+`pool_totals` counts work that any thread can do: `wake_attempts` calls to wake
+the pool, `wakes_sent` to sleeping workers, and `refund_batches` that returned
+`refund_bytes` of memory charge to a budget. A call sends no wake when a worker
+is already searching, none sleeps or an earlier wake is still pending. Refunds
+after the last pool ends are not reported.
+
+Over a complete capture `posts` equals `local_pops` plus `remote_pops`, summed
+over all workers. These totals do not use the 256-event buffers, but the records
+that carry them can be lost, so compare them only when `runtime_trace_complete`
+is 1, `runtime_events_lost` is 0 and the table is not `truncated`. The stage
+clocks read thread CPU time at each change and add their own cost to the totals.
+
 Allocation totals count requested block bytes including runtime storage.
 Frees reduce the original allocating task's live count even on another
 worker. End retention is measured at task completion, including results
@@ -278,6 +302,8 @@ then the following little-endian u64 words and no payload.
 | 27 | 32–79, 3, 0, value | Process-wide transfer counters on task zero |
 | 27 | 80–84, 13, packed ID, 1 | Ready, injected or spill post, ready or injected claim. ID packs generation (32 bits), unit (16), worker (16) from high to low |
 | 27 | 85–89, 14, worker, count | Claim, empty, fresh work, shutdown, park attempt |
+| 27 | 90–102, 15, worker, value | Worker totals in `worker_totals` column order, one set per pool |
+| 27 | 103–106, 16, 0, value | Wake attempts, wakes sent, refund batches and refunded bytes since the last pool ended |
 | 24 | 4 or 5, edge, 3, task, 1, bytes, 0 | Socket write or read, edge 1 begin or 2 end |
 | 27 | 8, 3, task, count | Block allocations |
 | 27 | 12, entity kind, entity ID, delta | `runtime_counter.socket_data_calls` |
