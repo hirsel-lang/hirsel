@@ -35,6 +35,7 @@ typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { void *data; Word len, cap; } Buffer;
 typedef struct { Outcome outcome; Word input, output, err; } Process;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern uint8_t hirsel_core_os_run_unthreaded(Word *, Word, Entry);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern void hirsel_core_causes_drop(Word);
@@ -595,7 +596,7 @@ static uint8_t started(Word ctx, Word cfg, Word out) {
 // EXEC-7 with a real user namespace. User ID 0 holds no capability here, and the other user
 // ID holds them all, so each case has one reason. The parent writes the map, because a host
 // that restricts unprivileged user namespaces refuses the child's own write.
-static void privileged(Word *input, unsigned user) {
+static void privileged(uint8_t (*run)(Word *, Word, Entry), Word *input, unsigned user) {
     int ready[2], go[2], text[2];
     assert(!pipe(ready) && !pipe(go) && !pipe(text));
     pid_t child = fork();
@@ -612,7 +613,7 @@ static void privileged(Word *input, unsigned user) {
         if (user && !caps[0].permitted) _exit(77);
         assert(user || !caps[0].permitted);
         assert(dup2(text[1],1) == 1 && dup2(text[1],2) == 2);
-        uint8_t status = hirsel_core_os_run(input,0,started);
+        uint8_t status = run(input,0,started);
         fflush(stdout);
         _exit(status);
     }
@@ -678,8 +679,11 @@ int main(void) {
     input[23] = 1;
     input[24] = (Word)hirsel_core_os_exec_ops;
     assert(prctl(PR_GET_DUMPABLE) == 1);
-    privileged(input,0);
-    privileged(input,1234);
+    uint8_t (*runs[])(Word *, Word, Entry) = {hirsel_core_os_run,hirsel_core_os_run_unthreaded};
+    for (unsigned i = 0; i < 2; ++i) {
+        privileged(runs[i],input,0);
+        privileged(runs[i],input,1234);
+    }
     memset(input+22,0,3*sizeof *input);
     assert(hirsel_core_os_run(input,0,live) == 103);
     input[22] = (Word)binding;

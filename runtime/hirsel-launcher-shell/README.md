@@ -279,7 +279,8 @@ arguments and grants. Direct removes both variables before guest entry.
 
 Use a fresh, empty, owned 0700 directory under the child's working directory. The
 [same Landlock rules](#test-working-directories) as the sweep reports apply.
-The guest needs no `Net` grant. Darwin refuses this pair.
+The guest needs no `Net` grant, but it must be a program
+[with threads](../hirsel-direct-shells/README.md#threads). Darwin refuses this pair.
 Direct selects epoll before the guest starts and publishes the snapshot
 after the reactor thread joins. The report is exactly seven little-endian
 64-bit unsigned integers (56 bytes).

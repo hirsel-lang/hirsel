@@ -1,10 +1,11 @@
-// A shell lists the exports that need glibc 2.28's libdl.so.2, and that library ends each of its
-// dynamic tables. An image that imports none of those exports is placed from the shell without them.
-const LOADER_NAMES: String = ".hirsel_loader_names"
+// A shell lists the exports that need glibc 2.28's libpthread.so.0 and libdl.so.2, and those
+// libraries end its version and symbol tables in that order. An image is placed from the shell
+// without the libraries that none of its imports need, last one first.
+const LIBRARY_NAMES: Inline[String, 2] = [".hirsel_loader_names", ".hirsel_thread_names"]
 
 const DT_VERNEEDNUM: u64 = 0x6FFFFFFF
 
-fn needs_loader(shell_bytes: Bytes, names: SectionHeader, prog: Program) -> bool {
+fn needs_library(shell_bytes: Bytes, names: SectionHeader, prog: Program) -> bool {
     let mut at = names.offset
     let end = names.offset + names.size
     while at < end {
@@ -30,19 +31,29 @@ fn needs_loader(shell_bytes: Bytes, names: SectionHeader, prog: Program) -> bool
     false
 }
 
-// The entry before DT_NULL, and where the value of `tag` is.
-fn last_needed(raw: Bytes, table: SectionHeader, tag: u64) -> Result[(u64, u64), Fault] {
-    let mut found: Option[u64] = None
+// Takes `file` out of the libraries `table` needs, and one from its count of versioned ones.
+fn drop_needed(mut raw: Bytes, table: SectionHeader, file: u64) -> Result[(), Fault] {
+    let mut dropped = false
+    let mut counted = false
     for i in 0u64 .. table.size / 16 {
         let at = table.offset + 16 * i
-        let own = u64_le(raw, at)
-        if own == tag {
-            found = Some(at + 8)
-        } else if own == DT_NULL {
-            if let Some(value) = found {
-                if i > 0 && u64_le(raw, at - 16) == DT_NEEDED {
-                    return Ok((at - 16, value))
-                }
+        let tag = u64_le(raw, at)
+        let value = u64_le(raw, at + 8)
+        if tag == DT_NEEDED && value == file {
+            dropped = true
+            continue
+        }
+        if tag == DT_VERNEEDNUM && value > 0 {
+            set_u64_le(mut raw, at + 8, value - 1)
+            counted = true
+        }
+        if dropped {
+            set_u64_le(mut raw, at - 16, tag)
+            set_u64_le(mut raw, at - 8, u64_le(raw, at + 8))
+        }
+        if tag == DT_NULL {
+            if dropped && counted {
+                return Ok(())
             }
             break
         }
@@ -79,40 +90,51 @@ fn last_requirement(raw: Bytes, table: SectionHeader) -> Result[(u64, u64, u16),
 }
 
 // The shell that `prog` is placed from when it is not the whole of `shell`.
-pub fn without_loader(
+pub fn without_unused_libraries(
     shell_bytes: Bytes,
     shell: Shell,
     prog: Program,
 ) -> Result[Option[(Bytes, Shell)], Fault] {
-    let mut listed: Option[u64] = None
-    for i in 0u64 .. list.len(shell.section_names) {
-        if bytes_eq_str(shell.section_names[i], LOADER_NAMES) {
-            listed = Some(i)
+    let mut unused = 0u64
+    for section in LIBRARY_NAMES {
+        let mut needed = false
+        for i in 0u64 .. list.len(shell.section_names) {
+            if bytes_eq_str(shell.section_names[i], section) {
+                needed = needs_library(shell_bytes, shell.sections[i], prog)
+                if !needed {
+                    unused += 1
+                }
+            }
+        }
+        if needed {
+            break
         }
     }
-    let Some(names) = listed else {
+    if unused == 0 {
         return Ok(None)
     }
-    if needs_loader(shell_bytes, shell.sections[names], prog) {
-        return Ok(None)
-    }
-    let table = find_unique_section(shell.section_names, ".dynamic")?
-    let symbols = find_unique_section(shell.section_names, ".dynsym")?
-    let versions = find_unique_section(shell.section_names, ".gnu.version")?
-    let needs = find_unique_section(shell.section_names, ".gnu.version_r")?
-    let hash = find_unique_section(shell.section_names, ".gnu.hash")?
     let mut raw = ir.dup(shell_bytes)
     let mut out = clone(shell)
+    for _ in 0u64 .. unused {
+        drop_last_library(mut raw, mut out)?
+    }
+    Ok(Some((take raw, take out)))
+}
 
-    let (needed_at, count_at) = last_needed(raw, shell.sections[table], DT_VERNEEDNUM)?
-    let (need_at, link_at, lowest) = last_requirement(raw, shell.sections[needs])?
-    let index = shell.sections[versions]
-    let old = index.size / 2
-    let mut kept = old
+fn drop_last_library(mut raw: Bytes, mut out: Shell) -> Result[(), Fault] {
+    let table = find_unique_section(out.section_names, ".dynamic")?
+    let symbols = find_unique_section(out.section_names, ".dynsym")?
+    let versions = find_unique_section(out.section_names, ".gnu.version")?
+    let needs = find_unique_section(out.section_names, ".gnu.version_r")?
+    let hash = find_unique_section(out.section_names, ".gnu.hash")?
+
+    let (need_at, link_at, lowest) = last_requirement(raw, out.sections[needs])?
+    let index = out.sections[versions]
+    let mut kept = index.size / 2
     while kept > 0 && u16_le(raw, index.offset + 2 * (kept - 1)) >= lowest {
         kept -= 1
     }
-    let rela = shell.sections[shell.rela_index]
+    let rela = out.sections[out.rela_index]
     let mut rows = rela.size / RELA_SIZE
     while rows > 0
         && int.widen::[u32, u64](u32_le(raw, rela.offset + RELA_SIZE * (rows - 1) + 12)) >= kept {
@@ -124,16 +146,15 @@ pub fn without_loader(
         }
     }
 
-    set_u64_le(mut raw, needed_at, DT_NULL)
-    set_u64_le(mut raw, needed_at + 8, 0)
-    set_u64_le(mut raw, count_at, u64_le(raw, count_at) - 1)
+    let file = int.widen::[u32, u64](u32_le(raw, need_at + 4))
+    drop_needed(mut raw, out.sections[table], file)?
     set_u32_le(mut raw, link_at, 0)
-    set_u32_le(mut raw, shell.sections[hash].offset + 4, int.narrow(kept))
-    set_u64_le(mut raw, shell.rela_size_at, rows * RELA_SIZE)
+    set_u32_le(mut raw, out.sections[hash].offset + 4, int.narrow(kept))
+    set_u64_le(mut raw, out.rela_size_at, rows * RELA_SIZE)
     out.sections[symbols].size = kept * SYM_SIZE
     out.sections[versions].size = kept * 2
     out.sections[needs].size = need_at - out.sections[needs].offset
     out.sections[needs].info -= 1
-    out.sections[shell.rela_index].size = rows * RELA_SIZE
-    Ok(Some((take raw, take out)))
+    out.sections[out.rela_index].size = rows * RELA_SIZE
+    Ok(())
 }

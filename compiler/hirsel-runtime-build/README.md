@@ -214,9 +214,12 @@ oldest version, never one newer than `GLIBC_2.28`. Before 2.34 the `pthread_*` i
 came from `libpthread.so.0` and the `dl*` imports from `libdl.so.2`, so an image that
 uses them needs those libraries as well as `libc.so.6`. The empty shell needs only libc.
 
-A shell keeps what comes from `libdl.so.2` at the end of its dynamic tables and names the
-exports that reach it in `.hirsel_loader_names`. When a program binds none of those exports,
-the compiler's final link leaves the library out. Only foreign code binds one.
+A shell keeps what comes from `libpthread.so.0` and then `libdl.so.2` at the end of its dynamic
+tables. It names the exports that reach them in `.hirsel_thread_names` and
+`.hirsel_loader_names`. When a program binds none of a library's exports, the compiler's final
+link leaves the library out. Only foreign code binds one that needs `libdl.so.2`. The compiler
+binds [the run entry without threads](../../runtime/hirsel-direct-shells/README.md#threads) when
+a program cannot need one.
 
 ## Linux operations
 

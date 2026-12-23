@@ -14,11 +14,15 @@ const RETAIN: u64 = 0x200000
 const RESERVED: u64 = 65536
 
 // Before glibc 2.34 threads and dynamic loading had libraries of their own. Later releases keep
-// both names and these versions. libpthread leads so that its copies of libc's calls win. libdl
-// ends every table it appears in, so a program that never loads a library can leave it out.
-const LIBRARIES: Inline[String, 3] = ["libpthread.so.0", "libc.so.6", "libdl.so.2"]
+// both names and these versions. Every table lists them in this order, so a program that needs no
+// thread and loads no library can leave the later ones out.
+const LIBRARIES: Inline[String, 3] = ["libc.so.6", "libpthread.so.0", "libdl.so.2"]
 
-const LOADER: u64 = 2
+// The order they load in: libpthread's copies of libc's calls win.
+const LOAD_ORDER: Inline[u64, 3] = [1, 0, 2]
+
+// The section that lists the exports that need a library, for each one a program can leave out.
+const NEEDING: Inline[(u64, String), 2] = [(1, ".hirsel_thread_names"), (2, ".hirsel_loader_names")]
 
 fn library_of(name: String) -> u64 {
     match name {
@@ -28,9 +32,9 @@ fn library_of(name: String) -> u64 {
             | "pthread_getspecific"
             | "pthread_join"
             | "pthread_key_create"
-            | "pthread_setspecific" => 0,
-        "dlclose" | "dlopen" | "dlsym" | "dlvsym" => LOADER,
-        _ => 1,
+            | "pthread_setspecific" => 1,
+        "dlclose" | "dlopen" | "dlsym" | "dlvsym" => 2,
+        _ => 0,
     }
 }
 
@@ -480,8 +484,8 @@ fn add_users(
     Ok(())
 }
 
-// Which symbols call one of `LOADER`'s functions, directly or through what they refer to.
-fn loader_users(l: Linked) -> Result[List[bool], String] {
+// Which symbols call one of `library`'s functions, directly or through what they refer to.
+fn library_users(l: Linked, library: u64) -> Result[List[bool], String] {
     let count = list.len(l.symbols)
     let mut users: List[List[u64]] = []
     for _ in 0u64 .. count {
@@ -492,7 +496,7 @@ fn loader_users(l: Linked) -> Result[List[bool], String] {
     let mut reached = list.filled(count, false)
     let mut open: List[u64] = []
     for i in 0u64 .. count {
-        if l.symbols[i].place == Absent && library_of(l.symbols[i].name) == LOADER {
+        if l.symbols[i].place == Absent && library_of(l.symbols[i].name) == library {
             reached[i] = true
             list.push(mut open, i)
         }
@@ -569,19 +573,29 @@ fn link_image(
         list.push(mut needs, take need)
     }
     list.sort_ordered(mut versions)
-    let loader = !list.is_empty(wanted) && wanted[list.len(wanted) - 1].0 == LOADER
-    // The exports whose users need `LOADER`. Nothing else in a shell may.
-    let mut loading: List[String] = []
-    if shell && loader {
-        let reached = loader_users(l)?
+    // Only a shell's exports may need a library that its programs can leave out.
+    let mut needing: List[(String, String)] = []
+    for (library, section) in NEEDING {
+        let mut bound = false
+        for (from, _) in versions {
+            bound = bound || from == library
+        }
+        if !shell || !bound {
+            continue
+        }
+        let reached = library_users(l, library)?
+        let mut listed: List[String] = []
         for i in 0u64 .. list.len(names) {
             if reached[host_rows[i]] {
-                list.push(mut loading, clone(names[i]))
+                list.push(mut listed, clone(names[i]))
             }
         }
         if reached[reference(mut l, "_start")?] || exec && reached[reference(mut l, EXEC_OPS)?] {
-            return Error("a shell calls \(LIBRARIES[LOADER]) outside its exports")
+            return Error("a shell calls \(LIBRARIES[library]) outside its exports")
         }
+        let mut joined = string.new()
+        string.join(mut joined, listed, "\0")
+        list.push(mut needing, (clone(section), take joined))
     }
     let mut own_slots: List[u64] = []
     for row in l.code_rows {
@@ -604,7 +618,7 @@ fn link_image(
         let at = option.unwrap(result.ok(list.binary_search(versions, needs[i])))
         list.put_word_le(mut versym, int.narrow::[u64, u16](at + 2))
     }
-    let mut libraries: List[u32] = []
+    let mut libraries: List[(u64, u32)] = []
     let mut verneed: Bytes = []
     let mut start = 0u64
     while start < list.len(versions) {
@@ -614,7 +628,7 @@ fn link_image(
             end += 1
         }
         let file = intern(mut strings, LIBRARIES[library])
-        list.push(mut libraries, file)
+        list.push(mut libraries, (library, file))
         list.put_word_le(mut verneed, 1u16)
         list.put_word_le(mut verneed, int.narrow::[u64, u16](end - start))
         list.put_word_le(mut verneed, file)
@@ -703,14 +717,6 @@ fn link_image(
     let loader_at = relro_at + table_size
     let dynamic_at = up(loader_at + list.len(l.data) - relro_from, 8)
     let mut dynamic: Bytes = []
-    let first_libraries = if loader {
-        list.len(libraries) - 1
-    } else {
-        list.len(libraries)
-    }
-    for i in 0u64 .. first_libraries {
-        put_dynamic(mut dynamic, 1, int.widen(libraries[i]))
-    }
     put_dynamic(mut dynamic, 30, 8)
     put_dynamic(mut dynamic, 0x6ffffffb, 0x8000001)
     put_dynamic(mut dynamic, 21, 0)
@@ -725,12 +731,7 @@ fn link_image(
     put_dynamic(mut dynamic, 0x6ffffffe, verneed_at)
     put_dynamic(mut dynamic, 0x6fffffff, list.len(libraries))
     put_dynamic(mut dynamic, 0x6ffffff0, versym_at)
-    let tail = if loader {
-        48u64
-    } else {
-        32u64
-    }
-    let got_at = dynamic_at + list.len(dynamic) + tail
+    let got_at = dynamic_at + list.len(dynamic) + 16 * (list.len(libraries) + 2)
     let got_size = 8 * (imports + list.len(own_slots))
     let relro_end = got_at + got_size
     let code_move = page
@@ -786,8 +787,9 @@ fn link_image(
             if row.addend != 0 {
                 return Error("imported pointer has an offset")
             }
-            if shell && library_of(l.symbols[row.symbol].name) == LOADER {
-                return Error("shell data points into \(LIBRARIES[LOADER])")
+            let library = library_of(l.symbols[row.symbol].name)
+            if shell && library != 0 {
+                return Error("shell data points into \(LIBRARIES[library])")
             }
             list.push(mut symbolic, (at, bound.imports[row.symbol] + 1))
         } else {
@@ -801,8 +803,12 @@ fn link_image(
     list.sort_ordered(mut relative)
     list.sort_ordered(mut symbolic)
     put_dynamic(mut dynamic, 0x6ffffff9, list.len(relative))
-    if loader {
-        put_dynamic(mut dynamic, 1, int.widen(libraries[first_libraries]))
+    for next in LOAD_ORDER {
+        for (library, file) in libraries {
+            if library == next {
+                put_dynamic(mut dynamic, 1, int.widen(file))
+            }
+        }
     }
     put_dynamic(mut dynamic, 0, 0)
 
@@ -1022,10 +1028,8 @@ fn link_image(
         put_table(mut file, ".hirsel_host_names", 1, RETAIN, string.as_bytes(joined), 0, 0, 1, 0)
         put_table(mut file, ".hirsel_task_abi", 1, RETAIN, abi, 0, 0, 1, 0)
     }
-    if shell && loader {
-        let mut joined = string.new()
-        string.join(mut joined, loading, "\0")
-        put_table(mut file, ".hirsel_loader_names", 1, RETAIN, string.as_bytes(joined), 0, 0, 1, 0)
+    for (section, listed) in needing {
+        put_table(mut file, section, 1, RETAIN, string.as_bytes(listed), 0, 0, 1, 0)
     }
     if exec {
         put_table(

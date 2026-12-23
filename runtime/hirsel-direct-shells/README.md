@@ -1,10 +1,10 @@
 # Target shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
-[startup table](shell-abi.txt) selects 185 or 242 entries.
+[startup table](shell-abi.txt) selects 186 or 243 entries.
 
 For a host or installed Exec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
-checks the same 242 functions as Sim and an additional Exec binding.
+checks the same 243 functions as Sim and an additional Exec binding.
 A separate read-only pointer immediately after the function table
 binds `hirsel_core_os_exec_ops` to the [host loader](../hirsel-exec-loader/layout.hirsel).
 The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinary
@@ -378,6 +378,31 @@ reveals a prime or a refused call leaves a piece of the faulty one.
 Faults in the verification or after it, in `input` before both halves have
 read it, in vector or flag registers or in code, and two or more faults are not covered.
 
+## Threads
+
+A Linux program runs through `hirsel_core_os_run_unthreaded` when its grants and
+operations cannot need a second thread, and then does not link `libpthread.so.0`. The
+compiler decides from the launch and the imports. These need threads:
+
+| Needs a thread | For |
+| --- | --- |
+| Tasks, `spawn` | the reactor thread, which wakes waits while another task runs |
+| Cores, `spawn_unit` | dedicated and pooled workers |
+| Foreign | helper threads and lanes |
+| Net | datagram groups, shared receive and name lookup |
+| `provide_clock` | waits against a supplied clock |
+
+Secret, Cred, Compiler, Places, PlaceRef, Seed, Telemetry, tests, and observed or
+recorded runs also keep threads. The entry without threads refuses a launch with one of
+these grants, or with the reactor test controls, with status 103. In programs without
+threads the root task waits on its own descriptors.
+
+`hirsel_core_os_run` and the other run entries call `install_threads` in
+[threads.hirsel](kernel/base/threads.hirsel). It is the only function that names the
+library. Everything else starts and joins threads through the pointers it stores, so the
+shell linker finds the library only behind those entries. Keep it that way: a direct call
+would link `libpthread.so.0` into every program that reaches it.
+
 ## Cross-building executables on Linux x86-64
 
 Use a prepared host CLI with a current host Tasks shell. The Linux arm64
@@ -523,11 +548,11 @@ It runs the same checks as `darwin-link` in the output directory.
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Network has
-185 slots. Sim and Exec share 242 ordered names. Exec uses the ABI header
+186 slots. Sim and Exec share 243 ordered names. Exec uses the ABI header
 `hirsel-direct-exec-v1 darwin-lp64 live` so its pool has a distinct pin.
 Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
 an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
-link into `__DATA_CONST,__const` outside the 242 slot exports.
+link into `__DATA_CONST,__const` outside the 243 slot exports.
 
 The cross-link checks the complete slot export list of each library and
 libSystem-only imports for each library and scoped HKDF executable.
@@ -677,7 +702,7 @@ closes the newly opened descriptor, leaving an existing listener usable.
 The ELF markers `hirsel_core_net_tcp_io` (246) and
 `hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
 slot 46 on Network and 68 on Sim and Exec. The export counts remain
-185/242/242. Each non-null operand points to 8-byte-aligned little-endian
+186/243/243. Each non-null operand points to 8-byte-aligned little-endian
 u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
 `[1, clock, deadline_ns]` for At. Caller-owned output buffers and result
 blocks stay unchanged on refusal.
@@ -1638,7 +1663,7 @@ machine words, version `0x31434558454c5248`, `prepare` and `finish`.
 The [private declarations](bare/imports.inc) describe the layouts. The
 ordinary Network and Sim export tables are unchanged.
 
-When the mask holds this grant, `hirsel_core_os_run` checks it with
+When the mask holds this grant, each run entry checks it with
 `hirsel_core_host_exec_ready` before it opens a descriptor or starts a thread. A
 refusal writes one line to stderr and returns 103 ([EXEC-7](../../docs/spec/exec.md#exec-7-a-run-granted-exec-keeps-its-children-out-of-its-private-state)).
 
