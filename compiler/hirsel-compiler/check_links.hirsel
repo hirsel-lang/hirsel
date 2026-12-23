@@ -1,0 +1,293 @@
+// What a walk from some functions has reached.
+type Reach {
+    functions: List[bool],
+    // The types whose finalizers the walk entered, marked as by `holds_unlinkable`.
+    dropped: List[u8],
+    work: List[source.syntax.ExprId],
+    // The calls that ask for a revision.
+    asks: List[u32],
+    // Whether it starts a Place, which is linked with functions the program does not name.
+    serves: bool
+}
+
+fn no_reach(m: source.syntax.Module, c: Ctx) -> Reach {
+    let mut r = Reach(
+        functions: ir.empty_list(), dropped: ir.empty_list(), work: ir.empty_list(),
+        asks: ir.empty_list(), serves: false,
+    )
+    ir.fill(mut r.functions, list.len(m.functions), false)
+    ir.fill(mut r.dropped, list.len(c.tys), 0)
+    take r
+}
+
+// Whether no revision has a layout for `t`, whatever it is made of.
+fn unlinkable(tys: List[types.TypeRow], t: u32) -> bool {
+    match tys[int.widen(t)] {
+        types.DequeOf(_) | types.ColumnsOf(_) | types.RcOf(_) | types.TaskSetOf(_) => true,
+        _ => t == types.FLOW || t == types.UNIX_CLIENT,
+    }
+}
+
+fn known_linkable(marks: List[u8], t: u32) -> bool {
+    int.widen(t) >= list.len(marks) || marks[int.widen(t)] == 1
+}
+
+// Whether `t` or a type it is made of is `unlinkable`. In `marks`, 1 is a type known not to be and 2 one
+// known to be. Adds the finalizer of each resource it marks to `work`.
+fn holds_unlinkable(
+    m: source.syntax.Module, c: Ctx, mut marks: List[u8], mut work: List[source.syntax.ExprId], t: u32,
+) -> bool {
+    if known_linkable(marks, t) { return false }
+    let mut pending: List[u32] = [t]
+    let mut marked: List[u32] = ir.empty_list()
+    while let Some(x) = ir.pop(mut pending) {
+        if known_linkable(marks, x) { continue }
+        let i: u64 = int.widen(x)
+        if marks[i] == 2 || unlinkable(c.tys, x) {
+            for y in marked { marks[int.widen(y)] = 0 }
+            marks[int.widen(t)] = 2
+            return true
+        }
+        marks[i] = 1
+        ir.push(mut marked, x)
+        if i < types.FIRST_COMPOSITE { continue }
+        if let Some((params, result)) = types.callable_parts(c.tys, x) {
+            ir.extend(mut pending, params)
+            ir.push(mut pending, result)
+            continue
+        }
+        match c.tys[i] {
+            types.StaticFnOf(e) | types.ViewParamOf(e) => ir.push(mut pending, e),
+            row => {
+                if let types.RecordOf(r) = row {
+                    if let Some(dropper) = m.records[int.widen(r)].finalizer { ir.push(mut work, dropper.body) }
+                }
+                stored_types(m, c, x, mut pending)
+            }
+        }
+    }
+    false
+}
+
+// Enter function `i`. True when its header holds what no revision can.
+fn enter_function(m: source.syntax.Module, c: Ctx, decoder: Option[u64], mut r: Reach, i: u64) -> bool {
+    if i >= list.len(r.functions) || r.functions[i] { return false }
+    r.functions[i] = true
+    if !signature_only(m.functions[i]) { ir.push(mut r.work, m.functions[i].body) }
+    r.serves = r.serves || runner_item(m, ir.narrow(i), "launch_factory")
+    let header = view c.signatures[i]
+    let mut found = holds_unlinkable(m, c, mut r.dropped, mut r.work, header.result)
+    for p in header.params {
+        found = holds_unlinkable(m, c, mut r.dropped, mut r.work, p) || found
+    }
+    if let Some(glue) = decoder && data_operation(m, i, "decode") {
+        found = enter_function(m, c, decoder, mut r, glue) || found
+    }
+    found
+}
+
+// Enter function `i` and follow `r.work`, as `follow_bodies` does.
+fn follow_from(
+    m: source.syntax.Module, c: Ctx, decoder: Option[u64], ends: List[bool], mut held: List[u8], mut r: Reach,
+    i: u32, whole: bool,
+) -> bool {
+    let found = enter_function(m, c, decoder, mut r, int.widen(i))
+    if found && !whole { return true }
+    follow_bodies(m, c, decoder, ends, mut held, mut r, whole) || found
+}
+
+// Follow `r.work`. True when a body holds what no revision can, and unless `whole` the walk ends
+// there. `held` marks the types of expressions as in `holds_unlinkable`, and `ends` the outermost ones.
+fn follow_bodies(
+    m: source.syntax.Module, c: Ctx, decoder: Option[u64], ends: List[bool], mut held: List[u8], mut r: Reach,
+    whole: bool,
+) -> bool {
+    let mut found = false
+    let mut none: List[source.syntax.ExprId] = ir.empty_list()
+    while let Some(body) = ir.pop(mut r.work) {
+        if let Some(row) = ir.map_get(c.unread.rows, body.index) {
+            let at: u64 = int.widen(row)
+            found = found || c.unread.saved[at + 4] != 0
+            let first = at + UNREAD_CALLS
+            for j in first .. first + int.widen(c.unread.saved[at + 3]) {
+                found = enter_function(m, c, decoder, mut r, int.widen(c.unread.saved[j])) || found
+            }
+        } else {
+            // The expressions of a body stand together, and it is the last of them.
+            let mut e: u64 = int.widen(body.index)
+            loop {
+                if !known_linkable(held, c.types[e]) { found = holds_unlinkable(m, c, mut held, mut none, c.types[e]) || found }
+                let k = c.kind[e]
+                if k == FUNCTION || k == FUNCTION_VALUE {
+                    found = enter_function(m, c, decoder, mut r, int.widen(c.target[e])) || found
+                } else if k == RECORD {
+                    if m.records[int.widen(c.target[e])].finalizer != None {
+                        let _ = holds_unlinkable(m, c, mut r.dropped, mut r.work, c.types[e])
+                    }
+                } else if k == CODE_REVISION {
+                    ir.push(mut r.asks, ir.narrow(e))
+                } else if c.types[e] == types.STRING {
+                    if let Some(plan) = map.get(c.formats, ir.narrow(e)) {
+                        for helper in format_helpers(plan) {
+                            found = enter_function(m, c, decoder, mut r, int.widen(helper)) || found
+                        }
+                    }
+                }
+                if e == 0 || ends[e - 1] { break }
+                e -= 1
+            }
+        }
+        if found && !whole { return true }
+    }
+    found
+}
+
+// The outermost expression of each body, constant and finalizer.
+fn outermost(m: source.syntax.Module) -> List[bool] {
+    let mut ends: List[bool] = ir.empty_list()
+    ir.fill(mut ends, source.syntax.expr_count(m), false)
+    for f in m.functions {
+        if f.body.index != source.syntax.NO_BODY { ends[int.widen(f.body.index)] = true }
+    }
+    for k in m.constants {
+        if k.value.index != source.syntax.NO_BODY { ends[int.widen(k.value.index)] = true }
+    }
+    for r in m.records {
+        if let Some(dropper) = r.finalizer { ends[int.widen(dropper.body.index)] = true }
+    }
+    take ends
+}
+
+// Each function described as one of the `needed` types, with that type, in the order written.
+fn described_targets(
+    m: source.syntax.Module, kinds: Bytes, tys: List[u32], targets: List[u32], needed: List[bool],
+) -> List[(u32, u32)] {
+    let mut out: List[(u32, u32)] = ir.empty_list()
+    for i in 0u64 .. list.len(kinds) {
+        if kinds[i] != FUNCTION_VALUE && kinds[i] != LIBRARY_CALL || !needed[int.widen(tys[i])] { continue }
+        if let Some(target) = named_target(m, kinds, targets, i) { ir.push(mut out, (tys[i], target)) }
+    }
+    take out
+}
+
+// The function that the value at site `i`, a function or a call that wraps one, names.
+fn named_target(m: source.syntax.Module, kinds: Bytes, targets: List[u32], i: u64) -> Option[u32] {
+    let site = if kinds[i] == FUNCTION_VALUE { i } else {
+        let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(i))) else { return None }
+        if args.len != 1 { return None }
+        int.widen::[u32, u64](arg(m, args, 0).value.index)
+    }
+    if kinds[site] == FUNCTION_VALUE { Some(targets[site]) } else { None }
+}
+
+// The type of the function whose revision the call `e` asks for.
+fn descriptor_type(m: source.syntax.Module, tys: List[u32], e: u32) -> u32 {
+    let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else { fail("descriptor") }
+    tys[int.widen(arg(m, args, 0).value.index)]
+}
+
+// List the revisions a build may refuse in the order it comes to them: those that the program
+// starting at `entry` asks for and that reach a type no revision can hold. Whether one links is only
+// known once it is linked, so decode each unread body they are made of. False when only a check of every body can tell.
+fn doubt_revisions(
+    m: source.syntax.Module, mut c: Ctx, mut idx: RevIndex, r: Recording, entry: Option[u32], local_base: List[u32],
+    mut stats: compile_stats.CheckStats,
+) -> Result[bool, Refusal] {
+    let Some(main) = entry else { return Ok(true) }
+    // A test image leaves a revision that cannot be linked absent.
+    if m.functions[int.widen(main)].test || !list.contains(c.kind, CODE_REVISION) { return Ok(true) }
+    let mut needed: List[bool] = ir.empty_list()
+    ir.fill(mut needed, list.len(c.tys), false)
+    for e in 0u64 .. list.len(c.kind) {
+        if c.kind[e] == CODE_REVISION { needed[int.widen(descriptor_type(m, c.types, ir.narrow(e)))] = true }
+    }
+    let decoder = data_decoder(m)
+    let ends = outermost(m)
+    let mut held: List[u8] = ir.empty_list()
+    ir.fill(mut held, list.len(c.tys), 0)
+    let mut clean = no_reach(m, c)
+    let mut doubted: List[(u32, u32)] = ir.empty_list()
+    for (ty, target) in described_targets(m, c.kind, c.types, c.target, needed) {
+        if follow_from(m, c, decoder, ends, mut held, mut clean, target, false) {
+            ir.push(mut doubted, (ty, target))
+            clean = no_reach(m, c)
+        }
+    }
+    if list.is_empty(doubted) {
+        c.unread.linked = replace(mut clean.functions, ir.empty_list())
+        return Ok(true)
+    }
+    c.unread.doubted = true
+    let mut run = no_reach(m, c)
+    let _ = follow_from(m, c, decoder, ends, mut held, mut run, main, true)
+    for e in 0u64 .. list.len(c.kind) {
+        if c.kind[e] != CODE_REVISION || !has_u32(run.asks, ir.narrow(e)) { continue }
+        for (ty, target) in doubted {
+            if ty == descriptor_type(m, c.types, ir.narrow(e)) { ir.push(mut c.unread.doubts, (ir.narrow(e), target)) }
+        }
+    }
+    if list.is_empty(c.unread.doubts) || map.len(c.unread.rows) == 0 { return Ok(true) }
+    let mut made = no_reach(m, c)
+    // A value that is only dropped names its finalizer nowhere.
+    for rec in m.records {
+        if let Some(dropper) = rec.finalizer && rec.generics.len == 0 { ir.push(mut made.work, dropper.body) }
+    }
+    for (_, target) in c.unread.doubts {
+        let _ = follow_from(m, c, decoder, ends, mut held, mut made, target, true)
+    }
+    // A program that serves is linked with functions it does not name.
+    if made.serves { return Ok(false) }
+    for i in 0u64 .. list.len(made.functions) {
+        if made.functions[i] && !signature_only(m.functions[i])
+            && !read_body(m, mut c, mut idx, r, local_base, m.functions[i].body, mut stats)? {
+            return Ok(false)
+        }
+    }
+    Ok(unread_fits(m, c))
+}
+
+// Whether the changed bodies leave the revisions of a program as free of doubt as they were. Only a body in
+// `linked` bears on one, and each may name only functions in it and those in `read`, which it adds.
+fn revisions_stay(m: source.syntax.Module, c: Ctx, read: List[bool], mut linked: List[bool]) -> bool {
+    let mut r = no_reach(m, c)
+    for i in 0u64 .. list.len(read) {
+        if !linked[i] { continue }
+        r.functions[i] = true
+        if read[i] && has_body(m.functions[i]) { ir.push(mut r.work, m.functions[i].body) }
+    }
+    if list.is_empty(r.work) { return true }
+    let mut held: List[u8] = ir.empty_list()
+    ir.fill(mut held, list.len(c.tys), 0)
+    if follow_bodies(m, c, data_decoder(m), outermost(m), mut held, mut r, false) { return false }
+    for i in 0u64 .. list.len(read) {
+        if r.functions[i] && !linked[i] && !read[i] { return false }
+    }
+    linked = replace(mut r.functions, ir.empty_list())
+    true
+}
+
+// Link each doubted revision and refuse the first that does not link, as a build does.
+fn refuse_revisions(m: source.syntax.Module, c: Checked) -> Option[Refusal] {
+    if list.is_empty(c.unread.doubts) { return None }
+    let facts = closed.program_facts(m, c)
+    for (e, target) in c.unread.doubts {
+        if !value_made(c, int.widen(target)) { continue }
+        let mut members: List[u32] = ir.empty_list()
+        let linked = release.linked_revision(m, c, facts, target, mut members)
+        for f in members {
+            if ir.map_contains(c.unread.rows, m.functions[int.widen(f)].body.index) { fail("linked an unread body") }
+        }
+        let Error(said) = linked else { continue }
+        return Some(refuse(m, token_of(m, source.syntax.ExprId(index: e)), "PROG-9", unlinked(m, target, said)))
+    }
+    None
+}
+
+// A type's number depends on what else a check read, so the text keeps only its name or place.
+fn unlinked(m: source.syntax.Module, target: u32, why: String) -> String {
+    let mut said = ir.dup(why)
+    if let Some((what, row)) = string.split_once(why, " CoreIR layout ") {
+        if let Some((_, named)) = string.split_once(row, " ") { said = ir.cat3(what, " CoreIR layout ", named) }
+    }
+    ir.cat4("cannot link revision of ", token_text(m, m.functions[int.widen(target)].name), ": ", said)
+}

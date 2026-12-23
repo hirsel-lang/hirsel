@@ -576,7 +576,10 @@ equal whatever their revisions. It is `None` in two cases:
   guest's code always is (HDATA-VALIDATE-1).
 
 It is never `None` in a program that `hirsel build` links, nor for a core function the compiler
-implements. A store, registry or recording that keeps only
+implements. `hirsel build` refuses a call of `code.revision` that the program reaches
+when a function it can name has no revision, and accepts one that the program does not reach.
+`hirsel check` gives the same refusal when a type that function uses is the cause, and leaves
+the causes that only linking can find to `build`. A store, registry or recording that keeps only
 identity bytes matches by identity alone, so a changed body under an unchanged identity is
 not detected; one that keeps the revision as well detects it. Storage identity is not the
 code revision: a store keys stored data on its codecs' storage fingerprints
