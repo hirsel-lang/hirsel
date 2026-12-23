@@ -12,7 +12,7 @@ for os in linux darwin; do
     echo "fn ${os}_exec_code() -> List[(String, Bytes, List[(u64, String)])] {"
     echo '    ['
     "$builder" --runtime-build --target="$os-arm64" --emit=members common.hirsel "$os.hirsel" |
-        sed 's/"hirsel_core_/"/g'
+        sed 's/hirsel_core_//g'
     echo '    ]'
     echo '}'
 done
