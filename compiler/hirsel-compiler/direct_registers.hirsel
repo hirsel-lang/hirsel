@@ -67,6 +67,7 @@ fn preferred(
     locs: List[machine.Loc],
     limits: Limits,
     taken: Inline[u64, 4],
+    price: u64,
 ) -> Option[u8] {
     let mut near = NO_SPILL
     let mut most = 0u64
@@ -85,7 +86,7 @@ fn preferred(
             }
             if let machine.Reg(r) = locs[y] {
                 let k: u64 = int.widen(r)
-                if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0 && !shuns(limits, x, r) {
+                if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0 && !shuns(limits, x, r, price) {
                     held = Some(r)
                     best = often
                 }
@@ -102,7 +103,7 @@ fn preferred(
         } else {
             machine.arg_reg(limits.arg[x])
         }
-        if !shuns(limits, x, r) {
+        if !shuns(limits, x, r, price) {
             return Some(r)
         }
     }
@@ -131,8 +132,8 @@ type Limits {
     // across one that takes another. Empty in a body without them.
     counts: List[u64],
     crosses: List[u64],
-    opaque: bool,
-    worth: Worth,
+    // What a register that calls destroy saves each name live across one.
+    worth: List[u64],
     ways: Ways,
     // The constants selection makes at each use.
     remade: List[bool],
@@ -162,8 +163,7 @@ fn register_limits(
         arg: ir.empty_list(),
         counts: ir.empty_list(),
         crosses: ir.empty_list(),
-        opaque: false,
-        worth: Worth(runtime: ir.empty_list(), across: ir.empty_list()),
+        worth: ir.empty_list(),
         ways: no_ways(),
         remade: ir.empty_list(),
         bank: no_bank(),
@@ -174,17 +174,17 @@ fn register_limits(
         return take m
     }
     let words = b.task_base == 0 && list.len(f.homes) <= COLOR_LIMIT
-    m.across = if internal {
-        frame.native_homes(b, mut f)
+    m.across = if internal && b.task_base != 0 {
+        frame.task_homes(b, mut f)
     } else {
-        frame.arm_homes(b, mut f, words)
+        frame.call_homes(b, mut f, words)
     }
     let weight = use_weights(b)
     let names = list.len(f.homes)
     count_uses(b, names, weight, internal, mut m)
     if !list.is_empty(f.saved) && b.task_base == 0 {
         m.ways = ways(b, names, weight)
-        m.worth = register_worth(b, live, f, m.ways, m.value, convention)
+        m.worth = register_worth(b, live, f, m.ways, m.value)
     }
     if !internal {
         across_drops(b, live, mut m)
@@ -258,13 +258,9 @@ fn register_limits(
                             m.arg[x] = j
                         }
                     }
-                    if !is_direct(call.callee) {
-                        m.opaque = true
-                    }
                     needs_scan = true
                 }
                 ir.Drop(..) => {
-                    m.opaque = true
                     needs_scan = true
                 }
                 _ => {
@@ -398,8 +394,8 @@ fn across_drops(b: ir.Body, live: liveness.Live, mut m: Limits) {
             while bits != 0 {
                 let x = w * 64 + int.widen(int.trailing_zeros(bits))
                 m.across[x] = true
-                if !list.is_empty(m.worth.across) {
-                    m.worth.across[x] = 0
+                if !list.is_empty(m.worth) {
+                    m.worth[x] = 0
                 }
                 bits = bits & (bits - 1)
             }
@@ -586,8 +582,8 @@ fn available(m: Limits, x: u64, r: u8) -> bool {
     }
     let arm = is_arm(m.convention)
     if !list.is_empty(m.across) && m.across[x] && !keeps(m.convention, r) {
-        return !list.is_empty(m.worth.across)
-            && m.worth.across[x] != 0
+        return !list.is_empty(m.worth)
+            && m.worth[x] != 0
             && (arm || r != machine.RDX && r != machine.R11)
     }
     if r == machine.RDX && !list.is_empty(m.no_rdx) {
@@ -602,7 +598,7 @@ fn available(m: Limits, x: u64, r: u8) -> bool {
 // The constants an immediate operand holds that are only ever the right operand of
 // arithmetic or a comparison. Selection makes each in r10 where it is used, and folds it
 // where it can, so it takes no register and is live nowhere else.
-fn remake_constants(b: ir.Body, f: frame.Frame, mut live: liveness.Live, mut m: Limits) {
+fn remake_constants(b: ir.Body, mut f: frame.Frame, mut live: liveness.Live, mut m: Limits) {
     let mut remade: List[bool] = ir.empty_list()
     ir.fill(mut remade, live.names, false)
     for inst in b.insts {
@@ -610,7 +606,7 @@ fn remake_constants(b: ir.Body, f: frame.Frame, mut live: liveness.Live, mut m: 
             let x = ir.value_name(r)
             remade[
                 x
-            ] = f.homes[x] == frame.NO_HOME
+            ] = (b.task_base == 0 || f.homes[x] == frame.NO_HOME)
                 && (int.wrapping_add(bits, 1u64 << 31) >> 32 == 0 || bits == 4294967295)
         }
     }
@@ -635,6 +631,11 @@ fn remake_constants(b: ir.Body, f: frame.Frame, mut live: liveness.Live, mut m: 
     }
     for x in uses {
         remade[x] = false
+    }
+    for x in 0u64 .. live.names {
+        if remade[x] {
+            f.homes[x] = frame.NO_HOME
+        }
     }
     forget_names(mut live, remade)
     m.remade = take remade
@@ -780,7 +781,7 @@ fn near_frame(b: ir.Body, m: Limits, end: u64, mut f: frame.Frame, mut h: Homes)
             w.uses[(h.status - base) / 8] += 2
         }
     }
-    if !list.is_empty(m.worth.runtime) {
+    if !list.is_empty(m.worth) {
         // A name in a register is stored to its home and read back around a call.
         for save in register_saves(b, f, h.locs, m.convention) {
             w.uses[(save.slot - base) / 8] += 4
@@ -914,13 +915,10 @@ fn return_homes(b: ir.Body, m: Limits, mut h: Homes) {
 
 // Charge a save once per physical register, across disjoint intervals.
 // A call-crossing interval also avoids moving a value out of the volatile
-// pool at the call. Opaque calls already pay for every save. At a tie the
+// pool at the call. At a tie the
 // intervals share one spill word, avoiding all restores on other exits. The
 // frame is entered `m.entered` times.
 fn price_saves(m: Limits, mut h: Homes) {
-    if m.opaque {
-        return
-    }
     let mut cost: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
         if let machine.Reg(
@@ -931,6 +929,13 @@ fn price_saves(m: Limits, mut h: Homes) {
                 cost[int.widen(r)] += m.entered
             }
         }
+    }
+    let mut cheap = false
+    for c in cost {
+        cheap = cheap || c != 0 && c <= 2 * m.entered
+    }
+    if !cheap {
+        return
     }
     let mut slot: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
@@ -1022,8 +1027,7 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
                 let call = b.calls[int.widen(id.id)]
                 results = call.results
                 guarded = machine.inline_task_guard(b, k) != None
-                direct = (b.task_base == 0 || task_regs && !keeps_status(b, k))
-                    && (is_direct(call.callee) || guarded)
+                direct = b.task_base == 0 || task_regs
             }
             _ => continue,
         }
@@ -1080,7 +1084,8 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
     let mut captured: List[u64] = ir.empty_list()
     let mut shared = false
     for x in 0u64 .. live.names {
-        if liveness.has(required, 0, x) {
+        // A name that some call keeps in its register has a word only if another call needs it.
+        if liveness.has(required, 0, x) || words[x] != 0 {
             let home = match h.locs[x] {
                 machine.Slot(off) => off,
                 machine.Reg(_) => words[x],
@@ -1094,11 +1099,8 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
         }
     }
     for x in 0u64 .. live.names {
-        if liveness.has(required, 0, x) {
+        if liveness.has(required, 0, x) || words[x] != 0 {
             continue
-        }
-        if words[x] != 0 {
-            return false
         }
         if let machine.Slot(off) = h.locs[x] {
             if off < frame.HOMES || off >= h.frame || off % 8 != 0 || taken[off / 8] {
@@ -1122,42 +1124,17 @@ fn saved_moves(mut ops: List[machine.Op], saved: List[u8], size: u64, enter: boo
     }
 }
 
-// Runtime routines have a volatile convention. A native callee that
-// delegates to one must protect its own caller against that clobber too.
-fn native_saves(b: ir.Body, h: Homes) -> List[u8] {
+// The registers of its caller that a body puts names in, which it must give back.
+fn native_saves(h: Homes) -> List[u8] {
     let mut mask: Inline[bool, 16] = [false; 16]
     for loc in h.locs {
         if let machine.Reg(r) = loc && r < 16 {
             mask[int.widen(r)] = true
         }
     }
-    let mut unknown = false
-    for k in 0u64 .. list.len(b.insts) {
-        match b.insts[k] {
-            ir.Call(
-                ..,
-            ) if machine.inline_call(b, k) || machine.inline_task_guard(b, k) != None => {}
-            ir.Call(..) if b.task_base != 0 && keeps_status(b, k) => {
-                unknown = true
-            }
-            ir.Call(call: id) => match b.calls[int.widen(id.id)].callee {
-                ir.Direct(_) => {}
-                _ => {
-                    unknown = true
-                }
-            },
-            ir.Drop(..) => {
-                unknown = true
-            }
-            _ => {}
-        }
-        if unknown {
-            break
-        }
-    }
     let mut saved: List[u8] = ir.empty_list()
     for r in [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15] {
-        if mask[int.widen(r)] || (unknown && r != machine.R14) {
+        if mask[int.widen(r)] {
             ir.push(mut saved, r)
         }
     }
@@ -1217,7 +1194,7 @@ pkg fn native_selection_with(
     }
     let (take alloc, take live) = allocation(b, regs, registers, X86Native, [])?
     let mut h = take alloc
-    let saved = native_saves(b, h)
+    let saved = native_saves(h)
     h.frame = align16(h.frame + list.len(saved) * 8)
     let p = plan(b, h, false, 0, saved, true, guard_registers(b, live, h))?
     Ok((take p, take h, take live))
@@ -1551,7 +1528,8 @@ type Spans {
     clobbers: List[u64]
 }
 
-fn live_spans(b: ir.Body, live: liveness.Live, direct: bool, arm: bool) -> Spans {
+// `direct` says whether calls preserve some registers.
+fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
     let names = live.names
     let nb = list.len(b.blocks)
     let mut blk_start: List[u64] = ir.empty_list()
@@ -1574,18 +1552,8 @@ fn live_spans(b: ir.Body, live: liveness.Live, direct: bool, arm: bool) -> Spans
             inst_use[k] = pos
             match b.insts[k] {
                 ir.Call(..) if machine.inline_call(b, k) => {}
-                ir.Call(call: id) => {
-                    let internal = arm && direct && !ir.opens_handler(b, k)
-                        || direct
-                            && !(b.task_base != 0 && keeps_status(b, k))
-                            && (
-                                machine.inline_task_guard(b, k) != None
-                                    || match b.calls[int.widen(id.id)].callee {
-                                        ir.Direct(_) => true,
-                                        _ => false,
-                                    }
-                            )
-                    if !internal {
+                ir.Call(..) => {
+                    if !direct || ir.opens_handler(b, k) {
                         ir.push(mut clobbers, pos)
                     }
                 }
@@ -1711,7 +1679,7 @@ fn allocation_spans(
             clobbers: ir.empty_list(),
         )
     }
-    let spans = live_spans(b, live, !list.is_empty(limits.across), is_arm(limits.convention))
+    let spans = live_spans(b, live, !list.is_empty(limits.across))
     if !compact {
         return take spans
     }
@@ -1750,7 +1718,7 @@ fn allocation_spans(
 }
 
 fn separate_captures(b: ir.Body, live: liveness.Live, h: Homes, take items: List[u64]) -> bool {
-    let spans = live_spans(b, live, false, false)
+    let spans = live_spans(b, live, false)
     sort_intervals(mut items, spans.lo, spans.hi)
     let mut until: List[u64] = ir.empty_list()
     ir.fill(mut until, h.frame / 8, 0)
@@ -1794,7 +1762,7 @@ pkg fn allocation(
     if arm {
         limits.remade = clone(folded)
     } else {
-        remake_constants(b, f, mut live, mut limits)
+        remake_constants(b, mut f, mut live, mut limits)
     }
     // A guarded return leaves before anything is saved.
     if let Some(_) = entry_guard(b, live) {
@@ -1813,6 +1781,18 @@ pkg fn allocation(
     } else {
         allocate_dense(b, live, f, pool, starts, status, hints, limits)
     }
+    if internal {
+        if b.task_base != 0 {
+            copy_homes(b, limits, mut homes)
+        }
+        return_homes(b, limits, mut homes)
+    }
+    if internal || convention == ArmNative {
+        price_saves(limits, mut homes)
+        if b.task_base == 0 || arm {
+            drop_homes(limits, mut f, mut homes)
+        }
+    }
     if !arm {
         let end = if list.is_empty(homes.slots) {
             homes.frame
@@ -1821,18 +1801,7 @@ pkg fn allocation(
         }
         near_frame(b, limits, end, mut f, mut homes)
     }
-    if internal {
-        if b.task_base != 0 {
-            copy_homes(b, limits, mut homes)
-        }
-        return_homes(b, limits, mut homes)
-        price_saves(limits, mut homes)
-    }
-    if convention == ArmNative {
-        price_saves(limits, mut homes)
-        drop_homes(limits, mut f, mut homes)
-    }
-    if !list.is_empty(limits.worth.runtime) {
+    if !list.is_empty(limits.worth) {
         homes.saves = register_saves(b, f, homes.locs, convention)
         let mut puts = register_puts(b, limits.ways, homes.saves)
         homes.loads = register_loads(b, live, limits.ways.flow, homes.saves, mut puts)

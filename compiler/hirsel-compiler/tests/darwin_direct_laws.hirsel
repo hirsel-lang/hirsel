@@ -492,6 +492,11 @@ fn jump_targets(code: Bytes, arm: bool) -> Result[List[u64], String] {
     Ok(out)
 }
 
+// Whether the x86-64 instruction at `at` pops rbx, r12, r13 or r15.
+fn gives_back(code: Bytes, at: u64) -> bool {
+    code[at] == 0x5b || code[at] == 0x41 && list.contains(b"\x5c\x5d\x5f", code[at + 1])
+}
+
 // The first return of `code` that may carry a cause. Between the zeroing of the failure register
 // and the return only the frame may be restored, and no jump may land there. A call inside the
 // routine zeroes it too, because every return of `code` is held to the same rule.
@@ -519,7 +524,7 @@ fn cause_fault(code: Bytes, arm: bool, targets: List[u64]) -> Option[String] {
             }
             if i.len == 2 && code[i.at] == 0x31 && code[i.at + 1] == 0xd2 {
                 zeroed = Some(i.at + 2)
-            } else if code[i.at] != 0xc9 {
+            } else if code[i.at] != 0xc9 && !gives_back(code, i.at) {
                 zeroed = None
             }
         }
@@ -637,6 +642,412 @@ fn clean_operations_return_no_cause() -> Result[(), String] {
         }
         if let Some(e) = fault {
             list.push(mut faults, "component \(part), arm \(arm): \(e)")
+        }
+    }
+    if !list.is_empty(faults) {
+        let mut all = string.new()
+        string.join(mut all, faults, "\n")
+        fail(all)
+    }
+    Ok(())
+}
+
+// Registers of one path through a routine. `depth` and `frame` are where rsp and rbp point, from
+// the return address. `own` holds a bit for each register that has the caller's value, and
+// `slots` says where the caller's rbx, r12, r13 and r15 were saved.
+type KeptPath: key {
+    depth: Option[i64],
+    frame: Option[i64],
+    own: u32,
+    slots: List[(u32, i64)]
+}
+
+const KEPT: u32 = 0xb008
+
+// `direct_check.decode`, with the forms that only a closed component's own code uses.
+fn kept_decode(code: Bytes, take from: u64) -> Result[List[direct_check.Insn], String] {
+    let mut out: List[direct_check.Insn] = []
+    while from < list.len(code) {
+        let rest = clone(list.slice(code, from, list.len(code)))
+        let (stop, len) = match direct_check.decode(rest) {
+            Ok(_) => (list.len(rest), 0u64),
+            Error(direct_check.Undecodable(at: at)) => {
+                let wide: u64 = if rest[at] & 0xf0 == 0x40 { 1 } else { 0 }
+                let op = rest[at + wide]
+                let mode = rest[at + wide + 1]
+                // A scale byte and a displacement follow a memory operand's mode byte.
+                let tail: u64 = if mode >> 6 == 3 { 0 } else {
+                    (if mode & 7 == 4 { 1u64 } else { 0 })
+                        + (if mode >> 6 == 1 { 1u64 } else if mode >> 6 == 2 { 4 } else { 0 })
+                }
+                (at, if op == 0x5d { 1 } else if op == 0x84 { 2 + wide }
+                    else if op == 0xf3 { if rest[at + 1] == 0x48 { 3 } else { 2 } }
+                    else if op == 0x3d || op == 0x05 { 5 + wide }
+                    else if op == 0x83 { 3 + wide + tail }
+                    else if op == 0x81 { 6 + wide + tail }
+                    else if op == 0xff { 2 + wide + tail }
+                    else { return Error("does not decode at \(from + at): \(rest[at]) \(rest[at + 1]) \(rest[at + 2]) \(rest[at + 3])") })
+            },
+            Error(_) => return Error("does not decode"),
+        }
+        for i in direct_check.decode(clone(list.slice(rest, 0, stop))) ?=> |_| "does not decode" {
+            list.push(mut out, direct_check.Insn(at: from + i.at, len: i.len, opcode: i.opcode, rel: i.rel))
+        }
+        if len != 0 {
+            list.push(mut out, direct_check.Insn(at: from + stop, len: len, opcode: int.widen(rest[stop]), rel: None))
+        }
+        from += stop + len
+    }
+    Ok(out)
+}
+
+// What one instruction does to general registers: those it may write, the register in its mode
+// byte, and the word of the frame it names.
+fn kept_effects(code: Bytes, i: direct_check.Insn, s: KeptPath) -> (u32, u32, Option[i64]) {
+    let mut p = i.at
+    let first = code[p]
+    if first == 0x66 || first == 0xf2 || first == 0xf3 || first == 0x64 { p += 1 }
+    let mut rex = 0u8
+    if code[p] & 0xf0 == 0x40 {
+        rex = code[p]
+        p += 1
+    }
+    let op = code[p]
+    let mut second = 0u8
+    let mut third = 0u8
+    let mut other = 0u32
+    if op == 0x0f {
+        second = code[p + 1]
+        p += 1
+        if second == 0x38 || second == 0x3a {
+            third = code[p + 1]
+            p += 1
+        }
+    } else if op == 0xc5 {
+        rex = (~code[p + 1] >> 7) << 2
+        second = code[p + 2]
+        p += 2
+    } else if op == 0xc4 {
+        rex = (~code[p + 1] >> 5) & 7
+        second = if code[p + 1] & 0x1f == 2 { 0x38 } else { 0x3a }
+        third = code[p + 3]
+        // MULX and RORX write a second register, named by the prefix.
+        other = 1u32 << int.widen((~code[p + 2] >> 3) & 15)
+        p += 3
+    }
+    if p + 1 >= i.at + i.len {
+        let low: u32 = int.widen((code[p] & 7) | ((rex & 1) << 3))
+        return (if op >= 0xb8 && op <= 0xbf || op == 0x0f && second >= 0xc8 {
+            1u32 << low
+        } else if op == 0x0f && second == 0xa2 {
+            0xf
+        } else { 0 }, low, None)
+    }
+    let mode = code[p + 1]
+    let reg: u32 = int.widen(((mode >> 3) & 7) | (((rex >> 2) & 1) << 3))
+    let base: u32 = int.widen((mode & 7) | ((rex & 1) << 3))
+    let whole = mode >> 6 == 3
+    let mut word: Option[i64] = None
+    if !whole && (base == 4 && code[p + 2] == 0x24 || base == 5 && mode >> 6 != 0) {
+        let at = p + 2 + (if base == 4 { 1u64 } else { 0 })
+        let by: i64 = if mode >> 6 == 0 { 0 } else if mode >> 6 == 1 {
+            let b: i64 = int.widen(code[at])
+            if b > 127 { b - 256 } else { b }
+        } else {
+            int.widen(list.word_le::[i32](code, at))
+        }
+        if let Some(from) = (if base == 4 { s.depth } else { s.frame }) { word = Some(from + by) }
+    }
+    // Without a REX prefix, a byte operand 4 to 7 is the second byte of registers 0 to 3.
+    let octet = if rex == 0 && base > 3 && base < 8 { base - 4 } else { base }
+    let group = (mode >> 3) & 7
+    let writes = if op == 0x0f || op == 0xc4 || op == 0xc5 {
+        if second >= 0x90 && second <= 0x9f {
+            if whole { 1u32 << octet } else { 0 }
+        } else if second >= 0x40 && second <= 0x50 || second == 0xaf || second >= 0xb6 && second <= 0xbf
+            || second == 0x2c || second == 0x2d || second == 0xd7 {
+            1u32 << reg
+        } else if second == 0x38 && third >= 0xf0 || second == 0x3a && third == 0xf0 {
+            (1u32 << reg) | (if op == 0xc4 && third == 0xf6 { other } else { 0 })
+        } else if second == 0x7e && first != 0xf3 && whole {
+            1u32 << base
+        } else { 0 }
+    } else if op >= 0xb8 && op <= 0xbf {
+        1u32 << int.widen((op & 7) | ((rex & 1) << 3))
+    } else if op == 0x88 || op == 0x89 || op == 0x01 || op == 0x29 || op == 0x31 || op == 0x21 || op == 0x09 {
+        if !whole { 0 } else if op == 0x88 { 1u32 << octet } else { 1u32 << base }
+    } else if op == 0x39 || op == 0x3b || op == 0x85 || op == 0x84 || op == 0x3d || first == 0xf3
+        || (op == 0x81 || op == 0x83) && group == 7 {
+        0
+    } else if op == 0x81 || op == 0x83 || op == 0xc1 || op == 0xd1 || op == 0xd3 || op == 0xc7
+        || op == 0xf7 && group < 4 || op == 0xff && group < 2 {
+        if whole { 1u32 << base } else { 0 }
+    } else if op == 0xf7 || op == 0xff || op == 0x05 {
+        0
+    } else {
+        1u32 << reg
+    };
+    (writes, if op == 0x89 || op == 0x8b { reg } else { 16 }, word)
+}
+
+// Whether a store through a frame word may cover the 8 bytes at `slot`.
+fn kept_stores(code: Bytes, i: direct_check.Insn, word: Option[i64], slot: i64) -> bool {
+    let Some(at) = word else { return false }
+    let mut p = i.at
+    let first = code[p]
+    if first == 0x66 || first == 0xf2 || first == 0xf3 || first == 0x64 { p += 1 }
+    if code[p] & 0xf0 == 0x40 { p += 1 }
+    let op = code[p]
+    let vector = op == 0x0f || op == 0xc4 || op == 0xc5
+    let stores = if vector {
+        let by = code[p + (if op == 0x0f { 1u64 } else if op == 0xc5 { 2 } else { 3 })]
+        by == 0x11 || by == 0x13 || by == 0x17 || by == 0x29 || by == 0x7f || by == 0xd6 || by == 0xe7
+            || by == 0x39 || by == 0x7e && first != 0xf3
+    } else {
+        op == 0x89 || op == 0x88 || op == 0xc7 || op == 0x01 || op == 0x29 || op == 0x31 || op == 0x21
+            || op == 0x09 || (op == 0x81 || op == 0x83) && (code[p + 1] >> 3) & 7 != 7
+    }
+    let width: i64 = if vector { 32 } else { 8 }
+    stores && at < slot + 8 && slot < at + width
+}
+
+// The first exit of `code` that may return a changed rbx, r12, r13 or r15, on any path from
+// `roots`. A call keeps them: `calls` lists the operands that other routines answer, each held to
+// this rule, and a call inside `code` starts a root of its own. A path stops where it reaches
+// `ends` or stops the process.
+fn kept_fault(code: Bytes, roots: List[u64], ends: List[u64], calls: List[u64]) -> Option[String] {
+    let mut low = list.len(code)
+    for root in roots { if root < low { low = root } }
+    let insns = match kept_decode(code, low) {
+        Ok(take found) => found,
+        Error(e) => return Some(e),
+    }
+    let mut index: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(insns) { map.insert(mut index, insns[i].at, i) }
+    let mut seen: Map[u64, KeptPath] = map.new()
+    let mut entered = clone(roots)
+    let mut work: List[(u64, KeptPath)] = []
+    for root in roots { list.push(mut work, (root, KeptPath(depth: Some(0), frame: None, own: KEPT, slots: []))) }
+    while let Some((at, take arrived)) = list.pop(mut work) {
+        if list.contains(ends, at) { continue }
+        let Some(k) = map.get(index, at) else { return Some("runs into \(at)") }
+        let mut s = arrived
+        if let Some(old) = map.get(seen, at) {
+            let mut both: List[(u32, i64)] = []
+            for slot in old.slots { if list.contains(s.slots, slot) { list.push(mut both, slot) } }
+            let joined = KeptPath(
+                depth: if old.depth == s.depth { s.depth } else { None },
+                frame: if old.frame == s.frame { s.frame } else { None },
+                own: old.own & s.own,
+                slots: both,
+            )
+            if joined == old { continue }
+            s = joined
+        }
+        map.insert(mut seen, at, clone(s))
+        let i = view insns[k]
+        let end = at + i.len
+        let (first, last) = (code[at], code[end - 1])
+        let branch = first == 0xe8 || first == 0xe9 || first == 0xeb || first == 0xe3 || first >= 0x70 && first <= 0x7f
+            || first == 0x0f && code[at + 1] >= 0x80 && code[at + 1] <= 0x8f
+        if first == 0xc3 || first == 0xe9 && list.contains(calls, at + 1) {
+            if s.own != KEPT { return Some("changes registers \(KEPT & ~s.own) at \(at)") }
+            if option.is_some(s.depth) && s.depth != Some(0) { return Some("returns off its frame at \(at)") }
+            continue
+        }
+        if branch {
+            if list.contains(calls, end - 4) { list.push(mut work, (end, take s)); continue }
+            let to = int.narrow::[u64, i64](end) + option.unwrap(i.rel)
+            if to < 0 || to >= int.narrow(list.len(code)) { return Some("leaves at \(at)") }
+            let target: u64 = int.narrow(to)
+            if first == 0xe8 {
+                if !list.contains(entered, target) {
+                    list.push(mut entered, target)
+                    list.push(mut work, (target, KeptPath(depth: Some(0), frame: None, own: KEPT, slots: [])))
+                }
+                list.push(mut work, (end, take s))
+                continue
+            }
+            if first != 0xe9 && first != 0xeb { list.push(mut work, (end, clone(s))) }
+            list.push(mut work, (target, take s))
+            continue
+        }
+        if first == 0x0f && code[at + 1] == 0x0b { continue }
+        // Only `exit_group` does not come back from the kernel.
+        if first == 0x0f && code[at + 1] == 0x05 && at >= 5 && list.slice(code, at - 5, at) == b"\xb8\xe7\x00\x00\x00" {
+            continue
+        }
+        if first == 0xff && i.len == 2 && (last >> 3) & 7 == 4 { return Some("jumps through a register at \(at)") }
+        let high = if first == 0x41 { 8u32 } else { 0 }
+        if i.len == (if high == 0 { 1u64 } else { 2 }) && last >= 0x50 && last <= 0x5f {
+            let r: u32 = int.widen(last & 7) + high
+            let bit = 1u32 << r
+            if last < 0x58 {
+                s.depth = if let Some(d) = s.depth { Some(d - 8) } else { None }
+                if let Some(d) = s.depth && s.own & bit != 0 { list.push(mut s.slots, (r, d)) }
+            } else {
+                s.own = if let Some(d) = s.depth && list.contains(s.slots, (r, d)) { s.own | bit } else { s.own & ~bit }
+                s.depth = if let Some(d) = s.depth { Some(d + 8) } else { None }
+                if r == 5 { s.frame = None }
+            }
+            s.own = s.own & KEPT
+        } else if first == 0xc9 {
+            s.depth = if let Some(f) = s.frame { Some(f + 8) } else { None }
+            s.frame = None
+        } else {
+            let (writes, reg, word) = kept_effects(code, i, s)
+            let wide = first & 0xf8 == 0x48
+            let op = code[at + 1]
+            if wide && op == 0x89 && s.own & (1u32 << reg) != 0 && option.is_some(word) {
+                list.push(mut s.slots, (reg, option.unwrap(word)))
+            } else {
+                let mut left: List[(u32, i64)] = []
+                for slot in s.slots { if !kept_stores(code, i, word, slot.1) { list.push(mut left, slot) } }
+                s.slots = left
+            }
+            let mode = if i.len > 2 { code[at + 2] } else { 0 }
+            if wide && op == 0x8b && option.is_some(word) && list.contains(s.slots, (reg, option.unwrap(word))) {
+                s.own = s.own | (1u32 << reg)
+            } else {
+                s.own = s.own & ~writes
+            }
+            if writes & 0x10 != 0 {
+                s.depth = if first == 0x48 && op == 0x89 && mode == 0xec || first == 0x48 && op == 0x8b && mode == 0xe5 {
+                    s.frame
+                } else if first == 0x48 && op == 0x8d {
+                    word
+                } else if let Some(d) = s.depth && first == 0x48 && (op == 0x81 || op == 0x83) && (mode == 0xc4 || mode == 0xec) {
+                    let by: i64 = if op == 0x81 { int.widen(list.word_le::[i32](code, at + 3)) } else {
+                        let b: i64 = int.widen(code[at + 3])
+                        if b > 127 { b - 256 } else { b }
+                    }
+                    Some(if mode == 0xc4 { d + by } else { d - by })
+                } else { None }
+            }
+            if writes & 0x20 != 0 {
+                s.frame = if first == 0x48 && (op == 0x89 && mode == 0xe5 || op == 0x8b && mode == 0xec) { s.depth } else { None }
+            }
+        }
+        // Words below the stack pointer are no longer the routine's.
+        if let Some(d) = s.depth {
+            let mut held: List[(u32, i64)] = []
+            for slot in s.slots { if slot.1 >= d { list.push(mut held, slot) } }
+            s.slots = held
+        }
+        list.push(mut work, (end, take s))
+    }
+    None
+}
+
+// Compiled code leaves values in rbx, r12, r13 and r15 across every call of a runtime routine, on
+// failure too: a failure comes back as a status through an ordinary return. This reads all the
+// x86-64 code a program can link beside its own.
+@test
+fn x86_code_refuses_a_runtime_from_before_it_kept_registers() -> Result[(), String] {
+    let call = member.Reference(
+        kind: member.CallRel32, section: 0, insn: 0, field: 1, width: 4,
+        addend: -4, pc: member.FieldStart, target: member.Runtime(direct.FIRST_RUNTIME),
+    )
+    let mut linked: List[member.Member] = [inc_dummy_x86(member.Function(0), b"\xe8\x00\x00\x00\x00\xc3", [call])]
+    native.routines_for(mut linked, false, false)?
+    let plan = layout.Plan(cell: 64, fill: 0xCC)
+    assert(result.is_ok(layout.link(plan, clone(linked))))
+    // Schema 2 is the last whose routines may change rbx, r12, r13 and r15.
+    linked[1].header.schema = 2
+    assert(match layout.link(plan, take linked) {
+        Error(layout.Member(index: 1, fault: member.Schema)) => true,
+        _ => false,
+    })
+    Ok(())
+}
+
+@test
+fn x86_routines_keep_rbx_r12_r13_and_r15() -> Result[(), String] {
+    let mut faults: List[String] = []
+    let mut read = 0u64
+    for (tasks, closed) in [(false, false), (true, false), (false, true)] {
+        let mut ids: List[u32] = []
+        let mut groups: List[(u32, u64)] = [(direct.FIRST_RUNTIME, list.len(direct.runtime_names()) + list.len(ir.decimal_ops()))]
+        if tasks { list.push(mut groups, (direct.TASK_FIRST, list.len(direct.task_names()))) }
+        if !closed {
+            let hosted = direct.host_names()
+            for i in 0u64 .. list.len(hosted) {
+                // A foreign archive supplies `live_metadata`.
+                if hosted[i] != "live_metadata" && option.is_some(native.linux_code(hosted[i])) {
+                    list.push(mut groups, (direct.HOST_FIRST + int.narrow::[u64, u32](i), 1))
+                }
+            }
+            for group in [
+                (direct.COUNT_FIRST, 4u64), (direct.EXT4_FIRST, 1u64), (direct.ENV_FIRST, list.len(direct.env_names())),
+                (direct.EXEC_FIRST, list.len(direct.exec_names())), (direct.SECRET_FIRST, list.len(direct.secret_names())),
+            ] { list.push(mut groups, group) }
+        }
+        for (first, count) in groups {
+            for i in 0u64 .. count { list.push(mut ids, first + int.narrow::[u64, u32](i)) }
+        }
+        let mut code: Bytes = []
+        let mut refs: List[member.Reference] = []
+        for id in ids {
+            let at = list.len(code)
+            for b in b"\xe8\x00\x00\x00\x00" { list.push(mut code, b) }
+            list.push(mut refs, member.Reference(
+                kind: member.CallRel32, section: 0, insn: at, field: at + 1, width: 4,
+                addend: -4, pc: member.FieldStart, target: member.Runtime(id),
+            ))
+        }
+        list.push(mut code, 0xc3)
+        let mut linked: List[member.Member] = [inc_dummy_x86(member.Function(0), code, take refs)]
+        if !closed { native.count_routines(mut linked, member.X86_64Linux, true, false)? }
+        if tasks { native.task_routines(mut linked, member.X86_64Linux)? }
+        if !closed { native.host_routines(mut linked, false)? }
+        native.routines_for(mut linked, tasks, closed)?
+        for m in linked {
+            let member.Runtime(id) = m.header.origin else { continue }
+            read += 1
+            let mut code = clone(m.bytes)
+            list.truncate(mut code, m.sections[0].len)
+            let mut calls: List[u64] = []
+            for r in m.refs { list.push(mut calls, r.field) }
+            if let Some(e) = kept_fault(code, [0], [], calls) {
+                list.push(mut faults, "routine \(id), tasks \(tasks) closed \(closed): \(e)")
+            }
+        }
+    }
+    assert(read > 500)
+    // A program may supply its own worker hooks. Their code is one of these, and `parallel_dispatch`
+    // calls the program back.
+    for hook in ["work_hook", "parallel_init", "parallel_dispatch", "parallel_cpus", "parallel_borrow_ptr"] {
+        let code = option.unwrap(native.linux_code(hook))
+        let mut calls: List[u64] = []
+        if hook == "parallel_dispatch" {
+            for i in direct_check.decode(code) ?=> |_| "does not decode" {
+                if i.opcode == 0xe8 { list.push(mut calls, i.at + 1) }
+            }
+        }
+        if let Some(e) = kept_fault(code, [0], [], calls) { list.push(mut faults, "\(hook): \(e)") }
+    }
+    // A closed component answers these with its own code. A failure there abandons the session and
+    // restores what the session's caller had.
+    for data in [false, true] {
+        let mut a = native.ComponentText(code: [], labels: map.new(), patches: [], imports: [])
+        native.component_entry(mut a, data, 32, 8224, 0, 0)
+        native.component_static_base(mut a)
+        native.component_heap(mut a)
+        let mut code = clone(a.code)
+        let mut ends: List[u64] = [list.len(code)]
+        let mut calls: List[u64] = []
+        for (field, name) in a.patches {
+            let to = if let Some(at) = map.get(a.labels, name) { at } else { list.len(code) }
+            list.set_word_le(mut code, field, int.narrow::[i64, i32](int.narrow::[u64, i64](to) - int.narrow::[u64, i64](field + 4)))
+        }
+        for (field, _) in a.imports { list.push(mut calls, field) }
+        for name in ["failed", "exhausted"] { list.push(mut ends, option.unwrap(map.get(a.labels, name))) }
+        let mut roots: List[u64] = []
+        for name in ["tick", "static_base", "list_new", "allocate", "free_list", "reserve", "admit", "emit", "mirror"] {
+            if let Some(at) = map.get(a.labels, name) { list.push(mut roots, at) } else { assert(!data) }
+        }
+        if let Some(e) = kept_fault(code, roots, ends, calls) {
+            list.push(mut faults, "component, data \(data): \(e)")
         }
     }
     if !list.is_empty(faults) {

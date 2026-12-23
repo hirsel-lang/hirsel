@@ -421,6 +421,14 @@
 .endm
 
 # Host refusal after admission bypasses both cleanup and isolate.
+.macro restore kept:vararg
+    .irp reg, \kept
+    .ifnb \reg
+    pop \reg
+    .endif
+    .endr
+.endm
+
 .macro host_memory
 99:
     sub rsp, 24
@@ -450,11 +458,14 @@
     ud2
 .endm
 
-.macro finish denied
+# `kept` names the registers the routine saved at its entry, last first.
+.macro finish denied, kept:vararg
     xor edx, edx
+    restore \kept
     ret
 \denied:
     mov edx, 7
+    restore \kept
     ret
     host_memory
 .endm
@@ -481,29 +492,45 @@
     xor edx, edx
     ret
 .Lnew_header:
+    push r15
     mov esi, 24
     xor r15d, r15d
-    allocate r15, .Lnew_denied
-    finish .Lnew_denied
+    allocate r15, .Lnew_denied, 8
+    finish .Lnew_denied, r15
 
 .section .text.map_alloc,"ax"
+    push r15
     mov r15, rsi
     mov rsi, rdi
-    allocate r15, .Lmap_denied
-    finish .Lmap_denied
+    allocate r15, .Lmap_denied, 8
+    finish .Lmap_denied, r15
 
 .section .text.list_reserve,"ax"
+    # With room for them, the items go in place and no register is saved.
+    mov r10, [rdi + 8]
+    mov r11, [rdi + 16]
+    mov r9, r10
+    add r9, rdx
+    jc .Lgrow
+    cmp r9, r11
+    ja .Lgrow
+    mov [rdi + 8], r9
+    mov rax, r10
+    mul rsi
+    add rax, [rdi]
+    xor edx, edx
+    ret
+.Lgrow:
+    push r15
+    push r13
+    push r12
+    push rbx
     mov r15, rdi
     mov rbx, rdx
     mov r12, rsi
-    mov r10, [r15 + 8]
-    mov rdx, [r15 + 16]
-    mov r9, r10
-    add r9, rbx
-    jc .Loverflow
-    cmp r9, rdx
-    jbe .Lroom
-    mov r13, rdx
+    cmp r9, r10
+    jb .Loverflow
+    mov r13, r11
     add r13, r13
     jnc .Ldoubled
     mov r13, -1
@@ -528,7 +555,7 @@
     and rax, -8
     push rbx
     mov rbx, rax
-    allocate rbx, .Lrestore_denied, 8, zero=0
+    allocate rbx, .Lrestore_denied, 40, zero=0
     pop rbx
     mov r9, rax
     mov rdi, rax
@@ -571,7 +598,10 @@
     release
     mov [r15], r9
     mov [r15 + 16], r13
-    jmp .Lextend
+    mov rax, [r15]
+    add rax, r12
+    add [r15 + 8], rbx
+    jmp .Lgrown
 .Loverflow:
     mov rax, -1
     jmp .Lrefuse
@@ -586,17 +616,8 @@
     mov [rdi + 2224], rax
     mov [rdi + 2232], r11
     jmp .Ldenied
-.Lroom:
-    mov rax, r10
-    mul r12
-    mov r12, rax
-.Lextend:
-    mov rax, [r15]
-    add rax, r12
-    mov rcx, [r15 + 8]
-    add rcx, rbx
-    mov [r15 + 8], rcx
-    finish .Ldenied
+.Lgrown:
+    finish .Ldenied, rbx, r12, r13, r15
 
 .section .text.free,"ax"
     release
@@ -688,7 +709,10 @@
 .section .text.sha256,"ax"
     push rbp
     mov rbp, rsp
-    sub rsp, 96
+    sub rsp, 120
+    mov [rbp - 88], rbx
+    mov [rbp - 96], r12
+    mov [rbp - 104], r13
     mov r12, [rdi + 8]
     mov r13, [rdi]
     mov rsi, r12
@@ -698,7 +722,7 @@
     mov [rbp - 16], rsi
     add rsi, 32
     jc .Lsha_denied
-    allocate rsi, .Lsha_denied, 104
+    allocate rsi, .Lsha_denied, 128
     mov [rbp - 8], rax
     xor ecx, ecx
 .Lpad_copy:
@@ -730,7 +754,7 @@
     shr rdx, 6
     call .+5
     mov esi, 32
-    allocate rsi, .Lsha_cleanup, 104, zero=0
+    allocate rsi, .Lsha_cleanup, 128, zero=0
     mov rbx, rax
     lea rsi, [rbp - 80]
     xor ecx, ecx
@@ -746,13 +770,16 @@
     release
     mov rax, rbx
     xor edx, edx
-    leave
-    ret
+    jmp .Lsha_done
 .Lsha_cleanup:
     mov rdi, [rbp - 8]
     release
 .Lsha_denied:
     mov edx, 7
+.Lsha_done:
+    mov rbx, [rbp - 88]
+    mov r12, [rbp - 96]
+    mov r13, [rbp - 104]
     leave
     ret
     host_memory

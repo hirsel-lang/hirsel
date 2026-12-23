@@ -1,7 +1,25 @@
 # Each section is one native member. Internal branches use rel32. No external relocations.
 .intel_syntax noprefix
-.macro finish
+
+# Every routine returns with rbx, r12, r13 and r15 as it found them. `keep` saves the ones it
+# changes, before any frame, and each way out restores them.
+.macro keep regs:vararg
+    .irp reg, \regs
+    push \reg
+    .endr
+.endm
+.macro restore regs:vararg
+    .irp reg, \regs
+    .ifnb \reg
+    pop \reg
+    .endif
+    .endr
+.endm
+
+# `kept` names the registers `keep` saved, last first.
+.macro finish kept:vararg
     xor edx, edx
+    restore \kept
     ret
 .endm
 
@@ -97,10 +115,10 @@
 # dir_open(dir, path, mode). Mode 8 opens a directory. Mode 9 reads like mode 0, but refuses a
 # link anywhere in the path and never waits for a FIFO's writer.
 .section .text.dir_open,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4128
-    mov [rbp-32], rbx
     mov r8, rdx
     mov r9, 0x100000000
     and r9, rdi
@@ -252,9 +270,8 @@
 .Ldenied:
     mov rax, -13
 .Ldone:
-    mov rbx, [rbp-32]
     leave
-    finish
+    finish rbx
 
 .section .text.file_stat,"ax"
     mov edi, edi
@@ -264,6 +281,7 @@
 
 # dir_stat(dir, path, stat) never follows a final link.
 .section .text.dir_stat,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4128
@@ -304,7 +322,7 @@
     mov rax, -13
 .Lstat_done:
     leave
-    finish
+    finish rbx
 
 .section .text.file_close,"ax"
     mov edi, edi
@@ -381,6 +399,7 @@
 
 # A temporary borrowed List[Bytes] over the original envp, following argv's null.
 .section .text.env_raw,"ax"
+    keep rbx, r15
     mov rax, [rdi]
     add rax, rax
     add rax, rax
@@ -441,9 +460,10 @@
     sub r15, 1
     jmp .Lline
 .Lraw_done:
-    finish
+    finish r15, rbx
 .Loom:
     mov edx, 7
+    restore r15, rbx
     ret
 
 .section .text.env_release_raw,"ax"
@@ -515,6 +535,7 @@
     syscall
 
 .section .text.process_stopped,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 16
@@ -543,9 +564,10 @@
     mov eax, 14
     syscall
     leave
-    finish
+    finish rbx
 
 .section .text.exec_init,"ax"
+    keep rbx, r15
     push rbp
     mov rbp, rsp
     sub rsp, 192
@@ -633,13 +655,14 @@
     mov QWORD PTR [rbp-160], 1
     action 13, .Linit_error
     leave
-    finish
+    finish r15, rbx
 .Linit_error:
     mov edi, 103
     mov eax, 231
     syscall
 
 .section .text.exec_image,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 144
@@ -674,7 +697,7 @@
     add rbx, 8
     mov [rbx], rsi
     leave
-    finish
+    finish rbx
 .Lnot_elf:
     mov rdi, rax
     mov eax, 11
@@ -682,7 +705,7 @@
 .Limage_error:
     xor eax, eax
     leave
-    finish
+    finish rbx
 
 .section .text.exec_unmap,"ax"
     mov rsi, rdi
@@ -815,6 +838,7 @@
 .endm
 
 .section .text.exec_spawn,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 256
@@ -975,7 +999,7 @@
     mov [rsi], rax
 .Lspawn_done:
     leave
-    finish
+    finish rbx
 .Lchild_setup:
     mov edi, 1
     mov esi, 9
@@ -1174,10 +1198,10 @@
     jnz .Lmono_next_phdr
     mov edx, 1
     mov r10, r8
-    mov rbx, [rsi+16]
-    sub r10, rbx
-    mov rbx, [rsi+8]
-    add r10, rbx
+    mov rax, [rsi+16]
+    sub r10, rax
+    mov rax, [rsi+8]
+    add r10, rax
 .Lmono_next_phdr:
     add rsi, rdi
     sub ecx, 1
@@ -1215,7 +1239,7 @@
     mov ecx, [r8+4]
     movabs rdx, 0x635f6f7364765f5f
     movabs r8, 0x7465675f6b636f6c
-    movabs r9, 0x000000656d6974
+    mov r9d, 0x656d6974
 .Lmono_sym:
     test ecx, ecx
     jz .Lmono_keep
@@ -1228,12 +1252,11 @@
     jne .Lmono_next_sym
     cmp [rax+8], r8
     jne .Lmono_next_sym
-    mov ebx, [rax+16]
-    movzx eax, BYTE PTR [rax+20]
-    shl rax, 32
-    or rax, rbx
-    cmp rax, r9
+    cmp [rax+16], r9d
     jne .Lmono_next_sym
+    movzx eax, BYTE PTR [rax+20]
+    test eax, eax
+    jnz .Lmono_next_sym
     mov rax, [rdi+8]
     test rax, rax
     jz .Lmono_next_sym
@@ -1314,6 +1337,7 @@
 
 # stdin_wait(&Until) returns readiness, zero on expiry or negative errno.
 .section .text.stdin_wait,"ax"
+    keep r15
     push rbp
     mov rbp, rsp
     sub rsp, 32
@@ -1325,10 +1349,11 @@
     xor eax, eax
 .Lstdin_done:
     leave
-    finish
+    finish r15
 
 # WNOWAIT keeps the session leader's identity reserved until Proc is released.
 .section .text.exec_wait,"ax"
+    keep rbx, r15
     push rbp
     mov rbp, rsp
     sub rsp, 128
@@ -1360,13 +1385,13 @@
     mov eax, [rbp-104]
     mov [rbx], rax
     leave
-    finish
+    finish r15, rbx
 .Lwait_timeout:
     mov QWORD PTR [rbx], 1
     add rbx, 8
     mov QWORD PTR [rbx], 1
     leave
-    finish
+    finish r15, rbx
 .Lwait_error:
     mov QWORD PTR [rbx], 1
     add rbx, 8
@@ -1375,9 +1400,10 @@
     neg rax
     mov [rbx], rax
     leave
-    finish
+    finish r15, rbx
 
 .section .text.exec_drop,"ax"
+    keep rbx
     mov rbx, rdi
     mov edi, edi
     neg rdi
@@ -1398,7 +1424,7 @@
     shr rdi, cl
     mov eax, 3
     syscall
-    finish
+    finish rbx
 
 .macro pipe_start
     push rbp
@@ -1430,13 +1456,13 @@
     jne .Lother\@
 .Lreset\@:
     mov QWORD PTR [rbx], 4
-    finish
+    finish r15, rbx
 .Lother\@:
     mov QWORD PTR [rbx], 7
     add rbx, 8
     neg rax
     mov [rbx], rax
-    finish
+    finish r15, rbx
 .endm
 
 .macro pipe_timeout
@@ -1444,10 +1470,11 @@
     add rbx, 8
     mov QWORD PTR [rbx], 5
     leave
-    finish
+    finish r15, rbx
 .endm
 
 .section .text.pipe_send,"ax"
+    keep rbx, r15
     pipe_start
     pipe_args
     mov [rbp-64], rsi
@@ -1477,13 +1504,14 @@
     add rbx, 8
     mov [rbx], rax
     leave
-    finish
+    finish r15, rbx
 .Lsend_timeout:
     pipe_timeout
 .Lsend_error:
     pipe_error
 
 .section .text.pipe_recv,"ax"
+    keep rbx, r15
     pipe_start
     pipe_args
     test r8, r8
@@ -1517,13 +1545,13 @@
     add rbx, 8
     mov [rbx], rax
     leave
-    finish
+    finish r15, rbx
 .Lno_space:
     mov QWORD PTR [rbx], 1
     add rbx, 8
     mov QWORD PTR [rbx], 12
     leave
-    finish
+    finish r15, rbx
 .Lrecv_timeout:
     pipe_timeout
 .Lrecv_error:
@@ -1640,6 +1668,7 @@
 # non-directory source, a destination below the source and a link at the destination are
 # denied, any other destination exists, and an absent source is not found.
 .section .text.dir_rename,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4352
@@ -1735,12 +1764,13 @@
     parent_close 200
     parent_close 216
     leave
-    finish
+    finish rbx
 
 
 # name_check(bytes, out): host.component's rules in its order. out[0] is the NameError
 # tag plus one (Empty, Dot, Separator, Nul, TooLong) or zero, out[1] the offending index.
 .section .text.name_check,"ax"
+    keep rbx
     mov rbx, [rdi]
     add rdi, 8
     mov rcx, [rdi]
@@ -1785,12 +1815,13 @@
     sub rsi, 8
 .Lname_done:
     mov [rsi], r8
-    finish
+    finish rbx
 
 # dir_mkdir(dir, path) makes a directory in a writable Dir, with mode 0777 less the umask.
 # The parent prefix opens beneath the Dir, and the leaf is created there without following
 # anything.
 .section .text.dir_mkdir,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4128
@@ -1846,12 +1877,13 @@
     mov rax, -13
 .Lmkdir_done:
     leave
-    finish
+    finish rbx
 
 # dir_remove_tree(dir, path) removes a tree in a writable Dir depth first by descriptor and
 # never follows a link. Open levels live in a growing mapping of 264-byte records, each the
 # directory descriptor and its name. A level is read again from its start after each removal.
 .section .text.dir_remove_tree,"ax"
+    keep rbx, r12, r13, r15
     push rbp
     mov rbp, rsp
     sub rsp, 8320
@@ -2107,7 +2139,7 @@
     mov rax, -13
 .Ltree_return:
     leave
-    finish
+    finish r15, r13, r12, rbx
 
 # The lowest hex digits of a word, at least one, written at rdx.
 .macro hex_word reg
@@ -2139,6 +2171,7 @@
 # starts at the monotonic clock and moves past every taken name, at most 128 times. The new
 # Dir or HostFile opens beneath without links.
 .section .text.dir_mktemp,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4208
@@ -2294,12 +2327,13 @@
     mov rax, -13
 .Ltemp_done:
     leave
-    finish
+    finish rbx
 
 # dir_entries(dir, some, path) opens a listing of the Dir or a directory beneath it: a cursor
 # block of 8192 bytes holding the descriptor, end of stream, position, end, a pending error
 # and the read records from offset 64. A non-directory is denied.
 .section .text.dir_entries,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4128
@@ -2352,12 +2386,13 @@
     mov rax, -13
 .Lentries_done:
     leave
-    finish
+    finish rbx
 
 # entries_next(listing, buf) appends whole records (kind, u16 name length, name) while the
 # spare capacity holds the next one, skipping "." and "..". A record that does not fit stays
 # next. An error after a record waits for the next call.
 .section .text.entries_next,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 192
@@ -2539,10 +2574,11 @@
     mov rax, [rbp-168]
 .Lnext_done:
     leave
-    finish
+    finish rbx
 
 # entries_close(listing) closes the listing's descriptor and unmaps its cursor block.
 .section .text.entries_close,"ax"
+    keep rbx
     mov rbx, rdi
     mov edi, [rbx]
     mov eax, 3
@@ -2551,11 +2587,12 @@
     mov esi, 8192
     mov eax, 11
     syscall
-    finish
+    finish rbx
 
 # dir_rename_file(dir, from, to) renames a regular file within a writable Dir, replacing a
 # regular file at the destination. Both parents open beneath the Dir; neither leaf is followed.
 .section .text.dir_rename_file,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4352
@@ -2633,11 +2670,12 @@
     parent_close 200
     parent_close 216
     leave
-    finish
+    finish rbx
 
 # dir_remove(dir, path) unlinks a name in a writable Dir, or removes it as an empty directory
 # when unlinkat refuses a directory. A name that is no directory keeps the first error.
 .section .text.dir_remove,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4352
@@ -2678,7 +2716,7 @@
 .Lunlink_done:
     parent_close 200
     leave
-    finish
+    finish rbx
 
 # file_read_at(file, at, buf) appends one pread at offset at into buf's spare capacity and
 # leaves the cursor.
@@ -2834,6 +2872,7 @@
 # Connects to a single relative socket leaf inside the granted UnixClient directory, authenticates
 # SO_PEERCRED.uid == geteuid(), duplicates the fd for WriteHalf, and returns Result[(ReadHalf, WriteHalf), NetError].
 .section .text.unix_connect,"ax"
+    keep rbx, r15
     push rbp
     mov rbp, rsp
     sub rsp, 192
@@ -2986,7 +3025,7 @@
     mov [rbx+8], rcx
     mov [rbx+16], rax
     leave
-    finish
+    finish r15, rbx
 .Luc_denied:
     mov rax, -13
     jmp .Luc_errno
@@ -3021,26 +3060,27 @@
     neg r8
     mov [rbx+16], r8
     leave
-    finish
+    finish r15, rbx
 .Luc_e_denied:
     mov QWORD PTR [rbx+8], 0
     leave
-    finish
+    finish r15, rbx
 .Luc_e_refused:
     mov QWORD PTR [rbx+8], 1
     leave
-    finish
+    finish r15, rbx
 .Luc_e_reset:
     mov QWORD PTR [rbx+8], 4
     leave
-    finish
+    finish r15, rbx
 .Luc_e_timeout:
     mov QWORD PTR [rbx+8], 5
     leave
-    finish
+    finish r15, rbx
 
 # unix_shutdown_write(input, output): consumes WriteHalf, performs shutdown(fd, SHUT_WR), closes fd.
 .section .text.unix_shutdown_write,"ax"
+    keep rbx
     mov rbx, rsi
     mov r9, [rdi]
     mov edi, r9d
@@ -3063,12 +3103,12 @@
     mov QWORD PTR [rbx+8], 7
     neg r8
     mov [rbx+16], r8
-    finish
+    finish rbx
 .Lusw_reset:
     mov QWORD PTR [rbx+8], 4
-    finish
+    finish rbx
 .Lusw_ok:
-    finish
+    finish rbx
 
 .section .text.exec_minimum_check,"ax"
     push rbp
@@ -3351,6 +3391,7 @@
 # host_random(buf): fill buf.data[0..buf.cap] via getrandom and set buf.len = buf.cap.
 # Caller enforces cap > 0 before calling. Returns status 5 on OS failure.
 .section .text.host_random,"ax"
+    keep r12
     mov r8, rdi
     mov r9, [r8]
     mov r10, [r8+16]
@@ -3372,10 +3413,11 @@
     jb .Lrand_loop
     mov [r8+8], r10
     xor eax, eax
-    finish
+    finish r12
 .Lrand_err:
     xor eax, eax
     mov edx, 5
+    restore r12
     ret
 
 # dir_windows_backed(dir_handle, out_buf, tag_hdr):
@@ -3383,6 +3425,7 @@
 # - When tag_hdr == 0: fstatfs(fd); returns -errno on failure, 0 on ext4/xfs/tmpfs fast path or
 #   missing procfs/mountinfo match, or the matching /proc/self/mountinfo line length (> 0) in out_buf.
 .section .text.dir_windows_backed,"ax"
+    keep rbx, r12, r13, r15
     push rbp
     mov rbp, rsp
     sub rsp, 4800
@@ -3429,7 +3472,7 @@
     test rax, rax
     jle .Lwsl_zero
     leave
-    finish
+    finish r15, r13, r12, rbx
 .Lwsl_stat:
     mov r12d, edi
     mov r13, rsi
@@ -3654,7 +3697,7 @@
     syscall
     mov rax, rbx
     leave
-    finish
+    finish r15, r13, r12, rbx
 .Lwsl_mi_close_zero:
     mov edi, r12d
     mov eax, 3
@@ -3663,7 +3706,7 @@
     xor eax, eax
 .Lwsl_ret:
     leave
-    finish
+    finish r15, r13, r12, rbx
 
 .macro idg_put8 val
     movabs rax, \val
@@ -3694,6 +3737,7 @@
 # beneath the running executable's verified installation root (launch.md:218-247).
 # Never consults cwd, argv, or env; refuses with stderr + exit 103 before main.
 .section .text.installed_dir_grant,"ax"
+    keep r12, r13, r15
     push rbp
     mov rbp, rsp
     sub rsp, 21504
@@ -3936,7 +3980,7 @@
     mov rdx, [rbp-24]
     or rax, rdx
     leave
-    finish
+    finish r15, r13, r12
 
 .Lidg_bad_path:
     mov QWORD PTR [rbp-32], 0
@@ -4152,6 +4196,7 @@
 # dir_create_private(dir, path) atomically creates an owner-only (0600) write-only
 # file beneath a writable Dir (O_CREAT|O_EXCL, 0600). O_EXCL never follows a final link.
 .section .text.dir_create_private,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4128
@@ -4174,19 +4219,20 @@
     or rax, rdx
 .Lcp_done:
     leave
-    finish
+    finish rbx
 .Lcp_denied:
     mov rax, -13
     leave
-    finish
+    finish rbx
 .Lcp_long:
     mov rax, -36
     leave
-    finish
+    finish rbx
 
 # dir_create_readonly(dir, path) atomically creates a read-only (0444, subject to
 # umask) write-only handle beneath a writable Dir. O_EXCL never follows a final link.
 .section .text.dir_create_readonly,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4128
@@ -4209,18 +4255,19 @@
     or rax, rdx
 .Lcr_done:
     leave
-    finish
+    finish rbx
 .Lcr_denied:
     mov rax, -13
     leave
-    finish
+    finish rbx
 .Lcr_long:
     mov rax, -36
     leave
-    finish
+    finish rbx
 
 # poll([{fd: 0, events: POLLIN}], 1, 0). HUP and errors also count as ready.
 .section .text.stdin_ready,"ax"
+    keep rbx
     mov rbx, 0x100000000
     push rbx
     mov rdi, rsp
@@ -4229,7 +4276,7 @@
     mov eax, 7
     syscall
     pop rbx
-    finish
+    finish rbx
 
 .section .text.stdin_terminal,"ax"
     sub rsp, 72
@@ -4899,6 +4946,7 @@
     finish
 
 .section .text.exec_policy,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 176
@@ -4946,7 +4994,7 @@
     syscall
     mov eax, 1
     leave
-    finish
+    finish rbx
 .Lpolicy_close:
     mov rdi, r8
     mov eax, 3
@@ -4954,7 +5002,7 @@
 .Lpolicy_failed:
     xor eax, eax
     leave
-    finish
+    finish rbx
 
 # exec_root(dir, list) writes the directory's path and a slash into a list
 # with room for 4097 bytes. It returns zero when the path is unavailable.
@@ -5026,6 +5074,7 @@
     mov r10, [rbp-40]
 .endm
 .section .text.exec_bind,"ax"
+    keep rbx, r15
     push rbp
     mov rbp, rsp
     sub rsp, 64
@@ -5110,7 +5159,7 @@
     js .Lbind_error
     mov rax, [rbp-16]
     leave
-    finish
+    finish r15, rbx
 .Lbind_error:
     mov edi, 103
     mov eax, 231
@@ -5120,6 +5169,7 @@
 # existing ancestor opens as named. Below it each component is made with mode 0700 and opened
 # relative to its parent, so none may be a symlink or "..". A failure returns its errno.
 .section .text.dir_create,"ax"
+    keep rbx
     push rbp
     mov rbp, rsp
     sub rsp, 4128
@@ -5268,4 +5318,4 @@
     mov rax, -36
 .Lcreate_done:
     leave
-    finish
+    finish rbx
