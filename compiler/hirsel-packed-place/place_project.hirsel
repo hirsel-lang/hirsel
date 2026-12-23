@@ -78,7 +78,11 @@ type Def {
 
 // x86 emits symbolic references. Keep the checked code and only the
 // information needed to resolve its symbols once member order is known.
-type Datum = Literal(u32, Bytes) | Descriptor(Hash, Bytes) | Fixed(Hash) | Message
+type Datum =
+    Literal(u32, Bytes, List[core_direct.Pointee])
+    | Descriptor(Hash, Bytes)
+    | Fixed(Hash)
+    | Message
 
 type Reached {
     name: String,
@@ -365,11 +369,15 @@ fn index_of(ids: Map[Hash, u32], name: String, id: Hash) -> Result[u32, String] 
     Error("\(name) was not reached")
 }
 
+// A pointer in the data section to a byte of the data section.
+const DATA_POINTER: u8 = 2
+
 type Constants {
     pins: Map[Hash, Pinned],
     native: Map[Hash, u32],
     data: Bytes,
     literals: Map[(u32, Bytes), u32],
+    tables: Map[Bytes, u32],
     descriptors: Map[u32, (u32, Bytes)],
     code: List[(u32, u32, u8)],
     fixed: Map[u32, u32],
@@ -401,12 +409,63 @@ fn constant_at(a: Admitted, inst: admission.publication.Instruction) -> Result[D
     let (
         align,
         payload,
+        pointees,
     ) = core_direct.materialize(a.raw, a.module.tables.shapes, a.placements, item)?
     if !descriptor {
-        return Ok(Literal(align, take payload))
+        return Ok(Literal(align, take payload, take pointees))
     }
     let (_, id) = instance(a.module, int.widen(refs[1].id))?
     Ok(Descriptor(id, take payload))
+}
+
+fn literal_offset(mut pool: Constants, align: u32, payload: Bytes) -> Result[u32, String] {
+    let key = (align, clone(payload))
+    if let Some(offset) = map.get(pool.literals, key) {
+        return Ok(offset)
+    }
+    let offset = aligned(mut pool.data, int.widen(align))?
+    map.insert(mut pool.literals, take key, offset)
+    list.append(mut pool.data, payload)
+    if list.is_empty(payload) {
+        list.push(mut pool.data, 0u8)
+    }
+    Ok(offset)
+}
+
+// A table's strings and frozen buffers are literals of their own, so equal bytes are stored once.
+fn table_offset(
+    mut pool: Constants,
+    align: u32,
+    payload: Bytes,
+    pointees: List[core_direct.Pointee],
+) -> Result[u32, String] {
+    let mut sites: List[(u32, u32)] = list.new()
+    for p in pointees {
+        let start = literal_offset(mut pool, 8, p.data)?
+        list.push(mut sites, (p.site, start + int.narrow(core_direct.STRING_HEAD)))
+    }
+    list.sort(
+        mut sites,
+        fn(a: (u32, u32), b: (u32, u32)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    let mut key = clone(payload)
+    for (site, target) in sites {
+        list.put_word_le(mut key, site)
+        list.put_word_le(mut key, target)
+    }
+    list.put_word_le(mut key, list.len(sites))
+    if let Some(offset) = map.get(pool.tables, key) {
+        return Ok(offset)
+    }
+    let offset = aligned(mut pool.data, int.widen(align))?
+    list.append(mut pool.data, payload)
+    for (site, target) in sites {
+        list.push(mut pool.code, (offset + site, target, DATA_POINTER))
+    }
+    map.insert(mut pool.tables, take key, offset)
+    Ok(offset)
 }
 
 fn data_offset(
@@ -417,18 +476,12 @@ fn data_offset(
     mut pool: Constants,
 ) -> Result[u32, String] {
     match item {
-        Literal(align, payload) => {
-            let key = (align, clone(payload))
-            if let Some(offset) = map.get(pool.literals, key) {
-                return Ok(offset)
+        Literal(align, payload, pointees) => {
+            if list.is_empty(pointees) {
+                literal_offset(mut pool, align, payload)
+            } else {
+                table_offset(mut pool, align, payload, pointees)
             }
-            let offset = aligned(mut pool.data, int.widen(align))?
-            map.insert(mut pool.literals, take key, offset)
-            list.append(mut pool.data, payload)
-            if list.is_empty(payload) {
-                list.push(mut pool.data, 0u8)
-            }
-            Ok(offset)
         },
         Descriptor(id, payload) => {
             let target = external_index(ids, pool.native, r.name, id)?
@@ -832,6 +885,7 @@ fn project_link(
         native: take native,
         data: list.filled(hirsel_mod.slot_bytes(), 0u8),
         literals: map.new(),
+        tables: map.new(),
         descriptors: map.new(),
         code: [],
         fixed: map.new(),
@@ -876,7 +930,11 @@ fn project_link(
     }
     let mut data_fixups: List[hirsel_mod.Fixup] = list.new()
     for (offset, target, kind) in pool.code {
-        let start = spans[int.widen(target)].start
+        let start = if kind == DATA_POINTER {
+            target
+        } else {
+            spans[int.widen(target)].start
+        }
         list.push(
             mut data_fixups,
             hirsel_mod.Fixup(site: offset, kind: kind, bias: 0, addend: int.widen(start)),

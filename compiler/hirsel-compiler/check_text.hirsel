@@ -101,17 +101,6 @@ pub fn lay_out_text(
     Ok(())
 }
 
-// Whether every word of a `t` is a number or a bool, so its bytes need no relocation.
-pub fn scalar_words(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
-    if types.is_integer(t) || types.is_float(t) || t == types.BOOL { return true }
-    if let Some((el, _)) = types.inline_parts(c.tys, t) { return scalar_words(m, c, el) }
-    if !types.is_product(c.tys, t) || !types.plain(m, c.tys, c.field_ty, t) { return false }
-    for field in types.payload(m, c.tys, c.field_ty, t, 0) {
-        if !scalar_words(m, c, field) { return false }
-    }
-    true
-}
-
 fn holds_inline(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     if types.inline_parts(c.tys, t) != None { return true }
     if !types.is_product(c.tys, t) { return false }
@@ -121,13 +110,24 @@ fn holds_inline(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     false
 }
 
-// One read-only copy of a constant holding inline arrays of numbers, so indexing reads it in place.
+// One read-only copy of a constant holding inline arrays, so indexing reads it in place. A copy
+// whose strings and frozen buffers need their headers' addresses is a static table: its words,
+// each such word a cursor, then the u32 place of each. Its capacity field marks it and counts them.
 pub fn static_words(m: source.syntax.Module, mut c: Ctx, k: u64, words: List[u64]) -> Result[(), Refusal] {
     let ty = c.const_ty[k]
-    if list.is_empty(words) || !holds_inline(m, c, ty) || !scalar_words(m, c, ty) { return Ok(()) }
-    let Some(stored) = types.stored_words(m, c.tys, c.field_ty, ty, words) else { return Ok(()) }
-    let mut data: Bytes = list.with_capacity(8 * list.len(stored))
+    if list.is_empty(words) || !holds_inline(m, c, ty) { return Ok(()) }
+    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+    let Some(stored) = types.stored_leaves(m, c.tys, c.field_ty, ty, words, mut leaves) else { return Ok(()) }
+    let mut data: Bytes = list.with_capacity(8 * list.len(stored) + 4 * list.len(leaves))
     for word in stored { ir.put_word_le(mut data, word) }
+    if !list.is_empty(leaves) {
+        for leaf in leaves { ir.put_word_le(mut data, ir.narrow::[u64, u32](leaf.word)) }
+        let at = m.constants[k].name
+        let cursor = append_buffer(m, mut c.statics, c.static_count, at, data, STATIC_TABLE | list.len(leaves))?
+        c.static_count += 1
+        ir.map_insert(mut c.const_static, ir.narrow(k), cursor)
+        return Ok(())
+    }
     // A table read out of a byte literal of the same layout shares that literal's storage.
     let cursor = match map.get(c.literals.frozen, data) {
         Some(at) => at,
@@ -135,6 +135,46 @@ pub fn static_words(m: source.syntax.Module, mut c: Ctx, k: u64, words: List[u64
     }
     ir.map_insert(mut c.const_static, ir.narrow(k), cursor)
     Ok(())
+}
+
+const STATIC_TABLE: u64 = 0x80000000
+
+/// The bytes of the string or frozen buffer at `cursor` in the literal pool.
+pub fn pooled(c: Checked, cursor: u64) -> View[Bytes] in c {
+    let at = cursor & 0xFFFFFFFF
+    let size: u64 = int.widen(ir.word_le::[u32](c.statics, at))
+    ir.slice_list(c.statics, at + 8, at + 8 + size)
+}
+
+/// Whether `c` has a static table.
+pub fn holds_table(c: Checked) -> bool {
+    let mut at = 0u64
+    while at < list.len(c.statics) {
+        if option.is_some(static_table(c.statics, at)) { return true }
+        at = next_static(c.statics, at)
+    }
+    false
+}
+
+/// Where the record after the one at `at` in `statics` starts.
+pub fn next_static(statics: Bytes, at: u64) -> u64 {
+    let n: u64 = int.widen(ir.word_le::[u32](statics, at))
+    at + 8 + (n + 7) / 8 * 8
+}
+
+/// The words of the static table recorded at `at` in `statics`, and the places among them of its
+/// cursors. None for a record that is not a table.
+pub fn static_table(statics: Bytes, at: u64) -> Option[(List[u64], List[u64])] {
+    let n: u64 = int.widen(ir.word_le::[u32](statics, at))
+    let mark: u64 = int.widen(ir.word_le::[u32](statics, at + 4))
+    if mark & STATIC_TABLE == 0 { return None }
+    let count = mark - STATIC_TABLE
+    let mut words: List[u64] = ir.empty_list()
+    let mut places: List[u64] = ir.empty_list()
+    let last = (n - 4 * count) / 8
+    for i in 0u64 .. last { ir.push(mut words, ir.word_le::[u64](statics, at + 8 + 8 * i)) }
+    for i in 0u64 .. count { ir.push(mut places, int.widen(ir.word_le::[u32](statics, at + 8 + 8 * last + 4 * i))) }
+    Some((take words, take places))
 }
 
 pub fn store_text(m: source.syntax.Module, mut c: Ctx, t: u32, data: Bytes) -> Result[u64, Refusal] {

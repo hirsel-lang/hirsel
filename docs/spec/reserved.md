@@ -288,7 +288,7 @@ initializer and result types. The following compile-time forms are reserved:
   evaluation; every declaration is in a source file of its package ([PROG-1](programs.md#prog-1-packages)).
 - **Compile-time parameters.** No parameter is evaluated at compile time, so a function has
   one meaning, not one per argument.
-- **Computed `Bytes` and function values.** A computed constant's type has no `Bytes`, `fn`
-  or `StaticFn`: a `List` is never static, and a function value is code, not data. Static
-  bytes are `FrozenBytes`, and computed `String` and `FrozenBytes` constants are LANG-20's
-  static computed constants.
+- **Constant `Bytes`, owning cases and function values.** A constant's type has no `Bytes`, `fn`
+  or `StaticFn` at any depth, and no type with cases that owns storage, such as
+  `Option[String]`: a `List` is never static, and a function value is code, not data. Static
+  bytes are `FrozenBytes`, and LANG-20 lists the static types.

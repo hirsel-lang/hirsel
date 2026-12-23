@@ -472,6 +472,11 @@ pub fn shell_target(
     if network && !darwin {
         protected_table(mut pool, m, c, target, room)?
     }
+    let statics = if darwin {
+        moving_statics(c, mut pool, mut pointers, room)?
+    } else {
+        fixed_statics(c)
+    }
     let size = list.len(pool)
     if darwin && size != 0 {
         darwin_grant_relocations(
@@ -489,16 +494,112 @@ pub fn shell_target(
     }
     linked(mut s, m, c, Some((size, target, live)), args)?
     s.spans.identity += identity
-    Ok(rodata(c, pool))
+    Ok(rodata(c, statics, pool))
 }
 
-// The static record length, the statics, then the entry grant pool.
-fn rodata(c: check.Checked, pool: Bytes) -> Bytes {
-    let mut b: Bytes = list.with_capacity(8 + list.len(c.statics) + list.len(pool))
+// The static record length, the static records, then the entry grant pool.
+fn rodata(c: check.Checked, statics: Bytes, pool: Bytes) -> Bytes {
+    let mut b: Bytes = list.with_capacity(8 + list.len(statics) + list.len(pool))
     ir.put_word_le(mut b, c.static_count * 24)
-    ir.put_bytes(mut b, c.statics)
+    ir.put_bytes(mut b, statics)
     ir.put_bytes(mut b, pool)
     take b
+}
+
+// The static records as an image at a fixed address holds them: each cursor of a table is the
+// address of its header.
+fn fixed_statics(c: check.Checked) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(c.statics))
+    let mut at = 0u64
+    while at < list.len(c.statics) {
+        let next = check.next_static(c.statics, at)
+        if let Some((take table, places)) = check.static_table(c.statics, at) {
+            let mut words = take table
+            for k in places {
+                words[k] = check.static_address(words[k])
+            }
+            static_words(mut out, words)
+        } else {
+            ir.put_bytes(mut out, ir.slice_list(c.statics, at, next))
+        }
+        at = next
+    }
+    out
+}
+
+fn static_words(mut out: Bytes, words: List[u64]) {
+    ir.put_word_le(mut out, ir.narrow::[u64, u32](8 * list.len(words)))
+    ir.put_word_le(mut out, 0u32)
+    for word in words {
+        ir.put_word_le(mut out, word)
+    }
+}
+
+// The static records of a Darwin image, whose static range moves. A table's words go in the grant
+// pool, where startup rebases the pointer sites listed in `sites`. Its record is empty, and the
+// last word of its header points at those words.
+fn moving_statics(
+    c: check.Checked,
+    mut pool: Bytes,
+    mut sites: List[u64],
+    room: u64,
+) -> Result[Bytes, String] {
+    let base = if check.task_root(c) || check.scoped_root(c) {
+        check.STATIC
+    } else {
+        0
+    }
+    let mut out: Bytes = list.with_capacity(list.len(c.statics))
+    let mut row = 0u64
+    let mut at = 0u64
+    while at < list.len(c.statics) {
+        let next = check.next_static(c.statics, at)
+        if let Some((words, places)) = check.static_table(c.statics, at) {
+            while list.len(pool) % 8 != 0 {
+                ir.push(mut pool, 0)
+            }
+            let start = list.len(pool)
+            if start > room || 8 * list.len(words) > room - start {
+                return Error("static tables exceed the static pool")
+            }
+            for word in words {
+                ir.put_word_le(mut pool, word)
+            }
+            for k in places {
+                let target = check.static_address(words[k]) - check.STATIC
+                ir.set_word_le(mut pool, start + 8 * k, base + target)
+                ir.push(mut sites, start + 8 * k)
+            }
+            ir.push(mut sites, check.STATIC_ROOM - 24 * (row + 1) + 16)
+            ir.put_word_le(mut out, 0u32)
+            ir.put_word_le(mut out, ir.narrow::[u64, u32](base + start))
+        } else {
+            ir.put_bytes(mut out, ir.slice_list(c.statics, at, next))
+        }
+        row += 1
+        at = next
+    }
+    Ok(out)
+}
+
+/// The bytes the static records of `c` take in a `target` image.
+pub fn static_bytes(c: check.Checked, target: member.Target) -> u64 {
+    let mut size = 0u64
+    let mut at = 0u64
+    while at < list.len(c.statics) {
+        let next = check.next_static(c.statics, at)
+        size += if let Some((words, _)) = check.static_table(c.statics, at) {
+            if target == member.Aarch64Darwin {
+                8
+            } else {
+                8 + 8 * list.len(words)
+            }
+        } else {
+            next - at
+        }
+        at = next
+    }
+    size
 }
 
 // The private build-worker link retains the sealed freestanding entry, including
@@ -589,7 +690,7 @@ pub fn worker_object(m: source.syntax.Module, c: check.Checked) -> Result[Bytes,
     ir.put_word_le(mut object, link.starts[slot] + 64)
     ir.put_word_le(mut object, list.len(link.image))
     ir.put_bytes(mut object, link.image)
-    ir.put_bytes(mut object, rodata(c, pool))
+    ir.put_bytes(mut object, rodata(c, fixed_statics(c), pool))
     Ok(take object)
 }
 

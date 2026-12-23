@@ -6,14 +6,54 @@ fn write_bits(mut data: Bytes, offset: u64, width: u64, bits: u64) -> Result[(),
     Ok(())
 }
 
+// The bytes a string or frozen buffer in an aggregate points at, as their own literal.
+pkg type Pointee {
+    site: u32,
+    data: Bytes,
+}
+
+// A literal string's bytes follow their length.
+pkg const STRING_HEAD: u64 = 8
+
+fn string_literal(content: Bytes) -> Bytes {
+    let mut data: Bytes = []
+    list.put_word_le(mut data, list.len(content))
+    list.append(mut data, content)
+    data
+}
+
+fn write_buffer(raw: Bytes, shapes: Shapes, mut data: Bytes, offset: u64, ty: u64, content: Bytes,
+                mut pointees: List[Pointee]) -> Result[(), String] {
+    let mut at = ty
+    if raw[ty] == 1 {
+        let mut next = ty+1
+        let s = view shapes[leb(raw, mut next)]
+        if list.len(s.cases) != 1 || s.cases[0].end != s.cases[0].start+1 { return Error("invalid static buffer") }
+        at = s.field_ranges[s.cases[0].start].start
+    }
+    if raw[at] != 3 && raw[at] != 20 { return Error("invalid static buffer") }
+    let len = list.len(content)
+    if len == 0 { return Ok(()) }
+    // A frozen buffer over static bytes is marked in its second word and keeps its length in the third.
+    let (second, third) = if raw[at] == 20 { (1u64, len) } else { (len, 0u64) }
+    write_bits(mut data, offset+8, 8, second)?
+    write_bits(mut data, offset+16, 8, third)?
+    let Some(site): Option[u32] = int.try_narrow(offset) else { return Error("static exceeds data section") }
+    list.push(mut pointees, Pointee(site: site, data: string_literal(content)))
+    Ok(())
+}
+
 fn write_node(raw: Bytes, shapes: Shapes, placements: Placements, nodes: List[Node], mut cursor: u64,
-              mut data: Bytes, offset: u64, ty: u64) -> Result[(), String] {
+              mut data: Bytes, offset: u64, ty: u64, mut pointees: List[Pointee]) -> Result[(), String] {
     if cursor == list.len(nodes) { return Error("incomplete static") }
     let i = cursor
     cursor += 1
     let (size, align) = field_layout(raw, shapes, placements, ty)?
     if let admission.publication.Bits(bits) = view nodes[i] { return write_bits(mut data, offset, size, bits) }
-    let admission.publication.Fields(tag: case, count: n) = view nodes[i] else { return Error("nested byte string") }
+    if let admission.publication.Octets(content) = view nodes[i] {
+        return write_buffer(raw, shapes, mut data, offset, ty, content, mut pointees)
+    }
+    let admission.publication.Fields(tag: case, count: n) = view nodes[i] else { return Error("invalid static node") }
     let mut at = ty
     if raw[ty] == 1 {
         let mut next = ty+1
@@ -34,7 +74,7 @@ fn write_node(raw: Bytes, shapes: Shapes, placements: Placements, nodes: List[No
             } else if option.is_some(case) { return Error("unexpected static tag") }
             for j in 0u64 .. n {
                 let child = s.field_ranges[s.cases[k].start+j].start
-                write_node(raw, shapes, placements, nodes, mut cursor, mut data, offset+p.cases[k][j], child)?
+                write_node(raw, shapes, placements, nodes, mut cursor, mut data, offset+p.cases[k][j], child, mut pointees)?
             }
             return Ok(())
         }
@@ -45,7 +85,7 @@ fn write_node(raw: Bytes, shapes: Shapes, placements: Placements, nodes: List[No
         if n != len { return Error("invalid static array extent") }
         let stride = element_size(raw, shapes, placements, at+1)?
         for j in 0u64 .. n {
-            write_node(raw, shapes, placements, nodes, mut cursor, mut data, offset+j*stride, at+1)?
+            write_node(raw, shapes, placements, nodes, mut cursor, mut data, offset+j*stride, at+1, mut pointees)?
         }
     } else if raw[at] == 23 {
         if n != size/align || n > list.len(nodes)-cursor { return Error("invalid static vector lanes") }
@@ -59,22 +99,19 @@ fn write_node(raw: Bytes, shapes: Shapes, placements: Placements, nodes: List[No
 }
 
 pkg fn materialize(raw: Bytes, shapes: Shapes, placements: Placements,
-                   item: admission.publication.StaticData) -> Result[(u32, Bytes), String] {
+                   item: admission.publication.StaticData) -> Result[(u32, Bytes, List[Pointee]), String] {
     let start = item.row.start
     if raw[start] == 0 {
         let align: u32 = list.word_le(raw, start+1)
         let mut at = start+5
         let len = leb(raw, mut at)
-        return Ok((align, clone(list.slice(raw, at, at+len))))
+        return Ok((align, clone(list.slice(raw, at, at+len)), []))
     }
     let nodes = view item.aggregate
     if list.is_empty(nodes) { return Error("unbound computed static") }
     if let admission.publication.Octets(content) = view nodes[0] {
         if list.len(nodes) != 1 || raw[start] != 2 { return Error("invalid static string") }
-        let mut data: Bytes = []
-        list.put_word_le(mut data, list.len(content))
-        list.append(mut data, content)
-        return Ok((8, take data))
+        return Ok((8, string_literal(content), []))
     }
     // An aggregate starts with the same tag and index as an Inline field.
     let ty = if raw[start] == 1 { start } else { item.row.field_ranges[0].start }
@@ -82,7 +119,8 @@ pkg fn materialize(raw: Bytes, shapes: Shapes, placements: Placements,
     if size > 0xffffffff { return Error("static exceeds data section") }
     let mut data = list.filled(size, 0u8)
     let mut cursor = 0u64
-    write_node(raw, shapes, placements, nodes, mut cursor, mut data, 0, ty)?
+    let mut pointees: List[Pointee] = []
+    write_node(raw, shapes, placements, nodes, mut cursor, mut data, 0, ty, mut pointees)?
     if cursor != list.len(nodes) { return Error("excess static fields") }
-    Ok((int.narrow(align), take data))
+    Ok((int.narrow(align), take data, take pointees))
 }

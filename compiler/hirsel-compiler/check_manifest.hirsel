@@ -5,30 +5,49 @@
 const INITIALIZER: u8 = 1
 const SKIPPABLE: u8 = 2
 
+// Whether `ty` is a tuple, record, sum, option, result or inline array.
 fn aggregate_type(m: source.syntax.Module, c: Ctx, ty: u32) -> bool {
-    match c.tys[int.widen(ty)] {
-        types.TupleOf(..) => true,
-        types.SumOf(x) => !m.sums[int.widen(x)].is_scoped,
-        types.RecordOf(r) => !m.records[int.widen(r)].is_resource && !m.records[int.widen(r)].is_scoped,
-        types.OptionOf(_) | types.ResultOf(..) => value_type(m, c, ty),
-        _ => false,
-    }
+    types.inline_parts(c.tys, ty) != None || types.is_product(c.tys, ty) || types.tags(m, c.tys, ty) > 0
 }
 
-// Whether `ty` is plain and made only of scalars, `()`, `Capacity`, tuples, records, sums, options,
-// results and inline arrays, so an evaluated value of it has words to keep.
-fn value_type(m: source.syntax.Module, c: Ctx, ty: u32) -> bool {
-    if scalar(ty) || ty == types.UNIT || ty == types.CAPACITY { return true }
-    if int.widen(ty) < types.FIRST_COMPOSITE || !types.plain(m, c.tys, c.field_ty, ty) { return false }
-    if let Some((element, _)) = types.inline_parts(c.tys, ty) { return value_type(m, c, element) }
-    let product = types.is_product(c.tys, ty)
-    if !product && types.tags(m, c.tys, ty) == 0 { return false }
-    for tag in 0u32 .. if product { 1 } else { types.tags(m, c.tys, ty) } {
+// The first part of `ty` a constant cannot hold (LANG-20). A `String` or `FrozenBytes` is static
+// inside tuples, records and inline arrays, and a sum, option or result holds only plain parts.
+fn unstatic_part(m: source.syntax.Module, c: Ctx, ty: u32) -> Option[u32] {
+    if scalar(ty) || ty == types.UNIT || ty == types.CAPACITY || types.static_buffer(c.tys, ty)
+        || types.simd_parts(c.tys, ty) != None {
+        return None
+    }
+    if let Some((element, _)) = types.inline_parts(c.tys, ty) { return unstatic_part(m, c, element) }
+    if types.is_product(c.tys, ty) {
+        if let types.RecordOf(r) = c.tys[int.widen(ty)]
+            && (m.records[int.widen(r)].is_resource || m.records[int.widen(r)].is_scoped) {
+            return Some(ty)
+        }
+        for part in types.payload(m, c.tys, c.field_ty, ty, 0) {
+            if let Some(why) = unstatic_part(m, c, part) { return Some(why) }
+        }
+        return None
+    }
+    if types.tags(m, c.tys, ty) == 0 || !types.plain(m, c.tys, c.field_ty, ty) { return Some(ty) }
+    for tag in 0u32 .. types.tags(m, c.tys, ty) {
         for part in types.payload(m, c.tys, c.field_ty, ty, tag) {
-            if !value_type(m, c, part) { return false }
+            if let Some(why) = unstatic_part(m, c, part) { return Some(why) }
         }
     }
-    true
+    None
+}
+
+// Whether a value of `ty` holds a vector, which only a manifest constant has.
+fn holds_vector(m: source.syntax.Module, c: Ctx, ty: u32) -> bool {
+    if types.simd_parts(c.tys, ty) != None { return true }
+    if let Some((element, _)) = types.inline_parts(c.tys, ty) { return holds_vector(m, c, element) }
+    let arms = if types.is_product(c.tys, ty) { 1 } else { types.tags(m, c.tys, ty) }
+    for tag in 0u32 .. arms {
+        for part in types.payload(m, c.tys, c.field_ty, ty, tag) {
+            if holds_vector(m, c, part) { return true }
+        }
+    }
+    false
 }
 
 // Whether `e` itself calls a function, which a constructor does not.
@@ -70,26 +89,22 @@ fn deferred_value(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId, ty: 
     if types.static_buffer(c.tys, ty) {
         return kind != CONSTANT && (kind == FREEZE_BYTES || computes(m, c, e))
     }
-    if ty == types.UNIT || types.inline_parts(c.tys, ty) != None || is_constant(c, e)
-        || aggregate && known_aggregate(m, c, e) || !value_type(m, c, ty) {
-        return false
-    }
-    computes(m, c, e) || manifest_form(m, c, e)
+    if ty == types.UNIT || is_constant(c, e) || holds_vector(m, c, ty) { return false }
+    computes(m, c, e) || manifest_form(m, c, e) && !(aggregate && known_aggregate(m, c, e))
 }
 
-// Whether `e` is known before run time as part of a manifest aggregate (LANG-20). A String
-// leaf is a static string literal or a constant naming one, and a variant is plain.
+// Whether `e` is known before run time as part of a manifest aggregate (LANG-20). A `String` or
+// `FrozenBytes` leaf is a literal or a constant.
 fn known_aggregate(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
     if is_constant(c, e) { return true }
     let at: u64 = int.widen(e.index)
-    if c.types[at] == types.STRING {
+    if types.static_buffer(c.tys, c.types[at]) {
         return match source.syntax.expr(m, e) {
             Literal(..) => true,
-            Name(..) | Field(..) => c.kind[at] == CONSTANT && c.const_state[int.widen(c.target[at])] == MANIFEST,
+            Name(..) | Field(..) => c.kind[at] == CONSTANT,
             _ => false,
         }
     }
-    if c.kind[at] == VARIANT && !types.plain(m, c.tys, c.field_ty, c.types[at]) { return false }
     if c.kind[at] == FIELD {
         let Field(base: b, ..) = source.syntax.expr(m, e) else { return false }
         return types.plain(m, c.tys, c.field_ty, c.types[int.widen(b.index)]) && known_aggregate(m, c, b)
@@ -99,10 +114,7 @@ fn known_aggregate(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> 
         return spelled(m, token_of(m, f), "splat") && is_constant(c, arg(m, args, 0).value)
     }
     let inline = types.inline_parts(c.tys, c.types[at]) != None
-    if !inline && !aggregate_type(m, c, c.types[at]) {
-        let types.OptionOf(_) = c.tys[int.widen(c.types[at])] else { return false }
-        if c.kind[at] != VARIANT { return false }
-    }
+    if !aggregate_type(m, c, c.types[at]) { return false }
     if c.kind[at] == CONSTANT {
         return !inline || known_aggregate(m, c, m.constants[int.widen(c.target[at])].value)
     }

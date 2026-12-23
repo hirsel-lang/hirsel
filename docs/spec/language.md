@@ -1011,8 +1011,7 @@ literals, operators, tuples, records, plain values, `Inline` array constructions
 toolchain constants below and `bytes[T]` ([MEM-33](budgets.md#mem-33-reading-a-logical-charge));
 it calls no function. A constant whose initialiser is one is a **manifest constant**. A
 **computed constant** is one whose initialiser calls a function or names a computed
-constant, and every constant of type `FrozenBytes`, since no manifest constant expression
-has that type. Which kind a constant is follows from its type, its initialiser and the
+constant, and every constant whose own type is `FrozenBytes`. Which kind a constant is follows from its type, its initialiser and the
 constants it names, without running anything.
 
 - **Manifest constants** are evaluated once, before any body is checked, in dependency
@@ -1062,31 +1061,39 @@ except these:
   of these things or reads the run joins the list in the change that adds it. Every other
   core function means in an initialiser what it means at run time.
 
-**The value.** A computed constant's type is plain
-([OWN-1](ownership.md#own-1-representation-is-declared-once)) and holds no function value
-(no `fn` type and no `StaticFn`), or it is `String` or `FrozenBytes`. Any other type is
-refused here, at the type, `Bytes` included: a `Bytes` is a `List[u8]`, and no `List` is
-static ([core](core.md)), so the static byte type is `FrozenBytes`. The initialiser may
-build `List`, `Map` and `String` values while it runs. None of them survives, because a
-plain value holds no owned storage, so no check at run time is needed. No constant,
+**The value.** Every constant, manifest or computed, has a **static type**:
+- a number, `bool`, `char`, `()` or `Capacity`;
+- `String` or `FrozenBytes`;
+- a tuple, an `Inline` array, or a record that is neither a resource nor scoped, whose every
+  part has a static type;
+- a type with cases that is plain ([OWN-1](ownership.md#own-1-representation-is-declared-once)),
+  whose every field has a static type.
+
+Only a manifest constant holds a vector ([SEM-11](semantics.md#sem-11-vectors)), alone or as a part. Any
+other type is refused here, at the type, and the refusal names the part that is not static: a
+function value (an `fn` type or `StaticFn`), a `List`, a `Map`, a view, an `Option[String]` and
+any other type with cases that owns storage. `Bytes` is a `List[u8]`, and no `List` is static
+([core](core.md)), so the static byte type is `FrozenBytes`. The initialiser may build `List`,
+`Map` and `String` values while it runs. Of the storage they own, only the bytes of each
+`String` and `FrozenBytes` in the value survive. No constant,
 computed or manifest, has a type that holds a capability at any depth, such as
 `Option[Dir]` or `(u64, Clock)`: it is refused at the type as
 [CAP-1](capabilities.md#cap-1-authority-is-explicit), before its initialiser is checked.
 
-A manifest tuple, record or `Inline` array may contain static `String` values nested alongside plain fields. Each string reads from read-only storage with capacity zero. Reading the aggregate allocates nothing and is permitted in a `noalloc` body.
+**Static values.** Each `String` and `FrozenBytes` in a constant, at any depth, is a **static
+value**. The toolchain stores its bytes once, in read-only static storage, the carrier a
+literal of that type uses ([core](core.md)), and a run's own storage ends with the run. Each
+read is the literal with the same bytes:
+- a `String` reads as the string literal: static, capacity 0, allocating nothing and never
+  charged, and `""` when it is empty;
+- a `FrozenBytes` reads as the byte-string literal where `FrozenBytes` is expected: read-only
+  static storage, allocating nothing and never charged.
 
-**Static values.** A `String` or `FrozenBytes` constant is a **static computed constant**.
-Only the bytes its initialiser returns survive the run: the toolchain stores them once, in
-read-only static storage, the carrier a literal of that type uses ([core](core.md)), and the
-run's own storage ends with the run. Each read of the constant is the literal with the same
-bytes:
-- a `String` constant reads as the string literal: static, capacity 0, allocating nothing
-  and never charged, and `""` when it is empty;
-- a `FrozenBytes` constant reads as the byte-string literal where `FrozenBytes` is expected:
-  read-only static storage, allocating nothing and never charged.
-
-There is no second representation: no program can tell a static computed constant from the
-literal with the same bytes, by content, length, capacity or charge.
+There is no second representation: no program can tell a constant from the constant of the same
+type and value that literals construct, by content, length, capacity, charge or code address.
+Reading a constant allocates nothing. `K[i]`, for a constant `K` that is an `Inline` array and
+any index, selects its element in read-only storage: it neither rebuilds nor copies the
+array, and neither does a field of that element.
 [MEM-34](budgets.md#mem-34-constant-budgets) defines admission under the defining package’s byte allowance; there is no independent static-value cap.
 A `String`'s bytes are UTF-8 because the run built a `String`.
 
@@ -1119,15 +1126,13 @@ run fails refuses the build, as any constant's failure does.
 
 A **static string literal constant** has type `String` and its
 `e` is a string literal or another static string literal constant, `const NAME: String = "hirsel"`. A
-`String` constant whose `e` calls a function or names a computed constant is a static
+`String` constant whose `e` calls a function or names a computed constant is a
 computed constant, above. Any other `e` is refused: never a concatenation or a byte
 string. Each use of a static string literal constant is its literal,
 under the literal's contract ([core](core.md)): static, allocating nothing and never
-charged. A manifest constant's initialiser may hold static string literals, or static string
-literal constants, inside tuples, `Inline` arrays and owning records that are neither
-resources nor scoped, nested to any depth, as in `const PAIR: (String, u64) = ("a", 1)`. Its
-every other part is plain. A string computed in such an aggregate, an `Option[String]`, a
-variant that is not plain and any other owning value are refused.
+charged. Inside a tuple, a record or an `Inline` array, a manifest constant expression may hold
+a string literal, a byte-string literal where `FrozenBytes` is expected, and a manifest constant
+of either type, as in `const PAIR: (String, u64) = ("a", 1)`.
 
 **Toolchain constants**. The constants of core module `target`, `os` and
 `arch`, end at their type, by the core library's power to leave a declaration to the
@@ -1184,14 +1189,29 @@ const WIDE: bool = width() > 2
 ```
 ```hirsel
 fn label() -> String { let mut s = string.new(); string.push(mut s, "page-"); string.push(mut s, "\((64: u64))"); s }
-const LABEL: String = label()                             // static computed: reads as "page-64"
+const LABEL: String = label()                             // computed: reads as "page-64"
 fn ramp() -> FrozenBytes {
     let mut b: Bytes = list.new()
     let mut i: u64 = 0
     while i < 4 { list.push(mut b, 1u8); i += 1 }
     bytebuf.freeze(take b)
 }
-const RAMP: FrozenBytes = ramp()                          // static computed: reads as b"\x01\x01\x01\x01"
+const RAMP: FrozenBytes = ramp()                          // computed: reads as b"\x01\x01\x01\x01"
+```
+```hirsel
+type Header { name: String, prefix: FrozenBytes, limit: u64 }
+fn header(n: u64) -> Header {
+    let name = "x-\(n)"
+    let prefix = bytebuf.freeze(clone(string.as_bytes(name)))
+    Header(name: take name, prefix: take prefix, limit: n)
+}
+fn build_headers() -> Inline[Header, 2] { [header(1), header(2)] }
+const HEADERS: Inline[Header, 2] = build_headers()        // each name and prefix is static
+fn limit(i: u64) -> u64 noalloc { HEADERS[i].limit }      // reads one row in place
+```
+```hirsel
+fn none() -> Option[String] { None }
+const NOTE: Option[String] = none()                       // refused: LANG-20, `Option[String]` is not static
 ```
 ```hirsel
 fn raw() -> Bytes { list.new() }

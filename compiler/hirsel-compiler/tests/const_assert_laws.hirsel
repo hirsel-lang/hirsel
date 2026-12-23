@@ -279,12 +279,21 @@ fn revision_covers_a_computed_constants_value_and_not_its_initializer() {
         ("Point", "Point(x: 1, y: seed())", "X.y"),
         ("Inline[(u64, bool), 2]", "[(1, true), (seed(), false)]", "X[1].0"),
         ("String", "if seed() == 42 { \"abc\" } else { \"abd\" }", "string.byte_len(X)"),
+        ("(String, u64)", "(text(), 1)", "string.byte_len(X.0)"),
+        ("Inline[(u8, String), 2]", "[(1, \"abc\"), (2, text())]", "string.byte_len(X[1].1)"),
+        ("Inline[(FrozenBytes, u8), 2]", "[(b\"\", 1), (bytebuf.freeze(clone(string.as_bytes(text()))), 2)]", "list.len(bytebuf.as_bytes(X[1].0))"),
     ] {
-        let source = "fn read() -> u64 { \(read) }\ntype Point { x: u8, y: u64 }\nconst X: \(ty) = \(made)\nfn seed() -> u64 noalloc { 40 + 2 }\nfn main() -> u64 { read() }\n"
+        let source = "fn read() -> u64 { \(read) }\ntype Point { x: u8, y: u64 }\nconst X: \(ty) = \(made)\nfn seed() -> u64 noalloc { 40 + 2 }\nfn text() -> String { \"v\\(seed())\" }\nfn main() -> u64 { read() }\n"
         let base = revision_of_root(source)
         if base != revision_of_root(swap(source, "40 + 2", "6 * 7")) { fail("\(ty) follows its initializer") }
         if base == revision_of_root(swap(source, "40 + 2", "40 + 3")) { fail("\(ty) misses its value") }
     }
+    // LANG-20: a constant a builder computes is the constant its literals construct.
+    let table = "type Row { name: String, prefix: FrozenBytes, limit: u64 }\nfn read(i: u64) -> u64 { string.byte_len(T[i].name) + T[i].limit }\nfn row(s: String, n: u64) -> Row { Row(name: \"\\(s)\", prefix: bytebuf.freeze(clone(string.as_bytes(s))), limit: n + 1) }\nfn main() -> u64 { read(0) }\nconst T: Inline[Row, 3] = "
+    let made = "\(table)[row(\"\", 0), row(\"ab\", 1), row(\"ab\", 2)]\n"
+    let written = "\(table)[Row(name: \"\", prefix: b\"\", limit: 1), Row(name: \"ab\", prefix: b\"ab\", limit: 2), Row(name: \"ab\", prefix: b\"ab\", limit: 3)]\n"
+    assert(revision_of_root(made) == revision_of_root(written))
+    assert(revision_of_root(made) != revision_of_root(swap(written, "limit: 3", "limit: 4")))
 }
 
 fn within_steps(work: String, limit: u64, claim: String) -> Result[(), String] {
@@ -378,6 +387,13 @@ fn a_constant_run_takes_exactly_its_reference_steps() -> Result[(), ()] {
         spin,
         "assertion `const _` is refused: it exceeds its budget (OutOfTime, MEM-34, steps=16777216)",
     ))
+    // A nested static value takes no step of its own.
+    let nested = "fn spin() -> (String, FrozenBytes) { let mut i: u64 = 0; while i < 16777214 { i += 1 }; (\"a\", b\"b\") }\nconst T: Inline[(String, FrozenBytes), 1] = [spin()]\n"
+    assert(twins(
+        swap(nested, "16777214", "16777215"),
+        nested,
+        "constant `T` is refused: it exceeds its budget (OutOfTime, MEM-34, steps=16777216)",
+    ))
     Ok(())
 }
 
@@ -417,42 +433,27 @@ fn comptime_assertion_evaluates_cross_unit_helper() -> Result[(), ()] {
 }
 
 @test
-fn an_inline_constant_is_computed_without_allocating() -> Result[(), ()] {
-    let table = "const T: Inline[u8, 1] = make()\n"
-    let make = "fn make() -> Inline[u8, 1] { [1] }\n"
-    let safe = "\(table)\(make)"
+fn an_inline_constant_builder_may_allocate_and_never_waits() -> Result[(), ()] {
     let source =
         #|const T: Inline[u16, 3] = make()
         #|const PAIR: (u16, u16) = (7, 8)
-        #|fn make() -> Inline[u16, 3] { [0x3030, 0x3130, 0x3230] }
+        #|fn make() -> Inline[u16, 3] {
+        #|    let mut parts: List[u16] = list.new()
+        #|    for i in 0u16 .. 3 { list.push(mut parts, 0x3030 + i * 256) }
+        #|    [parts[0], parts[1], parts[2]]
+        #|}
+        #|fn read(i: u64) -> u16 noalloc { T[i] }
         #|
-    let mut m = inc_read_units([("main", source)])
+    let mut m = inc_read_units([("main", clone(source))])
     let Ok(take c) = check.check(mut m) else { return Error(()) }
     let Some(bits) = check.inline_integers(c, 0) else { return Error(()) }
     assert(bits == [0x3030u64, 0x3130, 0x3230])
     assert(check.inline_integers(c, 1) == None)
     assert(twins(
-        swap(safe, "[1]", "let _ = string.from(\"x\")\n [1]"), safe,
-        "a `noalloc` function allocates here",
+        swap(source, "3] {", "3] waits {"), source, "a waiting call requires `waits`",
     ))
     assert(twins(
-        swap(safe, "{ [1]", "waits { [1]"), safe, "a waiting call requires `waits`",
-    ))
-    let grant = "resource type R grant bytes 8 { n: u64 } drop(r) {}\n"
-    let quiet = swap(grant, "8 { n: u64 } drop(r)", "0 { n: u64 } drop(r) noalloc")
-    let cleanup = swap(safe, "[1]", "let _: List[R] = list.new()\n [1]")
-    assert(twins(
-        "\(grant)\(cleanup)", "\(quiet)\(cleanup)", "cleanup requires a noalloc_drop value",
-    ))
-    let helper = "\(table)fn make() -> Inline[u8, 1] { [byte()] }\nfn byte() -> u8"
-    assert(twins(
-        "\(helper) { 1 }\n", "\(helper) noalloc { 1 }\n",
-        "a `noalloc` function calls one that may allocate",
-    ))
-    let read = "fn read() -> u8 noalloc { T[0] }\n"
-    let call = swap(read, "T[0]", "make()[0]")
-    assert(twins(
-        "\(safe)\(call)", "\(safe)\(read)",
+        swap(source, "{ T[i] }", "{ make()[i] }"), source,
         "a `noalloc` function calls one that may allocate",
     ))
     Ok(())
@@ -515,6 +516,60 @@ fn indexed_inline_constants_read_in_place_apart_from_mutable_copies() -> Result[
     for code in [clone(rows), swap(rows, "5] = make()\n", "5] = [(1, 0), (2, 10), (3, 20), (4, 30), (5, 40)]\n")] {
         assert(rn_gave(code, 42, ""))
     }
+    // row(n) weighs 2n + 200n + 10n = 212n, so the rows 0, 2, 1 and 2 weigh 1060. A mutable copy
+    // owns the name it grows, and T keeps its own.
+    let mixed =
+        #|fn weight(i: u64) -> u64 noalloc {
+        #|    string.byte_len(T[i].name) + 100 * list.len(bytebuf.as_bytes(T[i].prefix)) + T[i].limit
+        #|}
+        #|type Row { name: String, prefix: FrozenBytes, limit: u64 }
+        #|const T: Inline[Row, 4] = [row(0), row(2), row(1), row(2)]
+        #|fn row(n: u64) -> Row {
+        #|    let mut s = string.new()
+        #|    for _ in 0u64 .. n { string.push(mut s, "ab") }
+        #|    let prefix = bytebuf.freeze(clone(string.as_bytes(s)))
+        #|    Row(name: take s, prefix: take prefix, limit: 10 * n)
+        #|}
+        #|fn grown(i: u64) -> u64 {
+        #|    let mut v = T
+        #|    string.push(mut v[i].name, "!")
+        #|    assert(v[i].name == "abab!" && T[i].name == "abab" && v[0].name == "")
+        #|    string.byte_len(v[i].name)
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. 4 { sum += weight(i) }
+        #|    assert(sum == 1060 && T[0].name == "" && T[2].name == "ab")
+        #|    assert(bytebuf.as_bytes(T[3].prefix) == string.as_bytes(T[1].name))
+        #|    assert(list.capacity(string.as_bytes(T[1].name)) == 0)
+        #|    grown(1) + grown(3) + 32
+        #|}
+        #|
+    let written = swap(
+        mixed, "[row(0), row(2), row(1), row(2)]",
+        "[Row(name: \"\", prefix: b\"\", limit: 0), Row(name: \"abab\", prefix: b\"abab\", limit: 20), Row(name: \"ab\", prefix: b\"ab\", limit: 10), Row(name: \"abab\", prefix: b\"abab\", limit: 20)]",
+    )
+    assert(rn_gave(mixed, 42, "") && rn_gave(written, 42, ""))
+    let failing = swap(mixed, "    let mut s = string.new()", "    assert(n != 1)\n    let mut s = string.new()")
+    assert(checked(failing) == Error("constant `T` is refused: it fails with Fail(\"assert\")"))
+    // A read that copied the table, or any part of it but the row, would grow with its length.
+    let mut long = clone(mixed)
+    for _ in 0u64 .. 4 {
+        long = swap(long, "[row(0), ", "[row(0), row(1), row(1), row(1), row(1), row(1), row(1), row(1), ")
+    }
+    long = swap(long, "Inline[Row, 4]", "Inline[Row, 32]")
+    let short = cost_bodies(mixed)
+    let wide = cost_bodies(long)
+    assert(list.len(short[0].insts) == list.len(wide[0].insts))
+    for op in short[0].insts {
+        if let ir.Store(..) = op { fail("the row was copied") }
+    }
+    assert(list.is_empty(short[0].calls))
+    // A written table is as long as its type says: 70000 - 69958 is 42.
+    let mut table = "fn main() -> u64 { let mut i = 69999u64\n i += 1\n T[i] - T[i - 42] }\nconst T: Inline[u64, 70001] = ["
+    for i in 0u64 .. 70001 { string.push(mut table, "\(i),") }
+    string.push(mut table, "]\n")
+    assert(rn_gave(table, 42, ""))
     Ok(())
 }
 
@@ -1217,6 +1272,9 @@ fn a_constant_past_its_package_bytes_is_refused() -> Result[(), ()] {
         ("const DATA: FrozenBytes = bytebuf.freeze(make(2))\n", 8),
         // Growth to capacity 8 admits its 8 bytes while the old 8 are still held.
         ("const DATA: FrozenBytes = bytebuf.freeze(make(5))\n", 16),
+        // Each static value inside a constant holds its own 8 bytes until the run ends.
+        ("const DATA: (FrozenBytes, FrozenBytes) = (bytebuf.freeze(make(2)), bytebuf.freeze(make(2)))\n", 16),
+        ("const DATA: Inline[(FrozenBytes, u8), 3] = [(bytebuf.freeze(make(2)), 0), (b\"\", 1), (bytebuf.freeze(make(2)), 2)]\n", 16),
         // A clone is new storage at capacity equal to its length.
         ("fn f() -> u64 { let a = make(3); let b = clone(a); list.len(b) }\nconst N: u64 = f()\n", 16),
         // A loop body's binding ends with each pass.
@@ -1298,9 +1356,8 @@ fn manifest_ran(text: String) -> Option[List[u64]] {
 }
 
 @test
-fn manifest_aggregates_hold_static_strings_and_nothing_else_that_owns() -> Result[(), ()] {
-    // LANG-20: a static string literal, or a constant naming one, may sit in a tuple, an Inline
-    // or an owning record. 3 * 1000 + 1 * 100 + 6 * 10 + 4 from "smg", "a", "hirsel" and 4.
+fn aggregates_hold_static_strings_and_nothing_else_that_owns() -> Result[(), ()] {
+    // LANG-20: a string may sit in a tuple, an Inline or an owning record. 3 * 1000 + 1 * 100 + 6 * 10 + 4 from "smg", "a", "hirsel" and 4.
     let decls =
         #|type Named { label: String, n: u64 }
         #|const NAME: String = "hirsel"
@@ -1348,27 +1405,37 @@ fn manifest_aggregates_hold_static_strings_and_nothing_else_that_owns() -> Resul
         #|fn main() -> u64 { string.byte_len(COMBINE.meaning) + COMBINE.result }
         #|
     assert(manifest_ran(contract) == Some([68]))
-    let unknown = "constant needs a value known before run time"
-    let named = "type Named { label: String, n: u64 }\nfn label() -> String { \"a\" }\n"
-    assert(twins(
-        "\(named)const P: (String, u64) = (label(), 1)\n",
-        "\(named)const P: (String, u64) = (\"a\", 1)\n",
-        unknown,
-    ))
-    assert(twins(
-        "\(named)const N: Named = Named(label: label(), n: 1)\n",
-        "\(named)const N: Named = Named(label: \"a\", n: 1)\n",
-        unknown,
-    ))
-    // A variant holding a String is not plain, with or without its payload.
-    let tag = "type Tag = Bare | Text(String)\ntype Flat = Low | High(u64)\n"
-    assert(twins("\(tag)const T: Tag = Text(\"a\")\n", "\(tag)const T: Flat = High(1)\n", unknown))
-    assert(twins("\(tag)const T: Tag = Bare\n", "\(tag)const T: Flat = Low\n", unknown))
-    assert(twins(
-        "type Held { items: List[u64] }\nconst H: Held = Held(items: list.new())\n",
-        "type Held { items: Inline[u64, 1] }\nconst H: Held = Held(items: [1])\n",
-        unknown,
-    ))
+    // The type alone refuses, whatever the initializer, and names the part that is not static. A
+    // variant holding a String owns, with or without its payload.
+    let types =
+        #|type Tag = Bare | Text(String)
+        #|type Held { items: List[u64], n: u64 }
+        #|type Deep { tag: Tag }
+        #|resource type Lease { n: u64 } drop(l) { let _ = l.n }
+        #|fn twice(n: u64) -> u64 { 2 * n }
+        #|
+    let held = "constant type outside the subset: `"
+    for (ty, initial, part) in [
+        ("List[u64]", "list.new()", "List[u64]"),
+        ("Bytes", "b\"a\"", "List[u8]"),
+        ("Option[String]", "None", "Option[String]"),
+        ("Result[FrozenBytes, u8]", "Error(1)", "Result[FrozenBytes, u8]"),
+        ("Tag", "Bare", "Tag"),
+        ("Tag", "Text(\"a\")", "Tag"),
+        ("Lease", "Lease(n: 1)", "Lease"),
+        ("fn(u64) -> u64", "twice", "fn(u64) -> u64"),
+        ("Held", "Held(items: list.new(), n: 1)", "List[u64]"),
+        ("(u64, Map[u64, u64])", "(1, map.new())", "Map[u64, u64]"),
+        ("Inline[Option[String], 1]", "[None]", "Option[String]"),
+        ("Inline[(u8, Deep), 1]", "[(1, Deep(tag: Bare))]", "Tag"),
+        ("(String, Lease)", "(\"a\", Lease(n: 1))", "Lease"),
+        ("Inline[fn(u64) -> u64, 1]", "[twice]", "fn(u64) -> u64"),
+        ("Option[fn(u64) -> u64]", "None", "fn(u64) -> u64"),
+    ] {
+        let Error(why) = checked("\(types)const X: \(ty) = \(initial)\n") else { fail("\(ty) accepted") }
+        let tail = if ty == "Bytes" || part == ty { "" } else { ", and `\(ty)` holds it" }
+        if why != "\(held)\(part)` is not static\(tail)" { fail("\(ty): \(why)") }
+    }
     Ok(())
 }
 

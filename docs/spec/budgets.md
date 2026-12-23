@@ -756,8 +756,8 @@ written in the program, not set by this rule. So no constant's value depends on 
 budget's numbers. Increasing allowances preserves every previously admitted value and step count;
 it can expose a later failure. Host resource exhaustion is not a language refusal.
 
-**The size of a static value.** A static computed constant (a `String` or `FrozenBytes`,
-LANG-20) returns the bytes the initializer admitted under the defining package's byte
+**The size of a static value.** Each `String` and `FrozenBytes` in a computed constant
+(LANG-20) holds bytes the initializer admitted under the defining package's byte
 allowance. There is no separate 64 MiB value cap. A host that cannot represent or store
 an admitted result reports an implementation limit, not a language refusal.
 Once stored, the value is static: a read admits only what the literal with the same bytes
