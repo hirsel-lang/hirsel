@@ -222,6 +222,26 @@ An arm with a `kit` runs that compiler as `kit/hirsel`. A case names the program
 `edit` replaces every occurrence of `from`. When a case fails, the cases after it have no result
 and the others keep theirs.
 
+A `workflow.json` beside `plan.json` writes the plan's cases itself, so leave `cases` out and set
+`rounds` to 0. It names one package and its edits, and every arm goes through check, two selected
+tests, a dev build and a release build after each edit and again after its reversal, running both
+programs. One pass checks first and the other tests first. Each state is also built in an empty
+cache, and its results must agree with that cold reference. Start from `suites/workflow/small.json`,
+whose package goes in `bundle/inputs/small`, or `suites/workflow/git.json`, which the host fetches:
+
+```sh
+cp tools/perf/suites/workflow/git.json DIR/workflow.json
+hirsel-perf bracket DIR --host HOST
+```
+
+`selected` and `control` are exact test names. An edit says whether each is `executed` or `cached`
+after it, and leaves one out when either is right. `unchanged` says it for a source already
+tested. Leave these out for a package whose tests the compiler never reuses, such as the Git one:
+their source is then reported and not judged. `prints` is the program's whole output.
+`workflow.txt` and `workflow.report.json` give one row per command. `unknown` is a count the compiler
+did not report, which is not 0. Elapsed time is one run and decides nothing. The command fails when
+any output, diagnostic or test source is wrong.
+
 `sources` names public repositories the host fetches to `inputs/NAME` for every arm: `repo`, the
 `commit` or `by`, a Unix time whose newest commit on main is taken, the `paths` to fetch, and
 `packages`, a directory for what the lock names.

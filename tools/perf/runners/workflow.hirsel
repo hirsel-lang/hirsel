@@ -1,0 +1,890 @@
+// One package taken through check, a selected test, and dev and release builds after each of a
+// series of edits, in one work directory with one cache. Every edit is undone before the next.
+// Each state also has a build of every command in an empty cache, which the warm one must equal.
+// `planned` writes the cases of a bracket and `judge` reads its transcript.
+
+pub type Source: key {
+    name: String,
+    repo: String,
+    commit: String,
+    packages: String
+}
+
+/// `selected` and `control` say where each test's result must come from; None only reports it.
+pub type Edit: key {
+    name: String,
+    file: String,
+    from: String,
+    to: String,
+    selected: Option[String],
+    control: Option[String],
+    prints: String
+}
+
+/// `copy` is the directory below the bundle's inputs that holds the package at `path`. `clean`
+/// says the package has no diagnostics. `unchanged` is where both tests must come from on a source
+/// already tested, and None only reports it. `prints` is what its program must print.
+pub type Work: key {
+    copy: String,
+    path: String,
+    clean: bool,
+    jobs: u64,
+    limit_s: u64,
+    source: Option[Source],
+    selected: String,
+    control: String,
+    unchanged: Option[String],
+    args: List[String],
+    build_args: List[String],
+    run_args: List[String],
+    prints: String,
+    edits: List[Edit]
+}
+
+pub type Command: key = Check | Selected | Control | Dev | RunDev | Release | RunRelease
+
+/// One case of the plan. `cold` is the case that ran the same command on the same source in an
+/// empty cache.
+pub type Step: key {
+    case: String,
+    state: String,
+    command: Command,
+    cold: Option[String],
+    source: Option[String]
+}
+
+fn text(j: std.json.Json, k: String) -> Result[String, String] {
+    match std.json.text_field(j, k) {
+        Ok(s) => Ok(s),
+        Error(_) => Error("\(k) is missing or not text"),
+    }
+}
+
+fn source_field(j: std.json.Json, k: String) -> Result[Option[String], String] {
+    match std.json.opt_text_field(j, k) {
+        Ok(None) => Ok(None),
+        Ok(Some(s)) if s == "executed" || s == "cached" => Ok(Some(s)),
+        _ => Error("\(k) is neither executed nor cached"),
+    }
+}
+
+pub fn work_of(raw: String) -> Result[Work, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return Error("workflow.json is not JSON")
+        }
+        let source = match std.json.field(doc, "source") {
+            Some(
+                x,
+            ) => Some(Source(
+                name: text(x, "name")?,
+                repo: text(x, "repo")?,
+                commit: text(x, "commit")?,
+                packages: text(x, "packages")?,
+            )),
+            None => None,
+        }
+        let (
+            Ok(clean),
+            Ok(jobs),
+            Ok(limit_s),
+        ) = (
+            std.json.bool_field(doc, "clean"),
+            std.json.u64_field(doc, "jobs"),
+            std.json.u64_field(doc, "limit_s"),
+        ) else {
+            return Error("workflow.json lacks clean, jobs or limit_s")
+        }
+        let prints = text(doc, "prints")?
+        let mut edits: List[Edit] = list.new()
+        let Some(xs) = std.json.field(doc, "edits") else {
+            return Error("edits is missing")
+        }
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(xs), 0u64) {
+            let Some(x) = std.json.array_get(xs, i) else {
+                break
+            }
+            let name = text(x, "name")?
+            if name == BASE || name == UNTOUCHED {
+                return Error("an edit cannot be called \(name)")
+            }
+            list.push(
+                mut edits,
+                Edit(
+                    name: name,
+                    file: text(x, "file")?,
+                    from: text(x, "from")?,
+                    to: text(x, "to")?,
+                    selected: source_field(x, "selected")?,
+                    control: source_field(x, "control")?,
+                    prints: match std.json.opt_text_field(x, "prints") {
+                        Ok(Some(s)) => s,
+                        Ok(None) => clone(prints),
+                        Error(_) => return Error("prints is not text"),
+                    },
+                ),
+            )
+        }
+        if list.is_empty(edits) {
+            return Error("workflow.json has no edit")
+        }
+        Ok(Work(
+            copy: text(doc, "copy")?,
+            path: text(doc, "path")?,
+            clean: clean,
+            jobs: jobs,
+            limit_s: limit_s,
+            source: source,
+            selected: text(doc, "selected")?,
+            control: text(doc, "control")?,
+            unchanged: source_field(doc, "unchanged")?,
+            args: bracket.words_of(doc, "args")?,
+            build_args: bracket.words_of(doc, "build_args")?,
+            run_args: bracket.words_of(doc, "run_args")?,
+            prints: prints,
+            edits: edits,
+        ))
+    }
+}
+
+// ---- plan ---------------------------------------------------------------------------------
+
+const BASE: String = "base"
+
+const UNTOUCHED: String = "untouched"
+
+/// What a response without diagnostics ends in, as the window prints it.
+const CLEAN: String = "\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+
+pub fn command_name(c: Command) -> String {
+    match c {
+        Check => "check",
+        Selected => "selected",
+        Control => "control",
+        Dev => "dev",
+        RunDev => "run-dev",
+        Release => "release",
+        RunRelease => "run-release",
+    }
+}
+
+fn product_of(c: Command) -> Option[String] {
+    match c {
+        Dev | RunDev => Some("dev"),
+        Release | RunRelease => Some("release"),
+        _ => None,
+    }
+}
+
+fn runs(c: Command) -> bool {
+    c == RunDev || c == RunRelease
+}
+
+/// The orders of the commands: the check goes before the tests or after them.
+fn orders() -> List[(String, List[Command])] {
+    [
+        ("check-first", [Check, Selected, Control, Dev, RunDev, Release, RunRelease]),
+        ("test-first", [Selected, Control, Check, Dev, RunDev, Release, RunRelease]),
+    ]
+}
+
+/// A place in a chain: the state it is in, the text that takes the package there, and where
+/// the tests' results must come from.
+type Place: key {
+    state: String,
+    change: Option[(String, String, String)],
+    selected: Option[String],
+    control: Option[String],
+    prints: String
+}
+
+fn executed() -> Option[String] {
+    Some("executed")
+}
+
+fn places(w: Work) -> List[Place] {
+    let mut out: List[
+        Place,
+    ] = [
+        Place(
+            state: BASE,
+            change: None,
+            selected: executed(),
+            control: executed(),
+            prints: clone(w.prints),
+        ),
+        Place(
+            state: UNTOUCHED,
+            change: None,
+            selected: clone(w.unchanged),
+            control: clone(w.unchanged),
+            prints: clone(w.prints),
+        ),
+    ]
+    for e in w.edits {
+        list.push(
+            mut out,
+            Place(
+                state: clone(e.name),
+                change: Some((clone(e.file), clone(e.from), clone(e.to))),
+                selected: clone(e.selected),
+                control: clone(e.control),
+                prints: clone(e.prints),
+            ),
+        )
+        list.push(
+            mut out,
+            Place(
+                state: BASE,
+                change: Some((clone(e.file), clone(e.to), clone(e.from))),
+                selected: clone(w.unchanged),
+                control: clone(w.unchanged),
+                prints: clone(w.prints),
+            ),
+        )
+    }
+    out
+}
+
+fn cold_name(state: String, c: Command) -> String {
+    "cold.\(if state == UNTOUCHED { BASE } else { state }).\(command_name(c))"
+}
+
+fn chain_name(order: String, at: u64, state: String, c: Command) -> String {
+    "\(order).\(at)-\(state).\(command_name(c))"
+}
+
+fn command_args(w: Work, c: Command) -> List[String] {
+    if runs(c) {
+        return clone(w.run_args)
+    }
+    let mut out: List[String] = match c {
+        Check => ["check", clone(w.path)],
+        Selected => [
+            "test",
+            clone(w.path),
+            "--all",
+            "--exact",
+            clone(w.selected),
+            "--test-timeout",
+            "60",
+        ],
+        Control => [
+            "test",
+            clone(w.path),
+            "--all",
+            "--exact",
+            clone(w.control),
+            "--test-timeout",
+            "60",
+        ],
+        Release => ["build", clone(w.path), "--release"],
+        _ => ["build", clone(w.path)],
+    }
+    if let Some(name) = product_of(c) {
+        for x in w.build_args {
+            list.push(mut out, clone(x))
+        }
+        list.push(mut out, "-o")
+        list.push(mut out, take name)
+    }
+    for x in w.args {
+        list.push(mut out, clone(x))
+    }
+    list.push(mut out, "--json")
+    list.push(mut out, "--report-phases")
+    out
+}
+
+fn write_words(mut b: std.json.Builder, k: String, xs: List[String]) {
+    std.json.builder_field_array(mut b, k)
+    for x in xs {
+        std.json.builder_string(mut b, x)
+    }
+    std.json.end_array(mut b)
+}
+
+fn write_case(
+    mut b: std.json.Builder,
+    w: Work,
+    name: String,
+    c: Command,
+    after: Option[String],
+    change: Option[(String, String, String)],
+    prints: String,
+) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "name", name)
+    std.json.builder_field_str(
+        mut b,
+        "exe",
+        match product_of(c) {
+            Some(made) if runs(c) => made,
+            _ => bracket.KIT_COMPILER,
+        },
+    )
+    write_words(mut b, "args", command_args(w, c))
+    match after {
+        Some(before) => std.json.builder_field_str(mut b, "after", before),
+        None => write_words(mut b, "copy", [clone(w.copy)]),
+    }
+    if let Some((file, from, to)) = change {
+        std.json.builder_key(mut b, "edit")
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "file", file)
+        std.json.builder_field_str(mut b, "from", from)
+        std.json.builder_field_str(mut b, "to", to)
+        std.json.end_object(mut b)
+    }
+    if runs(c) {
+        std.json.builder_field_str(mut b, "want", std.sha256.hex(string.as_bytes(prints)))
+    } else {
+        std.json.builder_field_bool(mut b, "report", true)
+        std.json.builder_field_opt_str(mut b, "product", product_of(c))
+        if w.clean {
+            std.json.builder_field_str(mut b, "want", std.sha256.hex(string.as_bytes(CLEAN)))
+        }
+    }
+    std.json.builder_field_str(mut b, "metric", "wall")
+    std.json.builder_field_u64(mut b, "jobs", w.jobs)
+    std.json.builder_field_u64(mut b, "limit_s", w.limit_s)
+    std.json.end_object(mut b)
+}
+
+/// Every case, in the order `planned` writes them.
+pub fn steps(w: Work) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    for (order, commands) in orders() {
+        let mut at = 0u64
+        for p in places(w) {
+            for c in commands {
+                list.push(
+                    mut out,
+                    Step(
+                        case: chain_name(order, at, p.state, c),
+                        state: clone(p.state),
+                        command: c,
+                        cold: if runs(c) {
+                            None
+                        } else {
+                            Some(cold_name(p.state, c))
+                        },
+                        source: match c {
+                            Selected => clone(p.selected),
+                            Control => clone(p.control),
+                            _ => None,
+                        },
+                    ),
+                )
+            }
+            at += 1u64
+        }
+    }
+    for state in cold_states(w) {
+        for c in [Check, Selected, Control, Dev, Release] {
+            list.push(
+                mut out,
+                Step(
+                    case: cold_name(state, c),
+                    state: clone(state),
+                    command: c,
+                    cold: None,
+                    source: if c == Selected || c == Control {
+                        Some("executed")
+                    } else {
+                        None
+                    },
+                ),
+            )
+        }
+    }
+    out
+}
+
+fn cold_states(w: Work) -> List[String] {
+    let mut out: List[String] = [BASE]
+    for e in w.edits {
+        list.push(mut out, clone(e.name))
+    }
+    out
+}
+
+/// The bracket plan that `head`, a plan without cases and sources, makes of the workload.
+pub fn planned(head: String, w: Work) -> Result[String, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, head) else {
+            return Error("plan.json is not JSON")
+        }
+        if !option.is_some(std.json.field(doc, "id")) {
+            return Error("plan.json has no id")
+        }
+        for k in ["cases", "sources"] {
+            if let Some(_) = std.json.field(doc, k) {
+                return Error("workflow.json gives the \(k), so plan.json must not")
+            }
+        }
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_array(mut b, "sources")
+    if let Some(s) = w.source {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", s.name)
+        std.json.builder_field_str(mut b, "repo", s.repo)
+        std.json.builder_field_str(mut b, "commit", s.commit)
+        std.json.builder_field_str(mut b, "packages", s.packages)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "cases")
+    for (order, commands) in orders() {
+        let mut at = 0u64
+        let mut before: Option[String] = None
+        for p in places(w) {
+            let mut change = clone(p.change)
+            for c in commands {
+                let name = chain_name(order, at, p.state, c)
+                write_case(mut b, w, name, c, before, change, p.prints)
+                before = Some(name)
+                change = None
+            }
+            at += 1u64
+        }
+    }
+    for c in [Check, Selected, Control, Dev, Release] {
+        write_case(mut b, w, cold_name(BASE, c), c, None, None, w.prints)
+    }
+    for e in w.edits {
+        for c in [Check, Selected, Control, Dev, Release] {
+            write_case(
+                mut b,
+                w,
+                cold_name(e.name, c),
+                c,
+                None,
+                Some((clone(e.file), clone(e.from), clone(e.to))),
+                e.prints,
+            )
+        }
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    let rest = std.json.finish_builder(take b)
+    let top = string.trim(head)
+    Ok(
+        "\(string.slice(top, 0, string.byte_len(top) - 1)),\(string.slice(rest, 1, string.byte_len(rest)))",
+    )
+}
+
+// ---- transcript ---------------------------------------------------------------------------
+
+/// What one command did, from its own report and the counters over it. None is a number nobody
+/// measured, never a zero. `attempts` counts body checks, of which one body may take several.
+pub type Did: key {
+    rechecked: Option[u64],
+    reused: Option[u64],
+    reasons: Option[u64],
+    attempts: Option[u64],
+    decodes: Option[u64],
+    decoded_bytes: Option[u64],
+    compiled: Option[u64],
+    units_reused: Option[u64],
+    transfer_ns: Option[u64],
+    tests: List[(String, String, bool)],
+    elapsed_ns: Option[u64],
+    instructions: Option[u64],
+    peak_bytes: Option[u64],
+    product: Option[(String, u64)],
+    shown: String
+}
+
+/// A command with what is wrong with it. A command that did not finish has no `did`.
+pub type Row: key {
+    arm: String,
+    step: Step,
+    did: Option[Did],
+    wrong: List[String]
+}
+
+fn count_at(doc: std.json.Json, path: String) -> Option[u64] {
+    match std.json.pointer(doc, path) {
+        Some(v) => std.json.as_u64(v),
+        None => None,
+    }
+}
+
+fn stage(doc: std.json.Json, name: String, field: String) -> Option[u64] {
+    let rows = std.json.pointer(doc, "/result/stages")?
+    for i in 0u64 .. std.json.array_len(rows)? {
+        let row = std.json.array_get(rows, i)?
+        if std.json.text_field(row, "name") == Ok(string.from(name))
+            && std.json.opt_text_field(row, "within") == Ok(Some("bodies")) {
+            return result.unwrap_or(std.json.opt_u64_field(row, field), None)
+        }
+    }
+    None
+}
+
+fn nothing(shown: String) -> Did {
+    Did(
+        rechecked: None,
+        reused: None,
+        reasons: None,
+        attempts: None,
+        decodes: None,
+        decoded_bytes: None,
+        compiled: None,
+        units_reused: None,
+        transfer_ns: None,
+        tests: [],
+        elapsed_ns: None,
+        instructions: None,
+        peak_bytes: None,
+        product: None,
+        shown: clone(shown),
+    )
+}
+
+/// Reads a `hirsel --json --report-phases` response of check, test or build.
+pub fn told(response: String, shown: String) -> Result[Did, String] {
+    let mut d = nothing(shown)
+    region g {
+        let Ok(doc) = std.json.parse(g, response) else {
+            return Error("its response is not JSON")
+        }
+        d.rechecked = match count_at(doc, "/result/rechecked") {
+            Some(n) => Some(n),
+            None => count_at(doc, "/result/invalidation/rechecked"),
+        }
+        d.reused = count_at(doc, "/result/invalidation/reused")
+        if let Some(Obj(why)) = std.json.pointer(doc, "/result/invalidation/reasons") {
+            let given = std.json.index(why)
+            let mut sum = 0u64
+            let mut at = 0u64
+            while let Some((name, value)) = std.json.shown(given, at) {
+                let Some(n) = std.json.as_u64(value) else {
+                    return Error("its reason \(name) is not a count")
+                }
+                sum += n
+                at += 1u64
+            }
+            d.reasons = Some(sum)
+        }
+        d.attempts = stage(doc, "recheck", "count")
+        d.decodes = stage(doc, "proof_decode", "count")
+        d.decoded_bytes = stage(doc, "proof_decode", "bytes")
+        d.compiled = count_at(doc, "/result/counters/compiled")
+        d.units_reused = count_at(doc, "/result/counters/reused")
+        if let Some(rows) = std.json.pointer(doc, "/result/cache") {
+            for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+                if let Some(row) = std.json.array_get(rows, i) {
+                    if let Ok(Some(ns)) = std.json.opt_u64_field(row, "transfer_ns") {
+                        d.transfer_ns = Some(option.unwrap_or(d.transfer_ns, 0u64) + ns)
+                    }
+                }
+            }
+        }
+        if let Some(rows) = std.json.pointer(doc, "/result/tests") {
+            for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+                let Some(row) = std.json.array_get(rows, i) else {
+                    break
+                }
+                let (
+                    Ok(name),
+                    Ok(source),
+                    Ok(passed),
+                ) = (
+                    std.json.text_field(row, "definition"),
+                    std.json.text_field(row, "source"),
+                    std.json.bool_field(row, "passed"),
+                ) else {
+                    return Error("a test lacks its definition, source or outcome")
+                }
+                list.push(mut d.tests, (take name, take source, passed))
+            }
+        }
+    }
+    Ok(d)
+}
+
+fn tabs(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((f, next)) = string.next_split(line, at, "\t") {
+        list.push(mut out, string.from(f))
+        at = next
+    }
+    out
+}
+
+/// The untimed first round of a transcript that `bracket.window_of` accepted, by arm and case.
+fn first_round(
+    p: bracket.Plan,
+    window: bracket.Window,
+    raw: String,
+) -> Map[String, Result[Did, String]] {
+    let mut runs_of: Map[String, (String, String)] = map.new()
+    let mut said: Map[String, String] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let f = tabs(line)
+        let n = list.len(f)
+        if f[0] == "run" && n == 12u64 && f[2] == "0" {
+            map.insert(mut runs_of, "\(f[4])/\(f[3])", (clone(f[1]), clone(f[6])))
+        } else if (f[0] == "count" || f[0] == "report") && n >= 3u64 {
+            let key = "\(f[0]) \(f[1])"
+            let mut all = option.unwrap_or(map.remove(mut said, key), "")
+            string.push(mut all, "\(f[2])\n")
+            map.insert(mut said, take key, take all)
+        }
+    }
+    let mut out: Map[String, Result[Did, String]] = map.new()
+    for b in window.blocks {
+        if b.round != 0u64 {
+            continue
+        }
+        let c = view p.cases[b.case]
+        for r in b.runs {
+            let key = "\(p.arms[r.arm].name)/\(c.name)"
+            let Some((seq, shown)) = map.get(runs_of, key) else {
+                continue
+            }
+            let mut d = if c.report {
+                match told(
+                    option.unwrap_or(map.remove(mut said, "report \(seq)"), ""),
+                    clone(shown),
+                ) {
+                    Ok(take x) => x,
+                    Error(why) => {
+                        map.insert(mut out, take key, Error(why))
+                        continue
+                    },
+                }
+            } else {
+                nothing(clone(shown))
+            }
+            d.peak_bytes = Some(r.peak_bytes)
+            d.product = clone(r.product)
+            if let Ok(
+                cs,
+            ) = host.counters.parse_either(
+                option.unwrap_or(map.remove(mut said, "count \(seq)"), ""),
+                ["instructions:u", "cycles:u", "duration_time"],
+            ) {
+                d.instructions = Some(cs[0].value)
+                d.elapsed_ns = Some(cs[2].value)
+            }
+            map.insert(mut out, take key, Ok(take d))
+        }
+    }
+    out
+}
+
+fn why_not(r: bracket.Refusal) -> String {
+    match r {
+        Refused(s) | TimedOut(s) | Missing(s) | Broken(s) => clone(s),
+    }
+}
+
+/// Why `d` is not what its command had to do, given what it did in an empty cache.
+pub fn faults(w: Work, s: Step, d: Did, cold: Option[Did]) -> List[String] {
+    let mut out: List[String] = list.new()
+    if s.command == Selected || s.command == Control {
+        let wanted = if s.command == Selected {
+            w.selected
+        } else {
+            w.control
+        }
+        if list.len(d.tests) != 1u64 {
+            list.push(mut out, "reported \(list.len(d.tests)) tests, not one")
+            return out
+        }
+        let (name, source, passed) = view d.tests[0]
+        if name != wanted {
+            list.push(mut out, "ran \(name), not \(wanted)")
+        }
+        if !passed {
+            list.push(mut out, "the test did not pass")
+        }
+        if let Some(expected) = s.source {
+            if source != expected {
+                list.push(mut out, "the test was \(source), not \(expected)")
+            }
+        }
+    }
+    if let (Some(n), Some(sum)) = (d.rechecked, d.reasons) {
+        if n != sum {
+            list.push(mut out, "rechecked \(n) bodies but gave a reason for \(sum)")
+        }
+    }
+    if s.cold != None {
+        match cold {
+            None => list.push(mut out, "has no clean reference"),
+            Some(c) => {
+                if d.shown != c.shown {
+                    list.push(mut out, "its diagnostics differ from the clean ones")
+                }
+                if d.product != c.product {
+                    list.push(mut out, "its program differs from the clean one")
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Judges every command of every arm against the workload and its clean reference.
+pub fn judge(w: Work, p: bracket.Plan, window: bracket.Window, raw: String) -> List[Row] {
+    let done = first_round(p, window, raw)
+    let mut failed: Map[String, String] = map.new()
+    for i in 0u64 .. list.len(p.cases) {
+        if let Some(r) = window.failed[i] {
+            map.insert(mut failed, clone(p.cases[i].name), why_not(r))
+        }
+    }
+    let mut out: List[Row] = list.new()
+    for a in p.arms {
+        for s in steps(w) {
+            let mut wrong: List[String] = list.new()
+            let mut did: Option[Did] = None
+            match map.get(done, "\(a.name)/\(s.case)") {
+                Some(Ok(d)) => {
+                    let cold = match s.cold {
+                        Some(name) => match map.get(done, "\(a.name)/\(name)") {
+                            Some(Ok(c)) => Some(clone(c)),
+                            _ => None,
+                        },
+                        None => None,
+                    }
+                    wrong = faults(w, s, d, cold)
+                    did = Some(clone(d))
+                },
+                Some(Error(why)) => list.push(mut wrong, clone(why)),
+                None => list.push(
+                    mut wrong,
+                    match map.get(failed, s.case) {
+                        Some(why) => clone(why),
+                        None => "the window did not reach it",
+                    },
+                ),
+            }
+            list.push(
+                mut out,
+                Row(arm: clone(a.name), step: clone(s), did: take did, wrong: take wrong),
+            )
+        }
+    }
+    out
+}
+
+pub fn wrong(rows: List[Row]) -> u64 {
+    let mut n = 0u64
+    for r in rows {
+        if !list.is_empty(r.wrong) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// ---- report -------------------------------------------------------------------------------
+
+fn numbers(d: Did) -> List[(String, Option[u64])] {
+    [
+        ("rechecked", d.rechecked),
+        ("reused", d.reused),
+        ("attempts", d.attempts),
+        ("decodes", d.decodes),
+        ("decoded_bytes", d.decoded_bytes),
+        ("compiled", d.compiled),
+        ("units_reused", d.units_reused),
+        ("transfer_ns", d.transfer_ns),
+        ("elapsed_ns", d.elapsed_ns),
+        ("instructions", d.instructions),
+        ("peak_bytes", d.peak_bytes),
+        (
+            "program_bytes",
+            match d.product {
+                Some((_, size)) => Some(size),
+                None => None,
+            },
+        ),
+    ]
+}
+
+pub fn render(rows: List[Row]) -> String {
+    let mut out = "\(list.len(rows)) commands, \(wrong(rows)) wrong. Each ran once; elapsed is that run, not a comparison.\narm\tcase"
+    for (name, _) in numbers(nothing("")) {
+        string.push(mut out, "\t\(name)")
+    }
+    string.push(mut out, "\ttest\tverdict\n")
+    for r in rows {
+        string.push(mut out, "\(r.arm)\t\(r.step.case)")
+        let d = option.unwrap_or(r.did, nothing(""))
+        for (_, n) in numbers(d) {
+            string.push(
+                mut out,
+                match n {
+                    Some(x) => "\t\(x)",
+                    None => "\tunknown",
+                },
+            )
+        }
+        string.push(
+            mut out,
+            if list.is_empty(d.tests) {
+                "\t-"
+            } else {
+                "\t\(d.tests[0].1)"
+            },
+        )
+        string.push(
+            mut out,
+            if list.is_empty(r.wrong) {
+                "\tok"
+            } else {
+                "\t"
+            },
+        )
+        for i in 0u64 .. list.len(r.wrong) {
+            string.push(mut out, "\(if i > 0u64 { "; " } else { "" })\(r.wrong[i])")
+        }
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+pub fn render_json(id: String, rows: List[Row]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "id", id)
+    std.json.builder_field_u64(mut b, "wrong", wrong(rows))
+    std.json.builder_field_array(mut b, "commands")
+    for r in rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "arm", r.arm)
+        std.json.builder_field_str(mut b, "case", r.step.case)
+        std.json.builder_field_str(mut b, "state", r.step.state)
+        std.json.builder_field_str(mut b, "command", command_name(r.step.command))
+        std.json.builder_field_opt_str(mut b, "clean_reference", r.step.cold)
+        let d = option.unwrap_or(r.did, nothing(""))
+        for (name, n) in numbers(d) {
+            std.json.builder_field_opt_u64(mut b, name, n)
+        }
+        std.json.builder_field_opt_str(
+            mut b,
+            "test_source",
+            if list.is_empty(d.tests) {
+                None
+            } else {
+                Some(clone(d.tests[0].1))
+            },
+        )
+        write_words(mut b, "wrong", r.wrong)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
