@@ -33,6 +33,43 @@ fn frame_condition(sources: List[GuardSource], v: u32, truth: bool, depth: u64, 
     }
 }
 
+// The blocks a body reaches, each before its successors but for a loop's return.
+fn flow_order(b: LocalBody, mut d: Debit) -> Result[List[u64], AdmissionError] {
+    let n = list.len(b.blocks)
+    charge(mut d, n * 41)?
+    let mut nexts: List[List[u64]] = list.with_capacity(n)
+    for block in b.blocks {
+        let mut out: List[u64] = list.new()
+        for i in block.insts.start .. block.insts.end {
+            if let Some(t) = fail_target(b, b.instructions[i]) {
+                row(mut d, list.len(out), 8)?
+                list.push(mut out, t)
+            }
+        }
+        for r in block.term.row.refs {
+            if r.kind != EdgeRef && r.kind != BlockRef { continue }
+            row(mut d, list.len(out), 8)?
+            list.push(mut out, successor(b, r))
+        }
+        list.push(mut nexts, take out)
+    }
+    let mut seen = filled(n, 0)
+    let mut open: List[u64] = [0u64]
+    let mut order: List[u64] = list.with_capacity(n)
+    seen[0] = 1
+    while !list.is_empty(open) {
+        let bi = open[list.len(open)-1]
+        let Some(t) = list.pop(mut nexts[bi]) else {
+            let _ = list.pop(mut open)
+            list.push(mut order, bi)
+            continue
+        }
+        if seen[t] == 0 { seen[t] = 1; list.push(mut open, t) }
+    }
+    list.reverse(mut order)
+    Ok(take order)
+}
+
 fn bound_guards(raw: Bytes, b: LocalBody, mut d: Debit) -> Result[BoundGuards, AdmissionError] {
     let n = list.len(b.blocks)
     let values = list.len(b.values)
@@ -88,41 +125,50 @@ fn bound_guards(raw: Bytes, b: LocalBody, mut d: Debit) -> Result[BoundGuards, A
     let mut work = FrameWork(incoming: list.with_capacity(n), pending: list.with_capacity(n), queued: filled(n, 0))
     for _ in 0u64 .. n { list.push(mut work.incoming, b"") }
     work.incoming[0] = filled(count, 3)
+    // A loop may bind either operand again. A proof about
+    // the old iteration gives no bound on its replacement.
+    charge(mut d, n*24)?
+    let mut again: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n { list.push(mut again, list.new()) }
+    for k in 0u64 .. count {
+        let inst = view b.instructions[tests[k]]
+        for r in inst.operands.refs {
+            if r.kind != ValueRef || (inst.opcode == 6 && r.id == inst.operands.refs[0].id) { continue }
+            let bi = defined[int.widen(r.id)]
+            row(mut d, list.len(again[bi]), 8)?
+            list.push(mut again[bi], k)
+        }
+    }
+    let order = flow_order(b, mut d)?
+    work.queued[0] = 1
     list.push(mut work.pending, 0u64)
-    while let Some(bi) = list.pop(mut work.pending) {
-        work.queued[bi] = 0
-        let block = view b.blocks[bi]
-        for k in 0u64 .. count {
-            let inst = view b.instructions[tests[k]]
-            let r = view inst.operands.refs
-            // A loop may bind either operand again. A proof about
-            // the old iteration gives no bound on its replacement.
-            if defined[int.widen(r[1].id)] == bi
-                || defined[int.widen(r[2].id)] == bi
-                || (inst.opcode != 6 && defined[int.widen(r[0].id)] == bi)
-                || (inst.opcode == 8 && inst.results == 2 && defined[int.widen(r[3].id)] == bi) {
-                work.incoming[bi][k] = 3
+    while !list.is_empty(work.pending) {
+        list.clear(mut work.pending)
+        for bi in order {
+            if work.queued[bi] == 0 { continue }
+            work.queued[bi] = 0
+            let block = view b.blocks[bi]
+            for k in again[bi] { work.incoming[bi][k] = 3 }
+            let mut now = clone(work.incoming[bi])
+            for i in block.insts.start .. block.insts.end {
+                let inst = view b.instructions[i]
+                if let Some(target) = fail_target(b, inst) { send_frames(mut work, target, now, mut d)? }
+                if inst.opcode == 5 || (inst.opcode == 8 && inst.results == 1) {
+                    if let GuardFact(k) = sources[int.widen(inst.operands.refs[0].id)] { now[k] = 1 }
+                }
             }
-        }
-        let mut now = clone(work.incoming[bi])
-        for i in block.insts.start .. block.insts.end {
-            let inst = view b.instructions[i]
-            if let Some(target) = fail_target(b, inst) { send_frames(mut work, target, now, mut d)? }
-            if inst.opcode == 5 || (inst.opcode == 8 && inst.results == 1) {
-                if let GuardFact(k) = sources[int.widen(inst.operands.refs[0].id)] { now[k] = 1 }
-            }
-        }
-        let refs = view block.term.row.refs
-        for j in 0u64 .. list.len(refs) {
-            let r = view refs[j]
-            if r.kind != EdgeRef && r.kind != BlockRef { continue }
-            let target = successor(b, r)
-            if block.term.opcode == 1 {
-                let mut arm = clone(now)
-                frame_condition(sources, refs[0].id, j == 1, 8, mut arm)
-                send_frames(mut work, target, arm, mut d)?
-            } else {
-                send_frames(mut work, target, now, mut d)?
+            let refs = view block.term.row.refs
+            for j in 0u64 .. list.len(refs) {
+                let r = view refs[j]
+                if r.kind != EdgeRef && r.kind != BlockRef { continue }
+                let target = successor(b, r)
+                if block.term.opcode == 1 {
+                    let mut arm = clone(now)
+                    frame_condition(sources, refs[0].id, j == 1, 8, mut arm)
+                    send_frames(mut work, target, arm, mut d)?
+                } else {
+                    send_frames(mut work, target, now, mut d)?
+                }
             }
         }
     }
