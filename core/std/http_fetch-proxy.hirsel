@@ -30,14 +30,230 @@ fn proxy_send(
     Ok(())
 }
 
-fn connect_tunnel(
+type Offers {
+    basic: bool,
+    stronger: Option[String],
+    other: Option[String]
+}
+
+fn auth_space(b: Bytes, start: u64) -> u64 noalloc {
+    let mut at = start
+    while at < list.len(b) && http_connection_fields.whitespace(b[at]) {
+        at += 1
+    }
+    at
+}
+
+fn auth_token(b: Bytes, start: u64) -> u64 noalloc {
+    let mut at = start
+    while at < list.len(b) && http1.token(b[at]) {
+        at += 1
+    }
+    at
+}
+
+fn auth_offer(mut offers: Offers, name: Bytes) {
+    if http1.equal_ascii_lower(name, b"basic") {
+        offers.basic = true
+    } else if http1.equal_ascii_lower(name, b"negotiate") {
+        offers.stronger = Some("Negotiate")
+    } else if http1.equal_ascii_lower(name, b"ntlm") && offers.stronger != Some("Negotiate") {
+        offers.stronger = Some("NTLM")
+    } else if http1.equal_ascii_lower(name, b"digest") && option.is_none(offers.stronger) {
+        offers.stronger = Some("Digest")
+    } else if option.is_none(offers.other) && list.len(name) <= 32 {
+        offers.other = Some(result.unwrap(string.from_utf8(clone(name))))
+    }
+}
+
+fn auth_value(b: Bytes, start: u64) -> Option[u64] noalloc {
+    if start == list.len(b) {
+        return None
+    }
+    if b[start] != b'"' {
+        let end = auth_token(b, start)
+        return if end == start {
+            None
+        } else {
+            Some(end)
+        }
+    }
+    let mut at = start + 1
+    while at < list.len(b) {
+        let ch = b[at]
+        at += 1
+        if ch == b'"' {
+            return Some(at)
+        }
+        if ch == b'\\' {
+            at += 1
+        }
+    }
+    None
+}
+
+fn token68_end(b: Bytes, start: u64) -> Option[u64] noalloc {
+    let mut at = start
+    while at < list.len(b) {
+        let ch = b[at]
+        if !(
+            ch >= b'a' && ch <= b'z'
+                || ch >= b'A' && ch <= b'Z'
+                || ch >= b'0' && ch <= b'9'
+                || ch == b'-'
+                || ch == b'.'
+                || ch == b'_'
+                || ch == b'~'
+                || ch == b'+'
+                || ch == b'/'
+        ) {
+            break
+        }
+        at += 1
+    }
+    if at == start {
+        return None
+    }
+    while at < list.len(b) && b[at] == b'=' {
+        at += 1
+    }
+    let end = auth_space(b, at)
+    if end == list.len(b) || b[end] == b',' {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+// A comma can introduce either another challenge or a parameter of this one.
+// The equals sign after the next token distinguishes the two.
+fn auth_field(mut offers: Offers, b: Bytes) -> bool {
+    let n = list.len(b)
+    let mut at = auth_space(b, 0)
+    while at < n {
+        if b[at] == b',' {
+            at = auth_space(b, at + 1)
+            continue
+        }
+        let end = auth_token(b, at)
+        if end == at {
+            return false
+        }
+        auth_offer(mut offers, list.slice(b, at, end))
+        at = auth_space(b, end)
+        if at == n || b[at] == b',' {
+            continue
+        }
+        if b[end] != b' ' {
+            return false
+        }
+        if let Some(after) = token68_end(b, at) {
+            at = after
+            continue
+        }
+        loop {
+            let key_end = auth_token(b, at)
+            let equal = auth_space(b, key_end)
+            if key_end == at || equal == n || b[equal] != b'=' {
+                return false
+            }
+            let Some(after) = auth_value(b, auth_space(b, equal + 1)) else {
+                return false
+            }
+            at = auth_space(b, after)
+            if at == n {
+                break
+            }
+            if b[at] != b',' {
+                return false
+            }
+            while at < n && b[at] == b',' {
+                at = auth_space(b, at + 1)
+            }
+            let next = auth_space(b, auth_token(b, at))
+            if next == n || b[next] != b'=' {
+                break
+            }
+        }
+    }
+    true
+}
+
+fn basic_offered(wire: Bytes, head: http1.Head) -> Result[(), http_client.FetchError] {
+    let mut offers = Offers(basic: false, stronger: None, other: None)
+    for i in 0 .. head.count {
+        let f = head.fields[i]
+        if http1.equal_ascii_lower(
+            list.slice(wire, f.name.start, f.name.end),
+            b"proxy-authenticate",
+        )
+            && !auth_field(mut offers, list.slice(wire, f.value.start, f.value.end)) {
+            return Error(Proxy(AuthRequired))
+        }
+    }
+    if let Some(name) = offers.stronger {
+        return Error(Proxy(UnsupportedAuth(clone(name))))
+    }
+    if offers.basic {
+        return Ok(())
+    }
+    if let Some(name) = offers.other {
+        return Error(Proxy(UnsupportedAuth(clone(name))))
+    }
+    Error(Proxy(AuthRequired))
+}
+
+fn reusable_407(
+    mut reader: ReadHalf,
+    mut wire: Bytes,
+    head: http1.Head,
+    until: Until,
+) -> Result[bool, http_client.FetchError] waits {
+    let Ok(
+        (frame, _, true),
+    ) = http_connection_fields.response_metadata(wire, view head, false, PROXY_HEAD_MAX) else {
+        return Ok(false)
+    }
+    if frame == CloseDelimited {
+        return Ok(false)
+    }
+    let mut decoder = http.decoder(frame, head, PROXY_HEAD_MAX, PROXY_HEAD_MAX)
+    let mut at = head.end
+    loop {
+        let progress = http.decode(mut decoder, list.slice(wire, at, list.len(wire)))
+        at += decoder.used
+        match progress {
+            Done => return Ok(at == list.len(wire)),
+            Failed(_) => return Ok(false),
+            Data(_) => continue,
+            More => (),
+        }
+        if at < list.len(wire) {
+            continue
+        }
+        at = 0
+        list.clear(mut wire)
+        let room = list.capacity(wire)
+        match host.recv_bounded(mut reader, mut wire, room, until) {
+            Error(TimedOut) => return Error(Http(Deadline)),
+            Error(Aborted) => return Error(Http(Cancelled)),
+            Ok(0) | Error(_) => return Ok(false),
+            Ok(_) => (),
+        }
+    }
+}
+
+type TunnelReply: key = Established | RetryBasic(bool)
+
+fn connect_request(
     mut reader: ReadHalf,
     mut writer: WriteHalf,
     origin_host: String,
     port: u16,
     auth: Option[View[Bytes]],
+    challenge: bool,
     until: Until,
-) -> Result[(), http_client.FetchError] waits {
+) -> Result[TunnelReply, http_client.FetchError] waits {
     let target = tunnel_target(origin_host, port)
     let mut request: Bytes = list.with_capacity(256)
     list.append(mut request, string.as_bytes("CONNECT "))
@@ -76,6 +292,10 @@ fn connect_tunnel(
             Error(e) => return Error(Http(Receive(e))),
         }
     }
+    if head.status == 407 && challenge {
+        basic_offered(wire, head)?
+        return Ok(RetryBasic(reusable_407(mut reader, mut wire, head, until)?))
+    }
     if head.status == 407 {
         return Error(Proxy(AuthRequired))
     }
@@ -86,7 +306,7 @@ fn connect_tunnel(
     if list.len(wire) != head.end {
         return Error(Proxy(MalformedResponse))
     }
-    Ok(())
+    Ok(Established)
 }
 
 fn proxy_presenting(
@@ -102,15 +322,18 @@ fn proxy_presenting(
     tls.connect_presenting(n, take socket, name, roots, chain, key, alpn, until)
 }
 
-fn https_tunnel(
+fn proxy_stream(
     n: Net,
     c: Clock,
-    take socket: Socket,
     trust: Trust,
-    site: Arc[Site],
     proxy: PoolProxy,
+    addr: Addr,
     deadline: u64,
-) -> Result[http_client.Connection, http_client.FetchError] waits {
+) -> Result[(ReadHalf, WriteHalf), http_client.FetchError] waits {
+    let socket = result.map_err(http_client.connect_tcp(n, addr, c, deadline), http_error)?
+    if !http_client.proxy_is_https(proxy.route) {
+        return Ok(net.split(take socket))
+    }
     let until = At(c, deadline)
     let name = http_client.proxy_host(proxy.route)
     let roots = match proxy.trust {
@@ -122,22 +345,64 @@ fn https_tunnel(
         Some(id) => proxy_presenting(n, take socket, name, roots, id.chain, id.key, alpn, until),
         None => tls.connect(n, take socket, name, roots, alpn, until),
     }
-    let (take r, take w, _) = match take outer {
-        Ok(take stream) => take stream,
-        Error(TimedOut) => return Error(Http(Deadline)),
-        Error(Aborted) => return Error(Http(Cancelled)),
-        Error(e) => return Error(Proxy(Handshake(e))),
+    match take outer {
+        Ok((take input, take output, _)) => Ok((take input, take output)),
+        Error(TimedOut) => Error(Http(Deadline)),
+        Error(Aborted) => Error(Http(Cancelled)),
+        Error(e) => Error(Proxy(Handshake(e))),
     }
+}
+
+fn close_stream(take reader: ReadHalf, take writer: WriteHalf) noalloc {}
+
+fn connect_tunnel(
+    n: Net,
+    c: Clock,
+    trust: Trust,
+    site: Arc[Site],
+    proxy: PoolProxy,
+    addr: Addr,
+    deadline: u64,
+) -> Result[(ReadHalf, WriteHalf), http_client.FetchError] waits {
+    let (take r, take w) = proxy_stream(n, c, trust, proxy, addr, deadline)?
     let mut reader = take r
     let mut writer = take w
-    connect_tunnel(
+    let until = At(c, deadline)
+    if http_client.challenge_basic(proxy.route) {
+        match connect_request(mut reader, mut writer, site.host, site.port, None, true, until)? {
+            Established => return Ok((take reader, take writer)),
+            RetryBasic(true) => (),
+            RetryBasic(false) => {
+                close_stream(take reader, take writer)
+                let (take input, take output) = proxy_stream(n, c, trust, proxy, addr, deadline)?
+                reader = take input
+                writer = take output
+            },
+        }
+    }
+    let _ = connect_request(
         mut reader,
         mut writer,
         site.host,
         site.port,
         http_client.proxy_auth(proxy.route),
+        false,
         until,
     )?
+    Ok((take reader, take writer))
+}
+
+fn https_tunnel(
+    n: Net,
+    c: Clock,
+    take reader: ReadHalf,
+    take writer: WriteHalf,
+    trust: Trust,
+    site: Arc[Site],
+    deadline: u64,
+) -> Result[http_client.Connection, http_client.FetchError] waits {
+    let until = At(c, deadline)
+    let alpn = http_client.http11()
     if !site.tls {
         return result.map_err(
             http_client.idle_connection(take reader, take writer, site.authority, c, deadline),
@@ -170,22 +435,35 @@ fn connect_via_proxy_ip(
     deadline: u64,
 ) -> Result[http_client.Connection, http_client.FetchError] waits {
     let proxy_addr = Addr(ip, port: http_client.proxy_port(proxy.route))
-    let socket = result.map_err(http_client.connect_tcp(n, proxy_addr, c, deadline), http_error)?
     let auth = http_client.proxy_auth(proxy.route)
     let tunnel = match http_client.proxy_kind(proxy.route) {
-        HttpsConnect => return https_tunnel(n, c, take socket, trust, site, proxy, deadline),
-        HttpConnect => {
-            let (take r, take w) = net.split(take socket)
-            let mut reader = take r
-            let mut writer = take w
-            connect_tunnel(mut reader, mut writer, site.host, site.port, auth, At(c, deadline))?
+        HttpsConnect | HttpConnect => {
+            let (
+                take reader,
+                take writer,
+            ) = connect_tunnel(n, c, trust, site, proxy, proxy_addr, deadline)?
+            if http_client.proxy_is_https(proxy.route) {
+                return https_tunnel(n, c, take reader, take writer, trust, site, deadline)
+            }
             match net.join(take reader, take writer) {
                 Ok(take tunnel) => take tunnel,
                 Error(_) => return Error(Proxy(TunnelClosed)),
             }
         },
-        Socks4(remote) => socks_tunnel(take socket, n, c, deadline, site, auth, true, remote)?,
-        Socks5(remote) => socks_tunnel(take socket, n, c, deadline, site, auth, false, remote)?,
+        Socks4(remote) => {
+            let socket = result.map_err(
+                http_client.connect_tcp(n, proxy_addr, c, deadline),
+                http_error,
+            )?
+            socks_tunnel(take socket, n, c, deadline, site, auth, true, remote)?
+        },
+        Socks5(remote) => {
+            let socket = result.map_err(
+                http_client.connect_tcp(n, proxy_addr, c, deadline),
+                http_error,
+            )?
+            socks_tunnel(take socket, n, c, deadline, site, auth, false, remote)?
+        },
     }
     if !site.tls {
         return result.map_err(
@@ -248,15 +526,15 @@ fn open_via_proxy(
             Ok(take conn) => return Ok(take conn),
             Error(Http(Deadline)) => return Error(Http(Deadline)),
             Error(Http(Cancelled)) => return Error(Http(Cancelled)),
-            Error(Proxy(pe)) => return Error(Proxy(pe)),
+            Error(Proxy(take pe)) => return Error(Proxy(take pe)),
             Error(Http(Connect(Denied))) => (),
-            Error(e) => {
-                failure = Some(e)
+            Error(take e) => {
+                failure = Some(take e)
             },
         }
     }
-    match failure {
-        Some(e) => Error(e),
+    match take failure {
+        Some(take e) => Error(take e),
         None => Error(Http(Connect(Denied))),
     }
 }

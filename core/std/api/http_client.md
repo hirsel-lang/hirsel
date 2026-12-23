@@ -198,7 +198,7 @@ pub type Timing: key + send {
 }
 pub fn timing(deadline_ns: u64, connect_ns: Option[u64], silence_ns: Option[u64]) -> Timing noalloc
 pub fn set_silence(mut c: Connection, silence_ns: Option[u64]) noalloc
-pub type ProxyError: send = InvalidUrl | UnsupportedScheme | Refused(u16) | AuthRequired | MalformedResponse | TunnelClosed | Handshake(NetError) | OriginIdentity
+pub type ProxyError: send = InvalidUrl | UnsupportedScheme | Refused(u16) | AuthRequired | UnsupportedAuth(String) | MalformedResponse | TunnelClosed | Handshake(NetError) | OriginIdentity
 pub opaque type Proxy: shareable + send
 pub type ProxyPolicy: send = NoProxy | Route(Proxy)
 pub fn proxy(url: String, no_proxy: String) -> Result[Proxy, ProxyError]
@@ -208,6 +208,7 @@ pub fn proxy_host(p: Proxy) -> View[String] in p noalloc
 pub fn proxy_port(p: Proxy) -> u16 noalloc
 pub fn proxy_is_https(p: Proxy) -> bool noalloc
 pub fn proxy_has_auth(p: Proxy) -> bool noalloc
+pub fn proxy_challenge_basic(take p: Proxy) -> Proxy
 pub fn proxy_bypasses(p: Proxy, host: String, port: u16) -> bool noalloc
 pub fn proxy_for(policy: ProxyPolicy, host: String, port: u16, secure: bool) -> Option[(String, u16)]
 pub type RedirectHop: send { from_url: String, to_url: String, status: u16, hop: u8, same_origin: bool, https: bool }
@@ -274,6 +275,13 @@ waiter queue and limits. The pool owns `Net` and `Trust`.
 `pool_with_proxy` accepts an `https://` proxy (default port 443) with `PublicWeb1`.
 It verifies both peers with the pool trust. Use `pool_with_tls_proxy` for separate proxy
 trust or a client identity scoped to the proxy. This constructor requires an HTTPS proxy.
+By default a CONNECT request includes any Basic credentials from the proxy URL.
+Pass the route through `proxy_challenge_basic` to wait for a 407 offering Basic.
+The client retries once, reusing a persistent connection after consuming the reply
+or reopening the same proxy with the same trust and deadline. Digest, NTLM and
+Negotiate take precedence over Basic and return `UnsupportedAuth`. A second 407
+returns `AuthRequired`. SOCKS and routes without a login are unchanged.
+
 Both constructors use CONNECT for HTTP and HTTPS origins. Grant `Connect` to the proxy
 and `Tls` for each TLS peer on the proxy port. A failure to verify the proxy gives
 `Proxy(Handshake(Tls(Certificate(...))))`. A failure to verify the origin gives

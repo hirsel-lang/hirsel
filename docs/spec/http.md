@@ -796,6 +796,20 @@ for that origin, uses `start` and `finish_request`, and shares the fetch's absol
 through DNS, connect, TLS, redirect drain and every final `fetch_read`. Every wait observes
 cancellation.
 
+**CONNECT authentication.** An HTTP or HTTPS proxy URL with a login sends Basic
+on CONNECT by default. With `proxy_challenge_basic`, send an anonymous CONNECT first.
+On 407, read the Proxy-Authenticate challenges (RFC 9110 §11). Negotiate, NTLM
+and Digest take precedence over Basic and give `Proxy(UnsupportedAuth(name))`.
+If only unrecognized methods are offered, report a token of at most 32 bytes.
+Never include parameters in the error. A missing or malformed offer, no login
+or a second 407 gives `Proxy(AuthRequired)`.
+
+For Basic, retry once within the same deadline. Reuse the connection only when
+the reply permits persistence, consumes exactly its framing and fits the CONNECT
+limits (16384 bytes of decoded body and the same head and trailer budget).
+Otherwise reconnect to the same proxy address with the same TLS checks.
+SOCKS authentication is unchanged.
+
 **HTTPS proxies.** A pool fixes the proxy endpoint, credentials, trust and bypass rules.
 Only connections in that pool can be reused. For an `https://` proxy, negotiate HTTP/1.1
 over verified TLS to the proxy, then issue CONNECT for the origin host and port. The proxy

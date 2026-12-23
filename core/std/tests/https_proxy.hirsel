@@ -307,8 +307,169 @@ fn https_proxy_mutual(n: Net, c: Clock, tasks: Tasks) waits {
     proxy_exchange(n, c, tasks, Mutual)
 }
 
+type ChallengePeer: send {
+    listener: Listener,
+    secure: bool,
+    until: Until
+}
+
+fn challenge_stream(
+    mut listener: Listener,
+    secure: bool,
+    until: Until,
+) -> (ReadHalf, WriteHalf) waits {
+    let (take socket, _) = result.unwrap(host.accept(mut listener, until))
+    if !secure {
+        return net.split(take socket)
+    }
+    let hello = result.unwrap(tls.hello(take socket, until))
+    let (take chain, take key, _) = support.server_identity()
+    let (
+        take input,
+        take output,
+        _,
+    ) = result.unwrap(tls.accept(take hello, chain, key, ["http/1.1"], until))
+    (take input, take output)
+}
+
+fn check_connect(mut input: ReadHalf, until: Until, login: bool) waits {
+    let (wire, h) = http_fetch_proxy.read_head(mut input, until)
+    assert(list.slice(wire, h.method.start, h.method.end) == b"CONNECT")
+    assert(list.slice(wire, h.target.start, h.target.end) == b"origin.test:443")
+    assert(http_fetch_proxy.header_value(wire, h, b"authorization") == None)
+    let auth = http_fetch_proxy.header_value(wire, h, b"proxy-authorization")
+    if login {
+        assert(auth == Some(b"Basic dTpw"))
+    } else {
+        assert(auth == None)
+    }
+}
+
+fn challenge_peer(take peer: ChallengePeer) waits {
+    let mut p = take peer
+    let until = p.until
+    let secure = p.secure
+    let refused =
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n"
+    let challenges = [
+        b"Other realm=\"a, Basic x\"",
+        b"Other realm=\"a,b\", Basic=token",
+        b"BasicExtra",
+        b"Basic, Digest realm=\"a,b\"",
+        b"NTLM\r\nProxy-Authenticate: Basic",
+        b"Basic, Negotiate",
+        b"Basic realm=\"unfinished",
+        b"VeryLongMethodNameWithMoreThanThirtyTwoLetters",
+    ]
+    for offer in challenges {
+        let (take r, take w) = challenge_stream(mut p.listener, secure, until)
+        let mut input = take r
+        let mut output = take w
+        check_connect(mut input, until, false)
+        let mut msg = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: "
+        list.append(mut msg, offer)
+        list.append(mut msg, b"\r\nContent-Length: 0\r\n\r\n")
+        result.unwrap(net.send_all(mut output, msg, b"", until))
+        tunnel_eof(mut input, until)
+    }
+    {
+        let (take r, take w) = challenge_stream(mut p.listener, secure, until)
+        let mut input = take r
+        let mut output = take w
+        check_connect(mut input, until, false)
+        result
+            .unwrap(net.send_all(
+            mut output,
+            b"HTTP/1.1 407 Auth\r\nProxy-Authenticate: Other realm=\"a,b\", bAsIc realm=\"q\"\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            b"",
+            until,
+        ))
+        check_connect(mut input, until, true)
+        result.unwrap(net.send_all(mut output, refused, b"", until))
+        tunnel_eof(mut input, until)
+    }
+    {
+        let (take r, take w) = challenge_stream(mut p.listener, secure, until)
+        let mut input = take r
+        let mut output = take w
+        check_connect(mut input, until, false)
+        result
+            .unwrap(net.send_all(
+            mut output,
+            b"HTTP/1.1 407 Auth\r\nProxy-Authenticate: Other\r\nProxy-Authenticate: Basic\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            b"",
+            until,
+        ))
+        tunnel_eof(mut input, until)
+    }
+    let (take r, take w) = challenge_stream(mut p.listener, secure, until)
+    let mut input = take r
+    let mut output = take w
+    check_connect(mut input, until, true)
+    result.unwrap(net.send_all(mut output, b"HTTP/1.1 403 Forbidden\r\n\r\n", b"", until))
+    tunnel_eof(mut input, until)
+}
+
+fn challenge_refusals(n: Net, c: Clock, tasks: Tasks, secure: bool) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let end = host.mono_ns(c) + 15000000000
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        ChallengePeer(listener: take listener, secure, until: At(c, end)),
+        challenge_peer,
+    )
+    let scheme = if secure {
+        "https"
+    } else {
+        "http"
+    }
+    let p = result.unwrap(std.http_client.proxy("\(scheme)://u:p@127.0.0.1:\(addr.port)", ""))
+    let (_, _, take roots) = support.server_identity()
+    let mut cfg = std.http_client.limits(1024)
+    cfg.conns_max = 1
+    let pool = result
+        .unwrap(std.http_client.pool_with_proxy(
+        n,
+        c,
+        tasks,
+        Roots(take roots),
+        PublicWeb1,
+        [],
+        Route(std.http_client.proxy_challenge_basic(take p)),
+        cfg,
+    ))
+    let cl = std.http_client.handle(pool)
+    for expected in [
+        "Other",
+        "Other",
+        "BasicExtra",
+        "Digest",
+        "NTLM",
+        "Negotiate",
+        "",
+        "",
+        "",
+        "403",
+    ] {
+        let mut out: Bytes = []
+        match std.http_client.get(cl, mut out, "https://origin.test/path", end) {
+            Error(Proxy(UnsupportedAuth(name))) => assert(name == expected && expected != ""),
+            Error(Proxy(AuthRequired)) => assert(expected == ""),
+            Error(Proxy(Refused(403))) => assert(expected == "403"),
+            _ => fail("unexpected proxy authentication result"),
+        }
+        assert(list.len(out) == 0)
+    }
+    drop(take cl)
+    drop(take pool)
+    result.unwrap(task.join(take server))
+}
+
 @test
 fn https_proxy_refusals(n: Net, c: Clock, tasks: Tasks) waits {
+    challenge_refusals(n, c, tasks, false)
+    challenge_refusals(n, c, tasks, true)
     for scenario in [
         WrongProxy,
         WrongOrigin,
