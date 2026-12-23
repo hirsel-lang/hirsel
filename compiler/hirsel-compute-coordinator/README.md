@@ -60,19 +60,19 @@ It is bound to the selection in `rollout/active.json`, read before and after the
 | Field | Source |
 | --- | --- |
 | `workers` | Each worker's answer to a pin probe. `run` is the worker's incarnation, not its process. |
-| `holder` | `cordon` if any worker said it is cordoned, empty only when every worker said it is not. |
 | `running` | Attempts not finished, including `Reserved` and unresolved ones. |
 | `waiting` | Attempts not yet assigned. |
 | `crossed` | Real declarations refused because the bearer had the other role, both ways within 15 seconds. |
 | `depot_unauthorized`, `depot_missing`, `depot_sha256` | Always `null`. The coordinator has no Depot access. |
+| `holder` | Always `null`. Only the owner of the shield can name its holder or say there is none. |
 
 A `null` field was not observed and never means zero. `running` is `null` for the first
 35 minutes after a restart, because earlier attempts may still be on a worker. `transport`
 is `simulated` when the coordinator or any worker has a loopback address.
 
-A round writes nothing if a worker is silent or on another generation, or if the selection
-changes, is fenced or names another policy or generation. The last record then goes stale.
-Its reason goes to stderr once.
+A round writes nothing if a worker is silent, cordoned or on another generation, or if the
+selection changes, is fenced or names another policy or generation. The last record then
+goes stale. The reason goes to stderr once.
 
 ## Attempts
 
