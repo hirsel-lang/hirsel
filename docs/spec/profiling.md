@@ -573,11 +573,19 @@ Dropping allocation or free events marks callsite aggregation inexact.
 The final runtime peak counters are independent of those transport losses.
 
 On Linux x86-64, `prof run --mem` selects a separately linked diagnostic
-runtime. Ordinary and CPU-only builds omit its hooks and storage. Live
-capture accepts bare `--mem`. The importer samples allocation traffic at the
-requested byte rate, replaying every aligned payload allocation and free
-for retention. `peak_live_bytes` and `live_bytes` give the maximum and final
-live payload. At rate one the allocation rows sum to `mem_stacks`,
+runtime. Ordinary and CPU-only builds omit its hooks and storage. The
+importer replays every aligned payload allocation and free in both modes, so
+`prof peak-mem` gives the exact live bytes of each source position at the peak
+and at the end. The rate applies only to the allocation rows, which count all
+traffic. `--mem=exact` counts every allocation there too, at rate one, and
+refuses another rate. Its `callsites_exact` is true when no record was lost and
+the capture is not a snapshot of a running program.
+
+A position is the innermost frame that has a file and line. Storage that a
+list, map or text operation allocates counts at the line that called it. An
+allocation the runtime makes for itself has no position. `peak_live_bytes` and
+`live_bytes` give the maximum and final live payload. At rate one the
+allocation rows sum to `mem_stacks`,
 `mem_allocated_bytes` and `mem_frees`. Freed bytes plus live bytes equal
 allocated bytes. `mem_attributed_ppm` is the share of allocated bytes with
 at least one resolved function, in parts per million. It is absent for

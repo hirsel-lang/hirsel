@@ -1404,7 +1404,7 @@ hirsel audit --since origin/main --release --frozen
 ## CPU profiles
 
 ```text
-hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--mem] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
+hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--mem[=exact|sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
 hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--json]
 hirsel prof snapshot <FILE.hprof>
