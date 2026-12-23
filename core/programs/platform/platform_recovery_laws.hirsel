@@ -1166,7 +1166,7 @@ fn unread_group_case(c: Clock, rnd: Random, preparing: bool) waits {
     unplug(mut o)
 }
 
-type UnreadTable = UnreadGroups | UnreadWakes | UnreadDeploys | UnreadDirty
+type UnreadTable = UnreadGroups | UnreadWakes | UnreadDeploys | UnreadDirty | UnreadPlaces
 
 // Points one of this host's tables at a table of another Store, which it cannot read.
 fn set_table(mut h: Host, from: Tables, table: UnreadTable) {
@@ -1182,6 +1182,9 @@ fn set_table(mut h: Host, from: Tables, table: UnreadTable) {
         },
         UnreadDirty => {
             h.t.dirty = store.copy_env(from.dirty)
+        },
+        UnreadPlaces => {
+            h.t.place_configs = store.copy_env(from.place_configs)
         },
     }
 }
@@ -1426,6 +1429,30 @@ fn unread_open_case(c: Clock, rnd: Random, table: UnreadTable, label: String) wa
     unplug(mut o)
 }
 
+// The launcher sends OLD's answer again only to a new session, so a lost one leaves the deploy open.
+fn unread_answer_case(c: Clock, rnd: Random) waits {
+    let label = "unread group, cutover answered"
+    let (take r0, old, take go) = cut_case(c, rnd)
+    let mut r = take r0
+    let other = rig(c, rnd, 4u64)
+    pump(mut r, take go)
+    let answered = observed_cut(mut r, old, CutInstalled(2u64, true))
+    list.clear(mut r.asked)
+    feed_unread(mut r, other, UnreadGroups, take answered)
+    expect(cutover_acks(r) == 0u64, "\(label): the unread answer was acknowledged")
+    retry_unread(mut r, label)
+    expect(
+        match deploy_outcome(r.h, "g") {
+            Some(Installed(_)) => true,
+            _ => false,
+        }
+            && cutover_acks(r) == 1u64, "\(label): the answer did not install the deploy once",
+    )
+    unplug(mut r)
+    let mut o = take other
+    unplug(mut o)
+}
+
 /// A group whose records cannot be read when Platform meets its launcher again is left as it
 /// is until they can: its processes, its exits, its start and its listener.
 @test
@@ -1455,6 +1482,111 @@ fn unread_catalog_only_delays_interrupted_deploys(c: Clock, rnd: Random) -> Resu
     unread_held_case(c, rnd, WhileWaiting, "unread deploys, OLD ended while they waited")
     unread_group_case(c, rnd, false)
     unread_group_case(c, rnd, true)
+    unread_answer_case(c, rnd)
+    Ok(())
+}
+
+type Permission = Revoked | Unconfirmed | Allowed
+
+fn revocation_case(
+    c: Clock,
+    rnd: Random,
+    table: UnreadTable,
+    permission: Permission,
+    reconnects: bool,
+    label: String,
+) waits {
+    let mut r = rig(c, rnd, 5u64)
+    let hub = open_publish_hub(mut r, 2000u32)
+    let mut grants = launcher.no_grants()
+    list.push(mut grants.added, "Random")
+    open_place_ask(mut r, hub, 1u64, open_publish_tree("child", grants.added))
+    finish_open_publish_with(
+        mut r,
+        81u8,
+        20u64,
+        take grants,
+        [bound_kind(Random, 0u32, "random")],
+        list.new(),
+    )
+    let name = place_must(fill_open_child(mut r, "child", 81u8), "child fill")
+    op_wake(mut r, name)
+    answer_opened(mut r, name, 1u64)
+    let child = last(r, name)
+    if let Revoked = permission {
+        let mut narrow = open_class(2000u32)
+        narrow.ceiling = ceiling_of([bound_kind(Clock, 0u32, "clock")])
+        let _ = must(
+            class_approve(mut r.h, "hub", "repos", approved_line(narrow)),
+            "narrow the configuration",
+        )
+    }
+    let other = rig(c, rnd, 4u64)
+    let kept = store.copy_env(r.h.t)
+    list.clear(mut r.asked)
+    set_table(mut r.h, other.h.t, table)
+    // The same change is announced twice: the second must not restart the count.
+    for _ in 0u64 .. 2u64 {
+        let mut out: List[launcher.Request] = list.new()
+        stop_revoked_open_children(mut r.h, "hub", mut out)
+        pump(mut r, take out)
+    }
+    expect(ordered(r, child) == 0u64, "\(label): stopped before its permission was read again")
+    if reconnects {
+        let inventory = launcher.handle(mut r.f, Hello)
+        feed(mut r, take inventory)
+        expect(ordered(r, child) == 0u64, "\(label): the reconnect stopped an unread child")
+    }
+    if let Unconfirmed = permission {} else {
+        set_table(mut r.h, kept, table)
+    }
+    retry_unread(mut r, label)
+    let stopped = orders(r.asked, child) != 0u64
+    expect(
+        match permission {
+            Allowed => !stopped,
+            _ => stopped,
+        }, "\(label): the first retry decided wrongly, stopped \(stopped)",
+    )
+    set_table(mut r.h, kept, table)
+    if reconnects && option.is_some(r.h.store_retries.retry_at) {
+        retry_unread(mut r, label)
+    }
+    if let Allowed = permission {
+        expect(run_gen(r.h, name) == Some(1u64), "\(label): the allowed child lost its run")
+    } else {
+        finish(mut r, child, Code(0i32), Some(None))
+        let from = list.len(r.asked)
+        feed(mut r, [PlaceLink(clone(hub), string.from(name), "repos", 0u64, 7u64)])
+        let refused = match found_since(r, from, name, 7) {
+            Some(Unwakeable) => true,
+            _ => false,
+        }
+        expect(
+            match permission {
+                Revoked => refused && list.len(gens(r, name)) == 1u64,
+                _ => !refused && list.len(gens(r, name)) == 2u64,
+            }, "\(label): the next link did not follow the permission",
+        )
+    }
+    unplug(mut r)
+    let mut o = take other
+    unplug(mut o)
+}
+
+/// A changed Places configuration takes effect on a running child whose permission cannot be
+/// read: it is read once more, and a child still unconfirmed then is stopped.
+@test
+fn an_unread_permission_never_outlives_a_revocation(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let tables: List[
+        (UnreadTable, String),
+    ] = [(UnreadGroups, "group"), (UnreadPlaces, "configuration")]
+    for (table, name) in tables {
+        revocation_case(c, rnd, table, Revoked, false, "unread \(name) once, then revoked")
+        revocation_case(c, rnd, table, Unconfirmed, false, "unread \(name) twice")
+        revocation_case(c, rnd, table, Allowed, false, "unread \(name) once, then allowed")
+        revocation_case(c, rnd, table, Unconfirmed, true, "unread \(name) twice, reconnected")
+    }
     Ok(())
 }
 
