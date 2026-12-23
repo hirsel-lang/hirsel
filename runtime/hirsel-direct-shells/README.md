@@ -599,6 +599,8 @@ pointers. TLS keys are borrowed Secret designations.
 | 239 | 2 | finalizer_begin | p | 0 | 0 |
 | 239 | 3 | finalizer_end | p | 0 | 0 |
 | 239 | 4 | channel_sender | p | retained sender | 0 |
+| 239 | 5 | check_begin | bytes | check frame, or 1 when none may start | 0 |
+| 239 | 6 | check_end | frame | 0 | 0 |
 | 240 | 0 | places.link_send | frame* | link status | 0 |
 | 240 | 1 | places.link_recv | out* | link status | 0 |
 | 240 | 2 | places.link_close | mask (1 in, 2 out, 3 both) | link status | 0 |
@@ -964,6 +966,13 @@ returns `(requested, 2, available)` from the allocator. Modes 2 and 3 enter
 and leave the resource's finalizer grant. Mode 1 consumes the allocation
 and requires its original storage charge. Mode 4 borrows a live channel
 pointer and returns a sender reference that the caller must drop.
+
+Modes 5 and 6 bracket the check a test build runs on a dropped value. Mode 5
+opens a scope of `bytes` that no other scope pays for, lifts the step limit,
+hides a cancellation and stops sweeps from counting. It returns 1 and opens
+nothing while a failure is pending or a check already runs in this context.
+Mode 6 takes the frame from mode 5 and restores the interrupted scope. The
+caller runs it on every exit from the check, a failure included.
 
 The global function `hirsel_core_scram_io` marks support for op 238 (TLS-6).
 Modes 0 and 1 require a zero handle and a verified TLS write half as

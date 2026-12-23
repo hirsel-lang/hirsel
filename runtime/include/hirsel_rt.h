@@ -262,8 +262,6 @@ void hirsel_core_law_reach(uint64_t, uint8_t);
 void hirsel_core_law_reach_loop(uint64_t, uint64_t);
 void hirsel_core_law_witness(uint64_t, uint8_t, void *);
 void hirsel_core_law_observe(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-void hirsel_core_test_db_teardown_register(uint64_t);
-uint8_t hirsel_core_test_db_teardown(void *, uint64_t, uint64_t);
 hirsel_pair hirsel_core_byte_grant(void *, uint64_t);
 void hirsel_core_main_error(void *, uint64_t, uint64_t, uint64_t, uint64_t);
 uint64_t hirsel_core_ingress_right(void *, uint64_t, uint64_t);

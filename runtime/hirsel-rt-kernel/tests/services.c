@@ -31,14 +31,13 @@ extern Result hirsel_core_port_fill(W,W,W,Buffer *,W), hirsel_core_udp_fill_pack
 extern Result hirsel_core_port_reply(W,W,W,W,W,W,W,W,W,W,W);
 extern void hirsel_core_law_observe(W,W,W,W,W,W,W), hirsel_core_law_witness(W,B,W);
 extern void hirsel_core_law_reach_sites(W,W,W), hirsel_core_law_reach(W,B), hirsel_core_law_reach_loop(W,W);
-extern void hirsel_core_test_db_teardown_register(W), hirsel_core_test_io_sweep(void);
-extern B hirsel_core_test_db_teardown(W,W,W);
+extern void hirsel_core_test_io_sweep(void);
 extern void hirsel_core_test_flow_run(bool,W,W,void (*)(W,W));
 extern void hirsel_core_test_flow_run_pool(W,W,W,void (*)(W,W));
 extern B hirsel_core_flow(W,W,B,W,W *,W);
 extern void hirsel_core_flow_drop(W);
 
-static W runs, torn, emitted;
+static W runs, emitted;
 static B simple(W ctx,W cfg,B *out) {
     assert(ctx && cfg);
     ++runs;
@@ -50,12 +49,6 @@ static bool describe(W user,W data,W len) {
     assert(user == 81 && len == 3 && !memcmp((void *)data,"abc",3));
     ++emitted;
     return true;
-}
-static B teardown(W ctx,W db,W site) {
-    assert(db == 91 && site == 7 && !torn);
-    ++torn;
-    assert(!hirsel_core_test_db_teardown(ctx,db,site));
-    return 0;
 }
 static void flow(W ctx,W state) {
     W out[4];
@@ -109,10 +102,6 @@ static B exercise(W ctx,W cfg,B *out) {
     hirsel_core_law_witness((W)&b,1,ctx);
     hirsel_core_law_observe(ctx,7,3,0,0,0,0);
     hirsel_core_law_observe(ctx,3,0,0,0,0,0);
-    hirsel_core_test_db_teardown_register((W)teardown);
-    W saved = *(W *)ctx;
-    assert(!hirsel_core_test_db_teardown(ctx,91,7) && saved == *(W *)ctx);
-    hirsel_core_test_db_teardown_register(0);
     return simple(ctx,cfg,out);
 }
 
@@ -125,7 +114,7 @@ void service_tests(void) {
     hirsel_core_law_reach(0,0);
     hirsel_core_law_reach_loop(1,7);
     hirsel_core_test_io_sweep();
-    assert(hirsel_core_run(cfg,exercise)==32 && emitted==1 && torn==1);
+    assert(hirsel_core_run(cfg,exercise)==32 && emitted==1);
     assert(hirsel_core_test_run_last(cfg,simple)==32);
     assert(hirsel_core_test_run_scripted(cfg,simple,37)==32);
     assert(hirsel_core_os_run_recording_with_units(input,0,0,simple,0,0,0,1,1,false)==103);

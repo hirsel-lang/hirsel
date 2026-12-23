@@ -9,6 +9,8 @@ extern uint8_t hirsel_core_try_send(Word, Word *);
 extern uint8_t hirsel_core_try_receive(Word, Word *);
 extern void hirsel_core_sender_drop(Word);
 extern uint8_t hirsel_core_receiver_drop(Word, Word);
+extern Word hirsel_core_test_sweep_begin(Word, Word);
+extern Word hirsel_core_test_sweep_end(void);
 
 static Word call(Word ctx, uint8_t mode, Word *args) {
     Outcome r = hirsel_core_host_io(ctx, 239, 0, args, mode, 7);
@@ -54,6 +56,23 @@ static void resource(Word ctx) {
     hirsel_core_limit_exit(ctx);
 }
 
+static void check(Word ctx) {
+    Word args[] = {16, 8, 24, 8}, size = 4096;
+    assert(hirsel_core_limit_enter(ctx, 128).ptr);
+    hirsel_core_test_sweep_begin(1, 0);
+    Word state = call(ctx, 5, &size);
+    assert(state > 1 && call(ctx, 5, &size) == 1);
+    room(ctx, 4096);
+    Word p = call(ctx, 0, args);
+    assert(p && !call(ctx, 1, (Word[]){p, 24}));
+    assert(!call(ctx, 6, &state));
+    Outcome r = hirsel_core_host_io(ctx, 239, 0, args, 0, 7);
+    assert(r.error == 2 && r.written == 128);
+    assert(hirsel_core_test_sweep_end() == 1);
+    room(ctx, 128);
+    hirsel_core_limit_exit(ctx);
+}
+
 static void sender(Word ctx) {
     Channel c = hirsel_core_channel_new(ctx, 1, (Value){8, 8, 8, 0}, 7);
     assert(!c.status && c.sender && c.receiver);
@@ -74,13 +93,14 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     Word args[] = {16, 8, 24, 64};
     denied(ctx, 1, 0, args);
-    denied(ctx, 0, 5, args);
+    denied(ctx, 0, 7, args);
     denied(ctx, 0, 0, (Word[]){16, 3, 24, 64});
-    for (unsigned mode = 0; mode <= 4; mode++) {
+    for (unsigned mode = 0; mode <= 6; mode++) {
         denied(ctx, 0, mode, NULL);
         if (mode) denied(ctx, 0, mode, (Word[]){0});
     }
     resource(ctx);
+    check(ctx);
     sender(ctx);
     runs++;
     return 0;
@@ -89,6 +109,6 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
 int main(void) {
     Word input[40] = {65536, [5]=512};
     assert(!hirsel_core_os_run(input, 0, exercise) && runs == 1);
-    puts("Direct resource admission, finalizer grants, refunds, sender ownership and refusals passed");
+    puts("Direct resource admission, finalizer grants, refunds, checks, sender ownership and refusals passed");
     return 0;
 }

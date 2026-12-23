@@ -247,7 +247,6 @@ half supplies `__hirsel_settings_bind` on every target except iOS.
 | sim_world_entry.rs | `hirsel_core_entry_sim_net`, `hirsel_core_entry_sim_fs`, `hirsel_core_os_run_sim_world` |
 | tape/run.rs | `hirsel_core_test_replay_provider_calls`, `hirsel_core_os_replay` |
 | tape/run/start.rs | `hirsel_core_os_run_recording`, `hirsel_core_os_run_recording_with_units` |
-| test_teardown.rs | `hirsel_core_test_db_teardown_register`, `hirsel_core_test_db_teardown` |
 
 | Data owner | Symbols |
 |---|---|
