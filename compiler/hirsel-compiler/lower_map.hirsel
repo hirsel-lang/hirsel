@@ -1434,7 +1434,21 @@ fn query_hash(
     k: u32,
     key: List[ir.ValueId],
 ) -> ir.ValueId {
-    let hash = strong_hash(m, c, mut l, k, key)
+    if l.program.tasks {
+        task_tick(mut l)
+    }
+    live_hash(m, c, mut l, k, key)
+}
+
+// The hash as a row holds it, without the step a query takes.
+fn live_hash(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: u32,
+    key: List[ir.ValueId],
+) -> ir.ValueId {
+    let hash = map_hash_call(m, c, mut l, k, key)
     let live = constant(mut l, source.plan.MAP_LIVE_ROW)
     wrap(mut l, ir.BitOr, hash, live)
 }
@@ -1489,8 +1503,7 @@ fn map_expr(
         if op == check.MAP_OP_CONTAINS && l.program.tasks {
             task_tick(mut l)
         }
-        let hash = query_hash(m, c, mut l, k, key)
-        let got = map_access(m, c, mut l, k, v, table[0], key, ir.empty_list(), None, hash)?
+        let got = map_find(m, c, mut l, k, v, table[0], key)?
         if op == check.MAP_OP_CONTAINS {
             return single_result(got[0])
         }
@@ -1583,10 +1596,62 @@ fn map_expr(
     commit_arguments(m, c, mut l, pending)
     let a = spot(mut l, p, 0)
     let ptr = load(mut l, a)
-    Ok(Some(map_access(m, c, mut l, k, v, ptr, key, item, Some(p), hash)?))
+    map_put(m, c, mut l, k, v, ptr, key, item, p, hash)?
+    Ok(Some(ir.empty_list()))
 }
 
-fn map_access(
+// An empty map answers without hashing the key. It still takes the steps of a full lookup,
+// so a key whose hash takes steps of its own is hashed first.
+fn map_find(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: u32,
+    v: u32,
+    ptr: ir.ValueId,
+    key: List[ir.ValueId],
+) -> Result[List[ir.ValueId], String] {
+    let k_width = words(m, c, k)
+    let v_width = words(m, c, v)
+    let found = block(mut l, 2)
+    let done = block(mut l, 1 + v_width)
+    let field: u32 = ir.narrow(k_width + v_width)
+    let size = (k_width + v_width + 1) * 8
+    if l.program.tasks {
+        task_tick(mut l)
+    }
+    let early = if l.program.tasks && types.holds_recursive_key(m, c.tys, c.field_ty, k) {
+        Some(live_hash(m, c, mut l, k, key))
+    } else {
+        None
+    }
+    let n = read_word(mut l, ptr, 1)
+    let zero = constant(mut l, 0)
+    let empty = compare(mut l, ir.Eq, types.U64, n, zero)
+    let search = block(mut l, 0)
+    let miss = block(mut l, 0)
+    branch(mut l, empty, miss, search)
+    l.cur = Some(search)
+    let hash = match early {
+        Some(h) => h,
+        None => live_hash(m, c, mut l, k, key),
+    }
+    let table = map_block(mut l, ptr, size)
+    let _ = map_probe(m, c, mut l, table, hash, k, field, key, miss, found)?
+    l.cur = Some(miss)
+    let mut none: List[ir.ValueId] = ir.empty_list()
+    zeros(mut l, 1 + v_width, mut none)
+    jump(mut l, done, none)
+    l.cur = Some(found)
+    let row = params_of(l, found)[0]
+    let mut some: List[ir.ValueId] = [constant(mut l, 1)]
+    ir.extend(mut some, read_words(mut l, row, k_width, v_width))
+    jump(mut l, done, some)
+    l.cur = Some(done)
+    Ok(params_of(l, done))
+}
+
+fn map_put(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
@@ -1595,59 +1660,23 @@ fn map_access(
     ptr: ir.ValueId,
     key: List[ir.ValueId],
     item: List[ir.ValueId],
-    destination: Option[Place],
+    p: Place,
     hash: ir.ValueId,
-) -> Result[List[ir.ValueId], String] {
-    let insert = match destination {
-        Some(_) => true,
-        None => false
-    }
+) -> Result[(), String] {
     let k_width = words(m, c, k)
-    let v_width = words(m, c, v)
     let found = block(mut l, 2)
-    let done = block(
-        mut l,
-        if insert {
-            0
-        } else {
-            1 + v_width
-        },
-    )
-    if let Some(p) = destination {
-        let _ = map_find_or_append(m, c, mut l, p, k, v, ptr, hash, key, item, found)?
-        jump0(mut l, done)
-    } else {
-        let field: u32 = ir.narrow(k_width + v_width)
-        let size = (k_width + v_width + 1) * 8
-        let n = read_word(mut l, ptr, 1)
-        let zero = constant(mut l, 0)
-        let empty = compare(mut l, ir.Eq, types.U64, n, zero)
-        let search = block(mut l, 0)
-        let miss = block(mut l, 0)
-        branch(mut l, empty, miss, search)
-        l.cur = Some(search)
-        let table = map_block(mut l, ptr, size)
-        let _ = map_probe(m, c, mut l, table, hash, k, field, key, miss, found)?
-        l.cur = Some(miss)
-        let mut none: List[ir.ValueId] = ir.empty_list()
-        zeros(mut l, 1 + v_width, mut none)
-        jump(mut l, done, none)
-    }
+    let done = block(mut l, 0)
+    let _ = map_find_or_append(m, c, mut l, p, k, v, ptr, hash, key, item, found)?
+    jump0(mut l, done)
     l.cur = Some(found)
     let row = params_of(l, found)[0]
-    let old = read_words(mut l, row, k_width, v_width)
-    if insert {
-        store_words(mut l, row, k_width, item)
-        drop_value(m, c, mut l, v, old)
-        drop_value(m, c, mut l, k, key)
-        jump0(mut l, done)
-    } else {
-        let mut some: List[ir.ValueId] = [constant(mut l, 1)]
-        ir.extend(mut some, old)
-        jump(mut l, done, some)
-    }
+    let old = read_words(mut l, row, k_width, words(m, c, v))
+    store_words(mut l, row, k_width, item)
+    drop_value(m, c, mut l, v, old)
+    drop_value(m, c, mut l, k, key)
+    jump0(mut l, done)
     l.cur = Some(done)
-    Ok(params_of(l, done))
+    Ok(())
 }
 
 fn clone_map(
