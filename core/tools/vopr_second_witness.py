@@ -60,7 +60,7 @@ def check(compiler, work):
     inputs = [*flags, "--set", "build.root_limit=1073741824"]
     recorded = subprocess.run([
         compiler, "run", package, *inputs, "--record", tape,
-        "--grant", "Clock", "--grant", "Random", "--grant", "Stdout",
+        "--grant", "Clock", "--grant", "Stdout",
     ], cwd=work, stdout=subprocess.PIPE, check=True)
     if recorded.stdout != (42).to_bytes(8, "little"):
         raise ValueError("the recorded call did not return 42")
