@@ -140,3 +140,607 @@ fn closure_types(
     }
     Ok(())
 }
+
+// A stored type with every record of one field replaced by that field.
+// An edge keeps its field tag and the bytes after the tag.
+type Stored: key = Whole(CoreType) | Edge(u8, u64, u64)
+
+fn stored_field(raw: Bytes, m: Module, field: Span) -> Result[Stored, AdmissionError] {
+    let mut at = field.start
+    if raw[at] == 11 || raw[at] == 30 {
+        // A view of a compact row is its locator.
+        if raw[at + 1] == 1 {
+            let mut inner = at + 2
+            let id = index(raw, mut inner)?
+            if row_repr(raw, m.tables.shapes[int.widen(id)])? == 3 {
+                return Ok(Edge(19, at + 1, field.end))
+            }
+        }
+        at += 1
+    }
+    let tag = raw[at]
+    at += 1
+    match tag {
+        0 => Ok(Whole(Word(raw[at]))),
+        23 => Ok(Whole(Word(13u8 + raw[at]))),
+        1 | 6 => Ok(Whole(Declared(index(raw, mut at)?))),
+        27 | 31 => Ok(Whole(Pointer(index(raw, mut at)?))),
+        _ => Ok(Edge(tag, at, field.end)),
+    }
+}
+
+fn stored(raw: Bytes, m: Module, take ty: Stored) -> Result[Stored, AdmissionError] {
+    let mut held = take ty
+    for _ in 0u64 .. list.len(m.tables.shapes) {
+        let Whole(Declared(id)) = held else {
+            break
+        }
+        let row = view m.tables.shapes[int.widen(id)]
+        let repr = row_repr(raw, row)?
+        if (repr != 0 && repr != 4) || row.is_variant || list.len(row.field_ranges) != 1 {
+            break
+        }
+        held = stored_field(raw, m, row.field_ranges[0])?
+    }
+    Ok(held)
+}
+
+// Whether `w` is the word an edge stores.
+fn edge_word(raw: Bytes, m: Module, tag: u8, start: u64, end: u64, w: CoreType) -> bool {
+    let Pointer(p) = w else {
+        // Five handle kinds are plain `u64` words.
+        let h = raw[start]
+        return w == Word(9) && tag == 12 && (h == 4 || h == 6 || h == 8 || h == 12 || h == 13)
+    }
+    let pt = view m.tables.pointees[int.widen(p)]
+    let kind = raw[pt.start]
+    let same = list.slice(raw, pt.start + 1, pt.end) == list.slice(raw, start, end)
+    match tag {
+        2
+            | 4
+            | 5
+            | 21 => kind == 1
+            && list.slice(raw, pt.start + 1, pt.end) == list.slice(raw, start - 1, end),
+        8 => kind == 5 && same,
+        28 => kind == 6 && same,
+        26 => kind == 7 && same,
+        29 => kind == 8 && same,
+        24 => kind == 10 && raw[pt.start + 1] == 3,
+        25 => kind == 10 && raw[pt.start + 1] == 2,
+        12 => kind == 10 && raw[pt.start + 1] == 5 && raw[pt.start + 2] == raw[start],
+        _ => false,
+    }
+}
+
+fn same_stored(raw: Bytes, m: Module, x: Stored, y: Stored) -> bool {
+    match (x, y) {
+        (Whole(a), Whole(b)) => a == b,
+        (Edge(s, a, b), Edge(t, c, e)) => s == t && list.slice(raw, a, b) == list.slice(raw, c, e),
+        (Edge(t, a, b), Whole(w)) => edge_word(raw, m, t, a, b, w),
+        (Whole(w), Edge(t, a, b)) => edge_word(raw, m, t, a, b, w),
+        _ => false,
+    }
+}
+
+fn word_operand(b: LocalBody, v: u32, ty: u8, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    if value_type(b, v) != Word(ty) {
+        return Error(invalid_block(f, bi, "v\(v) is not \(core_debug(Word(ty)))"))
+    }
+    Ok(())
+}
+
+// The type of an address after its one-field records.
+fn stored_at(raw: Bytes, m: Module, b: LocalBody, a: u32) -> Result[Stored, AdmissionError] {
+    stored(raw, m, Whole(storage_type(raw, b.addresses[int.widen(a)].place_at)?))
+}
+
+// The pointee an address names without projecting into it.
+fn whole_pointee(raw: Bytes, b: LocalBody, addr: TableRow) -> Option[u32] {
+    let base = view addr.refs[0]
+    let step = raw[base.end]
+    if base.kind != ValueRef || step > 1 || (step == 1 && raw[base.end + 1] != 0) {
+        return None
+    }
+    let Pointer(p) = value_type(b, base.id) else {
+        return None
+    }
+    Some(p)
+}
+
+// An element run starts at an index step. For bytes, a byte step is one.
+fn indexed(raw: Bytes, addr: TableRow, ty: CoreType) -> bool {
+    let n = list.len(addr.refs)
+    let last = view addr.refs[n - 1]
+    // The place type starts where the last step ends.
+    if n < 2 || last.end != addr.place_at {
+        return false
+    }
+    let step = raw[last.start - 1]
+    step == 3 || (step == 5 && ty == Word(6))
+}
+
+fn fixed_place(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], ty: CoreType) -> bool {
+    let Declared(t) = ty else {
+        return true
+    }
+    option.is_some(layouts[int.widen(t)])
+}
+
+// Bytes are copied between places that hold no ownership and no tag.
+fn byte_side(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    b: LocalBody,
+    a: u32,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let addr = view b.addresses[int.widen(a)]
+    if let Some(p) = whole_pointee(raw, b, addr) {
+        let pt = view m.tables.pointees[int.widen(p)]
+        if raw[pt.start] == 6 {
+            return Ok(true)
+        }
+        if raw[pt.start] == 4 && raw[m.statics[int.widen(pt.refs[0].id)].row.start] == 0 {
+            return Ok(true)
+        }
+    }
+    match storage_type(raw, addr.place_at)? {
+        Word(lane) => Ok(lane != 12),
+        Pointer(_) => Ok(false),
+        Declared(t) => {
+            let k: u64 = int.widen(t)
+            let row = view m.tables.shapes[k]
+            if row_repr(raw, row)? == 2 || list.len(row.cases) > 1 || option.is_none(layouts[k]) {
+                return Ok(false)
+            }
+            plain_storage_row(raw, m, t, 0, mut d)
+        },
+    }
+}
+
+fn copy_types(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let (to, from) = (r[0].id, r[1].id)
+    let extent = raw[r[1].end]
+    if extent != 0 {
+        word_operand(b, r[2].id, 9, f, bi)?
+    }
+    let (dst, src) = (view b.addresses[int.widen(to)], view b.addresses[int.widen(from)])
+    if extent == 2 {
+        let held = d.decoded
+        let plain = byte_side(raw, m, layouts, b, to, mut d)?
+            && byte_side(raw, m, layouts, b, from, mut d)?
+        d.decoded = held
+        if !plain {
+            return Error(invalid_block(f, bi, "a typed place is copied whole"))
+        }
+        return Ok(())
+    }
+    let ty = storage_type(raw, dst.place_at)?
+    if ty != storage_type(raw, src.place_at)? {
+        let (x, y) = (stored_at(raw, m, b, to)?, stored_at(raw, m, b, from)?)
+        // An owned callable can be lent as a scoped one.
+        let lent = match (x, y) {
+            (
+                Edge(10, g, h),
+                Edge(9, i, j),
+            ) => extent == 0 && list.slice(raw, g, h) == list.slice(raw, i, j),
+            _ => false,
+        }
+        if !lent && !same_stored(raw, m, x, y) {
+            let why = if extent == 0 {
+                "copy whole: incompatible places"
+            } else {
+                "copy elements: element types differ"
+            }
+            return Error(invalid_block(f, bi, "\(why) a\(to) and a\(from)"))
+        }
+    }
+    if extent == 0 {
+        let held = if let Declared(t) = ty {
+            let repr = row_repr(raw, m.tables.shapes[int.widen(t)])?
+            repr == 1 || repr == 2
+        } else {
+            false
+        }
+        if !held && !fixed_place(raw, m, layouts, ty) {
+            return Error(invalid_block(f, bi, "a\(to): copy whole requires a fixed-size place"))
+        }
+        return Ok(())
+    }
+    if inst.opcode == 44 {
+        let held = d.decoded
+        let plain = match ty {
+            Word(lane) => lane != 12,
+            Pointer(_) => false,
+            Declared(t) => plain_storage_row(raw, m, t, 0, mut d)?,
+        }
+        d.decoded = held
+        if !plain {
+            return Error(invalid_block(
+                f,
+                bi, "a\(to): move elements requires a plain element type",
+            ))
+        }
+    }
+    if !indexed(raw, dst, ty) || !indexed(raw, src, ty) {
+        return Error(invalid_block(f, bi, "copy elements requires indexed array or storage places"))
+    }
+    Ok(())
+}
+
+// The access of a list, columns or map carrier at an address.
+fn carrier_side(
+    raw: Bytes,
+    m: Module,
+    addr: TableRow,
+    walked: CarrierAccess,
+) -> Result[Option[CarrierAccess], AdmissionError] {
+    let Some((field, mode)) = carrier_spec(raw, m, addr)? else {
+        return Ok(None)
+    }
+    let tag = raw[field.start]
+    if tag != 3 && tag != 13 && tag != 22 {
+        return Ok(None)
+    }
+    Ok(Some(
+        if walked == ViewStorage || mode == OwningStorage {
+            walked
+        } else {
+            mode
+        },
+    ))
+}
+
+fn buffer_transfer(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    walked: List[LocalPlace],
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let (to, from) = (int.widen::[u32, u64](r[0].id), int.widen::[u32, u64](r[1].id))
+    let dst = carrier_side(raw, m, b.addresses[to], walked[to].storage)?
+    let src = carrier_side(raw, m, b.addresses[from], walked[from].storage)?
+    let buffer = Some(RegionStorage)
+    if dst != buffer && src != buffer {
+        return Ok(())
+    }
+    let transfer = if inst.opcode == 22 {
+        raw[inst.operands.end - 1]
+    } else {
+        3u8
+    }
+    if transfer == 0 && dst == src {
+        return Ok(())
+    }
+    let whole = raw[r[1].end] == 0 && src == buffer
+    let lent = dst == Some(ViewStorage) && (transfer == 1 || transfer == 2)
+    if whole && (lent || (dst == buffer && transfer == 1)) {
+        return Ok(())
+    }
+    Error(invalid_block(f, bi, "a\(to): a region buffer can only be moved whole or lent as a view"))
+}
+
+fn grow_types(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let n = list.len(r)
+    for j in 1u64 .. n {
+        if j == 2 {
+            continue
+        }
+        word_operand(
+            b,
+            r[j].id,
+            if n == 8 && j == 4 {
+                0u8
+            } else {
+                9u8
+            },
+            f,
+            bi,
+        )?
+    }
+    let carrier = r[2].id
+    let Some((take field, _)) = carrier_spec(raw, m, b.addresses[int.widen(carrier)])? else {
+        return Error(invalid_block(
+            f,
+            bi, "a\(carrier): grow of a place that is not a sequence carrier",
+        ))
+    }
+    let tag = raw[field.start]
+    if tag != 3 && tag != 22 && tag != 13 {
+        return Error(invalid_block(
+            f,
+            bi, "a\(carrier): grow of a place that is not a sequence carrier",
+        ))
+    }
+    let mut same = false
+    if let Pointer(p) = value_type(b, r[0].id) {
+        let pt = view m.tables.pointees[int.widen(p)]
+        same = raw[pt.start] == 3
+            && list.slice(raw, pt.start + 1, pt.end) == list.slice(raw, field.start, field.end)
+    }
+    if !same {
+        return Error(invalid_block(
+            f,
+            bi, "v\(r[0].id): grow result pointee does not match carrier",
+        ))
+    }
+    let align: u64 = list.word_le(
+        raw,
+        r[n - 4].end
+            + (
+                if n == 7 {
+                    1u64
+                } else {
+                    0u64
+                }
+            ),
+    )
+    if align == 0 || (align & (align - 1)) != 0 {
+        return Error(invalid_block(f, bi, "alignment is not a power of two"))
+    }
+    Ok(())
+}
+
+fn case_types(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let a = r[list.len(r) - 1].id
+    let Declared(t) = storage_type(raw, b.addresses[int.widen(a)].place_at)? else {
+        return Error(invalid_block(f, bi, "a\(a): case of a scalar place"))
+    }
+    let row = view m.tables.shapes[int.widen(t)]
+    if row_repr(raw, row)? == 3 {
+        return Error(invalid_block(f, bi, "a\(a): compact variants are read through views"))
+    }
+    if !row.is_variant {
+        return Error(invalid_block(f, bi, "a\(a): case of a record"))
+    }
+    if inst.opcode == 24 {
+        return word_operand(b, r[0].id, 8, f, bi)
+    }
+    let mut at = r[0].end
+    let which = index(raw, mut at)?
+    if int.widen(which) >= list.len(row.cases) {
+        return Error(invalid_block(
+            f,
+            bi, "a\(a): set_case \(which) of \(list.len(row.cases)) cases",
+        ))
+    }
+    Ok(())
+}
+
+// Opcodes 32 to 34 act on a node whose edge is the count they name.
+fn counted_types(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let node = view r[inst.results]
+    let want = 4u8 + raw[node.end]
+    let name = match inst.opcode {
+        32 => "share",
+        33 => "release",
+        _ => "try_unwrap"
+    }
+    let mut same = false
+    if let Pointer(p) = value_type(b, node.id) {
+        let pt = view m.tables.pointees[int.widen(p)]
+        same = raw[pt.start] == 1
+            && raw[pt.start + 1] == want
+            && (inst.opcode != 33 || pt.refs[0].id == r[1].id)
+    }
+    if !same {
+        return Error(invalid_block(f, bi, "v\(node.id): \(name) requires matching counted node"))
+    }
+    if inst.opcode == 34 {
+        return word_operand(b, r[0].id, 0, f, bi)
+    }
+    if inst.opcode == 32 && value_type(b, r[0].id) != value_type(b, node.id) {
+        return Error(invalid_block(f, bi, "v\(r[0].id): share returns the node it counts"))
+    }
+    Ok(())
+}
+
+// Reads that do not load the place's own word.
+fn special_read(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let (v, a) = (r[0].id, r[1].id)
+    let mode = raw[r[1].end]
+    if mode >= 4 {
+        let located = match stored_at(raw, m, b, a)? {
+            Edge(tag, _, _) => locator_field(tag),
+            _ => false
+        }
+        if !located {
+            return Error(invalid_block(f, bi, "a\(a): locator metadata requires a compact locator"))
+        }
+        return word_operand(b, v, 9, f, bi)
+    }
+    // The code of a descriptor, or the entry of a pack.
+    let (kind, code) = if mode == 2 {
+        (6u8, 5u8)
+    } else {
+        (7u8, 9u8)
+    }
+    let mut sig: Option[u32] = None
+    if let Some(p) = whole_pointee(raw, b, b.addresses[int.widen(a)]) {
+        let pt = view m.tables.pointees[int.widen(p)]
+        if raw[pt.start] == kind {
+            sig = Some(pt.refs[0].id)
+        }
+    }
+    let Some(g) = sig else {
+        let name = if mode == 2 {
+            "descriptor_code requires a descriptor pointer"
+        } else {
+            "pack_entry requires a pack handle pointer"
+        }
+        return Error(invalid_block(f, bi, "a\(a): \(name)"))
+    }
+    if !reference_target(raw, m, value_type(b, v), code, g) {
+        let name = if mode == 2 {
+            "descriptor_code result must be ptr(fn g\(g))"
+        } else {
+            "pack_entry result must be ptr(pack_entry g\(g))"
+        }
+        return Error(invalid_block(f, bi, "v\(v): \(name)"))
+    }
+    Ok(())
+}
+
+// A map holds records of the hash, the key and the value.
+fn map_entry(raw: Bytes, m: Module, entry: Span, ty: Stored) -> Result[bool, AdmissionError] {
+    let Whole(Declared(t)) = ty else {
+        return Ok(false)
+    }
+    let row = view m.tables.shapes[int.widen(t)]
+    if row_repr(raw, row)? != 0 || row.is_variant || list.len(row.field_ranges) != 3 {
+        return Ok(false)
+    }
+    let (h, k, v) = (view row.field_ranges[0], view row.field_ranges[1], view row.field_ranges[2])
+    let split = entry.start + (k.end - k.start)
+    Ok(
+        list.slice(raw, h.start, h.end) == b"\x00\x09"
+            && split <= entry.end
+            && list.slice(raw, k.start, k.end) == list.slice(raw, entry.start, split)
+            && list.slice(raw, v.start, v.end) == list.slice(raw, split, entry.end),
+    )
+}
+
+fn element_types(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let (carrier, other) = (r[0].id, r[1].id)
+    let mut kind = 0u8
+    let mut rest = Span(start: 0, end: 0)
+    if let Some((field, _)) = carrier_spec(raw, m, b.addresses[int.widen(carrier)])? {
+        kind = raw[field.start]
+        rest = Span(start: field.start + 1, end: field.end)
+    }
+    if kind != 3 && kind != 13 && kind != 22 {
+        return Error(invalid_block(
+            f,
+            bi, "a\(carrier): a closed instruction on a place that is not a sequence, columns or map carrier",
+        ))
+    }
+    let held = if inst.opcode == 58 {
+        stored(raw, m, Whole(Declared(r[2].id)))?
+    } else {
+        stored_at(raw, m, b, other)?
+    }
+    let same = if kind == 13 {
+        map_entry(raw, m, rest, held)?
+    } else {
+        same_stored(raw, m, held, stored(raw, m, stored_field(raw, m, rest)?)?)
+    }
+    if inst.opcode == 58 {
+        if !same {
+            return Error(invalid_block(
+                f,
+                bi, "a\(carrier): seq.truncate cleans its elements as t\(r[2].id), not their row",
+            ))
+        }
+        return word_operand(b, other, 9, f, bi)
+    }
+    if !same {
+        return Error(invalid_block(f, bi, "a\(other): not a place of a\(carrier)'s element type"))
+    }
+    Ok(())
+}
+
+fn exchange_types(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let (x, y) = (r[0].id, r[1].id)
+    let ty = storage_type(raw, b.addresses[int.widen(x)].place_at)?
+    if ty != storage_type(raw, b.addresses[int.widen(y)].place_at)? {
+        return Error(invalid_block(f, bi, "exchange of places of two types (a\(x) and a\(y))"))
+    }
+    if !fixed_place(raw, m, layouts, ty) {
+        return Error(invalid_block(f, bi, "a\(x): exchange requires fixed-size places"))
+    }
+    Ok(())
+}
+
+fn storage_operands(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    b: LocalBody,
+    walked: List[LocalPlace],
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    match inst.opcode {
+        12 => if raw[inst.operands.refs[1].end] > 1 {
+            special_read(raw, m, b, inst, f, bi)
+        } else {
+            Ok(())
+        },
+        22 | 44 => {
+            buffer_transfer(raw, m, b, walked, inst, f, bi)?
+            copy_types(raw, m, layouts, b, inst, f, bi, mut d)
+        },
+        23 => grow_types(raw, m, b, inst, f, bi),
+        24 | 25 => case_types(raw, m, b, inst, f, bi),
+        32 | 33 | 34 => counted_types(raw, m, b, inst, f, bi),
+        56 | 57 | 58 => element_types(raw, m, b, inst, f, bi),
+        59 => exchange_types(raw, m, layouts, b, inst, f, bi),
+        _ => Ok(()),
+    }
+}
