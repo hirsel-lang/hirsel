@@ -38,23 +38,30 @@ fn bracket_built(
     Ok((out, missing))
 }
 
-/// The pinned ssh launch of `command` on a measuring host.
-fn bracket_ssh(host_name: String, command: List[String], max: u64) -> host.command.Spec {
-    let mut argv: List[Bytes] = list.new()
-    for x in [
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=8",
-        "--",
-        clone(host_name),
-    ] {
-        list.push(mut argv, string.into_bytes(string.from(x)))
+/// How this deployment reaches the enabled host with that id or SSH destination. The installed
+/// policy admits no other one.
+pub fn bracket_remote(
+    d: control.plan.Deployment,
+    host_name: String,
+) -> Result[control.plan.Remote, String] {
+    let mut known: List[String] = list.new()
+    for h in d.hosts {
+        if let (true, Some(r)) = (h.decl.enabled, h.remote) {
+            if h.decl.id == host_name || r.destination == host_name {
+                return Ok(clone(r))
+            }
+            list.push(mut known, clone(h.decl.id))
+        }
     }
-    for x in command {
+    let mut names = string.new()
+    string.join(mut names, known, ", ")
+    Error("\(host_name) is not a host this deployment reaches over ssh; it has: \(names)")
+}
+
+/// The ssh launch `args` on a measuring host.
+fn bracket_ssh(args: List[String], max: u64) -> host.command.Spec {
+    let mut argv: List[Bytes] = list.new()
+    for x in args {
         list.push(mut argv, string.into_bytes(clone(x)))
     }
     host.command.Spec(
@@ -74,11 +81,9 @@ fn bracket_window(
     env: Env,
     dir: String,
     plan: runners.bracket.Plan,
-    host_name: String,
+    remote: control.plan.Remote,
 ) -> Result[Option[runners.bracket.Refusal], Fail] waits {
-    if string.starts_with(host_name, "-") {
-        return Error(Invalid("\(host_name) is not a host"))
-    }
+    let host_name = view remote.destination
     if read_text(env.data, "\(dir)/\(BRACKET_RAW)", runners.bracket.RAW_BYTES_MAX)? != None {
         return Error(Invalid(
             "\(dir)/\(BRACKET_RAW) exists; every window keeps its own directory, whatever it showed",
@@ -89,8 +94,7 @@ fn bracket_window(
     let archive = "\(dir)/bundle.tar.gz"
     let _ = exec(env, TAR, ["-czf", clone(archive), "-C", "\(dir)/bundle", "."], "", 600u64)?
     let spec = bracket_ssh(
-        host_name,
-        ["bash", "-s", "--", clone(plan.id), "\(plan.budget_s)", "2>&1"],
+        control.transport.window_args(remote, plan.id, "\(plan.budget_s)"),
         runners.bracket.RAW_BYTES_MAX,
     )
     let mut body = match std.file.open(env.data, archive, Read) {
@@ -145,7 +149,7 @@ fn bracket_products(
     dir: String,
     plan: runners.bracket.Plan,
     w: runners.bracket.Window,
-    host_name: String,
+    remote: control.plan.Remote,
 ) -> Result[(), Fail] waits {
     let far = ".cache/hirsel-scratch/hirsel-perf-bracket-\(plan.id).products"
     let home = subdir(env.data, "\(dir)/\(BRACKET_PRODUCTS)")?
@@ -156,7 +160,10 @@ fn bracket_products(
             }
             let name = "\(plan.cases[ci].name).\(plan.arms[a].name)"
             let deadline = core.host.mono_ns(env.c) + 300u64 * 1000000000u64
-            let spec = bracket_ssh(host_name, ["cat", "\(far)/\(name)"], IMAGE_MAX)
+            let spec = bracket_ssh(
+                control.transport.product_args(remote, "\(far)/\(name)"),
+                IMAGE_MAX,
+            )
             let Ok(
                 reply,
             ) = control.transport.exchange(
@@ -179,13 +186,7 @@ fn bracket_products(
             }
         }
     }
-    let _ = spawn(
-        env,
-        SSH,
-        ["-T", "-o", "BatchMode=yes", "--", clone(host_name), "rm", "-rf", "--", far],
-        "",
-        60u64,
-    )?
+    let _ = spawn(env, SSH, control.transport.clear_args(remote, far), "", 60u64)?
     Ok(())
 }
 
@@ -240,7 +241,7 @@ fn bracket_scored(
     dir: String,
     plan: runners.bracket.Plan,
     built: List[runners.bracket.Built],
-    ran_on: Option[String],
+    ran_on: Option[control.plan.Remote],
 ) -> Result[Result[Compared, runners.bracket.Refusal], Fail] waits {
     let raw = need_text(env.data, "\(dir)/\(BRACKET_RAW)", runners.bracket.RAW_BYTES_MAX)?
     let w = match runners.bracket.window_of(plan, raw) {
@@ -273,6 +274,15 @@ fn bracket_workflow(env: Env, dir: String) -> Result[Option[runners.workflow.Wor
 /// Runs DIR's comparison on a host, or scores the transcript it already holds, and writes its
 /// report beside it.
 fn bracketed(env: Env, dir: String, host_name: Option[String]) -> Result[Bracket, Fail] waits {
+    let remote = match host_name {
+        Some(h) => {
+            let Some(d) = deployed(env)? else {
+                return Error(Invalid("--host needs a deployment, and this state root has none"))
+            }
+            Some(bracket_remote(d, h) ?=> |why| Invalid(why))
+        },
+        None => None,
+    }
     let mut raw = need_text(env.data, "\(dir)/plan.json", 1048576u64)?
     if let Some(w) = bracket_workflow(env, dir)? {
         raw = runners.workflow.planned(raw, w) ?=> |why| Invalid("\(dir)/plan.json: \(why)")
@@ -284,12 +294,12 @@ fn bracketed(env: Env, dir: String, host_name: Option[String]) -> Result[Bracket
         Some(why) => Some(Missing(clone(why))),
         None => None,
     }
-    if let (None, Some(h)) = (clone(stopped), host_name) {
+    if let (None, Some(h)) = (clone(stopped), clone(remote)) {
         stopped = bracket_window(env, dir, plan, h)?
     }
     let result = match stopped {
         Some(r) => Error(clone(r)),
-        None => bracket_scored(env, dir, plan, built, host_name)?,
+        None => bracket_scored(env, dir, plan, built, remote)?,
     }
     let home = subdir(env.data, dir)?
     let (text, data) = match result {

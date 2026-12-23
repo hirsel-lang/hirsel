@@ -166,7 +166,8 @@ changes" section shows the comparison under way and how the last ones ended, and
 # Comparing variants with a parent
 
 `hirsel-perf bracket DIR --host HOST` compares one to four variants with their
-common parent on one benchmark host, in one window of at most 40 minutes. `DIR` is below the ledger's data directory and holds:
+common parent on one benchmark host, in one window of at most 40 minutes. `HOST` is the id or SSH
+destination of an enabled host in `deployment.json` that has a `remote`. `DIR` is below the ledger's data directory and holds:
 
 ```text
 plan.json

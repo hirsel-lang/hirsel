@@ -129,6 +129,10 @@ why=$(bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,comp
 exec tar -czf - -C "kits/$2" "$1" "$1.inputs"
 ```
 
+The exec policy that an install writes names each enabled `remote` host, the
+fixed ssh options and the program to run there, so `hirsel-perf` can reach no
+other host. Install it again after adding, enabling or changing a `remote` host.
+
 The controller checks every file of the kit it receives, and refuses one built
 from other inputs than its own `hirsel-perf` names. The compiler in
 `install-kit` is one of them, so a kit is used again only while the compiler it

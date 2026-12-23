@@ -39,8 +39,8 @@ fn forwarded() -> List[String] {
     ["HIRSEL_CACHE_DIR", "HIRSEL_MAX_JOBS"]
 }
 
-/// One argument-form token of exec_v1: a literal, exactly one argument, or any further ones.
-pub type Arg = Word(String) | OneArg | RestArgs
+/// One argument-form token of exec_v1: a literal or exactly one argument. No form is open-ended.
+pub type Arg = Word(String) | OneArg
 
 pub type Profile {
     name: String,
@@ -53,7 +53,8 @@ pub type Host {
     data: String,
     home: String,
     uid: String,
-    images: List[(String, String)]
+    images: List[(String, String)],
+    deployment: control.plan.Deployment
 }
 
 fn push_words(mut f: List[Arg], xs: List[String]) {
@@ -140,6 +141,53 @@ pub fn hirsel_forms() -> List[List[Arg]] {
     out
 }
 
+/// How hirsel-perf reaches the hosts `d` enables: the entry point's roles, a kit family for the
+/// host that builds kits, and a comparison window with what it leaves behind. The host, the
+/// options and the program are fixed; each open word is one argument of the remote command.
+pub fn ssh_forms(d: control.plan.Deployment) -> List[List[Arg]] {
+    let mut out: List[List[Arg]] = list.new()
+    for h in d.hosts {
+        let (true, Some(r)) = (h.decl.enabled, h.remote) else {
+            continue
+        }
+        for role in ["receive", "kit"] {
+            list.push(mut out, words(control.transport.ssh_args(r, role)))
+        }
+        if r.kits != None {
+            for k in registry.kits() {
+                list.push(mut out, holed(control.transport.kit_args(r, k.family, "")))
+            }
+        }
+        list.push(mut out, holed(control.transport.window_args(r, "", "")))
+        list.push(mut out, holed(control.transport.product_args(r, "")))
+        list.push(mut out, holed(control.transport.clear_args(r, "")))
+    }
+    out
+}
+
+/// The Boat commands hirsel-perf gives, over guests it names itself.
+pub fn boat_forms() -> List[List[Arg]] {
+    let mut out: List[
+        List[Arg],
+    ] = [
+        words(control.boat.limits_args()),
+        holed(control.boat.list_args("")),
+        holed(control.boat.delete_args("")),
+        holed(control.boat.deletion_args("")),
+        holed(control.boat.put_args("", "", "")),
+        holed(control.boat.get_args("", "", "")),
+        holed(control.boat.exec_args("", "", "")),
+        holed(control.boat.supervise_args("", "")),
+        holed(control.boat.detach_args("", "")),
+    ]
+    for machine in control.boat.machine_types() {
+        for private in [false, true] {
+            list.push(mut out, holed(control.boat.new_args(machine, "", "", "", private)))
+        }
+    }
+    out
+}
+
 fn home_env(h: Host) -> List[(String, String)] {
     [("HOME", clone(h.home)), ("PATH", "/usr/local/bin:/usr/bin:/bin"), ("LC_ALL", "C")]
 }
@@ -205,8 +253,8 @@ pub fn profiles(h: Host) -> List[Profile] {
     [
         host_profile(h, "git", git, clone(home)),
         host_profile(h, "systemctl", systemctl, bus),
-        host_profile(h, "ssh", [[Word("-T"), RestArgs]], clone(home)),
-        host_profile(h, "boat", [[RestArgs]], clone(home)),
+        host_profile(h, "ssh", ssh_forms(h.deployment), clone(home)),
+        host_profile(h, "boat", boat_forms(), clone(home)),
         host_profile(
             h,
             "tar",
@@ -299,7 +347,6 @@ fn render_form(f: List[Arg]) -> String {
         match a {
             Word(w) => string.push(mut out, "Lit(\(quoted(w)))"),
             OneArg => string.push(mut out, "Any"),
-            RestArgs => string.push(mut out, "Rest"),
         }
     }
     string.push(mut out, "]")
@@ -389,6 +436,7 @@ pub fn parse(argv: List[String], home: String) -> Result[(Host, List[String]), S
             home: clone(home),
             uid: clone(argv[4u64]),
             images: take images,
+            deployment: control.plan.Deployment(hosts: list.new()),
         ),
         dirs,
     ))
@@ -511,6 +559,18 @@ fn clone_repo(x: Ctx, take from: String, take to: String) -> Result[(), String] 
     Ok(())
 }
 
+/// The hosts of DATA/deployment.json. Without one, hirsel-perf reaches no host.
+fn deployment(x: Ctx) -> Result[control.plan.Deployment, String] waits {
+    if !exists(x, registry.DEPLOYMENT) {
+        return Ok(control.plan.Deployment(hosts: list.new()))
+    }
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(x.data, mut raw, registry.DEPLOYMENT, control.plan.DEPLOYMENT_BYTES_MAX)
+        ?=> |_| "cannot read \(registry.DEPLOYMENT)"
+    let src = string.from_utf8(take raw) ?=> |_| "\(registry.DEPLOYMENT) is not UTF-8"
+    Ok(control.plan.deployment(src) ?=> |e| "\(registry.DEPLOYMENT): \(control.plan.error_text(e))")
+}
+
 fn install(x: Ctx, h: Host, dirs: List[String]) -> Result[String, String] waits {
     // A running command's next exec is refused once its policy or an image it names is replaced.
     let running = std.dir.create_dir_all(x.data, host.durable.RUNNING)
@@ -571,17 +631,15 @@ fn install(x: Ctx, h: Host, dirs: List[String]) -> Result[String, String] waits 
         core.host.rename(x.data, "toolchain/seed", "toolchain/hirsel")
             ?=> |e| io("install toolchain/hirsel", e)
     }
-    let policy = render(clone(h.data), profiles(h))
-    match std.file.replace(x.data, "exec.policy", string.into_bytes(clone(policy))) {
-        Ok(()) => {},
-        Error(_) => return Error("replace exec.policy failed"),
-    }
+    let mut policed = clone(h)
+    policed.deployment = deployment(x)?
+    let policy = render(clone(h.data), profiles(policed))
     // tools/perf is staged with the policy beside it: the build reads the Exec grant's policy
     // there, and each launch reads the same bytes from DATA.
     let perf = "build/perf"
     stage(x, perf, [("tools/perf", ""), ("core/vendor", "vendor")])?
     let ws = perf
-    std.file.write(x.data, "\(ws)/exec.policy", string.into_bytes(take policy))
+    std.file.write(x.data, "\(ws)/exec.policy", string.into_bytes(clone(policy)))
         ?=> |e| io("write \(ws)/exec.policy", e)
     build(
         x,
@@ -607,6 +665,10 @@ fn install(x: Ctx, h: Host, dirs: List[String]) -> Result[String, String] waits 
             "Exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make",
         ],
     )?
+    // hirsel-perf starts only under the policy it was built with, so a build that fails leaves
+    // the installed pair as it was.
+    std.file.replace(x.data, "exec.policy", string.into_bytes(take policy))
+        ?=> |_| "replace exec.policy failed"
     // The measurement host's SSH entry holds stdio, a clock and the box lease spool, so it
     // runs from any user-owned path on a box set up per deploy/box-lease: copy it there and
     // name that path as the host's remote.entry in deployment.json.
