@@ -298,15 +298,15 @@ It copies the [runtime workspace](hirsel.hdata) and its locks into a fresh
 temporary directory, runs all members with `--locked --all --laws --rerun`
 and uses a private test cache. The default libraries come from the checkout's
 `core` directory. Set `HIRSEL_LIBRARIES` to select another compatible tree.
-The [driver workspace](tests/hirsel.hdata) has its own lock. Its four tests
+The [driver workspace](tests/hirsel.hdata) has its own lock. Its tests
 exercise framing, prepared records, guest input and profiler symbol lookup.
 
-The 190 laws cover core (60), kernel (15), contained (44), host (24),
-reactor (12), simulation (26) and TLS (9). The compiler's separate `hirsel-runtime-build` package has 25 laws.
+The laws cover core, kernel, contained, host, reactor, simulation and TLS. The
+compiler's `hirsel-runtime-build` package has its own laws.
 Exec, profiler and Darwin host are bare sources.
 The profiler's `tests/laws.hirsel` is a static test entry exercised by
 the [native test driver](hirsel-native-tests/README.md) in `profile` mode,
-outside the checked law count.
+outside the checked laws.
 
 ## Native linker cutover
 
