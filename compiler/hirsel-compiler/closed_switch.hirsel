@@ -6,25 +6,36 @@ fn scalar_match(
     x: source.syntax.ExprId,
     subject: source.syntax.ExprId,
     arms: source.syntax.Range,
+    conditional: bool,
     output: u32,
 ) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
     let first = check.low(arms)
     let stop = check.high(arms)
     let selector = expression(m, c, ids, mut w, subject)?
     if w.terminated {
         return Ok(check.NONE)
     }
+    // A condition's temporaries end before its `else` runs, so each leg releases them.
+    let released = conditional && w.normal && releases_fallible(w, mark)
+    let subjects = ir.dup(w.owned_text)
     let mut j = join(m, c, ids, mut w, x, output)?
     let mut least = 18446744073709551615u64
     let mut greatest = 0u64
     let mut seen: Map[u64, bool] = map.new()
     let ty = c.types[int.widen(subject.index)]
-    let mut dense = arms.len >= 4 && !c.constant[int.widen(subject.index)]
-        && types.is_integer(ty) && !types.is_signed(ty)
+    let mut dense = arms.len >= 4
+        && !c.constant[int.widen(subject.index)]
+        && types.is_integer(ty)
+        && !types.is_signed(ty)
     for i in first .. stop {
         let arm = m.arms[i]
         let kind = c.pat_kind[int.widen(arm.pattern.index)]
-        let required = if i + 1 == stop { patterns.P_WILD } else { patterns.P_VALUE }
+        let required = if i + 1 == stop {
+            patterns.P_WILD
+        } else {
+            patterns.P_VALUE
+        }
         if arm.guard != None || kind != required {
             dense = false
             break
@@ -66,37 +77,91 @@ fn scalar_match(
                 start(mut w, yes, 0)
             }
             if let Some(g) = arm.guard {
-                if next == check.NONE { next = block(mut w) }
+                if next == check.NONE {
+                    next = block(mut w)
+                }
                 let yes = block(mut w)
                 let pred = scoped_value(m, c, ids, mut w, g, check.NONE)?
                 split(mut w, pred, yes, next)
                 start(mut w, yes, 0)
             }
         }
+        if released && i != first {
+            release_leaving(mut w, mark, check.NONE, None)
+        }
         let dest = leg_output(w, j)
-        let v = joined_value(m, c, ids, mut w, m.arms[i].body, c.types[int.widen(x.index)], dest)?
+        let body = m.arms[i].body
+        let v = joined_value(m, c, ids, mut w, body, c.types[int.widen(x.index)], dest)?
+        if released {
+            let (held, row) = leaving(m, c, ids, mut w, body, v, mark)
+            release_leaving(mut w, mark, held, row)
+            w.owned_text = ir.dup(subjects)
+        }
         give_leg(c, ids, mut w, mut j, v)?
         if next != check.NONE {
             start(mut w, next, 0)
-            if i + 1 == stop { end(mut w, 68) }
+            if i + 1 == stop {
+                end(mut w, 68)
+            }
         } else if !dense {
             break
         }
     }
+    if released {
+        ir.truncate(mut w.owned_text, mark)
+    }
     joined(c, ids, mut w, j)
 }
 
+// Gives every owner above `mark` a flag that says whether it is still to be dropped.
+fn guard_owners(mut w: Writer, mark: u64) -> Result[(), Issue] {
+    for at in mark .. list.len(w.owned_text) {
+        let value = w.owned_text[at]
+        if option.is_none(row_for(w.move_guards, value)) {
+            let flag = owner_guard(mut w)?
+            bind_row(mut w.move_guards, value, flag)
+        }
+    }
+    Ok(())
+}
+
+// Marks the `owners` above `mark` as dropped on this path.
+fn clear_owners(mut w: Writer, owners: List[u32], mark: u64) -> Result[(), Issue] {
+    for at in mark .. list.len(owners) {
+        let flag = match row_for(w.move_guards, owners[at]) {
+            Some(f) => ir.dup(f),
+            None => continue,
+        }
+        let clear = literal(mut w, types.BOOL, 0)?
+        write(mut w, flag, clear)
+    }
+    Ok(())
+}
+
 fn scalar_test(
-    m: source.syntax.Module, c: check.Checked, mut w: Writer, p: source.syntax.PatId,
-    ty: u32, selector: u32, yes: u32, no: u32, site: u32,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    ty: u32,
+    selector: u32,
+    yes: u32,
+    no: u32,
+    site: u32,
 ) -> Result[(), Issue] {
     let at: u64 = int.widen(p.index)
     if let Alt(items: items) = source.syntax.pattern_of(m, p) {
         for i in check.low(items) .. check.high(items) {
             let last = i + 1 == check.high(items)
-            let next = if last { no } else { block(mut w) }
+            let next = if last {
+                no
+            } else {
+                block(mut w)
+            }
             scalar_test(m, c, mut w, m.pat_fields[i].pattern, ty, selector, yes, next, site)?
-            if !last { start(mut w, next, 0) }
+            if !last {
+                start(mut w, next, 0)
+            }
         }
         return Ok(())
     }
@@ -128,34 +193,63 @@ fn text_pattern(c: check.Checked, ids: Indices, ty: u32) -> bool {
 }
 
 fn text_test(
-    m: source.syntax.Module, c: check.Checked, ids: Indices, mut w: Writer,
-    p: source.syntax.PatId, value: u32, yes: u32, no: u32,
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    value: u32,
+    yes: u32,
+    no: u32,
 ) -> Result[(), Issue] {
     let at: u64 = int.widen(p.index)
     let ty = c.pat_ty[at]
-    let Some(layout) = declared(c, ids, ty) else { return Error(Layout(ty)) }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
     let Some(number) = ir.map_get(ids.literals, (check.NONE, c.pat_bits[at])) else {
         return Error(Layout(ty))
     }
     let literal = static_words(ids, mut w, number)?
     let same = equal_rows(
-        m, c, ids, mut w, source.syntax.EQ, ty, (value, layout.row), (literal, ids.text),
+        m,
+        c,
+        ids,
+        mut w,
+        source.syntax.EQ,
+        ty,
+        (value, layout.row),
+        (literal, ids.text),
     )?
     split(mut w, same, yes, no)
     Ok(())
 }
 
 fn key_equality(
-    m: source.syntax.Module, c: check.Checked, ids: Indices, mut w: Writer,
-    operator: u8, t: u32, a: u32, b: u32,
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    operator: u8,
+    t: u32,
+    a: u32,
+    b: u32,
 ) -> Result[u32, Issue] {
-    let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
     equal_rows(m, c, ids, mut w, operator, t, (a, layout.row), (b, layout.row))
 }
 
 fn equal_rows(
-    m: source.syntax.Module, c: check.Checked, ids: Indices, mut w: Writer,
-    operator: u8, t: u32, a: (u32, u32), b: (u32, u32),
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    operator: u8,
+    t: u32,
+    a: (u32, u32),
+    b: (u32, u32),
 ) -> Result[u32, Issue] {
     let mut j = Join(
         block: block(mut w),
@@ -206,4 +300,72 @@ fn switch_edges(
         }
         edge(mut w, targets[i - first])
     }
+}
+
+fn unwrap_or_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let src_ty = c.types[int.widen(first.index)]
+    let out_ty = c.types[int.widen(x.index)]
+    let ok_arm = if types.option_of(c.tys, src_ty) != None {
+        1u32
+    } else if types.result_parts(c.tys, src_ty) != None {
+        0u32
+    } else {
+        return Error(Expression(x.index))
+    }
+    let Some(src_layout) = declared(c, ids, src_ty) else {
+        return Error(Layout(src_ty))
+    }
+    let ptr = expression(m, c, ids, mut w, first)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let mark = list.len(w.owned_text)
+    let owned = w.normal && types.owns(m, c.tys, c.field_ty, out_ty, 0)
+    if owned {
+        hold(mut w, ptr, src_layout.row)
+    }
+    let fallback = expression(m, c, ids, mut w, second)?
+    ir.truncate(mut w.owned_text, mark)
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    step(mut w)
+    let mut j = join(m, c, ids, mut w, x, output)?
+    let ok_b = block(mut w)
+    let else_b = block(mut w)
+    tag_test(mut w, ptr, src_layout.row, ok_arm, ok_b, else_b)?
+    start(mut w, ok_b, 0)
+    let ok_val = if empty_type(out_ty) {
+        check.NONE
+    } else {
+        let base = declared_place(mut w, 1, ptr, src_layout.row)
+        let field = field_place(c, ids, mut w, base, ok_arm, 0, out_ty)?
+        if let Some(ol) = declared(c, ids, out_ty) {
+            transfer(mut w, j.result, field)
+            address_of(mut w, j.result, ol.row)
+        } else {
+            read(mut w, field, out_ty)?
+        }
+    }
+    if owned {
+        let Some(row) = declared(c, ids, out_ty) else {
+            return Error(Layout(out_ty))
+        }
+        hold(mut w, fallback, row.row)
+        release_leaving(mut w, mark, ok_val, Some(row.row))
+    }
+    leg(mut w, mut j, ok_val)?
+    start(mut w, else_b, 0)
+    leg(mut w, mut j, fallback)?
+    Ok(resume(mut w, j))
 }

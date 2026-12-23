@@ -833,7 +833,7 @@ fn match_value(
         return Error(Expression(x.index))
     }
     if arms.len != 0 && (types.is_integer(t) || t == types.CHAR || t == types.BOOL) {
-        return scalar_match(m, c, ids, mut w, x, subject, arms, output)
+        return scalar_match(m, c, ids, mut w, x, subject, arms, keyword != "match", output)
     }
     if case_count(m, c, t) == 0 && arms.len == 1 && is_product {
         let a = m.arms[check.low(arms)]
@@ -873,6 +873,7 @@ fn match_value(
     let Some(layout) = declared(c, ids, t) else {
         return Error(Layout(t))
     }
+    let outside = list.len(w.owned_text)
     let mut ptr = if through {
         holder_payload(m, c, ids, mut w, subject)?
     } else {
@@ -929,7 +930,13 @@ fn match_value(
                 }
             }
         }
+        // A refused subject is released before the other arm runs.
+        let subjects = ir.dup(w.owned_text)
+        if w.normal && releases_fallible(w, outside) {
+            release_leaving(mut w, outside, check.NONE, None)
+        }
         let _ = expression(m, c, ids, mut w, other.body)?
+        w.owned_text = take subjects
         w.erased_drops = prior
         if !w.terminated {
             return Error(Expression(other.body.index))
@@ -948,6 +955,18 @@ fn match_value(
         }
         return only_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], output)
     }
+    // An `if let` releases a refused subject before its `else` runs, so each leg releases
+    // the subject itself and none is left where they join.
+    // A result that may reach the subject keeps it, so flags say which leg ran.
+    let split = keyword == "if" && w.normal && releases_fallible(w, outside)
+    let kept = split
+        && !owned_temporary(m, c, ids, w, subject)
+        && !owns_error(m, c, ids, w, subject)
+        && !types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)])
+        && !fresh_owner_expr(m, c, ids, w, x, true)
+    if kept {
+        guard_owners(mut w, outside)?
+    }
     let mut j = join(m, c, ids, mut w, x, output)?
     // A generic payload still crosses the join by place if its ABI
     // value is erased. A unit literal has no such incoming place.
@@ -959,8 +978,19 @@ fn match_value(
         j.result = pointer(mut w, layout.row)
     }
     // An arm's bindings own what they took; no other arm ran to bind them.
-    let mark = list.len(w.owned_text)
+    let inside = if split && !kept {
+        outside
+    } else {
+        list.len(w.owned_text)
+    }
+    let subjects = ir.dup(w.owned_text)
     for k in first .. end_at {
+        let refused = split && k != first
+        let mark = if refused {
+            outside
+        } else {
+            inside
+        }
         let a = m.arms[k]
         let at: u64 = int.widen(a.pattern.index)
         let nested = has_nested_tag(m, c, a.pattern)
@@ -1042,6 +1072,7 @@ fn match_value(
                     let (held, row) = leaving(m, c, ids, mut w, a.body, v, mark)
                     release_leaving(mut w, mark, held, row)
                     give_leg(c, ids, mut w, mut j, v)?
+                    w.owned_text = ir.dup(subjects)
                     if !last {
                         start(mut w, try_next, 0)
                     }
@@ -1081,11 +1112,18 @@ fn match_value(
         if let Some(guard) = a.guard {
             arm_guard(m, c, ids, mut w, a.pattern, ptr, guard, next, x.index, owned)?
         }
+        if refused {
+            release_leaving(mut w, outside, check.NONE, None)
+            if kept {
+                clear_owners(mut w, subjects, outside)?
+            }
+        }
         let dest = leg_output(w, j)
         let v = joined_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], dest)?
         let (held, row) = leaving(m, c, ids, mut w, a.body, v, mark)
         release_leaving(mut w, mark, held, row)
         give_leg(c, ids, mut w, mut j, v)?
+        w.owned_text = ir.dup(subjects)
         if next != check.NONE {
             start(mut w, next, 0)
             if k + 1 == end_at {
@@ -1093,6 +1131,7 @@ fn match_value(
             }
         }
     }
+    ir.truncate(mut w.owned_text, inside)
     joined(c, ids, mut w, j)
 }
 
@@ -1948,72 +1987,4 @@ fn order_compare_call(
     start(mut w, done, 0)
     release_text(mut w, mark)
     Ok(address_of(mut w, dst, out_layout.row))
-}
-
-fn unwrap_or_call(
-    m: source.syntax.Module,
-    c: check.Checked,
-    ids: Indices,
-    mut w: Writer,
-    x: source.syntax.ExprId,
-    args: source.syntax.Range,
-    output: u32,
-) -> Result[u32, Issue] {
-    let first = check.arg(m, args, 0).value
-    let second = check.arg(m, args, 1).value
-    let src_ty = c.types[int.widen(first.index)]
-    let out_ty = c.types[int.widen(x.index)]
-    let ok_arm = if types.option_of(c.tys, src_ty) != None {
-        1u32
-    } else if types.result_parts(c.tys, src_ty) != None {
-        0u32
-    } else {
-        return Error(Expression(x.index))
-    }
-    let Some(src_layout) = declared(c, ids, src_ty) else {
-        return Error(Layout(src_ty))
-    }
-    let ptr = expression(m, c, ids, mut w, first)?
-    if w.terminated {
-        return Ok(check.NONE)
-    }
-    let mark = list.len(w.owned_text)
-    let owned = w.normal && types.owns(m, c.tys, c.field_ty, out_ty, 0)
-    if owned {
-        hold(mut w, ptr, src_layout.row)
-    }
-    let fallback = expression(m, c, ids, mut w, second)?
-    ir.truncate(mut w.owned_text, mark)
-    if w.terminated {
-        return Ok(check.NONE)
-    }
-    step(mut w)
-    let mut j = join(m, c, ids, mut w, x, output)?
-    let ok_b = block(mut w)
-    let else_b = block(mut w)
-    tag_test(mut w, ptr, src_layout.row, ok_arm, ok_b, else_b)?
-    start(mut w, ok_b, 0)
-    let ok_val = if empty_type(out_ty) {
-        check.NONE
-    } else {
-        let base = declared_place(mut w, 1, ptr, src_layout.row)
-        let field = field_place(c, ids, mut w, base, ok_arm, 0, out_ty)?
-        if let Some(ol) = declared(c, ids, out_ty) {
-            transfer(mut w, j.result, field)
-            address_of(mut w, j.result, ol.row)
-        } else {
-            read(mut w, field, out_ty)?
-        }
-    }
-    if owned {
-        let Some(row) = declared(c, ids, out_ty) else {
-            return Error(Layout(out_ty))
-        }
-        hold(mut w, fallback, row.row)
-        release_leaving(mut w, mark, ok_val, Some(row.row))
-    }
-    leg(mut w, mut j, ok_val)?
-    start(mut w, else_b, 0)
-    leg(mut w, mut j, fallback)?
-    Ok(resume(mut w, j))
 }
