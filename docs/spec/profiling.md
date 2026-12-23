@@ -816,9 +816,11 @@ Without task records the run is divided into slices of 20 sampling periods. Thre
 slice share it, and a slice without a sample has no known cause.
 
 **Who pays.** A sample is charged to one line. The search starts at the innermost frame and
-passes over the runtime, foreign code, everything defined in `core` and the code the compiler
+passes over the runtime, foreign code, the `core` library and the code the compiler
 generates, such as a release. The first frame left pays, so an allocation or a map lookup costs
-the line that asked for it. Any other library, `std` included, pays at its own line. The time a
+the line that asked for it. The compiler carries the `core` library as text and records no source
+line for it. A `core` frame with a source line is therefore the profiled program's own code and
+pays, as in a profile of the compiler, whose modules are in package `core`. Any other library, `std` included, pays at its own line. The time a
 line spent in what it called is listed apart from its own instructions, under the operation it
 called directly. All releases count as one operation, `{release}`. A frame without a name
 ends the search and the sample is charged to nobody, since the owner of that frame is unknown.
