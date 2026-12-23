@@ -771,8 +771,8 @@ close_range (Linux 5.9 or later)`.
 Debian's 5.10.0-32 does not.
 
 Linux 5.9 is also the oldest kernel on which the `hirsel` command, its installer and a built
-server start. `hirsel dev`, the host that serves a Place, the job launcher, the workers behind
-a `Compiler` grant and `Exec` in an ARM64 program need Linux 5.11 for `CLOSE_RANGE_CLOEXEC`.
+server start. `hirsel dev`, `hirsel prof`, the host that serves a Place, the job launcher and
+the workers behind a `Compiler` grant need Linux 5.11 for `CLOSE_RANGE_CLOEXEC`.
 Before Linux 6.3 the memory file a program starts from carries every seal except
 `F_SEAL_EXEC`, which those kernels do not have.
 
