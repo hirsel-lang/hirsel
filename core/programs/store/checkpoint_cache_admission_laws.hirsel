@@ -632,6 +632,7 @@ fn checkpoint_look_reruns_grow_logarithmically(
 
 @test
 fn checkpoint_look_bounds_repeated_point_fetches(
+    d: Dir,
     tasks: Tasks,
     c: Clock,
     r: Random,
@@ -639,18 +640,22 @@ fn checkpoint_look_bounds_repeated_point_fetches(
     let shape = adm_kept_blobs()
     let image = adm_image(tasks, c, r, shape)?
     let n = shape.bulk_rows
-    // At 12 MiB even the 4 MiB load floor cannot pass the fourfold room check.
-    // For consecutive keys a batch doubles the prefix, with one descent for
-    // the leaves and one for the values. Two geometric sums plus the
-    // deciding pass and the initial path fit in six passes over this table.
-    // For the permutation each repeated value pays 8 KiB toward at most
+    let mut keys: List[u64] = list.with_capacity(n)
+    for i in 0 .. n {
+        list.push(mut keys, i)
+    }
+    let mut rng = std.rand.new(197, 971)
+    std.rand.shuffle(mut rng, mut keys)
+    // 12 MiB cannot admit four times the 4 MiB floor. One batch each for
+    // the root, leaves and external values precedes the deciding pass.
+    // Single fetches pay at least 8 KiB per repeated row toward at most
     // 16 MiB. Allow N each for first visits, crossing the threshold and
     // deciding, and 2N failed probes for leaves and values.
     let cases = [
-        (1u64, 12582912u64, 6 * n),
-        (73u64, 67108864u64, 16777216 / shape.bulk_value + 5 * n),
+        (true, 12582912u64, 4 * n),
+        (false, 67108864u64, 16777216 / shape.bulk_value + 5 * n),
     ]
-    for (stride, room, bound_rows) in cases {
+    for (batched, room, bound_rows) in cases {
         let mut m = adm_mount(tasks, c, clone(image))?
         let mut options = adm_options(shape)
         options.create = false
@@ -670,8 +675,20 @@ fn checkpoint_look_bounds_repeated_point_fetches(
                     snapshot(db),
                     None,
                     scoped fn(tx: Tx) -> Result[(), Error] {
-                        for i in 0 .. shape.bulk_rows {
-                            let key = (i * stride) % shape.bulk_rows
+                        if batched {
+                            let _ = cell.replace(visits, cell.get(visits) + n)
+                            let values = fetch_many(tx, tables.bulk, keys)?
+                            if list.len(values) != n {
+                                fail("short point batch")
+                            }
+                            for i in 0 .. n {
+                                if values[i] != Some(adm_value(keys[i], shape.bulk_value, 71u8)) {
+                                    fail("batch returned the wrong row")
+                                }
+                            }
+                            return Ok(())
+                        }
+                        for key in keys {
                             let _ = cell.replace(visits, cell.get(visits) + 1)
                             if fetch(tx, tables.bulk, key)?
                                 != Some(adm_value(key, shape.bulk_value, 71u8)) {
@@ -692,11 +709,69 @@ fn checkpoint_look_bounds_repeated_point_fetches(
         let phases = adm_phases(take m)
         if phases[2].reads == 0 || cell.get(visits) > bound_rows {
             fail(
-                "stride \(stride): \(phases[2].reads) file reads and \(cell.get(visits)) row visits over \(bound_rows)",
+                "batched \(batched): \(phases[2].reads) file reads and \(cell.get(visits)) row visits over \(bound_rows)",
             )
         }
     }
-    Ok(())
+    let dir = disk_test_directory(d)
+    let mut options = adm_options(shape)
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let _ = law_table(mut db, "names", std.codec.key_string(), std.codec.of_bytes())?
+    let names = table(mut db, "names", std.codec.key_string(), std.codec.of_bytes())?
+    let mut labels: List[String] = list.new()
+    for key in keys {
+        let name = "row/\(key)/end"
+        let Committed(_) = run_scoped(
+            mut db,
+            None,
+            scoped fn(mut tx) -> Result[(), Error] {
+                put(mut tx, names, name, adm_value(key, shape.bulk_value, 71u8))
+            },
+        )? else {
+            fail("string row did not commit")
+        }
+        list.push(mut labels, take name)
+    }
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    let by_name = table(mut reopened, "names", std.codec.key_string(), std.codec.of_bytes())?
+    list.push(mut labels, "missing")
+    list.push(mut labels, "row/0/end")
+    let runs = cell.new(0u64)
+    let looked = result.unwrap(
+        bound bytes 12582912 {
+            look_scoped(
+                reader(reopened)?,
+                snapshot(reopened),
+                None,
+                scoped fn(tx: Tx) -> Result[(), Error] {
+                    let _ = cell.replace(runs, cell.get(runs) + 1)
+                    let values = fetch_many(tx, by_name, labels)?
+                    if list.len(values) != n + 2
+                        || values[n] != None
+                        || values[n + 1] != Some(adm_value(0, shape.bulk_value, 71u8)) {
+                        fail("missing or duplicate string key changed the batch")
+                    }
+                    for i in 0 .. n {
+                        if values[i] != Some(adm_value(keys[i], shape.bulk_value, 71u8)) {
+                            fail("string batch returned the wrong row")
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )?
+    let Seen(seen) = looked else {
+        fail("string batch stopped")
+    }
+    clone(seen.value)?
+    if !has_lazy_checkpoint(reopened) || cell.get(runs) > 4 {
+        fail("string batch took \(cell.get(runs)) runs")
+    }
+    close(take reopened)
 }
 
 // The bulk table is larger than the read cache, so looks over it would reread
