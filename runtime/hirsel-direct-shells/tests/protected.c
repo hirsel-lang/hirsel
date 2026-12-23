@@ -1,5 +1,6 @@
-// Op 254 with C bodies for the kernels, so each call shows what a kernel receives, and an
-// injected clock for the issuer. The records follow the descriptor layout in README.md.
+// Op 254 with C bodies for most kernels, so each call shows what a kernel receives, and an
+// injected clock for the issuer. The two that compare credentials come from the program named
+// on the command line. The records follow the descriptor layout in README.md.
 #include "protected.h"
 #include <sched.h>
 #include <stdlib.h>
@@ -85,10 +86,9 @@ static uint8_t validate(const View *v) {
 }
 static uint8_t first(const View *v) { memcpy(v[5].data, v[0].data, 32); return 0; }
 static uint8_t second(const View *v) { memcpy(v[5].data, v[0].data + 32, 32); return 0; }
-static uint8_t compare(const View *v) {
-    v[6].data[0] = !memcmp(v[0].data, v[1].data, 32);
-    return 0;
-}
+static Kernel same_access, same_refresh;
+static uint8_t compare_access(const View *v) { runs++; return same_access(v); }
+static uint8_t compare_refresh(const View *v) { runs++; return same_refresh(v); }
 
 #define TAKE_ACCESS "f2baa7d8935a98ef64ec3e985c677eb6d785ea1dc4ab862fcc3bb2db2bf29820"
 #define TAKE_REFRESH "365a6437521263ad133839e84494c00fc006ebfa7c97bc1989508a29fdcfb474"
@@ -147,8 +147,8 @@ static void build(void) {
     row(VALIDATE, SOURCE, validate, 1, &pair, 41, 105);
     row(TAKE_A, TAKE_ACCESS, first, 1, &access_out, 0, 32);
     row(TAKE_R, TAKE_REFRESH, second, 1, &refresh_out, 0, 32);
-    row(SAME_A, ACCESS, compare, 0, 0, 1, 1);
-    row(SAME_R, REFRESH, compare, 0, 0, 1, 1);
+    row(SAME_A, ACCESS, compare_access, 0, 0, 1, 1);
+    row(SAME_R, REFRESH, compare_refresh, 0, 0, 1, 1);
     rows[SAME_A].inputs = rows[SAME_R].inputs = 2;
     row(DERIVE, LAB, expand, 1, &derived, 0, 0);
     rows[DERIVE].record = 1;
@@ -415,6 +415,29 @@ static uint8_t matches(Word ctx, int i, Word key, Word other) {
     return out[0];
 }
 
+// The wrong role is refused before the comparison, on either side.
+static void crossed(Word ctx, int i, Word key, Word other) {
+    Word keys[] = {key, other}, ran = runs;
+    uint8_t out = 7;
+    fails(invoke(ctx, i, keys, (Operands){0}, &out), 1);
+    assert(out == 7 && runs == ran);
+}
+
+// An issuer refuses an old credential before it compares, so no program gets an unequal pair
+// this far. One changed bit anywhere must do.
+static int misjudged(const char *name, Kernel same) {
+    int wrong = 0;
+    for (int bit = -1; bit < 256; bit++) {
+        uint8_t value[32], reference[32], verdict = 7;
+        for (int i = 0; i < 32; i++) value[i] = reference[i] = 37 * i + 11;
+        if (bit >= 0) value[bit / 8] ^= 1 << bit % 8;
+        View v[7] = {{value, 32, 0}, {reference, 32, 0}, [6] = {&verdict, 1, 1}};
+        if (!same(v) && verdict == (bit < 0)) continue;
+        if (!wrong++) fprintf(stderr, "%s: verdict %u for a difference in bit %d\n", name, verdict, bit);
+    }
+    return wrong;
+}
+
 static uint8_t issued(Word ctx, Word cfg, Word out) {
     (void)out;
     cred = hirsel_core_entry_grant(cfg, 14, 0);
@@ -461,6 +484,10 @@ static uint8_t issued(Word ctx, Word cfg, Word out) {
     fails(reference(ctx, one[0], 1, 0), 1);
     Word a = ok(reference(ctx, one[0], 1, 1)), r = ok(reference(ctx, one[1], 1, 2));
     assert(matches(ctx, SAME_A, one[0], a) == 1 && matches(ctx, SAME_R, one[1], r) == 1);
+    crossed(ctx, SAME_A, one[1], a);
+    crossed(ctx, SAME_A, one[0], r);
+    crossed(ctx, SAME_R, one[0], r);
+    crossed(ctx, SAME_R, one[1], a);
     fails(use(ctx, a, 1), 1);
 
     // The access credential ends at 30 s and the refresh credential does not.
@@ -545,8 +572,14 @@ static uint8_t launch(Entry body, const Table *t, Word mask) {
     return hirsel_core_os_run(input, (Word)names, body);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     const Word mark = (Word)1 << 59;
+    assert(argc == 2);
+    same_access = shipped(argv[1], ACCESS);
+    same_refresh = shipped(argv[1], REFRESH);
+    int wrong = misjudged("compare_access", same_access);
+    wrong += misjudged("compare_refresh", same_refresh);
+    assert(!wrong);
     build();
     assert(!launch(calls, &table, mark));
     Table none = {0, rows}, null = {ROWS, 0};

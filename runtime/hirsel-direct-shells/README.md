@@ -1534,8 +1534,16 @@ Linux with Valgrind, the AArch64 cross compiler and QEMU.
 tools=target/runtime-tools
 "$tools/host" "$tools/driver" direct runtime "$tools/rt-build" target/direct-x86 "$HIRSEL"
 "$tools/host" "$tools/driver" direct runtime "$tools/rt-build" target/direct-arm64 "$HIRSEL" aarch64
-"$tools/host" "$tools/driver" constant-time target/direct-x86 target/direct-arm64
+"$tools/host" "$tools/driver" constant-time "$HIRSEL" target/direct-x86 target/direct-arm64
 ```
+
+The driver first builds a small issuer program with `$HIRSEL` for each architecture. That
+program carries the core kernels that compare a credential with the issuer's copy. Both
+test programs map those kernels from its file and run that code.
+
+[protected.c](tests/protected.c) checks the protected calls. An issuer refuses an old
+credential before it compares, so no program reaches an unequal pair. The test calls each
+kernel directly instead: equal values match, and a change to any single bit does not.
 
 [secrets.c](tests/secrets.c) runs each key operation with portable code and
 with the CPU's AES and field instructions. On both architectures it searches dead
@@ -1547,9 +1555,10 @@ the functions that may branch on such a value, with the reason for each group.
 A new entry needs a reason why the value is public or its timing gives nothing away.
 
 The [audit](../tests/driver/constant_time.hirsel) then reads the machine code of
-both architectures and refuses division, square roots and other instructions
-whose time depends on their operands. Valgrind does not run the VAES code or
-any ARM64 code, so only the audit covers their timing.
+both architectures, and of the comparison kernels in the issuer program, and
+refuses division, square roots and other instructions whose time depends on their
+operands. Valgrind does not run the VAES code or any ARM64 code, so only the audit
+covers their timing.
 
 ## Frame reports
 

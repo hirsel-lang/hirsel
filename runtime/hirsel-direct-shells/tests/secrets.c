@@ -519,13 +519,16 @@ static uint8_t blend(const View *v) {
 }
 
 static const Input blended[] = {{.len = 32, .role = "key:mac", .role_len = 7}};
+static const Input compared[] = {{.len = 32, .role = "key:mac", .role_len = 7}, {.len = 32, .role = "key:mac", .role_len = 7}};
 static const Output child[] = {{.len = 32, .rights = SOURCE ":half:open", .rights_len = 74, .parents = 1}};
 static Row rows[] = {
     {.version = 1, .inputs = 1, .outputs = 1, .updated = NONE, .witness = 32, .scratch = 32, .disclosed = 32,
      .stage = 64, .steps = 1, .entry = blend, .input = blended, .output = child},
-    {.version = 1}, {.version = 1}
+    {.version = 1}, {.version = 1},
+    {.version = 1, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared},
+    {.version = 1, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared}
 };
-static const Table table = {3, rows};
+static const Table table = {5, rows};
 
 static void protected(Word ctx) {
     static uint8_t raw[32];
@@ -547,10 +550,31 @@ static void protected(Word ctx) {
     hirsel_core_secret_drop(ctx, ok(CALL(hirsel_core_host_io(ctx, 254, issuer, begin, 1, 0))));
 }
 
+// The kernels a program compares credentials with, on a value and itself, then on another.
+static void compare(Word ctx) {
+    static uint8_t raw[2][32];
+    for (int row = 3; row < 5; row++) {
+        draw(raw[0], 32);
+        draw(raw[1], 32);
+        Word value = seal(ctx, raw[0], 32, "mac");
+        for (int other = 0; other < 2; other++) {
+            uint8_t same = 7;
+            Word reference = seal(ctx, raw[other], 32, "mac"), keys[] = {value, reference};
+            Operands none = {0};
+            Word call[] = {(Word)&rows[row], (Word)keys, (Word)&none, (Word)&same};
+            ok(CALL(hirsel_core_host_io(ctx, 254, 0, call, 0, 0)));
+            publish(&same, 1);
+            assert(same == !other);
+            hirsel_core_secret_drop(ctx, reference);
+        }
+        hirsel_core_secret_drop(ctx, value);
+    }
+}
+
 static const struct { const char *name; void (*run)(Word); } operations[] = {
     {"rsa", rsa}, {"ed25519", ed25519}, {"p256", p256}, {"mldsa65", mldsa65}, {"x25519", x25519},
     {"ecdh p256", ecdh256}, {"ecdh p384", ecdh384}, {"mlkem768", mlkem768}, {"mlkem1024", mlkem1024},
-    {"aead", aead}, {"mac", mac}, {"protected", protected}
+    {"aead", aead}, {"mac", mac}, {"protected", protected}, {"compare", compare}
 };
 
 static size_t chosen;
@@ -623,7 +647,11 @@ static void departure(Word *input, Word names) {
     residues += status != 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    rows[3].entry = shipped(argv[1], ACCESS);
+    rows[4].entry = shipped(argv[1], REFRESH);
+    for (int i = 3; i < 5; i++) hex(rows[i].contract, SOURCE);
     hex(rows[0].contract, SOURCE);
     hex(rows[1].contract, ACCESS);
     hex(rows[2].contract, REFRESH);

@@ -1,3 +1,13 @@
+// Compares credentials of both roles, which links the core kernels the tests call.
+const ISSUER_PROGRAM: String =
+    #|pub fn main(issuer: Cred) -> Result[(), Exit] waits {
+    #|    let (access, refresh, first) = result.unwrap(cred.acquire(issuer, Never))
+    #|    result.unwrap(cred.use_access(issuer, access, first.generation, Never))
+    #|    let _ = result.unwrap(cred.renew(issuer, refresh, first.generation, 1, Never))
+    #|    Ok(())
+    #|}
+    #|
+
 // Code that handles keys, by the start of a function's name. Every entry must match code in
 // both architectures, so that a rename cannot take a cipher out of the audit.
 fn secret_code() -> List[String] {
@@ -66,6 +76,17 @@ fn variable_time(op: String) -> bool {
         )
 }
 
+// The variable-time instruction on one line of a listing.
+fn slow(line: String) -> Option[String] {
+    let (_, code) = string.split_once(line, ":\t")?
+    let op = word(code)
+    if variable_time(op) {
+        Some(op)
+    } else {
+        None
+    }
+}
+
 fn word(text: String) -> String {
     let mut end = 0u64
     let raw = string.as_bytes(text)
@@ -114,11 +135,8 @@ fn audit_listing(listing: String, mut seen: List[String]) -> List[String] {
                     list.push(mut faults, "\(name) calls \(base)")
                 }
             }
-            if let Some((_, code)) = string.split_once(line, ":\t") {
-                let op = word(code)
-                if variable_time(op) {
-                    list.push(mut faults, "\(name) runs \(op)")
-                }
+            if let Some(op) = slow(line) {
+                list.push(mut faults, "\(name) runs \(op)")
             }
         }
     }
@@ -156,53 +174,141 @@ fn audit_code(h: Host, dir: String) -> Result[(), String] waits {
     report(h, "No variable-time instructions in the secret code of \(dir)")
 }
 
-// Runs the secret-taint program on the objects of each directory, where it searches dead
-// frames and freed blocks. On x86-64 it runs again under Valgrind, where a secret must not
-// reach a branch or an address. Then audits the machine code.
-fn constant_time(h: Host, work: String, dirs: List[String]) -> Result[(), String] waits {
+// Builds the issuer program as `issuer`, and audits the kernels it carries and the core
+// functions they are made of.
+fn issuer_program(
+    h: Host,
+    work: String,
+    cli: String,
+    dir: String,
+    arm: bool,
+) -> Result[(), String] waits {
+    let mut cmd: List[
+        String,
+    ] = [
+        clone(cli),
+        "build",
+        "issuer-program",
+        "--grant",
+        "Cred:issuer=synthetic-v1",
+        "--report-frames",
+        "--json",
+        "-o",
+        "issuer",
+    ]
+    let mut tool: List[String] = ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64"]
+    let mut key = "traffic"
+    if arm {
+        extend(mut cmd, ["--target", "aarch64-unknown-linux-gnu", "--runtime", "\(dir)/sim.shell"])
+        tool = ["aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-m", "aarch64"]
+        key = "stack_traffic"
+    }
+    let report = text(h, work, cmd)?
+    let mut ranges: List[(String, u64, u64)] = []
+    region r {
+        let doc = std.json.parse(r, report) ?=> |_| "invalid frame report"
+        let result = std.json.object_field(doc, "result") ?=> |_| "missing result"
+        let Some(frames) = std.json.field(result, "frames") else {
+            return Error("missing frames")
+        }
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(frames), 0) {
+            let frame = option.unwrap(std.json.array_get(frames, i))
+            let name = std.json.text_field(frame, "function") ?=> |_| "unnamed frame"
+            if string.starts_with(name, "core.cred_intake.compare_")
+                || string.starts_with(name, "core.ct.") {
+                let code = std.json.object_field(frame, key) ?=> |_| "\(name) has no \(key)"
+                let base = prof_number(code, "file_offset")?
+                list.push(mut ranges, (clone(name), base, base + prof_number(code, "code_bytes")?))
+            }
+        }
+    }
+    let mut kernels = 0u64
+    let mut faults: List[String] = []
+    for (name, start, end) in ranges {
+        if string.ends_with(name, "_kernel") {
+            kernels += 1
+        }
+        let mut dump = clone(tool)
+        extend(
+            mut dump,
+            ["--no-show-raw-insn", "--start-address=\(start)", "--stop-address=\(end)", "issuer"],
+        )
+        let listing = text(h, work, dump)?
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_split(listing, at, "\n") {
+            at = next
+            if let Some(op) = slow(line) {
+                list.push(mut faults, "\(name) runs \(op)")
+            }
+        }
+    }
+    verify(kernels == 2, "the issuer program has \(kernels) kernels that compare credentials")?
+    let why = joined(faults, "\n")
+    verify(list.is_empty(faults), "the issuer program is not constant time:\n\(why)")
+}
+
+// Runs the protected calls and the secret-taint program on the objects of each directory,
+// with the kernels of a program that `cli` builds. The second searches dead frames and freed
+// blocks. On x86-64 it runs again under Valgrind, where a secret must not reach a branch or
+// an address. Then audits the machine code.
+fn constant_time(
+    h: Host,
+    work: String,
+    cli: String,
+    dirs: List[String],
+) -> Result[(), String] waits {
     let tests = absolute(h, "\(DIRECT)/tests")?
     let server = absolute(h, "runtime/testdata/tls/server")?
     run(h, work, ["ln", "-s", server, "server"])?
-    let mut wraps = "-Wl"
-    for name in [
-        "host_getrandom",
-        "host_clock_gettime",
-        "aes_mode",
-        "field_mode",
-        "alloc",
-        "alloc_admitted",
-        "free",
-    ] {
-        wraps = "\(wraps),--wrap=hirsel_core_\(name)"
-    }
+    run(h, work, ["mkdir", "issuer-program"])?
+    save(h, "\(work)/issuer-program/hirsel.hdata", FRAME_PACKAGE)?
+    save(h, "\(work)/issuer-program/main.hirsel", ISSUER_PROGRAM)?
     for dir in dirs {
         let arm = is_arm(h, dir)?
-        let cc = if arm {
-            "aarch64-linux-gnu-gcc"
-        } else {
-            "cc"
-        }
-        let mut cmd: List[
-            String,
-        ] = [
-            cc,
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-idirafter",
-            "/usr/include", "\(tests)/secrets.c",
-        ]
-        for unit in ["capabilities", "kernel", "core", "platform"] {
-            list.push(mut cmd, "\(dir)/\(unit).o")
-        }
-        extend(mut cmd, [clone(wraps), "-pthread", "-Wl,-z,noexecstack", "-o", "secrets"])
-        run(h, work, cmd)?
+        issuer_program(h, work, cli, dir, arm)?
+        let mut start: List[String] = []
         if arm {
-            run(h, work, ["qemu-aarch64-static", "-L", "/usr/aarch64-linux-gnu", "./secrets"])?
-        } else {
-            run(h, work, ["./secrets"])?
+            start = ["qemu-aarch64-static", "-L", "/usr/aarch64-linux-gnu"]
+        }
+        for (
+            name,
+            wraps,
+        ) in [
+            ("protected", "host_getrandom host_clock_gettime"),
+            (
+                "secrets",
+                "host_getrandom host_clock_gettime aes_mode field_mode alloc alloc_admitted free",
+            ),
+        ] {
+            let mut cmd: List[String] = [
+                if arm {
+                    "aarch64-linux-gnu-gcc"
+                } else {
+                    "cc"
+                },
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-idirafter",
+                "/usr/include", "\(tests)/\(name).c",
+            ]
+            for unit in ["capabilities", "kernel", "core", "platform"] {
+                list.push(mut cmd, "\(dir)/\(unit).o")
+            }
+            let mut at = 0u64
+            while let Some((wrap, next)) = string.next_split(wraps, at, " ") {
+                at = next
+                list.push(mut cmd, "-Wl,--wrap=hirsel_core_\(wrap)")
+            }
+            extend(mut cmd, ["-pthread", "-Wl,-z,noexecstack", "-o", clone(name)])
+            run(h, work, cmd)?
+            let mut check = clone(start)
+            extend(mut check, ["./\(name)", "issuer"])
+            run(h, work, check)?
+        }
+        if !arm {
             run(
                 h,
                 work,
@@ -212,6 +318,7 @@ fn constant_time(h: Host, work: String, dirs: List[String]) -> Result[(), String
                     "--error-exitcode=1",
                     "--error-limit=no", "--suppressions=\(tests)/secrets.supp",
                     "./secrets",
+                    "issuer",
                 ],
             )?
         }
