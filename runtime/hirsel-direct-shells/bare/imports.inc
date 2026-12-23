@@ -1,3 +1,4 @@
+extern fn hirsel_core_memory_controls() -> bool noalloc
 extern fn hirsel_core_place_ref_new(ctx: u64, provider: u64, slot: u64, claim: u64, n: u64) -> Outcome noalloc
 extern fn hirsel_core_place_ref_root(ctx: u64, handle: u64, fd: u64) -> u64 noalloc
 extern fn hirsel_core_place_ref_attenuate(ctx: u64, handle: u64, rights: u64, until: u64, credits: u64) -> Outcome noalloc

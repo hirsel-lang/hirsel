@@ -36,7 +36,27 @@ struct Observation {
     marks: u64,
     channel_owner: u64,
     try_sends: u64,
-    net_scopes: u64
+    net_scopes: u64,
+    allocations: u64,
+    allocated: u64,
+    frees: u64,
+    freed: u64,
+    // Address space under observed blocks, with the free slots of their slabs.
+    extent: u64,
+    // Live bytes by the interval that allocated them, and the current one. When
+    // every number still has live bytes, two intervals share the current one.
+    interval: u64,
+    shared: u64,
+    live_by: Inline[u64, 64],
+    points_lock: u64,
+    points: u64,
+    // PointSpace while `points` is open. A point must not allocate or need more
+    // stack than the program left it.
+    space: u64,
+    sequence: u64,
+    cache_count: u64,
+    caches_refused: u64,
+    caches: Inline[u64, 128]
 }
 
 @private_kernel
@@ -70,13 +90,18 @@ fn begin_observation(ctx: u64, report: bool) noalloc {
     let value = c.getenv(key)
     // The run always owns Net scopes and send counters. Only observers
     // attach the record to blocks, which can survive their allocating task.
-    if report || value != 0 {
+    let points = take_points()
+    if report || value != 0 || points != 0 {
+        if points != 0 {
+            rt.store64(p + rt.offset_of(Observation, points), points)
+            rt.store64(p + rt.offset_of(Observation, space), pages(bytes[PointSpace]))
+        }
         rt.store64(ctx + 152, p)
         watch_blocks(ctx)
         let name = rt.stack_alloc(16, 8)
         rt.store64(name, 0x726174735f6e7572)
         rt.store8(name + 8, 116)
-        record_phase(ctx, name, 9)
+        record_phase(ctx, name, 9, 0)
     }
     if value != 0 {
         let obs = rt.borrow_mut(Observation, p)
@@ -123,29 +148,50 @@ fn marks_valid(ctx: u64) -> bool noalloc {
 
 // A block can outlive its allocating task and can be dropped on a different worker.
 @private_kernel
-fn retain_block(p: u64, n: u64) noalloc {
-    if p != 0 && n != 0 {
-        lock(p)
-        let obs = rt.borrow_mut(Observation, p)
-        if n > 0xffffffffffffffff - obs.live { stop(102) }
-        obs.live = obs.live + n
-        if obs.live > obs.peak { obs.peak = obs.live }
-        if obs.live > obs.phase_peak { obs.phase_peak = obs.live }
-        unlock(p)
-    }
+fn retain_block(p: u64, n: u64) -> u64 noalloc {
+    lock(p)
+    let obs = rt.borrow_mut(Observation, p)
+    if n > 0xffffffffffffffff - obs.live { stop(102) }
+    obs.live = obs.live + n
+    if obs.live > obs.peak { obs.peak = obs.live }
+    if obs.live > obs.phase_peak { obs.phase_peak = obs.live }
+    obs.allocations = obs.allocations + 1
+    obs.allocated = obs.allocated + n
+    let interval = obs.interval
+    let live = interval_live(p, interval)
+    rt.store64(live, rt.load64(live) + n)
+    unlock(p)
+    interval
 }
 
 @private_kernel
-fn release_block(p: u64, n: u64) noalloc {
-    if p != 0 && n != 0 {
-        lock(p)
-        let obs = rt.borrow_mut(Observation, p)
-        if n > obs.live { stop(102) }
-        obs.live = obs.live - n
-        let last = obs.ended != 0 && obs.live == 0
-        unlock(p)
-        if last { unmap(p, bytes[Observation]) }
-    }
+fn interval_live(p: u64, interval: u64) -> u64 noalloc {
+    p + rt.offset_of(Observation, live_by) + interval * 8
+}
+
+@private_kernel
+fn retain_extent(p: u64, n: u64) noalloc {
+    lock(p)
+    let obs = rt.borrow_mut(Observation, p)
+    obs.extent = obs.extent + n
+    unlock(p)
+}
+
+// Frees a block of `n` bytes, or only `extent` bytes of address space.
+@private_kernel
+fn release_block(p: u64, n: u64, interval: u64, extent: u64, block: bool) noalloc {
+    lock(p)
+    let obs = rt.borrow_mut(Observation, p)
+    if n > obs.live || extent > obs.extent { stop(102) }
+    obs.live = obs.live - n
+    obs.extent = obs.extent - extent
+    if block { obs.frees = obs.frees + 1 }
+    obs.freed = obs.freed + n
+    let live = interval_live(p, interval)
+    rt.store64(live, rt.load64(live) - n)
+    let last = obs.ended != 0 && obs.live == 0 && obs.extent == 0
+    unlock(p)
+    if last { unmap(p, bytes[Observation]) }
 }
 
 @private_kernel
@@ -238,36 +284,45 @@ fn slack(buf: u64, live: u64, peak: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_memory_checkpoint(name: u64, len: u64) noalloc {
-    let ctx = rt.tls_get()
-    if ctx != 0 && (ctx & 1) == 0 {
-        record_phase(rt.load64(ctx + 344), name, len)
-    }
+    hirsel_core_memory_point(name, len, 0)
 }
 
 @private_kernel
-fn record_phase(root: u64, name: u64, len: u64) noalloc {
+fn record_phase(root: u64, name: u64, len: u64, count: u64) noalloc {
     let p = rt.load64(root + 152)
     if p != 0 {
+        let writing = p + rt.offset_of(Observation, points_lock)
+        lock(writing)
         let payer = rt.load64(root + 408)
         lock(payer + 32)
         lock(p)
         let obs = rt.borrow_mut(Observation, p)
-        if obs.phases == 0 { obs.phases = new_text() }
-        let buf = obs.phases
-        if rt.load64(buf + 8) != 0 { literal(buf, 44, 1) }
-        literal(buf, 0x3a22656d616e227b, 8)
-        phase_label(buf, name, len)
         let current = root_charge(root)
         sample_charge(root, current)
-        reservations(buf, current, rt.load64(root + 552))
-        retained(buf, obs.live, obs.phase_peak)
-        slack(buf, obs.slack, obs.phase_slack)
-        literal(buf, 125, 1)
+        let peak = rt.load64(root + 552)
+        let written = obs.points != 0
+        if written {
+            rt.copy(obs.space, p, bytes[Observation])
+            obs.sequence = obs.sequence + 1
+            next_interval(p)
+        } else {
+            if obs.phases == 0 { obs.phases = new_text() }
+            let buf = obs.phases
+            if rt.load64(buf + 8) != 0 { literal(buf, 44, 1) }
+            literal(buf, 0x3a22656d616e227b, 8)
+            phase_label(buf, name, len)
+            reservations(buf, current, peak)
+            retained(buf, obs.live, obs.phase_peak)
+            slack(buf, obs.slack, obs.phase_slack)
+            literal(buf, 125, 1)
+        }
         rt.store64(root + 552, current)
         obs.phase_peak = obs.live
         obs.phase_slack = obs.slack
         unlock(p)
         unlock(payer + 32)
+        if written { write_point(root, p, current, peak, name, len, count) }
+        unlock(writing)
     }
 }
 
@@ -276,14 +331,28 @@ fn save_report(ctx: u64) noalloc {
     // Teardown runs unbound, so even the startup refund goes through the inbox.
     hirsel_core_refunds_drain(ctx)
     let name = rt.stack_alloc(8, 8)
-    rt.store64(name, 0x646e655f6e7572)
-    record_phase(ctx, name, 7)
+    let points = rt.load64(rt.load64(ctx + 560) + rt.offset_of(Observation, points))
+    if points != 0 {
+        rt.store64(name, 0x74697865)
+        record_phase(ctx, name, 4, 0)
+    } else {
+        rt.store64(name, 0x646e655f6e7572)
+        record_phase(ctx, name, 7, 0)
+    }
     let record = worker_report()
     if rt.load64(record) != 0 { free_text(rt.load64(record)) }
     if rt.load64(record + 24) != 0 { free_text(rt.load64(record + 24)) }
     let p = rt.load64(ctx + 560)
     lock(p)
     let obs = rt.borrow_mut(Observation, p)
+    if obs.points != 0 {
+        let closed = c.close(rt.i32(obs.points - 1))
+        obs.points = 0
+    }
+    if obs.space != 0 {
+        unmap(obs.space, bytes[PointSpace])
+        obs.space = 0
+    }
     rt.store64(record, 0)
     rt.store64(record + 8, rt.load64(ctx + 544))
     rt.store64(record + 16, root_charge(ctx))
@@ -293,7 +362,7 @@ fn save_report(ctx: u64) noalloc {
     rt.store64(record + 48, obs.slack)
     rt.store64(record + 56, obs.peak_slack)
     obs.ended = 1
-    let last = obs.live == 0
+    let last = obs.live == 0 && obs.extent == 0
     unlock(p)
     if last { unmap(p, bytes[Observation]) }
 }

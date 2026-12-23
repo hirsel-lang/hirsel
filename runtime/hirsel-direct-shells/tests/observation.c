@@ -42,6 +42,8 @@ extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern uint8_t hirsel_core_check_cancel(Word, Word);
 extern void hirsel_core_memory_checkpoint(const char *, Word);
+extern void hirsel_core_memory_point(const char *, Word, Word);
+extern void hirsel_core_memory_cache(const char *, Word, Word, Word, Word);
 extern const char *hirsel_core_memory_report(Word *);
 extern uint8_t hirsel_core_write_memory_report(const char *);
 extern Word hirsel_core_peak_charge(void);
@@ -209,6 +211,49 @@ static uint8_t slabs(Word ctx, Word config, uint8_t *out) {
     return 0;
 }
 
+static void point(const char *name, Word count) {
+    hirsel_core_memory_point(name, strlen(name), count);
+}
+
+static void cache(const char *name, Word bytes, Word capped, Word cap) {
+    hirsel_core_memory_cache(name, strlen(name), bytes, capped, cap);
+}
+
+// More intervals than the kernel numbers, each holding one block.
+enum { HELD = 70 };
+
+static uint8_t points(Word ctx, Word config, uint8_t *out) {
+    assert(config && out && !getenv("HIRSEL_MEMORY_REPORT"));
+    point("empty", 0);
+    Word kept = allocate(ctx, 32);
+    point("kept", 1);
+    for (Word i = 0; i < rounds; i++) hirsel_core_free(allocate(ctx, 1024), 1024);
+    cache("rows \"new\"", 7, 0, 0);
+    cache("blocks", 40, 1, 4096);
+    cache("blocks", 48, 1, 4096);
+    point("churned", 2);
+    Word large = allocate(ctx, 3000000);
+    point("large", 3);
+    hirsel_core_free(large, 3000000);
+    hirsel_core_free(kept, 32);
+    point("freed", 4);
+    fill_batch(ctx);
+    point("batch", 5);
+    return_batch();
+    point("returned", 6);
+    hirsel_core_refunds_drain(ctx);
+    Word row[HELD];
+    for (Word i = 0; i < HELD; i++) {
+        row[i] = allocate(ctx, 48);
+        point("held", i);
+    }
+    for (Word i = 0; i < HELD; i++) hirsel_core_free(row[i], 48);
+    point("released", 7);
+    allocate(ctx, 48);
+    point("last", 8);
+    return 0;
+}
+
 static uint8_t entry(Word ctx, Word config, uint8_t *out) {
     assert(config);
     assert(hirsel_core_limit_enter(ctx, 4096).ptr);
@@ -235,13 +280,14 @@ int main(int argc, char **argv) {
     matches = strtoul(argv[3], NULL, 10);
     rounds = strtoul(argv[4], NULL, 10);
     Word input[64] = {1UL << 27};
-    if (!getenv("HIRSEL_LOGICAL_CHARGE_MARK")) {
+    if (!getenv("HIRSEL_LOGICAL_CHARGE_MARK") && strcmp(argv[1], "points")) {
         input[5] = 1UL << 63;
         input[39] = (Word)argv[5];
     }
     uint8_t status;
     bool region_test = !strcmp(argv[1], "regions");
     bool slab_test = !strcmp(argv[1], "slabs");
+    if (!strcmp(argv[1], "points")) return hirsel_core_os_run_with_sources(input, 0, 0, points);
     if (region_test) status = hirsel_core_os_run(input, 0, regions);
     else if (slab_test) {
         retired_batch();

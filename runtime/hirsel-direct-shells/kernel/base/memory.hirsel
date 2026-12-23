@@ -123,20 +123,25 @@ fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn mapping_size(root: u64, index: u64) -> u64 noalloc {
+    if index == 10 {
+        rt.load64(root + 368) + guard_size()
+    } else if index == 11 {
+        guest_stack_size()
+    } else if index == 12 {
+        memory_span()
+    } else if index == 13 {
+        call_stack_size()
+    } else {
+        page_bin_size(index)
+    }
+}
+
+@private_kernel
 fn drain_mappings(root: u64) noalloc {
     let mut i = 0
     while i <= 13 {
-        let n = if i == 10 {
-            rt.load64(root + 368) + guard_size()
-        } else if i == 11 {
-            guest_stack_size()
-        } else if i == 12 {
-            memory_span()
-        } else if i == 13 {
-            call_stack_size()
-        } else {
-            page_bin_size(i)
-        }
+        let n = mapping_size(root, i)
         let mut p = take_mapping(root, i)
         while p != 0 {
             unmap(p, n)
@@ -168,6 +173,12 @@ fn acquire_pages(root: u64, n: u64) -> u64 noalloc {
             p
         }
     }
+}
+
+// The address space that acquire_pages maps for n bytes.
+@private_kernel
+fn page_extent(n: u64) -> u64 noalloc {
+    aligned(if n > page_bin_size(9) { n } else { page_bin_size(page_class(n)) }, guard_size())
 }
 
 @private_kernel
@@ -243,7 +254,8 @@ fn observed_size(s: u64, slot: u64) -> u64 noalloc {
 // The first 64 bytes hold pins, the owner's pins on fresh slots, local list, cursor,
 // observation, owner, foreign list and stride. The next 128 hold one
 // observed size per 256-byte interval, as starts are at least 256 apart. The
-// 128-byte stride takes 256 bytes, one size per 128-byte interval. Slots
+// 128-byte stride takes 256 bytes, one size per 128-byte interval. The six bits
+// above a size number the interval between memory points that allocated it. Slots
 // are cleared as they are handed out, so a reused slab clears only its header
 // here and touches each page so that warm tasks never fault.
 @private_kernel
@@ -261,7 +273,9 @@ fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
     rt.store64(s, 128)
     rt.store64(s + 8, 128)
     rt.store64(s + 24, if stride == 128 { 320 } else { 192 })
-    rt.store64(s + 32, rt.load64(ctx + 152))
+    let obs = rt.load64(ctx + 152)
+    if obs != 0 { retain_extent(obs, 16384) }
+    rt.store64(s + 32, obs)
     rt.store64(s + 40, ctx)
     rt.store64(s + 56, stride)
     rt.store64(head, s)
@@ -271,6 +285,8 @@ fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
 @private_kernel
 fn release_slab(s: u64, pins: u64) noalloc {
     if rt.atomic_fetch_sub64(s, pins, AcqRel) == pins {
+        let obs = rt.load64(s + 32)
+        if obs != 0 { release_block(obs, 0, 0, 16384, false) }
         release_pages(s, 16384)
     }
 }
@@ -432,6 +448,17 @@ fn describe_block(base: u64, p: u64, n: u64, a: u64, obs: u64) noalloc {
     rt.store64(p - 24, n + a + 48)
 }
 
+// A size below 2^56 leaves the header word's top byte for the interval.
+@private_kernel
+fn mark_interval(p: u64, interval: u64) noalloc {
+    if rt.load64(p - 24) == 0 {
+        let at = observed_size(rt.load64(p - 32), p - 32)
+        rt.store16(at, rt.load16(at) | (interval << 10))
+    } else {
+        rt.store64(p - 40, rt.load64(p - 40) | (interval << 56))
+    }
+}
+
 @private_kernel
 fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
     if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffcf - a {
@@ -439,6 +466,7 @@ fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
     }
     let size = n + a + 48
     let base = acquire_pages(bound_root(), size)
+    if obs != 0 { retain_extent(obs, page_extent(size)) }
     let p = aligned(base + 48, a)
     describe_block(base, p, n, a, obs)
     p
@@ -688,7 +716,7 @@ fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 n
         large_block(n, a, obs)
     }
     if obs != 0 {
-        retain_block(obs, n)
+        mark_interval(p, retain_block(obs, n))
     }
     // @observe trace_block(ctx, p, n)
     rt.store64(p - 16, charge)
@@ -737,7 +765,8 @@ fn discard(p: u64) noalloc {
         let obs = rt.load64(s + 32)
         let slot = p - 32
         if obs != 0 {
-            release_block(obs, rt.load16(observed_size(s, slot)))
+            let size = rt.load16(observed_size(s, slot))
+            release_block(obs, size & 1023, size >> 10, 0, true)
         }
         recycle_slot(s, slot)
     } else {
@@ -758,7 +787,14 @@ fn discard(p: u64) noalloc {
         }
         let obs = rt.load64(p - 48)
         if obs != 0 {
-            release_block(obs, rt.load64(p - 40))
+            let size = rt.load64(p - 40)
+            release_block(
+                obs,
+                size & 0xffffffffffffff,
+                size >> 56,
+                if slab != 0 { 0 } else { page_extent(n) },
+                true,
+            )
         }
         if slab != 0 {
             recycle_slot(slab, s - 16)

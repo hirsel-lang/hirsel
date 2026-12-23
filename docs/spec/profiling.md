@@ -627,6 +627,79 @@ unavailable metrics in `mem_absent_metrics`. Their budget table is null.
 allocations that were sampled when they were made, so an attached capture
 would miss everything the process allocated before it.
 
+### Memory points
+
+An ordinary build of a program that holds `Tasks` can report its own memory
+while it runs. Start it with `HIRSEL_MEMORY_REPORT=FILE` and it appends one
+JSON object per line to `FILE` at each memory point. A long-lived process can
+be read at any time without stopping it. The program needs no profiling
+build, and its own output is unchanged.
+
+The runtime writes the points `run_start`, `startup`, `main` and `exit`. The
+program adds its own with two calls from `core.prof`:
+
+- `prof.memory_point(name, count)` writes a line. `count` is any number the
+  program wants beside the figures, such as a cycle count.
+- `prof.memory_cache(name, bytes, cap)` states what one of the program's
+  caches holds now, and its cap or `None`. Later lines repeat it until the
+  next call with that name.
+
+Both calls are `noalloc`, take no step and never fail. Without the variable,
+or in a program without `Tasks`, they only evaluate their arguments. A program
+built from a recipe also leaves its own points out. Give names as literals,
+since they are written to the file. A line keeps 64 bytes of a point's name.
+A run keeps 16 cache names of up to 32 bytes.
+
+The file is created with mode 0600 or appended to, and a symbolic link is not
+followed. If it cannot be opened, the program does not start and exits 103.
+The runtime removes the variable before the program runs, so a child process
+does not inherit it. A process with raised privileges ignores it. Start the built
+executable itself: `hirsel run` and `hirsel dev` keep every `HIRSEL_` name from
+the program, and a launcher starts Places and other served programs with an
+[environment of its own](launch.md#child-environments). A failed
+write ends the report and not the program, so a report without an `exit` line
+is incomplete.
+
+Every line has `kind` `"memory_point"`, `metric_version` 3, a `sequence` from
+0, the `point`'s name and its `count`. The figures are unsigned integers, in
+bytes unless stated:
+
+| Key | Meaning |
+| --- | --- |
+| `charged_bytes` | Reserved against the root limit (MEM-19) |
+| `live_bytes` | Requested sizes of the blocks allocated and not yet freed |
+| `retained_bytes` | The part of `live_bytes` allocated since the previous point. If that interval's work has ended, this is what it left behind |
+| `allocations`, `allocated_bytes`, `frees`, `freed_bytes` | Churn since the start, as counts and bytes |
+| `region_slack_bytes` | Unassigned tails of region chunks |
+| `allocator_slack_bytes` | Held for live blocks beyond their requested sizes: headers, rounding and free slots |
+| `caches` | A list of `name`, `owner` (`runtime` or `program`), `bytes` and `cap_bytes`, which is absent if there is no cap |
+| `held_bytes` | Address space the runtime has mapped and not returned |
+| `unattributed_bytes` | The rest of `held_bytes`: stacks in use, task contexts and the runtime's own tables |
+| `resident_bytes` | Resident memory of the process, from the operating system |
+| `peak_charged_bytes`, `peak_live_bytes` | Highest value since the previous point |
+| `unavailable` | An object that gives the reason for each figure that was not measured |
+
+A measured zero is always written. A figure that was not measured has no key of
+its own and is named in `unavailable`. `resident_bytes` is not measured on
+macOS. `retained_bytes` is not measured while 64 earlier intervals still hold
+live blocks.
+
+These figures add up:
+
+- `allocated_bytes - freed_bytes = live_bytes`
+- `held_bytes = live_bytes + allocator_slack_bytes + unattributed_bytes` plus
+  the `bytes` of every cache whose `owner` is `runtime`
+- `region_slack_bytes`, `retained_bytes` and the program's caches are parts of
+  `live_bytes`
+
+`charged_bytes` and `resident_bytes` add up with nothing. A charge is an upper
+bound that includes logical costs, and a held page may never have been touched.
+The mapped totals are read just after the others, so with several workers a line
+can miss a mapping made in between.
+
+A cache grew by the difference of its `bytes` between two lines. Memory points
+do not name allocation sites. Use `hirsel prof run --mem=exact` for those.
+
 ## Query results
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
