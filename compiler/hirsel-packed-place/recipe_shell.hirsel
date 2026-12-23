@@ -138,6 +138,50 @@ fn memory_leaf(name: String, arm: bool) -> Bytes {
     }
 }
 
+// A telemetry operation as a call of the shell's host_io operation 235, whose operand
+// is the arguments as u64 words, with the offset where the code loads host_io's address.
+fn telemetry_leaf(name: String, arm: bool) -> Option[(Bytes, u64)] {
+    let (mode, narrow) = match name {
+        "hirsel_core_telemetry_emit" => (0u32, Some(0u32)),
+        "hirsel_core_telemetry_open" => (1u32, None),
+        "hirsel_core_telemetry_close" => (2u32, Some(1u32)),
+        "hirsel_core_telemetry_add" => (3u32, Some(0u32)),
+        "hirsel_core_telemetry_drain" => (4u32, None),
+        "hirsel_core_telemetry_cell" => (5u32, None),
+        _ => return None,
+    }
+    let mut code: Bytes = []
+    // Zero-extend the u32 argument, the first or the second.
+    if let Some(at) = narrow {
+        if arm {
+            list.append(mut code, [0, 0, 0, 0x2a])
+            list.set_word_le(mut code, 0, 0x2a0003e0u32 + at * 0x10001)
+        } else if at == 0 {
+            list.append(mut code, b"\x89\xff")
+        } else {
+            list.append(mut code, b"\x89\xf6")
+        }
+    }
+    let base = list.len(code)
+    if arm {
+        // x8 is the result and x3 the words; x16 calls the slot.
+        list.append(
+            mut code,
+            b"\xfd\x7b\xbb\xa9\xe0\x07\x01\xa9\xe2\x0f\x02\xa9\xe8\xc3\x00\x91\x00\x00\x80\xd2\x61\x1d\x80\x52\x02\x00\x80\xd2\xe3\x43\x00\x91\x04\x00\x80\x52\x05\x00\x80\xd2\x10\x00\x00\x90\x10\x02\x00\x91\x10\x02\x40\xf9\x00\x02\x3f\xd6\xe0\x1b\x40\xf9\xfd\x7b\xc5\xa8\xc0\x03\x5f\xd6",
+        )
+        list.set_word_le(mut code, base + 0x20, 0x52800004u32 + (mode << 5))
+        Some((take code, base + 0x28))
+    } else {
+        // rdi is the result, r8 the words and the stack word the site.
+        list.append(
+            mut code,
+            b"\x48\x83\xec\x48\x48\x89\x7c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x54\x24\x18\x48\x89\x4c\x24\x20\x48\x8d\x7c\x24\x28\x31\xf6\xba\xeb\x00\x00\x00\x31\xc9\x4c\x8d\x44\x24\x08\x41\xb9\x00\x00\x00\x00\x48\xc7\x04\x24\x00\x00\x00\x00\xff\x15\x00\x00\x00\x00\x48\x8b\x44\x24\x28\x48\x83\xc4\x48\xc3",
+        )
+        list.set_word_le(mut code, base + 0x2d, mode)
+        Some((take code, base + 0x3b))
+    }
+}
+
 fn shell_image(
     raw: Bytes,
     target: hcompiler.member.Target,
@@ -179,6 +223,10 @@ fn shell_image(
         map.insert(mut names, index, clone(name))
     }
     let mut text = clone(obj.text)
+    let arm = target == hcompiler.member.Aarch64Linux
+    // Where telemetry calls load host_io's address, from a slot after the recipe's data.
+    let mut calls: List[u64] = []
+    let slot = (list.len(obj.data) + 7) / 8 * 8
     let mut relocs: List[hcompiler.standalone.DataReloc] = []
     let table = view obj.data_rela
     for i in 0u64 .. list.len(table) / 24 {
@@ -222,15 +270,20 @@ fn shell_image(
                 continue
             }
             if !map.contains(exports, name) {
-                let body = memory_leaf(name, target == hcompiler.member.Aarch64Linux)
-                if list.is_empty(body) {
+                let code_offset = list.len(text)
+                let body = memory_leaf(name, arm)
+                if !list.is_empty(body) {
+                    list.append(mut text, body)
+                } else if let Some((call, load)) = telemetry_leaf(name, arm) {
+                    if !map.contains(exports, "hirsel_core_host_io") {
+                        return Ok(None)
+                    }
+                    list.push(mut calls, code_offset + load)
+                    list.append(mut text, call)
+                } else {
                     return Ok(None)
                 }
-                list.push(
-                    mut relocs,
-                    hcompiler.standalone.RelCode(site: site, code_offset: list.len(text)),
-                )
-                list.append(mut text, body)
+                list.push(mut relocs, hcompiler.standalone.RelCode(site: site, code_offset))
                 continue
             }
             list.push(
@@ -240,7 +293,24 @@ fn shell_image(
         }
     }
     let at = list.len(text)
-    let fixups = shell_text(mut text, target, obj, start, entry, exec, pool)?
+    let mut fixups = shell_text(mut text, target, obj, start, entry, exec, pool)?
+    for site in calls {
+        if arm {
+            list.push(
+                mut fixups,
+                hcompiler.standalone.Aarch64AdrpData(site: site, data_offset: pool + slot),
+            )
+            list.push(
+                mut fixups,
+                hcompiler.standalone.Aarch64Low12Data(site: site + 4, data_offset: pool + slot),
+            )
+        } else {
+            list.push(
+                mut fixups,
+                hcompiler.standalone.Pc32Data(site: site, data_offset: pool + slot, addend: -4),
+            )
+        }
+    }
     let m = shell_member(take text, target, at)
     let link = hcompiler.layout.link(hcompiler.layout.Plan(cell: 16, fill: 0), [take m])
         ?=> |f| hcompiler.direct_error.link_fault_text(f)
@@ -261,7 +331,21 @@ fn shell_image(
         },
         0u8,
     )
+    let end = list.len(payload) + slot + 8
     list.append(mut payload, obj.data)
+    if !list.is_empty(calls) {
+        list.push(
+            mut relocs,
+            hcompiler.standalone.RelExport(
+                site: pool + slot,
+                name: "hirsel_core_host_io",
+                addend: 0,
+            ),
+        )
+        while list.len(payload) < end {
+            list.push(mut payload, 0u8)
+        }
+    }
     let prog = hcompiler.standalone.Program(
         entry: id,
         prefix: [],
