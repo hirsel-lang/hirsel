@@ -1,0 +1,169 @@
+// The runtime keeps the causes of a failure in the run context, where `isolate`, a join and
+// the exit report read them. A native status word alone tells them nothing, so a translated
+// body records its cause where it fails and then raises `Recorded`.
+
+const CAUSE_OVERFLOW: u64 = 0
+
+const CAUSE_BOUNDS: u64 = 1
+
+const CAUSE_DIVISION: u64 = 2
+
+const CAUSE_UNWRAP: u64 = 3
+
+fn record_builtin(mut b: hcompiler.ir.Body, mut out: Out, kind: hcompiler.ir.ValueId) {
+    let site = constant(mut b, mut out, 0)
+    import_call(mut b, row_of("hirsel_core_raise_builtin"), true, false, [kind, site], [])
+}
+
+// Records the text at `a`, which moves into the cause.
+fn record_text(mut b: hcompiler.ir.Body, mut out: Out, a: hcompiler.ir.AddressId) {
+    let text = locate(mut b, mut out, a)
+    let data = load_word(mut b, mut out, text, 0)
+    let length = load_word(mut b, mut out, text, 8)
+    let cap = load_word(mut b, mut out, text, 16)
+    let site = constant(mut b, mut out, 0)
+    import_call(
+        mut b,
+        row_of("hirsel_core_raise_string"),
+        true,
+        false,
+        [site, data, length, cap],
+        [],
+    )
+}
+
+fn record_bounds(mut b: hcompiler.ir.Body, mut out: Out) {
+    let kind = constant(mut b, mut out, CAUSE_BOUNDS)
+    record_builtin(mut b, mut out, kind)
+}
+
+// Records the cause a `Raise` row names, in the block being built.
+fn record_raise(
+    raw: Bytes,
+    row: admission.publication.BodyRow,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) {
+    let refs = view row.refs
+    match raw[row.start + 1] {
+        0 => {
+            let kind = constant(mut b, mut out, CAUSE_UNWRAP)
+            record_builtin(mut b, mut out, kind)
+        },
+        1 => record_bounds(mut b, mut out),
+        3 => {
+            let site = constant(mut b, mut out, 0)
+            import_call(
+                mut b,
+                row_of("hirsel_core_raise_capacity"),
+                true,
+                false,
+                [site, value(refs[0]), value(refs[1])],
+                [],
+            )
+        },
+        // Fail and Assert both start with their text.
+        _ => record_text(mut b, mut out, address(refs[0])),
+    }
+}
+
+fn cause(raw: Bytes, row: admission.publication.BodyRow) -> Result[hcompiler.ir.Cause, String] {
+    let refs = view row.refs
+    match raw[row.start + 1] {
+        0 => {
+            let held = list.len(refs) > 0 && !is_block(refs[0])
+            Ok(hcompiler.ir.Unwrap(
+                if held {
+                    Some(address(refs[0]))
+                } else {
+                    None
+                },
+            ))
+        },
+        1 => Ok(hcompiler.ir.Bounds),
+        2 => Ok(hcompiler.ir.Fail(address(refs[0]))),
+        3 => Ok(hcompiler.ir.Capacity(requested: value(refs[0]), available: value(refs[1]))),
+        _ => Ok(hcompiler.ir.Assert(
+            op: compare_op(raw[refs[2].end]),
+            text: address(refs[0]),
+            left: address(refs[1]),
+            right: address(refs[2]),
+        )),
+    }
+}
+
+// The cause of a `Raise` row: recorded in the run context, or carried by the row where a
+// freestanding body has none.
+fn raise_cause(
+    raw: Bytes,
+    row: admission.publication.BodyRow,
+    contained: bool,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[hcompiler.ir.Cause, String] {
+    if !contained {
+        return cause(raw, row)
+    }
+    record_raise(raw, row, mut b, mut out)
+    Ok(hcompiler.ir.Recorded)
+}
+
+// Checked arithmetic reports only a status, so each failure block it names gets a block in
+// front that records the cause first. Operations of one kind and one failure block share it;
+// a signed division fails for either of two reasons and tells them apart by its divisor.
+fn record_arithmetic(mut b: hcompiler.ir.Body, mut out: Out) {
+    let mut made: Map[(u64, u32), hcompiler.ir.BlockId] = map.new()
+    for k in 0u64 .. list.len(b.insts) {
+        let hcompiler.ir.Binary(
+            op: op,
+            ty: ty,
+            result: r,
+            left: x,
+            right: y,
+            fail: Some(to),
+        ) = b.insts[k] else {
+            continue
+        }
+        let divides = op == hcompiler.ir.Div || op == hcompiler.ir.Rem
+        let either = op == hcompiler.ir.Div && hcompiler.direct.signed(ty)
+        let known = if divides {
+            CAUSE_DIVISION
+        } else {
+            CAUSE_OVERFLOW
+        }
+        let shared = if either {
+            None
+        } else {
+            map.get(made, (known, to.id))
+        }
+        let block = match shared {
+            Some(have) => have,
+            None => {
+                let id = new_block(mut out)
+                let c = begin(b, id)
+                let kind = if either {
+                    let zero = constant(mut b, mut out, 0)
+                    let by_zero = compare_words(mut b, mut out, hcompiler.ir.Eq, y, zero)
+                    wrapping(mut b, mut out, hcompiler.ir.Add, by_zero, by_zero)
+                } else {
+                    constant(mut b, mut out, known)
+                }
+                record_builtin(mut b, mut out, kind)
+                complete(
+                    mut b,
+                    mut out,
+                    c,
+                    hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: Some(to)),
+                )
+                let have = hcompiler.ir.BlockId(id: id)
+                if !either {
+                    let _ = map.insert(mut made, (known, to.id), have)
+                }
+                have
+            },
+        }
+        b.insts[
+            k
+        ] = hcompiler.ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: Some(block))
+    }
+}
