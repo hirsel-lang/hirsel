@@ -1000,7 +1000,7 @@ pub fn decode_obs(raw: Bytes, rolling: bool) -> Result[RollingObs, String] {
             if kind == 12 {
                 has_mappings = true
             }
-            if kind != 12 && kind != 13 && kind != 14 && kind != 28 {
+            if kind != 12 && kind != 13 && kind != 28 {
                 runtime_events += 1
             }
             list.push(mut records, take row)
@@ -1827,6 +1827,46 @@ pub fn validate_hprof(p: hprof_format.Hprof) -> Result[(), String] {
     Ok(())
 }
 
+type WriterGaps {
+    evicted: u64,
+    // Every other cause.
+    unstored: u64,
+    lost: u64,
+    omitted: u64,
+    last_ns: u64,
+    closed: bool,
+}
+
+fn gaps_by_writer(
+    gaps: List[hprof_format.RuntimeGapRow],
+) -> (Map[(Option[u64], u32), u64], List[WriterGaps]) {
+    let mut known: Map[(Option[u64], u32), u64] = map.new()
+    let mut held: List[WriterGaps] = []
+    for g in gaps {
+        let writer = (g.sequence, g.tid)
+        let at = option.unwrap_or(option.copied(map.get(known, writer)), list.len(held))
+        if at == list.len(held) {
+            map.insert(mut known, writer, at)
+            list.push(
+                mut held,
+                WriterGaps(evicted: 0, unstored: 0, lost: 0, omitted: 0, last_ns: 0, closed: false),
+            )
+        }
+        if g.cause == "evicted" {
+            held[at].evicted += g.count
+        } else {
+            held[at].unstored += g.count
+        }
+        if g.cause == "lost" {
+            held[at].lost += g.count
+        } else if g.cause == "omitted" {
+            held[at].omitted += g.count
+        }
+        held[at].last_ns = std.order.max(held[at].last_ns, g.last_ns)
+    }
+    (known, held)
+}
+
 fn validate_rolling_evidence(p: hprof_format.Hprof) -> Result[(), String] {
     let Some(rtc) = req_u64_opt(p, "runtime_trace_complete") else {
         return Error("inconsistent rolling profile evidence")
@@ -1886,8 +1926,8 @@ fn validate_rolling_evidence(p: hprof_format.Hprof) -> Result[(), String] {
     let mut first_ns: Option[u64] = None
     let mut last_ns: Option[u64] = None
 
-    for fi in 0u64 .. list.len(p.loss_footers) {
-        let f = p.loss_footers[fi]
+    let (known, mut held) = gaps_by_writer(p.runtime_gaps)
+    for f in p.loss_footers {
         if option.is_some(f.sequence) {
             detailed += 1
         } else {
@@ -1924,46 +1964,22 @@ fn validate_rolling_evidence(p: hprof_format.Hprof) -> Result[(), String] {
                 },
             )
         }
-        let mut g_non_ev = 0u64
-        let mut g_ev = 0u64
-        let mut g_drop = 0u64
-        let mut g_omit = 0u64
-        for gi in 0u64 .. list.len(p.runtime_gaps) {
-            let g = p.runtime_gaps[gi]
-            if g.sequence == f.sequence && g.tid == f.tid {
-                if g.cause == "evicted" {
-                    g_ev += g.count
-                } else {
-                    g_non_ev += g.count
-                }
-                if g.cause == "lost" {
-                    g_drop += g.count
-                } else if g.cause == "omitted" {
-                    g_omit += g.count
-                }
+        if let Some(at) = map.get(known, (f.sequence, f.tid)) {
+            if f.lost != held[at].unstored || f.evicted != held[at].evicted {
+                return Error("inconsistent rolling profile evidence")
             }
-        }
-        if f.lost != g_non_ev || f.evicted != g_ev {
+            if !held[at].closed && held[at].last_ns > f.observed_ns {
+                return Error("inconsistent rolling profile evidence")
+            }
+            held[at].closed = true
+            dropped += held[at].lost
+            omitted += held[at].omitted
+        } else if f.lost != 0 || f.evicted != 0 {
             return Error("inconsistent rolling profile evidence")
         }
-        dropped += g_drop
-        omitted += g_omit
     }
-
-    for gi in 0u64 .. list.len(p.runtime_gaps) {
-        let g = p.runtime_gaps[gi]
-        let mut matched = false
-        for fi in 0u64 .. list.len(p.loss_footers) {
-            let f = p.loss_footers[fi]
-            if f.sequence == g.sequence && f.tid == g.tid {
-                if g.last_ns > f.observed_ns {
-                    return Error("inconsistent rolling profile evidence")
-                }
-                matched = true
-                break
-            }
-        }
-        if !matched {
+    for gaps in held {
+        if !gaps.closed {
             return Error("inconsistent rolling profile evidence")
         }
     }
