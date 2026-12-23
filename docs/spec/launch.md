@@ -3249,11 +3249,23 @@ The launcher still receives a whole `launcher.Tree`, which the host assembles.
   held request keeps its blobs, so the admission that a Decide repeats, on the operator's
   connection, reads every file from the host. An identical Begin after a lost upload Needs
   only what the set still lacks. The group's removal deletes its blobs with its rows.
-- **Package roots per group.** Each group's catalog row gains `packages: List[H]`, the
-  package roots the operator allows it, set by Register. A tree's
-  `hirsel.lock` root outside the group's set fails with the diagnostic of an absent root,
-  so one group's library is neither linked nor detected by another. The bytes are shared
-  in the one package store underneath, as blobs may be.
+- **Package roots per group.** Register sets the group's approved package roots
+  (`packages: List[H]`). Begin supplies the complete replacement list. Admission
+  uses the proposed list, including when it resumes after upload or review. A
+  change to the list alone requires admission. The catalog installs the list
+  with the selected group revision. A refused or failed candidate leaves the
+  previous selection and its package roots intact. Package bytes may share a
+  store across groups, but one group cannot link or detect another's libraries.
+- **Fleet release input.** `fleet_ask publish` reads a little-endian u64 JSON
+  byte length, that many bytes of JSON, then the bodies in member and file
+  order. Each member requires `packages`, an array of 64-digit hexadecimal
+  strings, one per approved 32-byte root. An empty array grants no roots.
+  A missing list, a non-array or a non-string entry fails with
+  "member.packages must be an array of package roots". A malformed string
+  fails with "member.packages contains an invalid package root". The CLI
+  lists every pin in that member's frozen lock, including exact member roots
+  and published dependencies reached through Toolchain rows. Fleet copies the
+  list into Register or Begin without inferring approval from uploaded files.
 - **Library release files.** For `LibraryAssets` carried by a saved pre-cutover desired row
   (fresh releases stage immutable files with [`app.place_assets`](app.md#app-1-one-value-in-ordinary-hirsel)),
   the operator binds the
@@ -3302,7 +3314,7 @@ What the host does where the rules above leave a choice, and why:
   `Invalid` with "ID ROOT is not one of the group's package roots, and --frozen does not
   fetch (source S)", whether or not the shared package store holds that root, so the answer
   tells no group what another linked. A lock that is not a version 1 lock is `Invalid`.
-  Register sets `packages`. This all-pins check covers operator group source only; a
+  This all-pins check covers operator group source only. A class
   `publish` verifies its pins through its own sealed view instead ("Published classes").
 - **Green names the manifest.** `Admitted.gate`'s `tree` is SHA-256 of the manifest's codec
   bytes, the bytes the operator signed off on sending, not of the assembled tree.
