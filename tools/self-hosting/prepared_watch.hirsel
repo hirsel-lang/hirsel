@@ -29,6 +29,12 @@ type Inputs {
     files: List[String],
     dirs: List[String],
     seen: Map[String, Bytes],
+    // A plan failed, so `seen` lacks what it read.
+    unplanned: bool,
+}
+
+fn no_inputs(root: Dir) -> Inputs {
+    Inputs(root: root, files: [], dirs: [], seen: map.new(), unplanned: false)
 }
 
 fn record_paths(mut inputs: Inputs, files: List[String]) {
@@ -67,6 +73,7 @@ fn record_request_inputs(
         Ok(take planned) => take planned,
         Error(_) => {
             let Ok(dir) = driver.open_operand(d, given) else {
+                inputs.unplanned = true
                 record_recovery_paths(mut inputs, watch_cli.clean_member_operand(given))
                 return
             }
@@ -118,13 +125,33 @@ fn record_request_inputs(
         record_paths(mut inputs, files)
         match view planned {
             Ok(p) => watch_cli.captured_sources(mut inputs.seen, p.capture),
-            Error(_) => record_recovery_paths(mut inputs, m),
+            Error(_) => {
+                inputs.unplanned = true
+                record_recovery_paths(mut inputs, m)
+            },
         }
     }
     if !has_manifest {
         // The capture holds a generated manifest that the directory does not.
         let _ = map.remove(mut inputs.seen, "hirsel.hdata")
     }
+}
+
+// Whether the plan that failed for `inputs` now succeeds: an edit repaired it before the snapshot
+// was taken, so the snapshot cannot show that edit.
+fn plans_now(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    inner: parse.Request,
+    inputs: Inputs,
+) -> bool waits {
+    if !inputs.unplanned {
+        return false
+    }
+    let mut again = no_inputs(d)
+    record_request_inputs(d, launcher, commands, inner, mut again)
+    !again.unplanned
 }
 
 fn same_dir(a: Dir, b: Dir) -> bool waits {
@@ -157,6 +184,7 @@ fn check_one_cached(
     ) {
         Ok(take p) => take p,
         Error(take o) => {
+            inputs.unplanned = true
             record_paths(mut inputs, files)
             record_recovery_paths(mut inputs, member)
             if json {
@@ -244,6 +272,7 @@ fn run_check_cycle(
         let members = match driver.members(d, mut diagnostic) {
             Ok(take ms) => take ms,
             Error(take o) => {
+                inputs.unplanned = true
                 record_paths(mut inputs, [])
                 if json {
                     return driver.json_plan_error("check", "read", take diagnostic, take o)
@@ -361,11 +390,12 @@ pub fn serve(
         None => ".",
     }
     let mut cache = driver_call.watch_check_cache()
+    let mut replanned = false
     loop {
         if prepared_run.watch_stopped() {
             return Error(Exit(status: 130))
         }
-        let mut inputs = Inputs(root: d, files: [], dirs: [], seen: map.new())
+        let mut inputs = no_inputs(d)
         let mut cancelled = false
         let mut snap: Watched = if cmd_name == "check" {
             driver_call.begin_watch_cycle(mut cache)
@@ -396,11 +426,21 @@ pub fn serve(
             if changed(d, mut s, true) {
                 continue
             }
+            if !replanned && plans_now(d, launcher, commands, inner, inputs) {
+                replanned = true
+                continue
+            }
             emit_output(out, err, output)?
             take s
         } else {
             record_request_inputs(d, launcher, commands, inner, mut inputs)
-            let mut s = snapshot(d, inputs, map.new())
+            // The snapshot holds the bytes the plan read, so an edit made since then moves it. A
+            // failed plan keeps no bytes, so it is planned once more.
+            let mut s = snapshot(d, inputs, inputs.seen)
+            if !replanned && plans_now(d, launcher, commands, inner, inputs) {
+                replanned = true
+                continue
+            }
             let mut fixtures: List[prepared_run.HeldFixture] = list.new()
             match driver.serve(d, t, launcher, commands, clone(inner), mut fixtures) {
                 driver.Shown(take output) => {
@@ -454,6 +494,7 @@ pub fn serve(
             }
             return main.emit(out, err, failed)
         }
+        replanned = false
         let mut polls = 0u64
         loop {
             if prepared_run.watch_wait(POLL_MS) {
