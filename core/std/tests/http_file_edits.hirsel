@@ -1,0 +1,282 @@
+// Files on disk and real sockets, where a ReplacedOnly file leaves from its own pages.
+
+const LONG_FILE: u64 = 8388608
+
+fn edited_file_handler(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: (Dir, std.http_writer.FileEdits, bool),
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let (root, edits, stale) = state
+    let now = result.unwrap(std.dir.stat(root, "film.mp4"))
+    let span = std.http_writer.FileSpan(
+        root,
+        path: string.from("film.mp4"),
+        size: now.size,
+        modified_ns: now.modified_ns,
+        inode: now.inode,
+        offset: 0u64,
+        length: now.size,
+        edits,
+    )
+    let reply = std.http.response_file(200, take span)?
+    if stale {
+        result.unwrap(host.rename(root, "next.mp4", "film.mp4"))
+    }
+    Ok(Reply(take reply))
+}
+
+fn both_edits() -> List[(String, std.http_writer.FileEdits)] {
+    [("replaced", ReplacedOnly), ("in-place", InPlace)]
+}
+
+fn put_file(root: Dir, name: String, size: u64, fill: u8) waits {
+    let mut data: Bytes = list.new()
+    list.fill(mut data, size, fill)
+    result.unwrap(std.file.write(root, name, data))
+}
+
+fn listen_edited(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    root: Dir,
+    edits: std.http_writer.FileEdits,
+    stale: bool,
+    take config: std.http.Config,
+) -> (Task[()], Addr) waits {
+    let mut routes: std.router.Builder[
+        (Dir, std.http_writer.FileEdits, bool),
+    ] = std.router.builder()
+    result
+        .unwrap(std.router.add(mut routes, "GET", "/film.mp4", std.router.raw(edited_file_handler)))
+    listen_requests(
+        n,
+        c,
+        tasks,
+        discard_diagnostics(),
+        take config,
+        take routes,
+        (root, edits, stale),
+    )
+}
+
+// A client that has read the reply's head and nothing after its first receive.
+type PausedReply {
+    input: ReadHalf,
+    output: WriteHalf,
+    received: Bytes,
+    body: u64
+}
+
+fn pause_reply(n: Net, address: Addr, until: Until) -> Option[PausedReply] waits {
+    let Ok(take socket) = host.connect(n, address, until) else {
+        return None
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut input = take r
+    let mut output = take w
+    let head = b"GET /film.mp4 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    let Ok(_) = host.send_pair(mut output, head, b"", until) else {
+        return None
+    }
+    let mut received: Bytes = list.with_capacity(1024)
+    loop {
+        for at in 4u64 .. list.len(received) + 1 {
+            if list.slice(received, at - 4, at) == b"\r\n\r\n" {
+                return Some(PausedReply(
+                    input: take input,
+                    output: take output,
+                    received: take received,
+                    body: at,
+                ))
+            }
+        }
+        match host.recv_bounded(mut input, mut received, 256, until) {
+            Ok(n_read) if n_read > 0 => {},
+            _ => return None,
+        }
+    }
+}
+
+fn count_bytes(data: Bytes, wanted: u8) -> u64 {
+    let mut n = 0u64
+    for value in data {
+        if value == wanted {
+            n += 1
+        }
+    }
+    n
+}
+
+// Reads to the end of the connection: how many body bytes were `a`, `b` and anything else.
+fn finish_reply(take paused: PausedReply, until: Until) -> (u64, u64, u64) waits {
+    let PausedReply(input: take r, output: take _output, received, body) = take paused
+    let mut input = take r
+    let first = list.slice(received, body, list.len(received))
+    let mut old = count_bytes(first, b'a')
+    let mut new = count_bytes(first, b'b')
+    let mut size = list.len(first)
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        match host.recv_bounded(mut input, mut chunk, 65536, until) {
+            Ok(0) | Error(Reset) => break,
+            Ok(count) => {
+                old += count_bytes(chunk, b'a')
+                new += count_bytes(chunk, b'b')
+                size += count
+            },
+            Error(_) => fail("the connection neither ended nor sent more"),
+        }
+    }
+    (old, new, size - old - new)
+}
+
+fn ten_seconds(c: Clock) -> Until waits {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000))
+}
+
+// Runs `change` once the client has the head, then returns the rest of the reply.
+fn changed_midway(
+    n: Net,
+    c: Clock,
+    address: Addr,
+    change: scoped fn() waits,
+) -> (u64, u64, u64) waits {
+    let until = ten_seconds(c)
+    let paused = option.unwrap(pause_reply(n, address, until))
+    assert(list.slice(paused.received, 0, 12) == b"HTTP/1.1 200")
+    change()
+    finish_reply(take paused, until)
+}
+
+// Bug: a reply mixes two versions when a release renames a new file into place while a slow
+// client reads. The open file must stay the old one, and the next request gets the new one.
+@test
+fn renamed_file_reply_is_one_version(d: Dir, n: Net, c: Clock, tasks: Tasks) waits {
+    for (name, edits) in both_edits() {
+        result.unwrap(std.dir.create_dir(d, name))
+        let root = result.unwrap(std.dir.narrow(d, name))
+        put_file(root, "film.mp4", LONG_FILE, b'a')
+        put_file(root, "next.mp4", LONG_FILE, b'b')
+        let (_server, address) = listen_edited(n, c, tasks, root, edits, false, request_config())
+        let during = changed_midway(
+            n,
+            c,
+            address,
+            scoped fn() waits {
+                result.unwrap(host.rename(root, "next.mp4", "film.mp4"))
+            },
+        )
+        let after = changed_midway(n, c, address, scoped fn() waits {})
+        if during != (LONG_FILE, 0, 0) || after != (0, LONG_FILE, 0) {
+            fail("\(name): a reply was not one whole version")
+        }
+    }
+}
+
+// RFC 9112 section 8: a message cut short of its Content-Length is incomplete, and only the end of
+// the connection says so. Bug: padding, or a second reply inside the first one's body.
+@test
+fn cut_file_reply_ends_the_connection(d: Dir, n: Net, c: Clock, tasks: Tasks) waits {
+    for (name, edits) in both_edits() {
+        result.unwrap(std.dir.create_dir(d, name))
+        let root = result.unwrap(std.dir.narrow(d, name))
+        put_file(root, "film.mp4", LONG_FILE, b'a')
+        let (_server, address) = listen_edited(n, c, tasks, root, edits, false, request_config())
+        let (old, new, other) = changed_midway(
+            n,
+            c,
+            address,
+            scoped fn() waits {
+                put_file(root, "film.mp4", 0, b'a')
+            },
+        )
+        if old >= LONG_FILE || new + other != 0 {
+            fail("\(name): got \(old) file bytes and \(new + other) others")
+        }
+    }
+}
+
+// Bug: an InPlace file leaves from its own pages, so bytes written after the head went out
+// arrive in a reply of the right length. The reply here fits one block, which is read whole
+// before its head is sent.
+@test
+fn in_place_file_is_copied_before_it_is_sent(d: Dir, n: Net, c: Clock, tasks: Tasks) waits {
+    put_file(d, "film.mp4", 102400, b'a')
+    let mut config = request_config()
+    config.handler_bytes = 262144
+    let (_server, address) = listen_edited(n, c, tasks, d, InPlace, false, take config)
+    let got = changed_midway(
+        n,
+        c,
+        address,
+        scoped fn() waits {
+            put_file(d, "film.mp4", 102400, b'b')
+        },
+    )
+    assert(got == (102400, 0, 0))
+}
+
+// Bug: a file longer than one send call starts under the old head although another file has
+// already taken its name.
+@test
+fn stale_file_is_refused_before_its_head(d: Dir, n: Net, c: Clock, tasks: Tasks) waits {
+    for size in [24576u64, 2097152u64] {
+        let name = "stale-\(size)"
+        result.unwrap(std.dir.create_dir(d, name))
+        let root = result.unwrap(std.dir.narrow(d, name))
+        put_file(root, "film.mp4", size, b'a')
+        put_file(root, "next.mp4", size, b'b')
+        let (
+            _server,
+            address,
+        ) = listen_edited(n, c, tasks, root, ReplacedOnly, true, request_config())
+        let until = ten_seconds(c)
+        let paused = option.unwrap(pause_reply(n, address, until))
+        if list.slice(paused.received, 0, 12) != b"HTTP/1.1 500" {
+            fail("a replaced file of \(size) bytes was sent")
+        }
+    }
+}
+
+// The next reply the server has a place for, paused after its head.
+fn next_reply(n: Net, c: Clock, address: Addr, end: u64) -> PausedReply waits {
+    loop {
+        if let Some(take paused) = pause_reply(n, address, At(c, end)) {
+            if list.slice(paused.received, 0, 12) == b"HTTP/1.1 200" {
+                return take paused
+            }
+        }
+        if host.mono_ns(c) >= end {
+            fail("an earlier client still holds the only connection")
+        }
+        host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 10))
+    }
+}
+
+// Bug: a client that leaves or stops reading keeps its connection, and the open file with it, for
+// good. The server has one place, so each reply starts only after the one before was released.
+@test
+fn lost_readers_release_the_file(d: Dir, n: Net, c: Clock, tasks: Tasks) waits {
+    put_file(d, "film.mp4", LONG_FILE, b'a')
+    let mut config = request_config()
+    config.sockets_max = 1
+    config.http_max = 1
+    config.conns_max = 1
+    config.ip_sockets_max = 1
+    config.handler_ms = 2000
+    config.write_ms = 2000
+    config.linger_ms = 100
+    let (_server, address) = listen_edited(n, c, tasks, d, ReplacedOnly, false, take config)
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 20000)
+    {
+        let _left = next_reply(n, c, address, end)
+    }
+    let stopped = next_reply(n, c, address, end)
+    let whole = finish_reply(next_reply(n, c, address, end), At(c, end))
+    assert(whole == (LONG_FILE, 0, 0))
+    let _ = take stopped
+}

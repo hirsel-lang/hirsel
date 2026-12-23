@@ -660,7 +660,11 @@ read-only directory grant with bounded memory. A response's `Content-Length`, ET
 describe one version of the file, named by its size, modification time and inode. A file whose version
 changed since indexing is hashed again for the request and served under its original name. Its
 fingerprinted name then receives 404. A version change after the head is chosen gives 500 before
-the head is sent. Select a representation with `Accept-Encoding`, send `Vary: Accept-Encoding`
+the head is sent, and one during the body ends the connection. The caller states how the files can
+change. `InPlace` files are copied before they are sent. `ReplacedOnly` promises that every change
+renames a new file over the old one, and the server may then send the file's own pages: editing or
+truncating such a file in place can put changed or zeroed bytes into a reply of the declared length.
+Choose `InPlace` when unsure. Select a representation with `Accept-Encoding`, send `Vary: Accept-Encoding`
 and use its quoted SHA-256 hex digest as a strong ETag.
 
 A directory manifest has a mount prefix of decoded path segments. Match the prefix segment by

@@ -383,6 +383,17 @@ pkg fn write_trailer_block(
     )
 }
 
+/// How a file can change while it is served.
+///
+/// `ReplacedOnly` promises that every change writes a new file and renames it over the old one. The
+/// kernel may then send the file's own pages without copying them. Editing, truncating or rewriting
+/// such a file in place can put changed or zeroed bytes into a full-length reply that looks
+/// complete, even after the last send has returned.
+///
+/// `InPlace` allows any change. The file is always copied before it is sent. Choose it whenever
+/// you are not sure.
+pub type FileEdits: send = ReplacedOnly | InPlace
+
 /// A fixed-length span of one version of a file, named by its size, modification time and
 /// inode as `stat` gave them together. A different file renamed into place is another
 /// version, even with the same size and time. Two changes go unnoticed: a write to the same
@@ -395,7 +406,8 @@ pub type FileSpan: send {
     modified_ns: i64,
     inode: u64,
     offset: u64,
-    length: u64
+    length: u64,
+    edits: FileEdits
 }
 
 fn span_version(mut source: HostFile, span: FileSpan) -> bool waits {
@@ -509,6 +521,67 @@ pub fn append_file(span: FileSpan, mut out: Bytes) -> bool waits {
     true
 }
 
+// The shortest span that costs less to send from the file's pages than to copy, on TCP and on
+// Unix sockets.
+const DIRECT_MIN_BYTES: u64 = 24576
+
+// `head` and the span, sent from the file's own pages. Every call is made only while the
+// file still has the span's version, so a file that was replaced or cut short is noticed.
+fn send_direct(
+    mut writer: WriteHalf,
+    mut source: HostFile,
+    span: FileSpan,
+    head: Bytes,
+    c: Clock,
+    deadline: u64,
+    signal: Option[http.DrainSignal],
+    check: Option[stream_watch.Guard],
+    mut started: bool,
+) -> Result[(), NetError] waits {
+    let boundary = list.len(head)
+    let end = boundary + span.length
+    let mut committed = 0u64
+    loop {
+        if stream_watch.revoked(check, c) {
+            return Error(Aborted)
+        }
+        let end_at = http.clamp_deadline(signal, deadline)
+        let until = stream_watch.probe_deadline(check, c, end_at)
+        if committed == end {
+            match net.confirm_sent(mut writer, At(c, until)) {
+                Error(TimedOut) if until < end_at => continue,
+                take result => return take result,
+            }
+        }
+        if host.mono_ns(c) >= until {
+            return Error(TimedOut)
+        }
+        if !span_version(mut source, span) {
+            if committed == 0 {
+                let _ = reply_error_until(mut writer, 500, c, deadline, signal)
+            }
+            return Error(Reset)
+        }
+        let done = int.saturating_sub(committed, boundary)
+        match host.send_file(
+            mut writer,
+            list.slice(head, order.min(committed, boundary), boundary),
+            mut source,
+            span.offset + done,
+            span.length - done,
+            At(c, until),
+        ) {
+            Ok(0) => return Error(Reset),
+            Ok(n) => {
+                started = true
+                committed += n
+            },
+            Error(TimedOut) if until < end_at => {},
+            Error(e) => return Error(e),
+        }
+    }
+}
+
 /// A file that changed before the head is sent gets a 500. One that changes after
 /// it ends the connection short of the declared length, because a sent head cannot
 /// be taken back (RFC 9112 §8 makes the response incomplete).
@@ -528,6 +601,25 @@ pub fn guarded_file(
             let _ = reply_error_until(mut writer, 500, c, deadline, signal)
             return Error(Reset)
         },
+    }
+    if let ReplacedOnly = span.edits {
+        if span.length >= DIRECT_MIN_BYTES {
+            match send_direct(
+                mut writer,
+                mut source,
+                span,
+                out,
+                c,
+                deadline,
+                signal,
+                check,
+                mut started,
+            ) {
+                // TLS, simulated and provided sockets or files are copied.
+                Error(Other(code)) if !started && code == host.SEND_FILE_UNAVAILABLE => {},
+                take result => return take result,
+            }
+        }
     }
     let head = list.len(out)
     if span.length > list.capacity(out) - head {
