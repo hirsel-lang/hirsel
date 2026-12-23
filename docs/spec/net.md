@@ -517,6 +517,9 @@ close-on-exec and clears `LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES` and
 without binding or changing its backlog. The socket's actual bound address
 must also pass the calling grant's Listen rule. An IPv6 wildcard listener
 must be IPv6-only so a same-family rule covers every accepted connection.
+The call returns the actual address, which may differ from the one it asked
+for. A refused `listen` leaves the socket for a later one. A program without
+a `Net` grant ignores the metadata.
 For Runner TCP ingress the Front Unit takes the listener and accepts once the Place
 publishes `Ready`. The Place receives sessions over its multiplexed Front connection.
 Dropping the listener closes only this process's descriptor, leaving the host's

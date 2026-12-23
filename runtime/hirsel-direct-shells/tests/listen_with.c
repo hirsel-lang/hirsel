@@ -10,6 +10,9 @@
 #include <semaphore.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
@@ -315,7 +318,7 @@ static void refusals(Word ctx) {
 static uint8_t provider(Word ctx, Word *out, Word *input) {
     Word port = *input;
     Outcome first = hirsel_core_port_next(ctx, port, 0);
-    assert(first.written == 1 && polls);
+    assert(first.written == 1);
     Word call = ok(first);
     assert(ok(hirsel_core_call_word(ctx, call, 0, 0)) == 32);
     for (Word i = 0; i < 10; i++) {
@@ -328,6 +331,29 @@ static uint8_t provider(Word ctx, Word *out, Word *input) {
     assert(!ok(hirsel_core_port_reply(ctx, port, call, 0, 0, 0, 0, 0, 0, 0, 0)));
     *out = 1;
     return 0;
+}
+
+static Word serve(Word ctx, Word *port) {
+    Value word = {8, 8, 8, 0};
+    Spawn task = hirsel_core_spawn(ctx, 0, 65536, port, provider, (Layout){word,word}, 0);
+    assert(!task.status && task.task);
+    return task.task;
+}
+
+static void served(Word ctx, Word port, Word task) {
+    Word args[10], done = 0;
+    memcpy(args, tuned, sizeof(args));
+    args[8] |= 25;
+    unsigned before = calls;
+    // A served Net needs no tape entry, so its tuned listener stays reachable.
+    Word *slot = provider_slot(ctx), own = *slot, tape[6] = {0};
+    *slot = (Word)tape;
+    Word listener = ok(hirsel_core_host_io(ctx, 245, port, args, 0, 0));
+    *slot = own;
+    assert(listener && args[3] == 6060 && calls == before);
+    hirsel_core_socket_drop(ctx, listener);
+    Join joined = hirsel_core_join(ctx, task, &done, 0);
+    assert(!joined.status && !joined.kind && done);
 }
 
 typedef struct {
@@ -390,29 +416,16 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     live(ctx);
     accept_faulted(ctx);
     recording(ctx);
-    Word port = ok(hirsel_core_provide_net(ctx, 4096, 0)), args[10], done = 0;
+    Word port = ok(hirsel_core_provide_net(ctx, 4096, 0));
     Address live_listener = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, 0, 4, 0);
     assert(!live_listener.status && !live_listener.error && live_listener.port);
     delayed_port = live_listener.port;
-    Value word = {8, 8, 8, 0};
-    Spawn task = hirsel_core_spawn(ctx, 0, 65536, &port, provider, (Layout){word,word}, 0);
-    assert(!task.status && task.task);
+    Word task = serve(ctx, &port);
     Address peer = hirsel_core_host_accept(ctx, live_listener.value, 0, 0, 0, 0);
-    assert(!peer.status && !peer.error && peer.value && !delayed_port);
+    assert(!peer.status && !peer.error && peer.value && !delayed_port && polls);
     assert(!pthread_join(dialer, 0));
     hirsel_core_socket_drop(ctx, peer.value);
-    memcpy(args, tuned, sizeof(args));
-    args[8] |= 25;
-    unsigned before = calls;
-    // A served Net needs no tape entry, so its tuned listener stays reachable.
-    Word *slot = provider_slot(ctx), own = *slot, tape[6] = {0};
-    *slot = (Word)tape;
-    Word listener = ok(hirsel_core_host_io(ctx, 245, port, args, 0, 0));
-    *slot = own;
-    assert(listener && args[3] == 6060 && calls == before);
-    hirsel_core_socket_drop(ctx, listener);
-    Join joined = hirsel_core_join(ctx, task.task, &done, 0);
-    assert(!joined.status && !joined.kind && done);
+    served(ctx, port, task);
     // Neither an open listener nor a reactor that once had a waiter is live work.
     Outcome idle = hirsel_core_port_next(ctx, port, 0);
     assert(!ok(idle) && !idle.written);
@@ -421,7 +434,149 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// The parent's socket is at descriptor 3 in a forked child, as a launcher passes it.
+static int inherited;
+
+static uint8_t adopted(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    assert(!getenv("LISTEN_PID") && !getenv("LISTEN_FDS"));
+    assert(!getenv("LISTEN_FDNAMES") && !getenv("LISTEN_PIDFDID"));
+    assert(fcntl(3, F_GETFD) == FD_CLOEXEC);
+    Word port = ok(hirsel_core_provide_net(ctx, 4096, 0));
+    served(ctx, port, serve(ctx, &port));
+
+    Word other = inherited == 65535 ? 65534 : inherited + 1;
+    Word rules[30] = {[1]=1, [3]=127, [6]=1, [11]=32, [12]=other, [13]=other, [15]=5};
+    Buffer scope = {rules, 2, 2};
+    Word child = ok(hirsel_core_host_io(ctx, 24, 2, &scope, 0, 0));
+    Word args[10] = {0, 0, loopback, other, 128, 1};
+    refuse(ctx, child, args, 0, 1);
+    args[3] = 0;
+    args[6] = 1 << 28;
+    refuse(ctx, 2, args, 0, 13);
+
+    args[6] = 0;
+    args[7] = 16384UL << 32;
+    unsigned before = calls;
+    Word listener = ok(hirsel_core_host_io(ctx, 245, 2, args, 0, 0));
+    assert(listener && args[2] == loopback && args[3] == (Word)inherited && calls == before);
+    struct tcp_info info;
+    socklen_t len = sizeof(info);
+    // QEMU user emulation returns only the first word, without the backlog.
+    assert(!getsockopt(3, IPPROTO_TCP, TCP_INFO, &info, &len));
+    assert(len == sizeof(int) || info.tcpi_sacked == 7);
+    Address peer = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+    char byte;
+    assert(!peer.status && !peer.error && observed != 3);
+    assert(get(observed, IPPROTO_TCP, TCP_NOTSENT_LOWAT) == 16384);
+    assert(recv(observed, &byte, 1, 0) == 1 && byte == 'q');
+    hirsel_core_socket_drop(ctx, peer.value);
+
+    Address second = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, 0, 4, 0);
+    assert(!second.status && !second.error && second.port && second.port != inherited);
+    hirsel_core_socket_drop(ctx, second.value);
+    hirsel_core_socket_drop(ctx, listener);
+    closed(3);
+    return 0;
+}
+
+static uint8_t ignored(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Address own = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, 0, 4, 0);
+    assert(!own.status && !own.error && own.port && own.port != inherited);
+    hirsel_core_socket_drop(ctx, own.value);
+    assert(!fcntl(3, F_GETFD) && get(3, SOL_SOCKET, SO_ACCEPTCONN) == 1);
+    return 0;
+}
+
+static uint8_t dual_stack(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Word args[10] = {1, 0, 1, 0, 4, 1};
+    refuse(ctx, 2, args, 0, 1);
+    refuse(ctx, 2, args, 0, 1);
+    return 0;
+}
+
+static uint8_t started(Word ctx, Word cfg, Word out) {
+    (void)ctx;
+    (void)cfg;
+    (void)out;
+    abort();
+}
+
+static void activate(int fd, const char *pid, const char *count,
+                     uint8_t (*entry)(Word, Word, Word), uint8_t status) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        char self[16];
+        snprintf(self, sizeof(self), "%d", getpid());
+        assert(dup2(fd, 3) == 3 && !fcntl(3, F_SETFD, 0));
+        assert(!setenv("LISTEN_FDNAMES", "web", 1) && !setenv("LISTEN_PIDFDID", "1", 1));
+        assert(!pid || !setenv("LISTEN_PID", *pid ? pid : self, 1));
+        assert(!count || !setenv("LISTEN_FDS", count, 1));
+        Word grant[] = {1, 0};
+        Word rule[22] = {1, 0, loopback, 32 | (1UL << 16) | (65535UL << 32),
+                         [11]=257, [14]=(1UL << 16) | (65535UL << 32)};
+        Word input[40] = {4194304, [5]=2, [7]=(Word)grant, [8]=1, [9]=(Word)rule, [10]=2};
+        _exit(hirsel_core_os_run(input, 0, entry) == status ? 0 : 1);
+    }
+    int end;
+    assert(waitpid(child, &end, 0) == child && WIFEXITED(end) && !WEXITSTATUS(end));
+}
+
+static int bound(int type) {
+    struct sockaddr_in addr = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(loopback)};
+    int fd = socket(AF_INET, type, 0);
+    assert(fd > 3 && !bind(fd, (struct sockaddr *)&addr, sizeof(addr)));
+    return fd;
+}
+
+static void activation(void) {
+    int hold = open("/dev/null", O_RDONLY), web = bound(SOCK_STREAM);
+    assert(!listen(web, 7));
+    inherited = local_port(web);
+    int queued = dial(inherited);
+    assert(send(queued, "q", 1, 0) == 1);
+    activate(web, "", "1", adopted, 0);
+    close(queued);
+    int late = dial(inherited), peer = accept(web, 0, 0);
+    assert(peer >= 0 && !close(peer) && !close(late));
+
+    char parent[16];
+    snprintf(parent, sizeof(parent), "%d", getpid());
+    activate(web, parent, "1", ignored, 0);
+    activate(web, 0, 0, ignored, 0);
+    activate(web, "1x", "1", started, 103);
+    activate(web, "", 0, started, 103);
+    activate(web, "", "1x", started, 103);
+    activate(web, "", "2", started, 103);
+
+    int idle = bound(SOCK_STREAM), datagram = bound(SOCK_DGRAM);
+    int local = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un name = {.sun_family=AF_UNIX};
+    assert(!bind(local, (struct sockaddr *)&name, sizeof(sa_family_t)) && !listen(local, 1));
+    activate(idle, "", "1", started, 103);
+    activate(datagram, "", "1", started, 103);
+    activate(local, "", "1", started, 103);
+
+    struct sockaddr_in6 any = {.sin6_family=AF_INET6};
+    int six = socket(AF_INET6, SOCK_STREAM, 0), off = 0;
+    if (six >= 0 && !setsockopt(six, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off))
+        && !bind(six, (struct sockaddr *)&any, sizeof(any))) {
+        assert(!listen(six, 1));
+        activate(six, "", "1", dual_stack, 0);
+    } else puts("IPv6 is unavailable; the dual-stack listener was not checked");
+    int all[] = {hold, web, idle, datagram, local, six};
+    for (unsigned i = 0; i < sizeof(all) / sizeof(*all); i++) close(all[i]);
+    puts("Inherited listener passed");
+}
+
 int main(void) {
+    activation();
     Word grant[] = {1,0}, rule[22] = {1,0,loopback,32 | (1UL<<16) | (65535UL<<32)};
     memcpy(rule + 11, rule, 88);
     rule[11] = 0;

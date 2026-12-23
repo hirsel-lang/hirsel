@@ -1,0 +1,199 @@
+// One listening TCP socket that the launching process passed at descriptor 3.
+// The SocketTable holds fd + 1 until a listen takes it or the run ends.
+const listen_pid: Inline[u64, 2] = [0x505f4e455453494c, 0x4449]
+
+const listen_fds: Inline[u64, 2] = [0x465f4e455453494c, 0x5344]
+
+const listen_names: Inline[u64, 2] = [0x465f4e455453494c, 0x53454d414e44]
+
+const listen_pidfd: Inline[u64, 2] = [0x505f4e455453494c, 0x444944464449]
+
+// "not started: LISTEN_PID and LISTEN_FDS must pass this program one listening TCP socket on descriptor 3\n"
+const activation_refused: Inline[
+    u64,
+    13,
+] = [
+    0x7261747320746f6e,
+    0x53494c203a646574,
+    0x204449505f4e4554,
+    0x5453494c20646e61,
+    0x6d205344465f4e45,
+    0x7373617020747375,
+    0x7270207369687420,
+    0x6e6f206d6172676f,
+    0x6e657473696c2065,
+    0x2050435420676e69,
+    0x6f2074656b636f73,
+    0x697263736564206e,
+    0xa3320726f7470,
+]
+
+// The maximum value stands for malformed text.
+@private_kernel
+fn activation_number(text: u64) -> u64 noalloc {
+    let mut n = 0
+    let mut i = 0
+    while n <= 0xffffffff && rt.load8(text + i) >= 48 && rt.load8(text + i) <= 57 {
+        n = n * 10 + rt.load8(text + i) - 48
+        i = i + 1
+    }
+    if i == 0 || n > 0xffffffff || rt.load8(text + i) != 0 {
+        0 - 1
+    } else {
+        n
+    }
+}
+
+// Returns fd + 1, 0 without a listener for this process, or the maximum value
+// for metadata that must refuse the launch.
+@private_kernel
+fn inherited_receive() -> u64 noalloc {
+    let text = c.getenv(rt.global(listen_pid))
+    let pid = if text == 0 {
+        0
+    } else {
+        activation_number(text)
+    }
+    // posix_spawn fixes the environment before a Darwin child has a PID.
+    let own = if apple() {
+        rt.u64(c.getppid())
+    } else {
+        rt.u64(c.getpid())
+    }
+    if text == 0 || (pid != own && pid != 0 - 1) {
+        0
+    } else {
+        let count = c.getenv(rt.global(listen_fds))
+        if pid == own
+            && count != 0
+            && activation_number(count) == 1
+            && inherited_socket(3)
+            && c.unsetenv(rt.global(listen_pid)) == 0i32
+            && c.unsetenv(rt.global(listen_fds)) == 0i32
+            && c.unsetenv(rt.global(listen_names)) == 0i32
+            && c.unsetenv(rt.global(listen_pidfd)) == 0i32 {
+            4
+        } else {
+            0 - 1
+        }
+    }
+}
+
+@private_kernel
+fn inherited_refuse() noalloc {
+    let reported = launch_write(2, rt.global(activation_refused), 103)
+}
+
+@private_kernel
+fn inherited_close(table: u64) noalloc {
+    let held = rt.load64(table + rt.offset_of(SocketTable, inherited))
+    if held != 0 {
+        let closed = c.hirsel_core_host_close(held - 1)
+    }
+}
+
+// A same-family rule covers every connection only if a wildcard is IPv6-only.
+@private_kernel
+fn inherited_scoped(fd: u64, at: AddressOutcome) -> bool noalloc {
+    if at.family == 0u8 {
+        true
+    } else {
+        let buf = rt.stack_alloc(40, 8)
+        rt.zero(buf, 40)
+        rt.store64(buf + 32, 32)
+        let named = c.hirsel_core_host_getsockname(fd, buf, buf + 32) == 0
+        let scope = rt.load32(buf + 24)
+        let option = if apple() {
+            27
+        } else {
+            26
+        }
+        named
+            && scope == 0
+            && (
+                (at.hi | at.lo) != 0
+                    || (socket_read(fd, 41, option, buf) == 0 && rt.load32(buf) != 0)
+            )
+    }
+}
+
+@private_kernel
+fn inherited_buffers(fd: u64, opts: u64) -> u64 noalloc {
+    let mut error = 0
+    let mut i = 0
+    while i < 2 && error == 0 {
+        let size = rt.load32(opts + 8 + 4 * i)
+        if size != 0 {
+            error = buffer_holds(fd, buffer_option(i == 1), size)
+        }
+        i = i + 1
+    }
+    error
+}
+
+// The host default is read from a new socket, never from one its parent tuned.
+@private_kernel
+fn inherited_charge(family: u8, opts: u64) -> u64 noalloc {
+    let fresh = c.hirsel_core_host_socket(domain(family), 0x80801, 0)
+    if rt.sys_errno(fresh) != 0 {
+        0
+    } else {
+        let charge = reserve_buffers(fresh, opts, false)
+        let closed = c.hirsel_core_host_close(fresh)
+        charge
+    }
+}
+
+// The held word only ever goes from fd + 1 to 0, so a winning exchange proves that
+// the checks read this socket. A refusal leaves it for a later listen. Zero value and
+// error mean that there is none, and the caller binds its own.
+@private_kernel
+fn inherited_listen(ctx: u64, net: u64, opts: u64) -> AddressOutcome noalloc {
+    let table = socket_table(ctx)
+    let slot = table + rt.offset_of(SocketTable, inherited)
+    let held = rt.atomic_load64(slot, Acquire)
+    if held == 0 {
+        no_address(result(0, 0, 0))
+    } else {
+        let fd = held - 1
+        let mut answer = local_addr(fd, result(0, 0, 0))
+        if answer.error == 0
+            && !(
+                inherited_scoped(fd, answer)
+                    && permits(ctx, net, 1, answer.family, answer.hi, answer.lo, answer.port)
+            ) {
+            answer = no_address(denied())
+        }
+        if answer.error == 0 {
+            let error = inherited_buffers(fd, opts)
+            if error != 0 {
+                answer = no_address(result(0, error, 0))
+            }
+        }
+        let mut charge = 0
+        let mut row = 0
+        if answer.error == 0 {
+            charge = inherited_charge(answer.family, opts)
+            if charge != 0 {
+                row = socket_reserve(table)
+            }
+            if row == 0 {
+                answer = no_address(result(0, 13, 0))
+            }
+        }
+        if row != 0 && rt.atomic_cas64(slot, held, 0, AcqRel) == held {
+            let socket = socket_adopt(row, fd, 1, net, opts, charge)
+            endpoint(socket, answer.family, answer.hi, answer.lo, answer.port)
+        } else {
+            if row != 0 {
+                socket_recycle(table, row)
+            }
+            release_buffers(false, charge)
+            if rt.atomic_load64(slot, Acquire) == 0 {
+                no_address(result(0, 0, 0))
+            } else {
+                answer
+            }
+        }
+    }
+}
