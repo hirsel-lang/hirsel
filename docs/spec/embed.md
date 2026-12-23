@@ -82,16 +82,16 @@ exceptions for the toolchain's own runtime archive. The final Mach-O linker defi
 a link-kit export. A weak undefined
 symbol whose only referrers are members of the toolchain's own runtime archive may
 remain undefined. If no library defines it at link time, ELF and Mach-O resolve it to
-null. Rust std's optional probes check for null before they call. A reference from
+null. Runtime code must check such a symbol for null before it calls it. A reference from
 any program or foreign member must resolve even if that reference is weak.
 
 **Product identity.** A cached executable cannot answer an archive request, and
 a cached archive cannot answer an executable request. The archive is identified
 by its inputs and selected output kind.
 
-**The native target and kind table.** Which native kinds a target builds is one exhaustive table in the
-layout crate (`Target::admits(self, OutputKind) -> Result<(), Refusal>`), consulted at
-request validation (EMB-8):
+**The native target and kind table.** Which native kinds a target builds is decided by
+`admit_target` in the [build plan](../../compiler/hirsel-guest-eval/remote_build_plan.hirsel),
+consulted at request validation (EMB-8):
 
 | Target | `Executable` | `StaticLibrary` | `Module` |
 |---|---|---|---|
@@ -154,7 +154,8 @@ The runtime runs within the host process and observes these boundaries:
 - It reads no environment variable, argument vector or inherited descriptor — neither for
   grants (`Dir`, `Secret` or any other capability), nor for ISA detection, nor during
   startup.
-- Its Rust code is built with `panic = "abort"`, so no unwind ever crosses the C boundary.
+- It has no unwinder and raises no exception, so none of its failures unwinds across the C
+  boundary.
 
 The generation starts its Unit pool before entering the program. A startup refusal releases
 any workers and pollers already created. On stop, the runtime drains admitted host calls,
@@ -281,10 +282,11 @@ initializers would never answer):
 **What still ends the host process.** Four cases end the process. Each is stated here with
 the reason it cannot be contained, and no other Hirsel outcome may end the host:
 
-1. A Rust panic in the runtime. This is a runtime defect. With `panic = "abort"` and no
-   unwinding allowed across the C boundary, there is no frame to recover in.
-2. A refused allocation of the runtime's own Rust bookkeeping memory. Rust's
-   allocation-failure handler cannot return, and nothing may unwind. Program payload memory
+1. A broken internal invariant in the runtime. This is a runtime defect. The process
+   exits with status 102 and runs none of the host's `atexit` handlers. Nothing may unwind
+   across the C boundary, so there is no frame to recover in.
+2. A refused allocation of the runtime's own bookkeeping memory. The runtime writes
+   `run stop: HostMemory` to standard error and ends the same way. Program payload memory
    and stack mappings are allocated fallibly instead, and their refusal is `OutOfBytes` or
    the contained run stop `HostMemory` (below).
 3. A crash, abort, stack overflow or refused stack growth in audited native foreign code.
