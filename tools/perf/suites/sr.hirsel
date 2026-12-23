@@ -3,6 +3,8 @@
 // only under the durable-before-client-ack contract, after a reopen that reproduces the totals.
 // The competing-place, Metal and keynote rows have no box runner, so only receipts record them.
 
+pub const SWEEP: String = "store/bl15r-sweep/v1/release"
+
 pub const R5: String = "store/r5/release"
 
 pub const R5_WORKLOAD: String = "r5/v2"
@@ -101,6 +103,18 @@ pub fn rows() -> List[model.catalog.Row] {
     list.push(mut r5, count("commits"))
     list.push(mut r5, runners.decl.ratio("instructions_per_commit"))
     list.push(mut out, runners.decl.row(memory, R5, take r5))
+    let sweep: List[
+        model.wire.MetricDecl,
+    ] = [
+        runners.decl.instructions(),
+        runners.decl.cycles(),
+        runners.decl.wall_ns("drain_ns"),
+        runners.decl.wall_ns("clean_reopen_ns"),
+        runners.decl.wall_ns("clean_verify_ns"),
+        runners.decl.wall_ns("crash_reopen_ns"),
+        runners.decl.wall_ns("crash_verify_ns"),
+    ]
+    list.push(mut out, runners.decl.row(memory, SWEEP, take sweep))
     for cell in read_cells() {
         list.push(
             mut out,
@@ -625,6 +639,107 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
         }
     }
     Ok(take out)
+}
+
+fn sweep_value(words: List[String], index: u64, key: String) -> Result[u64, String] {
+    if index < list.len(words) {
+        if let Some(raw) = string.strip_prefix(words[index], "\(key)=") {
+            return Ok(int.parse_uint(raw, 10) ?=> |_| "invalid sweep \(key)")
+        }
+    }
+    Error("missing sweep \(key)")
+}
+
+/// The clean digest depends on client order. The harness independently replays that
+/// order into its expected versions, then updates sixteen keys for crash recovery.
+pub fn sweep_report(report: String) -> Result[List[model.wire.Metric], String] {
+    let mut stage = 0u64
+    let mut metrics: List[model.wire.Metric] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(report, at) {
+        at = next
+        let words = report_words(line)
+        if list.is_empty(words) {
+            continue
+        }
+        match words[0] {
+            "DONE" => {
+                if stage != 0
+                    || list.len(words) != 3
+                    || words[1] != "64"
+                    || read_word(words, 2, line)? == 0 {
+                    return Error("invalid sweep pass")
+                }
+                stage = 1
+            },
+            "CONFIG" => {
+                if stage != 1
+                    || !string.starts_with(
+                        line,
+                        "CONFIG arm=cross pattern=disjoint clients=4 commits=64 commits_per_client=16 group=64 batch=64 value_bytes=512 rows=4096 ",
+                    ) {
+                    return Error("unexpected sweep workload")
+                }
+                stage = 2
+            },
+            "DRAIN" => {
+                if stage != 2 || list.len(words) != 4 {
+                    return Error("invalid clean reopen times")
+                }
+                list.push(
+                    mut metrics,
+                    runners.decl.whole("drain_ns", sweep_value(words, 1, "drain_ns")?),
+                )
+                list.push(
+                    mut metrics,
+                    runners.decl.whole("clean_reopen_ns", sweep_value(words, 2, "reopen_ns")?),
+                )
+                list.push(
+                    mut metrics,
+                    runners.decl.whole("clean_verify_ns", sweep_value(words, 3, "verify_ns")?),
+                )
+                stage = 3
+            },
+            "VERIFIED" => {
+                // One schema commit, 64 seed batches and 64 measured commits.
+                if stage != 3
+                    || list.len(words) != 5
+                    || sweep_value(words, 1, "head")? != 129
+                    || sweep_value(words, 2, "rows")? != 4096
+                    || sweep_value(words, 3, "digest")?
+                        != sweep_value(words, 4, "expected_digest")? {
+                    return Error("clean sweep recovery disagrees with the oracle")
+                }
+                stage = 4
+            },
+            "CRASH_RECOVERED" => {
+                if stage != 4
+                    || list.len(words) != 9
+                    || sweep_value(words, 1, "head")? != 145
+                    || sweep_value(words, 2, "expected_head")? != 145
+                    || sweep_value(words, 3, "rows")? != 4096
+                    || sweep_value(words, 4, "extra_commits")? != 16
+                    || sweep_value(words, 5, "digest")?
+                        != sweep_value(words, 6, "expected_digest")? {
+                    return Error("crash sweep recovery disagrees with the oracle")
+                }
+                list.push(
+                    mut metrics,
+                    runners.decl.whole("crash_reopen_ns", sweep_value(words, 7, "reopen_ns")?),
+                )
+                list.push(
+                    mut metrics,
+                    runners.decl.whole("crash_verify_ns", sweep_value(words, 8, "verify_ns")?),
+                )
+                stage = 5
+            },
+            _ => (),
+        }
+    }
+    if stage != 5 {
+        return Error("incomplete sweep recovery pair")
+    }
+    Ok(take metrics)
 }
 
 pub fn r5_report(

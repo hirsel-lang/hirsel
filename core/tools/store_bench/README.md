@@ -19,6 +19,10 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
   with `R5` under `perf stat -D -1 --control=fifo:r5.ctl,r5.ack`. The image waits for
   both acknowledgements and reports the checked version and balances after reopen.
   Divide gated user instructions by `DONE`. `COMMITS` includes 64 additional commits.
+  `store/bl15r-sweep/v1/release` runs `BL15R-SWEEP cross 4 disjoint 16 64 64 -`.
+  It reports clean and crash reopen and verification times from one run. The two
+  scans must match the harness's schedule-dependent digests over all 4,096 rows,
+  at heads 129 and 145 respectively. The crash phase adds 16 durable commits.
   `--runtime` builds the allocation-counting `hirsel-<profile>-allocations`.
 - `read` builds the `store/read/` rows with `read_bench.hirsel` appended to the store module
   and no test sources (entry `store@1/store/read_bench_main`). Its first argument names a
