@@ -311,8 +311,11 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
     w.kind = kind
     w.cell = cell
     lock(root + 352)
-    let empty = kind != 2
-        || (rt.borrow(Cell, cell).pending == 0 && rt.borrow(Cell, cell).closed == 0)
+    let empty = if kind == 2 {
+        rt.borrow(Cell, cell).pending == 0 && rt.borrow(Cell, cell).closed == 0
+    } else {
+        !clock_withdrawn(cell)
+    }
     if empty {
         if kind == 2 {
             rt.store64(cell + rt.offset_of(Cell, parked), word)
@@ -594,12 +597,31 @@ fn quiet_round(ctx: u64, provider: bool) -> bool noalloc {
     run_quiet(ctx, provider) && before == rt.atomic_load64(epoch, Acquire)
 }
 
+// The first Dir port whose limit still holds, linked through Cell.dir.
+@private_kernel
+fn dir_ports(root: u64) -> u64 noalloc {
+    idle_task(root) + rt.offset_of(IdleTask, dirs)
+}
+
+// A withdrawn clock ends its hand's round. The registry lock is held.
+@private_kernel
+fn wake_hands(root: u64, p: u64) noalloc {
+    let mut at = rt.borrow(IdleTask, idle_task(root)).idling
+    while at != 0 {
+        let w = rt.borrow(Idling, at)
+        if w.cell == p {
+            signal_predicate(w.ctx, at + rt.offset_of(Idling, word))
+        }
+        at = w.next
+    }
+}
+
 @private_kernel
 fn active_timers(root: u64) -> u64 noalloc {
     idle_task(root) + rt.offset_of(IdleTask, timers)
 }
 
-// The upper bits of a clock's word 64 name the boot reading at which an idle
+// The upper bits of a clock's word 88 name the boot reading at which an idle
 // round last found no deadline. The low bit is set while its hand idles, and
 // one clock has one hand.
 @private_kernel
@@ -614,7 +636,7 @@ fn answered(p: u64) -> u64 noalloc {
 // answered, it lets ports end until its clock advances.
 @private_kernel
 fn clock_active(p: u64) -> bool noalloc {
-    let word = rt.load64(p + 64)
+    let word = rt.load64(p + 88)
     word & 1 != 0
         && rt.atomic_load64(p + 56, Acquire) == 0
         && (rt.load64(p + 48) != 0 || word != answered(p) | 1)
@@ -637,7 +659,7 @@ fn count_clock(p: u64, before: bool) noalloc {
 fn enter_idle(p: u64) noalloc {
     lock(p + 16)
     let before = clock_active(p)
-    rt.store64(p + 64, rt.load64(p + 64) | 1)
+    rt.store64(p + 88, rt.load64(p + 88) | 1)
     count_clock(p, before)
     unlock(p + 16)
 }
@@ -649,7 +671,7 @@ fn park_armed(ctx: u64, p: u64) noalloc {
     let _ = park_idling(ctx, 1, p)
     lock(p + 16)
     let before = clock_active(p)
-    rt.store64(p + 64, rt.load64(p + 64) & 0xfffffffffffffffe)
+    rt.store64(p + 88, rt.load64(p + 88) & 0xfffffffffffffffe)
     count_clock(p, before)
     unlock(p + 16)
 }
@@ -668,12 +690,19 @@ fn close_clock(p: u64, state: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
-    let p = virtual_clock(ctx, hand)
+    let p = pin_clock(ctx, hand)
+    let r = clock_idle(ctx, p, site)
+    hirsel_core_provider_unpin(p)
+    r
+}
+
+@private_kernel
+fn clock_idle(ctx: u64, p: u64, site: u64) -> Outcome noalloc {
     enter_idle(p)
     let mut status = hirsel_core_poll_cancel(ctx, site)
     let word = rt.stack_alloc(24, 8)
     let mut quiet = false
-    while status == 0u8 && !quiet {
+    while status == 0u8 && !quiet && !clock_withdrawn(p) {
         quiet = if test_sim(ctx) == 0 {
             park_idling(ctx, 0, p)
         } else {
@@ -688,6 +717,9 @@ pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc
             status = hirsel_core_poll_cancel(ctx, site)
         }
     }
+    if status == 0u8 && clock_withdrawn(p) {
+        status = bounds(ctx, site)
+    }
     lock(p + 16)
     let before = clock_active(p)
     let first = rt.load64(p + 48)
@@ -697,11 +729,11 @@ pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc
         outcome(rt.load64(first + 8), 1, status)
     }
     rt.store64(
-        p + 64,
+        p + 88,
         if first == 0 && status == 0u8 {
             answered(p)
         } else {
-            rt.load64(p + 64) & 0xfffffffffffffffe
+            rt.load64(p + 88) & 0xfffffffffffffffe
         },
     )
     count_clock(p, before)
@@ -711,7 +743,6 @@ pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc
 
 @private_kernel
 pub fn hirsel_core_hostfile_drop(ctx: u64, handle: u64) noalloc {
-    let p = cell_of(ctx, handle)
     if handle >> 63 != 0 {
         drop_dir_handle(ctx, handle & 0xbfffffffffffffff)
     } else if handle >> 61 == 3 && (handle & 1) != 0 {
@@ -722,22 +753,36 @@ pub fn hirsel_core_hostfile_drop(ctx: u64, handle: u64) noalloc {
         c_void.hirsel_core_tls_hello_drop(ctx, handle)
     } else if (handle & 0xbfffffffffffffff) >> 58 == 1 {
         c_void.hirsel_core_file_drop(ctx, handle)
-    } else if p == 0 {
-        c_void.hirsel_core_drop_call(ctx, handle)
+    } else if issued(handle) {
+        let p = hirsel_core_provider_pin(ctx, handle)
+        if p != 0 {
+            drop_cell(ctx, p)
+            hirsel_core_provider_unpin(p)
+        }
     } else {
-        if rt.load64(p + 8) == 2 {
-            close_clock(p, 1)
+        let p = cell_of(ctx, handle)
+        if p == 0 {
+            c_void.hirsel_core_drop_call(ctx, handle)
         } else {
-            let previous = rt.atomic_cas64(p + 56, 0, 1, AcqRel)
+            drop_cell(ctx, p)
         }
-        if rt.load64(p + 8) == 0x636f7265 {
-            let mutex = rt.load64(ctx + 344) + 352
-            lock(mutex)
-            wake_port(p)
-            unlock(mutex)
-            hirsel_core_port_reclaim(ctx, p)
-        }
-        notify_dispatchers(ctx)
     }
     progress(ctx)
+}
+
+@private_kernel
+fn drop_cell(ctx: u64, p: u64) noalloc {
+    if rt.load64(p + 8) == 2 {
+        close_clock(p, 1)
+    } else {
+        let previous = rt.atomic_cas64(p + 56, 0, 1, AcqRel)
+    }
+    if rt.load64(p + 8) == 0x636f7265 {
+        let mutex = rt.load64(ctx + 344) + 352
+        lock(mutex)
+        wake_port(p)
+        unlock(mutex)
+        reclaim_port(ctx, p)
+    }
+    notify_dispatchers(ctx)
 }

@@ -1,25 +1,24 @@
-// Plain capabilities can outlive their funding limit. Preserve a unique
-// closed designation in the run registry, separate from the port room.
+// The price covers the header and, for a port that owes its room to calls, the
+// block that holds it.
 @private_kernel
 pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcome noalloc {
-    let overflow = n > 0x7fffffffffffff00
     let extent = if kind == 6 {
         72
     } else {
         0
     }
-    let r = hirsel_core_alloc(ctx, 0, bytes[Cell] + extent, 8, 32 + n, overflow, 0u8)
+    let price = if kind <= 7 {
+        672
+    } else {
+        448
+    }
+    let r = provide_cell(ctx, 0x636f7265, bytes[Cell] + extent, price, n)
     if r.ptr == 0 {
         outcome(0, r.available, 0u8)
     } else {
-        rt.zero(r.ptr, bytes[Cell])
         let p = rt.borrow_mut(Cell, r.ptr)
-        p.family = 0x636f7265
         p.kind = kind
-        p.id = r.ptr
-        p.hand = r.ptr
         p.a = n
-        track_cell(ctx, r.ptr)
         if kind <= 7 && n != 0 {
             p.slots = block(ctx, 0, n, 8, 0)
         }
@@ -27,33 +26,16 @@ pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcom
             p.dir_rights = size & 15
         } else if kind == 6 {
             p.b = r.ptr + bytes[Cell]
-            rt.zero(p.b, 72)
         } else {
             p.b = size
         }
-        publish_provider(ctx, r.ptr)
-        outcome(r.ptr, r.ptr, 0u8)
+        let handle = publish_cell(ctx, r.ptr)
+        outcome(handle, handle, 0u8)
     }
 }
 
-@private_kernel
-fn scope_link(p: u64) -> u64 noalloc {
-    if rt.load64(p + 8) == 0x636f7265 {
-        p + rt.offset_of(Cell, older)
-    } else {
-        // Clock and Random use the last header word. Cell.older overlaps the tape length.
-        p + 72
-    }
-}
-
-@private_kernel
-fn track_cell(ctx: u64, p: u64) noalloc {
-    watch_activity(ctx)
-    let head = rt.load64(ctx) + 64
-    rt.store64(scope_link(p), rt.load64(head))
-    rt.store64(head, p)
-}
-
+// End every provider the limit paid for. A handle names nothing from here on, and
+// the last user of a header frees it.
 @private_kernel
 fn withdraw_scope(ctx: u64, payer: u64) noalloc {
     withdraw_processes(ctx, payer)
@@ -62,56 +44,79 @@ fn withdraw_scope(ctx: u64, payer: u64) noalloc {
     } else {
         payer
     }
+    let root = rt.load64(ctx + 344)
     let mut at = rt.load64(account + 64)
     rt.store64(account + 64, 0)
     let mut wake = false
     while at != 0 {
-        let next = rt.load64(scope_link(at))
+        let next = rt.load64(at)
         let family = rt.load64(at + 8)
-        let mutex = if family == 18 || family == 131 {
-            at + 16
-        } else {
-            rt.load64(ctx + 344) + 352
-        }
-        lock(mutex)
+        lock(root + 352)
+        hirsel_core_index_remove(provider_index(root), rt.load64(at + 64))
         if family == 2 {
             close_clock(at, 2)
-        } else if family == 0x636f7265 {
-            // Keep an earlier seal in the low bit: it already settled the
-            // calls still waiting here as closed.
-            let state = at + rt.offset_of(Cell, closed)
-            rt.atomic_store64(state, 2 | (rt.atomic_load64(state, Acquire) & 1), Release)
-        } else {
-            rt.atomic_store64(at + rt.offset_of(Cell, closed), 2, Release)
-        }
-        // Published handles may still borrow rows for their close notices.
-        // Leave those rows attached until run teardown.
-        let mut slots = 0
-        if family == 2 {
+            wake_hands(root, at)
             wake = true
         } else if family == 0x636f7265 {
-            wake_port(at)
-            let p = rt.borrow_mut(Cell, at)
-            if p.length == 0 && p.pending == 0 && p.held == 0 {
-                slots = p.slots
-                p.slots = 0
-                if p.kind == 5 || p.kind == 7 {
-                    p.b = 0
-                }
-            }
+            withdraw_port(ctx, at)
+        } else {
+            rt.atomic_store64(at + 56, 2, Release)
         }
-        unlock(mutex)
-        if slots != 0 {
-            discard(slots)
-        }
+        unlock(root + 352)
         hirsel_core_refund(account, rt.load64(at - 16))
         rt.store64(at - 16, 0)
         rt.store64(at - 8, 0)
+        hirsel_core_provider_unpin(at)
         at = next
         progress(ctx)
     }
     if wake {
         notify_dispatchers(ctx)
+    }
+}
+
+// The registry lock is held. Keep an earlier seal in the low bit: it already
+// settled the calls still waiting here as closed. A caller that has not resumed
+// still owns its row and uses the header. A shared member owns its row without
+// one, so take that row off the list.
+@private_kernel
+fn withdraw_port(ctx: u64, p: u64) noalloc {
+    let cell = rt.borrow_mut(Cell, p)
+    rt.atomic_store64(
+        p + rt.offset_of(Cell, closed),
+        2 | (rt.atomic_load64(p + rt.offset_of(Cell, closed), Acquire) & 1),
+        Release,
+    )
+    wake_port(p)
+    let mut waiting = cell.pending
+    while waiting != 0 {
+        let row = rt.borrow(RequestRow, waiting)
+        let next = row.next
+        if row.reply != 0 && row.wake == 0 {
+            unlink_request(p + rt.offset_of(Cell, pending), waiting)
+        }
+        waiting = next
+    }
+    let calls = hirsel_core_call_index(ctx)
+    while cell.held != 0 {
+        let at = cell.held
+        hirsel_core_index_unlink(calls, p + rt.offset_of(Cell, held))
+        if rt.borrow(RequestRow, at).reply == 0 {
+            hirsel_core_free(at, 0)
+        }
+    }
+    if cell.kind == 5 {
+        dlist_unlink(dir_ports(rt.load64(ctx + 344)), p + rt.offset_of(Cell, dir), 16)
+    } else if cell.kind == 6 {
+        let sockets = hirsel_core_socket_index(ctx)
+        let mut i = 0
+        while i < cell.length {
+            let key = rt.load64(cell.slots + i)
+            if hirsel_core_index_get(sockets, key, 0) != 0 {
+                hirsel_core_index_remove(sockets, key)
+            }
+            i = i + 32
+        }
     }
 }
 
@@ -163,45 +168,40 @@ fn wake_port(p: u64) noalloc {
 // A descriptor wait keeps the run live, so an empty port has nothing to
 // decide until a request arrives, the port closes or that wait retires.
 @private_kernel
-fn park_server(ctx: u64, hand: u64) noalloc {
-    let p = cell_of(ctx, hand)
-    if p == 0 || rt.load64(p + 8) != 0x636f7265 {
-        turn(ctx)
-    } else {
-        let cell = rt.borrow_mut(Cell, p)
-        let idle = rt.atomic_load64(poll_location(ctx), Acquire) + rt.offset_of(DirectPoll, idle)
-        let waiting = idle + rt.offset_of(PollIdle, waiting)
-        let ticket = rt.stack_alloc(32, 8)
-        rt.zero(ticket, 32)
-        rt.store64(ticket + 24, ctx)
-        let mutex = rt.load64(ctx + 344) + 352
-        lock(mutex)
-        cell.parked = ticket
-        let empty = cell.pending == 0 && cell.closed == 0
-        unlock(mutex)
-        let entered = rt.atomic_fetch_add64(waiting, 1, SeqCst)
-        let rounds = rt.atomic_load64(idle + rt.offset_of(PollIdle, rounds), SeqCst)
-        rt.fence(SeqCst)
-        if empty && active_io(ctx) {
-            park_predicate(ctx, ticket, idle, rounds + 1)
-        }
-        let left = rt.atomic_fetch_sub64(waiting, 1, SeqCst)
-        lock(mutex)
-        cell.parked = 0
-        unlock(mutex)
+fn park_server(ctx: u64, p: u64) noalloc {
+    let cell = rt.borrow_mut(Cell, p)
+    let idle = rt.atomic_load64(poll_location(ctx), Acquire) + rt.offset_of(DirectPoll, idle)
+    let waiting = idle + rt.offset_of(PollIdle, waiting)
+    let ticket = rt.stack_alloc(32, 8)
+    rt.zero(ticket, 32)
+    rt.store64(ticket + 24, ctx)
+    let mutex = rt.load64(ctx + 344) + 352
+    lock(mutex)
+    cell.parked = ticket
+    let empty = cell.pending == 0 && cell.closed == 0
+    unlock(mutex)
+    let entered = rt.atomic_fetch_add64(waiting, 1, SeqCst)
+    let rounds = rt.atomic_load64(idle + rt.offset_of(PollIdle, rounds), SeqCst)
+    rt.fence(SeqCst)
+    if empty && active_io(ctx) {
+        park_predicate(ctx, ticket, idle, rounds + 1)
     }
+    let left = rt.atomic_fetch_sub64(waiting, 1, SeqCst)
+    lock(mutex)
+    cell.parked = 0
+    unlock(mutex)
 }
 
 @private_kernel
 pub fn hirsel_core_port_next(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
+    let p = hirsel_core_provider_pin(ctx, hand)
     let mut r = c.hirsel_core_poll_port(ctx, hand, site)
     let mut done = false
     while !done && r.status == 0u8 && r.written == 0 {
         if test_sim(ctx) == 0 && active_io(ctx) {
-            park_server(ctx, hand)
+            park_server(ctx, p)
         } else {
-            let p = cell_of(ctx, hand)
-            done = if test_sim(ctx) == 0 && p != 0 && rt.load64(p + 8) == 0x636f7265 {
+            done = if test_sim(ctx) == 0 {
                 park_idling(ctx, 2, p)
             } else {
                 quiet_round(ctx, true)
@@ -216,12 +216,17 @@ pub fn hirsel_core_port_next(ctx: u64, hand: u64, site: u64) -> Outcome noalloc 
     }
     if r.written != 0 {
         progress(ctx)
-    } else if r.status != 0u8 {
-        let p = cell_of(ctx, hand)
-        if p != 0 && rt.atomic_load64(p + 56, Acquire) >= 2 {
-            r.status = bounds(ctx, site)
-        }
+    } else if r.status != 0u8
+        && (
+            if p == 0 {
+                issued(hand)
+            } else {
+                port_withdrawn(p)
+            }
+        ) {
+        r.status = bounds(ctx, site)
     }
+    hirsel_core_provider_unpin(p)
     r
 }
 
@@ -307,11 +312,20 @@ fn purge_sealed(ctx: u64, p: u64) noalloc {
 
 // Return a sealed port's room to its payer once no caller, staged byte or
 // owned handle can reach it. Every path that removes one of these calls here
-// after unlocking. The header and its 32 bytes stay until the limit ends,
-// since a copied capability can still name them. So do opened Dir ids, which
-// are plain too. A withdrawn port's whole charge belongs to withdraw_scope.
+// after unlocking. The header and its price stay until the limit ends, since
+// the provider still answers Closed. So do opened Dir ids. A withdrawn port's
+// whole charge belongs to withdraw_scope.
 @private_kernel
-pub fn hirsel_core_port_reclaim(ctx: u64, p: u64) noalloc {
+pub fn hirsel_core_port_reclaim(ctx: u64, port: u64) noalloc {
+    let p = hirsel_core_provider_pin(ctx, port)
+    if p != 0 {
+        reclaim_port(ctx, p)
+    }
+    hirsel_core_provider_unpin(p)
+}
+
+@private_kernel
+fn reclaim_port(ctx: u64, p: u64) noalloc {
     let state = p + rt.offset_of(Cell, closed)
     if rt.atomic_load64(state, Acquire) == 1 {
         let cell = rt.borrow_mut(Cell, p)
@@ -390,7 +404,28 @@ pub fn hirsel_core_serve(
     if kind == 5 {
         serve_dir(ctx, handle, words, payload, reply, site)
     } else {
-        serve_request(ctx, handle, kind, words, payload, reply, clock, deadline, site)
+        let p = hirsel_core_provider_pin(ctx, handle)
+        let status = if p == 0 && issued(handle) {
+            serve_withdrawn(ctx, kind, words, site)
+        } else {
+            serve_request(ctx, p, kind, words, payload, reply, clock, deadline, site)
+        }
+        hirsel_core_provider_unpin(p)
+        status
+    }
+}
+
+// A socket call cancelled before issue still answers cancellation, and a Released
+// notice has no server left to take it.
+@private_kernel
+fn serve_withdrawn(ctx: u64, kind: u64, words: u64, site: u64) -> u8 noalloc {
+    let closing = kind == 6 && rt.load64(words) == 8
+    if closing {
+        4u8
+    } else if kind == 6 && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        1u8
+    } else {
+        bounds(ctx, site)
     }
 }
 
@@ -403,10 +438,11 @@ fn request_cancel(ctx: u64, typed: bool, site: u64) -> u8 noalloc {
     }
 }
 
+// The caller has pinned the port `p`.
 @private_kernel
 fn serve_request(
     ctx: u64,
-    handle: u64,
+    p: u64,
     kind: u64,
     words: u64,
     payload: u64,
@@ -415,17 +451,14 @@ fn serve_request(
     deadline: u64,
     site: u64,
 ) -> u8 noalloc {
-    let p = cell_of(ctx, handle)
     let live_clock = (kind == 6 || kind == 7) && clock == 3 && granted(ctx, clock)
     let timer = if clock == 0 || live_clock {
         0
     } else {
-        cell_of(ctx, clock)
+        find_clock(ctx, clock)
     }
     let ticket = rt.stack_alloc(24, 8)
-    let valid = clock == 0
-        || live_clock
-        || (timer != 0 && rt.load64(timer + 8) == 2 && !clock_withdrawn(timer))
+    let valid = clock == 0 || live_clock || timer != 0
     let mut status = 2u8
     if valid && p != 0 && rt.load64(p + 8) == 0x636f7265 {
         let cell = rt.borrow_mut(Cell, p)
@@ -671,12 +704,13 @@ fn serve_request(
                 status = 0u8
             }
             if rt.load64(ctx + 472) != 0 {
-                test_port_answer(ctx, p, at, status)
+                test_port_answer(ctx, p, rt.load64(p + 64), kind, at, status)
             }
             unlock(rt.load64(ctx + 344) + 352)
-            hirsel_core_port_reclaim(ctx, p)
+            reclaim_port(ctx, p)
         }
     }
+    hirsel_core_provider_unpin(timer)
     status
 }
 
@@ -689,7 +723,6 @@ pub fn hirsel_core_direct_yield(ctx: u64) -> bool noalloc {
     other
 }
 
-// Check the cell before the kernel's trusted clock reader dereferences it.
 @private_kernel
 pub fn hirsel_core_virtual_clock(
     ctx: u64,
@@ -699,21 +732,54 @@ pub fn hirsel_core_virtual_clock(
     mode: u8,
     site: u64,
 ) -> Outcome noalloc {
-    let p = cell_of(ctx, handle)
-    if p == 0 || rt.load64(p + 8) != 2 {
+    let p = find_clock(ctx, handle)
+    if p == 0 {
         Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
+    } else if clock_withdrawn(p) {
+        hirsel_core_provider_unpin(p)
+        outcome(0, 0, bounds(ctx, site))
     } else {
-        let result = hirsel_core_kernel_clock(ctx, op, handle, operand, mode, site)
-        if rt.load64(ctx + 472) != 0 {
-            test_clock_result(ctx, p, op, result.value)
+        let off = if op == 10u8 {
+            40
+        } else if op == 184u8 {
+            32
+        } else {
+            24
         }
-        result
+        let value = rt.atomic_load64(p + off, Acquire)
+        hirsel_core_provider_unpin(p)
+        if rt.load64(ctx + 472) != 0 {
+            test_clock_result(ctx, handle, op, value)
+        }
+        outcome(value, 0, 0u8)
     }
 }
 
-// A port can outlive a withdrawn request whose Call was never consumed.
+// How a wait that keeps its own deadline sees a clock: 0 before `at`, 1 once it has
+// passed or the clock has ended, and 2 for a handle that names no clock.
 @private_kernel
-fn drop_withdrawn(p: u64) noalloc {
+pub fn hirsel_core_clock_due(ctx: u64, handle: u64, at: u64) -> u8 noalloc {
+    let p = find_clock(ctx, handle)
+    if p == 0 {
+        2u8
+    } else {
+        let now = rt.atomic_load64(p + 24, Acquire)
+        let gone = clock_withdrawn(p)
+        hirsel_core_provider_unpin(p)
+        if !gone && rt.load64(ctx + 472) != 0 {
+            test_clock_result(ctx, handle, 11u8, now)
+        }
+        if gone || now >= at {
+            1u8
+        } else {
+            0u8
+        }
+    }
+}
+
+// Free what a port still owns once nothing uses it.
+@private_kernel
+fn drop_port(p: u64) noalloc {
     if rt.load64(p + 8) == 0x636f7265 {
         let cell = rt.borrow_mut(Cell, p)
         if cell.kind == 7 {
@@ -751,15 +817,6 @@ fn drop_withdrawn(p: u64) noalloc {
                 hirsel_core_free(pending, 0)
             }
             pending = next
-        }
-        let mut at = cell.held
-        while at != 0 {
-            let row = rt.borrow(RequestRow, at)
-            let next = row.next
-            if row.reply == 0 {
-                hirsel_core_free(at, 0)
-            }
-            at = next
         }
     }
 }

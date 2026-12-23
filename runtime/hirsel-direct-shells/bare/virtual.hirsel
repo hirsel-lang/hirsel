@@ -1,34 +1,108 @@
 // The low end of the admitted Net budget holds 32-byte socket records.
 // Concurrent fills share the remaining space. Designations are never raw peer ids.
 @private_kernel
-fn provider_record(ctx: u64, net: u64) -> u64 noalloc {
-    c.hirsel_core_provider_record(ctx, net)
-}
-
-@private_kernel
-fn net_cell(ctx: u64, net: u64) -> u64 noalloc {
-    let p = provider_record(ctx, net)
-    if p == 0 || rt.load64(p + 8) != 0x636f7265 || rt.load64(p + rt.offset_of(Cell, kind)) != 6 {
-        0
-    } else {
-        p
-    }
-}
-
-@private_kernel
 fn lock_ports(ctx: u64) -> u64 noalloc {
     let mutex = rt.load64(ctx + 344) + 352
     while rt.atomic_cas64(mutex, 0, 1, Acquire) != 0 {}
     mutex
 }
 
+// The number a provider's handle carries under this tag is never issued twice.
 @private_kernel
-fn virtual_adopt(ctx: u64, net: u64, id: u64, kind: u64) -> Outcome noalloc {
-    let p = net_cell(ctx, net)
+fn numbered(handle: u64) -> bool noalloc {
+    handle >> 48 == 1
+}
+
+// Zero while a port serves, 1 once sealed, and 2 or more once its limit has ended.
+@private_kernel
+fn port_state(ctx: u64, port: u64) -> u64 noalloc {
     let mutex = lock_ports(ctx)
-    let adopted = if p == 0 || rt.load64(p + 56) != 0 {
+    let p = c.hirsel_core_provider_locked(ctx, port)
+    let state = if p == 0 {
+        2
+    } else {
+        rt.load64(p + rt.offset_of(Cell, closed))
+    }
+    rt.atomic_store64(mutex, 0, Release)
+    state
+}
+
+// A withdrawn Net still names one, so that its operations fail with Bounds.
+@private_kernel
+fn names_net(ctx: u64, net: u64) -> bool noalloc {
+    let mutex = lock_ports(ctx)
+    let p = c.hirsel_core_provider_locked(ctx, net)
+    let named = if p == 0 {
+        numbered(net)
+    } else {
+        rt.load64(p + 8) == 0x636f7265 && rt.load64(p + rt.offset_of(Cell, kind)) == 6
+    }
+    rt.atomic_store64(mutex, 0, Release)
+    named
+}
+
+@private_kernel
+fn withdrawn(ctx: u64, site: u64) -> Outcome noalloc {
+    c_void.hirsel_core_raise_builtin(ctx, 1u8, site)
+    cancelled()
+}
+
+// The Net under every narrowed designation.
+@private_kernel
+fn base_net(ctx: u64, net: u64) -> u64 noalloc {
+    let mut root = net_root(ctx, net)
+    let mut p = grant_state(ctx, root, 2)
+    while p != 0 {
+        root = net_root(ctx, rt.borrow(ResolveGrant, p + 24).parent)
+        p = grant_state(ctx, root, 2)
+    }
+    root
+}
+
+@private_kernel
+fn refused_net(ctx: u64, net: u64, site: u64) -> Outcome noalloc {
+    let root = base_net(ctx, net)
+    if numbered(root) && port_state(ctx, root) >= 2 {
+        withdrawn(ctx, site)
+    } else {
+        denied()
+    }
+}
+
+// The keys of a withdrawn port leave the index.
+@private_kernel
+fn socket_gone(ctx: u64, key: u64) -> bool noalloc {
+    let mutex = lock_ports(ctx)
+    let id = key & 0xfffffffffffffffc
+    let row = c.hirsel_core_index_get(c.hirsel_core_socket_index(ctx), id, 0)
+    rt.atomic_store64(mutex, 0, Release)
+    row == 0 && key >> 63 != 0
+}
+
+// The answer when `virtual_row` found nothing.
+@private_kernel
+fn refused_socket(ctx: u64, key: u64, site: u64) -> Outcome noalloc {
+    if !socket_gone(ctx, key) {
         denied()
     } else {
+        let stop = net_cancel(ctx, false, site)
+        if stop.status != 0u8 {
+            stop
+        } else {
+            withdrawn(ctx, site)
+        }
+    }
+}
+
+@private_kernel
+fn virtual_adopt(ctx: u64, net: u64, id: u64, kind: u64, state: u64, site: u64) -> Outcome noalloc {
+    let mutex = lock_ports(ctx)
+    let p = c.hirsel_core_provider_locked(ctx, net)
+    let mut answer = denied()
+    if p != 0
+        && rt.load64(p + 8) == 0x636f7265
+        && rt.load64(p + rt.offset_of(Cell, kind)) == 6
+        && rt.load64(p + rt.offset_of(Cell, closed)) == 0 {
         let cell = rt.borrow_mut(Cell, p)
         let mut i = 0
         let mut empty = 0
@@ -42,7 +116,7 @@ fn virtual_adopt(ctx: u64, net: u64, id: u64, kind: u64) -> Outcome noalloc {
             }
             i = i + 32
         }
-        let mut answer = result(0, 13, 0)
+        answer = result(0, 13, 0)
         if !found && (empty != 0 || cell.a - cell.length - cell.boot >= 32) {
             if empty == 0 {
                 empty = cell.slots + cell.length
@@ -52,38 +126,94 @@ fn virtual_adopt(ctx: u64, net: u64, id: u64, kind: u64) -> Outcome noalloc {
             rt.store64(empty, key)
             rt.store64(empty + 8, id)
             rt.store64(empty + 16, kind)
-            rt.store64(empty + 24, 4)
+            rt.store64(empty + 24, state)
             c_void.hirsel_core_index_add(c.hirsel_core_socket_index(ctx), key, empty, p)
             answer = result(key, 0, 0)
         }
-        answer
     }
     rt.atomic_store64(mutex, 0, Release)
-    adopted
+    if p == 0 && numbered(net) {
+        withdrawn(ctx, site)
+    } else {
+        answer
+    }
+}
+
+// The registry lock is held.
+@private_kernel
+fn find_row(ctx: u64, key: u64, kind: u64, parts: u64, owner: u64) -> u64 noalloc {
+    let id = key & 0xfffffffffffffffc
+    let row = c.hirsel_core_index_get(c.hirsel_core_socket_index(ctx), id, owner)
+    let valid = if row == 0 || rt.load64(row) != id || (kind != 0 && rt.load8(row + 16) != kind) {
+        false
+    } else if rt.load64(row + 16) == 3 || rt.load64(row + 16) == 4 {
+        parts == 4 && (key & 3) == 0
+    } else {
+        (rt.load64(row + 24) & parts) == parts
+    }
+    if valid {
+        row
+    } else {
+        0
+    }
+}
+
+// Copy a record into the 40 bytes at `out`, after the handle of its port. The
+// record itself can go as soon as the lock does. Return the copy.
+@private_kernel
+fn virtual_row(ctx: u64, key: u64, kind: u64, parts: u64, out: u64) -> u64 noalloc {
+    let owner = rt.stack_alloc(8, 8)
+    let mutex = lock_ports(ctx)
+    let row = find_row(ctx, key, kind, parts, owner)
+    if row != 0 {
+        rt.store64(out, rt.load64(rt.load64(owner) + rt.offset_of(Cell, id)))
+        rt.copy(out + 8, row, 32)
+    }
+    rt.atomic_store64(mutex, 0, Release)
+    if row == 0 {
+        0
+    } else {
+        out + 8
+    }
+}
+
+// A UDP or packet record names state that its port frees. Keep the port until
+// the caller unpins the word after the copy, which is zero if nothing was found.
+@private_kernel
+fn virtual_hold(ctx: u64, key: u64, kind: u64, out: u64) -> u64 noalloc {
+    let row = virtual_row(ctx, key, kind, 4, out)
+    let p = if row == 0 {
+        0
+    } else {
+        c.hirsel_core_provider_pin(ctx, rt.load64(out))
+    }
+    rt.store64(out + 40, p)
+    if p == 0 {
+        0
+    } else {
+        row
+    }
 }
 
 @private_kernel
-fn virtual_row(ctx: u64, key: u64, kind: u64, parts: u64, port: u64) -> u64 noalloc {
+fn virtual_move(ctx: u64, key: u64, before: u64, after: u64) -> bool noalloc {
     let mutex = lock_ports(ctx)
-    let owner = rt.stack_alloc(8, 8)
-    let id = key & 0xfffffffffffffffc
-    let row = c.hirsel_core_index_get(c.hirsel_core_socket_index(ctx), id, owner)
-    let mut found = 0
-    if row != 0 && rt.load64(row) == id && (kind == 0 || rt.load8(row + 16) == kind) {
-        let valid = if rt.load64(row + 16) == 3 || rt.load64(row + 16) == 4 {
-            parts == 4 && (key & 3) == 0
-        } else {
-            (rt.load64(row + 24) & parts) == parts
-        }
-        if valid {
-            found = row
-            if port != 0 {
-                rt.store64(port, rt.load64(owner))
-            }
-        }
+    let row = find_row(ctx, key, 2, before, 0)
+    if row != 0 {
+        rt.store64(row + 24, (rt.load64(row + 24) ^ before) | after)
     }
     rt.atomic_store64(mutex, 0, Release)
-    found
+    row != 0
+}
+
+@private_kernel
+fn virtual_secured(ctx: u64, key: u64) noalloc {
+    let mutex = lock_ports(ctx)
+    let row = find_row(ctx, key, 2, 4, 0)
+    if row != 0 {
+        rt.store32(row + 20, rt.load32(row + 20) | served_tls_flag())
+    }
+    rt.atomic_store64(mutex, 0, Release)
 }
 
 @private_kernel
@@ -91,12 +221,10 @@ pub fn hirsel_core_net_split(ctx: u64, key: u64, site: u64) -> Outcome noalloc {
     if key >> 63 == 0 {
         hirsel_core_live_net_split(ctx, key, site)
     } else {
-        let row = virtual_row(ctx, key, 2, 4, 0)
-        if row == 0 || (key & 3) != 0 {
-            denied()
-        } else {
-            rt.store64(row + 24, 3)
+        if (key & 3) == 0 && virtual_move(ctx, key, 4, 3) {
             result(key + 1, 0, key + 2)
+        } else {
+            refused_socket(ctx, key, site)
         }
     }
 }
@@ -106,12 +234,15 @@ pub fn hirsel_core_net_join(ctx: u64, read: u64, write: u64, site: u64) -> Outco
     if read >> 63 == 0 {
         hirsel_core_live_net_join(ctx, read, write, site)
     } else {
-        let row = virtual_row(ctx, read, 2, 3, 0)
-        if row == 0 || (read & 3) != 1 || write != read + 1 || !served_plain_tcp(row) {
-            result(read, 1, write)
-        } else {
-            rt.store64(row + 24, 4)
+        let row = virtual_row(ctx, read, 2, 3, rt.stack_alloc(40, 8))
+        if row != 0
+            && (read & 3) == 1
+            && write == read + 1
+            && served_plain_tcp(row)
+            && virtual_move(ctx, read, 3, 4) {
             result(read - 1, 0, 0)
+        } else {
+            result(read, 1, write)
         }
     }
 }
@@ -127,29 +258,26 @@ pub fn hirsel_core_socket_drop(ctx: u64, key: u64) noalloc {
     } else if key >> 63 == 0 {
         hirsel_core_live_socket_drop(ctx, key)
     } else {
-        let port = rt.stack_alloc(8, 8)
+        let out = rt.stack_alloc(40, 8)
         let part = key & 3
         let mask = if part == 0 {
             4
         } else {
             part
         }
-        let row = virtual_row(ctx, key, 0, mask, port)
-        if row != 0 && part != 3 {
-            if rt.load64(row + 16) == 3 {
-                release_udp(ctx, rt.load64(port), row)
-            } else {
-                if rt.load64(row + 16) == 4 {
-                    c_void.hirsel_core_free(rt.load64(row + 24), 8)
-                    rt.store64(row + 24, 4)
-                } else if part != 1 {
-                    release_writer(ctx, key - part)
-                }
-                let p = rt.load64(port)
+        let row = virtual_row(ctx, key, 0, mask, out)
+        let port = rt.load64(out)
+        if row != 0 && rt.load64(row + 16) == 3 {
+            release_udp(ctx, port, key)
+        } else if part != 3 && (row != 0 || socket_gone(ctx, key)) {
+            if part != 1 {
+                release_writer(ctx, key - part)
+            }
+            if row != 0 {
                 let words = [8u64, rt.load64(row + 8), part, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-                forget_peer(ctx, p, row, mask)
+                forget_peer(ctx, port, key, mask)
                 let reply = rt.stack_alloc(56, 8)
-                let released = dispatch(ctx, p, 6, rt.ptr(words), 0, reply, 0)
+                let released = dispatch(ctx, port, 6, rt.ptr(words), 0, reply, 0)
             }
         }
     }
@@ -217,6 +345,8 @@ fn virtual_address(
                         2
                     }
                 ),
+            4,
+            site,
         )
         endpoint(
             socket,
@@ -265,10 +395,10 @@ pub fn hirsel_core_host_accept(
     } else if key >> 63 == 0 {
         hirsel_core_live_accept(ctx, key, kind, clock, at, site)
     } else {
-        let port = rt.stack_alloc(8, 8)
+        let port = rt.stack_alloc(40, 8)
         let row = virtual_row(ctx, key, 1, 4, port)
         if row == 0 || (key & 3) != 0 {
-            no_address(denied())
+            no_address(refused_socket(ctx, key, site))
         } else {
             let words = [3u64, rt.load64(row + 8), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
             virtual_address(
@@ -309,10 +439,10 @@ pub fn hirsel_core_host_send_pair(
     } else if key >> 63 == 0 {
         hirsel_core_live_send_pair(ctx, key, prefix, tail, kind, clock, at, site)
     } else {
-        let port = rt.stack_alloc(8, 8)
+        let port = rt.stack_alloc(40, 8)
         let row = virtual_row(ctx, key, 2, 2, port)
         if row == 0 || (key & 3) != 2 {
-            denied()
+            refused_socket(ctx, key, site)
         } else if writer_spent(ctx, key - 2) {
             result(0, 5, 0)
         } else {
@@ -367,12 +497,12 @@ pub fn hirsel_core_host_recv_bounded(
     } else if key >> 63 == 0 {
         hirsel_core_live_recv_bounded(ctx, key, buf, max, kind, clock, at, site)
     } else {
-        let port = rt.stack_alloc(8, 8)
+        let port = rt.stack_alloc(40, 8)
         let row = virtual_row(ctx, key, 2, 1, port)
         let used = rt.load64(buf + 8)
         let cap = rt.load64(buf + 16)
         if row == 0 || (key & 3) != 1 {
-            denied()
+            refused_socket(ctx, key, site)
         } else if max == 0 || used >= cap {
             result(0, 14, 0)
         } else {
@@ -420,10 +550,10 @@ pub fn hirsel_core_host_recv_ready(
     } else if key >> 63 == 0 {
         hirsel_core_live_recv_ready(ctx, key, kind, clock, at, site)
     } else {
-        let port = rt.stack_alloc(8, 8)
+        let port = rt.stack_alloc(40, 8)
         let row = virtual_row(ctx, key, 2, 1, port)
         if row == 0 || (key & 3) != 1 {
-            denied()
+            refused_socket(ctx, key, site)
         } else {
             let words = [18u64, rt.load64(row + 8), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
             let reply = rt.stack_alloc(56, 8)
@@ -448,19 +578,31 @@ pub fn hirsel_core_host_recv_ready(
     }
 }
 
+// The port of a withdrawn row frees whatever state the row still names.
 @private_kernel
-fn forget_peer(ctx: u64, p: u64, row: u64, mask: u64) noalloc {
+fn forget_peer(ctx: u64, port: u64, key: u64, mask: u64) noalloc {
+    let owner = rt.stack_alloc(8, 8)
     let mutex = lock_ports(ctx)
-    let left = rt.load64(row + 24) ^ mask
-    rt.store64(row + 24, left)
-    if left == 0 {
-        c_void.hirsel_core_index_remove(c.hirsel_core_socket_index(ctx), rt.load64(row))
-        rt.zero(row, 32)
-        let cell = rt.borrow_mut(Cell, p)
-        while cell.length >= 32 && rt.load64(cell.slots + cell.length - 32) == 0 {
-            cell.length = cell.length - 32
+    let row = find_row(ctx, key, 0, mask, owner)
+    let mut state = 0
+    if row != 0 {
+        let mut left = 0
+        if rt.load64(row + 16) == 4 {
+            state = rt.load64(row + 24)
+        } else {
+            left = rt.load64(row + 24) ^ mask
+        }
+        rt.store64(row + 24, left)
+        if left == 0 {
+            c_void.hirsel_core_index_remove(c.hirsel_core_socket_index(ctx), rt.load64(row))
+            rt.zero(row, 32)
+            let cell = rt.borrow_mut(Cell, rt.load64(owner))
+            while cell.length >= 32 && rt.load64(cell.slots + cell.length - 32) == 0 {
+                cell.length = cell.length - 32
+            }
         }
     }
     rt.atomic_store64(mutex, 0, Release)
-    c_void.hirsel_core_port_reclaim(ctx, p)
+    c_void.hirsel_core_free(state, 8)
+    c_void.hirsel_core_port_reclaim(ctx, port)
 }

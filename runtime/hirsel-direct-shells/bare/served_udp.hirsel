@@ -109,7 +109,7 @@ fn served_udp(
         no_address(cancelled())
     } else if !udp_layout(opts) || !udp_scalars(opts) {
         no_address(net_error(22))
-    } else if net_cell(ctx, root) == 0
+    } else if !names_net(ctx, root)
         || !udp_options(ctx, net, opts)
         || (bind && !address_allowed(ctx, net, 6, family, hi, lo, port, true)) {
         no_address(denied())
@@ -186,6 +186,7 @@ fn served_udp(
                     n,
                     out,
                     allowed,
+                    site,
                 )
                 if allowed {
                     endpoint(adopted, family, hi, lo, actual)
@@ -210,10 +211,40 @@ fn adopt_udp(
     n: u64,
     out: u64,
     allowed: bool,
+    site: u64,
+) -> Outcome noalloc {
+    let cell = c.hirsel_core_provider_pin(ctx, root)
+    let mutex = lock_ports(ctx)
+    let answer = if cell == 0 || rt.load64(cell + rt.offset_of(Cell, closed)) >= 2 {
+        link_unlock(mutex)
+        c_void.hirsel_core_free(head, rt.load64(head - 16))
+        withdrawn(ctx, site)
+    } else {
+        adopt_rows(ctx, cell, root, net, family, opts, bind, head, first, n, out, allowed, mutex)
+    }
+    c_void.hirsel_core_provider_unpin(cell)
+    answer
+}
+
+// The port `cell` is pinned. Release the registry lock at `mutex`.
+@private_kernel
+fn adopt_rows(
+    ctx: u64,
+    cell: u64,
+    root: u64,
+    net: u64,
+    family: u8,
+    opts: u64,
+    bind: bool,
+    head: u64,
+    first: u64,
+    n: u64,
+    out: u64,
+    allowed: bool,
+    mutex: u64,
 ) -> Outcome noalloc {
     let queue = rt.load32(opts) * rt.load32(opts + 4)
-    let mutex = lock_ports(ctx)
-    let rows = rt.load64(root + rt.offset_of(Cell, slots))
+    let rows = rt.load64(cell + rt.offset_of(Cell, slots))
     let mut row = rows
     let mut prev = 0
     let mut key = 0
@@ -254,7 +285,7 @@ fn adopt_udp(
         key = rt.load64(row)
         rt.store64(row + 16, 3)
         rt.store64(row + 24, p)
-        c_void.hirsel_core_index_add(c.hirsel_core_socket_index(ctx), key, row, root)
+        c_void.hirsel_core_index_add(c.hirsel_core_socket_index(ctx), key, row, cell)
         if allowed && out != 0 {
             rt.store64(rt.load64(out) + 8 * (rt.load64(out + 8) + i), key)
         }
@@ -267,7 +298,7 @@ fn adopt_udp(
         while slot < row {
             let id = rt.load64(slot + 8)
             if id >= first && id - first < n {
-                release_udp(ctx, root, slot)
+                release_udp(ctx, root, rt.load64(slot))
             }
             slot = slot + 32
         }
@@ -281,36 +312,46 @@ fn adopt_udp(
 }
 
 @private_kernel
-fn release_udp(ctx: u64, port: u64, row: u64) noalloc {
-    // The head carries the intake charge until the last member retires.
+fn release_udp(ctx: u64, port: u64, key: u64) noalloc {
+    let owner = rt.stack_alloc(8, 8)
     let mutex = lock_ports(ctx)
-    let p = rt.load64(row + 24)
-    let state = rt.borrow(UdpSocket, p)
-    if state.prev != 0 {
-        rt.store64(state.prev + rt.offset_of(UdpSocket, next), state.next)
-    }
-    if state.next != 0 {
-        rt.store64(state.next + rt.offset_of(UdpSocket, prev), state.prev)
-        if state.prev == 0 {
-            let charge = rt.load64(p - 16)
-            rt.store64(p - 16, rt.load64(state.next - 16))
-            rt.store64(state.next - 16, charge)
+    let row = find_row(ctx, key, 3, 4, owner)
+    let mut dead = 0
+    let mut peer = 0
+    if row != 0 {
+        // The head carries the intake charge until the last member retires.
+        let p = rt.load64(row + 24)
+        let state = rt.borrow(UdpSocket, p)
+        if state.prev != 0 {
+            rt.store64(state.prev + rt.offset_of(UdpSocket, next), state.next)
+        }
+        if state.next != 0 {
+            rt.store64(state.next + rt.offset_of(UdpSocket, prev), state.prev)
+            if state.prev == 0 {
+                let charge = rt.load64(p - 16)
+                rt.store64(p - 16, rt.load64(state.next - 16))
+                rt.store64(state.next - 16, charge)
+            }
+        }
+        c_void.hirsel_core_index_remove(c.hirsel_core_socket_index(ctx), rt.load64(row))
+        if rt.load64(rt.load64(owner) + rt.offset_of(Cell, closed)) != 0 {
+            rt.zero(row, 32)
+            dead = p
+        } else {
+            // Reserve the provider id and charge until the server takes the notice.
+            rt.store64(row, 1)
+            peer = rt.load64(row + 8)
         }
     }
-    c_void.hirsel_core_index_remove(c.hirsel_core_socket_index(ctx), rt.load64(row))
-    if rt.load64(port + rt.offset_of(Cell, closed)) != 0 {
-        rt.zero(row, 32)
-        link_unlock(mutex)
-        c_void.hirsel_core_free(p, rt.load64(p - 16))
+    link_unlock(mutex)
+    if dead != 0 {
+        c_void.hirsel_core_free(dead, rt.load64(dead - 16))
         c_void.hirsel_core_port_reclaim(ctx, port)
-    } else {
-        // Reserve the provider id and charge until the server takes the notice.
-        rt.store64(row, 1)
-        link_unlock(mutex)
+    } else if row != 0 {
         let at = shared_storage(ctx, bytes[RequestRow])
         let call = rt.borrow_mut(RequestRow, at)
         rt.store64(at + 16, 8)
-        rt.store64(at + 24, rt.load64(row + 8))
+        rt.store64(at + 24, peer)
         call.dst = row
         let queued = c.hirsel_core_shared_request(ctx, port, at, false)
     }
@@ -324,9 +365,11 @@ fn udp_receiving_enabled(row: u64) -> bool noalloc {
 
 @private_kernel
 fn udp_local(ctx: u64, key: u64, site: u64) -> AddressOutcome noalloc {
-    let owner = rt.stack_alloc(8, 8)
-    let row = virtual_row(ctx, key, 3, 4, owner)
-    if row == 0 || !udp_receiving_enabled(row) {
+    let owner = rt.stack_alloc(48, 8)
+    let row = virtual_hold(ctx, key, 3, owner)
+    let answer = if row == 0 {
+        no_address(refused_socket(ctx, key, site))
+    } else if !udp_receiving_enabled(row) {
         no_address(denied())
     } else if c.hirsel_core_test_io_probe(ctx, 138, site) {
         no_address(net_error(5))
@@ -348,6 +391,8 @@ fn udp_local(ctx: u64, key: u64, site: u64) -> AddressOutcome noalloc {
             )
         }
     }
+    c_void.hirsel_core_provider_unpin(rt.load64(owner + 40))
+    answer
 }
 
 @private_kernel
@@ -404,13 +449,15 @@ fn receive_udp_port(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let owner = rt.stack_alloc(8, 8)
-    let row = virtual_row(ctx, key, 3, 4, owner)
+    let owner = rt.stack_alloc(48, 8)
+    let row = virtual_hold(ctx, key, 3, owner)
     let entries = spare(packets)
     let room = spare(buf)
-    if row == 0 || !udp_receiving_enabled(row) {
+    let outcome = if row == 0 {
+        refused_socket(ctx, key, site)
+    } else if !udp_receiving_enabled(row) {
         denied()
-    } else if rt.load64(rt.load64(owner) + 56) != 0 {
+    } else if port_state(ctx, rt.load64(owner)) == 1 {
         result(0, 5, 0)
     } else if entries == 0 {
         result(0, 0, 0)
@@ -468,6 +515,8 @@ fn receive_udp_port(
             answer
         }
     }
+    c_void.hirsel_core_provider_unpin(rt.load64(owner + 40))
+    outcome
 }
 
 @private_kernel
@@ -481,11 +530,13 @@ fn send_udp_port(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let owner = rt.stack_alloc(8, 8)
-    let row = virtual_row(ctx, key, 3, 4, owner)
+    let owner = rt.stack_alloc(48, 8)
+    let row = virtual_hold(ctx, key, 3, owner)
     let count = rt.load64(packets + 8)
     let size = rt.load64(payload + 8)
-    if row == 0 || count > 0x2aaaaaaaaaaaaaa {
+    let outcome = if row == 0 {
+        refused_socket(ctx, key, site)
+    } else if count > 0x2aaaaaaaaaaaaaa {
         denied()
     } else if c.hirsel_core_work_steps(ctx, count, 6, 0, site) != 0u8 {
         cancelled()
@@ -549,4 +600,6 @@ fn send_udp_port(
         c_void.hirsel_core_free(data, 0)
         answer
     }
+    c_void.hirsel_core_provider_unpin(rt.load64(owner + 40))
+    outcome
 }

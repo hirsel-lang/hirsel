@@ -54,7 +54,7 @@ struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length
 struct SharedTicket { next: u64, prev: u64, head: u64, member: u64, unit: u64, port: u64, call: u64 }
 extern fn hirsel_core_shared_take(ctx: u64, head: u64) -> u64 noalloc
 extern fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc
-extern fn hirsel_core_port_reclaim(ctx: u64, p: u64) noalloc
+extern fn hirsel_core_port_reclaim(ctx: u64, port: u64) noalloc
 struct Growth { first: u64, second: u64 }
 extern fn hirsel_core_grow_small_bytes(ctx: u64, buf: u64, capacity: u64, charge: u64, moved: u64, refund: u64) -> Growth noalloc
 
@@ -79,7 +79,7 @@ struct SecretBacking {
     layout: Inline[u64, 4], cached: u64
 }
 
-// The registry owns the descriptor (encoded as fd + 1) or served slot.
+// `target` is the descriptor (encoded as fd + 1), or the peer id at `port`.
 // The high bits distinguish these handles from sockets, even across runs.
 // `host` is the address of a host command's HostChild, and zero for every other record.
 // A native Proc retains a partially received exit frame across withdrawals.
@@ -109,4 +109,6 @@ extern fn hirsel_core_index_add(slot: u64, key: u64, value: u64, owner: u64) noa
 extern fn hirsel_core_index_remove(slot: u64, key: u64) noalloc
 extern fn hirsel_core_index_clear(slot: u64) noalloc
 extern fn hirsel_core_socket_index(ctx: u64) -> u64 noalloc
-extern fn hirsel_core_provider_record(ctx: u64, handle: u64) -> u64 noalloc
+extern fn hirsel_core_provider_locked(ctx: u64, handle: u64) -> u64 noalloc
+extern fn hirsel_core_provider_pin(ctx: u64, handle: u64) -> u64 noalloc
+extern fn hirsel_core_provider_unpin(p: u64) noalloc

@@ -163,7 +163,7 @@ pub fn hirsel_core_shared_take(ctx: u64, head: u64) -> u64 noalloc {
         member = t.member
         if rt.load64(ctx + 472) != 0
             && rt.borrow(RequestRow, t.call).completion != 0xffffffffffffffff {
-            test_port_answer(ctx, t.port, t.call, 0u8)
+            test_port_answer(ctx, 0, t.port, 6, t.call, 0u8)
         }
         dlist_unlink(head, ticket, rt.offset_of(SharedTicket, prev))
     }
@@ -171,48 +171,75 @@ pub fn hirsel_core_shared_take(ctx: u64, head: u64) -> u64 noalloc {
     member
 }
 
-// Like serve_request, but the member owns the row across scheduler turns.
+// Whether a server still holds this call. The registry lock is held.
+@private_kernel
+fn call_held(ctx: u64, at: u64) -> bool noalloc {
+    let link = hirsel_core_index_get(
+        hirsel_core_call_index(ctx),
+        rt.borrow(RequestRow, at).id,
+        0,
+    )
+    link != 0 && rt.load64(link) == at
+}
+
+// Like serve_request, but the member owns the row across scheduler turns and
+// names the port by its handle, since the port can end first.
 // A held, withdrawn call keeps only its immutable words until the server
 // consumes it. The caller releases all payload and staging storage.
 @private_kernel
 pub fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc {
     let row = rt.borrow_mut(RequestRow, at)
+    let mutex = rt.load64(ctx + 344) + 352
+    let p = hirsel_core_provider_pin(ctx, port)
+    let mut kept = false
     if !withdraw {
-        if rt.load64(ctx + 472) != 0 {
-            test_port_issue(ctx, port, at, 0, 0)
+        if p != 0 {
+            if rt.load64(ctx + 472) != 0 {
+                test_port_issue(ctx, p, at, 0, 0)
+            }
+            append_request(ctx, p, at)
+        } else if row.reply == 0 {
+            hirsel_core_free(at, 0)
+        } else {
+            lock(mutex)
+            hirsel_core_call_wake(row.waiter, 0)
+            unlock(mutex)
         }
-        append_request(ctx, port, at)
         progress(ctx)
-        false
     } else {
-        let mutex = rt.load64(ctx + 344) + 352
         lock(mutex)
         let ticket = rt.borrow(SharedTicket, row.waiter)
         dlist_unlink(ticket.head, row.waiter, rt.offset_of(SharedTicket, prev))
-        let cell = rt.borrow_mut(Cell, port)
-        cell.boot = cell.boot - row.written
+        if p != 0 {
+            let cell = rt.borrow_mut(Cell, p)
+            cell.boot = cell.boot - row.written
+        }
         let data = row.data
         let staged = if row.dst != 0 {
             rt.load64(row.dst)
         } else {
             0
         }
-        let mut kept = false
         if row.completion == 0xffffffffffffffff {
-            if row.id == 0 {
-                unlink_request(port + rt.offset_of(Cell, pending), at)
-            } else {
-                rt.zero(
-                    at + rt.offset_of(RequestRow, data),
-                    bytes[RequestRow] - rt.offset_of(RequestRow, data),
-                )
-                kept = true
+            if row.id != 0 {
+                if call_held(ctx, at) {
+                    rt.zero(
+                        at + rt.offset_of(RequestRow, data),
+                        bytes[RequestRow] - rt.offset_of(RequestRow, data),
+                    )
+                    kept = true
+                }
+            } else if p != 0 {
+                unlink_request(p + rt.offset_of(Cell, pending), at)
             }
         }
         unlock(mutex)
-        hirsel_core_port_reclaim(ctx, port)
+        if p != 0 {
+            reclaim_port(ctx, p)
+        }
         hirsel_core_free(staged, 0)
         hirsel_core_free(data, 0)
-        kept
     }
+    hirsel_core_provider_unpin(p)
+    kept
 }
