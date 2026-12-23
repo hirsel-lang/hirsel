@@ -1,0 +1,308 @@
+fn read_doc(d: Dir, path: String) -> String waits {
+    let mut text = ""
+    if let Error(_) = std.file.read_string(d, mut text, path) {
+        fail("cannot read \(path)")
+    }
+    take text
+}
+
+// The guides and specs of this checkout as `docs` indexes them. Every third record also
+// carries the signature and keywords a package's own documentation has.
+fn real_records(d: Dir) -> List[Record] waits {
+    let mut out: List[Record] = []
+    for (at, kind, section) in [("", "guide", "guides"), ("spec/", "spec", "specs")] {
+        let mut entries: List[std.dir.Entry] = []
+        let inside = if at == "" {
+            None
+        } else {
+            Some(string.from("spec"))
+        }
+        if let Error(_) = std.dir.list(d, mut entries, take inside) {
+            fail("cannot list the documents in \"\(at)\"")
+        }
+        for entry in entries {
+            let Some(stem) = string.strip_suffix(entry.name, ".md") else {
+                continue
+            }
+            let path = "\(at)\(entry.name)"
+            let text = read_doc(d, path)
+            let heads = headings(text)
+            let title = if list.is_empty(heads) {
+                string.from(stem)
+            } else {
+                clone(heads[0].title)
+            }
+            let mut words: Option[List[String]] = None
+            let mut signature: Option[String] = None
+            if list.len(out) % 3 == 0 {
+                words = Some(keywords(text))
+                signature = Some("pub fn \(stem)(\(title))")
+            }
+            list.push(
+                mut out,
+                Record(
+                    id: "\(kind)/\(stem)",
+                    title: clone(title),
+                    kind: string.from(kind),
+                    source_path: clone(path),
+                    section: string.from(section),
+                    summary: summary(text, title),
+                    signature: take signature,
+                    keywords: take words,
+                    headings: Some(take heads),
+                ),
+            )
+        }
+    }
+    assert(list.len(out) > 60)
+    take out
+}
+
+fn folded(s: String) -> Bytes {
+    let mut out: Bytes = []
+    for b in string.as_bytes(s) {
+        list.push(mut out, std.int.to_ascii_lower(b))
+    }
+    take out
+}
+
+// One byte at a time, at every offset.
+fn occurs(hay: Bytes, needle: Bytes) -> bool {
+    let mut at = 0u64
+    while at + list.len(needle) <= list.len(hay) {
+        let mut same = 0u64
+        while same < list.len(needle) && hay[at + same] == needle[same] {
+            same += 1
+        }
+        if same == list.len(needle) {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+fn any_occurs(hay: Bytes, needles: List[Bytes]) -> bool {
+    for n in needles {
+        if occurs(hay, n) {
+            return true
+        }
+    }
+    false
+}
+
+type Folded {
+    id: Bytes,
+    leaf: Bytes,
+    title: Bytes,
+    summary: Bytes,
+    signature: Bytes,
+    keywords: List[Bytes],
+    headings: List[(Bytes, Bytes)],
+}
+
+fn fold_record(r: Record) -> Folded {
+    let mut tail = 0u64
+    let id = folded(r.id)
+    for i in 0u64 .. list.len(id) {
+        if id[i] == b'/' {
+            tail = i + 1
+        }
+    }
+    let mut words: List[Bytes] = []
+    if let Some(ks) = r.keywords {
+        for k in ks {
+            list.push(mut words, folded(k))
+        }
+    }
+    let mut heads: List[(Bytes, Bytes)] = []
+    if let Some(hs) = r.headings {
+        for h in hs {
+            list.push(mut heads, (folded(h.anchor), folded(h.title)))
+        }
+    }
+    let mut signature: Bytes = []
+    if let Some(s) = r.signature {
+        signature = folded(s)
+    }
+    Folded(
+        leaf: clone(list.slice(id, tail, list.len(id))),
+        id: take id,
+        title: folded(r.title),
+        summary: folded(r.summary),
+        signature: take signature,
+        keywords: take words,
+        headings: take heads,
+    )
+}
+
+// The published scoring table: what one record earns for a query, and the heading it names.
+fn reference(r: Folded, q: Bytes, terms: List[Bytes]) -> Option[(u64, Option[u64])] {
+    for t in terms {
+        let mut found = occurs(r.id, t)
+            || occurs(r.title, t)
+            || occurs(r.summary, t)
+            || occurs(r.signature, t)
+        for k in r.keywords {
+            found = found || occurs(k, t)
+        }
+        for (a, h) in r.headings {
+            found = found || occurs(a, t) || occurs(h, t)
+        }
+        if !found {
+            return None
+        }
+    }
+    let mut score = 5u64
+    score += if r.id == q || r.leaf == q || r.title == q {
+        1000u64
+    } else if list.starts_with(r.leaf, q)
+        || list.ends_with(r.id, folded("/\(string.lossy_utf8(q))")) {
+        650
+    } else if occurs(r.id, q) {
+        400
+    } else {
+        0
+    }
+    for (
+        field,
+        whole,
+        each,
+    ) in [
+        (clone(r.id), 0u64, 45u64),
+        (clone(r.title), 320u64, 35u64),
+        (clone(r.signature), 220u64, 25u64),
+        (clone(r.summary), 120u64, 15u64),
+    ] {
+        if whole > 0 && occurs(field, q) {
+            score += whole
+        }
+        for t in terms {
+            if occurs(field, t) {
+                score += each
+            }
+        }
+    }
+    for t in terms {
+        if list.contains(r.keywords, t) {
+            score += 20
+        }
+    }
+    // The first heading equal to the query, and before it the first that holds a term.
+    let mut partial: Option[u64] = None
+    for i in 0u64 .. list.len(r.headings) {
+        let (a, h) = view r.headings[i]
+        if a == q || h == q {
+            let earlier = if option.is_some(partial) {
+                140u64
+            } else {
+                0
+            }
+            return Some((score + earlier + 350, Some(i)))
+        }
+        if option.is_none(partial) && (any_occurs(a, terms) || any_occurs(h, terms)) {
+            partial = Some(i)
+        }
+    }
+    if option.is_some(partial) {
+        score += 140
+    }
+    Some((score, partial))
+}
+
+fn check_query(records: List[Record], fold: List[Folded], query: String) -> u64 {
+    let q = folded(trim(query))
+    let mut terms: List[Bytes] = []
+    let mut from = 0u64
+    for i in 0u64 .. list.len(q) + 1 {
+        if i == list.len(q) || q[i] == b' ' {
+            if i > from {
+                list.push(mut terms, clone(list.slice(q, from, i)))
+            }
+            from = i + 1
+        }
+    }
+    let hits = rank(records, lower(trim(query)), None)
+    let mut matched = 0u64
+    for i in 0u64 .. list.len(records) {
+        let mut hit: Option[u64] = None
+        for h in 0u64 .. list.len(hits) {
+            if hits[h].index == i {
+                assert(option.is_none(hit), "\(records[i].id) is listed twice for \(query)")
+                hit = Some(h)
+            }
+        }
+        match reference(fold[i], q, terms) {
+            None => assert(option.is_none(hit), "\(records[i].id) does not match \(query)"),
+            Some((score, heading)) => {
+                let Some(at) = hit else {
+                    fail("\(records[i].id) is missing for \(query)")
+                }
+                matched += 1
+                let mut anchor: Option[String] = None
+                if let Some(h) = heading {
+                    if let Some(heads) = records[i].headings {
+                        anchor = Some(clone(heads[h].anchor))
+                    }
+                }
+                assert(hits[at].id == records[i].id)
+                assert(hits[at].score == score, "\(records[i].id) for \(query)")
+                assert(hits[at].anchor == anchor, "\(records[i].id) for \(query)")
+            },
+        }
+    }
+    for i in 1u64 .. list.len(hits) {
+        let (a, b) = (view hits[i - 1], view hits[i])
+        assert(a.score > b.score || a.score == b.score && a.id < b.id, "order for \(query)")
+    }
+    matched
+}
+
+/// `docs search` over this checkout's documents ranks as a byte-at-a-time search does.
+@test
+fn docs_search_rank_parity(d: Dir) waits {
+    let records = real_records(d)
+    let mut fold: List[Folded] = []
+    for r in records {
+        list.push(mut fold, fold_record(r))
+    }
+    let mut queries: List[
+        String,
+    ] = [
+        "",
+        "e",
+        "--",
+        "ee",
+        "TLS",
+        "tls  handshake",
+        "place store",
+        "no-such-term-anywhere",
+        "tls no-such-term-anywhere",
+        "\u{2014}",
+        "the search for a phrase that is longer than most of the fields it is compared with",
+    ]
+    let mut at = 0u64
+    for r in records {
+        list.push(mut queries, clone(r.title))
+        list.push(mut queries, clone(r.id))
+        if let Some(heads) = r.headings {
+            for h in heads {
+                at += 1
+                if at % 41 == 0 {
+                    // A whole heading, its anchor less both end bytes, and two far words.
+                    list.push(mut queries, clone(h.title))
+                    let n = string.byte_len(h.anchor)
+                    if n > 2 {
+                        list.push(mut queries, string.from(string.slice(h.anchor, 1, n - 1)))
+                    }
+                    list.push(mut queries, "\(h.anchor) \(r.id)")
+                }
+            }
+        }
+    }
+    let mut matched = 0u64
+    for q in queries {
+        matched += check_query(records, fold, q)
+    }
+    assert(matched > list.len(queries))
+}
