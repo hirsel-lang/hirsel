@@ -613,6 +613,269 @@ fn proofs_shared_with_a_check_of_the_tests_refuse_what_a_check_alone_refuses() {
     }
 }
 
+// The app of `text`, whose tests are in its main module.
+fn keyed_capture(text: String, tests: bool) -> Bytes {
+    let mut cap = local_app(
+        ", program: Some(Program(grants: Some([]))), tests: Some(Tests(sources: [(\"laws.hirsel\", \"main\")], grants: [], runs: []))",
+        text,
+        "",
+    )
+    if tests {
+        capture_record(
+            mut cap,
+            "laws.hirsel",
+            "fn only() -> i64 { 1 }\n@test\nfn probe() { assert(total() + only() != 0) }\n",
+        )
+    }
+    take cap
+}
+
+// Checks the app, or the app with its tests, from the proofs in `saved` and leaves its own there.
+fn keyed_check(
+    mut saved: check.Checkpoint,
+    text: String,
+    tests: bool,
+    markers: bool,
+) -> (Result[(source.syntax.Module, check.Checked), (String, source.lex.Span)], u64) {
+    let raw = keyed_capture(text, tests)
+    let mut input = result.unwrap(
+        if tests {
+            check.member_test_input(raw, ".", b"")
+        } else {
+            check.member_input(raw, ".", b"")
+        },
+    )
+    input.prof_markers = markers
+    let mut reads = check.source_reads(false)
+    let mut m = result
+        .unwrap(check.read_member(input, 1048576, check.source_reads(false), mut reads))
+    let entry = if tests {
+        result.unwrap(check.member_test_suite_with_fixtures(
+            input,
+            m,
+            ["local/app@1/main/probe"],
+            [],
+        ))
+    } else {
+        result.unwrap(check.member_entry(input, m, false))
+    }
+    let mut count = 0u64
+    let outcome = check.check_checkpoint_counted(mut saved, mut m, Some(entry), mut count)
+    match take outcome {
+        Ok(take checked) => {
+            let mut c = take checked
+            c.prof_markers = markers
+            (Ok((take m, take c)), count)
+        },
+        Error(why) => (Error((clone(why[0].message), why[0].span)), count),
+    }
+}
+
+// Numbers every body and branch of the app as a coverage build does.
+fn keyed_coverage(m: source.syntax.Module, mut c: check.Checked) {
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if m.units[int.widen(f.unit)].package > check.STD_PACKAGE && !check.signature_only(f) {
+            map.insert(mut c.coverage, f.body.index, map.len(c.coverage))
+        }
+    }
+}
+
+type KeyedBuild {
+    link: layout.Link,
+    // The code each saved proof admits, by all the parts it is compared by.
+    proofs: Map[Bytes, Bytes],
+    members: Map[Bytes, Bytes],
+    replayed: u64,
+}
+
+fn keyed_words(mut out: Bytes, digest: Inline[u32, 8]) {
+    for word in digest {
+        list.put_word_le(mut out, word)
+    }
+}
+
+fn keyed_build(
+    m: source.syntax.Module,
+    c: check.Checked,
+    target: member.Target,
+    release: bool,
+    mut saved: (native.Members, native.Lowering),
+) -> KeyedBuild {
+    let (take members, take facts) = replace(
+        mut saved, (native.empty_members(), native.no_lowering()),
+    )
+    let mut code = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        take members,
+    )
+    code.omit_frames = release
+    native.resume_lowering(mut code, c, take facts)
+    if let Error(why) = native.standalone_target(mut code, m, c, [], target) {
+        fail(why)
+    }
+    let keys: std.codec.Codec[
+        (Inline[u32, 8], Option[Inline[u32, 8]], Inline[u32, 8], Option[String]),
+    ] = std.codec.of()
+    let mut proofs: Map[Bytes, Bytes] = map.new()
+    for (_, row) in code.inputs.proofs {
+        let proof = view row.proof
+        let mut key: Bytes = []
+        result.unwrap(std.codec.encode(
+            keys, mut key, (proof.base, proof.planned, proof.body, clone(proof.site)),
+        ))
+        let mut value: Bytes = []
+        keyed_words(mut value, row.fingerprint)
+        list.put_word_le(mut value, list.len(row.edges))
+        list.put_word_le(mut value, list.len(row.callees))
+        map.insert(mut proofs, take key, take value)
+    }
+    let link = clone(option.unwrap(native.checked_link(code)))
+    let replayed = code.inputs.replayed
+    let next = native.checkpoint(code)
+    let mut rows: Map[Bytes, Bytes] = map.new()
+    for (fingerprint, at) in next.index {
+        let start: u64 = int.widen(at.offset)
+        let page = view next.pages[int.widen(at.page)]
+        let mut key: Bytes = []
+        keyed_words(mut key, fingerprint)
+        map.insert(mut rows, take key, clone(list.slice(page, start, start + int.widen(at.len))))
+    }
+    saved = (take next, native.take_lowering(mut code, true))
+    KeyedBuild(link: take link, proofs: take proofs, members: take rows, replayed)
+}
+
+fn one_value(mut held: Map[Bytes, Bytes], rows: Map[Bytes, Bytes], what: String) {
+    for (key, value) in rows {
+        match map.get(held, key) {
+            Some(first) => if first != value {
+                fail("one \(what) with two values")
+            },
+            None => {
+                let _ = map.insert(mut held, clone(key), clone(value))
+            },
+        }
+    }
+}
+
+type KeyedMode: key = Production | Tests | Markers | Covered
+
+// Production code is keyed by its own check whichever check lent the proofs, and one key never
+// names two pieces of code, whatever the target, the profile or the instrumentation.
+@test
+fn a_native_key_names_one_piece_of_code_whichever_check_lent_its_proofs() {
+    let main = "fn main() -> i64 { "
+    let begin = swap(
+        replay_program(0),
+        main,
+        "fn sized(xs: List[i64]) -> i64 { let mut n = 0i64; for x in xs { n = n * 3 % 1009 + x }; n }\nfn numbers() -> List[i64] { [1, 2] }\nfn made() -> i64 { sized(numbers()) }\nfn marked(x: i64) -> i64 { let mut n = x; while n < 50 { n += if prof.enabled() { 7 } else { 3 } }; n }\npub fn main() -> Result[(), Exit] { Error(Exit(status: if total() == 0 { 1u8 } else { 2u8 })) }\nfn one_up(x: u64) -> u64 { x ^ 1025 }\nfn two_up(x: u64) -> u64 { x | 1024 }\nfn route(x: u64) -> u64 { let mut n = x; while n < 900 { let f: fn(u64) -> u64 = if n % 2 == 0 { one_up } else { two_up }; n = f(n) }; n }\nfn total() -> i64 { made() + marked(3) + (if route(7) == 0 { 0 } else { 1 }) + ",
+    )
+    let edits = [
+        ("", ""),
+        ("a + b", "b + a"),
+        ("NEAR: i64 = 4", "NEAR: i64 = 6"),
+        ("EDGE: i64 = 50", "EDGE: i64 = 51"),
+        ("sized(xs: List[i64])", "sized(take xs: List[i64])"),
+        ("{ 5 }", "{ if string.byte_len(\"fresh literal\") == 13 { 5 } else { 6 } }"),
+        ("fn alpha(", "fn added(x: i64) -> i64 { spare() * x }\nfn alpha("),
+        ("alpha(1)", "alpha(added(1))"),
+        ("alpha(added(1))", "alpha(1)"),
+        ("fn added(x: i64) -> i64 { spare() * x }\n", ""),
+    ]
+    // Every pair of a target, a profile and a mode. Each mode shares both with production, so
+    // that only the mode keeps their keys apart.
+    let plans = [
+        (member.X86_64Linux, false, Production),
+        (member.X86_64Linux, false, Tests),
+        (member.X86_64Linux, false, Markers),
+        (member.X86_64Linux, false, Covered),
+        (member.Aarch64Linux, true, Production),
+        (member.Aarch64Linux, true, Tests),
+        (member.Aarch64Linux, true, Markers),
+        (member.Aarch64Linux, true, Covered),
+        (member.X86_64Linux, true, Production),
+        (member.Aarch64Linux, false, Production),
+    ]
+    let mut all_proofs: Map[Bytes, Bytes] = map.new()
+    let mut all_members: Map[Bytes, Bytes] = map.new()
+    for (target, release, mode) in plans {
+        let tests = mode == Tests || mode == Covered
+        let markers = mode == Markers
+        let mut text = clone(begin)
+        // What the app's checks share with those of its tests, and what they keep to themselves.
+        let mut shared = check.no_checkpoint()
+        let mut own = check.no_checkpoint()
+        let mut from_shared = (native.empty_members(), native.no_lowering())
+        let mut from_own = (native.empty_members(), native.no_lowering())
+        for (from, to) in edits {
+            if from != "" {
+                text = swap(text, from, to)
+            }
+            let mut nothing = check.no_checkpoint()
+            let (take fresh, all) = keyed_check(mut nothing, text, tests, markers)
+            let (take m, take checked) = result.unwrap(take fresh)
+            let mut c = take checked
+            if mode == Covered {
+                keyed_coverage(m, mut c)
+            }
+            let mut clean = native.one_shot()
+            clean.omit_frames = release
+            if let Error(why) = native.standalone_target(mut clean, m, c, [], target) {
+                fail(why)
+            }
+            let want = option.unwrap(native.checked_link(clean))
+            let mut none = (native.empty_members(), native.no_lowering())
+            let first = keyed_build(m, c, target, release, mut none)
+            inc_assert_parity(first.link, want)
+            one_value(mut all_proofs, first.proofs, "proof")
+            one_value(mut all_members, first.members, "fingerprint")
+            // The other check runs in between, as when tests run before a build.
+            let (take other, _) = keyed_check(mut shared, text, !tests, markers)
+            let _ = result.unwrap(take other)
+            for lent in [true, false] {
+                let (take warm, some) = if lent {
+                    keyed_check(mut shared, text, tests, markers)
+                } else {
+                    keyed_check(mut own, text, tests, markers)
+                }
+                assert(some < all || !lent && from == "")
+                let (take warm_m, take warm_c) = result.unwrap(take warm)
+                let mut c = take warm_c
+                if mode == Covered {
+                    keyed_coverage(warm_m, mut c)
+                }
+                let built = if lent {
+                    keyed_build(warm_m, c, target, release, mut from_shared)
+                } else {
+                    keyed_build(warm_m, c, target, release, mut from_own)
+                }
+                inc_assert_parity(built.link, want)
+                one_value(mut all_proofs, built.proofs, "proof")
+                one_value(mut all_members, built.members, "fingerprint")
+                for (key, _) in first.proofs {
+                    if option.is_none(map.get(built.proofs, key)) {
+                        fail("a key a fresh check does not give after \(from)")
+                    }
+                }
+                assert(mode == Covered || mode == Markers || from == "" || built.replayed > 0)
+            }
+        }
+        // The tests declare `only`, so their check accepts this body and lends its proof.
+        text = swap(text, "alpha(1)", "alpha(only())")
+        let mut nothing = check.no_checkpoint()
+        let (take accepted, _) = keyed_check(mut shared, text, true, markers)
+        let _ = result.unwrap(take accepted)
+        let (Error(want), _) = keyed_check(mut nothing, text, false, markers) else {
+            fail("a clean check accepted")
+        }
+        let (Error(got), _) = keyed_check(mut shared, text, false, markers) else {
+            fail("a proof from the tests hid a refusal")
+        }
+        assert(got == want)
+    }
+}
+
 // The two checks keep their proofs in one run of bytes, which each adds to and which is trimmed
 // between them. A proof read from another's place would be refused or would accept a wrong body.
 @test
