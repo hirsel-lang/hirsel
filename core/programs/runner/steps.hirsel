@@ -40,13 +40,18 @@ type TxRequest: codec + send {
     arg: Bytes
 }
 
+type StepKey: codec + key + send {
+    run: triggers.TriggerKey,
+    step: u64
+}
+
 const OUTSIDE: u8 = 0
 
 const TRANSACTION: u8 = 1
 
 pub opaque type Tables: shareable + send {
-    caps: store.Table[Bytes, u64],
-    rows: store.Table[Bytes, SubRow],
+    caps: store.Table[triggers.TriggerKey, u64],
+    rows: store.Table[StepKey, SubRow],
     triggers: triggers.Tables,
 }
 
@@ -58,6 +63,30 @@ fn rows_name() -> String {
     "store.steps.rows"
 }
 
+fn put_step_key(key: StepKey, out: std.codec.KeySink) {
+    triggers.put_trigger_key(key.run, out)
+    triggers.put_key_varint(key.step, out)
+}
+
+fn take_step_key(raw: Bytes, mut at: u64) -> Result[StepKey, std.codec.DecodeError] noalloc {
+    let run = triggers.take_trigger_key(raw, mut at)?
+    let step = triggers.take_key_varint(raw, mut at)?
+    Ok(StepKey(run: run, step: step))
+}
+
+fn step_key_schema(mut s: std.codec.Schema) -> Result[(), std.codec.EncodeError] {
+    std.codec.schema_tuple(mut s, 4u64)?
+    std.codec.schema_u32(mut s)
+    std.codec.schema_u64(mut s)
+    std.codec.schema_u64(mut s)
+    std.codec.schema_u64(mut s)
+    Ok(())
+}
+
+fn step_key() -> std.codec.Key[StepKey] {
+    std.codec.key_make(put_step_key, take_step_key, step_key_schema)
+}
+
 pub fn declare_tables(
     mut d: store.Declare,
     take pending: triggers.Tables,
@@ -65,12 +94,12 @@ pub fn declare_tables(
     let caps = store.declare_table_with(
         mut d,
         caps_name(),
-        std.codec.key_bytes(),
+        triggers.trigger_key(),
         std.codec.of_u64(),
     )?
     let cap_table = store.finish(mut d, take caps)?
     let row: std.codec.Codec[SubRow] = std.codec.of()
-    let rows = store.declare_table_with(mut d, rows_name(), std.codec.key_bytes(), row)?
+    let rows = store.declare_table_with(mut d, rows_name(), step_key(), row)?
     Ok(Tables(caps: take cap_table, rows: store.finish(mut d, take rows)?, triggers: take pending))
 }
 
@@ -112,12 +141,14 @@ fn fingerprint[A, R, E](
     Ok(Fingerprint(contract: take result))
 }
 
-fn run_key(a: triggers.Attempt) -> Result[Bytes, store.Error] {
-    encode(triggers.run_id(a))
-}
-
-fn row_key(a: triggers.Attempt, index: u64) -> Result[Bytes, store.Error] {
-    encode(StepId(run: triggers.run_id(a), index: index))
+fn run_key(
+    tx: store.Tx,
+    t: Tables,
+    a: triggers.Attempt,
+) -> Result[triggers.TriggerKey, store.Error] {
+    let key = triggers.key_for_id_tx(tx, t.triggers, triggers.run_id(a))?
+        ?=> |_| Missing("step trigger")
+    Ok(key)
 }
 
 fn trigger_write(take changed: Result[(), triggers.Error]) -> Result[(), store.Error] {
@@ -132,10 +163,10 @@ fn capped(
     mut tx: store.Tx,
     t: Tables,
     a: triggers.Attempt,
+    run: triggers.TriggerKey,
     index: u64,
 ) -> Result[bool, store.Error] {
-    let key = run_key(a)?
-    let limit = store.fetch(tx, t.caps, key)? ?=> |_| Missing("step cap")
+    let limit = store.fetch(tx, t.caps, run)? ?=> |_| Missing("step cap")
     if index < limit {
         return Ok(false)
     }
@@ -161,10 +192,11 @@ fn start_outside(
     a: triggers.Attempt,
     take b: Begin,
 ) -> Result[Reply, store.Error] {
-    if capped(mut tx, t, a, b.index)? {
+    let run = run_key(tx, t, a)?
+    if capped(mut tx, t, a, run, b.index)? {
         return Ok(Capped)
     }
-    let key = row_key(a, b.index)?
+    let key = StepKey(run: run, step: b.index)
     let now = store.info(mut tx).at
     let first_started = match store.fetch(tx, t.rows, key)? {
         Some(Finished(take saved, take raw)) => {
@@ -204,7 +236,7 @@ fn finish_outside(
     a: triggers.Attempt,
     take f: Finish,
 ) -> Result[Reply, store.Error] {
-    let key = row_key(a, f.step.index)?
+    let key = StepKey(run: run_key(tx, t, a)?, step: f.step.index)
     let Some(Started(attempt, _, take saved)) = store.fetch(tx, t.rows, key)? else {
         return Error(Missing("started step"))
     }
@@ -233,7 +265,7 @@ fn control(
         Enter(take b) => start_outside(mut tx, t, a, take b),
         Finalize(take f) => finish_outside(mut tx, t, a, take f),
         Park(index) => {
-            let key = row_key(a, index)?
+            let key = StepKey(run: run_key(tx, t, a)?, step: index)
             let Some(Started(_, first_started, _)) = store.fetch(tx, t.rows, key)? else {
                 return Error(Missing("in-doubt step"))
             }
@@ -311,9 +343,11 @@ pub fn schedule[A](
     cap: u64,
     due: triggers.Due,
 ) -> Result[triggers.Id, triggers.Error] {
-    let id = triggers.write(mut tx, t.triggers, entries, target, arg, due)?
-    let raw = encode(id) ?=> Store
-    match store.put(mut tx, t.caps, raw, cap) {
+    let (
+        id,
+        run,
+    ) = triggers.write_for_key(mut tx, t.triggers, entries, target, arg, due, Invocation)?
+    match store.put(mut tx, t.caps, run, cap) {
         Ok(()) => Ok(id),
         Error(take problem) => Error(Store(take problem)),
     }
@@ -607,7 +641,8 @@ fn transaction_body[App: inert + send, A: codec, R: codec, E: codec](
     f: StaticFn[fn(mut store.Tx, App, A) -> Result[R, E]],
 ) -> Result[Reply, store.Error] {
     let index = request.index
-    if capped(mut tx, t, a, index)? {
+    let run = run_key(tx, t, a)?
+    if capped(mut tx, t, a, run, index)? {
         return Ok(Capped)
     }
     let ca: std.codec.Codec[A] = std.codec.of()
@@ -615,7 +650,7 @@ fn transaction_body[App: inert + send, A: codec, R: codec, E: codec](
     let ce: std.codec.Codec[E] = std.codec.of()
     let encoded = fingerprint(TRANSACTION, code.identity(f), ca, cr, ce, request.arg)
         ?=> |_| Limit(Value)
-    let row = row_key(a, index)?
+    let row = StepKey(run: run, step: index)
     match store.fetch(tx, t.rows, row)? {
         Some(Finished(take saved, take raw)) => {
             if saved.contract != encoded.contract {
@@ -701,8 +736,11 @@ pub fn recorded[R: codec, E: codec](
     id: StepId,
 ) -> Result[Option[Result[R, E]], store.Error] waits {
     let snapshot = store.snapshot(db)
-    let index = encode(id)?
-    match store.get(result.unwrap(store.reader(db)), snapshot, t.rows, index)? {
+    let reader = result.unwrap(store.reader(db))
+    let Some(run) = triggers.key_for_id_snap(reader, snapshot, t.triggers, id.run)? else {
+        return Ok(None)
+    }
+    match store.get(reader, snapshot, t.rows, StepKey(run: run, step: id.index))? {
         Some(Finished(_, take raw)) => {
             let result: Result[R, E] = decode(raw)?
             Ok(Some(take result))
