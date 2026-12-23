@@ -44,7 +44,8 @@ runs it in one of three modes:
   leaves the old catalog and rows exactly as they were.
 - **`Open`** (an ordinary open, an offline read-only open). It only checks: a
   missing table or index is `Missing(name)`, a different key or payload schema is
-  `Schema`, a different extractor or projection revision is `Changed(name)`, and a
+  `Schema`, a change only to extractor or projection code revisions gives
+  `IndexRevision(name)` (run `migrate` to rebuild the index or aggregate), and a
   catalog index the declaration does not name is `Undeclared(name)`.
 - **`Follower`**. It binds the same declaration over a follower's applied
   catalog, with `Open`'s checks. The handles are read-only and carry no extractors.
