@@ -360,9 +360,10 @@ fn check_projects(
         if interruptible && superseded(input, mut r) {
             return None
         }
-        let mut reopen = refresh != Overlay || !c.projects[i].opened
+        // An edit alone does not make a project fit the limit it was refused at.
+        let mut reopen = refresh != Overlay || !c.projects[i].opened && !c.projects[i].over_limit
         let mut edits: List[compiler.WorkspaceEdit] = []
-        if !reopen {
+        if !reopen && c.projects[i].opened {
             for doc in st.docs {
                 let Some(key) = map.get(changed, doc.path) else {
                     continue
@@ -410,18 +411,49 @@ fn check_projects(
             workspace.apply(mut c.projects[i].prov, edits)
         }
         if c.projects[i].opened && (reopen || !list.is_empty(edits)) {
-            if !check_candidate(
-                mut c.projects[i].prov,
-                mut r,
-                interruptible,
-                scoped fn(mut stream: protocol.StreamReader) waits {
-                    let _ = protocol.poll(input, mut stream)
-                },
-            ) {
-                return None
+            let mut last = false
+            loop {
+                match check_candidate(
+                    mut c.projects[i].prov,
+                    mut r,
+                    interruptible,
+                    scoped fn(mut stream: protocol.StreamReader) waits {
+                        let _ = protocol.poll(input, mut stream)
+                    },
+                ) {
+                    Interrupted => return None,
+                    Finished => {
+                        if cramped() {
+                            workspace.forget_work(mut c.projects[i].prov)
+                        }
+                        if !cramped() {
+                            break
+                        }
+                    },
+                    OutOfMemory => (),
+                }
+                // Everything a check can rebuild goes before the one retry.
+                c.back[i] = Opened
+                for j in 0u64 .. list.len(c.projects) {
+                    workspace.forget_work(mut c.projects[j].prov)
+                }
+                c.projects[i] = new_project(clone(c.projects[i].key), c.projects[i].detached)
+                if last {
+                    c.projects[i].over_limit = true
+                    c.projects[i]
+                        .problem = Some(
+                        "this project needs more than the language server's memory limit of \(runtime.root_limit() / 1048576) MiB, so it is not checked here. Other projects still are, and `hirsel check` has no such limit",
+                    )
+                    break
+                }
+                last = true
+                open_project(root, mut st, mut c.projects[i])
+                if !c.projects[i].opened {
+                    break
+                }
             }
         }
-        if c.projects[i].opened {
+        if c.projects[i].opened || c.projects[i].over_limit {
             c.back[i] = Checked
         }
         list.push(mut c.plans, list.len(c.projects[i].plans))
@@ -574,16 +606,72 @@ fn defer_publication(input: Stdin, mut r: protocol.StreamReader) -> bool waits {
     false
 }
 
+// Whether under an eighth of the memory limit is left, too little to answer requests from.
+fn cramped() -> bool {
+    let mut none: List[u8] = []
+    match list.try_reserve(mut none, 1 << 62) {
+        Error(c) => c.available < runtime.root_limit() / 8,
+        Ok(()) => false,
+    }
+}
+
+/// How a check ended: with results, stopped by a newer edit, or refused memory. A refused check
+/// leaves its candidate empty.
+pub type CheckEnd: key = Finished | Interrupted | OutOfMemory
+
+type Stage {
+    candidate: workspace.Provider,
+    job: workspace.Check,
+}
+
+// Runs one stage of a check. A stage that is refused memory gives everything the candidate and
+// the check held back; any other failure is the server's own.
+fn run_stage(mut candidate: workspace.Provider, mut job: workspace.Check) -> Option[bool] {
+    let held = cell
+        .new(Some(Stage(
+        candidate: replace(mut candidate, workspace.new()),
+        job: replace(mut job, workspace.idle()),
+    )))
+    let run = isolate(
+        fn() -> (Stage, bool) {
+            let Some(take stage) = cell.replace(held, None) else {
+                fail("missing check stage")
+            }
+            let mut active = take stage
+            let done = workspace.advance(mut active.candidate, mut active.job)
+            (take active, done)
+        },
+    )
+    match take run {
+        Ok(Ok((take stage, done))) => {
+            let Stage(candidate: take checked, job: take next) = take stage
+            candidate = take checked
+            job = take next
+            Some(done)
+        },
+        Ok(Error(take causes)) => {
+            for cause in causes {
+                if let Capacity(_) = cause.kind {
+                    return None
+                }
+                break
+            }
+            fail_causes(take causes)
+        },
+        Error(_) => None,
+    }
+}
+
 pub fn check_candidate(
     mut candidate: workspace.Provider,
     mut r: protocol.StreamReader,
     interruptible: bool,
     poll: scoped fn(mut protocol.StreamReader) waits,
-) -> bool waits {
+) -> CheckEnd waits {
     if interruptible {
         poll(mut r)
         if change_next(r) {
-            return false
+            return Interrupted
         }
     }
     let mut job = workspace.begin(mut candidate)
@@ -591,11 +679,13 @@ pub fn check_candidate(
         if interruptible {
             poll(mut r)
             if change_next(r) {
-                return false
+                return Interrupted
             }
         }
-        if workspace.advance(mut candidate, mut job) {
-            return true
+        match run_stage(mut candidate, mut job) {
+            Some(true) => return Finished,
+            Some(false) => (),
+            None => return OutOfMemory,
         }
     }
 }
