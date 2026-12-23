@@ -114,6 +114,7 @@ target/apfs-policy "$base"
 sign="$work/sign.hdata system"
 "$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_prepare "${flags[@]}" --dir "$work" --grant "Exec=$sign" --grant Tasks --grant Stderr -o target/apfs-prepare
 target/apfs-prepare "--hirsel-exec=$sign" "$base"
+chmod 500 "$work/fixture"
 grant="$work/apfs.hdata system,fixture"
 "$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_host "${flags[@]}" --dir "$work" --dir "$evidence" --grant Clock --grant "Exec=$grant" --grant Tasks --grant Random --grant Stdout --grant Stderr -o target/apfs-host
 target/apfs-host "--hirsel-exec=$grant" "$base" "$mode" "$shard"
