@@ -858,7 +858,8 @@ objects it lacks.
    against its listed length and the attempt's limits while its bytes stream in, partial frames
    included. An object the host did not ask for, or one already received, is
    `Unsolicited(h)` and is not kept. An object whose bytes do not hash to its listed hash is
-   `Hash(h)`.
+   `Hash(h)`. A closure bundle arrives whole and answers no request for single objects, so an
+   object in it that the recipe does not list is `Extra(h)`.
 5. Every group, body, annex and value of the closure decodes within the limits under PROG-10's
    encoding rules, each annex against its own body, before any of it is put into a map.
    A body in a different normal-form version is `Unsupported`. Republish from source.
@@ -878,7 +879,8 @@ objects it lacks.
    once. A pass may supply the verified per-export reachability and bindings for exactly
    its R. Each attempt still checks its grants, bindings to outside resources, approvals,
    quotas and backend support. Two exports with one name, an export whose member is in no
-   listed group, and a `Serve` export other than exactly one `main` are `Conflict(identity)`.
+   listed group, a `Serve` export not named `main` and a `main` that is not `Serve` are
+   `Conflict(identity)`. A recipe without a `main` has no identity to name and is `Binding`.
    An `External` address that is no listed group's member is resolved to a foreign function by recomputing FFI-9's
    address from each foreign leaf: its archive-set digest from the leaf's table, and each
    function's address from its identity, header text and C symbol, the leaf's prefix followed
@@ -912,7 +914,7 @@ objects it lacks.
 8. Every `Builtin(n)` and every engine-operation tag is one the recipe's backend implements at
    exactly that number (`Unsupported`).
 9. Every decoded CoreIR body passes the CoreIR verifier within the attempt's decode budget;
-   a failure is `Malformed`. In a body the verifier admits:
+   a failure is `InvalidCoreIr` with the verifier's reason. In a body the verifier admits:
 
    - every pointer states what it points at and who owns it;
    - a place is used only at the type its row gives it;
