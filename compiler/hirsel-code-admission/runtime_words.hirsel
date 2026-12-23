@@ -1,9 +1,9 @@
-type RuntimeWord: key = RtScalar(u8) | ReadBytes | WritePlain(u64) | DigestView
-    | StaticInput | ByteStorage | ReadCarrier | WriteCarrier | PackWord(u8) | PackOutput
-    | PlaceOutput(u8) | TokenView | HandleWord(u8) | RowPlace(u32) | CausePlace
-    | SpawnCallback(u32, u32, bool) | FlowRecord(bool)
-    | PlainList | ByteList | SecretList | SocketList | RuleArgument | ConnWord
-    | RowAddress(u32, u8) | NodeWord(u8, u32, bool)
+type RuntimeWord: key = RtScalar(u8) | ReadBytes | WritePlain(u64)
+    | StaticInput | ByteStorage | ReadCarrier | PlaceOutput(u8) | HandleWord(u8)
+    // A token and the row of what it carries.
+    | TokenWord(u8, u32) | ConnWord(u32) | CausePlace
+    | SpawnCallback(u32, u32) | PlainList | ByteList | SecretList
+    | RowAddress(u32, u8) | NodeWord(u8, u32, bool) | BindDescriptor(u32)
 
 fn runtime_byte_row(raw: Bytes, m: Module, root: u32) -> Result[bool, AdmissionError] {
     let mut id = root
@@ -22,34 +22,29 @@ fn runtime_byte_row(raw: Bytes, m: Module, root: u32) -> Result[bool, AdmissionE
 }
 
 fn runtime_plain(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], ty: CoreType, size: u64, mut d: Debit) -> Result[bool, AdmissionError] {
-    if let Word(w) = ty { return Ok(word_bytes(w) >= size) }
+    if let Word(w) = ty { return Ok(byte_lane(w) && word_bytes(w) >= size) }
     let Declared(id) = ty else { return Ok(false) }
     let held = d.decoded
-    let plain = plain_storage_row(raw, m, id, 0, mut d)?
+    let plain = plain_storage(raw, m, id, 0, BytePlain, mut d)?
     d.decoded = held
     if !plain { return Ok(false) }
     let Some(layout) = layouts[int.widen(id)] else { return Ok(false) }
     Ok(layout.size >= size)
 }
 
-fn pack_word(raw: Bytes, pt: TableRow, tag: u8, mut shared: Option[u32]) -> bool {
-    if raw[pt.start] != tag { return false }
-    let g = pt.refs[0].id
-    if let Some(first) = shared { return first == g }
-    shared = Some(g)
-    true
-}
-
 fn runtime_word(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], p: Formal, result: bool,
-                want: RuntimeWord, mut shared: Option[u32], mut d: Debit) -> Result[bool, AdmissionError] {
+                want: RuntimeWord, mut d: Debit) -> Result[bool, AdmissionError] {
     if let RtScalar(tag) = want { return Ok(scalar_formal(raw, p, tag)) }
     if let RowAddress(id, loan) = want {
         return Ok(!result && p.mode == 1 && p.loan == loan && storage_type(raw, p.at)? == Declared(id))
     }
-    if want == ConnWord {
-        return Ok(token_argument(raw, m, p, 10, 3)? || token_argument(raw, m, p, 11, 3)?)
+    let held_mode = if result { 1u8 } else { 3u8 }
+    if let ConnWord(item) = want {
+        return Ok(token_argument(raw, m, p, 10, Some(item), held_mode)?
+            || token_argument(raw, m, p, 11, Some(item), held_mode)?)
     }
-    if let HandleWord(kind) = want { return token_argument(raw, m, p, kind, if result { 1u8 } else { 3u8 }) }
+    if let TokenWord(kind, item) = want { return token_argument(raw, m, p, kind, Some(item), held_mode) }
+    if let HandleWord(kind) = want { return token_argument(raw, m, p, kind, None, held_mode) }
     if let NodeWord(tag, row, own) = want {
         let mode = if result { 1u8 } else if own { 2u8 } else { 3u8 }
         if p.mode != mode || (mode == 3 && p.loan != 1) { return Ok(false) }
@@ -60,7 +55,7 @@ fn runtime_word(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], p: Form
         if p.mode != 1 { return Ok(false) }
     } else {
         let loan = match want {
-            FlowRecord(true) | WritePlain(_) | WriteCarrier | PackOutput | PlaceOutput(_) => 0u8,
+            WritePlain(_) | PlaceOutput(_) => 0u8,
             _ => 1u8,
         }
         if p.mode != 3 || p.loan != loan { return Ok(false) }
@@ -68,44 +63,33 @@ fn runtime_word(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], p: Form
     let Pointer(id) = formal_word(raw, p)? else { return Ok(false) }
     let pt = view m.tables.pointees[int.widen(id)]
     let t = raw[pt.start]
-    if let SpawnCallback(x, r, env) = want { return spawn_callback(raw, m, pt, x, r, env, mut d) }
-    if let PackWord(tag) = want { return Ok(pack_word(raw, pt, tag, mut shared)) }
+    if let SpawnCallback(x, r) = want { return spawn_callback(raw, m, pt, x, r, mut d) }
+    if let BindDescriptor(output) = want { return bind_descriptor(raw, m, pt, output) }
     if want == StaticInput || (want == ReadBytes && t == 4) { return Ok(t == 4) }
     if want == ByteStorage || (want == ReadBytes && t == 3) {
         return Ok(list.slice(raw, pt.start, pt.end) == b"\x03\x03\x00\x06")
     }
     if t != 0 { return Ok(false) }
     let ty = storage_type(raw, pt.place_at)?
-    if let FlowRecord(_) = want {
-        let Declared(row) = ty else { return Ok(false) }
-        return flow_record(raw, m.tables.shapes[int.widen(row)])
-    }
-    if let RowPlace(row) = want { return Ok(ty == Declared(row)) }
     if want == CausePlace {
         let Declared(row) = ty else { return Ok(false) }
         let repr = row_repr(raw, m.tables.shapes[int.widen(row)])?
         return Ok(repr == 0 || repr == 4)
     }
     if let PlaceOutput(w) = want { return Ok(ty == Word(w)) }
-    if want == TokenView { return Ok(ty == Word(9)) }
-    if want == PackOutput {
-        let Pointer(inner) = ty else { return Ok(false) }
-        return Ok(pack_word(raw, m.tables.pointees[int.widen(inner)], 7, mut shared))
-    }
-    if want == PlainList || want == ByteList || want == SecretList || want == SocketList || want == RuleArgument {
+    if want == PlainList || want == ByteList || want == SecretList {
         let Declared(row) = ty else { return Ok(false) }
         let held = d.decoded
         let valid = host_list(raw, m, row, want, mut d)
         d.decoded = held
         return take valid
     }
-    if want == ReadCarrier || want == WriteCarrier {
+    if want == ReadCarrier {
         let Declared(row) = ty else { return Ok(false) }
         return runtime_byte_row(raw, m, row)
     }
     let size = match want {
         ReadBytes => 0u64,
-        DigestView => 32u64,
         WritePlain(n) => n,
         _ => return Ok(false),
     }
@@ -122,99 +106,42 @@ fn rt_words(take name: String, take params: List[RuntimeWord], take results: Lis
     RuntimeWords(name: take name, params: take params, results: take results)
 }
 
-fn guest_words(op: u8) -> RuntimeWords {
-    let address = RtScalar(8)
-    let slot = PlaceOutput(9)
-    match op {
-        0 => rt_words("GuestMemory(Size)", [TokenView, slot], []),
-        1 => rt_words("GuestMemory(Read)", [TokenView, address, address, WriteCarrier], []),
-        2 => rt_words("GuestMemory(ReadInto)", [TokenView, address, WriteCarrier], []),
-        3 => rt_words("GuestMemory(Write)", [slot, address, ReadCarrier], []),
-        4 => rt_words("GuestMemory(LoadU32)", [TokenView, address, PlaceOutput(8)], []),
-        5 => rt_words("GuestMemory(LoadU64)", [TokenView, address, slot], []),
-        6 => rt_words("GuestMemory(StoreU32)", [slot, address, RtScalar(8)], []),
-        _ => rt_words("GuestMemory(StoreU64)", [slot, address, RtScalar(9)], []),
-    }
-}
-
 fn match_runtime(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], sig: TableRow, spec: RuntimeWords, mut d: Debit) -> Result[bool, AdmissionError] {
     if sig.never || option.is_some(sig.dest) || !list.is_empty(sig.anchors) ||
         list.len(sig.params) != list.len(spec.params) || list.len(sig.returns) != list.len(spec.results) { return Ok(false) }
-    // A pack slot, descriptor, handle and entry in one call must all
-    // name the same callable signature, including an output indirection.
-    let mut shared: Option[u32] = None
     for i in 0u64 .. list.len(spec.params) {
-        if !runtime_word(raw, m, layouts, sig.params[i], false, spec.params[i], mut shared, mut d)? { return Ok(false) }
+        if !runtime_word(raw, m, layouts, sig.params[i], false, spec.params[i], mut d)? { return Ok(false) }
     }
     for i in 0u64 .. list.len(spec.results) {
-        if !runtime_word(raw, m, layouts, sig.returns[i], true, spec.results[i], mut shared, mut d)? { return Ok(false) }
+        if !runtime_word(raw, m, layouts, sig.returns[i], true, spec.results[i], mut d)? { return Ok(false) }
     }
     Ok(true)
 }
 
 fn pointer_descriptor(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], sig: TableRow, call: Call, f: u64, bi: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let t = runtime_tag(raw, call)
-    if (t >= 156 && t <= 160) || t == 162 || t == 166 {
-        if writer_operands(raw, m, layouts, sig, call, t)? { return Ok(()) }
-        return Error(invalid_block(f, bi, "\(writer_failure(raw, call, t)) through another signature"))
-    }
     let w = RtScalar(9)
     let small = RtScalar(8)
-    let flag = RtScalar(0)
-    let octet = RtScalar(6)
-    let state = WritePlain(32)
-    let result = PlaceOutput(9)
+    let args = RtScalar(source.recipe_operations.ARGS)
     let spec = match t {
-        0 | 56 | 71 | 188 => spawn_words(call, t),
-        36 => flow_words(raw[call.row.start+2]),
-        15 => rt_words("CompareBytes", [ReadBytes, w, ReadBytes, w], [RtScalar(2)]),
-        17 => rt_words("Sha256Blocks", [state, ReadBytes, w], []),
+        0 | 56 | 188 => spawn_words(call, t),
+        17 => rt_words("Sha256Blocks", [WritePlain(32), ReadBytes, w], []),
         19 => rt_words("CauseValue", [HandleWord(5)], [CausePlace]),
-        21 => rt_words("ArgsGet", [w, w], [ReadCarrier]),
-        22 => host_words(raw, call, false)?,
-        58 if raw[call.row.start+2] == 0 => host_words(raw, call, true)?,
-        27 => rt_words("IsolateEnter", [], [flag, w]),
-        28 => rt_words("IsolateLeave", [], []),
+        21 => rt_words("ArgsGet", [args, w], [ReadCarrier]),
+        22 => host_words(raw, call)?,
         29 => rt_words("IsolateCatch", [], [HandleWord(5)]),
-        35 => rt_words("DescribeEmit", [ReadCarrier], [flag]),
-        37 => rt_words("Sha1Blocks", [WritePlain(20), ReadBytes, w], []),
         38 => rt_words("Xxh3Short", [ReadBytes, w], [w]),
         39 => rt_words("Xxh3Stripes", [WritePlain(64), ReadBytes, ReadBytes, w], []),
-        41 => rt_words("MapHashBytes", [ReadBytes, w], [w]),
-        43 => rt_words("MapHashStart", [state], []),
-        44 => rt_words("MapHashAddWord", [state, w], []),
-        45 => rt_words("MapHashAddBytes", [state, ReadBytes, w], []),
-        46 => rt_words("MapHashFinish", [state], [w]),
-        61 => rt_words("MapPlaceBytes", [ReadBytes, w], [w]),
-        63 => rt_words("MapStrongBytes", [ReadBytes, w], [w]),
-        64 => rt_words("MapStrongStart", [state], []),
         67 => rt_words("Crc32c", [small, ReadBytes, w], [small]),
-        68 => rt_words("Crc64Nvme", [w, ReadBytes, w], [w]),
         76 => rt_words("Sha512Blocks", [WritePlain(64), ReadBytes, w], []),
-        81 => rt_words("Argon2id", [ReadBytes, w, ReadBytes, w, ReadBytes, w, ReadBytes, w, small, small, small, w, WriteCarrier], [w, w, octet]),
         82 => rt_words("Sha1Compress", [WritePlain(20), ReadBytes, w], []),
-        90 => rt_words("CodeBind", [PackWord(6)], [PackWord(7)]),
-        91 => rt_words("CodeLoad", [w, DigestView, DigestView, StaticInput, octet, PackOutput, result, ReadCarrier], [octet]),
-        92 => rt_words("CodeShare", [PackWord(7)], [PackWord(7)]),
-        93 => rt_words("CodeSlotNew", [w], [PackWord(8)]),
-        94 => rt_words("CodeActivate", [PackWord(8), w, PackWord(7), result], [octet]),
-        95 => rt_words("CodeDispatchBegin", [PackWord(8), result], [PackWord(9)]),
-        97 => rt_words("CodeIdentity", [PackWord(7), WriteCarrier], []),
-        98 => rt_words("CodeRevision", [PackWord(7), WriteCarrier], [octet]),
         102 => rt_words("StaticString", [StaticInput, w], [ByteStorage, w]),
-        103 => rt_words("StaticFrozen", [ByteStorage, w], [ByteStorage, w]),
         131 => rt_words("TelemetryEmit", [small, ReadBytes, w], []),
         133 => rt_words("TelemetryClose", [w, small, ReadBytes, w], []),
-        136 => rt_words("TelemetryDrain", [w, w, WritePlain(0), w], [w]),
-        138 => rt_words("Mldsa65Verify", [ReadBytes, w, ReadBytes, w, ReadBytes, w], [w]),
-        141 => rt_words("ClassInstallReply", [ReadCarrier], [flag]),
-        149 => rt_words("TryAesRound", [WritePlain(16), WritePlain(16), flag], [flag]),
-        150 => rt_words("TryClmul", [WritePlain(16), w, w], [flag]),
         151 => rt_words("Crc32", [small, ReadBytes, w], [small]),
         152 => rt_words("Xxh3Blocks", [WritePlain(64), ReadBytes, ReadBytes, w], []),
-        201 => guest_words(raw[call.row.start+2]),
         _ => {
-            let Some(take shape) = runtime_rows(raw, call, t) else {
+            let Some(take shape) = runtime_rows(raw, m, call, t)? else {
                 return token_descriptor(raw, m, sig, t, f, bi)
             }
             take shape
@@ -222,6 +149,16 @@ fn pointer_descriptor(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], s
     }
     if !match_runtime(raw, m, layouts, sig, spec, mut d)? {
         return Error(invalid_block(f, bi, "\(spec.name) through another signature"))
+    }
+    // The host fills these outputs without a grant or a handle to give.
+    if t == 114 || t == 115 {
+        let held = d.decoded
+        let mut seen: Bytes = list.new()
+        let grants = row_grants(raw, m, call.row.refs[0].id, mut seen, mut d)?
+        d.decoded = held
+        if grants {
+            return Error(invalid_block(f, bi, "\(spec.name) writes a grant or a handle"))
+        }
     }
     Ok(())
 }

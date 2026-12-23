@@ -149,9 +149,18 @@ fn table_text(raw: Bytes, mut at: u64, mut d: Debit, mut r: RowRead) -> Result[V
     Ok(s)
 }
 
-fn lane_type(raw: Bytes, mut at: u64, mut r: RowRead) -> Result[u8, AdmissionError] {
+// A scalar or a grant. A `wide` position may also hold the clock of a wait
+// or an owned handle, which only a value, a call and an address name.
+fn word_tag(raw: Bytes, mut at: u64, mut r: RowRead, wide: bool) -> Result[u8, AdmissionError] {
+    let t = variant(raw, mut at, mut r, 255, "")?
+    if t <= 11 || source.recipe_operations.grant_lane(t) ||
+        wide && (t == source.recipe_operations.LIMIT || source.recipe_operations.owned_lane(t)) { return Ok(t) }
+    Error(Malformed("unknown Scalar tag"))
+}
+
+fn lane_type(raw: Bytes, mut at: u64, mut r: RowRead, wide: bool) -> Result[u8, AdmissionError] {
     match variant(raw, mut at, mut r, 255, "")? {
-        0 => variant(raw, mut at, mut r, 11, "unknown Scalar tag"),
+        0 => word_tag(raw, mut at, mut r, wide),
         1 => {
             reference(raw, mut at, mut r, PointeeRef)?
             Ok(12)
@@ -161,10 +170,10 @@ fn lane_type(raw: Bytes, mut at: u64, mut r: RowRead) -> Result[u8, AdmissionErr
     }
 }
 
-fn place_type(raw: Bytes, mut at: u64, mut r: RowRead) -> Result[(), AdmissionError] {
+fn place_type(raw: Bytes, mut at: u64, mut r: RowRead, wide: bool) -> Result[(), AdmissionError] {
     r.place_at = at
     match variant(raw, mut at, mut r, 255, "")? {
-        0 => { let _ = lane_type(raw, mut at, mut r)? },
+        0 => { let _ = lane_type(raw, mut at, mut r, wide)? },
         1 => reference(raw, mut at, mut r, LayoutRef)?,
         _ => return Error(Malformed("unknown PlaceTy tag")),
     }
@@ -173,9 +182,11 @@ fn place_type(raw: Bytes, mut at: u64, mut r: RowRead) -> Result[(), AdmissionEr
 
 fn handle_tag(raw: Bytes, mut at: u64, mut r: RowRead) -> Result[(), AdmissionError] {
     let h = variant(raw, mut at, mut r, 255, "")?
-    if h == 7 || h == 14 || h == 15 || h > 22 {
+    if h == 7 || h == 14 || h == 15 || h > source.recipe_operations.LAST_HANDLE {
         return Error(Malformed("unknown Handle tag"))
     }
+    // The row of what the token carries follows its kind.
+    if source.recipe_operations.names_item(h) { return reference(raw, mut at, mut r, LayoutRef) }
     Ok(())
 }
 
@@ -192,7 +203,7 @@ fn field_type(raw: Bytes, mut at: u64, mut d: Debit, level: u64, mut r: RowRead)
             continue
         }
         if t == 0 {
-            let _ = variant(raw, mut at, mut r, 11, "unknown Scalar tag")?
+            let _ = word_tag(raw, mut at, mut r, false)?
         } else if t == 1 || t == 2 || t == 4 || t == 5 || t == 6 || t == 18 || t == 21 {
             reference(raw, mut at, mut r, LayoutRef)?
         } else if t == 8 || t == 9 || t == 10 || t == 26 || t == 28 || t == 29 {
@@ -264,7 +275,7 @@ fn shape(raw: Bytes, mut at: u64, mut d: Debit, mut r: RowRead, mut into: TableR
         let _ = variant(raw, mut at, mut r, 2, "unknown Width tag")?
     }
     if variant(raw, mut at, mut r, 2, "unknown Carried tag")? == 1 {
-        let _ = lane_type(raw, mut at, mut r)?
+        let _ = lane_type(raw, mut at, mut r, false)?
     }
     match variant(raw, mut at, mut r, 255, "")? {
         0 => fields(raw, mut at, mut d, 3, mut r, mut into)?,
@@ -322,9 +333,9 @@ fn signature_row(raw: Bytes, mut at: u64, mut d: Debit, mut r: RowRead, mut into
         let t = variant(raw, mut at, mut r, 3, "unknown Param tag")?
         let start = at
         if t == 0 {
-            let _ = lane_type(raw, mut at, mut r)?
+            let _ = lane_type(raw, mut at, mut r, true)?
         } else if t == 1 {
-            place_type(raw, mut at, mut r)?
+            place_type(raw, mut at, mut r, false)?
         } else {
             reference(raw, mut at, mut r, PointeeRef)?
         }
@@ -342,7 +353,7 @@ fn signature_row(raw: Bytes, mut at: u64, mut d: Debit, mut r: RowRead, mut into
             // A Value(Ptr) still has a global index on the body wire.
             // Only Own and Borrow participate in result pool remapping
             // and layout or closure reachability (Result_::pt).
-            if lane_type(raw, mut at, mut r)? == 12 {
+            if lane_type(raw, mut at, mut r, true)? == 12 {
                 let last = list.len(r.refs) - 1
                 r.refs[last].kind = ResultPtrRef
             }
@@ -377,9 +388,10 @@ fn signature_row(raw: Bytes, mut at: u64, mut d: Debit, mut r: RowRead, mut into
 
 fn pointee_row(raw: Bytes, mut at: u64, mut d: Debit, mut r: RowRead) -> Result[(), AdmissionError] {
     let t = variant(raw, mut at, mut r, 11, "unknown Pointee tag")?
+    if t >= 7 && t != 10 { return Error(Unsupported("pointee kind \(t)")) }
     if t == 0 {
-        place_type(raw, mut at, mut r)?
-    } else if t == 1 || t == 3 || t == 11 {
+        place_type(raw, mut at, mut r, false)?
+    } else if t == 1 || t == 3 {
         field_type(raw, mut at, mut d, 2, mut r)?
     } else if t == 2 {
         reference(raw, mut at, mut r, LayoutRef)?
@@ -444,6 +456,19 @@ fn table_rows(raw: Bytes, mut at: u64, mut d: Debit, kind: RefKind, packed: bool
         list.push(mut out, take into)
     }
     Ok(take out)
+}
+
+// Step `at` past what follows the tag `t` of a field type that holds no
+// other field type.
+fn leaf_end(raw: Bytes, t: u8, mut at: u64) -> Result[(), AdmissionError] {
+    if t == 14 || t == 20 || t == 24 || t == 25 { return Ok(()) }
+    if t == 0 || t == 12 || t == 23 {
+        let named = t == 12 && source.recipe_operations.names_item(raw[at])
+        at += 1
+        if !named { return Ok(()) }
+    }
+    let _ = index(raw, mut at)?
+    Ok(())
 }
 
 fn carried_at(raw: Bytes, row: TableRow) -> Result[u64, AdmissionError] {

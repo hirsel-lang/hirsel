@@ -156,16 +156,118 @@ fn pointee_form(raw: Bytes, m: Module, i: u64) -> Result[(), AdmissionError] {
     Ok(())
 }
 
+// A row carried as one word is a scalar or grant alone in its row, or a
+// variant without fields, whose word is its tag. The word is that field or
+// tag, never another type of the same width.
+fn carried_form(raw: Bytes, m: Module, i: u64) -> Result[(), AdmissionError] {
+    let row = view m.tables.shapes[i]
+    let c = carried_at(raw, row)?
+    if raw[c] != 1 {
+        return Ok(())
+    }
+    let mut same = false
+    if let Word(w) = word_type(raw, c + 1)? {
+        if row.is_variant {
+            let n = list.len(row.cases)
+            let tag = if n <= 256 {
+                6u8
+            } else if n <= 65536 {
+                7u8
+            } else {
+                8u8
+            }
+            same = list.is_empty(row.field_ranges) && w == tag
+        } else if list.len(row.field_ranges) == 1 {
+            let at = row.field_ranges[0].start
+            same = raw[at] == 0 && raw[at + 1] == w
+        }
+    }
+    if !same {
+        return Error(InvalidCoreIr("t\(i): is carried as a word of another type"))
+    }
+    Ok(())
+}
+
+// Whether a grant or an owned handle is part of the field at `at`.
+fn field_grants(raw: Bytes, mut at: u64) -> Result[bool, AdmissionError] {
+    let end = field_end(raw, at)?
+    let mut found = false
+    while at < end {
+        let kind = raw[at]
+        at += 1
+        match kind {
+            3 | 7 | 11 | 13 | 15 | 16 | 17 | 19 | 22 | 30 | 32 => {
+                let mut inner = at
+                found = field_grants(raw, mut inner)? || found
+                if kind == 13 {
+                    found = field_grants(raw, mut inner)? || found
+                }
+                at = end
+            },
+            _ => {
+                found = kind == 12 || kind == 0 && raw[at] >= source.recipe_operations.GRANT
+                at = end
+            },
+        }
+    }
+    at = end
+    Ok(found)
+}
+
+// Whether a value of row `root` can hold a grant or an owned handle, at any
+// depth. `seen` keeps the rows found to hold none.
+fn row_grants(
+    raw: Bytes,
+    m: Module,
+    root: u32,
+    mut seen: Bytes,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    if list.is_empty(seen) {
+        charge(mut d, list.len(m.tables.shapes) * 5)?
+        seen = filled(list.len(m.tables.shapes), 0)
+    }
+    let mut pending: List[u32] = [root]
+    while let Some(id) = list.pop(mut pending) {
+        if seen[int.widen(id)] != 0 {
+            continue
+        }
+        seen[int.widen(id)] = 1
+        let row = view m.tables.shapes[int.widen(id)]
+        for field in row.field_ranges {
+            let mut at = field.start
+            if field_grants(raw, mut at)? {
+                return Ok(true)
+            }
+        }
+        for r in row.refs {
+            if r.kind == LayoutRef && seen[int.widen(r.id)] == 0 {
+                list.push(mut pending, r.id)
+            }
+        }
+    }
+    Ok(false)
+}
+
+// A static value is written before the program is given anything, so its row
+// has no place for a grant or a handle.
+fn static_rows_plain(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut seen: Bytes = list.new()
+    for i in 0u64 .. list.len(m.statics) {
+        let data = view m.statics[i].row
+        if raw[data.start] == 1 && row_grants(raw, m, data.refs[0].id, mut seen, mut d)? {
+            return Error(InvalidCoreIr("d\(i): a static value holds a grant or a handle"))
+        }
+    }
+    Ok(())
+}
+
 // Where the element of each columnar list in a field starts. The decoder
 // bounds how deep a field nests.
 fn column_elements(raw: Bytes, mut at: u64, mut out: List[u64]) -> Result[(), AdmissionError] {
     let kind = raw[at]
     at += 1
     match kind {
-        14 | 20 | 24 | 25 => (),
-        0 | 12 | 23 => {
-            at += 1
-        },
         13 => {
             column_elements(raw, mut at, mut out)?
             column_elements(raw, mut at, mut out)?
@@ -179,9 +281,7 @@ fn column_elements(raw: Bytes, mut at: u64, mut out: List[u64]) -> Result[(), Ad
                 at += 8
             }
         },
-        _ => {
-            let _ = index(raw, mut at)?
-        },
+        _ => leaf_end(raw, kind, mut at)?,
     }
     Ok(())
 }
@@ -235,6 +335,7 @@ fn plain_columns(raw: Bytes, m: Module, start: u64, mut d: Debit) -> Result[(), 
 fn row_rules(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
     let mut finalized = false
     for i in 0u64 .. list.len(m.tables.shapes) {
+        carried_form(raw, m, i)?
         row_hooks(raw, m, i, mut d)?
         if option.is_some(m.tables.shapes[i].hooks[0]) {
             finalized = true
@@ -243,6 +344,7 @@ fn row_rules(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] 
     for i in 0u64 .. list.len(m.tables.pointees) {
         pointee_form(raw, m, i)?
     }
+    static_rows_plain(raw, m, mut d)?
     if !finalized {
         return Ok(())
     }
@@ -255,7 +357,7 @@ fn row_rules(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] 
         }
     }
     for pt in m.tables.pointees {
-        if raw[pt.start] == 3 || raw[pt.start] == 11 {
+        if raw[pt.start] == 3 {
             plain_columns(raw, m, pt.start + 1, mut d)?
         }
     }

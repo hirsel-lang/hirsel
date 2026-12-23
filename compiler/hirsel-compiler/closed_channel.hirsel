@@ -1,9 +1,5 @@
 // Channel and connection ends. Every end is one runtime token, and an item
 // crosses through a declared buffer of its own row.
-const CLIENT_TOKEN: u32 = 0xfffffff3
-
-const INBOX_TOKEN: u32 = 0xfffffff2
-
 const CHANNEL_SENDER: u8 = 5
 
 const CHANNEL_DEPTH: u8 = 146
@@ -59,17 +55,17 @@ fn queue_item_op(op: u8) -> bool {
         || (op >= CONN_SEND && op <= CONN_POLL)
 }
 
-fn queue_token(op: u8) -> u32 {
+fn queue_kind(op: u8) -> u8 {
     if op == CHANNEL_SENDER {
-        return SENDER_TOKEN
+        return SENDER
     }
     if op == CONN_CLIENT || op == CONN_SEND || op == CONN_TRY_SEND {
-        return CLIENT_TOKEN
+        return CLIENT
     }
     if op == CONN_RECEIVE || op == CONN_POLL || op == CONN_UNTIL {
-        return INBOX_TOKEN
+        return INBOX
     }
-    RECEIVER_TOKEN
+    RECEIVER
 }
 
 fn queue_signature(
@@ -79,12 +75,13 @@ fn queue_signature(
     mut p: Plan,
     op: u8,
     item: u32,
+    token: u32,
 ) -> Result[bool, String] {
     if op == CONN_NEW {
         ir.put_bytes(mut row, b"\x02\x00\x00\x09\x00\x00\x09\x03\x01")
-        index_v14(mut row, number_row(mut p.pointees, CLIENT_TOKEN))
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(CLIENT, item))?)
         ir.put_byte(mut row, 1u8)
-        index_v14(mut row, number_row(mut p.pointees, INBOX_TOKEN))
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(INBOX, item))?)
         ir.put_bytes3(mut row, 0u8, 0, 9)
         return Ok(true)
     }
@@ -94,14 +91,19 @@ fn queue_signature(
     }
     let timed = op == CHANNEL_UNTIL || op == CONN_UNTIL
     let count = if timed {
-        5u8
+        4u8
     } else if shaped {
         2u8
     } else {
         1u8
     }
     ir.put_bytes2(mut row, count, 3)
-    let end = number_row(mut p.pointees, queue_token(op))
+    let named = if shaped {
+        token_row(queue_kind(op), item)
+    } else {
+        token
+    }
+    let end = pointee_ref(c, ids, mut p, named)?
     index_v14(mut row, end)
     ir.put_byte(mut row, 1u8)
     if !shaped {
@@ -125,9 +127,9 @@ fn queue_signature(
         },
     )
     if timed {
-        ir.put_bytes(mut row, b"\x00\x00\x06\x00\x00\x09\x00\x00\x09")
+        ir.put_bytes(mut row, b"\x00\x00\x59\x00\x00\x09")
     }
-    if queue_token(op) == INBOX_TOKEN {
+    if queue_kind(op) == INBOX {
         ir.put_bytes(mut row, b"\x03\x00\x00\x06\x00\x00\x09\x00\x00\x09")
     } else {
         ir.put_bytes(mut row, b"\x01\x00\x00\x06")
@@ -171,8 +173,9 @@ fn channel_call(
         let (total, carry) = arithmetic(mut w, 0, extent, header, true)?
         let overflow = combine(mut w, 8, types.BOOL, large, carry)?
         let requested = saturated_price(mut w, total, overflow)?
-        let sender = pointer(mut w, SENDER_TOKEN)
-        let receiver = pointer(mut w, RECEIVER_TOKEN)
+        let (sends, receives) = (token_row(SENDER, row), token_row(RECEIVER, row))
+        let sender = pointer(mut w, sends)
+        let receiver = pointer(mut w, receives)
         let available = register(mut w, types.U64)?
         task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, count)])
         id(mut w, 3)
@@ -180,10 +183,10 @@ fn channel_call(
         id(mut w, receiver)
         id(mut w, available)
         failure_edge(mut w)
-        require_node(mut w, SENDER_TOKEN, sender, requested, available)?
-        let tx = pointer_field(mut w, 2, dst, 0, SENDER_TOKEN)
+        require_node(mut w, sends, sender, requested, available)?
+        let tx = pointer_field(mut w, 2, dst, 0, sends)
         write(mut w, tx, sender)
-        let rx = pointer_field(mut w, 2, dst, 1, RECEIVER_TOKEN)
+        let rx = pointer_field(mut w, 2, dst, 1, receives)
         write(mut w, rx, receiver)
         return Ok(address_of(mut w, dst, layout.row))
     }
@@ -191,14 +194,14 @@ fn channel_call(
         return Error(Layout(ty))
     }
     let h = c.types[int.widen(first.index)]
-    let (item, token) = match c.tys[int.widen(h)] {
-        types.SenderOf(item) if code == 6 || code == 7 => (item, SENDER_TOKEN),
-        types.ReceiverOf(item) if code == 8 => (item, RECEIVER_TOKEN),
+    let (item, side) = match c.tys[int.widen(h)] {
+        types.SenderOf(item) if code == 6 || code == 7 => (item, SENDER),
+        types.ReceiverOf(item) if code == 8 => (item, RECEIVER),
         _ => return Error(Layout(h)),
     }
     let row = task_argument(m, c, ids, item)?
     let base = operand(m, c, ids, mut w, first)?
-    let handle = holder_word(mut w, base, token, false)
+    let handle = holder_word(mut w, base, token_row(side, row), false)
     let size = if let Some(inner) = declared(c, ids, item) {
         inner.size
     } else {
@@ -320,8 +323,8 @@ fn channel_item(
     Ok(())
 }
 
-// A deadline becomes a flag, its clock and its instant. Never passes no
-// clock at all.
+// A deadline becomes the clock that limits it and its instant. Never passes
+// a limit of zero, which no clock is.
 fn until_words(
     c: check.Checked,
     ids: Indices,
@@ -329,32 +332,40 @@ fn until_words(
     when: u32,
     row: u32,
 ) -> Result[List[u32], Issue] {
-    let mut words: List[u32] = ir.empty_list()
-    for word in [types.U8, types.U64, types.U64] {
-        let at = slot(mut w, word)?
-        let zero = literal(mut w, word, 0)?
-        write(mut w, at, zero)
-        ir.push(mut words, at)
-    }
+    let limit = lane(source.recipe_operations.LIMIT)
+    let instant = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, instant, zero)
+    let mut j = Join(
+        block: block(mut w),
+        result: register(mut w, limit)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
     let timed = block(mut w)
-    let ready = block(mut w)
-    tag_test(mut w, when, row, 1, timed, ready)?
+    let never = block(mut w)
+    tag_test(mut w, when, row, 1, timed, never)?
+    start(mut w, never, 0)
+    let none = literal(mut w, limit, 0)?
+    leg(mut w, mut j, none)?
     start(mut w, timed, 0)
     let from = declared_place(mut w, 1, when, row)
-    let one = literal(mut w, types.U8, 1)?
-    write(mut w, words[0], one)
-    for (i, part) in [(0u32, types.CLOCK), (1u32, types.U64)] {
-        let at = field_place(c, ids, mut w, from, 1, i, part)?
-        let v = read(mut w, at, part)?
-        write(mut w, words[int.widen(i) + 1], v)
-    }
-    end(mut w, 64)
-    edge(mut w, ready)
-    start(mut w, ready, 0)
-    let clocked = read(mut w, words[0], types.U8)?
-    let clock = read(mut w, words[1], types.U64)?
-    let limit = read(mut w, words[2], types.U64)?
-    Ok([clocked, clock, limit])
+    let clock_at = field_place(c, ids, mut w, from, 1, 0, types.CLOCK)?
+    let clock = read(mut w, clock_at, types.CLOCK)?
+    let limited = register(mut w, limit)?
+    op(mut w, 7)
+    id(mut w, limited)
+    byte(mut w, 0)
+    id(mut w, clock)
+    byte(mut w, 5)
+    let instant_at = field_place(c, ids, mut w, from, 1, 1, types.U64)?
+    let ends = read(mut w, instant_at, types.U64)?
+    write(mut w, instant, ends)
+    leg(mut w, mut j, limited)?
+    let clocked = resume(mut w, j)
+    Ok([clocked, read(mut w, instant, types.U64)?])
 }
 
 // Lend an end for one call. A temporary end is released after it.
@@ -400,7 +411,7 @@ fn queue_call(
         types.SenderOf(t) | types.ReceiverOf(t) | types.ClientOf(t) | types.InboxOf(t) => t,
         _ => return Error(Layout(end_ty)),
     }
-    let token = queue_token(op)
+    let token = handle_token(c, ids, end_ty)?
     let mark = list.len(w.owned_text)
     let handle = lent_end(m, c, ids, mut w, first, token)?
     if !queue_item_op(op) {
@@ -410,7 +421,7 @@ fn queue_call(
         } else {
             pointer(mut w, token)
         }
-        task_header(mut w, op, check.NONE, check.NONE, check.NONE, [(0u8, handle)])
+        task_header(mut w, op, check.NONE, check.NONE, token, [(0u8, handle)])
         id(mut w, 1)
         id(mut w, result)
         byte(mut w, 0)
@@ -469,7 +480,7 @@ fn queue_call(
         step(mut w)
     }
     let status = register(mut w, types.U8)?
-    let reports = token == INBOX_TOKEN
+    let reports = queue_kind(op) == INBOX
     if reports {
         let _ = register(mut w, types.U64)?
         let _ = register(mut w, types.U64)?
@@ -570,8 +581,9 @@ fn connection_new(
     let count = expression(m, c, ids, mut w, m.args[check.low(args)].value)?
     let room = expression(m, c, ids, mut w, m.args[check.low(args) + 1].value)?
     step(mut w)
-    let client = pointer(mut w, CLIENT_TOKEN)
-    let inbox = pointer(mut w, INBOX_TOKEN)
+    let (sends, receives) = (token_row(CLIENT, row), token_row(INBOX, row))
+    let client = pointer(mut w, sends)
+    let inbox = pointer(mut w, receives)
     let available = register(mut w, types.U64)?
     task_header(mut w, CONN_NEW, check.NONE, row, check.NONE, [(0u8, count), (0u8, room)])
     id(mut w, 3)
@@ -584,7 +596,7 @@ fn connection_new(
     } else {
         output
     }
-    let null = pointer(mut w, CLIENT_TOKEN)
+    let null = pointer(mut w, sends)
     op(mut w, 0)
     id(mut w, null)
     operand_bits(mut w, 0)
@@ -596,7 +608,7 @@ fn connection_new(
     start(mut w, good, 0)
     set_case(mut w, dst, 0)
     let ends = field_place(c, ids, mut w, dst, 0, 0, pair)?
-    for (k, token, word) in [(0u64, CLIENT_TOKEN, client), (1u64, INBOX_TOKEN, inbox)] {
+    for (k, token, word) in [(0u64, sends, client), (1u64, receives, inbox)] {
         let at = pointer_field(mut w, 2, ends, k, token)
         write(mut w, at, word)
     }

@@ -1,0 +1,165 @@
+// Bodies over one record of two handles, a file (place 0) and a stop trigger
+// (place 1), written as steps. A `Load` makes the next value and a `Call` the
+// next four.
+type HwStep = Load(u8, u8)          // place, and 0 to lend or 1 to take
+    | Call(u8, u8)                  // 3 closes a file, 5 unlocks one, 54 fires a trigger
+    | Number(u8)                    // a constant of a handle's type
+    | Store(u8, u8)
+
+fn hw_lane(place: u8) -> u8 { if place == 0 { 0x66u8 } else { 0x79u8 } }
+
+fn hw_check(what: String, steps: List[HwStep], expected: String) -> Result[(), String] {
+    let mut insts: List[Bytes] = [b"\x0b\x00\x00", b"\x0b\x01\x00"]
+    let mut values: List[Bytes] = [b"\x01\x00"]
+    let mut calls: List[Bytes] = list.new()
+    // g0 = (take t0) -> (), then one for each handle type at its first call:
+    // (handle) -> (u64, u8, u32, u64)
+    let mut sigs: List[Bytes] = [b"\x01\x01\x01\x00\x02\x00\x00\x00\x00"]
+    let mut lanes: Bytes = [0]
+    for step in steps {
+        let next: u8 = int.truncate(list.len(values))
+        match step {
+            Load(place, mode) => {
+                list.push(mut insts, [0x0cu8, next, place, mode])
+                list.push(mut values, [0u8, hw_lane(place)])
+            },
+            Number(place) => {
+                list.push(mut insts, cr_const(next, 5))
+                list.push(mut values, [0u8, hw_lane(place)])
+            },
+            Store(place, value) => list.push(mut insts, [0x0du8, place, value]),
+            Call(op, value) => {
+                let id: u8 = int.truncate(list.len(calls))
+                list.push(mut insts, [0x11u8, id])
+                let mut sig = 0u64
+                let lane = hw_lane(if op == 54 { 1u8 } else { 0u8 })
+                for k in 1u64 .. list.len(lanes) { if lanes[k] == lane { sig = k } }
+                if sig == 0 {
+                    sig = list.len(lanes)
+                    list.push(mut lanes, lane)
+                    let mut own: Bytes = [1u8, 0, 0, lane]
+                    list.append(mut own, b"\x04\x00\x00\x09\x00\x00\x06\x00\x00\x08\x00\x00\x09\x00\x00\x00")
+                    list.push(mut sigs, take own)
+                }
+                list.push(mut calls, [2u8, 0x16, op, 0, int.truncate(sig), 1, 0, value, 4, next, next+1, next+2, next+3, 0])
+                for lane in b"\x09\x06\x08\x09" { list.push(mut values, [0u8, lane]) }
+            },
+        }
+    }
+    let mut out: Bytes = []
+    cp_push_header(mut out)
+    list.push(mut out, 1u8)
+    cp_push_record(mut out, "app@1/m/Two", 0u8, b"\x02\x01a\x0c\x06\x01b\x0c\x19")
+    cr_push_rows(mut out, sigs)
+    cr_push_rows(mut out, [b"\x00\x01\x00"])
+    list.append(mut out, b"\x00\x01") // statics, instances
+    cp_push_instance(mut out, "app@1/m/run")
+    list.append(mut out, b"\x01\x00\x00\x00\x01\x01\x01\x00")
+    cr_push_rows(mut out, insts)
+    list.append(mut out, b"\x03\x00\x00") // return, roots
+    cr_push_rows(mut out, values)
+    list.push(mut out, 0u8) // slots
+    cr_push_rows(mut out, [b"\x01\x00\x01\x01\x00\x00\x00\x66", b"\x01\x00\x01\x01\x01\x00\x00\x79"])
+    cr_push_rows(mut out, calls)
+    list.push(mut out, 0u8) // edges
+    hw_expect(what, out, expected)
+}
+
+@test
+fn refusal_core_handle_word_has_one_holder() -> Result[(), String] {
+    let moves = "a handle word only moves between its place and a runtime call"
+    hw_check("closed", [Load(0, 1), Call(3, 1)], "")?
+    hw_check("fired twice", [Load(1, 0), Call(54, 1), Load(1, 0), Call(54, 6)], "")?
+    hw_check("closed when only lent", [Load(0, 0), Call(3, 1)], "consumes a handle that is only lent")?
+    hw_check("fired when taken", [Load(1, 1), Call(54, 1)], "borrows a handle that its place gave up")?
+    hw_check("one word twice", [Load(1, 0), Call(54, 1), Call(54, 1)], moves)?
+    hw_check("taken twice", [Load(0, 1), Call(3, 1), Load(0, 1), Call(3, 6)], "may be dropped")?
+    hw_check("unlocked after it was closed", [Load(0, 1), Call(3, 1), Load(0, 0), Call(5, 6)], "may be dropped")?
+    hw_check("a number", [Number(0), Call(3, 1)], "const v1 does not fit its type")?
+    hw_check("stored elsewhere", [Load(0, 1), Store(0, 1)], moves)?
+    hw_check("loaded for nothing", [Load(0, 1)], "is used in the block that loads it")?
+    hw_check("another kind", [Load(1, 1), Call(3, 1)], "call argument differs from the signature")
+}
+
+fn hw_expect(what: String, body: Bytes, expected: String) -> Result[(), String] {
+    match cp_check(body) {
+        Ok(_) if expected == "" => Ok(()),
+        Ok(_) => Error("\(what): accepted, expected '\(expected)'"),
+        Error(why) if expected != "" && std.string.contains(why, expected) => Ok(()),
+        Error(why) => Error("\(what): got '\(why)', expected '\(expected)'"),
+    }
+}
+
+// fn run(receiver, out: &mut row) receives as `op`. The channel's item is t0.
+fn hw_receive(row: u8, op: u8) -> Bytes {
+    let mut out: Bytes = []
+    cp_push_header(mut out)
+    list.push(mut out, row+1)
+    cp_push_record(mut out, "app@1/m/Row", 0u8, b"\x01\x01x\x00\x09")
+    if row == 1 { cp_push_record(mut out, "app@1/m/Same", 0u8, b"\x01\x01x\x00\x09") }
+    // g0 = (&p0, &mut row) -> (), g1 = (&p0, &mut row) -> bool
+    let params: Bytes = [2u8, 3, 0, 1, 1, 1, row, 0]
+    let mut run = clone(params)
+    list.append(mut run, b"\x00\x00\x00\x00")
+    let mut receive = clone(params)
+    list.append(mut receive, b"\x01\x00\x00\x00\x00\x00\x00")
+    cr_push_rows(mut out, [take run, take receive])
+    cr_push_rows(mut out, [b"\x0a\x05\x02\x00", [0u8, 1, row]])
+    list.append(mut out, b"\x00\x01")
+    cp_push_instance(mut out, "app@1/m/run")
+    list.append(mut out, b"\x01\x00\x00\x00\x01\x01\x02\x00\x01")
+    cr_push_rows(mut out, [b"\x0b\x00\x00", b"\x11\x00"])
+    list.append(mut out, b"\x03\x00\x00")
+    cr_push_rows(mut out, [b"\x01\x00", b"\x01\x01", b"\x00\x00"])
+    list.push(mut out, 0u8)
+    cr_push_rows(mut out, [[1u8, 1, 0, 1, row]])
+    cr_push_rows(mut out, [[2u8, 8, op, 1, 2, 0, 0, 1, 0, 1, 2, 0]])
+    list.push(mut out, 0u8)
+    take out
+}
+
+@test
+fn refusal_core_receive_names_its_channels_item() -> Result[(), String] {
+    hw_expect("its own item", hw_receive(0, 0), "")?
+    for op in [0u8, 1u8] {
+        hw_expect("a row of the same shape, as t\(op)", hw_receive(1, op), "through another signature")?
+    }
+    Ok(())
+}
+
+// fn run(out: &mut t0, entry) fills t0 from the installed bindings, by a
+// descriptor of f1(&mut t1, word) -> t0.
+fn hw_bind(flags: u8, word: u8, described: bool) -> Bytes {
+    let mut out: Bytes = []
+    cp_push_header(mut out)
+    list.push(mut out, 2u8)
+    cp_push_record(mut out, "app@1/m/Act", 0u8, b"\x01\x01x\x00\x09")
+    cp_push_record(mut out, "app@1/m/Table", 0u8, b"\x01\x01x\x00\x09")
+    let entry: Bytes = b"\x03\x01\x01\x00\x00\x00\x00\x5a\x03\x00\x01\x00\x00\x00\x00"
+    let mut bind: Bytes = b"\x02\x01\x01\x01\x00\x00\x00"
+    list.push(mut bind, word)
+    list.append(mut bind, b"\x00\x01\x00\x00\x00")
+    cr_push_rows(mut out, [clone(entry), take bind])
+    cr_push_rows(mut out, [b"\x06\x01", b"\x00\x01\x00"])
+    cr_push_rows(mut out, [b"\x00\x01\x00\x00\x00\x01a"])
+    list.push(mut out, 2u8)
+    cp_push_instance(mut out, "app@1/m/run")
+    cp_push_instance(mut out, "app@1/m/bind")
+    list.append(mut out, b"\x02\x00\x00\x00\x01\x01\x03\x00\x01\x02")
+    cr_push_rows(mut out, [b"\x0b\x00\x00", b"\x03\x03\x01\x00\x00", b"\x11\x00"])
+    list.append(mut out, b"\x03\x00\x00")
+    cr_push_rows(mut out, [b"\x01\x01", b"\x00\x5a", b"\x01\x00", b"\x01\x00"])
+    list.push(mut out, 0u8)
+    cr_push_rows(mut out, [b"\x01\x00\x00\x01\x00"])
+    cr_push_rows(mut out, [[2u8, 0x73, 0, 0, 3, 1, 0, 0, 1, 0, if described { 3u8 } else { 2u8 }, 0, 0]])
+    list.append(mut out, [0u8, 1, 1, flags, 0])
+    take out
+}
+
+@test
+fn refusal_core_installed_bindings_describe_an_export() -> Result[(), String] {
+    hw_expect("an exported function", hw_bind(4, 9, true), "")?
+    hw_expect("another function", hw_bind(0, 9, true), "needs the descriptor of an exported function")?
+    hw_expect("a pointer from elsewhere", hw_bind(4, 9, false), "needs the descriptor of an exported function")?
+    hw_expect("another entry word", hw_bind(4, 8, true), "through another signature")
+}

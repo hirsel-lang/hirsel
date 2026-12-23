@@ -1,0 +1,118 @@
+// An owned handle that is held as one word has one holder. It lives in a
+// place, and the word is loaded for one runtime call: a lent word leaves the
+// place as it is and a taken word empties it. A call that answers a handle
+// answers one word, which is stored once. No other instruction reads, makes
+// or joins such a word, so the place that holds a handle always tells who
+// owns it.
+type HandleLoad { value: u32, taken: bool }
+
+fn owned_value(b: LocalBody, r: Reference) -> bool {
+    r.kind == ValueRef && source.recipe_operations.owned_lane(b.lanes[int.widen(r.id)])
+}
+
+// Whether the place type at `at` is an owned word.
+fn word_place(raw: Bytes, at: u64) -> bool {
+    raw[at] == 0 && raw[at+1] == 0 && source.recipe_operations.owned_lane(raw[at+2])
+}
+
+fn owned_place(raw: Bytes, b: LocalBody, r: Reference) -> bool {
+    r.kind == AddressRef && word_place(raw, b.addresses[int.widen(r.id)].place_at)
+}
+
+fn holds_handles(raw: Bytes, b: LocalBody) -> bool {
+    for lane in b.lanes { if source.recipe_operations.owned_lane(lane) { return true } }
+    for a in b.addresses { if word_place(raw, a.place_at) { return true } }
+    false
+}
+
+fn stray_handle(r: Reference, f: u64, bi: u64) -> AdmissionError {
+    let label = if r.kind == ValueRef { "v" } else { "a" }
+    invalid_block(f, bi, "\(label)\(r.id): a handle word only moves between its place and a runtime call")
+}
+
+fn no_handles(raw: Bytes, b: LocalBody, refs: List[Reference], f: u64, bi: u64) -> Result[(), AdmissionError] {
+    for r in refs {
+        if owned_value(b, r) || owned_place(raw, b, r) { return Error(stray_handle(r, f, bi)) }
+    }
+    Ok(())
+}
+
+// Whether an instruction leaves every place as it was.
+fn leaves_places(raw: Bytes, inst: Instruction) -> bool {
+    let t = inst.opcode
+    t <= 11 || t == 18 || t == 12 && raw[inst.operands.refs[1].end] == 0
+}
+
+fn handle_words(raw: Bytes, b: LocalBody, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    if !holds_handles(raw, b) { return Ok(()) }
+    let mut loaded: List[HandleLoad] = list.new()
+    let mut space = growth()
+    for bi in 0u64 .. list.len(b.blocks) {
+        let block = view b.blocks[bi]
+        no_handles(raw, b, block.params.refs, f, bi)?
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let r = view inst.operands.refs
+            if inst.opcode == 17 {
+                handle_call(raw, b, b.calls[int.widen(r[0].id)], mut loaded, f, bi)?
+                continue
+            }
+            if !leaves_places(raw, inst) {
+                for item in loaded {
+                    if !item.taken { return Error(invalid_block(f, bi, "v\(item.value): a lent handle word is used before anything changes its place")) }
+                }
+            }
+            if inst.opcode == 12 && owned_value(b, r[0]) {
+                let mode = raw[r[1].end]
+                if mode > 1 || !owned_place(raw, b, r[1]) { return Error(stray_handle(r[0], f, bi)) }
+                reserve_rows(mut d, mut space, 1, 8)?
+                list.push(mut loaded, HandleLoad(value: r[0].id, taken: mode == 1))
+            } else if inst.opcode == 13 && owned_value(b, r[1]) {
+                for item in loaded { if item.value == r[1].id { return Error(stray_handle(r[1], f, bi)) } }
+                if !owned_place(raw, b, r[0]) { return Error(stray_handle(r[1], f, bi)) }
+            } else if inst.opcode != 11 && inst.opcode != 18 {
+                no_handles(raw, b, r, f, bi)?
+            } else if inst.opcode == 18 && owned_place(raw, b, r[1]) {
+                return Error(stray_handle(r[1], f, bi))
+            }
+        }
+        no_handles(raw, b, block.term.row.refs, f, bi)?
+        if !list.is_empty(loaded) { return Error(invalid_block(f, bi, "v\(loaded[0].value): a handle word is used in the block that loads it")) }
+    }
+    for edge in b.edges { no_handles(raw, b, edge.refs, f, int.widen(edge.refs[0].id))? }
+    Ok(())
+}
+
+// Every handle word loaded before a runtime call is one of its arguments, or
+// is taken and waits for a later one.
+fn handle_call(raw: Bytes, b: LocalBody, call: Call, mut loaded: List[HandleLoad], f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let refs = view call.row.refs
+    if raw[call.row.start] != 2 {
+        if !list.is_empty(loaded) { return Error(invalid_block(f, bi, "v\(loaded[0].value): a handle word goes to a runtime call")) }
+        return no_handles(raw, b, refs, f, bi)
+    }
+    let mut row: Option[source.recipe_operations.HostRow] = None
+    for i in call.args .. call.results.start {
+        let r = view refs[i]
+        if owned_place(raw, b, r) { return Error(stray_handle(r, f, bi)) }
+        if !owned_value(b, r) { continue }
+        let mut found: Option[u64] = None
+        for k in 0u64 .. list.len(loaded) { if loaded[k].value == r.id { found = Some(k) } }
+        let Some(k) = found else { return Error(stray_handle(r, f, bi)) }
+        let mut taken = false
+        if raw[call.row.start+1] == 22 {
+            if option.is_none(row) { row = source.recipe_operations.host_row(list.word_le(raw, call.row.start+2)) }
+            let Some(words) = view row else { return Error(stray_handle(r, f, bi)) }
+            if let Taken(_) = words.takes[i-call.args] { taken = true }
+        }
+        if loaded[k].taken != taken {
+            let why = if taken { "consumes a handle that is only lent" } else { "borrows a handle that its place gave up" }
+            return Error(invalid_block(f, bi, "v\(r.id): the call \(why)"))
+        }
+        let _ = list.remove(mut loaded, k)
+    }
+    for item in loaded {
+        if !item.taken { return Error(invalid_block(f, bi, "v\(item.value): a lent handle word is used before anything changes its place")) }
+    }
+    Ok(())
+}

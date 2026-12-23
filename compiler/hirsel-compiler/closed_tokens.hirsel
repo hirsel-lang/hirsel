@@ -1,0 +1,285 @@
+// A runtime handle that stands for an item is a different type for each item,
+// so its pointee names the item's row. The other two name nothing.
+const CORES_TOKEN: u32 = 0xfffffff7
+
+const CAUSE_TOKEN: u32 = 0xfffffffc
+
+const TASK: u8 = 0
+
+const SENDER: u8 = 1
+
+const RECEIVER: u8 = 2
+
+const LATEST: u8 = 3
+
+const CLIENT: u8 = 10
+
+const INBOX: u8 = 11
+
+const PUBLISHER: u8 = 17
+
+const READER: u8 = 18
+
+const ITEM_KINDS: Inline[u8, 8] = [TASK, SENDER, RECEIVER, LATEST, CLIENT, INBOX, PUBLISHER, READER]
+
+// The row of such a pointee is worked out from the kind and the item's row,
+// so a layout that is met late cannot move it.
+const ITEM_TOKENS: u32 = 0x80000000
+
+const ITEM_ROWS: u32 = 0x4000000
+
+fn token_row(kind: u8, item: u32) -> u32 {
+    let mut slot = 0u32
+    for k in 0u64 .. 8 {
+        if ITEM_KINDS[k] == kind {
+            slot = ir.narrow(k)
+        }
+    }
+    let own = if item >= SCALAR_ROW_BASE {
+        item - SCALAR_ROW_BASE + ITEM_ROWS
+    } else {
+        item
+    }
+    ITEM_TOKENS + slot * ITEM_ROWS * 2 + own
+}
+
+fn token_item(row: u32) -> Option[(u8, u32)] {
+    if row < ITEM_TOKENS || row >= ITEM_TOKENS + ITEM_ROWS * 16 {
+        return None
+    }
+    let place = row - ITEM_TOKENS
+    let own = place % (ITEM_ROWS * 2)
+    let item = if own >= ITEM_ROWS {
+        own - ITEM_ROWS + SCALAR_ROW_BASE
+    } else {
+        own
+    }
+    Some((ITEM_KINDS[int.widen(place / (ITEM_ROWS * 2))], item))
+}
+
+fn handle_item(c: check.Checked, t: u32) -> Option[u32] {
+    match c.tys[int.widen(t)] {
+        types.TaskOf(x)
+            | types.SenderOf(x)
+            | types.ReceiverOf(x)
+            | types.LatestOf(x)
+            | types.ClientOf(x)
+            | types.InboxOf(x)
+            | types.PublisherOf(x)
+            | types.ReaderOf(x) => Some(x),
+        _ => None,
+    }
+}
+
+// The row that the handle type `t` names. A field and the operations on what
+// it holds take it from here.
+fn handle_item_row(c: check.Checked, ids: Indices, t: u32) -> Option[u32] {
+    let item = handle_item(c, t)?
+    if let types.LatestOf(_) | types.PublisherOf(_) | types.ReaderOf(_) = c.tys[int.widen(t)] {
+        return Some(node_payload_row(c, ids, item))
+    }
+    if let Some(layout) = inline_layout(c, ids, item) {
+        return Some(layout.row)
+    }
+    Some(scalar_row(ids, item))
+}
+
+fn handle_token(c: check.Checked, ids: Indices, t: u32) -> Result[u32, Issue] {
+    let (Some(kind), Some(item)) = (normal_handle(c, t), handle_item_row(c, ids, t)) else {
+        return Error(Layout(t))
+    }
+    Ok(token_row(kind, item))
+}
+
+// The last word of the key names a spawn's callback, and for the other calls
+// the handle they are lent, when its item is not among their rows.
+fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Result[(), String] {
+    if option.is_some(ir.map_get(p.signatures, key)) {
+        return Ok(())
+    }
+    let TaskSig(op, x, r, code) = key else {
+        return Error("invalid task signature")
+    }
+    let index: u32 = ir.narrow(list.len(p.table))
+    ir.push(mut p.table, ir.empty_list())
+    let mut row: Bytes = ir.empty_list()
+    if queue_signature(c, ids, mut row, mut p, op, r, code)? {
+        // The row is complete.
+    } else if op >= 10 && op <= 13 {
+        latest_signature(c, ids, mut row, mut p, op, x, code)?
+    } else if op >= 181 && op <= 185 {
+        posted_signature(c, ids, mut row, mut p, op, x, r, code)?
+    } else if op == 72 || op == 73 {
+        shared_signature(c, ids, mut row, mut p, op, x, r)?
+    } else if op == 4 {
+        ir.put_bytes(mut row, [1u8, 0, 0, 9, 3, 1])
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(SENDER, r))?)
+        ir.put_byte(mut row, 1u8)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(RECEIVER, r))?)
+        ir.put_bytes(mut row, [0u8, 0, 9])
+    } else if op == 6 || op == 7 || op == 8 {
+        ir.put_bytes(mut row, [2u8, 3])
+        let end = if op != 8 {
+            SENDER
+        } else {
+            RECEIVER
+        }
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(end, r))?)
+        ir.put_bytes(mut row, [1u8, 1, 1])
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, r, false)?)
+        ir.put_bytes(
+            mut row,
+            [
+                if op != 8 {
+                    2u8
+                } else {
+                    0u8
+                },
+                1,
+                0,
+                0,
+                // TrySend answers a status byte, the others a flag.
+                if op == 7 {
+                    6u8
+                } else {
+                    0u8
+                },
+            ],
+        )
+    } else if op == 2 {
+        ir.put_bytes2(mut row, 1u8, 3)
+        index_v14(mut row, pointee_ref(c, ids, mut p, code)?)
+        ir.put_bytes2(mut row, 1u8, 0)
+    } else if op == 143 || op == 144 {
+        if op == 143 {
+            ir.put_bytes2(mut row, 2u8, 3)
+            index_v14(mut row, pointee_ref(c, ids, mut p, code)?)
+        }
+        ir.put_bytes(mut row, b"\x01\x00\x00\x09\x02\x00\x00\x09\x00\x00\x09")
+    } else if op == 186 || op == 187 {
+        ir.put_bytes2(
+            mut row,
+            if op == 186 {
+                1u8
+            } else {
+                2u8
+            },
+            3,
+        )
+        let cores = number_row(mut p.pointees, CORES_TOKEN)
+        index_v14(mut row, cores)
+        ir.put_byte(mut row, 1u8)
+        if op == 186 {
+            ir.put_bytes(mut row, b"\x01\x00\x00\x08")
+        } else {
+            ir.put_bytes(mut row, b"\x00\x00\x08\x03\x01")
+            index_v14(mut row, cores)
+            ir.put_bytes(mut row, b"\x00\x00\x09\x00\x00\x09")
+        }
+    } else if spawn_op(op) {
+        ir.put_byte(
+            mut row,
+            if op == 188 {
+                5u8
+            } else {
+                4u8
+            },
+        )
+        ir.put_bytes(mut row, [0u8, 0, source.recipe_operations.TASKS, 1, 1])
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, x, false)?)
+        ir.put_bytes2(mut row, 2u8, 3)
+        normal_pointer_ref(c, ids, mut p, mut row, code, false)?
+        ir.put_bytes(mut row, b"\x01\x00\x00\x09")
+        if op == 188 {
+            ir.put_byte(mut row, 3u8)
+            index_v14(mut row, number_row(mut p.pointees, CORES_TOKEN))
+            ir.put_byte(mut row, 1u8)
+        }
+        ir.put_bytes2(
+            mut row,
+            if op == 0 {
+                2u8
+            } else {
+                3u8
+            },
+            1,
+        )
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TASK, r))?)
+        ir.put_bytes3(mut row, 0u8, 0, 9)
+        if op != 0 {
+            ir.put_bytes3(mut row, 0u8, 0, 9)
+        }
+    } else {
+        ir.put_bytes2(mut row, 2u8, 3)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TASK, r))?)
+        ir.put_bytes3(mut row, 1u8, 1, 1)
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, r, false)?)
+        ir.put_bytes(mut row, b"\x00\x02\x00\x00\x06\x01")
+        index_v14(mut row, number_row(mut p.pointees, CAUSE_TOKEN))
+    }
+    ir.put_bytes3(mut row, 0u8, 0, 0)
+    if let Some(same) = ir.map_get(p.seen, row) {
+        // A repeated row has already numbered everything it names.
+        ir.map_insert(mut p.signatures, key, ir.dup(same))
+        ir.truncate(mut p.table, int.widen(index))
+        return Ok(())
+    }
+    ir.map_insert(mut p.seen, ir.dup(row), index)
+    ir.map_insert(mut p.signatures, key, index)
+    p.table[int.widen(index)] = take row
+    Ok(())
+}
+
+// Latest calls name the Arc wrapper in their runtime row, but pass
+// the typed node stored in its first field.
+fn latest_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut out: Bytes,
+    mut p: Plan,
+    op: u8,
+    node: u32,
+    token: u32,
+) -> Result[(), String] {
+    if op == 10 {
+        ir.put_bytes2(mut out, 1u8, 3)
+        index_v14(mut out, pointee_ref(c, ids, mut p, node)?)
+        ir.put_bytes3(mut out, 1u8, 2, 1)
+        index_v14(mut out, pointee_ref(c, ids, mut p, token)?)
+        ir.put_bytes3(mut out, 0u8, 0, 9)
+    } else {
+        ir.put_bytes(
+            mut out,
+            [
+                if op == 12 {
+                    2u8
+                } else {
+                    1u8
+                },
+                3,
+            ],
+        )
+        index_v14(mut out, pointee_ref(c, ids, mut p, token)?)
+        if op == 12 {
+            ir.put_bytes2(mut out, 1u8, 2)
+            index_v14(mut out, pointee_ref(c, ids, mut p, node)?)
+            ir.put_byte(mut out, 0u8)
+        } else {
+            ir.put_bytes3(mut out, 1u8, 1, 1)
+            index_v14(
+                mut out,
+                pointee_ref(
+                    c,
+                    ids,
+                    mut p,
+                    if op == 11 {
+                        token
+                    } else {
+                        node
+                    },
+                )?,
+            )
+        }
+    }
+    Ok(())
+}

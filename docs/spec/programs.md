@@ -708,9 +708,18 @@ constant numbered at its first reference, in number order.
 
 Every enumeration is written with a tag from a fixed, append-only table, and every count and
 index as unsigned LEB128. The body starts with the seven ASCII bytes `HIRBODY`, a zero byte
-and its normal-form version as a 16-bit little-endian number. Version 19 bodies hold
+and its normal-form version as a 16-bit little-endian number. Version 20 bodies hold
 retained code ([PROG-6](#prog-6-one-meaning)), constant slots, typed unwrap operands, the
-signature each callable row states and the pointee each pointer states. A reader accepts version 19 only.
+signature each callable row states and the pointee each pointer states. A handle and a grant
+are values of their own kind, never an integer: a field, a parameter and a result each state the
+kind, and the handles of a task, channel, connection, latest or posted value also state what they
+carry. A call of a runtime or host operation states the operands and results that one fixed
+table gives for it, including which handles it takes and which it only borrows. A reader refuses
+an operation the table does not hold. A deadline is the clock grant it reads and an instant. The
+call that hands a Place its installed bindings names an exported function of the same program,
+whose signature takes that Place's binding table. Admission and assembly refuse a recipe that
+carries the Runner's binding description or handler adapters, so no recipe can hold a Runner
+Place yet. Native builds are unaffected. A reader accepts version 20 only.
 Each value has exactly one encoding: a reader refuses a LEB128 number with a redundant byte,
 an unknown tag, a list out of its required order or with a repeat, or bytes left over at the
 end. Decoding and re-encoding a body gives the same bytes. Its

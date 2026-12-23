@@ -6,6 +6,37 @@ type PlaceFacts {
     wrapper: Option[(u32, Inline[u8, 32])],
     adapted: Option[u32],
     factory_signature: Option[Inline[u8, 32]],
+    // The table a Place's binding returns, and the one a call that takes the
+    // installed bindings expects.
+    table: Option[Inline[u8, 32]],
+    installed: Option[InstalledBind],
+}
+
+type InstalledBind {
+    table: Inline[u8, 32],
+    function: u32,
+}
+
+// The function that each installed-bindings call describes, and the table it takes.
+fn installed_table(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[Option[InstalledBind], AdmissionError] {
+    let mut found: Option[InstalledBind] = None
+    let mut memo = layout_memo()
+    for c in b.calls {
+        if runtime_tag(raw, c) != 115 { continue }
+        let sig = view m.tables.signatures[int.widen(c.row.refs[c.args-1].id)]
+        if list.len(sig.params) != 3 { return Error(place_mismatch()) }
+        let Pointer(p) = formal_word(raw, sig.params[2])? else { return Error(place_mismatch()) }
+        let pt = view m.tables.pointees[int.widen(p)]
+        if raw[pt.start] != 6 { return Error(place_mismatch()) }
+        let bind = view m.tables.signatures[int.widen(pt.refs[0].id)]
+        if list.is_empty(bind.params) { return Error(place_mismatch()) }
+        let Declared(row) = storage_type(raw, bind.params[0].at)? else { return Error(place_mismatch()) }
+        let hash = layout_hash(raw, m, row, mut memo, mut d)?
+        let Some(target) = described(b, c.row.refs[c.args+2]) else { return Error(place_mismatch()) }
+        if let Some(other) = view found && (other.table != hash || other.function != target) { return Error(place_mismatch()) }
+        found = Some(InstalledBind(table: hash, function: target))
+    }
+    Ok(found)
 }
 
 fn placement_call(raw: Bytes, m: Module, b: LocalBody, name: String) -> Result[Option[u64], AdmissionError] {
@@ -130,9 +161,12 @@ fn startup_binding(
 }
 
 fn placement_facts(r: Recipe, raw: Bytes, m: Module, b: LocalBody, abi: MemberAbi, mut d: Debit) -> Result[PlaceFacts, AdmissionError] {
-    let mut facts = PlaceFacts(launch: list.new(), startup: None, pins: list.new(), registration: None, wrapper: None, adapted: None, factory_signature: None)
+    let mut facts = PlaceFacts(launch: list.new(), startup: None, pins: list.new(), registration: None, wrapper: None, adapted: None, factory_signature: None, table: None, installed: None)
     if !trusted_runner(r) { return Ok(take facts) }
-    if places(r) { facts.startup = startup_binding(raw, m, mut d)? }
+    if places(r) {
+        facts.startup = startup_binding(raw, m, mut d)?
+        facts.installed = installed_table(raw, m, b, mut d)?
+    }
     if let Some(source) = adapted_name(abi.identity.definition) {
         if places(r) { facts.adapted = adapted_function(raw, m, b, source)? }
         return Ok(take facts)
@@ -177,6 +211,11 @@ fn placement_facts(r: Recipe, raw: Bytes, m: Module, b: LocalBody, abi: MemberAb
             let registration = descriptor(raw, m, b, c.row.refs[n-2].id, ordinary)?
             charge(mut d, list.len(registration.name))?
             facts.registration = Some(take registration)
+            let sig = view m.tables.signatures[int.widen(m.functions[0].signature)]
+            if let Some(row) = sig.dest {
+                let mut memo = layout_memo()
+                facts.table = Some(layout_hash(raw, m, row, mut memo, mut d)?)
+            }
         }
     }
     if abi.pack_export && std.string.ends_with(abi.identity.definition, "%24pack_export") {
@@ -243,7 +282,26 @@ fn pinned_member(g: GroupIndex, loc: (u64, u64), body: BodySummary, key: Identit
     Ok(at)
 }
 
+/// Why a recipe may not carry `definition`: it is the toolchain Runner function
+/// that describes a Place's bindings, one that adapts a handler, or the export
+/// generated for either.
+pub fn place_refusal(definition: String) -> Option[AdmissionError] {
+    let Some(item) = std.string.strip_prefix(definition, "runner@1/runner/") else { return None }
+    let end = match std.string.find(item, 0, "%") { Some(at) => at, None => string.byte_len(item) }
+    let name = string.slice(item, 0, end)
+    if name != "bound_fact" && source.recipe_operations.binding_adapter(name) == None { return None }
+    Some(places_refused())
+}
+
+/// The refusal of a recipe whose root is a Place, whatever its bodies are named.
+pub fn places_refused() -> AdmissionError {
+    Refused("Places aren't supported in recipes yet")
+}
+
 fn activation(r: Recipe, g: GroupIndex, bodies: List[BodySummary], root: (u64, u64), role: Role) -> Result[Option[(u64, u64)], AdmissionError] {
+    for body in bodies {
+        if let Some(take why) = place_refusal(body.abi.identity.definition) { return Error(take why) }
+    }
     let main = view bodies[body_at(g, root)?]
     let args = view main.place.launch
     let Place(links) = view role else {
@@ -308,6 +366,18 @@ fn activation(r: Recipe, g: GroupIndex, bodies: List[BodySummary], root: (u64, u
     let (source, address) = placed_source(g, bodies, active, registration.source)?
     if registration.name != args[0].name || !same_id(source, links[0].identity) ||
         address != links[0].address { return Error(place_mismatch()) }
+    for body in bodies {
+        let Some(installed) = view body.place.installed else { continue }
+        if target.place.table != Some(installed.table) {
+            return Error(Binding("installed bindings differ from the Place's table"))
+        }
+        let key = source_identity(body, installed.function)?
+        for other in bodies {
+            if same_id(other.abi.identity, key) && !other.abi.pack_export {
+                return Error(Binding("installed bindings describe a function that is not exported"))
+            }
+        }
+    }
     let (w, _) = wrapper
     Ok(Some((a, w)))
 }
@@ -330,7 +400,7 @@ fn signature_part(mut out: ClosureWire, raw: Bytes, row: TableRow, from: u64, to
     }
     if boundary >= at && boundary < to {
         wide_data(mut out, list.slice(raw, at, boundary), mut d)?
-        wide_data(mut out, b"\x00\x00\x09", mut d)?
+        wide_data(mut out, [0u8, 0, source.recipe_operations.SERVING], mut d)?
         at = boundary
     }
     wide_data(mut out, list.slice(raw, at, to), mut d)
