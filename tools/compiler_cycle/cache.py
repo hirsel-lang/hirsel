@@ -117,7 +117,7 @@ def _runtime_driver(root: Path, cli: Path, work: Path) -> list[str]:
 def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | None = None,
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
                  place_client: bytes | None = None, prof_shell: bytes | None = None,
-                 recording_shell: bytes | None = None,
+                 recording_shell: bytes | None = None, memory_shell: bytes | None = None,
                  serving_helpers: Path | None = None, remote_client: bytes | None = None) -> None:
     out_rel = str(target.resolve().relative_to(root.resolve()))
     cmd = [str(seed), "self-host", "stage", "--out", out_rel, "--no-refresh-units"]
@@ -139,6 +139,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
             cmd.extend(["--place-client", local(place_client)])
         if prof_shell is not None:
             cmd.extend(["--prof-shell", local(prof_shell)])
+        if memory_shell is not None:
+            cmd.extend(["--memory-shell", local(memory_shell)])
         if recording_shell is not None:
             cmd.extend(["--recording-shell", local(recording_shell), sha256_bytes(recording_shell)])
         if serving_helpers is not None:
@@ -148,7 +150,9 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
-    if recording_shell is not None and _recording_shell(target) != recording_shell:
+    if memory_shell is not None and _variant_shell(target, "memory") != memory_shell:
+        raise Refused("staged memory-shell digest mismatch")
+    if recording_shell is not None and _variant_shell(target, "recording") != recording_shell:
         raise Refused("staged recording-shell digest mismatch")
     if prof_shell is not None:
         record = json.loads(_read_regular_nofollow(target / "record.json"))
@@ -358,24 +362,24 @@ def build_host_images(cli: Path, out: Path, root: Path = ROOT) -> Path:
     return Path(shutil.copytree(images, out / "images"))
 
 
-def build_recording_shell(cli: Path, root: Path = ROOT) -> bytes:
+def build_variant_shell(cli: Path, root: Path, variant: str) -> bytes:
     (root / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root / "target", prefix=".recording-shell-") as work:
+    with tempfile.TemporaryDirectory(dir=root / "target", prefix=f".{variant}-shell-") as work:
         runtime = _runtime_driver(root, cli, Path(work))
         proc = subprocess.run([*runtime, "direct", "runtime", str(Path(work) / "runtime-tools/rt-build"),
-                               work, str(cli), "x86_64", "--recording"], cwd=root,
+                               work, str(cli), "x86_64", f"--{variant}"], cwd=root,
                               env=dict(os.environ, HIRSEL=str(cli)), capture_output=True, text=True)
         if proc.returncode:
-            raise Refused(f"recording shell build failed: {proc.stderr.strip()}")
+            raise Refused(f"{variant} shell build failed: {proc.stderr.strip()}")
         return _read_regular_nofollow(Path(work) / "sim.shell", max_bytes=64 << 20)
 
 
-def _recording_shell(kit: Path) -> bytes:
-    recording = _read_regular_nofollow(kit / "toolchain/recording-shell", max_bytes=64 << 20)
+def _variant_shell(kit: Path, variant: str) -> bytes:
+    data = _read_regular_nofollow(kit / f"toolchain/{variant}-shell", max_bytes=64 << 20)
     record = json.loads(_read_regular_nofollow(kit / "record.json"))
-    if record.get("recording_shell_digest") != sha256_bytes(recording):
-        raise Refused(f"{kit} recording-shell digest mismatch")
-    return recording
+    if record.get(f"{variant}_shell_digest") != sha256_bytes(data):
+        raise Refused(f"{kit} {variant}-shell digest mismatch")
+    return data
 
 
 def build_prof_shell(cli: Path, root: Path = ROOT) -> bytes:
@@ -465,7 +469,7 @@ def _recorded_shell_inputs(dest: Path) -> dict | None:
 
 def _shell_record(inputs: str, compiler: str, launcher_shell: bytes, tasks_shell: bytes,
                   exec_runtime: tuple[bytes, bytes] | None, prof_shell: bytes | None,
-                  recording_shell: bytes | None = None) -> dict:
+                  recording_shell: bytes | None = None, memory_shell: bytes | None = None) -> dict:
     record = {"inputs": inputs, "compiler": compiler, "launcher_shell_digest": sha256_bytes(launcher_shell),
               "tasks_shell_digest": sha256_bytes(tasks_shell)}
     if exec_runtime is not None:
@@ -475,10 +479,12 @@ def _shell_record(inputs: str, compiler: str, launcher_shell: bytes, tasks_shell
         record["prof_shell_digest"] = sha256_bytes(prof_shell)
     if recording_shell is not None:
         record["recording_shell_digest"] = sha256_bytes(recording_shell)
+    if memory_shell is not None:
+        record["memory_shell_digest"] = sha256_bytes(memory_shell)
     return record
 
 
-Shells = tuple[bytes, bytes, tuple[bytes, bytes] | None, bytes, bytes]
+Shells = tuple[bytes, bytes, tuple[bytes, bytes] | None, bytes, bytes, bytes]
 
 
 def _linked_shells(dest: Path, inputs: str, compiler: str) -> Shells | None:
@@ -490,13 +496,14 @@ def _linked_shells(dest: Path, inputs: str, compiler: str) -> Shells | None:
         launcher = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
         tasks = _read_regular_nofollow(dest / "toolchain/tasks-shell", max_bytes=64 << 20)
         exec_runtime = _staged_exec_runtime(dest)
-        recording = _recording_shell(dest)
+        recording = _variant_shell(dest, "recording")
+        memory = _variant_shell(dest, "memory")
         prof = _profiler_shell(_read_regular_nofollow(dest / "toolchain/libexec/hirsel/prof", max_bytes=64 << 20))
     except Refused:
         return None
-    if prof is None or _shell_record(inputs, compiler, launcher, tasks, exec_runtime, prof, recording) != recorded:
+    if prof is None or _shell_record(inputs, compiler, launcher, tasks, exec_runtime, prof, recording, memory) != recorded:
         return None
-    return launcher, tasks, exec_runtime, prof, recording
+    return launcher, tasks, exec_runtime, prof, recording, memory
 
 
 def link_shells(cli: Path, root: Path = ROOT) -> Shells:
@@ -504,9 +511,11 @@ def link_shells(cli: Path, root: Path = ROOT) -> Shells:
 
     `cli` compiles the linker that makes them, so a fault in its compiler can reach their bytes."""
     with ThreadPoolExecutor(4) as pool:
-        launcher, direct, prof, recording = (pool.submit(build, cli, root) for build in (
-            build_launcher_shell, build_direct_shells, build_prof_shell, build_recording_shell))
-        return launcher.result(), *direct.result(), prof.result(), recording.result()
+        launcher, direct, prof = (pool.submit(build, cli, root) for build in (
+            build_launcher_shell, build_direct_shells, build_prof_shell))
+        recording = pool.submit(build_variant_shell, cli, root, "recording")
+        memory = pool.submit(build_variant_shell, cli, root, "memory")
+        return launcher.result(), *direct.result(), prof.result(), recording.result(), memory.result()
 
 
 def _checkout_compiler(seed: Path, root: Path) -> str | None:
@@ -548,7 +557,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         return
 
     def pins(shells: Shells) -> dict:
-        launcher, tasks, exec_runtime, prof, _ = shells
+        launcher, tasks, exec_runtime, prof, _, _ = shells
         return {"launcher_shell": launcher, "tasks_shell": tasks, "exec_runtime": exec_runtime,
                 "prof_shell": prof, "remote_client": remote_client}
 
@@ -582,7 +591,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             client = pool.submit(build_place_client, cli, root)
             images = pool.submit(build_host_images, cli, work, root)
             built = {"place_client": client.result(), "serving_helpers": images.result()}
-        stage_hirsel(dest, root=root, seed=cli, recording_shell=shells[4], **pins(shells), **built)
+        stage_hirsel(dest, root=root, seed=cli, recording_shell=shells[4], memory_shell=shells[5], **pins(shells), **built)
     record = _shell_record(inputs, _compiler_digest(cli), *shells)
     atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(record), mode=0o400)
 
@@ -623,7 +632,8 @@ def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, archive: Path) ->
         packed.extractall(kit, filter="tar")
     archive.unlink()
     if sys.platform == "linux" and platform.machine() == "x86_64":
-        _recording_shell(kit)
+        _variant_shell(kit, "recording")
+        _variant_shell(kit, "memory")
     recorded = json.loads(_read_regular_nofollow(kit / "record.json"))["driver_digest"]
     if _compiler_digest(kit / "hirsel") != recorded:
         raise Refused(f"the published kit {key} does not match its record.json")
@@ -708,7 +718,8 @@ def pin_serving_helpers(kit: Path, helpers: Path, out: Path, *, root: Path = ROO
     stage_hirsel(out, root=root, seed=kit / "hirsel",
                  tasks_shell=_read_regular_nofollow(toolchain / "tasks-shell", max_bytes=64 << 20),
                  launcher_shell=_read_regular_nofollow(toolchain / "launcher-shell", max_bytes=64 << 20),
-                 exec_runtime=exec_runtime, prof_shell=prof, recording_shell=_recording_shell(kit),
+                 exec_runtime=exec_runtime, prof_shell=prof, recording_shell=_variant_shell(kit, "recording"),
+                 memory_shell=_variant_shell(kit, "memory"),
                  place_client=_read_regular_nofollow(toolchain / "libexec/hirsel/place-client", max_bytes=256 << 20),
                  serving_helpers=helpers)
     return out / "hirsel"

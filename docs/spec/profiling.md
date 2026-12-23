@@ -574,46 +574,48 @@ can cause event loss, reported in `mem_records_lost`. The [observation entry bud
 Dropping allocation or free events marks callsite aggregation inexact.
 The final runtime peak counters are independent of those transport losses.
 
-Charges, slack and budgets depend on one replay worker owning region tails
-and observing the order of payer credits. Live workers can change both
-concurrently, and forcing them to run serially would change scheduling.
+On Linux x86-64, `prof run --mem` selects a separately linked diagnostic
+runtime. Ordinary and CPU-only builds omit its hooks and storage. Live
+capture accepts bare `--mem`. The importer samples allocation traffic at the
+requested byte rate, replaying every aligned payload allocation and free
+for retention. `peak_live_bytes` and `live_bytes` give the maximum and final
+live payload. At rate one the allocation rows sum to `mem_stacks`,
+`mem_allocated_bytes` and `mem_frees`. Freed bytes plus live bytes equal
+allocated bytes. `mem_attributed_ppm` is the share of allocated bytes with
+at least one resolved function, in parts per million. It is absent for
+zero traffic. Stack truncations and unavailable walks are separate counters.
 
-`prof run --mem` profiles a live process with sampling only; the native `prof run`
-accepts only bare `--mem` (refusing `--mem=exact` with
-`unknown capture option --mem=exact`), while a capture job requesting exact
-memory without replay refuses and names replay. Each worker has its own sampler with the same
-mean byte interval and records stack snapshots in its own chunks.
-A sampled allocation marks its address bucket so a free on any worker can
-skip the live sample lookup when that bucket is empty. More simultaneous samples than the observation entry budget or a free on a thread
-without a runtime stream counts toward `mem_state_lost`.
+The observer reads the runtime's root charge high water, records region
+tail changes and tracks explicit bounds. Budget rows give the observed
+limit, peak and refusal status. `budget_refusals` counts failed admissions,
+with the requested and available bytes of the last one. Inline operations
+without a runtime admission have no individual observation.
+`release_worklist_pushes` includes the root of each drain. A suspension
+pushes a child. Each live frame requests 48 bytes. Native drops that
+resume through dead child slots or private rows use no heap frames.
+Graph depth therefore does not predict the peak. The importer checks
+the frame trace against allocation lifetimes and the producer's totals.
+A snapshot taken during a drain can have live frames. A finished drain
+has none. `mem_complete` indicates receipt of the final totals,
+`mem_records_lost` counts missing lifetime records and `mem_state_lost`
+counts missed insertions in the bounded residency index.
 
-The drain thread reads process RSS from `/proc/self/statm` at the [RSS interval](../operator-settings.md#host-prof-rss-ms) while
-the runtime is active. At each read it uses Linux `mincore` to count the
-bytes of each sampled allocation that overlap resident pages. It keeps the
-highest RSS read and the last read before exit, with their backing
-residency. `run_meta` records them as `rss_peak_ns`, `rss_peak_bytes`,
-`rss_last_ns` and `rss_last_bytes`. In live `prof peak-mem` output the
-`retained_bytes` snapshots and callsites give `allocated_bytes` and
-`resident_bytes` side by side. Both estimates weight each sampled backing
-by the inverse of its inclusion probability. Backings that share a page
-count only the bytes they occupy on that page. An unavailable residency
-reading leaves the callsite and snapshot resident total null. The weighted
-resident totals cover sampled backing classes and can differ from the
-process RSS.
+The runtime samples on allocation or free after ten milliseconds, at
+allocation and before release of payloads of at least 256 KiB, and at
+teardown. Linux `mincore` measures the overlap of live payloads with
+resident pages. The index tracks up to 65,536 blocks. A failed read or
+lost index entry leaves that sample's resident bytes unavailable.
+`peak_resident_bytes` is the highest successful payload sample.
+`prof peak-mem` pairs the peak and last successful process RSS reads
+from `/proc/self/statm` with contemporaneous payload snapshots.
+`process_max_rss_bytes` is the separate process high water reported by
+`getrusage`. These peaks need not coincide. No difference between them
+measures allocator overhead. With no successful reads the corresponding
+`resident_status` or `rss_status` is `unavailable`.
 
-`prof peak-mem` reports an `rss` table with one row for each recorded
-read, `peak` and then `last`. Each row gives the process `rss_bytes` beside
-the `retained_bytes` snapshot taken at the same timestamp: its ID, the
-weighted `allocated_bytes`, the weighted `resident_bytes` and
-`resident_share`, the resident bytes divided by RSS. The remainder of RSS
-is memory outside sampled backings, such as code, stacks and allocator
-overhead. Replay captures have no RSS reads and an empty table.
-
-`mem_alloc_agg` gives weighted allocation traffic, and `prof peak-mem`
-divides it by the run time to report `bytes_per_s`. Its `allocations`
-table ranks allocation sites by estimated bytes. `run_meta` lists
-`charged_bytes`, `slack_bytes` and `budget_near_misses` in
-`mem_absent_metrics`. `prof peak-mem` reports null budgets for live runs.
+Allocation-only executables, including those captured with `prof exec`
+without the diagnostic runtime, report metric version 1 and name the
+unavailable metrics in `mem_absent_metrics`. Their budget table is null.
 
 `hirsel prof attach` refuses memory sampling. Retained bytes can only be attributed to
 allocations that were sampled when they were made, so an attached capture

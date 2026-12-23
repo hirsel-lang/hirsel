@@ -416,7 +416,390 @@ type DirectLive {
     total: u64,
 }
 
+type ResidentRead {
+    ts: u64,
+    rss: u64,
+    retained: u64,
+    resident: Option[u64],
+}
+
+type DirectMetrics {
+    version: u64,
+    charged: u64,
+    charged_ts: u64,
+    slack: u64,
+    peak_slack: u64,
+    slack_ts: u64,
+    refused: u64,
+    requested: u64,
+    available: u64,
+    scopes: Map[u64, u64],
+    frames: Map[u64, u64],
+    retired: Map[u64, bool],
+    pushes: u64,
+    pops: u64,
+    peak_frames: u64,
+    suspensions: u64,
+    rss_peak: Option[ResidentRead],
+    rss_last: Option[ResidentRead],
+    resident_peak: Option[ResidentRead],
+    reads: u64,
+    failed: u64,
+    unreadable: u64,
+    high: Option[u64],
+    lost: u64,
+    state_lost: u64,
+    truncated: u64,
+    unavailable: u64,
+    allocated: u64,
+    freed: u64,
+    frees: u64,
+    attributed: u64,
+    resolved: List[bool],
+    footer: u64,
+}
+
+fn direct_metrics() -> DirectMetrics {
+    DirectMetrics(
+        version: 1,
+        charged: 0,
+        charged_ts: 0,
+        slack: 0,
+        peak_slack: 0,
+        slack_ts: 0,
+        refused: 0,
+        requested: 0,
+        available: 0,
+        scopes: map.new(),
+        frames: map.new(),
+        retired: map.new(),
+        pushes: 0,
+        pops: 0,
+        peak_frames: 0,
+        suspensions: 0,
+        rss_peak: None,
+        rss_last: None,
+        resident_peak: None,
+        reads: 0,
+        failed: 0,
+        unreadable: 0,
+        high: None,
+        lost: 0,
+        state_lost: 0,
+        truncated: 0,
+        unavailable: 0,
+        allocated: 0,
+        freed: 0,
+        frees: 0,
+        attributed: 0,
+        resolved: [],
+        footer: 0,
+    )
+}
+
+fn direct_resident(mut m: DirectMetrics, ev: DirectEvent, retained: u64) -> Result[(), String] {
+    let resident = if ev.size == int.U64_MAX {
+        m.failed += 1
+        None
+    } else {
+        if ev.size > retained {
+            return Error("resident payload exceeds live allocations")
+        }
+        Some(ev.size)
+    }
+    let sample = ResidentRead(ts: ev.ts, rss: ev.address, retained: retained, resident: resident)
+    if let Some(n) = resident {
+        if let Some(old) = view m.resident_peak {
+            if n > option.unwrap(old.resident) {
+                m.resident_peak = Some(clone(sample))
+            }
+        } else {
+            m.resident_peak = Some(clone(sample))
+        }
+    }
+    if ev.pc != int.U64_MAX && ev.pc > option.unwrap_or(m.high, 0) {
+        m.high = Some(ev.pc)
+    }
+    if ev.address == int.U64_MAX {
+        m.unreadable += 1
+    } else {
+        m.reads += 1
+        if let Some(old) = view m.rss_peak {
+            if ev.address > old.rss {
+                m.rss_peak = Some(clone(sample))
+            }
+        } else {
+            m.rss_peak = Some(clone(sample))
+        }
+        m.rss_last = Some(clone(sample))
+    }
+    Ok(())
+}
+
+fn direct_observation(
+    mut b: prof_import.ProfileBuilder,
+    mut st: DirectState,
+    ev: DirectEvent,
+) -> Result[(), String] {
+    let tag = ev.class
+    let addr = ev.address
+    if tag == 258 {
+        if ev.pc != 2 || st.metrics.version != 1 {
+            return Error("unsupported memory observation")
+        }
+        st.metrics.version = ev.pc
+        st.metrics.charged_ts = ev.ts
+        st.metrics.slack_ts = ev.ts
+    }
+    // Launch argument and grant buffers can be sampled before the root payer exists.
+    if tag == 265 {
+        return direct_resident(mut st.metrics, ev, st.retained)
+    }
+    if st.metrics.version != 2 {
+        return Error("missing memory observation header")
+    }
+    if tag == 258 || tag == 269 {
+        let i = list.len(b.hprof.budget_scopes)
+        let parent = match option.copied(map.get(st.metrics.scopes, ev.pc)) {
+            Some(pos) => Some(pos + 1),
+            None => None,
+        }
+        list.push(
+            mut b.hprof.budget_scopes,
+            hprof_format.BudgetScopeRow(
+                scope_id: i + 1,
+                parent_id: parent,
+                scope_kind: if tag == 258 {
+                    "root"
+                } else {
+                    "bound"
+                },
+                task_id: 0,
+                callsite_id: None,
+                enter_ts: ev.ts,
+                exit_ts: None,
+                limit_val: if tag == 258 && ev.size == 0 {
+                    None
+                } else {
+                    Some(ev.size)
+                },
+                peak_val: Some(0),
+                refused: false,
+            ),
+        )
+        map.insert(mut st.metrics.scopes, addr, i)
+    } else if tag == 259 || tag == 268 {
+        if ev.pc > st.metrics.charged {
+            st.metrics.charged = ev.pc
+            st.metrics.charged_ts = ev.ts
+            b.hprof.budget_scopes[0].peak_val = Some(ev.pc)
+        }
+        if tag == 268 {
+            if st.metrics.footer != 267
+                || ev.size != st.metrics.suspensions
+                || st.metrics.pushes != st.metrics.pops
+                || map.len(st.metrics.retired) != 0 {
+                return Error("incomplete release worklist")
+            }
+            b.hprof.budget_scopes[0].exit_ts = Some(ev.ts)
+            st.metrics.footer = tag
+        }
+    } else if tag == 270 || tag == 271 || tag == 261 {
+        if tag == 261 {
+            st.metrics.refused += 1
+            st.metrics.requested = ev.size
+            st.metrics.available = ev.pc
+        }
+        if let Some(i) = option.copied(map.get(st.metrics.scopes, addr)) {
+            if tag == 270 {
+                b.hprof.budget_scopes[i].exit_ts = Some(ev.ts)
+                let _ = map.remove(mut st.metrics.scopes, addr)
+            } else if tag == 261 {
+                b.hprof.budget_scopes[i].refused = true
+            } else {
+                let limit = option.unwrap(b.hprof.budget_scopes[i].limit_val)
+                if ev.size > limit {
+                    return Error("invalid memory budget")
+                }
+                let used = limit - ev.size
+                if used > option.unwrap(b.hprof.budget_scopes[i].peak_val) {
+                    b.hprof.budget_scopes[i].peak_val = Some(used)
+                }
+            }
+        }
+    } else if tag == 260 {
+        let Some(n) = int.checked_add(st.metrics.slack, ev.size) else {
+            return Error("region slack overflow")
+        }
+        if ev.pc > n {
+            return Error("negative region slack")
+        }
+        st.metrics.slack = n - ev.pc
+        if st.metrics.slack > st.metrics.peak_slack {
+            st.metrics.peak_slack = st.metrics.slack
+            st.metrics.slack_ts = ev.ts
+        }
+    } else if tag >= 262 && tag <= 264 {
+        let Some(entry) = map.get(st.live, addr) else {
+            return Error("release frame without allocation")
+        }
+        if ev.size != 48 || entry.size != ev.size {
+            return Error("wrong release frame size")
+        }
+        if tag == 263 {
+            if map.remove(mut st.metrics.frames, addr) != Some(ev.pc) {
+                return Error("unmatched release frame")
+            }
+            map.insert(mut st.metrics.retired, addr, true)
+            st.metrics.pops += 1
+        } else {
+            if map.contains(st.metrics.frames, addr)
+                || map.contains(st.metrics.retired, addr)
+                || (tag == 264 && !map.contains(st.metrics.frames, ev.pc))
+                || (tag == 262 && ev.pc != 0) {
+                return Error("invalid release frame parent")
+            }
+            if tag == 264 {
+                st.metrics.suspensions += 1
+            }
+            map.insert(mut st.metrics.frames, addr, ev.pc)
+            st.metrics.pushes += 1
+            st.metrics.peak_frames = order.max(st.metrics.peak_frames, map.len(st.metrics.frames))
+        }
+    } else if tag == 266 {
+        if st.metrics.footer != 0 || addr < st.alloc_count || ev.size < st.metrics.frees {
+            return Error("invalid allocator totals")
+        }
+        let Some(lost) = int.checked_add(addr - st.alloc_count, ev.size - st.metrics.frees) else {
+            return Error("allocator loss overflow")
+        }
+        st.metrics.lost = lost
+        st.metrics.state_lost = ev.pc
+        st.metrics.footer = tag
+    } else if tag == 267 {
+        if st.metrics.footer != 266
+            || addr != st.metrics.pushes
+            || ev.size != st.metrics.pops
+            || ev.pc != 48 * st.metrics.peak_frames {
+            return Error("release frame totals disagree with trace")
+        }
+        st.metrics.footer = tag
+    } else {
+        return Error("unknown memory observation")
+    }
+    Ok(())
+}
+
+fn memory_count(mut b: prof_import.ProfileBuilder, key: String, n: u64) {
+    hprof_format.meta_set(mut b.hprof.meta, key, "\(n)", true)
+}
+
+fn direct_quality(mut b: prof_import.ProfileBuilder, st: DirectState) {
+    let m = view st.metrics
+    for (
+        key,
+        value,
+    ) in [
+        ("metric_version", m.version),
+        ("mem_records", st.records),
+        ("mem_records_lost", m.lost),
+        ("mem_state_lost", m.state_lost),
+        ("mem_unmatched", st.records - st.alloc_count - m.frees),
+        ("mem_stacks", st.alloc_count),
+        ("mem_stacks_truncated", m.truncated),
+        ("mem_unwind_failed", m.unavailable),
+        ("mem_allocated_bytes", m.allocated),
+        ("mem_freed_bytes", m.freed),
+        ("mem_frees", m.frees),
+        ("mem_live_count", st.alloc_count - m.frees),
+        ("mem_attributed_bytes", m.attributed),
+    ] {
+        memory_count(mut b, key, value)
+    }
+    if m.allocated != 0 {
+        memory_count(
+            mut b,
+            "mem_attributed_ppm",
+            round_u64(float.from_int(m.attributed) * 1000000.0 / float.from_int(m.allocated)),
+        )
+    }
+    if m.version == 1 {
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "mem_absent_metrics",
+            "charged_bytes,slack_bytes,budget_near_misses,rss",
+            false,
+        )
+        return
+    }
+    for (
+        key,
+        value,
+    ) in [
+        ("release_worklist_pushes", m.pushes),
+        ("release_worklist_pops", m.pops),
+        ("release_worklist_live_frames", map.len(m.frames)),
+        ("release_worklist_frames_max", m.peak_frames),
+        ("release_worklist_bytes_max", 48 * m.peak_frames),
+        ("release_worklist_bytes_total", 48 * m.pushes),
+        ("release_worklist_suspends", m.suspensions),
+        ("peak_charged_bytes", m.charged),
+        ("peak_slack_bytes", m.peak_slack),
+        ("slack_bytes", m.slack),
+        ("budget_refusals", m.refused),
+        ("rss_reads", m.reads),
+        ("rss_read_failures", m.unreadable),
+        ("rss_mincore_failures", m.failed),
+        (
+            "mem_complete",
+            if m.footer == 268 {
+                1u64
+            } else {
+                0u64
+            },
+        ),
+    ] {
+        memory_count(mut b, key, value)
+    }
+    if m.refused != 0 {
+        memory_count(mut b, "budget_last_requested", m.requested)
+        memory_count(mut b, "budget_last_available", m.available)
+    }
+    let _ = push_peak_snapshot(mut b, "charged_bytes", None, m.charged_ts, m.charged, None)
+    let _ = push_peak_snapshot(mut b, "slack_bytes", None, m.slack_ts, m.peak_slack, None)
+    if let Some(high) = m.high {
+        memory_count(mut b, "process_max_rss_bytes", high)
+    }
+    if let Some(peak) = view m.resident_peak {
+        let n = option.unwrap(peak.resident)
+        memory_count(mut b, "peak_resident_bytes", n)
+        let _ = push_peak_snapshot(mut b, "resident_bytes", None, peak.ts, n, Some(n))
+    } else {
+        hprof_format.meta_set(mut b.hprof.meta, "resident_status", "unavailable", false)
+    }
+    if m.reads == 0 {
+        hprof_format.meta_set(mut b.hprof.meta, "rss_status", "unavailable", false)
+    }
+    for (key, item) in [("peak", clone(m.rss_peak)), ("last", clone(m.rss_last))] {
+        if let Some(reading) = item {
+            memory_count(mut b, "rss_\(key)_bytes", reading.rss)
+            memory_count(mut b, "rss_\(key)_ns", reading.ts)
+            if key == "peak" || reading.ts != option.unwrap(clone(m.rss_peak)).ts {
+                let _ = push_peak_snapshot(
+                    mut b,
+                    "retained_bytes",
+                    None,
+                    reading.ts,
+                    reading.retained,
+                    reading.resident,
+                )
+            }
+        }
+    }
+}
+
 type DirectState {
+    metrics: DirectMetrics,
     seed: u64,
     rate: u64,
     end: u64,
@@ -444,6 +827,7 @@ type DirectState {
 
 fn new_direct_state(seed: u64, rate: u64, end: u64) -> DirectState {
     DirectState(
+        metrics: direct_metrics(),
         seed: seed,
         rate: rate,
         end: end,
@@ -603,7 +987,7 @@ fn direct_step(
     mut st: DirectState,
     ev: DirectEvent,
 ) -> Result[bool, String] {
-    if ev.ts < st.previous || ev.address == 0 {
+    if ev.ts < st.previous || (ev.address == 0 && (ev.class < 265 || ev.class > 267)) {
         return Error("invalid allocation event")
     }
     if ev.ts > st.end {
@@ -612,6 +996,10 @@ fn direct_step(
     }
     st.previous = ev.ts
     st.stream_events += 1
+    if ev.class >= 258 && ev.class <= 271 {
+        direct_observation(mut b, mut st, ev)?
+        return Ok(true)
+    }
     if ev.class == 257 {
         if ev.size != 0 && list.len(st.pending_callers) < 64 {
             list.push(mut st.pending_callers, ev.size)
@@ -633,6 +1021,12 @@ fn direct_step(
             compact_direct_live(mut st.live)
             st.tombstones = 0
         }
+        if map.contains(st.metrics.frames, ev.address) {
+            return Error("free of active release frame")
+        }
+        let _ = map.remove(mut st.metrics.retired, ev.address)
+        st.metrics.frees += 1
+        st.metrics.freed += entry.size
         st.retained -= entry.size
         st.site_live[entry.si].size -= entry.size
         st.site_live[entry.si].count -= 1
@@ -650,6 +1044,15 @@ fn direct_step(
             st.totals[ti].lifetime = nl
         }
         return Ok(true)
+    }
+    if (ev.class & 511) > 255 || ev.class >= 1536 {
+        return Error("unknown allocation class")
+    }
+    if (ev.class & 512) != 0 {
+        st.metrics.truncated += 1
+    }
+    if (ev.class & 1024) != 0 || ev.pc == 1 {
+        st.metrics.unavailable += 1
     }
     if map.contains(st.live, ev.address) || ev.pc == 0 {
         return Error("invalid native allocation")
@@ -678,6 +1081,13 @@ fn direct_step(
                 Some(x) => x,
                 None => {
                     let x = list.len(st.site_live)
+                    let mut attributed = false
+                    for frame in frames {
+                        if option.is_some(frame.symbol.function) {
+                            attributed = true
+                        }
+                    }
+                    list.push(mut st.metrics.resolved, attributed)
                     list.push(mut st.site_live, PeakMember(site: s, size: 0, count: 0))
                     map.insert(mut st.site_pos, s, x)
                     x
@@ -686,6 +1096,13 @@ fn direct_step(
             map.insert(mut st.stack_sites, take stack_key, (s, idx))
             (s, idx)
         },
+    }
+    let Some(allocated) = int.checked_add(st.metrics.allocated, ev.size) else {
+        return Error("allocation traffic exceeds u64")
+    }
+    st.metrics.allocated = allocated
+    if st.metrics.resolved[si] {
+        st.metrics.attributed += ev.size
     }
     st.alloc_count += 1
     let id = st.alloc_count
@@ -799,6 +1216,9 @@ fn direct_peak_step(
     mut peak_sites: List[PeakMember],
     ev: DirectEvent,
 ) -> Result[(), String] {
+    if ev.class >= 258 && ev.class <= 271 {
+        return Ok(())
+    }
     if ev.class == 257 {
         if ev.size != 0 && list.len(pending_callers) < 64 {
             list.push(mut pending_callers, ev.size)
@@ -898,24 +1318,11 @@ fn direct_finish(
         )
     }
     hprof_format.meta_set(mut b.hprof.meta, "mem_mode", "sampled", false)
-    hprof_format.meta_set(mut b.hprof.meta, "metric_version", "1", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_records", "\(st.records)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_records_lost", "0", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_state_lost", "0", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_unmatched", "0", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_stacks", "\(st.alloc_count)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_stacks_truncated", "0", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_unwind_failed", "0", true)
+    direct_quality(mut b, st)
     hprof_format.meta_set(mut b.hprof.meta, "mem_callsites_exact", "0", true)
     hprof_format.meta_set(mut b.hprof.meta, "host.prof.mem_rate", "\(st.rate)", true)
     hprof_format.meta_set(mut b.hprof.meta, "memory_enabled", "1", true)
     hprof_format.meta_set(mut b.hprof.meta, "mem_provider", "direct_allocator", false)
-    hprof_format.meta_set(
-        mut b.hprof.meta,
-        "mem_absent_metrics",
-        "charged_bytes,slack_bytes,budget_near_misses,rss",
-        false,
-    )
     hprof_format.meta_set(mut b.hprof.meta, "live_bytes", "\(st.retained)", true)
     hprof_format.meta_set(mut b.hprof.meta, "peak_live_bytes", "\(st.peak_size)", true)
 }
@@ -946,6 +1353,10 @@ fn direct_memory(
             break
         }
         pos += 40
+    }
+    if st.alloc_count - st.metrics.frees != map.len(st.live)
+        || st.metrics.allocated - st.metrics.freed != st.retained {
+        return Error("unbalanced native allocation lifetimes")
     }
     map.clear(mut st.live)
     let end_members = collect_live_members(st.site_live, st.retained)?
@@ -1049,6 +1460,10 @@ fn direct_memory_open(
             return Error("unexpected end of capture")
         }
         off += avail
+    }
+    if st.alloc_count - st.metrics.frees != map.len(st.live)
+        || st.metrics.allocated - st.metrics.freed != st.retained {
+        return Error("unbalanced native allocation lifetimes")
     }
     map.clear(mut st.live)
     let end_members = collect_live_members(st.site_live, st.retained)?

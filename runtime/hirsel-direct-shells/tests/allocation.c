@@ -85,7 +85,91 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *config, Hir
     return 0;
 }
 
-static void verify_alloc_observer(void) {
+static bool descend(Context *ctx, void *data, uint64_t *cursor, HirselCoreWorklist *work) {
+    (void)ctx;
+    if (*cursor || !*(void **)data) return true;
+    *cursor = 1;
+    void *child = *(void **)data;
+    hirsel_core_release_buffer_enqueue(work, child, 16, child, descend, 0);
+    return false;
+}
+
+typedef struct Link {
+    uint64_t refs;
+    struct Link *edges[2];
+    bool atomic;
+} Link;
+
+static Link *link_new(Context *ctx, bool atomic, Link *a, Link *b) {
+    Allocation r = hirsel_core_alloc(ctx, NULL, sizeof(Link), 8, sizeof(Link), false, 0);
+    Link *node = r.pointer;
+    assert(node);
+    hirsel_core_counted_init(node, atomic);
+    node->edges[0] = a;
+    node->edges[1] = b;
+    node->atomic = atomic;
+    return node;
+}
+
+static bool last(Link *node) {
+    return node->atomic ? hirsel_core_arc_decrement_for_replay(node) : --node->refs == 0;
+}
+
+static bool descend_links(Context *ctx, void *data, uint64_t *cursor, HirselCoreWorklist *work) {
+    (void)ctx;
+    Link *node = data;
+    while (*cursor < 2) {
+        Link *child = node->edges[(*cursor)++];
+        if (child && last(child)) {
+            hirsel_core_release_buffer_enqueue(work, child, sizeof(Link), child, descend_links, 0);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void release_diamond(Context *ctx, bool atomic) {
+    const HirselCoreFixedDescriptor desc = {descend_links, sizeof(Link), 0};
+    Link *middle = link_new(ctx, atomic, link_new(ctx, atomic, NULL, NULL), NULL);
+    hirsel_core_share(middle, atomic);
+    hirsel_core_share(middle, atomic);
+    Link *left = link_new(ctx, atomic, middle, NULL);
+    Link *right = link_new(ctx, atomic, middle, NULL);
+    Link *root = link_new(ctx, atomic, left, right);
+    hirsel_core_share(root, atomic);
+    assert(!last(root) && last(root));
+    assert(!hirsel_core_release(ctx, root, &desc, 0));
+    assert(hirsel_core_try_unwrap(middle, atomic) && last(middle));
+    assert(!hirsel_core_release(ctx, middle, &desc, 0));
+}
+
+enum { RESERVE = 4 << 20, DEPTH = 31, REPORT_BYTES = 32 + 256 };
+
+static void measured_sequence(Context *ctx) {
+    Allocation a = hirsel_core_alloc(ctx, NULL, RESERVE, 4096, RESERVE, false, 0);
+    assert(a.pointer);
+    for (size_t i = 0; i < RESERVE; i += 4096) ((volatile char *)a.pointer)[i] = 1;
+    hirsel_core_free(a.pointer, RESERVE);
+    assert(hirsel_core_frame_admit(ctx, RESERVE, false).pointer);
+    a = hirsel_core_alloc(ctx, NULL, 16, 8, 1, false, 0);
+    assert(!a.pointer && a.capacity.requested == 1 && a.capacity.available == 0);
+    hirsel_core_frame_refund(ctx, RESERVE);
+    HirselCoreRegion *r = hirsel_core_region_open(ctx);
+    assert(hirsel_core_region_alloc(ctx, r, 24, 8, 24, false).pointer);
+    hirsel_core_region_close(r);
+    void *head = NULL;
+    for (size_t i = 0; i < DEPTH; ++i) {
+        a = hirsel_core_alloc(ctx, NULL, 16, 8, 16, false, 0);
+        assert(a.pointer);
+        *(void **)a.pointer = head;
+        head = a.pointer;
+    }
+    assert(!hirsel_core_release_buffer(ctx, head, 16, head, descend, 0));
+    release_diamond(ctx, false);
+    release_diamond(ctx, true);
+}
+
+static void verify_alloc_observer(bool memory) {
     FILE *tmp = tmpfile();
     assert(tmp);
     int fd = fileno(tmp);
@@ -99,6 +183,7 @@ static void verify_alloc_observer(void) {
         assert(setenv("HIRSEL_PROF_ALLOC_FD", "198", 1) == 0);
         Context *ctx = hirsel_core_context_new(4UL << 20);
         hirsel_core_task_bind(ctx);
+        measured_sequence(ctx);
         Allocation small = hirsel_core_alloc(ctx, NULL, 96, 32, 96, false, 0);
         Allocation large = hirsel_core_alloc(ctx, NULL, 300000, 16, 300000, false, 0);
         assert(small.pointer && large.pointer);
@@ -120,13 +205,65 @@ static void verify_alloc_observer(void) {
     assert(live);
     size_t live_n = 0;
     uint64_t prev_ts = 0;
+    uint64_t frames[DEPTH], live_size = 0, peak = 0, pushes = 0, pops = 0, suspended = 0;
+    uint64_t *sizes = calloc(count, sizeof(uint64_t));
+    assert(sizes);
+    uint64_t roots = 0, since_root = 0;
+    int observed = 0, reserved = 0, touched = 0, refused = 0, slack = 0, charged = 0, checked = 0;
     int saw_arena = 0, saw_heap = 0, saw_free = 0, saw_stack = 0;
     for (size_t i = 0; i < count; ++i) {
         uint64_t rec[5];
         assert(read(fd, rec, sizeof(rec)) == (ssize_t)sizeof(rec));
         uint64_t ts = rec[0], addr = rec[1], size = rec[2], cls = rec[3], pc = rec[4];
-        assert(ts >= prev_ts && addr != 0);
+        assert(ts >= prev_ts);
         prev_ts = ts;
+        if (cls >= 258 && cls <= 271) {
+            if (cls == 258) {
+                assert(pc == 2);
+                observed++;
+            } else if (cls == 259 && observed == 1 && size == RESERVE) {
+                assert(pc == RESERVE);
+                ++charged;
+            } else if (cls == 260 && observed == 1) {
+                if (size == 4096 && pc == 24) ++slack;
+                if (size == 0 && pc == 4072) ++slack;
+            } else if (cls == 261 && observed == 1) {
+                assert(charged == 2 && size == 1 && pc == 0);
+                ++refused;
+            } else if (cls == 265 && observed == 1 && live_size == RESERVE + REPORT_BYTES) {
+                if (!reserved) { assert(size == REPORT_BYTES); ++reserved; }
+                else { assert(size == RESERVE + REPORT_BYTES); ++touched; }
+            } else if (cls == 262 || cls == 264 || cls == 263) {
+                assert(size == 48 && pushes >= pops);
+                if (cls == 263) {
+                    assert(pushes > pops && frames[pushes - pops - 1] == addr);
+                    ++pops;
+                    if (pops == pushes) {
+                        const uint64_t expected[] = {DEPTH, 3, 2, 3, 2};
+                        assert(roots < 5 && pushes - since_root == expected[roots]);
+                        since_root = pushes;
+                        ++roots;
+                    }
+                } else {
+                    assert(pushes - pops < DEPTH);
+                    assert(pc == (pushes == pops ? 0 : frames[pushes - pops - 1]));
+                    assert((cls == 264) == (pc != 0));
+                    suspended += cls == 264;
+                    frames[pushes - pops] = addr;
+                    ++pushes;
+                    if (pushes - pops > peak) peak = pushes - pops;
+                }
+            } else if (cls == 266) {
+                assert(addr == (uint64_t)saw_free + live_n && size == (uint64_t)saw_free && pc == 0);
+            } else if (cls == 267) {
+                assert(addr == pushes && size == pops && pops == pushes && pc == peak * 48);
+                ++checked;
+            } else if (cls == 268) {
+                assert(size == suspended);
+            }
+            continue;
+        }
+        assert(addr != 0);
         if (cls == 257) {
             assert(size != 0);
             saw_stack++;
@@ -137,10 +274,15 @@ static void verify_alloc_observer(void) {
                 if (live[j] == addr) { found = j; break; }
             }
             assert(found < live_n);
+            live_size -= sizes[found];
             live[found] = live[--live_n];
+            sizes[found] = sizes[live_n];
             saw_free++;
         } else {
+            cls &= 511;
             assert(pc != 0 && (cls == 1 || cls == 255));
+            sizes[live_n] = size;
+            live_size += size;
             for (size_t j = 0; j < live_n; ++j) assert(live[j] != addr);
             live[live_n++] = addr;
             if (cls == 1 && size == 96) saw_arena++;
@@ -148,6 +290,13 @@ static void verify_alloc_observer(void) {
         }
     }
     assert(saw_arena >= 1 && saw_heap >= 1 && saw_free >= 2 + BLOCKS);
+    assert(observed == (memory ? 2 : 0));
+    if (memory) {
+        assert(reserved == 1 && touched == 1 && refused == 1 && slack == 2);
+        assert(roots == 5 && peak == DEPTH && pushes == DEPTH + 10);
+        assert(suspended == pushes - roots && checked == 2);
+    }
+    free(sizes);
     (void)saw_stack;
     free(live);
     fclose(tmp);
@@ -266,12 +415,13 @@ static void verify_extended_bins_and_slabs(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2) {
+    bool memory = argc == 2 && !strcmp(argv[1], "--memory");
+    if (argc == 2 && !memory) {
         uint64_t count = UINT64_MAX;
         hirsel_core_share(&count, !strcmp(argv[1], "atomic"));
         return 1;
     }
-    verify_alloc_observer();
+    verify_alloc_observer(memory);
     verify_extended_bins_and_slabs();
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;

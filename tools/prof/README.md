@@ -79,8 +79,11 @@ On Linux, `run` uses the package directory for source snippets. Pass
 relative Hirsel paths from debug information and checks available digests.
 It only embeds lines referenced by captured frames.
 
-Use `--mem --set host.prof.mem_rate=1` for every allocation. Build
-the workload with this tree's compiler and the empty target shell.
+Use `--mem --set host.prof.mem_rate=1` for every allocation. On Linux x86-64,
+`prof run --mem` selects the kit's pinned memory shell. It adds [root charges,
+region slack, release frames and residency](../../docs/spec/profiling.md#memory-and-budgets)
+to the allocation stream. For an allocation-only capture use `prof exec --mem`
+with a regular build.
 The observer records aligned payload allocations, releases, allocation sites and timestamps
 on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
