@@ -354,6 +354,13 @@ from the wait. Body reads, runner calls and reads obey this bound. A route's `st
 first-head, idle, head or body deadline gives 408, and an expired handler deadline gives
 503. Both close the connection. After commit, timeout closes without another status.
 
+The ingress applies `first_head_ms` from accept to each new HTTP/1.1 connection on both of
+its public ports, including port 80 when that port only redirects. The limit is the same
+before and after the connection reaches the Front. The ingress limits a TLS handshake to 10
+seconds and closes without a response when it fails. If a handshake ends after
+`first_head_ms`, the connection gets its 408 at once. A silent HTTP/2 connection closes after
+60 seconds without an HTTP/1.1 response.
+
 ### HTTP-6: The anchored request and the read buffer
 
 The scoped `Request in buf` anchors `method`, `target`, `path`, `segments`, `query` and

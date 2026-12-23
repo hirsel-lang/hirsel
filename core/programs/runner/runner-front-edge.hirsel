@@ -1044,6 +1044,7 @@ type EdgeIdleHttps: send {
     protocol: EdgeProtocol,
     peer: Addr,
     accepted: u64,
+    first_head_ms: u64,
     stop: Option[EdgeStop],
     clock: Clock,
     events: Sender[EdgeEvent],
@@ -1058,31 +1059,29 @@ fn wait_https_idle(take job: EdgeIdleHttps) waits {
         protocol,
         peer,
         accepted,
+        first_head_ms,
         stop: take stop,
         clock,
         events: take events,
     ) = take job
     let mut reader = take r
-    let until = At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_IDLE_NS))
-    match host.recv_ready(mut reader, until) {
-        Ok(()) => {
-            let _ = channel.send(
-                events,
-                EdgeIdleReady(
-                    id,
-                    take reader,
-                    take w,
-                    take binding,
-                    protocol,
-                    peer,
-                    accepted,
-                    None,
-                ),
-            )
-        },
-        Error(_) => {
-            let _ = channel.send(events, EdgeIdleEnded(id))
-        },
+    let own = match protocol {
+        EdgeHttp1 => std.clock.deadline_after_ms(accepted, first_head_ms),
+        EdgeHttp2 => host.mono_ns(clock) + EDGE_IDLE_NS,
+    }
+    let ready = match host.recv_ready(mut reader, At(clock, clamp_edge_deadline(stop, own))) {
+        Ok(()) => true,
+        // The Front answers 408 to a head that is already late.
+        Error(TimedOut) => protocol == EdgeHttp1,
+        Error(_) => false,
+    }
+    if ready {
+        let _ = channel.send(
+            events,
+            EdgeIdleReady(id, take reader, take w, take binding, protocol, peer, accepted, None),
+        )
+    } else {
+        let _ = channel.send(events, EdgeIdleEnded(id))
     }
 }
 
@@ -1177,6 +1176,7 @@ pub fn serve_edge_https(
     directory: FrontDirectory,
     handoff: Sender[EdgeHandoff],
     limits: EdgeLimits,
+    first_head_ms: u64,
     take stop: Option[Receiver[u64]],
     n: Net,
     r: Random,
@@ -1297,6 +1297,7 @@ pub fn serve_edge_https(
                                 protocol,
                                 peer,
                                 accepted,
+                                first_head_ms,
                                 stop: share_opt_edge_stop(stop_signal),
                                 clock,
                                 events: channel.sender(to),
@@ -1763,6 +1764,7 @@ type EdgeHttpIdle: send {
     socket: Socket,
     peer: Addr,
     accepted: u64,
+    head_end: u64,
     stop: Option[EdgeStop],
     clock: Clock,
     events: Sender[HttpEdgeEvent],
@@ -1774,21 +1776,28 @@ fn wait_http_idle(take job: EdgeHttpIdle) waits {
         socket: take socket,
         peer,
         accepted,
+        head_end,
         stop: take stop,
         clock,
         events: take events,
     ) = take job
     let (take source, take sink) = net.split(take socket)
     let mut input = take source
-    let until = At(clock, clamp_edge_deadline(stop, accepted + EDGE_HANDSHAKE_NS))
-    match host.recv_ready(mut input, until) {
+    let mut output = take sink
+    match host.recv_ready(mut input, At(clock, clamp_edge_deadline(stop, head_end))) {
         Ok(()) => {
-            let _ = channel.send(events, HttpIdleReady(id, take input, take sink, peer, accepted))
+            let _ = channel.send(events, HttpIdleReady(id, take input, take output, peer, accepted))
+            return
         },
-        Error(_) => {
-            let _ = channel.send(events, HttpIdleEnded(id))
-        },
+        Error(TimedOut) => refuse_late_head(mut output, stop, clock),
+        Error(_) => (),
     }
+    let _ = channel.send(events, HttpIdleEnded(id))
+}
+
+fn refuse_late_head(mut output: WriteHalf, stop: Option[EdgeStop], clock: Clock) waits {
+    let end = clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_DIAL_NS)
+    let _ = std.http_writer.reply_error_until(mut output, 408u16, clock, end, None)
 }
 
 type EdgeHttpWork: send {
@@ -1797,6 +1806,7 @@ type EdgeHttpWork: send {
     output: WriteHalf,
     peer: Addr,
     accepted: u64,
+    head_end: u64,
     routing: Option[FrontRouting],
     plain: Option[Edge],
     stop: Option[EdgeStop],
@@ -1808,6 +1818,7 @@ pub fn serve_edge_http(
     take listener: Listener,
     directory: FrontDirectory,
     limits: EdgeLimits,
+    first_head_ms: u64,
     take stop: Option[Receiver[u64]],
     clock: Clock,
     tasks: Tasks,
@@ -1816,6 +1827,7 @@ pub fn serve_edge_http(
         take listener,
         HttpRedirect(share_directory(directory)),
         limits,
+        first_head_ms,
         take stop,
         clock,
         tasks,
@@ -1827,6 +1839,7 @@ pub fn serve_edge_plain(
     e: Edge,
     handoff: Sender[EdgeHandoff],
     limits: EdgeLimits,
+    first_head_ms: u64,
     take stop: Option[Receiver[u64]],
     clock: Clock,
     tasks: Tasks,
@@ -1835,6 +1848,7 @@ pub fn serve_edge_plain(
         take listener,
         HttpPlain(share_edge(e), channel.sender(handoff)),
         limits,
+        first_head_ms,
         take stop,
         clock,
         tasks,
@@ -1845,6 +1859,7 @@ fn serve_edge_port80(
     take listener: Listener,
     take mode: HttpEdgeMode,
     limits: EdgeLimits,
+    first_head_ms: u64,
     take stop: Option[Receiver[u64]],
     clock: Clock,
     tasks: Tasks,
@@ -1913,6 +1928,7 @@ fn serve_edge_port80(
                         socket: take socket,
                         peer,
                         accepted,
+                        head_end: std.clock.deadline_after_ms(accepted, first_head_ms),
                         stop: share_opt_edge_stop(stop_signal),
                         clock,
                         events: channel.sender(to),
@@ -1949,6 +1965,7 @@ fn serve_edge_port80(
                         output: take output,
                         peer,
                         accepted,
+                        head_end: std.clock.deadline_after_ms(accepted, first_head_ms),
                         routing: take routing,
                         plain: take plain,
                         stop: share_opt_edge_stop(stop_signal),
@@ -2048,6 +2065,7 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
         output: take sink,
         peer,
         accepted,
+        head_end,
         routing: take routing,
         plain: take plain,
         stop: take stop,
@@ -2060,7 +2078,7 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
     let mut cursor = std.http1.cursor()
     let mut head = std.http1.head()
     loop {
-        let until = At(clock, clamp_edge_deadline(stop, accepted + EDGE_HANDSHAKE_NS))
+        let until = At(clock, clamp_edge_deadline(stop, head_end))
         let spare = list.capacity(buffer) - list.len(buffer)
         let want = if spare > 0u64 {
             order.min(spare, std.http1.HEAD_MAX - list.len(buffer))
@@ -2081,7 +2099,10 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
         }
         match host.recv_bounded(mut input, mut buffer, want, until) {
             Ok(k) if k > 0u64 => (),
-            _ => {
+            take ended => {
+                if let Error(TimedOut) = ended {
+                    refuse_late_head(mut output, stop, clock)
+                }
                 let _ = channel.send(events, HttpWorkEnded(id))
                 return
             },
@@ -2095,7 +2116,6 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
             },
         }
     }
-    let until = At(clock, clamp_edge_deadline(stop, accepted + EDGE_HANDSHAKE_NS))
     let reply = match plain {
         Some(e) => {
             let routes = arc.share(latest.read(e.routes).items)
