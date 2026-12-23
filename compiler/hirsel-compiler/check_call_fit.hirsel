@@ -334,16 +334,21 @@ fn wrapping_variant(
     Ok(found)
 }
 
-/// OWN-7: argument `i` of a `take View[T]` parameter is a view, written bare. An owned place is
-/// never moved there, so it is viewed at the argument.
+/// OWN-7: argument `i` of a `View[T]` parameter, unmarked or `take`, is a view and never written
+/// `take`. An unmarked parameter views a bare owned place; a `take` one is given a view.
 pkg fn view_given(
     m: source.syntax.Module, c: Ctx, w: Flow, kind: u8, target: u32, i: u64, a: source.syntax.Arg,
 ) -> Result[(), Refusal] {
-    let views = if kind == FUNCTION {
+    let (views, bare) = if kind == FUNCTION {
         let ps = m.functions[int.widen(target)].params
-        i < int.widen(ps.len) && takes_view(m, m.params[low(ps) + i])
-    } else { kind == CALL_VALUE && types.takes_view(c.tys, target, i) }
-    if !views { return Ok(()) }
+        if i >= int.widen(ps.len) { return Ok(()) }
+        let p = m.params[low(ps) + i]
+        (direct_view(m, p.ty), p.mode == source.syntax.PLAIN)
+    } else {
+        let viewed = kind == CALL_VALUE && types.views_parameter(c.tys, target, i)
+        (viewed, viewed && !types.takes_view(c.tys, target, i))
+    }
+    if !views || bare && a.mode != source.syntax.TAKE { return Ok(()) }
     let actual = c.types[int.widen(a.value.index)]
     let given = a.mode == source.syntax.VIEW || !owning_type(m, c, actual)
         || view_value(m, c, w, a.value) || reads_view(m, c, w, a.value)
@@ -351,7 +356,7 @@ pkg fn view_given(
     if a.mode == source.syntax.TAKE {
         let mut r = refuse(m, token_of(m, a.value), "OWN-7", "unexpected `take`: the parameter receives a view")
         let mark = source.syntax.token(m, prefix_token(m, a.value)).span
-        let text = if given { "" } else { "view " }
+        let text = if given || bare { "" } else { "view " }
         r.detail.rows[0].edits = [Repair(kind: SuggestedEdit, start: int.widen(mark.start), end: start, text: ir.dup(text))]
         return Error(take r)
     }
@@ -389,4 +394,61 @@ pkg fn taken_view_slot(m: source.syntax.Module, c: Ctx, local: u32) -> bool {
         if c.scope.locals[k] == local { return n > 0 && spelled(m, n - 1, "take") && spelled(m, n + 1, ":") }
     }
     false
+}
+
+/// OWN-3: an `Option` of views is copyable, so no place of one is written `take`.
+pkg fn optional_view_bare(
+    m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, take rule: String,
+) -> Result[(), Refusal] {
+    if !is_view_option(c, c.types[int.widen(x.index)]) || !source.syntax.names_place(m, x) { return Ok(()) }
+    let mut r = refuse(m, token_of(m, x), take rule, "unexpected `take`: an `Option` of views is copied")
+    let mark = source.syntax.token(m, prefix_token(m, x)).span
+    let start: u64 = int.widen(source.syntax.expr_span(m, x).start)
+    r.detail.rows[0].edits = [Repair(kind: SuggestedEdit, start: int.widen(mark.start), end: start, text: "")]
+    Error(take r)
+}
+
+/// Whether `e` is the name of a view of a moving type.
+pkg fn names_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let Name(..) = source.syntax.expr(m, e) else { return false }
+    if c.kind[at] != LOCAL { return false }
+    let k = int.widen(c.target[at]) - w.base
+    w.views[k] && !w.owning[k] && owning_type(m, c, c.types[at])
+}
+
+/// LANG-11: `take p` has the type of `p`, and no conversion makes an owned `T` a `View[T]`. So
+/// `e`, walked against the written type `t`, may not give a taken owner as a view.
+pkg fn view_not_taken(
+    m: source.syntax.Module, c: Ctx, w: Flow, t: source.syntax.TypeId, e: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    if !direct_view(m, t) || c.types[int.widen(e.index)] == types.NEVER { return Ok(()) }
+    match source.syntax.expr(m, e) {
+        Moved(mode: md, operand: x, ..) if md == source.syntax.TAKE => {
+            let at: u64 = int.widen(x.index)
+            if c.kind[at] != LOCAL { return Ok(()) }
+            let k = int.widen(c.target[at]) - w.base
+            if w.views[k] || borrowed_parameter(m, w, k) { return Ok(()) }
+            let found = text(m, c, c.types[at])
+            let mut r = refuse(m, token_of(m, x), "LANG-11", ir.cat4("expected View[", found, "], found ", found))
+            let mark = source.syntax.token(m, prefix_token(m, x)).span
+            let start: u64 = int.widen(source.syntax.expr_span(m, x).start)
+            r.detail.rows[0].edits = [Repair(kind: SuggestedEdit, start: int.widen(mark.start), end: start, text: "view ")]
+            Error(take r)
+        }
+        Ascribe(value: x, ..) => view_not_taken(m, c, w, t, x),
+        Block(..) | Loop(..) => {
+            for x in block_ends(m, e) { view_not_taken(m, c, w, t, x)? }
+            Ok(())
+        }
+        If(yes: y, no: Some(n), ..) => {
+            view_not_taken(m, c, w, t, y)?
+            view_not_taken(m, c, w, t, n)
+        }
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) { view_not_taken(m, c, w, t, m.arms[i].body)? }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
