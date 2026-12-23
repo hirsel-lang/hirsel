@@ -173,6 +173,10 @@ fn http_switch_old(
     http_switch_route(mut reg, "value", "/value")?
     compute(mut reg, http_switch_old_hold, 65536u64, DEFAULT_STEPS)?
     http_switch_hold_route(mut reg)?
+    event(mut reg, http_switch_feed(), slots(), 65536u64, DEFAULT_STEPS)?
+    event(mut reg, http_switch_other_feed(), slots(), 65536u64, DEFAULT_STEPS)?
+    event(mut reg, http_switch_retired_feed(), slots(), 65536u64, DEFAULT_STEPS)?
+    http_switch_counts(mut reg)?
     http_switch_events(mut reg)
 }
 
@@ -190,8 +194,12 @@ fn http_switch_new(
     http_switch_route(mut reg, "value", "/value")?
     compute(mut reg, http_switch_new_hold, 65536u64, DEFAULT_STEPS)?
     http_switch_hold_route(mut reg)?
+    // The other feed takes the place, and so the number, the first feed had.
+    event(mut reg, http_switch_other_feed(), slots(), 65536u64, DEFAULT_STEPS)?
+    event(mut reg, http_switch_feed(), slots(), 65536u64, DEFAULT_STEPS)?
     compute(mut reg, http_switch_added, 65536u64, DEFAULT_STEPS)?
     http_switch_route(mut reg, "added", "/added")?
+    http_switch_counts(mut reg)?
     http_switch_events(mut reg)
 }
 
@@ -363,7 +371,15 @@ fn http_switch_released(c: Clock, handle: u64) -> bool waits {
     true
 }
 
-type HttpSwitchHold = NoHold | OpenExchange | EarlyState | OpenStream | EarlyStream
+type HttpSwitchHold =
+    NoHold
+    | OpenExchange
+    | EarlyState
+    | OpenStream
+    | EarlyStream
+    | QuietEvents
+    | OwedEvents
+    | RemovedFeed
 
 type HttpSwitchSeen {
     before: HttpLawReply,
@@ -373,6 +389,7 @@ type HttpSwitchSeen {
     released: bool,
     streamed: Option[HttpSwitchStream],
     after_raw: Bytes,
+    heard: Option[HttpSwitchHeard],
 }
 
 fn http_switch_seen(when: String, reply: HttpLawReply) -> String {
@@ -427,7 +444,7 @@ fn http_switch_law(
     let (head_to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(8u64)
     let orders = place_order()
     let (
-        _,
+        hint_to,
         hint_from,
     ): (
         Sender[(Sender[Bytes], u64, bool)],
@@ -541,7 +558,6 @@ fn http_switch_law(
         Ok(Published(take published)) => take published,
         _ => fail("resident head did not publish"),
     }
-    order_head(orders, head_to, true, false, false)
     let (take app_listener, app_addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 8u16))
     let (
         routes_to,
@@ -573,6 +589,15 @@ fn http_switch_law(
         take place_front,
         take wire_owner,
     ) = result.unwrap(start_wire_front(BoundListener(take wire_listener), 1u64, config, tasks, c))
+    // As the serving task does, before the Head's order: the Front holds each Update until
+    // the Head's watermark covers it.
+    let wire_fence = view place_front.fence
+    result
+        .unwrap(channel.send(
+        hint_to,
+        (channel.sender(wire_fence.responses), wire_fence.generation, false),
+    ))
+    order_head(orders, head_to, true, false, false)
     let (
         serve_events_to,
         serve_events,
@@ -648,6 +673,70 @@ fn http_switch_law(
     } else {
         None
     }
+    let topic: client.EventEntry[
+        u8,
+        (),
+        u64,
+    ] = result.unwrap(client.event_entry(http_switch_feed(), slots()))
+    let listens = match hold {
+        QuietEvents | OwedEvents | RemovedFeed => true,
+        _ => false,
+    }
+    let retired: client.EventEntry[
+        u8,
+        (),
+        u64,
+    ] = result.unwrap(client.event_entry(http_switch_retired_feed(), slots()))
+    let mut listener: Option[(HttpSwitchPeer, client.Subscription[()])] = if listens {
+        let count = http_switch_count_entry()
+        let mut keys: List[Bytes] = list.with_capacity(3u64)
+        list.push(mut keys, client.event_entry_key(topic))
+        if let RemovedFeed = hold {
+            list.push(mut keys, client.event_entry_key(retired))
+        }
+        list.push(mut keys, client.entry_key(count))
+        let (heard_to, heard): (Sender[Option[u64]], Receiver[Option[u64]]) = channel.new(64u64)
+        let mut peer = result
+            .unwrap(client.open(
+            tasks,
+            client.worker_cost(SocketWorkers),
+            Tcp(n, wire_addr, b"localhost", "/hirsel"),
+            1u32,
+            c,
+            r,
+            keys,
+            config.socket,
+            Anonymous,
+            None,
+            5000u64,
+        ))
+        let subscription = result.unwrap(client.subscribe_event(mut peer, topic, 7u8, 5000u64))
+        if let RemovedFeed = hold {
+            let _ = result.unwrap(client.subscribe_event(mut peer, retired, 7u8, 5000u64))
+        }
+        let mut listening = HttpSwitchPeer(
+            peer: take peer,
+            count,
+            to: take heard_to,
+            from: take heard,
+            heard: HttpSwitchHeard(
+                occurrences: list.new(),
+                gaps: 0u64,
+                answers: list.new(),
+                closed: None,
+                released: false,
+            ),
+        )
+        // The row parks between these, so the second call and its event resume it.
+        for n in [1u64, 2u64] {
+            http_switch_call(mut listening)
+            http_switch_hear(mut listening, tasks, c, n)
+            std.clock.sleep_ns(c, 50000000u64)
+        }
+        Some((take listening, take subscription))
+    } else {
+        None
+    }
     let mut made_new = activate_place(http_switch_new, n_place)
     let (publish_to, published): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1u64)
     let submitted = submit_candidate(
@@ -711,6 +800,19 @@ fn http_switch_law(
             let (take input, take output) = http_switch_open(n, c, mut front, "GET", "/events")
             Some((take input, take output))
         },
+        QuietEvents | RemovedFeed => None,
+        OwedEvents => {
+            // The Head runs nothing between the verdict and the publication, so this call
+            // stays owed while its session's generation is replaced.
+            if let Some((mut listening, _)) = listener {
+                http_switch_call(mut listening)
+                let sent = std.clock.deadline_after_ms(host.mono_ns(c), 300u64)
+                while host.mono_ns(c) < sent {
+                    http_switch_turn(mut listening, tasks, c)
+                }
+            }
+            None
+        },
     }
     if option.is_some(opened) && http_switch_answers(old_handle) != Some(1u64) {
         fail("the replaced generation did not answer before the switch")
@@ -756,6 +858,17 @@ fn http_switch_law(
         let _ = take request_out
         released = http_switch_released(c, old_handle)
     }
+    let mut heard: Option[HttpSwitchHeard] = None
+    if let Some((take listening, take subscription)) = take listener {
+        heard = Some(http_switch_hear_after(
+            take listening,
+            take subscription,
+            hold,
+            old_handle,
+            tasks,
+            c,
+        ))
+    }
     let after = http_switch_get(n, c, mut front, path)
     let after_raw: Bytes = if path == "/page.html" {
         let (take raw_in, take raw_out) = http_switch_open(n, c, mut front, "GET", path)
@@ -796,6 +909,7 @@ fn http_switch_law(
         released,
         streamed: take streamed,
         after_raw: take after_raw,
+        heard: take heard,
     )
 }
 
@@ -1547,46 +1661,6 @@ fn run_http_switch_serve[G: send, H: shareable + inert + send, A: send](
         None => None,
     }
     let events_enabled = has_event_entries(registered)
-    let make: scoped[view] fn(bool) -> WireSession[G] = fn(ingress: bool) -> WireSession[G] {
-        let mut service = wire_service_in_generation(
-            random,
-            None,
-            copy_call_grants(session_grants),
-            LifecycleHead(channel.sender(head_to)),
-            config.budget,
-            arc.share(origin),
-        )
-        service.seat.ingress = ingress
-        if events_enabled {
-            enable_event_wire(mut service)
-        }
-        take service
-    }
-    let resume: scoped[view] fn(
-        mut WireRow[WireSession[G]],
-        take Option[ParkedWireService[G]],
-    ) = fn(mut row: WireRow[WireSession[G]], take parked_service: Option[ParkedWireService[G]]) {
-        let Some(
-            ParkedWireService(seat: take wire_seat, calls: take calls),
-        ) = take parked_service else {
-            return
-        }
-        let context: WireSession[
-            G,
-        ] = WireSession(
-            room_link: None,
-            wire: None,
-            grants: copy_call_grants(session_grants),
-            head: LifecycleHead(channel.sender(head_to)),
-            origin: arc.share(origin),
-            budget: config.budget,
-            me: Some(copy_port(row.turn.turn_route.to)),
-            publisher: Some(share_post(row.turn.turn_route.pub_to)),
-            seat: take wire_seat,
-            calls: resume_wire_calls(take calls),
-        )
-        row.service = Some(box.new(take context))
-    }
     let transport = ServeTransport(
         listener: take listener,
         config: clone(config),
@@ -1607,9 +1681,15 @@ fn run_http_switch_serve[G: send, H: shareable + inert + send, A: send](
     ) -> bool waits = fn(take asked: FrontStep) -> bool waits {
         step_place_http(mut app_tasks, take asked)
     }
-    let served = serve_rows(
+    let served = serve_wire_rows(
+        random,
+        None,
+        LifecycleHead(channel.sender(head_to)),
+        None,
+        copy_call_grants(session_grants),
+        arc.share(origin),
         take transport,
-        Some(ServeDrain(
+        ServeDrain(
             events: take ev,
             head: channel.sender(head_to),
             replace_front: false,
@@ -1624,17 +1704,13 @@ fn run_http_switch_serve[G: send, H: shareable + inert + send, A: send](
             measure_charge: false,
             links: None,
             released: take released,
-        )),
-        wire_ops(),
-        make,
-        wire_allocator(take registered, n_place),
+        ),
         None,
+        None,
+        events_enabled,
+        wire_allocator(take registered, n_place),
         take announce,
-        arc.share(origin.launch.release),
-        wire_park_service,
-        resume,
         front_holds,
-        false,
     )
     let ended: Result[u64, StartError] = if let Some(take running_app) = take app_tasks {
         match finish_place_http(take running_app, clock) {

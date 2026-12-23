@@ -1,0 +1,255 @@
+fn http_switch_admit(
+    _tx: store.Tx,
+    _h: TriggerLawTables,
+    _caller: Caller,
+    take _topic: u8,
+) -> Result[Access[()], Capacity] {
+    Ok(Allow(Answer(value: (), covers: covers())))
+}
+
+fn http_switch_feed() -> Feed[TriggerLawTables, u8, (), u64] {
+    feed(http_switch_admit, std.codec.of_u64())
+}
+
+fn http_switch_other_admit(
+    _tx: store.Tx,
+    _h: TriggerLawTables,
+    _caller: Caller,
+    take _topic: u8,
+) -> Result[Access[()], Capacity] {
+    Ok(Allow(Answer(value: (), covers: covers())))
+}
+
+fn http_switch_other_feed() -> Feed[TriggerLawTables, u8, (), u64] {
+    feed(http_switch_other_admit, std.codec.of_u64())
+}
+
+fn http_switch_retired_admit(
+    _tx: store.Tx,
+    _h: TriggerLawTables,
+    _caller: Caller,
+    take _topic: u8,
+) -> Result[Access[()], Capacity] {
+    Ok(Allow(Answer(value: (), covers: covers())))
+}
+
+fn http_switch_retired_feed() -> Feed[TriggerLawTables, u8, (), u64] {
+    feed(http_switch_retired_admit, std.codec.of_u64())
+}
+
+/// Counts its own runs, so a call that ran twice or never shifts every later count. The
+/// other feed's occurrence on the same topic is told apart by its value.
+fn http_switch_count(
+    mut tx: EventTx,
+    h: TriggerLawTables,
+    _caller: Caller,
+    take _arg: (),
+) -> Result[u64, ()] {
+    let n = with_rows(
+        mut tx,
+        scoped fn(mut rows: store.Tx) -> u64 {
+            let ran = option.unwrap_or(result.unwrap(store.fetch(rows, h.effects, 9u64)), 0u64)
+            result.unwrap(store.put(mut rows, h.effects, 9u64, ran + 1u64))
+            ran + 1u64
+        },
+    )
+    result.unwrap(emit(mut tx, http_switch_feed(), 7u8, n))
+    result.unwrap(emit(mut tx, http_switch_other_feed(), 7u8, n + 100u64))
+    Ok(n)
+}
+
+fn http_switch_counts(
+    mut reg: Registry[TriggerContext, TriggerLawTables],
+) -> Result[(), RegisterError] {
+    transact_emitting_recovered(
+        mut reg,
+        http_switch_count,
+        EventLimits(count: 2u32, byte_count: 1024u64),
+        65536u64,
+        DEFAULT_STEPS,
+    )
+}
+
+/// What an event client saw on both sides of the switch.
+type HttpSwitchHeard {
+    occurrences: List[u64],
+    gaps: u64,
+    answers: List[u64],
+    closed: Option[u16],
+    released: bool,
+}
+
+type HttpSwitchPeer {
+    peer: client.Client,
+    count: client.Callee[(), Result[u64, ()]],
+    to: Sender[Option[u64]],
+    from: Receiver[Option[u64]],
+    heard: HttpSwitchHeard,
+}
+
+fn http_switch_count_entry() -> client.Callee[(), Result[u64, ()]] {
+    client.callee(http_switch_count, Transact, std.codec.of(), std.codec.of())
+}
+
+/// Takes one wake, so every occurrence and gap reaches `heard` in the order it arrived.
+fn http_switch_turn(mut p: HttpSwitchPeer, tasks: Tasks, c: Clock) waits {
+    let to = channel.sender(p.to)
+    let visit: client.EventVisitor = fn(_c: client.Client, notice: client.EventNotice) {
+        let seen = match notice {
+            Occurrence(
+                _,
+                _,
+                _,
+                payload,
+            ) => Some(result.unwrap(std.codec.decode(std.codec.of_u64(), payload))),
+            Gap(..) => None,
+        }
+        result.unwrap(channel.try_send(to, seen))
+    }
+    match client.wait_visiting(
+        mut p.peer,
+        tasks,
+        std.clock.deadline_after_ms(host.mono_ns(c), 50u64),
+        visit,
+    ) {
+        Ok(_) => (),
+        // An anonymous session that reconnects is a new caller.
+        Error(CallerChanged) => (),
+        Error(_) => fail("the event client failed"),
+    }
+    if let Some(take done) = client.finished_visiting(mut p.peer, visit) {
+        match client.outcome_of(p.count, take done) {
+            Ok(client.Replied(answer: Returned(Ok(n)), ..)) => list.push(mut p.heard.answers, n),
+            _ => fail("the owed call was not answered"),
+        }
+    }
+    while let Ok(seen) = channel.try_receive(p.from) {
+        match seen {
+            Some(n) => {
+                if n > 100u64 {
+                    fail("the event client heard a feed it never subscribed to")
+                }
+                list.push(mut p.heard.occurrences, n)
+            },
+            None => {
+                p.heard.gaps += 1u64
+            },
+        }
+    }
+}
+
+/// Waits for call `n`'s answer and its occurrence.
+fn http_switch_hear(mut p: HttpSwitchPeer, tasks: Tasks, c: Clock, n: u64) waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(c), 5000u64)
+    while !list.contains(p.heard.occurrences, n) || !list.contains(p.heard.answers, n) {
+        if host.mono_ns(c) >= until {
+            fail("the event client missed occurrence or answer \(n)")
+        }
+        http_switch_turn(mut p, tasks, c)
+    }
+}
+
+fn http_switch_call(mut p: HttpSwitchPeer) waits {
+    if let Error(_) = client.start(mut p.peer, 0u64, p.count, (), 5000u32, 1u64) {
+        fail("the event client could not call")
+    }
+}
+
+/// Calls twice more on the successor and hears both.
+fn http_switch_hear_after(
+    take listening: HttpSwitchPeer,
+    take subscription: client.Subscription[()],
+    hold: HttpSwitchHold,
+    old_handle: u64,
+    tasks: Tasks,
+    c: Clock,
+) -> HttpSwitchHeard waits {
+    let mut p = take listening
+    let (closes, called) = match hold {
+        OwedEvents => (true, 3u64),
+        RemovedFeed => (true, 2u64),
+        _ => (false, 2u64),
+    }
+    if closes {
+        let until = std.clock.deadline_after_ms(host.mono_ns(c), 5000u64)
+        while option.is_none(client.last_close_code(p.peer))
+            || option.is_none(result.unwrap(client.current(p.peer, subscription, 0u64))) {
+            if host.mono_ns(c) >= until {
+                fail("the event client did not subscribe to the successor")
+            }
+            http_switch_turn(mut p, tasks, c)
+            if option.is_some(client.last_close_code(p.peer))
+                && list.len(p.heard.answers) != called {
+                fail("the owed answer did not arrive before the session closed")
+            }
+        }
+    }
+    p.heard.released = http_switch_released(c, old_handle)
+    for at in [called + 1u64, called + 2u64] {
+        http_switch_call(mut p)
+        http_switch_hear(mut p, tasks, c, at)
+    }
+    p.heard.closed = client.last_close_code(p.peer)
+    let HttpSwitchPeer(peer: take ended, heard: take all, ..) = take p
+    client.close(take ended)
+    take all
+}
+
+/// The session parks and resumes through the serving loop on both sides of the switch, and
+/// the successor gives the number its feed had to another feed.
+@test
+fn switched_event_session_hears_every_later_event_once(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    n: Net,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let HttpSwitchSeen(
+        heard: take seen,
+        ..,
+    ) = http_switch_law(d, c, r, n, tasks, trace_sink, false, "/value", QuietEvents)
+    let heard = option.unwrap(take seen)
+    if option.is_some(heard.closed) {
+        return Error("the switch closed a session that owed nothing")
+    }
+    if heard.occurrences != [1u64, 2u64, 3u64, 4u64] || heard.answers != [1u64, 2u64, 3u64, 4u64] {
+        return Error("an event or answer was lost or repeated")
+    }
+    if heard.gaps != 0u64 {
+        return Error("the switch interrupted a subscription it keeps")
+    }
+    if !heard.released {
+        return Error("the session kept the replaced generation")
+    }
+    Ok(())
+}
+
+/// The session also subscribes to a feed the successor lacks. The later events show that the
+/// publisher outlived the session's leaving.
+@test
+fn switched_event_session_with_a_removed_feed_closes_and_hears_again(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    n: Net,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let HttpSwitchSeen(
+        heard: take seen,
+        ..,
+    ) = http_switch_law(d, c, r, n, tasks, trace_sink, false, "/value", RemovedFeed)
+    let heard = option.unwrap(take seen)
+    if heard.closed != Some(1012u16) || heard.gaps == 0u64 {
+        return Error("a session with a removed feed was not told and closed")
+    }
+    if heard.occurrences != [1u64, 2u64, 3u64, 4u64] || heard.answers != [1u64, 2u64, 3u64, 4u64] {
+        return Error("an event or answer was lost or repeated")
+    }
+    if !heard.released {
+        return Error("the session kept the replaced generation")
+    }
+    Ok(())
+}
