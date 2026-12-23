@@ -928,10 +928,12 @@ Outcome: success.
   capacity it gives `Error(NoSpace)` without waiting, even at end of input or after `until`,
   and so does `stdin.try_read`. Each byte the host supplies is delivered by exactly one read, whichever
   copy of `Stdin` issued it. Like the socket operations of [NET-1](net.md#net-1-socket-operation-declarations), it
-  waits after issue for readiness: it is a cancellation point at issue and while it waits, and gives `Aborted` when cancellation
-  reaches it there and `TimedOut` when `until` passes, in both cases having appended
-  nothing. Bytes the host supplies afterwards go to the next read. The provider never
-  changes the flags of the inherited descriptor
+  waits after issue for readiness. A cancellation already pending when any read of `Stdin` starts
+  raises `Cancelled` before the read checks its buffer or takes any input
+  ([CONC-7](tasks.md#conc-7-cancellation-points)). One that arrives while `stdin.read` or
+  `stdin.read_secret` waits makes it give `Aborted`, and it gives `TimedOut` when `until` passes,
+  in both cases having appended nothing. Bytes the host supplies afterwards go to the next read.
+  The provider never changes the flags of the inherited descriptor
   ([stdin](../../core/std/api/stdin.md)). `stdin.read_secret(i, uses, until)` reads one
   terminal line with echo off into a `Secret[Bytes]` and restores the terminal's modes before it
   returns ([secret input](../../core/std/api/stdin.md#secret-input)). `stdin.is_terminal(i)`, `stdout.is_terminal(o)`

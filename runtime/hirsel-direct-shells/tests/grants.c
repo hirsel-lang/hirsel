@@ -564,6 +564,16 @@ static uint8_t cancel_secret(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t cancelled_read(Word ctx, Word *result, Word *input) {
+    (void)result;
+    char byte = '!';
+    Word buf[] = {(Word)&byte, 0, 1}, until[] = {(Word)buf, 3, UINT64_MAX};
+    Outcome r = *input == 2 ? hirsel_core_host_io(ctx, 182, 7, (Word)uses, 0, 0)
+                            : hirsel_core_host_io(ctx, 32, 7, *input ? (Word)until : (Word)buf, *input, 0);
+    assert(r.status == 1 && !buf[1] && byte == '!');
+    return r.status;
+}
+
 static uint8_t stdin_waits(Word ctx, Word cfg, Word out) {
     (void)out;
     assert(hirsel_core_entry_grant(cfg, 6, 0) == 7);
@@ -591,6 +601,13 @@ static uint8_t stdin_waits(Word ctx, Word cfg, Word out) {
     Word buf[] = {(Word)&byte, 0, 1};
     Word until[] = {(Word)buf, 3, 0};
     assert(write(feed, "z", 1) == 1);
+    for (Word how = 0; how < 3; ++how) {
+        Word value = 0, task = spawn(ctx, cancelled_read, how);
+        hirsel_core_cancel(ctx, task);
+        Join j = hirsel_core_join(ctx, task, &value, 1);
+        assert(!j.status && j.kind == 2 && j.causes);
+        hirsel_core_causes_drop(j.causes);
+    }
     assert(hirsel_core_host_io(ctx, 32, 3, (Word)buf, 0, 0).error);
     assert(hirsel_core_host_io(ctx, 32, 7, (Word)until, 1, 0).error == 2);
     assert(!buf[1] && byte == '!');

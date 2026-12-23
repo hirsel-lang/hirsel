@@ -235,9 +235,9 @@ prompt.
   whatever is in the foreground. Every restore blocks `SIGTTOU` while it runs, so a run
   moved to the background during the read still restores instead of stopping.
 - **Waiting.** `read_secret` waits after issue until a line arrives. It is a cancellation
-  point at issue and while it waits, and gives `Aborted` when cancellation reaches it there
-  and `TimedOut` when `until` passes, as `read` does. Either way the modes are restored and
-  no designation is made.
+  point at issue and while it waits. It gives `Aborted` when cancellation reaches it while
+  it waits and `TimedOut` when `until` passes, as `read` does. Either way the modes are
+  restored and no designation is made.
 - **Failures.** `Other(errno)` reports any other host error, such as `EIO` from a hung-up
   terminal or a refused mode change.
 - **Authority.** The `Stdin` capability. The result's uses are `uses`, and the secret is
