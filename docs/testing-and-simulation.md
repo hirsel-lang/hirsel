@@ -220,6 +220,39 @@ selected scoped test under the same limits. See
 [Recording builds](recording.md#recording-builds) for the supported operations and
 exact refusals.
 
+### Keep a recorded failure as a regression test
+
+A tape belongs to the image that recorded it, so it cannot test the next build. Keep the
+failure instead. Shorten it to a small property case and check that case on every build.
+The [`lease_tape` package](https://github.com/hirsel-lang/hirsel/blob/main/core/programs/lease_tape)
+does this for a worker that completes a job after its lease went to another worker. It
+runs Runner's lease queue on a Store in memory.
+
+1. **Capture.** For a program that recording supports, `hirsel run PACKAGE --record PATH`
+   keeps the failing run and `hirsel tape replay PATH` repeats it. Treat the tape as if it
+   held credentials and keep it out of the repository. Recording refuses a program that uses
+   a Store, so the `lease_tape` test runs its incident live. Two workers share a queue that
+   ignores the lease number, and `hirsel run core/programs/lease_tape` exits 3 when the
+   answers break the specification.
+2. **Turn the run into a case.** The task that owns the queue notes each request in the
+   order it served it. That order is the schedule and the requests are the inputs, so one
+   generated value holds both.
+3. **Shorten.** `std.prop.shrink_tasks_from` starts from the choices that generate the
+   case. Its law accepts only this failure: the first answer that `std.sim.lincheck` cannot
+   explain completes a job under a replaced lease. Another failure, or a run that proves
+   nothing, is not a smaller version of it.
+4. **Pin.** The test compares the shortened token with a constant worked out by hand: take,
+   expire, take, finish.
+
+The pinned case runs on the real queue, which must refuse the late completion. It also runs
+on the queue without the check and on the specification without the check, which must both
+fail at the same request. The specification is written from the lease rules and shares no
+code with Runner. The broken queue exists only in the test's adapter.
+
+A recording is finite, so it can show a wrong answer but never that an answer will
+eventually come. Check progress on a model with
+[`leads_to`](laws.md).
+
 `--sim-replay` takes a simulation token and `--laws` observes law outcomes.
 Neither records host I/O.
 

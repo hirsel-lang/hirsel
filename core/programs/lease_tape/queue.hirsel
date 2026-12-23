@@ -1,0 +1,157 @@
+pub type Handles: shareable + send {
+    triggers: runner.triggers.Tables
+}
+
+const LEASE_MS: u64 = 10
+
+// Two processes of one service: the lease alone tells them apart.
+fn service() -> store.Caller {
+    store.Caller(issuer: 2u8, subject: b"service")
+}
+
+pub opaque type Queue {
+    db: store.MemoryDb,
+    h: Handles,
+    now: u64,
+    ids: List[runner.triggers.Id],
+    newest: List[u64],
+    leased: List[bool],
+    fenced: bool
+}
+
+fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
+    Ok(Handles(triggers: runner.triggers.declare_tables(mut d)?))
+}
+
+fn released(
+    mut _tx: store.Tx,
+    _h: Handles,
+    _author: runner.Caller,
+    take item: runner.triggers.Released[u64],
+) -> Result[u64, u32] {
+    Ok(item.arg)
+}
+
+fn on_expiry() -> runner.triggers.Entry[runner.triggers.Released[u64]] {
+    result.unwrap(runner.triggers.transact(released))
+}
+
+fn family() -> runner.triggers.Family[u64] {
+    result.unwrap(runner.triggers.family(b"jobs", Concurrent, LEASE_MS, 1000, on_expiry()))
+}
+
+fn offer(
+    mut tx: store.Tx,
+    env: (Handles, u64),
+) -> Result[runner.triggers.Id, runner.triggers.Error] {
+    let mut entries = runner.triggers.empty_entries()
+    result.unwrap(runner.triggers.allow(mut entries, on_expiry()))
+    runner.triggers.enqueue(mut tx, env.0.triggers, entries, family(), b"q", env.1, AfterCommit)
+}
+
+fn claim(
+    mut tx: store.Tx,
+    h: Handles,
+) -> Result[Option[runner.triggers.Claimed[u64]], runner.triggers.Error] {
+    runner.triggers.claim(mut tx, h.triggers, family(), b"q", service())
+}
+
+type Lease: inert + send {
+    h: Handles,
+    id: runner.triggers.Id,
+    fence: u64
+}
+
+fn complete(mut tx: store.Tx, held: Lease) -> Result[(), runner.triggers.Error] {
+    runner.triggers.complete(mut tx, held.h.triggers, held.id, held.fence, service())
+}
+
+fn renew(mut tx: store.Tx, held: Lease) -> Result[(), runner.triggers.Error] {
+    let _ = runner.triggers.renew(mut tx, held.h.triggers, held.id, held.fence, service())?
+    Ok(())
+}
+
+fn requeue(mut tx: store.Tx, held: Lease) -> Result[(), runner.triggers.Error] {
+    let found = runner.triggers.fetch_pending(tx, held.h.triggers, held.id) ?=> |e| Store(take e)
+    let Some(take pending) = found else {
+        return Error(StaleAttempt)
+    }
+    runner.triggers.requeue(mut tx, held.h.triggers, take pending)
+}
+
+/// A queue holding `jobs` jobs. One that is not `fenced` completes a job for any past holder, which
+/// is what Runner would do if it dropped the lease number from its check.
+pub fn open(jobs: u64, fenced: bool) -> Queue {
+    let mut db = result.unwrap(store.open_memory(store.StoreId(hi: 1, lo: 2), 4194304))
+    let h = result.unwrap(store.memory_bind_declaration(mut db, Migrate, schema))
+    let mut ids: List[runner.triggers.Id] = list.new()
+    for job in 0 .. jobs {
+        match result.unwrap(store.memory_run(mut db, 1 + job, None, (clone(h), job), offer)) {
+            Committed(Done(value: take id, ..)) => list.push(mut ids, take id),
+            _ => fail("job \(job) was not queued"),
+        }
+    }
+    let mut newest: List[u64] = list.new()
+    list.fill(mut newest, jobs, 0)
+    let mut leased: List[bool] = list.new()
+    list.fill(mut leased, jobs, false)
+    Queue(
+        db: take db,
+        h: take h,
+        now: 1 + jobs,
+        ids: take ids,
+        newest: take newest,
+        leased: take leased,
+        fenced,
+    )
+}
+
+fn change(
+    mut q: Queue,
+    job: u64,
+    fence: u64,
+    body: fn(mut store.Tx, Lease) -> Result[(), runner.triggers.Error],
+) -> spec.Answer {
+    let held = Lease(h: clone(q.h), id: q.ids[job], fence)
+    match result.unwrap(store.memory_run(mut q.db, q.now, None, take held, body)) {
+        Committed(_) => Accepted,
+        Aborted(_) => Refused,
+        _ => fail("the queue neither committed nor refused"),
+    }
+}
+
+/// Runs one request as one Store transaction.
+pub fn serve(mut q: Queue, ask: spec.Ask) -> spec.Answer {
+    q.now += 1
+    match ask {
+        Claim => match result.unwrap(store.memory_run(mut q.db, q.now, None, clone(q.h), claim)) {
+            Committed(Done(value: Some(got), ..)) => {
+                q.newest[got.arg] = got.fence
+                q.leased[got.arg] = true
+                Handed(got.arg, got.fence)
+            },
+            Committed(Done(value: None, ..)) => Empty,
+            _ => fail("a claim neither committed nor found the queue empty"),
+        },
+        Complete(job, fence) => {
+            let shown = if q.fenced {
+                fence
+            } else {
+                q.newest[job]
+            }
+            let said = change(mut q, job, shown, complete)
+            if said == Accepted {
+                q.leased[job] = false
+            }
+            said
+        },
+        Renew(job, fence) => change(mut q, job, fence, renew),
+        Lapse(job) => if q.leased[job] {
+            q.now += LEASE_MS
+            q.leased[job] = false
+            change(mut q, job, 0, requeue)
+        } else {
+            Refused
+        },
+    }
+}

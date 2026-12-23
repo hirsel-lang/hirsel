@@ -1,0 +1,160 @@
+// What `replay` found: each request with its answer, and the verdict on them.
+type Replayed: key {
+    answers: List[(spec.Ask, spec.Answer)],
+    verdict: std.sim.lincheck.Verdict
+}
+
+fn follow(script: Script, answer: scoped fn(spec.Ask) -> spec.Answer) -> Replayed {
+    let mut w = workers(script.jobs)
+    let mut trace: Trace = std.sim.lincheck.new()
+    let mut answers: List[(spec.Ask, spec.Answer)] = list.new()
+    let mut at = 0u64
+    for turn in script.turns {
+        for ask in asks(w, turn) {
+            let said = answer(ask)
+            heard(mut w, turn, said)
+            let _ = std.sim.lincheck.record(mut trace, (), at, ask, Returned(at + 1, said))
+            list.push(mut answers, (ask, said))
+            at += 2
+        }
+    }
+    Replayed(answers: take answers, verdict: judge(trace, script.jobs))
+}
+
+fn on_queue(script: Script, fenced: bool) -> Replayed {
+    let mut q = queue.open(script.jobs, fenced)
+    follow(
+        script,
+        scoped fn(ask: spec.Ask) -> spec.Answer {
+            queue.serve(mut q, ask)
+        },
+    )
+}
+
+fn on_unfenced_model(script: Script) -> Replayed {
+    let mut jobs = spec.start(script.jobs)
+    follow(
+        script,
+        scoped fn(ask: spec.Ask) -> spec.Answer {
+            let (take next, said) = spec.unfenced_step(jobs, ask)
+            jobs = take next
+            said
+        },
+    )
+}
+
+// The failure under study and no other: the first answer the specification cannot explain
+// accepts a completion whose lease had already been replaced.
+fn stale_completion(run: Replayed) -> bool {
+    let NotLinearizable(conflict) = run.verdict else {
+        return false
+    }
+    let (Complete(job, fence), Accepted) = run.answers[conflict.operation] else {
+        return false
+    }
+    let mut newest = 0u64
+    for i in 0 .. conflict.operation {
+        if let (_, Handed(other, n)) = run.answers[i] && other == job {
+            newest = n
+        }
+    }
+    conflict.completed == conflict.operation && fence < newest
+}
+
+fn no_stale_completion(take c: std.prop.Case[Script, ()]) -> Result[(), String] waits {
+    if stale_completion(on_queue(c.value, false)) {
+        Error(string.from("a replaced lease completed its job"))
+    } else {
+        Ok(())
+    }
+}
+
+fn shrink_config() -> std.prop.Config {
+    let mut c = std.prop.config()
+    c.case_bytes = 50331648
+    c.case_steps = 200000000
+    take c
+}
+
+// One job. Worker 0 takes it, the lease runs out, worker 1 takes it, worker 0 completes it.
+const STALE_COMPLETION: String = "AQAOAAEAAAEAAwEBAAEAAQA="
+
+fn pinned() -> Script {
+    Script(
+        jobs: 1,
+        turns: [
+            Turn(worker: 0, act: Take),
+            Turn(worker: 0, act: Expire),
+            Turn(worker: 1, act: Take),
+            Turn(worker: 0, act: Finish),
+        ],
+    )
+}
+
+@test
+fn a_replaced_lease_cannot_complete_its_job() {
+    let script = pinned()
+    let repaired = on_queue(script, true)
+    assert(
+        repaired
+            == Replayed(
+                answers: [
+                    (Claim, Handed(0, 1)),
+                    (Lapse(0), Accepted),
+                    (Claim, Handed(0, 2)),
+                    (Complete(0, 1), Refused),
+                ],
+                verdict: Linearizable,
+            ),
+    )
+    let affected = on_queue(script, false)
+    assert(
+        affected.verdict == NotLinearizable(std.sim.lincheck.Conflict(operation: 3, completed: 3)),
+    )
+    assert(stale_completion(affected))
+    assert(affected == on_unfenced_model(script))
+}
+
+@test
+fn every_queue_history_fits_the_specification() -> Result[(), ()] {
+    let mut c = shrink_config()
+    c.cases = 60
+    std.prop.check(
+        take c,
+        scripts(),
+        fn(script: Script) -> Result[(), String] {
+            let run = on_queue(script, true)
+            if run.verdict == Linearizable || list.is_empty(run.answers) && run.verdict == Vacuous {
+                Ok(())
+            } else {
+                Error(string.from("an answer no order of the requests explains"))
+            }
+        },
+    )
+}
+
+// The live run's length depends on the clock. Shortening it must end at the pinned case each time.
+@test
+fn the_recorded_incident_shortens_to_the_pinned_case(clock: Clock, tasks: Tasks) waits {
+    let seen = incident(clock, tasks, false)
+    let NotLinearizable(_) = seen.verdict else {
+        fail("the live run did not fail")
+    }
+    assert(stale_completion(on_queue(seen.script, false)))
+    let found = std.prop.shrink_tasks_from(
+        tasks,
+        (),
+        shrink_config(),
+        scripts(),
+        no_stale_completion,
+        0,
+        choices(seen.script),
+    )
+    let mut token = string.new()
+    std.prop.token(found, mut token)
+    assert(token == STALE_COMPLETION)
+    let NotLinearizable(_) = incident(clock, tasks, true).verdict else {
+        return
+    }
+    fail("the repaired queue failed the same run")
+}

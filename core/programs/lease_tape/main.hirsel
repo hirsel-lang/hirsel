@@ -1,0 +1,247 @@
+/// What a turn asks for. `Finish` and `Extend` use the lease the worker was last handed, and
+/// `Expire` lets every lease run out.
+pub type Act: key + send = Take | Finish | Extend | Expire
+
+/// One step of the schedule: which of the two workers runs, and the request it makes.
+pub type Turn: key + send {
+    worker: u64,
+    act: Act
+}
+
+pub type Script: key + send {
+    jobs: u64,
+    turns: List[Turn]
+}
+
+// The stalled worker takes two jobs and its successor one, so only the abandoned job is left.
+pub const MAX_JOBS: u64 = 3
+
+pub const MAX_TURNS: u64 = 48
+
+fn act_of(n: u64) -> Act {
+    match n {
+        0 => Take,
+        1 => Finish,
+        2 => Extend,
+        _ => Expire,
+    }
+}
+
+fn index_of(act: Act) -> u64 {
+    match act {
+        Take => 0,
+        Finish => 1,
+        Extend => 2,
+        Expire => 3,
+    }
+}
+
+pub fn scripts() -> std.prop.Gen[Script] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> Script {
+            let jobs = 1 + std.prop.below(mut s, MAX_JOBS)
+            let turns = std.prop.draw(
+                mut s,
+                std.prop.list_of(
+                    std.prop.make(
+                        fn(mut s: std.prop.Source) -> Turn {
+                            let worker = std.prop.below(mut s, 2)
+                            Turn(worker, act: act_of(std.prop.below(mut s, 4)))
+                        },
+                        fn(turn: Turn, mut out: String) {
+                            show_turn(turn, mut out)
+                        },
+                    ),
+                    0,
+                    MAX_TURNS,
+                ),
+            )
+            Script(jobs, turns: take turns)
+        },
+        fn(script: Script, mut out: String) {
+            string.push(mut out, "\(script.jobs) jobs:")
+            for turn in script.turns {
+                string.push(mut out, " ")
+                show_turn(turn, mut out)
+            }
+        },
+    )
+}
+
+fn show_turn(turn: Turn, mut out: String) {
+    let act = match turn.act {
+        Take => "take",
+        Finish => "finish",
+        Extend => "extend",
+        Expire => "expire",
+    }
+    string.push(mut out, "\(turn.worker).\(act)")
+}
+
+/// The choices from which `scripts()` makes `script`.
+pub fn choices(script: Script) -> List[u64] {
+    let mut out: List[u64] = [script.jobs - 1]
+    for turn in script.turns {
+        list.push(mut out, 1)
+        list.push(mut out, turn.worker)
+        list.push(mut out, index_of(turn.act))
+    }
+    if list.len(script.turns) < MAX_TURNS {
+        list.push(mut out, 0)
+    }
+    take out
+}
+
+/// The leases the workers hold, and the requests a turn makes of them.
+pub type Workers {
+    jobs: u64,
+    held: List[Option[(u64, u64)]]
+}
+
+pub fn workers(jobs: u64) -> Workers {
+    Workers(jobs, held: [None, None])
+}
+
+pub fn asks(w: Workers, turn: Turn) -> List[spec.Ask] {
+    match (turn.act, w.held[turn.worker]) {
+        (Take, _) => [Claim],
+        (Finish, Some((job, fence))) => [Complete(job, fence)],
+        (Extend, Some((job, fence))) => [Renew(job, fence)],
+        (Finish | Extend, None) => [],
+        (Expire, _) => {
+            let mut out: List[spec.Ask] = list.new()
+            for job in 0 .. w.jobs {
+                list.push(mut out, Lapse(job))
+            }
+            take out
+        },
+    }
+}
+
+pub fn heard(mut w: Workers, turn: Turn, said: spec.Answer) {
+    if let Handed(job, fence) = said {
+        w.held[turn.worker] = Some((job, fence))
+    }
+}
+
+pub type Trace = std.sim.lincheck.History[(), spec.Ask, spec.Answer]
+
+pub fn judge(trace: Trace, jobs: u64) -> std.sim.lincheck.Verdict {
+    std.sim.lincheck.check(
+        trace,
+        spec.start(jobs),
+        fn(state: List[spec.Job], ask: spec.Ask) -> (List[spec.Job], spec.Answer) {
+            spec.step(state, ask)
+        },
+        std.sim.lincheck.Bounds(steps: 20000000, states: 4096, bytes: 16777216),
+    )
+}
+
+type Post: send {
+    turn: Turn,
+    invoked: u64,
+    done: Sender[()]
+}
+
+/// What the live run did: its schedule, and whether its answers fit the specification.
+pub type Incident: send {
+    script: Script,
+    verdict: std.sim.lincheck.Verdict
+}
+
+// Owns the queue. Requests are served in the order they arrive, which becomes the schedule.
+fn desk(clock: Clock, jobs: u64, fenced: bool, take inbox: Receiver[Post]) -> Incident waits {
+    let mut q = queue.open(jobs, fenced)
+    let mut w = workers(jobs)
+    let mut trace: Trace = std.sim.lincheck.new()
+    let mut turns: List[Turn] = list.new()
+    while let Ok(take post) = channel.receive(inbox) {
+        for ask in asks(w, post.turn) {
+            let said = queue.serve(mut q, ask)
+            heard(mut w, post.turn, said)
+            let _ = std.sim.lincheck.record(
+                mut trace,
+                (),
+                post.invoked,
+                ask,
+                Returned(host.mono_ns(clock), said),
+            )
+        }
+        list.push(mut turns, post.turn)
+        let _ = channel.try_send(post.done, ())
+    }
+    Incident(script: Script(jobs, turns: take turns), verdict: judge(trace, jobs))
+}
+
+type Line: send {
+    clock: Clock,
+    desk: Sender[Post],
+    worker: u64
+}
+
+fn ask(line: Line, act: Act) waits {
+    let (done, heard): (Sender[()], Receiver[()]) = channel.new(1)
+    let turn = Turn(worker: line.worker, act)
+    let post = Post(turn, invoked: host.mono_ns(line.clock), done: take done)
+    if result.is_ok(channel.send(line.desk, take post)) {
+        let _ = channel.receive(heard)
+        // Two requests of one instant would count as concurrent.
+        host.sleep_until(line.clock, host.mono_ns(line.clock) + 1)
+    }
+}
+
+// Renews its lease for a while, stalls past it, and completes the job once it wakes.
+fn stalled(take line: Line, take asleep: Sender[()], take woken: Receiver[()]) waits {
+    ask(line, Take)
+    ask(line, Finish)
+    ask(line, Take)
+    let until = host.mono_ns(line.clock) + 300000
+    while host.mono_ns(line.clock) < until {
+        ask(line, Extend)
+        host.sleep_until(line.clock, host.mono_ns(line.clock) + 50000)
+    }
+    let _ = channel.send(asleep, ())
+    let _ = channel.receive(woken)
+    ask(line, Finish)
+}
+
+// Takes over whatever the stalled worker leaves behind.
+fn successor(take line: Line, take asleep: Receiver[()], take wake: Sender[()]) waits {
+    ask(line, Take)
+    ask(line, Finish)
+    while !result.is_ok(channel.try_receive(asleep)) {
+        ask(line, Extend)
+        host.sleep_until(line.clock, host.mono_ns(line.clock) + 70000)
+    }
+    ask(line, Expire)
+    ask(line, Take)
+    ask(line, Extend)
+    let _ = channel.send(wake, ())
+    ask(line, Extend)
+    ask(line, Finish)
+}
+
+/// Two workers race over one queue. The first stalls until its job has been handed to the second.
+pub fn incident(clock: Clock, tasks: Tasks, fenced: bool) -> Incident waits {
+    let (post, inbox): (Sender[Post], Receiver[Post]) = channel.new(4)
+    let (asleep, sleeping): (Sender[()], Receiver[()]) = channel.new(1)
+    let (wake, woken): (Sender[()], Receiver[()]) = channel.new(1)
+    let served = task.spawn(tasks, bytes 50331648, clock, MAX_JOBS, fenced, take inbox, desk)
+    let first = Line(clock, desk: channel.sender(post), worker: 0)
+    let second = Line(clock, desk: take post, worker: 1)
+    let a = task.spawn(tasks, bytes 262144, take first, take asleep, take woken, stalled)
+    let b = task.spawn(tasks, bytes 262144, take second, take sleeping, take wake, successor)
+    result.unwrap(task.join(take a))
+    result.unwrap(task.join(take b))
+    result.unwrap(task.join(take served))
+}
+
+/// Runs the incident against the queue that ignores lease numbers. Exits 3 when the
+/// answers break the specification, 0 when they fit it and 4 when they prove nothing.
+pub fn main(clock: Clock, tasks: Tasks) -> Result[(), Exit] waits {
+    match incident(clock, tasks, false).verdict {
+        Linearizable => Ok(()),
+        NotLinearizable(_) => Error(Exit(status: 3)),
+        _ => Error(Exit(status: 4)),
+    }
+}
