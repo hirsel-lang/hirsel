@@ -162,11 +162,15 @@ fan-outs of `fanout-time` and `fanout-stop-time` have four CPUs. The separate ro
 `steps-check`, `fanout-check` and `fanout-stop-check` measure nothing: they find where a refused
 loop stopped and how each item ended.
 
-The two programs of `json.tools` differ only in the type of two fields, so `typed` shows what a
+The first two programs of `json.tools` differ only in the type of two fields, so `typed` shows what a
 change costs programs that use typed JSON without `Presence`, and `patch` what a patch costs. Each
 engine is one direction, and `setup` is the part both pay before the first round. A round checks
 the records' sums or the text byte for byte. The document is spelled out by the program, not by the
 writer under test.
+
+The `sums-` rows price a sum type's value codec (`read`, `write`, `resolve`, `schema`) and its typed
+JSON. `sums-plain` has a variant whose fields have no names, `sums-named` names them, and
+`sums-moved` reads what a writer with the same names in another order wrote.
 
 `pinned` builds the same source with each bundle's compiler. Its `frozen-SHA`
 engines are the standard library's DEFLATE and Zstd as they were at that commit,
