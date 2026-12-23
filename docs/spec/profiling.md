@@ -295,7 +295,9 @@ requested scope disagree, is `contradictory`. Its period was spent, but its
 address does not say where. Asking for a higher `precise_ip` narrows skid. It
 does not rule it out, and many hosts grant only 0.
 
-A kernel sample has a single kernel leaf and `unwind_status =
+A kernel sample has a kernel leaf above the user stack that entered the
+kernel, unwound from the saved user registers. When perf saved none, or they
+point outside every mapping, the kernel leaf stands alone with `unwind_status =
 'not_attempted'`. It contributes to `kernel_samples` without contributing to
 unknown user mappings or unwind failures. Hotspots show `[kernel] SYMBOL` when
 the current boot's `/proc/kallsyms` can resolve the address and `[kernel]`
@@ -1597,8 +1599,11 @@ no profile. Neither the output nor the profile holds a recorded answer.
 
 `hirsel prof tail` counts completed tasks and tasks censored by a missing
 start or end. The p50, p95 and p99 are nearest-rank percentiles in
-nanoseconds over completed lifetimes. Each lifetime runs from task creation
-through its end. With no completed lifetime, the percentiles are null.
+nanoseconds over the lifetimes of every task whose start was seen. A lifetime
+runs from task creation through its end. A task without an end counts with the
+time it is known to have lived: to the end of the capture, or to its last record
+when records were lost. `at_least` names the percentiles such a task could
+raise. With no known start, the percentiles are null.
 The result includes measured causal edges, the count of wakes whose source
 does not identify an observed task and any truncation from `--limit`.
 
