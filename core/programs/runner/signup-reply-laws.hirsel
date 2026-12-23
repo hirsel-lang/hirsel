@@ -1,0 +1,293 @@
+type Scenario: send = LostCharge | LostWelcome | Refuse | ClosedBilling
+
+fn mailbox(take inbox: Receiver[Mail], take scenario: Scenario) -> u64 waits {
+    let mut sent = 0u64
+    while let Ok(std.request.Request(reply: take reply, ..)) = channel.receive(inbox) {
+        sent += 1
+        if let LostWelcome = scenario {
+            continue
+        }
+        result.unwrap(std.request.answer(take reply, sent))
+    }
+    sent
+}
+
+fn ledger(take inbox: Receiver[Payment], take scenario: Scenario) -> (u64, u64) waits {
+    let mut charged = 0u64
+    let mut queries = 0u64
+    let mut saved: Bytes = []
+    while let Ok(take message) = channel.receive(inbox) {
+        match take message {
+            Charge(std.request.Request(payload: (take key, take card), reply: take reply)) => {
+                assert(card == "scripted-card" && list.len(saved) == 0)
+                if let Refuse = scenario {
+                    result.unwrap(std.request.answer(take reply, Error(Declined)))
+                } else {
+                    saved = take key
+                    charged += 1
+                }
+            },
+            Lookup(std.request.Request(payload: take key, reply: take reply)) => {
+                assert(list.len(saved) > 0 && key == saved)
+                queries += 1
+                if queries == 2 {
+                    result.unwrap(std.request.answer(take reply, Some(731)))
+                }
+            },
+        }
+    }
+    (charged, queries)
+}
+
+fn committed[R, E](
+    mut db: store.Db,
+    take write: Result[store.Outcome[R, E], store.Error],
+) -> R waits {
+    let Ok(Committed(store.Done(value: take value, ticket: ticket, ..))) = take write else {
+        fail("expected durable signup")
+    }
+    result.unwrap(store.durable(mut db, ticket))
+    take value
+}
+
+fn drive(
+    take db: store.Db,
+    h: Tables,
+    services: Services,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    tel: Telemetry,
+) -> store.Db waits {
+    let running = runner.grant_task(
+        tasks,
+        h,
+        runner.Grants(
+            attempt: Some(runner.Mint(
+                seed: Services(
+                    mail: channel.sender(services.mail),
+                    payment: channel.sender(services.payment),
+                ),
+                mint: make_grants,
+                mint_bytes: 65536,
+                mint_steps: runner.DEFAULT_STEPS,
+            )),
+            call: None,
+            bind: None,
+            claim: None,
+        ),
+    )
+    let mut registry: runner.Registry[Services, Tables] = runner.registry()
+    result.unwrap(place(mut registry))
+    let cfg = runner.TriggerConfig(
+        entries: result.unwrap(trigger_entries(result.unwrap(triggers.granted_attempt(run)))),
+        author: store.Caller(issuer: 0, subject: b""),
+    )
+    let (
+        take after,
+        _,
+        ran,
+    ) = runner.run_due_triggers(
+        take db,
+        take registry,
+        h,
+        take cfg,
+        b"r1",
+        c,
+        tasks,
+        runner.grant_attempts_of(running),
+        runner.head_telemetry(tel, r, 0),
+    )
+    let _ = result.unwrap(ran)
+    runner.stop_grants(Some(take running))
+    take after
+}
+
+fn exercise_provider(
+    parent: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    tel: Telemetry,
+    scenario: Scenario,
+) waits {
+    let dir = triggers.law_directory(parent)
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    let write = store.run(
+        mut db,
+        None,
+        store.copy_env(h),
+        fn(mut tx, tables) -> Result[triggers.Id, WriteError] {
+            enroll(mut tx, tables, 1)
+        },
+    )
+    let id = committed(mut db, take write)
+    let (mail, mail_in): (Sender[Mail], Receiver[Mail]) = channel.new(1)
+    let (payment, payment_in): (Sender[Payment], Receiver[Payment]) = channel.new(1)
+    let mailer = task.spawn(tasks, bytes 65536, take mail_in, clone(scenario), mailbox)
+    let billing = if let ClosedBilling = scenario {
+        let _ = take payment_in
+        None
+    } else {
+        Some(task.spawn(tasks, bytes 65536, take payment_in, clone(scenario), ledger))
+    }
+    let services = Services(mail: take mail, payment: take payment)
+    let after = drive(take db, h, services, c, r, tasks, tel)
+    assert(!result.unwrap(active(after, h, 1)))
+    let receipt = result
+        .unwrap(steps.recorded(
+        after,
+        h.steps,
+        steps.StepId(run: id, index: 1),
+        result.unwrap(steps.deliver_contract("scripted-card", send_charge)),
+    ))
+    let snapshot = store.snapshot(after)
+    let hold = result
+        .unwrap(triggers.hold_mark(result.unwrap(store.reader(after)), snapshot, h.triggers, id))
+    let terminal = result
+        .unwrap(triggers.outcome(result.unwrap(store.reader(after)), snapshot, h.triggers, id))
+    match (scenario, receipt, hold, terminal) {
+        (LostWelcome, None, Some(InDoubt(1, 0, _)), None) => (),
+        (LostCharge, None, Some(InDoubt(1, 1, _)), None) => (),
+        (Refuse, Some(Error(Declined)), None, Some(Returned(_))) => (),
+        (ClosedBilling, Some(Error(Unavailable)), None, Some(Returned(_))) => (),
+        _ => fail("wrong step disposition"),
+    }
+    result.unwrap(store.close(take after))
+    match scenario {
+        LostCharge | LostWelcome => resume(dir, id, services, c, r, tasks, tel, scenario),
+        _ => (),
+    }
+    let _ = take services
+    assert(result.unwrap(task.join(take mailer)) == 1)
+    if let Some(take worker) = take billing {
+        let (charges, lookups) = result.unwrap(task.join(take worker))
+        if let LostCharge = scenario {
+            assert(charges == 1 && lookups == 2)
+        } else {
+            assert(charges == 0 && lookups == 0)
+        }
+    }
+}
+
+fn resume(
+    dir: Dir,
+    id: triggers.Id,
+    services: Services,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    tel: Telemetry,
+    scenario: Scenario,
+) waits {
+    for replay in [false, true] {
+        let mut db = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
+        let h = result.unwrap(store.bind_declaration(mut db, Open, schema))
+        let version = store.version(store.snapshot(db))
+        assert(result.unwrap(active(db, h, 1)) == replay)
+        if !replay {
+            let release = store.run(
+                mut db,
+                None,
+                (store.copy_env(h.triggers), id),
+                fn(mut tx, e) -> Result[(), triggers.Error] {
+                    triggers.release(mut tx, e.0, e.1, None)
+                },
+            )
+            committed(mut db, take release)
+        }
+        let after = drive(take db, h, services, c, r, tasks, tel)
+        let snap = store.snapshot(after)
+        if let LostWelcome = scenario {
+            let Some(
+                InDoubt(2, 0, _),
+            ) = result
+                .unwrap(triggers.hold_mark(
+                result.unwrap(store.reader(after)),
+                snap,
+                h.triggers,
+                id,
+            )) else {
+                fail("lost welcome was repeated or finalized")
+            }
+            assert(!result.unwrap(active(after, h, 1)))
+            result.unwrap(store.close(take after))
+            return
+        }
+        if replay {
+            assert(store.version(snap) == version)
+        }
+        assert(result.unwrap(active(after, h, 1)))
+        let Some(
+            Ok(731),
+        ) = result
+            .unwrap(steps.recorded(
+            after,
+            h.steps,
+            steps.StepId(run: id, index: 1),
+            result.unwrap(steps.deliver_contract("scripted-card", send_charge)),
+        )) else {
+            fail("missing original provider receipt")
+        }
+        let Some(
+            Ok(()),
+        ) = result
+            .unwrap(steps.recorded(
+            after,
+            h.steps,
+            steps.StepId(run: id, index: 2),
+            result.unwrap(steps.transaction_contract(1u64, activate)),
+        )) else {
+            fail("activation missing")
+        }
+        let Some(
+            Returned(take raw),
+        ) = result
+            .unwrap(triggers.outcome(
+            result.unwrap(store.reader(after)),
+            snap,
+            h.triggers,
+            id,
+        )) else {
+            fail("run did not complete")
+        }
+        let codec: std.codec.Codec[RunResult] = std.codec.of()
+        let Ok(Active) = std.codec.decode(codec, raw) else {
+            fail("wrong result")
+        }
+        result.unwrap(store.close(take after))
+    }
+}
+
+@test
+fn lost_charge_resolves_after_reopen(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    tel: Telemetry,
+) waits {
+    exercise_provider(d, c, r, tasks, tel, LostCharge)
+}
+
+@test
+fn lost_welcome_parks_before_billing(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    tel: Telemetry,
+) waits {
+    exercise_provider(d, c, r, tasks, tel, LostWelcome)
+}
+
+@test
+fn declined_charge_is_final(d: Dir, c: Clock, r: Random, tasks: Tasks, tel: Telemetry) waits {
+    exercise_provider(d, c, r, tasks, tel, Refuse)
+}
+
+@test
+fn closed_billing_never_accepted(d: Dir, c: Clock, r: Random, tasks: Tasks, tel: Telemetry) waits {
+    exercise_provider(d, c, r, tasks, tel, ClosedBilling)
+}

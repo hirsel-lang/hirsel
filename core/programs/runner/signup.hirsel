@@ -14,7 +14,13 @@ type StatusRequest: codec + send {
     run: triggers.Id
 }
 
-pub type WriteError: codec + send = Exists | Missing | Rejected | PaymentUnknown
+pub type WriteError: codec + send =
+    Exists
+    | Missing
+    | Rejected
+    | Unavailable
+    | Declined
+    | NotCharged
 
 type RunResult: codec + send = Active | Held | Cancelled | MailInDoubt | ChargeInDoubt | Rejected
 
@@ -138,12 +144,13 @@ fn signup_status(
     ))
 }
 
-type Mail: send {
-    email: String,
-    reply: Sender[u64]
-}
+type Mail = std.request.Request[String, u64]
 
-type Payment: send = Charge(Bytes, String, Sender[u64]) | Lookup(Bytes, Sender[Option[u64]])
+type ChargeRequest = std.request.Request[(Bytes, String), Result[u64, WriteError]]
+
+type LookupRequest = std.request.Request[Bytes, Option[u64]]
+
+type Payment: send = Charge(ChargeRequest) | Lookup(LookupRequest)
 
 pub type Services: send {
     mail: Sender[Mail],
@@ -162,7 +169,8 @@ fn mail_service(take inbox: Receiver[Mail]) -> () waits {
     let mut sent = 0u64
     while let Ok(take request) = channel.receive(inbox) {
         sent += 1u64
-        let _ = channel.send(request.reply, sent)
+        let std.request.Request(reply: take reply, ..) = take request
+        let _ = std.request.answer(take reply, sent)
     }
 }
 
@@ -171,17 +179,17 @@ fn payment_service(take inbox: Receiver[Payment]) -> () waits {
     let mut charged = 0u64
     while let Ok(take request) = channel.receive(inbox) {
         match take request {
-            Charge(take key, _, take reply) => {
-                charged += 1u64
+            Charge(std.request.Request(payload: (take key, _), reply: take reply)) => {
+                charged += 1
                 let _ = map.insert(mut charges, take key, charged)
-                let _ = channel.send(reply, charged)
+                let _ = std.request.answer(take reply, Ok(charged))
             },
-            Lookup(key, reply) => {
+            Lookup(std.request.Request(payload: take key, reply: take reply)) => {
                 let found: Option[u64] = match map.get(charges, key) {
                     Some(receipt) => Some(receipt),
                     None => None
                 }
-                let _ = channel.send(reply, found)
+                let _ = std.request.answer(take reply, found)
             },
         }
     }
@@ -223,33 +231,68 @@ fn decode_reply[R: codec](outcome: runner.Outcome) -> Result[R, Capacity] {
 
 pub type Port: send = Welcome(Sender[Mail]) | Billing(Sender[Payment])
 
-pub fn send_welcome(port: Port, take email: String) -> Result[u64, WriteError] waits {
+pub fn send_welcome(port: Port, take email: String) -> Option[Result[u64, WriteError]] waits {
     let Welcome(mail) = view port else {
         fail("sign-up: expected mail grant")
     }
-    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(1u64)
-    result.unwrap(channel.send(mail, Mail(email: take email, reply: take to)))
-    Ok(result.unwrap(channel.receive(from)))
+    match std.request.ask(mail, take email) {
+        Ok(Answered(receipt)) => Some(Ok(receipt)),
+        Ok(Unknown(_)) => None,
+        Error(Closed(_)) => Some(Error(Unavailable)),
+    }
 }
 
-pub fn send_charge(port: Port, key: Bytes, take card: String) -> Result[u64, WriteError] waits {
+pub fn send_charge(
+    port: Port,
+    key: Bytes,
+    take card: String,
+) -> Option[Result[u64, WriteError]] waits {
     let Billing(payment) = view port else {
         fail("sign-up: expected payment grant")
     }
-    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(1u64)
-    result.unwrap(channel.send(payment, Charge(clone(key), take card, take to)))
-    Ok(result.unwrap(channel.receive(from)))
+    match std.request.ask_variant(
+        payment,
+        (clone(key), take card),
+        fn(take call: ChargeRequest) -> Payment {
+            Charge(take call)
+        },
+        fn(take message: Payment) -> ChargeRequest {
+            let Charge(take call) = take message else {
+                fail("expected charge")
+            }
+            take call
+        },
+    ) {
+        Ok(Answered(take answer)) => Some(take answer),
+        Ok(Unknown(_)) => None,
+        Error(Closed(_)) => Some(Error(Unavailable)),
+    }
 }
 
-pub fn find_charge(port: Port, key: Bytes, take _card: String) -> Result[u64, WriteError] waits {
+pub fn find_charge(
+    port: Port,
+    key: Bytes,
+    take _card: String,
+) -> Option[Result[u64, WriteError]] waits {
     let Billing(payment) = view port else {
         fail("sign-up: expected payment grant")
     }
-    let (to, from): (Sender[Option[u64]], Receiver[Option[u64]]) = channel.new(1u64)
-    result.unwrap(channel.send(payment, Lookup(clone(key), take to)))
-    match channel.receive(from) {
-        Ok(Some(receipt)) => Ok(receipt),
-        _ => Error(PaymentUnknown),
+    match std.request.ask_variant(
+        payment,
+        clone(key),
+        fn(take call: LookupRequest) -> Payment {
+            Lookup(take call)
+        },
+        fn(take message: Payment) -> LookupRequest {
+            let Lookup(take call) = take message else {
+                fail("expected lookup")
+            }
+            take call
+        },
+    ) {
+        Ok(Answered(Some(receipt))) => Some(Ok(receipt)),
+        Ok(Answered(None)) => Some(Error(NotCharged)),
+        Ok(Unknown(_)) | Error(Closed(_)) => None,
     }
 }
 
@@ -258,12 +301,14 @@ fn process(
     take arg: Signup,
 ) -> Result[RunResult, steps.StepError[WriteError]] waits {
     let Signup(id: id, email: take email, card: take card) = take arg
-    let _ = steps.step(mut ctx, take email, send_welcome)?
+    let _ = steps.attempt(mut ctx, take email, send_welcome)?
     let copied: String = clone(card)
     let send = code.describe(send_charge)
-    let attempted = steps.keyed(mut ctx, take copied, send)
+    let attempted = steps.attempt_keyed(mut ctx, take copied, send)
     let _ = match take attempted {
-        Error(InDoubt(step)) => steps.resolve_keyed(mut ctx, step, take card, send, find_charge)?,
+        Error(
+            InDoubt(step),
+        ) => steps.resolve_attempt_keyed(mut ctx, step, take card, send, find_charge)?,
         other => (take other)?,
     }
     steps.transaction(mut ctx, id, activate)?
@@ -283,8 +328,11 @@ fn run(
         Ok(value) => Ok(value),
         Error(StaleAttempt) => Ok(Held),
         Error(Cancelled) => Ok(Cancelled),
-        Error(InDoubt(_)) => Ok(MailInDoubt),
-        Error(Callback(PaymentUnknown)) => Ok(ChargeInDoubt),
+        Error(InDoubt(id)) => if id.index == 0 {
+            Ok(MailInDoubt)
+        } else {
+            Ok(ChargeInDoubt)
+        },
         Error(_) => Ok(Rejected),
     }
 }
@@ -509,7 +557,7 @@ fn exercise(
         db,
         h.steps,
         steps.StepId(run: run_id, index: 0u64),
-        result.unwrap(steps.step_contract("ada@example.test", send_welcome)),
+        result.unwrap(steps.attempt_contract("ada@example.test", send_welcome)),
     )
     let paid: Result[
         Option[Result[u64, WriteError]],
@@ -518,7 +566,7 @@ fn exercise(
         db,
         h.steps,
         steps.StepId(run: run_id, index: 1u64),
-        result.unwrap(steps.keyed_contract("scripted-card", send_charge)),
+        result.unwrap(steps.deliver_contract("scripted-card", send_charge)),
     )
     if let Ok(Some(Ok(1u64))) = welcome {} else {
         fail("sign-up: missing welcome receipt")
@@ -533,9 +581,7 @@ fn exercise(
     list.put_word_le(mut key, run_id.version)
     list.put_word_le(mut key, run_id.index)
     list.put_word_le(mut key, 1u64)
-    let (to, from): (Sender[Option[u64]], Receiver[Option[u64]]) = channel.new(1u64)
-    result.unwrap(channel.send(payment, Lookup(take key, take to)))
-    if let Ok(Some(1u64)) = channel.receive(from) {} else {
+    if let Some(Ok(1)) = find_charge(Billing(take payment), key, "scripted-card") {} else {
         fail("sign-up: payment received the wrong step key")
     }
     result.unwrap(store.close(take db))
