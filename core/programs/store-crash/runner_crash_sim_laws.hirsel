@@ -740,9 +740,181 @@ fn park_unmount(take m: Parked) -> Result[std.sim.fs.Fs, String] waits {
     Ok(task.join(take mount) ?=> |_| "runner-deadline: the mount failed")
 }
 
-// A SIGTERM while a journal write is parked ends the place at its grace
-// deadline (exit 1, one send abandoned, well inside the 10 s lag), and a reopen
-// finds the frozen effect absent and its stream position still admissible.
+type DeadlineJob: send {
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    marks: Sender[String],
+    permits: Sender[std.sim.fs.Hold],
+    stage: std.sim.fs.HoldStage,
+    twice: bool,
+    trace_sink: Telemetry
+}
+
+fn deadline_job(take j: DeadlineJob) -> Result[(), Exit] waits {
+    let DeadlineJob(
+        d,
+        clock,
+        random,
+        tasks,
+        net,
+        marks: take marks,
+        permits: take permits,
+        stage,
+        twice,
+        trace_sink,
+    ) = take j
+    let (place, stop) = provide.process()
+    let (errors, _) = provide.stderr(bytes 4096, None)
+    deadline_write(
+        d,
+        clock,
+        random,
+        tasks,
+        Parking(marks: take marks, permits: take permits, stage, stop: take stop),
+        net,
+        place,
+        errors,
+        twice,
+        trace_sink,
+    )
+}
+
+type Acknowledged {
+    named: Bytes,
+    birth: u64,
+    floor: u64
+}
+
+fn acknowledged(marks: Receiver[String], last: View[String]) -> Result[Acknowledged, String] waits {
+    let mut named: Option[Bytes] = None
+    let mut birth: Option[u64] = None
+    let mut floor: Option[u64] = None
+    loop {
+        let line = channel.receive(marks)
+            ?=> |_| "runner-deadline: the write phase ended before \(last)"
+        let size = string.byte_len(line)
+        if line == last {
+            break
+        } else if string.starts_with(line, "TOKEN ") {
+            named = Some(
+                std.hex.decode_string(string.slice(line, 6u64, size))
+                    ?=> |_| "runner-deadline: invalid saved credential",
+            )
+        } else if string.starts_with(line, "BIRTH ") {
+            birth = Some(digits(string.slice(line, 6u64, size))?)
+        } else if string.starts_with(line, "ACK ") {
+            floor = Some(digits(string.slice(line, 4u64, size))?)
+        }
+    }
+    Ok(Acknowledged(
+        named: option.unwrap(take named),
+        birth: option.unwrap(birth),
+        floor: option.unwrap(floor),
+    ))
+}
+
+fn deadline_reopened(
+    rig: Rig,
+    take image: std.sim.fs.Fs,
+    seen: Acknowledged,
+) -> Result[bool, String] waits {
+    let read = park_mount(rig, take image)?
+    let kept = deadline_reopen(
+        read.d,
+        rig.clock,
+        rig.random,
+        rig.tasks,
+        seen.named,
+        seen.birth,
+        seen.floor,
+    )
+    let _ = park_unmount(take read)?
+    Ok(kept)
+}
+
+fn deadline_started(
+    rig: Rig,
+    write: Parked,
+    stage: std.sim.fs.HoldStage,
+    twice: bool,
+) -> (Task[Result[(), Exit]], Receiver[String]) {
+    let (marks_tx, marks): (Sender[String], Receiver[String]) = channel.new(64u64)
+    let running = task.spawn(
+        rig.tasks,
+        bytes CUT_SERVER_BYTES,
+        DeadlineJob(
+            d: write.d,
+            clock: rig.clock,
+            random: rig.random,
+            tasks: rig.tasks,
+            net: rig.net,
+            marks: take marks_tx,
+            permits: channel.sender(write.permits),
+            stage,
+            twice,
+            trace_sink: rig.trace_sink,
+        ),
+        deadline_job,
+    )
+    (take running, take marks)
+}
+
+fn deadline_once(rig: Rig, take image: std.sim.fs.Fs) -> Result[(), String] waits {
+    let write = park_mount(rig, take image)?
+    let started = host.mono_ns(rig.clock)
+    let (take running, take marks) = deadline_started(rig, write, BeforeIssue, false)
+    let seen = acknowledged(marks, "DONE")?
+    match task.join(take running) {
+        Ok(Error(exit)) if exit.status == 1u8 => (),
+        _ => return Error("runner-deadline: the forced stop did not exit 1"),
+    }
+    let elapsed = host.mono_ns(rig.clock) - started
+    let image = park_unmount(take write)?
+    if elapsed >= 8000000000u64 {
+        return Error("runner-deadline: teardown took \(elapsed / 1000000u64) ms")
+    }
+    if deadline_reopened(rig, take image, seen)? {
+        return Error("runner-deadline: the abandoned call reached disk")
+    }
+    Ok(())
+}
+
+// Ends the process at the second stop, loses what was not durable under each
+// seed, and returns how many reopens found the frozen call present and absent.
+fn deadline_twice(
+    rig: Rig,
+    take image: std.sim.fs.Fs,
+    stage: std.sim.fs.HoldStage,
+) -> Result[(u64, u64), String] waits {
+    let write = park_mount(rig, take image)?
+    let (take running, take marks) = deadline_started(rig, write, stage, true)
+    let seen = acknowledged(marks, "SECOND")?
+    let left = park_unmount(take write)?
+    let mut child = take running
+    task.cancel(mut child)
+    let _ = task.join(take child)
+    let mut present = 0u64
+    let mut absent = 0u64
+    for seed in 0u64 .. 16u64 {
+        let mut cut = clone(left)
+        let mut plan = std.sim.world.plan(seed)
+        std.sim.fs.crash(mut cut, mut plan)
+        if deadline_reopened(rig, take cut, seen) ?=> |e| "crash \(seed): \(e)" {
+            present += 1u64
+        } else {
+            absent += 1u64
+        }
+    }
+    Ok((present, absent))
+}
+
+// A stop while a call's journal write is parked. One stop ends the place at its
+// grace deadline (exit 1, one send abandoned, well inside the 10 s lag) and
+// leaves no trace of that call. A second stop is a crash: the call answered
+// before is kept, and the parked one is wholly there or wholly absent.
 @test
 fn runner_deadline(
     clock: Clock,
@@ -755,54 +927,14 @@ fn runner_deadline(
     let init = park_mount(rig, std.sim.fs.new())?
     deadline_init(init.d, clock, random, tasks)
     let image = park_unmount(take init)?
-    let write = park_mount(rig, take image)?
-    let (marks_tx, marks): (Sender[String], Receiver[String]) = channel.new(64u64)
-    let (place, stop) = provide.process()
-    let (errors, _) = provide.stderr(bytes 4096, None)
-    let started = host.mono_ns(clock)
-    let ended = deadline_write(
-        write.d,
-        clock,
-        random,
-        tasks,
-        Parked(Parking(
-            marks: take marks_tx,
-            permits: channel.sender(write.permits),
-            stop: take stop,
-        )),
-        net,
-        place,
-        errors,
-        false,
-        trace_sink,
-    )
-    let elapsed = host.mono_ns(clock) - started
-    let image = park_unmount(take write)?
-    match ended {
-        Error(exit) if exit.status == 1u8 => (),
-        _ => return Error("runner-deadline: the forced stop did not exit 1"),
+    deadline_once(rig, clone(image))?
+    let (unissued, _) = deadline_twice(rig, clone(image), BeforeIssue)?
+    if unissued != 0u64 {
+        return Error("runner-deadline: a write that was never issued reached disk")
     }
-    if elapsed >= 8000000000u64 {
-        return Error("runner-deadline: teardown took \(elapsed / 1000000u64) ms")
+    let (present, absent) = deadline_twice(rig, take image, BeforeReply)?
+    if present == 0u64 || absent == 0u64 {
+        return Error("runner-deadline: the crashes found the frozen call only one way")
     }
-    let mut token: Option[Bytes] = None
-    let mut done = false
-    while let Ok(line) = channel.try_receive(marks) {
-        if string.starts_with(line, "TOKEN ") {
-            token = Some(
-                std.hex.decode_string(string.slice(line, 6u64, string.byte_len(line)))
-                    ?=> |_| "runner-deadline: invalid saved credential",
-            )
-        } else if line == "DONE" {
-            done = true
-        }
-    }
-    if !done {
-        return Error("runner-deadline: the write phase did not finish")
-    }
-    let named = option.unwrap(take token)
-    let read = park_mount(rig, take image)?
-    deadline_reopen(read.d, clock, random, tasks, named)
-    let _ = park_unmount(take read)?
     Ok(())
 }
