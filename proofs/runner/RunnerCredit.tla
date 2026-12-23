@@ -490,9 +490,15 @@ Next == CreditNext /\ UNCHANGED writer
 
 Fairness ==
     \A c \in Conns :
-        /\ WF_vars(SendItem(c)) /\ WF_vars(SendWindow(c)) /\ WF_vars(TakeRefusal(c))
-        /\ WF_vars(InstallBound(c)) /\ WF_vars(Deliver(c)) /\ WF_vars(Arrive(c))
-        /\ WF_vars(Return(c)) /\ WF_vars(Expire(c)) /\ WF_vars(WriteDeadline(c))
+        /\ WF_vars(SendItem(c) /\ UNCHANGED writer)
+        /\ WF_vars(SendWindow(c) /\ UNCHANGED writer)
+        /\ WF_vars(TakeRefusal(c) /\ UNCHANGED writer)
+        /\ WF_vars(InstallBound(c) /\ UNCHANGED writer)
+        /\ WF_vars(Deliver(c) /\ UNCHANGED writer)
+        /\ WF_vars(Arrive(c) /\ UNCHANGED writer)
+        /\ WF_vars(Return(c) /\ UNCHANGED writer)
+        /\ WF_vars(Expire(c) /\ UNCHANGED writer)
+        /\ WF_vars(WriteDeadline(c) /\ UNCHANGED writer)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
