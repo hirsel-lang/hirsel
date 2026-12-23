@@ -2,15 +2,21 @@ fn csim_publication_key(kind: u8, raw: Bytes) -> PublicationKey {
     PublicationKey(kind, digest: blob_chunk_digest(raw))
 }
 
-fn csim_publication_entries(raw: Bytes, shared: Bytes) -> AdmittedPublication {
-    let root = csim_publication_key(3, raw)
-    let mut members_out: List[PublicationMember] = list.new()
-    list.push(
-        mut members_out,
-        PublicationMember(key: csim_publication_key(0, shared), canonical: clone(shared)),
+fn csim_publication_admit(
+    mut db: Db,
+    root: PublicationKey,
+    members: List[(PublicationKey, Bytes)],
+) -> Result[PublicationHold, Error] waits {
+    retain_publication(
+        mut db,
+        root,
+        scoped fn(mut held: Retention) -> Result[(), Error] {
+            for (key, canonical) in members {
+                retain_member(mut held, key, canonical)?
+            }
+            Ok(())
+        },
     )
-    list.push(mut members_out, PublicationMember(key: clone(root), canonical: clone(raw)))
-    AdmittedPublication(root, members: take members_out)
 }
 
 fn csim_publication_retain(
@@ -18,23 +24,34 @@ fn csim_publication_retain(
     raw: Bytes,
     shared: Bytes,
 ) -> Result[PublicationHold, Error] waits {
-    let publication = csim_publication_entries(raw, shared)
-    retain_publication(mut db, publication)
+    let root = csim_publication_key(3, raw)
+    let mut members: List[(PublicationKey, Bytes)] = list.new()
+    list.push(mut members, (csim_publication_key(0, shared), clone(shared)))
+    list.push(mut members, (clone(root), clone(raw)))
+    csim_publication_admit(mut db, root, members)
+}
+
+fn csim_publication_drain(mut export: PublicationExport) -> Result[Bytes, PublicationError] {
+    let mut out: Bytes = list.new()
+    while let Some(part) = next_publication_part(mut export)? forever {
+        list.append(mut out, part)
+    }
+    Ok(take out)
+}
+
+fn csim_publication_export(db: Db, hold: PublicationHold) -> Result[Bytes, PublicationError] {
+    let mut export = export_publication(db, hold)?
+    csim_publication_drain(mut export)
 }
 
 fn csim_publication_read(db: Db, hold: PublicationHold, raw: Bytes, shared: Bytes) -> bool {
-    match publication_contents(db, hold) {
-        Ok(
-            (root, members, charged),
-        ) => root == csim_publication_key(3, raw)
-            && charged == list.len(raw) + list.len(shared)
-            && list.len(members) == 2
-            && members[0].key == csim_publication_key(0, shared)
-            && members[0].canonical == shared
-            && members[1].key == root
-            && members[1].canonical == raw,
-        Error(_) => false,
+    let Ok(charged) = publication_bytes(db, hold) else {
+        return false
     }
+    let Ok(bundle) = csim_publication_export(db, hold) else {
+        return false
+    }
+    charged == list.len(raw) + list.len(shared) && bundle == csim_publication_bundle(raw, shared)
 }
 
 fn csim_publication_bundle(raw: Bytes, shared: Bytes) -> Bytes {
@@ -42,10 +59,16 @@ fn csim_publication_bundle(raw: Bytes, shared: Bytes) -> Bytes {
     list.append(mut out, blob_chunk_digest(raw))
     list.append(mut out, b"\x02\x00")
     list.append(mut out, blob_chunk_digest(shared))
-    list.append(mut out, b"\x80\x80\x06")
+    if list.len(shared) == 98304 {
+        list.append(mut out, b"\x80\x80\x06")
+    } else {
+        assert(list.len(shared) < 128)
+        list.push(mut out, int.truncate(list.len(shared)))
+    }
     list.append(mut out, shared)
     list.push(mut out, 3u8)
     list.append(mut out, blob_chunk_digest(raw))
+    assert(list.len(raw) < 128)
     list.push(mut out, int.truncate(list.len(raw)))
     list.append(mut out, raw)
     take out
@@ -61,12 +84,11 @@ fn csim_publication_library(mut db: Db) -> Result[(), Error] waits {
         string.as_bytes("45f236a408728d0ebb3947c5516adcc19e447bbd4df0ec34ae28286eabca4d33"),
     ))
     let root = PublicationKey(kind: 6, digest)
-    let mut members: List[PublicationMember] = list.new()
-    list.push(mut members, PublicationMember(key: clone(root), canonical: clone(content)))
-    let publication = AdmittedPublication(root: clone(root), members: take members)
-    let hold = retain_publication(mut db, publication)?
+    let mut single: List[(PublicationKey, Bytes)] = list.new()
+    list.push(mut single, (clone(root), clone(content)))
+    let hold = csim_publication_admit(mut db, root, single)?
     let stored = publication_bytes(db, hold) ?=> |_| Missing("library hold byte count")
-    let bundle = export_publication(db, hold) ?=> |_| Missing("library bundle")
+    let bundle = csim_publication_export(db, hold) ?=> |_| Missing("library bundle")
     if stored != list.len(content)
         || list.len(bundle) <= 77
         || bundle[76u64] >= 128u8
@@ -91,27 +113,26 @@ fn csim_publication_library(mut db: Db) -> Result[(), Error] waits {
     let mut large: Bytes = list.with_capacity(131073)
     list.fill(mut large, 131073, 71u8)
     let second = csim_publication_key(6, large)
-    let mut pair: List[PublicationMember] = list.new()
-    list.push(mut pair, PublicationMember(key: clone(root), canonical: clone(content)))
-    list.push(mut pair, PublicationMember(key: clone(second), canonical: take large))
-    let both = AdmittedPublication(root: clone(second), members: take pair)
-    let held = retain_publication(mut db, both)?
-    let wire = export_publication(db, held) ?=> |_| Missing("two library bundle")
+    let mut pair: List[(PublicationKey, Bytes)] = list.new()
+    list.push(mut pair, (clone(root), clone(content)))
+    list.push(mut pair, (clone(second), take large))
+    let held = csim_publication_admit(mut db, second, pair)?
+    let wire = csim_publication_export(db, held) ?=> |_| Missing("two library bundle")
     let mut c = std.cursor.new(wire)
     assert(result.unwrap(std.cursor.take_bytes(mut c, 10)) == b"HIRSCLOS\x01\x06")
     assert(result.unwrap(std.cursor.take_bytes(mut c, 32)) == second.digest)
     assert(result.unwrap(std.cursor.uleb(mut c)) == 2)
-    for member in both.members {
+    for (key, canonical) in pair {
         assert(result.unwrap(std.cursor.take_bytes(mut c, 1)) == b"\x06")
-        assert(result.unwrap(std.cursor.take_bytes(mut c, 32)) == member.key.digest)
+        assert(result.unwrap(std.cursor.take_bytes(mut c, 32)) == key.digest)
         let n = result.unwrap(std.cursor.uleb(mut c))
         let frame = result.unwrap(std.cursor.take_bytes(mut c, n))
         let info = result.unwrap(std.zstd.frame_info(frame))
-        assert(info.frame_len == n && info.content_size == Some(list.len(member.canonical)))
+        assert(info.frame_len == n && info.content_size == Some(list.len(canonical)))
         assert(info.checksum && info.window <= 131072 && option.is_none(info.dictionary_id))
         list.clear(mut decoded)
-        result.unwrap(std.zstd.decode(mut decoded, frame, list.len(member.canonical), 8388608))
-        assert(decoded == member.canonical)
+        result.unwrap(std.zstd.decode(mut decoded, frame, list.len(canonical), 8388608))
+        assert(decoded == canonical)
     }
     assert(std.cursor.remaining(c) == 0)
     release_publication(mut db, held) ?=> |_| Missing("release two library hold")
@@ -167,7 +188,7 @@ fn publication_holds_survive_power_cuts_and_release(tasks: Tasks) -> Result[(), 
         || !csim_publication_read(db_two, second, b"second", shared) {
         return Error(Missing("lost acknowledged publication bytes"))
     }
-    let bundle = export_publication(db_two, first) ?=> |_| Missing("export live publication")
+    let bundle = csim_publication_export(db_two, first) ?=> |_| Missing("export live publication")
     if bundle != csim_publication_bundle(b"first", shared) {
         return Error(Missing("CAC-1 export of retained bytes"))
     }
@@ -185,12 +206,231 @@ fn publication_holds_survive_power_cuts_and_release(tasks: Tasks) -> Result[(), 
     if let Error(RevisionUnknown) = export_publication(db_three, first) {
         if csim_publication_read(db_three, second, b"second", shared)
             && csim_publication_read(db_three, again, b"first", shared) {
-            close(take db_three)?
+            csim_publication_outlives(take db_three, second, again, shared)?
             let _ = sim_disk_unmount(take root_three, take server_three)
             return Ok(())
         }
     }
     Error(Missing("released reference resolved or damaged an independent hold"))
+}
+
+// Exports already open finish after their holds are released, the same root is
+// held again, the table is collected and the Store is closed.
+fn csim_publication_outlives(
+    take db: Db,
+    second: PublicationHold,
+    first: PublicationHold,
+    shared: Bytes,
+) -> Result[(), Error] waits {
+    let mut open = take db
+    let mut unread = export_publication(open, second) ?=> |_| Missing("open an export")
+    let mut started = export_publication(open, first) ?=> |_| Missing("open an export")
+    let Ok(Some(take head)) = next_publication_part(mut started) else {
+        return Error(Missing("an open export has no first part"))
+    }
+    release_publication(mut open, first) ?=> |_| Missing("release under an export")
+    let again = csim_publication_retain(mut open, b"first", shared)?
+    let Error(RevisionUnknown) = export_publication(open, first) else {
+        return Error(Missing("holding the root again revived a released reference"))
+    }
+    release_publication(mut open, second) ?=> |_| Missing("release under an export")
+    release_publication(mut open, again) ?=> |_| Missing("release the last hold")
+    let _ = checkpoint(mut open)?
+    let Error(RevisionUnknown) = export_publication(open, again) else {
+        return Error(Missing("a collected reference resolved"))
+    }
+    close(take open)?
+    let mut bundle = take head
+    let rest = csim_publication_drain(mut started) ?=> |_| Missing("finish a released export")
+    list.append(mut bundle, rest)
+    let other = csim_publication_drain(mut unread) ?=> |_| Missing("finish a released export")
+    if bundle != csim_publication_bundle(b"first", shared)
+        || other != csim_publication_bundle(b"second", shared) {
+        return Error(Missing("release or collection changed an open export"))
+    }
+    Ok(())
+}
+
+type PublicationDamage =
+    MissingFirstChunk
+    | MissingLastChunk
+    | ShortChunk
+    | LongChunk
+    | MissingObject
+    | MissingMember
+    | OtherRow
+
+// Damages the first member (three chunks) or, for the member rows, the last.
+fn csim_publication_damage(
+    mut db: Db,
+    hold: PublicationHold,
+    member: PublicationKey,
+    damage: PublicationDamage,
+) -> Result[(), Error] waits {
+    let t = publication_table(db)?
+    let mut plan = schema_plan(db)
+    let last = publication_member_key(hold.version, 1)
+    let first_chunk = publication_chunk_key(member, 0)
+    match damage {
+        MissingFirstChunk => remove_publication_row(mut plan, t, first_chunk)?,
+        MissingLastChunk => remove_publication_row(mut plan, t, publication_chunk_key(member, 2))?,
+        ShortChunk => stage_system_put(mut plan, t, first_chunk, Chunk(b"short"))?,
+        LongChunk => {
+            let mut long: Bytes = list.new()
+            list.fill(mut long, 4065, 1u8)
+            stage_system_put(mut plan, t, first_chunk, Chunk(take long))?
+        },
+        MissingObject => remove_publication_row(mut plan, t, publication_object_key(member))?,
+        MissingMember => remove_publication_row(mut plan, t, last)?,
+        OtherRow => stage_system_put(mut plan, t, last, Count(1))?,
+    }
+    let _ = publish_schema_plan(mut db, take plan)?
+    Ok(())
+}
+
+@test
+fn damaged_publication_never_exports_whole(tasks: Tasks) -> Result[(), Error] waits {
+    let (time, _) = provide.clock(0, 0)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, time, std.sim.fs.new(), std.sim.world.plan(3671), CSIM_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let sink = csim_publication_set_up(root, "sink")?
+    let mut db = open_funded(tasks, dir, time, provide.random(3671), csim_publication_options())?
+    std.file.write(sink, "bundle", b"earlier bundle") ?=> Io
+    let mut fill = 1u8
+    for damage in [
+        MissingFirstChunk,
+        MissingLastChunk,
+        ShortChunk,
+        LongChunk,
+        MissingObject,
+        MissingMember,
+        OtherRow,
+    ] {
+        let mut shared: Bytes = list.new()
+        list.fill(mut shared, 10000, fill)
+        fill += 1
+        let hold = csim_publication_retain(mut db, b"damaged root", shared)?
+        csim_publication_damage(mut db, hold, csim_publication_key(0, shared), damage)?
+        let mut export = export_publication(db, hold) ?=> |_| Missing("open a damaged hold")
+        // Asking again after the error must not reach the end either.
+        for _ in 0u64 .. 2 {
+            let Error(Store(Corrupt(_))) = csim_publication_drain(mut export) else {
+                return Error(Missing("a damaged hold exported whole"))
+            }
+        }
+        let saving = export_publication(db, hold) ?=> |_| Missing("open a damaged hold")
+        let Error(Store(Corrupt(_))) = save_publication(take saving, sink, "bundle") else {
+            return Error(Missing("a damaged hold was saved"))
+        }
+    }
+    let mut kept: Bytes = list.new()
+    std.file.read_bounded(sink, mut kept, "bundle", 64) ?=> |_| Missing("read the earlier bundle")
+    if kept != b"earlier bundle" {
+        return Error(Missing("a damaged export replaced the earlier bundle"))
+    }
+    close(take db)?
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(())
+}
+
+// Each disk operation of the sink fails in turn, then the disk recovers. Only the
+// save uses the simulated disk.
+@test
+fn publication_sink_failure_leaves_no_partial_bundle(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (time, _) = provide.clock(0, 0)
+    let mut shared: Bytes = list.new()
+    list.fill(mut shared, 98304, 71u8)
+    let expected = csim_publication_bundle(b"first", shared)
+    let mut db = open(tasks, d, c, r, writer_opening(Directory, 1073741824u64, default_settings()))?
+    let hold = csim_publication_retain(mut db, b"first", shared)?
+    let mut failed = 0u64
+    while true limit 64 {
+        let mut plan = std.sim.world.plan(3672)
+        std.sim.world.script(mut plan, failed, Eio)
+        let (sink, server) = sim_disk_mount(tasks, time, std.sim.fs.new(), take plan, CSIM_ROOM)
+        let export = export_publication(db, hold) ?=> |_| Missing("open an export")
+        if result.is_ok(save_publication(take export, sink, "bundle")) {
+            // The fault was past the save's last operation.
+            drop(sim_disk_unmount(take sink, take server))
+            break
+        }
+        let mut seen: Bytes = list.new()
+        if result.is_ok(std.file.read_bounded(sink, mut seen, "bundle", 200000))
+            && seen != expected {
+            return Error(Missing("a failed sink left a partial bundle"))
+        }
+        let retry = export_publication(db, hold) ?=> |_| Missing("open a second export")
+        save_publication(take retry, sink, "bundle") ?=> |_| Missing("save after a failed sink")
+        list.clear(mut seen)
+        std.file.read_bounded(sink, mut seen, "bundle", 200000) ?=> |_| Missing("read the retry")
+        if seen != expected {
+            return Error(Missing("the retry saved other bytes"))
+        }
+        drop(sim_disk_unmount(take sink, take server))
+        failed += 1
+    }
+    // At least create, write, sync, rename and the directory sync.
+    assert(failed >= 5)
+    close(take db)
+}
+
+@test
+fn publication_export_memory_is_one_member(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let options = writer_opening(Directory, 1073741824u64, default_settings())
+    let mut db = open(tasks, d, c, r, options)?
+    let mut word = 0x9e3779b97f4a7c15u64
+    for count in [32u64, 128u64] {
+        let mut members: List[(PublicationKey, Bytes)] = list.new()
+        for i in 0 .. count {
+            let mut raw: Bytes = list.with_capacity(98304)
+            for _ in 0u64 .. 12288 {
+                word ^= word << 13
+                word ^= word >> 7
+                word ^= word << 17
+                list.put_word_le(mut raw, word)
+            }
+            let kind = if i % 4 == 0 {
+                6u8
+            } else {
+                0u8
+            }
+            list.push(mut members, (csim_publication_key(kind, raw), take raw))
+        }
+        let hold = csim_publication_admit(mut db, csim_publication_key(3, b"root"), members)?
+        drop(take members)
+        // One 96 KiB member, its raw-block frame and the level-1 encoder's 1 MiB.
+        // The smaller bundle is 3 MiB.
+        let exported = bound bytes 1572864 {
+            let mut export = export_publication(db, hold)
+            let mut total = 0u64
+            if let Ok(mut parts) = export {
+                while let Ok(Some(part)) = next_publication_part(mut parts) forever {
+                    total += list.len(part)
+                }
+            }
+            total
+        }
+        let Ok(total) = exported else {
+            return Error(Missing("an export held more than one member"))
+        }
+        if total < count * 98304 {
+            return Error(Missing("a bounded export stopped early"))
+        }
+    }
+    close(take db)
 }
 
 @test

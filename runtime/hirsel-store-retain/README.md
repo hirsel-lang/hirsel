@@ -5,8 +5,9 @@ descriptor 8. Its thirteen operands are the compiler and checker identities,
 root kind (3 recipe or 6 library), root digest, room in bytes, create bit and
 the seven admission ceilings in protocol order. Identities and digests are
 lowercase hex. On success stdout contains the Store publication hold encoded
-by `std.codec` (three little-endian u64 words). The Store tool exports and
-releases these holds.
+by `std.codec` (three little-endian u64 words). The Store tool releases these
+holds. It exports one as the file `bundle`, written privately and renamed once durable
+([CAC-4](../../docs/spec/launch.md#store-holds)).
 
 The [driver](driver/main.hirsel) stages a workspace for one installation
 and builds its receiver for each target. Pass the compiler and checker

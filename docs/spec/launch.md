@@ -1348,19 +1348,28 @@ authority. Import into a different Store requires its own admission and acknowle
 Scoped Git acquisition uses [GIT-1](packages.md#git-sources) independently of registry availability.
 
 **CAC-4. Durable hold.** The Store retain receiver runs CAC-2 against the owner-authorized typed root.
-It calls the Store with one in-process argument containing the admitted root and its
-canonical entries in typed-key order. The Store requires write authority. On success the Store returns a reference identifying this hold in
+It hands the Store the admitted root and then each canonical entry, in typed-key order
+and in process. The Store requires write authority. On success the Store returns a reference identifying this hold in
 this Store. It acknowledges only after the closure and its hold survive recovery.
 Every admission refusal precedes acknowledgement. Until the owner explicitly releases
 the hold, collection preserves every member through recovery and loss of the source,
 launcher roots or local caches. Export under a live hold produces a self-contained CAC-1
 bundle. An authorized resolution racing release either acquires the entire closure for
-that operation or answers `RevisionUnknown` before dispatch. After release commits,
+that operation or answers `RevisionUnknown` before dispatch. An export that acquired its closure
+finishes from that Store version, whatever is released, retained or collected meanwhile. After release commits,
 every new resolution of that reference answers `RevisionUnknown`, including after
 recovery or a new hold on the same root. Releasing one hold preserves every other hold.
 In a Directory Store the durable MANIFEST decides the hold and its charge together.
 A cut before that decision leaves both absent. A cut after it preserves both even
 when the reply is lost.
+
+Export produces the bundle in parts, each member's length before its payload. Beyond the
+Store's own pages it keeps at most one expanded member, that member's frame, the
+encoder and the CAC-1 header in memory, whatever the closure's size. A damaged or missing
+row fails the export and never ends it early as complete. The Store tool writes the bundle
+to a private file, syncs it and renames it to `bundle`, so that name never holds a
+partial bundle. After a failed write or a crash, exporting the same hold again produces the
+same bytes.
 
 The Store reports held bytes per reference as the sum of the canonical object lengths
 reachable from it, once per typed key (expanded C for a library). Two holds can report
