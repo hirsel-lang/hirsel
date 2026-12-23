@@ -18,9 +18,6 @@ typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
-typedef struct {
-    Word next, family, lock, reserved[4], closed, id, hand, kind, a, b, boot, length, pending, held;
-} Cell;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_os_run_with_sources(Word *, Word, Word, Entry);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
@@ -29,6 +26,9 @@ extern Outcome hirsel_core_provide_stderr(Word, Word, Word, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Word hirsel_core_causes_take(Word);
+extern void hirsel_core_causes_drop(Word);
 
 static const Word terminal = 1UL << 32;
 static const Word sized = (1UL << 32) | (37UL << 16) | 101;
@@ -40,26 +40,35 @@ static void check(Word ctx, Word id, Word operand, uint8_t mode, Word value, Wor
     assert(!r.status && !r.kind && !r.written && r.error == error && r.value == value);
 }
 
+static void withdrawn(Word ctx, Word id, uint8_t mode) {
+    Outcome r = hirsel_core_host_io(ctx, 233, id, 0, mode, 7);
+    Word causes = hirsel_core_causes_take(ctx);
+    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
+    hirsel_core_causes_drop(causes);
+}
+
 static void provided(Word ctx, uint8_t mode, Word word) {
-    Outcome r = (mode == 8 ? hirsel_core_provide_stdout : hirsel_core_provide_stderr)(ctx, 0, word, 7);
+    Outcome (*provide)(Word, Word, Word, Word) =
+        mode == 8 ? hirsel_core_provide_stdout : hirsel_core_provide_stderr;
+    assert(hirsel_core_limit_enter(ctx, 4096).ptr);
+    Outcome r = provide(ctx, 0, word, 7);
     assert(!r.status && !r.error && r.value && r.written);
-    Cell *cell = (Cell *)r.value;
-    assert(cell->id == r.value && cell->hand == r.written);
     check(ctx, r.value, 0, mode, word, 0);
     check(ctx, r.value, 0, 17 - mode, 0, 1);
     check(ctx, r.value, 1, mode, 0, 1);
-    // The allocator currently gives the stream and serving hand the same number.
-    cell->id = r.value + 1;
-    check(ctx, r.written, 0, mode, 0, 1);
-    check(ctx, cell->id, 0, mode, word, 0);
-    cell->family = 2;
-    check(ctx, cell->id, 0, mode, 0, 1);
-    cell->family = 0x636f7265;
-    assert(!cell->pending && !cell->held && !cell->closed);
+    Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 7);
+    assert(!clock.status && !clock.error);
+    check(ctx, clock.value, 0, mode, 0, 1);
     hirsel_core_hostfile_drop(ctx, r.written);
-    assert(cell->closed && hirsel_core_limit_enter(ctx, 0).ptr);
-    check(ctx, cell->id, 0, mode, word, 0);
+    assert(hirsel_core_limit_enter(ctx, 0).ptr);
+    check(ctx, r.value, 0, mode, word, 0);
     hirsel_core_limit_exit(ctx);
+    hirsel_core_limit_exit(ctx);
+    // The next stream can take the freed memory but not the name.
+    Outcome next = provide(ctx, 0, sized, 7);
+    assert(!next.status && !next.error && next.value != r.value);
+    withdrawn(ctx, r.value, mode);
+    check(ctx, next.value, 0, mode, sized, 0);
 }
 
 static void resize(unsigned short rows, unsigned short cols) {
