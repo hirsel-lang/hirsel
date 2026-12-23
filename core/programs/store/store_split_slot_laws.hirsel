@@ -953,3 +953,252 @@ fn test_store_dead_openers_lose_no_acknowledged_row(
     let empty = sim_disk_unmount(take d, take server)
     ss_dead_openers(tasks, c, r, options, empty, "a Store being created")
 }
+
+fn ss_write_files(d: Dir, files: List[SsFile]) -> Result[(), String] waits {
+    for f in files {
+        let mut file = host.open(d, f.name, Write) ?=> |_| "stale successor: open failed"
+        host.write_at(mut file, 0, f.raw) ?=> |_| "stale successor: write failed"
+        host.sync(mut file) ?=> |_| "stale successor: sync failed"
+        host.close(take file) ?=> |_| "stale successor: close failed"
+    }
+    Ok(host.sync_dir(d) ?=> |_| "stale successor: sync_dir failed")
+}
+
+fn ss_same_files(before: List[SsFile], after: List[SsFile], what: String) -> Result[(), String] {
+    if list.len(before) != list.len(after) {
+        return Error(ss_named(what, "created or removed a file"))
+    }
+    for i in 0 .. list.len(after) {
+        if before[i].name != after[i].name || before[i].raw != after[i].raw {
+            return Error(ss_named(what, ss_named("changed", after[i].name)))
+        }
+    }
+    Ok(())
+}
+
+fn ss_stale(got: Result[(), Error], path: String, what: String) -> Result[(), String] {
+    match got {
+        Error(Corrupt(fault)) if fault.file == path && fault.offset == 72 => Ok(()),
+        Error(e) => Error(ss_text(what, e)),
+        Ok(()) => Error(ss_named(what, "followed a stale successor")),
+    }
+}
+
+// The damage two dead openers and a power cut left before O1 was
+// unconditional: segment n was created twice. The first n held no frame, and
+// the n + 1 made after it says so with prev_end 72; the surviving n holds
+// acknowledged commits from 72 on. Returns the files, and n.
+fn ss_stale_successor(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    base: std.sim.fs.Fs,
+) -> Result[(List[SsFile], u64), String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, clone(base), std.sim.world.plan(5), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> |_| "stale successor: no store directory"
+    let mut db = open_funded(tasks, dir, c, r, clone(options))
+        ?=> |e| ss_text("the surviving writer", e)
+    let rows = ss_schema(mut db) ?=> |e| ss_text("the surviving writer", e)
+    ss_put(mut db, rows, ss_edits(50, 51, 727))?
+    trust_opt_out("crash-sim/fault", mut db)
+    drop(take db)
+    let mut files = ss_files(dir)?
+    let _ = sim_disk_unmount(take d, take server)
+
+    let (d, server) = sim_disk_mount(tasks, c, clone(base), std.sim.world.plan(5), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> |_| "stale successor: no store directory"
+    for _ in 0u64 .. 2 {
+        ss_enter(tasks, c, r, options, dir, SsServing) ?=> |e| ss_text("a dead opener", e)
+    }
+    let dead = ss_files(dir)?
+    let _ = sim_disk_unmount(take d, take server)
+
+    let mut n = 0u64
+    let mut added = 0u64
+    for seq in 1u64 .. 64 {
+        let name = manifest.journal_path(seq, "") ?=> |e| ss_text("a segment name", e)
+        let end = manifest.journal_path(seq, ".end") ?=> |e| ss_text("a segment name", e)
+        if ss_get(files, name) == None {
+            if let Some(raw) = ss_get(dead, name) {
+                n = seq - 1
+                added += 1
+                list.push(mut files, SsFile(name: name, raw: raw))
+                let Some(end_raw) = ss_get(dead, end) else {
+                    return Error("stale successor: the dead opener left no END")
+                }
+                list.push(mut files, SsFile(name: end, raw: end_raw))
+            }
+        }
+    }
+    if added != 1 {
+        return Error("stale successor: expected one segment only the dead openers made")
+    }
+    Ok((take files, n))
+}
+
+// STORE-SPEC §3.3b, §3.4 step 5: a frame replay would apply at a successor's
+// prev_end refuses every reader before it changes a name or a byte. The same
+// bytes with the frame's payload flipped or cut short are a torn tail, and
+// open.
+@test
+fn test_store_stale_successor_is_refused(tasks: Tasks, c: Clock) -> Result[(), String] waits {
+    let r = provide.random(1)
+    let options = st_options(None)
+    let (base, rows) = ss_base(tasks, c, r, options, 1)?
+    let (files, n) = ss_stale_successor(tasks, c, r, options, base)?
+    let path = manifest.journal_path(n, "") ?=> |e| ss_text("a segment name", e)
+
+    let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5), CSIM_ROOM)
+    ss_write_files(d, files)?
+    let before = ss_files(d)?
+    let Some(slot) = ss_get(files, manifest.MANIFEST_A) else {
+        return Error("stale successor: no MANIFEST")
+    }
+    let (
+        id,
+        _,
+    ) = manifest.disk_read_page_manifest("MANIFEST", slot) ?=> |e| ss_text("decoding a slot", e)
+    ss_stale(ss_enter(tasks, c, r, options, d, SsServing), path, "a writable open")?
+    ss_same_files(before, ss_files(d)?, "a writable open")?
+    ss_stale(ss_enter(tasks, c, r, options, d, SsOperator), path, "operator cleanup")?
+    ss_same_files(before, ss_files(d)?, "operator cleanup")?
+    let shared = match open_read_only_funded(d, c, clone(options)) {
+        Ok(take source) => {
+            drop(take source)
+            Ok(())
+        },
+        Error(take e) => Error(take e),
+    }
+    ss_stale(shared, path, "a read-only open")?
+    let captured = match capture.prepare_live(d, c, 1000000, WithinCaller) {
+        Ok(take state) => {
+            drop(take state)
+            Ok(())
+        },
+        Error(take e) => Error(take e),
+    }
+    ss_stale(captured, path, "a capture")?
+    let bounded = match transfer.segment_boundary(d, id, n, n + 1, 72) {
+        Ok(_) => Ok(()),
+        Error(take e) => Error(take e),
+    }
+    ss_stale(bounded, path, "an export")?
+    ss_same_files(before, ss_files(d)?, "a reader")?
+    let _ = sim_disk_unmount(take d, take server)
+
+    for short in [false, true] {
+        let mut torn: List[SsFile] = list.new()
+        for f in files {
+            let mut raw = clone(f.raw)
+            if f.name == path {
+                if short {
+                    list.truncate(mut raw, 92)
+                } else {
+                    raw[90] = raw[90] ^ 1
+                }
+            }
+            list.push(mut torn, SsFile(name: clone(f.name), raw: take raw))
+        }
+        let (
+            d,
+            server,
+        ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5), CSIM_ROOM)
+        ss_write_files(d, torn)?
+        let db = open_funded(tasks, d, c, r, clone(options)) ?=> |e| ss_text("a torn tail", e)
+        let rd = reader(db) ?=> |e| ss_text("a torn tail", e)
+        if get(rd, snapshot(db), rows, 0) ?=> |e| ss_text("a torn tail", e) != Some(1u64) {
+            return Error("stale successor: the open over a torn tail lost a row")
+        }
+        close(take db) ?=> |e| ss_text("a torn tail", e)
+        let _ = sim_disk_unmount(take d, take server)
+    }
+    Ok(())
+}
+
+type SsOpener: send {
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    opened: Sender[Result[Option[u64], String]]
+}
+
+fn ss_read_row(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+) -> Result[Option[u64], String] waits {
+    let what = "the open after a dead writer"
+    let mut db = open_funded(tasks, d, c, r, clone(options)) ?=> |e| ss_text(what, e)
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())
+        ?=> |e| ss_text(what, e)
+    let rd = reader(db) ?=> |e| ss_text(what, e)
+    let found = get(rd, snapshot(db), rows, 1) ?=> |e| ss_text(what, e)
+    trust_opt_out("crash-sim/fault", mut db)
+    drop(take db)
+    Ok(found)
+}
+
+// STORE-SPEC §3.3b, the segment fence: a writer dies with an append at the
+// device. The next opener waits for that append to complete before it reads
+// the segment, so the frame lies below the prev_end it records, never at it.
+@test
+fn test_store_opener_waits_for_a_dead_writers_append(
+    tasks: Tasks,
+    c: Clock,
+) -> Result[(), String] waits {
+    let r = provide.random(1)
+    let options = st_options(None)
+    let (d, port) = provide.dir(bytes 262144)
+    let (arm, gates): (Sender[std.sim.fs.Hold], Receiver[std.sim.fs.Hold]) = channel.new(1)
+    let disk = task.spawn(
+        tasks,
+        bytes 16777216,
+        JournalGate(tasks, wake: d, port: take port, gates: take gates, clock: c, refuse: false),
+        journal_gate_server,
+    )
+    let mut db = open_funded(tasks, d, c, r, clone(options)) ?=> |e| ss_text("the writer", e)
+    let rows = ss_schema(mut db) ?=> |e| ss_text("the writer", e)
+    ss_put(mut db, rows, ss_edits(0, 1, 1))?
+    let (held, started): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    result
+        .unwrap(channel.send(
+        arm,
+        std.sim.fs.Hold(scope: Appends, stage: BeforeReply, release: take held),
+    ))
+    let _ = journal_put_ticket(mut db, rows, 1) ?=> |e| ss_text("the writer", e)
+    let release = result.unwrap(channel.receive(started))
+    trust_opt_out("crash-sim/fault", mut db)
+    drop(take db)
+    let (
+        opened,
+        answer,
+    ): (Sender[Result[Option[u64], String]], Receiver[Result[Option[u64], String]]) = channel.new(1)
+    let opener = task.spawn(
+        tasks,
+        bytes 268435456,
+        SsOpener(tasks, d, c, r, options: clone(options), opened: take opened),
+        fn(take job: SsOpener) -> () waits {
+            let SsOpener(tasks, d, c, r, options: take options, opened: take opened) = take job
+            let _ = channel.send(opened, ss_read_row(tasks, d, c, r, options))
+        },
+    )
+    std.clock.sleep_ns(c, 1000000000)
+    if let Ok(_) = channel.try_receive(answer) {
+        return Error("an opener did not wait for a dead writer's append")
+    }
+    result.unwrap(channel.send(release, ()))
+    if result.unwrap(channel.receive(answer))? != Some(11u64) {
+        return Error("the opener did not read the append it waited for")
+    }
+    let _ = task.join(take opener)
+    if ss_read_row(tasks, d, c, r, options)? != Some(11u64) {
+        return Error("the frame the opener read is gone from the next open")
+    }
+    let _ = sim_disk_unmount(take d, take disk)
+    Ok(())
+}
