@@ -1,35 +1,30 @@
 #!/usr/bin/env python3
-"""Run disjoint sim.world seed ranges of prebuilt Hirsel tests, here or on Boat.
+"""Run fresh seeds of the laws core/tools/sim_campaign.py prepared.
 
-Seeds come from an explicit `--first-seed`: each campaign runs the contiguous
-ranges that start there, and its results file is the seed ledger. `batch` runs
-one range per prepared law, `sweep` runs batches until its time is up (the
-hosted nightly, .github/workflows/vopr.yml), and `dispatch` runs one
-executable's shards on Boat for a deep one-off campaign. Each exits 0 for a
-complete passing campaign, 1 for a failed law and 2 for an incomplete campaign
-or an executor error.
+Each law group is one `hirsel test --sim` command over one contiguous seed range from an
+explicit `--first-seed`, and a campaign's results file is its seed ledger: one row per law
+and seed that ran. `batch` runs one range per group, `sweep` runs batches until its time is
+up (the hosted nightly, .github/workflows/vopr.yml), and `reds-first` runs earlier nights'
+red seeds again. Each exits 0 when every law passed, 1 for a failed law or one with a seed
+that gave no verdict, and 2 for a campaign that ran no seed.
 """
 import argparse
-from bisect import bisect_right
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import gzip
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core/tools"))
+from sim_campaign import CANARY, expected_canary, run_seeds, side_by_side
+
 
 TRACE = re.compile(r"^trace (\S+)$", re.MULTILINE)
-REPLAY_VERDICT = re.compile(r"^replay: (\S+)", re.MULTILINE)
 HISTORY_ANOMALY = re.compile(r"sim\.history violation seed=\d+ class=([a-z-]+) expected=")
 BOUNDED_PROGRESS_SITE = re.compile(r'^Fail\("bounded progress: .*"\) at (\S+)$', re.MULTILINE)
 RESTART_VIOLATION = re.compile(
@@ -39,8 +34,6 @@ MODEL_FOLLOW_FAILURE = re.compile(
     r"Fleet move trace rejected at step \d+ \(([^\n]+?)\): "
     r"(violated [A-Za-z0-9_.-]+|action disabled|replay limit)"
 )
-CORPUS_PREFIX = re.compile(r"^corpus-prefix (\S+) (\S+)$", re.MULTILINE)
-FAULT_POINTS = re.compile(r"^fault-points (\d+)$", re.MULTILINE)
 # A seeded law that draws a std.sim.world Script through std.prop reports the
 # shrunk Script (its tail a seed or `quiet`) and the token that replays it
 # (std@1/prop.hirsel `report`).
@@ -55,31 +48,21 @@ CAUSAL_SAMPLE = re.compile(r" \[cut=(\d+) hits=(\d+) completed=(\d+)/(\d+) rejec
 CAUSAL_CHAIN = re.compile(r"\ncausal_chain:\n(.*?)\nessential_draws=", re.DOTALL)
 CAUSAL_DRAW = re.compile(r"^  draw=(\d+) provider=(\d+) site=(\d+) slot=(\d+) op=(\S+) outcome=",
                          re.MULTILINE)
-# A raw coverage file's header is finished once its end mark is written
-# (docs/coverage.md, "The raw file"); a run killed before then is unobserved.
-RAW_MAGIC, RAW_END_MARK = b"HIRSELCV", 0x45444F4E
-# Every run of a law executable, fresh seed or replayed earlier red, gets this bound;
-# a run past it is a timeout red, and the night moves on.
-SEED_TIMEOUT_SECONDS = 300
 
 
 @dataclass(frozen=True)
 class Law:
     name: str
-    binary: Path
+    definition: str
+    command: tuple[str, ...]
+    group: str
+    covered: bool
     seeds: int
-    seed_zero: dict | None
+    seed_zero: dict
+    build: str
+    replay: str
     min_traces: int = 0
-    build: str | None = None
     required_witnesses: tuple[str, ...] = ()
-    # The law executable's SHA-256: a prior red's seed names the same schedule
-    # only while this is unchanged (Ephyra regressions.rs:4-14 "stale").
-    digest: str | None = None
-    # The law's recording build, for the record->replay leg (SEM-8).
-    recording: Path | None = None
-    # The law group, the normal build's site map and the hirsel that merges
-    # the group's raw coverage files against its maps.
-    coverage: tuple[str, Path, Path] | None = None
     defer_probe_gate: bool = False
 
 
@@ -89,92 +72,9 @@ def contiguous(first, counts):
     for count in counts:
         ranges.append((first, first + count))
         first += count
-    if ranges[-1][1] > 2**64:
+    if first > 2**64:
         raise ValueError("seed ranges past u64")
     return ranges
-
-
-def split(ranges, parts):
-    """Cut the campaign's seeds into `parts` slices of near-equal size, each a
-    list of (range index, start, stop) pieces, for parallel local workers."""
-    first, stop = ranges[0][0], ranges[-1][1]
-    bounds = [first + (stop - first) * part // parts for part in range(parts + 1)]
-    slices = []
-    for low, high in zip(bounds, bounds[1:]):
-        pieces = [(index, max(start, low), min(end, high)) for index, (start, end) in enumerate(ranges)
-                  if max(start, low) < min(end, high)]
-        if pieces:
-            slices.append(pieces)
-    return slices
-
-
-def complete_law_row(kind, fields):
-    def u64(value):
-        return value.isascii() and value.isdecimal() and int(value) < 2**64
-
-    if kind == "reach":
-        return len(fields) == 3 and all(map(u64, fields[1:]))
-    if len(fields) < 3:
-        return False
-    variant, *payload = fields[2:]
-    if kind == "row":
-        return variant in ("held", "sampled") and len(payload) == 7 and all(map(u64, payload))
-    if kind == "campaign":
-        return variant == "sampled" and len(payload) == 4 and all(map(u64, payload[:3]))
-    if variant not in ("closed", "conforms") or len(payload) < 2:
-        return False
-    numbers, _, *witnesses = payload
-    numbers = numbers.split(",")
-    if len(numbers) != (3 if variant == "closed" else 1) or not all(map(u64, numbers)):
-        return False
-    for witness in witnesses:
-        count, label = witness.split("=", 1)
-        if not u64(count):
-            return False
-        bytes.fromhex(label).decode("utf-8")
-    return True
-
-
-def read_observation(path, *, require_complete=False):
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-        if not lines or lines[0] != "hirsel-laws-observation 4" or lines[-1] != "end":
-            return None
-        witnesses = {}
-        coverage = {}
-        for line in lines[1:-1]:
-            kind, *fields = line.split("\t")
-            if kind in ("row", "model", "campaign", "reach"):
-                if require_complete and not complete_law_row(kind, fields):
-                    return None
-                continue
-            if kind == "case-coverage":
-                hits, cases, site, label = fields
-                hits, cases = int(hits), int(cases)
-                site = bytes.fromhex(site).decode("utf-8")
-                label = bytes.fromhex(label).decode("utf-8")
-                if not site or (site, label) in coverage or not 0 <= hits <= cases < 2**64:
-                    return None
-                coverage[site, label] = {"site": site, "label": label, "hits": hits, "cases": cases}
-                continue
-            if kind != "witness":
-                return None
-            count, label = fields
-            label = bytes.fromhex(label).decode("utf-8")
-            count = int(count)
-            if label in witnesses or not 0 <= count < 2**64:
-                return None
-            witnesses[label] = count
-        return witnesses, list(coverage.values())
-    except (FileNotFoundError, ValueError):
-        return None
-
-
-def outcome(ran, observation):
-    witnesses, coverage = read_observation(observation) or (None, [])
-    return {"status": ran.returncode, "stdout": ran.stdout.decode(errors="replace"),
-            "stderr": ran.stderr.decode(errors="replace"), "witnesses": witnesses,
-            **({"case_coverage": coverage} if coverage else {})}
 
 
 def failure_class(row):
@@ -262,491 +162,106 @@ def causality_report(row):
     return report
 
 
-def add_seed_diagnostics(row):
+def law_row(law, row):
+    """A seed's result with its law, its failure's class and diagnostics, and the command that runs it again."""
+    row = {**row, "law": law.name, "build": law.build, "digest": row.get("digest"),
+           "failure_class": failure_class(row), "replay": f"{law.replay} --seed {row['seed']}"}
     if row["status"] != 0 and (script := shrunk_script(row)) is not None:
         row["script"] = script
+        print(f"{law.name} seed {row['seed']}: shrunk to {script['script']}", file=sys.stderr)
     if (causality := causality_report(row)) is not None:
         row["causality"] = causality
-
-
-def is_history_failure(classification):
-    return classification is not None and classification.startswith("history:")
-
-
-def run_timed(command, timeout, **inputs):
-    """Run one law process; past the bound it is exit 124 with what it wrote so far."""
-    try:
-        return subprocess.run(command, timeout=timeout, capture_output=True, **inputs), False
-    except subprocess.TimeoutExpired as expired:
-        return subprocess.CompletedProcess(command, 124, expired.output or b"", expired.stderr or b""), True
-
-
-def replay_tape(executable, tape, directory, timeout):
-    """SEM-8: replay one seed's tape on the build that recorded it.
-
-    Returns the replay's row and None when it is Sealed, else its divergence
-    class: the replay's own `replay: VERDICT`, NoTape, ReplayTimeout or
-    ReplayExitN. Sealed already means the same output bytes and the same
-    outcome: every Stdout and Stderr write is an issue the replay checks, and
-    Diverged(Outcome) covers the verdict (docs/recording.md, Verdicts).
-    """
-    if not tape.is_file() or tape.stat().st_size == 0:
-        return None, "NoTape"
-    directory.mkdir(mode=0o700)
-    ran, timed_out = run_timed([str(executable), "--hirsel-replay-recording", "same", str(tape)], timeout,
-                               cwd=directory, stdin=subprocess.DEVNULL, env={})
-    row = {"status": ran.returncode, "stdout": ran.stdout.decode(errors="replace"),
-           "stderr": ran.stderr.decode(errors="replace")}
-    if timed_out:
-        return row, "ReplayTimeout"
-    verdict = REPLAY_VERDICT.search(row["stderr"])
-    if verdict:
-        return row, verdict[1]
-    if ran.returncode != 0:
-        return row, f"ReplayExit{ran.returncode}"
-    return row, None
-
-
-def mark(row, kind, failure_class):
-    """A seed whose normal run passed takes the first added leg's red."""
-    if row["status"] == 0:
-        row["status"], row["kind"], row["failure_class"] = 1, kind, failure_class
-
-
-def record_and_replay(row, recording, seed, root, directory, live, timeout, tape_path):
-    """The added leg: run the seed on the recording build with recording on,
-    require the normal run's observations, then replay the tape (SEM-8)."""
-    started = time.monotonic()
-    shutil.rmtree(directory)
-    directory.mkdir(mode=0o700)
-    tape = root / "seed.tape"
-    env = {"HIRSEL_TEST_SIM_SEED": str(seed), "HIRSEL_LAWS": str(root / "recorded-laws"),
-           "HIRSEL_RECORD": str(tape)}
-    ran, timed_out = run_timed([str(recording)], timeout, cwd=directory, stdin=subprocess.DEVNULL, env=env)
-    recorded = (ran.returncode, ran.stdout, ran.stderr)
-    if timed_out or recorded != live:
-        row["recorded_run"] = {"status": ran.returncode, "stdout": ran.stdout.decode(errors="replace"),
-                               "stderr": ran.stderr.decode(errors="replace")}
-        mark(row, "recording_red", "recording_differs")
-    row["tape_replay"], divergence = replay_tape(recording, tape, root / "replay", timeout)
-    if divergence is not None:
-        row["tape_divergence"] = divergence
-        mark(row, "replay_red", divergence)
-    if is_history_failure(row["failure_class"]):
-        recorded_class = failure_class(outcome(ran, root / "recorded-laws"))
-        if recorded_class == row["failure_class"] and tape.is_file() and tape.stat().st_size:
-            tape_path.parent.mkdir(parents=True, exist_ok=True)
-            with tape.open("rb") as source, tape_path.open("wb") as target:
-                shutil.copyfileobj(source, target)
-            row["sem8_tape"] = tape_path.name
-        else:
-            row["sem8_tape_error"] = divergence or "recording did not reproduce the history violation"
-    row["record_replay_seconds"] = time.monotonic() - started
-
-
-def run_seed(executable, seed, diagnose_red=False, recording=None, seed_timeout=SEED_TIMEOUT_SECONDS,
-             coverage=None, tape_path=None, *, extra_env=None):
-    """`coverage` is the absolute raw file the seed's normal run writes; no
-    other run of the seed names one, since the runtime opens it create_new."""
-    with tempfile.TemporaryDirectory(prefix="hirsel-sim-") as root:
-        root = Path(root)
-        directory = root / "run"
-        directory.mkdir(mode=0o700)
-        observation = root / "laws"
-        env = {**(extra_env or {}), "HIRSEL_TEST_SIM_SEED": str(seed), "HIRSEL_LAWS": str(observation)}
-        inputs = {"cwd": directory, "stdin": subprocess.DEVNULL, "env": env}
-        covered = {**inputs, "env": {**inputs["env"], "HIRSEL_COVERAGE": str(coverage)}} if coverage else inputs
-        ran, timed_out = run_timed([executable], seed_timeout, **covered)
-        verdict = outcome(ran, observation)
-        row = {"seed": seed, **verdict}
-        if timed_out:
-            row["stderr"] += f"sim-campaign: run timed out after {seed_timeout}s\n"
-            row["timed_out"] = True
-        row["failure_class"] = failure_class(row)
-        add_seed_diagnostics(row)
-        if diagnose_red and ran.returncode != 0:
-            # Recreate the empty directory at the same path the first run saw.
-            shutil.rmtree(directory)
-            directory.mkdir(mode=0o700)
-            replay, _ = run_timed([executable], seed_timeout, **inputs)
-            row["diagnostic_replay"] = outcome(replay, observation)
-            row["same_build_nondeterminism"] = (ran.returncode, ran.stdout, ran.stderr) != (
-                replay.returncode, replay.stdout, replay.stderr) or (
-                verdict["witnesses"] != row["diagnostic_replay"]["witnesses"])
-        if recording is not None:
-            if tape_path is None:
-                tape_path = Path("tapes") / f"{Path(executable).name}-{seed}.tape"
-            record_and_replay(row, recording, seed, root, directory, (ran.returncode, ran.stdout, ran.stderr),
-                              seed_timeout, tape_path)
-        elif is_history_failure(row["failure_class"]):
-            row["sem8_tape_error"] = "no recording executable supplied"
     return row
 
 
-def raw_file(prefix, seed):
-    """A seed's raw coverage file: the map's stem (the law's HEX) begins the
-    name, which is how `hirsel coverage merge` pairs it with its map."""
-    return Path(f"{prefix}.{seed}.raw")
+def failed(row):
+    # The ledger keeps the canary's own result, including its deliberate odd-seed failure.
+    return not expected_canary(row) if row["law"] == CANARY else row["status"] != 0
 
 
-def run_shard(executable, start, stop, diagnose_red=False, recording=None, coverage=None, tapes=None):
-    tapes_dir = Path("tapes") if tapes is None else Path(tapes)
-    for row in shard_rows(executable, start, stop, diagnose_red, recording, coverage, tapes_dir):
-        print_seed(row, executable, recording)
+def run_group(threads, laws, first, stop, root):
+    """Run one group's laws over the seeds [first, stop). Return a row per law and seed that ran
+    and one per red gate, the number of reds, and the group's coverage profile."""
+    output, reds = [], 0
 
+    def red(law, kind, message, **fields):
+        nonlocal reds
+        reds += 1
+        output.append({"build": law.build, "law": law.name, "kind": kind, **fields})
+        print(f"{law.name}: {message}", file=sys.stderr)
 
-def shard_rows(executable, start, stop, diagnose_red, recording, coverage, tapes_dir):
-    for seed in range(start, stop):
-        yield run_seed(executable, seed, diagnose_red, recording,
-                       coverage=coverage and raw_file(coverage, seed).resolve(),
-                       tape_path=tapes_dir / f"{Path(executable).name}-{seed}.tape")
-
-
-def replay_command(row, executable, recording, extra_env=None):
-    seed = row["seed"]
-    if script := row.get("script"):
-        env_args = [f"{k}={v}" for k, v in sorted((extra_env or {}).items())]
-        return shlex.join(["env", f"HIRSEL_TEST_SIM_SEED={seed}", *env_args,
-                           f"LAW_SIM_REPLAY={script['replay_token']}", str(executable)])
-    if extra_env:
-        env_args = [f"{k}={v}" for k, v in sorted(extra_env.items())]
-        return shlex.join(["env", f"HIRSEL_TEST_SIM_SEED={seed}", *env_args, str(executable)])
-    command = [str(Path(__file__).resolve()), "run", str(executable), str(seed), str(seed + 1)]
-    if recording is not None:
-        command += ["--recording", str(recording)]
-    return shlex.join(command)
-
-
-def print_seed(row, executable, recording):
-    row["replay"] = replay_command(row, executable, recording)
-    print(json.dumps(row), flush=True)
-
-
-def seed_zero_failed(law, results, tapes):
-    verdict = law.seed_zero if law.seed_zero is not None else run_seed(law.binary, 0)
-    if verdict["status"] == 0:
-        return False
-    classification = failure_class(verdict)
-    if is_history_failure(classification):
-        if law.recording is not None:
-            repro = run_seed(law.binary, 0, recording=law.recording,
-                             tape_path=tapes / f"{law.binary.name}-0.tape")
-            verdict = {**verdict, **{key: value for key, value in repro.items() if key.startswith("sem8_")}}
-        else:
-            verdict = {**verdict, "sem8_tape_error": "no recording executable supplied"}
-    row = {**verdict, "law": law.name, "build": law.build, "digest": law.digest, "seed": 0,
-           "kind": "deterministic_red",
-           "failure_class": classification}
-    if "script" in row:
-        row["replay"] = replay_command(row, law.binary, law.recording)
-    print(json.dumps(row), file=results, flush=True)
-    print(f"{law.name}: deterministic red at seed 0", file=sys.stderr)
-    return True
-
-
-def record(ranges, output, results, executable, laws=None):
-    """Write each seed's result row; return whether every seed reported and the failure count."""
-    # The remote run-batch worker is standalone. Only the controller classifies the nightly control.
-    if laws is not None:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core/tools"))
-        try:
-            from sim_campaign import CANARY, expected_canary
-        finally:
-            sys.path.pop(0)
-    observed = {}
-    traces = defaultdict(set)
-    reach = defaultdict(dict)
-    law_reds = []
-    malformed = False
-    stops = [stop for _, stop in ranges]
-    for line in output:
-        try:
-            row = json.loads(line)
-            seed, status = row["seed"], row["status"]
-            if (type(seed) is not int or type(status) is not int or seed in observed
-                    or not ranges[0][0] <= seed < ranges[-1][1]):
-                raise ValueError("unexpected seed result")
-            witnesses = row.get("witnesses")
-            if witnesses is not None and (not isinstance(witnesses, dict) or any(
-                    type(count) is not int or not 0 <= count < 2**64 for count in witnesses.values())):
-                raise ValueError("invalid seed witness counts")
-            if "diagnostic_replay" in row:
-                replay = row["diagnostic_replay"]
-                changed = row["same_build_nondeterminism"]
-                if status == 0 or type(changed) is not bool or type(replay["status"]) is not int:
-                    raise ValueError("unexpected diagnostic replay")
-            if "tape_replay" in row:
-                replay = row["tape_replay"]
-                if (type(row["record_replay_seconds"]) is not float
-                        or (replay is not None and (type(replay["status"]) is not int or not all(
-                            isinstance(replay[stream], str) for stream in ("stdout", "stderr"))))
-                        or not isinstance(row.get("tape_divergence", ""), str)):
-                    raise ValueError("unexpected tape replay")
-            row["failure_class"] = row.get("failure_class") or failure_class(row)
-        except (ValueError, KeyError, TypeError):
-            malformed = True
-            print(line, end="", file=sys.stderr)
-            continue
-        if laws is not None:
-            shard = bisect_right(stops, seed)
-            law = laws[shard]
-            row["law"], row["digest"], executable = law.name, law.digest, law.binary
-            if law.build is not None:
-                row["build"] = law.build
-            for label, count in (witnesses or {}).items():
-                totals = reach[shard]
-                totals[label] = totals.get(label, 0) + count
-            hashes = TRACE.findall(row.get("stdout", ""))
-            if len(hashes) == 1:
-                traces[shard].add(hashes[0])
-        if "script" in row:
-            print(f"{row.get('law', executable)} seed {seed}: shrunk to {row['script']['script']}", file=sys.stderr)
-        row["replay"] = replay_command(row, executable, law.recording if laws is not None else None)
-        print(json.dumps(row), file=results, flush=True)
-        # Keep the original result in the ledger, including the deliberate odd-seed failure.
-        observed[seed] = int(not expected_canary(row)) if laws is not None and law.name == CANARY else status
-    for shard, (start, stop) in enumerate(ranges if laws is not None else ()):
-        law = laws[shard]
-        distinct = len(traces[shard])
-        finished = all(seed in observed for seed in range(start, stop))
-        if finished and distinct < law.min_traces:
-            law_reds.append({"build": law.build, "law": law.name, "kind": "trace_diversity_red",
-                             "distinct_hashes": distinct, "minimum": law.min_traces})
-            print(f"{law.name}: {distinct} distinct trace hashes, need {law.min_traces}", file=sys.stderr)
-        if finished:
-            for label in law.required_witnesses:
-                count = reach[shard].get(label)
-                if not count and not law.defer_probe_gate:
-                    law_reds.append({"build": law.build, "law": law.name, "kind": "reach_red",
-                                     "label": label, "true_calls": count})
-                    print(f"{law.name}: witness {label!r} had "
-                          f"{'no observation' if count is None else 'zero true calls'}", file=sys.stderr)
-    for red in law_reds:
-        print(json.dumps(red), file=results, flush=True)
-    complete = not malformed and len(observed) == ranges[-1][1] - ranges[0][0]
-    return complete, sum(status != 0 for status in observed.values()) + len(law_reds)
-
-
-def finished_raw(path):
-    try:
-        with path.open("rb") as raw:
-            header = raw.read(52)
-    except FileNotFoundError:
-        return False
-    return len(header) == 52 and header[:8] == RAW_MAGIC and int.from_bytes(header[48:], "little") == RAW_END_MARK
-
-
-def merge_coverage(laws, ranges, raws, output):
-    """Merge each law group's raw files into `output/<group>.json`.
-
-    Every seed of every law has its own raw file. One the run never finished
-    (no end mark, or absent) is left out and counted as unobserved here, since
-    the offline merge cannot tell which seed it was; a run killed after its
-    header (outcome 0) reads as failed. Coverage never changes the campaign's
-    verdict: a merge that fails is reported and the campaign goes on."""
-    if not raws.is_dir():
-        return
-    groups = defaultdict(list)
-    for law, (start, stop) in zip(laws, ranges, strict=True):
-        if law.coverage is not None:
-            groups[law.coverage[0]].append((law, start, stop))
-    for group, members in groups.items():
-        files, unobserved = [], []
-        for law, start, stop in members:
-            for seed in range(start, stop):
-                path = raw_file(raws / law.coverage[1].name.removesuffix(".covmap"), seed)
-                if finished_raw(path):
-                    files.append(path)
-                else:
-                    unobserved.append(f"{law.name} seed {seed}")
-        if unobserved:
-            print(f"sim-campaign: coverage {group}: {len(unobserved)} unobserved runs: "
-                  + ", ".join(unobserved[:10]) + (", ..." if len(unobserved) > 10 else ""), file=sys.stderr)
-        if not files:
-            continue
-        output.mkdir(exist_ok=True)
-        listing = raws / f"{group}.list"
-        listing.write_text("".join(f"{path}\n" for path in files))
-        maps = [argument for law, _, _ in members for argument in ("--map", str(law.coverage[1]))]
-        merged = subprocess.run([str(members[0][0].coverage[2]), "coverage", "merge", f"@{listing}", *maps,
-                                 "-o", str(output / f"{group}.json")],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        if merged.returncode:
-            print(f"sim-campaign: coverage {group}: merge exited {merged.returncode}: {merged.stderr.strip()}",
-                  file=sys.stderr)
-
-
-def local_executable(path):
-    executable = path.resolve(strict=True)
-    if not executable.is_file() or not os.access(executable, os.X_OK):
-        raise ValueError(f"expected a locally built executable: {executable}")
-    return executable
-
-
-def run_local(root, laws, ranges, jobs):
-    """Run the batch's ranges in `jobs` parallel `run-batch` workers on this
-    machine. Returns the workers' result lines, where their tapes and raw
-    coverage files landed, and whether every worker exited 0."""
-    bundle = root / "bundle"
-    bundle.mkdir()
-    workers = []
-    for index, pieces in enumerate(split(ranges, jobs)):
-        remote = []
-        for law_index, start, stop in pieces:
-            law = laws[law_index]
-            coverage = law.coverage and f"coverage/{law.coverage[1].name.removesuffix('.covmap')}"
-            remote.append((str(law.binary), start, stop, law.recording and str(law.recording), coverage))
-        ranges_file = bundle / f"ranges-{index}.json"
-        ranges_file.write_text(json.dumps(remote))
-        output = (bundle / f"results-{index}.jsonl").open("w+")
-        workers.append((subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "run-batch",
-                                          str(ranges_file)], stdout=output, stdin=subprocess.DEVNULL), output))
-    lines, ok = [], True
-    for worker, output in workers:
-        status = worker.wait()
-        if status:
-            print(f"sim-campaign: local worker exited {status}", file=sys.stderr)
-            ok = False
-        output.seek(0)
-        lines.extend(output)
-        output.close()
-    return lines, bundle, ok
-
-
-# `hirsel-perf boat dispatch` runs from its data root, which holds its exec policy and must
-# also hold the staged manifest and bundle; each launch approves that policy.
-NATIVE_EXEC = "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc"
-DISPATCHER = Path.home() / ".local/share/hirsel-perf-native/bin/hirsel-perf"
-TICK_UNIT = Path.home() / ".config/systemd/user/hirsel-perf-tick.service"
-
-
-def native_exec():
-    """Read the installed hirsel-perf Exec approval from hirsel-perf-tick.service when present."""
-    try:
-        for line in TICK_UNIT.read_text().splitlines():
-            if line.startswith("ExecStart="):
-                for tok in shlex.split(line.removeprefix("ExecStart=")):
-                    if tok.startswith("--hirsel-exec="):
-                        return tok
-    except OSError:
-        pass
-    return NATIVE_EXEC
-
-
-def dispatch_root(args):
-    """The dispatcher's data root: DATA/bin/hirsel-perf."""
-    return args.dispatcher.resolve().parent.parent
-
-
-def run_boat(root, args, laws, ranges, executable):
-    """Dispatch the ranges on Boat; its stdout is only the guests' result lines, for `record`."""
-    bundle = root / "bundle"
-    bundle.mkdir()
-    shutil.copy2(Path(__file__).resolve(), bundle / "sim-campaign")
-    if laws is None:
-        shutil.copy2(executable, bundle / "law")
-        jobs = [{"lane": f"vopr-{args.campaign}-{shard}", "bundle": "bundle", "seconds": args.shard_seconds,
-                 "command": f"./sim-campaign run ./law {start} {stop} --diagnose-red"}
-                for shard, (start, stop) in enumerate(ranges)]
-    else:
-        remote = []
-        for index, (law, (start, stop)) in enumerate(zip(laws, ranges, strict=True)):
-            name = f"law-{index}"
-            shutil.copy2(law.binary, bundle / name)
-            recording = None
-            if law.recording is not None:
-                recording = f"{name}-recording"
-                shutil.copy2(law.recording, bundle / recording)
-            coverage = law.coverage and f"coverage/{law.coverage[1].name.removesuffix('.covmap')}"
-            remote.append((name, start, stop, recording, coverage))
-        (bundle / "ranges.json").write_text(json.dumps(remote))
-        jobs = [{"lane": f"vopr-{args.campaign}", "bundle": "bundle", "seconds": 900,
-                 "command": "./sim-campaign run-batch ranges.json", "fetch": ["tapes:fetched"]}]
-        if any(law.coverage for law in laws):
-            jobs[0]["fetch"].append("coverage:fetched")
-    manifest = root / "shards.json"
-    manifest.write_text(json.dumps(jobs))
-    return [args.dispatcher, native_exec(), "boat", "dispatch",
-            manifest.resolve().relative_to(dispatch_root(args)), "--job-class", "vopr"]
-
-
-def campaign(args, executable=None, laws=None):
-    """Run seed 0 gates, then the campaign's ranges from `args.first_seed`; write every row to `args.results`."""
-    boat = getattr(args, "executor", "boat") == "boat"
-    with (tempfile.TemporaryDirectory(prefix="sim-campaign-", dir=dispatch_root(args) if boat else Path.cwd()) as directory,
-          args.results.open("x") as results):
-        tapes = args.results.with_suffix(".tapes")
-        if laws is None:
-            if seed_zero_failed(Law(executable.name, executable, 0, None), results, tapes):
-                return 1
-            ranges = contiguous(args.first_seed, [args.seeds_per_shard] * args.shards)
-        else:
-            passing = [law for law in laws if not seed_zero_failed(law, results, tapes)]
-            deterministic_red = len(passing) != len(laws)
-            laws = passing
-            if not laws:
-                return 1
-            ranges = contiguous(args.first_seed, [law.seeds for law in laws])
-        root = Path(directory)
-        if not boat:
-            lines, outputs, ok = run_local(root, laws, ranges, args.jobs)
-            complete, failed = record(ranges, lines, results, executable, laws)
-            failure = None if ok else "a local worker failed"
-        else:
-            with subprocess.Popen(run_boat(root, args, laws, ranges, executable), cwd=dispatch_root(args),
-                                  stdout=subprocess.PIPE, text=True) as dispatcher:
-                complete, failed = record(ranges, dispatcher.stdout, results, executable, laws)
-                status = dispatcher.wait()
-            outputs = root / "fetched"
-            failure = status and f"Boat dispatcher exited {status}"
-        if laws is not None:
-            for tape in (outputs / "tapes").glob("*.tape"):
-                tapes.mkdir(exist_ok=True)
-                shutil.move(str(tape), str(tapes / tape.name))
-            merge_coverage(laws, ranges, outputs / "coverage", args.results.with_suffix(".coverage"))
-    if failure:
-        print(f"sim-campaign: {failure}", file=sys.stderr)
-        return 2
-    if not complete:
-        print("sim-campaign: the campaign did not deliver every seed's result", file=sys.stderr)
-        return 2
-    return int((laws is not None and deterministic_red) or failed > 0)
-
-
-def executable_identity(path):
-    st = path.stat()
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-
-
-def law_identities(manifest_path, laws):
-    resolved_manifest = manifest_path.resolve(strict=True)
-    identities = [(resolved_manifest, False, executable_identity(resolved_manifest))]
+    directory = root / laws[0].group
+    directory.mkdir()
+    rows, missing = run_seeds(list(laws[0].command), threads, [law.definition for law in laws], first, stop - first,
+                              directory / "report.json", "coverage.json" if laws[0].covered else None)
     for law in laws:
-        identities.append((law.binary, True, executable_identity(law.binary)))
-        if law.recording is not None:
-            identities.append((law.recording, True, executable_identity(law.recording)))
-        if law.coverage is not None:
-            _, map_path, tool_path = law.coverage
-            identities.append((map_path, False, executable_identity(map_path)))
-            identities.append((tool_path, True, executable_identity(tool_path)))
-    return identities
+        traces, reach = set(), defaultdict(int)
+        for seed in range(first, stop):
+            if (law.definition, seed) not in rows:
+                continue
+            row = law_row(law, rows[law.definition, seed])
+            output.append(row)
+            reds += failed(row)
+            for label, count in (row["witnesses"] or {}).items():
+                reach[label] += count
+            hashes = TRACE.findall(row["stdout"])
+            if len(hashes) == 1:
+                traces.add(hashes[0])
+        if law.definition in missing:
+            red(law, "no_verdict", missing[law.definition], reason=missing[law.definition])
+            continue
+        if len(traces) < law.min_traces:
+            red(law, "trace_diversity_red", f"{len(traces)} distinct trace hashes, need {law.min_traces}",
+                distinct_hashes=len(traces), minimum=law.min_traces)
+        for label in law.required_witnesses:
+            if not reach.get(label) and not law.defer_probe_gate:
+                red(law, "reach_red",
+                    f"witness {label!r} had {'zero true calls' if label in reach else 'no observation'}",
+                    label=label, true_calls=reach.get(label))
+    return output, reds, directory / "coverage.json"
 
 
-def verify_law_identities(identities):
-    for path, is_exec, expected in identities:
-        resolved = local_executable(path) if is_exec else path.resolve(strict=True)
-        if resolved != path or executable_identity(resolved) != expected:
-            raise ValueError(f"immutable executable identity changed during sweep: {path}")
+def grouped(laws):
+    groups = defaultdict(list)
+    for law in laws:
+        groups[law.group].append(law)
+    return list(groups.values())
+
+
+def campaign(laws, first, path, jobs):
+    """Run every group's seeds from `first`; write each row to `path` and coverage beside it."""
+    coverage = path.with_suffix(".coverage")
+    coverage.mkdir()
+    with tempfile.TemporaryDirectory(prefix="sim-campaign-", dir=Path.cwd()) as root, path.open("x") as results:
+        reds, passing = 0, []
+        for law in laws:
+            if law.seed_zero["status"] == 0:
+                passing.append(law)
+                continue
+            reds += 1
+            print(json.dumps({**law_row(law, law.seed_zero), "kind": "deterministic_red"}), file=results, flush=True)
+            print(f"{law.name}: deterministic red at seed 0", file=sys.stderr)
+        groups = grouped(passing)
+        ranges = contiguous(first, [group[0].seeds for group in groups])
+        for group, (rows, failures, profile) in zip(groups, side_by_side(
+                jobs, lambda threads, group, seeds: run_group(threads, group, *seeds, Path(root)), groups, ranges)):
+            for row in rows:
+                print(json.dumps(row), file=results, flush=True)
+            reds += failures
+            if profile.exists():
+                shutil.move(profile, coverage / f"{group[0].group}.json")
+            elif group[0].covered:
+                print(f"{group[0].group}: no coverage profile", file=sys.stderr)
+    return int(reds > 0)
 
 
 def sweep(args):
     """Run batches over the manifest until the next would pass the deadline or
     the seed limit. Each batch's results land gzipped in `args.nightly` (the
-    night's seed ledger), its tapes beside them; its coverage stays here."""
+    night's seed ledger); its coverage stays here."""
     deadline = time.monotonic() + 60 * args.minutes
     laws = read_laws(args.manifest)
-    identities = law_identities(args.manifest, laws)
-    size = sum(law.seeds for law in laws)
+    size = sum(group[0].seeds for group in grouped(laws))
     first, index, worst, last = args.first_seed, 1, 0, 0.0
     nightly = args.nightly.resolve(strict=True)
     while True:
@@ -756,34 +271,26 @@ def sweep(args):
         if first + size > args.stop_seed:
             print(f"stop: batch {index} would pass seed {args.stop_seed}", flush=True)
             break
-        if index > 1:
-            verify_law_identities(identities)
         name = f"{args.prefix}-{index:03}"
         results = Path.cwd() / f"{name}.jsonl"
         started = time.monotonic()
-        status = campaign(argparse.Namespace(campaign=name, results=results, first_seed=first,
-                                             executor=args.executor, jobs=args.jobs,
-                                             dispatcher=args.dispatcher), laws=laws)
+        status = campaign(laws, first, results, args.jobs)
         last = time.monotonic() - started
         fresh = failures = 0
-        if results.exists():
-            with results.open() as stream:
-                for line in stream:
-                    row = json.loads(line)
-                    fresh += row.get("seed", 0) > 0
-                    failures += bool(row.get("status", 0) or row.get("kind"))
-            partial = nightly / f"{results.name}.gz.tmp"
-            with results.open("rb") as source, gzip.open(partial, "wb") as target:
-                shutil.copyfileobj(source, target)
-            partial.replace(nightly / f"{results.name}.gz")
-            results.unlink()
-        tapes = results.with_suffix(".tapes")
-        if tapes.is_dir():
-            shutil.move(str(tapes), str(nightly / tapes.name))
+        with results.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                fresh += row.get("seed", 0) > 0
+                failures += bool(row.get("status", 0) or row.get("kind"))
+        partial = nightly / f"{results.name}.gz.tmp"
+        with results.open("rb") as source, gzip.open(partial, "wb") as target:
+            shutil.copyfileobj(source, target)
+        partial.replace(nightly / f"{results.name}.gz")
+        results.unlink()
         print(f"{name}: exit {status}, {fresh} fresh seeds, {failures} failure rows, {last:.1f}s", flush=True)
-        worst = max(worst, status if status in (0, 1) else 2)
-        if status not in (0, 1) or not fresh:
-            print(f"stop: {name} exit {status}", flush=True)
+        worst = max(worst, status)
+        if not fresh:
+            print(f"stop: {name} ran no fresh seed", flush=True)
             return 2
         first += size
         index += 1
@@ -801,50 +308,17 @@ def positive(value):
 
 
 def read_laws(path):
-    entries = json.loads(path.read_text())
-    if not isinstance(entries, list) or not entries:
-        raise ValueError("expected a nonempty campaign manifest")
-    laws = []
-    names = set()
-    for entry in entries:
-        law, binary, count = entry["law"], entry["executable"], entry["seeds"]
-        if not isinstance(law, str) or not law or law in names or type(count) is not int or count < 1:
-            raise ValueError(f"invalid campaign law: {entry!r}")
-        seed_zero = entry.get("seed_zero")
-        if "seed_zero" in entry and (not isinstance(seed_zero, dict) or type(seed_zero.get("status")) is not int
-                                     or not all(isinstance(seed_zero.get(stream), str) for stream in ("stdout", "stderr"))):
-            raise ValueError(f"invalid seed 0 verdict for {law}")
-        if seed_zero is not None:
-            add_seed_diagnostics(seed_zero)
-        minimum = entry.get("min_traces", 0)
-        if type(minimum) is not int or not 0 <= minimum <= count:
-            raise ValueError(f"invalid trace diversity floor for {law}")
-        build = entry.get("build")
-        required = entry.get("required_witnesses", [])
-        defer_probe_gate = entry.get("defer_probe_gate", False)
-        if (build is not None and (not isinstance(build, str) or not build)
-                or not isinstance(required, list)
-                or type(defer_probe_gate) is not bool
-                or any(not isinstance(label, str) for label in required)
-                or len(set(required)) != len(required) or (required and build is None)):
-            raise ValueError(f"invalid reach witness declaration for {law}")
-        binary = local_executable(path.parent / binary)
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-        recording = entry.get("recording")
-        if recording is not None:
-            if not isinstance(recording, str):
-                raise ValueError(f"invalid recording build for {law}")
-            recording = local_executable(path.parent / recording)
-        coverage = entry.get("coverage")
-        if coverage is not None:
-            if not isinstance(coverage, dict) or not all(
-                    isinstance(coverage.get(key), str) and coverage[key] for key in ("group", "map", "tool")):
-                raise ValueError(f"invalid coverage build for {law}")
-            coverage = (coverage["group"], (path.parent / coverage["map"]).resolve(strict=True),
-                        local_executable(path.parent / coverage["tool"]))
-        laws.append(Law(law, binary, count, seed_zero, minimum, build, tuple(required), digest, recording,
-                        coverage, defer_probe_gate))
-        names.add(law)
+    laws = [Law(name=entry["law"], definition=entry["definition"], command=tuple(entry["command"]),
+                group=entry["group"], covered=entry["covered"], seeds=entry["seeds"], seed_zero=entry["seed_zero"],
+                build=entry["build"], replay=entry["replay"], min_traces=entry["min_traces"],
+                required_witnesses=tuple(entry["required_witnesses"]), defer_probe_gate=entry["defer_probe_gate"])
+            for entry in json.loads(path.read_text())]
+    if not laws or len({law.name for law in laws}) != len(laws):
+        raise ValueError("expected a nonempty campaign manifest with each law once")
+    for group in grouped(laws):
+        if any((law.command, law.covered, law.seeds) != (group[0].command, group[0].covered, group[0].seeds)
+               for law in group):
+            raise ValueError(f"the laws of {group[0].group} do not share one command")
     return laws
 
 
@@ -862,21 +336,11 @@ def prior_reds(run):
     return list(reds.values())
 
 
-def stale(entry, law):
-    if law is None:
-        return "law no longer in the campaign"
-    if entry.get("digest") is None:
-        return "red has no law digest"
-    if entry["digest"] != law.digest:
-        return "law build changed"
-    return None
+def reds_first(manifest, run, dry_run, inventory, jobs):
+    """Run each earlier night's red sample seed again before any fresh seed runs.
 
-
-def reds_first(manifest, run, dry_run, seed_timeout=SEED_TIMEOUT_SECONDS, inventory=None):
-    """Re-run each earlier night's red sample seed before any fresh seed runs.
-
-    Uses no fresh seeds, so laws without a prior red get no extra seeds. A
-    stale red is still re-run, but its verdict says nothing about the original
+    Uses no fresh seeds, so laws without a prior red get no extra seeds. A red whose law
+    build changed is stale: it still runs, but its verdict says nothing about the original
     bug. With `inventory`, only reds of the laws it lists are this run's: a
     nightly shard replays its own laws' reds.
     """
@@ -885,259 +349,74 @@ def reds_first(manifest, run, dry_run, seed_timeout=SEED_TIMEOUT_SECONDS, invent
     if inventory is not None:
         owned = set(inventory.read_text().splitlines())
         reds = [entry for entry in reds if entry["group"][0] in owned]
-    still_red = 0
-    output = run / "reds-first.tmp"
-    with output.open("w") as report:
-        for entry in reds:
-            name, seed = entry["group"][0], entry["seed"]
-            law = laws.get(name)
-            mark = stale(entry, law)
-            print(f"replay {name} seed {seed} from {entry['night']}" + (f" (stale: {mark})" if mark else ""),
-                  file=sys.stderr, flush=True)
-            if dry_run:
-                continue
-            verdict = None
-            if law is not None:
-                needs_tape = law.seed_zero is not None and is_history_failure(failure_class(law.seed_zero))
-                verdict = (run_seed(law.binary, seed, recording=law.recording, seed_timeout=seed_timeout,
-                                    tape_path=run / "reds-first.tapes" / f"{law.binary.name}-{seed}.tape")
-                           if seed or law.seed_zero is None or needs_tape else law.seed_zero)
-            row = {"replay_of": entry["group"], "night": entry["night"], "law": name, "seed": seed,
-                   "stale": mark, "build": law and law.build, "digest": law and law.digest,
-                   "still_red": None if verdict is None else verdict["status"] != 0, **(verdict or {})}
-            still_red += bool(row["still_red"])
-            print(json.dumps(row), file=report, flush=True)
+    # Earlier nights also compared each seed with a recorded run. Those seeds passed otherwise.
+    seeds = [entry for entry in reds if entry["group"][1] not in ("recording_red", "replay_red")]
+    print(f"reds first: {len(seeds)} seeds; {len(reds) - len(seeds)} reds of recorded runs are not repeatable",
+          file=sys.stderr, flush=True)
+    for entry in seeds:
+        print(f"replay {entry['group'][0]} seed {entry['seed']} from {entry['night']}", file=sys.stderr, flush=True)
     if dry_run:
-        output.unlink()
         print(f"then fresh seeds for {len(laws)} laws", file=sys.stderr)
         return 0
+
+    def replay(threads, index, entry):
+        law, seed = laws.get(entry["group"][0]), entry["seed"]
+        if law is None:
+            return {"stale": "law not prepared", "still_red": None}
+        if seed == 0:
+            row = law.seed_zero
+        else:
+            rows, missing = run_seeds(list(law.command), threads, [law.definition], seed, 1, Path(root) / f"{index}.json")
+            if missing:
+                return {"stale": None, "still_red": True, "reason": missing[law.definition]}
+            row = rows[law.definition, seed]
+        row = law_row(law, row)
+        # A passing run reports no digest, but the same build would have failed again.
+        same = row["digest"] is not None and row["digest"] == entry.get("digest")
+        return {**row, "stale": None if same else "law build changed", "still_red": failed(row)}
+
+    output = run / "reds-first.tmp"
+    with output.open("w") as report, tempfile.TemporaryDirectory(prefix="reds-first-") as root:
+        rows = []
+        for entry, row in zip(seeds, side_by_side(jobs, replay, range(len(seeds)), seeds), strict=True):
+            rows.append(row)
+            print(json.dumps({"replay_of": entry["group"], "night": entry["night"], "law": entry["group"][0],
+                              "seed": entry["seed"], **row}), file=report, flush=True)
     output.replace(run / "reds-first.jsonl")
-    print(f"reds first: {still_red} of {len(reds)} earlier reds still red, "
-          f"{sum(stale(entry, laws.get(entry['group'][0])) is not None for entry in reds)} stale", file=sys.stderr)
+    still_red = sum(bool(row["still_red"]) for row in rows)
+    print(f"reds first: {still_red} of {len(rows)} earlier reds still red, "
+          f"{sum(row['stale'] is not None for row in rows)} stale", file=sys.stderr)
     return int(still_red > 0)
-
-
-def parse_extra_env(items):
-    env = {}
-    for item in items or ():
-        if "=" not in item:
-            raise ValueError(f"expected KEY=VALUE for --extra-env, got {item!r}")
-        key, value = item.split("=", 1)
-        if not key:
-            raise ValueError(f"empty key in --extra-env {item!r}")
-        env[key] = value
-    return env
-
-
-def corpus_sweep(args):
-    """Run N3 witness-driven prefix corpus discovery, tail-seed prefix replay,
-    and systematic single-draw fault-point sweep over one prebuilt law binary."""
-    executable = local_executable(args.executable)
-    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
-    law_name = args.law or executable.name
-    base_env = parse_extra_env(args.extra_env)
-    seen_witnesses = set()
-    witness_totals = defaultdict(int)
-    corpus = []
-    seen_prefix_tags = set()
-    failures = 0
-
-    def run_one(seed, env_extra, meta):
-        row = run_seed(executable, seed, diagnose_red=True, extra_env=env_extra)
-        row.update({"law": law_name, "digest": digest, **meta})
-        row["replay"] = replay_command(row, executable, None, extra_env=env_extra)
-        return row
-
-    def record_row(results, row):
-        nonlocal failures
-        for label, count in (row.get("witnesses") or {}).items():
-            witness_totals[label] += count
-        if row["status"] != 0:
-            failures += 1
-        print(json.dumps(row), file=results, flush=True)
-
-    with args.results.open("x") as results, ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        base_seeds = list(range(args.first_seed, args.first_seed + args.base_seeds))
-        base_rows = list(pool.map(
-            lambda seed: run_one(seed, base_env, {"phase": "base"}),
-            base_seeds,
-        ))
-        discovered_points = 0
-        for row in base_rows:
-            record_row(results, row)
-            if row["status"] != 0:
-                continue
-            witnesses = row.get("witnesses") or {}
-            new_labels = sorted(label for label, count in witnesses.items()
-                                if count > 0 and label not in seen_witnesses)
-            seen_witnesses.update(new_labels)
-            if found_points := FAULT_POINTS.search(row["stdout"]):
-                discovered_points = max(discovered_points, int(found_points[1]))
-            prefixes = CORPUS_PREFIX.findall(row["stdout"])
-            prefix_tag, prefix_value = prefixes[0] if prefixes else (f"seed-{row['seed']}", None)
-            if new_labels or prefix_tag not in seen_prefix_tags:
-                seen_prefix_tags.add(prefix_tag)
-                corpus.append({
-                    "seed": row["seed"],
-                    "tag": prefix_tag,
-                    "prefix": prefix_value,
-                    "new_witnesses": new_labels,
-                })
-
-        prefix_jobs = []
-        for entry in corpus:
-            for tail_index in range(1, args.tail_seeds + 1):
-                tail_seed = entry["seed"] * 1009 + tail_index
-                env_extra = {**base_env, "LAW_SIM_MODE": "prefix-replay",
-                             "LAW_SIM_TAIL_SEED": str(tail_seed)}
-                if entry["prefix"] is not None:
-                    env_extra["LAW_SIM_PREFIX"] = entry["prefix"]
-                meta = {"phase": "prefix_replay", "corpus_seed": entry["seed"],
-                        "tail_seed": tail_seed, "corpus_witnesses": entry["new_witnesses"]}
-                prefix_jobs.append((entry["seed"], env_extra, meta))
-        prefix_rows = list(pool.map(lambda job: run_one(*job), prefix_jobs))
-        for row in prefix_rows:
-            record_row(results, row)
-
-        points = args.fault_points if args.fault_points > 0 else discovered_points
-        sweep_entries = []
-        seen_proto = set()
-        for entry in corpus:
-            proto_key = (entry["prefix"].split(":", 1)[0] if entry["prefix"] else entry["seed"])
-            if proto_key not in seen_proto:
-                seen_proto.add(proto_key)
-                sweep_entries.append(entry)
-        if not sweep_entries and base_seeds:
-            sweep_entries = [{"seed": base_seeds[0], "prefix": None}]
-        sweep_jobs = []
-        for entry in sweep_entries:
-            for point in range(points):
-                env_extra = {**base_env, "LAW_SIM_MODE": "fault-sweep",
-                             "LAW_SIM_FAULT_POINT": str(point)}
-                if entry["prefix"] is not None:
-                    env_extra["LAW_SIM_PREFIX"] = entry["prefix"]
-                meta = {"phase": "fault_sweep", "corpus_seed": entry["seed"],
-                        "fault_point": point}
-                sweep_jobs.append((entry["seed"], env_extra, meta))
-        sweep_rows = list(pool.map(lambda job: run_one(*job), sweep_jobs))
-        for row in sweep_rows:
-            record_row(results, row)
-
-        for label in args.required_witness or ():
-            count = witness_totals.get(label)
-            if not count:
-                failures += 1
-                red = {"law": law_name, "digest": digest, "kind": "reach_red",
-                       "label": label, "true_calls": count}
-                print(json.dumps(red), file=results, flush=True)
-                print(f"{law_name}: witness {label!r} had "
-                      f"{'no observation' if count is None else 'zero true calls'}", file=sys.stderr)
-
-    hit_witnesses = sum(1 for count in witness_totals.values() if count > 0)
-    print(f"corpus-sweep {law_name}: base={len(base_rows)} corpus={len(corpus)} "
-          f"prefix_replays={len(prefix_rows)} fault_sweeps={len(sweep_rows)} "
-          f"witnesses={hit_witnesses}/{len(witness_totals)} failures={failures}",
-          file=sys.stderr, flush=True)
-    return int(failures > 0)
-
-
-def non_negative(value):
-    number = int(value)
-    if number < 0:
-        raise argparse.ArgumentTypeError("expected a non-negative integer")
-    return number
-
-
-def campaign_arguments(parser):
-    parser.add_argument("--first-seed", type=positive, required=True, help="the campaign's first seed")
-    parser.add_argument("--executor", choices=("local", "boat"), default="local",
-                        help="run here in parallel workers, or on one Boat start")
-    parser.add_argument("--jobs", type=positive, default=os.cpu_count() or 1, help="local workers")
-    parser.add_argument("--dispatcher", type=Path, default=DISPATCHER, help="the installed hirsel-perf")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="run a half-open range on a prebuilt test")
-    run.add_argument("executable", type=Path)
-    run.add_argument("start", type=int)
-    run.add_argument("stop", type=int)
-    run.add_argument("--diagnose-red", action="store_true", help=argparse.SUPPRESS)
-    run.add_argument("--recording", type=Path,
-                     help="the law's recording build: also record each seed on it and replay the tape")
-    run.add_argument("--coverage", type=Path, metavar="PREFIX",
-                     help="each seed's normal run writes raw coverage to PREFIX.SEED.raw")
-    remote = commands.add_parser("run-batch", help="run prepared ranges in one worker")
-    remote.add_argument("ranges", type=Path)
-    deep = commands.add_parser("dispatch", help="run one executable's shards on Boat")
-    deep.add_argument("campaign")
-    deep.add_argument("executable", type=Path)
-    deep.add_argument("--results", type=Path, required=True)
-    deep.add_argument("--first-seed", type=positive, required=True)
-    deep.add_argument("--shards", type=positive, required=True)
-    deep.add_argument("--seeds-per-shard", type=positive, required=True)
-    deep.add_argument("--shard-seconds", type=positive, required=True)
-    deep.add_argument("--dispatcher", type=Path, default=DISPATCHER, help="the installed hirsel-perf")
-    batch = commands.add_parser("batch", help="run one range per prepared law")
-    batch.add_argument("campaign")
-    batch.add_argument("manifest", type=Path, help="JSON array of law, executable and seeds")
+    batch = commands.add_parser("batch", help="run one seed range per law group")
+    batch.add_argument("manifest", type=Path, help="the manifest.json core/tools/sim_campaign.py wrote")
     batch.add_argument("--results", type=Path, required=True)
-    campaign_arguments(batch)
     batches = commands.add_parser("sweep", help="run batches until the time is up")
     batches.add_argument("manifest", type=Path, help="this night's prepared campaign manifest")
     batches.add_argument("--nightly", type=Path, required=True, help="the night's directory for batch results")
     batches.add_argument("--prefix", required=True, help="batch name prefix, unique within the night")
     batches.add_argument("--minutes", type=positive, required=True)
     batches.add_argument("--stop-seed", type=positive, required=True, help="no batch passes this seed")
-    campaign_arguments(batches)
-    first = commands.add_parser("reds-first", help="re-run earlier nights' red seeds before fresh seeds")
+    for command in (batch, batches):
+        command.add_argument("--first-seed", type=positive, required=True, help="the campaign's first seed")
+    first = commands.add_parser("reds-first", help="run earlier nights' red seeds before fresh seeds")
     first.add_argument("manifest", type=Path, help="this night's prepared campaign manifest")
     first.add_argument("run", type=Path, help="this night's directory; its siblings are earlier nights")
     first.add_argument("--inventory", type=Path, help="replay only the reds of the laws listed here")
     first.add_argument("--dry-run", action="store_true", help="print the replay order without running")
-    csweep = commands.add_parser(
-        "corpus-sweep",
-        help="run witness-driven prefix corpus discovery, prefix replay, and single-draw fault-point sweep",
-    )
-    csweep.add_argument("executable", type=Path)
-    csweep.add_argument("--law", help="logical law name recorded in result rows")
-    csweep.add_argument("--results", type=Path, required=True)
-    csweep.add_argument("--first-seed", type=positive, required=True)
-    csweep.add_argument("--base-seeds", type=positive, default=8)
-    csweep.add_argument("--tail-seeds", type=non_negative, default=2)
-    csweep.add_argument("--fault-points", type=non_negative, default=0)
-    csweep.add_argument("--required-witness", action="append", default=[])
-    csweep.add_argument("--extra-env", action="append", default=[])
-    csweep.add_argument("--jobs", type=positive, default=os.cpu_count() or 1)
+    for command in (batch, batches, first):
+        command.add_argument("--jobs", type=positive, default=4, help="seeds run and laws compiled at once")
     args = parser.parse_args()
     try:
         if args.command == "reds-first":
-            return reds_first(args.manifest, args.run.resolve(strict=True), args.dry_run, inventory=args.inventory)
-        if args.command == "corpus-sweep":
-            return corpus_sweep(args)
-        if args.command == "run":
-            if not 0 <= args.start < args.stop <= 2**64:
-                parser.error("expected a nonempty u64 seed range")
-            executable = local_executable(args.executable)
-            recording = args.recording and local_executable(args.recording)
-            run_shard(executable, args.start, args.stop, args.diagnose_red, recording, args.coverage)
-            return 0
-        if args.command == "run-batch":
-            # The directories exist before any seed runs, so they are there to fetch.
-            (args.ranges.parent / "coverage").mkdir(exist_ok=True)
-            tapes_dir = args.ranges.parent / "tapes"
-            tapes_dir.mkdir(exist_ok=True)
-            for executable, start, stop, recording, coverage in json.loads(args.ranges.read_text()):
-                run_shard(local_executable(args.ranges.parent / executable), start, stop, diagnose_red=True,
-                          recording=recording and local_executable(args.ranges.parent / recording),
-                          coverage=coverage and args.ranges.parent / coverage, tapes=tapes_dir)
-            return 0
+            return reds_first(args.manifest, args.run.resolve(strict=True), args.dry_run, args.inventory, args.jobs)
         if args.command == "batch":
-            return campaign(args, laws=read_laws(args.manifest))
-        if args.command == "sweep":
-            return sweep(args)
-        return campaign(args, executable=local_executable(args.executable))
+            return campaign(read_laws(args.manifest), args.first_seed, args.results.resolve(), args.jobs)
+        return sweep(args)
     except (OSError, OverflowError, TypeError, KeyError, ValueError) as error:
         print(f"sim-campaign: {error}", file=sys.stderr)
         return 2

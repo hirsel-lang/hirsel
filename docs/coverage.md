@@ -397,8 +397,7 @@ come from the native source table, as law rows do.
 ### The raw file
 
 The runtime writes one raw file for each process whose environment names one. The format is
-the interface between a coverage executable and every reader, including
-`core/tools/sim_campaign.py`, which runs executables directly.
+the interface between a coverage executable and every reader.
 
 **Startup.** A coverage executable's entry calls `hirsel_core_coverage_open(start, length, main)`
 before user code and before any thread starts. The function reads `HIRSEL_COVERAGE` and
@@ -506,7 +505,7 @@ offline the same way, and counts outcome 0 as failed.
   runner stopped before they reported (a build or launch failure). They are in no other
   count, except that a test's `seeds` and `selection` list every selected run.
 - **Passed or failed** is the runner's verdict on the run (PROG-4), not the header's outcome
-  field. A reader without a runner, such as `sim_campaign.py`, uses the field.
+  field. A reader without a runner uses the field.
 
 **Merge.** Sites match by key. Counts add, bitsets are OR-ed, and seed ranges join. Inputs
 are refused, naming the conflict, when:
@@ -723,28 +722,22 @@ together.
 
 ## Seed campaigns
 
-`core/tools/sim_campaign.py` builds each law's normal executable with `--coverage`, and the
-manifest gives each law its group, its `.covmap` and the `hirsel` that built it. Coverage is
-on for every campaign: it is a build option, and it costs about 1.015× run time. Each seed's
-normal run, and no other run of it (the diagnostic rerun, the recording leg, the tape replay,
-seed 0 and an earlier night's red), sets `HIRSEL_COVERAGE` to `<HEX>.<SEED>.raw`, with `HEX`
-the map's stem, so every run has its own file and its map's stem begins its name. The files
-land in the batch bundle's `coverage/`, which `run-batch` creates before any seed: the local
-executor's workers write it in place, and on Boat the dispatcher fetches it back. After the batch, `tools/sim-campaign batch` merges one profile for
-each law group with `hirsel coverage merge @LIST --map ...` into `RESULTS.coverage/GROUP.json`,
-beside the batch command's `--results`<!-- doc-ref: external --> file. A raw file with no `end` mark, or none at all, is left out of the
-merge and counted on stderr as an unobserved run, since the merge cannot tell which seed it
-was. A run killed after its header reads as failed. Coverage never changes the campaign's
-exit status. The recording builds have no coverage, so tapes record and replay as before.
+`core/tools/sim_campaign.py` groups the laws that one `hirsel test --sim` command can run and
+writes each command to the campaign's manifest. `tools/sim-campaign` runs a group's fresh seeds
+with `--coverage-out`, so a batch leaves one profile for each group in `RESULTS.coverage/GROUP.json`,
+beside the batch command's `--results`<!-- doc-ref: external --> file. A command takes one
+launch policy when it collects coverage, so laws with different test limits are in different
+groups. Laws that declare witnesses and Runner adapters have no coverage: with it, `hirsel test`
+reports no observations for them. A group whose command gave no report runs each law
+again alone, without coverage, and so does a law whose seeds coverage left without a verdict or
+stopped at their output limit. Coverage never changes the campaign's exit status.
 `tools/nightly-vopr.sh` merges each group's batch profiles into each shard's `coverage/`, kept
 per shard under the night's `coverage/s<SHARD>/`.
-Every law prepares with coverage. The nightly records preparation failures in `prepare.jsonl`
-and sweeps the laws that produced both executables and a coverage map. The dated run keeps the
-compiler reports under `prepared/`. Nightly sweeps fail closed: empty simulation builds and
-nights that exercised only the seed canary are refused, and the canary oracle governs the
-sweep verdict while raw command exits remain preserved in the artifacts.
+The nightly records preparation failures in `prepare.jsonl` and sweeps the laws that ran at
+seed 0. The dated run keeps those reports under `prepared/`. Only a seed that ran counts:
+one without a verdict makes the night red, and so does a prepared law that ran no seed.
 For a focused service check, dispatch `vopr.yml` with `laws` set to the definitions to sweep. A focused sweep includes the seed canary and writes its own completion marker.
-Seed 0 runs at preparation under `hirsel test` and is not in the campaign's profiles.
+Seed 0 and the seeds of an earlier night's reds are not in the campaign's profiles.
 
 ## Caching
 

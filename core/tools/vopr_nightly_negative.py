@@ -1,14 +1,12 @@
 """Run nightly checker controls against bad inputs."""
 
 import argparse
-import ctypes
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 
-from sim_campaign import CANARY, ROOT, SEED
+from sim_campaign import ROOT
 from fault_fixture import run_fixture
 
 
@@ -16,7 +14,6 @@ STORE_CONTROLS = {
     "index-vs-table": "store@1/store/test_index_walker_corruptions",
     "scrub": "store@1/store/disk_test_scrub_misdirected",
 }
-CONTROL_NAMES = (*STORE_CONTROLS, "W2 prefix", "SEM-8 replay")
 
 
 def run(command, timeout=300, **options):
@@ -31,7 +28,7 @@ def run_controls(log, checks):
             try:
                 result, rejected = check()
                 row = {"exit_status": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
-            except (OSError, TypeError, ValueError, KeyError, RuntimeError, struct.error,
+            except (OSError, TypeError, ValueError, KeyError, RuntimeError,
                     subprocess.SubprocessError) as error:
                 rejected = False
                 row = {"exit_status": None, "error": str(error)}
@@ -77,50 +74,9 @@ def w2_control(args):
         "W2 false ack: no durable creation, requiring new\nstore phase read: status 33\n"))
 
 
-def wrong_outcome(tape):
-    head = struct.Struct("<B3sIQI")
-    _, magic, stream, seq, length = head.unpack_from(tape)
-    if magic != b"HTB" or stream != 0 or seq != 0 or length < 19:
-        raise ValueError("canary has no root header")
-    tape_id = tape[head.size + 3:head.size + 19]
-    at = head.size + length + 8
-    flags, magic, stream, seq, length = head.unpack_from(tape, at)
-    end = at + head.size + length
-    if (flags, magic, stream, seq) != (2, b"HTB", 0, 1) or end + 8 != len(tape) or (
-        tape[end - 7:end] != b"\x00\x00\x04\x00\x00\x00\x00"
-    ):
-        raise ValueError("expected the canary's sealed, successful root END")
-    block = tape[at:end - 4] + b"\x01\x00\x00\x00"
-    digest = ctypes.CDLL("libxxhash.so.0").XXH3_64bits
-    digest.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-    digest.restype = ctypes.c_uint64
-    sealed = tape_id + block
-    return tape[:at] + block + struct.pack("<Q", digest(sealed, len(sealed)))
-
-
-def replay_control(args):
-    canaries = [row for row in json.loads(args.manifest.read_text()) if row["law"] == CANARY]
-    if len(canaries) != 1:
-        raise ValueError(f"expected one prepared {CANARY} in {args.manifest}, found {len(canaries)}")
-    executable = canaries[0]["recording"]
-    tape = args.work / "clean.tape"
-    recorded = run([executable], cwd=args.work, env={SEED: "2", "HIRSEL_RECORD": str(tape)})
-    if recorded.returncode or recorded.stdout or recorded.stderr:
-        return recorded, False
-    command = [executable, "--hirsel-replay-recording", "same"]
-    clean = run([*command, tape], cwd=args.work, env={})
-    if clean.returncode or clean.stdout or clean.stderr:
-        return clean, False
-    altered = args.work / "wrong-outcome.tape"
-    altered.write_bytes(wrong_outcome(tape.read_bytes()))
-    result = run([*command, altered], cwd=args.work, env={})
-    return result, (result.returncode == 1 and not result.stdout
-                    and result.stderr.startswith("replay: Diverged(Outcome) at "))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("compiler", "manifest", "work", "output"):
+    for name in ("compiler", "work", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--disk-bin", required=True, type=Path)
     args = parser.parse_args()
@@ -128,7 +84,6 @@ def main():
 
     checks = {name: lambda name=name: store_control(args, name) for name in STORE_CONTROLS}
     checks["W2 prefix"] = lambda: w2_control(args)
-    checks["SEM-8 replay"] = lambda: replay_control(args)
     return run_controls(args.output, checks)
 
 

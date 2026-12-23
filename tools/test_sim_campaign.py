@@ -2,26 +2,68 @@
 import gzip
 import json
 from pathlib import Path
-import runpy
 import subprocess
 import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("sim-campaign")
-campaign = runpy.run_path(str(SCRIPT))
+# Answers as `hirsel test --sim --json --laws` does, from behavior.json beside it: "refused" laws
+# fail the whole command, and other rows are {law: {seed, "*" or "covered": fields}}.
+COMPILER = '''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+arguments = sys.argv[1:]
+option = lambda name: int(arguments[arguments.index(name) + 1])
+laws = [arguments[index + 1] for index, word in enumerate(arguments) if word == "--exact"]
+behavior = json.loads(Path(__file__).with_name("behavior.json").read_text())
+if any(behavior.get(law) == "refused" for law in laws):
+    print(json.dumps({"result": None, "diagnostics": [{"message": "unknown pattern field"}]}))
+    sys.exit(1)
+tests = []
+for law in laws:
+    for seed in range(option("--seed-base"), option("--seed-base") + option("--seeds")):
+        changes = behavior.get(law, {})
+        row = {"definition": law, "seed": seed, "source": "executed", "passed": True, "status": 0,
+               "stdout": "", "stderr": "", "timed_out": False, "laws": [],
+               **changes.get("*", {}), **changes.get(str(seed), {}),
+               **(changes.get("covered", {}) if "--coverage-out" in arguments else {})}
+        if row["source"] is not None:
+            tests.append(row)
+print(json.dumps({"result": {"tests": tests}}))
+sys.exit(int(not all(row["passed"] for row in tests)))
+'''
+RED = {"passed": False, "status": 1, "stderr": "error: ()\n"}
 
 
-def law(root, name, body):
-    executable = root / name
-    executable.write_text(f"#!/bin/sh\n{body}\n")
-    executable.chmod(0o700)
-    return executable
+def failure(kind, detail):
+    return {"passed": False, "failure": {"kind": kind, "detail": detail}}
 
 
-def manifest(root, laws, seeds=2):
+NOT_STARTED = failure("not_started", "the run was stopped")
+
+
+def prepared(root, laws, behavior, seeds=2, **fields):
+    """A manifest of `laws` in one command, whose compiler answers with `behavior`."""
+    compiler = root / "hirsel"
+    compiler.write_text(COMPILER)
+    compiler.chmod(0o700)
+    (root / "behavior.json").write_text(json.dumps(behavior))
     path = root / "manifest.json"
-    path.write_text(json.dumps([{"law": name, "executable": name, "seeds": seeds} for name in laws]))
+    path.write_text(json.dumps([
+        {"build": "commit", "law": law, "definition": law, "command": [str(compiler), "test"], "group": "group",
+         "covered": False, "seeds": seeds, "min_traces": 0, "required_witnesses": [], "defer_probe_gate": False,
+         "replay": f"replay --law {law}",
+         "seed_zero": {"seed": 0, "status": 0, "stdout": "", "stderr": "", "witnesses": None}, **fields}
+        for law in laws]))
     return path
+
+
+def run(root, *arguments):
+    return subprocess.run([SCRIPT, *arguments], cwd=root, capture_output=True, text=True)
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 def ledger(directory):
@@ -47,21 +89,17 @@ class SimCampaignTest(unittest.TestCase):
                 details = report.format(cut=cut)
                 if escaped:
                     details = details.replace("\n", r"\n")
-                binary = law(root, "red", """test "$HIRSEL_TEST_SIM_SEED" != 49 && exit 0
-cat >&2 <<'END'
-Fail("prop: falsified: sim seed 49; reproduce: prop.replay(cfg, \"AQMHAQQBCAEMAA==\"); after 4 cases, 2 shrinks: Script(1, [[4, 8], [12]]); law: observed failure")
-""" + details + "\nEND\nexit 1")
-                results = root / "batch.jsonl"
-                ran = subprocess.run([SCRIPT, "batch", "one", manifest(root, ["red"], seeds=1),
-                                      "--first-seed", "49", "--results", results, "--jobs", "1"],
-                                     cwd=root, capture_output=True, text=True)
+                stderr = ('Fail("prop: falsified: sim seed 49; reproduce: prop.replay(cfg, \\"AQMHAQQBCAEMAA==\\"); '
+                          'after 4 cases, 2 shrinks: Script(1, [[4, 8], [12]]); law: observed failure")\n' + details)
+                manifest = prepared(root, ["red"], {"red": {"49": {**RED, "stderr": stderr}}}, seeds=1)
+                ran = run(root, "batch", manifest, "--first-seed", "49", "--results", "batch.jsonl", "--jobs", "1")
                 self.assertEqual(ran.returncode, 1, ran.stderr)
-                row = json.loads(results.read_text())
+                row, = rows(root / "batch.jsonl")
                 self.assertEqual(row["script"]["provider_prefixes"], [[4, 8], [12]])
                 self.assertEqual(row["script"]["draw_words"], 3)
                 self.assertEqual(row["script"]["tail_seed"], 1)
-                self.assertIn("LAW_SIM_REPLAY=AQMHAQQBCAEMAA==", row["replay"])
-                self.assertIn("HIRSEL_TEST_SIM_SEED=49", row["replay"])
+                self.assertEqual(row["script"]["replay_token"], "AQMHAQQBCAEMAA==")
+                self.assertEqual(row["replay"], "replay --law red --seed 49")
                 causal = row["causality"]
                 self.assertEqual((causal["case"], causal["tape_len"]), (3, 7))
                 self.assertEqual(causal["empirical_boundaries"],
@@ -75,224 +113,114 @@ Fail("prop: falsified: sim seed 49; reproduce: prop.replay(cfg, \"AQMHAQQBCAEMAA
                     {"draw_index": 3, "provider": 0, "site": 20, "slot": 1, "operation": "ack"},
                     {"draw_index": 5, "provider": 1, "site": 10, "slot": 0, "operation": "deliver"},
                 ])
-                direct = subprocess.check_output([SCRIPT, "run", binary, "49", "50"], text=True)
-                self.assertEqual(json.loads(direct)["replay"], row["replay"])
 
-    def test_seed_keeps_case_coverage_and_raw_witnesses(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            binary = law(Path(scratch), "observed", r'''
-printf 'hirsel-laws-observation 4\nwitness\t100\t6465707468\ncase-coverage\t1\t100\t73697465\t6465707468\nend\n' > "$HIRSEL_LAWS"
-''')
-            row = campaign["run_seed"](binary, 1)
-            self.assertEqual(row["witnesses"], {"depth": 100})
-            self.assertEqual(row["case_coverage"], [{"site": "site", "label": "depth", "hits": 1, "cases": 100}])
+    def test_a_seed_without_a_verdict_is_red_and_never_counted(self):
+        # Each case's law passes its other seeds, or has none. The law beside it always runs both.
+        cases = {
+            "refused": ("refused", []),
+            "missing": ({"6": {"source": None}}, [5]),
+            "cached": ({"*": {"source": "cached"}}, []),
+            "stopped": ({"6": NOT_STARTED}, [5]),
+            "uncaptured": ({"6": failure("sim_capture", "the capture is too large")}, [5]),
+        }
+        for name, (behavior, ran_seeds) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                ran = run(root, "batch", prepared(root, ["broken", "sound"], {"broken": behavior}),
+                          "--first-seed", "5", "--results", "batch.jsonl")
+                self.assertEqual(ran.returncode, 1, ran.stderr)
+                results = rows(root / "batch.jsonl")
+                self.assertEqual([(row["law"], row["seed"]) for row in results if "seed" in row],
+                                 [("broken", seed) for seed in ran_seeds] + [("sound", 5), ("sound", 6)])
+                self.assertEqual([row["law"] for row in results if row.get("kind") == "no_verdict"], ["broken"])
 
-    def test_ranges_are_contiguous_from_the_first_seed_and_split_without_overlap(self):
-        ranges = campaign["contiguous"](5, [2, 3, 1])
-        self.assertEqual(ranges, [(5, 7), (7, 10), (10, 11)])
-        expected = [(index, seed) for index, (start, stop) in enumerate(ranges) for seed in range(start, stop)]
-        for parts in (1, 2, 4, 9):
-            with self.subTest(parts=parts):
-                actual = []
-                for pieces in campaign["split"](ranges, parts):
-                    for index, start, stop in pieces:
-                        self.assertIn(index, range(len(ranges)))
-                        low, high = ranges[index]
-                        self.assertTrue(low <= start < stop <= high, (index, start, stop))
-                        actual.extend((index, seed) for seed in range(start, stop))
-                self.assertCountEqual(actual, expected)
-        with self.assertRaisesRegex(ValueError, "past u64"):
-            campaign["contiguous"](2**64, [1])
-
-    def test_batch_reports_each_seed_on_both_executors(self):
+    def test_a_failure_too_large_to_capture_is_the_seeds_own(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            law(root, "startup", "exit 0")
-            law(root, "socket", 'test "$HIRSEL_TEST_SIM_SEED" != 8')
-            # Stands in for DATA/bin/hirsel-perf: launched from DATA, the manifest relative to it.
-            backend = root / "data/bin/hirsel-perf"
-            backend.parent.mkdir(parents=True)
-            backend.write_text('''#!/usr/bin/env python3
-import json, sys, subprocess
-from pathlib import Path
-approval, boat, dispatch, manifest, *rest = sys.argv[1:]
-assert approval.startswith("--hirsel-exec=exec.policy ") and (boat, dispatch) == ("boat", "dispatch"), sys.argv
-manifest = Path(manifest)
-assert not manifest.is_absolute() and Path.cwd() == Path(__file__).resolve().parents[1]
-job, = json.loads(manifest.read_text())
-raise SystemExit(subprocess.call(job["command"], shell=True, cwd=manifest.parent / job["bundle"]))
-''')
-            backend.chmod(0o700)
-            laws = manifest(root, ("startup", "socket"))
-            for name, first, executor, expected in (("green", 1, "local", 0), ("red", 5, "boat", 1)):
-                with self.subTest(executor=executor):
-                    results = root / f"{name}.jsonl"
-                    ran = subprocess.run([SCRIPT, "batch", name, laws, "--results", results,
-                                          "--first-seed", str(first), "--executor", executor, "--jobs", "3",
-                                          "--dispatcher", backend], cwd=root, capture_output=True, text=True)
-                    self.assertEqual(ran.returncode, expected, ran.stderr)
-                    rows = sorted((json.loads(line) for line in results.read_text().splitlines()),
-                                  key=lambda row: row["seed"])
-                    self.assertEqual([(row["law"], row["seed"], row["status"]) for row in rows],
-                                     [("startup", first, 0), ("startup", first + 1, 0),
-                                      ("socket", first + 2, 0), ("socket", first + 3, expected)])
-                    self.assertIn(str(root / "socket"), rows[-1]["replay"])
+            detail = "the capture is too large; the test itself failed: Fail: floor 5"
+            manifest = prepared(root, ["law"], {"law": {"6": failure("sim_capture", detail)}})
+            ran = run(root, "batch", manifest, "--first-seed", "5", "--results", "batch.jsonl")
+            self.assertEqual(ran.returncode, 1, ran.stderr)
+            self.assertEqual([(row["seed"], bool(row["status"]), row.get("kind"), "Fail: floor 5" in row["stderr"])
+                              for row in rows(root / "batch.jsonl")], [(5, False, None, False), (6, True, None, True)])
+
+    def test_a_law_that_loses_its_verdict_to_coverage_runs_again_without_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            manifest = prepared(root, ["lost", "sound"],
+                                {"lost": {"covered": failure("unobserved", "no observations"), "6": RED}}, covered=True)
+            ran = run(root, "batch", manifest, "--first-seed", "5", "--results", "batch.jsonl")
+            self.assertEqual(ran.returncode, 1, ran.stderr)
+            self.assertCountEqual([(row["law"], row["seed"], row["status"], row.get("kind"))
+                                   for row in rows(root / "batch.jsonl")],
+                                  [("lost", 5, 0, None), ("lost", 6, 1, None), ("sound", 5, 0, None),
+                                   ("sound", 6, 0, None)])
+
+    def test_a_batch_needs_its_witnesses_and_distinct_traces(self):
+        observed = [{"callee": "sometimes", "site": "a", "witnessed": {"reached": 1}, "numbers": []}]
+        for trace, label, kinds in (("trace {}\n", "reached", []),
+                                    ("trace same\n", "reached", ["trace_diversity_red"]),
+                                    ("trace {}\n", "unreached", ["reach_red"])):
+            with self.subTest(trace=trace, label=label), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                manifest = prepared(root, ["law"], {"law": {
+                    str(seed): {"stdout": trace.format(seed), "laws": observed} for seed in (1, 2)}},
+                    min_traces=2, required_witnesses=[label])
+                ran = run(root, "batch", manifest, "--first-seed", "1", "--results", "batch.jsonl")
+                self.assertEqual(ran.returncode, int(bool(kinds)), ran.stderr)
+                self.assertEqual([row["kind"] for row in rows(root / "batch.jsonl") if "kind" in row], kinds)
 
     def test_sweep_goes_red_on_a_seeded_fault_and_green_on_clean_laws(self):
         # The oracle under the hosted nightly: the same sweep over the same laws,
         # once clean and once with a fault seeded at one seed of one law.
-        for fault, expected in ((None, 0), (17, 1)):
+        for fault, expected in ((None, 0), (11, 1)):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as scratch:
                 root = Path(scratch)
-                law(root, "clean", "exit 0")
-                law(root, "faulty", "exit 0" if fault is None else f'test "$HIRSEL_TEST_SIM_SEED" != {fault}')
                 night = root / "night"
                 night.mkdir()
-                ran = subprocess.run([SCRIPT, "sweep", manifest(root, ("clean", "faulty"), seeds=3),
-                                      "--nightly", night, "--prefix", "nightly-test-s2", "--minutes", "30",
-                                      "--first-seed", "7", "--stop-seed", "19", "--jobs", "2"],
-                                     cwd=root, capture_output=True, text=True)
+                manifest = prepared(root, ["clean", "faulty"], {"faulty": {str(fault): RED}}, seeds=3)
+                ran = run(root, "sweep", manifest, "--nightly", night, "--prefix", "nightly-test-s2",
+                          "--minutes", "30", "--first-seed", "7", "--stop-seed", "13", "--jobs", "2")
                 self.assertEqual(ran.returncode, expected, ran.stdout + ran.stderr)
-                self.assertIn("stop: batch 3 would pass seed 19", ran.stdout)
+                self.assertIn("stop: batch 3 would pass seed 13", ran.stdout)
                 self.assertEqual(sorted(path.name for path in night.glob("*.jsonl.gz")),
                                  ["nightly-test-s2-001.jsonl.gz", "nightly-test-s2-002.jsonl.gz"])
-                rows = ledger(night)
-                self.assertEqual(sorted(row["seed"] for row in rows), list(range(7, 19)))
-                self.assertEqual([(row["law"], row["seed"]) for row in rows if row["status"]],
+                results = ledger(night)
+                self.assertCountEqual([(row["law"], row["seed"]) for row in results],
+                                      [(law, seed) for law in ("clean", "faulty") for seed in range(7, 13)])
+                self.assertEqual([(row["law"], row["seed"]) for row in results if row["status"]],
                                  [] if fault is None else [("faulty", fault)])
 
-    def test_sweep_without_time_for_a_batch_still_runs_one_and_a_dead_law_stops_it(self):
+    def test_a_sweep_whose_only_law_fails_at_seed_zero_ran_nothing(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            law(root, "deterministic", "exit 3")
             night = root / "night"
             night.mkdir()
-            ran = subprocess.run([SCRIPT, "sweep", manifest(root, ("deterministic",)), "--nightly", night,
-                                  "--prefix", "p", "--minutes", "1", "--first-seed", "1", "--stop-seed", "100"],
-                                 cwd=root, capture_output=True, text=True)
-            # Seed 0 fails, so the batch ran no fresh seed: an incomplete sweep, not a pass.
+            manifest = prepared(root, ["deterministic"], {}, seed_zero={
+                "seed": 0, "status": 3, "stdout": "", "stderr": "", "witnesses": None})
+            ran = run(root, "sweep", manifest, "--nightly", night, "--prefix", "p", "--minutes", "1",
+                      "--first-seed", "1", "--stop-seed", "100")
             self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
             row, = ledger(night)
             self.assertEqual((row["kind"], row["seed"], row["status"]), ("deterministic_red", 0, 3))
 
-    def test_sweep_refuses_when_law_binary_changes_between_batches(self):
+    def test_reds_first_replays_only_its_inventorys_seeds(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            target = root / "mutating"
-            law(root, "mutating", f"""
-if [ "$HIRSEL_TEST_SIM_SEED" = "2" ]; then
-    tmp="{target}.new"
-    printf '#!/bin/sh\\nexit 0\\n' > "$tmp"
-    chmod +x "$tmp"
-    mv "$tmp" "{target}"
-fi
-exit 0
-""")
-            night = root / "night"
-            night.mkdir()
-            ran = subprocess.run([SCRIPT, "sweep", manifest(root, ("mutating",), seeds=2),
-                                  "--nightly", night, "--prefix", "mut", "--minutes", "30",
-                                  "--first-seed", "1", "--stop-seed", "5", "--jobs", "1"],
-                                 cwd=root, capture_output=True, text=True)
-            self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
-            self.assertIn("immutable executable identity changed during sweep", ran.stderr)
-            self.assertEqual(sorted(path.name for path in night.glob("*.jsonl.gz")), ["mut-001.jsonl.gz"])
-
-    def test_reds_first_replays_only_its_inventorys_reds(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            for name in ("mine", "theirs"):
-                law(root, name, 'test "$HIRSEL_TEST_SIM_SEED" != 4')
-            laws = manifest(root, ("mine", "theirs"))
-            nights = root / "nights"
-            (nights / "previous").mkdir(parents=True)
-            run = nights / "tonight"
-            run.mkdir()
-            (nights / "previous/failure-groups.jsonl").write_text("".join(
-                json.dumps({"group": [name, "seed_red", "exit 1"], "seed": 4}) + "\n" for name in ("mine", "theirs")))
-            (run / "inventory").write_text("mine\n")
-            ran = subprocess.run([SCRIPT, "reds-first", laws, run, "--inventory", run / "inventory"],
-                                 cwd=root, capture_output=True, text=True)
+            manifest = prepared(root, ["mine", "theirs"], {law: {"4": RED} for law in ("mine", "theirs")})
+            previous, tonight = root / "nights/previous", root / "nights/tonight"
+            previous.mkdir(parents=True)
+            tonight.mkdir()
+            (previous / "failure-groups.jsonl").write_text("".join(
+                json.dumps({"group": [law, kind, "exit 1"], "seed": seed}) + "\n"
+                for law, kind, seed in (("mine", "seed_red", 4), ("mine", "seed_red", 5), ("theirs", "seed_red", 4),
+                                        ("mine", "replay_red", 6))))
+            (tonight / "inventory").write_text("mine\n")
+            ran = run(root, "reds-first", manifest, tonight, "--inventory", tonight / "inventory")
             self.assertEqual(ran.returncode, 1, ran.stderr)
-            row, = (json.loads(line) for line in (run / "reds-first.jsonl").read_text().splitlines())
-            self.assertEqual((row["law"], row["seed"], row["still_red"]), ("mine", 4, True))
-
-    def test_corpus_sweep_retains_witness_prefixes_sweeps_fault_points_and_classifies_fleet_reds(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            binary = law(root, "fleet_n3", r'''
-mode="${LAW_SIM_MODE:-}"
-point="${LAW_SIM_FAULT_POINT:-$((HIRSEL_TEST_SIM_SEED % 3))}"
-# Only discovery emits a prefix. Replay must receive it, even at the same seed.
-if [ -z "$mode" ]; then
-    prefix="10,$((HIRSEL_TEST_SIM_SEED % 2)):$point"
-else
-    prefix="${LAW_SIM_PREFIX:?}"
-    printf 'received %s %s %s %s\n' "$mode" "$prefix" "${LAW_SIM_TAIL_SEED:--}" "${LAW_SIM_FAULT_POINT:--}"
-fi
-if [ -n "${LAW_SIM_FLEET_N3_BUG:-}" ] && [ "$point" = "2" ]; then
-    if [ "$LAW_SIM_FLEET_N3_BUG" = "forget_open_permit" ]; then
-        echo 'Fail("fleet.restart violation seed=1 point=2 class=forgotten-open-permit") at fleet/move_restart_sweep_laws.hirsel:400:13' >&2
-    else
-        echo 'Fail("Fleet move trace rejected at step 5 (ExecCas(2)): action disabled") at fleet/move_network_trace.hirsel:220:13' >&2
-    fi
-    exit 101
-fi
-case "$point" in
-    0) hex="7730" ;;
-    1) hex="7731" ;;
-    2) hex="7732" ;;
-esac
-printf 'hirsel-laws-observation 4\nwitness\t1\t%s\nend\n' "$hex" > "$HIRSEL_LAWS"
-printf 'fault-points 3\ncorpus-prefix p%s %s\n' "$point" "$prefix"
-''')
-            pos = root / "pos.jsonl"
-            ran = subprocess.run([
-                SCRIPT, "corpus-sweep", binary, "--law", "hirsel.ai/fleet@1/laws/n3",
-                "--first-seed", "1", "--base-seeds", "3", "--tail-seeds", "2",
-                "--fault-points", "3", "--jobs", "2",
-                "--required-witness", "w0", "--required-witness", "w1", "--required-witness", "w2",
-                "--results", pos,
-            ], cwd=root, capture_output=True, text=True)
-            self.assertEqual(ran.returncode, 0, ran.stderr)
-            rows = [json.loads(line) for line in pos.read_text().splitlines()]
-            self.assertEqual(sum(r["phase"] == "base" for r in rows), 3)
-            prefixes = {1: "10,1:1", 2: "10,0:2", 3: "10,1:0"}
-            self.assertCountEqual(
-                [(r["corpus_seed"], r["tail_seed"], r["stdout"].splitlines()[0])
-                 for r in rows if r["phase"] == "prefix_replay"],
-                [(seed, tail, f"received prefix-replay {prefix} {tail} -")
-                 for seed, prefix in prefixes.items() for tail in (seed * 1009 + 1, seed * 1009 + 2)],
-            )
-            # Seeds 1 and 3 share a protocol prefix. Sweep the first representative of each.
-            self.assertCountEqual(
-                [(r["corpus_seed"], r["fault_point"], r["stdout"].splitlines()[0])
-                 for r in rows if r["phase"] == "fault_sweep"],
-                [(seed, point, f"received fault-sweep {prefixes[seed]} - {point}")
-                 for seed in (1, 2) for point in range(3)],
-            )
-            self.assertIn("witnesses=3/3 failures=0", ran.stderr)
-
-            for bug, expected_class in (
-                ("forget_open_permit", "restart:forgotten-open-permit"),
-                ("model_follow", "model_follow:action_disabled"),
-            ):
-                with self.subTest(bug=bug):
-                    neg = root / f"neg-{bug}.jsonl"
-                    bad = subprocess.run([
-                        SCRIPT, "corpus-sweep", binary, "--law", "hirsel.ai/fleet@1/laws/n3",
-                        "--first-seed", "1", "--base-seeds", "1", "--tail-seeds", "1",
-                        "--fault-points", "3", "--jobs", "2",
-                        "--extra-env", f"LAW_SIM_FLEET_N3_BUG={bug}",
-                        "--results", neg,
-                    ], cwd=root, capture_output=True, text=True)
-                    self.assertEqual(bad.returncode, 1, bad.stderr)
-                    reds = [json.loads(line) for line in neg.read_text().splitlines() if json.loads(line)["status"]]
-                    self.assertEqual(len(reds), 1)
-                    self.assertEqual(reds[0]["phase"], "fault_sweep")
-                    self.assertEqual(reds[0]["fault_point"], 2)
-                    self.assertEqual(reds[0]["failure_class"], expected_class)
-                    self.assertIn("LAW_SIM_FAULT_POINT=2", reds[0]["replay"])
+            self.assertEqual([(row["law"], row["seed"], row["still_red"])
+                              for row in rows(tonight / "reds-first.jsonl")],
+                             [("mine", 4, True), ("mine", 5, False)])
 
 
 if __name__ == "__main__":

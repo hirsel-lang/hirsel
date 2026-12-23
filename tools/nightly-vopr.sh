@@ -214,14 +214,14 @@ shard() {
       step "$phase" -- "${w2[@]}" smoke || status=$?
       step "$phase" -- "${w2[@]}" reopen "$scratch/last-green-w2" || status=$?
       step "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" \
-        "$manifest" "$scratch/negative" "$run/negative.jsonl" \
+        "$scratch/negative" "$run/negative.jsonl" \
         --disk-bin "$checkout/target/store-checks/disk" || status=$?
       step "$phase" -- "${w2[@]}" capture "$run" "$(git rev-parse HEAD)" || status=$?
     else
       status=$?
     fi
     step "$phase" -- "$compiler" test core/programs/store --all --package-store core/vendor \
-      --filter /test_ace_exhaustive_ --rerun --json \
+      --filter /test_ace_exhaustive_ --grant Tasks --rerun --json \
       >"$run/ace.json" || status=$?
     step "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$runtime" \
       "$scratch/second-witness" "$run/second-witness.jsonl" || status=$?
@@ -249,7 +249,7 @@ shard() {
   mkdir -p "$run/coverage"
   for name in "${!groups[@]}"; do
     # shellcheck disable=SC2086 # one word per batch profile
-    "$compiler" coverage merge ${groups[$name]} -o "$run/coverage/$name" >/dev/null \
+    (cd "$run/coverage" && "$compiler" coverage merge ${groups[$name]} -o "$name") >/dev/null \
       || echo "coverage ${name%.json}: merge failed" >&2
   done
   local batches=("$run"/*.jsonl.gz)
@@ -269,7 +269,7 @@ shard() {
 shard_end() {
   local status=$?
   if [[ -n $manifest && -s $manifest ]]; then
-    vopr pack "$run" "$manifest" || (( status )) || status=2
+    cp -- "$manifest" "$run/manifest.json" || (( status )) || status=2
   fi
   if (( status )) && [[ ! -s $run/failures.jsonl ]]; then
     # A failure outside a step (a fetch, an unpack, a missing manifest) still names its phase.
@@ -311,8 +311,6 @@ verdict() {
   vopr verdict "$night" "$shards" "$(git rev-parse HEAD)" \
     "$downloads"/vopr-shard-* "${joined[@]}" || status=$?
   shopt -u nullglob
-  # Recordings and replay images run as programs; a program may not create executables.
-  find "$night/recordings" "$night/tapes/images" -type f -exec chmod 755 {} + 2>/dev/null || true
   echo "night $(basename "$night"): status $status"
   tail -n 1 "$nights/receipts.ndjson" || true
   if (( publish )); then

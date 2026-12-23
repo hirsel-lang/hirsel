@@ -29,17 +29,19 @@ the election model and Veil proof with `proofs/gate/check` (`fleet`).
   disabled at step 2. Seeded partition runs also check settlement with
   `std.model.follow`. Packet faults, failed head reads, and the Runner's lost
   reply before any controller notification have no V1 action.
-- [Fleet N3 prefix corpus and restart/fault-point sweep](../../core/programs/fleet/move_restart_sweep_laws.hirsel)
-  drives durable controller `PlaceRow` persistence on simulated disk across all
-  8 deterministic single-draw restart/fault points via `tools/sim-campaign corpus-sweep`. Every restart checks
-  exact durable `PlaceRow.kernel` and encoded `control_bytes` restoration, checks
-  two-provider prefix replay across varied tail seeds, and follows every projected trace
-  through V1 covering all 14/14 witness labels. Point 0 crashes before a recovery permit
-  persists: the restarted controller keeps only the committed primary (same attempt and
-  outbox sequence, no recovery claim to replay), and the sweep requires that witness too. Deliberate V1 state-loss controls
-  (forgetting an open permit across restart after `ClaimUndecided`) are rejected by both
-  the durable restoration oracle (`restart:forgotten-open-permit`) and `std.model.follow`
-  (`model_follow:action_disabled`) and grouped cleanly by `core/tools/vopr/groups.hirsel`.
+- [Fleet N3 restart and fault-point law](../../core/programs/fleet/move_restart_sweep_laws.hirsel)
+  drives durable controller `PlaceRow` persistence on simulated disk. Each seed picks
+  one of 8 deterministic single-draw restart/fault points, and the nightly VOPR runs
+  fresh seeds. Every restart checks exact durable `PlaceRow.kernel` and encoded
+  `control_bytes` restoration, checks two-provider prefix replay at a second tail seed,
+  and follows every projected trace through V1. Its probes declare all 14 witness
+  labels. Point 0 crashes before a recovery permit persists: the restarted controller
+  keeps only the committed primary (same attempt and outbox sequence, no recovery claim
+  to replay), and that is a witness too. Deliberate V1 state-loss controls (forgetting
+  an open permit across restart after `ClaimUndecided`) are rejected by both the durable
+  restoration oracle (`restart:forgotten-open-permit`) and `std.model.follow`
+  (`model_follow:action_disabled`) and grouped cleanly by
+  `core/tools/vopr/groups.hirsel`.
 - **`FleetControl.tla` + `FleetControl.cfg`**: Bounded TLA+ model of shared controller
   election (FLT-3): the observer window and its reset rule, the progress-conditioned Adopt
   CAS, beats racing the Adopt, lost replies and deposed writers. TLC checks that at most one
