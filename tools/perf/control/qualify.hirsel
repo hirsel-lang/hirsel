@@ -3,9 +3,8 @@
 // one method; it is sealed when the attempt finished complete (ledger.fold.complete). Its
 // error is the exact relative difference in ppm, rounded up. Admission takes the newest three
 // windows under the current method on that host (model.policy.admit); requalification reuses
-// three existing sealed windows without new runs. Standing replays scored nights after the
-// admission: three genuine failures evict, keeping the denominator the series was admitted
-// with, until a fresh admission replaces it.
+// three existing sealed windows without new runs. Arms that read zero have no relative
+// difference, so they agree on nothing and never admit a bound.
 
 pub const PURPOSE: String = "qualify"
 
@@ -67,14 +66,11 @@ pub fn aligned(a: String, b: String) -> Option[(u64, u64)] {
     Some((scaled(x, p - px)?, scaled(y, p - py)?))
 }
 
-/// ceil(|a - b| * 1e6 / min(a, b)), exact over u128. Two zeros agree; a zero in one arm alone
-/// is further apart than any bound.
+/// ceil(|a - b| * 1e6 / min(a, b)), exact over u128. A zero in either arm leaves no ratio, which
+/// is past any bound.
 fn error_ppm(a: u64, b: u64) -> u64 {
     let lo = order.min(a, b)
     let hi = order.max(a, b)
-    if hi == 0u64 {
-        return 0u64
-    }
     if lo == 0u64 {
         return int.U64_MAX
     }
@@ -95,9 +91,14 @@ pub fn error(a: String, b: String) -> Option[u64] {
     Some(error_ppm(x, y))
 }
 
+/// The recorded spread of a series whose every A/A arm read zero.
+pub const ZEROS: u64 = 18446744073709551614u64
+
 pub fn spread_text(ppm: u64) -> String {
-    if ppm == int.U64_MAX {
-        string.from("one A/A arm read zero and the other did not")
+    if ppm == ZEROS {
+        string.from("every A/A arm read zero, so there is no spread to judge by")
+    } else if ppm == int.U64_MAX {
+        string.from("an A/A arm read zero, so there is no spread to judge by")
     } else {
         "A/A spread \(ppm) ppm"
     }
@@ -130,7 +131,9 @@ pub fn class_of(d: model.wire.MetricDecl) -> model.policy.Class {
 pub type Found: key {
     attempt: String,
     order: u64,
-    window: model.policy.Window
+    window: model.policy.Window,
+    /// Whether both arms read zero.
+    zeros: bool
 }
 
 /// The hosts and engines any qualify attempt measured the row with.
@@ -204,6 +207,7 @@ pub fn windows(
                         sealed: ledger.fold.complete(s, id),
                         error_ppm: e,
                     ),
+                    zeros: aligned(va, vb) == Some((0u64, 0u64)),
                 ),
             )
         }
@@ -247,12 +251,14 @@ pub fn qualify(
 ) -> Result[Outcome, String] {
     let mut picked: List[model.policy.Window] = list.new()
     let mut ids: List[String] = list.new()
+    let mut zeros = true
     for f in windows(s, row, metric, host, engine) {
         if f.window.method != method || !f.window.sealed {
             continue
         }
         list.push(mut picked, clone(f.window))
         list.push(mut ids, clone(f.attempt))
+        zeros = zeros && f.zeros
         if list.len(picked) == model.policy.ADMISSION_WINDOWS {
             break
         }
@@ -265,7 +271,11 @@ pub fn qualify(
     for w in picked {
         worst = order.max(worst, w.error_ppm)
     }
-    let spread = int.saturating_mul(worst, 2u64)
+    let spread = if zeros {
+        ZEROS
+    } else {
+        int.saturating_mul(worst, 2u64)
+    }
     let bound = match q {
         Admitted(b) => "=\(b)",
         Unqualified(_) => string.new(),
@@ -283,67 +293,4 @@ pub fn qualify(
         list.push(mut record, clone(id))
     }
     Ok(Outcome(qualification: q, spread_ppm: spread, record: record))
-}
-
-/// A night's effect on standing: missing data is excused, a night scored under another
-/// admission is stale, a throttled night proves nothing either way, and a worse-direction
-/// delta beyond the bound is a genuine failure.
-pub fn night_of(n: ledger.fold.Night, admission: String, bound_ppm: u64) -> model.policy.Night {
-    let Some(d) = n.delta else {
-        return Excused
-    }
-    if n.admission != admission {
-        return StaleFailure
-    }
-    if model.policy.throttled(n.clock) {
-        return Throttled
-    }
-    let delta = match float.parse64(d) {
-        Ok(x) => if float.is_finite(x) {
-            x
-        } else {
-            return Excused
-        },
-        Error(_) => return Excused,
-    }
-    let ratio: f64 = float.from_int(bound_ppm) / float.from_int(model.policy.PPM)
-    let limit = std.float.log1p(ratio)
-    if delta > limit {
-        GenuineFailure
-    } else {
-        Passed
-    }
-}
-
-/// The standing of a series: its admission replayed through every scored night after it.
-/// None when the series has no bounded admission.
-pub fn standing(s: ledger.fold.State, key: String) -> Option[model.policy.Standing] {
-    let Some(a) = map.get(s.admissions, key) else {
-        return None
-    }
-    let Some(bound) = a.bound_ppm else {
-        return None
-    }
-    let from = match ledger.retain.unix(a.at) {
-        Some(t) => t / 86400u64,
-        None => 0u64,
-    }
-    let admission_id = clone(a.at)
-    let mut st = model.policy.admitted(bound, model.wire.Int(a.spread_ppm))
-    let mut ns: List[ledger.fold.Night] = list.new()
-    for (_, n) in s.nights {
-        if n.series == key && n.day > from {
-            list.push(mut ns, clone(n))
-        }
-    }
-    list.sort(
-        mut ns,
-        fn(x: ledger.fold.Night, y: ledger.fold.Night) -> Order {
-            order.compare(x.day, y.day)
-        },
-    )
-    for n in ns {
-        st = model.policy.after(st, night_of(n, admission_id, bound))
-    }
-    Some(st)
 }
