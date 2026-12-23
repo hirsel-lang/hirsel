@@ -1406,3 +1406,478 @@ fn a_recipe_waits_for_its_stop_signal_only_with_the_process_grant() waits {
         assert(missing == "parameter proc requires the Process grant")
     }
 }
+
+fn body_limits() -> admission.publication.Limits {
+    admission.publication.Limits(
+        recipe_bytes: 1048576,
+        closure_objects: 4096,
+        object_bytes: 1048576,
+        decoded_bytes: 16777216,
+        members: 1024,
+        edges: 16384,
+        nesting: 128,
+    )
+}
+
+// The host operations that the bodies pack writes for `names` call.
+fn written_operations(names: List[String], code: String, std: Bytes) -> List[u16] {
+    let mut seen: List[u16] = []
+    let plan = result.unwrap(probe_program(names, code, std))
+    for group in result.unwrap(hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry)) {
+        for member in group {
+            let raw = view member.body
+            let mut d = admission.publication.debit(body_limits(), [7; 32])
+            let decoded = result.unwrap(admission.publication.decode_body(raw, mut d))
+            for f in decoded.module.functions {
+                let Some(b) = view f.body else {
+                    continue
+                }
+                for call in b.calls {
+                    let at = call.row.start
+                    if raw[at] != 2 {
+                        continue
+                    }
+                    let tag = if raw[at + 1] == 22 {
+                        at + 2
+                    } else if raw[at + 1] == 58 && raw[at + 2] == 0 {
+                        at + 3
+                    } else {
+                        continue
+                    }
+                    let op: u16 = list.word_le(raw, tag)
+                    list.push(mut seen, op)
+                }
+            }
+        }
+    }
+    take seen
+}
+
+// `raw` with its one `from` replaced by `to`.
+fn spliced(raw: Bytes, from: Bytes, to: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    let mut found = 0u64
+    let mut at = 0u64
+    while at < list.len(raw) {
+        if at + list.len(from) <= list.len(raw)
+            && list.slice(raw, at, at + list.len(from)) == from {
+            list.append(mut out, to)
+            at += list.len(from)
+            found += 1
+        } else {
+            list.push(mut out, raw[at])
+            at += 1
+        }
+    }
+    assert(found == 1)
+    take out
+}
+
+// Adds to `out` the types of core that the type `at` names in module `unit`.
+fn named_types(
+    m: source.syntax.Module,
+    unit: u32,
+    at: source.syntax.TypeId,
+    mut out: List[String],
+) {
+    let mut inner: List[source.syntax.TypeId] = []
+    let mut ranges: List[source.syntax.Range] = []
+    match source.syntax.type_expr_of(m, at) {
+        source.syntax.Named(name: n, args: a) => {
+            let word = hcompiler.check.token_text(m, n)
+            list.push(
+                mut out,
+                if declares(m, unit, word) {
+                    qualified(unit_name(m, unit), word)
+                } else {
+                    "core.\(word)"
+                },
+            )
+            list.push(mut ranges, a)
+        },
+        source.syntax.Qualified(module: q, name: n, args: a) => {
+            list.push(
+                mut out,
+                qualified(hcompiler.check.token_text(m, q), hcompiler.check.token_text(m, n)),
+            )
+            list.push(mut ranges, a)
+        },
+        source.syntax.TupleType(items: a, ..) => list.push(mut ranges, a),
+        source.syntax.BoundTerms(items: a, ..) => list.push(mut ranges, a),
+        source.syntax.FnType(params: a, result: r, ..) => {
+            for k in a.start .. a.start + a.len {
+                list.push(mut inner, m.params[int.widen(k)].ty)
+            }
+            if let Some(r) = r {
+                list.push(mut inner, r)
+            }
+        },
+        _ => {},
+    }
+    for r in ranges {
+        for k in r.start .. r.start + r.len {
+            list.push(mut inner, m.type_args[int.widen(k)])
+        }
+    }
+    for t in inner {
+        named_types(m, unit, t, mut out)
+    }
+}
+
+fn qualified(unit: String, name: String) -> String {
+    if unit == "core" {
+        "core.\(name)"
+    } else {
+        "core.\(unit).\(name)"
+    }
+}
+
+fn declares(m: source.syntax.Module, unit: u32, name: String) -> bool {
+    for r in m.records {
+        if r.unit == unit && hcompiler.check.token_text(m, r.name) == name {
+            return true
+        }
+    }
+    for r in m.sums {
+        if r.unit == unit && hcompiler.check.token_text(m, r.name) == name {
+            return true
+        }
+    }
+    for r in m.aliases {
+        if r.unit == unit && hcompiler.check.token_text(m, r.name) == name {
+            return true
+        }
+    }
+    false
+}
+
+// Types the language itself provides, each protected only by what it is made of.
+const CONTAINERS: String =
+    "Never String List Columns Map Box Rc Arc Shared Latest Client Inbox Publisher Reader View Region Text FixedSpan SeqSpan IndexedSpan SeqIndex Link Dest Writer Child SpanBuilder Builder Task TaskSet Sender Receiver Args Stdout Stderr Stdin Served Call Causes Cell StaticFn Code CodeSlot"
+
+fn receivers(core: Dir) -> String waits {
+    let mut review = string.new()
+    let Ok(_) = std.file.read_string(core, mut review, "protected.receivers") else {
+        fail("no review")
+    }
+    take review
+}
+
+// A body that calls operation 42, with its handle in value 4, its two byte lists in 2 and 3 and
+// a small word in 1.
+const MAC_PROBE: String =
+    "pub fn probe(k: Secret[Bytes], n: u8, a: Bytes, b: Bytes) -> bool { result.is_ok(secret.verify_hmac_sha256(k, a, b)) && n == 3 }\n"
+
+const READ_PROBE: String =
+    "pub fn probe(s: Stdin, mut out: Bytes, until: Until) -> bool waits { result.is_ok(stdin.read(s, mut out, until)) }\n"
+
+fn probe_plan(code: String) -> hcompiler.release.Prepared {
+    let text = "pub fn main(_s: Stdin) waits {\n    let _ = probe\n}\n\(code)"
+    result
+        .unwrap(hcompiler.release.prepare(
+        recipe_capture("grants: Some([Stdin])", text),
+        ".",
+        b"",
+        recipe_options(),
+    ))
+}
+
+// Why admission refuses the recipe of `code` with each splice made in the body of `probe`.
+fn spliced_recipe(code: String, splices: Inline[(Bytes, Bytes), 2]) -> String {
+    let plan = probe_plan(code)
+    let mut groups = result.unwrap(hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry))
+    for i in 0u64 .. list.len(groups) {
+        for j in 0u64 .. list.len(groups[i]) {
+            if string.ends_with(groups[i][j].definition, "/probe") {
+                for (from, to) in splices {
+                    groups[i][j].body = spliced(groups[i][j].body, from, to)
+                }
+            }
+        }
+    }
+    match reached_groups(plan, take groups) {
+        Ok(_) => "admitted",
+        Error(take why) => why,
+    }
+}
+
+fn probe_body(code: String) -> Bytes {
+    let plan = probe_plan(code)
+    for g in result.unwrap(hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry)) {
+        for x in g {
+            if string.ends_with(x.definition, "/probe") {
+                return clone(x.body)
+            }
+        }
+    }
+    fail("no probe")
+}
+
+// The name of host operation `op` and whether a recipe may call it, or nothing for no operation.
+fn admitted_operation(bodies: Inline[(Bytes, Bytes), 2], op: u16) -> Option[(String, bool)] {
+    for (body, from) in bodies {
+        let mut call: Bytes = [from[0], from[1]]
+        list.put_word_le(mut call, op)
+        let mut raw = spliced(body, from, call)
+        let mut d = admission.publication.debit(body_limits(), [7; 32])
+        let Error(take why) = admission.publication.verify_body(raw, mut d) else {
+            continue
+        }
+        let text = admission.publication.publication_error(why)
+        if string.contains(text, "unknown HostOp tag") {
+            return None
+        }
+        if let Some((_, name)) = string.split_once(text, "host operation ") {
+            let Some((name, _)) = string.split_once(name, ")") else {
+                fail("an open name")
+            }
+            return Some((string.from(name), false))
+        }
+        if let Some((_, rest)) = string.split_once(text, "Host(") {
+            let Some((name, _)) = string.split_once(rest, ")") else {
+                fail("an open name")
+            }
+            return Some((string.from(name), true))
+        }
+        fail("operation \(op): \(text)")
+    }
+    fail("operation \(op) has the signature of each probe")
+}
+
+// The functions of core, and whether each takes or gives a protected value.
+fn protected_functions(core: Dir) -> Map[String, bool] waits {
+    let m = core_library(core)
+    let review = receivers(core)
+    let mut open: Map[String, bool] = map.new()
+    let Some((_, tail)) = string.split_once(review, "every open type | ") else {
+        fail("no open types")
+    }
+    let Some((line, _)) = string.split_once(tail, " | ") else {
+        fail("no reason")
+    }
+    for w in words(line) {
+        map.insert(mut open, clone(w), true)
+    }
+    for w in words(CONTAINERS) {
+        map.insert(mut open, "core.\(w)", true)
+    }
+    // The declared types that hold a protected value, and what each other type is made of.
+    let mut held: Map[String, bool] = map.new()
+    let mut parts: List[(String, List[String])] = []
+    for r in m.records {
+        let name = qualified(unit_name(m, r.unit), hcompiler.check.token_text(m, r.name))
+        if r.sealed {
+            if !map.contains(open, name) {
+                map.insert(mut held, take name, true)
+            }
+            continue
+        }
+        let mut of: List[String] = []
+        for k in r.fields.start .. r.fields.start + r.fields.len {
+            named_types(m, r.unit, m.fields[int.widen(k)].ty, mut of)
+        }
+        list.push(mut parts, (take name, take of))
+    }
+    for r in m.sums {
+        let name = qualified(unit_name(m, r.unit), hcompiler.check.token_text(m, r.name))
+        if r.sealed {
+            if !map.contains(open, name) {
+                map.insert(mut held, take name, true)
+            }
+            continue
+        }
+        let mut of: List[String] = []
+        for v in r.variants.start .. r.variants.start + r.variants.len {
+            let row = m.variants[int.widen(v)]
+            for k in row.fields.start .. row.fields.start + row.fields.len {
+                named_types(m, r.unit, m.fields[int.widen(k)].ty, mut of)
+            }
+        }
+        list.push(mut parts, (take name, take of))
+    }
+    for r in m.aliases {
+        let mut of: List[String] = []
+        named_types(m, r.unit, r.ty, mut of)
+        list.push(
+            mut parts,
+            (qualified(unit_name(m, r.unit), hcompiler.check.token_text(m, r.name)), take of),
+        )
+    }
+    loop {
+        let before = map.len(held)
+        for (name, of) in parts {
+            for t in of {
+                if map.contains(held, t) {
+                    map.insert(mut held, clone(name), true)
+                }
+            }
+        }
+        if map.len(held) == before {
+            break
+        }
+    }
+    let mut touching: Map[String, bool] = map.new()
+    for row in m.functions {
+        let mut of: List[String] = []
+        for k in row.params.start .. row.params.start + row.params.len {
+            named_types(m, row.unit, m.params[int.widen(k)].ty, mut of)
+        }
+        if let Some(r) = row.result {
+            named_types(m, row.unit, r, mut of)
+        }
+        // The module of protected values counts whole.
+        let mut hit = unit_name(m, row.unit) == "secret"
+        for t in of {
+            if map.contains(held, t) {
+                hit = true
+            }
+        }
+        map.insert(
+            mut touching, "\(unit_name(m, row.unit)).\(hcompiler.check.token_text(m, row.name))",
+            hit,
+        )
+    }
+    take touching
+}
+
+// A recipe calls an operation on a protected value only where the compiler writes that call.
+@test
+fn recipes_call_no_other_protected_operation(core: Dir, std: Dir) waits {
+    let touching = protected_functions(core)
+    let refused = reasons(refused_operations())
+    let uncallable = reasons(uncallable_operations())
+    let mut faults = ""
+    // Each host operation of the registry, and whether it is one of a protected value.
+    let mut kinds: Map[String, bool] = map.new()
+    for (key, row) in hcompiler.check.card_table() {
+        let Some(hit) = map.get(touching, key) else {
+            fail("\(key) is no function of core")
+        }
+        let Some((op, _)) = string.split_once(row, ":") else {
+            fail("\(key) has no row")
+        }
+        if op != "" && (hit || !map.contains(kinds, op)) {
+            map.insert(mut kinds, string.from(op), hit)
+        }
+    }
+    let codec = std_library(std)
+    let mut written: Map[u16, bool] = map.new()
+    // The functions of core that a recipe may name: those it can call, and the one that
+    // `tls.send_secret` calls.
+    let mut named: Map[String, bool] = map.new()
+    map.insert(mut named, "tls.send_secret_tracked", true)
+    for take p in probes(core) {
+        // A recipe binds no grant for the operations outside its entry grants.
+        if map.contains(refused, p.operation)
+            || map.get(uncallable, p.operation) == Some("outside its entry grants") {
+            continue
+        }
+        map.insert(mut named, clone(p.operation), true)
+        if let Ok(Ok(ops)) = isolate(
+            fn() -> List[u16] {
+                written_operations([clone(p.name)], p.code, library(p, codec))
+            },
+        ) {
+            for op in ops {
+                map.insert(mut written, op, true)
+            }
+        }
+    }
+    for (key, hit) in touching {
+        let Some((unit, name)) = string.split_once(key, ".") else {
+            fail("\(key) has no module")
+        }
+        if hit
+            && !map.contains(named, key)
+            && admission.publication.compute_builtin("core@1/\(unit)/\(name)") {
+            string.push(mut faults, "builtin \(key)\n")
+        }
+    }
+    let bodies = [
+        (probe_body(MAC_PROBE), b"\x02\x16\x2a\x00"),
+        (probe_body(READ_PROBE), b"\x02\x16\x20\x00"),
+    ]
+    for op in 0u16 .. 1024 {
+        let Some((name, admitted)) = admitted_operation(bodies, op) else {
+            continue
+        }
+        let expected = map.contains(written, op)
+            || list.contains(words(UNPROTECTED), name)
+            || map.get(kinds, name) == Some(false)
+        if admitted != expected {
+            string.push(
+                mut faults, "\(op) \(name): \(if admitted { "admitted" } else { "refused" })\n",
+            )
+        }
+    }
+    if faults != "" {
+        fail(faults)
+    }
+}
+
+// Host operations the registry does not name, none of which takes or gives a protected value.
+const UNPROTECTED: String =
+    "NetNarrowTls NetNarrowResolve NetNarrowCeiling NetNarrowUnix NetNarrowBegin NetNarrowEnd DatagramBind DatagramConnect CompilerCheckLibraryInput"
+
+@test
+fn admission_names_the_protected_operation_it_refuses() {
+    // The rows of the operands and the call of operation 42 in its probe.
+    let row = b"\x03\x00\x00\x09\x03\x00\x01\x03\x00\x01"
+    let call = b"\x02\x16\x2a\x00\x01\x03\x00\x04\x00\x02\x00\x03"
+    let read = b"\x02\x16\x20\x00"
+    let mut faults = ""
+    for (
+        code,
+        name,
+        splices,
+    ) in [
+        (
+            READ_PROBE,
+            "StdinSecret",
+            [(clone(read), clone(read)), (clone(read), b"\x02\x16\xba\x00")],
+        ),
+        (
+            MAC_PROBE,
+            "SecretAgree",
+            [
+                (clone(row), clone(row)),
+                (clone(call), b"\x02\x16\xd5\x00\x01\x03\x00\x04\x00\x02\x00\x03"),
+            ],
+        ),
+        (
+            MAC_PROBE,
+            "MlKemDraw",
+            [
+                (clone(row), b"\x02\x00\x00\x09\x03\x00\x01"),
+                (clone(call), b"\x02\x16\xfb\x00\x01\x02\x00\x04\x00\x02"),
+            ],
+        ),
+        (
+            MAC_PROBE,
+            "MlKemShared",
+            [(clone(row), b"\x01\x03\x00\x01"), (clone(call), b"\x02\x16\xfc\x00\x01\x01\x00\x02")],
+        ),
+        (
+            MAC_PROBE,
+            "SecretAeadOpen",
+            [
+                (
+                    clone(row),
+                    b"\x09\x00\x00\x09\x00\x00\x09\x00\x00\x06\x03\x00\x01\x00\x00\x09\x00\x00\x09\x03\x00\x01\x03\x00\x01\x03\x00\x01",
+                ),
+                (
+                    clone(call),
+                    b"\x02\x16\x80\x00\x01\x09\x00\x04\x00\x04\x00\x01\x00\x02\x00\x04\x00\x04\x00\x02\x00\x02\x00\x03",
+                ),
+            ],
+        ),
+    ] {
+        let why = spliced_recipe(code, splices)
+        if !string.contains(why, "host operation \(name)") {
+            string.push(mut faults, "\(name): \(why)\n")
+        }
+    }
+    if faults != "" {
+        fail(faults)
+    }
+}
