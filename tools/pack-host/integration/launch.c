@@ -15,12 +15,12 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-// Container filters answer ENOSYS to clone3.
-static void refuse_clone3(void) {
+// Container filters answer ENOSYS to clone3. The latest filter wins.
+static void refuse_clone3(int error) {
     struct sock_filter rules[] = {
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_clone3, 0, 1),
-        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ERRNO|ENOSYS),
+        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ERRNO|error),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog program = {sizeof rules / sizeof *rules, rules};
@@ -70,7 +70,7 @@ int main(void) {
     snprintf(path, sizeof path, "/sys/fs/cgroup%s/pack-launch-%d", line + 3, getpid());
     snprintf(want, sizeof want, "%s%spack-launch-%d\n", line, line[4] ? "/" : "", getpid());
     for (int filtered = 0; filtered < 2; filtered++) {
-        if (filtered) refuse_clone3();
+        if (filtered) refuse_clone3(ENOSYS);
         assert(!member(image, -1, shown, sizeof shown) && strstr(shown, line));
         assert(!mkdir(path, 0700));
         int group = open(path, O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -80,5 +80,12 @@ int main(void) {
         assert(member(image, group, shown, sizeof shown) && !*shown);
         close(group);
     }
-    puts("Launches entered their cgroup with and without clone3, and never ran outside it");
+    // A denial is no missing call, so the launch reports it and nothing runs.
+    refuse_clone3(EPERM);
+    assert(!mkdir(path, 0700));
+    int group = open(path, O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(group >= 0 && member(image, group, shown, sizeof shown) == EPERM && !*shown);
+    assert(!close(group) && !rmdir(path));
+    assert(!member(image, -1, shown, sizeof shown) && strstr(shown, line));
+    puts("Launches entered their cgroup with and without clone3, and never ran outside it or past a denial");
 }
