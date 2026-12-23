@@ -734,7 +734,10 @@ not resolve, not an earlier name.
 stored schema may carry for it: `pub type User: codec was accounts.Person { … }`. The path
 is written from the declaring package, its module path components and then the type's name
 joined by `.`, and stands for the definition path (below) that the package's name and it
-make. A definition may declare several. A writer's definition resolves against a reader's
+make. A definition may declare several. One that declares none there may declare one last,
+after `via` and `grant bytes`, with the same meaning:
+`type Text: codec via String(to: show, from: read) was old.Text { … }`.
+A writer's definition resolves against a reader's
 when its path is the reader's own or one of the reader's former paths, so a type that was
 renamed or moved to another module of its package reads what it wrote before, and a type
 that keeps a stored shape under a new name, `type User1: codec was User { id: u64 }`, reads

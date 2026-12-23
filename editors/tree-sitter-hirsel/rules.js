@@ -151,13 +151,10 @@ module.exports = (name, entry, data = false) => grammar({
     type_definition: $ => prec.right(seq(
       repeat($.attribute), optional(seq($.visibility, optional('opaque'))), optional(choice('resource', 'scoped')),
       'type', field('name', $.identifier), optional($.generic_parameters),
-      choice(
-        seq(optional(seq(':', $.bounds, optional($.codec_via))), optional($.grant), optional($._type_body)),
-        // Former paths stand before `via` and `grant`. One alone may also stand last.
-        seq(optional($.grant), $.former_path, $._type_body),
-        seq(':', $.bounds, choice(seq($.codec_via, optional($.grant)), $.grant), $.former_path, $._type_body),
-        seq(':', $.bounds, repeat1($.former_path), optional($.codec_via), optional($.grant), $._type_body),
-      ),
+      // Former paths stand before `via` and `grant`. The compiler reads one after them only when none stands before.
+      optional(seq(':', $.bounds)), repeat($.former_path),
+      optional(seq(choice(seq($.codec_via, optional($.grant)), $.grant), optional($.former_path))),
+      optional($._type_body),
       optional($.drop_definition),
     )),
     _type_body: $ => choice($.fields, seq('=', choice($.variants, field('alias', $.type)))),
