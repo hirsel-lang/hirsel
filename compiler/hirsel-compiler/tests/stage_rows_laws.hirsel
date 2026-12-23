@@ -142,3 +142,133 @@ fn the_parts_of_a_run_add_up_when_its_tests_overlap() {
     }
     assert(summed == 1200 && within(rows, None) == 510)
 }
+
+// The one row of `name` within `parent` as the report gives it.
+fn row_json(rows: List[compile_stats.StageRow], name: String, parent: String) -> String {
+    let mut found: List[compile_stats.StageRow] = []
+    for r in rows {
+        if r.name == name && r.within == Some(clone(parent)) {
+            list.push(mut found, clone(r))
+        }
+    }
+    assert(list.len(found) == 1)
+    compile_stats.report_json(found, None)
+}
+
+// The bytes a stage moved to or from storage are in one of two members and the other is null.
+// What the proofs take is the size of what was made, which `save` stores and `check` does not.
+@test
+fn a_stage_reports_the_bytes_it_read_and_wrote_apart_and_null_for_what_it_did_not_count() {
+    let mut s = checked_laps(300)
+    list.push(mut s.laps, compile_stats.Lap(stage: compile_stats.PROOF_WRITE, from: 1650, to: 1700))
+    s.packed = Some(730)
+    for (name, from, to, size) in [
+        ("parse_write", 1041u64, 1049u64, 90u64),
+        ("object_write", 1751u64, 1760u64, 610u64),
+        ("history_encode", 1761u64, 1765u64, 610u64),
+    ] {
+        list.push(
+            mut s.sections.done,
+            compile_stats.Section(name: clone(name), from: from, to: to, byte_count: size, count: 1),
+        )
+    }
+    let phases: List[(String, u64)] = [("source_read_parse", 50), ("check", 700), ("save", 20)]
+    let rows = compile_stats.stage_rows(1000, phases, s, [])
+    for (name, parent, size, got, put) in [
+        ("history_read", "source_read_parse", "900", "900", "null"),
+        ("parse_write", "source_read_parse", "90", "null", "90"),
+        ("body_hash_read", "headers_bindings", "64", "64", "null"),
+        ("proof_write", "check", "730", "null", "null"),
+        ("ownership", "check", "null", "null", "null"),
+        ("object_write", "save", "610", "null", "610"),
+        ("history_encode", "save", "610", "null", "null"),
+    ] {
+        let row = row_json(rows, name, parent)
+        for member in [
+            "\"bytes\":\(size),",
+            "\"bytes_read\":\(got),",
+            "\"bytes_written\":\(put),",
+            // No clock and no trace was read.
+            "\"cpu_ns\":null,",
+            "\"instructions_u\":null,",
+            "\"heap_bytes\":null,",
+        ] {
+            if !string.contains(row, member) {
+                fail("\(member) is not in \(row)")
+            }
+        }
+    }
+}
+
+// A check of `files` from what `from` kept, with its account. One of `all` definitions leaves the
+// proofs that nothing asks for packed, and compares no names.
+fn accounted(
+    from: check.Checkpoint,
+    files: List[String],
+    all: bool,
+) -> (compile_stats.CheckStats, check.Checkpoint) {
+    let mut units: List[(u32, List[String], String)] = []
+    for text in files {
+        list.push(mut units, (2, ["app"], clone(text)))
+    }
+    let mut m = app_module(units)
+    let next = check.checkpoint_input(m, None)
+    let mut prior = clone(from)
+    let mut made = check.no_checkpoint()
+    let mut n = 0u64
+    let mut stats = compile_stats.check_stats(true)
+    let Ok(done) = check.check_checkpoint_observed(
+        mut prior,
+        mut made,
+        take next,
+        mut m,
+        None,
+        all,
+        mut n,
+        mut stats,
+    ) else {
+        fail("a sound program was refused")
+    }
+    (clone(done.stats), take made)
+}
+
+// `pair` names two functions, `main` one and the others none, however often they call them. So a
+// check that starts from their proofs looks up three names. Once a signature changed that none of
+// them names, it also compares the signatures of the three.
+@test
+fn an_account_counts_every_name_a_proof_is_compared_by_and_names_what_was_proved() {
+    let program = fn(two: String, spare: String) -> List[String] {
+        [
+            "fn one() -> u64 { 1 }\n",
+            "fn two() -> u64 { \(two) }\n",
+            "fn spare(\(spare)) -> u64 { 5 }\n",
+            "fn pair() -> u64 { one() + two() + one() }\n",
+            "fn main() -> i64 { if pair() == 4 { 0 } else { 1 } }\n",
+        ]
+    }
+    let files = program("2", "")
+    let (cold, saved) = accounted(check.no_checkpoint(), files, false)
+    let (warm, kept) = accounted(saved, files, false)
+    let (packed, _) = accounted(saved, files, true)
+    let visits = 3 * compile_stats.BODY_VISITS + 1
+    assert(compile_stats.rechecked_bodies(cold) == 5 && compile_stats.rechecked_bodies(warm) == 0)
+    assert(compile_stats.reused_bodies(cold, 5) == Some(0))
+    assert(compile_stats.reused_bodies(warm, 0) == Some(5))
+    assert(warm.words[visits] == 3 && packed.words[visits] == 0)
+    let (respelled, _) = accounted(kept, program("2", "_n: u64"), false)
+    assert(respelled.words[visits] == 3)
+
+    // What was proved has one name, whether this check or an earlier one proved it.
+    let name = option.unwrap(cold.proof_digest)
+    assert(warm.proof_digest == Some(name) && packed.proof_digest == Some(name))
+    let changed = program("1 + 1", "")
+    let (edited, _) = accounted(kept, changed, false)
+    let (fresh, _) = accounted(check.no_checkpoint(), changed, false)
+    assert(compile_stats.reused_bodies(edited, compile_stats.rechecked_bodies(edited)) == Some(4))
+    assert(edited.proof_digest == fresh.proof_digest && fresh.proof_digest != Some(name))
+    // A check packs only what it proves itself, and one that keeps no proofs has neither number.
+    assert(warm.packed == Some(0) && option.unwrap(cold.packed) > 0)
+    let none = compile_stats.no_check_stats()
+    assert(option.is_none(none.proof_digest) && option.is_none(none.packed))
+    assert(option.is_none(compile_stats.reused_bodies(none, 0)))
+}

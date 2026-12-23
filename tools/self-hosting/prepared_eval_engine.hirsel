@@ -202,6 +202,7 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         files: files,
         checked_definitions: 0,
         rechecked: 0,
+        bodies_reused: None,
         lowering_hits: 0,
         probes: (0, 0),
         compiled: 0,
@@ -225,6 +226,17 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         advice: [],
         notes: "",
     )
+}
+
+pub fn admit_instances(
+    m: source.syntax.Module,
+    checked: check.Checked,
+    limit: Option[u64],
+) -> Result[(), String] {
+    let Some(root) = checked.entry else {
+        return Ok(())
+    }
+    driver.admit_entry_instances(m, checked, root, limit)
 }
 
 fn begun(take outcome: PackageOutcome, started: u64) -> PackageOutcome {
@@ -327,6 +339,7 @@ fn join_check(
         },
     )
     counts.rechecked = compile_stats.rechecked_bodies(shared.stats)
+    counts.bodies_reused = compile_stats.reused_bodies(shared.stats, counts.rechecked)
 }
 
 // Adds a check that ended now, and accounts for them all.
@@ -338,8 +351,9 @@ fn finish_check(
     parsed_at: u64,
     take stats: compile_stats.CheckStats,
 ) {
+    let mut stats = take stats
     if started != 0 {
-        let now = native.boundary()
+        let now = compile_stats.instant(mut stats.sections)
         let mut from = started
         for (_, ns) in shared.phases {
             from += ns
@@ -358,9 +372,36 @@ fn finish_check(
     counts.invalidation = Some(compile_stats.invalidation_of(shared.stats))
 }
 
+// The account of a build that took its whole executable from the store.
+fn finish_restored(
+    mut counts: Counts,
+    take sections: compile_stats.Sections,
+    started: u64,
+    waited: Option[u64],
+) {
+    let mut sections = take sections
+    counts.phases = [("artifact_hit", compile_stats.instant(mut sections) - started)]
+    counts.started = started
+    let stats = compile_stats.begun(take sections, started)
+    finish_unchecked(mut counts, take stats, native.unmarked(), waited, 0)
+}
+
+/// Accounts for a build that checked nothing here, so it has no count of what it reused.
+pub fn finish_unchecked(
+    mut counts: Counts,
+    take stats: compile_stats.CheckStats,
+    marks: native.Marks,
+    waited: Option[u64],
+    image_len: u64,
+) {
+    finish_build_telemetry(mut counts, take stats, marks, None, waited, image_len)
+    counts.invalidation = None
+}
+
 fn finish_build_telemetry(
     mut counts: Counts,
     take stats: compile_stats.CheckStats,
+    marks: native.Marks,
     load_disk_ns: Option[u64],
     waited: Option[u64],
     image_len: u64,
@@ -368,6 +409,9 @@ fn finish_build_telemetry(
     if !stats.enabled {
         return
     }
+    let mut stats = take stats
+    compile_stats.clocked(mut stats.sections, marks.lowered, marks.lowered_cpu)
+    compile_stats.clocked(mut stats.sections, marks.encoded, marks.encoded_cpu)
     for i in 0u64 .. list.len(counts.cache) {
         if counts.cache[i].tier != "disk" || option.is_some(counts.cache[i].timings) {
             continue
@@ -424,28 +468,34 @@ fn write_trace_for(
             return Error("hirsel: cannot write --generate-trace \(path)")
         }
     }
+    for i in 0u64 .. list.len(counts.stages) {
+        let (instructions, heap) = build_trace.measure(log, counts.stages[i].laps)
+        counts.stages[i].instructions = instructions
+        counts.stages[i].heap = heap
+    }
     if want_profile {
-        for i in 0u64 .. list.len(counts.stages) {
-            let (instructions, heap) = build_trace.measure(log, counts.stages[i].laps)
-            counts.stages[i].instructions = instructions
-            counts.stages[i].heap = heap
-        }
         counts.profile = build_trace.by_name(phases)
     }
     Ok(())
 }
 
-// Writes and reports what the launcher recorded of the compile that made `outcome`.
+// Writes and reports what the launcher recorded of the compile that made `outcome`. The stages
+// do without a record that no launcher made.
 fn traced_report(
     cwd: Dir,
     report: compiler_flags_core.Report,
     trace: Option[String],
+    metrics: bool,
     take outcome: PackageOutcome,
 ) -> Result[PackageOutcome, String] waits {
-    if !report.profile && trace == None {
+    let needed = report.profile || trace != None
+    if !needed && !report.phases && !metrics {
         return Ok(take outcome)
     }
     let Some(log) = read_trace() else {
+        if !needed {
+            return Ok(take outcome)
+        }
         return Error("hirsel: the launcher's compile record is unreadable")
     }
     match take outcome {
@@ -492,7 +542,7 @@ pub fn reported(
     metrics: Option[String],
     take outcome: PackageOutcome,
 ) -> Result[PackageOutcome, String] waits {
-    let outcome = traced_report(cwd, report, trace, take outcome)?
+    let outcome = traced_report(cwd, report, trace, metrics != None, take outcome)?
     if let Some(path) = view metrics {
         write_metrics(cwd, report, path, outcome)?
     }
@@ -792,7 +842,11 @@ fn store_source(cache: WatchCheckCache, source: self_host.Content) -> Result[(),
 }
 
 // The reads of one request, with the parses its store kept.
-fn request_reads(cache: WatchCheckCache, build: Option[NativeBuild]) -> check.SourceReads waits {
+fn request_reads(
+    cache: WatchCheckCache,
+    build: Option[NativeBuild],
+    mut timed: compile_stats.Sections,
+) -> check.SourceReads waits {
     let code_store = match view build {
         Some(made) => clone(made.code_store),
         None => None,
@@ -802,7 +856,7 @@ fn request_reads(cache: WatchCheckCache, build: Option[NativeBuild]) -> check.So
             store,
         ) => check.source_reads_cached(
             false,
-            prepared_run.load_parse_cache(store, cache_pin(cache)),
+            prepared_run.load_parse_cache(store, cache_pin(cache), mut timed),
         ),
         None => check.source_reads(false),
     }
@@ -823,9 +877,7 @@ fn settle_reads(
     }
     let (take parses, dirty) = check.take_parse_cache(mut reads)
     if dirty {
-        compile_stats.enter(mut timed)
         prepared_run.save_parse_cache(store, pin, parses, mut timed)
-        compile_stats.leave(mut timed, "parse_write")
     }
     reads = if more {
         check.source_reads_cached(false, take parses)
@@ -852,10 +904,12 @@ type SharedProofs {
     next: Bytes,
     // The phases of the checks so far, each from where the last ended, and their account.
     phases: List[(String, u64)],
-    stats: compile_stats.CheckStats
+    stats: compile_stats.CheckStats,
+    // What the request did before its next check began.
+    sections: compile_stats.Sections
 }
 
-fn no_shared_proofs() -> SharedProofs {
+fn no_shared_proofs(observe: bool, started: u64) -> SharedProofs {
     SharedProofs(
         loaded: false,
         unsaved: false,
@@ -868,6 +922,7 @@ fn no_shared_proofs() -> SharedProofs {
         next: [],
         phases: [],
         stats: compile_stats.no_check_stats(),
+        sections: compile_stats.sections_from(observe, started),
     )
 }
 
@@ -1018,7 +1073,7 @@ fn keep_proofs(
 }
 
 // Adds saving what a check proved to the account of the checks, which ended before it.
-fn finish_save(take outcome: PackageOutcome, shared: SharedProofs) -> PackageOutcome {
+fn finish_save(take outcome: PackageOutcome, mut shared: SharedProofs) -> PackageOutcome {
     if !shared.stats.enabled {
         return take outcome
     }
@@ -1030,7 +1085,7 @@ fn finish_save(take outcome: PackageOutcome, shared: SharedProofs) -> PackageOut
     for (_, ns) in counts.phases {
         from += ns
     }
-    list.push(mut counts.phases, ("save", native.boundary() - from))
+    list.push(mut counts.phases, ("save", compile_stats.instant(mut shared.stats.sections) - from))
     let stages = compile_stats.stage_rows(
         counts.started,
         counts.phases,

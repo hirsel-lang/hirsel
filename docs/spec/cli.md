@@ -1017,6 +1017,7 @@ fields:
 | `files` | The number of source files the request read. |
 | `checked_definitions` | The number of definitions checked in the sources, including checks answered from cache. |
 | `rechecked` | The number of bodies recomputed by the run that made this report. A body counts once, even when the check without the tests and the one with them both recomputed it. |
+| `reused` | The number of bodies taken as an earlier check proved them. With `rechecked` it adds up to the bodies the check came to, each once. It is null when that is not known. |
 | `invocation` | What this request did itself: `reused` is true when it answered with the report of an earlier check of the same sources, and `rechecked` is the number of bodies this request recomputed, 0 when `reused` is true. The other fields are always those of the run that made the report, so a repeated request keeps the earlier check's `result.rechecked`. A request with `--metrics`, `--report-phases`, `--self-profile`, `--generate-trace` or `--entry` always checks, from the saved proofs, and its report answers no later request. |
 | `source_bytes` | The total size of the source files in bytes. |
 | `image` | The identity of the library image the request loaded with `--image`, or null. |
@@ -1461,8 +1462,11 @@ prints `count NAME N` lines: the `reachable` bodies linked, the `definitions` ou
 the function bodies `rechecked`, and the bodies `compiled` and `reused`. A build that restored its
 executable checked nothing, so it prints no `definitions` and its JSON value is null. JSON
 always carries these counts, as `result.reachable.bodies`, `result.checked_definitions`,
-`result.rechecked`, `result.native.compiled` and `result.native.reused`. With
-`--report-phases` one object, `result.counters`, has them all by their line's name:
+`result.rechecked`, `result.native.compiled` and `result.native.reused`. `result.reused` has the
+bodies the check took from an earlier one, as opposed to compiled code, and is null when the build
+checked nothing, as when it restored its executable. `compiled` and `reused` are 0 in such a
+build, because it took the whole executable and no function on its own; `result.native.artifact_hit`
+is true then. With `--report-phases` one object, `result.counters`, has them all by their line's name:
 
 | Counter | Meaning |
 | --- | --- |
@@ -1585,16 +1589,23 @@ number that was not measured is null in JSON and left out of a line. Zero is a m
 | `worker_work_ns` | Time summed over the threads that did the work. |
 | `queue_ns` | For work split over threads, the elapsed time beyond the busiest thread's. |
 | `cpu_ns` | CPU time that all threads of the process used while the stage ran. |
-| `instructions_u`, `heap_bytes` | As in `result.profile`, with `--self-profile` only. |
-| `bytes` | The size of what the stage read or wrote. |
+| `instructions_u`, `heap_bytes` | As in `result.profile`. They need no `--self-profile`, and are null where the launcher keeps no record, as on macOS, and when that record is incomplete. |
+| `bytes` | The size of what the stage handled. |
+| `bytes_read` | Of those, the bytes that it read from source files or a cache on this machine. |
+| `bytes_written` | Of those, the bytes that it wrote to a cache on this machine. |
 | `count` | How many items it handled. |
 
 `cpu_ns` is a measurement of its own and no part of `elapsed_ns`. It is more than `elapsed_ns` when
 several threads were busy, and less when the stage mostly waited. It leaves out processes that the
 command started, such as tests. It is null where the host's CPU clock is not read, as on ARM64
-Linux and macOS, and for the parts of work that threads share. `hirsel build` and `hirsel check`
-measure it only for the stages of a check and for reading and saving what a compile keeps.
+Linux and macOS, and for the parts of work that threads share.
 `worker_work_ns` is time by the clock, and includes the time a thread waited for a processor.
+
+A byte is in the `bytes_read` or `bytes_written` of one row, so either column adds up. Sizes are
+those before compression and encryption. A stage that neither reads nor writes has null in both, and
+so has one whose bytes another row counts: `proof_write` has the size of the proofs it packed in
+`bytes`, and `object_write` stores them. No row counts the files of the toolchain, what a remote
+cache or a `--store` transfers, or writing the executable where the command puts it.
 
 A stage with parts has a last part named `unaccounted`, which is what the others leave of it. So
 the parts of a stage add up to it, in each of `elapsed_ns`, `worker_work_ns` and `cpu_ns` that was
@@ -1628,9 +1639,9 @@ stages of a check are:
 | `release` | Collecting cleanup advice, and freeing the checked program before the next check. | 0 |
 
 A stage that did not run has no row. Within `bodies`, `body_keys`, `proof_decode`,
-`dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`.
-Their counts cover every round: `dependency_visits` counts the declarations the compared
-proofs name, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
+`dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`. Their counts cover every
+round: `dependency_visits` counts each time a declaration that a proof names was looked up to
+compare the two, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
 proof that asks for nothing replays without being unpacked.
 
 `one_thread_retry`, within `bodies` or `ownership`, appears only when a round split over threads
@@ -1652,6 +1663,9 @@ its kind there:
 | `history_read` | Reading and decoding the index of saved compiles. | Compiles in the index |
 | `body_hash_read` | Choosing the saved compile to start from, by the bodies it shares. | Compiles compared |
 | `checkpoint_read` | Reading and decoding that compile's proofs. | Saved objects |
+| `parse_read` | Reading the index of parsed files and the parses it needs. | Files read |
+| `code_read` | Reading and decoding the compiled functions of an earlier build. | Saved objects |
+| `image_read` | Reading a finished executable. | Executables |
 
 Saving for the next compile has rows too. `parse_write` is within `source_read_parse`, and the
 others are within `save`. A test run saves its proofs during the check, so it also has them within
@@ -1685,12 +1699,20 @@ check beside that of `hirsel check`, in place of the last one a test run saved. 
 after a check, or after another test run, checks only the bodies that changed or that no saved
 check had.
 
-`checks` has a row for each check of the command, in order, with a `name` and the same five
-counts for that check alone. A build has one, `program`. `hirsel check` has `program` and, for a
-package whose manifest has `tests`, `tests`. `hirsel test` calls a check of chosen tests
-`selected_tests`. A body in two rows counts once in the command's `reused` or `rechecked`, so
-only `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides the command's
-`rechecked` by the reason each body was first given:
+`checks` has a row for each check of the command, in order, with a `name`, the same five counts for
+that check alone, and its `proof_digest`. A build has one, `program`. `hirsel check` has `program`
+and, for a package whose manifest has `tests`, `tests`. `hirsel test` calls a check of chosen tests
+`selected_tests`. A body in two rows counts once in the command's `reused` or `rechecked`, so only
+`attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides the command's `rechecked`
+by the reason each body was first given.
+
+`proof_digest` is a SHA-256 of what the check proved: every body with its proof and what that proof
+rests on. Checks of the same sources by the same compiler have the same digest, whatever they took
+from an earlier check and however many workers they had. So a check after an edit can be compared
+with one that starts from nothing. It is null when the check kept no proofs. As text it is
+`proof_digest=HEX` on the `check` line.
+
+The reasons are:
 
 | Reason | The body was checked because |
 | --- | --- |
@@ -1743,6 +1765,11 @@ their directories. The processes overlap, so within `tests`, `test_startup` and 
 only a `worker_work_ns`, which sums the time they took to start and to run, with the number of
 tests as `count`. Counters cover the compiler and not those processes.
 
+`result.plan_digest` is a SHA-256 of what the command chose to test: its settings, and the member,
+fixtures, tests, cases and seeds of each program in order. It covers names and not what they hold,
+and leaves out verdicts, saved passes, the cache and the number of workers. Two runs with the same
+digest chose the same tests. As text it is `plan_digest=HEX`.
+
 `result.total` has the command's `elapsed_ns` and `cpu_ns`. The rows whose `within` is null add up
 to it, and the one named `unaccounted` is what no phase covers.
 
@@ -1775,9 +1802,9 @@ can add names, and a reader should keep a row whose name it does not know.
 `--metrics FILE` on `hirsel check`, `hirsel build` or `hirsel test` writes the same measurements
 to FILE as one JSON object, whose members are `phases`, `stages` and `invalidation`, and does
 not change what the command prints. The object of a build or test also has `cache`, that of a
-build also `passes` and `counters`, and that of a test `total` and `programs`. A build that
-restored its executable writes only `phases`, `cache` and `counters`. With `--self-profile` each object also has `profile` and the
-instructions and heap bytes of each stage. The object of a refused check or build has only an
+build also `passes` and `counters`, and that of a test `total`, `plan_digest` and `programs`. A
+build that restored its executable writes only `phases`, `stages`, `cache` and `counters`. With
+`--self-profile` each object also has `profile`. The object of a refused check or build has only an
 empty `phases`. A test run writes FILE when its tests have run, whether they passed or not. One
 that selects no test, or stops before running any, writes nothing. `hirsel test` refuses
 `--metrics` with `--workspace`, `--list`, `--explain`, `--link-only` or `--remote`.
@@ -2242,7 +2269,7 @@ compiler identity and normalized recipe closure to the trusted builder.
 Treat that closure as source code because it contains names and literals.
 
 With `--json`, a remote build has the result of a [local build](#building-packages) of the same sources,
-with the same values, without the fields that count work on this machine: `rechecked`, and
+with the same values, without the fields that count work on this machine: `rechecked`, `reused`, and
 `compiled`, `reused`, `lowering_hits`, `probe_hits` and `probe_misses` in `native`. When the
 executable comes whole from the cache or the builder, `checked_definitions`, `reachable` and
 `native.runtime_sha256` are null, because this machine did not work them out.
