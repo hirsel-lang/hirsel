@@ -132,6 +132,13 @@ pub type Inputs {
     proofs: Map[LoweringKey, SavedDiscovery],
     // What each static record was and where it was placed, for a session that shares members.
     literals: List[(Digest, u32)],
+    // The base this image was lowered under, and what tells apart the programs that share one.
+    base: Option[Digest],
+    guard: Digest,
+    // What images under other bases left, and the number of this save.
+    bases: List[SavedBase],
+    coder: Option[(LoweringEncoder, LoweringDecoder)],
+    save: u64,
     // Whether the next save keeps what earlier selections of a member's tests compiled.
     carry: bool,
     // The saved bodies of theirs that this image does not hold.
@@ -334,6 +341,11 @@ fn inputs(object: bool) -> Inputs {
         slots: map.new(),
         proofs: map.new(),
         literals: ir.empty_list(),
+        base: None,
+        guard: [0; 8],
+        bases: ir.empty_list(),
+        coder: None,
+        save: 0,
         carry: false,
         carried: None,
         served: ir.empty_list(),
@@ -382,6 +394,10 @@ pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
 pub type BodyEncoder = StaticFn[fn(ir.Body, u8) -> Option[Bytes]]
 
 pub type BodyDecoder = StaticFn[fn(Bytes) -> Option[ir.Body]]
+
+pub type LoweringEncoder = StaticFn[fn(Lowering) -> Option[Bytes]]
+
+pub type LoweringDecoder = StaticFn[fn(Bytes) -> Option[Lowering]]
 
 type MemberKey = ByDigest(Fingerprint) | ByEncoding(BodyEncoder, BodyDecoder)
 
@@ -687,6 +703,7 @@ pub fn release_program(mut s: Session) {
     s.link = None
     s.inputs.slots = map.new()
     s.inputs.proofs = map.new()
+    s.inputs.bases = ir.empty_list()
     s.inputs.carried = None
 }
 
@@ -796,6 +813,14 @@ fn emit_member(
         ir.push(mut batch.next.rows, take kept)
     }
     Ok(take built)
+}
+
+fn digest_at(raw: Bytes, at: u64) -> Digest {
+    let mut digest: Digest = [0u32; 8]
+    for k in 0u64 .. 8 {
+        digest[k] = ir.word_le(raw, at + 4 * k)
+    }
+    digest
 }
 
 fn append_digest(mut buf: Bytes, d: Digest) {
@@ -1195,7 +1220,10 @@ fn publish(
     ready.reused += list.len(shared)
     let prior = replace(mut ready.prior, None)
     if let Some((_, take members)) = take prior && s.inputs.carry {
-        carry_code(mut ready, replace(mut s.inputs.proofs, map.new()), take members)
+        ready.guard = s.inputs.guard
+        ready.coder = s.inputs.coder
+        ready.save = s.inputs.save
+        carry_code(mut ready, mut s.inputs, take members)
     }
     s.inputs = take ready
     s.work = work
@@ -1205,16 +1233,46 @@ fn publish(
 }
 
 // One saved row serves every selection of a member's tests, so the code this one had no use for
-// stays in it, unless passing the limit drops it all. The next build takes a proof on trust when
-// its function has not changed since this one, so `outdated_proofs` have to be gone.
-fn carry_code(mut ready: Inputs, old: Map[LoweringKey, SavedDiscovery], take members: Members) {
+// stays in it: first what images under other bases left, the longest unused before the rest,
+// each base only as a whole and only within the limit. Then this base's own, all or none. The
+// next build takes a proof on trust when its function has not changed since this one, so
+// `outdated_proofs` have to be gone.
+fn carry_code(mut ready: Inputs, mut last: Inputs, take members: Members) {
     let mut held: Map[Digest, bool] = map.new()
     for (_, (digest, _)) in ready.slots {
         ir.map_insert(mut held, digest, true)
     }
     let mut size = 0u64
-    let mut keys: List[LoweringKey] = []
     let mut digests: List[Digest] = []
+    for take saved in replace(mut last.bases, ir.empty_list()) {
+        if !keeps_base(list.len(ready.bases), ready.save - saved.save) {
+            continue
+        }
+        let mut more = size
+        let mut fresh: List[Digest] = []
+        for k in 0u64 .. list.len(saved.codes) / 32 {
+            let digest = digest_at(saved.codes, 32 * k)
+            if map.contains(held, digest) {
+                continue
+            }
+            if let Some(row) = member_row(members, digest) {
+                more += list.len(row)
+                ir.push(mut fresh, digest)
+            }
+        }
+        if more > CARRIED_BYTES {
+            continue
+        }
+        size = more
+        for digest in fresh {
+            ir.map_insert(mut held, digest, true)
+            ir.push(mut digests, digest)
+        }
+        ir.push(mut ready.bases, take saved)
+    }
+    let old = replace(mut last.proofs, map.new())
+    let mut keys: List[LoweringKey] = []
+    let mut fresh: List[Digest] = []
     for (key, saved) in old {
         if map.contains(ready.proofs, key) {
             continue
@@ -1224,20 +1282,28 @@ fn carry_code(mut ready: Inputs, old: Map[LoweringKey, SavedDiscovery], take mem
                 continue
             }
             size += list.len(row)
-            if size > CARRIED_BYTES {
-                return
-            }
             ir.map_insert(mut held, saved.fingerprint, true)
-            ir.push(mut digests, saved.fingerprint)
+            ir.push(mut fresh, saved.fingerprint)
         }
         ir.push(mut keys, key)
     }
-    for key in keys {
-        if let Some(saved) = map.get(old, key) {
-            ir.map_insert(mut ready.proofs, key, ir.dup(saved))
+    if size <= CARRIED_BYTES {
+        for key in keys {
+            if let Some(saved) = map.get(old, key) {
+                ir.map_insert(mut ready.proofs, key, ir.dup(saved))
+            }
         }
+        ir.extend(mut digests, fresh)
     }
     ready.carried = Some((take digests, take members))
+}
+
+/// Whether a base that went `unused` saves long stays in the row, after `held` that went longer.
+/// Once the row is full the one used last makes room: images that take turns then keep most of
+/// their bases, where dropping the longest unused would drop each just before its turn. A base
+/// its program has left goes with age.
+pkg fn keeps_base(held: u64, unused: u64) -> bool {
+    held + 1 < SAVED_BASES && unused <= UNUSED_SAVES
 }
 
 // Distinct symbols keep their own checked members and replay keys. Only direct
@@ -1615,15 +1681,116 @@ pub opaque type Lowering: codec {
     proofs: Map[LoweringKey, SavedDiscovery],
 }
 
+/// What the last image under one base left. The bodies in `lowering` say which of its proofs
+/// still hold, so a base is read, replaced and dropped as one value.
+pub opaque type SavedBase: codec {
+    base: Digest,
+    guard: Digest,
+    // The save that wrote it, counted within its row.
+    save: u64,
+    // The digests of the code its proofs name, for a build that does not read them.
+    codes: Bytes,
+    // An encoded `Lowering`.
+    lowering: Bytes,
+}
+
+pkg const SAVED_BASES: u64 = 32
+
+pkg const UNUSED_SAVES: u64 = 128
+
 pub fn no_lowering() -> Lowering {
     Lowering(names: [], placement: None, probes: lower.probes(), proofs: map.new())
 }
 
-pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {
-    if s.retain_ir || option.is_none(view s.inputs.prior) || check.configured_launch(c) {
+fn resumes(s: Session, c: check.Checked) -> bool {
+    !s.retain_ir
+        && option.is_some(view s.inputs.prior)
+        && !check.configured_launch(c)
+        && check.lowering_eligible(c)
+}
+
+/// Start a test image from what images of the same member left. `guard` is that of its check.
+pub fn resume_bases(
+    mut s: Session,
+    c: check.Checked,
+    guard: Digest,
+    coder: (LoweringEncoder, LoweringDecoder),
+    take saved: List[SavedBase],
+) {
+    if s.retain_ir || option.is_none(view s.inputs.prior) {
         return
     }
-    if !check.lowering_eligible(c) {
+    // An image that cannot start from proofs still passes on what the others left.
+    if resumes(s, c) {
+        s.names = ir.dup(c.names)
+        s.inputs.release_replay = true
+    }
+    s.inputs.carry = c.test_entry
+    s.inputs.guard = guard
+    s.inputs.coder = Some(coder)
+    // They are in the order of their saves.
+    for row in saved {
+        s.inputs.save = row.save
+    }
+    s.inputs.save += 1
+    s.inputs.bases = take saved
+}
+
+// Take up what the last image under `base` left, now that the plan has settled it.
+fn resume_base(mut s: Session, base: Option[Digest]) {
+    let (Some(wanted), Some((_, decode))) = (base, s.inputs.coder) else {
+        return
+    }
+    let mut others: List[SavedBase] = ir.empty_list()
+    for take saved in replace(mut s.inputs.bases, ir.empty_list()) {
+        if saved.base != wanted || saved.guard != s.inputs.guard {
+            ir.push(mut others, take saved)
+            continue
+        }
+        if let Some(take last) = (code.callable(decode))(saved.lowering) {
+            let Lowering(probes: take probes, proofs: take proofs, ..) = take last
+            s.inputs.probes = take probes
+            s.inputs.proofs = take proofs
+        }
+    }
+    s.inputs.bases = take others
+}
+
+/// What the next image of the member starts from.
+pub fn take_bases(mut s: Session) -> List[SavedBase] {
+    let mut out = replace(mut s.inputs.bases, ir.empty_list())
+    let (Some(base), Some((encode, _))) = (s.inputs.base, s.inputs.coder) else {
+        return take out
+    }
+    let mut codes: Bytes = []
+    let mut held: Map[Digest, bool] = map.new()
+    for (_, saved) in s.inputs.proofs {
+        if !map.contains(held, saved.fingerprint) {
+            ir.map_insert(mut held, saved.fingerprint, true)
+            append_digest(mut codes, saved.fingerprint)
+        }
+    }
+    let kept = Lowering(
+        names: [],
+        placement: None,
+        probes: replace(mut s.inputs.probes, lower.probes()),
+        proofs: replace(mut s.inputs.proofs, map.new()),
+    )
+    if let Some(take lowering) = (code.callable(encode))(kept) {
+        let own = SavedBase(
+            base: base,
+            guard: s.inputs.guard,
+            save: s.inputs.save,
+            codes: take codes,
+            lowering: take lowering,
+        )
+        ir.push(mut out, take own)
+    }
+    take out
+}
+
+pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {
+    if !resumes(s, c) {
         return
     }
     // Which tests an image holds decides its layout, and the names don't tell.

@@ -1,9 +1,28 @@
 // A test image built from the code an earlier selection saved is the image a build from nothing
 // gives, whichever of two selections ran first.
 
+fn encode_lowering(lowering: native.Lowering) -> Option[Bytes] {
+    let codec: std.codec.Codec[native.Lowering] = std.codec.of()
+    let mut data: Bytes = []
+    if let Error(_) = std.codec.encode(codec, mut data, lowering) {
+        return None
+    }
+    Some(take data)
+}
+
+fn decode_lowering(data: Bytes) -> Option[native.Lowering] {
+    let codec: std.codec.Codec[native.Lowering] = std.codec.of()
+    match std.codec.decode(codec, data) {
+        Ok(take lowering) => Some(take lowering),
+        Error(_) => None,
+    }
+}
+
 type SelectionRun {
     saved: Bytes,
-    reused: u64
+    reused: u64,
+    // The functions this run had to lower.
+    lowered: u64
 }
 
 const EXEC_POLICY: String =
@@ -111,18 +130,20 @@ fn narrowed_run(
     if let Error(why) = native.standalone_link(mut clean, m, c, grants) {
         fail(why)
     }
-    let codec: std.codec.Codec[(native.Members, native.Lowering)] = std.codec.of()
-    let (take members, take facts) = if list.is_empty(previous) {
-        (native.empty_members(), native.no_lowering())
+    let codec: std.codec.Codec[(native.Members, List[native.SavedBase])] = std.codec.of()
+    let none: List[native.SavedBase] = []
+    let (take members, take bases) = if list.is_empty(previous) {
+        (native.empty_members(), take none)
     } else {
         result.unwrap(std.codec.decode(codec, previous))
     }
+    let coder = (code.describe(encode_lowering), code.describe(decode_lowering))
     let mut code = native.encoded_incremental(
         code.describe(encode_body_key),
         code.describe(decode_body_key),
         take members,
     )
-    native.resume_lowering(mut code, c, take facts)
+    native.resume_bases(mut code, c, keys.guard, coder, take bases)
     if let Error(why) = native.standalone_link(mut code, m, c, grants) {
         fail(why)
     }
@@ -133,15 +154,10 @@ fn narrowed_run(
     let reused = code.inputs.replayed
     let kept = native.checkpoint(code)
     let mut data: Bytes = []
-    if result
-        .is_err(std.codec.encode(
-        codec,
-        mut data,
-        (take kept, native.take_lowering(mut code, false)),
-    )) {
+    if result.is_err(std.codec.encode(codec, mut data, (take kept, native.take_bases(mut code)))) {
         fail("encode")
     }
-    SelectionRun(saved: take data, reused: reused)
+    SelectionRun(saved: take data, reused: reused, lowered: list.len(code.inputs.rows) - reused)
 }
 
 // Runs two selections of `laws`, each from the other's code. A repeat must reuse code, or the
@@ -743,4 +759,100 @@ fn a_check_saves_every_column_that_a_build_saves() {
             fail("a check saves something else of \(built[i].name)")
         }
     }
+}
+
+// A plain image and one that starts host programs are lowered under different bases. Each keeps
+// its own proofs, and `shared` changes while only the other one is built.
+@test
+fn images_that_take_turns_lower_only_what_changed_since_their_own_last_turn() {
+    let head = "fn shared(n: u64) -> (u64, u64, u64, u64) {\n    let mut t = n"
+    let tail = "\n    for i in 0u64 .. 9 { t = t * 3 % 1009 + i }\n    (t, 7, t + n, t * 2)\n}\n"
+    let test = wide_test("one", false, ["shared", "a", "b", "c"])
+    let rest = "\(tail)\(wide_functions(["a", "b", "c"]))\(test)"
+    let before = selection_input("local/selections", "", "\(head)\(rest)")
+    let after = selection_input("local/selections", "", "\(head) + 1\(rest)")
+    let plain = selection_run(before, [ONE], false, [])
+    let host = selection_run(before, [ONE], true, plain.saved)
+    let idle = selection_run(before, [ONE], false, host.saved)
+    assert(idle.reused > 4)
+    let host_after = selection_run(after, [ONE], true, idle.saved)
+    assert(host_after.lowered == idle.lowered + 1)
+    let plain_after = selection_run(after, [ONE], false, host_after.saved)
+    assert(plain_after.lowered == idle.lowered + 1)
+}
+
+// What one image left could not be read, so the row comes without it. That image starts over and
+// the other one's proofs stay.
+@test
+fn losing_what_one_image_left_costs_only_that_image() {
+    let calls: List[String] = ["shared", "a", "b", "c"]
+    let laws = "\(wide_functions(calls))\(wide_test("one", false, calls))"
+    let input = selection_input("local/selections", "", laws)
+    let plain = selection_run(input, [ONE], false, [])
+    let host = selection_run(input, [ONE], true, plain.saved)
+    let codec: std.codec.Codec[(native.Members, List[native.SavedBase])] = std.codec.of()
+    let (take members, take bases) = result.unwrap(std.codec.decode(codec, host.saved))
+    assert(list.len(bases) == 2)
+    // The plain image was saved first.
+    let mut left: List[native.SavedBase] = []
+    let mut lost = true
+    for take base in bases {
+        if !lost {
+            list.push(mut left, take base)
+        }
+        lost = false
+    }
+    let mut saved: Bytes = []
+    assert(result.is_ok(std.codec.encode(codec, mut saved, (take members, take left))))
+    let host_again = selection_run(input, [ONE], true, saved)
+    let plain_again = selection_run(input, [ONE], false, host_again.saved)
+    let whole = selection_run(input, [ONE], false, plain_again.saved)
+    assert(host_again.lowered < plain_again.lowered)
+    assert(plain_again.reused == 0)
+    assert(whole.reused > 4 && whole.lowered == host_again.lowered)
+}
+
+// How many of `turns` find what the same image last saved, when each saves after it.
+fn turns_served(turns: List[u64], mut row: List[(u64, u64)], mut save: u64) -> u64 {
+    let mut served = 0u64
+    for image in turns {
+        save += 1
+        let mut kept: List[(u64, u64)] = []
+        for (id, at) in row {
+            if id == image {
+                served += 1
+            } else if native.keeps_base(list.len(kept), save - at) {
+                list.push(mut kept, (id, at))
+            }
+        }
+        row = take kept
+        list.push(mut row, (image, save))
+        assert(list.len(row) <= native.SAVED_BASES)
+    }
+    served
+}
+
+// Images that take turns in a fixed order are the case where a row that drops its longest unused
+// base serves none of them.
+@test
+fn a_row_with_too_few_places_still_serves_most_images_that_take_turns() {
+    let images = native.SAVED_BASES + 3
+    let mut row: List[(u64, u64)] = []
+    let mut save = 0u64
+    let mut round: List[u64] = []
+    for i in 0u64 .. images {
+        list.push(mut round, i)
+    }
+    let _ = turns_served(round, mut row, mut save)
+    for _ in 0u64 .. 12 {
+        assert(turns_served(round, mut row, mut save) >= native.SAVED_BASES - 2)
+    }
+    // Two images of a program that left all of those behind.
+    let mut pair: List[u64] = []
+    for i in 0u64 .. native.UNUSED_SAVES + 2 {
+        list.push(mut pair, 100 + i % 2)
+    }
+    let _ = turns_served(pair, mut row, mut save)
+    assert(turns_served([100, 101, 100, 101], mut row, mut save) == 4)
+    assert(list.len(row) == 2)
 }
