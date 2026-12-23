@@ -1,0 +1,175 @@
+// A link joins two tracked places that may hold the same value or a part
+// of it. Its key is the two places, 14 bits each. For each place it also
+// says which values of the place's drop flags the link may hold with:
+// two bits a flag, true then false, for the first flags the place has.
+// A link that holds however a flag is set, or whatever the flags it has
+// no room for are, has both bits. Links with one key join by union.
+const LINK_FLAGS: u64 = 9
+const ANY_VALUE: u64 = 0x3ffff
+const LOW_BITS: u64 = 0x15555
+
+fn link_key(link: u64) -> u64 { link >> 36 }
+
+fn link_ends(link: u64) -> (u64, u64) { (link >> 50, (link >> 36) & 0x3fff) }
+
+fn link_when(link: u64) -> (u64, u64) { ((link >> 18) & ANY_VALUE, link & ANY_VALUE) }
+
+// Some flag has no value left to hold with.
+fn never_holds(when: u64) -> bool { ((when | (when >> 1)) & LOW_BITS) != LOW_BITS }
+
+fn link_flags(dg: DropGuards, q: u64) -> u64 {
+    let have = list.len(dg.pairs[q])-1
+    if have < LINK_FLAGS { have } else { LINK_FLAGS }
+}
+
+// The values a place's flags may have now.
+fn flags_now(dg: DropGuards, now: Flow, q: u64) -> u64 {
+    let mut out = ANY_VALUE
+    for i in 0u64 .. link_flags(dg, q) {
+        let g = now.guards[dg.pairs[q][i+1]]
+        let v: u64 = int.widen((g | (g >> 2)) & 3)
+        if v != 0 { out = out ^ ((v ^ 3) << (2*i)) }
+    }
+    out
+}
+
+// What `when` says about the flags of `from`, said about those of `to`.
+// Nothing is known of a flag that only `to` has.
+fn same_flags(dg: DropGuards, to: u64, from: u64, when: u64) -> u64 {
+    let mut out = ANY_VALUE
+    if when == ANY_VALUE { return out }
+    for i in 0u64 .. link_flags(dg, to) {
+        let flag = dg.flags[dg.pairs[to][i+1]]
+        for j in 0u64 .. link_flags(dg, from) {
+            if dg.flags[dg.pairs[from][j+1]] != flag { continue }
+            out = out & (ANY_VALUE ^ ((((when >> (2*j)) & 3) ^ 3) << (2*i)))
+        }
+    }
+    out
+}
+
+fn push_link(dg: DropGuards, mut more: List[u64], a: u64, b: u64, when_a: u64, when_b: u64) -> Result[(), AdmissionError] {
+    let n = view dg.names
+    if a == b || never_holds(when_a) || never_holds(when_b) || overlaps(n.words, n.tracked[a], n.tracked[b]) { return Ok(()) }
+    if list.len(more) >= 16*MAX_LINKS { return Error(too_shared()) }
+    list.push(mut more, if a < b { (a << 50) | (b << 36) | (when_a << 18) | when_b } else { (b << 50) | (a << 36) | (when_b << 18) | when_a })
+    Ok(())
+}
+
+// `t` got what `q` holds, and `q` was joined to `far` by this link.
+fn chain_link(dg: DropGuards, now: Flow, mut more: List[u64], t: u64, q: u64, far: u64, when_q: u64, when_far: u64) -> Result[(), AdmissionError] {
+    let when_t = flags_now(dg, now, t) & same_flags(dg, t, q, when_q) & same_flags(dg, t, far, when_far)
+    push_link(dg, mut more, t, far, when_t, when_far)
+}
+
+fn sort_links(mut links: List[u64]) {
+    list.sort_ordered(mut links)
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(links) {
+        if kept > 0 && link_key(links[i]) == link_key(links[kept-1]) {
+            links[kept-1] = links[kept-1] | links[i]
+            continue
+        }
+        links[kept] = links[i]
+        kept += 1
+    }
+    list.truncate(mut links, kept)
+}
+
+// Merge sorted links into sorted links.
+fn union_links(mut into: List[u64], more: List[u64]) -> bool {
+    if list.is_empty(more) { return false }
+    let mut out: List[u64] = list.with_capacity(list.len(into)+list.len(more))
+    let mut i = 0u64
+    let mut j = 0u64
+    let mut changed = false
+    while i < list.len(into) || j < list.len(more) {
+        if j == list.len(more) || (i < list.len(into) && link_key(into[i]) <= link_key(more[j])) {
+            let mut link = into[i]
+            if j < list.len(more) && link_key(link) == link_key(more[j]) {
+                link = link | more[j]
+                j += 1
+            }
+            if link != into[i] { changed = true }
+            list.push(mut out, link)
+            i += 1
+        } else {
+            list.push(mut out, more[j])
+            changed = true
+            j += 1
+        }
+    }
+    if changed { into = take out }
+    changed
+}
+
+fn add_links(mut now: Flow, mut more: List[u64]) -> Result[(), AdmissionError] {
+    sort_links(mut more)
+    let _ = union_links(mut now.links, more)
+    if list.len(now.links) > MAX_LINKS { return Error(too_shared()) }
+    Ok(())
+}
+
+fn too_shared() -> AdmissionError {
+    InvalidCoreIr("a body shares more than \(MAX_LINKS) values at once")
+}
+
+fn end_links(dg: DropGuards, mut now: Flow, places: List[u64]) {
+    if list.is_empty(now.links) || list.is_empty(places) { return }
+    let ended = place_mask(dg, places)
+    let links = replace(mut now.links, list.new())
+    for link in links {
+        let (a, b) = link_ends(link)
+        if ended[a] == 0 && ended[b] == 0 { list.push(mut now.links, link) }
+    }
+}
+
+fn with_flag(dg: DropGuards, q: u64, f: u64, when: u64, value: u64, written: bool) -> u64 {
+    let mut out = when
+    for i in 0u64 .. link_flags(dg, q) {
+        if dg.flags[dg.pairs[q][i+1]] != f { continue }
+        let old = (out >> (2*i)) & 3
+        out = out ^ ((old ^ (if written { value } else { old & value })) << (2*i))
+    }
+    out
+}
+
+// A flag was written, or a branch found its value: bit 0 for true, bit 1
+// for false. A link that held before a write holds with the new value.
+// One that cannot hold with a value found ends.
+fn links_with_flag(dg: DropGuards, mut now: Flow, f: u64, value: u64, written: bool) {
+    if list.is_empty(now.links) { return }
+    let links = replace(mut now.links, list.new())
+    for link in links {
+        let (a, b) = link_ends(link)
+        let (old_a, old_b) = link_when(link)
+        let when_a = with_flag(dg, a, f, old_a, value, written)
+        let when_b = with_flag(dg, b, f, old_b, value, written)
+        if never_holds(when_a) || never_holds(when_b) { continue }
+        list.push(mut now.links, (link_key(link) << 36) | (when_a << 18) | when_b)
+    }
+}
+
+// A value this place may share is gone, with the flag values given.
+fn drop_linked(dg: DropGuards, mut now: Flow, q: u64, when: u64) {
+    if when == ANY_VALUE {
+        drop_under(dg, mut now, q, None, false)
+        return
+    }
+    drop_when(dg, mut now, q, when)
+    invalidate_borrows(dg, mut now, Some(dg.names.tracked[q]), None)
+    let root = view dg.names.words.paths[dg.names.tracked[q]]
+    if root.tag == 255 && root.x == 0 { invalidate_anchors(mut now, root.parent) }
+    for t in dg.names.shadow[q] {
+        if !shadow_target(dg, now, q, t, None, false) || finer_shadow(dg, now, q, t, None, false) { continue }
+        drop_when(dg, mut now, t, same_flags(dg, t, q, when))
+    }
+}
+
+fn drop_when(dg: DropGuards, mut now: Flow, q: u64, when: u64) {
+    let pairs = view dg.pairs[q]
+    for i in 0u64 .. list.len(pairs) {
+        let bits: u8 = if i == 0 || i > LINK_FLAGS { 12u8 } else { int.truncate(((when >> (2*(i-1))) & 3) << 2) }
+        now.guards[pairs[i]] = now.guards[pairs[i]] | (guard_dropped(now.guards[pairs[i]], true) & bits)
+    }
+}

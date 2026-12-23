@@ -1,0 +1,443 @@
+// A whole copy leaves one owned value in two places. A link joins them,
+// so a release through one name counts at the other. Links are closed
+// when they are made: a copy of a copy joins all three places, and stays
+// joined when the middle one is rewritten.
+const MAX_LINKS: u64 = 4096
+// Links and places looked at over a whole body.
+const MAX_LINK_WORK: u64 = 16777216
+
+fn spend(mut spent: u64, n: u64) -> Result[(), AdmissionError] {
+    spent = int.saturating_add(spent, n)
+    if spent > MAX_LINK_WORK { return Error(InvalidCoreIr("a body shares its values too many times over")) }
+    Ok(())
+}
+
+// Pairs hold the source's place in the high half and the destination's
+// in the low one.
+type OwnerPlan {
+    act: OwnerAct,
+    pairs: List[u64],
+    // The destination has an exact name to join the source to.
+    named: bool,
+}
+
+type SharedValues {
+    plans: List[OwnerPlan],
+    of_inst: List[u32],
+}
+
+fn pair_ends(pair: u64) -> (u64, u64) { (pair >> 32, pair & 0xffffffff) }
+
+fn plan_nodes(n: DropNames, id: u64, held: bool) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for offset in [0u64, n.bank] {
+        for x in n.words.names[offset+id] {
+            let mut node = x
+            if held {
+                let Some(k) = map.get(n.words.ids, Projection(parent: x, tag: 0, x: 0, y: 0)) else { continue }
+                node = k
+            }
+            if exact_name(n.words, node) { list.push(mut out, node) }
+        }
+    }
+    take out
+}
+
+// Pair every tracked place inside `s` with the closest one on the same
+// way from `e`.
+fn join_inside(n: DropNames, s: u64, e: u64, swap: bool, mut pairs: List[u64], mut d: Debit) -> Result[(), AdmissionError] {
+    let w = view n.words
+    for q in n.below[s] {
+        let mut path: Inline[u64, 17] = [0; 17]
+        let mut size = 0u64
+        let mut at = uncut(w, n.tracked[q])
+        while at != s {
+            path[size] = at
+            size += 1
+            at = w.paths[at].parent
+        }
+        let mut here = e
+        let mut best = map.get(n.index, e)
+        while size > 0 {
+            size -= 1
+            let step = view w.paths[path[size]]
+            let Some(k) = map.get(w.ids, Projection(parent: here, tag: step.tag, x: step.x, y: step.y)) else { break }
+            here = k
+            if let Some(t) = map.get(n.index, here) { best = Some(t) }
+        }
+        let Some(t) = best else { continue }
+        if t == q || overlaps(w, n.tracked[q], n.tracked[t]) { continue }
+        row(mut d, list.len(pairs), 8)?
+        list.push(mut pairs, if swap { (t << 32) | q } else { (q << 32) | t })
+    }
+    Ok(())
+}
+
+fn owner_plan(b: LocalBody, n: DropNames, act: OwnerAct, mut spent: u64, mut d: Debit) -> Result[OwnerPlan, AdmissionError] {
+    let mut plan = OwnerPlan(act: act, pairs: list.new(), named: true)
+    let Some((from, to, held)) = copy_nodes(b, act) else { return Ok(take plan) }
+    if list.is_empty(n.words.names[to]) { plan.named = false }
+    for e in n.words.names[to] { if !exact_name(n.words, e) { plan.named = false } }
+    for s in plan_nodes(n, from, held == 1) {
+        for e in plan_nodes(n, to, held == 2) {
+            spend(mut spent, 1+list.len(n.below[s])+list.len(n.below[e]))?
+            join_inside(n, s, e, false, mut plan.pairs, mut d)?
+            join_inside(n, e, s, true, mut plan.pairs, mut d)?
+        }
+    }
+    sort_pairs(mut plan.pairs)
+    Ok(take plan)
+}
+
+fn sort_pairs(mut pairs: List[u64]) {
+    list.sort_ordered(mut pairs)
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(pairs) {
+        if i > 0 && pairs[i] == pairs[kept-1] { continue }
+        pairs[kept] = pairs[i]
+        kept += 1
+    }
+    list.truncate(mut pairs, kept)
+}
+
+fn shared_values(raw: Bytes, b: LocalBody, p: Places, modes: List[PointerMode], n: DropNames, mut d: Debit) -> Result[SharedValues, AdmissionError] {
+    charge(mut d, list.len(b.instructions)*4)?
+    let mut spent = 0u64
+    let mut out = SharedValues(plans: list.new(), of_inst: list.with_capacity(list.len(b.instructions)))
+    for inst in b.instructions {
+        let act = owner_act(raw, b, p, n.cleans, modes, inst)?
+        if let Keeps = act {
+            list.push(mut out.of_inst, 0u32)
+            continue
+        }
+        row(mut d, list.len(out.plans), 64)?
+        list.push(mut out.plans, owner_plan(b, n, act, mut spent, mut d)?)
+        list.push(mut out.of_inst, int.truncate(list.len(out.plans)))
+    }
+    Ok(take out)
+}
+
+fn place_mask(dg: DropGuards, places: List[u64]) -> Bytes {
+    let mut out = filled(list.len(dg.names.tracked), 0)
+    for q in places { out[q] = 1 }
+    take out
+}
+
+fn joined_name(n: DropNames, q: u64) -> bool { drop_root(n.words, n.tracked[q]).x == 3 }
+
+// Whether an operand can still mean this place. A pointer that joins
+// several keeps which ones it may be.
+fn denotes(dg: DropGuards, now: Flow, id: u64, q: u64) -> bool {
+    let n = view dg.names
+    if list.is_empty(n.words.names[n.bank+id]) || joined_name(n, q) { return true }
+    let mut known = false
+    for t in n.shadow[q] {
+        if !has_node(n.hits[id], t) { continue }
+        if may_bind(dg, now, q, t) { return true }
+        known = true
+    }
+    !known
+}
+
+// The tracked places inside what an operand names.
+fn parts_of(dg: DropGuards, now: Flow, id: u64) -> List[u64] {
+    let n = view dg.names
+    let mut out: List[u64] = list.new()
+    for offset in [n.bank, 0u64] {
+        for x in n.words.names[offset+id] {
+            if !exact_name(n.words, x) { continue }
+            for q in n.below[x] { if denotes(dg, now, id, q) { list.push(mut out, q) } }
+        }
+    }
+    take out
+}
+
+// The parts whose links end when the operand's value leaves it. One of
+// several places a pointer may mean keeps its links.
+fn left_parts(dg: DropGuards, id: u64, parts: List[u64]) -> List[u64] {
+    let n = view dg.names
+    let routed = !list.is_empty(n.words.names[n.bank+id])
+    let mut out: List[u64] = list.new()
+    if !routed && list.len(n.words.names[id]) != 1 { return take out }
+    for q in parts { if !routed || joined_name(n, q) { list.push(mut out, q) } }
+    take out
+}
+
+fn share_copy(dg: DropGuards, plan: OwnerPlan, from: u64, to: u64, mut now: Flow, mut spent: u64) -> Result[(), AdmissionError] {
+    spend(mut spent, list.len(plan.pairs)+list.len(now.links))?
+    let mut pairs: List[u64] = list.new()
+    let mut more: List[u64] = list.new()
+    for pair in plan.pairs {
+        let (q, t) = pair_ends(pair)
+        if !denotes(dg, now, from, q) || !denotes(dg, now, to, t) { continue }
+        // A part the source has lost is lost in the copy too.
+        if may_drop(dg, now, q) { drop_under(dg, mut now, t, None, false) }
+        list.push(mut pairs, pair)
+        push_link(dg, mut more, q, t, flags_now(dg, now, q), flags_now(dg, now, t))?
+    }
+    // Whatever already shares with the source shares with the copy.
+    for link in now.links {
+        let (a, b) = link_ends(link)
+        let (when_a, when_b) = link_when(link)
+        for i in first_pair(pairs, a) .. list.len(pairs) {
+            let (q, t) = pair_ends(pairs[i])
+            if q != a { break }
+            chain_link(dg, now, mut more, t, a, b, when_a, when_b)?
+        }
+        for i in first_pair(pairs, b) .. list.len(pairs) {
+            let (q, t) = pair_ends(pairs[i])
+            if q != b { break }
+            chain_link(dg, now, mut more, t, b, a, when_b, when_a)?
+            for j in first_pair(pairs, a) .. list.len(pairs) {
+                let (s, u) = pair_ends(pairs[j])
+                if s != a { break }
+                push_link(dg, mut more, t, u, flags_now(dg, now, t), flags_now(dg, now, u))?
+            }
+        }
+    }
+    spend(mut spent, list.len(more))?
+    add_links(mut now, mut more)
+}
+
+fn first_pair(pairs: List[u64], q: u64) -> u64 {
+    let mut low = 0u64
+    let mut high = list.len(pairs)
+    while low < high {
+        let mid = (low+high)/2
+        if (pairs[mid] >> 32) < q { low = mid+1 } else { high = mid }
+    }
+    low
+}
+
+// An input the callee may hand back stays undecided until the answer is
+// tested. `call+1` names the answer; TAKEN means no test can undo it.
+const TAKEN: u32 = 0xffffffff
+
+fn join_given(a: u32, b: u32) -> u32 {
+    if a == b || b == 0 { a } else if a == 0 { b } else { TAKEN }
+}
+
+fn union_given(mut a: List[u32], other: List[u32]) -> bool {
+    let mut changed = false
+    for q in 0u64 .. list.len(a) {
+        let v = join_given(a[q], other[q])
+        if v != a[q] {
+            a[q] = v
+            changed = true
+        }
+    }
+    changed
+}
+
+fn settle_given(dg: DropGuards, mut now: Flow, call: u64, kept: bool) {
+    for q in 0u64 .. list.len(now.given) {
+        if int.widen(now.given[q]) != call+1 { continue }
+        now.given[q] = 0
+        if !kept { mark_place(dg, mut now, q, true, false) }
+    }
+}
+
+fn release_place(dg: DropGuards, mut now: Flow, id: u64, mut spent: u64, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    if list.is_empty(now.links) {
+        drop_address(dg, mut now, id)
+        return Ok(())
+    }
+    let parts = parts_of(dg, now, id)
+    let inside = place_mask(dg, parts)
+    let left = left_parts(dg, id, parts)
+    let own = place_mask(dg, left)
+    drop_address(dg, mut now, id)
+    let links = clone(now.links)
+    spend(mut spent, list.len(links))?
+    for link in links {
+        let (a, b) = link_ends(link)
+        if own[a] != 0 && own[b] != 0 {
+            let w = view dg.names.words
+            return Error(invalid_block(f, bi, "releases one value in \(show_drop(w, dg.names.tracked[a])) and \(show_drop(w, dg.names.tracked[b]))"))
+        }
+        if inside[a] == inside[b] { continue }
+        let (when_a, when_b) = link_when(link)
+        let (far, when) = if inside[a] != 0 { (b, when_b) } else { (a, when_a) }
+        spend(mut spent, list.len(dg.names.below[uncut(dg.names.words, dg.names.tracked[far])]))?
+        drop_linked(dg, mut now, far, when)
+    }
+    end_links(dg, mut now, left)
+    Ok(())
+}
+
+fn give_place(dg: DropGuards, b: LocalBody, mut now: Flow, r: Reference, mut spent: u64, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let id = local_id(b, r)
+    if r.kind == AddressRef { check_drop_hits(dg, now, id, r.id, f, bi, true)? } else { check_held(dg, now, id, r.id, f, bi)? }
+    release_place(dg, mut now, id, mut spent, f, bi)
+}
+
+fn check_held(dg: DropGuards, now: Flow, id: u64, v: u32, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    for q in dg.names.hits[id] {
+        if !may_drop(dg, now, q) { continue }
+        return Error(invalid_block(f, bi, "v\(v): gives up \(show_drop(dg.names.words, dg.names.tracked[q])) where it may be dropped already"))
+    }
+    Ok(())
+}
+
+// Arguments the callee takes are gone after it, or after its answer says
+// so. What it may write can hold anything any of them held.
+fn call_owners(dg: DropGuards, p: Places, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, id: u64, failed: bool, mut spent: u64, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let c = view b.calls[id]
+    let sig = call_sig(m, c)
+    let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+    let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+    let answers = option.is_some(taken_on_zero(raw, c))
+    for q in 0u64 .. list.len(now.given) { if int.widen(now.given[q]) == id+1 { now.given[q] = TAKEN } }
+    let mut lent: List[u64] = list.new()
+    if dest == 1 && !failed { list.push(mut lent, local_id(b, c.row.refs[c.args])) }
+    for i in c.args+dest .. c.results.start {
+        let arg = view c.row.refs[i]
+        let formal = view sig.params[i-c.args-dest+skip]
+        if formal.loan == 0 && ((arg.kind == AddressRef && formal.mode == 1) || (arg.kind == ValueRef && formal.mode == 3)) {
+            list.push(mut lent, local_id(b, arg))
+        }
+        if !given_argument(p, dg.names.cleans, formal, arg) || (failed && answers) { continue }
+        if !answers {
+            give_place(dg, b, mut now, arg, mut spent, f, bi)?
+            continue
+        }
+        let guards = clone(now.guards)
+        let links = clone(now.links)
+        give_place(dg, b, mut now, arg, mut spent, f, bi)?
+        for q in 0u64 .. list.len(now.given) {
+            for p in dg.pairs[q] {
+                if now.guards[p] != guards[p] { now.given[q] = join_given(now.given[q], int.truncate(id+1)) }
+            }
+        }
+        now.guards = take guards
+        now.links = take links
+    }
+    if list.is_empty(now.links) || list.len(lent) < 2 { return Ok(()) }
+    let mut more: List[u64] = list.new()
+    let mut reach = 1u64
+    for id in lent { reach += list.len(dg.names.hits[id]) }
+    spend(mut spent, int.saturating_mul(reach, list.len(now.links)))?
+    for link in now.links {
+        let (a, b) = link_ends(link)
+        let (when_a, when_b) = link_when(link)
+        for (near, far, when_near, when_far) in [(a, b, when_a, when_b), (b, a, when_b, when_a)] {
+            let mut reached = false
+            for id in lent { if has_node(dg.names.hits[id], near) { reached = true } }
+            if !reached { continue }
+            for id in lent {
+                for t in dg.names.hits[id] { chain_link(dg, now, mut more, t, near, far, when_near, when_far)? }
+            }
+        }
+    }
+    add_links(mut now, mut more)
+}
+
+// A new block is not what an earlier pointer to this value's block meant.
+fn begin_values(dg: DropGuards, mut now: Flow, results: List[Reference]) {
+    let n = view dg.names
+    for r in results {
+        let Some(root) = map.get(n.words.ids, Projection(parent: int.widen(r.id), tag: 255, x: 4, y: 0)) else { continue }
+        for q in n.below[root] {
+            now.derived[q] = 0
+            if !list.is_empty(now.given) { now.given[q] = 0 }
+            mark_place(dg, mut now, q, false, true)
+            for base in dg.bindings[q] {
+                for i in 0u64 .. list.len(dg.pairs[q]) { now.guards[base+i] = guard_begun(now.guards[base+i]) }
+            }
+        }
+        end_links(dg, mut now, n.below[root])
+    }
+}
+
+fn owner_effect(p: Places, raw: Bytes, m: Module, b: LocalBody, dg: DropGuards, mut now: Flow, i: u64, mut spent: u64, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    begin_values(dg, mut now, result_refs(b, i))
+    let k = dg.shared.of_inst[i]
+    if k == 0 { return Ok(()) }
+    let plan = view dg.shared.plans[int.widen(k)-1]
+    match plan.act {
+        Copies(..) | Moves(..) | Holds(..) | Takes(..) => {
+            let Some((from, to, held)) = copy_nodes(b, plan.act) else { return Ok(()) }
+            if !plan.named {
+                if let Holds(_, v) = plan.act { check_held(dg, now, from, v, f, bi)? }
+                return release_place(dg, mut now, from, mut spent, f, bi)
+            }
+            share_copy(dg, plan, from, to, mut now, mut spent)?
+            if let Copies(..) = plan.act { return Ok(()) }
+            let left = left_parts(dg, from, parts_of(dg, now, from))
+            if held != 2 { drop_address(dg, mut now, from) }
+            end_links(dg, mut now, left)
+        },
+        Frees(v) => {
+            let id: u64 = int.widen(v)
+            let left = left_parts(dg, id, parts_of(dg, now, id))
+            end_links(dg, mut now, left)
+        },
+        Releases(r) | Drops(r) => {
+            if r.kind == ValueRef { check_held(dg, now, local_id(b, r), r.id, f, bi)? }
+            release_place(dg, mut now, local_id(b, r), mut spent, f, bi)?
+        },
+        Exchanges(x, y) => {
+            for r in [x, y] {
+                give_place(dg, b, mut now, r, mut spent, f, bi)?
+                rewrite_place(dg, b, mut now, r)
+            }
+        },
+        Calls(id) => call_owners(dg, p, raw, m, b, mut now, int.widen(id), false, mut spent, f, bi)?,
+        Keeps => {},
+    }
+    Ok(())
+}
+
+// What a test of a call's answer says on one way out of a block: the
+// call, and whether the caller still has the input.
+fn answer_edge(dg: DropGuards, now: Flow, term: Terminator, j: u64) -> Option[(u64, bool)] {
+    if term.opcode != 1 && term.opcode != 2 { return None }
+    let v: u64 = int.widen(term.row.refs[0].id)
+    let Some(ri) = dg.read_idx[v] else { return None }
+    let flag = dg.read_flag[ri]
+    let slots = list.len(dg.flag_slots)
+    if flag <= slots || now.stale_reads[ri] != 0 { return None }
+    let zero = if term.opcode == 1 { j == 2 } else if j <= list.len(term.arms) { term.arms[j-1] == 0 } else {
+        let mut listed = false
+        for key in term.arms { if key == 0 { listed = true } }
+        if !listed { return None }
+        false
+    }
+    Some((flag-slots-1, zero != (dg.taken_zero[v] != 0)))
+}
+
+// At a way out, nothing the caller gets or still owns may be released,
+// and no two of those places may hold one value.
+fn caller_place(sig: TableRow, w: WordPaths, node: u64, returns: bool) -> bool {
+    let root = drop_root(w, node)
+    if root.x == 2 { return !has_result_anchors(sig) }
+    if root.x != 1 { return false }
+    let off = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+    if root.parent < off { return returns }
+    let p = view sig.params[root.parent-off]
+    (p.mode == 1 || p.mode == 3) && p.loan != 2
+}
+
+fn check_exit(dg: DropGuards, sig: TableRow, now: Flow, term: Terminator, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let w = view dg.names.words
+    let returns = term.opcode == 3
+    let count = list.len(dg.names.tracked)
+    let mut ours: Bytes = list.with_capacity(count)
+    for node in dg.names.tracked { list.push(mut ours, if caller_place(sig, w, node, returns) { 1u8 } else { 0u8 }) }
+    if returns {
+        for r in term.row.refs {
+            for q in parts_of(dg, now, int.widen(r.id)) { ours[q] = 1 }
+        }
+    }
+    for q in 0u64 .. count {
+        if ours[q] != 0 && may_drop(dg, now, q) {
+            return Error(invalid_block(f, bi, "leaves \(show_drop(w, dg.names.tracked[q])) where it may be dropped"))
+        }
+    }
+    for link in now.links {
+        let (a, b) = link_ends(link)
+        if ours[a] == 0 || ours[b] == 0 { continue }
+        return Error(invalid_block(f, bi, "leaves one value in \(show_drop(w, dg.names.tracked[a])) and \(show_drop(w, dg.names.tracked[b]))"))
+    }
+    Ok(())
+}
