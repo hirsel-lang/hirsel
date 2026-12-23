@@ -18,7 +18,7 @@ REALTIME = ROOT / 'core/programs/realtime_cohort'
 # Store content omits tests, vectors and runners. These commits supply them, subject to
 # reproducing the cohort's library roots with the same v7 bindings as core/vendor.
 REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', 'b77fc5fd668b9357e8e7326083a6a187469fde38')
-QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', 'a61a1f7728587133d8ffdb6f96349971c3a6a678')
+QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', 'dcedd01b3e5d1e8cb9ac2b7dcb556c21c844ee93')
 
 
 def verify_vendor(vendor, root):
@@ -150,6 +150,10 @@ def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, en
         work = Path(scratch)
         source = work / 'source'
         checkout_revision(source, url, rev, env=env)
+        if (url, rev) == REALTIME_SOURCE:
+            # Distinguish RoomIn.PartEnd from std.http.MultipartEvent.PartEnd until the
+            # realtime source pin includes the qualified pattern used by the vendored SFU.
+            subprocess.run(['git', 'apply', REALTIME / 'room_part_end.patch'], cwd=source, check=True, env=env)
         store_manifests(pinset, source, members, compiler)
         check_members(source, members, compiler)
         if (url, rev) == REALTIME_SOURCE:
