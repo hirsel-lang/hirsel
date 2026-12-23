@@ -203,6 +203,8 @@ package, the kit, the file's SHA-256 digest, and the file and profiles exactly a
 declares them. `commit` and `compiler` are the full values that `hirsel version --json` reports for
 the kit you mean to use. The runner asks its own approved `hirsel` the same question, prints the
 answer as `kit`, and compares it and the digest before the tests and again before crediting them.
+A kit staged from uncommitted edits has no commit, so it cannot run Exec tests. Commit the change
+and stage the kit from that commit to cover them.
 A missing approval, a different kit, file or profile list, a kit without an exact identity, or
 one that refuses the grant leaves the package `uncovered`, with no test credited.
 Exec tests always execute. `untracked=N` counts the packages with Exec tests that the plan did not
@@ -237,9 +239,12 @@ Members of the `compiler/` workspace run in place. Those that use a generated un
 ### Uncovered parts
 
 A run also exits unsuccessfully when part of its plan is `uncovered`: a grant that is not
-approved, Exec tests without a matching approval, tests that need a fixture workspace or a
-generated fixture, a missing lock (the plan prints the command that writes it), or a changed kit
-input that the kit does not hold. Check those parts with the commands above.
+approved, Exec tests without a matching approval, tests that need a generated fixture or a missing
+input (the plan names it), a missing lock (the plan prints the command that writes it), or a changed
+kit input that the kit does not hold. Check those parts with the commands above.
+
+Tests that use a fixture workspace run in a fresh copy of it that each `dev run` stages under
+`.hirsel-ci-work/`.
 
 ## Inputs and locks
 
