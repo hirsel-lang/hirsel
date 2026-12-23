@@ -43,13 +43,16 @@ it serves (PACK-9).
    Place code, no ELF or Mach-O reader and no compiler. It contains the `.hirsel-mod`
    reader and the loader.
 
-## PACK-2: `.hirsel-mod` v2
+## PACK-2: `.hirsel-mod` format
 
 A `.hirsel-mod` is one whole release image for one target: every function the release
 reaches that the host image does not already hold, laid out and resolved as far as it can
 be without knowing a load address. It is a cache artifact. It can always be rebuilt from
-the release's CoreIR, and it is never an interchange format. A reader accepts version 2
-only.
+the release's CoreIR, and it is never an interchange format.
+
+The format revision is 3, the last byte of `magic`. A writer emits revision 3 and a reader
+refuses every other revision. The `v2` in digest domains such as `hirsel.mod.v2` and
+`hirsel.mod-key.v2` is part of a fixed label, not the format revision.
 
 All integers are little-endian. The file holds no address. Every reference is an offset
 into a section, an index into a table, or an identifier from a closed list.
@@ -65,7 +68,7 @@ two modules share.
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `HIRMOD` `00` `03` |
 | 8 | 4 | `target` | index of the target in the toolchain's target list |
-| 12 | 1 | `backend` | `0` Cranelift, `1` LLVM |
+| 12 | 1 | `backend` | `0` Cranelift, `1` LLVM, `2` direct |
 | 13 | 1 | `density` | `0` edit, `1` packed: how the linker sized cell tables and section capacities |
 | 14 | 2 | zero | |
 | 16 | 8 | `policy` | policy bits, below |
@@ -77,14 +80,18 @@ two modules share.
 | 128 | 4 | `geometry` | byte length of the geometry |
 | 132 | 4 | `blocks` | number of block table entries |
 
-Unknown policy bits, an unknown density, a nonzero reserved byte, a geometry or block count
-other than the one the geometry gives, or a file length other than the one it gives refuse
-the module.
+Unknown policy bits, an unknown backend, a density the backend does not admit, a nonzero
+reserved byte, a geometry or block count other than the one the geometry gives, or a file
+length other than the one it gives refuse the module.
 
 **Policy bits.** Bit 0: the code carries tape recording instrumentation. Every other bit is zero. A pool
 installs a module only when its policy bits equal the pool's.
 
-**Density.** Installed and exported modules use packed density on both backends.
+**Backend.** The compiler writes `2`. The format reader accepts `1` and `2` at packed
+density only, and `0` at either density. The pack host does not install a module whose
+backend is `0`.
+
+**Density.** Installed and exported modules use packed density.
 Only a development link that retains its layout for in-place edits uses edit density.
 Packed tables have one slot per item. At edit density the linker reserves
 the power of two at least twice the count for cell tables and section capacities,
@@ -94,7 +101,7 @@ and size classes retain their addresses. Data cells and metadata still have room
 
 **Module key.** `key = SHA-256("hirsel.mod-key.v2", target, [backend, density], policy,
 abi, compiler, coreir)`. Two modules with one key are the same code. The backend and the
-density are part of the key, so a Cranelift image and an LLVM image of one release are
+density are part of the key, so an LLVM image and a direct image of one release are
 different generations, and moving a Place between them is an explicit `activate` (PACK-6).
 
 **Module digest.** `SHA-256("hirsel.mod.v2", head and geometry, merkle_root(block table))`,
@@ -172,7 +179,7 @@ Every gap, empty slot and tail byte must be zero, and the last section ends the 
 | 8 | `cfi` | no | call frame information for final text offsets (PACK-9) |
 | 9 | `sites` | no | the release's source position table |
 
-Loaded data is read-only once published. Version 2 has no writable data: a build that
+Loaded data is read-only once published. Revision 3 has no writable data: a build that
 needs it (coverage counters) is not loadable and the `Compiler` refuses it as `Unsupported`.
 
 **Layout.** The linker places every code section and data object as a cell keyed by its
@@ -928,8 +935,8 @@ classes. The concrete host binds row addresses when it loads the module.
 - A module imports only runtime rows. The `core` and `std` code a release reaches is in
   its own module.
 - Sharing below a whole release (a package or partition group across different releases)
-  is not in version 2. Two modules share the 64 KiB blocks whose table digests are equal,
-  and a writer stores only the blocks that changed.
+  is not in format revision 3. Two modules share the 64 KiB blocks whose table digests
+  are equal, and a writer stores only the blocks that changed.
 - A package image ([packages §10](packages.md#package-images)) is the checker's
   result for one package, shared between a user's builds. It holds no native
   code, a pack host never opens one, and it changes nothing above: the
@@ -1048,7 +1055,7 @@ ends the host.
 | refusal | when |
 |---|---|
 | `NotAdmitted` | the host holds no admission binding this module's key to its digest |
-| `Malformed(what)` | the bytes are not a well-formed version 2 module |
+| `Malformed(what)` | the bytes are not a well-formed revision 3 module |
 | `Mismatch(field)` | `target`, `abi` or `policy` differs from the loader's |
 | `Import(row)` | an import's class is outside the mask, or the host image lacks the row |
 | `Fixup(index)` | a fixup is refused by PACK-2; the text table's records count first |
@@ -1234,7 +1241,7 @@ to return a failure.
 
 ## PACK-14: Loading and calling an entry
 
-The Rust loader implements the counted image, versioned slot and worker cache (PACK-6).
+The loader implements the counted image, versioned slot and worker cache (PACK-6).
 Native typed calls and dispatch use the entry adapter defined in PACK-15.
 
 **Binding.** `code.load[F](loader, key, identity)` returns `Result[Code[F], LoadError]`.
@@ -1988,7 +1995,7 @@ woken Unit runs. A wake on a warm pool makes no mapping call.
 |---|---|
 | G1a | compiled uncontained loaded call versus matched static direct call: at most 5 extra instructions and 2 ns |
 | G1c | bound-slot dispatch to first instruction at most 100 ns p50; `activate` at most 10 µs p99 with 16 workers dispatching; no shared-line write per call |
-| G3 | load of a cached 8 KiB module with 200 fixups at most 50 µs p50 and 250 µs p99; compile and load of an unseen 300-line release through Cranelift at most 30 ms p50 |
+| G3 | load of a cached 8 KiB module with 200 fixups at most 50 µs p50 and 250 µs p99; compile and load of an unseen 300-line release at most 30 ms p50 |
 | G4 | wake of a parked Unit to its first instruction at most 1 µs p50 and 3 µs p99, with no mapping call (PACK-18) |
 | G8a | 50,000 parked Units holding no state: at most 64 MiB and 256 mappings of growth, code in at most 4 mappings (PACK-18) |
 | G8b | 50,000 parked Units each holding 1 KiB live: at most 100 MiB and 256 mappings of growth (PACK-18) |
