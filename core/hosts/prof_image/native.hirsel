@@ -1082,6 +1082,14 @@ fn decode_direct_event(buf: Bytes, pos: u64) -> Result[DirectEvent, String] {
     Ok(DirectEvent(ts: ts, address: address, size: size, class: class, pc: pc))
 }
 
+// The chance that an allocation is in the sample.
+fn sampled_with(rate: u64, size: u64) -> f64 {
+    if rate == 1 || size == 0 {
+        return 1.0
+    }
+    -std.float.expm1(float.from_int(size) * std.float.log1p(-1.0 / float.from_int(rate)))
+}
+
 fn direct_step(
     mut b: prof_import.ProfileBuilder,
     mut notes: SourceNotes,
@@ -1133,17 +1141,8 @@ fn direct_step(
         st.site_live[entry.si].size -= entry.size
         st.site_live[entry.si].count -= 1
         if entry.total != int.U64_MAX {
-            let ti = entry.total
-            st.totals[ti].freed += 1
-            let span = if ev.ts > entry.start {
-                ev.ts - entry.start
-            } else {
-                0u64
-            }
-            let Some(nl) = int.checked_add(st.totals[ti].lifetime, span) else {
-                return Error("allocation lifetime exceeds u64")
-            }
-            st.totals[ti].lifetime = nl
+            let probability = sampled_with(st.rate, entry.size)
+            count_free(mut st.totals[entry.total], probability, entry.start, ev.ts)
         }
         return Ok(true)
     }
@@ -1209,15 +1208,13 @@ fn direct_step(
     st.alloc_count += 1
     let id = st.alloc_count
     let is_heap = (ev.class & 255) == 255
-    let (probability, is_sampled): (f64, bool) = if st.rate == 1 || ev.size == 0 {
-        (1.0, true)
+    let probability = sampled_with(st.rate, ev.size)
+    let is_sampled = if st.rate == 1 || ev.size == 0 {
+        true
     } else {
-        let p: f64 = -std.float.expm1(
-            float.from_int(ev.size) * std.float.log1p(-1.0 / float.from_int(st.rate)),
-        )
         let draw = std.digest.sha256_hex(string.as_bytes("\(st.seed):\(id)"))
         let bits = result.unwrap(int.parse_uint(string.slice(draw, 0, 13), 16))
-        (p, float.lt(float.from_int(bits) / 4503599627370496.0, p))
+        float.lt(float.from_int(bits) / 4503599627370496.0, probability)
     }
     let total_slot = if is_sampled {
         let key = (site, is_heap)
@@ -1239,8 +1236,8 @@ fn direct_step(
                         size: 0,
                         estimated_count: 0.0,
                         estimated_bytes: 0.0,
-                        freed: 0,
-                        lifetime: 0,
+                        freed: 0.0,
+                        lifetime: 0.0,
                     ),
                 )
                 map.insert(mut st.total_index, key, t)
@@ -1404,20 +1401,7 @@ fn direct_finish(
         },
     )
     for i in 0u64 .. list.len(st.totals) {
-        let t = view st.totals[i]
-        list.push(
-            mut b.hprof.mem_alloc_agg,
-            hprof_format.MemAllocAggRow(
-                callsite_id: t.site,
-                allocation_kind: clone(t.kind),
-                observed_count: t.count,
-                observed_bytes: t.size,
-                estimated_count_x1000: x1000(t.estimated_count),
-                estimated_bytes_x1000: x1000(t.estimated_bytes),
-                freed_count: t.freed,
-                lifetime_ns: t.lifetime,
-            ),
-        )
+        list.push(mut b.hprof.mem_alloc_agg, alloc_row(st.totals[i]))
     }
     hprof_format.meta_set(mut b.hprof.meta, "mem_mode", "sampled", false)
     direct_quality(mut b, st)

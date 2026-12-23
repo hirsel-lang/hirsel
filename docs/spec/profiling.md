@@ -580,7 +580,8 @@ backing allocations with a geometric byte interval whose mean is the
 default. Set it with `--set host.prof.mem_rate=BYTES`. An allocation of `n`
 bytes is included with probability `1 - (1 - 1/rate)^n`, and `run_meta`
 records the rate as `host.prof.mem_rate`. The estimate weights its count and
-bytes by the inverse of that probability. `--mem=exact` records every observed
+bytes by the inverse of that probability, and its freed count and lifetimes
+likewise. `--mem=exact` records every observed
 backing lifetime and tracks the peak membership in bounded runtime storage.
 The offline importer unwinds the captured registers and stack bytes with
 the same CFI evaluator as CPU profiles, then aggregates by callsite.
@@ -996,15 +997,27 @@ sampling frequency, duration, enabled collections and memory mode. It includes `
 if either verdict differs from `healthy`. An empty list cannot establish
 that the workload or the environment matched.
 
-When both captures recorded memory, `allocations` compares allocation
-traffic by definition, file, line and allocation kind, because callsite
-IDs are local to a capture. `exact` is true when both captures are exact
-replays with exact callsite aggregation. The rows then compare observed
-bytes and counts, so every difference was observed. Otherwise they
-compare the weighted estimates. Rows report `match`, base, head and delta
-bytes and counts, sorted by absolute byte delta. Matched sites with no
-change, or with a byte change below `--min-delta-pct` of the base, are
-omitted. `allocations` is null when either capture has no memory data.
+Both captures must pass the [coverage](#coverage) rules that `prof top` applies to one. If
+either doesn't, `rows` is empty, `statistical_noise` is null and `withheld` names the capture and
+the reason. `withheld` is null otherwise. `allocations` doesn't depend on CPU samples and is
+still given.
+
+When both captures recorded memory, `allocations` compares them by definition, file and line,
+because callsite IDs are local to a capture. It is null when either has no memory data.
+
+- `exact` is true when both captures counted every allocation, so that every difference was
+  observed. Otherwise the figures are weighted estimates or incomplete, and `inexact_because`
+  names each capture that is not exact and why: it is sampled, lost records or track of
+  allocations, has events without a partner, or stops before the end of the program's records.
+- `sites` compares all allocation traffic, also by allocation kind. Rows report `match`, then
+  base, head and delta of the bytes, the count and the freed count, and the mean lifetime of the
+  freed allocations on each side. In a sampled capture, freed counts and lifetimes are weighted
+  like the other figures.
+- `live_at_peak` compares the bytes and allocations live at the moment each program held the most.
+
+Rows are sorted by absolute byte delta. A matched site is left out when none of its bytes, count
+and freed count changed by at least `--min-delta-pct` of the base. A changed lifetime alone adds
+no row, because lifetimes vary between runs of the same program.
 
 ### Annotate
 

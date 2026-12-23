@@ -372,26 +372,31 @@ fn hirsobs5_import_and_all_14_queries_match_rust_oracle() {
 
     // 12. diff (identical profiles by inclusive with min_delta_pct=1 yields empty rows;
     // by self includes 0->0 functions where pct is None)
-    let Ok(q_diff_same) = prof_query.query_diff(p, p, true, false, 100, 10) else {
+    let Ok(q_diff_same) = prof_query.query_diff(busy, busy, true, false, 100, 10) else {
         fail("diff same")
     }
     assert(list.len(q_diff_same.rows.rows) == 0 && q_diff_same.statistical_noise)
-    let mut p2 = clone(p)
-    p2.cpu_samples[0].period = 80
-    let Ok(q_diff) = prof_query.query_diff(p, p2, false, false, 0, 10) else {
+    let slower = with_leaf_samples(p, c4, 48, c2, 10)
+    let Ok(q_diff) = prof_query.query_diff(busy, slower, false, false, 0, 10) else {
         fail("diff changed")
     }
-    // The first sample's period goes 50 -> 80: +30, +60% of the base.
+    // The leaf goes 30 -> 48: +18, +60% of the base.
     assert(list.len(q_diff.rows.rows) > 0)
     let top_change = q_diff.rows.rows[0]
-    assert(!top_change.neg && top_change.abs_delta == 30 && top_change.base == Some(50))
+    assert(!top_change.neg && top_change.abs_delta == 18 && top_change.base == Some(30))
     let mut diff_view = std.json.builder()
     match prof_query.write_diff(mut diff_view, q_diff) {
         Ok(()) => {}
         Error(e) => fail(take e),
     }
     let diff_json = std.json.finish_builder(take diff_view)
-    assert(has_sub(diff_json, "\"delta\":30") && has_sub(diff_json, "\"delta_pct\":60"))
+    assert(has_sub(diff_json, "\"delta\":18") && has_sub(diff_json, "\"delta_pct\":60"))
+    // One sample cannot say what changed.
+    let Ok(q_diff_few) = prof_query.query_diff(busy, p, false, false, 0, 10) else {
+        fail("diff withheld")
+    }
+    assert(list.is_empty(q_diff_few.rows.rows))
+    assert(has_sub(option.unwrap(clone(q_diff_few.withheld)), "the head capture"))
     // Incompatible target -> refused
     let mut p_bad = clone(p)
     hprof_format.meta_set(mut p_bad.meta, "target", "aarch64-apple-darwin", false)
@@ -776,88 +781,167 @@ fn alloc_site(mut b: prof_import.ProfileBuilder, def_path: String, line: u32) ->
     prof_import.intern_callsite(mut b, None, fr)
 }
 
-fn alloc_row(site: u64, observed: u64, count: u64, estimated: u64) -> hprof_format.MemAllocAggRow {
-    hprof_format.MemAllocAggRow(
-        callsite_id: site,
-        allocation_kind: "block",
-        observed_count: count,
-        observed_bytes: observed,
-        estimated_count_x1000: count * 1000,
-        estimated_bytes_x1000: estimated * 1000,
-        freed_count: 0,
-        lifetime_ns: 0,
-    )
+type SiteCase {
+    def_path: String,
+    line: u32,
+    observed: u64,
+    count: u64,
+    estimated: u64,
+    freed: u64,
+    lifetime: u64,
+    // Bytes and allocations live at the peak.
+    live: (u64, u64),
 }
 
-fn mem_capture(head: bool, mode: String) -> hprof_format.Hprof {
-    // Interning order differs between the captures, so their callsite IDs do too.
+fn mem_capture(cases: List[SiteCase], mode: String) -> hprof_format.Hprof {
     let mut b = prof_import.new_builder(1)
-    if head {
-        let d = alloc_site(mut b, "app/d", 40)
-        let c = alloc_site(mut b, "app/c", 30)
-        let a = alloc_site(mut b, "app/a", 10)
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(a, 500, 5, 800))
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(c, 64, 1, 64))
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(d, 64, 2, 64))
-    } else {
-        let a = alloc_site(mut b, "app/a", 10)
-        let bb = alloc_site(mut b, "app/b", 20)
-        let c = alloc_site(mut b, "app/c", 30)
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(a, 300, 3, 300))
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(bb, 100, 1, 100))
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(c, 64, 1, 64))
+    let mut held = 0u64
+    for c in cases {
+        let site = alloc_site(mut b, c.def_path, c.line)
+        held += c.live.0
+        list.push(
+            mut b.hprof.mem_alloc_agg,
+            hprof_format.MemAllocAggRow(
+                callsite_id: site,
+                allocation_kind: "block",
+                observed_count: c.count,
+                observed_bytes: c.observed,
+                estimated_count_x1000: c.count * 1000,
+                estimated_bytes_x1000: (
+                    if mode == "exact" {
+                        c.observed
+                    } else {
+                        c.estimated
+                    }
+                )
+                    * 1000,
+                freed_count: c.freed,
+                lifetime_ns: c.lifetime,
+            ),
+        )
+        if c.live.1 > 0 {
+            list.push(
+                mut b.hprof.peak_callsites,
+                hprof_format.PeakCallsiteRow(
+                    snapshot_id: 1,
+                    callsite_id: site,
+                    live_bytes: c.live.0,
+                    resident_bytes: None,
+                    live_count: c.live.1,
+                ),
+            )
+        }
+    }
+    // The end of the run comes second and holds less.
+    for (id, total) in [(1u64, held), (2u64, 1u64)] {
+        list.push(
+            mut b.hprof.peak_snapshots,
+            hprof_format.PeakSnapshotRow(
+                id: id,
+                scope_id: None,
+                metric: "retained_bytes",
+                ts_ns: id,
+                total_bytes: total,
+                resident_bytes: None,
+            ),
+        )
     }
     hprof_format.meta_set(mut b.hprof.meta, "mem_mode", mode, false)
     hprof_format.meta_set(mut b.hprof.meta, "mem_callsites_exact", "1", true)
     clone(b.hprof)
 }
 
+// Site a allocates more and frees none of it, b is gone, c keeps its traffic but now holds it all
+// at the peak, and d is new. Sites are interned in another order, so their callsite IDs differ.
+fn mem_pair(mode: String) -> (hprof_format.Hprof, hprof_format.Hprof) {
+    let site = fn(
+        def_path: String,
+        line: u32,
+        sizes: (u64, u64, u64),
+        frees: (u64, u64),
+        live: (u64, u64),
+    ) -> SiteCase {
+        SiteCase(
+            def_path: string.from(def_path),
+            line: line,
+            observed: sizes.0,
+            count: sizes.1,
+            estimated: sizes.2,
+            freed: frees.0,
+            lifetime: frees.1,
+            live: live,
+        )
+    }
+    (
+        mem_capture(
+            [
+                site("app/a", 10, (300, 3, 300), (3, 60), (100, 1)),
+                site("app/b", 20, (100, 1, 100), (1, 5), (0, 0)),
+                site("app/c", 30, (640, 10, 640), (10, 100), (64, 1)),
+            ],
+            "exact",
+        ),
+        mem_capture(
+            [
+                site("app/d", 40, (64, 2, 64), (0, 0), (64, 2)),
+                site("app/c", 30, (640, 10, 640), (10, 9000), (640, 10)),
+                site("app/a", 10, (500, 5, 800), (0, 0), (500, 5)),
+            ],
+            mode,
+        ),
+    )
+}
+
 @test
 fn allocation_diff_matches_sites_across_captures() {
-    let base = mem_capture(false, "exact")
-    let head = mem_capture(true, "exact")
-    let Ok(Some(d)) = prof_query.alloc_diff(base, head, 0, 10) else {
-        fail("exact allocation diff")
+    let (base, head) = mem_pair("exact")
+    let d = option.unwrap(result.unwrap(prof_query.alloc_diff(base, head, 0, 10)))
+    let mut shown = std.json.builder()
+    prof_query.write_alloc_diff(mut shown, Some(clone(d)))
+    let text = std.json.finish_builder(take shown)
+    assert(has_sub(text, "\"exact\":true,\"inexact_because\":[]"))
+    // Bytes, counts and frees with their differences, then both mean lifetimes. c has the same
+    // traffic in both and is only in the second table.
+    let m = "\"src/m.hirsel\""
+    for row in [
+        "\"app/a\",\(m),10,\"block\",300.0,500.0,200.0,3.0,5.0,2.0,3.0,0.0,-3.0,20.0,null]", "\"app/b\",\(m),20,\"block\",100.0,0.0,-100.0,1.0,0.0,-1.0,1.0,0.0,-1.0,5.0,null]", "\"app/d\",\(m),40,\"block\",0.0,64.0,64.0,0.0,2.0,2.0,0.0,0.0,0.0,null,null]", "\"app/c\",\(m),30,64.0,640.0,576.0,1.0,10.0,9.0]", "\"app/a\",\(m),10,100.0,500.0,400.0,1.0,5.0,4.0]",
+    ] {
+        if !has_sub(text, row) {
+            fail("no \(row) in \(text)")
+        }
     }
-    // Exact captures compare observed bytes: a +200, b gone (-100), d new (+64).
-    // c allocated the same in both and drops out.
-    assert(d.exact && list.len(d.rows.rows) == 3)
-    let r = view d.rows.rows
-    assert(r[0].def_path == Some("app/a") && r[0].match_kind == prof_query.Matched)
-    assert(
-        float.eq(r[0].base_bytes, 300.0)
-            && float.eq(r[0].head_bytes, 500.0)
-            && float.eq(r[0].head_count, 5.0),
-    )
-    assert(
-        r[1].def_path == Some("app/b")
-            && r[1].match_kind == prof_query.BaseOnly
-            && float.eq(r[1].base_bytes, 100.0),
-    )
-    assert(
-        r[2].def_path == Some("app/d")
-            && r[2].match_kind == prof_query.HeadOnly
-            && float.eq(r[2].head_bytes, 64.0),
-    )
-    let mut diff_json = std.json.builder()
-    prof_query.write_alloc_diff(mut diff_json, Some(clone(d)))
-    assert(has_sub(std.json.finish_builder(take diff_json), "\"block\",300.0,500.0,200.0,"))
+    assert(list.len(d.traffic.rows) == 3 && list.len(d.peak.rows) == 3)
+    assert(d.traffic.rows[1].match_kind == prof_query.BaseOnly)
+    assert(d.traffic.rows[2].match_kind == prof_query.HeadOnly)
 
-    // A sampled side turns the comparison into estimates: a's head estimate is 800.
-    let Ok(Some(est)) = prof_query.alloc_diff(base, mem_capture(true, "sampled"), 0, 10) else {
-        fail("sampled allocation diff")
+    // Only two whole exact captures are exact, and the side that is not says why.
+    let (base, sampled) = mem_pair("sampled")
+    let est = option.unwrap(result.unwrap(prof_query.alloc_diff(base, sampled, 0, 10)))
+    assert(est.inexact == ["the head capture is sampled"])
+    assert(est.traffic.rows[0].site.def_path == Some("app/a"))
+    assert(float.eq(est.traffic.rows[0].head.bytes, 800.0))
+    for (
+        key,
+        count,
+        why,
+    ) in [
+        ("mem_records_lost", 7u64, "lost 7 memory records"),
+        ("mem_state_lost", 1u64, "lost track of 1 allocation"),
+        ("mem_unmatched", 2u64, "has 2 allocation events without a partner"),
+        ("mem_complete", 0u64, "stops before the end of the program's memory records"),
+    ] {
+        let mut lossy = clone(base)
+        hprof_format.meta_set(mut lossy.meta, "mem_callsites_exact", "0", true)
+        hprof_format.meta_set(mut lossy.meta, key, "\(count)", true)
+        let short = option.unwrap(result.unwrap(prof_query.alloc_diff(lossy, head, 0, 10)))
+        assert(short.inexact == ["the base capture \(why)"])
     }
-    assert(!est.exact && est.rows.rows[0].def_path == Some("app/a"))
-    assert(float.eq(est.rows.rows[0].head_bytes, 800.0))
+
     // --min-delta-pct drops matched sites below the threshold, not unmatched ones.
-    let Ok(Some(big)) = prof_query.alloc_diff(base, head, 10000, 10) else {
-        fail("thresholded allocation diff")
-    }
-    assert(list.len(big.rows.rows) == 2 && big.rows.rows[0].def_path == Some("app/b"))
+    let big = option.unwrap(result.unwrap(prof_query.alloc_diff(base, head, 20000, 10)))
+    assert(list.len(big.traffic.rows) == 2 && big.traffic.rows[0].site.def_path == Some("app/b"))
     // A capture without memory gives no allocation section.
-    let Ok(none) = prof_query.alloc_diff(base, hprof_format.empty_hprof(), 0, 10) else {
-        fail("cpu-only diff")
-    }
+    let none = result.unwrap(prof_query.alloc_diff(base, hprof_format.empty_hprof(), 0, 10))
     assert(option.is_none(none))
 }
 

@@ -82,110 +82,218 @@ pub fn write_rss(mut b: std.json.Builder, t: prof_export.Table[RssReading]) {
     )
 }
 
-// Allocation traffic at one source site and allocation kind in both captures.
-pub type AllocDiffEntry {
-    match_kind: DiffMatch,
+pub type AllocSite {
     def_path: Option[String],
     file: Option[String],
     line: Option[u32],
+    // Empty for live bytes, which are counted for every kind together.
     allocation_kind: String,
-    base_bytes: f64,
-    head_bytes: f64,
-    base_count: f64,
-    head_count: f64,
+}
+
+pub type AllocFigures {
+    bytes: f64,
+    count: f64,
+    freed: f64,
+    // Of every freed allocation together.
+    lifetime_ns: f64,
+}
+
+// One source site in both captures.
+pub type AllocDiffEntry {
+    match_kind: DiffMatch,
+    site: AllocSite,
+    base: AllocFigures,
+    head: AllocFigures,
 }
 
 pub type AllocDiff {
-    // Both captures count every allocation with exact callsite aggregation, so
-    // every difference is an observed difference, not a sampling estimate.
-    exact: bool,
-    rows: prof_export.Table[AllocDiffEntry],
+    // Why a difference may be an artefact of a capture. Empty when both counted every
+    // allocation, so that every difference was observed.
+    inexact: List[String],
+    traffic: prof_export.Table[AllocDiffEntry],
+    // Bytes and allocations live when each program held the most.
+    peak: prof_export.Table[AllocDiffEntry],
 }
 
-type SiteTraffic {
-    def_path: Option[String],
-    file: Option[String],
-    line: Option[u32],
-    allocation_kind: String,
-    total_bytes: f64,
-    total_count: f64,
-}
-
-fn mem_exact(p: hprof_format.Hprof) -> Result[bool, String] {
+// Why a capture's allocation figures are not exact.
+fn inexact_memory(p: hprof_format.Hprof) -> Result[Option[String], String] {
     if hprof_format.meta_get(p, "mem_mode") != Some("exact") {
-        return Ok(false)
+        return Ok(Some("is sampled"))
     }
-    Ok(require_counter(p, "mem_callsites_exact")? != 0)
+    if require_counter(p, "mem_callsites_exact")? != 0 {
+        return Ok(None)
+    }
+    let lost = option.unwrap_or(hprof_format.meta_u64(p, "mem_records_lost")?, 0)
+    let state = option.unwrap_or(hprof_format.meta_u64(p, "mem_state_lost")?, 0)
+    let unmatched = option.unwrap_or(hprof_format.meta_u64(p, "mem_unmatched")?, 0)
+    Ok(Some(
+        if lost != 0 {
+            "lost \(plural(lost, "memory record"))"
+        } else if unmatched != 0 {
+            "has \(plural(unmatched, "allocation event")) without a partner"
+        } else if state != 0 && hprof_format.meta_u64(p, "mem_complete")? != Some(0) {
+            "lost track of \(plural(state, "allocation"))"
+        } else {
+            "stops before the end of the program's memory records"
+        },
+    ))
 }
 
-fn site_key(
-    def_path: Option[String],
-    file: Option[String],
-    line: Option[u32],
-    kind: String,
-) -> String {
-    let mut k = clone("")
-    if let Some(d) = def_path {
-        string.push(mut k, d)
-    }
+fn site_key(s: AllocSite) -> String {
+    let mut k = option.unwrap_or(clone(s.def_path), "")
     string.push(mut k, "\n")
-    if let Some(f) = file {
-        string.push(mut k, f)
-    }
+    string.push(mut k, option.unwrap_or(clone(s.file), ""))
     string.push(mut k, "\n")
-    if let Some(l) = line {
+    if let Some(l) = s.line {
         string.push(mut k, "\(l)")
     }
     string.push(mut k, "\n")
-    string.push(mut k, kind)
+    string.push(mut k, s.allocation_kind)
     take k
 }
 
-// Callsite IDs are local to a capture, so traffic is keyed by the resolved
-// definition, file, line and allocation kind.
-fn site_traffic(p: hprof_format.Hprof, exact: bool) -> (List[SiteTraffic], Map[String, u64]) {
-    let mut rows: List[SiteTraffic] = list.new()
-    let mut index: Map[String, u64] = map.new()
-    for a in p.mem_alloc_agg {
-        let (def_p, file_o, line_o) = callsite_site(p, a.callsite_id)
-        let key = site_key(def_p, file_o, line_o, a.allocation_kind)
-        let traffic_bytes: f64 = if exact {
-            float.from_int(a.observed_bytes)
-        } else {
-            float.from_int(a.estimated_bytes_x1000) / 1000.0
-        }
-        let traffic_count: f64 = if exact {
-            float.from_int(a.observed_count)
-        } else {
-            float.from_int(a.estimated_count_x1000) / 1000.0
-        }
-        match option.copied(map.get(index, key)) {
-            Some(at) => {
-                rows[at].total_bytes = rows[at].total_bytes + traffic_bytes
-                rows[at].total_count = rows[at].total_count + traffic_count
-            },
-            None => {
-                let at = list.len(rows)
-                map.insert(mut index, take key, at)
-                list.push(
-                    mut rows,
-                    SiteTraffic(
-                        def_path: def_p,
-                        file: file_o,
-                        line: line_o,
-                        allocation_kind: clone(a.allocation_kind),
-                        total_bytes: traffic_bytes,
-                        total_count: traffic_count,
-                    ),
-                )
-            },
-        }
-    }
-    (take rows, take index)
+type SiteFigures {
+    sites: List[(AllocSite, AllocFigures)],
+    index: Map[String, u64],
 }
 
-fn traffic_key(t: SiteTraffic) -> String {
-    site_key(t.def_path, t.file, t.line, t.allocation_kind)
+// Callsite IDs are local to a capture, so figures are keyed by the resolved
+// definition, file, line and allocation kind.
+fn add_figures(
+    mut all: SiteFigures,
+    p: hprof_format.Hprof,
+    callsite: u64,
+    kind: String,
+    more: AllocFigures,
+) {
+    let (def_path, file, line) = callsite_site(p, callsite)
+    let site = AllocSite(def_path, file, line, allocation_kind: clone(kind))
+    let key = site_key(site)
+    let at = match option.copied(map.get(all.index, key)) {
+        Some(at) => at,
+        None => {
+            let at = list.len(all.sites)
+            map.insert(mut all.index, take key, at)
+            list.push(
+                mut all.sites,
+                (take site, AllocFigures(bytes: 0.0, count: 0.0, freed: 0.0, lifetime_ns: 0.0)),
+            )
+            at
+        },
+    }
+    all.sites[at].1.bytes += more.bytes
+    all.sites[at].1.count += more.count
+    all.sites[at].1.freed += more.freed
+    all.sites[at].1.lifetime_ns += more.lifetime_ns
+}
+
+fn site_traffic(p: hprof_format.Hprof) -> SiteFigures {
+    let mut out = SiteFigures(sites: [], index: map.new())
+    for a in p.mem_alloc_agg {
+        let more = AllocFigures(
+            bytes: float.from_int(a.estimated_bytes_x1000) / 1000.0,
+            count: float.from_int(a.estimated_count_x1000) / 1000.0,
+            freed: float.from_int(a.freed_count),
+            lifetime_ns: float.from_int(a.lifetime_ns),
+        )
+        add_figures(mut out, p, a.callsite_id, a.allocation_kind, more)
+    }
+    out
+}
+
+// The snapshot in which the whole program held the most live bytes.
+fn peak_snapshot(p: hprof_format.Hprof) -> Option[u64] {
+    let mut peak: Option[u64] = None
+    let mut most = 0u64
+    for s in p.peak_snapshots {
+        if s.metric == "retained_bytes" && option.is_none(s.scope_id) && s.total_bytes > most {
+            peak = Some(s.id)
+            most = s.total_bytes
+        }
+    }
+    peak
+}
+
+fn site_peak(p: hprof_format.Hprof) -> SiteFigures {
+    let mut out = SiteFigures(sites: [], index: map.new())
+    let peak = peak_snapshot(p)
+    for r in p.peak_callsites {
+        if Some(r.snapshot_id) == peak {
+            let more = AllocFigures(
+                bytes: float.from_int(r.live_bytes),
+                count: float.from_int(r.live_count),
+                freed: 0.0,
+                lifetime_ns: 0.0,
+            )
+            add_figures(mut out, p, r.callsite_id, "", more)
+        }
+    }
+    out
+}
+
+fn moved(base: f64, head: f64, min_pct: f64) -> bool {
+    let delta = float.abs(head - base)
+    float.gt(delta, 0.0) && !(float.gt(base, 0.0) && float.lt(delta * 100.0, min_pct * base))
+}
+
+fn diff_figures(
+    base: SiteFigures,
+    head: SiteFigures,
+    min_pct: f64,
+    limit: u64,
+) -> prof_export.Table[AllocDiffEntry] {
+    let none = AllocFigures(bytes: 0.0, count: 0.0, freed: 0.0, lifetime_ns: 0.0)
+    let mut rows: List[AllocDiffEntry] = []
+    for (site, b) in base.sites {
+        let (kind, h) = match option.copied(map.get(head.index, site_key(site))) {
+            Some(at) => (Matched, clone(head.sites[at].1)),
+            None => (BaseOnly, clone(none)),
+        }
+        if kind == Matched
+            && !moved(b.bytes, h.bytes, min_pct)
+            && !moved(b.count, h.count, min_pct)
+            && !moved(b.freed, h.freed, min_pct) {
+            continue
+        }
+        list.push(
+            mut rows,
+            AllocDiffEntry(match_kind: kind, site: clone(site), base: clone(b), head: take h),
+        )
+    }
+    for (site, h) in head.sites {
+        if !map.contains(base.index, site_key(site)) {
+            list.push(
+                mut rows,
+                AllocDiffEntry(
+                    match_kind: HeadOnly,
+                    site: clone(site),
+                    base: clone(none),
+                    head: clone(h),
+                ),
+            )
+        }
+    }
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: AllocDiffEntry, b: AllocDiffEntry) -> Order {
+            let by_bytes = float.total_order(
+                float.abs(b.head.bytes - b.base.bytes),
+                float.abs(a.head.bytes - a.base.bytes),
+            )
+            if by_bytes != Equal {
+                return by_bytes
+            }
+            let by_count = float.total_order(
+                float.abs(b.head.count - b.base.count),
+                float.abs(a.head.count - a.base.count),
+            )
+            if by_count != Equal {
+                return by_count
+            }
+            order.compare(site_key(a.site), site_key(b.site))
+        },
+    )
+    prof_export.capped(take rows, limit)
 }
 
 // None unless both captures recorded memory.
@@ -199,91 +307,40 @@ pub fn alloc_diff(
         || option.is_none(hprof_format.meta_get(head, "mem_mode")) {
         return Ok(None)
     }
-    let exact = mem_exact(base)? && mem_exact(head)?
-    let (b_rows, _) = site_traffic(base, exact)
-    let (h_rows, h_index) = site_traffic(head, exact)
-    let mut h_seen: List[bool] = list.new()
-    for _hi in 0u64 .. list.len(h_rows) {
-        list.push(mut h_seen, false)
+    let mut inexact: List[String] = []
+    if let Some(why) = inexact_memory(base)? {
+        list.push(mut inexact, "the base capture \(why)")
     }
-    let mut rows: List[AllocDiffEntry] = list.new()
+    if let Some(why) = inexact_memory(head)? {
+        list.push(mut inexact, "the head capture \(why)")
+    }
     let min_pct: f64 = float.from_int(min_delta_pct_x100) / 100.0
-    for b in b_rows {
-        let (kind, head_bytes, head_count) = match option.copied(map.get(h_index, traffic_key(b))) {
-            Some(hi) => {
-                h_seen[hi] = true
-                (Matched, h_rows[hi].total_bytes, h_rows[hi].total_count)
-            },
-            None => (BaseOnly, 0.0, 0.0),
-        }
-        let delta = float.abs(head_bytes - b.total_bytes)
-        if kind == Matched && float.eq(head_count, b.total_count) && float.le(delta, 0.0) {
-            continue
-        }
-        if kind == Matched
-            && float.gt(b.total_bytes, 0.0)
-            && float.lt(delta * 100.0, min_pct * b.total_bytes) {
-            continue
-        }
-        list.push(
-            mut rows,
-            AllocDiffEntry(
-                match_kind: kind,
-                def_path: clone(b.def_path),
-                file: clone(b.file),
-                line: b.line,
-                allocation_kind: clone(b.allocation_kind),
-                base_bytes: b.total_bytes,
-                head_bytes: head_bytes,
-                base_count: b.total_count,
-                head_count: head_count,
-            ),
-        )
+    Ok(Some(AllocDiff(
+        inexact: take inexact,
+        traffic: diff_figures(site_traffic(base), site_traffic(head), min_pct, limit),
+        peak: diff_figures(site_peak(base), site_peak(head), min_pct, limit),
+    )))
+}
+
+fn write_site(mut out: std.json.Builder, e: AllocDiffEntry) {
+    std.json.builder_string(mut out, diff_match_name(e.match_kind))
+    std.json.builder_opt_str(mut out, e.site.def_path)
+    std.json.builder_opt_str(mut out, e.site.file)
+    prof_export.write_optional_line(mut out, e.site.line)
+}
+
+fn write_change(mut out: std.json.Builder, base: f64, head: f64) {
+    std.json.builder_f64(mut out, base)
+    std.json.builder_f64(mut out, head)
+    std.json.builder_f64(mut out, head - base)
+}
+
+fn write_mean_lifetime(mut out: std.json.Builder, x: AllocFigures) {
+    if float.gt(x.freed, 0.0) {
+        std.json.builder_f64(mut out, float.round(x.lifetime_ns / x.freed))
+    } else {
+        std.json.builder_null(mut out)
     }
-    for hi in 0u64 .. list.len(h_rows) {
-        if h_seen[hi] {
-            continue
-        }
-        let h = view h_rows[hi]
-        list.push(
-            mut rows,
-            AllocDiffEntry(
-                match_kind: HeadOnly,
-                def_path: clone(h.def_path),
-                file: clone(h.file),
-                line: h.line,
-                allocation_kind: clone(h.allocation_kind),
-                base_bytes: 0.0,
-                head_bytes: h.total_bytes,
-                base_count: 0.0,
-                head_count: h.total_count,
-            ),
-        )
-    }
-    std.list.sort_stable(
-        mut rows,
-        scoped fn(a: AllocDiffEntry, b: AllocDiffEntry) -> Order {
-            let by_bytes = float.total_order(
-                float.abs(b.head_bytes - b.base_bytes),
-                float.abs(a.head_bytes - a.base_bytes),
-            )
-            if by_bytes != Equal {
-                return by_bytes
-            }
-            let by_count = float.total_order(
-                float.abs(b.head_count - b.base_count),
-                float.abs(a.head_count - a.base_count),
-            )
-            if by_count != Equal {
-                return by_count
-            }
-            order.compare(
-                site_key(a.def_path, a.file, a.line, a.allocation_kind),
-                site_key(b.def_path, b.file, b.line, b.allocation_kind),
-            )
-        },
-    )
-    Ok(Some(AllocDiff(exact: exact, rows: prof_export.capped(take rows, limit))))
 }
 
 pub fn write_alloc_diff(mut b: std.json.Builder, d: Option[AllocDiff]) {
@@ -292,7 +349,12 @@ pub fn write_alloc_diff(mut b: std.json.Builder, d: Option[AllocDiff]) {
         return
     }
     std.json.begin_object(mut b)
-    std.json.builder_field_bool(mut b, "exact", diff.exact)
+    std.json.builder_field_bool(mut b, "exact", list.is_empty(diff.inexact))
+    std.json.builder_field_array(mut b, "inexact_because")
+    for why in diff.inexact {
+        std.json.builder_string(mut b, why)
+    }
+    std.json.end_array(mut b)
     std.json.builder_key(mut b, "sites")
     prof_export.write_table(
         mut b,
@@ -308,20 +370,43 @@ pub fn write_alloc_diff(mut b: std.json.Builder, d: Option[AllocDiff]) {
             "base_count",
             "head_count",
             "delta_count",
+            "base_freed",
+            "head_freed",
+            "delta_freed",
+            "base_mean_lifetime_ns",
+            "head_mean_lifetime_ns",
         ],
-        diff.rows,
+        diff.traffic,
         scoped fn(mut out: std.json.Builder, e: AllocDiffEntry) {
-            std.json.builder_string(mut out, diff_match_name(e.match_kind))
-            std.json.builder_opt_str(mut out, e.def_path)
-            std.json.builder_opt_str(mut out, e.file)
-            prof_export.write_optional_line(mut out, e.line)
-            std.json.builder_string(mut out, e.allocation_kind)
-            std.json.builder_f64(mut out, e.base_bytes)
-            std.json.builder_f64(mut out, e.head_bytes)
-            std.json.builder_f64(mut out, e.head_bytes - e.base_bytes)
-            std.json.builder_f64(mut out, e.base_count)
-            std.json.builder_f64(mut out, e.head_count)
-            std.json.builder_f64(mut out, e.head_count - e.base_count)
+            write_site(mut out, e)
+            std.json.builder_string(mut out, e.site.allocation_kind)
+            write_change(mut out, e.base.bytes, e.head.bytes)
+            write_change(mut out, e.base.count, e.head.count)
+            write_change(mut out, e.base.freed, e.head.freed)
+            write_mean_lifetime(mut out, e.base)
+            write_mean_lifetime(mut out, e.head)
+        },
+    )
+    std.json.builder_key(mut b, "live_at_peak")
+    prof_export.write_table(
+        mut b,
+        [
+            "match",
+            "def_path",
+            "file",
+            "line",
+            "base_bytes",
+            "head_bytes",
+            "delta_bytes",
+            "base_count",
+            "head_count",
+            "delta_count",
+        ],
+        diff.peak,
+        scoped fn(mut out: std.json.Builder, e: AllocDiffEntry) {
+            write_site(mut out, e)
+            write_change(mut out, e.base.bytes, e.head.bytes)
+            write_change(mut out, e.base.count, e.head.count)
         },
     )
     std.json.end_object(mut b)
