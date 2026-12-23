@@ -18,6 +18,9 @@ type Recording {
     absent: u64,
     previous: Checkpoint,
     slots: Map[String, u64],
+    // Whether each body reads as it did in a program that is otherwise the same text. Headers
+    // evaluate no function, so nothing such a body reads can have changed.
+    unchanged: List[bool],
     same_bindings: bool,
     next: Checkpoint,
     declared: List[u64],
@@ -31,6 +34,7 @@ fn no_recording() -> Recording {
         absent: compile_stats.NEW_BODY,
         previous: no_checkpoint(),
         slots: map.new(),
+        unchanged: ir.empty_list(),
         same_bindings: false,
         next: no_checkpoint(),
         declared: ir.empty_list(),
@@ -47,6 +51,11 @@ fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
     if next.guard == prior.guard {
         for i in 0u64 .. list.len(prior.proofs) {
             index_name(mut r.slots, ir.dup(prior.proofs[i].name), i)
+        }
+        if next.context == prior.context && list.len(next.bodies) == list.len(prior.bodies) {
+            for i in 0u64 .. list.len(next.bodies) {
+                ir.push(mut r.unchanged, next.bodies[i] == prior.bodies[i])
+            }
         }
         r.previous = take prior
     } else {
@@ -222,6 +231,15 @@ fn current_reads(
     Some(digest_bytes(buf))
 }
 
+fn functions_named(idx: RevIndex, functions: List[String]) -> bool {
+    for name in functions {
+        if name_index(idx.fn_by_name, name) == None {
+            return false
+        }
+    }
+    true
+}
+
 fn resolved_reads(key: BodyKey) -> (Digest, Digest) {
     let mut reads: Bytes = list.with_capacity(32 * list.len(key.deps))
     let mut names: Bytes = ir.empty_list()
@@ -271,14 +289,23 @@ fn inspect_recorded(
         return Ok((good, false))
     }
     leave_items(mut c)
-    let key = proof_key(m, c, mut idx, i, entry)
-    compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
+    let unchanged = i < list.len(r.unchanged) && r.unchanged[i]
+    let mut key: Digest = [0; 8]
+    if !unchanged {
+        key = proof_key(m, c, mut idx, i, entry)
+        compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
+    }
     // A body checked in an earlier round was given its reason there.
     let seen = was_revisited(work, i)
     let mut miss = Miss(reason: compile_stats.REPLAY_FAILED, via: None)
-    if !seen && replay_proof(m, mut c, mut idx, i, complete, r, key, mut miss, mut stats)? {
+    if !seen
+        && replay_proof(m, mut c, mut idx, i, complete, r, unchanged, key, mut miss, mut stats)? {
         stats.reused += 1
         return Ok((true, true))
+    }
+    if unchanged {
+        key = proof_key(m, c, mut idx, i, entry)
+        compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
     }
     let local_base = list.len(c.local_ty)
     let lifted_start = list.len(c.lifted)
@@ -433,6 +460,7 @@ fn replay_proof(
     i: u64,
     complete: bool,
     r: Recording,
+    unchanged: bool,
     key: Digest,
     mut miss: Miss,
     mut stats: compile_stats.CheckStats,
@@ -443,7 +471,7 @@ fn replay_proof(
     }
     let row = view r.previous.proofs[slot]
     let blob = view r.previous.blob
-    if row.key != key {
+    if !unchanged && row.key != key {
         miss.reason = compile_stats.BODY_CHANGED
         return Ok(false)
     }
@@ -453,13 +481,15 @@ fn replay_proof(
     }
     let mut pos = row.start
     let mut ok = true
-    let front = unpack_front(blob, mut pos, mut ok)
+    let front = unpack_front(blob, mut pos, !unchanged, mut ok)
     compile_stats.spent(mut stats, compile_stats.BODY_DECODE, 0, pos - row.start)
     if !ok {
         return Ok(false)
     }
     let mut found: Option[BodyKey] = None
-    let same = if r.same_bindings {
+    let same = if unchanged {
+        true
+    } else if r.same_bindings {
         current_reads(m, c, mut idx, front.deps) == Some(row.reads)
     } else {
         let mut now = bare_key(idx.fn_names[i])
@@ -473,7 +503,12 @@ fn replay_proof(
     }
     // A body can still name copies that this check has not made. It asks for them again, and
     // the round that makes them is not the last.
-    let named = same && functions_match(m, c, mut idx, front.functions, front.signatures)
+    let named = same
+        && if unchanged {
+            functions_named(idx, front.functions)
+        } else {
+            functions_match(m, c, mut idx, front.functions, front.signatures)
+        }
     compile_stats.spent(mut stats, compile_stats.BODY_VISITS, list.len(front.deps), 0)
     if !same {
         return Ok(false)
@@ -498,7 +533,7 @@ fn replay_proof(
         let mut nodes = checkpoint_nodes(m, i)
         nodes.first_token = token_of(m, m.functions[i].body)
         let base = list.len(c.local_ty)
-        fits = replay_body(m, mut c, mut idx, nodes, cached, base)?
+        fits = replay_body(m, mut c, mut idx, nodes, cached, base, unchanged)?
         if fits {
             for j in row.views {
                 c.kind[int.widen(nodes.exprs[int.widen(j)])] = VIEW_BINDING
