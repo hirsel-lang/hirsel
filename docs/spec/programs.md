@@ -233,7 +233,9 @@ classifies the concrete launch after checking its target-retained reach, includi
 and foreign calls. Each host grant keeps the provider named by the configuration. A
 seed-only environment supplies the runner's seed or its absence. Native foreign reach or
 a native foreign grant requires execution ([FFI-8](foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
-Live or unsupported launches execute.
+Live or unsupported launches execute. Where every parameter of the selected tests is a
+`Tasks`, each test is classified on its own: one that takes no parameter and only computes
+is determined, whatever the tests beside it do.
 
 A test whose reach holds a function of a foreign module that declares `thread: Initial`
 executes in a process of its own, and that process's initial thread is the module's lane
