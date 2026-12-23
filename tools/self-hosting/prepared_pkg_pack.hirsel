@@ -1090,6 +1090,9 @@ pub type Acquisition {
     contents: Map[String, DecodedContent],
     fetched: List[String],
     active: Map[source.lock.LockSource, bool],
+    // Every source the user's own workspace names. Only these, and what a command asks for
+    // itself, are fetched with a credential.
+    named_here: Map[source.lock.LockSource, bool],
     admitted: bool,
     remaining: u64,
     network: Option[prepared_run.Network],
@@ -1125,6 +1128,7 @@ pub fn acquisition(
         contents: map.new(),
         fetched: [],
         active: map.new(),
+        named_here: map.new(),
         admitted: false,
         remaining: 1073741824,
     )
@@ -1422,42 +1426,71 @@ fn known_origin(state: Acquisition, url: String) -> Option[pkg_git.Origin] {
     }
 }
 
-fn read_git_token_file(path: String) -> Result[String, String] waits {
+/// Lets the sources `ws` names itself be fetched with a configured credential.
+pub fn trust_workspace(mut state: Acquisition, ws: pkg_resolve.DepWorkspace) -> Result[(), String] {
+    let mut tables: List[List[pkg_resolve.DepEntry]] = [clone(ws.workspace_deps)]
+    for member in ws.members {
+        list.push(mut tables, clone(member.deps))
+        list.push(mut tables, clone(member.test_deps))
+    }
+    for deps in tables {
+        for dep in deps {
+            trust_source(mut state, dep.locator)
+        }
+    }
+    for (_, selected) in pkg_resolve.selections(ws)? {
+        trust_source(mut state, selected.locator)
+    }
+    Ok(())
+}
+
+pub fn trust_source(mut state: Acquisition, loc: source.lock.LockSource) {
+    if let Git(..) = loc {
+        map.insert(mut state.named_here, clone(loc), true)
+    }
+}
+
+fn read_git_credential(
+    path: String,
+    user: Option[String],
+) -> Result[pkg_git.Credential, String] waits {
     let Some((parent, name)) = string.rsplit_once(path, "/") else {
         return Error("\(path): credential file path must be absolute")
     }
-    let parent_path = if string.is_empty(parent) {
-        "/"
-    } else {
-        parent
-    }
-    let Ok((dir, _, _)) = prepared_run.readonly_dir(parent_path) else {
-        return Error("\(path): cannot open credential directory")
-    }
-    let data = read_regular_bounded(dir, path, name, 16384) ?=> |why| "\(path): \(why)"
-    let mut end = list.len(data)
-    if end > 0 && data[end - 1] == b'\n' {
-        end -= 1
-        if end > 0 && data[end - 1] == b'\r' {
-            end -= 1
+    let (dir, _, _) = prepared_run.readonly_dir(
+        if parent == "" {
+            "/"
+        } else {
+            parent
+        },
+    )
+        ?=> |why| "\(path): cannot open its directory: \(io_err_msg(why))"
+    let leaf = host.component(string.into_bytes(clone(name)))
+        ?=> |_| "\(path): expected a file name"
+    let mut file = host.open_regular(dir, leaf)
+        ?=> |why| match why {
+            NotFound => "\(path): \(io_err_msg(why))",
+            _ => "\(path): cannot open it; a Git credential must be a regular file, not a link",
         }
+    let meta = host.stat_file(mut file) ?=> |why| "\(path): \(io_err_msg(why))"
+    if !prepared_run.owner_only(dir, name, meta.inode) {
+        return Error(
+            "\(path): a Git credential must be your own file with no group or other access; use chmod 600",
+        )
     }
-    if end == 0 {
-        return Error("\(path): Git credential file is empty")
-    }
-    for i in 0u64 .. end {
-        let b = data[i]
-        if b < 0x21u8 || b > 0x7eu8 {
-            return Error("\(path): Git credential must be printable ASCII without whitespace")
-        }
-    }
-    let Some(token) = string.view_utf8(list.slice(data, 0, end)) else {
-        return Error("\(path): invalid Git credential")
-    }
-    Ok(clone(token))
+    let limit = pkg_git.CREDENTIAL_LIMIT + 1
+    let mut raw: Bytes = list.with_capacity(limit)
+    while list.len(raw) < limit
+        && (host.read(mut file, mut raw) ?=> |why| "\(path): \(io_err_msg(why))") > 0 {}
+    Ok(pkg_git.credential(user, raw) ?=> |why| "\(path): \(why)")
 }
 
-fn ensure_git_auth(d: Dir, mut state: Acquisition) -> Result[(), String] waits {
+/// The credential configured for exactly the repository at `url`.
+fn git_credential(
+    d: Dir,
+    mut state: Acquisition,
+    url: String,
+) -> Result[Option[pkg_git.Credential], String] waits {
     if option.is_none(state.git_auth) {
         let mut configured: List[pkg_registry.GitAuthRoute] = []
         if let Some(data) = self_host.config_at(prepared_run.workspace_config_home(d))? {
@@ -1465,52 +1498,27 @@ fn ensure_git_auth(d: Dir, mut state: Acquisition) -> Result[(), String] waits {
         }
         state.git_auth = Some(take configured)
     }
-    Ok(())
-}
-
-fn git_auth_for_request(
-    routes: List[pkg_registry.GitAuthRoute],
-    repo_url: String,
-    request_url: String,
-) -> Result[Option[String], String] waits {
-    if !string.starts_with(request_url, "\(repo_url)/") {
-        return Ok(None)
+    let routes = option.unwrap_or(clone(state.git_auth), [])
+    match pkg_registry.git_credential(routes, url) {
+        None => Ok(None),
+        Some(BearerFile(path)) => Ok(Some(read_git_credential(path, None)?)),
+        Some(BasicTokenFile(user, file)) => Ok(Some(read_git_credential(file, Some(user))?)),
     }
-    for entry in routes {
-        if entry.repository == repo_url {
-            match view entry.credential {
-                BearerFile(path) => {
-                    let token = read_git_token_file(clone(path))?
-                    return Ok(Some("Bearer \(token)"))
-                },
-                BasicTokenFile(user, file) => {
-                    let token = read_git_token_file(clone(file))?
-                    let encoded = std.base64.encode_string(string.as_bytes("\(user):\(token)"))
-                    return Ok(Some("Basic \(encoded)"))
-                },
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn exchanged(
     network: prepared_run.Network,
-    routes: List[pkg_registry.GitAuthRoute],
-    repo_url: String,
     ask: pkg_git.Ask,
     mut answer: pkg_git.Answer,
 ) -> Result[(), String] waits {
-    let auth = git_auth_for_request(routes, repo_url, ask.url)?
-    let sent_auth = option.is_some(auth)
     prepared_run.git_exchange(
         network,
         ask.url,
         ask.body,
-        auth,
+        ask.authorization,
         scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] waits {
             if opening {
-                return pkg_git.answered_with_auth(mut answer, data, head, sent_auth)
+                return pkg_git.answered(mut answer, data, head)
             }
             Ok(!pkg_git.received(mut answer, data)?)
         },
@@ -1532,17 +1540,17 @@ pub fn git_tip(
     let Some(network) = state.network else {
         return Error("git:\(url): this command cannot reach the network")
     }
-    ensure_git_auth(d, mut state)?
-    let routes = option.unwrap_or(clone(state.git_auth), [])
+    let credential = git_credential(d, mut state, url)?
     let mut origin = known_origin(state, url)
     let mut budget = git.wire.budget("git:\(url)")
     let tip = pkg_git.resolve(
         url,
         wanted,
+        credential,
         mut origin,
         mut budget,
         scoped fn(ask: pkg_git.Ask, mut answer: pkg_git.Answer) -> Result[(), String] waits {
-            exchanged(network, routes, url, ask, mut answer)
+            exchanged(network, ask, mut answer)
         },
     )?
     if let Some(take found) = take origin {
@@ -1596,6 +1604,7 @@ pub fn git_bundle(
     if map.contains(state.active, loc) {
         return Error("\(spelling): cyclic Git dependency")
     }
+    let trusted = map.is_empty(state.active) || map.contains(state.named_here, loc)
     if map.is_empty(state.active) {
         state.budget = git.wire.budget(
             match id {
@@ -1625,8 +1634,11 @@ pub fn git_bundle(
             let Some(network) = state.network else {
                 return Error("\(spelling): this command cannot fetch it; run hirsel fetch first")
             }
-            ensure_git_auth(d, mut state)?
-            let routes = option.unwrap_or(clone(state.git_auth), [])
+            let credential = if trusted {
+                git_credential(d, mut state, url)?
+            } else {
+                None
+            }
             let mut origin = known_origin(state, url)
             let named = match map.get(state.named, key) {
                 Some(name) => Some(clone(name)),
@@ -1636,6 +1648,7 @@ pub fn git_bundle(
                 loc,
                 id,
                 named,
+                credential,
                 mut origin,
                 mut state.budget,
                 scoped fn() -> Result[HostFile, String] waits {
@@ -1645,16 +1658,19 @@ pub fn git_bundle(
                     ask: pkg_git.Ask,
                     mut answer: pkg_git.Answer,
                 ) -> Result[(), String] waits {
-                    exchanged(network, routes, url, ask, mut answer)
+                    exchanged(network, ask, mut answer)
                 },
             )?
         }
         list.push(mut state.fetched, clone(spelling))
         take opened
     }
+    let credential = clone(snap.credential)
     let ws = loaded_workspace(
-        pkg_resolve.git_workspace(mut snap, selected, generation_platform.release())?,
-    )?
+        pkg_resolve.git_workspace(mut snap, selected, generation_platform.release())
+            ?=> |why| pkg_git.shown(credential, why),
+    )
+        ?=> |why| pkg_git.shown(credential, why)
     let order = pub_topological_order(ws, false)?
     let mut staged: Map[String, StagedMember] = map.new()
     let mut source = Some(take snap)

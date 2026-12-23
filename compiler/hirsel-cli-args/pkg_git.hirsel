@@ -3,11 +3,12 @@ type Objects = Local(git.repository.Repository) | Fetched(git.wire.Pack)
 
 pub type Snapshot {
     objects: Objects,
-    tree: git.object.Id
+    tree: git.object.Id,
+    credential: Option[Credential]
 }
 
 pub fn committed(repo: git.repository.Repository, revision: git.repository.Revision) -> Snapshot {
-    Snapshot(objects: Local(clone(repo)), tree: clone(revision.tree))
+    Snapshot(objects: Local(clone(repo)), tree: clone(revision.tree), credential: None)
 }
 
 pub fn snapshot(
@@ -64,15 +65,76 @@ fn blob(mut objects: Objects, id: git.object.Id) -> Result[Bytes, String] waits 
 
 const DISCOVERY: String = "/info/refs?service=git-upload-pack"
 
-/// One request of a fetch. `body` is absent for the discovery GET.
+pub const CREDENTIAL_LIMIT: u64 = 16384
+
+/// What one repository's requests carry to authenticate.
+pub opaque type Credential {
+    authorization: String,
+    // The token, and the encoded form a server sees. No message may repeat either.
+    hidden: List[String],
+}
+
+/// Reads a credential file's bytes. The token is the Bearer token, or the password of `user`.
+pub fn credential(user: Option[String], raw: Bytes) -> Result[Credential, String] {
+    let mut end = list.len(raw)
+    if end > CREDENTIAL_LIMIT {
+        return Error("a Git credential file holds at most 16 KiB")
+    }
+    if end > 0 && raw[end - 1] == b'\n' {
+        end -= 1
+        if end > 0 && raw[end - 1] == b'\r' {
+            end -= 1
+        }
+    }
+    let mut printable = end > 0
+    for i in 0u64 .. end {
+        printable = printable && raw[i] > 0x20u8 && raw[i] < 0x7fu8
+    }
+    let (true, Some(token)) = (printable, string.view_utf8(list.slice(raw, 0, end))) else {
+        return Error("a Git credential is one line of printable ASCII without whitespace")
+    }
+    let Some(name) = user else {
+        return Ok(Credential(authorization: "Bearer \(token)", hidden: [clone(token)]))
+    }
+    let encoded = std.base64.encode_string(string.as_bytes("\(name):\(token)"))
+    Ok(Credential(authorization: "Basic \(encoded)", hidden: [clone(token), clone(encoded)]))
+}
+
+fn repeats(credential: Option[Credential], text: String) -> bool {
+    let Some(c) = credential else {
+        return false
+    }
+    for part in c.hidden {
+        if string.contains(text, part) {
+            return true
+        }
+    }
+    false
+}
+
+/// A failure caused by what a snapshot holds, unless it repeats the credential that fetched it.
+pub fn shown(credential: Option[Credential], why: String) -> String {
+    if repeats(credential, why) {
+        return "the repository repeats its Git credential, so its content is not shown"
+    }
+    clone(why)
+}
+
+/// One request of a fetch. `body` is absent for the discovery GET, and `authorization` for a
+/// request without a credential.
 pub type Ask {
     url: String,
-    body: Option[Bytes]
+    body: Option[Bytes],
+    authorization: Option[String]
 }
 
 /// Reads one answer as its bytes arrive.
 pub opaque type Answer {
     discovery: bool,
+    authenticated: bool,
+    // The Git library refuses every pack it is told is authenticated, so it reads that one as
+    // anonymous and `received` hides what the server said.
+    hides: bool,
     moved: Option[String],
     parser: git.wire.Response,
     budget: git.wire.Budget,
@@ -81,15 +143,11 @@ pub opaque type Answer {
 
 /// Judges an answer's head. False means its body is not wanted.
 pub fn answered(mut a: Answer, raw: Bytes, head: std.http1.Head) -> Result[bool, String] {
-    answered_with_auth(mut a, raw, head, false)
-}
-
-pub fn answered_with_auth(
-    mut a: Answer,
-    raw: Bytes,
-    head: std.http1.Head,
-    sent_auth: bool,
-) -> Result[bool, String] {
+    if a.authenticated && head.status >= 300 && head.status < 400 {
+        return Error(
+            "the server answered \(head.status), and a request with a Git credential follows no redirect; use the repository's own URL",
+        )
+    }
     let mut location: Option[String] = None
     let mut coding: Option[String] = None
     for i in 0u64 .. head.count {
@@ -97,7 +155,13 @@ pub fn answered_with_auth(
         let name = list.slice(raw, f.name.start, f.name.end)
         let value = list.slice(raw, f.value.start, f.value.end)
         if std.http1.equal_ascii(name, b"content-encoding") {
-            coding = Some(git.wire.quote(value))
+            coding = Some(
+                if a.authenticated {
+                    ""
+                } else {
+                    " \(git.wire.quote(value))"
+                },
+            )
         } else if std.http1.equal_ascii(name, b"location") {
             if option.is_some(location) {
                 return Error("the server answered \(head.status)")
@@ -116,7 +180,7 @@ pub fn answered_with_auth(
         return Ok(false)
     }
     if head.status == 401 || head.status == 403 {
-        if sent_auth {
+        if a.authenticated {
             return Error("the repository refused the configured Git credential")
         }
         return Error(
@@ -127,7 +191,7 @@ pub fn answered_with_auth(
         return Error("the server answered \(head.status)")
     }
     if let Some(name) = coding {
-        return Error("the server answered with Content-Encoding \(name)")
+        return Error("the server answered with Content-Encoding\(name)")
     }
     Ok(true)
 }
@@ -137,6 +201,9 @@ pub fn received(mut a: Answer, chunk: Bytes) -> Result[bool, String] waits {
     let done = git.wire.consume(mut a.parser, mut a.budget, chunk)
     if result.is_err(done) {
         a.damaged = git.wire.damaged(a.parser)
+        if a.hides && !git.wire.plain(a.parser) {
+            return Error("the server refused the authenticated Git request")
+        }
     }
     done
 }
@@ -164,7 +231,8 @@ fn redirect(from: String, location: String) -> Result[String, String] {
 /// Where a repository answers once its redirects are followed, and what it can do.
 pub type Origin {
     base: String,
-    caps: git.wire.Capabilities
+    caps: git.wire.Capabilities,
+    authenticated: bool
 }
 
 /// The branch or tag a lookup settled on, by full name, and the object it names.
@@ -175,8 +243,16 @@ pub type Tip {
 
 type Failure = Conversation(String) | Damage(String) | Misnamed(String)
 
+fn authorization(credential: Option[Credential]) -> Option[String] {
+    match credential {
+        Some(c) => Some(clone(c.authorization)),
+        None => None,
+    }
+}
+
 fn discover(
     url: String,
+    credential: Option[Credential],
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[Origin, String] waits {
@@ -185,13 +261,18 @@ fn discover(
     loop {
         let mut a = Answer(
             discovery: true,
+            authenticated: option.is_some(credential),
+            hides: false,
             moved: None,
-            parser: git.wire.response(git.wire.Discover, false, None),
+            parser: git.wire.response(git.wire.Discover, option.is_some(credential), None),
             budget: clone(budget),
             damaged: false,
         )
         let asked = "\(base)\(DISCOVERY)"
-        exchange(Ask(url: clone(asked), body: None), mut a)?
+        exchange(
+            Ask(url: clone(asked), body: None, authorization: authorization(credential)),
+            mut a,
+        )?
         budget = clone(a.budget)
         if let Some(location) = view a.moved {
             if hops >= 3 {
@@ -203,7 +284,13 @@ fn discover(
         }
         let Answer(parser: take parser, ..) = take a
         return match git.wire.finish(take parser)? {
-            Advertised(caps) => Ok(Origin(base: take base, caps: clone(caps))),
+            Advertised(
+                caps,
+            ) => Ok(Origin(
+                base: take base,
+                caps: clone(caps),
+                authenticated: option.is_some(credential),
+            )),
             _ => Error("the server does not speak Git protocol version 2"),
         }
     }
@@ -211,34 +298,54 @@ fn discover(
 
 fn reached(
     url: String,
+    credential: Option[Credential],
     mut known: Option[Origin],
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[Origin, String] waits {
     if let Some(origin) = view known {
-        return Ok(clone(origin))
+        // An anonymous discovery may have been redirected.
+        if origin.authenticated == option.is_some(credential) {
+            return Ok(clone(origin))
+        }
     }
-    let origin = discover(url, mut budget, exchange)?
+    let origin = discover(url, credential, mut budget, exchange)?
     known = Some(clone(origin))
     Ok(take origin)
 }
 
 fn ask(
     origin: Origin,
+    credential: Option[Credential],
     request: git.wire.Request,
     take body: Bytes,
     take store: Option[HostFile],
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[git.wire.Reply, Failure] waits {
+    let authenticated = option.is_some(credential)
+    let hides = if let Upload(..) = request {
+        authenticated
+    } else {
+        false
+    }
     let mut a = Answer(
         discovery: false,
+        authenticated,
+        hides,
         moved: None,
-        parser: git.wire.response(request, false, take store),
+        parser: git.wire.response(request, authenticated && !hides, take store),
         budget: clone(budget),
         damaged: false,
     )
-    let sent = exchange(Ask(url: "\(origin.base)/git-upload-pack", body: Some(take body)), mut a)
+    let sent = exchange(
+        Ask(
+            url: "\(origin.base)/git-upload-pack",
+            body: Some(take body),
+            authorization: authorization(credential),
+        ),
+        mut a,
+    )
     budget = clone(a.budget)
     if let Error(take why) = sent {
         return Error(
@@ -260,14 +367,16 @@ fn ask(
 
 fn listed(
     url: String,
+    credential: Option[Credential],
     prefixes: List[String],
     mut known: Option[Origin],
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[List[git.wire.Reference], String] waits {
-    let origin = reached(url, mut known, mut budget, exchange)?
+    let origin = reached(url, credential, mut known, mut budget, exchange)?
     let reply = ask(
         origin,
+        credential,
         git.wire.ListRefs(origin.caps.format),
         git.wire.listing(origin.caps, prefixes),
         None,
@@ -292,6 +401,11 @@ fn listed(
                 return Error(take malformed)
             }
         }
+        if let Some(target) = view row.symref {
+            if repeats(credential, target) {
+                return Error(take malformed)
+            }
+        }
         list.push(mut found, clone(row))
     }
     Ok(take found)
@@ -312,6 +426,7 @@ fn hexadecimal(text: String) -> bool {
 pub fn resolve(
     url: String,
     wanted: Option[String],
+    credential: Option[Credential],
     mut known: Option[Origin],
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
@@ -324,7 +439,7 @@ pub fn resolve(
             ["refs/tags/\(name)", "refs/heads/\(name)"]
         },
     }
-    let found = listed(url, names, mut known, mut budget, exchange)
+    let found = listed(url, credential, names, mut known, mut budget, exchange)
         ?=> |why| "fetching git:\(url) failed: \(why)"
     let Some(name) = wanted else {
         if !list.is_empty(found) {
@@ -364,17 +479,19 @@ fn converse(
     url: String,
     rev: String,
     named: Option[String],
+    credential: Option[Credential],
     mut known: Option[Origin],
     mut budget: git.wire.Budget,
     place: scoped fn() -> Result[HostFile, String] waits,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[Snapshot, Failure] waits {
-    let origin = reached(url, mut known, mut budget, exchange) ?=> Conversation
+    let origin = reached(url, credential, mut known, mut budget, exchange) ?=> Conversation
     let format = origin.caps.format
     let wants = git.wire.fetch(origin.caps, rev) ?=> Conversation
     let file = place() ?=> Conversation
     let reply = ask(
         origin,
+        credential,
         git.wire.Upload(format, clone(rev)),
         take wants,
         Some(take file),
@@ -398,7 +515,7 @@ fn converse(
     let Some(take tree) = git.object.from_bytes(format, raw) else {
         return Error(Damage("commit \(rev) has no tree"))
     }
-    Ok(Snapshot(objects: Fetched(take pack), tree: take tree))
+    Ok(Snapshot(objects: Fetched(take pack), tree: take tree, credential: clone(credential)))
 }
 
 /// Fetches a source's pinned commit over Git's smart HTTPS protocol. `id` names the package
@@ -408,6 +525,7 @@ pub fn fetch(
     loc: source.lock.LockSource,
     id: Option[String],
     named: Option[String],
+    credential: Option[Credential],
     mut known: Option[Origin],
     mut budget: git.wire.Budget,
     place: scoped fn() -> Result[HostFile, String] waits,
@@ -416,16 +534,16 @@ pub fn fetch(
     let Git(url: url, rev: rev, ..) = view loc else {
         return Error("expected a Git source")
     }
-    let shown = source.lock.source_display(loc)
+    let spelling = source.lock.source_display(loc)
     let who = match id {
         Some(id) => "\(id): ",
         None => ""
     }
     Ok(
-        converse(url, rev, named, mut known, mut budget, place, exchange)
+        converse(url, rev, named, credential, mut known, mut budget, place, exchange)
             ?=> |why| match why {
-                Conversation(cause) => "\(who)fetching \(shown) failed: \(cause)",
-                Damage(cause) => "\(who)\(shown) sent a bad pack: \(cause)",
+                Conversation(cause) => "\(who)fetching \(spelling) failed: \(cause)",
+                Damage(cause) => "\(who)\(spelling) sent a bad pack: \(shown(credential, cause))",
                 Misnamed(cause) => clone(cause),
             },
     )

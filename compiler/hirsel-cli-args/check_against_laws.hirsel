@@ -1393,19 +1393,28 @@ fn git_reply(head: String, body: Bytes) -> Bytes {
     out
 }
 
-// Each reply answers the next request. The requests' URLs are returned in order.
+// Each reply answers the next request. The requests' URLs are returned in order. Every request
+// carries `auth`, and nothing else.
 fn fetch_served(
     d: Dir,
     replies: List[Bytes],
+    auth: Option[(Option[String], String)],
 ) -> (Result[pkg_git.Snapshot, String], List[String]) waits {
     let loc = result.unwrap(source.lock.git_source("https://git.example.test/r", SERVED_REV, None))
     let mut budget = git.wire.budget("outer")
     let mut asked: List[String] = []
     let mut known: Option[pkg_git.Origin] = None
+    let mut credential: Option[pkg_git.Credential] = None
+    let mut header: Option[String] = None
+    if let Some((user, sent)) = auth {
+        credential = Some(result.unwrap(pkg_git.credential(user, b"madeUp\r\n")))
+        header = Some(clone(sent))
+    }
     let got = pkg_git.fetch(
         loc,
         Some("example.test/lib@1"),
         None,
+        credential,
         mut known,
         mut budget,
         scoped fn() -> Result[HostFile, String] waits {
@@ -1418,6 +1427,7 @@ fn fetch_served(
             if let Some(body) = view ask.body {
                 assert(body == string.as_bytes(SERVED_WANT))
             }
+            assert(ask.authorization == header)
             let at = list.len(asked)
             list.push(mut asked, clone(ask.url))
             serve_git(mut a, replies[at])
@@ -1437,7 +1447,7 @@ fn git_https_fetch_reads_what_git_serves_and_names_each_failure(d: Dir) waits {
     let (
         take got,
         take asked,
-    ) = fetch_served(d, [clone(moved), clone(offer), git_reply("200 OK", pack)])
+    ) = fetch_served(d, [clone(moved), clone(offer), git_reply("200 OK", pack)], None)
     let mut snap = match take got {
         Ok(take snap) => take snap,
         Error(why) => fail(why),
@@ -1505,7 +1515,7 @@ fn git_https_fetch_reads_what_git_serves_and_names_each_failure(d: Dir) waits {
         ([clone(offer), git_reply("200 OK", torn)], "", true),
     ]
     for (replies, cause, damaged) in cases {
-        let (got, _) = fetch_served(d, replies)
+        let (got, _) = fetch_served(d, replies, None)
         let Error(why) = got else {
             fail("accepted: \(cause)")
         }
@@ -1517,6 +1527,145 @@ fn git_https_fetch_reads_what_git_serves_and_names_each_failure(d: Dir) waits {
                 fail(why)
             }
         }
+    }
+}
+
+/// `printf ci:madeUp | base64` is Y2k6bWFkZVVw.
+@test
+fn an_authenticated_fetch_stays_at_its_repository_and_shows_no_answer(d: Dir) waits {
+    let bearer: (Option[String], String) = (None, "Bearer madeUp")
+    let basic: (Option[String], String) = (Some("ci"), "Basic Y2k6bWFkZVVw")
+    let offer = git_reply("200 OK", string.as_bytes(SERVED_CAPABILITIES))
+    let pack = result.unwrap(std.hex.decode_string(SERVED_PACK))
+    let discovery = "https://git.example.test/r/info/refs?service=git-upload-pack"
+    let upload = "https://git.example.test/r/git-upload-pack"
+    for auth in [clone(bearer), clone(basic)] {
+        let (
+            got,
+            asked,
+        ) = fetch_served(d, [clone(offer), git_reply("200 OK", pack)], Some(clone(auth)))
+        assert(result.is_ok(got) && asked == [clone(discovery), clone(upload)])
+    }
+    let stays = "a request with a Git credential follows no redirect; use the repository's own URL"
+    let moved = git_reply(
+        "302 Go\r\nLocation: https://git.example.test/r/madeUp/info/refs?service=git-upload-pack",
+        b"",
+    )
+    let echo = git_reply("200 OK", b"001bERR madeUp Y2k6bWFkZVVw")
+    let hidden = "the server refused the authenticated Git request"
+    let cases: List[
+        (List[Bytes], String),
+    ] = [
+        ([clone(moved)], "the server answered 302, and \(stays)"),
+        ([clone(offer), clone(moved)], "the server answered 302, and \(stays)"),
+        ([clone(echo)], clone(hidden)),
+        ([clone(offer), clone(echo)], hidden),
+        (
+            [git_reply("200 OK\r\nContent-Encoding: madeUp", b"")],
+            "the server answered with Content-Encoding",
+        ),
+        ([git_reply("401 No", b"")], "the repository refused the configured Git credential"),
+    ]
+    for (replies, cause) in cases {
+        let (got, asked) = fetch_served(d, replies, Some(clone(basic)))
+        let Error(why) = got else {
+            fail("accepted: \(cause)")
+        }
+        if why
+            != "example.test/lib@1: fetching git:https://git.example.test/r#\(SERVED_REV) failed: \(cause)"
+            || list.len(asked) != list.len(replies) {
+            fail(why)
+        }
+    }
+}
+
+/// An anonymous lookup may end at another repository. A credential never follows it there, and a
+/// listing never repeats one.
+@test
+fn an_authenticated_lookup_starts_at_the_repository_it_names() waits {
+    let url = "https://git.example.test/r"
+    let mut known: Option[pkg_git.Origin] = None
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let moved = git_reply(
+        "302 Go\r\nLocation: https://forge.example.test/s/info/refs?service=git-upload-pack",
+        b"",
+    )
+    let offer = git_reply("200 OK", string.as_bytes(SERVED_CAPABILITIES))
+    let main = "0050\(id) HEAD symref-target:refs/heads/main\n0000"
+    let echo = "0052\(id) HEAD symref-target:refs/heads/madeUp\n0000"
+    let from = "https://git.example.test/r"
+    let to = "https://forge.example.test/s"
+    let refs = "/info/refs?service=git-upload-pack"
+    let post = "/git-upload-pack"
+    let lookups: List[
+        (bool, List[Bytes], List[String], bool),
+    ] = [
+        (
+            false,
+            [clone(moved), clone(offer), git_reply("200 OK", string.as_bytes(main))],
+            ["\(from)\(refs)", "\(to)\(refs)", "\(to)\(post)"],
+            true,
+        ),
+        (
+            true,
+            [clone(offer), git_reply("200 OK", string.as_bytes(main))],
+            ["\(from)\(refs)", "\(from)\(post)"],
+            true,
+        ),
+        (true, [git_reply("200 OK", string.as_bytes(echo))], ["\(from)\(post)"], false),
+    ]
+    for (auth, replies, want, accepted) in lookups {
+        let mut budget = git.wire.budget("outer")
+        let mut asked: List[String] = []
+        let credential = if auth {
+            Some(result.unwrap(pkg_git.credential(None, b"madeUp")))
+        } else {
+            None
+        }
+        let got = pkg_git.resolve(
+            url,
+            None,
+            credential,
+            mut known,
+            mut budget,
+            scoped fn(ask: pkg_git.Ask, mut a: pkg_git.Answer) -> Result[(), String] waits {
+                let at = list.len(asked)
+                list.push(mut asked, clone(ask.url))
+                serve_git(mut a, replies[at])
+            },
+        )
+        assert(asked == want)
+        match got {
+            Ok(tip) => assert(accepted && tip.rev == id),
+            Error(why) => assert(!accepted && !string.contains(why, "madeUp")),
+        }
+    }
+}
+
+/// hdata.md, "Private Git credentials".
+@test
+fn a_git_credential_file_is_one_short_printable_line() {
+    for good in [b"madeUp", b"madeUp\n", b"madeUp\r\n"] {
+        assert(result.is_ok(pkg_git.credential(None, good)))
+    }
+    let mut full: Bytes = []
+    for _ in 0u64 .. 16384 {
+        list.push(mut full, b'x')
+    }
+    assert(result.is_ok(pkg_git.credential(None, full)))
+    list.push(mut full, b'\n')
+    assert(result.is_err(pkg_git.credential(None, full)))
+    for bad in [
+        b"",
+        b"\n",
+        b"\r\n",
+        b"made up",
+        b"madeUp\n\n",
+        b"madeUp\r",
+        b"made\tUp",
+        b"mad\xc3\xa9",
+    ] {
+        assert(result.is_err(pkg_git.credential(None, bad)))
     }
 }
 
@@ -1595,6 +1744,7 @@ fn a_git_name_settles_on_the_one_branch_or_tag_the_server_lists() waits {
         let got = pkg_git.resolve(
             url,
             wanted,
+            None,
             mut known,
             mut budget,
             scoped fn(ask: pkg_git.Ask, mut a: pkg_git.Answer) -> Result[(), String] waits {

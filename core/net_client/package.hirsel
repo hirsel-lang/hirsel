@@ -170,8 +170,6 @@ pub fn archive_redirect(
     archive_hop(s, url, prior.count, deadline_ns, connect_ns, silence_ns)
 }
 
-pub type Credential: send = Anonymous | Workspace(git_custody.Custody)
-
 type Operation: send =
     Discover
     | ListRefs(git.wire.Capabilities, List[String])
@@ -201,67 +199,11 @@ fn git_redirect(r: client.Response, code: u16, hops: u64) -> Result[Follow, clie
     Ok(Follow(route: take route, count: hops + 1, goal: None))
 }
 
-// The credential route compares the original path. Normalizing a URI first
-// could turn an alternate spelling into a credential-bearing request.
-fn binding(url: String) -> Result[(String, u16, String), client.Error] {
-    let endpoint = client.endpoint(Git(clone(url)))?
-    let uri = std.uri.parse(url) ?=> |_| Denied
-    let mut name = string.new()
-    match uri.host {
-        Some(Ip6(_)) => {
-            let ip = std.net.parse_ip(endpoint.name) ?=> |_| Denied
-            std.net.push_ip(mut name, ip)
-        },
-        Some(Name(_)) => {
-            for b in string.as_bytes(endpoint.name) {
-                if !int.is_ascii_alpha(b) && !int.is_ascii_digit(b) && b != 45 && b != 46 {
-                    return Error(Denied)
-                }
-            }
-            name = clone(endpoint.name)
-        },
-        None => return Error(Denied),
-    }
-    let path = string.slice(url, uri.path.start, uri.path.end)
-    if path == ""
-        || std.string.contains(path, "//")
-        || std.string.contains("\(path)/", "/./")
-        || std.string.contains("\(path)/", "/../")
-        || std.string.ends_with(path, "/")
-        || std.string.contains(path, "%") {
-        return Error(Denied)
-    }
-    Ok((take name, endpoint.port, clone(path)))
-}
-
-fn authorize_git(
-    repository: String,
-    auth: Credential,
-    mut headers: List[std.http_client.Header],
-) -> Result[(), client.Error] {
-    if let Workspace(custody) = auth {
-        let (take bound, take key, take prefix) = match git_custody.transport(custody) {
-            Bearer(take url, take key) => (take url, take key, b"Bearer "),
-            Basic(take url, take key) => (take url, take key, b"Basic "),
-        }
-        if binding(bound)? != binding(repository)? {
-            return Error(Denied)
-        }
-        list.push(
-            mut headers,
-            std.http_client.Header(name: "Authorization", value: Protected(take prefix, take key)),
-        )
-    }
-    Ok(())
-}
-
 fn git_request(
     repository: String,
-    auth: Credential,
     op: Operation,
 ) -> Result[(std.http_client.Fetch, git.wire.Request), client.Error] {
     let mut headers: List[std.http_client.Header] = [field("Git-Protocol", b"version=2")]
-    authorize_git(repository, auth, mut headers)?
     let (take data, take parser) = match op {
         Discover => return Ok((get("\(repository)\(DISCOVERY)", take headers), git.wire.Discover)),
         ListRefs(
@@ -285,7 +227,7 @@ fn git_request(
     Ok((take request, take parser))
 }
 
-fn git_failure(take e: client.Error, auth: bool, body: bool) -> client.Error {
+fn git_failure(take e: client.Error) -> client.Error {
     match e {
         Transport(Http(Deadline))
             | Transport(Uncertain(Deadline))
@@ -294,36 +236,12 @@ fn git_failure(take e: client.Error, auth: bool, body: bool) -> client.Error {
             ) => return Protocol("the server sent nothing for 60 s"),
         _ => {},
     }
-    if auth {
-        if body {
-            return Protocol("could not read authenticated Git response")
-        }
-        return Protocol("authenticated HTTPS request failed")
-    }
     take e
-}
-
-fn git_result(
-    auth: Credential,
-    take parser: git.wire.Response,
-) -> Result[git.wire.Reply, client.Error] waits {
-    let answer = git.wire.finish(take parser) ?=> Protocol
-    match auth {
-        Anonymous => Ok(take answer),
-        Workspace(custody) => match take answer {
-            Advertised(caps) => Ok(Advertised(caps)),
-            Listed(
-                take rows,
-            ) => Ok(Listed(git_custody.release_listing(custody, take rows) ?=> Protocol)),
-            Received(_) => Error(Denied),
-        },
-    }
 }
 
 fn git_hop(
     s: client.Session,
     repository: String,
-    auth: Credential,
     op: Operation,
     take store: Option[HostFile],
     hops: u64,
@@ -338,29 +256,17 @@ fn git_hop(
     if bound != repository {
         return Error(Denied)
     }
-    let authenticated = match auth {
-        Anonymous => false,
-        _ => true
-    }
-    match (view auth, view op) {
-        (Anonymous, _) | (_, Discover) | (Workspace(_), ListRefs(..)) => {},
-        _ => return Error(Denied),
-    }
-    let (take req, take request) = git_request(repository, auth, op)?
-    let mut r = client.issue(s, req, hops, deadline_ns, connect_ns, silence_ns)
-        ?=> |e| git_failure(take e, authenticated, false)
+    let (take req, take request) = git_request(repository, op)?
+    let mut r = client.issue(s, req, hops, deadline_ns, connect_ns, silence_ns) ?=> git_failure
     {
         let h = client.head(r)
         let code = std.http_client.status(h)
         if code >= 300 && code < 400 {
-            if authenticated {
-                return Error(Protocol("authenticated Git requests do not follow redirects"))
-            }
             if let Discover = op {
                 return Ok(Moved(git_redirect(r, code, hops)?))
             }
         }
-        if !authenticated && (code == 401 || code == 403) {
+        if code == 401 || code == 403 {
             return Error(Protocol(
                 "the repository does not exist or requires authentication; no Git credential was sent",
             ))
@@ -371,9 +277,6 @@ fn git_hop(
         for i in 0 .. std.http_client.field_count(h) {
             let (key, value) = option.unwrap(std.http_client.field_at(h, i))
             if std.http1.equal_ascii(key, b"content-encoding") {
-                if authenticated {
-                    return Error(Protocol("the server answered with Content-Encoding"))
-                }
                 return Error(Protocol(
                     "the server answered with Content-Encoding \(git.wire.quote(value))",
                 ))
@@ -382,11 +285,11 @@ fn git_hop(
     }
     let advertised = std.http_client.advertised_length(client.head(r))
     let mut received = 0u64
-    let mut parser = git.wire.response(request, authenticated, take store)
+    let mut parser = git.wire.response(request, false, take store)
     let mut buf: Bytes = list.with_capacity(65536)
     loop {
         list.clear(mut buf)
-        let size = client.read(mut r, mut buf) ?=> |e| git_failure(take e, authenticated, true)
+        let size = client.read(mut r, mut buf) ?=> git_failure
         if size == 0 {
             break
         }
@@ -398,7 +301,7 @@ fn git_hop(
             break
         }
     }
-    let answer = git_result(auth, take parser)?
+    let answer = git.wire.finish(take parser) ?=> Protocol
     let Upload(_, rev) = op else {
         return Ok(Answer(take answer))
     }
@@ -413,7 +316,6 @@ fn git_hop(
 fn git_exchange(
     s: client.Session,
     repository: String,
-    auth: Credential,
     op: Operation,
     take store: Option[HostFile],
     mut budget: git.wire.Budget,
@@ -421,7 +323,7 @@ fn git_exchange(
     connect_ns: u64,
     silence_ns: u64,
 ) -> Result[Outcome, client.Error] waits {
-    git_hop(s, repository, auth, op, take store, 0, mut budget, deadline_ns, connect_ns, silence_ns)
+    git_hop(s, repository, op, take store, 0, mut budget, deadline_ns, connect_ns, silence_ns)
 }
 
 fn git_follow(
@@ -438,7 +340,6 @@ fn git_follow(
     git_hop(
         s,
         repository,
-        Anonymous,
         Discover,
         None,
         prior.count,
