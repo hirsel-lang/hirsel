@@ -55,7 +55,7 @@ pub fn trigger(mut t: StopTrigger)
 
 `advance_to`, `set_wall`, `idle` and `idle_armed` are in module `clock`, and `trigger` in module `process`.
 - **Served ports.** `provide.dir`, `net`, `stdout` and `stderr` admit the port's room of `n`
-  bytes, with a cell's 32, from the current limit and raise `Capacity` when it is refused;
+  bytes, with the port's price ([MEM-24](budgets.md#mem-24-logical-charges)), from the current limit and raise `Capacity` when it is refused;
   the room is held until the port is sealed and nothing can still use it (Sealing, below),
   or until that limit ends, when the port is withdrawn (Cell lifetime, below). Each operation on the capability waits after issue as a `Call`
   queued on the port, in the order the operations were issued. `provide.next` returns the
@@ -110,11 +110,11 @@ pub fn trigger(mut t: StopTrigger)
   A sealed port's room returns to the limit that paid for it, once, when the last waiting
   caller has left and the last `File`, `Entries`, socket, listener, process or pipe the port
   issued is dropped. Dropping the capability is not needed, since it is plain and a copy may
-  remain. The cell's 32 bytes, and 32 for each `Dir` id issued, stay charged until the limit
+  remain. The port's price, and 32 for each `Dir` id issued, stay charged until the limit
   ends.
 - **Terminal.** `provide.stdout` and `provide.stderr` take the stream's terminal
-  explicitly: `None` is not a terminal, and `Some(size)` is a terminal of that size. For the
-  stream's whole life `stdout.is_terminal` and `stderr.is_terminal` on the result return
+  explicitly: `None` is not a terminal, and `Some(size)` is a terminal of that size. Until the
+  port is withdrawn `stdout.is_terminal` and `stderr.is_terminal` on the result return
   whether it is `Some`, and `stdout.size` and `stderr.size` return the size, or `None` when
   either dimension is 0 ([Size](../../core/std/api/stdin.md#size)). Both are answered by the
   capability itself, never queued on the port, and a sealed port still answers them. There
@@ -147,7 +147,7 @@ pub fn trigger(mut t: StopTrigger)
   little-endian bytes per step, so the same seed gives the same bytes on every engine.
   `provide.random_tape(take b)` supplies successive whole draws from `b`, or raises
   `Bounds` without moving the cursor if the next draw does not fit. The cell retains
-  its 32-byte charge and `len(b)` until it is withdrawn (below), as specified in [TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement).
+  its price and `len(b)` until it is withdrawn (below), as specified in [TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement).
   `provide.process()` gives a `Process` whose `host.stopped` completes once
   `process.trigger` has run, including a trigger before the call; dropping a `StopTrigger`
   without triggering never stops. Dropping a `ClockHand` freezes its clock: pending sleeps
@@ -156,7 +156,8 @@ pub fn trigger(mut t: StopTrigger)
   current at its construction and withdrawn when that limit ends: its bound scope exits,
   its finalizer returns or its task finishes, by a fault too
   ([MEM-24](budgets.md#mem-24-logical-charges)).
-  The charge it still holds is refunded then, not handed over. Its capability is plain, so a copy can
+  The charge it still holds is refunded then, not handed over, and its memory is freed
+  once no operation in progress uses it. Its capability is plain, so a copy can
   outlive the limit; every operation through such a copy, a `ClockHand`'s and a
   `StopTrigger`'s included, fails at issue with `Bounds`, as an exhausted
   `provide.random_tape` does. A wait parked on the cell when it is withdrawn is readied
@@ -166,7 +167,8 @@ pub fn trigger(mut t: StopTrigger)
   succeeds; a parked `provide.next` fails with `Bounds`, and so does every later one. A
   `Call` its server already holds is settled: `payload` and `fill` supply nothing and
   `reply` returns `Error(Withdrawn)`. The slot can serve a new port of the same vocabulary.
-  The new port has fresh designations even when its server uses the same object IDs.
+  The new port has fresh designations even when its server uses the same object IDs, and no
+  later provider of the run ever answers to a withdrawn one's.
 - **Replay.** A virtual provider's results are computed by the run, so they are not
   inputs of [CAP-8](capabilities.md#cap-8-the-replay-point): a replay recomputes them. The
   host operations a server makes pass the replay point as every provider operation does.

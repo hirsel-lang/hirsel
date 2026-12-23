@@ -189,7 +189,7 @@ is the most any build charges for the allocation (MEM-28):
 | `cell.new` node | `T`'s size, rounded up to 8, as a `Box[T]` node; the blocks `T` holds keep their own charges |
 | a flow port | `cap × (16 + size(T)) + 64`, refunded to its limit record on flow cleanup ([CONC-14](tasks.md#conc-14-flows)) |
 | a flow stage | `m + size(X) + 320`, refunded to its limit record on flow cleanup ([CONC-14](tasks.md#conc-14-flows)) |
-| a virtual provider's port or cell ([core](core.md#provide)) | a port: 32 and its room `n`; a Clock, Random or Process cell: 32; each from the current limit, refunded when that limit ends, by a fault too, which withdraws the cell: a copy of its plain capability that outlives the limit designates a withdrawn provider ([core](core.md#provide)). Withdrawal releases the port room and makes its slot reusable |
+| a virtual provider's port or cell ([core](core.md#provide)) | a `Dir`, `Net` or `Exec` port: 672 and its room `n`; a `Stdout` or `Stderr` port: 448 and its room `n`; a Clock, Random or Process cell: 448, and `len(b)` for a `random_tape`; each from the current limit, refunded when that limit ends, by a fault too, which withdraws the cell: a copy of its plain capability that outlives the limit designates a withdrawn provider ([core](core.md#provide)). Withdrawal releases the port room and makes its slot reusable |
 | a packet key | see the [TLS-8 charge table](tls.md#tls-8-packet-ciphers-and-key-agreement) |
 | `isolate` | 32 for its cause cell, from the current limit (inside a finalizer, its grant); refunded when `body` returns, and when a caught failure leaves the current obligation's cell unused ([FAIL-16](failure.md#fail-16-isolation)) |
 

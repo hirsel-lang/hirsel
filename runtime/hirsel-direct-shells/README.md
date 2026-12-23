@@ -1686,7 +1686,7 @@ both sealers together, and a refusal issues neither.
 The global ELF function `hirsel_core_provide_exec_op` marks support for
 `hirsel_core_host_io(ctx, 230, 0, n, 0, site)`. The operand is a byte count,
 including zero. The existing `hirsel_core_provide_exec` charges a saturating
-`n + 32`. Success returns a virtual Exec in `value` and its port in `written`.
+`n + 672`. Success returns a virtual Exec in `value` and its port in `written`.
 Capacity returns zero in `value` and the available bytes in `written`.
 The kind 7 port models a child entirely in the run. Spawn words 6 through 8
 select stdin, stdout and stderr (0 for Discard, 1 for Piped). Started reserves

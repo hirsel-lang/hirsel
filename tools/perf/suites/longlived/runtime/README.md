@@ -29,7 +29,7 @@ record of measurements.
 | --- | --- | --- |
 | `stack/walk` | A chain of 200,000 links, `DEEP` in `faults.hirsel`, built before the first cycle | 19,200,000 |
 | `provide` `scoped` `file` `net` | One listener and the 6-byte file `page` | under 1 KiB |
-| `provide/*` | The provider's header, charged 32 bytes until the root limit ends | 32 charged per cycle |
+| `provide/*` | The provider, whose price stays charged until the root limit ends | 448 charged per cycle for `stdout` and `stderr`, 672 for the others |
 | every other row | Nothing | 0 |
 
 `provide/*` therefore grows until the root limit ends
