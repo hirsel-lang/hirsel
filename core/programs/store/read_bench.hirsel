@@ -2067,33 +2067,39 @@ fn read_bench_loaded_service(
     bg: Table[u64, u64],
     c: Clock,
     take inbox: Receiver[ReadBenchLoadedReq],
-) -> u64 waits {
+) -> (u64, u64, u64) waits {
     let mut reads = 0u64
+    let mut dequeued = 0u64
+    let mut completed = 0u64
     loop forever {
         let Ok(take req) = channel.receive(inbox) else {
-            return reads
+            return (reads, dequeued, completed)
         }
         match take req {
             LoadedProbe(req_id, take keys, submit_ns, take reply) => {
                 let start = host.mono_ns(c)
                 let q_ns = int.saturating_sub(start, submit_ns)
                 let key_count = list.len(keys)
-                if prof.enabled() {
-                    if req_id != 0u64 {
-                        read_bench_mark_dequeue(req_id, key_count)
+                if req_id != 0u64 {
+                    dequeued += 1
+                    if req_id != dequeued {
+                        fail("read bench: out-of-order probe")
                     }
+                    read_bench_mark_dequeue(req_id, key_count)
                 }
                 let snap = snapshot(db)
                 let (take rows, events) = read_bench_look(rd, snap, probe, keys, "serial")
                 if req_id != 0u64 {
+                    if list.len(events) != key_count {
+                        fail("read bench: incomplete probe read log")
+                    }
                     reads += list.len(events)
                 }
                 let end = host.mono_ns(c)
                 let s_ns = int.saturating_sub(end, start)
-                if prof.enabled() {
-                    if req_id != 0u64 {
-                        read_bench_mark_done(req_id, key_count, RbProfCommit)
-                    }
+                if req_id != 0u64 {
+                    read_bench_mark_done(req_id, key_count, RbProfCommit)
+                    completed += 1
                 }
                 let _ = channel.send(reply, (take rows, q_ns, s_ns, end))
             },
@@ -2369,6 +2375,8 @@ type ReadBenchProbeClient: send {
 }
 
 type ReadBenchProbeResult: cross {
+    submitted: u64,
+    replied: u64,
     digest: u64,
     elapsed: u64,
     digest2: u64,
@@ -2393,6 +2401,8 @@ fn read_bench_probe_client(take p: ReadBenchProbeClient) -> ReadBenchProbeResult
     for rx in ready_rxs {
         let _ = channel.receive(rx)
     }
+    let mut submitted = 0u64
+    let mut replied = 0u64
     let started = host.mono_ns(c)
     let (
         digest,
@@ -2402,7 +2412,16 @@ fn read_bench_probe_client(take p: ReadBenchProbeClient) -> ReadBenchProbeResult
         _,
         _,
         _,
-    ) = read_bench_loaded_run(c, channel.sender(req), n, batch, ops, false)
+    ) = read_bench_loaded_run(
+        c,
+        channel.sender(req),
+        n,
+        batch,
+        ops,
+        false,
+        mut submitted,
+        mut replied,
+    )
     let elapsed = host.mono_ns(c) - started
     let (
         digest2,
@@ -2412,12 +2431,23 @@ fn read_bench_probe_client(take p: ReadBenchProbeClient) -> ReadBenchProbeResult
         take sends,
         take post_sends,
         take replies,
-    ) = read_bench_loaded_run(c, channel.sender(req), n, batch, ops, true)
+    ) = read_bench_loaded_run(
+        c,
+        channel.sender(req),
+        n,
+        batch,
+        ops,
+        true,
+        mut submitted,
+        mut replied,
+    )
     for stx in stops {
         let _ = channel.try_send(stx, ())
     }
     drop(take req)
     ReadBenchProbeResult(
+        submitted,
+        replied,
         digest,
         elapsed,
         digest2,
@@ -2479,6 +2509,8 @@ fn read_bench_cross_probe_client(take p: ReadBenchCrossProbeClient) -> ReadBench
     let _ = conn.send(req, CrossLoadedStop)
     drop(take req)
     ReadBenchProbeResult(
+        submitted: 0,
+        replied: 0,
         digest,
         elapsed,
         digest2,
@@ -2667,6 +2699,8 @@ fn read_bench_loaded_run(
     batch: u64,
     ops: u64,
     collect: bool,
+    mut submitted: u64,
+    mut replied: u64,
 ) -> (u64, List[u64], List[u64], List[u64], List[u64], List[u64], List[u64]) waits {
     let mut state = READ_BENCH_LOADED_SEED
     let mut digest = 0u64
@@ -2721,10 +2755,9 @@ fn read_bench_loaded_run(
             0u64
         }
         let submit = host.mono_ns(c)
-        if prof.enabled() {
-            if req_id != 0u64 {
-                read_bench_mark_submit(req_id, batch)
-            }
+        if req_id != 0u64 {
+            read_bench_mark_submit(req_id, batch)
+            submitted += 1
         }
         let Ok(()) = channel.send(req, LoadedProbe(req_id, take keys, submit, take rtx)) else {
             if prof.enabled() {
@@ -2743,10 +2776,9 @@ fn read_bench_loaded_run(
             }
             fail("read bench: loaded reply closed")
         }
-        if prof.enabled() {
-            if req_id != 0u64 {
-                read_bench_mark_reply(req_id, batch, RbProfCommit)
-            }
+        if req_id != 0u64 {
+            read_bench_mark_reply(req_id, batch, RbProfCommit)
+            replied += 1
         }
         let done = host.mono_ns(c)
         for row in rows {
@@ -3011,6 +3043,8 @@ fn read_bench_loaded_emit(
     take res: ReadBenchProbeResult,
 ) waits {
     let ReadBenchProbeResult(
+        submitted: _,
+        replied: _,
         digest,
         elapsed,
         digest2,
@@ -3224,10 +3258,25 @@ fn read_bench_loaded_latency(
             ),
             read_bench_probe_client,
         )
-        let reads = read_bench_loaded_service(mut db, rd, probe, bg, c, take req_rx)
+        let (
+            reads,
+            dequeued,
+            completed,
+        ) = read_bench_loaded_service(mut db, rd, probe, bg, c, take req_rx)
         let res = result.unwrap(task.join(take client))
         let done = read_bench_bg_join(take workers)
+        let submitted = res.submitted
+        let replied = res.replied
         read_bench_loaded_emit(out, load, false, false, n, ops, expected, done, reads, take res)
+        if batch == 1
+            && (mode == "alone" || mode == "disjoint-write" || mode == "paced-write-1000") {
+            if load.pace_ns == 0 {
+                read_bench_line(out, "READS \(reads)")
+            }
+            read_bench_line(
+                out, "MARKERS submit \(submitted) dequeue \(dequeued) done \(completed) reply \(replied)",
+            )
+        }
     }
     drop(take rd)
     result.unwrap(close(take db))

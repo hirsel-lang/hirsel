@@ -36,7 +36,10 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
   commit every US microseconds on a fixed timeline and catches up when it falls behind. It adds
   `READS <n>` and `PACE us <US> offered <n> done <n> missed <n> overrun_max_ns <ns>`. A commit
   misses its deadline when it is not done before the next one is offered. Compare two builds
-  only when `done` keeps up with `offered` in both.
+  only when `done` keeps up with `offered` in both. The batch-one local Store cells
+  `alone`, `disjoint-write` and `paced-write-1000` report the latency pass's read log count
+  and `MARKERS` totals at submit, dequeue, completion and reply. Each must account for all
+  8,192 requests. A separate diagnostic capture checks profiler event loss and intervals.
 - `omap` builds `bench/programs/omap` (entry `local/omap_bench@1/main/main`) after checking
   that `resource_refused.hirsel` is refused under LANG-12. The checkout comes from
   `--benchmarks DIR`, then `HIRSEL_BENCHMARKS_DIR`, then `../hirsel-benchmarks`. Relative

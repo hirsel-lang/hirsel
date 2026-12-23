@@ -201,6 +201,7 @@ pub fn read_cells() -> List[String] {
         }
     }
     list.push(mut out, "loaded-latency/v1/disjoint-write/1")
+    list.push(mut out, "loaded-latency/v1/paced-write-1000/1")
     for mode in [
         "control-alone",
         "control-disjoint-read",
@@ -234,6 +235,20 @@ fn is_lazy_read(s: String) -> bool {
 
 fn is_loaded_read(s: String) -> bool {
     string.starts_with(s, "loaded-latency/") || string.contains(s, "/loaded-latency/")
+}
+
+fn is_paced(s: String) -> bool {
+    string.contains(s, "/paced-write-1000/")
+}
+
+fn writer_probe(s: String) -> bool {
+    for mode in ["alone", "disjoint-write", "paced-write-1000"] {
+        let cell = "loaded-latency/v1/\(mode)/1"
+        if s == cell || s == "store/read/\(cell)/release" {
+            return true
+        }
+    }
+    false
 }
 
 fn is_disjoint_loaded(s: String) -> bool {
@@ -305,7 +320,19 @@ fn read_metrics(cell: String) -> List[model.wire.MetricDecl] {
                 list.push(mut out, runners.decl.wall_ns(a))
             }
         }
-        if is_disjoint_loaded(cell) {
+        if writer_probe(cell) {
+            list.push(mut out, count("valid_reads"))
+        }
+        if is_paced(cell) {
+            list.push(mut out, count("offered"))
+            list.push(mut out, count("done"))
+            list.push(mut out, runners.decl.tally("missed"))
+            let mut overrun = runners.decl.wall_ns("overrun_max_ns")
+            overrun.zero = true
+            overrun.aggregation = Maximum
+            list.push(mut out, take overrun)
+        }
+        if is_disjoint_loaded(cell) || is_paced(cell) {
             list.push(mut out, count("traffic_ops"))
         }
     }
@@ -366,6 +393,10 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
     let mut waits: Option[(u64, u64, u64, u64)] = None
     let mut attrib: Option[(u64, u64, u64, u64, u64, u64)] = None
     let mut traffic: Option[u64] = None
+    let mut pace: Option[(u64, u64, u64, u64)] = None
+    let mut markers = false
+    let probe = writer_probe(row)
+    let mut seen: List[String] = list.new()
     let mut peak: Option[u64] = None
     let mut at = 0u64
     while let Some((raw, next)) = string.next_line(report, at) {
@@ -375,12 +406,21 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
         if list.is_empty(words) {
             continue
         }
+        if probe {
+            if list.contains(seen, words[0]) {
+                return Error("\(row) repeats \(words[0])")
+            }
+            list.push(mut seen, clone(words[0]))
+        }
         match words[0] {
             "DONE" => {
                 work_digest = Some(read_word(words, 1u64, line)?)
                 done = Some(read_word(words, 2u64, line)?)
             },
             "WORK" => {
+                if probe && line != "WORK ops 8192 keys 8192 hits 8192 rows 65536" {
+                    return Error("\(row) wrong probe workload")
+                }
                 if list.len(words) > 1u64 && words[1] == "rows" {
                     keys = Some(read_value(words, "rows", line)?)
                     open_ns = Some(read_value(words, "open_ns", line)?)
@@ -431,8 +471,27 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
                     read_value(words, "reply_p99", line)?,
                 ))
             },
+            "MARKERS" => {
+                markers = line == "MARKERS submit 8192 dequeue 8192 done 8192 reply 8192"
+            },
+            "PACE" => {
+                let offered = read_value(words, "offered", line)?
+                let finished = read_value(words, "done", line)?
+                let missed = read_value(words, "missed", line)?
+                let overrun = read_value(words, "overrun_max_ns", line)?
+                if !is_paced(row)
+                    || line
+                        != "PACE us 1000 offered \(offered) done \(finished) missed \(missed) overrun_max_ns \(overrun)" {
+                    return Error("\(row) unexpected pace")
+                }
+                pace = Some((offered, finished, missed, overrun))
+            },
             "TRAFFIC" => {
-                traffic = Some(read_value(words, "ops", line)?)
+                let ops = read_value(words, "ops", line)?
+                if probe && line != "TRAFFIC ops \(ops)" {
+                    return Error("\(row) malformed TRAFFIC")
+                }
+                traffic = Some(ops)
             },
             "PEAK_KB" => {
                 peak = Some(read_word(words, 1u64, line)?)
@@ -522,7 +581,34 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
             list.push(mut out, runners.decl.whole("reply_p50_ns", rep_p50))
             list.push(mut out, runners.decl.whole("reply_p99_ns", rep_p99))
         }
-        if is_disjoint_loaded(row) {
+        if probe {
+            // read_bench_loaded_oracle(65536, 1, 8192) for the fixed probe key stream.
+            if digest != 3526152880948952251u64 || reads != Some(8192u64) || !markers {
+                return Error("\(row) probe digest, reads or request markers disagree")
+            }
+            if string.contains(row, "/alone/") && traffic != Some(0u64) {
+                return Error("\(row) expected idle traffic")
+            }
+            list.push(mut out, runners.decl.whole("valid_reads", n))
+        }
+        if is_paced(row) {
+            let Some((offered, finished, missed, overrun)) = pace else {
+                return Error("\(row) lacks PACE")
+            }
+            if traffic != Some(finished)
+                || finished == 0
+                || offered < finished
+                || missed > offered
+                || int.saturating_sub(offered - finished, 1) > missed
+                || (missed == 0 && overrun != 0) {
+                return Error("\(row) inconsistent writer counts")
+            }
+            list.push(mut out, runners.decl.whole("offered", offered))
+            list.push(mut out, runners.decl.whole("done", finished))
+            list.push(mut out, runners.decl.whole("missed", missed))
+            list.push(mut out, runners.decl.whole("overrun_max_ns", overrun))
+        }
+        if is_disjoint_loaded(row) || is_paced(row) {
             let Some(ops) = traffic else {
                 return Error("\(row) report lacks TRAFFIC count")
             }
