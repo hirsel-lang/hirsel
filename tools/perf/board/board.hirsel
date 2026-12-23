@@ -4,7 +4,7 @@
 
 pub const SCHEMA: String = "hirsel.perf.board"
 
-pub const VERSION: u64 = 1u64
+pub const VERSION: u64 = 2u64
 
 /// A last eligible value older than this is stale.
 pub const LAST_VALID_S: u64 = 259200u64
@@ -19,11 +19,16 @@ pub type Eligible: key {
     support: u64,
     denominator: String,
     baseline: Option[String],
+    standing: Standing,
     verdict: String,
     /// The first and last commit of the range a regression was bisected to.
     culprit: Option[(String, String)],
     evidence: Option[String]
 }
+
+/// Whether a value could be compared with its base. The verdict says how it compared, or why
+/// it could not.
+pub type Standing: key = Compared | WithinNoise | Unlike
 
 /// The newest attempt of the row's scope, kept apart from the eligible value.
 pub type Latest: key {
@@ -34,17 +39,64 @@ pub type Latest: key {
     at: u64
 }
 
+/// The newest setup that stopped a row before it was measured.
+pub type Refusal: key {
+    commit: String,
+    at: u64,
+    why: String
+}
+
 pub type RowIn: key {
     id: String,
     metric: String,
+    owner: String,
     host_class: String,
     /// The comparable series (host and method) the line shows, when it has a value.
     series: Option[String],
     target: Option[String],
     eligible: Option[Eligible],
     latest: Option[Latest],
+    refused: Option[Refusal],
+    /// Why no box can measure the row, or None when one can.
+    no_runner: Option[String],
     pending: List[String],
     coverage: Coverage
+}
+
+/// What a line is worth to a reader, with the reason. Every line has exactly one.
+pub type Status: key =
+    Scored(String)
+    | Stale(String)
+    | Missing(String)
+    | Refused(String)
+    | Noisy(String)
+    | Incomparable(String)
+
+/// Every status name, in the order the board counts them.
+pub fn status_names() -> List[String] {
+    ["scored", "stale", "missing", "refused", "noisy", "incomparable"]
+}
+
+pub fn status_name(s: Status) -> String {
+    match s {
+        Scored(_) => string.from("scored"),
+        Stale(_) => string.from("stale"),
+        Missing(_) => string.from("missing"),
+        Refused(_) => string.from("refused"),
+        Noisy(_) => string.from("noisy"),
+        Incomparable(_) => string.from("incomparable"),
+    }
+}
+
+pub fn status_why(s: Status) -> String {
+    match s {
+        Scored(why) => clone(why),
+        Stale(why) => clone(why),
+        Missing(why) => clone(why),
+        Refused(why) => clone(why),
+        Noisy(why) => clone(why),
+        Incomparable(why) => clone(why),
+    }
 }
 
 /// How a row's values reach the board: from scheduled runs the nightly verdicts gate, from
@@ -110,6 +162,7 @@ pub type Input: key {
 pub type RowView: key {
     id: String,
     metric: String,
+    owner: String,
     host_class: String,
     series: Option[String],
     target: Option[String],
@@ -117,10 +170,11 @@ pub type RowView: key {
     age_s: Option[u64],
     latest: Option[Latest],
     pending: List[String],
-    stale: Option[String],
+    status: Status,
     next: String,
     coverage: String,
-    /// A regression, a failed newest attempt or an outdated value: never summarized away.
+    /// A regression, a refused newest attempt or an outdated gated value: never summarized
+    /// away.
     attention: bool
 }
 
@@ -130,7 +184,8 @@ pub type FamilyView: key {
     rows: List[RowView],
     missing_nights: List[String],
     notes: List[String],
-    stale_rows: u64,
+    /// Lines by status, in the order of status_names.
+    statuses: List[(String, u64)],
     attention_rows: u64,
     /// Distinct rows by coverage: gated, receipt only and disabled.
     gated_rows: u64,
@@ -161,13 +216,35 @@ fn saturating(a: u64, b: u64) -> u64 {
     }
 }
 
-/// Why a row is not current, worst first, or None.
-pub fn stale_reason(r: RowIn, now: u64) -> Option[String] {
+/// A disabled row or one no box can measure is missing, whatever an older receipt says. After
+/// that the newest attempt decides, then the value's age, then how it compared.
+pub fn status(r: RowIn, now: u64) -> Status {
     if let Off(why) = r.coverage {
-        return Some("disabled: \(why)")
+        return Missing("disabled: \(why)")
+    }
+    if let Some(why) = r.no_runner {
+        return Missing("no runner: \(why)")
+    }
+    if let Some(x) = r.refused {
+        let newer = match r.latest {
+            Some(l) => x.at > l.at,
+            None => true,
+        }
+        if newer {
+            return Refused("\(x.why) (at \(x.commit))")
+        }
+    }
+    if let Some(l) = r.latest {
+        let measured = match r.eligible {
+            Some(e) => l.attempt == e.attempt,
+            None => false,
+        }
+        if !measured && l.status != "ok" && l.status != "running" {
+            return Refused("latest attempt \(l.attempt) \(l.status)")
+        }
     }
     let Some(e) = r.eligible else {
-        return Some(
+        return Missing(
             if r.coverage == Ungated {
                 string.from("no receipt recorded")
             } else {
@@ -175,47 +252,39 @@ pub fn stale_reason(r: RowIn, now: u64) -> Option[String] {
             },
         )
     }
-    // A receipt is as current as its producer makes it; nothing schedules a rerun.
-    if r.coverage == Gated && saturating(now, e.measured_at) > LAST_VALID_S {
-        return Some(string.from("last valid value is older than 72h"))
+    if saturating(now, e.measured_at) > LAST_VALID_S {
+        return Stale("last valid value is older than 72h")
     }
-    if let Some(l) = r.latest {
-        if l.attempt != e.attempt && l.status != "ok" && l.status != "running" {
-            return Some("latest attempt \(l.attempt) \(l.status)")
-        }
+    match e.standing {
+        Compared => Scored(clone(e.verdict)),
+        WithinNoise => Noisy(clone(e.verdict)),
+        Unlike => Incomparable(clone(e.verdict)),
     }
-    None
 }
 
-/// Whether a reader must see the row itself: its value regressed or is outdated, or its
-/// newest attempt did not succeed. A row nothing has measured yet is only counted.
+/// Whether a reader must see the line itself: its value regressed, its newest attempt was
+/// refused, or a gated value is outdated. A row nothing has measured yet is only counted.
 pub fn needs_attention(r: RowIn, now: u64) -> bool {
-    if let Some(l) = r.latest {
-        if l.status != "ok" && l.status != "running" {
+    if let Some(e) = r.eligible {
+        if string.contains(e.verdict, "regressed") || option.is_some(e.culprit) {
             return true
         }
     }
-    let Some(e) = r.eligible else {
-        return false
-    }
-    if string.contains(e.verdict, "regressed") || option.is_some(e.culprit) {
-        return true
-    }
-    match r.coverage {
-        Off(_) => false,
-        _ => option.is_some(stale_reason(r, now)),
+    match status(r, now) {
+        Refused(_) => true,
+        Stale(_) => r.coverage == Gated,
+        _ => false,
     }
 }
 
 /// The one action that moves the row forward.
 pub fn next_action(r: RowIn, now: u64) -> String {
-    match r.coverage {
-        Off(_) => return string.from("none (disabled)"),
-        Ungated => return match r.eligible {
-            None => "record a receipt for \(r.id)",
-            Some(_) => string.from("none (receipt only, ungated)"),
-        },
-        Gated => {},
+    let at = status(r, now)
+    if let Off(_) = r.coverage {
+        return string.from("none (disabled)")
+    }
+    if option.is_some(r.no_runner) {
+        return "\(r.owner): give \(r.id) a box runner"
     }
     if !list.is_empty(r.pending) {
         return "await \(list.len(r.pending)) pending deliveries or fence the attempt"
@@ -225,14 +294,17 @@ pub fn next_action(r: RowIn, now: u64) -> String {
             return string.from("wait for the running attempt")
         }
     }
-    match r.eligible {
-        None => "run \(r.id)",
-        Some(e) => if saturating(now, e.measured_at) > LAST_VALID_S {
-            "rerun \(r.id)"
-        } else if option.is_some(e.culprit) {
-            string.from("triage the culprit range")
+    match at {
+        Refused(_) => "fix the refusal, then rerun \(r.id)",
+        Missing(_) => if r.coverage == Ungated {
+            "record a receipt for \(r.id)"
         } else {
-            string.from("none")
+            "run \(r.id)"
+        },
+        Stale(_) => "rerun \(r.id)",
+        _ => match r.eligible {
+            Some(e) if option.is_some(e.culprit) => string.from("triage the culprit range"),
+            _ => string.from("none"),
         },
     }
 }
@@ -245,6 +317,7 @@ pub fn row_view(r: RowIn, now: u64) -> RowView {
     RowView(
         id: clone(r.id),
         metric: clone(r.metric),
+        owner: clone(r.owner),
         host_class: clone(r.host_class),
         series: clone(r.series),
         target: clone(r.target),
@@ -252,7 +325,7 @@ pub fn row_view(r: RowIn, now: u64) -> RowView {
         age_s: age,
         latest: clone(r.latest),
         pending: clone(r.pending),
-        stale: stale_reason(r, now),
+        status: status(r, now),
         next: next_action(r, now),
         coverage: coverage_text(r.coverage),
         attention: needs_attention(r, now),
@@ -264,7 +337,10 @@ pub fn build(i: Input) -> BoardView {
     let mut families: List[FamilyView] = list.new()
     for f in i.families {
         let mut rows: List[RowView] = list.new()
-        let mut stale = 0u64
+        let mut statuses: List[(String, u64)] = list.new()
+        for name in status_names() {
+            list.push(mut statuses, (clone(name), 0u64))
+        }
         let mut attention = 0u64
         let mut seen: List[String] = list.new()
         let mut gated = 0u64
@@ -286,8 +362,11 @@ pub fn build(i: Input) -> BoardView {
                 }
             }
             let v = row_view(r, i.now)
-            if option.is_some(v.stale) {
-                stale += 1u64
+            let name = status_name(v.status)
+            for i in 0u64 .. list.len(statuses) {
+                if statuses[i].0 == name {
+                    statuses[i].1 += 1u64
+                }
             }
             if v.attention {
                 attention += 1u64
@@ -319,7 +398,7 @@ pub fn build(i: Input) -> BoardView {
                 rows: rows,
                 missing_nights: clone(f.missing_nights),
                 notes: clone(f.notes),
-                stale_rows: stale,
+                statuses: statuses,
                 attention_rows: attention,
                 gated_rows: gated,
                 receipt_rows: receipts,

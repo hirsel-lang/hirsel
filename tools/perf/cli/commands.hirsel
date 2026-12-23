@@ -790,10 +790,15 @@ fn night(
             }
             if evidence == None {
                 let began = core.host.mono_ns(env.c)
-                let kits = prepare_flight(env, d, f.head, f.rows)
-                    ?=> |e| Unavailable(
-                        "night \(f.day) not opened, nothing recorded: \(fail_text(e)); fix this and rerun nightly before 23:35 UTC",
-                    )
+                let kits = match prepare_flight(env, d, f.head, f.rows) {
+                    Ok(k) => k,
+                    Error(xs) => {
+                        record_refusals(env, f, xs)?
+                        return Error(Unavailable(
+                            "night \(f.day) not opened: \(option.unwrap_or(unrun_text(xs), "")); fix this and rerun nightly before 23:35 UTC",
+                        ))
+                    },
+                }
                 string.push(mut text, kits)
                 let spent = (core.host.mono_ns(env.c) - began) / 1000000000u64
                 if spent >= f.lease_left {
@@ -819,7 +824,17 @@ fn night(
                         Ok(_) => None,
                         Error(e) => Some(fail_text(e)),
                     },
-                    None => fly(env, d, p, f),
+                    None => {
+                        let xs = fly(env, d, p, f)
+                        match record_refusals(env, f, xs) {
+                            Ok(()) => unrun_text(xs),
+                            Error(
+                                e,
+                            ) => Some(
+                                "\(option.unwrap_or(unrun_text(xs), "")); refusals not recorded: \(fail_text(e))",
+                            ),
+                        }
+                    },
                 },
             }
             let c = close_once(env, f, ran, failure)?
@@ -1074,6 +1089,52 @@ pub fn no_window(row: String) -> Option[String] {
     }
 }
 
+/// Why no box can measure a row, for every row none can.
+pub fn no_runners(rows: List[model.catalog.Row]) -> Map[String, String] {
+    let mut out: Map[String, String] = map.new()
+    for r in rows {
+        if let Some(why) = no_window(r.id) {
+            map.insert(mut out, clone(r.id), take why)
+        }
+    }
+    out
+}
+
+/// Rows a flight did not measure, and why. `refused` holds those whose setup failed; it is
+/// empty for rows that have no runner, which the board reads from no_runners.
+type Unrun: key {
+    refused: List[String],
+    why: String
+}
+
+fn unrun_text(xs: List[Unrun]) -> Option[String] {
+    if list.is_empty(xs) {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    for x in xs {
+        list.push(mut parts, clone(x.why))
+    }
+    let mut why = string.new()
+    string.join(mut why, parts, "; ")
+    Some(why)
+}
+
+/// Records each failed setup on the rows it stopped.
+fn record_refusals(env: Env, f: control.nightly.Flight, xs: List[Unrun]) -> Result[(), Fail] waits {
+    let mut records: List[List[String]] = list.new()
+    let at = control.publish.stamp(env.now)
+    for x in xs {
+        for r in control.nightly.refusals(f.day, f.head, x.refused, x.why, at) {
+            list.push(mut records, clone(r))
+        }
+    }
+    if !list.is_empty(records) {
+        let _ = record_all(env, records)?
+    }
+    Ok(())
+}
+
 /// Sends each (host class, kit family) group to one enabled remote host of that class, pinned
 /// to the kit staged for the commit, and records the evidence a released window returns. One
 /// group's failure leaves the others to run; the flight fails with every group's reason and
@@ -1083,12 +1144,12 @@ fn fly(
     d: control.plan.Deployment,
     p: control.plan.Plan,
     f: control.nightly.Flight,
-) -> Option[String] waits {
+) -> List[Unrun] waits {
     let need = groups(registry.rows(), f.rows)
     if list.is_empty(need) {
-        return Some(string.from("no selected row to measure"))
+        return [Unrun(refused: list.new(), why: "no selected row to measure")]
     }
-    let mut failures: List[String] = list.new()
+    let mut failures: List[Unrun] = list.new()
     for (class, family, rows) in need {
         let mut runs: List[String] = list.new()
         let mut without = 0u64
@@ -1105,25 +1166,52 @@ fn fly(
             }
         }
         if without > 0u64 {
-            list.push(mut failures, "\(without) \(family) rows on \(class) not run: \(first)")
+            list.push(
+                mut failures,
+                Unrun(
+                    refused: list.new(),
+                    why: "\(without) \(family) rows on \(class) not run: \(first)",
+                ),
+            )
         }
         if list.is_empty(runs) {
             continue
         }
-        if let Error(why) = fly_group(env, d, p, f.day, f.head, class, family, runs) {
-            list.push(mut failures, "\(family) on \(class): \(why)")
+        match fly_group(env, d, p, f.day, f.head, class, family, clone(runs)) {
+            Ok(stopped) => for x in stopped {
+                list.push(mut failures, clone(x))
+            },
+            Error(
+                why,
+            ) => list.push(
+                mut failures,
+                Unrun(refused: runs, why: "\(family) on \(class): \(why)"),
+            ),
         }
     }
-    if list.is_empty(failures) {
-        return None
-    }
-    let mut why = string.new()
-    string.join(mut why, failures, "; ")
-    Some(why)
+    failures
 }
 
-/// One group's window on the first enabled host of its class, once a build host of the class
-/// has run every row untimed.
+/// The requests one group is measured in. A request's rows share one time limit, which holds a
+/// single build of the compiler and its preparation, so each compile row has its own.
+pub fn requests(family: String, rows: List[String]) -> List[List[String]] {
+    if family != "compile" {
+        return [clone(rows)]
+    }
+    let mut out: List[List[String]] = list.new()
+    for id in rows {
+        list.push(mut out, [clone(id)])
+    }
+    out
+}
+
+fn lease_name(day: u64, host: String, family: String, now: u64, n: u64) -> String {
+    "\(day)-\(host)-\(family)-\(now)-\(n)"
+}
+
+/// One group's windows on the first enabled host of its class, each once a build host of the
+/// class has run its rows untimed. The kit reaches each host once. A failed request leaves the
+/// others to run and is returned with its rows; an error stopped the whole group.
 fn fly_group(
     env: Env,
     d: control.plan.Deployment,
@@ -1133,54 +1221,85 @@ fn fly_group(
     class: String,
     family: String,
     rows: List[String],
-) -> Result[(), String] waits {
+) -> Result[List[Unrun], String] waits {
     let (id, carrier) = flight_host(d, class)?
     let kit = ensure_kit(env, family, sha) ?=> |e| fail_text(e)
     let dir = std.dir.narrow(env.data, kit.at) ?=> |_| "cannot open \(kit.at)"
     let manifest = need_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)
         ?=> |e| fail_text(e)
-    let r = control.measure.Request(
-        lease: "\(day)-\(id)-\(family)-\(env.now)",
-        host: clone(id),
-        class: clone(class),
-        family: clone(family),
-        kit: std.sha256.hex(string.as_bytes(manifest)),
-        commit: clone(sha),
-        rows: clone(rows),
-    )
+    let digest = std.sha256.hex(string.as_bytes(manifest))
     let receiver = control.measure.Box(host: clone(id), class: clone(class))
-    check_transfer(dir, r, receiver, manifest) ?=> |why| "\(kit.at): \(why)"
+    let mut windows: List[control.measure.Request] = list.new()
+    for part in requests(family, rows) {
+        let r = control.measure.Request(
+            lease: lease_name(day, id, family, env.now, list.len(windows)),
+            host: clone(id),
+            class: clone(class),
+            family: clone(family),
+            kit: clone(digest),
+            commit: clone(sha),
+            rows: clone(part),
+        )
+        check_transfer(dir, r, receiver, manifest) ?=> |why| "\(kit.at): \(why)"
+        list.push(mut windows, take r)
+    }
+    if let Lease(remote) = carrier {
+        let (build, by) = build_host(d, class)?
+        upload(env, by, dir, clone(digest), clone(manifest)) ?=> |why| "\(build): \(why)"
+        upload(env, remote, dir, digest, manifest) ?=> |why| "\(id): \(why)"
+    }
+    let mut failures: List[Unrun] = list.new()
+    for i in 0u64 .. list.len(windows) {
+        let r = clone(windows[i])
+        if let Error(why) = fly_window(env, d, p, day, i, kit.at, clone(carrier), clone(r)) {
+            list.push(
+                mut failures,
+                Unrun(refused: clone(r.rows), why: "\(family) on \(class): \(why)"),
+            )
+        }
+    }
+    Ok(failures)
+}
+
+/// One request: untimed on the build host, then timed on its own host, then recorded.
+fn fly_window(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    day: u64,
+    n: u64,
+    kit: String,
+    carrier: Carrier,
+    r: control.measure.Request,
+) -> Result[(), String] waits {
     let reply = match carrier {
         Lease(remote) => {
-            let (build, by) = build_host(d, class)?
+            let (build, by) = build_host(d, r.class)?
             let mut first = clone(r)
-            first.lease = "\(day)-\(build)-\(family)-\(env.now)"
+            first.lease = lease_name(day, build, r.family, env.now, n)
             first.host = clone(build)
-            first.class = control.measure.build_class(class)
-            let tried = leased(env, by, dir, first, clone(manifest)) ?=> |why| "\(build): \(why)"
+            first.class = control.measure.build_class(r.class)
+            let tried = leased(env, by, first) ?=> |why| "\(build): \(why)"
             if !string.starts_with(tried, "deferred: \(control.measure.DRY_RUN)") {
                 return Error("\(build): \(tried)")
             }
-            leased(env, remote, dir, r, manifest) ?=> |why| "\(id): \(why)"
+            leased(env, remote, clone(r)) ?=> |why| "\(r.host): \(why)"
         },
         Guest => control.measure.frame(
             r.lease,
-            guest_window(env, kit.at, r) ?=> |e| "\(id): \(fail_text(e))",
+            guest_window(env, kit, clone(r)) ?=> |e| "\(r.host): \(fail_text(e))",
         ),
     }
     let _ = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
     Ok(())
 }
 
-/// Stages the kit on a box and asks its lease service to run the rows.
+/// Asks a box's lease service to run the rows of its staged kit.
 fn leased(
     env: Env,
     remote: control.plan.Remote,
-    dir: Dir,
     r: control.measure.Request,
-    manifest: String,
 ) -> Result[String, String] waits {
-    upload(env, remote, dir, clone(r.kit), manifest)?
     let body = string.into_bytes(control.measure.request_text(r))
     ask_box(env, remote, "receive", body, WINDOW_WAIT_S)
 }
@@ -1235,15 +1354,17 @@ fn prepare_flight(
     d: control.plan.Deployment,
     sha: String,
     rows: List[String],
-) -> Result[String, Fail] waits {
+) -> Result[String, List[Unrun]] waits {
     let mut done = string.new()
-    let mut failures: List[String] = list.new()
+    let mut failures: List[Unrun] = list.new()
     for (class, family, ids) in groups(registry.rows(), rows) {
-        let mut wanted = false
+        let mut runs: List[String] = list.new()
         for id in ids {
-            wanted = wanted || no_window(id) == None
+            if no_window(id) == None {
+                list.push(mut runs, clone(id))
+            }
         }
-        if !wanted {
+        if list.is_empty(runs) {
             continue
         }
         let hosts = match flight_host(d, class) {
@@ -1255,20 +1376,24 @@ fn prepare_flight(
             Error(why) => Error(why),
         }
         if let Error(why) = hosts {
-            list.push(mut failures, "\(family) on \(class): \(why)")
+            list.push(mut failures, Unrun(refused: runs, why: "\(family) on \(class): \(why)"))
             continue
         }
         match ensure_kit(env, family, sha) {
             Ok(k) => string.push(mut done, "kit \(k.at): \(k.how)\n"),
-            Error(e) => list.push(mut failures, "\(family) kit at \(sha): \(fail_text(e))"),
+            Error(
+                e,
+            ) => list.push(
+                mut failures,
+                Unrun(refused: runs, why: "\(family) kit at \(sha): \(fail_text(e))"),
+            ),
         }
     }
     if list.is_empty(failures) {
-        return Ok(done)
+        Ok(done)
+    } else {
+        Error(failures)
     }
-    let mut why = string.new()
-    string.join(mut why, failures, "; ")
-    Error(Unavailable(why))
 }
 
 fn ask_box(
@@ -1344,7 +1469,15 @@ fn input(
     let (_, p) = load(env)?
     let svc = service(env, s, ask)?
     let sections = inbox(env)?
-    let mut i = control.publish.input(s, registry.perf_rows(p), sections, svc, generation, env.now)
+    let mut i = control.publish.input(
+        s,
+        registry.perf_rows(p),
+        no_runners(registry.perf_rows(p)),
+        sections,
+        svc,
+        generation,
+        env.now,
+    )
     for k in 0u64 .. list.len(i.families) {
         if i.families[k].id == suites.systems.ROUTE {
             i.families[k].notes = [string.from(suites.pair.RSA_CAVEAT)]
@@ -1850,6 +1983,7 @@ fn tag(s: control.series.Standing) -> String {
         Held => string.from("ok  "),
         Improved => string.from("good"),
         Regressed => string.from("FAIL"),
+        Noisy(why) => "n/g  (\(why))",
         Ungated(why) => "n/g  (\(why))",
         Unscored(why) => "n/a  (\(why))",
     }
@@ -3824,8 +3958,9 @@ pub fn run(
         end_left: 0u64,
         rows: clone(picked),
     )
-    let _ = prepare_flight(env, d, f.head, picked)?
-    match fly(env, d, p, f) {
+    let _ = prepare_flight(env, d, f.head, picked)
+        ?=> |xs| Unavailable("run \(suite): \(option.unwrap_or(unrun_text(xs), ""))")
+    match unrun_text(fly(env, d, p, f)) {
         Some(why) => Error(Unavailable("run \(suite): \(list.len(picked)) rows: \(why)")),
         None => Ok(said("ran \(list.len(picked)) rows\n")),
     }
