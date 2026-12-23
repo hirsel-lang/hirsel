@@ -208,7 +208,7 @@ struct RoomFullCases: Decodable {
 func roomFull(_ fixture: RoomFullCases) throws {
     let q = fixture.quota
     let encoded = Data(hex: q.ended)
-    let expected = Frame.ended(q.sub, .refused(.roomMembershipQuota(q.limit)))
+    let expected = Frame.ended(q.sub, .refused(.roomMembershipQuota(limit: q.limit)))
     guard try FrameCodec.decode(encoded) == expected, try FrameCodec.encode(expected) == encoded else {
         throw LawFailure("membership quota frame")
     }
