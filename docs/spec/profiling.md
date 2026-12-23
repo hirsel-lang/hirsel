@@ -167,8 +167,8 @@ The build passes `--no-remote-cache`: it reuses the disk caches but never waits
 for a [remote cache](cli.md#remote-cache) before the program starts.
 The native profiler accepts capture options (`--out`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
-`host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`,
-`--tasks` and `--record` as unknown options, and refuses other `--set` keys
+`host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`
+and `--record` as unknown options, and refuses other `--set` keys
 such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
 (exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
@@ -334,7 +334,7 @@ that follows the thread across CPUs.
 ### Rolling capture
 
 Rolling capture requires a task-profiling runtime. The native `hirsel prof run`
-cannot start a rolling capture and refuses `--tasks` and
+cannot start a rolling capture and refuses
 `--set host.prof.recorder_bytes=...`. On a kit that supports task profiling,
 the recorder keeps recent task and join history so an operator can save it
 while the program keeps running.
@@ -925,8 +925,8 @@ selection preserves semantic code addresses and `hirsel_code_revision`.
 
 ## Task, host-stack and I/O observations
 
-The native `hirsel prof run` refuses `--tasks` and does not capture task
-observations. On a kit with a task-profiling runtime, task profiling records
+The native `hirsel prof run` does not capture task observations. On a kit with
+a task-profiling runtime, task profiling records
 task lifetimes, state and dispatch intervals, measured wakes,
 host-stack intervals and provider I/O operations. A task row has a
 scheduler-local runtime ID and a profile-wide ID. A causal edge records
