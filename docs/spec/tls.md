@@ -1446,10 +1446,15 @@ are never program bytes, and the opaque nonce meets an opaque key.
      that `seq` at bytes 4..11, giving the RFC's ciphertext. It catches a wrong byte order
      or field position, which `seq = 1` cannot. In `ae5_policy`, a `Sealed` secret without
      `nonce(<alg>)`, or with another algorithm's, is `Denied`.
-   - In the AEAD replay laws (retired with the Rust runtime), a
-     granted nonce under a program-sealed key is `Denied` with no frame, and under a
+   - A granted nonce under a program-sealed key is `Denied` with no frame, and under a
      granted key it seals, with an issue frame that holds the designation and `seq` and
-     none of the nonce's bytes.
+     none of the nonce's bytes. No test checks these frames, because no recording admits
+     either key today. `record_refused` in
+     [the secrets checks](../../tools/tests/secrets-gate/README.md) has a recording refuse
+     a granted key, and
+     `a_recording_refuses_each_use_of_a_key_and_records_the_same_program_without_it` in
+     [the tape laws](../../tools/tests/installed-cli/tape-laws.hirsel) has it refuse a
+     program-sealed key and nonce.
 
 **Redaction.**
 
@@ -3327,12 +3332,15 @@ the fixture.
   for `mtls_client_id(b.test)` of a blob bound to `mtls_client_id(a.test)` is `Denied`.
   *Oracle:* TLS-3's intersection rules, worked by hand.
 - **`client_key_stays_off_tape`.** It catches key bytes or a signature in a recording, and
-  a replay that needs the key. In
-  the TLS replay laws (retired with the Rust runtime), a recorded
+  a replay that needs the key. A recorded
   `connect_presenting` with a granted key has an issue frame holding the chain and the
   designation and policy, no frame holds a run of the PKCS#8 document's bytes, and replay
   with no key bytes delivers the recorded `Handshake`. *Oracle:* the frame layout of
-  TLS-1 and the fixture key's bytes.
+  TLS-1 and the fixture key's bytes. No test checks this yet, because recording refuses
+  live `Net` and `Secret` grants. The `present` case of
+  `a_recording_refuses_each_use_of_a_key_and_records_the_same_program_without_it` in
+  [the tape laws](../../tools/tests/installed-cli/tape-laws.hirsel) checks that a program
+  calling `connect_presenting` with a `Net` grant is refused and leaves no tape.
 
 - [Served TLS server cases](../../core/std/tests/provide_tls_serve.hirsel)
 - [Secret[Bytes] and SCRAM laws](../../core/std/tests/secret_kdf.hirsel)

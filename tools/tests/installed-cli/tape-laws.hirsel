@@ -314,3 +314,158 @@ fn replay_checks_the_selected_test_and_the_complete_verdict(root: Dir, x: Exec) 
     assert(!string.contains(failed.out, "synthetic-private-value"))
     assert(!string.contains(failed.err, "synthetic-private-value"))
 }
+
+const SHARE: String =
+    #|    let mut point: Bytes = list.with_capacity(32)
+    #|    drop(take result.unwrap(secret.key_share(random, X25519, mut point)))
+
+// Runs `body` with no recording, then answers what recording the same program does.
+fn record_body(
+    s: cli.Site,
+    name: String,
+    param: String,
+    grant: String,
+    body: String,
+) -> cli.Ran waits {
+    cli.put(
+        s, "\(name)/main.hirsel", "pub fn main(c: Clock, t: Tasks\(param)) -> Result[(), Exit] waits {\n    host.sleep_until(c, host.mono_ns(c))\n\(body)\n    Ok(())\n}\n",
+    )
+    cli.put(
+        s, "\(name)/hirsel.hdata", "pkg_v1.Package(name: \"local/\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n",
+    )
+    let _ = ran(s, "lock \(name)", 0)
+    let mut words: List[Bytes] = [b"run", clone(string.as_bytes(name))]
+    for grant in ["Clock", "Tasks", clone(grant)] {
+        if grant != "" {
+            list.push(mut words, b"--grant")
+            list.push(mut words, clone(string.as_bytes(grant)))
+        }
+    }
+    let live = cli.finish(name, cli.start_words(s, "hirsel", clone(words)))
+    cli.same("\(name) live", "\(live.status)\(live.err)", "0")
+    list.push(mut words, b"--record")
+    list.push(mut words, string.into_bytes("\(name).tape"))
+    cli.finish(name, cli.start_words(s, "hirsel", take words))
+}
+
+// Replay has no keys, so a recording must refuse every operation that uses one, even when the
+// program sealed the key itself and no grant names it. A branch on `None` links its operation
+// without the seal that would be refused first.
+@test
+fn a_recording_refuses_each_use_of_a_key_and_records_the_same_program_without_it(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "keys")
+    let plain = record_body(s, "plain", "", "", "")
+    cli.same("plain", "\(plain.status)\(plain.err)", "0")
+    cli.contains("plain", ran(s, "tape replay plain.tape --json", 0).out, "\"Sealed\"")
+
+    for (name, body) in [
+        (
+            "seal",
+            #|    drop(take result.unwrap(secret.seal(b"0123456789abcdef", "mac")))
+            ,
+        ),
+        (
+            "sealed_nonce",
+            #|    let key = result.unwrap(secret.seal(b"0123456789abcdef", "aead(aes128-gcm)"))
+            #|    let nonce = result.unwrap(secret.seal(b"0123456789ab", "nonce(aes128-gcm)"))
+            #|    let mut out: Bytes = list.with_capacity(16)
+            #|    assert(result.is_ok(secret.aead_seal(key, Aes128Gcm, Sealed(nonce, 7), b"", b"", mut out)))
+            ,
+        ),
+        (
+            "sframe",
+            #|    let key = result.unwrap(secret.seal(b"0123456789abcdef", "sframe_import(send,1,0)"))
+            #|    let mut s = result.unwrap(schedule.import_sframe(Aes128GcmSha256_128, take key))
+            #|    drop(take result.unwrap(schedule.sframe_sealer(mut s, 0, 1, 0)))
+            ,
+        ),
+        (
+            "scripted_share", "    let random = provide.random_tape(b\"0123456789abcdef0123456789abcdef\")\n\(SHARE)",
+        ),
+        (
+            "aead_seal",
+            #|    let held: Option[Secret[Bytes]] = None
+            #|    if let Some(take key) = held {
+            #|        let mut out: Bytes = []
+            #|        let _ = secret.aead_seal(key, Aes128Gcm, Public(b"0123456789ab"), b"", b"", mut out)
+            #|    }
+            ,
+        ),
+        (
+            "aead_open",
+            #|    let held: Option[Secret[Bytes]] = None
+            #|    if let Some(take key) = held {
+            #|        let mut out: Bytes = []
+            #|        let _ = secret.aead_open(key, Aes128Gcm, Public(b"0123456789ab"), b"", b"", mut out)
+            #|    }
+            ,
+        ),
+        (
+            "mac",
+            #|    let held: Option[Secret[Bytes]] = None
+            #|    if let Some(take key) = held {
+            #|        let _ = secret.hmac_sha256(key, b"")
+            #|    }
+            ,
+        ),
+        (
+            "derive",
+            #|    let held: Option[Secret[Bytes]] = None
+            #|    if let Some(take key) = held {
+            #|        let _ = secret.derive_hkdf_sha256(key, b"", b"", 32, "kdf")
+            #|    }
+            ,
+        ),
+        (
+            "agree",
+            #|    let held: Option[secret.KeyShare] = None
+            #|    if let Some(take key) = held {
+            #|        let _ = secret.agree(take key, b"", "kdf")
+            #|    }
+            ,
+        ),
+        (
+            "packet",
+            #|    let held: Option[packet.Sealer] = None
+            #|    if let Some(take key) = held {
+            #|        let mut sealer = take key
+            #|        let mut out: Bytes = []
+            #|        let _ = packet.seal_into(mut sealer, 1, b"", 0, mut out, 0, b"")
+            #|    }
+            ,
+        ),
+    ] {
+        let refusal = record_body(s, name, "", "", body)
+        cli.contains(name, refusal.err, "unqualified recording operation")
+        assert(refusal.status == 70)
+        cli.absent(s, "\(name).tape")
+    }
+
+    for (
+        name,
+        param,
+        grant,
+        body,
+    ) in [
+        ("share", ", random: Random", "Random", clone(SHARE)),
+        (
+            "present",
+            ", n: Net",
+            "Net=Connect 127.0.0.1/32 443-443",
+            #|    let held: Option[(Socket, Secret[Bytes])] = None
+            #|    if let Some(take pair) = held {
+            #|        let (take socket, key) = take pair
+            #|        let _ = tls.connect_presenting(n, take socket, "a.test", System, [b"0"], key, [], Never)
+            #|    }
+            ,
+        ),
+    ] {
+        let refusal = record_body(s, name, param, grant, body)
+        cli.contains(name, refusal.err, "recording refuses an unsupported grant")
+        assert(refusal.status == 75)
+        cli.absent(s, "\(name).tape")
+    }
+}

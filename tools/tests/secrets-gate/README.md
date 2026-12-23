@@ -104,6 +104,6 @@ These have no positive check, because the installed command cannot do them at al
 | held | reason |
 |---|---|
 | `protected.qualified` | The runtime refuses every protected call. `library` checks only that a program cannot make one itself. |
-| recording and replaying a run that holds secrets | Hirsel has no recording runtime, so this stays held until recording is enabled and passes its full synthetic record and replay checks. `record_refused` proves only the refusal. A tape would leave out the bytes a `Secret` grant supplies, but it keeps received plaintext and is always [credential-bearing](../../../docs/recording.md#credentials). |
+| recording and replaying a run that holds secrets | No recording admits a `Secret` grant or a key the program seals, so this stays held until one does and passes its full synthetic record and replay checks. `record_refused` proves only the refusal of a grant, and the [tape laws](../installed-cli/tape-laws.hirsel) that of a sealed key. A tape would leave out the bytes a `Secret` grant supplies, but it keeps received plaintext and is always [credential-bearing](../../../docs/recording.md#credentials). |
 | sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` and `ticket_only` check only that other keys are refused. |
 | reading an App's bindings through a login context | `hirsel login --local` is not served, so `app_manifest` names the state itself. |

@@ -69,6 +69,7 @@ the manifest. An explicit value fails package checking.
 |---|---|---|
 | `--set build.recording=yes` | 2 | `build.recording requires true or false` |
 | `run --record PATH` with an unsupported explicit grant | 75 | `recording refuses an unsupported grant` |
+| `run --record PATH` when the program links an operation this entry cannot record, such as any use of a `Secret` | 70 | `unqualified recording operation: NAME` |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
 | `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
 | `test --all --tape FILE` | 2 | `--tape requires --replay` |
@@ -1774,8 +1775,11 @@ validation and cross-unit references.
 
 ### Unit-recording verification properties
 
-On a recording-capable runtime, whole programs run under `hirsel test --all --replay`. Tape tests for frames and
-the unit ledger trace for take order were retired with the Rust runtime.
+On a recording-capable runtime, whole programs run under `hirsel test --all --replay`. The runtime's
+[format](../runtime/hirsel-core-rt/tests/format.hirsel), [schedule](../runtime/hirsel-core-rt/tests/schedule.hirsel)
+and [tape tool](../runtime/hirsel-core-rt/tests/tape_tools.hirsel) tests check frames, and the installed command's
+[tape laws](../tools/tests/installed-cli/tape-laws.hirsel) record and replay a program with two helpers. No unit
+ledger trace checks take order.
 
 | property | bug caught | verification setup |
 |---|---|---|
