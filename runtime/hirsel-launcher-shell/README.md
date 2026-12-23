@@ -506,8 +506,9 @@ on unread. The Catalog refuses an unknown name, a repeat, or a value out of
 range, names the setting on stderr and exits 64.
 
 Select only the fixed control and operator socket names under STATE. The
-launcher supplies `HIRSEL_SERVING_PINS=<platform_main SHA-256 hex><compiler
-SHA-256 hex>` from the kit. The Catalog publishes only as that compiler. No stdin or new default CLI grants are required.
+launcher supplies `HIRSEL_SERVING_PINS` from the kit. It concatenates the hex
+digests of platform_main, the compiler, assembly-worker and packed-place in
+that order. The Catalog publishes only as that compiler.
 
 Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of
@@ -546,26 +547,37 @@ Custody frames in both directions have a 32-byte little-endian header:
 | 2 start | `a` is 0 for no stream, 1 for a lifecycle stream on descriptor 4, 2 for an answer stream on stdin and stdout. `b` is the argument count and, in the high half, the environment count. Body is NUL-terminated words: assembly digest, group leaf, memory limit in decimal or empty, arguments, environment. |
 | 3 signal | `a` is 15 or 9. |
 | 4 ingress order | Body is one ingress control record. host-run adds its length and forwards it. |
+| 9 start packed | Names a packed assembly and pool, with a lifecycle stream and optional Places stream. |
+| 10 open assembly worker | Both words and the body length are zero. The operation names the private stream. |
 
 | Report | Fields |
 |---|---|
 | 1 resolved | Body is the recipe digest. `a` is the Place width. |
 | 2 started | |
-| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream, 6 process, 8 release files or 9 a sealed value host-run was not given. `b` is the errno for 6. |
+| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream or assembly worker already open, 6 process, 8 release files, 9 a missing sealed value, 10 packed check, 11 wrong executor or 12 unavailable assembly worker. `b` is the errno for 6. |
 | 4 exited | `a` is 0 for an exit code, 1 for a signal, 2 when unconfirmed. `b` is the value and, in the high half, the OOM kill count, all ones when unknown. |
 | 5 ingress notice | Body is one ingress control record. |
 
 A start with a stream first opens another `custody.sock` connection and
 writes the 8-byte operation number. Host-run checks its peer the same way.
 
-An assembly is `objects/assemblies/DIGEST`, a 153-byte version 7 record. Its
-image is the read-only file `objects/images/DIGEST`. Host-run checks both
-digests on every start and executes the checked descriptor.
+The launcher opens one assembly stream on the first admission for a registered
+group. Each frame has a little-endian u32 length and a launcher codec value.
+The worker accepts only `Admit`, `AdmitData`, `AdmitEnd`, `Assemble`,
+`AssembleDescribe`, `HoldAdmission` and `Release`. Another request ends the
+session. Reports 2, 3 and 4 and signal request 3 use the session operation.
+The launcher forwards events for open attempts only. Worker exit fails each
+open attempt once. The next admission opens a fresh session.
 
-This mode starts ordinary dedicated processes. It has no assembly worker,
-workload listener or packed pool. Those requests get a typed refusal, so an
-approved request can still fail admission. Inspect the recorded operation
-status before reporting an installation.
+On Linux x86-64 host-run checks both worker pins before launch. The worker
+gets the private stream on stdin and stdout, a null stderr, read access to
+the toolchain and write access under `STATE/objects`. It has no network,
+custody connection, sealed values, Store or group directory.
+
+An assembly is `objects/assemblies/DIGEST`, a 153-byte version 7 record for
+a dedicated executable or a 145-byte version 6 record for a packed module.
+The record names the digest of the image in `objects/images`. Custody checks
+the record and image before starting the process or loading the module.
 
 The main unit calls `startup_image` (slot 26) with a mutable byte buffer.
 All lengths and pin words below are little-endian u64. The return value

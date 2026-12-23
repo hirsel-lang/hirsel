@@ -1,0 +1,219 @@
+type Context {
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    run: HostExec,
+    cli: String,
+    cache: String,
+    toolchain: Hash,
+    packed_compiler: Hash,
+}
+
+type Ready {
+    root: Hash,
+    size: u64,
+    width: u64,
+    packed: bool,
+    deadline: u64,
+}
+
+fn allowed(request: platform.launcher.Request) -> bool {
+    match view request {
+        Admit(..)
+            | AdmitData(..)
+            | AdmitEnd(_)
+            | Assemble(..)
+            | AssembleDescribe(..)
+            | HoldAdmission(_)
+            | Release(_) => true,
+        _ => false,
+    }
+}
+
+fn receive(input: Stdin, count: u64) -> Option[Bytes] waits {
+    let mut raw: Bytes = list.with_capacity(count)
+    while list.len(raw) < count {
+        let mut part: Bytes = list.with_capacity(order.min(65536u64, count - list.len(raw)))
+        let Ok(n) = stdin.read(input, mut part, Never) else {
+            return None
+        }
+        if n == 0 {
+            return None
+        }
+        list.append(mut raw, part)
+    }
+    Some(take raw)
+}
+
+fn next_request(input: Stdin) -> Option[platform.launcher.Request] waits {
+    let head = receive(input, 4)?
+    let mut at = 0u64
+    let size: u64 = int.widen(result.ok(std.codec.take_u32(head, mut at))?)
+    if size > platform.launcher.MAX_FRAME {
+        return None
+    }
+    let body = receive(input, size)?
+    let request = result.ok(platform.launcher.decode_request(body))?
+    if !allowed(request) {
+        return None
+    }
+    Some(take request)
+}
+
+fn send(output: Stdout, event: Event) -> Result[(), Exit] waits {
+    let raw = frame(event) ?=> |_| Exit(status: 65)
+    let mut head: Bytes = []
+    std.codec.put_u32(mut head, int.narrow(list.len(raw)))
+    stdout.write_bytes(output, head) ?=> |_| Exit(status: 74)
+    stdout.write_bytes(output, raw) ?=> |_| Exit(status: 74)
+    Ok(())
+}
+
+fn active(_: Group) -> GroupState {
+    Active
+}
+
+fn stopped(_: WorkerId) {}
+
+fn no_lookup(_: Hash) -> Result[Option[u64], String] waits {
+    Error("no package authority")
+}
+
+fn no_install(_: Hash, _: Bytes) -> Result[(), String] waits {
+    Error("no package authority")
+}
+
+fn limits() -> AdmissionLimits {
+    let n = platform.launcher.MAX_FRAME
+    let lock = std.data.Limits(
+        input_bytes: n,
+        depth: 128,
+        nodes: n,
+        collection: n,
+        decoded_bytes: n,
+        comparison_bytes: n,
+        diagnostics: 4,
+        validation_steps: n,
+        validation_bytes: n,
+    )
+    AdmissionLimits(
+        slots: 4,
+        recipe: n,
+        input: 2147483648,
+        source: SourceLimits(content: n, encoded: n, lock: take lock),
+    )
+}
+
+fn deadline(c: Clock, wall: u64) -> u64 {
+    let now = host.mono_ns(c)
+    let ms = host.wall_ms(c)
+    if ms >= wall {
+        return now
+    }
+    int.saturating_add(now, order.min(wall - ms, 18446744073709u64) * 1000000)
+}
+
+fn dispatch(
+    ctx: Context,
+    mut a: Admissions,
+    mut packages: Packages,
+    mut ready: Map[u64, Ready],
+    take request: platform.launcher.Request,
+) -> List[Event] waits {
+    let order: platform.launcher.Request = match take request {
+        Admit(
+            take g,
+            id,
+            take data,
+            take approval,
+            wall,
+        ) => Admit(take g, id, take data, take approval, deadline(ctx.clock, wall)),
+        take other => take other,
+    }
+    let ops = AdmissionOps(group: active, stop: stopped, lookup: no_lookup, install: no_install)
+    let answer = admission_request(mut a, mut packages, take order, host.mono_ns(ctx.clock), ops)
+    let mut events: List[Event] = []
+    match take answer {
+        Work(take work) => {
+            let id = work.id
+            let event = match run_job(ctx, mut a, mut ready, take work) {
+                Ok(take response) => take response,
+                Error(take why) => worker_failed(mut a, id, take why),
+            }
+            if let Some(take e) = take event {
+                list.push(mut events, take e)
+            }
+        },
+        Events(take replies) => {
+            events = take replies
+        },
+        Service(_) => (),
+    }
+    let mut stale: List[u64] = []
+    for (serial, _) in ready {
+        let mut live = false
+        for (_, worker) in a.workers {
+            if worker.serial == serial {
+                live = true
+            }
+        }
+        if !live {
+            list.push(mut stale, serial)
+        }
+    }
+    for serial in stale {
+        let _ = map.remove(mut ready, serial)
+    }
+    take events
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    run: HostExec,
+    input: Stdin,
+    output: Stdout,
+) -> Result[(), Exit] waits {
+    let Some(cli) = args.get(argv, 0) else {
+        return Error(Exit(status: 64))
+    }
+    let Some(pin) = args.get(argv, 1) else {
+        return Error(Exit(status: 64))
+    }
+    let toolchain = std.digest.from_hex(pin) ?=> |_| Exit(status: 64)
+    let Some(cache) = args.get(argv, 2) else {
+        return Error(Exit(status: 64))
+    }
+    let Some(packed_pin) = args.get(argv, 3) else {
+        return Error(Exit(status: 64))
+    }
+    let packed_compiler = std.digest.from_hex(packed_pin) ?=> |_| Exit(status: 64)
+    let mut existing: List[std.dir.Entry] = []
+    std.dir.list(root, mut existing, None) ?=> |_| Exit(status: 74)
+    for entry in existing {
+        if string.starts_with(entry.name, ".work-") {
+            std.dir.remove_all(root, entry.name) ?=> |_| Exit(status: 74)
+        }
+    }
+    let ctx = Context(
+        root,
+        clock,
+        tasks,
+        run,
+        cli: clone(cli),
+        cache: clone(cache),
+        toolchain,
+        packed_compiler,
+    )
+    let mut a = admissions(limits())
+    let mut packages = packages()
+    let mut ready: Map[u64, Ready] = map.new()
+    while let Some(take request) = next_request(input) {
+        for event in dispatch(ctx, mut a, mut packages, mut ready, take request) {
+            send(output, event)?
+        }
+    }
+    Error(Exit(status: 65))
+}

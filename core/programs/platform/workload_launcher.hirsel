@@ -19,6 +19,9 @@ pub type Process: send {
 
 pub type Action: send =
     Tell(launcher.Event)
+    | OpenAssembly(u64)
+    | SendAssembly(u64, launcher.Request)
+    | CloseAssembly(u64)
     | Resolve(u64, Bytes)
     | Run(u64, Process)
     | SignalProcess(u64, bool)
@@ -36,6 +39,8 @@ pub type Action: send =
 
 pub type Report: send =
     ImageResolved(u64, Bytes, u64)
+    | AssemblyEvent(u64, launcher.Event)
+    | AssemblyClosed(u64)
     | ProcessStarted(u64)
     | ProcessFailed(u64, u64, u64)
     | ProcessExited(u64, launcher.Status, Option[u64])
@@ -95,6 +100,8 @@ type Transfer {
 pub opaque type State {
     supervisor: supervision.State,
     next_op: u64,
+    assembly: Option[u64],
+    attempts: Map[launcher.Attempt, launcher.Group],
     routes_serial: u64,
     // Registered groups; true while one retires.
     groups: Map[launcher.Group, bool],
@@ -124,6 +131,8 @@ pub fn initial() -> State {
     State(
         supervisor: supervision.initial(),
         next_op: 1,
+        assembly: None,
+        attempts: map.new(),
         routes_serial: 0,
         groups: map.new(),
         listeners: list.new(),
@@ -895,8 +904,53 @@ fn exited(mut l: State, op: u64, status: launcher.Status, oom: Option[u64], mut 
     }
 }
 
+fn assembly_lost(mut l: State, op: u64, why: String, mut out: List[Action]) {
+    l.assembly = None
+    list.push(mut out, CloseAssembly(op))
+    for (id, _) in l.attempts {
+        tell(mut out, AdmissionFailed(id, Unassembled(clone(why))))
+    }
+    l.attempts = map.new()
+}
+
+fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: List[Action]) {
+    if l.assembly != Some(op) {
+        return
+    }
+    let deliver = match view event {
+        Need(a, ..) | Admitted(a, ..) | PublishAdmitted(a, ..) => map.contains(l.attempts, a),
+        AdmissionFailed(a, _)
+            | Assembled(a, ..)
+            | DescribedAssembly(a, ..)
+            | RecoveredAssembly(a, ..)
+            | PublishAssembled(a, ..) => option.is_some(map.remove(mut l.attempts, a)),
+        _ => return,
+    }
+    if deliver {
+        tell(mut out, take event)
+    }
+}
+
 fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
     match take report {
+        AssemblyEvent(op, take event) => assembly_event(mut l, op, take event, mut out),
+        AssemblyClosed(op) => if l.assembly == Some(op) {
+            // Wait for custody to reap the worker before allowing another open.
+            list.push(mut out, SignalProcess(op, true))
+        },
+        ProcessFailed(op, code, _) if l.assembly == Some(op) => {
+            let why = if code == 12 {
+                "this kit has no assembly worker"
+            } else {
+                "assembly worker start failed (\(code))"
+            }
+            assembly_lost(mut l, op, why, mut out)
+        },
+        ProcessExited(
+            op,
+            ..,
+        ) if l.assembly == Some(op) => assembly_lost(mut l, op, "assembly worker exited", mut out),
+        ProcessStarted(op) if l.assembly == Some(op) => (),
         ImageResolved(op, take recipe, n_place) => resolved(mut l, op, recipe, n_place, mut out),
         ProcessStarted(op) => started(mut l, op, mut out),
         ProcessFailed(op, code, errno) => refuse(mut l, op, failure_text(code, errno), mut out),
@@ -1258,12 +1312,40 @@ fn finish_collection(mut l: State) {
     while let Drop(_, true) = supervision.collection(mut l.supervisor, End) {}
 }
 
+fn forward_admission(
+    mut l: State,
+    id: launcher.Attempt,
+    take request: launcher.Request,
+    mut out: List[Action],
+) {
+    if let Some(op) = l.assembly {
+        if map.contains(l.attempts, id) {
+            list.push(mut out, SendAssembly(op, take request))
+        }
+    }
+}
+
+fn close_admissions(mut l: State, g: launcher.Group, mut out: List[Action]) {
+    let mut ids: List[launcher.Attempt] = []
+    for (id, owner) in l.attempts {
+        if owner == g {
+            list.push(mut ids, id)
+        }
+    }
+    for id in ids {
+        forward_admission(mut l, id, Release(id), mut out)
+        let _ = map.remove(mut l.attempts, id)
+        tell(mut out, AdmissionFailed(id, Invalid("group closed during admission")))
+    }
+}
+
 pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
     let mut out: List[Action] = list.new()
     match take request {
         Hello => hello(mut l, mut out),
         Bind(take g, address, stream) => bind(mut l, take g, address, stream, mut out),
         Close(take g) => {
+            close_admissions(mut l, g, mut out)
             supervision.clear_front(mut l.supervisor, g)
             move_front(mut l, g, mut out)
             drop_listener(mut l, g, mut out)
@@ -1275,6 +1357,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             tell(mut out, Closed(take g))
         },
         Retire(take g) => {
+            close_admissions(mut l, g, mut out)
             let children = group_children(l, g)
             release_calls(mut l, g, Refuse(STATUS_GONE), mut out)
             if map.contains(l.groups, g) {
@@ -1328,6 +1411,10 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         },
         Release(a) => {
             let _ = supervision.collection(mut l.supervisor, Release(a))
+            let _ = map.remove(mut l.attempts, a)
+            if let Some(op) = l.assembly {
+                list.push(mut out, SendAssembly(op, Release(a)))
+            }
         },
         CollectBegin => {
             let _ = supervision.collection(mut l.supervisor, Begin)
@@ -1339,12 +1426,47 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             tell(mut out, Collected(0))
         },
         CheckCustody(sequence, _) => tell(mut out, CustodyChecked(sequence, None)),
-        Admit(_, id, ..)
-            | Assemble(id, _)
-            | AssembleDescribe(
-                id,
-                _,
-            ) => tell(mut out, AdmissionFailed(id, Unassembled("no assembly worker configured"))),
+        Admit(take g, id, take input, take approvals, deadline) => {
+            if map.contains(l.attempts, id) {
+                forward_admission(mut l, id, Release(id), mut out)
+                let _ = map.remove(mut l.attempts, id)
+                tell(mut out, AdmissionFailed(id, Invalid("attempt already admitting")))
+            } else if map.get(l.groups, g) != Some(false) {
+                let why = if map.contains(l.groups, g) {
+                    "retiring group"
+                } else {
+                    "unknown group"
+                }
+                tell(mut out, AdmissionFailed(id, Invalid(why)))
+            } else {
+                if option.is_none(l.assembly) {
+                    let op = fresh_op(mut l)
+                    l.assembly = Some(op)
+                    list.push(mut out, OpenAssembly(op))
+                }
+                map.insert(mut l.attempts, id, clone(g))
+                forward_admission(
+                    mut l,
+                    id,
+                    Admit(take g, id, take input, take approvals, deadline),
+                    mut out,
+                )
+            }
+        },
+        AdmitData(id, take data) => forward_admission(mut l, id, AdmitData(id, take data), mut out),
+        AdmitEnd(id) => forward_admission(mut l, id, AdmitEnd(id), mut out),
+        Assemble(
+            id,
+            take prefix,
+        ) => forward_admission(mut l, id, Assemble(id, take prefix), mut out),
+        AssembleDescribe(
+            id,
+            take prefix,
+        ) => forward_admission(mut l, id, AssembleDescribe(id, take prefix), mut out),
+        HoldAdmission(id) => {
+            forward_admission(mut l, id, HoldAdmission(id), mut out)
+            let _ = map.remove(mut l.attempts, id)
+        },
         StagePackages(
             id,
             ..,
@@ -1487,11 +1609,107 @@ fn ingress_noticed(mut l: State, notice: Bytes, mut out: List[Action]) {
 }
 
 type Feed: send =
-    Requested(launcher.Request)
+    Requested(launcher.Request, Option[Sender[()]])
     | Observed(Report)
     | Staged(launcher.Event)
     | AssetsLost(String)
     | SessionLost
+
+type AssemblyWrite: send {
+    request: launcher.Request,
+    consumed: Option[Sender[()]],
+}
+
+type AssemblySide {
+    op: u64,
+    requests: Sender[AssemblyWrite],
+    reading: Task[()],
+    writing: Task[()]
+}
+
+fn assembly_read(take seed: (u64, Receiver[ReadHalf], Sender[Feed])) waits {
+    let (op, take ready, take to) = take seed
+    let Ok(take half) = channel.receive(ready) else {
+        return
+    }
+    let mut input = take half
+    let codec: std.codec.Codec[launcher.Event] = std.codec.of()
+    while let Some(take body) = launcher.read_frame(mut input, Never) {
+        let Ok(take event) = std.codec.decode(codec, body) else {
+            break
+        }
+        if result.is_err(channel.send(to, Observed(AssemblyEvent(op, take event)))) {
+            return
+        }
+    }
+    let _ = channel.send(to, Observed(AssemblyClosed(op)))
+}
+
+fn assembly_write(
+    take seed: (u64, Receiver[WriteHalf], Receiver[AssemblyWrite], Sender[Feed]),
+) waits {
+    let (op, take ready, take requests, take to) = take seed
+    let Ok(take half) = channel.receive(ready) else {
+        return
+    }
+    let mut output = take half
+    let codec: std.codec.Codec[launcher.Request] = std.codec.of()
+    while let Ok(take pending) = channel.receive(requests) {
+        let mut body: Bytes = []
+        if result.is_err(std.codec.encode(codec, mut body, pending.request))
+            || !launcher.send_frame(mut output, body, Never) {
+            let _ = channel.send(to, Observed(AssemblyClosed(op)))
+            return
+        }
+        if let Some(sent) = view pending.consumed {
+            let _ = channel.try_send(sent, ())
+        }
+    }
+}
+
+fn close_assembly(take side: AssemblySide) waits {
+    let AssemblySide(reading: take reading, writing: take writing, ..) = take side
+    let _ = task.cancel_join(take reading)
+    let _ = task.cancel_join(take writing)
+}
+
+fn open_assembly(tasks: Tasks, n: Net, op: u64, to: Sender[Feed]) -> Option[AssemblySide] waits {
+    let (reads, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
+    let (writes, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
+    let (requests, take received): (Sender[AssemblyWrite], Receiver[AssemblyWrite]) = channel.new(4)
+    let Ok(
+        take reading,
+    ) = task.try_spawn(
+        tasks,
+        bytes 67108864,
+        (op, take input, channel.sender(to)),
+        assembly_read,
+    ) else {
+        return None
+    }
+    let Ok(
+        take writing,
+    ) = task.try_spawn(
+        tasks,
+        bytes 67108864,
+        (op, take output, take received, channel.sender(to)),
+        assembly_write,
+    ) else {
+        let _ = task.cancel_join(take reading)
+        return None
+    }
+    let side = AssemblySide(
+        op,
+        requests: take requests,
+        reading: take reading,
+        writing: take writing,
+    )
+    if !connect_child(n, op, reads, writes) {
+        close_assembly(take side)
+        return None
+    }
+    Some(take side)
+}
 
 type ChildSide {
     commands: Option[Sender[runner.HostCommand]],
@@ -1546,8 +1764,24 @@ fn read_catalog(take seed: (Stdin, Sender[Feed], Sender[launcher.Request])) -> (
             let _ = channel.send(assets, take request)
             continue
         }
-        if let Error(_) = channel.send(to, Requested(take request)) {
-            return
+        // Backpressure belongs on the Catalog stream. Custody exits must still drain.
+        match view request {
+            Admit(..)
+                | AdmitData(..)
+                | AdmitEnd(_)
+                | Assemble(..)
+                | AssembleDescribe(..)
+                | HoldAdmission(_)
+                | Release(_) => {
+                let (done, take wait): (Sender[()], Receiver[()]) = channel.new(1)
+                if result.is_err(channel.send(to, Requested(take request, Some(take done)))) {
+                    return
+                }
+                let _ = channel.receive(wait)
+            },
+            _ => if result.is_err(channel.send(to, Requested(take request, None))) {
+                return
+            },
         }
     }
     let _ = channel.send(to, SessionLost)
@@ -2091,6 +2325,7 @@ pub fn serve(
     let mut l = initial()
     l.origin = runner.lifecycle_origin(c)
     let mut sides: Map[u64, ChildSide] = map.new()
+    let mut assembly: Option[AssemblySide] = None
     let mut running = true
     while running {
         let until: Until = match next_due(l) {
@@ -2103,11 +2338,15 @@ pub fn serve(
             Error(Closed) => break,
         }
         let mut settled: Option[u64] = None
+        let mut consumed: Option[Sender[()]] = None
         let mut actions = passed(mut l, host.mono_ns(c))
         let mut fresh: List[Action] = match take fed {
             None => list.new(),
             Some(take feed) => match take feed {
-                Requested(take request) => asked(mut l, take request),
+                Requested(take request, take done) => {
+                    consumed = take done
+                    asked(mut l, take request)
+                },
                 Observed(take report) => {
                     if let StreamClosed(op, _) = report {
                         settled = Some(op)
@@ -2134,6 +2373,32 @@ pub fn serve(
             let mut next: List[Action] = list.new()
             for take action in take actions {
                 match take action {
+                    OpenAssembly(op) => {
+                        assembly = open_assembly(tasks, n, op, to)
+                        if option.is_some(assembly) {
+                            let frame = custody_frame(10, op, 0, 0, [])
+                            running = running
+                                && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                        } else {
+                            handle_report(mut l, ProcessFailed(op, 7, 0), mut next)
+                        }
+                    },
+                    SendAssembly(op, take request) => if let Some(side) = view assembly {
+                        if side.op == op
+                            && result
+                                .is_err(channel.try_send(
+                                side.requests,
+                                AssemblyWrite(
+                                    request: take request,
+                                    consumed: replace(mut consumed, None),
+                                ),
+                            )) {
+                            handle_report(mut l, AssemblyClosed(op), mut next)
+                        }
+                    },
+                    CloseAssembly(_) => if let Some(take side) = replace(mut assembly, None) {
+                        close_assembly(take side)
+                    },
                     Tell(event) => {
                         running = running && send_event(output, event)
                     },
@@ -2250,6 +2515,9 @@ pub fn serve(
             }
             actions = take next
         }
+    }
+    if let Some(take side) = take assembly {
+        close_assembly(take side)
     }
     for take (_, take side) in take sides {
         close_child(take side)

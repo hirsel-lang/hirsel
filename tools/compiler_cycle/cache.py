@@ -423,10 +423,11 @@ SHELL_INPUTS = "shell.inputs.json"
 
 # The serving helpers a staged kit pins, and every source they are built from. A release pins them all.
 HOST_IMAGE_KIND = b"hirsel.host.images.v2"
-HOST_IMAGES = ("host-run", "pack-worker", "pack-check", "platform_main", "fleet_ask", "store_desk", "places_harness")
+HOST_IMAGES = ("host-run", "pack-worker", "pack-check", "assembly-worker", "packed-place", "platform_main", "fleet_ask", "store_desk", "places_harness")
 HOST_IMAGE_TREES = ("runtime", "core", "compiler/hirsel-runtime-build", "tools/toolchain-dist",
+                    "compiler/hirsel-compiler", "compiler/hirsel-packed-place", "compiler/hirsel-guest-eval",
+                    "compiler/hirsel-unicode-text",
                     "tools/self-hosting/build_helpers.sh", "tools/pack-host", "compiler/hirsel-code-admission",
-                    "compiler/hirsel-packed-place/admit_serving.hirsel",
                     "compiler/hirsel-read-source", "compiler/hirsel-source", "compiler/hirsel-native-archive")
 
 
@@ -585,7 +586,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
 KIT_TREES = ("compiler", "config/schema", "core", "docs", "proofs/checked-ir", "proofs/gate/check", "runtime",
              "tools/compiler-cycle", "tools/compiler_cycle", "tools/distribution", "tools/lib/atomic.py",
              "tools/lib/hashutil.py", "tools/native-toolchain", "tools/prof", "tools/sdk-bindings", "tools/sdk-compute",
-             "tools/sdk-dist", "tools/self-hosting", "tools/toolchain-dist")
+             "tools/sdk-dist", "tools/self-hosting", "tools/pack-host", "tools/toolchain-dist")
 
 
 def kit_key(root: Path = ROOT, remote_client: bytes | None = None) -> str | None:

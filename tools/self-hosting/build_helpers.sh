@@ -144,7 +144,7 @@ build_pack() {
     if [[ $target == linux-arm64 ]]; then arch=aarch64; fi
     "${runtime[@]}" direct runtime "$work/rt-build" "$dir/direct" "$kit/hirsel" "$arch"
     make -sf tools/pack-host/Makefile OUT="$dir" TARGET="$target" RT_BUILD="$work/rt-build" \
-        HIRSEL="$xkit/hirsel" TRIPLE="${triples[$target]}" SHELL_IMAGE="${shells[$target]}"
+        HIRSEL="$xkit/hirsel" KIT_HIRSEL="$kit/hirsel" TRIPLE="${triples[$target]}" SHELL_IMAGE="${shells[$target]}"
 }
 build_host_run() {
     spawn "$1-pack" build_pack "$1"
@@ -190,14 +190,14 @@ if ((${#only[@]})); then
     await flags
     mkdir "$serving/linux-x86_64"
     if [[ " ${only[*]} " == *" host-run "* ]]; then
-        for name in pack-worker pack-check; do
+        for name in pack-worker pack-check assembly-worker packed-place; do
             if [[ " ${only[*]} " != *" $name "* ]]; then only+=("$name"); fi
         done
     fi
     for name in "${only[@]}"; do
         case $name in
             host-run) build_host_run linux-x86_64 ;;
-            pack-worker|pack-check) ;; # built together with host-run
+            pack-worker|pack-check|assembly-worker|packed-place) ;; # built together with host-run
             *) spawn "linux-x86_64-$name" serving_program linux-x86_64 "$name" ;;
         esac
     done

@@ -1,0 +1,424 @@
+const DECODED: u64 = 2147483648
+
+fn object_path(kind: u8, hash: Hash) -> String {
+    let names = ["bodies", "annexes", "groups", "recipes", "archives", "values"]
+    "\(names[int.widen(kind)])/\(std.digest.to_hex(hash))"
+}
+
+fn get(d: Dir, path: String, limit: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, limit) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn publication_limits() -> admission.publication.Limits {
+    admission.publication.Limits(
+        recipe_bytes: platform.launcher.MAX_FRAME,
+        closure_objects: 196608,
+        object_bytes: 2147483648,
+        decoded_bytes: DECODED,
+        members: 65536,
+        edges: 4194304,
+        nesting: 128,
+    )
+}
+
+fn candidate(d: Dir, root: Hash) -> Result[admission.publication.Candidate, String] waits {
+    let raw = get(d, object_path(3, root), platform.launcher.MAX_FRAME)?
+    let mut debit = admission.publication.debit(publication_limits(), root)
+    let read = scoped fn(kind: u8, pin: Hash, size: u64) -> Result[Bytes, String] waits {
+        get(d, object_path(kind, pin), size)
+    }
+    Ok(
+        admission.publication.read_loose_recipe(take raw, read, mut debit)
+            ?=> |e| admission.publication.publication_error(e),
+    )
+}
+
+fn bundle(c: admission.publication.Candidate, root: Hash) -> Bytes {
+    let mut objects: List[hcompiler.release.Object] = []
+    for row in c.rows {
+        list.push(
+            mut objects,
+            hcompiler.release.Object(
+                kind: row.key.kind,
+                digest: row.key.digest,
+                data: clone(list.slice(c.frame, row.start, row.end)),
+            ),
+        )
+    }
+    hcompiler.release.closure(hcompiler.release.Publication(root, objects: take objects))
+}
+
+fn checked(d: Dir, root: Hash) -> Result[packed.admit_serving.Release, String] waits {
+    let frame = bundle(candidate(d, root)?, root)
+    let installed = scoped fn(
+        _: String,
+        _: String,
+        _: u64,
+        _: u64,
+    ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+        Error(PreparedDigest)
+    }
+    let policy = scoped fn(
+        k: launch_grant.GrantKind,
+        _: String,
+        _: List[String],
+    ) -> Result[(), String] {
+        match k {
+            Foreign | Exec => Error("this worker cannot verify host bindings"),
+            _ => Ok(()),
+        }
+    }
+    Ok(
+        packed.admit_serving.admit_local_serving(
+            take frame,
+            root,
+            publication_limits(),
+            installed,
+            policy,
+        )
+            ?=> |e| admission.publication.publication_error(e),
+    )
+}
+
+fn facts_of(release: packed.admit_serving.Release) -> RecipeFacts {
+    let plan = view release.plan
+    let launch = view release.candidate.recipe.launch
+    let mut grants: List[String] = []
+    let mut bindings: List[platform.launcher.Binding] = []
+    for i in 0u64 .. list.len(plan.parameters) {
+        let p = view plan.parameters[i]
+        if !p.granted {
+            continue
+        }
+        let g = view launch.grants[i]
+        let name = packed.admit_serving.grant_name(g.kind)
+        if list.is_empty(g.values) || g.values == [clone(name)] {
+            list.push(mut grants, clone(name))
+        } else {
+            for value in g.values {
+                list.push(mut grants, "\(name)=\(value)")
+            }
+        }
+        list.push(
+            mut bindings,
+            platform.launcher.Binding(
+                kind: p.kind,
+                slot: int.narrow(p.index),
+                param: clone(p.name),
+                values: clone(p.values),
+                policy: None,
+                hub: None,
+            ),
+        )
+    }
+    let dedicated = match view plan.executor {
+        Packed => None,
+        Dedicated(why) => Some(clone(why))
+    }
+    RecipeFacts(
+        root: release.root,
+        root_limit: plan.root_limit,
+        grants: take grants,
+        bindings: take bindings,
+        target: clone(plan.target),
+        n_place: launch.n_place,
+        dedicated: take dedicated,
+        serves_place: option.is_some(release.projection.place),
+        sizing: clone(launch.sizing),
+        gate: None,
+    )
+}
+
+fn put(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    let Some(parent) = std.path.parent(path) else {
+        return Error("missing object directory")
+    }
+    let dir = std.dir.create_dir_all(d, parent) ?=> |_| "cannot create \(parent)"
+    host.sync_dir(d) ?=> |_| "cannot sync code store"
+    match host.stat(d, path) {
+        Ok(_) => {
+            if get(d, path, list.len(data))? != data {
+                return Error("object differs at \(path)")
+            }
+            host.sync_dir(dir) ?=> |_| "cannot sync \(parent)"
+        },
+        Error(NotFound) => {
+            let name = string.slice(path, string.byte_len(parent) + 1, string.byte_len(path))
+            std.file.replace(dir, name, data) ?=> |_| "cannot publish \(path)"
+        },
+        Error(_) => return Error("cannot inspect \(path)"),
+    }
+    Ok(())
+}
+
+fn install(d: Dir, c: admission.publication.Candidate) -> Result[u64, String] waits {
+    let mut size = 0u64
+    for recipe in [false, true] {
+        for row in c.rows {
+            if (row.key.kind == 3) != recipe {
+                continue
+            }
+            let payload = list.slice(c.frame, row.start, row.end)
+            put(d, object_path(row.key.kind, row.key.digest), payload)?
+            if recipe {
+                size = list.len(payload)
+            }
+        }
+    }
+    Ok(size)
+}
+
+fn previous(ctx: Context, old: Option[Bytes]) -> Result[Option[Previous], String] waits {
+    let Some(raw) = view old else {
+        return Ok(None)
+    }
+    let key = hash_of(raw)?
+    let record = get(ctx.root, "assemblies/\(std.digest.to_hex(key))", 153)?
+    let domain = if list.len(record) == 153 {
+        b"hirsel.assembly-record.v7"
+    } else {
+        b"hirsel.assembly-record.v6"
+    }
+    if (list.len(record) != 153 && list.len(record) != 145)
+        || std.digest.domain_hash(domain, record) != key {
+        return Error("invalid old assembly")
+    }
+    let release = checked(ctx.root, hash_of(list.slice(record, 0, 32))?)?
+    let f = facts_of(release)
+    Ok(Some(Previous(identity: key, root_limit: f.root_limit, grants: clone(f.grants))))
+}
+
+fn admit_job(
+    ctx: Context,
+    mut a: Admissions,
+    mut ready: Map[u64, Ready],
+    id: WorkerId,
+    input: WorkInput,
+    approval: Approvals,
+    until: u64,
+    scratch: String,
+) -> Result[Option[Event], Failure] waits {
+    if approval.recording {
+        return Error(Denied("assembly requires a recording shell"))
+    }
+    let (root, d) = match view input {
+        Compile(s) => {
+            if option.is_some(s.gate) {
+                return Error(GateLost("law gate unavailable"))
+            }
+            let pin = publish_source(ctx, scratch, s.tree, until)?
+            (pin, host.open_dir(ctx.root, "\(scratch)/code") ?=> |_| Invalid("missing publication"))
+        },
+        Local(key) | Recheck(key) => (key, ctx.root),
+        _ => return Error(Invalid("unsupported publication input")),
+    }
+    check_time(ctx, until, "verification")?
+    let release = checked(d, root) ?=> |why| Invalid(take why)
+    let f = facts_of(release)
+    let old = previous(ctx, approval.old) ?=> |why| Invalid(take why)
+    let report = summary(
+        f,
+        old,
+        approval,
+        false,
+        scoped fn(raw: Bytes) -> Result[Option[u64], String] {
+            let evidence: runner.SizingEvidence = read(raw)?
+            match view evidence {
+                SizingFit(report) => Ok(Some(report.root.root_limit)),
+                SizingRequires(_) => Ok(None),
+            }
+        },
+    )?
+    let packed = option.is_none(report.dedicated)
+    check_time(ctx, until, "publication")?
+    let size = install(ctx.root, release.candidate) ?=> |why| Unassembled(take why)
+    check_time(ctx, until, "verification")?
+    map.insert(mut ready, id.serial, Ready(root, size, width: f.n_place, packed, deadline: until))
+    Ok(verified(mut a, id, host.mono_ns(ctx.clock), root, take report, "", None))
+}
+
+fn evidence_hash(doc: std.json.Json, field: String) -> Option[Hash] {
+    result.ok(std.digest.from_hex(result.ok(std.json.text_field(doc, field))?))
+}
+
+fn link_evidence(reply: String, driver: Hash, digest: Hash) -> Option[(Hash, Hash)] {
+    region r {
+        let Ok(doc) = std.json.parse(r, reply) else {
+            return None
+        }
+        let built = std.json.field(doc, "result")?
+        let native = std.json.field(built, "native")?
+        let plan = std.json.field(native, "plan")?
+        let tools = std.json.field(plan, "tools")?
+        if !result.ok(std.json.bool_field(native, "linked"))?
+            || evidence_hash(native, "identity")? != digest
+            || evidence_hash(tools, "driver")? != driver
+            || result.ok(std.json.text_field(plan, "linker"))? != "direct"
+            || result.ok(std.json.text_field(plan, "target"))? != "x86_64-unknown-linux-gnu" {
+            return None
+        }
+        let runtime = match result.ok(std.json.text_field(plan, "runtime"))? {
+            "tasks-shell" => evidence_hash(tools, "selected-shell")?,
+            "freestanding" => [0u8; 32],
+            _ => return None,
+        }
+        Some((
+            evidence_hash(plan, "key")?,
+            packed.assemble_dedicated.link_closure_digest(driver, runtime),
+        ))
+    }
+}
+
+fn assemble(
+    ctx: Context,
+    id: WorkerId,
+    r: Ready,
+    scratch: String,
+    describe: bool,
+) -> Result[Event, Failure] waits {
+    let start = host.mono_ns(ctx.clock)
+    if r.packed {
+        let (key, digest, record, image) = packed_image(ctx, r) ?=> |why| Unassembled(take why)
+        let description = if describe {
+            Some(describe_image(ctx, r, digest, image) ?=> |why| Unassembled(take why))
+        } else {
+            None
+        }
+        check_time(ctx, r.deadline, "assembly")?
+        put(ctx.root, "images/\(std.digest.to_hex(digest))", image) ?=> |why| Unassembled(take why)
+        check_time(ctx, r.deadline, "assembly")?
+        put(ctx.root, "assemblies/\(std.digest.to_hex(key))", record)
+            ?=> |why| Unassembled(take why)
+        let work = platform.launcher.Work(
+            app_partitions_lowered: 0,
+            installed_object_reads: 0,
+            std_lowered: 0,
+        )
+        if let Some(take raw) = take description {
+            return Ok(DescribedAssembly(
+                id.attempt,
+                raw_hash(key),
+                raw_hash(digest),
+                0,
+                host.mono_ns(ctx.clock) - start,
+                take work,
+                take raw,
+            ))
+        }
+        return Ok(Assembled(
+            id.attempt,
+            raw_hash(key),
+            raw_hash(digest),
+            0,
+            host.mono_ns(ctx.clock) - start,
+            take work,
+        ))
+    }
+    let path = "\(scratch)/image"
+    let reply = compiler(
+        ctx,
+        r.deadline,
+        "assembly",
+        [
+            "build",
+            "--recipe",
+            std.digest.to_hex(r.root),
+            "--code-store",
+            ".",
+            "-o",
+            clone(path),
+            "--json",
+        ],
+    )?
+    let data = get(ctx.root, path, 268435456) ?=> |why| Unassembled(take why)
+    if list.len(data) < 64 || list.slice(data, 0, 4) != b"\x7fELF" || data[16] != 3 {
+        return Error(Unassembled("compiler did not link a dedicated executable"))
+    }
+    let digest = std.sha256.hash(data)
+    let Some((fingerprint, link)) = link_evidence(reply, ctx.toolchain, digest) else {
+        return Error(Unassembled(
+            "dedicated image or link plan differs from the installed compiler",
+        ))
+    }
+    let mut record = raw_hash(r.root)
+    for pin in [fingerprint, digest, link] {
+        list.append(mut record, inline.as_list(pin))
+    }
+    list.put_word_le(mut record, r.size)
+    list.put_word_le(mut record, DECODED)
+    list.push(mut record, 0u8)
+    list.put_word_le(mut record, r.width)
+    let key = std.digest.domain_hash(b"hirsel.assembly-record.v7", record)
+    check_time(ctx, r.deadline, "assembly")?
+    let _ = std.dir.create_dir_all(ctx.root, "images")
+        ?=> |_| Unassembled("cannot create image store")
+    let target = "images/\(std.digest.to_hex(digest))"
+    if let Error(NotFound) = host.stat(ctx.root, target) {
+        durable.publish(ctx.root, path, target, Replace) ?=> |_| Unassembled("cannot publish image")
+    } else if (get(ctx.root, target, list.len(data)) ?=> |why| Unassembled(take why)) != data {
+        return Error(Unassembled("image differs"))
+    }
+    check_time(ctx, r.deadline, "assembly")?
+    put(ctx.root, "assemblies/\(std.digest.to_hex(key))", record) ?=> |why| Unassembled(take why)
+    let work = platform.launcher.Work(
+        app_partitions_lowered: 0,
+        installed_object_reads: 0,
+        std_lowered: 0,
+    )
+    Ok(Assembled(
+        id.attempt,
+        raw_hash(key),
+        raw_hash(digest),
+        0,
+        host.mono_ns(ctx.clock) - start,
+        take work,
+    ))
+}
+
+fn run_job(
+    ctx: Context,
+    mut a: Admissions,
+    mut ready: Map[u64, Ready],
+    take job: Job,
+) -> Result[Option[Event], Failure] waits {
+    let mut scratch = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 8)
+    string.push(mut scratch, ".work-")
+    let _ = std.dir.create_temp(ctx.root, mut scratch) ?=> |_| Unassembled("cannot create scratch")
+    let response = match view job.order {
+        VerifyRelease(
+            input,
+            _,
+            approval,
+            until,
+        ) => admit_job(ctx, mut a, mut ready, job.id, input, approval, until, scratch),
+        Assemble(prefix, describe) => {
+            if let Some(r) = map.get(ready, job.id.serial) {
+                if option.is_some(prefix) {
+                    Error(CodeMissing(
+                        raw_hash(r.root),
+                        "assembly worker has no bucket upload authority",
+                    ))
+                } else if describe && !r.packed {
+                    Error(Unassembled("AssembleDescribe requires a packed release"))
+                } else {
+                    match assemble(ctx, job.id, r, scratch, describe) {
+                        Ok(take event) => Ok(Some(take event)),
+                        Error(take why) => Error(take why),
+                    }
+                }
+            } else {
+                Error(Invalid("missing verified closure"))
+            }
+        },
+        _ => Error(Invalid("unexpected admission transition")),
+    }
+    if result.is_err(std.dir.remove_all(ctx.root, scratch)) {
+        return Error(Unassembled("cannot remove private scratch"))
+    }
+    if let Ok(Some(Assembled(..) | DescribedAssembly(..))) = view response {
+        let _ = cancel(mut a, job.id.attempt)
+    }
+    take response
+}

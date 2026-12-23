@@ -4519,11 +4519,18 @@ empty envelope for a group no move brought here (RUNNER-SPEC §14.12.2). Both ex
 read it from the same serving record. Fleet's claim protocol is specified in
 [Fleet](fleet.md).
 
-- **Publish and assemble.** It admits recipes (steps 1-8 above) and assembles images. It
+- **Publish and assemble.** It admits recipes (steps 1-9 above) and assembles images. It
   writes objects with the "Durable publication" order above, steps 1-4. Step 5, the pending
   record, is a host catalog row, which the host commits only after the launcher has
   answered that steps 1-4 are durable. Admission runs on the control session, one attempt
-  per deploy attempt, at most four at once:
+  per deploy attempt, at most four at once. On Linux x86-64 the launcher checks
+  that the group incarnation is registered and active. It opens one private
+  stream to the kit's assembly worker through host-run on the first admission.
+  The worker can write the code store and assembly files. It has no network,
+  Secret, Store, group directory or custody access. The launcher forwards only
+  events for open attempts on that stream. If the worker exits, each open
+  attempt gets one `Unassembled` failure. The next admission opens a new
+  session. The launcher never resubmits the failed attempts.
   1. `Admit(group, attempt, input, approvals, deadlineMs)` opens it. The last field is
      the absolute Unix millisecond deadline the host recorded at Begin. It covers the
      source upload, publication, law gate, verification, object exchange and final input
@@ -4581,7 +4588,9 @@ read it from the same serving record. Fleet's claim protocol is specified in
      before `Admit`. The host checks NEW's preview against the target and allowance, and records its identity digest.
   4. `Assemble(attempt, code_prefix)` builds and syncs the image and its assembly record; when
      `code_prefix` is `Some`, it then publishes the recipe's closure and recipe to the Fleet
-     bucket's code prefix (`code_publish`) before answering.
+     bucket's code prefix (`code_publish`) before answering. The isolated
+     host-run assembly worker has no bucket authority. It refuses a nonempty
+     prefix with `CodeMissing` before writing an assembly record.
      `Assembled(attempt, assembly, digest, fetch, assembly_ns)` answers it with the
      assembly name, the image digest and the fetch and assembly times in nanoseconds. The
      launcher then holds a reservation of the assembly for the attempt until the host

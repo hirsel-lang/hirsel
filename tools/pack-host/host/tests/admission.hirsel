@@ -1,0 +1,353 @@
+fn child_id(id: u64) -> Child {
+    platform.launcher.Child(
+        group: platform.launcher.Group(name: "demo", incarnation: 1),
+        role: Serving(id),
+    )
+}
+
+fn attempt(n: u64) -> Attempt {
+    platform.launcher.Attempt(hi: 1, lo: n)
+}
+
+fn approval() -> Approvals {
+    platform.launcher.Approvals(
+        recording: false,
+        foreign: [],
+        exec: [],
+        old: None,
+        packages: [],
+        publish: None,
+        room: None,
+    )
+}
+
+fn bounds() -> AdmissionLimits {
+    let lock = std.data.Limits(
+        input_bytes: 4096,
+        depth: 32,
+        nodes: 100,
+        collection: 100,
+        decoded_bytes: 4096,
+        comparison_bytes: 4096,
+        diagnostics: 4,
+        validation_steps: 100,
+        validation_bytes: 4096,
+    )
+    AdmissionLimits(
+        slots: 1,
+        recipe: 64,
+        input: 4,
+        source: SourceLimits(content: 32, encoded: 4096, lock: take lock),
+    )
+}
+
+fn facts() -> RecipeFacts {
+    RecipeFacts(
+        root: [1; 32],
+        root_limit: 7,
+        grants: ["read", "write", "read"],
+        bindings: [],
+        target: "linux",
+        n_place: 10,
+        dedicated: None,
+        serves_place: true,
+        sizing: None,
+        gate: None,
+    )
+}
+
+fn read_sizing(data: Bytes) -> Result[Option[u64], String] {
+    Ok(Some(9))
+}
+
+fn report() -> Summary {
+    result.unwrap(summary(facts(), None, approval(), false, read_sizing))
+}
+
+fn unexpected_stop(id: WorkerId) {
+    fail("unexpected cancellation")
+}
+
+@test
+fn summary_checks_predecessor_sizing_and_process_authority() {
+    let mut a = approval()
+    a.old = Some(raw_hash([2; 32]))
+    let mut old = Previous(identity: [1; 32], root_limit: 20, grants: ["read", "execute"])
+    let Error(Invalid(_)) = summary(facts(), Some(clone(old)), a, false, read_sizing) else {
+        fail("wrong old assembly")
+    }
+    old.identity = [2; 32]
+    let r = result.unwrap(summary(facts(), Some(take old), a, false, read_sizing))
+    assert(r.old_root_limit == 20 && r.grants.added == ["write"] && r.grants.dropped == ["execute"])
+    let mut f = facts()
+    f.sizing = Some([1])
+    let Error(Invalid(_)) = summary(f, None, approval(), false, read_sizing) else {
+        fail("wrong sizing")
+    }
+    a.old = None
+    a.room = Some(Pool("a"))
+    a.recording = true
+    let Error(Denied(_)) = summary(facts(), None, a, false, read_sizing) else {
+        fail("recording in pool")
+    }
+}
+
+@test
+fn held_admission_requires_same_group_root_and_approvals() {
+    let mut a = admissions(bounds())
+    let c = child_id(1)
+    let id = attempt(1)
+    let other = attempt(2)
+    let pub_root = platform.launcher.Publication(raw_hash([1; 32]))
+    let job = result
+        .unwrap(admit(mut a, Active, c.group, id, pub_root, approval(), 0, 100, unexpected_stop))
+    let Error(
+        AdmissionBusy,
+    ) = admit(
+        mut a,
+        Active,
+        c.group,
+        other,
+        RecordingOf([]),
+        approval(),
+        0,
+        90,
+        unexpected_stop,
+    ) else {
+        fail("slot")
+    }
+    let Some(Admitted(_, _, _, _)) = verified(mut a, job.id, 1, [1; 32], report(), "", None) else {
+        fail("admit")
+    }
+    assert(option.is_none(hold(mut a, id)))
+    let resume = platform.launcher.ApprovedPublication(raw_hash([1; 32]), id)
+    let mut changed = approval()
+    changed.foreign = ["x"]
+    let Error(
+        Denied(_),
+    ) = admit(mut a, Active, c.group, other, resume, changed, 3, 200, unexpected_stop) else {
+        fail("authority")
+    }
+    let mut wrong = clone(c.group)
+    wrong.incarnation += 1
+    let Error(
+        Denied(_),
+    ) = admit(mut a, Active, wrong, other, resume, approval(), 3, 200, unexpected_stop) else {
+        fail("owner")
+    }
+    let next = result
+        .unwrap(admit(mut a, Active, c.group, other, resume, approval(), 3, 200, unexpected_stop))
+    let VerifyRelease(Recheck(key), _, _, 200) = view next.order else {
+        fail("recheck")
+    }
+    assert(key == [1u8; 32] && next.id.serial == job.id.serial)
+    assert(option.is_none(verified(mut a, job.id, 4, key, report(), "", None)))
+    let Some(
+        AdmissionFailed(current, _),
+    ) = worker_failed(mut a, job.id, Denied("changed Exec")) else {
+        fail("lost failure")
+    }
+    assert(current == other && map.len(a.workers) == 0)
+}
+
+@test
+fn bounded_attestation_cancels_once_and_ignores_stale_completion() {
+    let mut a = admissions(bounds())
+    let c = child_id(1)
+    let id = attempt(2)
+    let root = std.digest.domain_hash(b"hirsel.release-recipe.v17", b"recipe")
+    let input = platform.launcher.Attested(raw_hash(root), b"recipe")
+    let job = result
+        .unwrap(admit(mut a, Active, c.group, id, input, approval(), 0, 100, unexpected_stop))
+    let _ = result.unwrap(continue_work(mut a, id, Append([1, 2, 3, 4]), 1, unexpected_stop))
+    let mut stopped = 0u64
+    let Error(Invalid(_)) = continue_work(
+        mut a,
+        id,
+        Append([5]),
+        2,
+        scoped fn(w: WorkerId) {
+            assert(w == job.id);
+            stopped += 1
+        },
+    ) else {
+        fail("overflow")
+    }
+    assert(stopped == 1)
+    let fresh = result
+        .unwrap(admit(mut a, Active, c.group, id, input, approval(), 3, 100, unexpected_stop))
+    assert(option.is_none(worker_failed(mut a, job.id, Invalid("late"))))
+    assert(fresh.id.serial != job.id.serial && map.len(a.workers) == 1)
+}
+
+fn missing_package(root: Hash) -> Result[Option[u64], String] waits {
+    Ok(None)
+}
+
+@test
+fn package_staging_verifies_before_install_and_cancels_invalid_uploads() waits {
+    let mut p = packages()
+    let a = attempt(1)
+    let root = std.digest.domain_hash(b"hirsel.library-root.v1", b"data")
+    let entry = platform.launcher.PackageRoot(root, len: 4)
+    let repeated = stage_packages(mut p, a, [clone(entry), clone(entry)], [], missing_package)
+    let AssetsFailed(..) = view repeated[0] else {
+        fail("duplicate")
+    }
+    let mut writes = 0u64
+    let install = scoped fn(key: Hash, data: Bytes) -> Result[(), String] waits {
+        assert(key == root && data == b"data")
+        writes += 1
+        Ok(())
+    }
+    let needs = stage_packages(mut p, a, [clone(entry)], [root], missing_package)
+    let AssetsNeed(_, keys, true) = view needs[0] else {
+        fail("missing root")
+    }
+    assert(keys == [raw_hash(root)])
+    let AssetsFailed(..) = package_data(mut p, a, b"bad!", install) else {
+        fail("wrong hash")
+    }
+    let AssetsFailed(..) = package_end(mut p, a) else {
+        fail("revived upload")
+    }
+    let _ = stage_packages(mut p, a, [clone(entry)], [], missing_package)
+    let AssetsFailed(..) = package_data(mut p, a, b"d", install) else {
+        fail("short chunk")
+    }
+    assert(writes == 0)
+    let _ = stage_packages(mut p, a, [clone(entry)], [], missing_package)
+    let AssetsAccepted(_) = package_data(mut p, a, b"data", install) else {
+        fail("good data")
+    }
+    let PackagesStaged(_) = package_end(mut p, a) else {
+        fail("commit")
+    }
+    assert(writes == 1)
+    let held = stage_packages(
+        mut p,
+        a,
+        [take entry],
+        [root],
+        scoped fn(key: Hash) -> Result[Option[u64], String] waits {
+            Ok(Some(4))
+        },
+    )
+    let AssetsNeed(_, empty, true) = view held[0] else {
+        fail("held")
+    }
+    assert(list.is_empty(empty))
+    let PackagesStaged(_) = package_end(mut p, a) else {
+        fail("held finish")
+    }
+}
+
+@test
+fn source_manifest_hashes_content_and_refuses_file_directory_collisions() {
+    let mut tree = platform.launcher.Tree(
+        package: ".",
+        grants: [],
+        dirs: [],
+        files: [
+            places.TreeFile(path: "lib", content: b"hello"),
+            places.TreeFile(path: "hirsel.lock", content: b"pkg_v1.Lock(packages: [])"),
+        ],
+        required_entries: [],
+    )
+    let limits = bounds()
+    let data = result.unwrap(frame(tree))
+    let first = result.unwrap(open_source(data, true, false, limits.source, []))
+    assert(option.is_some(first.gate))
+    let Error(Invalid(_)) = open_source(data, true, true, limits.source, []) else {
+        fail("hub needs manifest and lock")
+    }
+    tree.files[0].content = b"bye"
+    let second = result
+        .unwrap(open_source(result.unwrap(frame(tree)), true, false, limits.source, []))
+    assert(second.gate != first.gate)
+    list.push(mut tree.files, places.TreeFile(path: "lib/file", content: []))
+    let Error(
+        Invalid(_),
+    ) = open_source(result.unwrap(frame(tree)), true, false, limits.source, []) else {
+        fail("path conflict")
+    }
+    tree.files[2].path = "../lib"
+    let Error(
+        Invalid(_),
+    ) = open_source(result.unwrap(frame(tree)), true, false, limits.source, []) else {
+        fail("parent path")
+    }
+}
+
+@test
+fn operator_checks_transitive_toolchain_pins_before_compiling() {
+    let lock =
+        b"pkg_v1.Lock(packages: [(\"local/app@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \".\"), edges: [\"runner@1\"])), (\"runner@1\", LockRow(kind: Toolchain, edges: [\"example.org/parser@1\"])), (\"example.org/parser@1\", LockRow(kind: Published(version: \"1.0.0\", root: \"sha256:0101010101010101010101010101010101010101010101010101010101010101\", source: Via(\"runner@1\")), edges: []))])"
+    let tree = platform.launcher.Tree(
+        package: ".",
+        grants: [],
+        dirs: [],
+        files: [places.TreeFile(path: "hirsel.lock", content: take lock)],
+        required_entries: [],
+    )
+    let mut limits = bounds()
+    limits.source.content = 4096
+    limits
+        .source
+        .lock = std.data.Limits(
+        input_bytes: 4096,
+        depth: 128,
+        nodes: 4096,
+        collection: 4096,
+        decoded_bytes: 16777216,
+        comparison_bytes: 16777216,
+        diagnostics: 4,
+        validation_steps: 16777216,
+        validation_bytes: 16777216,
+    )
+    let mut a = admissions(take limits)
+    let group = child_id(1)
+    let input = platform.launcher.Source(result.unwrap(frame(tree)), false)
+    let mut approved = approval()
+    approved.packages = [raw_hash([2; 32])]
+    let Error(
+        Invalid(why),
+    ) = admit(
+        mut a,
+        Active,
+        group.group,
+        attempt(1),
+        input,
+        approved,
+        0,
+        100,
+        unexpected_stop,
+    ) else {
+        fail("missing root")
+    }
+    if why
+        != "example.org/parser@1 sha256:0101010101010101010101010101010101010101010101010101010101010101 is not one of the group's package roots, and --frozen does not fetch (source via:runner@1)" {
+        fail(why)
+    }
+    assert(map.len(a.workers) == 0)
+    approved.packages = [raw_hash([1; 32])]
+    let job = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        group.group,
+        attempt(2),
+        input,
+        approved,
+        0,
+        100,
+        unexpected_stop,
+    ))
+    let VerifyRelease(Compile(_), ..) = view job.order else {
+        fail("expected compilation")
+    }
+    let Some(Admitted(..)) = verified(mut a, job.id, 1, [1; 32], report(), "", None) else {
+        fail("source root")
+    }
+    assert(option.is_none(hold(mut a, attempt(2))))
+}

@@ -30,3 +30,16 @@ helpers:
 	$(RT_BUILD) --runtime-link --target=$(TARGET) --emit=program hirsel_core_pack_main \
 	    $(OUT)/kernel.o $(DIRECT)/platform.o $(OUT)/capabilities.o $(DIRECT)/core.o $(OUT)/rows.o > $(OUT)/pack-worker
 	chmod 500 $(OUT)/pack-worker $(OUT)/pack-check
+
+ASSEMBLY := $(OUT)/assembly
+KIT_HIRSEL ?= $(HIRSEL)
+.PHONY: assembly
+helpers: assembly
+assembly:
+	mkdir -p $(ASSEMBLY)
+	cp -R $(PACK)/assembly/. compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-packed-place,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(ASSEMBLY)/
+	cp $(PACK)/host/{admission_wire,admission,commands,publication,durable}.hirsel $(ASSEMBLY)/program/
+	cp $(PACK)/host/tests/admission.hirsel $(ASSEMBLY)/program/admission_laws.hirsel
+	$(KIT_HIRSEL) build $(ASSEMBLY)/program --frozen --target $(TRIPLE) --grant Exec=host -o $(OUT)/assembly-worker
+	$(KIT_HIRSEL) build $(ASSEMBLY)/hirsel-packed-place --frozen --target $(TRIPLE) -o $(OUT)/packed-place
+	chmod 500 $(OUT)/assembly-worker $(OUT)/packed-place

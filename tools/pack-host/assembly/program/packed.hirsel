@@ -1,0 +1,212 @@
+fn packed_toolchain(ctx: Context) -> Hash {
+    let mut inputs = raw_hash(ctx.toolchain)
+    list.append(mut inputs, raw_hash(ctx.packed_compiler))
+    list.append(mut inputs, raw_hash(packed.hirsel_mod.abi()))
+    std.digest.domain_hash(b"hirsel.packed-toolchain.v1", inputs)
+}
+
+fn packed_request(ctx: Context, r: Ready) -> Result[Bytes, String] waits {
+    let c = candidate(ctx.root, r.root)?
+    let mut d = admission.publication.debit(publication_limits(), r.root)
+    let mut bodies: List[Bytes] = []
+    let mut unpacked: Option[(u64, admission.publication.Pack)] = None
+    for pair in c.recipe.bodies {
+        if pair.pack == 0 {
+            let raw = admission.publication.member(c, 0, pair.body)
+                ?=> |e| admission.publication.publication_error(e)
+            list.push(mut bodies, clone(raw))
+            continue
+        }
+        let current = match view unpacked {
+            Some((id, _)) => id,
+            None => 0u64
+        }
+        if current != pair.pack {
+            let obj = view c.recipe.packs[pair.pack - 1]
+            let data = admission.publication.member(c, 0, obj)
+                ?=> |e| admission.publication.publication_error(e)
+            let raw = admission.publication.inflate_pack(data, obj.hash, mut d)
+                ?=> |e| admission.publication.publication_error(e)
+            let pack = admission.publication.decode_pack(take raw, mut d)
+                ?=> |e| admission.publication.publication_error(e)
+            unpacked = Some((pair.pack, take pack))
+        }
+        let Some((_, pack)) = view unpacked else {
+            return Error("missing recipe pack")
+        }
+        let at = admission.publication.pack_entry(pack, pair.body.hash)
+            ?=> |e| admission.publication.publication_error(e)
+        let raw = admission.publication.unpack_body(pack, at, pair.body, mut d)
+            ?=> |e| admission.publication.publication_error(e)
+        list.push(mut bodies, take raw)
+    }
+    let request = packed.cli.PackedRequest(
+        recipe: r.root,
+        recipe_len: r.size,
+        decoded_bytes: DECODED,
+        toolchain: packed_toolchain(ctx),
+        policy: 0,
+        compiler: ctx.packed_compiler,
+        coreir: ctx.toolchain,
+        limits: packed_limits(),
+        bodies: take bodies,
+        roots: [],
+    )
+    let mut raw: Bytes = []
+    std.codec.encode(std.codec.of(), mut raw, request) ?=> |_| "cannot encode packed request"
+    std.codec.put_bytes(mut raw, bundle(c, r.root)) ?=> |_| "cannot encode recipe bundle"
+    Ok(take raw)
+}
+
+fn packed_limits() -> packed.cli.Limits {
+    let limits = publication_limits()
+    packed.cli.Limits(
+        recipe_bytes: limits.recipe_bytes,
+        closure_objects: limits.closure_objects,
+        object_bytes: limits.object_bytes,
+        decoded_bytes: limits.decoded_bytes,
+        members: limits.members,
+        edges: limits.edges,
+        nesting: limits.nesting,
+    )
+}
+
+fn describe_image(
+    ctx: Context,
+    r: Ready,
+    digest: Hash,
+    image: Bytes,
+) -> Result[Bytes, String] waits {
+    let release = checked(ctx.root, r.root)?
+    let mut verdicts: List[packed.cli.Verdict] = []
+    for i in 0u64 .. list.len(release.plan.parameters) {
+        let p = view release.plan.parameters[i]
+        let g = view release.candidate.recipe.launch.grants[i]
+        if !list.is_empty(g.values) {
+            let check = packed.cli.Check(kind: p.kind, name: clone(p.name), values: clone(g.values))
+            list.push(mut verdicts, packed.cli.Verdict(check: take check, refusal: None))
+        }
+    }
+    let request = packed.cli.DescribeRequest(
+        release: packed.cli.ServingRequest(
+            frame: bundle(release.candidate, r.root),
+            root: r.root,
+            limits: packed_limits(),
+            packed: true,
+            installed: [],
+            verdicts: take verdicts,
+        ),
+        image: clone(image),
+        digest,
+        n_place: r.width,
+    )
+    let mut input: Bytes = []
+    std.codec.encode(std.codec.of(), mut input, request) ?=> |_| "cannot encode Describe request"
+    let raw = packed_call(ctx, r.deadline, "describe-packed", input)?
+    let reply: packed.cli.DescribeReply = read(raw)?
+    match take reply {
+        Described(take result) => {
+            if result.status != 0 {
+                return Error(std.utf8.lossy(result.stderr))
+            }
+            let _ = runner.decode_description(result.stdout) ?=> |_| "invalid packed Describe"
+            Ok(clone(result.stdout))
+        },
+        Undescribed(Refused(take why)) => Error(take why),
+        Undescribed(_) => Error("unresolved packed Describe approval"),
+    }
+}
+
+fn packed_call(ctx: Context, until: u64, verb: String, data: Bytes) -> Result[Bytes, String] waits {
+    let Some(base) = std.path.parent(ctx.cli) else {
+        return Error("missing compiler directory")
+    }
+    let path = "\(base)/toolchain/libexec/hirsel/packed-place"
+    let command = HostCommand(
+        args: [clone(string.as_bytes(verb))],
+        inherit_env: false,
+        set: [],
+        remove: [],
+        cwd: "",
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Null,
+        foreground: false,
+    )
+    let Spawned(
+        take proc,
+        Some(take pipe),
+        Some(take half),
+        _,
+    ) = exec.host_path(ctx.run, path, command) ?=> |_| "cannot start packed compiler" else {
+        return Error("missing compiler streams")
+    }
+    let mut child = take proc
+    let mut input = take pipe
+    let mut output = take half
+    let end = At(ctx.clock, until)
+    net.send_all(mut input, data, b"", end) ?=> |_| "packed compiler input lost"
+    drop(take input)
+    let mut reply: Bytes = []
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        let n = host.recv_bounded(mut output, mut chunk, 65536, end)
+            ?=> |_| "packed compiler output lost"
+        if n == 0 {
+            break
+        }
+        if n > 268436480 - list.len(reply) {
+            return Error("packed compiler reply too large")
+        }
+        list.append(mut reply, chunk)
+    }
+    let Ok(Exited(0)) = exec.wait(mut child, end) else {
+        return Error("packed compiler failed")
+    }
+    Ok(take reply)
+}
+
+fn packed_image(ctx: Context, r: Ready) -> Result[(Hash, Hash, Bytes, Bytes), String] waits {
+    let raw = packed_call(ctx, r.deadline, "assemble-packed", packed_request(ctx, r)?)?
+    let reply: packed.cli.PackedReply = std.codec.decode(std.codec.of(), raw)
+        ?=> |_| "invalid packed compiler reply"
+    match take reply {
+        Assembled(
+            toolchain,
+            key,
+            module,
+            record: take record,
+            record_identity,
+            hmod: take hmod,
+        ) => {
+            let expected = packed.hirsel_mod.packed_record(
+                r.root,
+                r.size,
+                packed_toolchain(ctx),
+                DECODED,
+                module,
+            )?
+            if toolchain != packed_toolchain(ctx)
+                || key != packed.hirsel_mod.build_key(r.root, toolchain)
+                || record_identity != expected.identity
+                || record != expected.raw
+                || list.len(hmod) > 268435456
+                || packed.hirsel_mod.digest(hmod) != module {
+                return Error("packed image identity differs from admission")
+            }
+            let image = packed.hirsel_mod.read(hmod)?
+            if image.header.abi != packed.hirsel_mod.abi()
+                || image.header.policy != 0
+                || image.header.compiler != ctx.packed_compiler
+                || image.header.coreir != ctx.toolchain
+                || image.header.target != 0
+                || image.header.density != packed.hirsel_mod.PACKED {
+                return Error("packed image has the wrong serving ABI")
+            }
+            Ok((record_identity, module, take record, take hmod))
+        },
+        Unassembled(why: take why, ..) => Error(take why),
+        Proved(..) => Error("compiler returned no module"),
+    }
+}

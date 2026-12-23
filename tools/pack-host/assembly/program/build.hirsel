@@ -1,0 +1,153 @@
+fn collect(take seed: (ReadHalf, Clock, u64)) -> Result[Bytes, String] waits {
+    let (take pipe, clock, deadline) = take seed
+    let mut input = take pipe
+    let mut data: Bytes = list.with_capacity(65536)
+    let mut chunk: Bytes = list.with_capacity(4096)
+    loop {
+        list.clear(mut chunk)
+        let n = host.recv_bounded(mut input, mut chunk, 4096, At(clock, deadline))
+            ?=> |_| "compiler output lost"
+        if n == 0 {
+            return Ok(take data)
+        }
+        if n > 65536 - list.len(data) {
+            let marker = b"\n[diagnostics omitted]"
+            let keep = 65536 - list.len(marker)
+            if list.len(data) < keep {
+                let count = keep - list.len(data);
+                list.append(mut data, list.slice(chunk, 0, count))
+            }
+            let mut end = keep
+            while end > 0 && (data[end - 1] & 192u8) == 128u8 {
+                end -= 1
+            }
+            if end > 0 && data[end - 1] >= 192u8 {
+                end -= 1
+            }
+            data = clone(list.slice(data, 0, end))
+            list.append(mut data, marker)
+            loop {
+                list.clear(mut chunk)
+                if (
+                    host.recv_bounded(mut input, mut chunk, 4096, At(clock, deadline))
+                        ?=> |_| "compiler output lost"
+                )
+                    == 0 {
+                    break
+                }
+            }
+            return Ok(take data)
+        }
+        list.append(mut data, chunk)
+    }
+}
+
+fn check_time(ctx: Context, until: u64, phase: String) -> Result[(), Failure] {
+    if host.mono_ns(ctx.clock) >= until {
+        return Error(Invalid("\(phase) deadline passed"))
+    }
+    Ok(())
+}
+
+fn compiler(
+    ctx: Context,
+    until: u64,
+    phase: String,
+    words: List[String],
+) -> Result[String, Failure] waits {
+    check_time(ctx, until, phase)?
+    let mut argv: List[Bytes] = []
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let spec = HostCommand(
+        args: take argv,
+        inherit_env: false,
+        set: [("HIRSEL_CACHE_DIR", clone(string.as_bytes(ctx.cache))), ("HIRSEL_MAX_JOBS", b"4")],
+        remove: [],
+        cwd: "",
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let Spawned(
+        take child,
+        _,
+        Some(take output),
+        Some(take errors),
+    ) = exec.host_path(ctx.run, ctx.cli, spec)
+        ?=> |_| Unassembled("cannot start installed compiler") else {
+        return Error(Unassembled("missing compiler pipes"))
+    }
+    let mut proc = take child
+    let err = task.spawn(ctx.tasks, bytes 262144, (take errors, ctx.clock, until), collect)
+    let out = collect((take output, ctx.clock, until))
+    let status = exec.wait(mut proc, At(ctx.clock, until))
+    drop(take proc)
+    let diagnostics = task.join(take err)
+    check_time(ctx, until, phase)?
+    match status {
+        Ok(Exited(0)) => {
+            let data = (take out) ?=> |why| Unassembled(take why)
+            Ok(string.from_utf8(take data) ?=> |_| Unassembled("invalid compiler reply"))
+        },
+        Ok(Signalled(9)) => Error(Unassembled("compiler killed during \(phase)")),
+        Ok(Exited(_)) => {
+            let Ok(Ok(take raw)) = take diagnostics else {
+                return Error(Unassembled("compiler diagnostics lost"))
+            }
+            let why = std.utf8.lossy(raw)
+            if phase == "publication" {
+                return Error(Uncompiled(take why))
+            }
+            Error(Unassembled(take why))
+        },
+        _ => Error(Unassembled("compiler stopped during \(phase)")),
+    }
+}
+
+fn publish_source(
+    ctx: Context,
+    scratch: String,
+    tree: platform.launcher.Tree,
+    until: u64,
+) -> Result[Hash, Failure] waits {
+    let base = "\(scratch)/src"
+    let source = std.dir.create_dir_all(ctx.root, base) ?=> |_| Unassembled("cannot open scratch")
+    for f in tree.files {
+        check_time(ctx, until, "source upload")?
+        if let Some(parent) = std.path.parent(f.path) {
+            let _ = std.dir.create_dir_all(source, parent)
+                ?=> |_| Invalid("cannot create source directory")
+        }
+        std.file.write(source, f.path, f.content) ?=> |_| Invalid("cannot write source file")
+    }
+    let path = if tree.package == "." {
+        clone(base)
+    } else {
+        "\(base)/\(tree.package)"
+    }
+    let mut words: List[
+        String,
+    ] = ["build", take path, "--emit", "recipe", "--code-store", "\(scratch)/code", "--frozen"]
+    for grant in tree.grants {
+        if string.starts_with(grant, "-") || string.contains(grant, "\x00") {
+            return Error(Invalid("invalid grant argument"))
+        }
+        list.push(mut words, "--grant")
+        list.push(mut words, clone(grant))
+    }
+    for dir in tree.dirs {
+        if string.starts_with(dir, "-") || string.contains(dir, "\x00") {
+            return Error(Invalid("invalid directory argument"))
+        }
+        list.push(mut words, "--dir")
+        list.push(mut words, clone(dir))
+    }
+    let output = compiler(ctx, until, "publication", words)?
+    Ok(
+        std.digest.from_hex(string.trim(output))
+            ?=> |_| Uncompiled("compiler did not return a recipe"),
+    )
+}
