@@ -460,6 +460,8 @@ const WITNESS_PAYLOAD: u8 = 65u8
 
 const WITNESS_TIMEOUT: CloseCause = TimedOut
 
+const WITNESS_SEED: u64 = 3791u64
+
 fn witness_connect(
     mut tx: store.Tx,
     h: SseLawTables,
@@ -565,56 +567,37 @@ fn witness_emit(mut tx: store.Tx, h: SseLawTables) -> Result[(Bytes, EventTail),
     Ok((b"committed", take tail))
 }
 
-type WitnessRows: codec {
-    ids: List[SessionId],
-    rows: List[(u32, Option[u32])],
-    reply: Bytes,
+// What the witness hands to a socket or SSE writer, and what its commits leave behind.
+type WitnessDelivered: codec {
     gap: u64,
     ws: List[Bytes],
     sse: List[Bytes]
 }
 
-fn witness_network(take job: SseLawProvider) waits {
-    let SseLawProvider(port: take port, clock, tasks, network) = take job
-    let mut plan = std.sim.world.plan(3791u64)
-    let _ = std.sim.net.serve(
-        tasks,
-        network,
-        std.sim.net.new(std.sim.net.defaults()),
-        mut plan,
-        clock,
-        take port,
-    )
+type WitnessRows: codec {
+    ids: List[SessionId],
+    rows: List[(u32, Option[u32])],
+    reply: Bytes
 }
 
-fn witness_sse(mut client: std.http_client.Connection) -> Bytes waits {
-    let mut raw: Bytes = list.with_capacity(4096u64)
-    let mut offset = 0u64
-    loop {
-        if result.unwrap(std.http_client.read(mut client, mut raw)) == 0u64 {
-            fail("witness SSE ended early")
-        }
-        let end = list.len(raw)
-        if end >= offset + 2u64 && list.slice(raw, end - 2u64, end) == b"\n\n" {
-            if list.slice(raw, offset, end) != b"retry: 1000\n\n"
-                && list.slice(raw, offset, end) != b":\n\n" {
-                return take raw
-            }
-            offset = end
-        }
-    }
+type WitnessTranscript {
+    delivered: WitnessDelivered,
+    committed: u64,
+    rows: WitnessRows,
+    timed_row: u32
 }
 
-fn witness_trial(
-    tasks: Tasks,
-    c: Clock,
-    n: Net,
-    sockets: WireSockets,
-    out: Stdout,
-    err: Stderr,
-) -> WitnessRows waits {
-    let seed = 3791u64
-    let r = provide.random(seed)
+type WitnessRun {
+    db: store.Db,
+    h: SseLawTables,
+    handles: Arc[SseLawTables],
+    reg: Registry[(), SseLawTables],
+    ids: List[SessionId],
+    to: PublisherPost,
+    publishing: Task[()]
+}
+
+fn witness_start(tasks: Tasks, c: Clock, r: Random) -> WitnessRun waits {
     let mut db = result
         .unwrap(store.memory(
         c,
@@ -668,7 +651,7 @@ fn witness_trial(
         }
     }
     let Mailbox(
-        to: take pub_in,
+        to: take to,
         from: take waiting,
         rounds: take rounds,
     ) = result.unwrap(mailbox(16u64, WithEvents))
@@ -696,55 +679,28 @@ fn witness_trial(
     if let Ok(None) = channel.receive(started) {} else {
         fail("witness publisher startup")
     }
-    let (
-        addr,
-        take stop,
-        take server,
-        take _server_owner,
-    ) = sse_law_start_place(pub_in, n, c, r, tasks, 65536u64, 60000u64, place, sockets)
-    let mut sse = sse_law_dial(n, c, addr, "/occurrences", false)
-    result.unwrap(std.http_client.finish_request(mut sse, 65536u64))
-    let mut events: List[Bytes] = list.new()
-    list.push(mut events, witness_sse(mut sse))
-    let (network, port) = provide.net(bytes 4096u64)
-    let (to, writes): (Sender[StagedSocket], Receiver[StagedSocket]) = channel.new(1u64)
-    let (commands, next): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let recorder = task.spawn(
-        tasks,
-        bytes 65536u64,
-        take port,
-        take next,
-        c,
-        take to,
-        staged_record,
+    WitnessRun(
+        db: take db,
+        h: take h,
+        handles: take handles,
+        reg: take reg,
+        ids: take ids,
+        to: take to,
+        publishing: take publishing,
     )
-    let mut socket = staged_open_socket(network, commands)
-    let mut packets: List[Bytes] = list.new()
-    let mut peer = option
-        .unwrap(staged_subscribe_to(
-        pub_in,
-        tasks,
-        c,
-        r,
-        SubscriptionInput(
-            required: None,
-            grants: None,
-            room: None,
-            key: arc.new(clone(reg.t.rows[0u64].key)),
-            arg: list.new(),
-            caller: arc.new(clone(caller)),
-        ),
-        None,
-    ))
-    let _ = staged_receive(mut peer, mut socket, commands)
-    list.push(mut packets, clone(result.unwrap(channel.receive(writes)).packet))
-    for _ in 0 .. 8u64 {
-        result.unwrap(port_try(peer.to, wire_event(CreditWake)))
-    }
-    let stream = store.StreamKey(caller, id: store.StreamId(t: store.keyed_time(db), n: seed))
+}
+
+// Commits the witness event and publishes it; returns the call's reply.
+fn witness_commit(mut run: WitnessRun) -> Bytes waits {
+    let caller = store.Caller(issuer: 7u8, subject: b"A")
+    let stream = store.StreamKey(
+        caller,
+        id: store.StreamId(t: store.keyed_time(run.db), n: WITNESS_SEED),
+    )
     let Admitted(
         take token,
-    ) = result.unwrap(store.admit(mut db, stream, 0u64, store.request_digest(b"emit", b""))) else {
+    ) = result
+        .unwrap(store.admit(mut run.db, stream, 0u64, store.request_digest(b"emit", b""))) else {
         fail("witness call admission")
     }
     let CommittedOutput(
@@ -752,36 +708,161 @@ fn witness_trial(
         Some(take tail),
     ) = result
         .unwrap(store.serve_with_output(
-        mut db,
+        mut run.db,
         take token,
         store.Plan(n_e: 131072u64, s_e: DEFAULT_STEPS, reply_max: 32u64, trace: None),
-        h,
+        run.h,
         witness_emit,
     )) else {
         fail("witness event commit")
     }
-    result.unwrap(store.durable(mut db, saved.ticket))
+    result.unwrap(store.durable(mut run.db, saved.ticket))
     result
         .unwrap(send_boundary(
-        pub_in,
-        box.new(EventBoundary(image: store.snapshot(db), tail: take tail, owed: no_owed())),
+        run.to,
+        box.new(EventBoundary(image: store.snapshot(run.db), tail: take tail, owed: no_owed())),
     ))
-    let commit_version = store.version(store.snapshot(db))
-    list.push(mut events, witness_sse(mut sse))
-    for _ in 0 .. 8u64 {
-        if let Ok(WireEvent(e: CreditWake)) = channel.try_receive(peer.inbox) {} else {
-            fail("witness writer queue")
+    clone(saved.reply)
+}
+
+fn witness_revoke(mut run: WitnessRun) waits {
+    let Committed(
+        revoked,
+    ) = result
+        .unwrap(store.run(
+        mut run.db,
+        None,
+        run.h.unit_rows,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            let _ = store.delete(mut tx, t, 0u32)?;
+            Ok(())
+        },
+    )) else {
+        fail("witness revoke")
+    }
+    result.unwrap(store.durable(mut run.db, revoked.ticket))
+    result
+        .unwrap(send_input(
+        run.to,
+        Released(Release(
+            version: Some(store.main_commit_version(run.db)),
+            snapshot: Some(store.snapshot(run.db)),
+            owed: no_owed(),
+        )),
+    ))
+}
+
+// The SSE owner's side of one subscription, rendered without a connection.
+type WitnessSse {
+    owner: HttpOwner,
+    plan: HttpQueryPlan,
+    tables: Arc[Map[u32, String]],
+    outcome: Arc[std.json.JsonPlan],
+    initial: bool
+}
+
+fn witness_sse_open(run: WitnessRun) -> WitnessSse {
+    let entry = view run.reg.t.exported[0u64]
+    let key = http_law_key(entry)
+    let mut queries: List[HttpQueryPlan] = list.new()
+    let _ = result.unwrap(add_http_query(mut queries, key, entry))
+    let mut tables: Map[u32, String] = map.new()
+    for collection in result.unwrap(store.describe_declarations(sse_law_schema)) {
+        map.insert(mut tables, collection.id, std.json.quote(collection.name))
+    }
+    let input = result
+        .unwrap(http_subscription_input(
+        store.Caller(issuer: 7u8, subject: b"A"),
+        take key,
+        list.new(),
+        65536u64,
+        65536u64,
+        65536u64,
+        true,
+    ))
+    let (take owner, take ports) = result.unwrap(http_owner(run.to, 3u64))
+    result.unwrap(http_join(owner, take ports, take input, None, None))
+    WitnessSse(
+        owner: take owner,
+        plan: list.remove(mut queries, 0u64),
+        tables: arc.new(take tables),
+        outcome: http_outcome_plan(),
+        initial: true,
+    )
+}
+
+fn witness_sse_next(mut sse: WitnessSse) -> Bytes waits {
+    loop {
+        let Ok(WireEvent(e: take message)) = channel.receive(sse.owner.from) else {
+            fail("witness SSE ended early")
         }
+        let FromRunner(take notice) = take message else {
+            continue
+        }
+        let Some(take frame) = http_frame(take notice) else {
+            continue
+        }
+        let retry_ms = operator.http_defaults().subscription_retry_ms
+        let mut raw: Bytes = list.new()
+        let mut out: Bytes = list.with_capacity(4096u64)
+        let flush = scoped fn(part: Bytes) -> bool waits {
+            list.append(mut raw, part)
+            true
+        }
+        let written = match take frame {
+            HttpBatch(at, take groups) => {
+                let HttpEventBody(
+                    body: take body,
+                    ..,
+                ) = result
+                    .unwrap(http_sse_batch(
+                    sse.plan,
+                    sse.tables,
+                    at,
+                    take groups,
+                    sse.initial,
+                    retry_ms,
+                    http_law_store(),
+                ))
+                body(mut out, flush)
+            },
+            take terminal => {
+                let std.stream.MeasuredEvent(
+                    body: take body,
+                    ..,
+                ) = result
+                    .unwrap(http_sse_control(
+                    sse.owner,
+                    sse.outcome,
+                    take terminal,
+                    operator.http_defaults().refusal_retry_s,
+                ))
+                body(mut out, flush)
+            },
+        }
+        assert(written)
+        sse.initial = false
+        http_stream_progress(sse.owner)
+        return take raw
     }
-    result.unwrap(send_input(pub_in, Drained))
+}
+
+// The steps wire_step takes for a Runner notice. wire_step itself also accepts sockets, which
+// would make this program need Net.
+fn witness_frame(mut peer: StagedOwner) -> (Bytes, Option[u64]) waits {
     let Ok(WireEvent(e: FromRunner(take notice))) = channel.receive(peer.inbox) else {
-        fail("witness gap")
+        fail("witness subscription ended early")
     }
-    result.unwrap(wire_step(mut peer.owner, mut peer.work, WRunner(take notice)))
+    let Notice(e: Updated(take update)) = take notice else {
+        fail("witness subscription update")
+    }
+    result.unwrap(wire_update(mut peer.owner, mut peer.work, take update))
+    wire_room_sync(peer.owner, mut peer.work)
+    wire_offer_taken(mut peer.owner, peer.work)
     let frame = option.unwrap(result.unwrap(wire_take_output(peer.owner, mut peer.work)))
-    let gap = match frame {
-        Reset(at, _, _, _, _, _) => at,
-        _ => fail("witness writer missed reset")
+    let reset = match frame {
+        Reset(at, _, _, _, _, _) => Some(at),
+        _ => None
     }
     let outbound = result
         .unwrap(std.wsock.outbound(
@@ -791,44 +872,70 @@ fn witness_trial(
     ))
     let packet = result
         .unwrap(encode_published_frame(WsFraming(outbound), frame, peer.work.state.writes.packing))
-    result.unwrap(channel.send(commands, ()))
-    if result.unwrap(host.send_pair(mut socket, packet, b"", Never)) != list.len(packet) {
-        fail("partial reset")
-    }
-    list.push(mut packets, clone(result.unwrap(channel.receive(writes)).packet))
     wire_sent(mut peer.owner, mut peer.work)
-    let Committed(
-        revoked,
-    ) = result
-        .unwrap(store.run(
-        mut db,
+    (take packet, reset)
+}
+
+fn witness_trial(tasks: Tasks, c: Clock) -> WitnessTranscript waits {
+    let r = provide.random(WITNESS_SEED)
+    let mut run = witness_start(tasks, c, r)
+    let mut sse = witness_sse_open(run)
+    let mut events: List[Bytes] = list.new()
+    list.push(mut events, witness_sse_next(mut sse))
+    let mut packets: List[Bytes] = list.new()
+    let mut peer = option
+        .unwrap(staged_subscribe_to(
+        run.to,
+        tasks,
+        c,
+        r,
+        SubscriptionInput(
+            required: None,
+            grants: None,
+            room: None,
+            key: arc.new(clone(run.reg.t.rows[0u64].key)),
+            arg: list.new(),
+            caller: arc.new(store.Caller(issuer: 7u8, subject: b"A")),
+        ),
         None,
-        h.unit_rows,
-        fn(mut tx, t) -> Result[(), store.Error] {
-            let _ = store.delete(mut tx, t, 0u32)?;
-            Ok(())
-        },
-    )) else {
-        fail("witness revoke")
-    }
-    result.unwrap(store.durable(mut db, revoked.ticket))
-    result
-        .unwrap(send_input(
-        pub_in,
-        Released(Release(
-            version: Some(store.main_commit_version(db)),
-            snapshot: Some(store.snapshot(db)),
-            owed: no_owed(),
-        )),
     ))
-    list.push(mut events, witness_sse(mut sse))
-    std.http_client.close(take sse)
-    result.unwrap(channel.send(stop, std.clock.deadline_after_ms(host.mono_ns(c), 1000u64)))
-    result.unwrap(result.unwrap(task.join(take server)))
-    result.unwrap(send_input(pub_in, Halt))
+    let (take opening, _) = witness_frame(mut peer)
+    list.push(mut packets, take opening)
+    for _ in 0 .. 8u64 {
+        result.unwrap(port_try(peer.to, wire_event(CreditWake)))
+    }
+    let reply = witness_commit(mut run)
+    let committed = store.version(store.snapshot(run.db))
+    list.push(mut events, witness_sse_next(mut sse))
+    for _ in 0 .. 8u64 {
+        if let Ok(WireEvent(e: CreditWake)) = channel.try_receive(peer.inbox) {} else {
+            fail("witness writer queue")
+        }
+    }
+    result.unwrap(send_input(run.to, Drained))
+    let (take reset, at) = witness_frame(mut peer)
+    let Some(gap) = at else {
+        fail("witness writer missed reset")
+    }
+    list.push(mut packets, take reset)
+    witness_revoke(mut run)
+    list.push(mut events, witness_sse_next(mut sse))
+    drop(take sse)
+    result.unwrap(send_input(run.to, Halt))
+    let WitnessRun(
+        db: take kept,
+        h: take h,
+        handles: take handles,
+        reg: take reg,
+        ids: take ids,
+        publishing: take publishing,
+        ..,
+    ) = take run
+    let mut db = take kept
     result.unwrap(task.join(take publishing))
-    drop(take commands)
-    result.unwrap(task.join(take recorder))
+    let Some(hooks) = view reg.lifecycle else {
+        fail("witness hooks")
+    }
     let hook: DisconnectHook[SseLawTables] = option.unwrap(clone(hooks.disconnect))
     let (send, waiting_timeout): (Sender[()], Receiver[()]) = channel.new(1u64)
     if let Error(
@@ -852,13 +959,29 @@ fn witness_trial(
         h.option_rows,
         int.narrow(ids[0u64].version),
     ))))
-    result.unwrap(stdout.write_bytes(out, encoded_u64(int.widen(timed_row))))
+    let mut scan = result
+        .unwrap(store.scan(reader, store.snapshot(db), h.option_rows, Unbounded, Unbounded))
+    let mut rows: List[(u32, Option[u32])] = list.new()
+    while let Some(take row) = result.unwrap(store.next(reader, mut scan)) {
+        list.push(mut rows, take row)
+    }
+    result.unwrap(store.close(take db))
+    drop(take send)
+    WitnessTranscript(
+        delivered: WitnessDelivered(gap, ws: take packets, sse: take events),
+        committed,
+        rows: WitnessRows(ids: take ids, rows: take rows, reply: take reply),
+        timed_row,
+    )
+}
+
+fn witness_check(got: WitnessTranscript) {
     let delta =
         "event: batch\ndata: {\"version\":\"@version@\",\"groups\":[{\"kind\":\"delta\",\"sub\":0,\"rows\":[{\"slot\":\"option\",\"table\":\"options\",\"key\":100,\"present\":true,\"value\":65}],\"events\":[{\"order\":0,\"payload\":65}]}],\"outcomes\":[]}\n\n"
-    let expected = sse_law_vector(delta, commit_version)
+    let expected = sse_law_vector(delta, got.committed)
     {
-        let committed_event = view events[1u64]
-        if timed_row != 651u32
+        let committed_event = view got.delivered.sse[1u64]
+        if got.timed_row != 651u32
             || list.len(committed_event) < list.len(expected)
             || list.slice(
                 committed_event,
@@ -868,67 +991,144 @@ fn witness_trial(
                 != expected {
             let observed = result.unwrap(string.from_utf8(std.http.copy_bytes(committed_event)))
             fail(
-                "witness event for commit \(commit_version), timeout row \(timed_row): \(observed)",
+                "witness event for commit \(got.committed), timeout row \(got.timed_row): \(observed)",
             )
         }
     }
-    let mut sequence = string.from("runner event witness: committed ")
-    string.push(mut sequence, result.unwrap(string.from_utf8(take expected)))
-    string.push(
-        mut sequence, "runner event witness: timed-out disconnect session=\(ids[0u64].version) row=\(timed_row)\n",
-    )
-    result.unwrap(stderr.write(err, sequence))
-    let mut scan = result
-        .unwrap(store.scan(reader, store.snapshot(db), h.option_rows, Unbounded, Unbounded))
-    let mut rows: List[(u32, Option[u32])] = list.new()
-    while let Some(take row) = result.unwrap(store.next(reader, mut scan)) {
-        list.push(mut rows, take row)
+}
+
+// Takes the chunk framing off a raw reply, and the heartbeats, each a chunk of its own.
+// Reports whether the last chunk has arrived.
+fn witness_body(raw: Bytes) -> (Bytes, bool) {
+    let mut body: Bytes = list.new()
+    let mut h = std.http1.head()
+    if std.http1.response(raw, mut h) != Complete {
+        return (take body, false)
     }
-    result.unwrap(store.close(take db))
-    drop(take send)
-    WitnessRows(
-        ids: take ids,
-        rows: take rows,
-        reply: clone(saved.reply),
-        gap,
-        ws: take packets,
-        sse: take events,
+    assert(h.status == 200u16)
+    let mut at = h.end
+    let n = list.len(raw)
+    loop {
+        let mut size = 0u64
+        let mut end = at
+        while end < n && raw[end] != b'\r' {
+            let digit = raw[end]
+            size = size * 16u64
+                + int.widen(
+                    if digit <= b'9' {
+                        digit - b'0'
+                    } else {
+                        (digit | 32u8) - b'a' + 10u8
+                    },
+                )
+            end += 1u64
+        }
+        let next = end + 2u64 + size + 2u64
+        if next > n {
+            return (take body, false)
+        }
+        if size == 0u64 {
+            assert(next == n)
+            return (take body, true)
+        }
+        let chunk = list.slice(raw, end + 2u64, end + 2u64 + size)
+        assert(list.slice(raw, next - 2u64, next) == b"\r\n")
+        if chunk != b":\n\n" {
+            list.append(mut body, chunk)
+        }
+        at = next
+    }
+}
+
+// The recorded program stops at the bytes it hands to the SSE writer. The same commits served on
+// a host socket carry exactly those bytes, inside the chunk framing.
+fn witness_socket(tasks: Tasks, c: Clock, n: Net, rendered: List[Bytes]) waits {
+    let r = provide.random(WITNESS_SEED)
+    let mut run = witness_start(tasks, c, r)
+    let (
+        addr,
+        take stop,
+        take server,
+        take _server_owner,
+    ) = sse_law_start_place(
+        run.to,
+        n,
+        c,
+        r,
+        tasks,
+        65536u64,
+        60000u64,
+        code.describe(witness_place),
+        HostSockets,
     )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 4000u64))
+    let (take reader, take writer) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take reader
+    let mut output = take writer
+    let request =
+        b"GET /occurrences HTTP/1.1\r\nHost: a\r\nAuthorization: token\r\nAccept: text/event-stream\r\n\r\n"
+    assert(result.unwrap(host.send_pair(mut output, request, b"", until)) == list.len(request))
+    let mut raw: Bytes = list.with_capacity(65536u64)
+    let mut expected: Bytes = list.new()
+    for step in 0 .. list.len(rendered) {
+        if step == 1u64 {
+            let _ = witness_commit(mut run)
+        } else if step == 2u64 {
+            witness_revoke(mut run)
+        }
+        list.append(mut expected, rendered[step])
+        let last = step + 1u64 == list.len(rendered)
+        loop {
+            let (take body, ended) = witness_body(raw)
+            let got = list.len(body)
+            let wanted = list.len(expected)
+            if got > wanted || body != list.slice(expected, 0u64, got) || (ended && got < wanted) {
+                let text = result.unwrap(string.from_utf8(take body))
+                fail("SSE step \(step) sent other bytes: \(text)")
+            }
+            if got == wanted && ended == last {
+                break
+            }
+            if result.unwrap(host.recv_bounded(mut input, mut raw, 4096u64, until)) == 0u64 {
+                fail("SSE socket closed at step \(step)")
+            }
+        }
+    }
+    result.unwrap(channel.send(stop, std.clock.deadline_after_ms(host.mono_ns(c), 1000u64)))
+    result.unwrap(result.unwrap(task.join(take server)))
+    result.unwrap(send_input(run.to, Halt))
+    let WitnessRun(db: take db, publishing: take publishing, ..) = take run
+    result.unwrap(task.join(take publishing))
+    result.unwrap(store.close(take db))
 }
 
 @test
-fn runner_event_sequence(
-    tasks: Tasks,
-    c: Clock,
-    n: Net,
-    out: Stdout,
-    err: Stderr,
-) -> Result[(), ()] waits {
-    let _ = witness_trial(tasks, c, n, HostSockets, out, err)
+fn runner_event_sequence(tasks: Tasks, c: Clock, n: Net) -> Result[(), ()] waits {
+    let transcript = witness_trial(tasks, c)
+    witness_check(transcript)
+    witness_socket(tasks, c, n, transcript.delivered.sse)
     Ok(())
 }
 
-pub fn runner_event_witness(tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    let (world, c) = std.sim.world.new(3791u64, 0u64, 1000u64)
+// Recording needs an entry with a host clock. The program itself runs on the world's.
+pub fn runner_event_witness(_host: Clock, tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    let (world, c) = std.sim.world.new(WITNESS_SEED, 0u64, 1000u64)
     let driving = task.spawn(tasks, bytes 65536u64, take world, std.sim.world.drive_until_cancelled)
-    let (n, server_port) = provide.net(bytes 65536u64)
-    let serving_net = task.spawn(
-        tasks,
-        bytes 4194304u64,
-        SseLawProvider(port: take server_port, clock: c, tasks, network: n),
-        witness_network,
-    )
-    let transcript = witness_trial(tasks, c, n, ProvidedSockets, out, err)
-    drop(take n)
-    result.unwrap(task.join(take serving_net))
+    let transcript = witness_trial(tasks, c)
     drop(take c)
     let mut driver = take driving
     task.cancel(mut driver)
     let _ = task.join(take driver)
-    let codec: std.codec.Codec[WitnessRows] = std.codec.of()
-    let mut bytes_out: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, mut bytes_out, transcript))
-    result.unwrap(stdout.write_bytes(out, bytes_out))
+    let delivered_codec: std.codec.Codec[WitnessDelivered] = std.codec.of()
+    let mut delivered: Bytes = list.new()
+    result.unwrap(std.codec.encode(delivered_codec, mut delivered, transcript.delivered))
+    result.unwrap(stdout.write_bytes(out, delivered))
+    let rows_codec: std.codec.Codec[WitnessRows] = std.codec.of()
+    let mut rows: Bytes = list.new()
+    result.unwrap(std.codec.encode(rows_codec, mut rows, transcript.rows))
+    std.codec.put_u64(mut rows, int.widen(transcript.timed_row))
+    result.unwrap(stdout.write_bytes(out, rows))
+    witness_check(transcript)
     Ok(())
 }
 

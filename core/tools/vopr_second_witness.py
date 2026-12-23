@@ -81,8 +81,8 @@ def runner_events(compiler, work):
     candidate = work / package / "runner-event-publication-law.hirsel"
     inputs = [*flags, "--set", "build.root_limit=1073741824"]
     original = candidate.read_text()
-    command = [compiler, "run", package, *inputs, "--grant", "Stdout",
-               "--grant", "Stderr", "--grant", "Tasks"]
+    command = [compiler, "run", package, *inputs, "--grant", "Clock",
+               "--grant", "Tasks", "--grant", "Stdout"]
     tape = work / "events.tape"
     repeat_tape = work / "repeat.tape"
 
@@ -90,19 +90,13 @@ def runner_events(compiler, work):
         run = subprocess.run([*command, "--record", path], cwd=work, capture_output=True)
         if run.returncode or b"record: truncated" in run.stderr:
             raise ValueError("recording failed: " + run.stderr.decode(errors="replace"))
-        if run.stdout[:8] != (651).to_bytes(8, "little") or len(run.stdout) <= 8:
-            raise ValueError("missing timed-out disconnect row or Runner transcript")
-        sequence = [line for line in run.stderr.decode(errors="replace").splitlines()
-                    if line.startswith(("runner event witness: ", 'data: {"version":'))]
-        if len(sequence) != 3:
-            raise ValueError(f"missing Runner event sequence: {sequence}")
-        return run.stdout, sequence
+        if run.stdout[-8:] != (651).to_bytes(8, "little") or len(run.stdout) <= 8:
+            raise ValueError("missing Runner transcript or timed-out disconnect row")
+        return run.stdout
 
-    transcript, sequence = record(tape)
-    if record(repeat_tape) != (transcript, sequence):
+    transcript = record(tape)
+    if record(repeat_tape) != transcript:
         raise ValueError("fixed-seed Runner transcripts differ")
-    for line in sequence:
-        print(line, flush=True)
     replays = {
         recording.name: replay(compiler, package, inputs, recording, work)
         for recording in (tape, repeat_tape)
@@ -113,19 +107,19 @@ def runner_events(compiler, work):
         result["status"] = "failed"
         return result
     result["transcript_bytes"] = len(transcript)
-    result["sequence"] = sequence
-    hook_write = "stdout.write_bytes(out, encoded_u64(int.widen(timed_row)))"
-    hook_line = original[:original.index(hook_write)].count("\n") + 1
-    # The Front shares the witness Unit, so its CONN_SEND (165) observes
-    # the changed event before the timeout row reaches stdout.
-    front_send = (
-        r"\[event \d+: frame OP; expected task=(\d+) op=165 object=(\d+) args=redacted; "
-        r"observed task=\1 op=165 object=\2 args=redacted\]$"
-    )
+
+    def write_site(call):
+        if original.count(call) != 1:
+            raise ValueError(f"missing unique {call}")
+        line = original[:original.index(call)].count("\n") + 1
+        return re.escape(f"{candidate.name}:{line}:")
+
+    # The first write carries the packets and events, the second the rows the hooks left.
     for name, old, new, site in [
-        ("payload", "WITNESS_PAYLOAD: u8 = 65u8", "WITNESS_PAYLOAD: u8 = 66u8", front_send),
+        ("payload", "WITNESS_PAYLOAD: u8 = 65u8", "WITNESS_PAYLOAD: u8 = 66u8",
+         write_site("stdout.write_bytes(out, delivered)")),
         ("close_reason", "WITNESS_TIMEOUT: CloseCause = TimedOut", "WITNESS_TIMEOUT: CloseCause = PeerLost",
-         re.escape(f"{candidate.name}:{hook_line}:")),
+         write_site("stdout.write_bytes(out, rows)")),
     ]:
         if original.count(old) != 1:
             raise ValueError(f"missing unique {name} control")
