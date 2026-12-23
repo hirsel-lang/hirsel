@@ -74,22 +74,19 @@ def link_kit_tree(work):
     return kit
 
 
-def build(output, work, archives, images):
+def build(output, work, archives):
     require_host()
     work.mkdir(parents=True, exist_ok=True)
     if not os.environ.get("HIRSEL_BIN"):
         raise SystemExit("Set HIRSEL_BIN to the staged Apple Silicon compiler with its native helpers")
     compiler = Path(os.environ["HIRSEL_BIN"]).resolve(strict=True)
-    pack = (compiler.parent / 'libexec/hirsel/pack_host').resolve(strict=True)
-    for binary in (compiler, pack):
-        run(['/usr/bin/codesign', '--verify', '--strict', binary])
     # The native kit installs one content-addressed Exec image for this target.
     helper_image, = (compiler.parent / 'runtime' / TARGET).glob('*/hirsel-exec-helper')
     helpers = compiler.parent / 'libexec/hirsel'
     retain = helpers / 'store_retain'
     validator = helpers / 'hirsel-precompile'
     profiler_image = helpers / 'prof'
-    for binary in (helper_image, retain, validator, profiler_image):
+    for binary in (compiler, helper_image, retain, validator, profiler_image):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
     kit = link_kit_tree(work)
     scratch = work / 'install'
@@ -100,27 +97,21 @@ def build(output, work, archives, images):
     install = dict(os.environ, **{APPLE['deployment_env']: FLOOR}, SOURCE_DATE_EPOCH='0',
                    TMPDIR=str(scratch), XDG_CACHE_HOME=str(scratch / 'cache'),
                    XDG_STATE_HOME=str(scratch / 'state'), HIRSEL_JOBS=jobs)
-    run([compiler, 'core-product', '--install', output], env=install, stdout=subprocess.DEVNULL)
-    run([compiler, 'std-product', '--install', output,
+    # The compiler refuses a product output outside its working directory.
+    install_at = dict(cwd=output.parent, env=install, stdout=subprocess.DEVNULL)
+    run([compiler, 'core-product', '--install', output.name], **install_at)
+    run([compiler, 'std-product', '--install', output.name,
          *[option for slot, archive in archives.items() for option in (f'--{slot}', archive)],
-         '--target', TARGET, '--link-kit', kit, '--exec-helper', helper_image],
-        env=install, stdout=subprocess.DEVNULL)
+         '--target', TARGET, '--link-kit', kit, '--exec-helper', helper_image], **install_at)
+    (output / 'libexec/hirsel').mkdir(parents=True)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
     reader = output / 'libexec/hirsel/hirsel-read-source'
     run([output / 'hirsel', 'build', ROOT / 'compiler' / reader.name, '--no-debug-bundle',
          '-o', reader], env=install, stdout=subprocess.DEVNULL)
-    pack_host = output / 'libexec/hirsel/pack_host'
-    shutil.copy2(pack, pack_host)
-    run(['/usr/bin/codesign', '--force', '--sign', '-', pack_host])
     hdata.programs(compiler, scratch, 'pack', output=output / 'core-packages')
-    run([compiler, 'toolchain-images', output], env=install)
-    host = scratch / 'platform_main'
     shutil.copy2(validator, output / 'libexec/hirsel/hirsel-precompile')
     hdata.programs(output / 'hirsel', scratch, 'darwin', output=output / 'libexec/hirsel')
     shutil.copy2(retain, output / 'libexec/hirsel/store_retain')
-    run(['/usr/bin/codesign', '-v', '--strict', host])
-    if subprocess.check_output([images, 'embedded'], cwd=output) != host.read_bytes():
-        raise ValueError('the installed compiler does not embed the platform host built from this checkout')
 
 
 def check(prefix, images, sequence=None, accept=None, relocation=None):

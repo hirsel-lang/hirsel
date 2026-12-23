@@ -96,9 +96,9 @@ for target in "${targets[@]}"; do
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +
     find "$t" -type f -exec chmod 400 {} +
-    chmod 500 "$t/libexec/hirsel/"*
+    chmod 500 "$t"/libexec/hirsel/* "$t/lsp/hirsel-lsp"
     if [[ $target == linux-* ]]; then
-        chmod 500 "$t"/lsp/hirsel-lsp "$t"/runtime/*/*/hirsel-exec-helper
+        chmod 500 "$t"/runtime/*/*/hirsel-exec-helper
     fi
     chmod 500 "$dest/hirsel"
     if [[ $target == linux-x86_64 ]]; then
@@ -137,9 +137,9 @@ for target in "${targets[@]}"; do
     fi
     (cd "$dest" && "$check" kit-inspect kit "$target" <"$slots")
     # The inspector reads the kit without a mode right; the modes are this script's.
-    for x in "$dest"/runtime/*/*/hirsel-exec-helper "$dest"/libexec/hirsel/*; do test -x "$x"; done
+    for x in {"$dest","$t"}/libexec/hirsel/* "$t/lsp/hirsel-lsp" "$dest"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
     if [[ $target == linux-* ]]; then
-        for x in "$t"/lsp/hirsel-lsp "$t"/libexec/hirsel/* "$t"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
+        for x in "$t"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
     fi
     python3 -B tools/toolchain-dist/pack-release kit "$target" "$(git rev-parse HEAD)" "$dest" "$out/hirsel-$target.tar.gz"
 done

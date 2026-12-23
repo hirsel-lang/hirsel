@@ -135,7 +135,7 @@ if [[ ${1:-} == --cross ]]; then
     mv "$stage/toolchain/targets/$triple" "$tools/targets/"
     install -m400 "$out/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,tasks-shell,*.capture,*.sha256} "$tools/"
     install -m400 "$out/shells/darwin-arm64" "$tools/launcher-shell"
-    cp -R "$out/toolchain/"{core,libexec} "$tools/"
+    cp -R "$out/toolchain/"{core,libexec,lsp} "$tools/"
     exit
 fi
 stage=$(realpath "${1:?pass a prepared stage with hirsel and toolchain}")

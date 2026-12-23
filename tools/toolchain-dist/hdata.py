@@ -123,9 +123,20 @@ def libraries(names):
     return {name: [] if name == 'hdata_schemas@1' else list(std_files(ROOT)) for name in names}
 
 
+def toolchain_sources(target):
+    """What build_3target_kits.sh copies from the checkout into a Mac kit's `toolchain/`."""
+    core = subprocess.check_output(['git', '-C', ROOT / 'core', 'ls-files', '-z', '--', 'core', 'std',
+                                    ':!core/tests', ':!std/tests']).decode().split('\0')[:-1]
+    system = sorted(path.name for path in (ROOT / 'tools/native-toolchain/darwin').glob('*.symbols'))
+    return core + [f'targets/{target}/system/{name}' for name in system if name != 'Security.symbols']
+
+
 def inventory_inputs(product, target, files=None):
-    installed = files is None or 'libexec/hirsel/hirsel-lsp' in files or 'libexec/hirsel/hirsel-native' in files
-    return dict(target=target, host=product['hosts'][target], slots=product['slots'][target],
+    darwin = target == 'aarch64-apple-darwin'
+    installed = (darwin or files is None or 'libexec/hirsel/hirsel-lsp' in files
+                 or 'libexec/hirsel/hirsel-native' in files)
+    return dict(toolchain=toolchain_sources(target) if darwin else [],
+                target=target, host=product['hosts'][target], slots=product['slots'][target],
                 roles=product['host_payload'], certificates=product['certificate_packages'],
                 libraries=libraries(('std@1', 'hdata_schemas@1')) if installed else {})
 

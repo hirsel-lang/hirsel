@@ -418,9 +418,10 @@ RELEASE_TAG=v0.0.0-local tools/toolchain-dist/build --host aarch64-apple-darwin 
 ```
 
 The Darwin builder checks the staged compiler and helpers with `codesign` and
-generates the Darwin link kit's text stubs. The compiler links and archives in process. It installs the six standalone runtime
-archives and the embedded archive from
-`--runtime-archives`. The bundle ships `hirsel`, the runtimes, Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
+generates the Darwin link kit's text stubs. The compiler links and archives in process. It installs
+the embedded runtime archive, which Apple SDK packages link, from `--runtime-archives`; other Mac
+programs link the shells under `toolchain/`. The bundle ships `hirsel`, its `toolchain/`, the runtime,
+Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
 images, the toolchain packages and the helpers in `libexec/hirsel/`. The last two
 come from the [Hirsel distribution driver](programs), which also builds the Places harness for Linux CI. The native kit supplies the signed Exec,
 precompile and Store images. The kit inspection checks the architecture,
@@ -440,7 +441,9 @@ for any unpacked bundle. Each Mach-O's load commands must match its file class:
 | File | Linked libraries | LC_RPATH | Other |
 |---|---|---|---|
 | `hirsel` | libSystem | none | |
-| `libexec/hirsel/store_retain`, `libexec/hirsel/hirsel-precompile` | libSystem | none | cross-linked native helpers |
+| `libexec/hirsel/store_retain`, `libexec/hirsel/hirsel-precompile`, `libexec/hirsel/prof`, `runtime/<target>/<sha256>/hirsel-exec-helper` | libSystem | none | cross-linked native helpers |
+| `toolchain/lsp/hirsel-lsp`, `toolchain/libexec/hirsel/{dev-control,place-starter,secret-tool}`, `toolchain/targets/<target>/hirsel-exec-helper`, `toolchain/launcher-shell` | libSystem | none | |
+| `toolchain/tasks-shell`, `toolchain/targets/<target>/{tasks-shell,exec-shell}` | nothing | none | MH_OBJECT, unsigned; a program links it |
 | the other `libexec/hirsel/*` and the programs the check builds | a subset of the link kit's libraries | none | no initializer entries |
 | `<program>.dSYM/.../DWARF/<program>` beside those | nothing | none | MH_DSYM with its program's UUID, unsigned |
 | `core-packages/<std>/native/o/**` | nothing | none | MH_OBJECT, unsigned; the final link sets its platform version |
@@ -448,6 +451,7 @@ for any unpacked bundle. Each Mach-O's load commands must match its file class:
 Every signed image is a thin arm64 file with LC_UUID, minos at the
 floor, no segment whose maximum protection is both writable and executable, and a
 signature that passes `codesign -v --strict`; a Mach-O of no class fails.
+The host inventory names every file `toolchain/` holds. A missing or extra one stops the build.
 The check then packs the bundle,
 unpacks it into an empty read-only prefix and runs the fresh-machine sequence above
 under `env -i` (PATH holding only the prefix, `/usr/bin` and `/bin`), then builds

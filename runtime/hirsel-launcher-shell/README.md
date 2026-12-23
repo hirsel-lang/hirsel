@@ -78,6 +78,10 @@ the current workspace with empty stdin and separately captured stdout
 and stderr. Both slots check the installed executable and the matching
 `lsp/std@1/src` directory before launch.
 
+The server opens its packages beside its own image. macOS starts every
+other helper from a private copy under `/private/tmp`, but starts the
+server from its installed path after those checks.
+
 ## Review writer
 
 Slot 16 (`issue_piped`) mode 13 starts the running CLI again with the given
