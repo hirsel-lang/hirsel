@@ -558,14 +558,12 @@ which tests take it, and `hirsel test` gives it to them only when its own comman
 holds `--grant Foreign=D`; without that, each such test is not started and is reported failed
 with `not granted: Foreign[D]: pass --grant Foreign=D to hirsel test`, one line for each grant
 it is not given (`Exec` lines first, then `Foreign`, each in parameter order), and the other tests run.
-`hirsel deploy R` of a recipe with a `Foreign` binding is refused before admission, with
-`deploy: refused: the recipe grants Foreign=D; M does not approve it: add Foreign("D") to
-program.grants`, unless the deployment manifest `M` lists `Foreign("D")` in `program.grants`
-for each such binding. The refusal's `next` is that edit to `M`, then the same command line.
+`hirsel deploy` takes no `--grant`. Its plan's grant diff names each `Foreign` binding of the
+recipe, and `hirsel op decide` settles a plan that holds.
 Its `foreign:` lines (FFI-1) are written
 after admission and before any child of the attempt runs, preview and prepare included, and
-those children receive the same `Foreign` bindings as the serving child, which the operator
-has approved by that entry. `hirsel run` writes its lines after the build and before the run.
+those children receive the same `Foreign` bindings as the serving child. `hirsel run`
+writes its lines after the build and before the run.
 
 The capability is on every call. Each foreign function's first parameter is `Foreign[I]`, so
 no native code runs without a capability argument (CAP-1, [CAP-3](capabilities.md#cap-3-authority-is-received)).

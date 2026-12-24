@@ -176,7 +176,7 @@ and remedy ([STORE-SPEC §1.2](../../core/programs/store/STORE-SPEC.md) "The evo
 plan"). Its headline, `SE101 accounts Account.bonus`, is the one the deploying release's
 rehearsal printed in its `rollback:` line.
 
-`hirsel rollback --revision REV [--plan] [--plan-out FILE] [--approve held|all|@FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--request-id D] [--json]`
+`hirsel rollback --revision REV [--plan] [--plan-out FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--request-id D] [--json]`
 rolls back an entire saved deployment revision identified by its 64-character hexadecimal
 digest `REV`, without requiring `app.hirsel` on disk. If `REV` is the App release's current
 head revision, each non-job member reverts to the predecessor release it held before `REV`
@@ -194,8 +194,7 @@ as unchanged; if every member is already at its target, the command exits 0 with
 For an installed App, save and review the rollback with
 `hirsel rollback --revision REV --plan --plan-out rollback.json`.
 Submit that exact operation with `hirsel op decide @rollback.json`.
-The installation requires this separate decision and rejects `--approve`
-on the rollback command.
+The installation requires this separate decision.
 
 ## Debug commands
 

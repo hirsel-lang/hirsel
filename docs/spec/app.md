@@ -398,8 +398,7 @@ An update keeps its reviewed predecessor, including when the plan obtained
 it from the host. A mixed revision can be repaired with the same mapping,
 and rollback preserves the version floor. Use `rollback --revision REV
 --plan --plan-out rollback.json` and review the result before
-`hirsel op decide @rollback.json`. Installation deployment, update and
-rollback all reject direct `--approve` options.
+`hirsel op decide @rollback.json`.
 
 #### The archive's bytes
 
