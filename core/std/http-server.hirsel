@@ -375,20 +375,21 @@ fn send_held(mut b: WireBody) -> bool waits {
     if list.len(b.held) == 0 {
         return true
     }
-    let at = host.mono_ns(b.clock)
-    let (sent, _) = send_held_until(mut b, at, clock.deadline_after_ms(at, b.write_ms))
+    let mut at = host.mono_ns(b.clock)
+    let until = clock.deadline_after_ms(at, b.write_ms)
+    let (sent, _) = send_held_until(mut b, mut at, until)
     sent
 }
 
 // Also says whether any byte was sent.
-fn send_held_until(mut b: WireBody, at: u64, until: u64) -> (bool, bool) waits {
+fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) waits {
     let mut started = false
     let sent = write_succeeded(http_writer.write_with_progress(
         mut b.writer,
         b.held,
         b"",
         b.clock,
-        at,
+        mut at,
         until,
         b.stop,
         None,
@@ -461,14 +462,15 @@ fn hold_refusal(mut b: WireBody, mut input: Bytes, h: http1.Head) -> bool waits 
 const LONE_REPLY_BYTES: u64 = 1024
 
 // Lays a small finished reply after those held, and sends them all unless the client has
-// already sent more. None leaves the reply to the caller.
+// already sent more. None leaves the reply to the caller. `at` is a reading of the clock since
+// the task last waited, before and after.
 fn lay_reply(
     mut b: WireBody,
     r: Response,
     version: u8,
     has_payload: bool,
     close: bool,
-    returned: u64,
+    mut at: u64,
     cfg: Config,
     mut cache: http_writer.DateCache,
 ) -> Option[OutputResult] waits {
@@ -502,7 +504,7 @@ fn lay_reply(
         return None
     }
     let need = head + list.len(body)
-    let mut at = returned
+    let until = clock.deadline_after_ms(at, cfg.write_ms)
     if need > HELD_BYTES - list.len(b.held) {
         if !send_held(mut b) {
             return Some(FinalReply(false))
@@ -525,13 +527,12 @@ fn lay_reply(
         return None
     }
     let _ = list.append(mut b.held, body)
-    let until = clock.deadline_after_ms(returned, cfg.write_ms)
     let sent = if more {
         b.committed = true
         b.held_replies += 1
         true
     } else {
-        let (done, started) = send_held_until(mut b, at, until)
+        let (done, started) = send_held_until(mut b, mut at, until)
         b.committed = started
         done
     }
@@ -585,15 +586,11 @@ fn send_response(
     version: u8,
     suppress: bool,
     close: bool,
-    returned: u64,
     cfg: Config,
     mut cache: http_writer.DateCache,
     pipe: Option[WriterPipe],
 ) -> OutputResult waits {
     let has_payload = !suppress && http_writer.has_body(r.status)
-    if let Some(done) = lay_reply(mut b, r, version, has_payload, close, returned, cfg, mut cache) {
-        return done
-    }
     if !send_held(mut b) {
         return FinalReply(false)
     }
@@ -2473,17 +2470,25 @@ fn handle_reply[S: send, E: send](
         || b.fault != None
         || undrainable(b, cfg.drain_max)
         || close_delimited(reply, version, suppress)
-    let sent = send_response(
-        mut b,
-        mut reply,
-        version,
-        suppress,
-        close,
-        returned,
-        cfg,
-        mut cache,
-        pipe,
-    )
+    let has_payload = !suppress && http_writer.has_body(reply.status)
+    let mut at = returned
+    let sent = match lay_reply(mut b, reply, version, has_payload, close, mut at, cfg, mut cache) {
+        Some(done) => done,
+        None => {
+            let done = send_response(
+                mut b,
+                mut reply,
+                version,
+                suppress,
+                close,
+                cfg,
+                mut cache,
+                pipe,
+            )
+            at = host.mono_ns(b.clock)
+            done
+        },
+    }
     if let Some(take permit) = take_read_permit(mut reply) {
         let mut held = take permit
         held.mark = None
@@ -2500,11 +2505,7 @@ fn handle_reply[S: send, E: send](
             RepliedAndClose(Completed)
         } else {
             Keep(
-                if list.len(b.held) != 0 {
-                    returned
-                } else {
-                    host.mono_ns(b.clock)
-                },
+                at,
                 order.min(
                     b.handler_deadline,
                     clock.deadline_after_ms(returned, order.min(cfg.body_ms, cfg.drain_ms)),
