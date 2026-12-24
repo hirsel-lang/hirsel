@@ -440,40 +440,6 @@ cold fn open_wire(
     ))
 }
 
-// What a connection keeps for the overload limit, apart from the stack of its wait.
-type Gate: send {
-    desk: http_desk.Desk,
-    turn: http_desk.BatchTurn,
-    place: Option[http_desk.Place],
-    refusing: bool,
-    ended_early: bool
-}
-
-cold fn open_gate(take desk: http_desk.Desk, accepted: u64) -> Box[Gate] {
-    box
-        .new(Gate(
-        desk: take desk,
-        turn: http_desk.new_turn(accepted),
-        place: None,
-        refusing: false,
-        ended_early: false,
-    ))
-}
-
-cold fn enter_batch(mut g: Gate, c: Clock) waits {
-    g.refusing = false
-    g.ended_early = false
-    match http_desk.start_batch(g.desk, mut g.turn, host.mono_ns(c)) {
-        Free => {},
-        Placed(take got) => {
-            g.place = Some(take got)
-        },
-        Refused => {
-            g.refusing = true
-        },
-    }
-}
-
 // False when the connection has to end.
 cold fn refuse_request(
     mut b: WireBody,
@@ -489,35 +455,12 @@ cold fn refuse_request(
     list.len(input) != 0 || send_held(mut b)
 }
 
-cold fn close_gate(
-    take gate: Option[Box[Gate]],
-    take r: ReadHalf,
-    take w: WriteHalf,
-    peer: TransportPeer,
-    c: Clock,
-) -> (ReadHalf, WriteHalf) waits {
-    let Some(mut g) = take gate else {
-        return (take r, take w)
-    }
-    g.place = None
-    let IpPeer(_) = peer else {
-        return (take r, take w)
-    }
-    if !g.ended_early {
-        return (take r, take w)
-    }
-    let (take reader, take writer, lost) = client_lost(take r, take w, c)
-    if lost {
-        http_desk.client_lost(g.desk)
-    }
-    (take reader, take writer)
-}
-
 // Apart from the loop, so the halves take no room on a waiting connection's stack.
 cold fn close_wire(
     take b: Box[WireBody],
-    take gate: Option[Box[Gate]],
-    peer: TransportPeer,
+    desk: Option[http_desk.Desk],
+    // The client ended its side while its server was looking for clients that leave.
+    ended_early: bool,
     reported: bool,
     linger_ms: Option[u64],
 ) waits {
@@ -530,7 +473,18 @@ cold fn close_wire(
         turn,
         ..,
     ) = box.unbox(take b)
-    let (take reader, take writer) = close_gate(take gate, take r, take w, peer, c)
+    let mut reader = take r
+    let mut writer = take w
+    if let Some(d) = desk {
+        if ended_early {
+            let (take back, take back_writer, lost) = client_lost(take reader, take writer, c)
+            reader = take back
+            writer = take back_writer
+            if lost {
+                http_desk.client_lost(d)
+            }
+        }
+    }
     if reported {
         // Queued before the shutdown, so it precedes any connection the peer opens on seeing it.
         let _ = channel.send(control.inbox, Closing(control.slot, turn))
@@ -618,10 +572,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         completion: take own_completion,
         request_done,
     ) = box.unbox(take opening)
-    let mut gate = match take desk {
-        Some(take desk) => Some(open_gate(take desk, accepted)),
-        None => None,
-    }
+    let mut load = http_desk.new_turn(accepted)
+    let mut refusing = false
+    let mut ended_early = false
     let mut completion = take own_completion
     completion.armed = true
     let until = clock.deadline_after_ms(accepted, cfg.first_head_ms)
@@ -702,14 +655,15 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             },
             Ready(at) => at,
         }
-        if let Some(mut g) = gate {
+        if let Some(d) = desk {
             if fresh {
-                enter_batch(mut g, c)
+                refusing = !http_desk.admits(d, mut load, host.mono_ns(c))
+                ended_early = false
             }
-            if http_desk.looked_at(g.turn) && !g.ended_early {
-                g.ended_early = client_ended(mut b.reader, mut input, hb.head.end, c, cfg)
+            if http_desk.looked_at(load) && !ended_early {
+                ended_early = client_ended(mut b.reader, mut input, hb.head.end, c, cfg)
             }
-            if g.refusing {
+            if refusing {
                 if !refuse_request(mut b, mut input, view hb.head, first, mut pool.claim_rx) {
                     break
                 }
@@ -1093,11 +1047,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             widen_input(mut input, cfg)
             let _ = list.append(mut input, list.slice(b.scratch, b.scratch_at, list.len(b.scratch)))
         }
-        if list.len(input) == 0 {
-            if let Some(mut g) = gate {
-                g.place = None
-            }
-        }
         first = false
         batch += 1
         if batch == 16 {
@@ -1108,8 +1057,12 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     let _ = send_held(mut b)
     close_wire(
         take b,
-        take gate,
-        peer,
+        desk,
+        ended_early
+            && match peer {
+                IpPeer(_) => true,
+                _ => false,
+            },
         option.is_none(exchange_target),
         if unasked {
             None
