@@ -693,70 +693,165 @@ fn record_clearance(
     Ok(done.value)
 }
 
-/// Asks each holder only once Fleet time has passed the removal's end.
-fn request_clearance(
+const CLEAR_WAIT_MAX_NS: u64 = 30000000000
+
+const CLEAR_ASKS_PER_PASS: u64 = 16
+
+/// A new connection to the holder starts its wait over. Never stored, so a restarted
+/// controller asks every holder at once.
+type ClearAsk {
+    link: Option[quic.ConnectionHandle],
+    wait_ns: u64,
+    due_ns: u64
+}
+
+/// Asks due holders once Fleet time has passed each removal's end. A pass that reaches its
+/// limit continues after the last entry it asked.
+fn clearance_pass(
+    mut c: Control,
     d: Deliveries,
-    control: ControlTables,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    now_ms: Option[u64],
+) -> Result[(), MoveError] waits {
+    let mut ended: List[platform.operator.StreamEntry] = list.new()
+    for (entry, _) in c.clear_asks {
+        if !map.contains(c.erases, entry.place) {
+            list.push(mut ended, clone(entry))
+        }
+    }
+    for entry in ended {
+        let _ = map.remove(mut c.clear_asks, entry)
+    }
+    let Some(now) = now_ms else {
+        return Ok(())
+    }
+    let mut places: List[u64] = list.new()
+    for (place, _) in c.erases {
+        list.push(mut places, place)
+    }
+    std.list.sort_ordered(mut places)
+    let turn: Option[platform.operator.StreamEntry] = clone(c.clear_turn)
+    let first = match view turn {
+        Some(entry) => entry.place,
+        None => 0,
+    }
+    let mut room = CLEAR_ASKS_PER_PASS
+    for place in places {
+        if room != 0 && place >= first {
+            let after: Option[platform.operator.StreamEntry] = if place == first {
+                clone(turn)
+            } else {
+                None
+            }
+            room = request_clearance(
+                mut c,
+                d,
+                mut db,
+                mut hub,
+                clock,
+                place,
+                take after,
+                room,
+                now,
+            )?
+        }
+    }
+    for place in places {
+        if room != 0 && place <= first {
+            room = request_clearance(mut c, d, mut db, mut hub, clock, place, None, room, now)?
+        }
+    }
+    Ok(())
+}
+
+/// Returns how many more entries this pass may ask.
+fn request_clearance(
+    mut c: Control,
+    d: Deliveries,
     mut db: store.Db,
     mut hub: host_links.HostLinks,
     clock: Clock,
     place: u64,
-    removal: Removal,
-    now_ms: Option[u64],
-) -> Result[(), MoveError] waits {
-    let (Retained(until_ms), Some(now)) = (removal.phase, now_ms) else {
-        return Ok(())
-    }
-    if now < until_ms {
-        return Ok(())
-    }
+    take from: Option[platform.operator.StreamEntry],
+    limit: u64,
+    now_ms: u64,
+) -> Result[u64, MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
-    let Some(recorded) = store.get(reader, snap, control.detached, place) ?=> |_| Storage else {
-        return Ok(())
+    let Some(removal) = store.get(reader, snap, c.tables.removals, place) ?=> |_| Storage else {
+        return Ok(limit)
+    }
+    let Retained(until_ms) = removal.phase else {
+        return Ok(limit)
+    }
+    if now_ms < until_ms {
+        return Ok(limit)
+    }
+    let Some(recorded) = store.get(reader, snap, c.tables.detached, place) ?=> |_| Storage else {
+        return Ok(limit)
     }
     if unfounded_pin(removal, recorded) {
-        return Ok(())
+        return Ok(limit)
     }
-    let mut after: Option[platform.operator.StreamEntry] = None
-    while let Some(
-        take entry,
-    ) = next_unproven_stream(db, d, place, removal, Some(clone(recorded)), take after)? {
+    let mut room = limit
+    let mut after = take from
+    while room != 0 {
+        let Some(
+            take entry,
+        ) = next_unproven_stream(db, d, place, removal, Some(clone(recorded)), take after)? else {
+            break
+        }
         after = Some(clone(entry))
         let node = entry.node
         let local = node == host_links.local_node(hub)
         if !local && !host_links.connected(hub, node) {
             continue
         }
+        let link = host_links.connection(hub, node)
+        let mut wait_ns = ASSIGN_RESEND_NS
+        if let Some(asked) = map.get(c.clear_asks, entry) {
+            if asked.link == link {
+                if host.mono_ns(clock) < asked.due_ns {
+                    continue
+                }
+                wait_ns = std.order.min(asked.wait_ns * 2, CLEAR_WAIT_MAX_NS)
+            }
+        }
         let Some(take clearing) = stream_clearing(d, removal, recorded, entry) else {
-            return Ok(())
+            return Ok(room)
         }
         let Some(
             take sig,
         ) = sign_bytes(d.signer, platform.operator.stream_clear_message(clearing)) else {
             return Error(Storage)
         }
+        room -= 1
+        c.clear_turn = Some(clone(entry))
         if !local {
             send_stream(mut hub, node, StreamClearOrder(take clearing, take sig))
-            continue
+        } else if let Some(net) = d.local_catalog_net {
+            if let Some(
+                StreamClearAnswer(Some(take receipt)),
+            ) = platform.operator.exchange(
+                net,
+                "fleet",
+                "operator.sock",
+                StreamClearAsk(take clearing, take sig),
+                REGISTRATION_FRAME,
+                At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+            ) {
+                let _ = record_clearance(mut db, c.tables, d, node, receipt)?
+            }
         }
-        let Some(net) = d.local_catalog_net else {
-            continue
-        }
-        if let Some(
-            StreamClearAnswer(Some(take receipt)),
-        ) = platform.operator.exchange(
-            net,
-            "fleet",
-            "operator.sock",
-            StreamClearAsk(take clearing, take sig),
-            REGISTRATION_FRAME,
-            At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
-        ) {
-            let _ = record_clearance(mut db, control, d, node, receipt)?
-        }
+        map.insert(
+            mut c.clear_asks,
+            take entry,
+            ClearAsk(link, wait_ns, due_ns: host.mono_ns(clock) + wait_ns),
+        )
     }
-    Ok(())
+    Ok(room)
 }
 
 fn request_nonuse(
@@ -1944,7 +2039,6 @@ pub fn erase_pump_at(
         }
         send_floors(d, db, mut hub, place, removal.generation)?
         request_nonuse(d, c.tables, mut db, mut hub, clock, place, removal.generation)?
-        request_clearance(d, c.tables, mut db, mut hub, clock, place, removal, now_ms)?
         let work = match removal.phase {
             ReadyToErase => record_erase_order(mut c, d, mut db, hub, place, removal, now_ms)?,
             Erasing
@@ -1964,5 +2058,5 @@ pub fn erase_pump_at(
             send_stream(mut hub, dst, EraseOrder(take order, take claim, take signature))
         }
     }
-    Ok(())
+    clearance_pass(mut c, d, mut db, mut hub, clock, now_ms)
 }

@@ -2485,6 +2485,12 @@ stream and terminal pair and ORIGIN, and repeats it until a receipt is recorded.
 sends nothing before E. For an entry on its own node it asks that node's catalog
 directly. A proven empty inventory satisfies this step immediately at any move count.
 
+The first repeat follows after 50 ms, and each later wait is twice the one before, up to
+30 seconds. A new connection to the node starts its waits over, so a holder that returns
+is asked at once. A helper that starts on a node that stayed connected can wait out the
+current delay. Each pass asks a bounded number of entries and the next pass continues
+after them, so a removal that cannot clear does not hold back the others.
+
 The requests resume after a controller restart with no new command, but not at once: a
 restarted controller has no Fleet time until its clock passes the `reserved_ms` its
 predecessor saved ("Fleet time"), so a removal already past E waits up to
