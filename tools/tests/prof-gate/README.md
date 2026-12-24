@@ -18,7 +18,8 @@ Each case prints one line, and any `RED` or `BUSY` line fails the gate:
   checked; run the gate again on a quieter machine. A wrong time is `BUSY` only if, by
   `/proc/schedstat`, programs waited for a processor for at least as long as it is off. The
   kernel also lowers its sampling limit by itself, and a capture is `BUSY` if that refuses the
-  rate the gate had chosen.
+  rate the gate had chosen. The attach target reports how long it ran and waited. Too few samples
+  of it are `BUSY` only if it ran for too short a time to give enough and waited for the rest.
 - `gap`: this machine or this kit can't show it, so nothing was checked.
 
 ## Where the answers come from
@@ -35,6 +36,10 @@ find the cause and leave the tolerance alone.
 Shares are judged by the number of samples taken, so a machine with a low sampling ceiling is
 judged less strictly. `split` must hold 99% of `before`: with 2,200 samples, at 997 a second,
 the gate refuses less than 98.1%, but with 199, at 99 a second, only less than 95.2%.
+
+In a program with one busy function, the scheduler still takes about half a percent of the time,
+and chance decides how many samples fall on it. The gate allows it four deviations, but only for
+the runtime's functions. One of `known` that runs no turns gets no such allowance.
 
 `cases.hirsel` is the table. `prof --help` lists the commands, flags and choices, and one with
 no case fails the gate. To add a case, state the command and what its report must say.

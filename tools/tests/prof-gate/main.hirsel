@@ -1,13 +1,26 @@
-// The attach target reports its own Linux PID before burning CPU. It has
-// no access to the profiler's directory, other processes, or child launch.
+// The attach target reports its own Linux PID, burns `ATTACHED_NS` of processor time and reports
+// how long it ran and waited. It gives up after `MOST_SECONDS`. It has no access to the profiler's
+// directory, other processes, or child launch.
 pub fn workload(proc: Dir, out: Stdout, clock: Clock) -> Result[(), Exit] waits {
     let mut stat = string.new()
     result.unwrap(std.file.read_string_bounded(proc, mut stat, "stat", 8192))
     let (pid, _) = option.unwrap(string.split_once(stat, " "))
     result.unwrap(stdout.write_line(out, pid))
-    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 3000)
-    while host.mono_ns(clock) < end {}
-    Ok(())
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), MOST_SECONDS * 1000)
+    loop {
+        // About 10 ms, so what reads the time used takes no part of the samples.
+        let mut now = 0u64
+        for _ in 0u64 .. 400000u64 {
+            now = host.mono_ns(clock)
+        }
+        let mut used = string.new()
+        result.unwrap(std.file.read_string_bounded(proc, mut used, "schedstat", 8192))
+        let (ran, _) = option.unwrap(processor_time(used))
+        if ran >= ATTACHED_NS || now >= end {
+            result.unwrap(stdout.write_line(out, std.string.trim(used)))
+            return Ok(())
+        }
+    }
 }
 
 // A busy host overflows the sample rings at the default rate, and a lost sample
@@ -170,7 +183,7 @@ fn attach(g: Gate) -> Result[(), String] waits {
     }
     let mut r = take output
     let mut pid: Bytes = list.with_capacity(24)
-    let until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 10000))
+    let mut until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 10000))
     loop {
         let count = host.recv_bounded(mut r, mut pid, 1, until) ?=> |_| "cannot read PID"
         if count == 0 || list.len(pid) >= 24 {
@@ -190,8 +203,7 @@ fn attach(g: Gate) -> Result[(), String] waits {
         [
             "attach",
             take id,
-            "--duration",
-            "0.5",
+            "--duration", "\(MOST_SECONDS)",
             "--pmu",
             "cpu-clock",
             "--set",
@@ -201,11 +213,18 @@ fn attach(g: Gate) -> Result[(), String] waits {
         ],
         0,
     )?
+    until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 10000))
+    let used = string.lossy_utf8(drain(Some(take r), until, "attach target")?)
     let Ok(Exited(0)) = exec.wait(mut p, until) else {
         return Error("attach target failed")
     }
     let from = opened(g, "attach.hprof")?
     check_image(from, read(g.work, "workload")?)?
+    let Some((ran, waited)) = processor_time(used) else {
+        return Error("the attach target printed \(used)")
+    }
+    let (samples, rate) = pace(quality_of(g, "attach.hprof")?)?
+    enough_attached(samples, rate, ran, waited)?
     // The workload spends its time in the clock's own functions, which take the five places in
     // `summary`. `top` also names the caller.
     let _ = query(g, "attach", "attach.hprof", from, ["--limit", "1000"])?
