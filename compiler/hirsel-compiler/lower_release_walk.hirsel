@@ -5,6 +5,12 @@ const RELEASE_WALK: u8 = 63
 // Runs the finalizer of a resource and records its failure, but releases no field.
 const FINISH: u8 = 67
 
+// The walk whose first node is the environment of the literal that is the helper's function.
+const CAPTURE_WALK: u8 = 68
+
+// A node is a type, or this plus the number of the owning literal whose environment it is.
+const CAPTURES: u32 = 2147483648
+
 // A link is the parent's address above its type's place in the group. It is never zero, so
 // the first live slot of a parent is the one the walk went down.
 const LINK_BITS: u64 = 12
@@ -25,7 +31,13 @@ type Payload {
     whole: bool
 }
 
-type Shape = Node(u32) | Counted(u32) | Rows(u32) | Entries(k: u32, v: u32) | Resource(u32)
+type Shape =
+    Node(u32)
+    | Counted(u32)
+    | Rows(u32)
+    | Entries(k: u32, v: u32)
+    | Resource(u32)
+    | Captures(u32)
 
 fn position(xs: List[u32], x: u32) -> Option[u64] {
     for i in 0u64 .. list.len(xs) {
@@ -56,6 +68,9 @@ fn owns_block(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
 
 // Copying stops at a counted handle. Release follows it on the last decrement.
 fn release_shape(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[Shape] {
+    if t >= CAPTURES {
+        return Some(Captures(t - CAPTURES))
+    }
     if resource_of(m, c, t) != None {
         return Some(Resource(t))
     }
@@ -101,7 +116,44 @@ fn shape_parts(m: source.syntax.Module, c: check.Checked, s: Shape) -> List[(u32
             }
             parts
         }
+        Captures(k) => {
+            // The last capture goes first.
+            let captures = view c.lifted[int.widen(k)].captures
+            let mut at = 0u64
+            for local in captures {
+                at += words(m, c, c.local_ty[int.widen(local)])
+            }
+            let mut parts: List[(u32, u64)] = list.new()
+            let mut i = list.len(captures)
+            while i > 0 {
+                i -= 1
+                let t = c.local_ty[int.widen(captures[i])]
+                at -= words(m, c, t)
+                list.push(mut parts, (t, at))
+            }
+            parts
+        }
     }
+}
+
+fn owning_callable(c: check.Checked, t: u32) -> bool {
+    if t >= CAPTURES {
+        return false
+    }
+    match types.callable_scope(c.tys, t) {
+        Some(scope) => types.owning_scope(scope),
+        None => false,
+    }
+}
+
+// The literals with an environment that an owning callable `t` may hold, by the number of
+// their function.
+fn captured_literals(m: source.syntax.Module, c: check.Checked, l: Lower, t: u32) -> List[u64] {
+    let mut found: List[u64] = list.new()
+    for id in check.closure_ids(m, c, t, l.program.bodies == Whole) {
+        list.push(mut found, id - list.len(m.functions))
+    }
+    found
 }
 
 // Whether the first word of a `t` is all that its release reads.
@@ -196,20 +248,30 @@ fn release_group(
     while next < list.len(found) {
         let t = found[next]
         next += 1
-        let Some(shape) = release_shape(m, c, t) else {
-            return []
-        }
-        let part = block_payload(m, c, mut l, shape)
-        if part.whole {
-            return []
-        }
-        for s in part.slots {
-            if !owns_block(m, c, s.ty) {
-                continue
+        let mut held: List[u32] = list.new()
+        if owning_callable(c, t) {
+            // It has no block of its own, and leads from each holder to all it may hold.
+            for k in captured_literals(m, c, l, t) {
+                list.push(mut held, CAPTURES + ir.narrow(k))
             }
-            list.push(mut edges, (s.ty, t))
-            if position(found, s.ty) == None {
-                list.push(mut found, s.ty)
+        } else {
+            let Some(shape) = release_shape(m, c, t) else {
+                return []
+            }
+            let part = block_payload(m, c, mut l, shape)
+            if part.whole {
+                return []
+            }
+            for s in part.slots {
+                if owns_block(m, c, s.ty) || owning_callable(c, s.ty) {
+                    list.push(mut held, s.ty)
+                }
+            }
+        }
+        for node in held {
+            list.push(mut edges, (node, t))
+            if position(found, node) == None {
+                list.push(mut found, node)
             }
         }
     }
@@ -220,10 +282,39 @@ fn release_group(
     group
 }
 
-// The types that hold `root`. An edge is a type and one that holds it. Code saved by an
-// earlier build names a type by its place here, so what the types say sets the order, and
+// The first type of `group` by name or, when it has only environments, the one whose literal
+// has the first number.
+fn first_node(m: source.syntax.Module, c: check.Checked, take group: List[u32]) -> u32 {
+    list.sort_ordered(mut group)
+    let mut first = group[0]
+    let functions: u32 = ir.narrow(list.len(m.functions))
+    if first >= CAPTURES {
+        for t in group {
+            if check.function_number(c, functions + (t - CAPTURES))
+                < check.function_number(c, functions + (first - CAPTURES)) {
+                first = t
+            }
+        }
+        return first
+    }
+    let mut name = types.type_text(m, c.tys, first)
+    for t in group {
+        if t >= CAPTURES {
+            break
+        }
+        let other = types.type_text(m, c.tys, t)
+        if other < name {
+            first = t
+            name = take other
+        }
+    }
+    first
+}
+
+// The nodes that hold `root`. An edge is a node and one that holds it. Code saved by an
+// earlier build names a node by its place here, so what the types say sets the order, and
 // their numbers don't: `root` comes first when it `leads`, or else the first by name, and then
-// each type as the ones before it lead to it.
+// each node as the ones before it lead to it. An owning callable only leads to others.
 fn holders_of(
     m: source.syntax.Module,
     c: check.Checked,
@@ -232,6 +323,7 @@ fn holders_of(
     leads: bool,
 ) -> List[u32] {
     let mut group: List[u32] = list.new()
+    let mut nodes: List[u32] = list.new()
     let mut holders: List[u32] = [root]
     let mut next = 0u64
     while next < list.len(holders) {
@@ -241,37 +333,36 @@ fn holders_of(
             if held == child && position(group, holder) == None {
                 list.push(mut group, holder)
                 list.push(mut holders, holder)
+                if !owning_callable(c, holder) {
+                    list.push(mut nodes, holder)
+                }
             }
         }
     }
-    if list.is_empty(group) {
-        return group
+    if list.is_empty(nodes) {
+        return nodes
     }
-    let mut first = root
-    if !leads {
-        list.sort_ordered(mut group)
-        first = group[0]
-        let mut name = types.type_text(m, c.tys, first)
-        for t in group {
-            let other = types.type_text(m, c.tys, t)
-            if other < name {
-                first = t
-                name = take other
-            }
-        }
+    let first = if leads {
+        root
+    } else {
+        first_node(m, c, take nodes)
     }
     let mut ordered: List[u32] = [first]
     let mut from = 0u64
+    let mut kept: List[u32] = list.new()
     while from < list.len(ordered) {
         let t = ordered[from]
         from += 1
+        if !owning_callable(c, t) {
+            list.push(mut kept, t)
+        }
         for (held, holder) in edges {
             if holder == t && position(ordered, held) == None && position(group, held) != None {
                 list.push(mut ordered, held)
             }
         }
     }
-    ordered
+    kept
 }
 
 // Whether a release that the walk of `group` performs can fail.
@@ -325,13 +416,14 @@ fn enter_block(
     }
 }
 
-// Release the live or moved `v` of type `t` when `t` owns itself.
+// Release the live or moved node `v`, which a value of type `ty` holds, when it owns itself.
 fn drop_recursive(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     t: u32,
     v: ir.ValueId,
+    ty: u32,
 ) -> bool {
     let group = release_group(m, c, mut l, t, false)
     let Some(place) = position(group, t) else {
@@ -343,22 +435,190 @@ fn drop_recursive(
     branch(mut l, is_live, live, done)
     l.cur = Some(live)
     enter_block(m, c, mut l, t, v, done)
-    let target = helper(mut l, RELEASE_WALK, group[0])
     let which = constant(mut l, place)
-    let mut args: List[ir.Arg] = [ir.ByValue(v), ir.ByValue(which)]
-    if walk_fails(m, c, mut l, group) {
-        let start = constant(mut l, 0)
-        list.push(mut args, ir.ByValue(start))
-    }
-    // The walk only releases what `t` holds, so it is clean when `t` is.
-    release_call(m, c, mut l, target, take args, t)
+    call_walk(m, c, mut l, group, which, v, ty)
     jump0(mut l, done)
     l.cur = Some(done)
     true
 }
 
+// Release the node `v`, the member `which` of `group`, which a value of type `ty` holds.
+fn call_walk(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    group: List[u32],
+    which: ir.ValueId,
+    v: ir.ValueId,
+    ty: u32,
+) {
+    let target = walk_helper(m, mut l, group[0])
+    let mut args: List[ir.Arg] = [ir.ByValue(v), ir.ByValue(which)]
+    if walk_fails(m, c, mut l, group) {
+        let start = constant(mut l, 0)
+        list.push(mut args, ir.ByValue(start))
+    }
+    // The walk only releases what `ty` holds, so it is clean when `ty` is.
+    release_call(m, c, mut l, target, take args, ty)
+}
+
+fn walk_helper(m: source.syntax.Module, mut l: Lower, first: u32) -> ir.Callee {
+    if first >= CAPTURES {
+        helper(mut l, CAPTURE_WALK, ir.narrow(list.len(m.functions)) + first - CAPTURES)
+    } else {
+        helper(mut l, RELEASE_WALK, first)
+    }
+}
+
+// Go on in the block that holds the environment of the `k`th literal when `word` is its
+// function, and return the block for any other function.
+fn when_literal(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    word: ir.ValueId,
+    k: u64,
+) -> u32 {
+    let key = function_word(c, mut l, list.len(m.functions) + k)
+    let same = compare(mut l, ir.Eq, types.U64, word, key)
+    let yes = block(mut l, 0)
+    let no = block(mut l, 0)
+    branch(mut l, same, yes, no)
+    l.cur = Some(yes)
+    no
+}
+
+// Release the environment of the owning callable `v` of type `t`.
+fn drop_callable(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+) {
+    let done = block(mut l, 0)
+    // The members of a group share the call of its walk, which takes a member's place.
+    let mut groups: List[(List[u32], u32)] = list.new()
+    for k in captured_literals(m, c, l, t) {
+        let node = CAPTURES + ir.narrow(k)
+        let mut shared = shared_walk(groups, node)
+        if shared == None {
+            let group = release_group(m, c, mut l, node, false)
+            if !list.is_empty(group) {
+                let to = block(mut l, 1)
+                list.push(mut groups, (take group, to))
+                shared = shared_walk(groups, node)
+            }
+        }
+        let other = when_literal(m, c, mut l, v[0], k)
+        if let Some((place, to)) = shared {
+            let which = constant(mut l, place)
+            jump1(mut l, to, which)
+        } else {
+            drop_captures(m, c, mut l, k, v[1])
+            jump0(mut l, done)
+        }
+        l.cur = Some(other)
+    }
+    jump0(mut l, done)
+    for (group, to) in view groups {
+        l.cur = Some(to)
+        let which = params_of(l, to)[0]
+        call_walk(m, c, mut l, group, which, v[1], t)
+        jump0(mut l, done)
+    }
+    l.cur = Some(done)
+}
+
+// The place of `node` in the one of `groups` that has it, and the block of that group.
+fn shared_walk(groups: List[(List[u32], u32)], node: u32) -> Option[(u64, u32)] {
+    for (group, to) in view groups {
+        if let Some(place) = position(group, node) {
+            return Some((place, to))
+        }
+    }
+    None
+}
+
+// Release what the `k`th literal captured in the environment `env`, and the environment.
+fn drop_captures(m: source.syntax.Module, c: check.Checked, mut l: Lower, k: u64, env: ir.ValueId) {
+    let mut fields: List[u32] = ir.empty_list()
+    for local in view c.lifted[k].captures {
+        ir.push(mut fields, c.local_ty[int.widen(local)])
+    }
+    let backing = Backing(ptr: env, header: false)
+    drop_fields_from_ptr(m, c, mut l, env, fields, 0, Some(take backing))
+}
+
+// An owning callable type that nodes of a group hold, and the block that takes an environment,
+// the function it belongs to and a link, when the function can be that of a member.
+type Callable {
+    ty: u32,
+    to: Option[u32]
+}
+
+// The block for the callables of type `t`, which all slots of the type share.
+fn callable_block(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    group: List[u32],
+    t: u32,
+    mut callables: List[Callable],
+) -> Option[u32] {
+    if !owning_callable(c, t) {
+        return None
+    }
+    for held in callables {
+        if held.ty == t {
+            return held.to
+        }
+    }
+    let mut to: Option[u32] = None
+    for k in captured_literals(m, c, l, t) {
+        if position(group, CAPTURES + ir.narrow(k)) != None {
+            to = Some(block(mut l, 3))
+            break
+        }
+    }
+    list.push(mut callables, Callable(ty: t, to: to))
+    to
+}
+
+// Visit each environment that a slot sent to its block, or release one that no member of the
+// group has.
+fn visit_callables(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    group: List[u32],
+    callables: List[Callable],
+    visit: u32,
+    back: u32,
+) {
+    for held in callables {
+        let Some(to) = held.to else {
+            continue
+        }
+        l.cur = Some(to)
+        let at = params_of(l, to)
+        for k in captured_literals(m, c, l, held.ty) {
+            let other = when_literal(m, c, mut l, at[1], k)
+            if let Some(place) = position(group, CAPTURES + ir.narrow(k)) {
+                let which = constant(mut l, place)
+                jump(mut l, visit, [at[0], which, at[2]])
+            } else {
+                drop_captures(m, c, mut l, k, at[0])
+                jump1(mut l, back, at[2])
+            }
+            l.cur = Some(other)
+        }
+        jump1(mut l, back, at[2])
+    }
+}
+
 fn owner_live(c: check.Checked, mut l: Lower, t: u32, v: ir.ValueId) -> ir.ValueId {
-    if types.map_parts(c.tys, t) != None {
+    if t < CAPTURES && types.map_parts(c.tys, t) != None {
         let moved = map_moved(mut l, v)
         let no = constant(mut l, 0)
         return compare(mut l, ir.Eq, types.U64, moved, no)
@@ -381,7 +641,7 @@ fn slot_active(mut l: Lower, base: ir.ValueId, s: OwnedSlot, other: u32) {
 
 fn row_width(m: source.syntax.Module, c: check.Checked, s: Shape) -> u64 {
     match s {
-        Node(_) | Counted(_) | Resource(_) => 0,
+        Node(_) | Counted(_) | Resource(_) | Captures(_) => 0,
         Rows(el) => element_size(m, c, el),
         Entries(k: k, v: v) => (words(m, c, k) + words(m, c, v) + 1) * 8,
     }
@@ -403,7 +663,7 @@ fn current_row(
     node: ir.ValueId,
 ) -> ir.ValueId {
     match s {
-        Node(_) | Counted(_) => return node,
+        Node(_) | Counted(_) | Captures(_) => return node,
         Resource(_) => return read_word(mut l, node, 0),
         _ => {},
     }
@@ -448,7 +708,7 @@ fn release_walk_body(
         branch(mut l, given[2], resume, start)
         l.cur = Some(resume)
         jump(mut l, visit, [given[0], given[1], given[2]])
-        finish_quietly(mut l, root, given[2], to, visit)
+        finish_quietly(m, mut l, root, given[2], to, visit)
         l.cur = Some(start)
     }
     for g in 0u64 .. list.len(group) {
@@ -471,6 +731,7 @@ fn release_walk_body(
     }
     jump(mut l, visit, [given[0], given[1], first])
 
+    let mut callables: List[Callable] = list.new()
     l.cur = Some(visit)
     let at = params_of(l, visit)
     let (node, which, up) = (at[0], at[1], at[2])
@@ -490,7 +751,7 @@ fn release_walk_body(
         let word = row_count_word(shape)
         let mut hollow: Option[u32] = None
         match shape {
-            Node(_) | Counted(_) | Resource(_) => {},
+            Node(_) | Counted(_) | Resource(_) | Captures(_) => {},
             _ => {
                 let count = read_word(mut l, node, word)
                 i = read_word(mut l, node, 2)
@@ -530,6 +791,17 @@ fn release_walk_body(
             store_word(mut l, base, ir.narrow(s.at), zero)
             jump0(mut l, next)
             l.cur = Some(down)
+            if let Some(to) = callable_block(m, c, mut l, group, s.ty, mut callables) {
+                // A function that captured nothing has no environment.
+                let env = read_word(mut l, base, ir.narrow(s.at + 1))
+                let any = compare(mut l, ir.Ne, types.U64, env, zero)
+                let captured = block(mut l, 0)
+                branch(mut l, any, captured, clear)
+                l.cur = Some(captured)
+                go_down(mut l, base, s.at, up, node, key, env, child, to)
+                l.cur = Some(next)
+                continue
+            }
             let Some(place) = position(group, s.ty) else {
                 let v: List[ir.ValueId] = if first_word_owns(m, c, s.ty) {
                     [child]
@@ -557,17 +829,13 @@ fn release_walk_body(
             list.push(mut ways, (l.cur, visit))
             for (from, to) in ways {
                 l.cur = from
-                store_word(mut l, base, ir.narrow(s.at), up)
-                let shift = constant(mut l, LINK_BITS)
-                let high = wrap(mut l, ir.Shl, node, shift)
-                let link = wrap(mut l, ir.BitOr, high, key)
-                let kind = constant(mut l, place)
-                jump(mut l, to, [child, kind, link])
+                let which = constant(mut l, place)
+                go_down(mut l, base, s.at, up, node, key, child, which, to)
             }
             l.cur = Some(next)
         }
         match shape {
-            Node(_) | Counted(_) => {
+            Node(_) | Counted(_) | Captures(_) => {
                 let _ = runtime1(mut l, "free", node, 0, false)
                 jump1(mut l, back, up)
             },
@@ -590,6 +858,7 @@ fn release_walk_body(
         l.cur = Some(other)
     }
     close(mut l, ir.Unreachable)
+    visit_callables(m, c, mut l, group, callables, visit, back)
 
     l.cur = Some(back)
     let link = params_of(l, back)[0]
@@ -615,7 +884,8 @@ fn release_walk_body(
         let part = block_payload(m, c, mut l, shape)
         let base = current_row(m, c, mut l, shape, parent)
         for s in part.slots {
-            if position(group, s.ty) == None {
+            if position(group, s.ty) == None
+                && callable_block(m, c, mut l, group, s.ty, mut callables) == None {
                 continue
             }
             let next = block(mut l, 0)
@@ -638,7 +908,30 @@ fn release_walk_body(
     assemble(take l, mut p)
 }
 
+// Leave the link `up` in the slot at `at` and pass `to` the `child`, its `kind` and the link to
+// the `node` that holds it, the member `key` of the group.
+fn go_down(
+    mut l: Lower,
+    base: ir.ValueId,
+    at: u64,
+    up: ir.ValueId,
+    node: ir.ValueId,
+    key: ir.ValueId,
+    child: ir.ValueId,
+    kind: ir.ValueId,
+    to: u32,
+) {
+    store_word(mut l, base, ir.narrow(at), up)
+    let shift = constant(mut l, LINK_BITS)
+    let high = wrap(mut l, ir.Shl, node, shift)
+    let link = wrap(mut l, ir.BitOr, high, key)
+    jump(mut l, to, [child, kind, link])
+}
+
 fn has_finalizer(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if t >= CAPTURES {
+        return false
+    }
     match resource_of(m, c, t) {
         Some(r) => m.records[r].finalizer != None,
         None => false,
@@ -648,7 +941,14 @@ fn has_finalizer(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
 // The block `missed` takes the arguments of a visit, after a release failed. The walk goes on. One that
 // has not failed before calls itself for the rest, so that its frame keeps the first failure,
 // and passes that on.
-fn finish_quietly(mut l: Lower, root: u32, resumed: ir.ValueId, missed: u32, visit: u32) {
+fn finish_quietly(
+    m: source.syntax.Module,
+    mut l: Lower,
+    root: u32,
+    resumed: ir.ValueId,
+    missed: u32,
+    visit: u32,
+) {
     l.cur = Some(missed)
     let at = params_of(l, missed)
     let again = block(mut l, 0)
@@ -657,7 +957,7 @@ fn finish_quietly(mut l: Lower, root: u32, resumed: ir.ValueId, missed: u32, vis
     l.cur = Some(again)
     jump(mut l, visit, [at[0], at[1], at[2]])
     l.cur = Some(first)
-    let target = helper(mut l, RELEASE_WALK, root)
+    let target = walk_helper(m, mut l, root)
     let cleaning = l.cleaning
     l.cleaning = true
     let _ = call(mut l, target, [ir.ByValue(at[0]), ir.ByValue(at[1]), ir.ByValue(at[2])], 0, false)
