@@ -5,8 +5,7 @@
  * and a crash can land between any two steps, recovery's own steps included.
  *
  * The journal is a chain of segments, each with an END file. The worker writes
- * a group and acknowledges it; END follows, at the latest after `EndGroups`
- * groups, synced or (for one quiet group) only written. A cut's pin
+ * a group, writes END, then acknowledges; END is synced later. A cut's pin
  * waits for every acknowledgement and rotates to a new segment; its MANIFEST
  * then replaces one slot, syncs the directory, replaces the other slot, syncs
  * again, and only then are the covered segments removed. An open selects the
@@ -39,7 +38,7 @@ CONSTANTS
     CanDamage,  \* one frame or slot may go bad
     Mutant
 
-Mutants == {"none", "ack_before_sync", "end_before_sync", "end_never_synced",
+Mutants == {"none", "ack_before_sync", "end_before_sync", "end_after_ack", "end_never_synced",
             "end_before_header", "publish_live_head", "remove_before_mirror",
             "answer_after_primary", "recovery_skips_o1", "recovery_skips_mirror",
             "recovery_skips_sync", "middle_tail_ok", "keeps_orphan_end",
@@ -70,7 +69,7 @@ VARIABLES
     top,        \* the newest commit id issued
     head,       \* writer memory: every commit of the state it serves, in order
     sent,       \* writer memory: commits of `head` that the worker has taken
-    w,          \* the worker: phase, frames in its group, groups since END's last sync
+    w,          \* the worker: phase, frames in its group, groups since END's sync
     cur,        \* writer memory: the segment the worker writes
     mk,         \* the segment being created: [n, step]; n = 0 for none
     cut,        \* the cut in flight
@@ -81,14 +80,15 @@ VARIABLES
     answered,   \* caller knowledge: the newest generation a call returned
     issued,     \* the state served just before the last crash
     fault,      \* what the last recovery got wrong, for the invariants
-    torn,       \* a power cut since the store was last open tore an END
+    power,      \* a power cut since the store was last open
+    torn,       \* that power cut tore an END
     crashes,
     damage      \* what went bad: "none", "frame" or "slot"
 
 vars == <<seg, slot, mode, top, head, sent, w, cur, mk, cut, pub, man, end, acked,
-          answered, issued, fault, torn, crashes, damage>>
+          answered, issued, fault, power, torn, crashes, damage>>
 mem == <<top, head, sent, w, cur, mk, cut, pub, man, end>>
-ghost == <<acked, answered, issued, fault, torn, crashes, damage>>
+ghost == <<acked, answered, issued, fault, power, torn, crashes, damage>>
 
 IsPrefix(a, b) == Len(a) <= Len(b) /\ a = SubSeq(b, 1, Len(a))
 Min(a, b) == IF a < b THEN a ELSE b
@@ -109,7 +109,7 @@ Init ==
     /\ mk = [n |-> 0, step |-> 0] /\ cut = Idle /\ pub = NoPub
     /\ man = [NoMan EXCEPT !.gen = 1] /\ end = 0
     /\ acked = <<>> /\ answered = 1 /\ issued = <<>> /\ fault = "none"
-    /\ torn = FALSE /\ crashes = 0 /\ damage = "none"
+    /\ power = FALSE /\ torn = FALSE /\ crashes = 0 /\ damage = "none"
 
 SyncNames(s) == [n \in Segs |-> [s[n] EXCEPT !.j = IF @ = 1 THEN 2 ELSE @,
                                              !.e = IF @ = 1 THEN 2 ELSE @]]
@@ -146,36 +146,39 @@ Durable ==
     /\ w' = [w EXCEPT !.ph = "written"]
     /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
 
+WriteEnd ==
+    /\ mode = "open"
+    /\ w.ph = (IF Mutant = "end_after_ack" THEN "acked" ELSE "written")
+    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f)]
+    /\ w' = [w EXCEPT !.ph = IF Mutant = "end_after_ack" THEN "idle" ELSE "ended",
+                      !.since = @ + 1]
+    /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
+
 Ack ==
     /\ mode = "open"
-    /\ w.ph = (IF Mutant = "ack_before_sync" THEN "writing" ELSE "written")
+    /\ w.ph = (CASE Mutant = "ack_before_sync" -> "writing"
+                 [] Mutant = "end_after_ack" -> "written"
+                 [] OTHER -> "ended")
     /\ acked' = SubSeq(head, 1, sent)
-    \* The early acknowledgement still lets the write finish: the group settles later.
-    /\ w' = [w EXCEPT !.ph = IF Mutant = "ack_before_sync" THEN "late" ELSE "idle",
-                      !.since = @ + 1]
+    \* the early acknowledgement still lets the write finish: the group settles later
+    /\ w' = [w EXCEPT !.ph = CASE Mutant = "ack_before_sync" -> "late"
+                                [] Mutant = "end_after_ack" -> "acked"
+                                [] OTHER -> "idle"]
     /\ UNCHANGED <<seg, slot, mode, top, head, sent, cur, mk, cut, pub, man, end,
-                   answered, issued, fault, torn, crashes, damage>>
+                   answered, issued, fault, power, torn, crashes, damage>>
 
 Late ==
     /\ mode = "open" /\ w.ph = "late"
-    /\ seg' = [seg EXCEPT ![cur].dur = Len(seg[cur].f)]
-    /\ w' = [w EXCEPT !.ph = "idle"]
+    /\ seg' = [seg EXCEPT ![cur].dur = Len(seg[cur].f), ![cur].endc = Len(seg[cur].f)]
+    /\ w' = [w EXCEPT !.ph = "idle", !.since = @ + 1]
     /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
 
-\* END names the segment's end. Due at the group limit; the deadline and an
-\* empty queue may run it earlier.
+\* Due at the group limit; the deadline and an empty queue may run it earlier.
 SyncEnd ==
     /\ mode = "open" /\ w.ph = "idle" /\ w.since > 0 /\ Mutant # "end_never_synced"
-    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f), ![cur].endd = Len(seg[cur].f)]
+    /\ seg' = [seg EXCEPT ![cur].endd = seg[cur].endc]
     /\ w' = [w EXCEPT !.since = 0]
     /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
-
-\* END written and not synced yet: a quiet group's END (§3.3 "Sparse
-\* publication"), or a due END whose write has not completed.
-BufferEnd ==
-    /\ mode = "open" /\ w.ph = "idle" /\ w.since > 0 /\ seg[cur].endc # Len(seg[cur].f)
-    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f)]
-    /\ UNCHANGED <<slot, mode, top, head, sent, w, cur, mk, cut, pub, man, end, ghost>>
 
 -----------------------------------------------------------------------------
 \* Creating segment mk.n (§3.2 "segment creation"), for a pin and for an open:
@@ -210,7 +213,7 @@ Pin ==
     /\ \A n \in Segs : n < man.first => seg[n].j = 0
     /\ w.ph = "idle"
     /\ sent = Len(head)
-    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f), ![cur].endd = Len(seg[cur].f)]
+    /\ seg' = [seg EXCEPT ![cur].endd = seg[cur].endc]
     /\ w' = [w EXCEPT !.since = 0]
     /\ cut' = [st |-> "pinned", base |-> head, seg |-> cur + 1]
     /\ mk' = [n |-> cur + 1, step |-> 0]
@@ -244,7 +247,7 @@ Slots ==
     /\ answered' = IF Mutant = "answer_after_primary" /\ pub.step = 1 /\ mode = "open"
                    THEN pub.m.gen ELSE answered
     /\ UNCHANGED <<mode, top, head, sent, w, cur, mk, cut, man, end,
-                   acked, issued, fault, torn, crashes, damage>>
+                   acked, issued, fault, power, torn, crashes, damage>>
 
 Install ==
     /\ mode = "open" /\ cut.st = "publishing"
@@ -254,7 +257,7 @@ Install ==
     /\ cut' = Idle
     /\ pub' = IF Mutant = "remove_before_mirror" THEN pub ELSE NoPub
     /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, end,
-                   acked, issued, fault, torn, crashes, damage>>
+                   acked, issued, fault, power, torn, crashes, damage>>
 
 \* remove_before_mirror: the sibling is replaced after the removals.
 LateMirror ==
@@ -290,7 +293,7 @@ Select ==
        ELSE /\ man' = man /\ mode' = "refused" /\ fault' = "slots"
             /\ UNCHANGED <<slot, seg>>
     /\ UNCHANGED <<top, head, sent, w, cur, mk, cut, pub, end,
-                   acked, answered, issued, torn, crashes, damage>>
+                   acked, answered, issued, power, torn, crashes, damage>>
 
 \* Step 5's chain from first_live. A segment is there when its name is and its
 \* HEADER is whole. A whole END without a whole HEADER is refused.
@@ -330,7 +333,7 @@ ReadJournal ==
                       ELSE [n \in Segs |-> IF n \in man.first..Last
                                            THEN [seg[n] EXCEPT !.dur = Len(seg[n].f)] ELSE seg[n]]
     /\ UNCHANGED <<slot, top, sent, w, mk, cut, pub, man,
-                   acked, answered, issued, torn, crashes, damage>>
+                   acked, answered, issued, power, torn, crashes, damage>>
 
 Differ == slot[0].v # slot[1].v
 
@@ -376,13 +379,14 @@ Sweep ==
 
 \* The writer starts. What it serves is now held as durable by whoever reads it.
 \* A damaged frame may cost acknowledged commits only as §3.4's residual says:
-\* at most the groups past the synced END, unless a power cut tore END.
+\* after a power cut, and at most the groups past the synced END unless END tore.
 Lost == Len(acked) - Len(head)
 Verdict ==
     IF ~IsPrefix(head, issued) THEN "invented"
     ELSE IF man.gen < answered THEN "answer"
     ELSE IF Lost <= 0 THEN "none"
     ELSE IF damage # "frame" THEN "lost"
+    ELSE IF ~power THEN "silent"
     ELSE IF ~torn /\ Lost > EndGroups * MaxGroup THEN "unbounded"
     ELSE "none"
 Open ==
@@ -391,7 +395,7 @@ Open ==
     /\ sent' = Len(head) /\ w' = Quiet
     /\ fault' = IF fault = "none" THEN Verdict ELSE fault
     /\ acked' = head /\ answered' = man.gen /\ issued' = head
-    /\ torn' = FALSE
+    /\ power' = FALSE /\ torn' = FALSE
     /\ UNCHANGED <<seg, slot, top, head, cut, pub, man, end, crashes, damage>>
 
 -----------------------------------------------------------------------------
@@ -414,7 +418,7 @@ ProcessDeath ==
     /\ Alive /\ Reset
     /\ \E k \in (IF cur \in Segs THEN Cuttable(cur) ELSE {0}) :
          seg' = IF cur \in Segs THEN [seg EXCEPT ![cur].f = SubSeq(@, 1, k)] ELSE seg
-    /\ UNCHANGED <<slot, acked, answered, fault, torn, damage>>
+    /\ UNCHANGED <<slot, acked, answered, fault, power, torn, damage>>
 
 \* Every segment's choices are independent; only an unsynced part has any.
 After(n) ==
@@ -435,6 +439,7 @@ PowerCut ==
         /\ torn' = (torn \/ \E n \in Segs : pick[n].endc = Bad)
     /\ \E a \in {slot[0].v, slot[0].d}, b \in {slot[1].v, slot[1].d} :
          slot' = [i \in 0..1 |-> IF i = 0 THEN [v |-> a, d |-> a] ELSE [v |-> b, d |-> b]]
+    /\ power' = TRUE
     /\ UNCHANGED <<acked, answered, fault, damage>>
 
 \* A settled frame or slot goes bad while nothing runs.
@@ -444,7 +449,7 @@ DamageFrame ==
         /\ seg[n].f[i] # Bad
         /\ seg' = [seg EXCEPT ![n].f[i] = Bad]
     /\ damage' = "frame"
-    /\ UNCHANGED <<slot, mode, mem, acked, answered, issued, fault, torn, crashes>>
+    /\ UNCHANGED <<slot, mode, mem, acked, answered, issued, fault, power, torn, crashes>>
 
 DamageSlot ==
     /\ mode = "down" /\ CanDamage /\ damage = "none"
@@ -452,10 +457,10 @@ DamageSlot ==
         /\ slot[i].v = slot[i].d
         /\ slot' = [slot EXCEPT ![i] = [v |-> BadMan, d |-> BadMan]]
     /\ damage' = "slot"
-    /\ UNCHANGED <<seg, mode, mem, acked, answered, issued, fault, torn, crashes>>
+    /\ UNCHANGED <<seg, mode, mem, acked, answered, issued, fault, power, torn, crashes>>
 
 Next ==
-    \/ Commit \/ Write \/ Durable \/ Ack \/ Late \/ SyncEnd \/ BufferEnd
+    \/ Commit \/ Write \/ Durable \/ WriteEnd \/ Ack \/ Late \/ SyncEnd
     \/ Create \/ Pin \/ Rotated \/ Publish \/ Slots \/ Install \/ LateMirror \/ Remove
     \/ Select \/ ReadJournal \/ Mirror \/ Retire \/ RecoveryPublished \/ Sweep \/ Open
     \/ ProcessDeath \/ PowerCut \/ DamageFrame \/ DamageSlot
@@ -474,6 +479,8 @@ PrefixOnly == fault # "invented"
 AnswerSurvives == fault # "answer"
 \* No crash refuses an open. Only a damaged frame may.
 NoFalseCorrupt == fault # "slots" /\ (fault = "journal" => damage = "frame")
+\* §3.4: a process death leaves no acknowledged frame whose damage goes unseen.
+DamageRefused == fault # "silent"
 \* §3.4: past a whole END, at most end_groups groups are at risk.
 LossBounded == fault # "unbounded"
 
