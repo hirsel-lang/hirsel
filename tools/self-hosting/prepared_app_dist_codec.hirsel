@@ -1323,7 +1323,7 @@ pub type DevPlace: key {
 }
 
 /// The program that runs in the foreground. `{origin}` in an argument or a binding stands for
-/// the served Place's address, and `package` is a path from the working directory.
+/// the served Place's address, and `package` is a path from the App's workspace.
 pub type DevEntry: key {
     key: String,
     package: String,
@@ -1555,7 +1555,7 @@ type AppTarget {
     // The composition within `dir`.
     source: String,
     explicit: bool,
-    // The absolute path of `dir` when the operand leaves the working directory.
+    // Where the caller finds `dir`, when it is not the working directory.
     base: Option[String],
 }
 
@@ -1606,8 +1606,7 @@ fn absolute_join(base: String, rel: String) -> String {
 }
 
 /// Open the App at `given`, a directory or a `.hirsel` file. None means that no composition
-/// is there. A path that leaves the working directory opens the workspace directory itself,
-/// so every later read stays inside it.
+/// is there. The target's directory is the App's workspace, so every later read stays inside it.
 fn open_app_target(d: Dir, given: String) -> Result[Option[AppTarget], String] waits {
     if let Some(rel) = app_norm_rel(clone(given)) {
         let explicit = string.ends_with(rel, ".hirsel")
@@ -1619,8 +1618,39 @@ fn open_app_target(d: Dir, given: String) -> Result[Option[AppTarget], String] w
         if !app_file_exists_rel(d, clone(source)) {
             return Ok(None)
         }
-        return Ok(Some(AppTarget(dir: d, source: take source, explicit, base: None)))
+        let mut target = AppTarget(dir: d, source: take source, explicit, base: None)
+        match find_workspace_root_for_app(d, app_parent_dir(target.source)) {
+            Some(root) if root != "." => {
+                // Through `d`, which may write: the default store can lie in the workspace.
+                // `open_dir` refuses a symbolic link.
+                target.dir = match host.open_dir(d, clone(root)) {
+                    Ok(dir) => dir,
+                    Error(_) => {
+                        let (
+                            dir,
+                            _,
+                            _,
+                        ) = driver_call.open_readonly_dir(clone(root))
+                            ?=> |_| "cannot open workspace \(root)"
+                        dir
+                    },
+                }
+                target.source = app_strip_rel_prefix(target.source, root)
+                target.base = Some(root)
+            },
+            Some(_) => (),
+            None => if let Some(take above) = open_app_above(given)? {
+                if app_file_exists_rel(above.dir, "hirsel.hdata") {
+                    return Ok(Some(take above))
+                }
+            },
+        }
+        return Ok(Some(take target))
     }
+    open_app_above(given)
+}
+
+fn open_app_above(given: String) -> Result[Option[AppTarget], String] waits {
     if string.is_empty(given) {
         return Error("expected a local App path")
     }
@@ -1648,8 +1678,7 @@ fn open_app_target(d: Dir, given: String) -> Result[Option[AppTarget], String] w
         return Ok(None)
     }
     let mut dir = first
-    // Only a named file may lie below its workspace's directory.
-    while explicit && !app_file_exists_rel(dir, "hirsel.hdata") && base != "/" {
+    while !app_file_exists_rel(dir, "hirsel.hdata") && base != "/" {
         let (parent, leaf) = match string.rsplit_once(base, "/") {
             Some((parent, leaf)) => (clone(parent), clone(leaf)),
             None => break,
@@ -1666,6 +1695,54 @@ fn open_app_target(d: Dir, given: String) -> Result[Option[AppTarget], String] w
         dir = above
     }
     Ok(Some(AppTarget(dir, source: take source, explicit, base: Some(take base))))
+}
+
+// Why `dev` and `secret` refuse an App whose workspace is not within the working directory.
+fn outside_workspace(given: String, otherwise: String) -> String waits {
+    match open_app_above(given) {
+        Ok(
+            Some(AppTarget(dir, base: Some(base), ..)),
+        ) if app_file_exists_rel(
+            dir,
+            "hirsel.hdata",
+        ) => "the App's workspace is \(base), outside the working directory; run this command there",
+        _ => clone(otherwise),
+    }
+}
+
+// Names the App's sources where the caller finds them.
+fn app_launcher(target: AppTarget, launcher: prepared_run.Launcher) -> prepared_run.Launcher {
+    match view target.base {
+        Some(base) => prepared_run.beneath(launcher, base),
+        None => clone(launcher),
+    }
+}
+
+// Members compile from the target's directory, and the files that options name stay relative to
+// the working directory.
+fn own_paths(
+    target: AppTarget,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[parse.Request, String] waits {
+    let mut out = clone(request)
+    if target.base == None {
+        return Ok(take out)
+    }
+    for i in 0u64 .. list.len(out.options) {
+        let flag = table.option_name(commands[out.command], out.options[i].option)
+        if list.contains(["--runtime", "--metrics", "--generate-trace", "--record"], flag) {
+            if let Some(path) = clone(out.options[i].value) {
+                out.options[i].value = Some(absolute_path(path)?)
+            }
+        }
+    }
+    if let Some(mut native) = out.native {
+        if let Some(path) = clone(native.runtime_path) && !string.starts_with(path, "@") {
+            native.runtime_path = Some(absolute_path(path)?)
+        }
+    }
+    Ok(take out)
 }
 
 // Diagnostics name the composition where the caller finds it.
@@ -1704,11 +1781,7 @@ fn check_target(
 ) -> Result[AppPlan, AppDiag] waits {
     let Some(
         root,
-    ) = find_workspace_root_for_app(
-        target.dir,
-        app_parent_dir(clone(target.source)),
-        target.explicit,
-    ) else {
+    ) = find_workspace_root_for_app(target.dir, app_parent_dir(clone(target.source))) else {
         return Error(app_diag("APP-PACKAGE", "missing App workspace", "", "", None))
     }
     match build_checked_plan(
@@ -1734,22 +1807,6 @@ fn inspect_output(plan: AppPlan, json: bool) -> render.Output {
         render_inspect_text(plan)
     }
     render.Output(status: 0, out: take out, err: "")
-}
-
-fn inspect_app(
-    target: AppTarget,
-    t: Dir,
-    members: List[String],
-    locked: bool,
-    json: bool,
-) -> render.Output waits {
-    match check_target(target, t, app_review_core.CMD_INSPECT, members, locked) {
-        Ok(take mut plan) => {
-            locate_plan(target, mut plan)
-            inspect_output(plan, json)
-        },
-        Error(take diag) => render_app_diag("inspect", json, diag),
-    }
 }
 
 fn offline_recipes(

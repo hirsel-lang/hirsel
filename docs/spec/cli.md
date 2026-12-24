@@ -1907,6 +1907,23 @@ protocol. An `Env` input replaces the caller's variable of that name, and one th
 unattached is removed from the entry's environment. An input cannot bind a name that no `Env`
 grant covers.
 
+The App may be in a folder below its workspace's manifest, and the workspace may lie above the
+working directory. The entry starts in the workspace directory, however the App's path is spelled
+and also when the command is given from above the workspace. The relative directory grants in its
+manifest are found there, so the program doesn't see the caller's directory through one. The
+foreground program of `hirsel dev` starts there too. `hirsel run` of an App takes no `--grant` and
+no `--dir`, so nothing on the command line approves a directory of the caller's for it. To use the
+caller's directory, run the package itself or the built program: a plain package starts in the
+caller's working directory, and a built program resolves its relative directories from the one it is
+started in.
+
+The paths that the command line names stay relative to the working directory: `-o`,
+`--package-store`, `--libraries`, `--runtime`, `--metrics`, `--generate-trace`, `--record` and
+`--store`. The program's own arguments are passed on unchanged. Without `-o`, an App build writes to
+`dist` in the workspace, or in the working directory when the workspace is outside it. For a user
+with no cache directory, it keeps its store, `.hirsel/store`, in the workspace, and works without
+one when the workspace is outside the working directory.
+
 A manifest that declares an `Exec` or `InstalledExec` grant needs its approval on the
 command line: `hirsel run . --grant 'Exec=FILE NAME[,NAME]'` with the same policy path and
 profiles. That grant approves the declared one and changes none of the others. Without it, or

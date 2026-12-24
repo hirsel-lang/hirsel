@@ -737,7 +737,8 @@ says which.
 when the executable starts, against the launch's working directory, which is an input of the
 launch and never of the recipe. An `InstalledDir` grant resolves against the installation
 root instead ("Installed directories"). `hirsel run` and `hirsel build --manifest` launch in the
-caller's working directory. The launcher starts every child of a seated group (describe,
+caller's working directory, except that a run of an App's program starts in the App's workspace
+directory, wherever the command was given. The launcher starts every child of a seated group (describe,
 preview, prepare, install, serving and Store control) in its Place directory
 `STATE/places/<P>/<I>/`, and every child of a group with no Fleet seat in that group's
 directory `STATE/groups/<leaf>`, except a describe or preview of such a group: it binds no grant
@@ -1614,6 +1615,7 @@ Exec and Foreign grants, new classes and migrations, which it reports as held.
 An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
 refuses the other options, a selected job or local program, a site, an interface binding
 between members, a policy and a readiness rule before it starts the host. A foreground program
+starts in the App's workspace directory, as under `hirsel run`, and
 can take the HTTP address of one Place. Dev refuses any other address it asks for.
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
 manifest does not set.

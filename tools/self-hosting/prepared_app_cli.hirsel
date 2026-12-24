@@ -451,6 +451,7 @@ fn write_regular_rel(d: Dir, rel_path: String, data: Bytes) -> Result[(), String
 
 fn serve_app_build(
     d: Dir,
+    app: AppTarget,
     t: Dir,
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
@@ -478,8 +479,8 @@ fn serve_app_build(
             ),
         )
     }
-    if let Error(take diag) = revalidate_plan(d, plan) {
-        return render_app_diag("build", json, diag)
+    if let Error(take diag) = revalidate_plan(app.dir, plan) {
+        return render_app_diag("build", json, locate_diag(app, take diag))
     }
     // A package executable includes its manifest launch policy. Validate the
     // complete selection before writing any file from an earlier member.
@@ -511,7 +512,10 @@ fn serve_app_build(
     }
     let out_raw = match out_opt {
         Some(o) => clone(o),
-        None => app_join_rel(plan.checked.workspace, "dist"),
+        None => match view app.base {
+            Some(base) if !string.starts_with(base, "/") => app_join_rel(base, "dist"),
+            _ => "dist",
+        },
     }
     let Some(out_rel) = app_norm_rel(clone(out_raw)) else {
         return render_app_diag(
@@ -683,7 +687,7 @@ fn serve_app_build(
                 take hjson,
                 take htext,
             ) = match compile_member_image(
-                d,
+                app.dir,
                 t,
                 launcher,
                 commands,
@@ -740,7 +744,7 @@ fn serve_app_build(
         // 2. Write reviewed asset files
         for (slot, rel, src_rel, expected_digest) in member_assets {
             let full_src = app_join_rel(plan.checked.workspace, src_rel)
-            let raw = match app_read_file_rel(d, full_src, MAX_ASSET_TOTAL_BYTES) {
+            let raw = match app_read_file_rel(app.dir, full_src, MAX_ASSET_TOTAL_BYTES) {
                 Ok(take b) => take b,
                 Error(
                     why,
@@ -826,7 +830,7 @@ fn serve_app_build(
             take report_json,
             take report_text,
         ) = match compile_member_image(
-            d,
+            app.dir,
             t,
             launcher,
             commands,
@@ -993,13 +997,11 @@ fn parse_u64_dec(s: String) -> Option[u64] {
     Some(v)
 }
 
-fn find_workspace_root_for_app(d: Dir, start_dir: String, explicit: bool) -> Option[String] waits {
+// The nearest directory within `d`, from `start_dir` upwards, that holds a manifest.
+fn find_workspace_root_for_app(d: Dir, start_dir: String) -> Option[String] waits {
     let mut cur = clone(start_dir)
     if app_file_exists_rel(d, app_join_rel(cur, "hirsel.hdata")) {
         return Some(take cur)
-    }
-    if !explicit {
-        return None
     }
     for _ in 0u64 .. 32u64 {
         if cur == "." || string.is_empty(cur) {
@@ -1127,20 +1129,17 @@ pub fn serve(
         return AppPass(clone(request))
     }
 
-    let Some(norm_given) = app_norm_rel(clone(given)) else {
-        if cmd_name == "inspect" {
-            match open_app_target(d, given) {
-                Ok(Some(target)) => return AppDone(inspect_app(target, t, members, locked, json)),
-                Ok(None) => (),
-                Error(
-                    why,
-                ) => return AppDone(render_app_diag(
-                    cmd_name,
-                    json,
-                    app_diag("APP-SELECT", why, "", "", None),
-                )),
-            }
-        }
+    let opened = match open_app_target(d, given) {
+        Ok(take opened) => take opened,
+        Error(
+            why,
+        ) => return AppDone(render_app_diag(
+            cmd_name,
+            json,
+            app_diag("APP-SELECT", why, "", "", None),
+        )),
+    }
+    let Some(target) = opened else {
         if let Some(why) = needs_app(members, attaches) {
             return AppDone(render_app_diag(
                 cmd_name,
@@ -1150,22 +1149,17 @@ pub fn serve(
         }
         return AppPass(clone(request))
     }
-
-    let explicit = string.ends_with(norm_given, ".hirsel")
-    let app_rel = if explicit {
-        clone(norm_given)
-    } else {
-        app_join_rel(norm_given, "app.hirsel")
-    }
-    if !app_file_exists_rel(d, clone(app_rel)) {
-        if let Some(why) = needs_app(members, attaches) {
-            return AppDone(render_app_diag(
-                cmd_name,
-                json,
-                app_diag("APP-SELECT", why, "", "", None),
-            ))
-        }
-        return AppPass(clone(request))
+    let explicit = target.explicit
+    let app_rel = view target.source
+    let request = match own_paths(target, commands, request) {
+        Ok(take named) => take named,
+        Error(
+            why,
+        ) => return AppDone(render_app_diag(
+            cmd_name,
+            json,
+            app_diag("APP-SELECT", why, "", "", None),
+        )),
     }
 
     if cmd_name == "build" && has_emit && !explicit && list.is_empty(members) {
@@ -1186,8 +1180,10 @@ pub fn serve(
         ))
     }
 
-    let app_dir = app_parent_dir(clone(app_rel))
-    let Some(ws_rel) = find_workspace_root_for_app(d, app_dir, explicit) else {
+    let Some(ws_rel) = find_workspace_root_for_app(target.dir, app_parent_dir(app_rel)) else {
+        if target.base != None && cmd_name != "inspect" {
+            return AppPass(clone(request))
+        }
         return AppDone(render_app_diag(
             cmd_name,
             json,
@@ -1221,7 +1217,7 @@ pub fn serve(
         )),
     }
     let plan_opt = match build_checked_plan(
-        d,
+        target.dir,
         t,
         ws_rel,
         clone(app_rel),
@@ -1230,9 +1226,11 @@ pub fn serve(
         locked,
     ) {
         Ok(take opt) => take opt,
-        Error(take diag) => return AppDone(render_app_diag(cmd_name, json, diag)),
+        Error(
+            take diag,
+        ) => return AppDone(render_app_diag(cmd_name, json, locate_diag(target, take diag))),
     }
-    let Some(take plan) = take plan_opt else {
+    let Some(take mut plan) = take plan_opt else {
         if let Some(why) = needs_app(members, attaches) {
             return AppDone(render_app_diag(
                 cmd_name,
@@ -1272,6 +1270,7 @@ pub fn serve(
     }
 
     if cmd_name == "inspect" {
+        locate_plan(target, mut plan)
         return AppDone(inspect_output(plan, json))
     }
     if parse.has_option(commands, request, "--grant") {
@@ -1348,8 +1347,8 @@ pub fn serve(
                 ),
             ))
         }
-        if let Error(take diag) = revalidate_plan(d, plan) {
-            return AppDone(render_app_diag("run", json, diag))
+        if let Error(take diag) = revalidate_plan(target.dir, plan) {
+            return AppDone(render_app_diag("run", json, locate_diag(target, take diag)))
         }
         let mut kept_opts: List[parse.Given] = list.new()
         for opt in request.options {
@@ -1401,7 +1400,12 @@ pub fn serve(
             arguments: clone(request.arguments),
             program: take program,
         )
-        return AppRunPackage(take rewritten, take env_bindings)
+        return AppRunPackage(
+            take rewritten,
+            take env_bindings,
+            app_launcher(target, launcher),
+            target.dir,
+        )
     }
 
     // cmd_name == "build"
@@ -1420,8 +1424,9 @@ pub fn serve(
     }
     AppDone(serve_app_build(
         d,
+        target,
         t,
-        launcher,
+        app_launcher(target, launcher),
         commands,
         request,
         plan,
@@ -1902,7 +1907,7 @@ fn dev_entry(plan: AppPlan, key: String) -> Result[DevEntry, String] {
     }
     Ok(DevEntry(
         key: clone(key),
-        package: app_join_rel(plan.checked.workspace, package),
+        package: clone(package),
         files: dev_captured(plan, found),
         arguments: take arguments,
         bindings: take bindings,
@@ -1918,7 +1923,7 @@ pub fn dev_projection(
     parsed: dev_launch_core.DevParsed,
 ) -> Result[DevApp, String] waits {
     let Some(target) = app_norm_rel(parsed.target_arg) else {
-        return Error("invalid App path")
+        return Error(outside_workspace(parsed.target_arg, "invalid App path"))
     }
     let explicit = dev_launch_core.dev_is_hirsel_file(target)
     let path = if explicit {
@@ -1926,8 +1931,8 @@ pub fn dev_projection(
     } else {
         app_join_rel(target, "app.hirsel")
     }
-    let Some(ws) = find_workspace_root_for_app(d, app_parent_dir(path), explicit) else {
-        return Error("missing App workspace")
+    let Some(ws) = find_workspace_root_for_app(d, app_parent_dir(path)) else {
+        return Error(outside_workspace(path, "missing App workspace"))
     }
     let mut selection = app_selection(app_review_core.CMD_DEV, parsed.members)
     selection.disconnected = parsed.has_disconnected
