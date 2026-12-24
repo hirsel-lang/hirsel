@@ -41,7 +41,9 @@ is no v1 reader for saved plans or receipts.
 
 `sudo hirsel up [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--fleet-listen IP:PORT] [--invitation FILE]`
 installs and starts the system service. The defaults are `--state /var/lib/hirsel`,
-`--units /etc/systemd/system` and `--ports 80,443,443`. Passing a single port
+`--units /etc/systemd/system` and `--ports 80,443,443`. Before the service starts, it creates a
+missing state directory for the `hirsel` account, and refuses one that
+another account owns. Passing a single port
 (for example `--ports 8080`) installs only the HTTP socket unit for deployments
 behind a TLS-terminating load balancer or ingress. Passing `--fleet-listen IP:PORT`
 installs a managed founder controller unit (`hirsel-fleet-control.service`) running
