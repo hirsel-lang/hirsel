@@ -1113,7 +1113,13 @@ static void refusals(Word ctx) {
     assert(ch.sender && !ch.status);
     Outcome none = parked(ctx, ch.sender, 25, 9, 100000, 0);
     assert(none.error == 13 && !none.value);
-    // The refused set kept no sender, so dropping this one closes the channel.
+    // A tape has no entry for the order in which parked sockets wake.
+    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot, tape[6] = {0};
+    *slot = (Word)tape;
+    Outcome taped = parked(ctx, ch.sender, 25, 9, 1, 0);
+    *slot = own;
+    assert(taped.error == 0x4000000300000008 && !taped.value && !taped.status);
+    // The refused sets kept no sender, so dropping this one closes the channel.
     end_channel(ctx, ch);
 
     Parked p = parked_set(ctx, 1);
