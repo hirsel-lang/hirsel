@@ -33,7 +33,7 @@ pub fn encode_typed[T: codec](
 ) -> Result[u64, TypedWriteError] {
     let length = value_length(format.binary, format.plan.profile, format.naming, value)?
     start(length)
-    let mut s = writing(format.plan.profile, format.naming, false)
+    let mut s = writing(format.plan.profile, format.naming, WHOLE)
     visit(
         value,
         mut s,
@@ -47,9 +47,29 @@ pub fn encode_typed[T: codec](
     Ok(length)
 }
 
-/// The JSON of one value in Bytes of its exact length, for a body that owns them.
+const SMALL_BYTES: u64 = 192
+
+/// The JSON of one value in Bytes of its exact length, or in SMALL_BYTES when it fits, for a
+/// body that owns them.
 pkg fn typed_bytes[T: codec](format: Format[T], value: T) -> Result[Bytes, TypedWriteError] {
-    let length = value_length(format.binary, format.plan.profile, format.naming, value)?
+    let mut raw: Bytes = list.with_capacity(SMALL_BYTES)
+    let length = checked_visit(
+        format.binary,
+        value,
+        writing(format.plan.profile, format.naming, SMALL_BYTES),
+        TypedWriter(
+            emit: scoped fn(part: Output) {
+                match part {
+                    Octet(x) => list.push(mut raw, x),
+                    Run(run) => list.append(mut raw, run),
+                }
+            },
+            pass: CheckAndWrite,
+        ),
+    )?
+    if length <= SMALL_BYTES {
+        return Ok(take raw)
+    }
     Ok(append_value(list.with_capacity(length), format.plan.profile, format.naming, value))
 }
 
@@ -77,7 +97,7 @@ fn push_value[T: codec](
 // append allocates.
 fn append_value[T: codec](take out: Bytes, profile: Profile, naming: Naming, value: T) -> Bytes {
     let mut raw = take out
-    let mut s = writing(profile, naming, false)
+    let mut s = writing(profile, naming, WHOLE)
     result.unwrap(visit(
         value,
         mut s,
@@ -100,9 +120,22 @@ fn value_length[T: codec](
     naming: Naming,
     value: T,
 ) -> Result[u64, TypedWriteError] {
-    let mut s = writing(profile, naming, true)
-    let silent = TypedWriter(emit: scoped fn(_part: Output) {}, pass: CheckAndWrite)
-    if let Error(e) = visit(value, mut s, silent) {
+    checked_visit(
+        binary,
+        value,
+        writing(profile, naming, 0),
+        TypedWriter(emit: scoped fn(_part: Output) {}, pass: CheckAndWrite),
+    )
+}
+
+fn checked_visit[T: codec](
+    binary: codec.Codec[T],
+    value: T,
+    take start: Writing,
+    w: TypedWriter,
+) -> Result[u64, TypedWriteError] {
+    let mut s = take start
+    if let Error(e) = visit(value, mut s, w) {
         // A count the codec cannot represent refuses the value before any JSON rule does.
         codec.encoded_len(binary, value) ?=> |_| LengthOverflow
         return Error(e)
@@ -110,23 +143,25 @@ fn value_length[T: codec](
     Ok(s.length)
 }
 
-// The state of one pass over a value. A measuring pass counts and checks what a writing
-// pass sends.
+const WHOLE: u64 = 18446744073709551615
+
+// The state of one pass over a value. The pass sends the parts that end within `limit` and
+// only counts and checks the rest.
 type Writing {
     external: bool,
     camel: bool,
-    measuring: bool,
+    limit: u64,
     // Whether the innermost open object already has a member.
     comma: bool,
     depth: u64,
     length: u64,
 }
 
-fn writing(profile: Profile, naming: Naming, measuring: bool) -> Writing noalloc {
+fn writing(profile: Profile, naming: Naming, limit: u64) -> Writing noalloc {
     Writing(
         external: profile != Strict,
         camel: naming == CamelCase,
-        measuring,
+        limit,
         comma: false,
         depth: 0,
         length: 0,
@@ -188,15 +223,19 @@ fn visit_field_option[T: codec](
     }
 }
 
+fn sends(s: Writing, n: u64) -> bool noalloc {
+    s.length <= s.limit && n <= s.limit - s.length
+}
+
 fn put_byte(mut s: Writing, w: TypedWriter, b: u8) -> Result[(), TypedWriteError] {
-    if s.measuring {
+    if !sends(s, 1) {
         return output_count(mut s.length, 1)
     }
     output_byte(w, mut s.length, b)
 }
 
 fn put_run(mut s: Writing, w: TypedWriter, b: Bytes) -> Result[(), TypedWriteError] {
-    if s.measuring {
+    if !sends(s, list.len(b)) {
         return output_count(mut s.length, list.len(b))
     }
     output_run(w, mut s.length, b)
@@ -215,8 +254,12 @@ fn put_glyphs(
 }
 
 fn put_string(mut s: Writing, w: TypedWriter, b: Bytes) -> Result[(), TypedWriteError] {
-    if s.measuring {
-        return output_count(mut s.length, json.glyphs.quoted_size(b, 0)?)
+    // An escape takes at most six bytes.
+    if !sends(s, int.saturating_add(int.saturating_mul(list.len(b), 6), 2)) {
+        let size = json.glyphs.quoted_size(b, 0)?
+        if !sends(s, size) {
+            return output_count(mut s.length, size)
+        }
     }
     write_quoted(w, mut s.length, b)
 }
@@ -463,8 +506,9 @@ fn visit_String(x: String, mut s: Writing, w: TypedWriter) -> Result[(), TypedWr
 fn visit_bytes(x: Bytes, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
     let n = list.len(x)
     check_count(n)?
-    if s.measuring {
-        return output_count(mut s.length, ((n + 2) / 3) * 4 + 2)
+    let size = ((n + 2) / 3) * 4 + 2
+    if !sends(s, size) {
+        return output_count(mut s.length, size)
     }
     write_base64(w, mut s.length, x)
 }
