@@ -252,11 +252,28 @@ events were opened to count, `user_only` or `user_and_kernel`.
 asked for kernel samples and has none, the summary warns with
 `no_kernel_samples`.
 
-Hardware events request `precise_ip` 2, which bounds sample skid through
-PEBS on Intel or IBS on AMD. When perf refuses a level, the profiler retries
-that event one level lower, down to 0. The `precise_ip` object in
-`run_meta` maps each sampling event to the level it was opened with.
-Software events such as `cpu-clock` always use 0.
+A plain sample names the instruction that the processor had reached when the
+interrupt arrived, not the one that was counted. This skid gives the samples of
+functions that take turns quickly to the one that waits. Three functions of one
+round each ran 61%, 23% and 16% of the instructions. The last one, which waits for
+memory, got 93% to 95% of the `instructions` samples on an AMD Ryzen 9 5950X and 96% to 100%
+on an Intel i9-13900. With 64 rounds a turn the Intel shares were right. The AMD ones were
+still wrong with 512. The `note` of an event that does not count time therefore says that
+the shares of functions that take turns quickly are uncertain, and the summary warns with
+`uncertain_cpu_shares`.
+
+`cycles` follow the time, so the function that waits is the right one to name. Removing it
+saved 73% to 78% of the cycles on AMD, where it had 78% to 94% of the samples, and 96% to 97%
+on Intel, where it had 94% to 100%. `cycles`, `ref-cycles`, `bus-cycles` and `cpu-clock` carry
+no warning.
+
+Every event is sampled at `precise_ip` 0, which `run_meta` records. Intel's PEBS corrects the
+shares at level 3, to 11% to 23% for that function. But its registers are those after the
+sampled instruction, so a sample of a `call`, `push`, `pop` or `ret` cannot be unwound, and
+after a `ret` the return address is no longer in the captured stack. In a program that mostly
+calls small functions 44% to 49% of the `instructions` samples lost their callers. AMD's core
+events have no precise samples. Its separate `ibs_op` sampler names what waits to be
+dispatched behind a slow load, and gave the same function 1% to 30% of the cycles.
 
 The unwinder reads DWARF CFI (`.eh_frame`, `.debug_frame`) with gimli and
 uses the captured stack and registers. A Mach-O image's linker keeps an
@@ -314,7 +331,7 @@ reports its overflow can arrive after the processor has entered the kernel.
 Perf then records kernel mode and a kernel address for a period that counted
 user execution. That skid, and any other sample whose mode, address and
 requested scope disagree, is `contradictory`. Its period was spent, but its
-address does not say where. Asking for a higher `precise_ip` narrows skid. It
+address does not say where. A higher `precise_ip` narrows skid. It
 does not rule it out, and many hosts grant only 0.
 
 A kernel sample has a kernel leaf above the user stack that entered the
@@ -848,8 +865,8 @@ of the `total` and of each `class`: `user`, `kernel`, `contradictory` and
 `unknown`. The four classes add up to the total. `evidence` splits the same
 total into `perf_mode`, `address` and `none`. No period is dropped or
 rescaled. On Linux `sampling` holds the event's sampled total beside its
-[counted](#coverage) one. Skid by itself leaves the verdict alone, since a few contradictory
-samples are normal in a user-only capture.
+[counted](#coverage) one. Contradictory samples by themselves leave the verdict alone, since
+skid makes a few of them normal in a user-only capture.
 
 Application events that the recorder refused, received too late or evicted, and incidents that
 overlapped or whose snapshot failed, have a warning each: `rejected_application_events`,
