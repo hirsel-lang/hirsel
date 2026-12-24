@@ -677,10 +677,39 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   the program runs. [Host-sealed sources](launch.md#host-sealed-sources)
 
   A `Secret` that a program's manifest declares binds only when the start allows it.
-  `hirsel build` records its parameter, succeeds whether or not its source exists, and
-  names it on stderr as one the program cannot be started directly without. Started
-  directly, that program prints one line for each such parameter and exits 103 before
-  any of its code runs:
+  `hirsel build` records its parameter and its declared policy, succeeds whether or not
+  its source exists, and names on stderr the options that a direct start needs. Whoever
+  starts the program gives each such parameter its source, on Linux and macOS alike:
+
+  ```sh
+  ./tool --hirsel-secret=key=file:/run/secrets/key
+  ```
+
+  The option is `--hirsel-secret=<parameter>=<source>`<!-- doc-ref: external -->, once for each
+  parameter, among the [private launch options](launch.md). The parameter ends at the first
+  `=`, and the source is a `file:`, `dotenv:` or `env:` one. The start changes neither the
+  declared policy nor a grant, and startup checks the source as it checks one from
+  `--grant`. The program's `Args` do not hold the option. Before any of the program's code
+  runs, and without reading a secret, startup exits 103 with one line on stderr for:
+
+  | Start | Line |
+  | --- | --- |
+  | a parameter without a source | `Secret <parameter> is not bound: give it a source with --hirsel-secret=<parameter>=file:PATH` |
+  | a second source for a parameter | `Secret <parameter> already has a source` |
+  | a source for a parameter that the build bound | `Secret <parameter> was bound at build` |
+  | a name that is no `Secret` parameter of the program | `--hirsel-secret names no Secret of this program` |
+  | another kind of source, `sealed:` included | `SecretSource: Secret <parameter>` |
+
+  Every later refusal also names such a source as `Secret <parameter>`, because the text
+  after the name may be the secret itself. `inspect` and `--hirsel-describe`<!-- doc-ref: external -->
+  never open a source. Only a Place describes itself: another program that takes its secrets
+  at the start refuses `--hirsel-describe`<!-- doc-ref: external --> with exit 103.
+
+  Every program with a `Secret` parameter recognises the option. One whose build bound its
+  secrets refuses it, so nobody who names another source gets a start with the built-in
+  one. In a program without a `Secret` it is an ordinary argument. A program that a Place's host
+  starts, and one that a recipe builds, take no source at the start. Started directly, such
+  a program prints one line for each unbound parameter and exits 103:
   `Secret <parameter> is not bound: this program cannot be started directly`.
   When a Place's host started it, the line ends after `is not bound`.
   A program built with `--grant 'Secret:…'` reads its sources at each start.
@@ -702,9 +731,9 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   Startup waits for the writer and for EOF without a time limit, and reports nothing as
   ready meanwhile. SIGINT and SIGTERM end the wait as they end any process, and a
   supervisor's start limit applies to it. Every start needs a new writer, including each
-  restart by `hirsel dev`. A describe launch does not open a pipe. A Place's start by its
-  host and every Store operation refuse one with `SecretSource`. Embedded startup refuses
-  one too, but opens it first, so its writer is not left waiting.
+  restart by `hirsel dev`. A Place's start by its host and every Store operation refuse a
+  pipe with `SecretSource`. Embedded startup refuses one too, but opens it first, so its
+  writer is not left waiting.
 
   `dotenv:<path>#<NAME>` names a regular file. It uses the same
   OS file access checks and selects one assignment. The last `#` separates the nonempty

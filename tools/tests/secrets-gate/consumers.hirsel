@@ -321,6 +321,7 @@ fn grant_pipes(s: Suite) -> Result[(), String] waits {
             0u8,
             "",
         ),
+        ("rm one && ./place --hirsel-describe > described && test -s described", 0u8, ""),
         ("{ printf Jefe > one; printf other > two; } & ./pair && test -e made/deep/made", 0u8, ""),
         // The first writer gets a reader only after both pipes were checked.
         (
@@ -498,36 +499,130 @@ fn unrecorded(s: Suite, at: String, words: List[String], code: u8) -> Result[(),
     want(absent(s, "\(at)/run.tape"), "a refused recording made a tape")
 }
 
-// A manifest only declares its Secret. Without a host launch nothing binds it, even
-// when the named file is there to read. `app_lifecycle` serves a bound one.
+// tls.md: a build leaves a manifest's Secret without a source, and whoever starts the program
+// gives each one its own. `refused` is the one of `PIPES`: it needs a writer that still waits.
+const UNBOUND: String =
+    #|printf Jefe > key
+    #|printf second > second
+    #|printf 'KEY=Jefe\n' > key.env
+    #|rm -rf data alias pipe
+    #|mkdir data
+    #|cp key data
+    #|ln -s data alias
+    #|mkfifo pipe
+    #|P=--hirsel-secret=proof O=--hirsel-secret=other=file:second X='--hirsel-exec=exec.hdata sh'
+    #|
+
 fn manifest_unbound(s: Suite) -> Result[(), String] waits {
     let at = "manifest_unbound"
-    package(s, at, fixture(s, "started")?, STD)?
-    let binding =
-        "Program(grants: Some([Stdout, Secret(parameter: \"proof\", source: File(\"proof.key\"), policy: \"mac\")]), "
-    let data = swap(text(s.work, "\(at)/hirsel.hdata")?, "Program(", binding)?
-    put(s.work, "\(at)/hirsel.hdata", string.as_bytes(data))?
-    put(s.work, "\(at)/proof.key", b"Jefe")?
+    let source = fixture(s, "unbound")?
+    package(s, at, source, STD)?
     lock(s, at)?
-    let _ = expect(s, "hirsel", at, ["check", "."], b"", 0)?
-    let verbs: List[
-        List[String],
-    ] = [["build", ".", "--frozen", "-o", "app"], ["run", ".", "--frozen"]]
-    for verb in verbs {
-        let reply = launch(s, "hirsel", at, verb, "", b"")?
+    let bound: List[
+        String,
+    ] = [
+        "--grant",
+        "Secret:proof=file:key mac",
+        "--grant",
+        "Secret:other=file:second kdf",
+        "--grant",
+        "Env=PLAIN",
+        "--grant",
+        "Dir=data",
+        "--grant",
+        "Args",
+        "--grant",
+        "Stdout",
+    ]
+    build(s, at, bound, "bound")?
+    let declared = text(s.work, "\(at)/hirsel.hdata")?
+    let grants =
+        "Secret(parameter: \"proof\", source: File(\"key\"), policy: \"mac\"), Env([\"PLAIN\"]), Dir(\"data\"), Secret(parameter: \"other\", source: File(\"second\"), policy: \"kdf\"), Args, Stdout"
+    let data = swap(declared, "Program(", "Program(grants: Some([\(grants)]), ")?
+    put(s.work, "\(at)/hirsel.hdata", string.as_bytes(data))?
+    lock(s, at)?
+    build(s, at, [], "app")?
+    put(
+        s.work, "\(at)/main.hirsel",
+        string.as_bytes(swap(source, "words: Args,", "words: Args,\n    x: Exec,")?),
+    )?
+    let more = swap(
+        data,
+        "Args, Stdout",
+        "Args, Stdout, Exec(policy: \"exec.hdata\", profiles: [\"sh\"])",
+    )?
+    put(s.work, "\(at)/hirsel.hdata", string.as_bytes(more))?
+    put(
+        s.work, "\(at)/exec.hdata",
+        b"exec_v1.Policy(profiles: [(\"sh\", Profile(image: \"/usr/bin/bash\", argv0: \"sh\", args: [[]], env: [], dirs: [(\"work\", \"/\")]))])\n",
+    )?
+    lock(s, at)?
+    build(s, at, [], "starts")?
+    let first = "SecretSource: Secret proof\n"
+    let again = "Secret proof already has a source\n"
+    let stranger = "--hirsel-secret names no Secret of this program\n"
+    let contains = "DirSecretOverlap: Dir tree contains Secret proof\n"
+    for (
+        script,
+        code,
+        shown,
+    ) in [
+        ("./app $O $P=file:key word $P=file:key", 0u8, ""),
+        ("./app $P=dotenv:key.env#KEY $O", 0u8, ""),
+        ("KEY=Jefe ./app $P=env:KEY $O", 0u8, ""),
+        ("printf Jefe > pipe & ./app $P=file:pipe $O", 0u8, ""),
+        ("./starts \"$X\" $P=file:key $O", 0u8, "exec: sh: image /usr/bin/bash"),
+        // The use that the manifest declares holds: `other` may not check a MAC.
+        ("./app $P=file:key --hirsel-secret=other=file:key", 0u8, ""),
+        (
+            "./app $P=file:key",
+            103u8,
+            "Secret other is not bound: give it a source with --hirsel-secret=other=file:PATH\n",
+        ),
+        ("./app $P=file:key $P=file:key $O", 103u8, clone(again)),
+        ("./app --hirsel-secret=hunter2 $P=file:key $O", 103u8, clone(stranger)),
+        ("./app --hirsel-secret=tree=hunter2 $P=file:key $O", 103u8, clone(stranger)),
+        ("./app $P=hunter2 $O", 103u8, clone(first)),
+        ("./app $P=sealed:key $O", 103u8, clone(first)),
+        ("./app $P=file:none $O", 103u8, clone(first)),
+        ("./app $P=env:NONE $O", 103u8, clone(first)),
+        ("./app $P=file:data/key $O", 103u8, clone(contains)),
+        ("./app $P=file:alias/key $O", 103u8, clone(contains)),
+        ("rm -r data; ln -s /proc data; KEY=Jefe ./app $P=env:KEY $O", 103u8, clone(contains)),
+        ("PLAIN=Jefe ./app $P=env:PLAIN $O", 103u8, "EnvSecretOverlap: Secret proof\n"),
+        ("./starts $P=file:key $O \"$X\"", 103u8, "not started: Exec["),
+        // A program whose build bound its secrets takes no other source, and keeps its arguments.
+        ("./bound word $P=file:key", 0u8, ""),
+        ("./bound -- $P=file:key", 0u8, ""),
+        ("./bound $P=file:second", 103u8, "Secret proof was bound at build\n"),
+        ("./bound --hirsel-secret=hunter2", 103u8, clone(stranger)),
+        ("./bound --hirsel-describe", 103u8, "not started: "),
+        (
+            "printf Jefe > pipe & writer=$!; refused ./app --hirsel-describe $P=file:pipe $O",
+            103u8,
+            "not started: ",
+        ),
+    ] {
+        let reply = expect(s, "bash", at, ["-c", "\(PIPES)\(UNBOUND)\(script)"], b"", code)?
+        let given = if string.starts_with(script, "./app $O")
+            || string.starts_with(script, "./bound word") {
+            "word\n--hirsel-secret=proof=file:key\n"
+        } else if string.starts_with(script, "./bound -- ") {
+            "--\n--hirsel-secret=proof=file:key\n"
+        } else {
+            ""
+        }
+        want(reply.stdout == given, "\(script) printed \(reply.stdout)")?
         want(
-            reply.code != 0
-                && string.byte_len(reply.stdout) == 0
-                && std.string.contains(
-                    reply.stderr,
-                    "Secret binding for proof",
-                ), "\(verb[0]): expected a refusal naming proof, got \(reply.code): \(reply.stdout)\(reply.stderr)",
+            (shown == "" && reply.stderr == "")
+                || (
+                    shown != ""
+                        && string.starts_with(reply.stderr, shown)
+                        && !std.string.contains(reply.stderr, "hunter2")
+                ), "\(script): \(reply.stderr)",
         )?
     }
-    want(
-        result.is_err(std.dir.stat(s.work, "\(at)/app")),
-        "a program with an unbound Secret was built",
-    )
+    Ok(())
 }
 
 const EMPTY_MAIN: String = "pub fn main() -> Result[(), Exit] { Ok(()) }\n"

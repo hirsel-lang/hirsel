@@ -1408,7 +1408,7 @@ fields:
 
 The source of a `Secret` or `Cred` is not opened, and its path, role or key name is not
 printed. `inspect --binary` shows a manifest's `Secret` that the program holds no source for with
-the scope `unbound`. An `Exec` policy file is read because its rules decide whether the grant is
+a scope that starts with `unbound`. An `Exec` policy file is read because its rules decide whether the grant is
 valid. `test` compares its approvals with what each test declares, so it reads no policy
 here and prints no `identity`.
 

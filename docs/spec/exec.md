@@ -1088,7 +1088,7 @@ one line on standard error, `not started: Exec=host ` followed by one of:
 
 | Text | Cause |
 | --- | --- |
-| `runs only as a standalone executable, outside a launcher` | the environment or arguments carry launcher state |
+| `runs only as a standalone executable, outside a launcher` | the environment or arguments carry launcher state. The option [`--hirsel-secret`](tls.md#tls-5-secrets)<!-- doc-ref: external --> is not launcher state |
 | `cannot open the working directory` | the directory is gone or cannot be searched |
 | `cannot read the environment` | there is no memory for the copy |
 | `has a malformed binding` | the executable's grants disagree |
@@ -1244,7 +1244,9 @@ Some scopes differ from the text of the grant:
   `; NAME: LAUNCHER starts bundled IMAGE`. `LAUNCHER` is the path of a host file, which the
   installation does not check.
 - `Secret:NAME` and `Cred:NAME` keep the scheme of the source and the allowed uses, and leave
-  out the source's location. The scope of a `Secret` built without a source is `unbound`.
+  out the source's location. The scope of a `Secret` built without a source is
+  `unbound`, and goes on with a space and the declared uses when
+  [whoever starts the program](tls.md#tls-5-secrets) can give it one.
 - The `Resolve` rules of a `Net` grant are the patterns of a `Resolve` row, joined by `;`.
 - `DirView` is the rights, joined by `,`, then a space and the path.
 

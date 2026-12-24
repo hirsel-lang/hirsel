@@ -1554,7 +1554,8 @@ nothing of their length.
 A `file:`, `env:` or `dotenv:` grant holds `tls_serve` alone, or any of `wrap`,
 `mac` or `verify`, `kdf`, one `sign(<alg>)`, `redact(<max>)`, `tls_send` and
 `mtls_client_id`. A missing or empty value, or one longer than `<max>`, refuses
-before `main` with exit 103. `SecretSource` on stderr names the source.
+before `main` with exit 103. `SecretSource` on stderr names the source. Each refusal here
+names the parameter instead when `--hirsel-secret` gave the source.
 
 First, startup compares every `env:` source with the entry's Env patterns. A program
 with such a source needs a kind 7 row for each Env parameter, after the entry's
