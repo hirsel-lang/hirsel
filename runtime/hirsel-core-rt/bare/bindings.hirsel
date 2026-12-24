@@ -75,8 +75,8 @@ fn secret_slot(slot: u64) -> bool noalloc {
     let n = rt.load64(slot + 24)
     let uses = rt.load64(slot + 32)
     let len = rt.load64(slot + 40)
-    core_text(rt.load64(slot), rt.load64(slot + 8)) && n > 5 && core_text(src, n) &&
-        rt.load32(src) == 0x656c6966 && rt.load8(src + 4) == 58 && core_text(uses, len) &&
+    core_text(rt.load64(slot), rt.load64(slot + 8)) && core_text(src, n) &&
+        source_valid(src, n) && core_text(uses, len) &&
         secret_policy(uses, len) != 0
 }
 
@@ -127,7 +127,19 @@ fn refuse_text(p: u64, n: u64) noalloc {
 // "DirSecretOverlap: Dir "
 const refuse_overlap: Inline[u64,3] = [0x6572636553726944, 0x70616c7265764f74, 0x20726944203a]
 // " contains "
-const refuse_source: Inline[u64,2] = [0x6e6961746e6f6320, 0x2073]
+const refuse_contains: Inline[u64,2] = [0x6e6961746e6f6320, 0x2073]
+// "EnvSecretOverlap: "
+const refuse_env: Inline[u64,3] = [0x6572636553766e45, 0x70616c7265764f74, 0x203a]
+// "SecretSource: "
+const refuse_source: Inline[u64,2] = [0x6f53746572636553, 0x203a65637275]
+
+@private_kernel
+fn refuse_line(label: u64, n: u64, p: u64, size: u64) noalloc {
+    refuse_text(label, n)
+    refuse_text(p, size)
+    let end = [10]
+    let written = hirsel_core_host_write(2, rt.ptr(end), 1)
+}
 
 // Pin the source's identity in its row, then compare each Dir root with its
 // directory and every one above it.
@@ -136,12 +148,14 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
     let t = rt.borrow(TapeRun, state)
     let b = rt.borrow_mut(Binding, row)
     let source = rt.load64(slot + 16)
-    let n = rt.load64(slot + 24) - 5
+    let size = rt.load64(slot + 24)
+    let from = source_prefix(source, size)
+    let n = source_end(source, size) - from
     let name = rt.stack_alloc(4096, 8)
     let meta = rt.stack_alloc(bytes[FileInfo], 8)
     let mut ok = n < 4095
     if ok {
-        copy_name(name, source + 5, n)
+        copy_name(name, source + from, n)
         let fd = secret_open(name)
         ok = rt.sys_errno(fd) == 0
         if ok {
@@ -151,6 +165,7 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
             let closed = hirsel_core_host_close(fd)
         }
     }
+    if !ok { refuse_line(rt.global(refuse_source), 14, source, size) }
     if ok {
         let mut cut = n
         while cut > 0 && rt.load8(name + cut - 1) != 47 { cut = cut - 1 }
@@ -166,10 +181,7 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
                     let at = rt.load64(t.input + 24) + 16 * rt.load64(rt.load64(t.input + 56) + 16 * i + 8)
                     refuse_text(rt.global(refuse_overlap), 22)
                     refuse_text(rt.load64(at) + dir.readonly, rt.load64(at + 8) - dir.readonly)
-                    refuse_text(rt.global(refuse_source), 10)
-                    refuse_text(source, n + 5)
-                    let end = [10]
-                    let written = hirsel_core_host_write(2, rt.ptr(end), 1)
+                    refuse_line(rt.global(refuse_contains), 10, source, n + from)
                 }
             }
             i = i + 1
@@ -179,13 +191,34 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
     ok
 }
 
-// Every Dir root opens, and every Secret source is separate from all of them,
+// Compare every env source with the Env patterns.
+@private_kernel
+fn separate_env(os: u64) -> bool noalloc {
+    let mut ok = true
+    let mut i = 0
+    while ok && i < rt.load64(os + 136) {
+        let slot = rt.load64(os + 128) + 48 * i
+        let source = rt.load64(slot + 16)
+        let n = rt.load64(slot + 24)
+        if source_prefix(source, n) == 4 && rt.load64(os + 160) != 0 {
+            ok = valid_span(rt.load64(os + 152), rt.load64(os + 160))
+            if ok && env_covers_name(rt.load64(os + 152), rt.load64(os + 160), source + 4, n - 4) {
+                refuse_line(rt.global(refuse_env), 18, source + 4, n - 4)
+                ok = false
+            }
+        }
+        i = i + 1
+    }
+    ok
+}
+
+// Every env source is separate from Env. Then every Dir root opens, and every Secret source is separate from all of them,
 // before Env is read or any source is.
 @private_kernel
 fn bind_directories(state: u64) -> bool noalloc {
     let t = rt.borrow(TapeRun, state)
     let os = t.input
-    let mut ok = true
+    let mut ok = separate_env(os)
     let mut kind = 0
     while ok && kind <= 11 {
         let mut i = 0
@@ -198,7 +231,8 @@ fn bind_directories(state: u64) -> bool noalloc {
                     b.kind = 0
                     ok = bind_live(state, row, rt.load64(param + 8))
                 } else {
-                    ok = separate_secret(state, row, rt.load64(os + 128) + 48 * rt.load64(param + 8))
+                    let slot = rt.load64(os + 128) + 48 * rt.load64(param + 8)
+                    ok = source_prefix(rt.load64(slot + 16), rt.load64(slot + 24)) == 4 || separate_secret(state, row, slot)
                 }
             }
             i = i + 1
@@ -208,32 +242,64 @@ fn bind_directories(state: u64) -> bool noalloc {
     ok
 }
 
+// Hold the n bytes at `from`, or those of the file when it is zero.
 @private_kernel
-fn bind_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
+fn hold_secret(state: u64, row: u64, slot: u64, fd: u64, from: u64, n: u64) -> bool noalloc {
     let t = rt.borrow_mut(TapeRun, state)
     let b = rt.borrow_mut(Binding, row)
-    let name = rt.stack_alloc(4096, 8)
-    copy_name(name, rt.load64(slot + 16) + 5, rt.load64(slot + 24) - 5)
-    let fd = secret_open(name)
-    let mut ok = rt.sys_errno(fd) == 0
+    let charge = (n + 39) & (0 - 8)
+    let mut ok = n > 0 && n <= 1048576 && charge <= rt.load64(t.input) - t.charge
     if ok {
-        let p = rt.stack_alloc(bytes[FileInfo], 8)
-        let meta = rt.borrow(FileInfo, p)
-        ok = file_info(fd, p) == 0 && b.inode == meta.inode && b.device == meta.device && (meta.mode & 0xf03f) == 0x8000 && meta.length > 0 && meta.length <= 1048576
-        if ok {
-            b.length = meta.length
-            b.policy = secret_policy(rt.load64(slot + 32), rt.load64(slot + 40))
-            b.holders = 1
-            let charge = (b.length + 39) & (0 - 8)
-            ok = charge <= rt.load64(t.input) - t.charge
-            if ok {
-                t.charge = t.charge + charge
-                b.secret = core_pages(b.length + 1)
-                ok = b.secret != 0 && transfer_bytes(fd, b.secret, b.length, false) && hirsel_core_host_read(fd, b.secret + b.length, 1) == 0
-            }
-        }
-        if hirsel_core_host_close(fd) != 0 { ok = false }
+        b.length = n
+        b.policy = secret_policy(rt.load64(slot + 32), rt.load64(slot + 40))
+        b.holders = 1
+        t.charge = t.charge + charge
+        b.secret = core_pages(n + 1)
+        ok = b.secret != 0
+        if ok && from != 0 { rt.copy(b.secret, from, n) }
+        else if ok { ok = transfer_bytes(fd, b.secret, n, false) && hirsel_core_host_read(fd, b.secret + n, 1) == 0 }
     }
+    ok
+}
+
+@private_kernel
+fn bind_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
+    let b = rt.borrow(Binding, row)
+    let source = rt.load64(slot + 16)
+    let size = rt.load64(slot + 24)
+    let from = source_prefix(source, size)
+    let end = source_end(source, size)
+    let name = rt.stack_alloc(4096, 8)
+    copy_name(name, source + from, end - from)
+    let mut ok = false
+    if from == 4 {
+        let value = c.getenv(name)
+        let mut n = 0
+        while value != 0 && n <= 1048576 && rt.load8(value + n) != 0 { n = n + 1 }
+        ok = hold_secret(state, row, slot, 0, value, n)
+    } else {
+        let fd = secret_open(name)
+        if rt.sys_errno(fd) == 0 {
+            let p = rt.stack_alloc(bytes[FileInfo], 8)
+            let meta = rt.borrow(FileInfo, p)
+            ok = file_info(fd, p) == 0 && b.inode == meta.inode && b.device == meta.device && (meta.mode & 0xf03f) == 0x8000 && meta.length > 0 && meta.length <= 1048576
+            if ok && from == 5 { ok = hold_secret(state, row, slot, fd, 0, meta.length) }
+            else if ok {
+                let n = meta.length
+                let text = core_pages(n + 1)
+                let value = rt.stack_alloc(16, 8)
+                ok = text != 0 && transfer_bytes(fd, text, n, false) && hirsel_core_host_read(fd, text + n, 1) == 0 &&
+                    dotenv_field(text, n, source + end + 1, size - end - 1, value) &&
+                    hold_secret(state, row, slot, 0, rt.load64(value), rt.load64(value + 8))
+                if text != 0 {
+                    rt.wipe(text, n + 1)
+                    release(text, n + 1)
+                }
+            }
+            if hirsel_core_host_close(fd) != 0 { ok = false }
+        }
+    }
+    if !ok { refuse_line(rt.global(refuse_source), 14, source, size) }
     ok
 }
 

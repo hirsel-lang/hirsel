@@ -3,6 +3,7 @@
 #include "tls_tickets.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -853,7 +854,13 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
         {saved.name, VIEW("file:signer.key\0extra"), saved.policy},
         {saved.name, VIEW("file:missing.key"), saved.policy},
         {saved.name, VIEW("file:empty.key"), saved.policy},
-        {saved.name, VIEW("env:ROOT"), VIEW("kdf")},
+        {saved.name, VIEW("env:"), saved.policy}, {saved.name, VIEW("env:1A"), saved.policy},
+        {saved.name, VIEW("env:A-B"), saved.policy}, {saved.name, VIEW("env:A="), saved.policy},
+        {saved.name, VIEW("env:*"), saved.policy}, {saved.name, VIEW("env:A,B"), saved.policy},
+        {saved.name, VIEW("env:A\0"), saved.policy}, {saved.name, VIEW("ENV:HOME"), saved.policy},
+        {saved.name, VIEW("dotenv:signer.key"), saved.policy}, {saved.name, VIEW("dotenv:#KEY"), saved.policy},
+        {saved.name, VIEW("dotenv:signer.key#"), saved.policy}, {saved.name, VIEW("dotenv:signer.key#1K"), saved.policy},
+        {saved.name, VIEW("dotenv:signer.key#A#B-"), saved.policy}, {saved.name, VIEW("dotenv:signer.key\0#KEY"), saved.policy},
         {saved.name, saved.source, VIEW("mac verify")}, {saved.name, saved.source, VIEW("kdf digest")},
         {saved.name, saved.source, {NULL, 3}},
         {saved.name, saved.source, VIEW("")},
@@ -922,11 +929,141 @@ static unsigned open_files(void) {
     return n;
 }
 
+static unsigned variable_reads;
+
+extern char *__real_getenv(const char *);
+char *__wrap_getenv(const char *name) {
+    variable_reads += !strcmp(name, "ROOT") || !strcmp(name, "ABSENT");
+    return __real_getenv(name);
+}
+
+#define SCRATCH "# scratch"
+extern void __real_free(void *);
+void __wrap_free(void *p) {
+    assert(!p || !memmem(p, malloc_usable_size(p), SCRATCH, sizeof SCRATCH - 1));
+    __real_free(p);
+}
+
+static void refused(Word *input, View *names, const char *message) {
+    char said[4096];
+    int out[2], err = dup(2);
+    assert(err >= 0 && !pipe2(out, O_CLOEXEC | O_NONBLOCK) && dup2(out[1], 2) == 2);
+    unsigned status = hirsel_core_os_run(input, (Word)names, unreachable);
+    assert(dup2(err, 2) == 2 && !close(err) && !close(out[1]));
+    ssize_t n = read(out[0], said, sizeof said);
+    assert(!close(out[0]) && status == 103 && n == (ssize_t)strlen(message) && !memcmp(said, message, n));
+}
+
+// The two secrets hold the same bytes.
+static uint8_t alike(Word ctx, Word cfg, Word out) {
+    unsigned char tags[2][32];
+    Buffer data = text("Hi There");
+    for (int i = 0; i < 2; ++i) ok(hirsel_core_secret_hmac_sha256(ctx, hirsel_core_entry_grant(cfg, 11, i), &data, tags[i], 0));
+    assert(!memcmp(tags[0], tags[1], 32));
+    return enter(ctx, cfg, out);
+}
+
+static void put(const char *path, View a, View b) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite(a.ptr, 1, a.len, f) == a.len && fwrite(b.ptr, 1, b.len, f) == b.len && !fclose(f));
+}
+
+static void source_grants(void) {
+    Word secrets[] = {11,0, 11,0};
+    View pair[] = {VIEW("plain"), VIEW("held")};
+    Binding rows[] = {{pair[0], VIEW("file:value.key"), VIEW("mac")}, {pair[1], VIEW("env:ROOT"), VIEW("mac")}};
+    Word input[40] = {1048576, [7]=(Word)secrets, [8]=2, [16]=(Word)rows, [17]=2};
+    char value[] = " a='b' #\"$X\\\r\n\t\xff ";
+    View bytes = {value, strlen(value)}, none = VIEW("");
+    put("value.key", bytes, none);
+    assert(!setenv("ROOT", value, 1) && !unsetenv("ABSENT"));
+    entered = false;
+    assert(!hirsel_core_os_run(input, (Word)pair, alike) && entered);
+    rows[1].policy = (View)VIEW("mac redact(16)");
+    refused(input, pair, "SecretSource: env:ROOT is longer than redact(16)\n");
+    rows[1].policy = (View)VIEW("mac redact(17)");
+    assert(bytes.len == 17 && !hirsel_core_os_run(input, (Word)pair, alike));
+    rows[1].source = (View)VIEW("env:ABSENT");
+    refused(input, pair, "SecretSource: env:ABSENT\n");
+    assert(!setenv("ABSENT", "", 1));
+    refused(input, pair, "SecretSource: env:ABSENT\n");
+
+    // An Env grant that covers the variable refuses before anything is read, in either order.
+    rows[1].source = (View)VIEW("env:ROOT");
+    int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    assert(watch >= 0 && inotify_add_watch(watch, "value.key", IN_ACCESS | IN_OPEN) >= 0);
+    struct { Word patterns[2]; bool covers; } env[] = {
+        {SLOT("ROOT"), true}, {SLOT("A,ROOT"), true}, {SLOT("ROOT,A"), true}, {SLOT("ROO,ROOTS,ROOT"), true},
+        {SLOT("RO*"), true}, {SLOT("ROOT*"), true}, {SLOT("*"), true}, {SLOT("A*,R*"), true},
+        {SLOT("ROO"), false}, {SLOT("ROOTS"), false}, {SLOT("ROOTS*"), false}, {SLOT("AROOT"), false},
+        {SLOT("root"), false}, {SLOT("A*,OOT*"), false}
+    };
+    Word other[2] = SLOT("A,B_*");
+    for (size_t i = 0; i < sizeof env / sizeof *env; ++i) {
+        Word a = (Word)env[i].patterns, b = (Word)other;
+        Word params[][8] = {{7,a, 11,0, 11,0, 7,b}, {11,0, 11,0, 7,b, 7,a}, {11,0, 7,a, 11,0, 7,b}};
+        View names[][4] = {{VIEW("a"), pair[0], pair[1], VIEW("b")}, {pair[0], pair[1], VIEW("a"), VIEW("b")},
+                           {pair[0], VIEW("a"), pair[1], VIEW("b")}};
+        input[8] = 4;
+        for (size_t k = 0; k < 3; ++k) {
+            input[7] = (Word)params[k];
+            variable_reads = 0;
+            if (env[i].covers) refused(input, names[k], "EnvSecretOverlap: ROOT\n");
+            else assert(!hirsel_core_os_run(input, (Word)names[k], alike));
+            assert((variable_reads != 0) == !env[i].covers && was_read(watch) == !env[i].covers);
+        }
+    }
+    assert(!close(watch));
+    input[7] = (Word)secrets;
+    input[8] = 2;
+
+    struct { View file, value; } good[] = {
+        {VIEW("KEY=value\n"), VIEW("value")}, {VIEW("KEY=value"), VIEW("value")},
+        {VIEW("KEY=value\r\nB=2\r\n"), VIEW("value")}, {VIEW("\n \t\r\n#KEY=no\n\t # KEY=no\nKEY=a\n"), VIEW("a")},
+        {VIEW("KEY==a=b#c d \n"), VIEW("=a=b#c d ")}, {VIEW("KEY='a\"b'\n"), VIEW("a\"b")},
+        {VIEW("KEY=\"it's # \"\r\n"), VIEW("it's # ")}, {VIEW("KEY=a'b\"\n"), VIEW("a'b\"")},
+        {VIEW("KEY=\\n$HOME${B}\n"), VIEW("\\n$HOME${B}")}, {VIEW("KEY=\"a\\n\""), VIEW("a\\n")},
+        {VIEW("KEY= 'v'\n"), VIEW(" 'v'")}, {VIEW("key=x\nKEY2=y\nKE=z\nKEY=v\n"), VIEW("v")},
+        {VIEW("B=\nC=''\nKEY=v\nB=1\n_1=2"), VIEW("v")}, {VIEW("KEY=\xff\x01\t\n"), VIEW("\xff\x01\t")}
+    };
+    View bad[] = {
+        VIEW(""), VIEW("B=1\n"), VIEW("#KEY=v\n"), VIEW("KEY=\n"), VIEW("KEY=\r\n"), VIEW("KEY=''\n"), VIEW("KEY=\"\""),
+        VIEW("KEY=a\nKEY=a\n"), VIEW("KEY=a\nKEY=\n"), VIEW("KEY=\nKEY=a\n"), VIEW("KEY\n"), VIEW("KEY=v\nB"),
+        VIEW("KEY=v\nexport B=1\n"), VIEW("KEY=v\n B=1\n"), VIEW(" KEY=v\n"), VIEW("KEY =v\n"), VIEW("KEY=v\n=x\n"),
+        VIEW("KEY=v\n1B=x\n"), VIEW("KEY=v\nA.B=x\n"), VIEW("\xef\xbb\xbfKEY=v\n"), VIEW("KEY='v\n"), VIEW("KEY='v'x\n"),
+        VIEW("KEY='v' \n"), VIEW("KEY='a'b'\n"), VIEW("KEY=\"v'\n"), VIEW("KEY='\n"), VIEW("KEY=v\nB='x\n"),
+        VIEW("KEY=\"a\\\"b\"\n"), VIEW("KEY=v\rB=1\n"), VIEW("KEY=v\r"), VIEW("KEY=v\r\r\n"), VIEW("KEY=v\n#a\rb\n"),
+        VIEW("KEY=v\0\n"), VIEW("KEY=v\n#\0\n"), VIEW("KEY=v\n\0")
+    };
+    View scratch = VIEW(SCRATCH "\n");
+    rows[1].source = (View)VIEW("dotenv:a#b.env#KEY");
+    rows[1].policy = (View)VIEW("mac");
+    for (size_t i = 0; i < sizeof good / sizeof *good; ++i) {
+        put("a#b.env", scratch, good[i].file);
+        put("value.key", good[i].value, none);
+        entered = false;
+        assert(!hirsel_core_os_run(input, (Word)pair, alike) && entered);
+    }
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        put("a#b.env", scratch, bad[i]);
+        refused(input, pair, "SecretSource: dotenv:a#b.env#KEY\n");
+    }
+    put("a#b.env", none, none);
+    refused(input, pair, "SecretSource: dotenv:a#b.env#KEY\n");
+    put("a#b.env", scratch, good[0].file);
+    rows[1].policy = (View)VIEW("mac redact(4)");
+    refused(input, pair, "SecretSource: dotenv:a#b.env#KEY is longer than redact(4)\n");
+    put("value.key", good[0].value, none);
+    rows[1].policy = (View)VIEW("mac redact(5)");
+    assert(!hirsel_core_os_run(input, (Word)pair, alike));
+    assert(!unlink("a#b.env") && !unlink("value.key") && !unsetenv("ROOT") && !unsetenv("ABSENT"));
+}
+
 static void file_grants(void) {
     assert(!mkdir("roots", 0700) && !mkdir("roots/app", 0700) && !mkdir("roots/app/keys", 0700)
            && !mkdir("roots/app/keys/below", 0700) && !mkdir("roots/other", 0700));
-    fixture("roots/app/keys/secret.key", "fixture-token", 13);
-    fixture("roots/other/plain.key", "fixture-token", 13);
+    fixture("roots/app/keys/secret.key", "K=value-value", 13);
+    fixture("roots/other/plain.key", "K=value-value", 13);
     assert(!symlink("app", "roots/alias"));
     char cwd[2048], full[3000], held[3100];
     assert(getcwd(cwd, sizeof cwd));
@@ -944,7 +1081,8 @@ static void file_grants(void) {
         {SLOT("roots/other"), false}, {SLOT("\0ro:roots/app/keys/below"), false}
     };
     View sources[] = {VIEW("file:roots/app/keys/secret.key"), VIEW("file:roots/alias/keys/secret.key"),
-                      {held, strlen(held)}};
+                      {held, strlen(held)}, VIEW("dotenv:roots/app/keys/secret.key#K"),
+                      VIEW("dotenv:roots/alias/keys/secret.key#K")};
     Word params[][8] = {{0,0, 0,1, 11,0, 11,0}, {11,0, 11,0, 0,0, 0,1}, {11,0, 0,1, 11,0, 0,0}};
     View names[][4] = {{VIEW("a"), VIEW("b"), VIEW("plain"), VIEW("held")},
                        {VIEW("plain"), VIEW("held"), VIEW("a"), VIEW("b")},
@@ -1131,6 +1269,7 @@ static void file_grants(void) {
 int main(void) {
     check_aes_dispatch();
     file_grants();
+    source_grants();
     Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[6][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},

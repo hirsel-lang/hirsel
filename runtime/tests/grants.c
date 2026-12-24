@@ -417,7 +417,75 @@ static byte root(void *ctx, word *cfg, byte *out) {
     return 0;
 }
 
+static unsigned keyed, skip;
+static byte sourced(void *ctx, word *cfg, byte *out) {
+    (void)out;
+    keyed++;
+    word *g = (void *)cfg[3];
+    byte tags[2][32];
+    hirsel_buffer message = BUFFER("Hi There");
+    for (int i=0;i<2;i++) assert(!hirsel_core_secret_hmac_sha256(ctx,g[skip+i],&message,tags[i],0).error);
+    assert(!memcmp(tags[0],tags[1],32));
+    return 0;
+}
+
+static void put(const char *path, const char *text) {
+    int fd = open(path,O_CREAT|O_TRUNC|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,text,strlen(text)) == (ssize_t)strlen(text) && !close(fd));
+}
+
+// The value.key file holds what each source must give.
+static void sources(void) {
+    hirsel_requirement grants[] = {{11,0},{11,1},{7,0}};
+    hirsel_requirement first[] = {{7,0},{11,0},{11,1}};
+    hirsel_view secret[][3] = {{VIEW("plain"),VIEW("file:value.key"),VIEW("mac")},{VIEW("held"),VIEW("env:ROOT"),VIEW("mac")}};
+    hirsel_os_config config = {.root_limit=1048576,.grant_mask=0x80,.parameters=grants,.parameters_len=3,
+        .secret_grants=secret,.secret_grants_len=2,.env_patterns=VIEW("DEMO,ROO,ROOTS")};
+#define RUN() hirsel_core_os_run(&config,NULL,sourced)
+    put("value.key"," a='b'#\t");
+    assert(!setenv("ROOT"," a='b'#\t",1) && !RUN() && keyed == 1);
+    hirsel_view covering[] = {VIEW("ROOT"),VIEW("DEMO,ROOT"),VIEW("ROOT,DEMO"),VIEW("RO*"),VIEW("*")};
+    for (unsigned i=0;i<sizeof covering/sizeof *covering;i++) {
+        config.env_patterns = covering[i];
+        config.parameters = grants;
+        assert(RUN() == 103);
+        config.parameters = first;
+        assert(RUN() == 103);
+    }
+    config.parameters = grants;
+    config.env_patterns = (hirsel_view)VIEW("DEMO");
+    assert(!setenv("ROOT","",1) && RUN() == 103 && !unsetenv("ROOT") && RUN() == 103 && keyed == 1);
+    secret[1][1] = (hirsel_view)VIEW("dotenv:a#b.env#KEY");
+    put("a#b.env","# note\r\nB=1\nKEY=' a='b'#\t'\n");
+    assert(RUN() == 103);
+    put("a#b.env","# note\r\nB=1\nKEY= a='b'#\t\n");
+    assert(!RUN() && keyed == 2);
+    assert(!chmod("a#b.env",0644) && RUN() == 103 && !chmod("a#b.env",0600));
+    hirsel_view dirs[] = {VIEW("\0ro:.")};
+    hirsel_requirement rooted[] = {{0,0},{11,0},{11,1},{7,0}};
+    assert(!mkdir("apart",0700));
+    config.directories = dirs;
+    config.directories_len = 1;
+    config.parameters = rooted;
+    config.parameters_len = 4;
+    secret[0][1] = (hirsel_view)VIEW("env:ROOT");
+    assert(!setenv("ROOT"," a='b'#\t",1) && RUN() == 103);
+    dirs[0] = (hirsel_view)VIEW("\0ro:apart");
+    skip = 1;
+    assert(!RUN() && keyed == 3 && !unsetenv("ROOT"));
+    config.directories_len = 0;
+    config.parameters = grants;
+    config.parameters_len = 3;
+    static const char *const malformed[] = {"env:","env:1A","env:A-B","dotenv:a#","dotenv:#KEY","dotenv:KEY","dotenv:a#1"};
+    for (unsigned i=0;i<sizeof malformed/sizeof *malformed;i++) {
+        secret[1][1] = (hirsel_view){(byte *)malformed[i],strlen(malformed[i])};
+        assert(RUN() == 103);
+    }
+    assert(!rmdir("apart") && !unlink("a#b.env") && !unlink("value.key"));
+}
+
 int main(void) {
+    sources();
     no_beneath = missing_openat2();
     hirsel_requirement grants[] = {{7,0},{11,0},{0,0},{2,0},{3,0},{1,0},{9,0},{15,0},{0,1},{11,1},{6,0},{11,2}};
     hirsel_view dirs[] = {VIEW("scope"),VIEW("\0ro:scope")};
