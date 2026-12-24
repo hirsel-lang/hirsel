@@ -561,6 +561,8 @@ fn word_table(
     table: u64,
     pid: u64,
     first: u64,
+    seated: bool,
+    seat_out: u64,
 ) -> bool noalloc {
     let mut p = body
     let mut i = 0
@@ -588,7 +590,22 @@ fn word_table(
         slot = slot + 8
     }
     rt.store64(slot, 0)
-    i == total && p == end
+    if !seated {
+        rt.store64(seat_out, 0)
+        i == total && p == end
+    } else if i != total || p >= end {
+        rt.store64(seat_out, 0)
+        false
+    } else {
+        rt.store64(seat_out, p)
+        let mut q = p
+        let mut j = 0
+        while q < end && j < 4 {
+            q = find(q, 0) + 1
+            j = j + 1
+        }
+        j == 4 && q == end
+    }
 }
 
 // The write end closes on exec. No byte and no signal death means it ran.
@@ -655,7 +672,7 @@ fn spawn_node(
     if rt.syscall(293, pair, 0x80000) != 0 {
         24
     } else {
-        let sink = rt.syscall(72, rt.load32(pair + 4), 1030, 9)
+        let sink = rt.syscall(72, rt.load32(pair + 4), 1030, 12)
         close_fd(rt.load32(pair + 4))
         let pid = if bad(sink) {
             0 - 1
@@ -755,13 +772,17 @@ fn start_workload(
     packed: bool,
 ) -> bool noalloc {
     let stream = streams & 3
+    let seated = (streams & 8) != 0
     let record = rt.stack_alloc(bytes[AssemblyRecord], 8)
     let name = rt.stack_alloc(72, 8)
     let host = rt.stack_alloc(40, 8)
-    let table = rt.stack_alloc(40, 8)
+    let table = rt.stack_alloc(48, 8)
     let gone = rt.stack_alloc(16, 8)
     let front = rt.stack_alloc(8, 8)
     let designated = rt.stack_alloc(40, 8)
+    let seat_slot = rt.stack_alloc(8, 8)
+    let jfds = rt.stack_alloc(16, 8)
+    rt.zero(jfds, 16)
     let argc = counts & 0xffffffff
     let envc = counts >> 32
     let words = body + ((n + 8) & (0 - 8))
@@ -783,7 +804,25 @@ fn start_workload(
         } else {
             4
         },
+        seated,
+        seat_slot,
     )
+    let seat_ptr = rt.load64(seat_slot)
+    let seat_len = if seated && seat_ptr != 0 {
+        body + n - seat_ptr
+    } else {
+        0
+    }
+    let args_end = if seated && seat_ptr != 0 {
+        seat_ptr
+    } else {
+        body + n
+    }
+    let has_jfds = if framed && seated {
+        journal_take_offer(s, op, jfds)
+    } else {
+        true
+    }
     let fd = if framed && stream != 0 {
         accept_stream(s, op)
     } else {
@@ -796,7 +835,7 @@ fn start_workload(
     }
     let mut code = if !framed {
         0 - 1
-    } else if bad(fd) || bad(places) {
+    } else if !has_jfds || bad(fd) || bad(places) {
         5
     } else {
         assembly_record(rt.load64(s + 16), body, record)
@@ -828,11 +867,25 @@ fn start_workload(
         } else if bad(tree) {
             code = 8
         } else if packed {
-            code = packed_start(s, op, record, leaf, body + n, counts, fd, cwd, tree, places)
+            code = packed_start(
+                s,
+                op,
+                record,
+                leaf,
+                args_end,
+                counts,
+                fd,
+                cwd,
+                tree,
+                places,
+                seat_ptr,
+                seat_len,
+                jfds,
+            )
         } else {
             // The compiler supervisor keeps what it inherits, so it starts first.
             compiler = workload_compiler(s, image)
-            rights = workload_rights(rt.load64(s + 120), image)
+            rights = workload_rights(rt.load64(s + 120), image, seat_ptr, body + n)
         }
         if code != 0 || packed {
             // No dedicated process to start.
@@ -847,7 +900,7 @@ fn start_workload(
         } else if stream == 1 && rt.syscall(53, 1, 0x80001, 0, front) != 0 {
             code = 5
         } else {
-            rt.zero(table, 40)
+            rt.zero(table, 48)
             let env = words + (argc + 2) * 8
             if compiler != 0 {
                 append_word(env, rt.global(compiler_entry))
@@ -874,6 +927,11 @@ fn start_workload(
             }
             rt.store32(table + 20, tree)
             rt.store32(table + 32, places)
+            if seated {
+                rt.store32(table + 36, rt.load32(jfds))
+                rt.store32(table + 40, rt.load32(jfds + 4))
+                rt.store32(table + 44, rt.load32(jfds + 8))
+            }
             error = if grow_nodes(s) {
                 spawn_node(s, op, image, cwd, find(leaf, 0) + 1, words, env, table, 0)
             } else {
@@ -891,6 +949,11 @@ fn start_workload(
                 }
             }
         }
+    }
+    if rt.load32(jfds) != 0 {
+        close_fd(rt.load32(jfds))
+        close_fd(rt.load32(jfds + 4))
+        close_fd(rt.load32(jfds + 8))
     }
     if !bad(image) {
         close_fd(image)
@@ -1105,8 +1168,10 @@ fn request_sized(kind: u64, n: u64) -> bool noalloc {
         n >= 24 && n <= 152
     } else if kind == 6 {
         n == 16 || n == 28
+    } else if kind == 12 {
+        n != 0 && n <= 65536
     } else {
-        n == 0 && (kind == 3 || kind == 7 || kind == 8 || kind == 10 || kind == 11)
+        n == 0 && (kind == 3 || kind == 7 || kind == 8 || kind == 10 || kind == 11 || kind == 13 || kind == 14)
     }
 }
 
@@ -1144,24 +1209,32 @@ fn custody_request(s: u64, buffer: u64) -> bool noalloc {
         let op = rt.load64(head + 8)
         let a = rt.load64(head + 16)
         let b = rt.load64(head + 24)
+        let base_a = a & 7
         if !request_sized(kind, n)
             || (b & 0xffffffff) > n
             || (b >> 32) > n
-            || (kind == 10 && (a != 0 || b != 0))
-            || (kind == 11 && b != 0)
-            || (kind == 9 && a != 1 && a != 5)
+            || ((kind == 10 || kind == 13 || kind == 14) && (a != 0 || b != 0))
+            || ((kind == 11 || kind == 12) && b != 0)
+            || (kind == 9 && (a > 15 || (base_a != 1 && base_a != 5)))
+            || (kind == 2 && (a > 15 || (base_a > 2 && base_a != 5)))
             || (
-                kind != 3
+                kind != 2
+                    && kind != 3
                     && kind != 5
+                    && kind != 9
                     && kind != 11
+                    && kind != 12
                     && a > 2
-                    && ((kind != 2 && kind != 9) || a != 5)
             ) {
             false
         } else if kind == 10 {
             assembly_start(s, op)
         } else if kind == 11 {
             helper_start(s, op, a)
+        } else if kind == 13 {
+            journal_offer(s, op)
+        } else if kind == 14 {
+            journal_drop(s, op)
         } else if kind == 3 {
             signal_workload(s, op, a)
         } else if n == 0 {
@@ -1171,7 +1244,7 @@ fn custody_request(s: u64, buffer: u64) -> bool noalloc {
             let body = custody_buffer(buffer, size)
             let mut ok = !bad(body)
                 && receive_all(stream, body, n)
-                && ((kind > 2 && kind != 9) || rt.load8(body + n - 1) == 0)
+                && ((kind > 2 && kind != 9 && kind != 12) || rt.load8(body + n - 1) == 0)
             if ok {
                 ok = if kind == 1 {
                     resolve_assembly(s, op, body)
@@ -1183,6 +1256,8 @@ fn custody_request(s: u64, buffer: u64) -> bool noalloc {
                     attach_front(s, op, a, body, n)
                 } else if kind == 6 {
                     bind_listener(s, op, body, n)
+                } else if kind == 12 {
+                    journal_start(s, op, a, body, n)
                 } else {
                     start_workload(s, op, body, n, a, b, kind == 9)
                 }
@@ -1231,6 +1306,9 @@ fn collect_exits(s: u64, poll: u64, polled: u64) -> bool noalloc {
                 ok = pool_event(s, node)
             } else {
                 let op = rt.load64(node + 32)
+                if op == rt.load64(s + 168) {
+                    journal_close_receiver(s)
+                }
                 ok = end_node(s, node, out)
                 drop_node(s, node)
                 ok = ok && custody_reply(s, 4, op, rt.load64(out), rt.load64(out + 8))
@@ -1416,12 +1494,12 @@ fn recover_workloads(root: u64) -> bool noalloc {
 @private_kernel
 fn custody_session(s: u64, image: u64, path: u64, catalog: u64) -> u64 noalloc {
     let argv = rt.stack_alloc(24, 8)
-    let table = rt.stack_alloc(40, 8)
+    let table = rt.stack_alloc(48, 8)
     let child = rt.load64(s + 64)
     rt.store64(argv, path)
     rt.store64(argv + 8, rt.global(workloads_leaf))
     rt.store64(argv + 16, 0)
-    rt.zero(table, 40)
+    rt.zero(table, 48)
     rt.store32(table, catalog)
     rt.store32(table + 4, catalog)
     let started = launch(
@@ -1439,6 +1517,7 @@ fn custody_session(s: u64, image: u64, path: u64, catalog: u64) -> u64 noalloc {
     } else {
         let stopped = custody_loop(s)
         let mut drained = drain_nodes(s)
+        journal_cleanup(s)
         drained = retire(child, rt.load64(s + 8), false) && drained
         if !drained {
             3

@@ -13,6 +13,7 @@ pub type Process: send {
     stream: ChildStream,
     // The namespace generation a Places stream serves.
     places: Option[u64],
+    seat: Option[launcher.Seat],
     args: List[String],
     input: Bytes
 }
@@ -26,6 +27,9 @@ pub type Action: send =
     | Run(u64, Process)
     // Start code_publish with its order on stdin.
     | RunHelper(u64, Bytes)
+    | StartJournal(u64, u64, String, String, String, String)
+    | OfferJournal(u64)
+    | DropJournal(u64)
     | SignalProcess(u64, bool)
     | Write(u64, runner.HostCommand)
     | DrainStream(u64)
@@ -68,8 +72,14 @@ pub type Report: send =
     | PlacesTooLarge(u64)
     // The stream ended, or the child does not read its answers.
     | PlacesClosed(u64)
+    | JournalOffered(u64, u64)
 
-type Step = Resolving(bool) | Starting(List[Report]) | Running | Draining
+type Step =
+    Resolving(bool)
+    | OfferingJournal(Process, Option[u64], bool)
+    | Starting(List[Report])
+    | Running
+    | Draining
 
 type WakeReport = WakePending | WakeReported(Option[u64]) | WakeInvalid
 
@@ -109,6 +119,7 @@ pub opaque type State {
     supervisor: supervision.State,
     next_op: u64,
     assembly: Option[u64],
+    journal: Option[(u64, u64)],
     attempts: Map[launcher.Attempt, Admission],
     publishing: Map[launcher.Attempt, Publication],
     // The record of each assembled attempt until its release. The worker reserves it too,
@@ -149,6 +160,7 @@ pub fn initial() -> State {
         supervisor: supervision.initial(),
         next_op: 1,
         assembly: None,
+        journal: None,
         attempts: map.new(),
         publishing: map.new(),
         assembled: map.new(),
@@ -223,8 +235,8 @@ fn unsupported(launch: launcher.Launch) -> Option[String] {
     if option.is_some(launch.recording) {
         return Some("this host does not record executions")
     }
-    if option.is_some(launch.seat) || option.is_some(launch.place) {
-        return Some("this host has no bucket credentials for a seated Store")
+    if option.is_some(launch.place) && option.is_none(launch.seat) {
+        return Some("a seated Store requires bucket coordinates")
     }
     if option.is_some(launch.net_allowances) || option.is_some(launch.core_allowances) {
         return Some("this host does not apply network or core allowances")
@@ -551,6 +563,10 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
         pool: take pool,
         stream,
         places: launch.places,
+        seat: match launch.seat {
+            Some((seat, _)) => Some(clone(seat)),
+            None => None,
+        },
         args: take words,
         input: take input,
     )
@@ -591,8 +607,14 @@ fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Ac
         let _ = turn(mut l, Open(0, Expect(clone(run.child), expected)))
     }
     let process = process_of(run.launch, n_place)
-    run.step = Starting(list.new())
     run.closed = false
+    if option.is_some(process.seat) {
+        run.step = OfferingJournal(take process, None, false)
+        list.push(mut out, OfferJournal(op))
+        put_run(mut l, op, take run)
+        return
+    }
+    run.step = Starting(list.new())
     if option.is_some(run.launch.places) {
         map.insert(
             mut l.places,
@@ -607,6 +629,110 @@ fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Ac
     }
     list.push(mut out, Run(op, take process))
     put_run(mut l, op, take run)
+}
+
+fn journal_offered(mut l: State, op: u64, transfer: u64, mut out: List[Action]) {
+    let Some(take held) = take_run(mut l, op) else {
+        list.push(mut out, DropJournal(op))
+        return
+    }
+    let mut run = take held
+    match replace(mut run.step, Resolving(false)) {
+        OfferingJournal(take process, None, true) => {
+            run.step = OfferingJournal(take process, None, true)
+            list.push(mut out, DropJournal(op))
+            put_run(mut l, op, take run)
+            abandon(mut l, op, mut out)
+        },
+        OfferingJournal(take process, None, false) => {
+            run.step = OfferingJournal(take process, Some(transfer), false)
+            let child = clone(run.child)
+            put_run(mut l, op, take run)
+            tell(mut out, JournalOffered(transfer, take child))
+        },
+        other => {
+            run.step = other
+            list.push(mut out, DropJournal(op))
+            put_run(mut l, op, take run)
+        },
+    }
+}
+
+fn journal_decision(
+    mut l: State,
+    transfer: u64,
+    child: launcher.Child,
+    take decision: Option[String],
+    mut out: List[Action],
+) {
+    let Some(op) = op_of(l, child) else {
+        return
+    }
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    let (process, stopped) = match replace(mut run.step, Resolving(false)) {
+        OfferingJournal(take process, Some(held_transfer), stopped) if held_transfer == transfer => {
+            (take process, stopped)
+        },
+        other => {
+            run.step = other
+            put_run(mut l, op, take run)
+            return
+        },
+    }
+    if stopped {
+        list.push(mut out, DropJournal(op))
+        put_run(mut l, op, take run)
+        abandon(mut l, op, mut out)
+        return
+    }
+    if let Some(take why) = take decision {
+        list.push(mut out, DropJournal(op))
+        put_run(mut l, op, take run)
+        refuse(mut l, op, Spawn(take why), mut out)
+        return
+    }
+    run.step = Starting(list.new())
+    if option.is_some(run.launch.places) {
+        map.insert(
+            mut l.places,
+            op,
+            PlacesSide(
+                child: clone(run.child),
+                asks: map.new(),
+                held: map.new(),
+                held_by_grant: map.new(),
+            ),
+        )
+    }
+    list.push(mut out, Run(op, take process))
+    put_run(mut l, op, take run)
+}
+
+fn journal_fail_offers(mut l: State, mut out: List[Action]) {
+    let mut ops: List[u64] = list.new()
+    for (op, run) in l.runs {
+        if let OfferingJournal(..) = view run.step {
+            list.push(mut ops, op)
+        }
+    }
+    for op in ops {
+        list.push(mut out, DropJournal(op))
+        let stopped = match map.get(l.runs, op) {
+            Some(run) => match view run.step {
+                OfferingJournal(_, _, stopped) => stopped,
+                _ => false,
+            },
+            None => false,
+        }
+        if stopped {
+            abandon(mut l, op, mut out)
+        } else {
+            refuse(mut l, op, Spawn("journal helper ended before granting stream"), mut out)
+        }
+    }
 }
 
 fn started(mut l: State, op: u64, mut out: List[Action]) {
@@ -775,15 +901,37 @@ fn signal_child(mut l: State, c: launcher.Child, kill: bool, mut out: List[Actio
         return
     }
     let mut run = take held
-    match view run.step {
-        Running | Draining => list.push(mut out, SignalProcess(op, kill)),
+    match replace(mut run.step, Resolving(false)) {
+        Running => {
+            run.step = Running
+            list.push(mut out, SignalProcess(op, kill))
+        },
+        Draining => {
+            run.step = Draining
+            list.push(mut out, SignalProcess(op, kill))
+        },
         Resolving(_) => {
             run.step = Resolving(true)
             let _ = turn(mut l, Signalled(op, signal))
         },
-        Starting(_) => for effect in turn(mut l, Signalled(op, signal)) {
-            if let SignalChild(_, _) = effect {
-                list.push(mut out, SignalProcess(op, true))
+        OfferingJournal(take process, None, _) => {
+            run.step = OfferingJournal(take process, None, true)
+            let _ = turn(mut l, Signalled(op, signal))
+        },
+        OfferingJournal(take process, Some(transfer), _) => {
+            run.step = OfferingJournal(take process, Some(transfer), true)
+            let _ = turn(mut l, Signalled(op, signal))
+            list.push(mut out, DropJournal(op))
+            put_run(mut l, op, take run)
+            abandon(mut l, op, mut out)
+            return
+        },
+        Starting(take queued) => {
+            run.step = Starting(take queued)
+            for effect in turn(mut l, Signalled(op, signal)) {
+                if let SignalChild(_, _) = effect {
+                    list.push(mut out, SignalProcess(op, true))
+                }
             }
         },
     }
@@ -1041,6 +1189,48 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             ..,
         ) if l.assembly == Some(op) => assembly_lost(mut l, op, "assembly worker exited", mut out),
         ProcessStarted(op) if l.assembly == Some(op) => (),
+        ProcessStarted(op) if option.is_some(l.journal) && option.unwrap(l.journal).0 == op => {
+            let inc = option.unwrap(l.journal).1
+            tell(mut out, JournalConnected(inc))
+        },
+        ProcessFailed(op, ..) if option.is_some(l.journal) && option.unwrap(l.journal).0 == op => {
+            let inc = option.unwrap(l.journal).1
+            l.journal = None
+            journal_fail_offers(mut l, mut out)
+            tell(
+                mut out,
+                JournalEnded(
+                    inc,
+                    launcher.End(
+                        status: Unconfirmed,
+                        report: None,
+                        readable: false,
+                        oom_kills: None,
+                        ordered_stop: false,
+                    ),
+                ),
+            )
+        },
+        ProcessExited(op, status, oom) if option.is_some(l.journal)
+            && option.unwrap(l.journal).0 == op => {
+            let inc = option.unwrap(l.journal).1
+            l.journal = None
+            journal_fail_offers(mut l, mut out)
+            tell(
+                mut out,
+                JournalEnded(
+                    inc,
+                    launcher.End(
+                        status,
+                        report: None,
+                        readable: false,
+                        oom_kills: oom,
+                        ordered_stop: false,
+                    ),
+                ),
+            )
+        },
+        JournalOffered(op, transfer) => journal_offered(mut l, op, transfer, mut out),
         ImageResolved(op, take recipe, n_place) => resolved(mut l, op, recipe, n_place, mut out),
         ProcessStarted(op) => started(mut l, op, mut out),
         ProcessFailed(op, code, errno) => refuse(mut l, op, failure_text(code, errno), mut out),
@@ -1749,6 +1939,17 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         OutputFront(id, expires, body) => output_front(mut l, id, expires, body, mut out),
         CheckSite(ticket, authority, check) => check_site(ticket, authority, check, mut out),
         BrowserReply(id, expires, body) => browser_reply(mut l, id, expires, body, mut out),
+        StartJournal(inc, endpoint, aws, bucket, prefix) => {
+            if let Some((old_op, _)) = l.journal {
+                list.push(mut out, SignalProcess(old_op, true))
+            }
+            let op = fresh_op(mut l)
+            l.journal = Some((op, inc))
+            list.push(mut out, StartJournal(op, inc, endpoint, aws, bucket, prefix))
+        },
+        JournalDecision(transfer, child, take decision) => {
+            journal_decision(mut l, transfer, child, take decision, mut out)
+        },
         _ => (),
     }
     pump(mut l, mut out)
@@ -2168,6 +2369,7 @@ pub fn custody_report(kind: u32, op: u64, a: u64, b: u64, take body: Bytes) -> O
             },
         )),
         8 => Some(ListenerReady(op)),
+        9 => Some(JournalOffered(op, a)),
         _ => None,
     }
 }
@@ -2459,6 +2661,13 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
         push_text(mut body, "HIRSEL_PLACES=8:\(generation)")
         environment += 1
         mode |= 4
+    }
+    if let Some(seat) = view process.seat {
+        push_text(mut body, seat.endpoint)
+        push_text(mut body, seat.aws_region)
+        push_text(mut body, seat.bucket)
+        push_text(mut body, seat.prefix)
+        mode |= 8
     }
     if list.len(body) > launcher.MAX_FRAME {
         return Error("the start exceeds the custody frame limit")
@@ -2767,9 +2976,16 @@ pub fn serve(
                     Run(op, process) => {
                         // Hex expansion can exceed the custody limit. Refuse before
                         // connecting any stream that a later start could inherit.
+                        let seated = option.is_some(process.seat)
                         let frame = match start_frame(op, process) {
                             Ok(take raw) => take raw,
                             Error(take why) => {
+                                if seated {
+                                    let drop_frame = custody_frame(14, op, 0, 0, [])
+                                    running = running
+                                        && result
+                                            .is_ok(net.send_all(mut custody, drop_frame, b"", Never))
+                                }
                                 refuse(mut l, op, Spawn(take why), mut next)
                                 continue
                             },
@@ -2781,6 +2997,12 @@ pub fn serve(
                                     && result.is_ok(net.send_all(mut custody, frame, b"", Never))
                             },
                             NoRoom => {
+                                if seated {
+                                    let drop_frame = custody_frame(14, op, 0, 0, [])
+                                    running = running
+                                        && result
+                                            .is_ok(net.send_all(mut custody, drop_frame, b"", Never))
+                                }
                                 for take more in reported(mut l, ProcessFailed(op, 7, 0)) {
                                     list.push(mut next, take more)
                                 }
@@ -2799,6 +3021,7 @@ pub fn serve(
                             pool: None,
                             stream: AnswerOnly(HELPER_ANSWER_BYTES),
                             places: None,
+                            seat: None,
                             args: list.new(),
                             input: take order,
                         )
@@ -2814,6 +3037,26 @@ pub fn serve(
                                 running = false
                             },
                         }
+                    },
+                    StartJournal(op, inc, endpoint, aws, bucket, prefix) => {
+                        let mut body: Bytes = list.new()
+                        push_text(mut body, endpoint)
+                        push_text(mut body, aws)
+                        push_text(mut body, bucket)
+                        push_text(mut body, prefix)
+                        let frame = custody_frame(12, op, inc, 0, body)
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    OfferJournal(op) => {
+                        let frame = custody_frame(13, op, 0, 0, [])
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    DropJournal(op) => {
+                        let frame = custody_frame(14, op, 0, 0, [])
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
                     },
                     OrderIngress(order) => {
                         let frame = custody_frame(4, 0, 0, 0, order)
