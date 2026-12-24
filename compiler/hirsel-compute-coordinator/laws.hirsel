@@ -315,3 +315,148 @@ fn cancel_only_withdraws_before_source(c: Clock) -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn failed_remote_release_builds_settle_terminal_and_release_slots(c: Clock) -> Result[(), ()] {
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let ready = remote.link.Ready(
+        host: 1,
+        run: 7,
+        pin: compute.session.Pin(worker: "node", run: "7", generation: clone(a.generation)),
+    )
+    let run_one = scoped fn(
+        mut o: Owner,
+        i: u64,
+        make_receipt: scoped fn(remote.client.Descriptor) -> Bytes,
+    ) -> (remote.client.Descriptor, compute.session.Event) {
+        let mut nonce: Bytes = []
+        list.put_word_le(mut nonce, i)
+        list.put_word_le(mut nonce, i)
+        let attempt = std.hex.encode(option.unwrap(issue(mut o, Build, nonce)))
+        let b = remote.client.Binding(
+            caller: clone(a.caller),
+            principal: clone(a.principal),
+            compiler: clone(a.compiler),
+            kit: clone(a.kit),
+            generation: clone(a.generation),
+            epoch: 1,
+            target: "x86_64-unknown-linux-gnu",
+            identity: clone(a.build_identity),
+            profile: clone(a.profile),
+            trust: clone(a.trust),
+            audience: clone(a.audience),
+            isolation: clone(a.isolation),
+            resources: Some(compute.session.Resources(
+                cpu: 250,
+                memory_bytes: 268435456,
+                tasks: 4,
+                scratch_bytes: 268435456,
+            )),
+        )
+        let (
+            d,
+            rules,
+        ) = result
+            .unwrap(remote.client.declaration(
+            b,
+            attempt,
+            Build,
+            remote.client.Effects(
+                grants: [],
+                single_handle: false,
+                deterministic: true,
+                proven: false,
+                publishes: true,
+            ),
+            [],
+            b"input",
+            remote.fleet.MAX_RECORD,
+        ))
+        let Queued = enqueue(mut o, Build, d) else {
+            fail("intake \(i)")
+        }
+        let credit = compute.protocol.Credit(
+            host: 1u64,
+            run: 7u64,
+            serial: i,
+            owner_epoch: 1,
+            desk_session: SESSION,
+        )
+        let offer = compute.protocol.Offer(credit, class_id: 0, principals: [1])
+        let Assigned(_) = open(mut o, d, rules, 0, ready, offer) else {
+            fail("open \(i)")
+        }
+        let checkout = compute.protocol.Checkout(credit, principal: 1, generation: i)
+        let Placed(pin) = confirmed(mut o, d.attempt, checkout) else {
+            fail("confirmed \(i)")
+        }
+        decision(mut o, d.attempt, Placed(clone(pin)))
+        let up = remote.link.Upload(
+            action: clone(d.action),
+            attempt: clone(d.attempt),
+            pin: clone(pin),
+        )
+        assert(option.is_some(begin_relay(mut o, Build, up)))
+        let data = make_receipt(d)
+        let event = publish(mut o, d.attempt, clone(data), remote.client.receipt_matches(d, data))
+        (take d, take event)
+    }
+
+    // Repeated failed remote release builds settle Finished (occupied: false, running == 0)
+    // and never leak unresolved slots.
+    for i in 1u64 .. 800 {
+        let (d, event) = run_one(
+            mut o,
+            i,
+            scoped fn(d: remote.client.Descriptor) -> Bytes {
+                result.unwrap(remote.client.failed(d))
+            },
+        )
+        let Terminal(answer) = event else {
+            fail("failed build \(i) did not settle terminal")
+        }
+        assert(remote.client.receipt_matches(d, answer))
+        let row = option.unwrap(map.get(o.rows, d.attempt))
+        assert(row.phase == Finished)
+        assert(received(mut o, Build, Status("ci", "owner", clone(d.attempt))))
+        assert(!option.unwrap(map.get(o.rows, d.attempt)).awaiting_ack)
+    }
+    assert(load(o).running == 0)
+    let report = totals(o)
+    for entry in report.attempts {
+        assert(entry.phase == "terminal" && !entry.occupied)
+    }
+
+    // Tampered / unbound / malformed records must not falsely settle as Finished.
+    let (bad_d, bad_event) = run_one(
+        mut o,
+        900,
+        scoped fn(d: remote.client.Descriptor) -> Bytes {
+            let mut data = result.unwrap(remote.client.failed(d))
+            data[0] = data[0] ^ 0xffu8
+            take data
+        },
+    )
+    let Undecided = bad_event else {
+        fail("tampered record settled terminal")
+    }
+    assert(option.unwrap(map.get(o.rows, bad_d.attempt)).phase == Unresolved)
+    assert(load(o).running == 1)
+
+    let (pad_d, pad_event) = run_one(
+        mut o,
+        901,
+        scoped fn(d: remote.client.Descriptor) -> Bytes {
+            let mut data = result.unwrap(remote.client.failed(d))
+            list.push(mut data, 0u8)
+            take data
+        },
+    )
+    let Undecided = pad_event else {
+        fail("padded failed record settled terminal")
+    }
+    assert(option.unwrap(map.get(o.rows, pad_d.attempt)).phase == Unresolved)
+    assert(load(o).running == 2)
+    Ok(())
+}

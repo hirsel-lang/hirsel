@@ -43,7 +43,8 @@ budgets come from the dedicated allocation. `outbox` is the test publisher's
 result directory. Its group must be the worker's, with the setgid bit set, for example mode 2770
 owned by the publisher, so that the worker can read and remove each result. Otherwise a passing
 test ends as `attempt custody is undecided`, exit 75. A drained cgroup failure with a recorded
-memory or task peak becomes a declaration-bound resource failure. An unknown drain
+memory or task peak becomes a declaration-bound resource failure, and a drained non-zero failure
+with a 25-byte record becomes a declaration-bound job failure. An unknown drain
 retains occupancy and cannot authorize another execution.
 
 A job placed before a rollout can reach the worker after it. When the source arrives, the
