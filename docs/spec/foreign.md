@@ -252,10 +252,10 @@ tables, never the index alone, so an index that names a symbol no member defines
 target its own modules have an archive for. A target no native program can be built for is
 refused. For each other target they take that target's archives of every native module in the
 package and its dependencies, as if every foreign function were reached, and check them under one
-build's limits. They compare the archives with each other but not with the runtime. For Linux
-they also check every import against the target's system symbol lists and place the archives. They
-link nothing and need none of the target's tools. A build runs the same checks and refuses with
-the same text.
+build's limits. They compare the archives with each other but not with the runtime, and check
+every import against the target's system symbol lists. For Linux they also place the archives.
+They link nothing and need none of the target's tools. A build runs the same checks and refuses
+with the same text.
 Two modules whose selected rows have one pin select one archive: it is checked, staged and
 linked once, and the symbol check compares distinct archives only.
 
