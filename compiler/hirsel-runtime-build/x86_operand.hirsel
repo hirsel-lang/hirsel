@@ -94,11 +94,11 @@ fn from_rax(mut code: Bytes, reg: u8) {
     }
 }
 
-// The address [base + off]. An index byte follows for r12, and r13 always takes a
+// The address [base + off], where `off` is a sign extended word. An index byte follows for r12, and r13 always takes a
 // displacement.
 fn based(mut code: Bytes, reg: u8, base: u8, off: u64) {
     let field = (reg % 8) * 8 + base % 8
-    let short = off < 128
+    let short = short_extends(off)
     if off == 0 && base != 13 {
         list.push(mut code, field)
     } else if short {
@@ -188,7 +188,7 @@ fn advance(mut code: Bytes, mut frame: Frame, off: u64) {
     }
 }
 
-// rax = rax op right, for the operators with a common encoding and for a comparison.
+// rax = rax op right, for the operators with a common encoding.
 fn combine(mut code: Bytes, mut frame: Frame, op: u8, right: Operand) {
     let (digit, opcode) = if op == source.syntax.ADD {
         (0u8, 0x03u8)
@@ -198,26 +198,12 @@ fn combine(mut code: Bytes, mut frame: Frame, op: u8, right: Operand) {
         (4u8, 0x23u8)
     } else if op == source.syntax.SUB {
         (5u8, 0x2bu8)
-    } else if op == source.syntax.BIT_XOR {
-        (6u8, 0x33u8)
     } else {
-        (7u8, 0x3bu8)
+        (6u8, 0x33u8)
     }
     match right {
-        Fixed(v) => {
-            if digit == 7 {
-                combine_word(mut code, 0, digit, opcode, v)
-            } else {
-                step(mut code, mut frame, JoinedWord(digit: digit, op: opcode, value: v))
-            }
-        },
-        Slot(slot) => {
-            if digit == 7 {
-                slot_op(mut code, mut frame, [opcode], 0, slot)
-            } else {
-                join_slot(mut code, mut frame, opcode, slot)
-            }
-        },
+        Fixed(v) => step(mut code, mut frame, JoinedWord(digit: digit, op: opcode, value: v)),
+        Slot(slot) => join_slot(mut code, mut frame, opcode, slot),
     }
 }
 
@@ -503,52 +489,32 @@ fn compare(
         return Ok(k)
     }
     match right {
-        Some(with) => combine(mut image.code, mut frame, source.syntax.EQ, with),
+        Some(Fixed(v)) => compare_word(mut image.code, mut frame, k, v),
+        Some(Slot(slot)) => compare_held(mut image.code, mut frame, slot),
         None => list.append(mut image.code, b"\x48\x39\xc8"),
     }
     Ok(k)
 }
 
 fn compare_slot(mut code: Bytes, mut frame: Frame, slot: u64, right: Operand) {
-    if let Fixed(v) = right && sign_extends(v) {
-        let home = touch(mut frame.seating, slot)
-        if home != 0 && v == 0 {
-            rex(mut code, true, home, home, true)
-            list.push(mut code, 0x85)
-            list.push(mut code, 0xc0 + (home % 8) * 9)
-            return
-        }
-        rex(mut code, true, 0, home, true)
-        list.push(
-            mut code,
-            if short_extends(v) {
-                0x83u8
+    match right {
+        Fixed(v) => {
+            let home = touch(mut frame.seating, slot)
+            if home != 0 {
+                combine_word(mut code, home, 7, 0x3b, v)
+            } else if sign_extends(v) {
+                // rbp holds the frame.
+                compare_memory(mut code, 64, 5, int.wrapping_sub(0u64, 8 + slot * 8), v)
             } else {
-                0x81u8
-            },
-        )
-        if home == 0 {
-            slot_field(mut code, 7, slot)
-        } else {
-            list.push(mut code, 0xf8 + home % 8)
-        }
-        if short_extends(v) {
-            list.push(mut code, low8(v))
-        } else {
-            list.put_word_le(mut code, low32(v))
-        }
-        return
-    }
-    let mut left = 0u8
-    if let Fixed(v) = right {
-        left = held_in(mut code, mut frame, slot, 0)
-        set_register(mut code, 1, v)
-        rex(mut code, true, left, 1, true)
-        list.push(mut code, 0x3b)
-        list.push(mut code, 0xc1 + (left % 8) * 8)
-    } else if let Slot(other) = right {
-        left = held_in(mut code, mut frame, slot, 0)
-        slot_op(mut code, mut frame, b"\x3b", left, other)
+                slot_memory(mut code, b"\x8b", 0, slot)
+                combine_word(mut code, 0, 7, 0x3b, v)
+            }
+        },
+        Slot(other) => {
+            let left = held_in(mut code, mut frame, slot, 0)
+            let home = touch(mut frame.seating, other)
+            compare_registers(mut code, left, home, other)
+        },
     }
 }
 
@@ -639,7 +605,7 @@ fn jump_on(
                 jump_on(m, l, !want, mut past, mut frame, mut image)?
                 jump_on(m, r, want, mut out, mut frame, mut image)?
                 for at in past {
-                    emit_patch_forward(image.arm, mut image.code, at)
+                    emit_patch_forward(image.arm, mut image.code, mut frame, at)
                 }
                 return Ok(())
             }
@@ -650,24 +616,11 @@ fn jump_on(
             if comparison(op) {
                 let k = compare(m, op, l, r, mut frame, mut image)?
                 if !floating(k) {
-                    let cc = condition_code(op, k)?
-                    list.push(mut image.code, 0x0f)
-                    list.push(
-                        mut image.code,
-                        0x80
-                            + (
-                                if want {
-                                    cc
-                                } else {
-                                    cc ^ 1
-                                }
-                            ),
-                    )
-                    list.push(mut out, hole(mut image.code))
+                    list.push(mut out, flag_jump(mut image.code, condition_code(op, k)?, want))
                     return Ok(())
                 }
                 let _ = fp_binary(mut image.code, op, k)?
-                list.push(mut out, boolean_jump(false, mut image.code, !want))
+                list.push(mut out, truth_jump(mut image.code, mut frame, want))
                 return Ok(())
             }
         },
@@ -689,8 +642,38 @@ fn jump_on(
     if expression(m, e, mut frame, mut image)? != Truth {
         return Error("expected bool")
     }
-    list.push(mut out, boolean_jump(image.arm, mut image.code, !want))
+    list.push(
+        mut out,
+        if image.arm {
+            arm_boolean_jump(mut image.code, !want)
+        } else {
+            truth_jump(mut image.code, mut frame, want)
+        },
+    )
     Ok(())
+}
+
+// Jumps when the condition `cc` is `want`, to the hole it returns.
+fn flag_jump(mut code: Bytes, cc: u8, want: bool) -> u64 {
+    list.push(mut code, 0x0f)
+    list.push(
+        mut code,
+        0x80
+            + (
+                if want {
+                    cc
+                } else {
+                    cc ^ 1
+                }
+            ),
+    )
+    hole(mut code)
+}
+
+// Jumps when the bool in rax is `want`, to the hole it returns.
+fn truth_jump(mut code: Bytes, mut frame: Frame, want: bool) -> u64 {
+    compare_word(mut code, mut frame, Truth, 0)
+    flag_jump(mut code, 5, want)
 }
 
 // The private leaf a call names, unless a binding hides it.
@@ -893,7 +876,10 @@ fn held_address(
         return Ok((held_in(mut image.code, mut frame, slot, 0), off))
     }
     let (_, off) = address(m, e, mut frame, mut image)?
-    Ok((0, off))
+    if image.arm {
+        return Ok((0, off))
+    }
+    Ok(pointed(mut image.code, mut frame, off))
 }
 
 fn access_width(name: String, stem: String) -> Option[u64] {
@@ -941,7 +927,7 @@ fn memory_access(
             return Ok(None)
         }
         let (base, off) = held_address(m, m.args[start].value, mut frame, mut image)?
-        step(mut image.code, mut frame, Loaded(width: width, base: base, off: off))
+        step(mut image.code, mut frame, Loaded(width: width, base: base, off: off, ordered: atomic))
         return Ok(Some(Word))
     }
     let write = if atomic {
@@ -1167,13 +1153,13 @@ fn deliver(
             let kind = deliver(m, yes, dest, mut frame, mut image)?
             let end = jump(false, mut image.code)
             for at in skip {
-                patch_forward(mut image.code, at)
+                emit_patch_forward(false, mut image.code, mut frame, at)
             }
             if deliver(m, no, dest, mut frame, mut image)? != kind {
                 return Error("runtime branches differ")
             }
             frame.seating.heat = heat
-            patch_forward(mut image.code, end)
+            emit_patch_forward(false, mut image.code, mut frame, end)
             Ok(kind)
         },
         source.syntax.Match(

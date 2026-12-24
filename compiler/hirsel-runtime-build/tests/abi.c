@@ -140,6 +140,10 @@ extern void hirsel_core_plant(Plot *, const Plot *);
 
 extern Pair hirsel_core_divide(word, word);
 extern word hirsel_core_divide_narrow(uint32_t, uint8_t, word);
+extern word hirsel_core_itself(word);
+extern word hirsel_core_rank(const word *, word);
+extern void hirsel_core_fold(word *, word, word);
+extern word hirsel_core_once(word *, word, word (*)(word *));
 
 enum { PAGE = 65536, ROOM = 256 };
 
@@ -248,9 +252,73 @@ static void quotients(void) {
            (11 + 0x55) * UINT64_C(65536) + 613566756 * UINT64_C(256) + 26);
 }
 
+// Words on both sides of each place where an operand changes its size or its sign.
+static const word EDGES[] = {
+    0, 1, 0x7e, 0x7f, 0x80, 0x81, 0xff, 0x100, 0x7fff, 0xff80, 0xff81, 0xffff, 0x7ffffffe, 0x7fffffff,
+    0x80000000, 0x80000001, 0xffffff7f, 0xffffff80, 0xffffffff, UINT64_C(0x7fffffffffffffff),
+    UINT64_C(0x8000000000000000), UINT64_C(0xffffffff7fffffff), UINT64_C(0xffffffff80000000),
+    UINT64_C(0xffffffffffffff7f), UINT64_C(0xffffffffffffff80), UINT64_MAX,
+};
+#define COUNT (sizeof EDGES / sizeof *EDGES)
+
+static void rank(word v, word x) {
+    word at[9];
+    for (word i = 0; i < 9; i++) at[i] = v;
+    uint8_t b = v;
+    uint16_t h = v;
+    uint32_t w = v;
+    int64_t s = v;
+    const int want[] = {
+        b < 0x7f, b < 0x80, b >= 0xff, h < 0x7f, h > 0xff80, w <= 0x7fffffff, w < 0x80000000,
+        w >= 0xffffff80, v == 0x7f, v < 0x80, v > 0x7fffffff, v >= 0x80000000,
+        v < UINT64_C(0xffffffff80000000), v >= UINT64_C(0xffffffffffffff80), s < -128, s >= 0,
+        v < x, v == x, x <= v, w > x, 1, w < 5, 1,
+    };
+    word bits = 0;
+    for (word i = 0; i < sizeof want / sizeof *want; i++) bits |= (word)want[i] << i;
+    assert(hirsel_core_rank(at, x) == bits);
+}
+
+static void fold(word x, word y) {
+    word a = x ^ 0x55, b = y ^ 0xaa;
+    const word want[] = {
+        a + UINT64_C(0x80000000), a + UINT64_C(0x7fffffff), a - UINT64_C(0x80000001), a + b + 0x7f,
+        a * 8 + 5, (word)(int8_t)a + b, (word)(int16_t)b + a, (word)(int32_t)a ^ b,
+        (word)(uint8_t)b + (uint32_t)a, (a < b ? a + 1 : b * 3) + 4, (a > 0xff ? b : a + 9) + 0x100,
+        a * 32,
+    };
+    word got[sizeof want / sizeof *want];
+    hirsel_core_fold(got, x, y);
+    for (word i = 0; i < sizeof want / sizeof *want; i++) assert(got[i] == want[i]);
+}
+
+// Adds 1000 to a word and returns what it then holds.
+static word change(word *p) { return *p += 1000; }
+
+static void once(void) {
+    word at[] = {7, 9, 0, 11, 13};
+    // The first word is 7 when it is read, and 8 after the store.
+    assert(hirsel_core_once(at, 7, change) == (1 | 4 | 32) + 11 * 256 + 1000 * 65536);
+    assert(at[0] == 8 && at[1] == 1009 && at[2] == 1000 && at[3] == 1011 && at[4] == 500);
+    word again[] = {7, 9, 0, 11, 13};
+    assert(hirsel_core_once(again, 8, change) == (2 | 4 | 32) + 11 * 256 + 1000 * 65536);
+}
+
+static void operands(void) {
+    once();
+    for (word i = 0; i < COUNT; i++) {
+        assert(hirsel_core_itself(EDGES[i]) == (1 | 8 | 32));
+        for (word j = 0; j < COUNT; j++) {
+            rank(EDGES[i], EDGES[j]);
+            fold(EDGES[i], EDGES[j]);
+        }
+    }
+}
+
 static void matrix(void) {
     moves();
     quotients();
+    operands();
     GUARDED(Receiver, self);
     GUARDED(Context, ctx);
     self.value = (Receiver){BEFORE, &ctx.value, hirsel_core_reply};
