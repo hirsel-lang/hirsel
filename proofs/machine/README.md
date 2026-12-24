@@ -45,10 +45,8 @@ decode to by running Rattle's decoder on them, for every processor vendor and wi
 rest of the processor stays any. Rattle's `portableEncodingsDecode` proves the same from its encoder, but
 its proof covers every form of every instruction, and a recheck would check all of it.
 
-- **A negative displacement** has to be written as the decoder makes it: rewrite with
-  `minus_one` first. Lean accepts the literal, but con-leche runs out of fuel on it.
-- **An instruction that needs a processor feature** needs a case for that feature too. Split on the
-  value of `features` there.
+An instruction that needs a processor feature needs a case for that feature too. Split on the value
+of `features` there.
 
 ## What is assumed
 
@@ -199,14 +197,14 @@ load_checked_evidence "evidence.json" "<image_sha256>" "<sources_sha256>" "<shel
 end CheckedIR.EvidenceData
 ```
 
-Then, here, build and recheck without Lean's elaborator. Use the `con-leche` whose digest
+Then, here, build and recheck without Lean's elaborator. Use the Doppio binary that
 `../checked-ir/contracts.json` pins:
 
 ```bash
 lake build HirselMachine.Build
 lake env leanexport HirselMachine.Build -- HirselMachine.buildContract \
   HirselMachine.replacement_returns > export.ndjson
-con-leche --verified --jobs=8 export.ndjson
+doppio export.ndjson
 ```
 
 The hex is what GNU `as` makes of the source:

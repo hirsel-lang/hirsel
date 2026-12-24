@@ -231,7 +231,7 @@ Run the protected gate from a trusted checkout on Linux. Use a launcher
 staged with its Exec shell and helper. Supply the Git and verifier profiles
 described below and a `builder` profile pinning `bwrap` in `repo`. Put the
 accepted Lean installation at `target/proof-tools/lean`. Start with a
-private tools directory containing the two pinned copies of con-leche and
+private tools directory containing the two pinned copies of Doppio and
 the trusted verifier with its toolchain. Leave `images` and `proofs` absent.
 The installed data reader requires mode 0644 or 0400 for the shared bases.
 Exec requires non-writable user-owned binaries. For a user installation
@@ -295,7 +295,7 @@ The lander supplies both full commit IDs and the following pinned Exec profiles.
   If it moved, start admission again against the new tip.
 - `lean` runs the protected comparator with the accepted Lean toolchain in
   `repo`. Keep its import path under the same protection.
-- `checker` is the accepted `bin/con-leche` under the read-only tools grant.
+- `checker` is the accepted `bin/doppio` under the read-only tools grant.
 - `recheck` is the trusted offline verifier at `<candidate>/hirsel` in that
   grant. Stage it from protected verifier sources with the exact candidate
   contract table and accepted checker. Its installed base must be the same
@@ -304,10 +304,10 @@ The lander supplies both full commit IDs and the following pinned Exec profiles.
 Under the read-only tools grant, provide the following inputs.
 
 ```text
-bin/con-leche
+bin/doppio
 <each-commit>/toolchain/verify/checked-ir/base.zst
 <candidate>/hirsel
-<candidate>/toolchain/libexec/hirsel/con-leche
+<candidate>/toolchain/libexec/hirsel/doppio
 <candidate>/images/<claim-id>
 <candidate>/proofs/<claim-id>/evidence.json
 <candidate>/proofs/<claim-id>/proof.zst
@@ -471,7 +471,8 @@ proof identifies a failing conjunct.
 
 ### Run the comparison tests
 
-From the repository root with the pinned Lean toolchain installed, run
+From the repository root with the pinned Lean toolchain installed and the pinned Doppio on
+`PATH`, run
 
 ```bash
 set -eu
@@ -485,8 +486,8 @@ lake env leanexport CheckedIR.TypedClaim -- $roots > "$work/base"
 lake env leanexport CheckedIR.PreservationTests -- Preservation.preserves \
     Preservation.reversed Preservation.reflexive Preservation.proofEdit \
     Preservation.weakened CheckedIR.PowerOfTwoTyped $roots > "$work/fixture"
-"$bin/con-leche" --verified "$work/base"
-"$bin/con-leche" --verified "$work/fixture"
+doppio "$work/base"
+doppio "$work/fixture"
 cd "$gate"
 "$bin/lean" -o "$work/Preservation.olean" Preservation.lean
 cd "$work"

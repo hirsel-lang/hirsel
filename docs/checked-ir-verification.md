@@ -95,13 +95,14 @@ succeed:
   an obligation, changing a subject, or editing a contract file without updating
   its pin is refused.
 - `consumers.lean4` holds what every claim shares: the toolchain, project,
-  allowed axioms, the pinned `con-leche` checker, and the shared base, the Lean
+  allowed axioms, the pinned [Doppio](https://github.com/leanprover/doppio) checker
+  with the upstream revision its binary is from, and the shared base, the Lean
   export (format 3.1.0) of `CheckedIR.TypedClaim` over the pinned roots with its
   byte length and SHA-256. A claim may not override a shared key, and its
   statement's predicate must be a definition of that base. A proof's export
   starts with exactly these base bytes, so a per-build recheck needs only the
   Zstd-compressed suffix (about 450 KB for `liveness.bitmap`) plus the installed
-  base, and `con-leche --verified` replays the whole reconstructed export.
+  base, and Doppio checks the whole reconstructed export.
 - The native recheck compiles every claim pinned with a Lean consumer into a
   `recheck_claims()` table at staging. Seeds staged before contracts v2 emit a
   single `recheck_claim()`; `stage_hirsel` then stages once from a private view
@@ -135,17 +136,20 @@ installation:
    `.text.hirsel` is the recorded single section inside an executable load
    segment, and that each subject's placed bytes there hash to its
    `code_sha256`;
-5. runs the pinned `libexec/hirsel/con-leche --verified` on the whole export
-   through the confined libexec helper, so the launcher itself gains no grant.
+5. runs the pinned `libexec/hirsel/doppio` on the whole export through the
+   confined libexec helper, so the launcher itself gains no grant. Only Doppio's
+   exit 0 accepts.
 
 Exit codes: `0` proved, `1` rejected, `2` invalid usage or unreadable input,
-`3` refused (missing or mismatched installed base or checker). `verify_cli.py`
+`3` refused, where nothing was judged: the installed base or checker is missing or
+does not match its pin, or Doppio declined the proof, ran out of room, gave no
+answer or was stopped. The `reason` says which. `verify_cli.py`
 accepts a claim only when this recheck proves it, and installs the base (cut
 from the pinned export prefix) and the pinned checker beside the staged
 development launcher first.
 
 `hirsel self-host stage --proof-checker CHECKER BASE` stages both into a new kit. `CHECKER`
-is the pinned toolchain's `con-leche` and `BASE` the raw export of
+is Doppio's Linux x86-64 binary and `BASE` the raw export of
 `CheckedIR.TypedClaim`. The stage refuses a file that differs from its pin in
 `contracts.json`:
 
@@ -154,9 +158,11 @@ cd proofs/checked-ir
 lake build CheckedIR.TypedClaim
 jq -r '.consumers.lean4.base.roots[]' contracts.json \
   | xargs lake env leanexport CheckedIR.TypedClaim -- > ../../target/base.export
-install -m 500 "$(lake env printenv LEAN_SYSROOT)/bin/con-leche" ../../target/con-leche
+revision=$(jq -er .consumers.lean4.checker.revision contracts.json)
+curl -sSfL -o ../../target/doppio \
+  "https://raw.githubusercontent.com/leanprover/doppio/$revision/checker/bin/doppio"
 cd ../..
-hirsel self-host stage --proof-checker target/con-leche target/base.export --out target/kit
+hirsel self-host stage --proof-checker target/doppio target/base.export --out target/kit
 ```
 
 A kit staged without the option holds neither, and `--recheck` exits `3`.
@@ -180,7 +186,7 @@ hirsel verify --maintain DIR --only CLAIM --property FILE --rule FILE --image FI
 `--maintain` always enforces a fixed, bounded, fail-closed order:
 
 1. **Recheck first (`recheck_existing`)**: if `DIR/proof.zst` already exists and
-   passes offline `con-leche --verified` against the current `evidence.json`,
+   passes the offline recheck against the current `evidence.json`,
    recipient-approved `--property`/`--rule`, and placed `--image`, return
    immediately (`exit 0`, `"verdict": "proved"`, `"proved_by": "recheck_existing"`).
 2. **Fast bounded counterexample replay (`bounded_replay`)**: evaluate the
@@ -205,7 +211,7 @@ hirsel verify --maintain DIR --only CLAIM --property FILE --rule FILE --image FI
    - Combined `auto` mode emits `prop_maintain_total` / `prop_maintain_subject`
      (or Stage 3 when the domain is finite and bounded) and never uses `grind`
      or introduces `opaque` constants, keeping every exported proof suffix
-     compatible with offline `con-leche --verified` and the pinned 3-axiom set
+     compatible with the offline recheck and the pinned 3-axiom set
      `[Classical.choice, Quot.sound, propext]`.
    The command runs no prover. Build the emitted contract as
    `CheckedIR.PropertyContract` in the pinned Lean project, beside the planned
@@ -243,7 +249,7 @@ Every suggestion is treated as untrusted:
   verifier-generated `CheckedIR.propertyProof` theorem (the recipient statement
   and evidence/rule bindings are never controlled by the suggestion) and still
   require fresh Lean 4.35 elaboration, axiom audit, pinned export, and offline
-  `hirsel verify --recheck` (`con-leche --verified`) to reach `proved`.
+  `hirsel verify --recheck` to reach `proved`.
 
 ### Scope Limits
 
@@ -253,7 +259,7 @@ Every suggestion is treated as untrusted:
 - Arbitrary higher-degree nonlinear identities beyond bounded multiplication
   decomposition (for example cubic polynomials) remain `inconclusive` under the
   deterministic ladder and require an external proof-only suggestion checked by
-  the same Lean + `con-leche --verified` gate.
+  the same Lean and Doppio gate.
 
 ## Lean 4.35 Consumer (`proofs/checked-ir`)
 
@@ -337,14 +343,14 @@ every input. That proof trusts:
 
 With `--proof`, a Lean theorem takes the place of `equivalence`, `bdd` and `x86_model`. The build
 reads its statement, which has to be `HirselMachine.Admits` of the function's own evidence and of
-the selected bytes, and has the pinned con-leche check the whole proof. It pins the export of the
+the selected bytes, and has the pinned Doppio check the whole proof. It pins the export of the
 module that defines `Admits`, so a proof can't give that name, or any other in the statement,
 a meaning of its own. That theorem trusts:
 
 - the Lean definitions of the lowered body's meaning and of the calling convention, and
   [Rattle](https://github.com/anthropics/rattle)'s model of x86-64. See
   [Machine code that may replace a checked definition](../proofs/machine/README.md).
-- `leanexport`, con-leche and `prepared_recheck.hirsel`, which reads the evidence and the code back
+- `leanexport`, Doppio and `prepared_recheck.hirsel`, which reads the evidence and the code back
   out of the statement
 - the compiler, for evidence that says what the lowered body is
 - the last three items of the list above

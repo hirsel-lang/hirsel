@@ -1301,7 +1301,7 @@ selection: no manifest, dependency, directory or environment variable does.
 
 A selection made [from a Lean proof](cli-tools.md#code-with-a-lean-proof) also needs that proof.
 Give it with `--proof FILE`, and repeat it for more proofs. The build puts the proof together from
-[its files](cli-tools.md#the-files-of-a-proof), reads what the theorem says and has con-leche check
+[its files](cli-tools.md#the-files-of-a-proof), reads what the theorem says and has Doppio check
 all of it, on every build. It fetches none of those files.
 
 The build compiles the function again, proves the selected code again and compares it, and the
@@ -1318,7 +1318,7 @@ and keeps no verdict, so it proves everything again each time, and a later build
 - the check finds an input for which the code does something else, or can't decide
 - two selections replace the same function
 - a proof or a part of it is missing or damaged, or a proof belongs to no selection, is not accepted
-  by con-leche, or is about other code or another definition
+  by Doppio, or is about other code or another definition
 
 `--selection` needs a `--release` build of a package for x86-64 Linux. It goes with none of
 `--recipe`, `--emit`, `--remote`, `--workspace`, `--member`, `--product`, `--image`,

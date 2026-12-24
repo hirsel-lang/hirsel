@@ -45,7 +45,7 @@ python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only live
 ```
 
 It accepts the claim only when the staged launcher's `hirsel verify --recheck`
-proves the exported `fileProof` offline with the pinned `con-leche --verified`.
+proves the exported `fileProof` offline with the pinned Doppio.
 
 See [docs/checked-ir-verification.md](../../docs/checked-ir-verification.md) for the full
 evidence schema, trusted base, and the workspace-package path Store's

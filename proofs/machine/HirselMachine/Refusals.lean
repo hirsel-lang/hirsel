@@ -51,7 +51,7 @@ theorem user_other {x : U64} {i : Gpr} (rsp : i ≠ .rsp) (rdi : i ≠ .rdi) :
 def zeroIsPower : List Byte := code.set 15 0x96#8
 
 theorem zeroIsPower_shape : Shape zeroIsPower .rsi .rdx true :=
-  ⟨rfl, by rw [minus_one]; decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
+  ⟨rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
     by decode_rfl, by decode_rfl⟩
 
 /-- This code is right for every argument but zero. -/
@@ -92,7 +92,7 @@ theorem zeroIsPower_refused {b : EvidenceBundle} (claim : PowerOfTwoTyped b) :
 def noStatus : List Byte := code.set 10 0xc9#8
 
 theorem noStatus_shape : Shape noStatus .rsi .rcx false :=
-  ⟨rfl, by rw [minus_one]; decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
+  ⟨rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
     by decode_rfl, by decode_rfl⟩
 
 theorem noStatus_refused (b : EvidenceBundle) (clobbers : List Gpr) :
@@ -109,7 +109,7 @@ theorem noStatus_refused (b : EvidenceBundle) (clobbers : List Gpr) :
 def losesRbx : List Byte := ((code.set 2 0x5f#8).set 6 0xdf#8).set 13 0xfb#8
 
 theorem losesRbx_shape : Shape losesRbx .rbx .rdx false :=
-  ⟨rfl, by rw [minus_one]; decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
+  ⟨rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
     by decode_rfl, by decode_rfl⟩
 
 theorem losesRbx_refused (b : EvidenceBundle) (clobbers : List Gpr) :

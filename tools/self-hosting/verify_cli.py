@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -51,7 +52,7 @@ FORBIDDEN_LEAN_PATTERNS = (
 )
 
 RECHECK_BASE_REL = Path("verify/checked-ir/base.zst")
-RECHECK_CHECKER_REL = Path("libexec/hirsel/con-leche")
+RECHECK_CHECKER_REL = Path("libexec/hirsel/doppio")
 
 
 def usage() -> str:
@@ -562,10 +563,26 @@ def _zstd(data: bytes) -> bytes:
                           capture_output=True, check=True).stdout
 
 
+def pinned_checker(pin: dict) -> bytes:
+    """The staged checker when it matches its pin, and otherwise the pinned upstream binary."""
+    from tools.compiler_cycle.cache import staged_hirsel_dir
+    staged = staged_hirsel_dir() / "toolchain" / RECHECK_CHECKER_REL
+    if staged.is_file():
+        checker = staged.read_bytes()
+        if sha256_bytes(checker) == pin["sha256"]:
+            return checker
+    url = f"https://raw.githubusercontent.com/leanprover/doppio/{pin['revision']}/checker/bin/doppio"
+    with urllib.request.urlopen(url, timeout=60) as reply:
+        checker = reply.read()
+    if sha256_bytes(checker) != pin["sha256"]:
+        raise Refused(f"{url} does not match its pin")
+    return checker
+
+
 def install_recheck(base: bytes, checker: bytes) -> Path:
     """Install the shared proof base and the pinned checker beside the staged launcher.
 
-    Both come from the reviewed Lean toolchain; `hirsel verify --recheck` checks both pins."""
+    `hirsel verify --recheck` checks both pins."""
     from tools.compiler_cycle.cache import SELF_HOST_STAGE_CMD, staged_hirsel, staged_hirsel_dir
     hirsel = staged_hirsel()
     if not hirsel.is_file():
@@ -604,12 +621,7 @@ def recheck_native(
     prefix = exported.stdout[:base["bytes"]]
     if sha256_bytes(prefix) != base["sha256"]:
         return {"result": "failed", "reason": f"the export of {consumer_cfg['theorem']} does not extend the pinned shared base"}
-    sysroot = subprocess.run([*lake, "env", "printenv", "LEAN_SYSROOT"], cwd=project,
-                             capture_output=True, text=True, check=True).stdout.strip()
-    checker = (Path(sysroot) / "bin" / consumer_cfg["checker"]["name"]).read_bytes()
-    if sha256_bytes(checker) != consumer_cfg["checker"]["sha256"]:
-        raise Refused(f"{consumer_cfg['checker']['name']} in {sysroot} does not match its pin")
-    hirsel = install_recheck(prefix, checker)
+    hirsel = install_recheck(prefix, pinned_checker(consumer_cfg["checker"]))
     with tempfile.TemporaryDirectory(prefix="hirsel-recheck-") as td:
         proof = bundle if bundle is not None else Path(td) / "proof"
         proof.mkdir(exist_ok=True)

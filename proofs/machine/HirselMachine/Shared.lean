@@ -15,9 +15,6 @@ another feature needs a case for that one too. -/
 macro "decode_rfl" : tactic =>
   `(tactic| (rintro ⟨v, _, _, _, _, _⟩ apx; cases v <;> cases apx <;> kernel_rfl))
 
-/-- The decoder extends a displacement byte. The recheck runs out of fuel on the literal. -/
-theorem minus_one : (-1#64 : U64) = BitVec.signExtend 64 0xFF#8 := by decide
-
 theorem get_same {t : Table Gpr U64} {g : Gpr} {v : U64} : (t.set g v).get g = v := by
   simp [Table.get_set]
 

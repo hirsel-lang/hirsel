@@ -290,14 +290,14 @@ $ hirsel optimize select draft --proof power.proof -o power.selection
 $ hirsel build app --release --selection power.selection --proof power.proof -o app.bin
 ```
 
-This needs con-leche, the proof checker, in the toolchain.
+This needs [Doppio](https://github.com/leanprover/doppio), the proof checker, in the toolchain.
 [Offline Recheck](../checked-ir-verification.md#offline-recheck-hirsel-verify---recheck) shows how
 to stage one with it. `hirsel update` keeps the proof
 [with the selection](#machine-code-with-a-lean-proof).
 
 ##### The files of a proof
 
-The export of one proof is over 100 MB, and nearly all of it is the same for every function: what
+The export of one proof is about 70 MB, and nearly all of it is the same for every function: what
 the checked IR and the processor mean, and lemmas about them. So a proof is several files:
 
 | File | Place | Size |
@@ -309,8 +309,8 @@ the checked IR and the processor mean, and lemmas about them. So a proof is seve
 ```stdout
 hirsel machine proof v1
 shared 59318176 0b32177794b461e2d0ba421b1731b2c53a27fbe44593e6da6c43f45a841539b2
-shared 76040358 SHA256
-own 968414 SHA256
+shared 7475793 SHA256
+own 1031948 SHA256
 ```
 
 The parts, in this order, are the export. Each line has a part's length and the SHA-256 of its bytes
@@ -319,7 +319,7 @@ bytes, whatever compressed it. The first part is always the statement that this 
 export may have 256 MiB, and a part that is not shared 4 MiB.
 
 A selection names a proof by the SHA-256 of its text, which fixes all the parts. A build puts the
-export together again from files with exactly those bytes, and con-leche checks all of it each time.
+export together again from files with exactly those bytes, and Doppio checks all of it each time.
 Nothing remembers that a proof was once accepted.
 
 ##### Getting the parts of a proof
@@ -1618,7 +1618,7 @@ hirsel update --try --optimize ../power.selection --proof ../power.proof -o ../p
 hirsel update --draft ../power-review/source --accept DIGEST -o ../tuned
 ```
 
-con-leche checks the proof in the trial and again in the acceptance, once in each. The review holds
+Doppio checks the proof in the trial and again in the acceptance, once in each. The review holds
 the proof and its own parts, and the digest that you accept covers them. Acceptance puts each at
 `selections/proofs/SHA256`. The review and `--plan` name the proof there. The shared parts stay in
 the user cache, so a new checkout has to [get them](#getting-the-parts-of-a-proof) once. A build still
@@ -1643,7 +1643,7 @@ isn't, the review lists the selection as a removal. You can then do one of two t
 A `--proof` that fails the check, or that no selection rests on, ends the trial. Acceptance removes a proof
 that nothing rests on any more, with its own parts. An edited proof or part is refused, and a deleted
 one has to be given again. Without a shared part, no proof can be judged, so the trial ends and nothing
-is removed. One proof takes about a minute to check, so a few of them can need a larger `--budget`.
+is removed.
 
 #### Comparing two source files
 

@@ -3,7 +3,7 @@ import LeanExport.Parse
 
 /- Executed by the protected Lean toolchain. Inputs are data, never modules:
    leanexport indices are local to each stream and no declaration is imported
-   into the process. The caller checks all streams with con-leche --verified. -/
+   into the process. The caller checks all streams with Doppio. -/
 open Lean LeanExport
 
 namespace Preservation
