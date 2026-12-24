@@ -981,7 +981,12 @@ head and at every edge (OWN-17), so a loop may keep a view it finds; a slot with
 written anchor starts with its initialiser's set, which is why `last_len` (OWN-8) is
 refused and `last` below is not. A scoped `take` or view formal starts with the anchors its
 written type names, not with itself: `take b: Body in input` reads `input`, so a result
-anchored to `input` may hold `b` or a part of it (OWN-20). A scoped callback slot with a written anchor may so be
+anchored to `input` may hold `b` or a part of it (OWN-20). The anchor of such a formal, a
+`mut` one included, is a region or another parameter that is borrowed, neither `mut` nor
+`take`, and any other name is refused at the formal. A call may give the formal only what its
+argument for that anchor lends, or static data, or it is refused at the argument; an argument
+for a `mut` formal also reads all of that anchor already, since the callee may store any part
+of it there. A scoped callback slot with a written anchor may so be
 assigned a callback that captures that anchor as a view, even while it holds one that
 captures nothing (`pick`); a `mut` capture of the anchor is refused where it is activated,
 the anchor being frozen (OWN-10). Only a body that can name the anchor builds such a
@@ -993,6 +998,17 @@ fn last(xs: List[String], n: u64) -> Option[View[String]] in xs {
   let mut found: Option[View[String]] in xs = None
   for s in xs { if string.byte_len(s) == n { found = Some(s) } }
   found
+}
+```
+```hirsel
+type Note { tag: String }
+scoped type Word { text: View[String] }
+fn word(n: Note) -> Word in n { Word(text: view n.tag) }
+fn same(k: Note, take w: Word in k) -> Word in k { take w }
+fn both(k: Note, n: Note) -> u64 {
+  let a = same(k, word(k))
+  let b = same(k, word(n))                      // refused: OWN-20, word(n) does not read k
+  string.byte_len(a.text) + string.byte_len(b.text)
 }
 ```
 ```hirsel

@@ -560,6 +560,108 @@ fn formal_anchors(m: source.syntax.Module, c: Ctx, mut w: Flow, def: source.synt
     }
 }
 
+// The parameter that the written type of scoped formal `i` of `def` names as its anchor, a borrowed
+// one: the callee may change or end no other while the formal reads it. A direct view names one
+// through `view_input`, and region data names a region.
+fn formal_anchor(m: source.syntax.Module, def: source.syntax.Function, i: u64) -> Result[Option[u64], Refusal] {
+    let p = m.params[low(def.params) + i]
+    if p.ty.anchor == source.syntax.NO_TOKEN || direct_view(m, p.ty) || region_data(m, def.unit, p.ty)
+        || !scoped_result(m, def.unit, p.ty) { return Ok(None) }
+    for j in 0u64 .. int.widen(def.params.len) {
+        let root = m.params[low(def.params) + j]
+        if i != j && root.mode == source.syntax.PLAIN && root.ty.anchor == source.syntax.NO_TOKEN
+            && !spelled(m, root.name, "_") && same_name(m, p.ty.anchor, root.name) { return Ok(Some(j)) }
+    }
+    if region_generic(m, def, p.ty.anchor) != None
+        || def.generics.len == 0 && template_region(m, def, p.ty.anchor) { return Ok(None) }
+    Error(refuse(m, p.ty.anchor, "OWN-20", "expected another borrowed parameter as the anchor"))
+}
+
+// Whether a slot of type `id` holds a scoped record, itself or in tuples, `Option` and `Result`.
+fn holds_records(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> bool {
+    if scoped_record(m, unit, id) != None { return true }
+    let r = match source.syntax.type_expr_of(m, id) {
+        TupleType(items: r, ..) => r,
+        Named(name: n, args: r) if core_type(m, n, "Option") || core_type(m, n, "Result") => r,
+        _ => return false,
+    }
+    for i in low(r) .. high(r) { if holds_records(m, unit, m.type_args[i]) { return true } }
+    false
+}
+
+// OWN-19: whether `x` is a scoped formal whose written anchors all are the anchor of the result.
+// It reads only that anchor, though its own storage ends with the call.
+fn formal_within(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(x.index)
+    let Name(..) = source.syntax.expr(m, x) else { return false }
+    if c.kind[at] != LOCAL || list.is_empty(w.anchored) || !scoped_reader(m, c, c.types[at]) { return false }
+    let k = int.widen(c.target[at]) - w.base
+    if k >= w.first + int.widen(w.params.len) || !slot_has_roots(w, k) { return false }
+    for (holder, root) in w.slot_roots { if holder == k && !w.anchored[root] { return false } }
+    true
+}
+
+// Whether `take x` moves out such a formal: what it lends outlives the call, and its owners move along.
+fn formal_taken(m: source.syntax.Module, c: Ctx, w: Flow, mode: u8, x: source.syntax.ExprId) -> bool {
+    mode == source.syntax.TAKE && formal_within(m, c, w, x)
+}
+
+// OWN-19: a call gives a formal with a written anchor only what the argument for that anchor
+// lends. The callee counts on it: its result, and what it stores, name the anchor alone.
+fn formal_sources(
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, def: source.syntax.Function, args: source.syntax.Range,
+) -> Result[(), Refusal] {
+    for i in 0u64 .. int.widen(def.params.len) {
+        let Some(j) = formal_anchor(m, def, i)? else { continue }
+        let v = arg(m, args, i).value
+        let mutable = m.params[low(def.params) + i].mode == source.syntax.MUT
+        if !mutable && static_value(m, c, w, v) { continue }
+        let from = list.len(w.held)
+        w.lending = slots(w)
+        value_reads(m, mut c, mut w, arg(m, args, j).value)?
+        w.lending = 0
+        let mid = list.len(w.held)
+        value_reads(m, mut c, mut w, v)?
+        let mut inside = list.len(w.held) > mid
+        for k in mid .. list.len(w.held) { inside = inside && lent_by(m, c, w, w.held[k], from, mid) }
+        // A slot that the callee may store into has to read the whole anchor already.
+        if mutable {
+            for k in from .. mid {
+                let mut kept = false
+                for n in mid .. list.len(w.held) {
+                    kept = kept || w.held[n].local == w.held[k].local && covers(m, w.held[n].place, w.held[k].place)
+                        || slot_allows_root(w, w.held[n].local, w.held[k].local)
+                }
+                inside = inside && kept
+            }
+        }
+        ir.truncate(mut w.held, from)
+        if !inside { return Error(refuse(m, token_of(m, v), "OWN-20", "argument is not derived from its anchor")) }
+    }
+    Ok(())
+}
+
+// Whether place `h` is a part of one of the places in rows `from` to `to`, or a scoped formal
+// whose written anchors all are such places.
+fn lent_by(m: source.syntax.Module, c: Ctx, w: Flow, h: Held, from: u64, to: u64) -> bool {
+    for k in w.static_views { if k == h.local { return true } }
+    for i in from .. to {
+        if w.held[i].local == h.local && covers(m, w.held[i].place, h.place) { return true }
+    }
+    if h.local >= w.first + int.widen(w.params.len) { return false }
+    let mut formal = false
+    for (holder, root) in w.slot_roots {
+        if holder != h.local { continue }
+        let mut inside = false
+        for i in from .. to {
+            if let Name(..) = source.syntax.expr(m, w.held[i].place) { inside = inside || w.held[i].local == root }
+        }
+        if !inside { return false }
+        formal = true
+    }
+    formal
+}
+
 // OWN-19: what value `v` gives slot `slot`, its rows from `from` to `to` and the captures of the
 // callbacks in it, lies inside the anchors written on that slot.
 fn check_slot_source(
@@ -816,7 +918,7 @@ fn gives_view(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool 
                         _ => return false,
                     }
                 }
-                if !literal_view(m, y) && !gives_view(m, c, y) { return false }
+                if !static_place(m, c, y) && !gives_view(m, c, y) { return false }
             }
             true
         }
@@ -857,7 +959,8 @@ fn static_value(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprI
             if !built && c.kind[at] != FUNCTION { return false }
             for i in low(r) .. high(r) {
                 let x = m.args[i].value
-                if !(if built { static_value(m, c, w, x) } else { static_place(m, c, x) }) { return false }
+                let fixed = if !built { static_place(m, c, x) } else if m.args[i].mode == source.syntax.VIEW { static_view(m, c, w, x) } else { static_value(m, c, w, x) }
+                if !fixed { return false }
             }
             true
         }
