@@ -1107,9 +1107,7 @@ fn route_response[S: send](
     Ok(take reply)
 }
 
-// One request's block. The connection allocates it, the handler's task finds the request in it
-// and leaves the reply there, and it goes with the exchange.
-type Job[S: send]: send {
+type JobRequest[S: send]: send {
     input: Arc[Bytes],
     meta: http_connection_fields.RequestHead,
     frame: Framing,
@@ -1120,14 +1118,17 @@ type Job[S: send]: send {
     index: u64,
     peer: TransportPeer,
     attributed_ip: Option[Ip],
+    deadline: u64,
+    started: Option[Sender[()]]
+}
+
+type Job[S: send]: send {
     cfg: Arc[Config],
     clock: Clock,
     stop: Option[DrainSignal],
-    deadline: u64,
     control: ReadControl,
     ends: Option[WorkerEnds],
-    // Told when the handler's task starts, if the connection holds replies.
-    started: Option[Sender[()]],
+    request: Option[JobRequest[S]],
     binding: RequestBinding,
     reply: Option[Result[Outcome, HandlerError]],
     switch: Option[upgrade.Offer]
@@ -1142,11 +1143,10 @@ type Answer: send =
     | Budget(http_diagnostics.HandlerBudget)
     | Rendered
 
-type HandlerChannels: send {
-    requests: Sender[Demand],
+type IdleJob[S: send]: send {
+    job: Box[Job[S]],
     commands: Receiver[Demand],
-    answers: Sender[Pull],
-    replies: Receiver[Pull],
+    answers: Sender[Pull]
 }
 
 type HandlerStart: send {
@@ -1159,9 +1159,9 @@ type HeadBox: send {
     head: http1.Head
 }
 
-type ConnPool: send {
+type ConnPool[S: send]: send {
     head: Option[Box[HeadBox]],
-    channels: Option[HandlerChannels],
+    idle: Option[IdleJob[S]],
     claim_rx: Option[Receiver[ClaimReply]],
     segments: Option[List[String]],
     // Made when the connection first holds a reply.
@@ -1394,28 +1394,31 @@ fn run_handler[S: send](
     held: Box[HeadBox],
     state: S,
 ) -> Result[Answer, HandlerError] waits {
-    if let Some(connection) = job.started {
+    let Some(request) = view job.request else {
+        fail("missing handler request")
+    }
+    if let Some(connection) = request.started {
         // try_send-drop-ok: a signal still in the slot says the same
         let _ = channel.try_send(connection, ())
     }
-    let meta = job.meta
-    let frame = job.frame
+    let meta = request.meta
+    let frame = request.frame
     let clock = job.clock
-    let deadline = job.deadline
-    let entry = router.registered_entry(job.routes, job.index)
+    let deadline = request.deadline
+    let entry = router.registered_entry(request.routes, request.index)
     let req = Request(
-        input: view job.input,
+        input: view request.input,
         held: view held,
         meta,
         frame,
-        segments: view job.normalized,
+        segments: view request.normalized,
         route: view entry.pattern,
         route_tag: entry.tag,
-        peer: job.peer,
-        attributed_ip: job.attributed_ip,
-        inline_body: buffered_body(job.input, held.head.end, meta, frame, job.cfg),
+        peer: request.peer,
+        attributed_ip: request.attributed_ip,
+        inline_body: buffered_body(request.input, held.head.end, meta, frame, job.cfg),
         deadline,
-        relay_end: job.relay_end,
+        relay_end: request.relay_end,
         stop: share_signal(job.stop),
         state_max: job.cfg.state_max,
         out_cap: job.cfg.out_cap,
@@ -1431,7 +1434,7 @@ fn run_handler[S: send](
             clock,
             stop: share_signal(job.stop),
             handler_deadline: deadline,
-            relay_end: job.relay_end,
+            relay_end: request.relay_end,
             write_ms: job.cfg.write_ms,
             remaining: match frame {
                 ContentLength(n) => Some(n),
@@ -1442,9 +1445,9 @@ fn run_handler[S: send](
                 Some(data) if job.cfg.body_ms != 0 => list.len(data),
                 _ => 0u64,
             },
-            body_max: job.body_max,
+            body_max: request.body_max,
             read_control: view job.control,
-            input: view job.input,
+            input: view request.input,
             held: view held,
             binding: Unattempted,
             trailers: if frame == Chunked {
@@ -1469,7 +1472,7 @@ fn run_handler[S: send](
             now,
             req,
             mut responder,
-            job.routes,
+            request.routes,
             meta,
             entry,
             clock,
@@ -1832,7 +1835,7 @@ fn route_lease[S: send](entry: router.Entry[S]) -> RouteLease noalloc {
 fn handle[S: send, E: send, P: shareable + send](
     take wire_body: Box[WireBody],
     mut trace: Option[RequestTrace],
-    mut pool: ConnPool,
+    mut pool: ConnPool[S],
     mut worker: Option[HandlerWorker[S, E]],
     turn: u64,
     meta: http_connection_fields.RequestHead,
@@ -2126,19 +2129,34 @@ fn handle[S: send, E: send, P: shareable + send](
         }
         return (settle(mut b, take prepared, cfg, entry, mut note), take b)
     }
-    let (
-        take requests,
-        take commands,
-        take answers,
-        take replies,
-    ) = match replace(mut pool.channels, None) {
-        Some(
-            HandlerChannels(requests: take r, commands: take c, answers: take a, replies: take p),
-        ) => (take r, take c, take a, take p),
+    let IdleJob(
+        job: take block,
+        commands: take commands,
+        answers: take answers,
+    ) = match replace(mut pool.idle, None) {
+        Some(take kept) => take kept,
         None => {
             let (r, c): (Sender[Demand], Receiver[Demand]) = channel.new(1)
             let (a, p): (Sender[Pull], Receiver[Pull]) = channel.new(1)
-            (take r, take c, take a, take p)
+            let job: Box[
+                Job[S],
+            ] = box
+                .new(Job(
+                cfg: arc.share(cfg),
+                clock: b.clock,
+                stop: share_signal(b.stop),
+                control: ReadControl(
+                    inbox: channel.sender(b.read_control.inbox),
+                    done: channel.sender(b.read_control.done),
+                    slot: b.read_control.slot,
+                ),
+                ends: Some(WorkerEnds(requests: take r, replies: take p)),
+                request: None,
+                binding: Unattempted,
+                reply: None,
+                switch: None,
+            ))
+            IdleJob(job: take job, commands: take c, answers: take a)
         },
     }
     let start_signal: Option[Sender[()]] = if b.held == 0 {
@@ -2153,9 +2171,10 @@ fn handle[S: send, E: send, P: shareable + send](
             None => None,
         }
     }
-    let job = box
-        .new(Job(
-        input: arc.share(b.input),
+    let mut job = take block
+    job
+        .request = Some(JobRequest(
+        input: take backing,
         meta,
         frame,
         body_max: effective,
@@ -2165,20 +2184,8 @@ fn handle[S: send, E: send, P: shareable + send](
         index,
         peer,
         attributed_ip,
-        cfg: arc.share(cfg),
-        clock: b.clock,
-        stop: share_signal(b.stop),
         deadline: b.handler_deadline,
-        control: ReadControl(
-            inbox: channel.sender(b.read_control.inbox),
-            done: channel.sender(b.read_control.done),
-            slot: b.read_control.slot,
-        ),
-        ends: Some(WorkerEnds(requests: take requests, replies: take replies)),
         started: take start_signal,
-        binding: Unattempted,
-        reply: None,
-        switch: None,
     ))
     let worker_head = option.unwrap(replace(mut pool.head, None))
     let worker_state = option.unwrap(replace(mut state, None))
@@ -2432,27 +2439,10 @@ fn handle[S: send, E: send, P: shareable + send](
         Ok(
             ChildDone(head: take returned_head, job: take returned_job, state: take back, answer),
         ) => {
-            let mut finished_job = take returned_job
-            b.binding = finished_job.binding
+            b.binding = returned_job.binding
             state = Some(take back)
             pool.head = Some(take returned_head)
-            if handler_done {
-                if let Some(
-                    WorkerEnds(requests: take req_tx, replies: take rep_rx),
-                ) = replace(mut finished_job.ends, None) {
-                    pool
-                        .segments = router
-                        .rest_segments(replace(mut finished_job.normalized, list.new()))
-                    pool
-                        .channels = Some(HandlerChannels(
-                        requests: take req_tx,
-                        commands: take commands,
-                        answers: take answers,
-                        replies: take rep_rx,
-                    ))
-                }
-            }
-            (take finished_job, answer)
+            (take returned_job, answer)
         },
         Error(Cancelled(_)) => return (CloseConnection(PeerLost), take b),
         Error(Failed(take causes)) => {
@@ -2584,7 +2574,19 @@ fn handle[S: send, E: send, P: shareable + send](
         Ok(Rendered) => Ok(option.unwrap(take rendered)),
         Error(e) => Error(e),
     }
-    (settle(mut b, take prepared, cfg, entry, mut note), take b)
+    let decision = settle(mut b, take prepared, cfg, entry, mut note)
+    if handler_done && option.is_some(job.ends) {
+        if let Keep(..) = decision {
+            let request = option.unwrap(replace(mut job.request, None))
+            let JobRequest(normalized: take segments, ..) = take request
+            pool.segments = router.rest_segments(take segments)
+            job.reply = None
+            job.switch = None
+            job.binding = Unattempted
+            pool.idle = Some(IdleJob(job: take job, commands: take commands, answers: take answers))
+        }
+    }
+    (take decision, take b)
 }
 
 // The step of a request whose time is up at `now`, whatever its handler made.
