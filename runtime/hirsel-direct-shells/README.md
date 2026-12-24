@@ -1565,7 +1565,8 @@ on stderr names it. The global ELF function `hirsel_core_launch_sources` reads e
 source and marks a shell that does all this.
 
 Startup opens every Dir root and the regular file of every `file:` or `dotenv:`
-source. It takes the type and identity of a named pipe without opening it. Then
+source. It takes the type and identity of a named pipe without opening it. A name for an
+open descriptor, such as `/dev/fd/3`, is refused and not opened. Then
 it compares each root's device and inode with the source's directory and all
 those above it. A root that matches, or an identity it cannot read, refuses with
 exit 103 before any source is read. A pipe is opened and read last, after every

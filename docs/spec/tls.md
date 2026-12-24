@@ -686,16 +686,15 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   A program built with `--grant 'Secret:…'` reads its sources at each start.
 
   `file:<path>` takes every byte through EOF. The path names a regular file or a named
-  pipe, and its last component is not a symbolic link. `/dev/fd/<n>` never names a pipe
-  here: it is a symbolic link on Linux, and on macOS its identity changes when it is opened.
-  macOS accepts `/dev/fd/<n>` for a regular file, whose directory the overlap check below
-  then does not see. A native startup refuses a socket, a device or a directory without
-  opening it.
+  pipe, and its last component is not a symbolic link. `/dev/fd/<n>` is not a source on
+  Linux or macOS, for `file:` or `dotenv:`. A native startup refuses it, a socket, a
+  device or a directory without opening it.
 
   A native executable reads a pipe once, after every check that startup makes itself and
   after it creates its directories. The checks of an `Exec` grant and of an installation's
-  directories follow it, so a start they refuse has already used the pipe. It opens the pipe, compares its identity (device and
-  inode) with the one it checked, reads from 1 to 65536 bytes to EOF and closes it.
+  directories follow it. A start they refuse has already used the pipe, so the writer must
+  supply the secret again for the next start. Startup opens the pipe, compares its identity
+  (device and inode) with the one it checked, reads from 1 to 65536 bytes to EOF and closes it.
   Nothing looks up the path after that, so the writer may delete the pipe as soon as it has
   written. Several pipes are read in parameter order, each to its end before the next is
   opened. One writer must fill them in that order. Two parameters cannot name the same pipe.

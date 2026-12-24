@@ -41,6 +41,42 @@ operator's own host key. On a machine with a TPM, `hirsel secret init` seals tha
 `terminal_set`, `terminal_encrypt`, `terminal_binary`, `app_state` and `app_manifest` there with a
 warning.
 
+On a Mac, check by hand that a source which leads to an open descriptor is refused. Run this from
+the checkout root in `bash`. It is silent apart from the builds and ends with exit 0:
+
+```bash
+(
+set -eu
+hirsel=$(realpath "$HIRSEL_BIN")
+manifest=$PWD/runtime/hirsel-rt-kernel/tests/programs/hirsel.hdata
+cd "$(mktemp -d)"
+sed '$d' "$manifest" > hirsel.hdata
+printf '    program: Some(Program(module: Some("main"))),\n)\n' >> hirsel.hdata
+cat > main.hirsel <<'HIRSEL'
+pub fn main(key: Secret[Bytes], tree: Dir) -> Result[(), Exit] {
+    let _ = tree
+    match secret.hmac_sha256(key, b"m") {
+        Ok(_) => Ok(()),
+        Error(_) => Error(Exit(status: 10)),
+    }
+}
+HIRSEL
+mkdir tree apart
+(umask 077; printf 'KEY=made-up\n' | tee tree/key > apart/key)
+ln -s /dev/fd link
+starts() {
+  "$hirsel" build . --grant "Secret:key=$1 mac" --grant Dir=tree -o app
+  code=0
+  ./app 9< tree/key < tree/key 2> shown || code=$?
+  test "$code $(head -n 1 shown)" = "$2"
+}
+starts file:apart/key "0 "
+for source in file:/dev/fd/9 file:/dev/./fd/9 file:/dev/stdin file:link/9 'dotenv:/dev/fd/9#KEY'; do
+  starts "$source" "103 SecretSource: $source"
+done
+)
+```
+
 Exact step charges and more HTTP delivery cases are laws in `core/std/tests` (`work_steps`,
 `http_client`), not checks here.
 
@@ -68,7 +104,7 @@ Nightly runs these:
 | `redactor` | A redactor hides a secret and its Base64 form in a stream, also when split across writes. A secret for another use is refused. |
 | `streams` | SCRAM and bearer writes to a process pipe are denied and send no byte. |
 | `delivery` | An HTTPS request delivers a bearer to a verified TLS peer while its rendered form shows `[secret]`. A key for another host name sends no request. |
-| `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. A variable and a field of a dotenv file each give their exact bytes; an empty, missing or repeated one refuses the start and names only its designation. A named pipe is read once to its end, also through `hirsel launcher run`, and a start refused for any other reason leaves its writer waiting. |
+| `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. A variable and a field of a dotenv file each give their exact bytes; an empty, missing or repeated one refuses the start and names only its designation. A named pipe is read once to its end, also through `hirsel launcher run`. A start that startup's own checks refuse, and a describe launch, leave its writer waiting. A directory or a socket in its place refuses the start. |
 | `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. A `Dir` that contains the file of a `file:` or `dotenv:` source stops the launch, also through a symlink. So does a `Dir` at `/` or on a proc filesystem beside an `env:` source, before the variable is read. So does an `Env` that covers the variable of an `env:` source, by name, prefix or `*`, in either parameter order. |
 | `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
 | `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
