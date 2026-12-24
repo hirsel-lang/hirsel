@@ -1,5 +1,6 @@
-// PACK-17: model the linked Runner's borrowed BoundTable and PROG-9 descriptors.
+// PACK-17: a program's adopted tables, their typed calls and their release.
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -10,56 +11,16 @@ extern void hirsel_core_context_free(Word);
 extern void hirsel_core_task_bind(Word);
 extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
-extern uint8_t hirsel_core_adopt_bindings(Word, Word *, Word, Word);
 extern void hirsel_core_release_bindings(Word, Word);
-extern uint8_t hirsel_core_runner_compute(Word, Word *, Word, Word, Word);
-extern uint8_t hirsel_core_runner_transact_resume(Word, Word *, Word, Word, Word, Word, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 
-typedef struct {
-    Word refusal, count, kind[5], descriptor[9], capture[5], declarations, fail_field;
-} Table;
+typedef struct { Word base, id, tail[3]; } Table;
+typedef struct { Word identity[4], size, align, release; } Shape;
+typedef struct { Word out, row, a, b, dispatcher, identity[4]; } Request;
 
-static uint8_t fact(Word ctx, Word *out, Table *t, Word row, Word field) {
-    assert(ctx && row < 5);
-    if (row == 2 && field == t->fail_field) return 3;
-    switch (field) {
-    case 0: *out = t->refusal; break;
-    case 1: *out = t->count; break;
-    case 2: *out = t->kind[row]; break;
-    case 3: *out = (Word)&t->descriptor[row < 3 ? row : row + 4]; break;
-    case 4: *out = (Word)&t->capture[row]; break;
-    case 8: *out = row == 3 ? t->declarations : 0; break;
-    default:
-        assert(row == 2 && field >= 10 && field <= 13);
-        *out = (Word)&t->descriptor[field - 7];
-    }
-    return 0;
-}
-
-static uint8_t compute(Word ctx, Word *out, Word *capture, Word input) {
-    assert(ctx);
-    if (input == UINTPTR_MAX) return 2;
-    *out = *capture + input;
-    return 0;
-}
-
-static uint8_t query(Word ctx, Word *out, Word *capture, Word declarations, Word input) {
-    assert(declarations);
-    return compute(ctx, out, capture, input);
-}
-
-#define WRITE(name, offset) \
-    static uint8_t name(Word ctx, Word *out, Word *capture, Word draft, Word indexes, Word call) { \
-        assert(draft == 11 && indexes == 12 && call == 13); \
-        return compute(ctx, out, capture, offset); \
-    }
-WRITE(local, 0)
-WRITE(serve, 1)
-WRITE(resume, 2)
-WRITE(trigger, 3)
-WRITE(attempt, 4)
-WRITE(fenced, 5)
+static unsigned dropped[8];
+static Word self, nested;
+static bool closing;
 
 static void refused(Word ctx, uint8_t status) {
     assert(status == 1);
@@ -74,94 +35,115 @@ static Outcome io(Word ctx, uint8_t op, Word handle, Word operand) {
     return result;
 }
 
+static bool drop(Word ctx, Table *t, Word *cursor, Word *work) {
+    assert(ctx && !*cursor && work && t->tail[2] == t->base + 9);
+    dropped[t->id]++;
+    return true;
+}
+
+static uint8_t dispatch(Word ctx, Word *out, Table *t, Word row, Word a, Word b) {
+    assert(ctx && t->tail[2] == t->base + 9);
+    if (row == 3) return 5;
+    if (closing) {
+        // Released while it runs: refuse a new call, keep the table for this one.
+        closing = false;
+        hirsel_core_release_bindings(ctx, self);
+        Request *again = (Request *)nested;
+        refused(ctx, io(ctx, 116, self, nested).status);
+        assert(again->row == row && !dropped[t->id]);
+    }
+    *out = t->base + 100 * row + 10 * a + b;
+    return 0;
+}
+
+static Word dispatcher;
+static Word first[4] = {0x11, 0x12, 0x13, 0x14};
+
+static Word adopt(Word ctx, Word id, Word base) {
+    Table t = {base, id, {0, 0, base + 9}};
+    Shape s = {{0}, sizeof t, 8, (Word)drop};
+    memcpy(s.identity, first, sizeof first);
+    Outcome r = io(ctx, 128, (Word)&t, (Word)&s);
+    memset(&t, 0xee, sizeof t);
+    assert(!r.status && (r.value >> 63));
+    return r.value;
+}
+
+static Request request(Word *out, Word row, Word a, Word b) {
+    Request r = {(Word)out, row, a, b, (Word)&dispatcher, {0}};
+    memcpy(r.identity, first, sizeof first);
+    return r;
+}
+
 static void balanced(Word ctx, Word before) {
     Word *payer = *(Word **)ctx;
     assert(payer[0] == before && !payer[1] && !hirsel_core_causes_take(ctx));
 }
 
 int main(void) {
-    Word ctx = hirsel_core_context_new(65536);
+    Word ctx = hirsel_core_context_new(65536), out = 777;
     hirsel_core_task_bind(ctx);
     Word before = **(Word **)ctx;
-    Table t = {.count = 5, .kind = {0, 1, 2, 3, 4}, .capture = {10, 20, 30, 40, 50}};
-    t.declarations = (Word)&t;
-    Word targets[] = {(Word)compute, (Word)compute, (Word)local, (Word)serve, (Word)resume,
-                      (Word)trigger, (Word)attempt, (Word)query, (Word)fenced};
-    for (unsigned i = 0; i < 9; i++) t.descriptor[i] = targets[i] - (Word)&t.descriptor[i];
-    Word descriptor = (Word)fact - (Word)&descriptor;
-    Word table = (Word)&t, code = (Word)&descriptor, out = 777;
+    dispatcher = (Word)dispatch - (Word)&dispatcher;
 
-    refused(ctx, hirsel_core_adopt_bindings(ctx, &out, table, 0));
-    refused(ctx, io(ctx, 128, 0, code).status);
-    refused(ctx, hirsel_core_host_io(ctx, 128, table, code, 1, 0).status);
-    t.refusal = 1;
-    refused(ctx, hirsel_core_adopt_bindings(ctx, &out, table, code));
-    t.refusal = 0;
-    t.fail_field = 13;
-    assert(hirsel_core_adopt_bindings(ctx, &out, table, code) == 3);
-    t.fail_field = 0;
-    t.kind[4] = 9;
-    refused(ctx, io(ctx, 128, table, code).status);
-    t.kind[4] = 4;
-    t.descriptor[6] = 0;
-    refused(ctx, io(ctx, 128, table, code).status);
-    t.descriptor[6] = targets[6] - (Word)&t.descriptor[6];
-    t.count = UINTPTR_MAX;
-    assert(io(ctx, 128, table, code).status == 1);
+    // A table that can't be stored is still released, once.
+    Table lost = {1, 1, {0, 0, 10}};
+    Shape big = {{0}, UINTPTR_MAX, 8, (Word)drop};
+    assert(io(ctx, 128, (Word)&lost, (Word)&big).status == 1 && dropped[1] == 1);
     Word *cause = (Word *)hirsel_core_causes_take(ctx);
     assert(cause && cause[2] == 0x8000000000000006ULL);
     hirsel_core_causes_drop((Word)cause);
-    assert(out == 777);
     balanced(ctx, before);
 
-    t.count = 0;
-    Word empty;
-    assert(!hirsel_core_adopt_bindings(ctx, &empty, table, code));
-    refused(ctx, hirsel_core_runner_compute(ctx, &out, empty, 0, 1));
-    t.count = 5;
-    Outcome adopted = io(ctx, 128, table, code);
-    Word id = adopted.value;
-    assert(!adopted.status && (id >> 63) && id != empty && **(Word **)ctx < before);
-    hirsel_core_release_bindings(ctx, empty); // Unlink a non-head directory.
-    t.capture[0] = 17;
-    t.fail_field = 2; // The directory must never re-read facts during dispatch.
-    assert(!hirsel_core_runner_compute(ctx, &out, id, 0, 7) && out == 24);
-    Word failed[] = {(Word)&out, 0, UINTPTR_MAX};
-    assert(io(ctx, 116, id, (Word)failed).status == 2 && out == 24);
-    Word args[] = {(Word)&out, 1, 11, 12, 13};
-    assert(!io(ctx, 117, id, (Word)args).status && out == 31);
-    args[1] = 2;
-    for (unsigned i = 0; i < 5; i++) {
-        assert(!io(ctx, 118 + i, id, (Word)args).status && out == 30 + i);
+    Word other_table = adopt(ctx, 2, 2000), id = adopt(ctx, 3, 3000);
+    assert(id != other_table && **(Word **)ctx < before);
+    for (unsigned op = 116; op <= 124; op++) {
+        Request r = request(&out, op - 116 == 3 ? 4 : op - 116, 7, 5);
+        assert(!io(ctx, op, id, (Word)&r).status && out == 3000 + 100 * r.row + 75);
     }
-    assert(!hirsel_core_runner_transact_resume(ctx, &out, id, 2, 11, 12, 13) && out == 32);
-    args[1] = 4;
-    assert(!io(ctx, 124, id, (Word)args).status && out == 55);
-    args[1] = 3;
-    refused(ctx, io(ctx, 123, id, (Word)args).status);
-    args[2] = t.declarations;
-    assert(!io(ctx, 123, id, (Word)args).status && out == 52);
-    refused(ctx, io(ctx, 116, id, (Word)args).status);
-    refused(ctx, hirsel_core_runner_compute(ctx, &out, id, 5, 0));
-    refused(ctx, hirsel_core_runner_compute(ctx, &out, 1, 0, 0));
-    assert(out == 52);
+    Request r = request(&out, 3, 0, 0);
+    out = 777;
+    assert(io(ctx, 118, id, (Word)&r).status == 5);
+    r = request(&out, 0, 0, 0);
+    for (unsigned i = 0; i < 4; i++) {
+        r.identity[i] ^= 1;
+        refused(ctx, io(ctx, 116, id, (Word)&r).status);
+        r.identity[i] ^= 1;
+    }
+    refused(ctx, io(ctx, 116, 1, (Word)&r).status);
+    refused(ctx, io(ctx, 116, id, 0).status);
+    refused(ctx, hirsel_core_host_io(ctx, 116, id, (Word)&r, 1, 0).status);
+    r.dispatcher = 0;
+    refused(ctx, io(ctx, 116, id, (Word)&r).status);
+    r.dispatcher = (Word)&dispatcher;
+    assert(out == 777);
 
+    // Another root neither calls nor releases it.
     Word other = hirsel_core_context_new(65536);
     hirsel_core_task_bind(other);
-    hirsel_core_release_bindings(ctx, id); // Inactive context.
-    refused(other, hirsel_core_runner_compute(other, &out, id, 0, 1));
-    hirsel_core_release_bindings(other, id);
-    hirsel_core_context_free(other);
-    hirsel_core_task_bind(ctx);
-    assert(!hirsel_core_runner_compute(ctx, &out, id, 0, 7) && out == 24);
-    assert(!io(ctx, 129, id, 0).status);
     hirsel_core_release_bindings(ctx, id);
+    refused(other, io(other, 116, id, (Word)&r).status);
+    hirsel_core_release_bindings(other, id);
+    Word left = adopt(other, 4, 4000);
+    assert(left != id && !dropped[4]);
+    hirsel_core_context_free(other); // The root end releases what is left.
+    assert(dropped[4] == 1);
+    hirsel_core_task_bind(ctx);
+    assert(!io(ctx, 116, id, (Word)&r).status && out == 3000 && !dropped[3]);
+
+    assert(!io(ctx, 129, other_table, 0).status && dropped[2] == 1); // Not the list's head.
+    refused(ctx, io(ctx, 116, other_table, (Word)&r).status);
+    self = id, nested = (Word)&r, closing = true;
+    out = 0;
+    assert(!io(ctx, 116, id, (Word)&r).status && out == 3000 && dropped[3] == 1);
+    refused(ctx, io(ctx, 116, id, (Word)&r).status);
+    assert(!io(ctx, 129, id, 0).status && dropped[3] == 1);
     balanced(ctx, before);
-    t.fail_field = 0;
-    Word next;
-    assert(!hirsel_core_adopt_bindings(ctx, &next, table, code) && next != id);
-    refused(ctx, hirsel_core_runner_compute(ctx, &out, id, 0, 1));
+    Word next = adopt(ctx, 5, 5000);
+    assert(next != id && next != other_table);
+    refused(ctx, io(ctx, 116, id, (Word)&r).status);
     hirsel_core_release_bindings(ctx, next);
+    assert(dropped[5] == 1);
     balanced(ctx, before);
     hirsel_core_context_free(ctx);
     return 0;

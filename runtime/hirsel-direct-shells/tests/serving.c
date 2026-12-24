@@ -29,14 +29,14 @@ extern Word hirsel_core_front_session(Word, Word);
 extern Word hirsel_core_lifecycle_session(Word, Word);
 extern Word hirsel_core_startup_scratch(Word, Word);
 extern uint8_t hirsel_core_installed_bindings(Word, Word *, Word, Word, Word, Word, Word, Word);
-extern uint8_t hirsel_core_runner_compute(Word, Word *, Word, Word, Word);
 extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
 
-typedef struct { Word marker, fact, release, refusal, capture; } Table;
-static Word fact_word, release_word, transfer_word, compute_word;
+// The rows are split off before anything else can call them.
+typedef struct { Word marker, fact, release, refusal, rows; } Table;
+static Word fact_word, release_word, transfer_word, dispatch_word;
 static Word refusal;
-static unsigned entered, released;
+static unsigned entered, released, dropped;
 static int front, control;
 
 static void refused(Word ctx, uint8_t status, const char *text) {
@@ -59,30 +59,49 @@ static Word right(Word ctx, uint8_t op, Word entry) {
     return r.value;
 }
 
-static uint8_t compute(Word ctx, Word *out, Word *capture, Word input) {
-    assert(ctx);
-    *out = *capture + input;
+static uint8_t dispatch(Word ctx, Word *out, Word *rows, Word row, Word a, Word b) {
+    assert(ctx && !b);
+    if (row) return 3;
+    *out = *rows + a;
     return 0;
 }
 
 static uint8_t fact(Word ctx, Word *out, Table *t, Word row, Word field) {
-    assert(ctx && !row && t->marker == 321);
-    *out = field == 0 ? t->refusal : field == 1 ? 1 : field == 3 ? (Word)&compute_word
-         : field == 4 ? (Word)&t->capture : 0;
+    assert(ctx && !row && !field && t->marker == 321);
+    *out = t->refusal;
     return 0;
+}
+
+static bool drop_rows(Word ctx, Word *rows, Word *cursor, Word *work) {
+    assert(ctx && *rows == 40 && !*cursor && work);
+    dropped++;
+    return true;
 }
 
 static uint8_t release(Word ctx, Word *out, Table *t) {
     assert(ctx && out && t->marker == 321);
+    dropped += t->rows != 0;
     released++;
     return 0;
 }
 
-static uint8_t transfer(Word ctx, Word *out, Table *t, Word handle) {
-    assert(ctx && t->marker == 321);
+static bool fail_transfer;
+static uint8_t transfer(Word ctx, Word *out, Table *t) {
+    assert(ctx && t->marker == 321 && t->rows);
+    if (fail_transfer) return 4;
+    Word rows = t->rows;
+    Word shape[7] = {(Word)drop_rows, 0, 0, 0, sizeof rows, 8, (Word)drop_rows};
+    t->rows = 0;
+    Outcome adopted = startup(ctx, 128, (Word)&rows, (Word)shape);
+    assert(!adopted.status);
     out[0] = (Word)t;
-    out[1] = handle;
+    out[1] = adopted.value;
     return 0;
+}
+
+static uint8_t call_row(Word ctx, Word *out, Word handle, Word row, Word a) {
+    Word request[9] = {(Word)out, row, a, 0, (Word)&dispatch_word, (Word)drop_rows};
+    return startup(ctx, 116, handle, (Word)request).status;
 }
 
 static uint8_t activate(Word ctx, Table *t, Word allowance) {
@@ -158,12 +177,16 @@ static uint8_t serve(Word ctx, Word cfg, Word ignored) {
     assert(!startup(ctx, 115, entry, (Word)lent).status);
     assert(((Table *)out[0])->marker == 321);
     Word sum = 0, handle = out[1];
-    assert(!hirsel_core_runner_compute(ctx, &sum, handle, 0, 2) && sum == 42);
+    assert(!call_row(ctx, &sum, handle, 0, 2) && sum == 42);
+    assert(call_row(ctx, &sum, handle, 1, 2) == 3);
     refused(ctx, hirsel_core_installed_bindings(ctx, out, entry, transfer_at, 0, 0, 0, 0), "NoEntry");
     refused(ctx, enter(ctx, &factory), "NoEntry");
-    assert(!factory && !released);
-    assert(!hirsel_core_place_leave(ctx) && released == 1);
-    refused(ctx, hirsel_core_runner_compute(ctx, &sum, handle, 0, 2), "NoEntry");
+    assert(!factory && !released && !dropped);
+    // The program releases the table it adopted. Leaving releases only the registration.
+    assert(!hirsel_core_place_leave(ctx) && released == 1 && !dropped);
+    assert(!call_row(ctx, &sum, handle, 0, 2) && sum == 42);
+    assert(!startup(ctx, 129, handle, 0).status && dropped == 1);
+    refused(ctx, call_row(ctx, &sum, handle, 0, 2), "NoEntry");
     assert(!hirsel_core_place_leave(ctx) && released == 1);
     return 0;
 }
@@ -196,6 +219,21 @@ static uint8_t ordinary(Word ctx, Word cfg, Word ignored) {
     uint8_t factory = 9;
     assert(!enter(ctx, &factory) && !factory && !hirsel_core_serving_entry(ctx, 4));
     return 0;
+}
+
+// The factory installs its table and returns, fails while installing it, or fails afterwards.
+// The root end releases an adopted table, and leaving releases one that was never split off.
+static uint8_t outcome;
+static uint8_t kept(Word ctx, Word cfg, Word ignored) {
+    (void)cfg, (void)ignored;
+    entered++;
+    uint8_t factory;
+    Word out[2] = {0};
+    assert(!enter(ctx, &factory) && factory);
+    Word lent[] = {(Word)out, (Word)&transfer_word, 0, 0, 0};
+    assert(startup(ctx, 115, hirsel_core_serving_entry(ctx, 4), (Word)lent).status == (fail_transfer ? 4 : 0));
+    assert(!dropped && !hirsel_core_place_leave(ctx) && released == 1 && dropped == fail_transfer);
+    return outcome;
 }
 
 // Only a start whose launcher sent a Places stream takes incoming links.
@@ -233,8 +271,8 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
         views[2 * count + 1] = strlen(argv[count]);
     }
     Word input[40] = {1048576, (Word)views, count, [11] = (Word)"linux", 5, [27] = (Word)revision, 1};
-    entered = released = 0;
-    assert(hirsel_core_os_run(input, 0, entry) == expected && entered == (expected == 0));
+    entered = released = dropped = 0;
+    assert(hirsel_core_os_run(input, 0, entry) == expected && entered == (expected != 103));
     if (fd && !strcmp(fd, "4") && host) assert(!open_end(front) && !open_end(control));
     close(4), close(7), close(front), close(control);
 }
@@ -243,17 +281,28 @@ int main(void) {
     fact_word = (Word)fact - (Word)&fact_word;
     release_word = (Word)release - (Word)&release_word;
     transfer_word = (Word)transfer - (Word)&transfer_word;
-    compute_word = (Word)compute - (Word)&compute_word;
+    dispatch_word = (Word)dispatch - (Word)&dispatch_word;
     char dir[] = "serving-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir) && !unsetenv("HIRSEL_RESOLVER_INSTANCE"));
     launch(serve, "4", "1", (const char *[]){"--hirsel-n-place=321", "--hirsel-generation=7", "--hirsel-wake",
         "--hirsel-idle=12", "--hirsel-witness=77", "--hirsel-move-envelope=00fe",
         "--hirsel-store-id=0123456789abcdef0000000000000001", NULL}, 0);
     assert(!unlink("made"));
+    assert(released == 1 && dropped == 1);
     launch(untaken, "4", "1", plain, 0);
-    assert(released == 1);
+    assert(released == 1 && dropped == 1);
+    launch(kept, "4", "1", plain, 0);
+    assert(released == 1 && dropped == 1);
+    outcome = 5;
+    launch(kept, "4", "1", plain, 101);
+    assert(released == 1 && dropped == 1);
+    outcome = 0;
+    fail_transfer = true;
+    launch(kept, "4", "1", plain, 0);
+    assert(released == 1 && dropped == 1);
     refusal = 5;
     launch(rejected, "4", "1", plain, 0);
+    assert(released == 1 && dropped == 1);
     refusal = 0;
     launch(ordinary, NULL, NULL, plain, 0);
     launch(links, "4", "1", plain, 0);

@@ -1,14 +1,14 @@
 // PACK-17 standalone bindings and runner startup hooks. Runner's private placeholders
 // become PROG-9 adapters and host_io operations in mode 0: 110/112/113/114/115 read
-// serving startup hooks, 116..124 run an adopted row, 128 adopts and 129 releases.
-// A row operation lends `[out, ordinal, a, b, c]`, its operands in the callee's own native
-// convention: a `mut` or wider operand by address, a word by value.
+// serving startup hooks, 116..124 run a row of an adopted table, 128 adopts and 129 releases.
+// A row operation lends `[out, row, a, b, dispatcher]` and the table type's four words. The
+// operands keep the callee's own native convention: a `mut` or wider operand by address, a
+// word by value. An adoption lends those four words, then the table's size, alignment and
+// release entry.
 
 const BOUND_ADAPTER: u8 = 64
 
 const BIND_ADAPTER: u64 = 1
-
-const BIND_CAPTURE: u64 = 2
 
 const BIND_FRONT_SESSION: u64 = 110
 
@@ -19,6 +19,8 @@ const BIND_STARTUP_SCRATCH: u64 = 113
 const BIND_SERVING_FIELDS: u64 = 114
 
 const BIND_INSTALLED_BINDINGS: u64 = 115
+
+const BIND_ROWS: u64 = 116
 
 const BIND_ADOPT: u64 = 128
 
@@ -35,7 +37,6 @@ fn place_op(m: source.syntax.Module, index: u64) -> Option[u64] {
         op,
     ) in [
         ("bound_adapter", BIND_ADAPTER),
-        ("capture_word", BIND_CAPTURE),
         ("take_front_socket", BIND_FRONT_SESSION),
         ("lifecycle_session", BIND_LIFECYCLE_SESSION),
         ("startup_scratch", BIND_STARTUP_SCRATCH),
@@ -75,38 +76,19 @@ fn place_call(
     if op == BIND_ADAPTER {
         return Ok(Some([adapter_word(c, mut l, m.args[start].value)?]))
     }
-    if op == BIND_CAPTURE {
-        let e = m.args[start].value
-        let Some(p) = place(m, c, mut l, e)? else {
-            return Ok(None)
-        }
-        if p.at != None || has_home(l, p.local) {
-            return Ok(Some([place_address(mut l, p)]))
-        }
-        // A narrow parameter arrives as words, so it is captured as their copy.
-        let x = local_words(mut l, p.local, p.offset, words(m, c, type_at(c, e)))
-        let first = slots_for(mut l, list.len(x))
-        store_slots(mut l, first, x)
-        let at = slot_address(mut l, first)
-        let held = value(mut l)
-        emit(mut l, ir.Locate(result: held, address: at))
-        return Ok(Some([held]))
-    }
     let sig = view c.signatures[target]
     let mut values: List[List[ir.ValueId]] = ir.empty_list()
     let mut places: List[Place] = ir.empty_list()
     let mut indirect: List[bool] = ir.empty_list()
-    // The function the installed bindings take is named, never computed.
+    // The function that a start or a row takes last is named, never computed.
+    let named = op == BIND_INSTALLED_BINDINGS || op >= BIND_ROWS && op < BIND_ADOPT
     let mut computed = args
-    if op == BIND_INSTALLED_BINDINGS {
-        computed.len = 1
+    if named {
+        computed.len -= 1
     }
     if !argument_values(m, c, mut l, computed, sig, true, mut values, mut places, mut indirect)?
         || l.cur == None {
         return Ok(None)
-    }
-    if op == BIND_INSTALLED_BINDINGS {
-        ir.push(mut values, [adapter_word(c, mut l, m.args[start + 1].value)?])
     }
     let zero = constant(mut l, 0)
     let code = constant(mut l, op)
@@ -131,31 +113,38 @@ fn place_call(
         let _ = provider_outcome(mut l, "bindings_io", [code, values[0][0], view_buf, zero], site)
         return Ok(Some([view_buf]))
     }
-    if op == BIND_ADOPT || op == BIND_RELEASE {
-        let operand = if op == BIND_ADOPT {
-            values[1][0]
-        } else {
-            zero
+    if op == BIND_RELEASE {
+        let _ = provider_outcome(mut l, "bindings_io", [code, values[0][0], zero, zero], site)
+        return Ok(Some(ir.empty_list()))
+    }
+    if op == BIND_ADOPT {
+        let table = sig.params[0]
+        let identity = table_words(mut l, table)?
+        let ir.Direct(cleaner) = helper(mut l, TASK_CLEAN, table) else {
+            return Error("missing table cleanup")
         }
-        let out = provider_outcome(mut l, "bindings_io", [code, values[0][0], operand, zero], site)
-        if op == BIND_RELEASE {
-            return Ok(Some(ir.empty_list()))
-        }
+        let clean = one(call(mut l, ir.TaskEntry(cleaner), ir.empty_list(), 1, false))
+        let size = constant(mut l, 8 * words(m, c, table))
+        let align = constant(mut l, 8)
+        let shape = scratch_words(mut l, 7)
+        store_words(mut l, shape, 0, identity)
+        store_words(mut l, shape, 4, [size, align, clean])
+        let first = slots_for(mut l, words(m, c, table))
+        let from = lent_address(mut l, values[0], places[0], indirect[0], first)
+        let out = provider_outcome(mut l, "bindings_io", [code, from, shape, zero], site)
         return Ok(Some([read_word(mut l, out, 0)]))
     }
     let n = words(m, c, sig.result)
     let out = scratch_words(mut l, n + 1)
-    let mut lent: List[ir.ValueId] = [out, values[1][0]]
-    for i in 2u64 .. list.len(values) {
-        let w = if indirect[i] {
-            place_address(mut l, places[i])
-        } else if list.len(values[i]) > 1 {
-            let first = slots_for(mut l, list.len(values[i]))
-            store_slots(mut l, first, values[i])
-            let addr = slot_address(mut l, first)
-            let held = value(mut l)
-            emit(mut l, ir.Locate(result: held, address: addr))
-            held
+    let mut lent: List[ir.ValueId] = [out]
+    for i in 1u64 .. list.len(values) {
+        let w = if indirect[i] || list.len(values[i]) > 1 {
+            let first = if indirect[i] {
+                0
+            } else {
+                slots_for(mut l, list.len(values[i]))
+            }
+            lent_address(mut l, values[i], places[i], indirect[i], first)
         } else if list.len(values[i]) == 1 {
             values[i][0]
         } else {
@@ -163,13 +152,96 @@ fn place_call(
         }
         ir.push(mut lent, w)
     }
-    while list.len(lent) < 5 {
-        ir.push(mut lent, zero)
+    let last = m.args[start + list.len(values)].value
+    let dispatcher = adapter_word(c, mut l, last)?
+    if op == BIND_INSTALLED_BINDINGS {
+        ir.push(mut lent, dispatcher)
+    } else {
+        while list.len(lent) < 4 {
+            ir.push(mut lent, zero)
+        }
+        ir.push(mut lent, dispatcher)
+        let runs = c.target[int.widen(last.index)]
+        ir.extend(mut lent, table_words(mut l, c.signatures[int.widen(runs)].params[0])?)
     }
-    let operand = scratch_words(mut l, 5)
+    let operand = scratch_words(mut l, list.len(lent))
     store_words(mut l, operand, 0, lent)
     let _ = provider_outcome(mut l, "bindings_io", [code, values[0][0], operand, zero], site)
     Ok(Some(read_words(mut l, out, 0, n)))
+}
+
+fn lent_address(
+    mut l: Lower,
+    x: List[ir.ValueId],
+    p: Place,
+    indirect: bool,
+    first: u32,
+) -> ir.ValueId {
+    if indirect {
+        return place_address(mut l, p)
+    }
+    store_slots(mut l, first, x)
+    let at = slot_address(mut l, first)
+    let held = value(mut l)
+    emit(mut l, ir.Locate(result: held, address: at))
+    held
+}
+
+// Names every table type that an adoption or a row takes. The name is the type's lowering
+// digest: the same at each site and in a saved body, and its own for each nominal type.
+fn name_tables(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut lidx: check.LoweringIndex,
+    indexed: bool,
+    mut p: Program,
+) {
+    let mut found: List[u32] = ir.empty_list()
+    for i in 0u64 .. list.len(m.functions) {
+        // A generic declaration has no signature of its own; its instances follow it.
+        if m.functions[i].generics.len != 0 {
+            continue
+        }
+        let Some(op) = place_op(m, i) else {
+            continue
+        }
+        let params = view c.signatures[i].params
+        if op == BIND_ADOPT {
+            ir.push(mut found, params[0])
+        } else if op >= BIND_ROWS && op < BIND_ADOPT {
+            if let types.StaticFnOf(run) = c.tys[int.widen(params[list.len(params) - 1])] {
+                if let Some((taken, _)) = types.callable_parts(c.tys, run) {
+                    ir.push(mut found, taken[0])
+                }
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return
+    }
+    if indexed {
+        for t in found {
+            ir.map_insert(mut p.table_ids, t, check.lowering_type_digest(m, c, mut lidx, t))
+        }
+    } else {
+        let mut own = check.lowering_index(m, c, p.held_takes, true, false)
+        for t in found {
+            ir.map_insert(mut p.table_ids, t, check.lowering_type_digest(m, c, mut own, t))
+        }
+    }
+}
+
+// The words that name table type `t`.
+fn table_words(mut l: Lower, t: u32) -> Result[List[ir.ValueId], String] {
+    let Some(id) = ir.map_get(l.program.table_ids, t) else {
+        return Error("a handler table type has no name")
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. 4 {
+        let word = int.widen::[u32, u64](id[2 * i]) | int.widen::[u32, u64](id[2 * i + 1]) << 32
+        ir.push(mut out, constant(mut l, word))
+    }
+    Ok(out)
 }
 
 // The descriptor word of the adapter around the function `e` names.

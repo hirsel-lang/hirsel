@@ -288,14 +288,14 @@ fn serving_shape[G: send, H: shareable + inert + send](a: ServingActivation[G, H
 
 fn installed_bindings[G: send, H: shareable + inert + send](
     _entry: places.ServingEntry,
-    _transfer: StaticFn[fn(mut BoundTable[G, H], u64) -> ServingActivation[G, H]],
+    _transfer: StaticFn[fn(mut BoundTable[G, H]) -> ServingActivation[G, H]],
 ) -> ServingActivation[G, H] {
     fail("NoEntry")
 }
 
 // Pack adapters are keyed by their owner. Startup and staging must present the same descriptor.
 fn handoff_adapter[G: send, H: shareable + inert + send]() -> BoundAdapter[
-    fn(mut BoundTable[G, H], u64) -> ServingActivation[G, H],
+    fn(mut BoundTable[G, H]) -> ServingActivation[G, H],
 ] {
     bound_adapter(bound_handoff)
 }
@@ -456,8 +456,8 @@ fn activate_place_within[G: send, H: shareable + inert + send](
         }
         return Activation(table: take table, handle: None, serving: None)
     }
-    let handle = adopt_table(table)
-    let serving = bound_handoff(mut table, handle)
+    let serving = bound_handoff(mut table)
+    let handle = serving.handle
     if prof.enabled() {
         prof.mark(
             prof.STAGE_ACTIVATION,
@@ -514,99 +514,293 @@ pub fn release_activation[G: send, H: shareable + inert + send](take made: Activ
     bound_release(take table)
 }
 
+fn installed_row[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+) -> View[InstalledRun[G, H]] in table {
+    if row >= list.len(table.rows) {
+        fail("NoEntry")
+    }
+    view table.rows[row]
+}
+
+// The dispatcher of each host operation: the only code that reads an adopted table.
+fn dispatch_compute[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    raw: Bytes,
+) -> Outcome {
+    let RunsCompute(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    run(raw)
+}
+
+fn dispatch_granted[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    take job: PackedGrant[G],
+) -> Outcome waits {
+    let RunsGranted(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    run(take job)
+}
+
+fn dispatch_query[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    declared: Slots[H],
+    operands: PackedRead[H],
+) -> Result[Queried, RegisterError] waits {
+    let RunsQuery(digest, run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    if declared.digest != digest {
+        fail("NoEntry")
+    }
+    run(declared, operands)
+}
+
+fn dispatch_transact_local[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    mut draft: store.BodyDraft,
+    operands: PackedWrite[H],
+) -> Result[Outcome, Outcome] {
+    let RunsWrite(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    (run.local)(mut draft, operands)
+}
+
+fn dispatch_transact_serve[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    mut draft: store.BodyDraft,
+    operands: PackedWrite[H],
+) -> Result[Bytes, Bytes] {
+    let RunsWrite(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    (run.serve)(mut draft, operands)
+}
+
+fn dispatch_transact_resume[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    mut draft: store.BodyDraft,
+    operands: PackedWrite[H],
+) -> Result[Bytes, Bytes] {
+    let RunsWrite(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    (run.resume)(mut draft, operands)
+}
+
+fn dispatch_transact_trigger[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    mut draft: store.BodyDraft,
+    operands: PackedTrigger[H],
+) -> Result[TriggerSettlement, TriggerBodyError] {
+    let RunsWrite(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    (run.trigger)(mut draft, operands)
+}
+
+fn dispatch_transact_attempt[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    mut draft: store.BodyDraft,
+    operands: PackedTransactAttempt[H],
+) -> Result[Outcome, FencedRefusal] {
+    let RunsWrite(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    (run.attempt)(mut draft, operands)
+}
+
+fn dispatch_fenced_attempt[G: send, H: shareable + inert + send](
+    table: InstalledTable[G, H],
+    row: u64,
+    mut draft: store.BodyDraft,
+    operands: PackedAttempt[H],
+) -> Result[Outcome, FencedRefusal] {
+    let RunsAttempt(run) = installed_row(table, row) else {
+        fail("NoEntry")
+    }
+    run(mut draft, operands)
+}
+
+// Host operations; the bodies are declaration placeholders. The host keeps the table until
+// its release and its last running call, and refuses a name of another table type.
 type Adopted {
     handle: u64,
 }
 
-fn adopt_bindings(table: u64, fact: u64) -> Adopted {
+fn adopt_bindings[T: send](take _table: T) -> Adopted {
     fail("NoEntry")
 }
 
 fn release_bindings(handle: u64) {}
 
-// The caller holds `table` until it releases the handle and has joined every task that
-// can still name it.
-fn adopt_table[G: send, H: shareable + inert + send](table: BoundTable[G, H]) -> u64 {
-    adopt_bindings(capture_word(table), table.fact).handle
-}
-
-fn installed_compute(handle: u64, ordinal: u64, raw: Bytes) -> Outcome {
+fn installed_compute[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    _raw: Bytes,
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            Bytes,
+        ) -> Outcome,
+    ],
+) -> Outcome {
     fail("NoEntry")
 }
 
-fn installed_granted[G: send](
-    handle: u64,
-    ordinal: u64,
-    take job: PackedGrant[G],
+// `installed_compute` for a caller that keeps only the handle, with no G or H in its type.
+fn installed_compute_at[G: send, H: shareable + inert + send](
+    _of: Registry[G, H],
+) -> fn(u64, u64, Bytes) -> Outcome {
+    fn(handle: u64, row: u64, raw: Bytes) -> Outcome {
+        let named: InstalledName[G, H] = InstalledName(at: handle)
+        installed_compute(named, row, raw, dispatch_compute)
+    }
+}
+
+fn installed_granted[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    take _job: PackedGrant[G],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            take PackedGrant[G],
+        ) -> Outcome waits,
+    ],
 ) -> Outcome waits {
     fail("NoEntry")
 }
 
-fn installed_query[H: shareable + inert + send](
-    handle: u64,
-    ordinal: u64,
-    selectors: Box[Slots[H]],
-    operands: PackedRead[H],
+fn installed_query[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    _declared: Slots[H],
+    _operands: PackedRead[H],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            Slots[H],
+            PackedRead[H],
+        ) -> Result[Queried, RegisterError] waits,
+    ],
 ) -> Result[Queried, RegisterError] waits {
     fail("NoEntry")
 }
 
-fn installed_transact_local[H: shareable + inert + send](
-    handle: u64,
-    ordinal: u64,
-    mut draft: store.BodyDraft,
-    writes: store.WriteIndexes,
-    operands: PackedWrite[H],
+fn installed_transact_local[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    mut _draft: store.BodyDraft,
+    _operands: PackedWrite[H],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            mut store.BodyDraft,
+            PackedWrite[H],
+        ) -> Result[Outcome, Outcome],
+    ],
 ) -> Result[Outcome, Outcome] {
     fail("NoEntry")
 }
 
-fn installed_transact_serve[H: shareable + inert + send](
-    handle: u64,
-    ordinal: u64,
-    mut draft: store.BodyDraft,
-    writes: store.WriteIndexes,
-    operands: PackedWrite[H],
+fn installed_transact_serve[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    mut _draft: store.BodyDraft,
+    _operands: PackedWrite[H],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            mut store.BodyDraft,
+            PackedWrite[H],
+        ) -> Result[Bytes, Bytes],
+    ],
 ) -> Result[Bytes, Bytes] {
     fail("NoEntry")
 }
 
-fn installed_transact_resume[H: shareable + inert + send](
-    handle: u64,
-    ordinal: u64,
-    mut draft: store.BodyDraft,
-    writes: store.WriteIndexes,
-    operands: PackedWrite[H],
+fn installed_transact_resume[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    mut _draft: store.BodyDraft,
+    _operands: PackedWrite[H],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            mut store.BodyDraft,
+            PackedWrite[H],
+        ) -> Result[Bytes, Bytes],
+    ],
 ) -> Result[Bytes, Bytes] {
     fail("NoEntry")
 }
 
-fn installed_transact_trigger[H: shareable + inert + send](
-    handle: u64,
-    ordinal: u64,
-    mut draft: store.BodyDraft,
-    writes: store.WriteIndexes,
-    operands: PackedTrigger[H],
+fn installed_transact_trigger[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    mut _draft: store.BodyDraft,
+    _operands: PackedTrigger[H],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            mut store.BodyDraft,
+            PackedTrigger[H],
+        ) -> Result[TriggerSettlement, TriggerBodyError],
+    ],
 ) -> Result[TriggerSettlement, TriggerBodyError] {
     fail("NoEntry")
 }
 
-fn installed_transact_attempt[H: shareable + inert + send](
-    handle: u64,
-    ordinal: u64,
-    mut draft: store.BodyDraft,
-    writes: store.WriteIndexes,
-    operands: PackedTransactAttempt[H],
+fn installed_transact_attempt[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    mut _draft: store.BodyDraft,
+    _operands: PackedTransactAttempt[H],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            mut store.BodyDraft,
+            PackedTransactAttempt[H],
+        ) -> Result[Outcome, FencedRefusal],
+    ],
 ) -> Result[Outcome, FencedRefusal] {
     fail("NoEntry")
 }
 
-fn installed_fenced_attempt[H: shareable + inert + send](
-    handle: u64,
-    ordinal: u64,
-    mut draft: store.BodyDraft,
-    writes: store.WriteIndexes,
-    operands: PackedAttempt[H],
+fn installed_fenced_attempt[G: send, H: shareable + inert + send](
+    _table: InstalledName[G, H],
+    _row: u64,
+    mut _draft: store.BodyDraft,
+    _operands: PackedAttempt[H],
+    _run: StaticFn[
+        fn(
+            InstalledTable[G, H],
+            u64,
+            mut store.BodyDraft,
+            PackedAttempt[H],
+        ) -> Result[Outcome, FencedRefusal],
+    ],
 ) -> Result[Outcome, FencedRefusal] {
     fail("NoEntry")
 }
@@ -791,11 +985,38 @@ fn push_task_slot[G: send, H: shareable + inert + send](
     }
 }
 
+// A host adopts the rows with this before a factory that never takes its registration.
+// It calls Compute and Granted rows itself, so their dispatchers are linked here.
+fn bound_adopt[G: send, H: shareable + inert + send](mut table: BoundTable[G, H]) -> u64 {
+    let compute: BoundAdapter[
+        fn(InstalledTable[G, H], u64, Bytes) -> Outcome,
+    ] = bound_adapter(dispatch_compute)
+    let granted: BoundAdapter[
+        fn(InstalledTable[G, H], u64, take PackedGrant[G]) -> Outcome waits,
+    ] = bound_adapter(dispatch_granted)
+    if descriptor_word(compute) == descriptor_word(granted) {
+        fail("NoEntry")
+    }
+    let Registered(take reg) = replace(mut table.registered, HandedOff) else {
+        fail("NoEntry")
+    }
+    let mut head = take reg
+    let CapturedRows(take rows) = replace(mut head.slots, CapturedRows(list.new())) else {
+        fail("runner: registration already transferred")
+    }
+    let mut runs: List[InstalledRun[G, H]] = list.with_capacity(list.len(rows))
+    for take row in take rows {
+        let RegisteredSlot(binding: take held, ..) = take row
+        let BoundRow(run: take run, ..) = take held
+        list.push(mut runs, take run)
+    }
+    adopt_bindings(InstalledTable(rows: take runs)).handle
+}
+
 fn bound_handoff[G: send, H: shareable + inert + send](
     mut table: BoundTable[G, H],
-    handle: u64,
 ) -> ServingActivation[G, H] {
-    let Registered(take reg) = replace(mut table.registered, Transferred(list.new())) else {
+    let Registered(take reg) = replace(mut table.registered, HandedOff) else {
         fail("NoEntry")
     }
     let mut head = take reg
@@ -807,10 +1028,19 @@ fn bound_handoff[G: send, H: shareable + inert + send](
     let CapturedRows(take rows) = replace(mut head.slots, TaskRows(plan, list.new())) else {
         fail("runner: registration already transferred")
     }
-    let mut owners: List[BoundRow] = list.new()
+    let mut adapters: List[(Slot[G, H], u64)] = list.with_capacity(list.len(rows))
+    let mut runs: List[InstalledRun[G, H]] = list.with_capacity(list.len(rows))
     for take row in take rows {
         let RegisteredSlot(adapter: take adapter, binding: take held, ..) = take row
-        let ordinal = list.len(owners)
+        let BoundRow(run: take run, room, ..) = take held
+        list.push(mut adapters, (take adapter, room))
+        list.push(mut runs, take run)
+    }
+    let handle = adopt_bindings(InstalledTable(rows: take runs)).handle
+    let named: InstalledName[G, H] = InstalledName(at: handle)
+    let mut ordinal = 0u64
+    for take row in take adapters {
+        let (take adapter, room) = take row
         let mut writer: Option[Slot[G, H]] = None
         let mut reader: Option[Slot[G, H]] = None
         let mut session: Option[Slot[G, H]] = None
@@ -819,19 +1049,19 @@ fn bound_handoff[G: send, H: shareable + inert + send](
                 if option.is_some(head.permission) {
                     writer = Some(Compute(
                         fn(raw: Bytes) -> Outcome {
-                            installed_compute(handle, ordinal, raw)
+                            installed_compute(named, ordinal, raw, dispatch_compute)
                         },
                     ))
                 }
                 session = Some(Compute(
                     fn(raw: Bytes) -> Outcome {
-                        installed_compute(handle, ordinal, raw)
+                        installed_compute(named, ordinal, raw, dispatch_compute)
                     },
                 ))
             },
             Granted(_) => {
-                writer = Some(installed_grant_slot(handle, ordinal, held.room))
-                session = Some(installed_grant_slot(handle, ordinal, held.room))
+                writer = Some(installed_grant_slot(handle, ordinal, room))
+                session = Some(installed_grant_slot(handle, ordinal, room))
             },
             Query(n, s, take entry) => {
                 let mut q = take entry
@@ -863,7 +1093,7 @@ fn bound_handoff[G: send, H: shareable + inert + send](
                             old,
                             execute: execute_packed_query,
                         )
-                        match installed_query(handle, ordinal, selectors, operands) {
+                        match installed_query(named, ordinal, selectors, operands, dispatch_query) {
                             Ok(take projected) => take projected,
                             Error(_) => Stopped(Refused(NoEntry)),
                         }
@@ -873,7 +1103,7 @@ fn bound_handoff[G: send, H: shareable + inert + send](
             },
             Transact(n, s, take check, take drafts) => {
                 let local = option.is_some(drafts.local)
-                writer = Some(Transact(n, s, take check, installed_writes(handle, ordinal, local)))
+                writer = Some(Transact(n, s, take check, installed_writes(named, ordinal, local)))
             },
             Fenced(n, s, _) => {
                 writer = Some(Fenced(
@@ -888,16 +1118,17 @@ fn bound_handoff[G: send, H: shareable + inert + send](
                         raw: Bytes,
                     ) -> Result[Outcome, FencedRefusal] {
                         installed_fenced_attempt(
-                            handle,
+                            named,
                             ordinal,
                             mut draft,
-                            indexes,
                             PackedAttempt(
+                                indexes: store.write_rows(indexes),
                                 handles: view h,
                                 tables: view tables,
                                 active: view active,
                                 raw: view raw,
                             ),
+                            dispatch_fenced_attempt,
                         )
                     },
                 ))
@@ -907,9 +1138,8 @@ fn bound_handoff[G: send, H: shareable + inert + send](
         push_task_slot(mut head, take writer)
         push_task_slot(mut publisher_owner, take reader)
         push_task_slot(mut sessions, take session)
-        list.push(mut owners, take held)
+        ordinal += 1u64
     }
-    table.registered = Transferred(take owners)
     ServingActivation(
         place: table.place,
         n_place: table.n_place,
@@ -925,9 +1155,11 @@ fn bound_handoff[G: send, H: shareable + inert + send](
     )
 }
 
-fn run_installed_job[G: send](take work: (u64, u64, PackedGrant[G])) -> Outcome waits {
-    let (handle, ordinal, take job) = take work
-    installed_granted(handle, ordinal, take job)
+fn run_installed_job[G: send, H: shareable + inert + send](
+    take work: (InstalledName[G, H], u64, PackedGrant[G]),
+) -> Outcome waits {
+    let (named, ordinal, take job) = take work
+    installed_granted(named, ordinal, take job, dispatch_granted)
 }
 
 fn installed_grant_slot[G: send, H: shareable + inert + send](
@@ -935,6 +1167,7 @@ fn installed_grant_slot[G: send, H: shareable + inert + send](
     ordinal: u64,
     n: u64,
 ) -> Slot[G, H] {
+    let named: InstalledName[G, H] = InstalledName(at: handle)
     Granted(
         fn() -> GrantedLaunch[G] {
             GrantedLaunch(
@@ -947,7 +1180,7 @@ fn installed_grant_slot[G: send, H: shareable + inert + send](
                     take notice: Option[JobReport],
                 ) -> Result[Task[Outcome], Capacity] {
                     let work = (
-                        handle,
+                        named,
                         ordinal,
                         PackedGrant(source: take grant, caller: take author, argument: take raw),
                     )
@@ -979,8 +1212,8 @@ fn installed_grant_slot[G: send, H: shareable + inert + send](
     )
 }
 
-fn installed_writes[H: shareable + inert + send](
-    handle: u64,
+fn installed_writes[G: send, H: shareable + inert + send](
+    named: InstalledName[G, H],
     ordinal: u64,
     unrecovered: bool,
 ) -> TransactAdapters[H] {
@@ -1003,11 +1236,17 @@ fn installed_writes[H: shareable + inert + send](
         raw: Bytes,
     ) -> Result[Outcome, Outcome] {
         installed_transact_local(
-            handle,
+            named,
             ordinal,
             mut draft,
-            indexes,
-            PackedWrite(handles: view h, author: view author, sent_by: view sent_by, raw: view raw),
+            PackedWrite(
+                indexes: store.write_rows(indexes),
+                handles: view h,
+                author: view author,
+                sent_by: view sent_by,
+                raw: view raw,
+            ),
+            dispatch_transact_local,
         )
     }
     let local = if unrecovered {
@@ -1024,11 +1263,17 @@ fn installed_writes[H: shareable + inert + send](
         raw: Bytes,
     ) -> Result[Bytes, Bytes] {
         installed_transact_serve(
-            handle,
+            named,
             ordinal,
             mut draft,
-            indexes,
-            PackedWrite(handles: view h, author: view author, sent_by: view sent_by, raw: view raw),
+            PackedWrite(
+                indexes: store.write_rows(indexes),
+                handles: view h,
+                author: view author,
+                sent_by: view sent_by,
+                raw: view raw,
+            ),
+            dispatch_transact_serve,
         )
     }
     let resume_entry = fn(
@@ -1040,11 +1285,17 @@ fn installed_writes[H: shareable + inert + send](
         raw: Bytes,
     ) -> Result[Bytes, Bytes] {
         installed_transact_resume(
-            handle,
+            named,
             ordinal,
             mut draft,
-            indexes,
-            PackedWrite(handles: view h, author: view author, sent_by: view sent_by, raw: view raw),
+            PackedWrite(
+                indexes: store.write_rows(indexes),
+                handles: view h,
+                author: view author,
+                sent_by: view sent_by,
+                raw: view raw,
+            ),
+            dispatch_transact_resume,
         )
     }
     let trigger = fn(
@@ -1056,16 +1307,17 @@ fn installed_writes[H: shareable + inert + send](
         pending: triggers.Pending,
     ) -> Result[TriggerSettlement, TriggerBodyError] {
         installed_transact_trigger(
-            handle,
+            named,
             ordinal,
             mut draft,
-            indexes,
             PackedTrigger(
+                indexes: store.write_rows(indexes),
                 handles: view h,
                 author: view author,
                 tables: view tables,
                 pending: view pending,
             ),
+            dispatch_transact_trigger,
         )
     }
     let attempt = fn(
@@ -1078,17 +1330,18 @@ fn installed_writes[H: shareable + inert + send](
         raw: Bytes,
     ) -> Result[Outcome, FencedRefusal] {
         installed_transact_attempt(
-            handle,
+            named,
             ordinal,
             mut draft,
-            indexes,
             PackedTransactAttempt(
+                indexes: store.write_rows(indexes),
                 handles: view h,
                 author: view author,
                 tables: view tables,
                 active: view active,
                 raw: view raw,
             ),
+            dispatch_transact_attempt,
         )
     }
     TransactAdapters(

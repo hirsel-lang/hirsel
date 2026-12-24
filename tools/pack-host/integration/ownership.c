@@ -31,9 +31,11 @@ extern int hpr_transfer_held(uint64_t, uint64_t, uint64_t, uint64_t, void *, uin
 extern int hpr_escape_message(uint64_t, uint64_t, uint64_t, uint64_t, uint8_t *, uint64_t, uint64_t,
                               uint64_t *);
 enum {
-    SCOPE, EPOCH, MOUNTS, ALLOWANCE, ACTIVATE, FACT, KEY, DROP, FACTORY,
-    ADAPTER, DESCRIPTOR, TABLE_SIZE, TABLE_ALIGN, NAME, NAME_LEN, PLAN_WORDS = 22
+    SCOPE, EPOCH, MOUNTS, ALLOWANCE, ACTIVATE, FACT, KEY, DROP, ADOPT, FACTORY,
+    COMPUTE, GRANTED, TABLE_SIZE, TABLE_ALIGN, NAME, NAME_LEN, IDENTITY = 21, PLAN_WORDS = 25
 };
+typedef struct { uint64_t handle, status; } Adopted;
+extern Adopted hpr_place_adopt_bindings(HirselCoreContext *, void *, const uint64_t *);
 extern uint64_t hirsel_core_pool_pin_pc(uintptr_t, uint8_t *, uint64_t *);
 extern void hirsel_core_pool_unpin(uint64_t);
 extern void *hirsel_core_code_bind(void *);
@@ -52,12 +54,13 @@ typedef struct {
     void *slot;
     void *held[2];
     int fd;
-    unsigned order;
+    unsigned order, swept;
 } Generation;
 
 static Generation old, next;
 static unsigned released;
 static unsigned cleaned;
+static enum { STARTS, NOT_ADOPTED, FAILS_ADOPTED } replacement;
 static const uint8_t witness[32] = {23};
 static _Thread_local Generation *current;
 
@@ -71,8 +74,8 @@ static uint8_t activate(HirselCoreContext *ctx, void *table, uint64_t allowance)
 static uint8_t fact(HirselCoreContext *ctx, uint64_t *out, Generation **table,
                     uint64_t row, uint64_t field) {
     assert(ctx && *table == current && !row);
-    const uint64_t facts[] = {0, 1, 0, current->data + hpr_rows * 8, (uintptr_t)table, 128, 128, 9, 0, 0};
-    assert(field < sizeof facts / sizeof *facts);
+    const uint64_t facts[] = {0, 1, 0, 0, 0, 128, 128, 9, 0, 0};
+    assert(field < sizeof facts / sizeof *facts && field != 3 && field != 4 && field != 8);
     *out = facts[field];
     return 0;
 }
@@ -84,12 +87,41 @@ static uint8_t key(HirselCoreContext *ctx, uint64_t *out, Generation **table,
     return 0;
 }
 
+static uint8_t adopt(HirselCoreContext *ctx, uint64_t *out, Generation **table) {
+    assert(ctx && *table == current && !current->swept);
+    const bool large = replacement == NOT_ADOPTED && current == &next;
+    const uint64_t shape[] = {current->text, 0, 0, 0, large ? 4096 : 8, 8, current->text + 128};
+    Adopted got = hpr_place_adopt_bindings(ctx, table, shape);
+    if (large) {
+        assert(!got.handle && got.status == 1 && current->swept == 1);
+        return got.status;
+    }
+    assert(got.handle && !got.status);
+    // A Place adopts one table. The refused one is released by the host.
+    Generation *spare = current;
+    assert(hpr_place_adopt_bindings(ctx, &spare, shape).status && current->swept == 1);
+    current->swept = 0;
+    *out = got.handle;
+    return 0;
+}
+
+static bool sweep(HirselCoreContext *ctx, void *rows, uint64_t *cursor, HirselCoreWorklist *list) {
+    Generation *g = *(Generation **)rows;
+    assert(ctx && list && !*cursor && !g->order && !g->swept);
+    g->swept = 1;
+    return true;
+}
+
 static uint8_t factory(HirselCoreContext *ctx, const HirselCoreProcessConfig *config,
                        HirselCoreMainResult *result) {
     assert(config->grants_len == 3 && !result->kind);
     assert(!hpr_place_serving_entry(ctx, 5));
     assert(hpr_place_serving_entry(ctx, 4));
     assert(!hpr_place_serving_entry(ctx, 4));
+    if (replacement && current == &next) {
+        assert(replacement == FAILS_ADOPTED);
+        return 1;
+    }
     current->grant = config->grants[1];
     PlaceLayout layout = {sizeof(uint64_t), 8, 8, (HirselCoreDropRecipe)(current->text + 96)};
     for (uint64_t i = 0; i < 2; i++) {
@@ -130,7 +162,7 @@ static bool clean(HirselCoreContext *ctx, void *value, uint64_t *cursor, HirselC
 
 static uint8_t drop(HirselCoreContext *ctx, void *unit, Generation **table) {
     current = *table;
-    assert(ctx && unit && *table == current && !current->order);
+    assert(ctx && unit && *table == current && !current->order && current->swept == 1);
     assert(fcntl(current->fd, F_GET_SEALS) == 15);
 #ifdef __aarch64__
     assert(*(uint32_t *)current->text == 0x58000050);
@@ -142,8 +174,9 @@ static uint8_t drop(HirselCoreContext *ctx, void *unit, Generation **table) {
     return 0;
 }
 
-static uint8_t compute(HirselCoreContext *ctx, void *raw, Generation **table, HirselCoreBuffer *input) {
-    assert(ctx && input->len == 8);
+static uint8_t compute(HirselCoreContext *ctx, void *raw, Generation **table, uint64_t row,
+                       HirselCoreBuffer *input) {
+    assert(ctx && !row && input->len == 8 && !(*table)->swept);
     struct Result { uint8_t tag; HirselCoreBuffer bytes; };
     static uint64_t answer;
     memcpy(&answer, input->data, 8);
@@ -184,7 +217,7 @@ static void jump(uint8_t *where, uintptr_t target) {
 }
 
 static void start(Generation *g, uint64_t epoch) {
-    uint8_t text[112] = {0}, data[8192] = {0}, binding[64] = {0};
+    uint8_t text[160] = {0}, data[8192] = {0}, binding[64] = {0};
     uint64_t layout[3], symbols[hpr_rows], pin[2];
     jump(text, (uintptr_t)activate);
     jump(text+16, (uintptr_t)fact);
@@ -193,6 +226,9 @@ static void start(Generation *g, uint64_t epoch) {
     jump(text+64, (uintptr_t)key);
     jump(text+80, (uintptr_t)compute);
     jump(text+96, (uintptr_t)clean);
+    jump(text+112, (uintptr_t)adopt);
+    jump(text+128, (uintptr_t)sweep);
+    jump(text+144, (uintptr_t)abort);
     size_t off = hpr_rows * 8;
     assert(off + 8 < sizeof data);
     data[off+8] = g == &old ? 'a' : 'b';
@@ -207,8 +243,9 @@ static void start(Generation *g, uint64_t epoch) {
     data[off+57] = 'x';
     uint64_t scope = distinct_pools ? epoch : 1;
     uint64_t plan[PLAN_WORDS] = {[SCOPE]=scope, [EPOCH]=epoch, [ALLOWANCE]=epoch*1024,
-        [ACTIVATE]=0, [FACT]=16, [FACTORY]=32, [DROP]=48, [KEY]=64, [ADAPTER]=80,
-        [DESCRIPTOR]=off, [TABLE_SIZE]=8, [TABLE_ALIGN]=8, [NAME]=off+8, [NAME_LEN]=1};
+        [ACTIVATE]=0, [FACT]=16, [FACTORY]=32, [DROP]=48, [KEY]=64, [ADOPT]=112,
+        [COMPUTE]=80, [GRANTED]=144, [IDENTITY]=g->text, [TABLE_SIZE]=8, [TABLE_ALIGN]=8,
+        [NAME]=off+8, [NAME_LEN]=1};
     assert(!hpr_offer_place(g->owner, text, sizeof text, data, sizeof data, binding, sizeof binding,
                             plan, PLAN_WORDS, data, 1));
     struct stat candidate;
@@ -228,7 +265,13 @@ static void start(Generation *g, uint64_t epoch) {
     g->slot = hpr_open(g->owner, 0, scope, epoch, 0, 65536, &error, 1);
     assert(g->slot);
     g->origin = hpr_registration(g->slot);
-    assert(!hpr_publish(g->slot, 0, g->origin, 0) && !hpr_admit_entry(g->slot));
+    assert(!hpr_publish(g->slot, 0, g->origin, 0));
+    if (replacement && g == &next) {
+        assert(hpr_admit_entry(g->slot) == EACCES);
+        hpr_retire(g->slot);
+        return;
+    }
+    assert(!hpr_admit_entry(g->slot));
     assert(!hpr_checkout(g->owner, pin, 2));
     uint8_t entry[9];
     assert(hpr_binding_key(g->owner, g->origin, entry, sizeof entry) == 9);
@@ -357,6 +400,27 @@ static void bound_code(void) {
     hirsel_core_code_identity(copy, &name);
     assert(name.len == 2 && name.data[0] == 3 && name.data[1] == 'x');
     hirsel_core_code_drop(copy);
+    backing(&old, false);
+}
+
+// A replacement that can't adopt its table, or fails once it has, ends without a trace.
+// Its table and registration are released once, and the old version still answers.
+static void failed_replacement(void) {
+    released = cleaned = 0;
+    transfer_reply = false;
+    old = next = (Generation){0};
+    start(&old, 1);
+    for (replacement = NOT_ADOPTED; replacement <= FAILS_ADOPTED; replacement++) {
+        uint64_t answer;
+        next = (Generation){0};
+        start(&next, 2);
+        assert(next.swept == 1 && next.order == 1 && released == 1 && !cleaned);
+        backing(&next, false);
+        assert(!hpr_compute(old.owner, old.pin, 40, &answer, 1) && answer == 41);
+        released = 0;
+    }
+    replacement = STARTS;
+    retire(&old, 1);
     backing(&old, false);
 }
 
@@ -504,6 +568,8 @@ int main(void) {
     puts("post-fork Held across two pools, child cleanup and reap on explicit drop and shutdown");
     bound_code();
     puts("code.bind and code.share retain a retired Place descriptor through final code.drop");
+    failed_replacement();
+    puts("two replacements that failed to start left the old version answering");
     joins();
     puts("automatic cross-Place literal, cause and Held, 41 to 42, checkout drop and shutdown reclaimed both bands and fds");
 }

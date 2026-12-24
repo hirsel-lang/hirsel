@@ -700,7 +700,7 @@ and a Place binding whose identities or addresses differ from the checked member
 | Who holds the table | the pack host | the process's runtime | the task that started the Place |
 | How Runner gets the activation | `installed_bindings` | `installed_bindings` | made in place, then adopted |
 | Recipe binding check | at installation | at assembly (the row is `Place(binding)`) | none: there is no recipe row and the registration is linked code |
-| Dormant, frozen captures, G8c slot | yes | no | no |
+| Dormant, G8c slot | yes | no | no |
 | Staged or draining generation | yes | no, a restart replaces it | no |
 
 The first two columns are executor-blind: a Place package writes one start, its

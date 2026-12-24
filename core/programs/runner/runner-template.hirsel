@@ -66,7 +66,7 @@ type Template[G: send]: shareable + send {
 
 type RegisteredSlot[G: send, H: shareable + inert + send]: send {
     adapter: Slot[G, H],
-    binding: BoundRow,
+    binding: BoundRow[G, H],
     ordinal: u64,
 }
 
@@ -170,26 +170,47 @@ pub opaque type Registry[G: send, H: shareable + inert + send]: send {
     activation: u64,
 }
 
-type BoundAdapters: send =
-    ComputeAdapter(u64)
-    | GrantedAdapter(u64)
-    | WriteAdapter(Box[WriteDescriptors])
-    | QueryAdapter(u64)
-    | AttemptAdapter(u64)
-
-type WriteDescriptors: send {
-    local: u64,
-    serve: u64,
-    resume: u64,
-    trigger: u64,
-    attempt: u64,
+type InstalledWrites[H: shareable + inert + send]: send {
+    local: own[send] fn(mut store.BodyDraft, PackedWrite[H]) -> Result[Outcome, Outcome],
+    serve: own[send] fn(mut store.BodyDraft, PackedWrite[H]) -> Result[Bytes, Bytes],
+    resume: own[send] fn(mut store.BodyDraft, PackedWrite[H]) -> Result[Bytes, Bytes],
+    trigger: own[send] fn(
+        mut store.BodyDraft,
+        PackedTrigger[H],
+    ) -> Result[TriggerSettlement, TriggerBodyError],
+    attempt: own[send] fn(
+        mut store.BodyDraft,
+        PackedTransactAttempt[H],
+    ) -> Result[Outcome, FencedRefusal],
 }
 
-type BoundRow: send {
-    adapters: BoundAdapters,
+// One adopted row. A query names the declarations it was registered with by their digest.
+type InstalledRun[G: send, H: shareable + inert + send]: send =
+    RunsCompute(own[send] fn(Bytes) -> Outcome)
+    | RunsGranted(own[send] fn(take PackedGrant[G]) -> Outcome waits)
+    | RunsWrite(Box[InstalledWrites[H]])
+    | RunsQuery(
+        Bytes,
+        own[send] fn(Slots[H], PackedRead[H]) -> Result[Queried, RegisterError] waits,
+    )
+    | RunsAttempt(
+        own[send] fn(mut store.BodyDraft, PackedAttempt[H]) -> Result[Outcome, FencedRefusal],
+    )
+
+type BoundRow[G: send, H: shareable + inert + send]: send {
+    run: InstalledRun[G, H],
     room: u64,
     steps: u64,
-    capture: own[send] fn() -> u64,
+}
+
+// What the host adopts: rows and nothing else. Each closure owns its own capture.
+type InstalledTable[G: send, H: shareable + inert + send]: send {
+    rows: List[InstalledRun[G, H]],
+}
+
+// The host's number for an adopted InstalledTable[G, H].
+type InstalledName[G: send, H: shareable + inert + send]: shareable + inert + send {
+    at: u64,
 }
 
 pub opaque type BoundTable[G: send, H: shareable + inert + send]: send {
@@ -199,6 +220,7 @@ pub opaque type BoundTable[G: send, H: shareable + inert + send]: send {
     fact: u64,
     key: u64,
     release: u64,
+    adopt: u64,
 }
 
 type RegistrationState[
@@ -207,12 +229,11 @@ type RegistrationState[
 ]: send =
     Registered(Registry[G, H])
     | RefusedRegistration(RegisterError)
-    | Transferred(List[BoundRow])
+    | HandedOff
 
 // Private compiler operations (PACK-17). The bodies are declaration placeholders.
 // `bound_adapter` closes the named function into its private native adapter;
-// `descriptor_word` is that adapter's descriptor address and `capture_word` the address of
-// a capture in place.
+// `descriptor_word` is that adapter's descriptor address.
 type BoundAdapter[F] {
     word: u64,
 }
@@ -225,22 +246,101 @@ fn descriptor_word[F](f: BoundAdapter[F]) -> u64 {
     f.word
 }
 
-fn capture_word[C](_capture: C) -> u64 {
-    0u64
+// Every row is built here, so no capture holds a resource, a right or a shared cell.
+fn compute_run[G: send, H: shareable + inert + send, C: inert + send](
+    take capture: C,
+    run: fn(C, Bytes) -> Outcome,
+) -> InstalledRun[G, H] {
+    RunsCompute(fn(raw: Bytes) -> Outcome {
+        run(capture, raw)
+    })
 }
 
-fn packed_row[C: inert + send](
-    take adapters: BoundAdapters,
+fn granted_run[G: send, H: shareable + inert + send, C: inert + send](
     take capture: C,
-    n: u64,
-    s: u64,
-) -> BoundRow {
-    let mut held: List[C] = list.with_capacity(1u64)
-    list.push(mut held, take capture)
-    let at: own[send] fn() -> u64 = fn() -> u64 {
-        capture_word(held[0u64])
-    }
-    BoundRow(adapters: take adapters, room: n, steps: s, capture: take at)
+    run: fn(C, take PackedGrant[G]) -> Outcome waits,
+) -> InstalledRun[G, H] {
+    RunsGranted(fn(take job: PackedGrant[G]) -> Outcome waits {
+        run(capture, take job)
+    })
+}
+
+fn query_run[G: send, H: shareable + inert + send, C: inert + send](
+    take capture: C,
+    run: fn(C, Slots[H], PackedRead[H]) -> Result[Queried, RegisterError] waits,
+    digest: Bytes,
+) -> InstalledRun[G, H] {
+    RunsQuery(
+        clone(digest),
+        fn(declared: Slots[H], operands: PackedRead[H]) -> Result[Queried, RegisterError] waits {
+            run(capture, declared, operands)
+        },
+    )
+}
+
+fn attempt_run[G: send, H: shareable + inert + send, C: inert + send](
+    take capture: C,
+    run: fn(C, mut store.BodyDraft, PackedAttempt[H]) -> Result[Outcome, FencedRefusal],
+) -> InstalledRun[G, H] {
+    RunsAttempt(
+        fn(
+            mut draft: store.BodyDraft,
+            operands: PackedAttempt[H],
+        ) -> Result[Outcome, FencedRefusal] {
+            run(capture, mut draft, operands)
+        },
+    )
+}
+
+type WriteBodies[C, H: shareable + inert + send] {
+    local: fn(C, mut store.BodyDraft, PackedWrite[H]) -> Result[Outcome, Outcome],
+    reply: fn(C, mut store.BodyDraft, PackedWrite[H]) -> Result[Bytes, Bytes],
+    trigger: fn(
+        C,
+        mut store.BodyDraft,
+        PackedTrigger[H],
+    ) -> Result[TriggerSettlement, TriggerBodyError],
+    attempt: fn(
+        C,
+        mut store.BodyDraft,
+        PackedTransactAttempt[H],
+    ) -> Result[Outcome, FencedRefusal],
+}
+
+fn write_run[G: send, H: shareable + inert + send, C: inert + send](
+    bodies: WriteBodies[C, H],
+    capture: C,
+) -> InstalledRun[G, H] {
+    let WriteBodies(local, reply, trigger, attempt) = bodies
+    let (for_local, for_serve) = (store.copy_env(capture), store.copy_env(capture))
+    let (for_resume, for_trigger) = (store.copy_env(capture), store.copy_env(capture))
+    let for_attempt = store.copy_env(capture)
+    RunsWrite(box.new(InstalledWrites(
+        local: fn(
+            mut draft: store.BodyDraft,
+            operands: PackedWrite[H],
+        ) -> Result[Outcome, Outcome] {
+            local(for_local, mut draft, operands)
+        },
+        serve: fn(mut draft: store.BodyDraft, operands: PackedWrite[H]) -> Result[Bytes, Bytes] {
+            reply(for_serve, mut draft, operands)
+        },
+        resume: fn(mut draft: store.BodyDraft, operands: PackedWrite[H]) -> Result[Bytes, Bytes] {
+            reply(for_resume, mut draft, operands)
+        },
+        trigger: fn(
+            mut draft: store.BodyDraft,
+            operands: PackedTrigger[H],
+        ) -> Result[TriggerSettlement, TriggerBodyError] {
+            trigger(for_trigger, mut draft, operands)
+        },
+        attempt: fn(
+            mut draft: store.BodyDraft,
+            operands: PackedTransactAttempt[H],
+        ) -> Result[Outcome, FencedRefusal] {
+            attempt(for_attempt, mut draft, operands)
+        },
+    )))
 }
 
 fn refusal_code(e: RegisterError) -> u64 {
@@ -273,6 +373,7 @@ fn bound_place_within[G: send, H: shareable + inert + send](
     let fact: BoundAdapter[fn(BoundTable[G, H], u64, u64) -> u64] = bound_adapter(bound_fact)
     let key: BoundAdapter[fn(BoundTable[G, H], u64, u64) -> u64] = bound_adapter(bound_key)
     let release: BoundAdapter[fn(take BoundTable[G, H])] = bound_adapter(bound_release)
+    let adopt: BoundAdapter[fn(mut BoundTable[G, H]) -> u64] = bound_adapter(bound_adopt)
     let registered: RegistrationState[G, H] = match placed(place, room) {
         Ok(take r) => Registered(take r),
         Error(take e) => RefusedRegistration(take e),
@@ -284,13 +385,13 @@ fn bound_place_within[G: send, H: shareable + inert + send](
         fact: descriptor_word(fact),
         key: descriptor_word(key),
         release: descriptor_word(release),
+        adopt: descriptor_word(adopt),
     )
 }
 
-// Field 0 is the refusal code and 1 the row count. For a row: 2 its kind, 3 its adapter's
-// descriptor address, 4 its capture's address, 5 its byte bound, 6 its step bound and 7 its
-// key's length. Field 8 lends the query's slot declarations. Field 9 belongs to
-// the whole registration, including registrations with no checked rows.
+// Field 0 is the refusal code and 1 the row count. For a row: 2 its kind, 5 its byte
+// bound, 6 its step bound and 7 its key's length. Field 9 belongs to the whole
+// registration, including registrations with no checked rows.
 fn bound_fact[G: send, H: shareable + inert + send](
     t: BoundTable[G, H],
     row: u64,
@@ -329,59 +430,25 @@ fn bound_fact[G: send, H: shareable + inert + send](
             0u64
         }
     }
-    if row >= list.len(captured_rows(registered)) || field > 13u64 {
+    if row >= list.len(captured_rows(registered)) {
         fail("runner: no such binding fact")
     }
     let rows = captured_rows(registered)
     let entry_slot = view rows[row]
     let r = view entry_slot.binding
-    if field >= 10u64 {
-        let WriteAdapter(members) = view r.adapters else {
-            fail("runner: binding has no transaction adapter family")
-        }
-        return match field {
-            10u64 => members.serve,
-            11u64 => members.resume,
-            12u64 => members.trigger,
-            _ => members.attempt,
-        }
+    match field {
+        2u64 => match r.run {
+            RunsCompute(_) => 0u64,
+            RunsGranted(_) => 1u64,
+            RunsWrite(_) => 2u64,
+            RunsQuery(..) => 3u64,
+            RunsAttempt(_) => 4u64,
+        },
+        5u64 => r.room,
+        6u64 => r.steps,
+        7u64 => list.len(registered.t.rows[entry_slot.ordinal].key),
+        _ => fail("runner: no such binding fact"),
     }
-    if field == 2u64 {
-        match r.adapters {
-            ComputeAdapter(_) => 0u64,
-            GrantedAdapter(_) => 1u64,
-            WriteAdapter(_) => 2u64,
-            QueryAdapter(_) => 3u64,
-            AttemptAdapter(_) => 4u64,
-        }
-    } else if field == 3u64 {
-        match r.adapters {
-            ComputeAdapter(address) => address,
-            GrantedAdapter(address) => address,
-            WriteAdapter(members) => members.local,
-            QueryAdapter(address) => address,
-            AttemptAdapter(address) => address,
-        }
-    } else if field == 4u64 {
-        (r.capture)()
-    } else if field == 5u64 {
-        r.room
-    } else if field == 6u64 {
-        r.steps
-    } else if field == 7u64 {
-        list.len(registered.t.rows[entry_slot.ordinal].key)
-    } else {
-        match captured_rows(registered)[row].adapter {
-            Query(_, _, entry) => declaration_address(entry),
-            _ => 0u64,
-        }
-    }
-}
-
-// A query's selectors stay boxed from registration to its last run, so the box's address is
-// the declarations word `installed_query` lends.
-fn declaration_address[H: send](entry: QueryEntry[H]) -> u64 {
-    capture_word(entry.slots.declared)
 }
 
 fn bound_key[G: send, H: shareable + inert + send](t: BoundTable[G, H], row: u64, at: u64) -> u64 {
@@ -759,7 +826,7 @@ fn insert[G: send, H: shareable + inert + send](
     take d: Option[Exported],
     take s: Slot[G, H],
     take argument: Option[CheckedArgument],
-    take binding: BoundRow,
+    take binding: BoundRow[G, H],
 ) -> Result[(), RegisterError] {
     if is_view(s) {
         let available = view_group_allowance(r.reply_max)
@@ -1029,7 +1096,7 @@ cold fn finish_register_granted[G: send, H: shareable + inert + send](
     take result_schema: Bytes,
     take made: own[send] fn() -> GrantedLaunch[G],
     check: CheckedArgument,
-    take row: BoundRow,
+    take row: BoundRow[G, H],
     attempt_only: bool,
 ) -> Result[(), RegisterError] {
     let (
@@ -1065,14 +1132,10 @@ fn register_granted[G: send, H: shareable + inert + send, A: codec, R: codec](
     std.codec.schema(ca, mut args_schema) ?=> |_| Bounds
     let reply_max = r.reply_max
     let made = granted_launch_factory(f, ca, cr, n, s, reply_max)
-    let adapter: BoundAdapter[
-        fn(BoundGranted[G, A, R], take PackedGrant[G]) -> Outcome waits,
-    ] = bound_adapter(bound_granted)
-    let row = packed_row(
-        GrantedAdapter(descriptor_word(adapter)),
-        BoundGranted(f: f, ca: ca, cr: cr, reply_max, s: s),
-        n,
-        s,
+    let row: BoundRow[G, H] = BoundRow(
+        run: granted_run(BoundGranted(f: f, ca: ca, cr: cr, reply_max, s: s), bound_granted),
+        room: n,
+        steps: s,
     )
     let attempt_only = match f {
         GrantedAttempt(_) => true,

@@ -1,10 +1,33 @@
-// PACK-17 standalone tables. Runner pins captures and declarations through
-// the last joined invocation. Only the directory belongs to the execution.
-// A directory has next, handle, count, then 64-byte rows containing kind,
-// capture, declarations and up to five resolved adapter addresses.
-struct BindingCall { run: fn(u64, u64, u64, u64) -> u8 }
+// PACK-17 tables of installed handlers. A root keeps the tables its tasks
+// adopted. The program states a table's type and the dispatcher that reads its
+// rows, so nothing here knows the layout of a table.
+type AdoptedTable {
+    identity: Inline[u64, 4],
+    size: u64,
+    release: u64,
+    data: u64,
+    next: u64,
+    number: u64,
+    // The calls that are running. A closed table takes no more, and the last
+    // one to return releases it.
+    calls: u64,
+    closed: u64,
+}
+
+// The type's identity, then the table's size, alignment and release entry.
+type TableShape { identity: Inline[u64, 4], size: u64, align: u64, release: u64 }
+
+type RowRequest {
+    out: u64,
+    row: u64,
+    a: u64,
+    b: u64,
+    dispatcher: u64,
+    identity: Inline[u64, 4],
+}
+
 struct BindingQuery { run: fn(u64, u64, u64, u64, u64) -> u8 }
-struct BindingWrite { run: fn(u64, u64, u64, u64, u64, u64) -> u8 }
+struct RowDispatcher { run: fn(u64, u64, u64, u64, u64, u64) -> u8 }
 
 const binding_refusal: Inline[u64, 1] = [0x7972746e456f4e]
 
@@ -43,50 +66,6 @@ fn binding_code(descriptor: u64) -> u64 noalloc {
     }
 }
 
-@private_kernel
-fn binding_row(ctx: u64, table: u64, fact: u64, ordinal: u64, row: u64) -> u8 noalloc {
-    let mut status = rt.borrow(BindingQuery, fact).run(ctx, row, table, ordinal, 2)
-    if status == 0u8 {
-        let kind = rt.load64(row)
-        if kind > 4 {
-            status = binding_missing(ctx)
-        }
-        let count = if kind == 2 {
-            5
-        } else {
-            1
-        }
-        let mut i = 0
-        while status == 0u8 && i < count {
-            let at = row + 24 + i * 8
-            let field = if i == 0 {
-                3
-            } else {
-                9 + i
-            }
-            status = rt.borrow(BindingQuery, fact).run(ctx, at, table, ordinal, field)
-            if status == 0u8 {
-                let code = binding_code(rt.load64(at))
-                if code == 0 {
-                    status = binding_missing(ctx)
-                }
-                rt.store64(at, code)
-            }
-            i = i + 1
-        }
-        if status == 0u8 {
-            status = rt.borrow(BindingQuery, fact).run(ctx, row + 8, table, ordinal, 4)
-        }
-        if status == 0u8 {
-            status = rt.borrow(BindingQuery, fact).run(ctx, row + 16, table, ordinal, 8)
-            if status == 0u8 && kind == 3 && rt.load64(row + 16) == 0 {
-                status = binding_missing(ctx)
-            }
-        }
-    }
-    status
-}
-
 // The high bit distinguishes adopted tables from hosted generation leases.
 // Never recycle a serial, even across executions with reused root addresses.
 @private_kernel
@@ -103,89 +82,83 @@ fn binding_id() -> u64 noalloc {
     }
 }
 
+// A node for `size` bytes that no call can find yet, or zero with the cause raised.
 @private_kernel
-fn binding_directory(
-    ctx: u64,
-    root: u64,
-    out: u64,
-    table: u64,
-    fact: u64,
-    count: u64,
-) -> u8 noalloc {
-    // Include the directory header and allocator overhead in the signed size bound.
-    let size = 24 + count * 64
-    let a = hirsel_core_alloc(ctx, 0, size, 8, size, count > 0x01fffffffffffffe, 0u8)
-    if a.ptr == 0 {
-        hirsel_core_raise_capacity(ctx, 0, a.requested, a.available)
-        1u8
-    } else {
-        let mut status = 0u8
-        let mut i = 0
-        while status == 0u8 && i < count {
-            status = binding_row(ctx, table, fact, i, a.ptr + 24 + i * 64)
-            i = i + 1
-        }
-        // Never hold the root registry lock across a Runner callback.
-        if status == 0u8 {
-            let id = binding_id()
-            if id == 0 {
-                status = binding_missing(ctx)
-            } else {
-                rt.store64(a.ptr + 8, id)
-                rt.store64(a.ptr + 16, count)
-                lock(root + 352)
-                rt.store64(a.ptr, rt.load64(binding_head(root)))
-                rt.store64(binding_head(root), a.ptr)
-                unlock(root + 352)
-                rt.store64(out, id)
-            }
-        }
-        if status != 0u8 {
-            hirsel_core_free(a.ptr, size)
-        }
-        status
-    }
-}
-
-@private_kernel
-pub fn hirsel_core_adopt_bindings(ctx: u64, out: u64, table: u64, descriptor: u64) -> u8 noalloc {
-    let root = binding_root(ctx)
-    let code = if root != 0 && out != 0 && table != 0 {
-        binding_code(descriptor)
-    } else {
+fn table_node(ctx: u64, size: u64, align: u64) -> u64 noalloc {
+    let number = if binding_root(ctx) == 0 { 0 } else { binding_id() }
+    if number == 0 {
+        let missing = binding_missing(ctx)
         0
-    }
-    if code == 0 {
-        binding_missing(ctx)
     } else {
-        let fact = rt.stack_alloc(8, 8)
-        rt.store64(fact, code)
-        let word = rt.stack_alloc(8, 8)
-        let mut status = rt.borrow(BindingQuery, fact).run(ctx, word, table, 0, 0)
-        if status == 0u8 {
-            if rt.load64(word) != 0 {
-                status = binding_missing(ctx)
-            } else {
-                status = rt.borrow(BindingQuery, fact).run(ctx, word, table, 0, 1)
-            }
-        }
-        if status == 0u8 {
-            binding_directory(ctx, root, out, table, fact, rt.load64(word))
+        let n = bytes[AdoptedTable] + size + align
+        let a = hirsel_core_alloc(ctx, 0, n, 8, n, size > 0x7ffffffffffeffff || align > 4096, 0u8)
+        if a.ptr == 0 {
+            hirsel_core_raise_capacity(ctx, 0, a.requested, a.available)
         } else {
-            status
+            let table = rt.borrow_mut(AdoptedTable, a.ptr)
+            rt.zero(a.ptr, bytes[AdoptedTable])
+            table.number = number
+            table.size = size
+            table.data = (a.ptr + bytes[AdoptedTable] + align - 1) & (0 - align)
         }
+        a.ptr
     }
 }
 
-// Return the link that holds this directory, or the terminal null link.
-// The caller holds the root lock.
 @private_kernel
-fn binding_link(root: u64, id: u64) -> u64 noalloc {
-    let mut link = binding_head(root)
-    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != id {
-        link = rt.load64(link)
+fn table_link(root: u64, p: u64) noalloc {
+    lock(root + 352)
+    let table = rt.borrow_mut(AdoptedTable, p)
+    table.next = rt.load64(binding_head(root))
+    rt.store64(binding_head(root), p)
+    unlock(root + 352)
+}
+
+// The caller holds the root lock for both of these.
+@private_kernel
+fn table_at(root: u64, number: u64) -> u64 noalloc {
+    let mut p = rt.load64(binding_head(root))
+    while p != 0 && rt.borrow(AdoptedTable, p).number != number {
+        p = rt.borrow(AdoptedTable, p).next
     }
-    link
+    p
+}
+
+@private_kernel
+fn table_unlink(root: u64, p: u64) noalloc {
+    let mut link = binding_head(root)
+    while rt.load64(link) != p {
+        link = rt.load64(link) + rt.offset_of(AdoptedTable, next)
+    }
+    rt.store64(link, rt.borrow(AdoptedTable, p).next)
+}
+
+@private_kernel
+fn table_free(ctx: u64, p: u64) noalloc {
+    let table = rt.borrow(AdoptedTable, p)
+    if drain(ctx, p, table.data, table.release, rt.load64(p - 16), 0) { stop(102) }
+}
+
+// The program gives the table away either way: a refused one is released here.
+@private_kernel
+pub fn hirsel_core_adopt_bindings(ctx: u64, from: u64, at: u64) -> Pair noalloc {
+    if from == 0 || at == 0 {
+        Pair(first: 0, second: rt.u64(binding_missing(ctx)))
+    } else {
+        let shape = rt.borrow(TableShape, at)
+        let p = table_node(ctx, shape.size, shape.align)
+        if p == 0 {
+            if cleanup(ctx, at + rt.offset_of(TableShape, release), from) { stop(102) }
+            Pair(first: 0, second: 1)
+        } else {
+            let table = rt.borrow_mut(AdoptedTable, p)
+            rt.copy(p, at, 32)
+            table.release = shape.release
+            rt.copy(table.data, from, shape.size)
+            table_link(rt.load64(ctx + 344), p)
+            Pair(first: table.number, second: 0)
+        }
+    }
 }
 
 @private_kernel
@@ -193,181 +166,128 @@ pub fn hirsel_core_release_bindings(ctx: u64, handle: u64) noalloc {
     let root = binding_root(ctx)
     if root != 0 {
         lock(root + 352)
-        let link = binding_link(root, handle)
-        let p = rt.load64(link)
+        let p = table_at(root, handle)
+        let mut idle = false
         if p != 0 {
-            rt.store64(link, rt.load64(p))
+            let table = rt.borrow_mut(AdoptedTable, p)
+            table.closed = 1
+            idle = table.calls == 0
+            if idle { table_unlink(root, p) }
         }
         unlock(root + 352)
-        if p != 0 {
-            hirsel_core_free(p, rt.load64(p - 16))
-        }
+        if idle { table_free(ctx, p) }
     }
 }
 
+// The root ends after every task it started, so no call is running.
 @private_kernel
 fn drop_adopted_bindings(root: u64) noalloc {
-    let mut p = rt.load64(binding_head(root))
-    while p != 0 {
-        let next = rt.load64(p)
-        hirsel_core_free(p, rt.load64(p - 16))
-        p = next
+    while rt.load64(binding_head(root)) != 0 {
+        let p = rt.load64(binding_head(root))
+        if rt.borrow(AdoptedTable, p).calls != 0 { stop(102) }
+        rt.store64(binding_head(root), rt.borrow(AdoptedTable, p).next)
+        table_free(root, p)
     }
 }
 
 @private_kernel
-fn binding_invoke(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    op: u8,
-    a: u64,
-    b: u64,
-    d: u64,
-) -> u8 noalloc {
-    let root = binding_root(ctx)
-    let mut target = 0
-    let mut capture = 0
-    if root != 0 && out != 0 {
-        lock(root + 352)
-        let p = rt.load64(binding_link(root, handle))
-        if p != 0 && ordinal < rt.load64(p + 16) {
-            let row = p + 24 + ordinal * 64
-            let kind = rt.load64(row)
-            if kind == 2 && op >= 118u8 && op <= 122u8 {
-                target = rt.load64(row + 24 + (rt.u64(op) - 118) * 8)
-            } else if (kind == 0 && op == 116u8)
-                || (kind == 1 && op == 117u8)
-                || (kind == 3 && op == 123u8 && a == rt.load64(row + 16))
-                || (kind == 4 && op == 124u8) {
-                target = rt.load64(row + 24)
-            }
-            capture = rt.load64(row + 8)
+fn same_table(a: u64, b: u64) -> bool noalloc {
+    rt.load64(a) == rt.load64(b)
+        && rt.load64(a + 8) == rt.load64(b + 8)
+        && rt.load64(a + 16) == rt.load64(b + 16)
+        && rt.load64(a + 24) == rt.load64(b + 24)
+}
+
+// Finds an open table of the stated type and counts the call, as one step.
+@private_kernel
+fn table_enter(root: u64, handle: u64, identity: u64) -> u64 noalloc {
+    lock(root + 352)
+    let mut p = table_at(root, handle)
+    if p != 0 {
+        let table = rt.borrow_mut(AdoptedTable, p)
+        if table.closed != 0 || !same_table(p, identity) {
+            p = 0
+        } else {
+            table.calls = table.calls + 1
         }
-        unlock(root + 352)
     }
-    let cell = rt.stack_alloc(8, 8)
-    rt.store64(cell, target)
-    if target == 0 {
-        binding_missing(ctx)
-    } else if op <= 117u8 {
-        rt.borrow(BindingCall, cell).run(ctx, out, capture, a)
-    } else if op == 123u8 {
-        rt.borrow(BindingQuery, cell).run(ctx, out, capture, a, b)
+    unlock(root + 352)
+    p
+}
+
+@private_kernel
+fn table_leave(ctx: u64, root: u64, p: u64) noalloc {
+    lock(root + 352)
+    let table = rt.borrow_mut(AdoptedTable, p)
+    table.calls = table.calls - 1
+    let last = table.closed != 0 && table.calls == 0
+    if last { table_unlink(root, p) }
+    unlock(root + 352)
+    if last { table_free(ctx, p) }
+}
+
+@private_kernel
+fn binding_invoke(ctx: u64, handle: u64, at: u64) -> u8 noalloc {
+    let root = binding_root(ctx)
+    let code = rt.stack_alloc(8, 8)
+    rt.store64(code, if at == 0 { 0 } else { binding_code(rt.borrow(RowRequest, at).dispatcher) })
+    let p = if root == 0 || rt.load64(code) == 0 {
+        0
     } else {
-        rt.borrow(BindingWrite, cell).run(ctx, out, capture, a, b, d)
+        table_enter(root, handle, at + rt.offset_of(RowRequest, identity))
+    }
+    if p == 0 {
+        binding_missing(ctx)
+    } else {
+        let request = rt.borrow(RowRequest, at)
+        let data = rt.borrow(AdoptedTable, p).data
+        let status = rt.borrow(RowDispatcher, code).run(ctx, request.out, data, request.row, request.a, request.b)
+        table_leave(ctx, root, p)
+        status
     }
 }
 
 @private_kernel
-pub fn hirsel_core_runner_compute(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    input: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 116u8, input, 0, 0)
+pub fn hirsel_core_runner_compute(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_granted(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    input: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 117u8, input, 0, 0)
+pub fn hirsel_core_runner_granted(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_transact_local(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    draft: u64,
-    indexes: u64,
-    operands: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 118u8, draft, indexes, operands)
+pub fn hirsel_core_runner_transact_local(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_transact_serve(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    draft: u64,
-    indexes: u64,
-    operands: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 119u8, draft, indexes, operands)
+pub fn hirsel_core_runner_transact_serve(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_transact_resume(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    draft: u64,
-    indexes: u64,
-    operands: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 120u8, draft, indexes, operands)
+pub fn hirsel_core_runner_transact_resume(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_transact_trigger(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    draft: u64,
-    indexes: u64,
-    operands: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 121u8, draft, indexes, operands)
+pub fn hirsel_core_runner_transact_trigger(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_transact_attempt(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    draft: u64,
-    indexes: u64,
-    operands: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 122u8, draft, indexes, operands)
+pub fn hirsel_core_runner_transact_attempt(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_query(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    declarations: u64,
-    operands: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 123u8, declarations, operands, 0)
+pub fn hirsel_core_runner_query(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }
 
 @private_kernel
-pub fn hirsel_core_runner_fenced_attempt(
-    ctx: u64,
-    out: u64,
-    handle: u64,
-    ordinal: u64,
-    draft: u64,
-    indexes: u64,
-    operands: u64,
-) -> u8 noalloc {
-    binding_invoke(ctx, out, handle, ordinal, 124u8, draft, indexes, operands)
+pub fn hirsel_core_runner_fenced_attempt(ctx: u64, handle: u64, request: u64) -> u8 noalloc {
+    binding_invoke(ctx, handle, request)
 }

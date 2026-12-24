@@ -19,6 +19,7 @@ typedef struct { uint8_t tag; uint32_t code; } HirselCoreIoError;
    Network outcomes use 1 Denied, 2 Refused, 3 Unreachable, 4 InUse, 5 Reset,
    6 TimedOut, 7 Aborted, 8 Other(code). */
 typedef struct { uint8_t *data; size_t len, capacity; } HirselCoreBuffer;
+typedef struct { uint64_t value, status; } HirselCorePair;
 typedef struct {
     uint8_t operation, mode;
     uint64_t handle;
@@ -189,9 +190,9 @@ uint64_t hirsel_core_serving_entry(const HirselCoreContext *, uint64_t role);
 void hirsel_core_serving_fields(const HirselCoreContext *, HirselCoreBuffer *, uint64_t entry);
 uint8_t hirsel_core_installed_bindings(HirselCoreContext *, void *, uint64_t entry, uintptr_t transfer,
                                        uint64_t, uint64_t, uint64_t, uint64_t);
-/* PACK-17. Runner pins the registered table and captures until all calls
-   have joined. The fact operand names a PC-relative PROG-9 descriptor. */
-uint8_t hirsel_core_adopt_bindings(HirselCoreContext *, uint64_t *out, uintptr_t table, uintptr_t fact);
+/* PACK-17. A shape is the table type's four words, then size, alignment and release entry.
+   The runtime takes the table's bytes either way, and releases them itself if it fails. */
+HirselCorePair hirsel_core_adopt_bindings(HirselCoreContext *, uintptr_t table, const uint64_t shape[7]);
 void hirsel_core_release_bindings(HirselCoreContext *, uint64_t handle);
 uint64_t hirsel_core_seat_right(HirselCoreContext *, uint64_t index, uint64_t role, uint64_t entry);
 bool hirsel_core_describe_emit(const HirselCoreContext *, const HirselCoreBuffer *);

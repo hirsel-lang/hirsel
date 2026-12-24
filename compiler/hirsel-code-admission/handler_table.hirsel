@@ -1,0 +1,193 @@
+// The operations on a Runner's handler table. The host keeps a table of
+// closures by value and runs them through the dispatcher that a call names, so
+// a recipe states the whole table and admission reads it again from its rows.
+
+// Whether the field at `at` keeps only values that a host may hold: no grant,
+// no handle and no shared count. With `rows`, the field is part of a table and
+// may hold a closure with inert captures.
+fn kept_field(raw: Bytes, mut at: u64, rows: bool) -> Result[bool, AdmissionError] {
+    let kind = raw[at]
+    if kind == 3 || kind == 7 || kind == 13 || kind == 22 {
+        at += 1
+        if !kept_field(raw, mut at, rows)? || (kind == 13 && !kept_field(raw, mut at, rows)?) {
+            return Ok(false)
+        }
+        if kind == 7 {
+            at += 8
+        }
+        return Ok(true)
+    }
+    let kept = match kind {
+        0 => raw[at + 1] < source.recipe_operations.GRANT,
+        1 | 2 | 23 => true,
+        // An Arc, a Shared, a plain function, frozen bytes and a described function.
+        5 | 8 | 20 | 21 | 28 => !rows,
+        _ => rows && kind == source.recipe_operations.INERT_CLOSURE,
+    }
+    at = field_end(raw, at)?
+    Ok(kept)
+}
+
+// Whether a host may keep a value of row `root`, at any depth. A row with a
+// finalizer is a resource, and a host keeps none.
+fn kept_row(
+    raw: Bytes,
+    m: Module,
+    root: u32,
+    rows: bool,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let n = list.len(m.tables.shapes)
+    let held = d.decoded
+    charge(mut d, n * 5)?
+    let mut seen = filled(n, 0)
+    let mut pending: List[u32] = [root]
+    seen[int.widen(root)] = 1
+    while let Some(id) = list.pop(mut pending) {
+        let row = view m.tables.shapes[int.widen(id)]
+        let repr = row_repr(raw, row)?
+        if repr == 1 || repr == 3 || option.is_some(row.hooks[0]) {
+            d.decoded = held
+            return Ok(false)
+        }
+        for field in row.field_ranges {
+            let mut at = field.start
+            if !kept_field(raw, mut at, rows)? {
+                d.decoded = held
+                return Ok(false)
+            }
+        }
+        for r in row.refs {
+            if r.kind == LayoutRef && seen[int.widen(r.id)] == 0 {
+                seen[int.widen(r.id)] = 1
+                list.push(mut pending, r.id)
+            }
+        }
+    }
+    d.decoded = held
+    Ok(true)
+}
+
+// A dispatcher operand is an address, a pointer or a whole word, so the host
+// passes each in one register.
+fn same_operand(raw: Bytes, a: Formal, b: Formal) -> Result[bool, AdmissionError] {
+    if a.mode != b.mode || a.loan != b.loan {
+        return Ok(false)
+    }
+    if a.mode == 1 {
+        return Ok(storage_type(raw, a.at)? == storage_type(raw, b.at)?)
+    }
+    let ty = formal_word(raw, a)?
+    let whole = match ty {
+        Pointer(_) => true,
+        _ => ty == Word(9),
+    }
+    Ok(whole && ty == formal_word(raw, b)?)
+}
+
+// A call of an adopted table takes the output, the table's number, the row, the
+// dispatcher's own operands and the dispatcher's descriptor. The dispatcher
+// takes a borrow of the table itself, the row and those operands.
+fn row_call_signature(
+    raw: Bytes,
+    m: Module,
+    sig: TableRow,
+    output: u32,
+    table: u32,
+) -> Result[bool, AdmissionError] {
+    let n = list.len(sig.params)
+    if sig.never
+        || option.is_some(sig.dest)
+        || !list.is_empty(sig.anchors)
+        || !list.is_empty(sig.returns)
+        || n < 4
+        || n > 6 {
+        return Ok(false)
+    }
+    let last = view sig.params[n - 1]
+    if !row_param(raw, sig.params[0], 0, int.widen(output))?
+        || !scalar_formal(raw, sig.params[1], 9)
+        || last.mode != 3
+        || last.loan != 1 {
+        return Ok(false)
+    }
+    let Pointer(p) = formal_word(raw, last)? else {
+        return Ok(false)
+    }
+    let pt = view m.tables.pointees[int.widen(p)]
+    if raw[pt.start] != 6 {
+        return Ok(false)
+    }
+    let run = view m.tables.signatures[int.widen(pt.refs[0].id)]
+    if run.never
+        || run.dest != Some(output)
+        || !list.is_empty(run.anchors)
+        || !list.is_empty(run.returns)
+        || list.len(run.params) != n - 2
+        || !row_param(raw, run.params[0], 1, int.widen(table))?
+        || !scalar_formal(raw, run.params[1], 9)
+        || !scalar_formal(raw, sig.params[2], 9) {
+        return Ok(false)
+    }
+    for i in 2u64 .. n - 2 {
+        if !same_operand(raw, sig.params[i + 1], run.params[i])? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// Whether `definition` is the export generated for the Runner function that
+// dispatches operation `t`.
+fn dispatches(definition: String, t: u8) -> bool {
+    let Some(item) = std.string.strip_prefix(definition, "runner@1/runner/") else {
+        return false
+    }
+    let Some(at) = std.string.find(item, 0, "%24pack_export") else {
+        return false
+    }
+    let after = string.slice(item, at + 14, string.byte_len(item))
+    std.string.find(item, 0, "/") == None
+        && (after == "" || std.string.starts_with(after, "%5Binstance%3A"))
+        && source.recipe_operations.row_dispatcher(string.slice(item, 0, at)) == Some(t)
+}
+
+// Everything admission asks of an operation that adopts or calls a table.
+fn table_call(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    b: LocalBody,
+    c: Call,
+    f: u64,
+    bi: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let t = runtime_tag(raw, c)
+    if !source.recipe_operations.row_call(t) && t != 128 {
+        return Ok(())
+    }
+    let table = c.row.refs[if t == 128 {
+        0u64
+    } else {
+        1u64
+    }].id
+    if option.is_none(layouts[int.widen(table)]) || !kept_row(raw, m, table, true, mut d)? {
+        return Error(invalid_block(
+            f,
+            bi, "a handler table of t\(table) holds more than rows and inert closures",
+        ))
+    }
+    if t == 128 {
+        return Ok(())
+    }
+    if let Some(id) = described(b, c.row.refs[c.results.start - 1])
+        && (m.functions[int.widen(id)].flags & 4) != 0
+        && dispatches(identity_of(m, id)?.definition, t) {
+        return Ok(())
+    }
+    Error(invalid_block(
+        f,
+        bi, "runtime operation \(t) needs the descriptor of its own dispatcher",
+    ))
+}

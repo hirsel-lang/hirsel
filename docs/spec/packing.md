@@ -239,7 +239,8 @@ role 5 to the checked Serve member and its startup declaration. ABI revision 20 
 Prepare. ABI revision 21 uses PROG-9 version `0x03` for identities embedded in native code
 and descriptors. ABI revision 22 lets `hirsel_core_stack_out` return zero after lowering the
 stack limit, and the caller then continues (FAIL-17). ABI revision 23 removes the native entry
-for protected calls, which are a host operation (SECRET-2). Installation requires the
+for protected calls, which are a host operation (SECRET-2). ABI revision 24 lists the
+dispatchers of the handler table in place of binding candidates (PACK-17). Installation requires the
 matching ABI digest; older identities are not rewritten.
 
 ### Fixups
@@ -1576,8 +1577,15 @@ factory runs on that Place’s Execution and the pin covers its return or contai
 stop. The endpoint retires its registration before reporting its end. A
 process-hosted Place enters through its named factory: the native entry runs the
 activation once under the launch's Place allowance, installs the registration on
-the root Execution and enters the factory, and the runtime holds the table until
-the factory returns. A refused registration stops the process before the factory.
+the root Execution and enters the factory, and the runtime holds the table until the
+factory takes it or returns. A refused registration stops the process before the factory.
+
+A host that calls rows itself reaches them through an adopted table. A factory that
+takes its registration adopts it. For any other factory the host has the table adopted
+before it enters the factory. A failed adoption stops the start, and a predecessor keeps
+serving. On either host, whether the factory never takes the table, fails before or
+after adopting it, or returns, each capture is released once.
+
 A launch that no host serves through a Front enters the Serve root.
 
 The installer stages registration under the candidate's allowance before it publishes
@@ -1588,9 +1596,8 @@ stale candidate releases its captures and leaves the current checkout callable.
 
 A registration whose admitted factory closure reaches `installed_bindings` keeps its
 own Registry live in its Execution from its wake. Its generation reclaims the Registry
-after its last Unit retires. While dormant it holds no Registry and takes the same
-frozen form as every other dormant Place, and it counts toward G8c. When a host call first
-needs a guest-owned capture or slot declaration, it wakes the table. The serving factory
+after its last Unit retires. While dormant it holds no Registry, and it counts toward
+G8c. The first host call that needs the table wakes it. The serving factory
 takes that same table if a host call woke it first. Each serving generation holds one lease
 in its Execution. An Execution holds the current lease and at most one
 other, either a staged candidate or a draining predecessor, and refuses a second
@@ -1657,17 +1664,22 @@ ends. Its registration table can retire during a switch while its code stays
 installed.
 
 A Program that starts a Place in its own Execution adopts that Place's registered
-table. `adopt_bindings` reads the rows through the table's own fact adapter and
-returns a handle. A Runner call that names the handle reaches that table's row by
-ordinal, under the same operation and Query declaration checks as a row of an
-installed generation. The handle differs from every lease and from every handle the
+table. `adopt_bindings` takes the table, a list of typed closures split from its
+registration, and returns a handle. The Execution records the table's type beside
+its bytes. A Runner call passes the handle, a row ordinal, at most two operands and
+the dispatcher that Runner's program declares for the operation. The Execution finds
+the handle among its own tables only, compares the recorded type with the one the
+dispatcher takes, and counts the call. The dispatcher then checks the row, its
+operation and, for a Query, its declaration digest before it touches a capture. Any
+mismatch refuses `NoEntry`. The handle differs from every lease and from every handle the
 Execution issued before, so a call that names a released handle refuses `NoEntry`.
-A refused registration is not adopted. The Program holds the table until it has
-joined every task that can name the handle and has called `release_bindings`. An
-Execution forgets the handles still held when it ends. It may hold many adopted
+A refused registration is not adopted. `release_bindings` retires the handle, and new
+calls refuse. The Execution runs the table's cleanup once, after the last call that
+entered it has returned, failed, been cancelled or faulted. An Execution that ends
+releases the tables it still holds in the same way. It may hold many adopted
 tables at once. Their directory is allocated at the first adoption and adds nothing
-to the frozen instance or to a dormant Place. A Runner call finds its lease or its
-adopted table without taking a lock.
+to a dormant Place. A Runner call looks its handle up under the directory's lock and
+runs the dispatcher outside it.
 
 The launcher keeps a stop handle for each installed Place. For a dormant Place
 that handle names the dormant successor.
@@ -1686,63 +1698,58 @@ the image with the recipe's bindings. A mismatch refuses the installation and
 preserves the current checkout.
 
 The private activation span is named `hirsel_pack_place_bind`. Its directory
-ends the literal band with consecutive candidate records, then a table record,
-then the candidates' little-endian `u32` count. The records have no padding or
-data fixups. The directory orders rows by the closed adapter's instance digest.
-Each record contains three 32-byte digests in order: the adapter instance, its
-PACK-15 signature and the closed type of its capture. Little-endian `u32` words
-give the operation tag, adapter text offset, capture size, alignment and flags.
-Bit 0 records `waits`. Bit 1 permits a bitwise copy of the closed capture.
-All other bits are zero. Text offsets name function starts in this image.
+ends the literal band with consecutive dispatcher records, then a table record,
+then the dispatchers' little-endian `u32` count. The records have no padding or
+data fixups. A dispatcher runs one operation on a row of a handler table. The
+directory lists the dispatchers that the image's Runner declares, in the order of
+their instance digests. Each record contains three 32-byte digests in order: the
+dispatcher's instance, its PACK-15 signature and the closed type of the table it
+takes. Little-endian `u32` words give the Runner operation (116 to 124), the text
+offset, the table type's size and alignment, and flags. Bit 0 records `waits`. All
+other bits are zero. Text offsets name function starts in this image.
 
-Compute (0), granted (1), query (3) and fenced attempt (4) each own one adapter.
-A Transact registration owns the local (2), serve (5), resume (6), trigger (7)
-and attempt (8) adapters. At installation each member must resolve to its own
-operation and the same closed capture type as the local member. The private
-Runner call for that operation fixes both the operand and the result type.
-The Transact attempt takes the caller for the registered transaction. A
-registered fenced attempt takes its own checked attempt body.
+A row's kind is compute (0), granted (1), transact (2), query (3) or fenced
+attempt (4). A transact row answers the local, serve, resume, trigger and attempt
+operations. The private Runner call for an operation fixes both the operand and the
+result type. The Transact attempt takes the caller for the registered transaction. A
+registered fenced attempt takes its own checked attempt body. The host calls compute
+and granted rows through their dispatchers and refuses the other operations by name.
 
 When the admitted factory reaches the installed-bindings getter, its table record
 begins with the 32-byte closed result type hash and the little-endian `u32`
 descriptor offset of the checked transfer function. The serving table then carries
 the 32-byte schema fingerprint. It is the
 `hirsel.pack-place-schema.v1` hash of the schema identity and its 32-byte
-revision, in that order. Six little-endian `u32` words follow: the text offsets
-of `fact`, `key` and `release`, the table size and alignment, and a schema tag.
+revision, in that order. Seven little-endian `u32` words follow: the text offsets
+of `fact`, `key`, `release` and `adopt`, the table size and alignment, and a schema tag.
 The tag is 1 for a serving table. A registration-only table omits the
 fingerprint and has tag 0. The activation writes one table of that layout into storage its caller
 supplies. The host holds that storage and reads it only through those functions,
 which are PACK-15 adapters taking the table as their first argument.
 `fact(table, row, field)` returns a `u64`: field 0 is the refusal code and field 1
-the row count, both for any `row`. For a row, field 2 is its kind, 3 the address of
-its adapter's local callable descriptor, 4 the address of its capture, 5 its byte
-bound, 6 its step bound and 7 its key's length. Field 8 lends the registered
-slot declarations for a query and returns zero for other kinds. For any row,
+the row count, both for any `row`. For a row, field 2 is its kind, 5 its byte
+bound, 6 its step bound and 7 its key's length. For any row,
 field 9 returns 1 if the Registry owns writers, HTTP bindings, keyed or retired
 entries, or lifecycle or scheduling hooks. Otherwise it returns zero. The
-installer keeps the Registry on its Execution while such owners exist.
-Fields 10 through
-13 of a Transact row supply its serve, resume, trigger and attempt descriptors
-in that order. Any other field or row is a
+installer keeps the Registry on its Execution while such owners exist. Any other field or row is a
 language failure. `key(table, row, at)` returns up to eight key bytes from `at`,
 little-endian. `release(table)` takes the table and runs every capture's cleanup.
+`adopt(table)` splits the rows off the registration, adopts them and returns the handle.
+The host calls it before a factory that takes no registration.
 Refusal codes are none (0), `Full` (1), `AlreadyRegistered` (2), `Bounds` and `EventLimit` (3),
 `RoomBounds` (4) and `InvalidBinding` (5). A refused table has no
 rows and is released like any other. A refusal, a language failure of the
 activation and a stopped execution stay distinct outcomes.
 
-A successful activation produces rows in insertion order. Each row names its
-candidate by the address of that adapter's local callable descriptor (PACK-14),
-which the reader resolves to the directory row of the same instance digest. A
-descriptor the directory does not list, or one of another kind, refuses the table.
-The row owns the entry key, byte and step bounds, and an aligned value of the
-candidate's closed capture type, whose address stays fixed while the table lives. Compute and granted capture
+A successful activation produces rows in insertion order. The rows are ordinary
+values of a closed sum with one case for each kind, so no address in a row selects
+code. The row owns the entry key, byte and step bounds, and its typed closures.
+Compute and granted capture
 the selected function and codecs. Transact and fenced attempt capture the actual run
 function, its typed environment and codecs. A query captures the selected function,
 codecs and handle projection. When registration succeeds, the table takes the
 query's slot declarations and typed selectors from the builder. A query call
-borrows those declarations under the same generation pin as the capture. Store
+borrows those declarations under the same count as the capture. Store
 handles and grants enter at invocation.
 
 A transaction or fenced body borrows the Store attempt's draft exclusively.
@@ -1761,14 +1768,10 @@ callback, including a callback selected at run time inside a Runner environment.
 A callback from another unloadable image must arrive with its original owner.
 The activator transfers the table and its owners before releasing the registration
 pin. A cold handoff installation releases the activation table before publication.
-When every capture is plain, no row borrows slot declarations, and field 9 reports zero,
-the installer copies each capture in its native layout to aligned Place-owned storage
-and releases the table even for a Place without handoff.
-The installation pins the image for the descriptor words in those values. The Place
-binds its serving execution to the same pool and map key on first use. When a call
-needs the guest table, the Place registers again in that execution under the installed
-allowance. It checks the rows against the installed routes before lending captures or
-declarations. Later calls borrow the same table until retirement. On refusal the
+The Place binds its serving execution to the same pool and map key on first use.
+When a call needs the table, the Place registers again in that execution under the
+installed allowance and adopts the result. It checks the rows against the installed
+routes first. Later calls use the same table until retirement. On refusal the
 activation destroys the staged values under their original cleanup recipes and then
 releases their pins.
 
@@ -1789,7 +1792,8 @@ publishes one coherent installation. If the binding execution ends before public
 the host reports its end reason and preserves the prior checkout. A fresh call on an
 ended Place reports that reason before entering the guest. In-flight calls, Units and Held owners complete
 under their original generation. The packed entry selects the installation row by
-kind and key and calls its private PACK-15 adapter with the row's capture. Retirement
+kind and key and calls the operation's dispatcher with the adopted table and the row's
+ordinal. Retirement
 releases the installation's captures after the last invocation on that checkout. H1–H4 and L1–L7 qualify the loaded runner, including
 grant disposal, metered bulk operations, stack refusal, capped compilation, lifetime,
 cause stability, stop isolation, accounting and replay.
