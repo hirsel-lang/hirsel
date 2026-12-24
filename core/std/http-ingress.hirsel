@@ -414,6 +414,56 @@ fn begin_exchange(
     b.binding = Unattempted
 }
 
+// Apart from the loop, so the record's fields take no room on a waiting connection's stack.
+cold fn open_wire(
+    take r: ReadHalf,
+    take w: WriteHalf,
+    c: Clock,
+    cfg: Config,
+    take vacant: Arc[Bytes],
+    take control: ReadControl,
+    turn: u64,
+    take stop: Option[DrainSignal],
+    take exchange: Option[ExchangeNotice],
+) -> Box[WireBody] {
+    box
+        .new(WireBody(
+        input: take vacant,
+        input_at: 0,
+        reader: take r,
+        writer: take w,
+        scratch: list.new(),
+        scratch_at: 0,
+        decoder: decoder_for(Empty, 0, 0, cfg.body_max, cfg.head_max, cfg.fields_max),
+        accepts_trailers: false,
+        clock: c,
+        stop: take stop,
+        body_idle_ms: cfg.body_ms,
+        relay_end: 0,
+        handler_deadline: 0,
+        write_ms: cfg.write_ms,
+        pipeline_max: cfg.pipeline_max,
+        expect_continue: false,
+        read_control: take control,
+        turn,
+        fault: None,
+        committed: false,
+        handed: false,
+        held: list.new(),
+        held_replies: 0,
+        may_hold: false,
+        active: false,
+        route_claimed: false,
+        abandoned_upload: false,
+        output_failed: false,
+        upload_disconnected: false,
+        status: 0,
+        response_bytes: 0,
+        binding: Unattempted,
+        exchange: take exchange,
+    ))
+}
+
 fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C: send](
     take r: ReadHalf,
     take w: WriteHalf,
@@ -457,49 +507,26 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     let mut date = http_writer.date_cache()
     // Holds the place of `b.input` while a head is read into the only copy of the buffer.
     let vacant: Arc[Bytes] = arc.new(list.new())
-    let mut b = box
-        .new(WireBody(
-        input: arc.share(vacant),
-        input_at: 0,
-        reader: take r,
-        writer: take w,
-        scratch: list.new(),
-        scratch_at: 0,
-        decoder: decoder_for(Empty, 0, 0, cfg.body_max, cfg.head_max, cfg.fields_max),
-        accepts_trailers: false,
-        clock: c,
-        stop: share_signal(signal),
-        body_idle_ms: cfg.body_ms,
-        relay_end: 0,
-        handler_deadline: 0,
-        write_ms: cfg.write_ms,
-        pipeline_max: cfg.pipeline_max,
-        expect_continue: false,
-        read_control: ReadControl(
-            inbox: channel.sender(inbox),
-            done: channel.sender(done_tx),
-            slot: slot,
-        ),
+    let notice = match view exchange_target {
+        Some(t) => Some(exchange_notice_copy(t.notice)),
+        None => None,
+    }
+    let control = ReadControl(
+        inbox: channel.sender(inbox),
+        done: channel.sender(done_tx),
+        slot: slot,
+    )
+    let mut b = open_wire(
+        take r,
+        take w,
+        c,
+        cfg,
+        arc.share(vacant),
+        take control,
         turn,
-        fault: None,
-        committed: false,
-        handed: false,
-        held: list.new(),
-        held_replies: 0,
-        may_hold: false,
-        active: false,
-        route_claimed: false,
-        abandoned_upload: false,
-        output_failed: false,
-        upload_disconnected: false,
-        status: 0,
-        response_bytes: 0,
-        binding: Unattempted,
-        exchange: match view exchange_target {
-            Some(t) => Some(exchange_notice_copy(t.notice)),
-            None => None,
-        },
-    ))
+        share_signal(signal),
+        take notice,
+    )
     let mut unasked = false
     let unobserved = option.is_none(signal)
         && option.is_none(request_done)
@@ -528,7 +555,15 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         hb.head.count = 0
         // Without a stop channel nothing orders against the phase, so none is reported.
         b.active = option.is_none(signal)
-        match read_head(mut b, mut input, mut hb.head, first, start, cfg, mut pool.claim_rx) {
+        let completed = match read_head(
+            mut b,
+            mut input,
+            mut hb.head,
+            first,
+            start,
+            cfg,
+            mut pool.claim_rx,
+        ) {
             PeerClosed => break,
             IdleExpired => {
                 unasked = true
@@ -538,7 +573,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 reply_head_error(mut b, status, first, mut pool.claim_rx)
                 break
             },
-            Ready => {},
+            Ready(at) => at,
         }
         if fresh {
             refusing = false
@@ -617,7 +652,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 break
             }
         }
-        let completed = host.mono_ns(c)
         if let Some(policy) = source {
             let attributed = match (policy.resolve)(input, hb.head, peer, policy.prefixes) {
                 Ok(ip) => ip,
@@ -701,7 +735,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             && !send_held(mut b) {
             break
         }
-        if need_scratch && list.capacity(b.scratch) == 0 {
+        if need_scratch && list.capacity(b.scratch) < 8192 {
             b.scratch = list.with_capacity(8192)
         }
         let accepts_trailers = !policy.upgrade_requested
@@ -778,7 +812,12 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 if first {
                     let _ = channel.send(inbox, FirstResponse(slot))
                 }
-                stop_deadline(signal) == None && drain(mut b, cfg.drain_max, end)
+                let unread = b.decoder.state != Finished
+                let whole = stop_deadline(signal) == None && drain(mut b, cfg.drain_max, end)
+                if unread {
+                    start = host.mono_ns(c)
+                }
+                whole
             },
             RepliedAndClose(_) => {
                 completed_replies += 1

@@ -71,7 +71,7 @@ pub fn guard_read(
     reply.auth_end = end
 }
 
-type HeadResult: key = Ready | PeerClosed | IdleExpired | Rejected(u16)
+type HeadResult: key = Ready(u64) | PeerClosed | IdleExpired | Rejected(u16)
 
 pub opaque type DrainSignal: send {
     deadline: Latest[Option[u64]]
@@ -161,16 +161,17 @@ fn read_head(
     mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> HeadResult waits {
     let c = wire.clock
+    // Read again after each wait. Between requests that arrived together it is `start`.
+    let mut now = if first {
+        host.mono_ns(c)
+    } else {
+        start
+    }
     let mut deadline = clock.deadline_after_ms(start, cfg.first_head_ms)
     if !first {
         if list.len(b) == 0 {
             let idle = clock.deadline_after_ms(start, cfg.idle_ms)
-            let waited = if host.mono_ns(c) >= idle {
-                Error(TimedOut)
-            } else {
-                receive_head(mut wire.reader, mut b, c, idle, cfg)
-            }
-            let received = match waited {
+            let received = match receive_head(mut wire.reader, mut b, c, idle, cfg) {
                 Error(TimedOut) => receive_arrived(mut wire.reader, mut b, c, cfg),
                 other => other,
             }
@@ -180,17 +181,18 @@ fn read_head(
                 Error(TimedOut) => return IdleExpired,
                 Error(_) => return PeerClosed,
             }
+            now = host.mono_ns(c)
         }
-        deadline = clock.deadline_after_ms(host.mono_ns(c), cfg.head_ms)
+        deadline = clock.deadline_after_ms(now, cfg.head_ms)
     }
     let mut cur = http1.cursor()
     loop {
         let until = clamp_deadline(wire.stop, deadline)
-        if host.mono_ns(c) >= until {
+        if now >= until {
             return head_expired(mut wire.reader, mut b, c, cfg)
         }
         match scan_head(b, mut h, mut cur, cfg.head_max, cfg.fields_max) {
-            HeadComplete => return Ready,
+            HeadComplete => return Ready(now),
             HeadRefused(status) => return Rejected(status),
             HeadNeeds => {},
         }
@@ -218,6 +220,7 @@ fn read_head(
             Error(TimedOut) => return head_expired(mut wire.reader, mut b, c, cfg),
             Error(_) => return PeerClosed,
         }
+        now = host.mono_ns(c)
     }
 }
 
@@ -374,13 +377,23 @@ fn send_held(mut b: WireBody) -> bool waits {
     if list.len(b.held) == 0 {
         return true
     }
-    let sent = write_succeeded(http_writer.write_until(
+    let until = clock.deadline_after_ms(host.mono_ns(b.clock), b.write_ms)
+    let (sent, _) = send_held_until(mut b, until)
+    sent
+}
+
+// Also says whether any byte was sent.
+fn send_held_until(mut b: WireBody, until: u64) -> (bool, bool) waits {
+    let mut started = false
+    let sent = write_succeeded(http_writer.write_guarded_progress(
         mut b.writer,
         b.held,
-        string.as_bytes(""),
+        b"",
         b.clock,
-        clock.deadline_after_ms(host.mono_ns(b.clock), b.write_ms),
+        until,
         b.stop,
+        None,
+        mut started,
     ))
     if sent {
         b.held_replies = 0
@@ -388,7 +401,7 @@ fn send_held(mut b: WireBody) -> bool waits {
     b.scratch = replace(mut b.held, list.new())
     list.clear(mut b.scratch)
     b.scratch_at = 0
-    sent
+    (sent, started)
 }
 
 // A finished reply that needs nothing but its own bytes and no check while it is written.
@@ -402,9 +415,7 @@ fn plain_reply(r: Response) -> bool noalloc {
     }
 }
 
-// Holds a small reply while the client has already sent more, or sends it with those held.
-// None leaves the reply to the caller, with none held before it.
-// Takes over the scratch buffer, which holds no unread bytes here.
+// Only while no reply is held and no body byte in `scratch` is unread.
 fn open_held(mut b: WireBody, room: u64) {
     b.held = replace(mut b.scratch, list.new())
     b.scratch_at = 0
@@ -440,21 +451,25 @@ fn hold_refusal(mut b: WireBody, mut input: Bytes, h: http1.Head) -> bool waits 
     true
 }
 
-fn gather_reply(
+// The connection keeps the buffer of a reply that was sent alone.
+const LONE_REPLY_BYTES: u64 = 1024
+
+// Lays a small finished reply after those held, and sends them all unless the client has
+// already sent more. None leaves the reply to the caller.
+fn lay_reply(
     mut b: WireBody,
-    out: Bytes,
     r: Response,
+    version: u8,
     has_payload: bool,
     close: bool,
-) -> Option[bool] waits {
-    let more = b.may_hold
-        && !close
-        && !b.route_claimed
-        && b.fault == None
-        && b.decoder.state == Finished
-        && b.input_at < list.len(b.input)
-        && b.scratch_at == list.len(b.scratch)
-    if !more && list.len(b.held) == 0 {
+    returned: u64,
+    cfg: Config,
+    mut cache: http_writer.DateCache,
+) -> Option[OutputResult] waits {
+    if !plain_reply(r)
+        || option.is_some(b.exchange)
+        || b.fault != None
+        || b.scratch_at != list.len(b.scratch) {
         return None
     }
     let body = if !has_payload {
@@ -466,25 +481,61 @@ fn gather_reply(
             _ => return None,
         }
     }
-    let head = list.len(out)
-    let fits = head <= HELD_BYTES && list.len(body) <= HELD_BYTES - head
-    if (!fits || head + list.len(body) > HELD_BYTES - list.len(b.held)) && !send_held(mut b) {
-        return Some(false)
+    let more = b.may_hold
+        && !close
+        && !b.route_claimed
+        && b.decoder.state == Finished
+        && b.input_at < list.len(b.input)
+    let max = if more || list.len(b.held) != 0 {
+        HELD_BYTES
+    } else {
+        LONE_REPLY_BYTES
     }
-    if !fits {
+    let head = head_bytes(r, cfg.out_cap)
+    if head == cfg.out_cap || head > max || list.len(body) > max - head {
         return None
     }
+    let need = head + list.len(body)
+    if need > HELD_BYTES - list.len(b.held) && !send_held(mut b) {
+        return Some(FinalReply(false))
+    }
     if list.len(b.held) == 0 {
-        open_held(mut b, HELD_BYTES)
+        open_held(
+            mut b,
+            if more {
+                HELD_BYTES
+            } else {
+                need
+            },
+        )
     }
-    let _ = list.append(mut b.held, out)
+    let start = list.len(b.held)
+    if let Error(
+        _,
+    ) = response_head(mut b.held, r, version, close, host.wall_ms(b.clock), mut cache) {
+        list.truncate(mut b.held, start)
+        return None
+    }
     let _ = list.append(mut b.held, body)
-    b.committed = true
-    if more {
+    let until = clock.deadline_after_ms(returned, cfg.write_ms)
+    let sent = if more {
+        b.committed = true
         b.held_replies += 1
-        return Some(true)
+        true
+    } else {
+        let (done, started) = send_held_until(mut b, until)
+        b.committed = started
+        done
     }
-    Some(send_held(mut b))
+    if b.committed {
+        b.status = r.status
+    }
+    if sent {
+        b.response_bytes = list.len(body)
+    } else if host.mono_ns(b.clock) >= until {
+        return Some(EndedReply(false, TimedOut))
+    }
+    Some(FinalReply(sent))
 }
 
 fn reject(mut b: WireBody, status: u16) -> Step waits {
@@ -526,19 +577,24 @@ fn send_response(
     version: u8,
     suppress: bool,
     close: bool,
+    returned: u64,
     cfg: Config,
     mut cache: http_writer.DateCache,
     pipe: Option[WriterPipe],
 ) -> OutputResult waits {
+    let has_payload = !suppress && http_writer.has_body(r.status)
+    if let Some(done) = lay_reply(mut b, r, version, has_payload, close, returned, cfg, mut cache) {
+        return done
+    }
+    if !send_held(mut b) {
+        return FinalReply(false)
+    }
     let mut out: Bytes = list.with_capacity(head_bytes(r, cfg.out_cap))
     let header = if option.is_some(response_plan(r))
         && (version != 1 || suppress || !b.accepts_trailers) {
         Error(InvalidStream)
     } else {
         response_head(mut out, r, version, close, host.wall_ms(b.clock), mut cache)
-    }
-    if list.len(b.held) != 0 && (result.is_err(header) || !plain_reply(r)) && !send_held(mut b) {
-        return FinalReply(false)
     }
     if let Error(e) = header {
         if let HeadTooLarge(n) = e {
@@ -605,7 +661,6 @@ fn send_response(
     }
     let length = response_length(r)
     let chunked = version == 1 && length == None
-    let has_payload = !suppress && http_writer.has_body(r.status)
     if version == 1 && !close && hand_over_reply(b, mut out, r, has_payload) {
         b.committed = true
         b.handed = true
@@ -615,14 +670,7 @@ fn send_response(
         }
         return FinalReply(true)
     }
-    let gathered = if list.len(b.held) != 0 || b.input_at < list.len(b.input) {
-        gather_reply(mut b, out, r, has_payload, close)
-    } else {
-        None
-    }
-    let sent = if let Some(done) = gathered {
-        done
-    } else if !has_payload {
+    let sent = if !has_payload {
         write_succeeded(http_writer.write_guarded_progress(
             mut b.writer,
             out,
@@ -908,6 +956,7 @@ pub fn write_stream_response(
         return Error(Reset)
     }
     let mut cache = http_writer.date_cache()
+    list.clear(mut out)
     response_head(mut out, reply, version, true, host.wall_ms(c), mut cache) ?=> |_| Reset
     if suppressed || !http_writer.has_body(reply.status) {
         return write_wire_until(mut writer, out, b"", c, deadline, signal)
@@ -2168,7 +2217,17 @@ fn handle_reply[S: send, E: send](
         || b.fault != None
         || undrainable(b, cfg.drain_max)
         || close_delimited(reply, version, suppress)
-    let sent = send_response(mut b, mut reply, version, suppress, close, cfg, mut cache, pipe)
+    let sent = send_response(
+        mut b,
+        mut reply,
+        version,
+        suppress,
+        close,
+        returned,
+        cfg,
+        mut cache,
+        pipe,
+    )
     reply.release = None
     if let Some(take permit) = replace(mut reply.read_permit, None) {
         let mut held = take permit
@@ -2186,7 +2245,11 @@ fn handle_reply[S: send, E: send](
             RepliedAndClose(Completed)
         } else {
             Keep(
-                host.mono_ns(b.clock),
+                if list.len(b.held) != 0 {
+                    returned
+                } else {
+                    host.mono_ns(b.clock)
+                },
                 order.min(
                     b.handler_deadline,
                     clock.deadline_after_ms(returned, order.min(cfg.body_ms, cfg.drain_ms)),

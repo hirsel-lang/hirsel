@@ -365,7 +365,7 @@ relative to the stated start.
 | Phase | Start | Duration or deadline |
 |---|---|---|
 | First head | Accept | `first_head_ms` |
-| Idle | End of previous response | `idle_ms` until first byte |
+| Idle | End of previous response and its drain | `idle_ms` until first byte |
 | Later head | Its first byte | `head_ms` |
 | Request-body progress | Granted pull, after Continue | `body_ms`, capped by the handler deadline |
 | Relayed response | Complete request head | Listener stream lease, lowerable by the handler |
