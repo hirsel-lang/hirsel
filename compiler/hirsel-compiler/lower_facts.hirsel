@@ -199,7 +199,7 @@ fn filled(x: u64) -> u64 {
 }
 
 // Notes what instruction `i`, whose operands are settled, says about its result.
-fn learn(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, i: u64) {
+fn learn(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, i: u64, mut notes: Option[Asker]) {
     match b.insts[i] {
         ir.Const(result: r, bits: bits) => {
             k.top[ir.value_name(r)] = bits
@@ -229,7 +229,7 @@ fn learn(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, i: u64) {
                 }
             }
         }
-        ir.Call(call: c) => learn_call(b, s, to, mut k, b.calls[int.widen(c.id)], i),
+        ir.Call(call: c) => learn_call(b, s, to, mut k, b.calls[int.widen(c.id)], i, mut notes),
         ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
             let name = ir.value_name(r)
             k.at[name] = i
@@ -269,7 +269,15 @@ fn learn(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, i: u64) {
 }
 
 // What a runtime operation on words says about its results.
-fn learn_call(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, row: ir.CallRow, i: u64) {
+fn learn_call(
+    b: ir.Body,
+    s: Sums,
+    to: List[u64],
+    mut k: Facts,
+    row: ir.CallRow,
+    i: u64,
+    mut notes: Option[Asker],
+) {
     let ir.Runtime(r) = row.callee else {
         return
     }
@@ -298,6 +306,24 @@ fn learn_call(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, row: ir.CallRow,
         let name = ir.value_name(b.pool[int.widen(row.results.start)])
         k.top[name] = high
         k.at[name] = i
+        if option.is_some(view notes) && s.root[y] == PR_NONE && s.offset[y] > 0 {
+            note_decision(
+                mut notes,
+                place_of(b, i),
+                "direct_check",
+                "missed",
+                "facts",
+                "fact_rem_erased_before_analysis",
+                UnavailableData,
+                evidence_detail("u64_mul_wide_reciprocal_without_rem"),
+                2,
+                0,
+                0,
+                "delay unsigned const div/rem strength reduction past lower_facts",
+                "facts.rem_erased",
+                "range_fact",
+            )
+        }
     }
 }
 
@@ -917,7 +943,9 @@ fn never_fails(
     to: List[u64],
     k: Facts,
     inst: ir.Inst,
+    i: u64,
     t: u64,
+    mut notes: Option[Asker],
 ) -> bool {
     let ir.Binary(op: op, ty: ty, left: l, right: x, fail: Some(_), ..) = inst else {
         return false
@@ -925,6 +953,24 @@ fn never_fails(
     let a = pr_resolve(to, ir.value_name(l))
     let c = pr_resolve(to, ir.value_name(x))
     if op == ir.Div || op == ir.Rem {
+        if option.is_some(view notes) {
+            note_decision(
+                mut notes,
+                place_of(b, i),
+                "direct_check",
+                "missed",
+                "facts",
+                "fact_div_rem_always_refused",
+                SafetyLimit,
+                evidence_detail("div_rem_refused_in_never_fails"),
+                2,
+                0,
+                0,
+                "allow never_fails to prove non-zero divisor safe for div/rem",
+                "facts.div_rem_refused",
+                "divisor",
+            )
+        }
         return false
     }
     let right = most(b, f, idom, s, to, k, c, t)
@@ -1042,7 +1088,7 @@ const NEAR: u64 = 32
 
 // A remainder whose quotient the same block also computes becomes what the quotient
 // leaves. A later quotient can move up unless it might overflow on signed MIN / -1.
-fn split_remainders(mut w: ir.Body) -> bool {
+fn split_remainders(mut w: ir.Body, mut notes: Option[Asker]) -> bool {
     let mut insts: List[ir.Inst] = ir.empty_list()
     let mut origins: List[ir.Origin] = ir.empty_list()
     let mut has_rem = false
@@ -1080,7 +1126,9 @@ fn split_remainders(mut w: ir.Body) -> bool {
             let mut behind = false
             let divisor = constants[ir.value_name(d)]
             let movable = !rw_signed(ty) || divisor != None && divisor != Some(int.U64_MAX)
-            for j in more(from, int.saturating_sub(i, NEAR)) .. fewer(end, i + NEAR) {
+            let lo = more(from, int.saturating_sub(i, NEAR))
+            let hi = fewer(end, i + NEAR)
+            for j in lo .. hi {
                 if let ir.Binary(
                     op: ir.Div,
                     ty: u,
@@ -1100,6 +1148,72 @@ fn split_remainders(mut w: ir.Body) -> bool {
                 }
             }
             if q == PR_NONE {
+                if option.is_some(view notes) {
+                    let mut blocked_overflow = false
+                    let mut far_dist = 0u64
+                    for j in from .. end {
+                        if let ir.Binary(
+                            op: ir.Div,
+                            ty: u,
+                            left: l,
+                            right: y,
+                            ..,
+                        ) = w.insts[
+                            j
+                        ] && u == ty
+                            && l == a
+                            && (
+                                y == d || divisor != None && constants[ir.value_name(y)] == divisor
+                            ) {
+                            if j >= lo && j < hi && j > i && !movable {
+                                blocked_overflow = true
+                                break
+                            }
+                            if (j < lo || j >= hi) && (j < i || movable) {
+                                far_dist = if j > i {
+                                    j - i
+                                } else {
+                                    i - j
+                                }
+                            }
+                        }
+                    }
+                    if blocked_overflow {
+                        note_decision(
+                            mut notes,
+                            place_of(w, i),
+                            "direct_cse",
+                            "missed",
+                            "facts",
+                            "fact_split_signed_overflow",
+                            SafetyLimit,
+                            evidence_detail("signed_min_div_neg1_overflow"),
+                            3,
+                            0,
+                            0,
+                            "compute quotient before remainder or use constant non-(-1) divisor",
+                            "facts.split_signed_overflow",
+                            "split_remainders",
+                        )
+                    } else if far_dist != 0 {
+                        note_decision(
+                            mut notes,
+                            place_of(w, i),
+                            "direct_cse",
+                            "missed",
+                            "facts",
+                            "fact_split_too_far",
+                            Profitability,
+                            evidence_cap("distance", far_dist, NEAR),
+                            3,
+                            0,
+                            0,
+                            "keep quotient and remainder closer or raise NEAR window",
+                            "facts.split_near_cap",
+                            "split_remainders",
+                        )
+                    }
+                }
                 ir.push(mut insts, w.insts[i])
                 ir.push(mut origins, w.origins[i])
                 continue

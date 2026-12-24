@@ -629,20 +629,76 @@ pkg fn body_numbers(b: ir.Body) -> List[Option[(u32, u32)]] {
     out
 }
 
+fn inst_place(b: ir.Body, k: u64) -> u32 {
+    if k < list.len(b.origins) {
+        ir.written_at(b.origins[k])
+    } else {
+        0
+    }
+}
+
 // The constants an immediate operand holds that are only ever the right operand of
 // arithmetic or a comparison, and the functions' numbers that are only ever the right operand
 // of a comparison. Selection makes each in r10 where it is used, and folds it
 // where it can, so it takes no register and is live nowhere else.
-fn remake_constants(b: ir.Body, mut f: frame.Frame, mut live: liveness.Live, mut m: Limits) {
+fn remake_constants(
+    b: ir.Body,
+    mut f: frame.Frame,
+    mut live: liveness.Live,
+    mut m: Limits,
+    mut notes: Option[List[lower.DecisionNote]],
+) {
     let mut remade: List[bool] = ir.empty_list()
     ir.fill(mut remade, live.names, false)
-    for inst in b.insts {
+    let mut const_inst: List[u64] = ir.empty_list()
+    if option.is_some(view notes) {
+        ir.fill(mut const_inst, live.names, live.names)
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        let inst = b.insts[k]
         if let ir.Const(result: r, bits: bits) = inst {
             let x = ir.value_name(r)
-            remade[
-                x
-            ] = (b.task_base == 0 || f.homes[x] == frame.NO_HOME)
-                && (int.wrapping_add(bits, 1u64 << 31) >> 32 == 0 || bits == 4294967295)
+            let home_ok = b.task_base == 0 || f.homes[x] == frame.NO_HOME
+            let s32_ok = int.wrapping_add(bits, 1u64 << 31) >> 32 == 0 || bits == 4294967295
+            remade[x] = home_ok && s32_ok
+            if option.is_some(view notes) {
+                const_inst[x] = k
+                if !home_ok {
+                    lower.note_decision_list(
+                        mut notes,
+                        inst_place(b, k),
+                        "direct_const_mat",
+                        "missed",
+                        "select",
+                        "reg_remake_task_home",
+                        lower.SafetyLimit,
+                        lower.evidence_detail("task_frame_home"),
+                        1,
+                        1,
+                        0,
+                        "avoid task capture home on constant to allow rematerialization",
+                        "reg.remake_task_home",
+                        "remake_constants",
+                    )
+                } else if !s32_ok {
+                    lower.note_decision_list(
+                        mut notes,
+                        inst_place(b, k),
+                        "direct_const_mat",
+                        "missed",
+                        "select",
+                        "reg_remake_too_wide",
+                        lower.Unsupported,
+                        lower.evidence_detail("const_outside_s32"),
+                        1,
+                        1,
+                        0,
+                        "support 64-bit constant rematerialization or RIP-relative constant pool",
+                        "reg.remake_too_wide",
+                        "remake_constants",
+                    )
+                }
+            }
         } else if let ir.Literal(
             result: r,
             literal: literal,
@@ -678,6 +734,24 @@ fn remake_constants(b: ir.Body, mut f: frame.Frame, mut live: liveness.Live, mut
         ir.terminator_uses(b, t, mut uses)
     }
     for x in uses {
+        if remade[x] && option.is_some(view notes) && const_inst[x] < list.len(b.insts) {
+            lower.note_decision_list(
+                mut notes,
+                inst_place(b, const_inst[x]),
+                "direct_const_mat",
+                "missed",
+                "select",
+                "reg_remake_non_rhs_use",
+                lower.Unsupported,
+                lower.evidence_detail("const_used_outside_rhs"),
+                1,
+                1,
+                0,
+                "allow rematerializing constants used outside binary/compare RHS",
+                "reg.remake_non_rhs",
+                "remake_constants",
+            )
+        }
         remade[x] = false
     }
     for x in 0u64 .. live.names {
@@ -1815,6 +1889,18 @@ pkg fn allocation(
     convention: Convention,
     folded: List[bool],
 ) -> Result[(Homes, liveness.Live), SelectError] {
+    let mut none: Option[List[lower.DecisionNote]] = None
+    allocation_noted(b, regs, coalesce, convention, folded, mut none)
+}
+
+pkg fn allocation_noted(
+    b: ir.Body,
+    regs: List[u8],
+    coalesce: bool,
+    convention: Convention,
+    folded: List[bool],
+    mut notes: Option[List[lower.DecisionNote]],
+) -> Result[(Homes, liveness.Live), SelectError] {
     let names = ir.names(b)
     if names > MAX_NAMES {
         return Error(TooManyNames)
@@ -1834,7 +1920,7 @@ pkg fn allocation(
     if arm {
         limits.remade = clone(folded)
     } else {
-        remake_constants(b, mut f, mut live, mut limits)
+        remake_constants(b, mut f, mut live, mut limits, mut notes)
     }
     // A guarded return leaves before anything is saved.
     if let Some(_) = entry_guard(b, live) {
@@ -1850,9 +1936,27 @@ pkg fn allocation(
     let status = f.size
     let hints = edge_preferences(b, names, coalesce)
     let mut homes = if names > COLOR_LIMIT {
+        if option.is_some(view notes) {
+            lower.note_decision_list(
+                mut notes,
+                0,
+                "direct_spill",
+                "missed",
+                "select",
+                "reg_color_limit_fallback",
+                lower.Profitability,
+                lower.evidence_cap("names", names, COLOR_LIMIT),
+                4,
+                2,
+                0,
+                "split large function or raise COLOR_LIMIT for graph coloring",
+                "reg.color_limit",
+                "register_allocation",
+            )
+        }
         allocate_sparse(b, take spans, live, f, pool, starts, status, hints, limits)
     } else {
-        allocate_dense(b, live, f, pool, starts, status, hints, limits)
+        allocate_dense(b, live, f, pool, starts, status, hints, limits, mut notes)
     }
     if internal {
         if b.task_base != 0 {

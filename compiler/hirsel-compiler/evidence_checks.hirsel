@@ -166,6 +166,108 @@ fn changed_within(
     }
 }
 
+fn check_decision_meta(
+    pass: String,
+    why: lower.Why,
+    reason: String,
+    mechanism: String,
+    in_loop: bool,
+) -> DecisionMeta {
+    let (rk, id, step) = match why {
+        lower.LoopTooLarge => (
+            "profitability",
+            "loops.size_cap",
+            "simplify loop body or raise LOOP_INSTS threshold",
+        ),
+        lower.PackedNumbersInBody => (
+            "unsupported",
+            "loops.packed_body",
+            "support packed operations in counted loop splitting",
+        ),
+        lower.ResultUsedAfterEarlyExit => (
+            "safety_limit",
+            "loops.early_exit",
+            "avoid using loop result after early exit or version loop exit",
+        ),
+        lower.TaskStepsNotCounted => (
+            "safety_limit",
+            "loops.task_steps",
+            "avoid task yield/step checks inside counted loop body",
+        ),
+        lower.RangeNotKnownBeforeLoop => (
+            "unavailable_data",
+            "loops.range_unknown",
+            "establish loop index and bound invariant before loop entry",
+        ),
+        lower.FirstTurnLeaves => (
+            "safety_limit",
+            "loops.first_turn_leaves",
+            "avoid unconditional early exit on first loop iteration",
+        ),
+        lower.NoComparisonToSave => (
+            "profitability",
+            "loops.no_comparison_to_save",
+            "no hoistable check remains in counted loop",
+        ),
+        lower.TooManyWordsHeld => (
+            "profitability",
+            "reuse.held_words_evicted",
+            "split list-header cache from element cache or raise HELD_WORDS",
+        ),
+        lower.SearchLimit => (
+            "profitability",
+            "facts.search_limit",
+            "simplify dominating range chain or widen fact climb limit",
+        ),
+        lower.WordWrittenTwice => (
+            "unsupported",
+            "reuse.word_written_twice",
+            "preserve single-assignment form before reuse analysis",
+        ),
+        lower.SharedEdge => (
+            "unsupported",
+            "reuse.shared_edge",
+            "split critical edge before reuse analysis",
+        ),
+        lower.MayBeNegative
+            | lower.BoundTooWide
+            | lower.NothingTestsIt
+            | lower.PassedIn
+            | lower.CarriedAroundLoop
+            | lower.OneOfSeveralValues
+            | lower.ReadFromMemory
+            | lower.ReturnedByCall
+            | lower.Computed
+            | lower.TestedAgainstAnotherWord
+            | lower.MovedSinceTest
+            | lower.Constant => (
+            "unavailable_data",
+            ir.cat2("facts.", reason),
+            "strengthen range or bounds proof for tested operand",
+        ),
+        _ => (
+            "safety_limit",
+            ir.cat3(pass, ".", reason),
+            "keep tested word invariant and unaliased across check",
+        ),
+    }
+    let insns = if in_loop {
+        4u64
+    } else {
+        2u64
+    }
+    DecisionMeta(
+        pass: ir.dup(pass),
+        reason_kind: ir.dup(rk),
+        decision_evidence: lower.evidence_kv_str("check", ir.cat3(mechanism, ":", reason)),
+        upside_insns: insns,
+        upside_spills: 0,
+        upside_calls: 0,
+        next_step: ir.dup(step),
+        decision_id: ir.dup(id),
+    )
+}
+
 // Check `k`, which computes `v`, with why the last pass that could remove it left it.
 fn check_site(
     f: Facts,
@@ -196,15 +298,60 @@ fn check_site(
             lower.Dropped => "dropped",
             lower.NotUsed => "not_used",
         }
-        fact.pass = Some(ir.dup(names[note.pass]))
+        let pass_name = ir.dup(names[note.pass])
+        fact.pass = Some(ir.dup(pass_name))
         fact.why = Some(lower.why_word(note.why))
+        site
+            .decision = Some(check_decision_meta(
+            pass_name,
+            note.why,
+            site.reason,
+            mechanism,
+            site.in_loop,
+        ))
     } else {
         site.outcome = "unknown"
         site.reason = "no_pass_looks"
         if let Some(why) = notes.unread && mechanism != "divisor" && mechanism != "conversion" {
             site.reason = lower.why_word(why)
-            fact.pass = Some(ir.dup(names[lower.PASS_REUSE]))
+            let pass_name = ir.dup(names[lower.PASS_REUSE])
+            fact.pass = Some(ir.dup(pass_name))
             fact.why = Some(lower.why_word(why))
+            site
+                .decision = Some(check_decision_meta(
+                pass_name,
+                why,
+                site.reason,
+                mechanism,
+                site.in_loop,
+            ))
+        } else if mechanism == "divisor" {
+            site
+                .decision = Some(DecisionMeta(
+                pass: "facts",
+                reason_kind: "safety_limit",
+                decision_evidence: lower.evidence_kv_str("check", "divisor:no_pass_looks"),
+                upside_insns: 2,
+                upside_spills: 0,
+                upside_calls: 0,
+                next_step: "prove divisor non-zero in lower_facts.never_fails",
+                decision_id: "facts.div_rem_refused",
+            ))
+        } else {
+            site
+                .decision = Some(DecisionMeta(
+                pass: "facts",
+                reason_kind: "unavailable_data",
+                decision_evidence: lower.evidence_kv_str(
+                    "check",
+                    ir.cat2(mechanism, ":no_pass_looks"),
+                ),
+                upside_insns: 2,
+                upside_spills: 0,
+                upside_calls: 0,
+                next_step: "extend range analysis to cover this check",
+                decision_id: ir.cat2("facts.untracked_", mechanism),
+            ))
         }
     }
     site.fact = Some(take fact)
@@ -252,14 +399,47 @@ fn update_site(
         site.outcome = "missed"
         site.reason = "stored_each_pass"
         site.opportunity = "store_after_loop"
+        site
+            .decision = Some(DecisionMeta(
+            pass: "loops",
+            reason_kind: "unsupported",
+            decision_evidence: lower.evidence_detail("stored_each_pass"),
+            upside_insns: 2,
+            upside_spills: 0,
+            upside_calls: 0,
+            next_step: "sink invariant loop store out of loop body",
+            decision_id: "loops.store_not_sunk",
+        ))
     } else if worst.code < CERTAIN {
         site.outcome = "unknown"
         site.reason = change_reason(worst.code)
+        site
+            .decision = Some(DecisionMeta(
+            pass: "loops",
+            reason_kind: "safety_limit",
+            decision_evidence: lower.evidence_detail(site.reason),
+            upside_insns: 2,
+            upside_spills: 0,
+            upside_calls: 0,
+            next_step: "disprove aliasing across loop body to sink store",
+            decision_id: ir.cat2("loops.store_", site.reason),
+        ))
     } else if worst.place == site.place {
         // Only an append that finds no room writes the header again.
         site.outcome = "missed"
         site.reason = "growth_rewrites_it"
         site.opportunity = "store_after_loop"
+        site
+            .decision = Some(DecisionMeta(
+            pass: "loops",
+            reason_kind: "profitability",
+            decision_evidence: lower.evidence_detail("growth_rewrites_it"),
+            upside_insns: 2,
+            upside_spills: 0,
+            upside_calls: 0,
+            next_step: "reserve list capacity before loop so header stays in registers",
+            decision_id: "loops.store_growth_rewrite",
+        ))
     } else {
         site.reason = "changed_elsewhere_in_loop"
     }

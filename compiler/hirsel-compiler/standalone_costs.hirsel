@@ -390,6 +390,17 @@ fn expression_rows(
                 row.mechanism = "switch_over_targets"
                 row.reason = "several_targets"
                 at.text.targets = Some(choices)
+                row
+                    .decision = Some(evidence.DecisionMeta(
+                    pass: "inline",
+                    reason_kind: "profitability",
+                    decision_evidence: lower.evidence_cap("targets", choices, 1),
+                    upside_insns: 4,
+                    upside_spills: 0,
+                    upside_calls: 1,
+                    next_step: "monomorphize or specialize call site over concrete target",
+                    decision_id: "inline.several_targets",
+                ))
             } else {
                 refuse(m, c, s, mut r, mut row, mut at, id, callee)
             }
@@ -400,6 +411,21 @@ fn expression_rows(
             } else {
                 "target_unknown_until_run"
             }
+            row
+                .decision = Some(evidence.DecisionMeta(
+                pass: "inline",
+                reason_kind: if row.reason == "too_many_targets" {
+                    "profitability"
+                } else {
+                    "unavailable_data"
+                },
+                decision_evidence: lower.evidence_detail(row.reason),
+                upside_insns: 6,
+                upside_spills: 0,
+                upside_calls: 1,
+                next_step: "narrow callable dispatch targets or devirtualize call",
+                decision_id: ir.cat2("inline.", row.reason),
+            ))
         } else if let Some(callee) = row.target {
             at.text.callee = callee_name(m, c, s, callee)
             at.text.callee_package = other_package(m, c, at.offset, callee)
@@ -512,6 +538,116 @@ fn refuse(
         let stop = evidence.placed_source(m, mut r.lines, "", callee, offset)
         at.text.refused_at = Some((stop, excerpt(m, index)))
     }
+    let (rk, dec_id, step) = match row.reason {
+        "callee_too_large"
+            | "callee_too_large_with_its_calls" => (
+            "profitability",
+            "inline.body_too_large",
+            "reduce callee size or add post-simplify small-body IR inliner",
+        ),
+        "recursive_callee" => (
+            "safety_limit",
+            "inline.depth_limit",
+            "break recursion or peel base case before inlining",
+        ),
+        "caller_keeps_its_calls" => (
+            "safety_limit",
+            "inline.caller_keeps_calls",
+            "enable call embedding on caller body",
+        ),
+        "caller_limit" => (
+            "profitability",
+            "inline.rows_cap",
+            "split caller or widen INLINE_ROWS budget",
+        ),
+        "unsupported_expression" => match blocker {
+            Some(index) => match source.syntax.expr(m, source.syntax.ExprId(index: index)) {
+                Loop(..)
+                    | While(..)
+                    | For(
+                        ..,
+                    ) => (
+                    "unsupported",
+                    "inline.body_has_loop",
+                    "allow bounded loop-bearing callees in post-lower IR inliner",
+                ),
+                Call(
+                    ..,
+                ) => (
+                    "unsupported",
+                    "inline.body_has_call",
+                    "allow non-recursive call-bearing callees in post-lower IR inliner",
+                ),
+                _ => (
+                    "unsupported",
+                    "inline.callee_not_leaf",
+                    "simplify callee expression shape to allow inlining",
+                ),
+            },
+            None => (
+                "unsupported",
+                "inline.callee_not_leaf",
+                "simplify callee expression shape to allow inlining",
+            ),
+        },
+        _ => (
+            "unsupported",
+            "inline.callee_not_leaf",
+            "simplify callee signature or body to allow inlining",
+        ),
+    }
+    row
+        .decision = Some(evidence.DecisionMeta(
+        pass: "inline",
+        reason_kind: ir.dup(rk),
+        decision_evidence: lower.evidence_kv_str("reason", row.reason),
+        upside_insns: 6,
+        upside_spills: 0,
+        upside_calls: 1,
+        next_step: ir.dup(step),
+        decision_id: ir.dup(dec_id),
+    ))
+}
+
+fn decision_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    src: evidence.ForwardSource,
+    id: u32,
+    decisions: List[lower.DecisionNote],
+    code: member.CodeSource,
+    placed: Option[(u64, u64)],
+    target: String,
+    skip_inline: bool,
+) {
+    if list.is_empty(decisions) {
+        return
+    }
+    let ranges = match placed {
+        Some((start, len)) => emitted_ranges(code.rows, start, len),
+        None => map.new(),
+    }
+    for d in decisions {
+        if d.decision_id == "facts.div_rem_refused" {
+            continue
+        }
+        if skip_inline
+            && d.kind == "direct_inlining"
+            && d.decision_id != "inline.target_cap"
+            && d.decision_id != "inline.unnumbered"
+            && d.decision_id != "inline.callee_not_local_or_mono" {
+            continue
+        }
+        let site = evidence.decision_site(d)
+        let at = placed_site(m, c, mut r, code, ranges, site)
+        let place = match at.offset {
+            Some(offset) => evidence.placed_source(m, mut r.lines, src.def_path, id, offset),
+            None => clone(src),
+        }
+        let (take head, take tail) = evidence.cost_row(place, site, at.text, target)
+        add_row(mut r, take head, take tail, 1)
+    }
 }
 
 fn source_remarks(
@@ -581,9 +717,17 @@ fn source_remarks(
                 None
             }
             let mut forwarding: List[lower.ForwardRemark] = ir.empty_list()
+            let mut lower_decisions: List[lower.DecisionNote] = ir.empty_list()
+            let mut bounds_decisions: List[lower.DecisionNote] = ir.empty_list()
             if let Some(report) = view s.inputs.forwarding {
                 if let Some(found) = map.get(report.rows, id) {
                     forwarding = ir.dup(found)
+                }
+                if let Some(found) = map.get(report.decisions, id) {
+                    lower_decisions = ir.dup(found)
+                }
+                if let Some(found) = map.get(report.bounds_decisions, id) {
+                    bounds_decisions = ir.dup(found)
                 }
             }
             let refused = evidence.refused_builds(b, forwarding)
@@ -595,6 +739,12 @@ fn source_remarks(
             let moves = match traffic {
                 Some(have) => evidence.move_sites(compiled, mem, have),
                 None => ir.empty_list(),
+            }
+            let pass_decisions = ir.dup(notes.decisions)
+            let backend_decisions = evidence.backend_decisions(compiled, target)
+            let body_placed = match placed {
+                Some((_, address)) => Some((address + at, sec.len)),
+                None => None,
             }
             evidence.definition_rows(
                 mut rows,
@@ -620,11 +770,56 @@ fn source_remarks(
                 notes,
                 refused,
                 mem.exec.source,
-                match placed {
-                    Some((_, address)) => Some((address + at, sec.len)),
-                    None => None,
-                },
+                body_placed,
                 target,
+            )
+            decision_rows(
+                m,
+                c,
+                mut r,
+                src,
+                id,
+                lower_decisions,
+                mem.exec.source,
+                body_placed,
+                target,
+                true,
+            )
+            decision_rows(
+                m,
+                c,
+                mut r,
+                src,
+                id,
+                bounds_decisions,
+                mem.exec.source,
+                body_placed,
+                target,
+                false,
+            )
+            decision_rows(
+                m,
+                c,
+                mut r,
+                src,
+                id,
+                pass_decisions,
+                mem.exec.source,
+                body_placed,
+                target,
+                false,
+            )
+            decision_rows(
+                m,
+                c,
+                mut r,
+                src,
+                id,
+                backend_decisions,
+                mem.exec.source,
+                body_placed,
+                target,
+                false,
             )
             if let Some((_, address)) = placed {
                 move_rows(m, c, mut r, src, id, moves, mem.exec.source, address + at, target)
