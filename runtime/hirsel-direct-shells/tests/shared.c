@@ -525,6 +525,7 @@ typedef enum { BYTES, END, RESET } Arrival;
 static struct { Point at; void (*run)(void); } race;
 static struct { Word ctx; int near, far, bytes; Arrival what; bool reported, local; } wire;
 static unsigned closes[1024];
+static unsigned looks;
 static bool refuse_watch;
 
 static void reach(Point at) {
@@ -549,7 +550,10 @@ void __wrap_hirsel_core_io_unwatch(Word ctx, Word ticket) {
 
 Word __wrap_hirsel_core_host_poll(Word fds, Word count, Word millis) {
     bool look = count == 1 && !millis && ((struct pollfd *)fds)->fd == wire.near;
-    if (look) reach(LOOKING);
+    if (look) {
+        ++looks;
+        reach(LOOKING);
+    }
     Word rc = __real_hirsel_core_host_poll(fds, count, millis);
     if (look) reach(LOOKED);
     return rc;
@@ -809,7 +813,10 @@ static void crossings(Word ctx) {
             arrive();
             wire.what = what;
             race.at = at;
-            assert(next(p, 0, told) == sock && race.at == NOWHERE && told[0] == at && !told[1]);
+            Word now = at == LOOKING || at == LOOKED ? never : 0;
+            unsigned before = looks;
+            assert(next(p, now, told) == sock && race.at == NOWHERE && told[0] == at && !told[1]);
+            assert(looks - before == (now == never));
             empty(p);
             taken(ctx, sock);
         }
@@ -903,7 +910,15 @@ static void unchanged(Word ctx) {
                     report();
                 }
                 wire.what = what[last];
-                if (at == NOWHERE) report();
+                if (!due && last && what[0] == BYTES && (at == LOOKING || at == LOOKED)) {
+                    // Meet the saved read event before or after it reaches the set.
+                    if (at == LOOKED) {
+                        Word none[2] = {0};
+                        assert(!hirsel_core_io_take(ctx, none, true, false));
+                        turn(ctx);
+                    }
+                    report();
+                } else if (at == NOWHERE) report();
                 else race.at = at;
             }
             assert(next(p, due, told) == sock && race.at == NOWHERE);
@@ -1022,6 +1037,7 @@ static void cancels(Word ctx) {
     for (int i = 0; i < 5; ++i) {
         job.sock = whole(ctx, &far);
         given(job.set, job.sock, 6, UINTPTR_MAX);
+        wire.what = takes[i] == LOOKING || takes[i] == LOOKED ? END : BYTES;
         arrive();
         job.at = takes[i];
         run_job(ctx, cancelled, false);
