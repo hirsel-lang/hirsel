@@ -173,12 +173,94 @@ fn flow_stage_target(m: source.syntax.Module, c: Ctx, body: source.syntax.ExprId
     None
 }
 
+// The function argument of each `flow.stage` that a checked body holds.
+fn stage_bodies(m: source.syntax.Module, c: Ctx) -> List[source.syntax.ExprId] {
+    let mut out: List[source.syntax.ExprId] = ir.empty_list()
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] != HANDLE_CALL || c.types[i] == types.NO_TYPE {
+            continue
+        }
+        let site = source.syntax.ExprId(index: ir.narrow(i))
+        let source.syntax.Call(callee: f, args: args, ..) = source.syntax.expr(m, site) else {
+            continue
+        }
+        let source.syntax.Field(base: b, name: op) = source.syntax.expr(m, f) else {
+            continue
+        }
+        let q = match source.syntax.expr(m, b) {
+            source.syntax.Name(token: t) | source.syntax.Field(name: t, ..) => t,
+            _ => continue,
+        }
+        if args.len == 7 && spelled(m, op, "stage") && spelled(m, q, "flow") {
+            ir.push(mut out, arg(m, args, 6).value)
+        }
+    }
+    take out
+}
+
+// Judges the function of each flow stage by its body and those it calls. It runs once every body
+// is checked: before that, the answer would hang on the order they are read in, and a caller is
+// kept by what the function's signature says. False when an unread body cannot be decoded, so that
+// only a check of every body can tell.
+fn flow_stages(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut idx: RevIndex,
+    r: Recording,
+    local_base: List[u32],
+    inspect: bool,
+    mut stats: compile_stats.CheckStats,
+) -> Result[bool, Refusal] {
+    for body in stage_bodies(m, c) {
+        let Some(target) = named_target(m, c.kind, c.target, int.widen(body.index)) else {
+            continue
+        }
+        let at = token_of(m, body)
+        match check_flow_transform(m, mut c, mut idx, r, local_base, target, at, mut stats) {
+            Ok(told) => if !told {
+                return Ok(false)
+            },
+            Error(take why) => {
+                let owner = body_holding(m, body)
+                if !inspect || owner == None {
+                    return Error(take why)
+                }
+                let item = FunctionItem(option.unwrap(owner))
+                ir.push(mut c.inspection.refusals, (item, take why))
+            },
+        }
+    }
+    Ok(true)
+}
+
+// The function whose body holds `e`. A generic copy has the text of its template.
+fn body_holding(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[u64] {
+    let at = source.syntax.expr_span(m, e).start
+    for i in 0u64 .. list.len(m.functions) {
+        if signature_only(m.functions[i]) {
+            continue
+        }
+        let body = m.functions[i].body
+        let sp = source.syntax.expr_span(m, body)
+        if at >= sp.start
+            && int.widen::[u32, u64](at) < source.lex.end(sp)
+            && list.contains(written_nodes(m, body).exprs, e.index) {
+            return Some(i)
+        }
+    }
+    None
+}
+
 fn check_flow_transform(
     m: source.syntax.Module,
-    c: Ctx,
+    mut c: Ctx,
+    mut idx: RevIndex,
+    r: Recording,
+    local_base: List[u32],
     root_fn: u32,
     at: u32,
-) -> Result[(), Refusal] {
+    mut stats: compile_stats.CheckStats,
+) -> Result[bool, Refusal] {
     let mut work: List[u32] = [root_fn]
     let mut seen: List[u32] = [root_fn]
     let mut wi = 0u64
@@ -190,7 +272,14 @@ fn check_flow_transform(
             if m.functions[fi].waits {
                 return Error(refuse(m, at, "CONC-14", "flow stage body may not wait"))
             }
-            m.functions[fi].body
+            if signature_only(m.functions[fi]) {
+                continue
+            }
+            let body = m.functions[fi].body
+            if !read_body(m, mut c, mut idx, r, local_base, body, mut stats)? {
+                return Ok(false)
+            }
+            body
         } else {
             let idx = fi - list.len(m.functions)
             if idx < list.len(c.lifted) {
@@ -249,7 +338,7 @@ fn check_flow_transform(
             push_expr_children(m, e, mut stack)
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn push_expr_children(
@@ -491,11 +580,10 @@ fn flow_call(
         expect(m, c, body_expr, body_ty, want_body)?
         check_flow_item(m, mut c, state_ty, token_of(m, x_expr))?
         check_flow_item(m, mut c, a_ty, body_at)?
-        let Some(target_fn) = flow_stage_target(m, c, body_expr) else {
+        // What the function does is judged by `flow_stages`.
+        if flow_stage_target(m, c, body_expr) == None {
             return Error(refuse(m, body_at, "CONC-14", "stage body must be a static function"))
         }
-        c.inspection.read_body = true
-        check_flow_transform(m, c, target_fn, body_at)?
         let into_a = prelude_record_instance(m, mut c, n, "Into", a_ty)?
         let wire_ty = prelude_type(m, mut c, "Wire")?
         return Ok(intern(mut c, types.ResultOf(ok: into_a, err: wire_ty)))
