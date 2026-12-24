@@ -284,8 +284,8 @@ $ hirsel build app --release --selection power.selection --proof power.proof -o 
 
 This needs con-leche, the proof checker, in the toolchain.
 [Offline Recheck](../checked-ir-verification.md#offline-recheck-hirsel-verify---recheck) shows how
-to stage one with it. `hirsel update` takes no proof. It refuses such a selection, and lists one
-that is already in `selections/` as a removal.
+to stage one with it. `hirsel update` keeps the proof
+[with the selection](#machine-code-with-a-lean-proof).
 
 Library authors and compiler developers use the same operations from
 `local/hirsel_compiler`: `native.request_assembly` and `native.assembly_outcome` extract or
@@ -1467,7 +1467,7 @@ its output before you repeat it.
 | `--review REVIEW` | Prints the saved proposal after checking that its source is unchanged. |
 | `--try --draft DIR -o REVIEW` | Adds a source directory that you, a colleague or an agent edited to the trial, with or without `--incoming`. `--repair` also applies safe `hirsel fix` edits to a copy. A repair that would change a manifest or grant is refused. |
 | `--try --optimize DIR -o REVIEW` | Tries a copy of `source/` in which only function bodies differ. Refuses it unless each body returns the same value as yours for every input. |
-| `--try --optimize SELECTION -o REVIEW` | Tries your source with the machine code in a file from [`hirsel optimize select`](#optimize-commands). Refuses it unless the compiler proves that code for the function in your source. |
+| `--try --optimize SELECTION -o REVIEW` | Tries your source with the machine code in a file from [`hirsel optimize select`](#optimize-commands). Refuses it unless the compiler proves that code for the function in your source, or `--proof FILE` does. |
 | `--accept DIGEST --draft REVIEW/source` | Checks that every input is unchanged, reruns the final checks and comparisons, and writes that reviewed tree. If the trial had `--incoming DIR`, name the same release. |
 | `--review REVIEW --discard DIGEST` | Removes a proposal nobody has changed. |
 
@@ -1593,6 +1593,40 @@ refused.
 
 The tests in `consumer/` and `cases.json` run the code that the compiler makes. The proof is what
 covers the selected code.
+
+#### Machine code with a Lean proof
+
+Give the proof of [such a selection](#code-with-a-lean-proof) beside it. Make both from a draft of
+`consumer/`, so that the theorem is about the function in your source.
+
+```sh
+hirsel update --try --optimize ../power.selection --proof ../power.proof -o ../power-review
+hirsel update --draft ../power-review/source --accept DIGEST -o ../tuned
+```
+
+con-leche checks the proof in the trial and again in the acceptance, once in each. The review holds
+the proof, and the digest that you accept covers it. Acceptance puts it at
+`selections/proofs/SHA256`, which the review and `--plan` name. A build still takes both by name:
+
+```sh
+cd ../tuned
+hirsel build consumer --release --selection selections/example.test/bits@1/bits.is_power_of_two \
+    --proof selections/proofs/SHA256 -o ../app
+```
+
+At the next release, a trial checks each proof that a selection rests on. The code is carried while
+the theorem is about the function as it is in the candidate, at the same place in its file. If it
+isn't, the review lists the selection as a removal. You can then do one of two things:
+
+- **Prove it again.** Copy the owner directory and put the review's `source/` in place of the copy's.
+  Extract the function from the copy's `consumer/`, prove the theorem for that draft, and run the
+  trial again with `--proof FILE`. The same code then rests on the new proof. Repeat `--proof`
+  for more than one selection.
+- **Give the code up.** Accept with `--approve-removals`.
+
+A `--proof` that fails the check, or that no selection rests on, ends the trial. Acceptance removes a proof
+that nothing rests on any more. An edited proof is refused, and a deleted one has to be given again.
+One proof takes about 12 MB and a minute to check, so a few of them can need a larger `--budget`.
 
 #### Comparing two source files
 

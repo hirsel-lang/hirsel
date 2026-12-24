@@ -81,6 +81,9 @@ hirsel optimize select draft --proof power.proof -o power.selection
 hirsel build app --release --selection power.selection --proof power.proof -o app.bin
 ```
 
+To keep the code and its proof through the updates of a customized package, give both to
+[`hirsel update`](../../docs/spec/cli-tools.md#machine-code-with-a-lean-proof).
+
 The build refuses a proof whose first bytes are not the pinned export of `HirselMachine.Admission`.
 `ADMISSION` in
 [`prepared_recheck_machine.hirsel`](../../tools/self-hosting/prepared_recheck_machine.hirsel) has its

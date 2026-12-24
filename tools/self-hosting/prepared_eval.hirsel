@@ -1021,6 +1021,101 @@ fn with_store(mut words: List[String], store: Option[String]) {
     }
 }
 
+/// Checks each proof that a trial of `claims` may use, once for all of them. Those are the `given`
+/// ones, with their paths, and the first copy in `kept` of each one that a claim names.
+fn proofs(
+    env: Env,
+    claims: List[String],
+    given: List[(String, Bytes)],
+    kept: List[Tree],
+    mut b: source_review_core.Budget,
+) -> Result[optimize_cli.ReviewProofs, String] waits {
+    let mut out = optimize_cli.ReviewProofs(proved: [], files: [], refused: [])
+    // Each file, and whether it was given.
+    let mut found: List[(String, Bytes, bool)] = []
+    for (path, raw) in given {
+        list.push(mut found, (clone(path), clone(raw), true))
+    }
+    for sha256 in optimize_cli.resting(claims)? {
+        let path = source_review_core.proof_path(sha256)
+        for tree in kept {
+            if source_review_core.has(tree, path) {
+                if !source_review_core.intact_proof(tree, path) {
+                    return Error(
+                        "\(std.json.quote(path)) is not the proof that was reviewed. Restore it.",
+                    )
+                }
+                list.push(mut found, (clone(path), source_review_core.data_of(tree, path)?, false))
+                break
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return Ok(take out)
+    }
+    let s = scratch()?
+    let done = prove(env, s, claims, found, mut out, mut b)
+    let dropped = drop_scratch(s)
+    done?
+    dropped?
+    Ok(take out)
+}
+
+fn prove(
+    env: Env,
+    s: Scratch,
+    claims: List[String],
+    files: List[(String, Bytes, bool)],
+    mut out: optimize_cli.ReviewProofs,
+    mut b: source_review_core.Budget,
+) -> Result[(), String] waits {
+    let launcher = prepared_run.launcher(s.root, env.toolchain)
+    let mut seen: List[String] = []
+    for (path, raw, asked) in files {
+        let sha256 = std.sha256.hex(raw)
+        if list.contains(seen, sha256) {
+            continue
+        }
+        list.push(mut seen, clone(sha256))
+        if expired(env, mut b) || !source_review_core.spend(mut b) {
+            return Error("Trial budget exhausted.")
+        }
+        match optimize_cli.checked_proof(s.root, launcher, path, raw) {
+            Ok(take p) => {
+                if asked && !optimize_cli.supports(claims, p)? {
+                    return Error("no selection rests on the proof in \(path)")
+                }
+                list.push(mut out.proved, take p)
+                list.push(mut out.files, (take sha256, clone(raw)))
+            },
+            Error(f) => {
+                if asked || f.status == 3 {
+                    return Error(clone(f.reason))
+                }
+                list.push(mut out.refused, (take sha256, clone(f.reason)))
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Puts the proofs that `claims` rest on beside them in `tree`, except the ones in `held`.
+fn put_proofs(
+    mut tree: Tree,
+    claims: List[String],
+    checked: optimize_cli.ReviewProofs,
+    held: Tree,
+) -> Result[(), String] {
+    let wanted = optimize_cli.resting(claims)?
+    for (sha256, raw) in checked.files {
+        let path = source_review_core.proof_path(sha256)
+        if list.contains(wanted, sha256) && !source_review_core.has(held, path) {
+            source_review_core.put(mut tree, path, clone(raw))
+        }
+    }
+    Ok(())
+}
+
 /// Builds the consumer's program with the machine code that the owner chose, and discards it. The
 /// build proves each selection for the functions of this exact source.
 fn implementations(
@@ -1028,6 +1123,7 @@ fn implementations(
     work: Dir,
     store: Option[String],
     claims: List[String],
+    checked: optimize_cli.ReviewProofs,
     mut b: source_review_core.Budget,
 ) -> Result[List[Json], String] waits {
     if expired(env, mut b) || !source_review_core.spend(mut b) {
@@ -1051,6 +1147,7 @@ fn implementations(
         .assembly = Some(compiler_flags_core.RenewAssembly(
         compiler: clone(env.compiler),
         files: take files,
+        proofs: clone(checked.proved),
     ))
     request.native = Some(take plan)
     let launcher = prepared_run.launcher(work, env.toolchain)
@@ -1060,7 +1157,7 @@ fn implementations(
             let driver.Emission(counts: Some(counts), ..) = emission else {
                 return Error("The build of the consumer has no report.")
             }
-            optimize_cli.review_rows(counts, claims)
+            optimize_cli.review_rows(counts, claims, checked)
         },
         Shown(shown) => optimize_cli.review_refusals(claims, render.bare_reason(shown.err)),
         Handed(_) => optimize_cli.review_refusals(claims, "the consumer has no program to build"),
@@ -1075,6 +1172,7 @@ fn trial_in(
     stock: bool,
     cases: List[String],
     claims: List[String],
+    checked: optimize_cli.ReviewProofs,
     launch: Launch,
     mut b: source_review_core.Budget,
 ) -> Result[(Tree, Json), String] waits {
@@ -1097,7 +1195,7 @@ fn trial_in(
         with_store(mut words, store)
         tests = run(env, work, words, launch, mut b)?
         if !list.is_empty(claims) {
-            code = implementations(env, work, store, claims, mut b)?
+            code = implementations(env, work, store, claims, checked, mut b)?
         }
         let (take seen, take missed) = if stock && !list.is_empty(cases) {
             // The evaluator reads no archives, so it reads the tree that this archive was packed from.
@@ -1128,6 +1226,12 @@ fn trial_in(
             source_review_core.put(mut output, path, clone(string.as_bytes(selection)))
         }
     }
+    put_proofs(
+        mut output,
+        source_review_core.selections(code),
+        checked,
+        source_review_core.empty(),
+    )?
     let mut passed = source_review_core.verified(tests)
     for row in rows {
         passed = passed && !source_review_core.is_null(row)
@@ -1154,11 +1258,12 @@ fn trial(
     stock: bool,
     cases: List[String],
     claims: List[String],
+    checked: optimize_cli.ReviewProofs,
     launch: Launch,
     mut b: source_review_core.Budget,
 ) -> Result[(Tree, Json), String] waits {
     let s = scratch()?
-    let answer = trial_in(env, s, state, source, stock, cases, claims, launch, mut b)
+    let answer = trial_in(env, s, state, source, stock, cases, claims, checked, launch, mut b)
     let dropped = drop_scratch(s)
     let value = answer?
     dropped?
@@ -1448,7 +1553,27 @@ fn propose(
     let mut read = read_from(held)
     let draft = drafted(o, mut read)?
     destination(o.output, read)?
+    let mut given: List[(String, Bytes)] = []
+    for path in o.proofs {
+        let raw = compiler_flags_cli.read_any_file(
+            open_plain(".")?,
+            path,
+            recheck.MAX_PROOF_FILE_BYTES,
+        )?
+        list.push(mut given, (clone(path), take raw))
+    }
+    let proposed = match draft {
+        Some(Coded(row)) => Some(clone(row)),
+        _ => None,
+    }
     let mut left = source_review_core.budget(o)
+    let checked = proofs(
+        env,
+        source_review_core.claimed(i, proposed),
+        given,
+        [clone(i.state)],
+        mut left,
+    )?
     let done = source_review_core.propose(
         i,
         o,
@@ -1461,7 +1586,7 @@ fn propose(
             claims: List[String],
             mut b: source_review_core.Budget,
         ) -> Json waits {
-            match trial(env, i.state, tree, stock, i.cases, claims, launch, mut b) {
+            match trial(env, i.state, tree, stock, i.cases, claims, checked, launch, mut b) {
                 Ok((_, take row)) => take row,
                 Error(take why) => Obj([("passed", Bool(false)), ("unavailable", Str(take why))]),
             }
@@ -1478,8 +1603,11 @@ fn propose(
             Ok(value)
         },
     )?
+    let mut review = clone(done.tree)
+    let code = source_review_core.items(source_review_core.get(done.report, "implementations"))
+    put_proofs(mut review, source_review_core.selections(code), checked, i.state)?
     fresh(held, limit)?
-    publish(env, o.output, done.tree)?
+    publish(env, o.output, review)?
     Ok(clone(done.report))
 }
 
@@ -1543,7 +1671,20 @@ fn accept(
     let review = source_review_core.read_review(tree)?
     let draft = source_review_core.sub(tree, "source")
     let kept = source_review_core.approve(i, o, report, review, draft)?
+    let claims = source_review_core.selections(kept.code)
+    for sha256 in optimize_cli.resting(claims)? {
+        let file = source_review_core.proof_path(sha256)
+        if !source_review_core.has(tree, file) && !source_review_core.has(i.state, file) {
+            return Error(
+                "The review has lost \(std.json.quote(file)), a proof it needs. Restore it.",
+            )
+        }
+    }
     let mut b = source_review_core.budget(o)
+    let checked = proofs(env, claims, [], [clone(tree), clone(i.state)], mut b)?
+    for (_, why) in checked.refused {
+        return Error(clone(why))
+    }
     let (
         take made,
         take row,
@@ -1553,7 +1694,8 @@ fn accept(
         draft,
         source_review_core.equal(draft, i.incoming),
         i.cases,
-        source_review_core.selections(kept.code),
+        claims,
+        checked,
         launch,
         mut b,
     )?

@@ -295,22 +295,25 @@ fn proved_code(
     path: String,
 ) -> Result[compiler_flags_core.ProvedCode, String] waits {
     let raw = compiler_flags_cli.read_any_file(d, path, recheck.MAX_PROOF_FILE_BYTES)?
-    checked_proof(d, launcher, path, raw)
+    Ok(checked_proof(d, launcher, path, raw) ?=> |f| clone(f.reason))
 }
 
-fn checked_proof(
+/// The status of a failure is 3 when the proof itself was not judged.
+pub fn checked_proof(
     d: Dir,
     launcher: prepared_run.Launcher,
     path: String,
     raw: Bytes,
-) -> Result[compiler_flags_core.ProvedCode, String] waits {
-    let registry = recheck.installed_registry()?
-    let export = recheck.unpack_proof(raw, recheck.ADMISSION) ?=> |why| "\(path): \(why)"
+) -> Result[compiler_flags_core.ProvedCode, recheck.Failure] waits {
+    let registry = recheck.installed_registry()
+        ?=> |why| recheck.Failure(status: 3, reason: clone(why))
+    let export = recheck.unpack_proof(raw, recheck.ADMISSION)
+        ?=> |why| recheck.failed("\(path): \(why)")
     let stated = recheck.admitted(export, recheck.ADMISSION.bytes, registry.axioms)
-        ?=> |why| "\(path): \(why)"
+        ?=> |why| recheck.failed("\(path): \(why)")
     let checker = result.unwrap(std.hex.decode_string(registry.checker))
     recheck.run_checker(d, launcher, checker, ".", export, CHECKER_JOBS)
-        ?=> |f| "\(path): \(f.reason)"
+        ?=> |f| recheck.Failure(status: f.status, reason: "\(path): \(f.reason)")
     Ok(compiler_flags_core.ProvedCode(
         path: clone(path),
         sha256: assembly.digest(raw),
@@ -346,7 +349,7 @@ pub fn check_proofs(
     }
     let mut checked: List[compiler_flags_core.ProvedCode] = []
     for (path, raw) in given {
-        list.push(mut checked, checked_proof(d, launcher, path, raw)?)
+        list.push(mut checked, checked_proof(d, launcher, path, raw) ?=> |f| clone(f.reason))
     }
     plan
         .assembly = Some(compiler_flags_core.SelectAssembly(
@@ -525,11 +528,48 @@ pub fn review_claim(path: String, text: String) -> Result[source_review_core.Jso
     )
 }
 
+/// The proofs that a review has checked. All of its trials share them.
+pub type ReviewProofs {
+    proved: List[compiler_flags_core.ProvedCode],
+    // The files, each with its SHA-256.
+    files: List[(String, Bytes)],
+    // The kept ones that no longer hold, by SHA-256, and why.
+    refused: List[(String, String)],
+}
+
+/// The SHA-256 of each proof that a selection in `claims` rests on.
+pub fn resting(claims: List[String]) -> Result[List[String], String] {
+    let mut out: List[String] = []
+    for claim in claims {
+        let s = assembly.parse_selection(claim) ?=> |f| assembly.fault_text(f)
+        if let Proved(proof: proof, ..) = view s.implementation {
+            if !list.contains(out, proof) {
+                list.push(mut out, clone(proof))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Whether the code of a selection in `claims` may come to rest on `p`.
+pub fn supports(claims: List[String], p: compiler_flags_core.ProvedCode) -> Result[bool, String] {
+    for claim in claims {
+        let s = assembly.parse_selection(claim) ?=> |f| assembly.fault_text(f)
+        if let Proved(code: code, ..) = view s.implementation {
+            if s.contract.function == p.function && code == p.code {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// One row for each selection that a build was asked to prove again. An established one has the
 /// selection for the function as it is now.
 pub fn review_rows(
     counts: driver_call.Counts,
     claims: List[String],
+    proofs: ReviewProofs,
 ) -> Result[List[source_review_core.Json], String] {
     let Some(Applied(rows: rows, refused: refused)) = view counts.assembly else {
         return Error("the build did not judge the machine code")
@@ -540,7 +580,15 @@ pub fn review_rows(
         let mut row: Option[String] = None
         for (at, why) in refused {
             if at == i {
-                row = Some("\"verification\":\"refused\",\"reason\":\(std.json.quote(why))")
+                let mut reason = clone(why)
+                if let Proved(proof: proof, ..) = view s.implementation {
+                    for (sha256, unproved) in proofs.refused {
+                        if sha256 == proof {
+                            reason = clone(unproved)
+                        }
+                    }
+                }
+                row = Some("\"verification\":\"refused\",\"reason\":\(std.json.quote(reason))")
             }
         }
         if row == None {
