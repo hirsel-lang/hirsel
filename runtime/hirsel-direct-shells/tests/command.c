@@ -46,6 +46,7 @@ extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, 
 extern Outcome hirsel_core_exec_signal(Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_exec_wait(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_recv_ready(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
 extern void hirsel_core_media_drop(Word, Word);
@@ -268,6 +269,69 @@ static void idle(Word ctx) {
     hirsel_core_media_drop(ctx, second);
 }
 
+static unsigned answered;
+
+static uint8_t ready_task(Word ctx, Word *out, Word *arg) {
+    Outcome r = hirsel_core_host_recv_ready(ctx, *arg, 0, 0, 0, 0);
+    assert(!r.status);
+    ++answered;
+    *out = r.error;
+    return 0;
+}
+
+static Word parked_ready(Word ctx, Word proc, Word pipe) {
+    Value word = {8, 8, 8, 0};
+    Spawn task = hirsel_core_spawn(ctx, 10, 65536, &pipe, ready_task, (Layout){word, word}, 0);
+    assert(task.task && !task.status);
+    answered = 0;
+    Word cpu = spent(), due = now() + 300000000;
+    assert(hirsel_core_exec_wait(ctx, proc, 1, 3, due, 0).error == 2);
+    assert(!answered && now() >= due && spent() - cpu < 100000000);
+    return task.task;
+}
+
+static Word ready_result(Word ctx, Word task) {
+    Word error = 0;
+    Join j = hirsel_core_join(ctx, task, &error, 0);
+    assert(!j.status && !j.kind && answered == 1);
+    return error;
+}
+
+static void readiness(Word ctx) {
+    Word pipes[3];
+    Options piped = {.in = PIPE, .out = PIPE, .err = DISCARD};
+    Word proc = ok(start(ctx, SHELL, "read a; printf late; read b; exec >&-; read c; exit 0", piped, pipes));
+    Buffer line = text("\n"), none = {0};
+    char data[8];
+    Buffer buf = {data, 0, sizeof data};
+
+    Word cpu = spent(), due = now() + 300000000;
+    Outcome silent = hirsel_core_host_recv_ready(ctx, pipes[1], 1, 3, due, 0);
+    if (silent.error != 6) fprintf(stderr, "silent child: error %#lx\n", silent.error);
+    assert(!silent.status && silent.error == 6);
+    assert(now() >= due && spent() - cpu < 100000000);
+
+    Word task = parked_ready(ctx, proc, pipes[1]);
+    hirsel_core_cancel(ctx, task);
+    assert(ready_result(ctx, task) == 7);
+
+    task = parked_ready(ctx, proc, pipes[1]);
+    assert(ok(hirsel_core_host_send_pair(ctx, pipes[0], &line, &none, 0, 0, 0, 0)) == 1);
+    assert(!ready_result(ctx, task));
+    ok(hirsel_core_host_recv_ready(ctx, pipes[1], 0, 0, 0, 0));
+    assert(ok(hirsel_core_host_recv_bounded(ctx, pipes[1], &buf, 8, 0, 0, 0, 0)) == 4);
+    assert(!memcmp(data, "late", 4));
+
+    assert(ok(hirsel_core_host_send_pair(ctx, pipes[0], &line, &none, 0, 0, 0, 0)) == 1);
+    for (int i = 0; i < 2; ++i) ok(hirsel_core_host_recv_ready(ctx, pipes[1], 0, 0, 0, 0));
+    assert(!ok(hirsel_core_host_recv_bounded(ctx, pipes[1], &buf, 1, 0, 0, 0, 0)));
+    assert(hirsel_core_exec_wait(ctx, proc, 1, 3, now() + 20000000, 0).error == 2);
+    hirsel_core_socket_drop(ctx, pipes[1]);
+    assert(hirsel_core_host_recv_ready(ctx, pipes[1], 0, 0, 0, 0).error == 1);
+    hirsel_core_socket_drop(ctx, pipes[0]);
+    assert(!wait_for(ctx, proc));
+}
+
 static uint8_t cancelled_start(Word ctx, Word *out, Word *arg) {
     (void)out;
     Outcome r = start(ctx, SHELL, "touch effect", (Options){0}, (Word *)*arg);
@@ -310,6 +374,7 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     streams(ctx);
     lifetime(ctx);
     idle(ctx);
+    readiness(ctx);
     return 0;
 }
 

@@ -54,6 +54,7 @@ extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, 
 extern Outcome hirsel_core_exec_signal(Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_exec_wait(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_recv_ready(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
@@ -235,6 +236,10 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
     assert(send_bytes(ctx,p.input,&a,&b).error == 1);
     char data[8] = {'x'};
     Buffer buf = {data,1,sizeof data};
+    // The served port has no readiness call, so neither wait may send it a request.
+    ok(hirsel_core_host_recv_ready(ctx,p.output,0,0,0,0));
+    ok(hirsel_core_host_recv_ready(ctx,p.err,1,ok(clock),50,0));
+    assert(hirsel_core_host_recv_ready(ctx,p.input,0,0,0,0).error == 1);
     assert(recv_bytes(ctx,p.output,&buf,0).error == 14);
     assert(ok(recv_bytes(ctx,p.output,&buf,4)) == 4);
     assert(recv_bytes(ctx,p.err,&buf,8).error == 5);
@@ -436,6 +441,20 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(join(ctx,w1,false) == 17 && join(ctx,w2,false) == 17);
     hirsel_core_socket_drop(ctx,shared.output);
     hirsel_core_media_drop(ctx,shared_proc);
+    Process late = launch(ctx,14,"echo",3);
+    char echoed[4];
+    Buffer kept = {echoed,0,sizeof echoed};
+    ok(late.outcome);
+    assert(hirsel_core_host_recv_ready(ctx,late.output,1,3,deadline()+20000000,0).error == 6);
+    assert(ok(send_bytes(ctx,late.input,&two,&none)) == 2);
+    for (int i = 0; i < 2; ++i) ok(hirsel_core_host_recv_ready(ctx,late.output,0,0,0,0));
+    assert(ok(recv_bytes(ctx,late.output,&kept,4)) == 2 && !memcmp(echoed,"ab",2));
+    hirsel_core_socket_drop(ctx,late.input);
+    ok(hirsel_core_host_recv_ready(ctx,late.output,0,0,0,0));
+    assert(!ok(recv_bytes(ctx,late.output,&kept,1)));
+    hirsel_core_socket_drop(ctx,late.output);
+    assert(ok(hirsel_core_exec_wait(ctx,late.outcome.value,0,0,0,0)) == 17);
+    hirsel_core_media_drop(ctx,late.outcome.value);
     for (size_t i = 0; i < sizeof payload; ++i) payload[i] = (char)(i*71);
     Word w = start(ctx,writer,p.input), a = start(ctx,reader,p.output), b = start(ctx,reader,p.err);
     assert(join(ctx,w,false) == sizeof payload);
