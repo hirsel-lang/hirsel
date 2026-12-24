@@ -65,6 +65,12 @@ target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD"
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
 ```
 
+`workloads` builds a program for each release target, so `SHELL_KITS` needs
+the `empty-shell` and its descriptor from all three kits. For `targets`,
+capture `spin.hprof` from `tools/tests/prof-gate/spin` built with `--release`,
+and `memory.hprof` from `target/prof-workloads/linux-x86_64` with
+`--mem --set host.prof.mem_rate=1`, which records every allocation.
+
 An empty `LIBSYSTEM_TBD` selects Linux x86-64 alone and `linux-arm64` both Linux
 targets. With the SDK stub,
 the cross build emits objects for the same checked reader and links them with
