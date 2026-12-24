@@ -215,6 +215,8 @@ Each member has separate grant evidence.
 - `permitted_grants` is the narrowed set. A configuration's ceiling also constrains its created Places. A ceiling by itself grants no authority.
 - `grant_resolution` records `["Resolved"]` or `["Pending", reason, origin]`. Only resolved members have an `effective_grants` entry. An empty entry positively records zero rights. Missing evidence and required operator approval remain pending. A recipe or final publication requires resolved rights within both applicable ceilings.
 
+Beside the grants, `root_limits` gives the bytes the App sets for a member and `manifest_root_limits` the `build.root_limit` of its package's manifest. A member in neither has the [default](../launch-settings.md#build-root-limit).
+
 The `capture_digest` binds original inputs for stale review detection. The `desired_state_digest` binds canonical release facts, including readiness, normalized package inputs, configuration and grant ceilings. The `operation_digest` covers the serialized plan up to the final digest field, including source sites, selection, decisions, approval evidence and unresolved work. Review clients preserve the original plan bytes for verification. Offline recipe pins remain unverified until their contents can be checked.
 
 ## APP-4: Invocation, capability checks, and input binding
