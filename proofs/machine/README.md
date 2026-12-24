@@ -1,8 +1,8 @@
 # Machine code that may replace a checked definition
 
 `HirselMachine` states when exact x86-64 bytes may stand in for a scalar definition of Hirsel's
-checked IR, and proves it for one replacement of `member.is_power_of_two`. The processor is
-[Rattle](https://github.com/anthropics/rattle)'s: its decoder and instruction semantics run the
+checked IR, and proves it for a replacement of `member.is_power_of_two` and one of the
+[example](example)'s `order.total`. The processor is [Rattle](https://github.com/anthropics/rattle)'s: its decoder and instruction semantics run the
 bytes. The reference is `CheckedIR.evalValid` on the definition that a build's evidence holds.
 
 Read two files: [`Refinement.lean`](HirselMachine/Refinement.lean) says what replacing means, and
@@ -87,6 +87,52 @@ The build refuses a proof whose first bytes are not the pinned export of `Hirsel
 length and SHA-256. A change here, in `proofs/checked-ir` or in Rattle that alters what `Admits`
 means also changes that export. Make the new one with the same command, for
 `HirselMachine.Admission` and without the last name, and read the statement again before you pin it.
+
+## An example the compiler can't decide
+
+The compiler's own check accepts the replacement above without a proof. It can't decide a product of
+two wide unknown values, so [`example`](example) needs one. `order.total` multiplies each of two
+counts by a price and adds the products:
+
+```
+let each = price & 0xffffffff
+return each * (first & 0x7fffffff) + each * (second & 0x7fffffff)
+```
+
+[`total.s`](HirselMachine/total.s) adds the counts and multiplies once, in 23 bytes for the compiler's
+45. [`Total.lean`](HirselMachine/Total.lean) proves that the code returns that number, by
+distributivity, and `lake build` checks it. [`TotalAdmitted.lean`](HirselMachine/TotalAdmitted.lean)
+proves that the checked definition returns it too, for the evidence of a draft.
+
+From the repository root, make the draft and put the new code under its label:
+
+```bash
+hirsel optimize extract proofs/machine/example order.total --release --grant Stdout -o draft
+sed -i '/^order.total:/q' draft/function.s
+grep -v '^\s*\.' proofs/machine/HirselMachine/total.s >> draft/function.s
+hirsel optimize select draft -o total.selection
+```
+
+`select` refuses it: "deciding what the function computes takes more than the checker's limit". With
+the evidence from the draft, prove it:
+
+```bash
+cp draft/evidence.json proofs/checked-ir/CheckedIR/evidence.json
+jq -r '"import CheckedIR.ImportEvidence\nnamespace CheckedIR.EvidenceData\nload_checked_evidence \"evidence.json\" \"\(.build.image_sha256)\" \"\(.build.sources_sha256)\" \"\(.build.shell_sha256)\"\nend CheckedIR.EvidenceData"' \
+  draft/evidence.json > proofs/checked-ir/CheckedIR/EvidenceData.lean
+cd proofs/machine
+lake build HirselMachine.TotalAdmitted
+lake env leanexport HirselMachine.TotalAdmitted -- HirselMachine.Admits propext Classical.choice \
+  Quot.sound Lean.opaqueId HirselMachine.totalAdmitted > ../../total.ndjson
+cd ../..
+zstd -19 total.ndjson -o total.proof
+hirsel optimize select draft --proof total.proof -o total.selection
+hirsel build proofs/machine/example --release --grant Stdout --selection total.selection \
+  --proof total.proof -o total
+./total 5 3 4 4294967295 2147483647 2147483647
+```
+
+The program prints 35 and 18446744060824649730, the largest total.
 
 ## Checking it
 
