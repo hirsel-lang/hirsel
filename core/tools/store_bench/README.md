@@ -46,8 +46,7 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
   8,192 requests. A separate diagnostic capture checks profiler event loss and intervals.
 - `omap` builds `bench/programs/omap` (entry `local/omap_bench@1/main/main`) after checking
   that `resource_refused.hirsel` is refused under LANG-12. The checkout comes from
-  `--benchmarks DIR`, then `HIRSEL_BENCHMARKS_DIR`, then `../hirsel-benchmarks`. Relative
-  paths start at the repository root. The read-only filesystem grant supplies both files.
+  `--benchmarks DIR`, then `../hirsel-benchmarks`. Relative paths start at the repository root. The read-only filesystem grant supplies both files.
 
 `DIR` is the absolute directory grant the binaries are built with; mount the same directory on
 the target. Each arm works in `target/store-bench/ARM`, a locked workspace (the Store arms use a
@@ -75,7 +74,7 @@ store_bench() {
     printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("read", "%s/target/store-bench/read"), ("omap", "%s/target/store-bench/omap")]))])\n' \
         "$i" "$HOME" "$PWD" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
     "$i" build core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
-        --grant Env=PWD,HIRSEL_BENCHMARKS_DIR --grant ReadOnlyDir=/ \
+        --grant Env=PWD --grant ReadOnlyDir=/ \
         --grant "Exec=target/store-bench.exec.hdata hirsel" --dir . -o target/store-bench/prepare
     target/store-bench/prepare "--hirsel-exec=target/store-bench.exec.hdata hirsel" "$@"
 }

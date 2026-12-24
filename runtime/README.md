@@ -220,8 +220,8 @@ cp -R core/hosts/prof_image "$out/prof_image"
 
 The [static consumer](tests/unified.c) and [parity suite](tests/driver/linux.hirsel)
 link the runtime, pthreads and libc. Both stage the checked workspace
-and build the reader. Set `HIRSEL_LIBRARIES` to a prepared core directory and `HIRSEL` to
-select another compatible installed CLI. The live test
+and build the reader. End either command with `--libraries DIR` to use a prepared core
+directory. Set `HIRSEL` to select another compatible installed CLI. The live test
 requires IPv4 loopback, both reactor backends, clone, pidfds, memfd exec,
 a user systemd manager delegating memory and pids, and self-sampling perf
 permission. There is no backend fallback. The main process exercises Exec

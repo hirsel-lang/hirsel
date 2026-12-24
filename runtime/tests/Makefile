@@ -29,4 +29,4 @@ endif
 	chmod 500 "$(OUT)/host"
 	"$(HIRSEL)" build compiler/hirsel-address-rows --frozen --package-store core/vendor -o "$(OUT)/address-rows"
 	chmod 500 "$(OUT)/address-rows"
-	"$(HIRSEL)" build runtime/tests/driver --frozen -o "$(OUT)/driver" --grant Stdin --grant Stdout --grant Stderr --grant Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LIBSYSTEM_TBD,QEMU_LD_PREFIX
+	"$(HIRSEL)" build runtime/tests/driver --frozen -o "$(OUT)/driver" --grant Stdin --grant Stdout --grant Stderr --grant Env=HIRSEL,HOME,LIBSYSTEM_TBD,QEMU_LD_PREFIX
