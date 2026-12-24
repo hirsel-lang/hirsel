@@ -559,7 +559,7 @@ define the two subsets used by test overrides.
 | `Disclose(String)` | Named plaintext delivery rule. See [plaintext delivery](secret.md#secret-7-plaintext-delivery). |
 | `Cores(u32)` | Whole dedicated cores. A zero grant gives an empty capability. |
 | `Net(NetRule)` | A [network rule](#network-rules). |
-| `Env(List[String])` | Environment names. |
+| `Env(List[String])` | Environment names. `Program.grants` may hold several, and the program gets the names of all of them. A name listed twice is refused. |
 | `Secret` | `parameter: String`, `source: Binding` and `policy: String`. `Binding` is `Environment(String)`, `File(String)` or `Sealed(String)`. |
 | `Cred` | `parameter: String`, `source: String` and `policy: String`. |
 | `Foreign(String)` | Foreign interface approval. |

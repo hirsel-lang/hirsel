@@ -225,6 +225,15 @@ The `capture_digest` binds original inputs for stale review detection. The `desi
 
 **Permissions.** Entry parameters are checked against `Program.grants` and actual recipe slots ([CAP-1](capabilities.md#cap-1-authority-is-explicit)). Entry types determine required capabilities; `Program.grants` declares requested rights; `app.hirsel` may satisfy or narrow them and never widens authority. `build` and `run` compile each program with only the grants the App permits, as `dev` does its foreground program, and the App's narrowed list is part of the program's identity. They refuse a program whose entry takes a grant the App leaves out, and name that grant. Neither an endpoint binding nor a tool declaration grants extra authority. `Exec` and `Foreign` still require explicit approval. Local directory overrides follow the [directory rebinding rules](cli.md#rebinding-a-local-directory).
 
+An App keeps or leaves out a manifest grant as a whole. A package whose programs read different variables therefore lists one `Env` grant for each group, here with `program: Some(Program(grants: Some([Stdout, Env(["API_URL"]), Env(["PAGER", "COLUMNS"])])))` in its manifest:
+
+```hirsel unbuilt
+app.program_grants(fetch, ["Stdout", "Env([\"API_URL\"])"]),
+app.program_grants(show, ["Stdout", "Env([\"PAGER\", \"COLUMNS\"])"]),
+```
+
+`fetch` can then read only `API_URL`, and `show` only the other two.
+
 **Endpoint delivery.** Each selected, permitted `Env` binding uses a reserved per-invocation binding that overrides or explicitly clears the variable so an absent optional link never inherits an unrelated shell value. Program `Args` remain intact. Because `Env` forces a dedicated process ([launch.md](launch.md)), packed members receive endpoints through service arguments (`app.argument`) or typed `places.Ref` inputs; an unsupported binding is diagnosed before launch. `Net` rules are checked independently at bind and runtime, and a dynamic loopback port never implicitly widens a `Net` grant. Runner clients retain Describe, SDK, and entry fingerprint checks.
 
 | Situation | Required behavior |
