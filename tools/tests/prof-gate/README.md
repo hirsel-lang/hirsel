@@ -14,7 +14,8 @@ Each case prints one line, and any `RED` or `BUSY` line fails the gate:
 - `pass`: the answer agrees with the known one.
 - `RED`: it doesn't, with what was found and expected.
 - `BUSY`: other work left the program too little processor time for an answer. Nothing was
-  checked; run the gate again on a quieter machine.
+  checked; run the gate again on a quieter machine. A wrong time is `BUSY` only if, by
+  `/proc/schedstat`, programs waited for a processor for at least as long as it is off.
 - `gap`: this machine or this kit can't show it, so nothing was checked.
 
 ## Where the answers come from
@@ -89,6 +90,20 @@ cc -O2 "$d/count.c" -o "$work/count"
 ln -s "$(dirname "$h")/toolchain/libexec/hirsel/prof" "$work/prof"
 printf '#!/bin/sh\nexec taskset -c %s "%s" "$@"\n' "$(taskset -cp $$ | sed 's/.*[^0-9]//')" "$h" > "$work/pinned"
 printf '#!/bin/sh\nexec "%s" "$@" 3> guest.out 4> guest.err\n' "$h" > "$work/reply"
+cat > "$work/timed" <<EOF
+#!/bin/sh
+# Leaves how many nanoseconds programs waited for a processor meanwhile, beside the capture.
+waited() { awk '/^cpu/ { n += \$9 } END { printf "%.0f\n", n }' /proc/schedstat; }
+from=\$(waited)
+"$h" "\$@"
+code=\$?
+to=\$(waited)
+for word; do
+  [ "\$last" != --out ] || awk -v a="\$from" -v b="\$to" 'BEGIN { printf "%.0f\n", b - a }' > "\$word.waited"
+  last=\$word
+done
+exit \$code
+EOF
 printf '#!/bin/sh\necho $$\nexec ./known.bin "$@"\n' > "$work/waiting"
 printf '#!/bin/sh\necho $$\ncd copied\nexec ./known.bin "$@"\n' > "$work/alone"
 if [ -r $slow ]; then
@@ -123,7 +138,7 @@ EOF
   cc -g -pthread -I "$scratch" "$d/threads.c" -o "$scratch/threads"
 fi
 policy="$scratch/exec.hdata"
-names=known,count,pinned,reply,waiting,alone,hirsel,prof
+names=known,count,pinned,reply,timed,waiting,alone,hirsel,prof
 [ "$mode" = quick ] || names=$names,workload
 [ ! -r $slow ] || names=$names,slow
 run='[("HOME",Fixed("'$HOME'")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("'$HIRSEL_CACHE_DIR'")), ("HIRSEL_MAX_JOBS",Fixed("'$HIRSEL_MAX_JOBS'"))]'
@@ -137,6 +152,7 @@ known $work/known.bin
 count $work/count
 pinned $(realpath /bin/sh) pinned
 reply $(realpath /bin/sh) reply
+timed $(realpath /bin/sh) timed
 waiting $(realpath /bin/sh) waiting
 alone $(realpath /bin/sh) alone
 slow $(realpath /bin/sh) slow
