@@ -637,10 +637,13 @@ implementation chosen for each of its constraints, in order, and the closure has
 its type arguments in definition-slot order, including slots absent from the signature.
 This key includes implication-closed and internal dictionaries selected by the compiler;
 it does not use PROG-9's permutation or record whether the caller wrote the types.
-A type's **closure hash** is `H("hirsel.core-closure.v4", c)`,
+The **closure hash** of a type with a row is `H("hirsel.core-closure.v5", c)`,
 where `c` is the closure wire encoding of the rows the type reaches, in first-visit order from
-the type, over fields, then held parts, then hook type arguments, then hook signatures. That
-encoding is frozen as it stands at this version of the section: a change to it, including one
+the type, over fields, then held parts, then hook type arguments, then hook signatures. Each
+row states whether its type is `send` and whether it is `cross`
+([CONC-2](tasks.md#conc-2-the-send-bound)). A scalar type and `()` reach no row. Their closure
+hash is `H("hirsel.core-closure.v4", n)`, with `n` the type's name in ASCII (`u8`, `bool`,
+`()`). The row encoding is frozen as it stands at this version of the section: a change to it, including one
 that comes from reordering the compiler's own declarations, takes a new domain. Identities are
 ordered by comparing, in turn, the package name, the package's major version, the module path
 component by component, the item name, the dictionary texts one by one, and the closure hashes
@@ -798,9 +801,7 @@ as tags, and a change in the meaning of one gets a new tag, under the same rule.
   with cases as its case index, a 32-bit little-endian number, followed by that case's
   fields; and a `String` or `FrozenBytes`, at any depth, as its byte length, a 64-bit
   little-endian number, followed by its bytes. The type's closure hash tells a `String` from a `FrozenBytes` of the same bytes. Its **value hash** is `H("hirsel.code-value.v1", c ‖ v)`, where `c` is the
-  constant type's closure hash and `v` the value bytes. A scalar type and `()` reach no row,
-  so for them `c` is `H("hirsel.core-closure.v3", n)`, with `n` the type's name in ASCII
-  (`u8`, `bool`, `()`).
+  constant type's closure hash and `v` the value bytes.
 - **A reader's address holds the value hash.** Retained code that reads a computed constant
   never holds its value. It names the constant in a **constant slot**, bound in its group as
   `Value(h)`, where `h` is the value hash, the way a call is bound to its callee's address. So

@@ -1451,11 +1451,11 @@ The representation preserves the payload's alignment, live fields and original p
 
 **The 32 bytes.** Let `cT` be the *full* [PROG-10](programs.md#prog-10-code-addresses) type
 closure hash. For a type row this is the repository's framed SHA-256
-`H("hirsel.core-closure.v4", c)` with one part, the frozen closure wire encoding.
+`H("hirsel.core-closure.v5", c)` with one part, the frozen closure wire encoding.
 Start at the closed root (row zero), number rows on first visit through fields, held
 parts, hook type arguments and hook signatures, and encode their shapes and hooks with
 these local references. Reuse a visited index on recursion. For a scalar or unit
-use the PROG-10 scalar/unit constant rule: the same domain and one part, its
+use the PROG-10 scalar/unit rule: `H("hirsel.core-closure.v4", n)` with one part, its
 canonical name in UTF-8.
 
 The Held hash is `H("hirsel.held-type.v1", S(T), cT, graph)` with three framed parts.
@@ -1468,7 +1468,7 @@ each distinct S only once. Within a callable, binders and anchors have PROG-9's
 positional spelling. Emit a SEM-10 `u32` node count, then nodes sorted bytewise by S.
 A node starts with its SEM-10 length-prefixed S text. Next comes a byte and, when
 present, a digest: `1` and the 32-byte full PROG-10 closure of this node's own
-compiled type row (the scalar/unit constant rule above applies), or `0` for a
+compiled type row (the scalar/unit rule above applies), or `0` for a
 node without a standalone row, such as a borrow wrapper or bare callable.
 This binds the native shape of a callback's parameter even when the enclosing row
 stores only a function pointer. Four lists follow in the visit order above (one result or none). Each list is a `u32` count and the children's S texts.
