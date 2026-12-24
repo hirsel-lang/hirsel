@@ -46,6 +46,7 @@ implementation lane starts.
 | `StoreSequence.tla` | A collection rebuilt under a new id beside its writers: the cut that installs it keeps every live row, loses no issued sequence number, revives no erased row, and refuses writes through the old handle. |
 | `StoreForkJournal.tla` | A live-head fork's journal durability, apart from checkpoint publication (`store-fork.hirsel` `fork_live`): prepare, send, sync, install and return, a crash between any two (a lost acknowledgement), reopen from the MANIFEST and the journal's durable prefix, cuts and `delete_branch`. See "Fork journal durability" below. |
 | `StoreCommitPath.tla` | An acknowledged Directory write (§3.1 to §3.6, §11.12a TEND-5): commits beside the journal worker and a tended cut, segment creation, both MANIFEST slots, removal, and recovery step by step, with a process death or a power cut between any two steps and one damaged frame or slot. See "Commit path" below. |
+| `StoreHeadClaim.tla` | A standalone Bucket Place's head (§12.3): genesis, claim and advance as conditional PUTs that can be lost, land late or be sent twice, with opens that can die at any step. See "Bucket head claims" below. |
 | `TraceStoreRetention.tla` | Trace validation: each row of a crash-sim retention trace is one `StoreRetention` action whose result equals what the sim observed, with every head's presence and reach at each publication (below). |
 | `TraceStoreForkJournal.tla` | Trace validation of the crash sim's fork trace against `StoreForkJournal` (below). |
 | `mutants.txt` | The seeded one-rule mutants and the invariant that must catch each. |
@@ -117,6 +118,13 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `AnswerSurvives` | §3.2; §11.12 | A call that returned with a cut's generation finds that generation, or a later one, after a crash. |
 | `NoFalseCorrupt` | §3.4 | No crash makes an open refuse. Only a damaged frame may; one lost slot may not. |
 | `LossBounded` | §3.4, the residual | Unless a power cut tore END, a damaged frame costs at most the `end_groups` acknowledged groups past the synced END. |
+| `AckedInHead` (`StoreHeadClaim`) | §12.3 Q5 "Safety"; L3 | An acknowledged entry is in the history of every later head. |
+| `HistoryKept` | §12.3 steps 4 and 5 | A head write extends the history of the head it replaces. |
+| `EpochOwned` | §12.3 step 5, "ClaimAuth" | One holder writes at one epoch, epochs never go back, and two open stores never share one. |
+| `DeposesItsPair` | §12.3 "The pair check" | A claim replaces only the (epoch, holder) its first GET returned. |
+| `LostIsLost` | §12.3 steps 5 and 6 | After `Lost`, another holder has the store. The open's own claim never applied, or a later claim replaced it before its CLAIM entry was acknowledged. |
+| `OpenRecorded` | §12.3 step 6 | An open store has its CLAIM entry in the history. |
+| `FreshReads` | §12.3 `fresh_snapshot` | A fresh read has every entry acknowledged before its GET. |
 
 ## Results (bounds in `store.hirsel` `store_bounds`)
 
@@ -136,6 +144,8 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreRetention` count3157 (3157's rejected rule) | no error; 610,802 distinct states, depth 22, about 34 min on 2 workers |
 | `StoreForkJournal` (`fork_journal`: two names, ids up to 3, two crashes) | no error; 2,012 distinct states, depth 30, about 1 s on 2 workers |
 | `StoreCommitPath` (`commit_path`: four commits, groups of two, END synced after every group, four segments, two generations, two crashes, one damaged frame or slot) | no error; 1,529,399 distinct states, depth 60, 18 s on 2 workers. Its 13 mutants are caught and its 6 witnesses reached, each in under 5 s |
+| `StoreHeadClaim` (`head_claim`: three opens, each writing only its CLAIM entry) | no error; 752,311 distinct states, depth 30, 15 s on 2 workers |
+| `StoreHeadClaim` (`head_claim_writes`: two opens, three more writes) | no error; 63,975 distinct states, depth 37, 2 s on 2 workers. The module's 9 mutants are caught and its 6 witnesses reached, each in under 3 s |
 | `StoreRetention` v2157 | `RetainReachable` violated: the 3160 hole (`traces/tiered-idle-v2157.txt`) |
 | `StoreRetention` v2157_restart | `Progress` violated (`traces/tiered-idle-v2157-restart.txt`) |
 | `StoreCatchUp` v2161 | no error; 577,192 distinct states, depth 15, about 7 s |
@@ -159,8 +169,8 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreHorizon` removal across three revisions (`horizon_retire3`: 2 bases, 1, 3 then 1 days, own home) | no error; 1,865,098 distinct states, depth 20, about 32 s on 2 workers |
 | `StoreHorizon` mutants and witnesses | 14 of 14 caught, each in under 25 s, and 9 of 9 reached, each in under 3 s |
 | `StoreSequence` (`sequence`) | no error; 6,748 distinct states, depth 16 |
-| Mutants | 93 of 93 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 13 `StoreCommitPath`, 8 each `StoreStreamPark` and `StoreInPlace`, 6 `StoreSequence`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
-| Reachability witnesses | 79 of 79 reached, each in under 8 s: 6 on `StoreCommitPath`, 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
+| Mutants | 102 of 102 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 13 `StoreCommitPath`, 9 `StoreHeadClaim`, 8 each `StoreStreamPark` and `StoreInPlace`, 6 `StoreSequence`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
+| Reachability witnesses | 85 of 85 reached, each in under 8 s: 6 each on `StoreCommitPath` and `StoreHeadClaim`, 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
 | §3.9 models (`models/`) | 40 of 40 laws pass, about 30 s |
 | Whole default run | 2,020 s on 2026-11-30 (shared host; the two retention baselines are most of it). Hosted CI splits it into one cell per module |
 
@@ -464,6 +474,18 @@ settled frame or one MANIFEST slot may then go bad.
 What it leaves out: the zero window, pack contents, FORK frames, failed host calls (§3.8), readers,
 and the Bucket's HEAD. Removals are durable at once, because a leftover below `first_live` is never
 read. The verdict on each open is taken where the writer starts.
+
+## Bucket head claims
+
+`StoreHeadClaim` runs one creator or incumbent against two claimants over one head object. A PUT
+that was sent can land at any later time while the head is still the body it names, also after its
+sender gave up or died. A sender sees its reply, sends the same bytes again, or sees a 412 and reads
+the head once.
+
+A body carries the history its LINK reaches, so a lost entry shows as a missing one. Bodies stand
+for their own tags. What it leaves out: checkpoints and reclaim (`StoreRetention`, `StoreHorizon`),
+attached Places (`StoreStreamPark`), ORIGIN and `ClaimAuth`'s expected pair, the removal tombstone,
+and a provider that breaks its conditions.
 
 ## Fork journal durability
 
