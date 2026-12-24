@@ -95,7 +95,7 @@ HDATA
     (cd "$scratch/tools/self-hosting" && cat prepared_recheck_machine.hirsel >>prepared_recheck.hirsel && : >prepared_recheck_machine.hirsel)
     (cd "$scratch/tools/self-hosting" && cat prepared_app_values.hirsel >>prepared_app_plan.hirsel && : >prepared_app_values.hirsel)
     (cd "$scratch/tools/self-hosting" && cat prepared_foreign_link.hirsel >>prepared_foreign.hirsel && : >prepared_foreign_link.hirsel)
-    (cd "$scratch/tools/self-hosting" && cat prepared_{app_authority,approval}.hirsel >>prepared_app_dist.hirsel && tee prepared_{app_authority,approval}.hirsel </dev/null)
+    (cd "$scratch/tools/self-hosting" && cat prepared_{app_authority,app_helpers,approval}.hirsel >>prepared_app_dist.hirsel && tee prepared_{app_authority,app_helpers,approval}.hirsel </dev/null)
     (cd "$cli" && cat driver_serve.hirsel >>driver.hirsel && tee driver_serve.hirsel </dev/null)
     # A seed that refuses with this message expects each empty declaration on one line.
     if grep -qF 'missing profiler bootstrap declaration' "$seed"; then

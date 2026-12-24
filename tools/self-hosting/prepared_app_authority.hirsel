@@ -145,7 +145,17 @@ fn directory_row(
     ))
 }
 
-fn form_text(tokens: List[(u64, String)]) -> (String, bool) {
+fn slot_of(slots: List[(String, String)], image: String) -> String {
+    for (name, at) in slots {
+        if at == image {
+            return clone(name)
+        }
+    }
+    clone(image)
+}
+
+// `slots` names the helper of each image that a form starts.
+fn form_text(tokens: List[(u64, String)], slots: List[(String, String)]) -> (String, bool) {
     let mut words: List[String] = []
     let mut open = false
     for (kind, text) in tokens {
@@ -154,10 +164,15 @@ fn form_text(tokens: List[(u64, String)]) -> (String, bool) {
             match kind {
                 0 => startup_cmds.shell_word(text),
                 1 => "<any>",
+                3 => "<helper \(slot_of(slots, text))>",
+                4 => {
+                    let (image, prefix) = option.unwrap(string.split_once(text, "\0"))
+                    "\(startup_cmds.shell_word(prefix))<hash of \(slot_of(slots, image))>"
+                },
                 _ => "<any...>",
             },
         )
-        open = open || kind != 0
+        open = open || kind == 1 || kind == 2
     }
     let mut out = ""
     string.join(mut out, words, " ")
@@ -246,12 +261,28 @@ fn secret_row(
     Ok(app_authority.grant_row(key, shown))
 }
 
+// Keeps the policy file at `path` in what the review read, unless it is there already or no file is.
+fn read_policy(
+    reach: Reach,
+    path: String,
+    mut reviewed: compiler_flags_core.Reviewed,
+) -> Result[(), String] waits {
+    if result.is_err(compiler_flags_core.reviewed_policy(reviewed, path)) {
+        if let Some(take data) = prepared_run.policy_file(reach.dir, path)? {
+            list.push(mut reviewed.policies, (clone(path), take data))
+        }
+    }
+    Ok(())
+}
+
 fn command_row(
     reach: Reach,
     key: String,
     grant: app_grants.ResolvedGrant,
     target: String,
     mut reviewed: compiler_flags_core.Reviewed,
+    record: Option[Bytes],
+    slots: List[(String, String)],
 ) -> Result[app_authority.Row, String] waits {
     let (
         Some(policy),
@@ -259,18 +290,20 @@ fn command_row(
     ) = (app_grants.value(grant, "policy"), app_grants.value(grant, "profile")) else {
         return Error("\(grant.kind) of \(key) names no policy or profile")
     }
-    // Its other profiles come from the bytes read for the first.
-    if result.is_err(compiler_flags_core.reviewed_policy(reviewed, policy)) {
-        let data = prepared_run.policy_bytes(reach.dir, "\(policy) \(name)", None)?
-        list.push(mut reviewed.policies, (clone(policy), take data))
-    }
-    let data = compiler_flags_core.reviewed_policy(reviewed, policy)?
     let installed = grant.kind == "InstalledExec"
-    let profiles = if installed {
-        let (take chosen, _) = check.installed_exec_profiles(take data, name, target)?
+    let profiles = if let Some(planned) = view record {
+        let (take chosen, _) = check.run_exec_profiles(clone(planned), name, target)?
         take chosen
     } else {
-        check.exec_profiles(take data, name)?
+        // Its other profiles come from the bytes read for the first.
+        read_policy(reach, policy, mut reviewed)?
+        let data = compiler_flags_core.reviewed_policy(reviewed, policy)?
+        if installed {
+            let (take chosen, _) = check.installed_exec_profiles(take data, name, target)?
+            take chosen
+        } else {
+            check.exec_profiles(take data, name)?
+        }
     }
     if list.len(profiles) != 1 {
         return Error("\(policy): expected one profile \(name)")
@@ -288,7 +321,7 @@ fn command_row(
     ) = view profiles[0]
     let mut forms: List[(String, bool)] = []
     for tokens in accepted {
-        list.push(mut forms, form_text(tokens))
+        list.push(mut forms, form_text(tokens, slots))
     }
     let mut dirs: List[(String, String)] = []
     for (label, path) in places {
@@ -424,32 +457,134 @@ fn reviewed_manifest(package: AppPackage) -> compiler_flags_core.Reviewed {
     )
 }
 
-// The review has no rows for what the helpers that `key` bundles may reach. A helper with a grant
-// that needs one is refused, so that no approval seems to cover it.
-fn refuse_helper_grants(plan: AppPlan, key: String) -> Result[(), String] {
-    for slot in plan.checked.ship_slots {
-        if slot.key != key || slot.kind != KIND_BUNDLE {
-            continue
-        }
-        let Some(package) = map.get(plan.packages, slot.value) else {
-            return Error(
-                "the grants of the helper \(key).\(slot.slot) are unknown: its package manifest was not read",
-            )
-        }
-        let mut shown = ""
-        for grant in package.resolved {
-            if let Some(row) = app_authority.grant_row(key, grant) {
-                let mut line = "  \(row.kind)"
-                for (name, value) in row.facts {
-                    string.push(mut line, " \(name) \(value)")
+// How a review names the helper `h`, which also keys what the review read of it. No member's name
+// has a space.
+fn helper_subject(h: app_helpers.BundledHelper) -> String {
+    "\(h.owner) helper \(h.slot)"
+}
+
+// A program whose rights the operator reviews: a member, or a helper that one ships.
+type Asked {
+    subject: String,
+    package: String,
+    grants: List[app_grants.ResolvedGrant],
+    // The `exec.hdata` that a build plans, when the program ships helpers.
+    record: Option[Bytes],
+    // Each helper it ships and where the installation holds its image.
+    slots: List[(String, String)],
+}
+
+// Whether the program starts one of its own helpers by this grant. What that helper may do has
+// its own rows.
+fn starts_slot(slots: List[(String, String)], grant: app_grants.ResolvedGrant) -> bool {
+    match app_grants.value(grant, "profile") {
+        Some(name) => list.any(
+            slots,
+            scoped fn(slot: (String, String)) -> bool {
+                slot.0 == name
+            },
+        ),
+        None => false,
+    }
+}
+
+// Adds what one program may reach.
+fn review_program(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    packages: compiler_flags_core.PackageSource,
+    plan: AppPlan,
+    reach: Reach,
+    asked: Asked,
+    mut review: app_authority.Review,
+    mut reviewed: compiler_flags_core.Reviewed,
+) -> Result[(), String] waits {
+    let build = plan.checked.selection.command == app_review_core.CMD_BUILD
+    let key = view asked.subject
+    let mut sources: Option[ForeignSources] = None
+    for grant in asked.grants {
+        match grant.kind {
+            "Dir" | "ReadOnlyDir" | "DirView" | "ReadOnlyDirView" => {
+                let Some(path) = app_grants.value(grant, "path") else {
+                    return Error("\(grant.kind) of \(key) names no path")
                 }
-                string.push(mut shown, "\n\(app_authority.plain(line))")
-            }
-        }
-        if !string.is_empty(shown) {
-            return Error(
-                "a review does not cover the grants of a bundled helper yet, and \(app_authority.plain("\(key).\(slot.slot)")) asks for:\(shown)",
-            )
+                if build && !string.starts_with(path, "/") {
+                    if let Some(
+                        take row,
+                    ) = app_authority.dir_row(key, grant, Outside(clone(path)), false) {
+                        list.push(mut review.listed, take row)
+                    }
+                } else if let Some(take row) = directory_row(reach, key, grant, path)? {
+                    list.push(mut review.rows, take row)
+                }
+            },
+            "Exec" | "InstalledExec" => {
+                if !starts_slot(asked.slots, grant) {
+                    list.push(
+                        mut review.rows,
+                        command_row(
+                            reach,
+                            key,
+                            grant,
+                            review.target,
+                            mut reviewed,
+                            asked.record,
+                            asked.slots,
+                        )?,
+                    )
+                }
+            },
+            "Foreign" => {
+                if option.is_none(sources) {
+                    let path = app_join_rel(plan.checked.workspace, asked.package)
+                    let (
+                        capture,
+                        member,
+                        standard,
+                        take published,
+                    ) = compiler_flags_cli.capture_published(d, t, launcher, path, packages)?
+                    reviewed.sources = Some(std.sha256.hex(capture))
+                    let input = check.member_check_input(capture, member, standard)?
+                    let mut next = check.source_reads(false)
+                    let mut m = check.read_member(
+                        input,
+                        67108864,
+                        check.source_reads(false),
+                        mut next,
+                    )
+                        ?=> |fault| driver_call.format_fault(input.text, input.units, clone(fault))
+                    sources = Some(ForeignSources(
+                        interfaces: check.foreign_interfaces(input, mut m)?,
+                        published: take published,
+                        input: take input,
+                    ))
+                }
+                if let Some(known) = view sources {
+                    list.push(mut review.rows, native_row(known, key, grant, review.target)?)
+                }
+            },
+            "Secret" | "Cred" if build => {
+                if let Some(take row) = app_authority.grant_row(key, grant) {
+                    list.push(mut review.listed, take row)
+                }
+            },
+            "Secret" => {
+                if let Some(take row) = secret_row(
+                    reach,
+                    key,
+                    grant,
+                    plan.reviewed,
+                    mut reviewed,
+                )? {
+                    list.push(mut review.rows, take row)
+                }
+            },
+            _ => {
+                if let Some(take row) = app_authority.grant_row(key, grant) {
+                    list.push(mut review.rows, take row)
+                }
+            },
         }
     }
     Ok(())
@@ -469,9 +604,13 @@ fn authority_review(
 ) -> Result[app_authority.Review, String] waits {
     let build = plan.checked.selection.command == app_review_core.CMD_BUILD
     let reach = reach_of(launcher, plan)?
-    let mut rows: List[app_authority.Row] = []
-    let mut listed: List[app_authority.Row] = []
     let mut kept: Map[String, compiler_flags_core.Reviewed] = map.new()
+    let mut review = app_authority.Review(
+        program: clone(plan.checked.key),
+        target: clone(target),
+        rows: [],
+        listed: [],
+    )
     for key in keys {
         let (
             Some(grants),
@@ -479,89 +618,78 @@ fn authority_review(
         ) = (map.get(plan.checked.grants, key), member_package(plan, key)) else {
             return Error("the grants of \(key) are unknown: its package manifest was not read")
         }
-        refuse_helper_grants(plan, key)?
         let mut reviewed = reviewed_manifest(package)
-        let mut sources: Option[ForeignSources] = None
-        for grant in grants {
-            match grant.kind {
-                "Dir" | "ReadOnlyDir" | "DirView" | "ReadOnlyDirView" => {
-                    let Some(path) = app_grants.value(grant, "path") else {
-                        return Error("\(grant.kind) of \(key) names no path")
-                    }
-                    if build && !string.starts_with(path, "/") {
-                        if let Some(
-                            take row,
-                        ) = app_authority.dir_row(key, grant, Outside(clone(path)), false) {
-                            list.push(mut listed, take row)
-                        }
-                    } else if let Some(take row) = directory_row(reach, key, grant, path)? {
-                        list.push(mut rows, take row)
-                    }
-                },
-                "Exec" | "InstalledExec" => {
-                    list.push(mut rows, command_row(reach, key, grant, target, mut reviewed)?)
-                },
-                "Foreign" => {
-                    if option.is_none(sources) {
-                        let path = app_join_rel(plan.checked.workspace, package.selector)
-                        let (
-                            capture,
-                            member,
-                            standard,
-                            take published,
-                        ) = compiler_flags_cli.capture_published(d, t, launcher, path, packages)?
-                        reviewed.sources = Some(std.sha256.hex(capture))
-                        let input = check.member_check_input(capture, member, standard)?
-                        let mut next = check.source_reads(false)
-                        let mut m = check.read_member(
-                            input,
-                            67108864,
-                            check.source_reads(false),
-                            mut next,
-                        )
-                            ?=> |fault| driver_call.format_fault(
-                                input.text,
-                                input.units,
-                                clone(fault),
-                            )
-                        sources = Some(ForeignSources(
-                            interfaces: check.foreign_interfaces(input, mut m)?,
-                            published: take published,
-                            input: take input,
-                        ))
-                    }
-                    if let Some(known) = view sources {
-                        list.push(mut rows, native_row(known, key, grant, target)?)
-                    }
-                },
-                "Secret" | "Cred" if build => {
-                    if let Some(take row) = app_authority.grant_row(key, grant) {
-                        list.push(mut listed, take row)
-                    }
-                },
-                "Secret" => {
-                    if let Some(
-                        take row,
-                    ) = secret_row(reach, key, grant, plan.reviewed, mut reviewed)? {
-                        list.push(mut rows, take row)
-                    }
-                },
-                _ => {
-                    if let Some(take row) = app_authority.grant_row(key, grant) {
-                        list.push(mut rows, take row)
-                    }
-                },
+        let mut helpers: List[app_helpers.BuiltHelper] = []
+        for h in plan.checked.helpers {
+            if h.owner != key {
+                continue
             }
+            if !build {
+                return Error(
+                    "\(key) ships the helper `\(h.slot)`, which only a built App can start yet: use `hirsel build`",
+                )
+            }
+            list.push(mut helpers, app_helpers.planned(h, target))
+        }
+        let mut slots: List[(String, String)] = []
+        for h in helpers {
+            list.push(mut slots, (clone(h.helper.slot), clone(h.image)))
+        }
+        let record = if list.is_empty(helpers) {
+            None
+        } else {
+            for grant in grants {
+                if let Some(path) = app_grants.value(grant, "policy") && grant.kind == "Exec" {
+                    read_policy(reach, path, mut reviewed)?
+                }
+            }
+            Some(clone(helper_starts(plan, key, reviewed, target, [], helpers)?.record))
+        }
+        review_program(
+            d,
+            t,
+            launcher,
+            packages,
+            plan,
+            reach,
+            Asked(
+                subject: clone(key),
+                package: clone(package.selector),
+                grants: clone(grants),
+                record: take record,
+                slots: take slots,
+            ),
+            mut review,
+            mut reviewed,
+        )?
+        for h in helpers {
+            let Some(shipped) = map.get(plan.packages, h.helper.package) else {
+                return Error("the grants of \(helper_subject(h.helper)) are unknown: its package manifest was not read")
+            }
+            let mut read = reviewed_manifest(shipped)
+            review_program(
+                d,
+                t,
+                launcher,
+                packages,
+                plan,
+                reach,
+                Asked(
+                    subject: helper_subject(h.helper),
+                    package: clone(h.helper.package),
+                    grants: clone(h.helper.grants),
+                    record: None,
+                    slots: [],
+                ),
+                mut review,
+                mut read,
+            )?
+            map.insert(mut kept, helper_subject(h.helper), take read)
         }
         map.insert(mut kept, clone(key), take reviewed)
     }
     plan.reviewed = take kept
-    Ok(app_authority.Review(
-        program: clone(plan.checked.key),
-        target: clone(target),
-        rows: take rows,
-        listed: take listed,
-    ))
+    Ok(take review)
 }
 
 /// The manifest's Exec grant of `key` as a `--grant` value, which its launch accepts once the

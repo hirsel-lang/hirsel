@@ -93,15 +93,7 @@ fn refusal(g: app_grants.ResolvedGrant) -> Option[String] {
             let prefix = reserved_env(name)?
             Some("declares `\(name)`: names starting `\(prefix)` are reserved")
         },
-        "Secret" | "Cred" => {
-            let source = app_grants.value(g, "source")?
-            if !string.starts_with(source, "Environment(") {
-                return None
-            }
-            Some(
-                "reads a `\(g.kind)` from a variable, which a helper cannot do: read it from a file",
-            )
-        },
+        "Secret" | "Cred" => Some("takes a `\(g.kind)`, and nothing can hand one to a helper yet"),
         "DirView" => if app_grants.value(g, "read_only") == Some("true") {
             None
         } else {
@@ -122,11 +114,358 @@ pub fn default_image(slot: String) -> String {
     "libexec/\(slot)"
 }
 
-/// The `Dir` paths of each helper, as `native.bundled_grant` takes them.
-pub fn writes(helpers: List[BundledHelper]) -> List[(String, List[String])] {
-    let mut out: List[(String, List[String])] = []
-    for h in helpers {
-        list.push(mut out, (clone(h.slot), clone(h.writes)))
+/// Why a program cannot start its helper `slot`, from the grants its manifest declares
+/// and those the App leaves it.
+pub fn owner_refusal(
+    slot: String,
+    declared: List[app_grants.ResolvedGrant],
+    kept: List[app_grants.ResolvedGrant],
+) -> Option[String] {
+    for g in declared {
+        if g.kind == "HostExec" || g.kind == "InstalledExec" {
+            return Some(
+                "bundled helper `\(slot)` needs a program that takes `Exec`, and this one declares `\(g.kind)`",
+            )
+        }
+        if g.kind != "Exec" {
+            continue
+        }
+        let mut left = false
+        for k in kept {
+            left = left || k.index == g.index
+        }
+        if !left {
+            return Some(
+                "the App leaves out the program's `Exec`, so bundled helper `\(slot)` can never be started",
+            )
+        }
     }
+    None
+}
+
+/// A helper's image as an installation holds it.
+pub type BuiltHelper {
+    helper: BundledHelper,
+    image: String,
+    sha256: String,
+    // On macOS, the hash of the image's code directory. The kernel reports the same hash for a
+    // process that runs the image.
+    code: Option[String],
+}
+
+pub fn built(build: HelperBuild, raw: Bytes) -> Result[BuiltHelper, String] {
+    let code = if string.ends_with(build.target, "-apple-darwin") {
+        let Some(take hash) = code_hash(raw) else {
+            return Error("bundled helper `\(build.helper.slot)` has no code signature")
+        }
+        Some(take hash)
+    } else {
+        None
+    }
+    Ok(BuiltHelper(
+        helper: clone(build.helper),
+        image: clone(build.image),
+        sha256: std.sha256.hex(raw),
+        code: take code,
+    ))
+}
+
+fn zeros(n: u64) -> String {
+    let mut out = ""
+    string.push_repeat(mut out, "0", n)
     take out
+}
+
+/// A helper as its installation will record it, for a review before anything is built.
+pub fn planned(helper: BundledHelper, target: String) -> BuiltHelper {
+    BuiltHelper(
+        helper: clone(helper),
+        image: default_image(helper.slot),
+        sha256: zeros(64),
+        code: if string.ends_with(target, "-apple-darwin") {
+            Some(zeros(40))
+        } else {
+            None
+        },
+    )
+}
+
+fn little(raw: Bytes, at: u64) -> Option[u64] {
+    if at + 4 > list.len(raw) {
+        return None
+    }
+    Some(int.widen(list.word_le::[u32](raw, at)))
+}
+
+fn big(raw: Bytes, at: u64) -> Option[u64] {
+    if at + 4 > list.len(raw) {
+        return None
+    }
+    let mut n = 0u64
+    for i in 0u64 .. 4u64 {
+        n = n << 8 | int.widen::[u8, u64](raw[at + i])
+    }
+    Some(n)
+}
+
+// The first 40 hex digits of the SHA-256 of a Mach-O image's code directory.
+fn code_hash(raw: Bytes) -> Option[String] {
+    if little(raw, 0)? != 0xfeedfacf {
+        return None
+    }
+    let mut at = 32u64
+    for _ in 0u64 .. little(raw, 16)? {
+        let size = little(raw, at + 4)?
+        if little(raw, at)? == 0x1d {
+            let blob = little(raw, at + 8)?
+            let code = blob + big(raw, blob + 16)?
+            let end = code + big(raw, code + 4)?
+            if big(raw, blob)? != 0xfade0cc0
+                || big(raw, blob + 12)? != 0
+                || big(raw, code)? != 0xfade0c02
+                || end < code + 40
+                || end > list.len(raw)
+                || raw[code + 37] != 2 {
+                return None
+            }
+            let digest = std.sha256.hex(list.slice(raw, code, end))
+            return Some(clone(string.slice(digest, 0, 40)))
+        }
+        if size < 8 {
+            return None
+        }
+        at += size
+    }
+    None
+}
+
+/// The `Exec` that the manifest of a program declares.
+pub type OwnExec {
+    policy: String,
+    profiles: List[String],
+    // The policy file, or None when no such file exists. The operator owns it, so a build only
+    // reads it.
+    text: Option[Bytes],
+}
+
+/// What a program that ships helpers is built with.
+pub type HelperStarts {
+    // The bytes of the installation's `exec.hdata`.
+    record: Bytes,
+    // The profiles and helpers that the program may start itself.
+    names: List[String],
+    // The `Dir` paths of each helper in `names`.
+    writes: List[(String, List[String])],
+}
+
+/// The `exec.hdata` of an installation. `profiles` is the text of a policy's list, and `files`
+/// gives the SHA-256 of every other file by its path.
+pub fn install_record(
+    target: String,
+    files: List[(String, String)],
+    helpers: List[BuiltHelper],
+    profiles: String,
+) -> Bytes {
+    let mut out = "exec_v1.Policy(\n    install: Some(Install(target: \(quoted(target)), files: [\n"
+    for h in helpers {
+        push_file(mut out, h.image, h.sha256)
+    }
+    for (path, sha256) in files {
+        push_file(mut out, path, sha256)
+    }
+    string.push(mut out, "    ]")
+    if !list.is_empty(helpers) {
+        string.push(mut out, ", bundled: [\n")
+        for h in helpers {
+            push_helper(mut out, h)
+        }
+        string.push(mut out, "    ]")
+    }
+    string.push(mut out, ")),\n    profiles: \(profiles),\n)\n")
+    string.into_bytes(take out)
+}
+
+// A string literal, with each character escaped that the reader refuses to see plain.
+fn quoted(value: String) -> String {
+    let mut out = "\""
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(value, at) {
+        let code = char.to_u32(ch)
+        if code < 32 || code >= 127 && code <= 159 || source.lex.bidi(code) {
+            string.push(mut out, "\\u{\(code:x)}")
+        } else {
+            if ch == '"' || ch == '\\' {
+                string.push_char(mut out, '\\')
+            }
+            string.push_char(mut out, ch)
+        }
+        at = next
+    }
+    string.push_char(mut out, '"')
+    take out
+}
+
+fn push_file(mut out: String, path: String, sha256: String) {
+    string.push(mut out, "        (\(quoted(path)), \"\(sha256)\"),\n")
+}
+
+fn push_helper(mut out: String, h: BuiltHelper) {
+    let slot = quoted(h.helper.slot)
+    string.push(mut out, "        (\(slot), Bundled(image: \(quoted(h.image)), env: [")
+    for i in 0u64 .. list.len(h.helper.env) {
+        if i > 0 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, quoted(h.helper.env[i]))
+    }
+    string.push(mut out, "]")
+    if h.helper.any_env {
+        string.push(mut out, ", any_env: true")
+    }
+    if let Some(code) = view h.code {
+        string.push(mut out, ", code: \"\(code)\"")
+    }
+    string.push(mut out, ")),\n")
+}
+
+/// The record of an installation whose program starts `helpers`, and what that program may start:
+/// what its manifest names, or every helper when the manifest declares no `Exec`.
+pub fn starts(
+    target: String,
+    files: List[(String, String)],
+    helpers: List[BuiltHelper],
+    own: Option[OwnExec],
+) -> Result[HelperStarts, String] {
+    let mut names: List[String] = []
+    let mut profiles = "[]"
+    if let Some(exec) = view own {
+        names = clone(exec.profiles)
+        let mut behind: List[String] = []
+        let mut offered: List[String] = []
+        if let Some(text) = view exec.text {
+            let (take doc, at, rows) = policy_profiles(exec.policy, text)?
+            profiles = spelling(doc, at)
+            for (name, row) in rows {
+                if list.contains(exec.profiles, name) {
+                    launched(doc, row, mut behind)
+                }
+                list.push(mut offered, clone(name))
+            }
+        }
+        for h in helpers {
+            let slot = view h.helper.slot
+            if list.contains(offered, slot) {
+                return Error("bundled helper `\(slot)` has the name of a profile in \(exec.policy)")
+            }
+            let indirect = list.contains(behind, slot)
+            if let Some(why) = behind_launcher(h.helper) && indirect {
+                return Error("bundled helper `\(slot)` \(why)")
+            }
+            if !indirect && !list.contains(exec.profiles, slot) {
+                return Error(
+                    "bundled helper `\(slot)` can never be started: the program's `Exec` names neither it nor a profile that starts it",
+                )
+            }
+            list.push(mut offered, clone(slot))
+        }
+        for name in exec.profiles {
+            if !list.contains(offered, name) {
+                return Error(
+                    "the program's `Exec` names `\(name)`, which is neither a profile in \(exec.policy) nor a bundled helper",
+                )
+            }
+        }
+    } else {
+        for h in helpers {
+            list.push(mut names, clone(h.helper.slot))
+        }
+    }
+    list.sort(mut names, text_order)
+    let mut writes: List[(String, List[String])] = []
+    for h in helpers {
+        if list.contains(names, h.helper.slot) {
+            list.push(mut writes, (clone(h.helper.slot), clone(h.helper.writes)))
+        }
+    }
+    Ok(HelperStarts(
+        record: install_record(target, files, helpers, profiles),
+        names: take names,
+        writes: take writes,
+    ))
+}
+
+// Why a launcher cannot start the helper. The launcher chooses the working directory, so a
+// relative path would mean another directory than the one that was reviewed.
+fn behind_launcher(helper: BundledHelper) -> Option[String] {
+    for g in helper.grants {
+        if list.contains(["Dir", "ReadOnlyDir", "DirView", "ReadOnlyDirView"], g.kind) {
+            let path = app_grants.value(g, "path")?
+            if !string.starts_with(path, "/") {
+                return Some(
+                    "takes `\(g.kind)` at the relative path \(path), which a launcher can move: use an absolute path",
+                )
+            }
+        }
+    }
+    None
+}
+
+// The document of a policy, its list of profiles, and each one's name and value.
+fn policy_profiles(
+    path: String,
+    text: Bytes,
+) -> Result[
+    (source.hdata.Document, source.hdata.NodeId, List[(String, source.hdata.NodeId)]),
+    String,
+] {
+    let doc = source.hdata.read(clone(text), source.hdata.limits())
+        ?=> |why| source.hdata.format_refusal(path, text, why)
+    let root = source.hdata.root()
+    if let Ok(Some(install)) = source.hdata.field(doc, root, "install") {
+        if app_manifest.call_name(doc, install) != Some("None") {
+            return Error("\(path) already describes an installation")
+        }
+    }
+    let Ok(Some(at)) = source.hdata.field(doc, root, "profiles") else {
+        return Error("\(path) has no profiles")
+    }
+    let profiles = source.hdata.node(doc, at)
+    if profiles.kind != source.hdata.LIST {
+        return Error("\(path) has no list of profiles")
+    }
+    let mut rows: List[(String, source.hdata.NodeId)] = []
+    for i in 0u32 .. profiles.count {
+        let row = source.hdata.child(doc, at, i)
+        if source.hdata.node(doc, row).count != 2 {
+            return Error("\(path): expected a profile name and a Profile")
+        }
+        let Some(take name) = app_manifest.string_value(doc, source.hdata.child(doc, row, 0)) else {
+            return Error("\(path): expected a profile name")
+        }
+        list.push(mut rows, (take name, source.hdata.child(doc, row, 1)))
+    }
+    Ok((take doc, at, take rows))
+}
+
+// The source text of a node, comments included.
+fn spelling(doc: source.hdata.Document, id: source.hdata.NodeId) -> String {
+    let span = source.hdata.node(doc, id).span
+    let text = list.slice(doc.source, int.widen(span.start), source.lex.end(span))
+    clone(option.unwrap(string.view_utf8(text)))
+}
+
+// Adds each helper that a launcher's profile starts.
+fn launched(doc: source.hdata.Document, id: source.hdata.NodeId, mut slots: List[String]) {
+    let n = source.hdata.node(doc, id)
+    if n.kind == source.hdata.CALL
+        && n.count == 1
+        && app_manifest.call_name(doc, id) == Some("Bundled") {
+        if let Some(take slot) = app_manifest.string_value(doc, source.hdata.child(doc, id, 0)) {
+            list.push(mut slots, take slot)
+        }
+        return
+    }
+    for i in 0u32 .. n.count {
+        launched(doc, source.hdata.child(doc, id, i), mut slots)
+    }
 }

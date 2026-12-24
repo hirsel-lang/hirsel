@@ -99,7 +99,7 @@ fn render_plan_json(plan: AppPlan) -> String {
     result.unwrap(string.from_utf8(app_review_core.serialize_checked_plan_json(plan.checked)))
 }
 
-// --- Release-manifest worker wire helpers (ops 4, 5, 6) ---
+// --- Release-manifest worker wire helpers (ops 5, 6) ---
 
 fn rm_put_str(mut out: Bytes, s: String) {
     let b = string.as_bytes(s)
@@ -382,19 +382,6 @@ fn compute_install_layout(
     ))
 }
 
-fn build_empty_install_policy(target: String, files: List[(String, String)]) -> Bytes {
-    let mut req: Bytes = list.new()
-    list.push(mut req, 4u8)
-    rm_put_str(mut req, target)
-    list.put_word_le(mut req, list.len(files))
-    for (p, sha) in files {
-        rm_put_str(mut req, p)
-        rm_put_str(mut req, sha)
-    }
-    list.put_word_le(mut req, 0u64)
-    evaluator.release_manifest.worker(req)
-}
-
 fn write_regular_rel(d: Dir, rel_path: String, data: Bytes) -> Result[(), String] waits {
     let Some(norm) = app_norm_rel(clone(rel_path)) else {
         return Error("\(rel_path): path escapes workspace")
@@ -589,7 +576,6 @@ fn serve_app_build(
         }
         list.sort_ordered(mut asset_slots)
 
-        let mut helpers: List[(String, String)] = list.new()
         let mut helper_names: List[String] = list.new()
         for r in plan.checked.ship_slots {
             if r.key == key && r.kind == KIND_BUNDLE {
@@ -606,7 +592,6 @@ fn serve_app_build(
                         ),
                     )
                 }
-                list.push(mut helpers, (clone(r.slot), clone(r.value)))
                 list.push(mut helper_names, clone(r.slot))
             }
         }
@@ -653,26 +638,35 @@ fn serve_app_build(
         // 1. Build bundled helpers first
         let mut helpers_json = ""
         let mut helpers_text = ""
-        for (hprof, hpkg) in helpers {
-            let hpkg_rel = app_join_rel(plan.checked.workspace, hpkg)
+        let mut built: List[app_helpers.BuiltHelper] = []
+        for h in plan.checked.helpers {
+            if h.owner != key {
+                continue
+            }
+            let hprof = view h.slot
+            let hdest = match map.get(install.helpers, hprof) {
+                Some(p) => clone(p),
+                None => app_helpers.default_image(hprof),
+            }
             let (
+                take made,
                 take himg,
                 take hjson,
                 take htext,
-            ) = match compile_member_image(
+            ) = match build_helper(
                 app.dir,
                 t,
                 launcher,
                 commands,
                 build_cmd_idx,
                 request,
-                hpkg_rel,
-                [],
-                None,
-                None,
-                [],
-                compiler_flags_core.no_values(),
-                reviewed_manifest(option.unwrap(map.get(plan.packages, hpkg))),
+                plan.checked.workspace,
+                app_helpers.HelperBuild(
+                    helper: clone(h),
+                    target: clone(target),
+                    image: clone(hdest),
+                ),
+                clone(option.unwrap(map.get(plan.reviewed, helper_subject(h)))),
             ) {
                 Ok(take b) => take b,
                 Error(
@@ -693,10 +687,6 @@ fn serve_app_build(
                 string.push(mut helpers_text, "helper \(hprof)\n\(htext)")
             }
             string.push(mut notices, app_unbound_notice("\(key) helper \(hprof)", himg))
-            let hdest = match map.get(install.helpers, hprof) {
-                Some(p) => clone(p),
-                None => "libexec/\(hprof)",
-            }
             let hfull = app_join_rel(root_rel, hdest)
             let hparent = app_parent_dir(clone(hfull))
             let _ = std.dir.create_dir_all(d, hparent)
@@ -707,14 +697,13 @@ fn serve_app_build(
                     app_diag("APP-BUNDLE", why, clone(key), clone(hprof), None),
                 )
             }
-            let hsha = std.digest.sha256_hex(himg)
-            list.push(mut recorded_files, (clone(hdest), clone(hsha)))
             let inv_rel = if string.is_empty(install.inner) {
                 clone(hdest)
             } else {
                 app_join_rel(install.inner, hdest)
             }
-            list.push(mut inventory, (take inv_rel, take hsha))
+            list.push(mut inventory, (take inv_rel, clone(made.sha256)))
+            list.push(mut built, take made)
         }
 
         // 2. Write reviewed asset files
@@ -770,8 +759,33 @@ fn serve_app_build(
             list.push(mut inventory, (take inv_rel, take asha))
         }
 
-        // 3. Write exec.hdata install policy
-        let policy_bytes = build_empty_install_policy(clone(target), recorded_files)
+        // 3. Write the installation's exec.hdata
+        let mut starts: Option[app_helpers.HelperStarts] = None
+        let policy_bytes = if list.is_empty(built) {
+            app_helpers.install_record(target, recorded_files, built, "[]")
+        } else {
+            match helper_starts(
+                plan,
+                key,
+                option.unwrap(map.get(plan.reviewed, key)),
+                target,
+                recorded_files,
+                built,
+            ) {
+                Ok(take made) => {
+                    let record = clone(made.record)
+                    starts = Some(take made)
+                    take record
+                },
+                Error(
+                    why,
+                ) => return render_app_diag(
+                    "build",
+                    json,
+                    app_diag("APP-BUNDLE", why, clone(key), "", None),
+                ),
+            }
+        }
         let policy_full = app_join_rel(root_rel, "exec.hdata")
         if let Error(why) = write_regular_rel(d, policy_full, clone(policy_bytes)) {
             return render_app_diag(
@@ -813,12 +827,16 @@ fn serve_app_build(
             build_cmd_idx,
             request,
             mpkg_rel,
-            installed,
-            app_function(plan, key),
-            option.copied(map.get(root_limits, key)),
-            option.unwrap(map.get(withheld, key)),
-            option.unwrap(map.get(plan.values, key)),
-            clone(option.unwrap(map.get(plan.reviewed, key))),
+            MemberParts(
+                installed: take installed,
+                program: app_function(plan, key),
+                root_limit: option.copied(map.get(root_limits, key)),
+                withheld: clone(option.unwrap(map.get(withheld, key))),
+                given: clone(option.unwrap(map.get(plan.values, key))),
+                reviewed: clone(option.unwrap(map.get(plan.reviewed, key))),
+                bundled: None,
+                starts: take starts,
+            ),
         ) {
             Ok(take b) => take b,
             Error(
