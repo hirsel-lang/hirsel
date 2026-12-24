@@ -14,7 +14,7 @@ DIST = Path(__file__).resolve().parent
 sys.path[:0] = [str(DIST.parents[1]), str(DIST.parent / 'self-hosting')]
 from tools.lib.hdata import ROOT, host_target, package, product, read  # noqa: E402
 from tools.lib.hashutil import sha256_file  # noqa: E402
-from tools.compiler_cycle.cache import find_hirsel_seed  # noqa: E402
+from tools.compiler_cycle.cache import build_approved, find_hirsel_seed  # noqa: E402
 from package_capture import std_files  # noqa: E402
 
 
@@ -250,8 +250,9 @@ def program_driver(host, scratch, work, arguments):
     if text.count(entry) != 1:
         raise ValueError(f'expected one {entry} in the programs manifest')
     manifest.write_text(text.replace(entry, f'{entry}, grants: Some({grants})'))
-    subprocess.run([host, 'build', 'programs', '--frozen', '--grant', 'Exec=host', '-o', 'driver'],
-                   cwd=scratch, check=True)
+    built = build_approved([host, 'build', 'programs', '--frozen', '--grant', 'Exec=host', '-o', 'driver'], scratch)
+    sys.stderr.write(built.stderr)
+    built.check_returncode()
     # Its children inherit exactly this environment and start under this directory.
     return subprocess.call([scratch / 'driver', *arguments], cwd=work,
                            env=dict(PATH='', HOME=str(work), TMPDIR=str(work), HIRSEL_JOBS='1'))

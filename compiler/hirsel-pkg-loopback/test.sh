@@ -23,12 +23,19 @@ cleanup() {
     return "$failed"
 }
 trap cleanup EXIT
+# Runs a build again with the digest its refusal names, when the program's grants need approval.
+approved() {
+    local said
+    said=$("$@" 2>&1) && return
+    printf '%s\n' "$said" >&2
+    [[ $said =~ --approve\ (sha256:[0-9a-f]{64}) ]] && "$@" --approve "${BASH_REMATCH[1]}"
+}
 
 if [[ -n ${2:-} ]]; then
     server=$(realpath "$2")
 else
     server="$tmp/server"
-    hirsel build compiler/hirsel-pkg-loopback --no-debug-bundle -o "$server"
+    approved hirsel build compiler/hirsel-pkg-loopback --no-debug-bundle -o "$server"
 fi
 if [[ ${3:-} == --install-only ]]; then
     scope=install.test

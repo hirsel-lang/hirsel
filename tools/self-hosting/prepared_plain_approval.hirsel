@@ -1,0 +1,374 @@
+// `hirsel run` and `hirsel build` of a package outside an App ask what its program may reach by the
+// review, question and record of an App.
+
+// The program that a command names by the directory of its package.
+type PlainProgram {
+    dir: Dir,
+    raw: Bytes,
+    // `NAME@MAJOR` of the package, which heads the rows.
+    key: String,
+    entry: String,
+    sources: List[(String, String)],
+    grants: List[app_grants.ResolvedGrant],
+}
+
+// Whether the command compiles the program of the package it names, as its manifest declares it.
+fn asks_plainly(commands: List[table.Command], request: parse.Request) -> bool {
+    let name = view commands[request.command].name
+    if name != "run" && name != "build"
+        || app_has_disqualifying_option(commands, request)
+        || string.ends_with(option.unwrap_or(clone(request.positional), "."), ".hirsel") {
+        return false
+    }
+    for flag in ["--show-settings", "--built-program", "--inputs"] {
+        if parse.has_option(commands, request, flag) {
+            return false
+        }
+    }
+    name == "run"
+        || option.unwrap_or(compiler_flags_core.option_value(commands, request, "--emit"), "exe")
+            == "exe"
+}
+
+// None when no manifest is there or it declares no package. The command itself then says what is
+// wrong.
+fn plain_program(d: Dir, given: String) -> Result[Option[PlainProgram], String] waits {
+    let Ok(dir) = driver.open_operand(d, given) else {
+        return Ok(None)
+    }
+    let mut raw: Bytes = []
+    match std.file.read_bounded(dir, mut raw, "hirsel.hdata", MAX_APP_FILE_BYTES) {
+        Ok(()) => (),
+        Error(ReadError(Io(NotFound))) => return Ok(None),
+        Error(_) => return Error("cannot read \(given)/hirsel.hdata"),
+    }
+    let Ok(doc) = source.hdata.read(clone(raw), source.hdata.limits()) else {
+        return Ok(None)
+    }
+    let root = source.hdata.root()
+    let mut node = root
+    let name = source.lex.span_of(source.hdata.token(doc, source.hdata.root_name(doc)))
+    if source.lex.spelled(doc.source, name, "Workspace") {
+        let Ok(Some(held)) = source.hdata.field(doc, root, "root_package") else {
+            return Ok(None)
+        }
+        let Some(inner) = source.app_manifest.some_value(doc, held) else {
+            return Ok(None)
+        }
+        node = inner
+    }
+    let Ok(take key) = package_id(doc, node) else {
+        return Ok(None)
+    }
+    let program = declared_program(doc, node)
+    Ok(Some(PlainProgram(
+        dir,
+        key: take key,
+        entry: option.unwrap_or(clone(program.entry), "main.main"),
+        sources: package_sources(doc, node),
+        grants: resolved_grants(doc, program)?,
+        raw: take raw,
+    )))
+}
+
+// `MODULE.FUNCTION` for what `--entry` names, which is `MODULE/FUNCTION` with or without
+// `PACKAGE@MAJOR/` before it.
+fn entry_path(named: String) -> String {
+    let mut inside = clone(named)
+    if let Some((_, rest)) = string.split_once(named, "@") {
+        if let Some((_, path)) = string.split_once(rest, "/") {
+            inside = string.from(path)
+        }
+    }
+    let mut out = ""
+    string.push_replaced(mut out, inside, "/", ".")
+    take out
+}
+
+// Fixes what the command line gives in the program's grants: settings, and directories for a build
+// or for one run.
+fn plain_values(
+    commands: List[table.Command],
+    request: parse.Request,
+    mut program: PlainProgram,
+) -> Result[(), String] waits {
+    let given = compiler_flags_core.given_values(commands, request)?
+    let run = commands[request.command].name == "run"
+    let mut roots = clone(given.roots)
+    let mut function = clone(program.entry)
+    for opt in request.options {
+        let flag = table.option_name(commands[request.command], opt.option)
+        let text = option.unwrap_or(clone(opt.value), "")
+        if flag == "--entry" {
+            function = entry_path(text)
+        } else if flag == "--rebind-dir" && run {
+            let next = test_controls.rebind(text)?
+            list.push(mut roots, (clone(next.parameter), clone(next.root)))
+        }
+    }
+    let mut kept: List[u64] = []
+    for i in 0u64 .. list.len(program.grants) {
+        list.push(mut kept, i)
+    }
+    let mut bound = MemberGrants(rows: clone(program.grants), kept: take kept)
+    bind_settings(mut bound, program.raw, "--set program.", given.settings, false)?
+    if !list.is_empty(roots) {
+        let mut entries: Map[String, PkgEntry] = map.new()
+        for (path, module) in program.sources {
+            let raw = app_read_file_rel(program.dir, path, MAX_APP_FILE_BYTES)?
+            collect_source_entries(module, raw, mut entries)
+        }
+        bind_roots(mut bound, entries, function, roots, !run)?
+    }
+    program.grants = clone(bound.rows)
+    Ok(())
+}
+
+// What the command line's own grants leave to ask about.
+type TypedGrants {
+    // They replace the manifest's grants, so of those only its foreign code remains.
+    replaces: bool,
+    grants: List[String],
+}
+
+fn typed_grants(commands: List[table.Command], request: parse.Request) -> TypedGrants {
+    let command = view commands[request.command]
+    let mut out = TypedGrants(replaces: parse.has_option(commands, request, "--dir"), grants: [])
+    for opt in request.options {
+        if table.option_name(command, opt.option) == "--grant" {
+            let grant = option.unwrap_or(clone(opt.value), "")
+            out.replaces = out.replaces || !compiler_flags_core.approves(command.name, grant)
+            list.push(mut out.grants, take grant)
+        }
+    }
+    out
+}
+
+fn settles(typed: String, grant: app_grants.ResolvedGrant) -> bool {
+    match grant.kind {
+        "Exec" | "InstalledExec" => string.starts_with(typed, "\(grant.kind)="),
+        "HostExec" => typed == "Exec=host",
+        "Disclose" => typed == disclosure(grant),
+        "Secret" => string.starts_with(
+            typed, "Secret:\(option.unwrap_or(clone(grant.parameter), ""))=",
+        ),
+        _ => false,
+    }
+}
+
+fn disclosure(grant: app_grants.ResolvedGrant) -> String {
+    "Disclose=\(option.unwrap_or(app_grants.value(grant, "value"), ""))"
+}
+
+// The grants of `program` that the operator still has to approve.
+fn plain_asked(program: PlainProgram, typed: TypedGrants) -> List[app_grants.ResolvedGrant] {
+    let mut out: List[app_grants.ResolvedGrant] = []
+    for grant in program.grants {
+        let settled = if typed.replaces {
+            grant.kind != "Foreign"
+        } else {
+            list.any(
+                typed.grants,
+                scoped fn(given: String) -> bool {
+                    settles(given, grant)
+                },
+            )
+        }
+        if !settled {
+            list.push(mut out, clone(grant))
+        }
+    }
+    take out
+}
+
+// The `--grant` values that carry the operator's answer to the driver. The manifest's other grants
+// need none, and one that the driver does not ask for would replace them all.
+fn plain_approved(
+    build: bool,
+    key: String,
+    asked: List[app_grants.ResolvedGrant],
+) -> Result[List[String], String] {
+    if !build {
+        return approved_grants(key, asked)
+    }
+    let mut out: List[String] = []
+    for grant in asked {
+        if grant.kind == "HostExec" {
+            list.push(mut out, "Exec=host")
+        } else if grant.kind == "Disclose" {
+            list.push(mut out, disclosure(grant))
+        }
+    }
+    Ok(take out)
+}
+
+// The driver starts a program only with policies that the review read, the ones named on the command
+// line included.
+fn read_typed_policies(
+    reach: Reach,
+    typed: List[String],
+    install_root: Option[String],
+    run: bool,
+    mut reviewed: compiler_flags_core.Reviewed,
+) -> Result[(), String] waits {
+    for grant in typed {
+        let Some((kind, value)) = string.split_once(grant, "=") else {
+            continue
+        }
+        let dir = match kind {
+            "Exec" | "LaunchExec" if value != "host" => reach.dir,
+            // The driver refuses a run without the installation it names.
+            "InstalledExec" if !run || install_root != None => reach.installed,
+            _ => continue,
+        }
+        if kind == "InstalledExec" {
+            let _ = native.installed_policy(value)?
+        }
+        if let Some((path, _)) = string.rsplit_once(value, " ") {
+            let _ = prepared_run.policy_bytes(dir, value, None)?
+            read_policy(dir, path, mut reviewed)?
+        }
+    }
+    Ok(())
+}
+
+fn without_approval(commands: List[table.Command], request: parse.Request) -> parse.Request {
+    let mut next = clone(request)
+    let mut kept: List[parse.Given] = []
+    for opt in request.options {
+        if table.option_name(commands[request.command], opt.option) != "--approve" {
+            list.push(mut kept, clone(opt))
+        }
+    }
+    next.options = take kept
+    next
+}
+
+// The request as the driver takes it once the operator allowed what its program asks for, or None
+// when it names no program that this reviews.
+fn approve_plain(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    ask: ApprovalAsk,
+) -> Result[Option[parse.Request], NotApproved] waits {
+    if !asks_plainly(commands, request) {
+        return Ok(None)
+    }
+    let given = option.unwrap_or(clone(request.positional), ".")
+    let Some(take mut program) = plain_program(d, given) ?=> |why| approval_broken(why) else {
+        return Ok(None)
+    }
+    let build = commands[request.command].name == "build"
+    let typed = typed_grants(commands, request)
+    let mut passed = without_approval(commands, request)
+    if !typed.replaces {
+        for grant in program.grants {
+            // The driver refuses to run such a program, whatever its operator allows.
+            if !build && (grant.kind == "HostExec" || grant.kind == "Disclose") {
+                return Ok(Some(take passed))
+            }
+        }
+        plain_values(commands, request, mut program) ?=> |why| approval_broken(why)
+    }
+    let install_root = compiler_flags_core.option_value(commands, request, "--install-root")
+    let asked = plain_asked(program, typed)
+    for grant in asked {
+        if !build && grant.kind == "InstalledExec" && install_root == None {
+            return Error(approval_broken("InstalledExec requires --install-root ABS_PATH"))
+        }
+    }
+    let packages = compiler_flags_core.package_source(commands, request)
+        ?=> |why| approval_broken(why)
+    let limit = driver.workspace_limit(d, commands, request) ?=> |why| approval_broken(why)
+    let reach = reach_of(launcher, given, Some("."), install_root) ?=> |why| approval_broken(why)
+    let target = option.unwrap_or(
+        compiler_flags_core.option_value(commands, request, "--target"),
+        clone(ask.target),
+    )
+    let mut read = settle_review(
+        launcher,
+        given,
+        ask,
+        scoped fn(
+            earlier: Map[String, compiler_flags_core.Reviewed],
+        ) -> Result[
+            (app_authority.Review, Map[String, compiler_flags_core.Reviewed]),
+            String,
+        ] waits {
+            let mut review = app_authority.Review(
+                program: clone(program.key),
+                target: clone(target),
+                rows: [],
+                listed: [],
+            )
+            let mut reviewed = reviewed_manifest(program.raw)
+            read_typed_policies(reach, typed.grants, install_root, !build, mut reviewed)?
+            review_program(
+                d,
+                t,
+                launcher,
+                packages,
+                limit,
+                build,
+                earlier,
+                reach,
+                Asked(
+                    subject: clone(program.key),
+                    package: clone(given),
+                    grants: clone(asked),
+                    record: None,
+                    slots: [],
+                    helper: false,
+                ),
+                mut review,
+                mut reviewed,
+            )?
+            let mut kept: Map[String, compiler_flags_core.Reviewed] = map.new()
+            map.insert(mut kept, clone(program.key), take reviewed)
+            Ok((take review, take kept))
+        },
+    )?
+    if let Some(mut native) = passed.native {
+        native.reviewed = map.remove(mut read, program.key)
+    }
+    let granted = plain_approved(build, program.key, asked) ?=> |why| approval_broken(why)
+    for option in grant_options(commands[request.command], granted) {
+        list.push(mut passed.options, clone(option))
+    }
+    Ok(Some(take passed))
+}
+
+// What becomes of a request that no App takes.
+fn serve_plain(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    take request: parse.Request,
+    ask: ApprovalAsk,
+) -> AppRoute waits {
+    let name = view commands[request.command].name
+    let json = parse.has_option(commands, request, "--json")
+    match approve_plain(d, t, launcher, commands, request, ask) {
+        Ok(Some(take passed)) => AppPass(take passed),
+        Error(refusal) => AppDone(approval_refused(name, json, refusal)),
+        Ok(None) => if parse.has_option(commands, request, "--approve") {
+            AppDone(render_app_diag(
+                name,
+                json,
+                app_diag(
+                    "APP-SELECT",
+                    "--approve approves what an App (app.hirsel) or a package's program asks for, and this command reviews neither",
+                    "",
+                    "",
+                    None,
+                ),
+            ))
+        } else {
+            AppPass(take request)
+        },
+    }
+}

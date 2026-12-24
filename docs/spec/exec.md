@@ -1087,7 +1087,8 @@ missing profile never authorizes a host command, and `HostExec` never opens a pr
 hirsel build app -o tool --grant 'Exec=host'
 ```
 
-The build refuses the option without the declaration, and the declaration without the option.
+The build refuses the option without the declaration. For the declaration without the option it
+[asks](cli.md#approving-what-an-app-asks-for).
 The option approves that declaration and leaves the root's other grants in force.
 
 **Authority.** A host command has the whole authority of the OS user. It can use files, the

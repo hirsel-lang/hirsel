@@ -2076,12 +2076,15 @@ The paths that the command line names stay relative to the working directory: `-
 with no cache directory, it keeps its store, `.hirsel/store`, in the workspace, and works without
 one when the workspace is outside the working directory.
 
-A manifest that declares an `Exec` or `InstalledExec` grant needs its approval on the
-command line: `hirsel run . --grant 'Exec=FILE NAME[,NAME]'` with the same policy path and
-profiles. That grant approves the declared one and changes none of the others. Without it, or
-with a different one, `run` exits 1 and names the grant to pass. Any other `--grant`
-beside a manifest that declares grants is refused. In an App the operator's
-[approval](#approving-what-an-app-asks-for) takes the place of this `--grant`.
+`run` and `build` ask the operator for what a package's manifest declares, as they do for
+[an App](#approving-what-an-app-asks-for). `--grant` answers for one grant beforehand and changes
+none of the others: for `run`, `Exec=FILE NAME[,NAME]` or `InstalledExec=FILE NAME[,NAME]` with the
+policy path and profiles of the manifest, and `Secret:NAME=SOURCE POLICY`. With a different policy
+path or profile, `run` exits 1 and names the grant to pass. Any other `--grant` of `run` beside a
+manifest that declares grants is refused.
+
+`hirsel test` never asks. A test uses the grants that its manifest declares, except that `Exec` and
+`Foreign` need a `--grant` on the command line.
 
 `Exec=host` is a `--grant` for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 `run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec` only
@@ -2133,6 +2136,20 @@ already recorded. Paths in the workspace count relative to it, so two checkouts 
 same digest. `--approve` with any other digest is refused with `approval_mismatch`. It allows this
 invocation and records nothing.
 
+`run` and `build` of a package's directory, outside an App, ask by the same rules, with these
+differences:
+
+- The workspace is the package's own directory, and the program goes by `NAME@MAJOR` of its package.
+- Relative directories, `Exec` policies and key files of a program that `run` starts are the ones in
+  the caller's working directory, and the review shows the absolute path of a directory. So
+  `Dir(".")` asks when the command is given from outside the workspace.
+- The rows hold the values that `--set` and `--rebind-dir` give.
+- A grant that `--grant` approves is not asked about. Where `--grant` or `--dir` replaces the
+  manifest's grants, only `Foreign` asks.
+- `run` refuses a program with `HostExec` or `Disclose` without asking.
+- Nothing asks for a `.hirsel` file, or for a build with `--recipe`, `--inputs`, `--workspace`,
+  `--built-program`, `--show-settings` or an `--emit` other than `exe`. These refuse `--approve`.
+
 The record lies in `$XDG_STATE_HOME/hirsel/approvals/`, or `~/.local/state/hirsel/approvals/`, and
 holds for one user, checkout, App key and target. A copied, moved or recreated checkout asks again.
 Where the file system does not report when a directory was created, only `once` and `--approve` are
@@ -2168,8 +2185,8 @@ from an absolute path to an existing directory.
 Rebinding preserves slot order and read/write rights. It cannot add a grant,
 replace a scoped or simulated slot, or replace a directory supplied by a
 `--fixture`. Fixtures for other parameters and separate Exec and Foreign
-approvals keep their usual rules. `run` refuses it with `--grant`, `--dir` or
-`--install-root`, which replace the manifest's grants. Omitting the flag uses the manifest unchanged;
+approvals keep their usual rules. `run` refuses it with `--dir`, `--install-root` or a `--grant` that
+replaces the manifest's grants. Omitting the flag uses the manifest unchanged;
 rebinding does not write the manifest or lock.
 
 The CLI reports `definition`, `parameter`, `old_root`, `new_root` and `rights`

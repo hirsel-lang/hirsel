@@ -25,9 +25,11 @@ fn joined_parts(parts: List[String]) -> String {
     take out
 }
 
-/// Where `given` leads with every link followed. A relative path starts at `from`. What does not
-/// exist yet stays as it is spelled below its deepest existing directory.
-fn real_path(root: Dir, from: String, given: String) -> Result[String, String] waits {
+// Where `given` leads with every link followed. A relative path starts at `from`. What does not
+// exist yet stays as it is spelled below its deepest existing directory. The second text is where
+// `/proc/thread-self` led on the way: each thread that asks reads another.
+fn followed_path(root: Dir, from: String, given: String) -> Result[(String, String), String] waits {
+    let mut thread = ""
     let mut waiting: List[String] = []
     wait_parts(mut waiting, given)
     if !string.starts_with(given, "/") {
@@ -70,19 +72,50 @@ fn real_path(root: Dir, from: String, given: String) -> Result[String, String] w
         let Some(target) = prepared_run.link_text(dir, part) else {
             return Error("\(given): \(ACCESS_ERROR)")
         }
+        if above == "proc" && part == "thread-self" {
+            thread = clone(target)
+        }
         if string.starts_with(target, "/") {
             list.clear(mut found)
         }
         wait_parts(mut waiting, target)
     }
-    Ok("/\(joined_parts(found))")
+    Ok(("/\(joined_parts(found))", take thread))
 }
 
-// A program starts in `workspace`, so its relative paths are found there and not where the caller
-// is. `dir` is that directory.
+/// Where `given` leads, as `followed_path` finds it. This process's own directory in `/proc` keeps
+/// the name `self`, or `thread-self` where that led there: its number would tie an approval to the
+/// process that asked.
+fn real_path(root: Dir, from: String, given: String) -> Result[String, String] waits {
+    let (path, thread) = followed_path(root, from, given)?
+    let Some(rest) = string.strip_prefix(path, "/proc/") else {
+        return Ok(clone(path))
+    }
+    let Ok(proc) = std.dir.narrow(root, "proc") else {
+        return Ok(clone(path))
+    }
+    let process = option.unwrap_or(prepared_run.link_text(proc, "self"), "")
+    for (name, own) in [("thread-self", clone(thread)), ("self", take process)] {
+        if own == "" {
+            continue
+        }
+        if let Some(below) = string.strip_prefix(rest, own) {
+            if below == "" || string.starts_with(below, "/") {
+                return Ok("/proc/\(name)\(below)")
+            }
+        }
+    }
+    Ok(clone(path))
+}
+
+// A program starts in `base`, so its relative paths are found there: an App's workspace, or the
+// caller's directory for a package outside one. `dir` is that directory, and `installed` the one
+// whose installed policies it starts with. A path is the program's own when it lies in `workspace`.
 type Reach {
     root: Dir,
     dir: Dir,
+    installed: Dir,
+    base: String,
     workspace: String,
     home: Option[String],
 }
@@ -92,7 +125,14 @@ fn workspace_path(plan: AppPlan) -> String {
     app_join_rel(option.unwrap_or(clone(plan.base), "."), plan.checked.workspace)
 }
 
-fn reach_of(launcher: prepared_run.Launcher, plan: AppPlan) -> Result[Reach, String] waits {
+// `base` is None for a program that starts in its `workspace`. `install_root` holds what an
+// installed policy names, when that is not where the program starts.
+fn reach_of(
+    launcher: prepared_run.Launcher,
+    workspace: String,
+    base: Option[String],
+    install_root: Option[String],
+) -> Result[Reach, String] waits {
     let (root, _, _) = prepared_run.readonly_dir("/") ?=> |_| "cannot open the root directory"
     let Some(cwd) = generation_platform.working_directory()? else {
         return Error("this launcher cannot name the working directory")
@@ -101,21 +141,28 @@ fn reach_of(launcher: prepared_run.Launcher, plan: AppPlan) -> Result[Reach, Str
         Some(path) if string.starts_with(path, "/") => Some(real_path(root, cwd, path)?),
         _ => None,
     }
-    let workspace = real_path(root, cwd, workspace_path(plan))?
-    let (
-        dir,
-        _,
-        _,
-    ) = prepared_run.readonly_dir(workspace) ?=> |_| "\(workspace): cannot open the workspace"
-    Ok(Reach(root, dir, workspace: take workspace, home: take home))
+    let workspace = real_path(root, cwd, workspace)?
+    let base = match base {
+        Some(path) => real_path(root, cwd, path)?,
+        None => clone(workspace),
+    }
+    let (dir, _, _) = prepared_run.readonly_dir(base) ?=> |_| "\(base): cannot open the directory"
+    let installed = match install_root {
+        Some(path) => {
+            let (
+                held,
+                _,
+                _,
+            ) = prepared_run.readonly_dir(path) ?=> |_| "\(path): cannot open the installation"
+            held
+        },
+        None => dir,
+    }
+    Ok(Reach(root, dir, installed, base: take base, workspace: take workspace, home: take home))
 }
 
 fn placed(reach: Reach, path: String) -> Result[app_authority.Place, String] waits {
-    Ok(app_authority.place(
-        reach.workspace,
-        reach.home,
-        real_path(reach.root, reach.workspace, path)?,
-    ))
+    Ok(app_authority.place(reach.workspace, reach.home, real_path(reach.root, reach.base, path)?))
 }
 
 fn placed_text(reach: Reach, path: String) -> Result[String, String] waits {
@@ -133,7 +180,7 @@ fn directory_row(
     grant: app_grants.ResolvedGrant,
     path: String,
 ) -> Result[Option[app_authority.Row], String] waits {
-    let real = real_path(reach.root, reach.workspace, path)?
+    let real = real_path(reach.root, reach.base, path)?
     let git = app_join_rel(real, ".git")
     let holds_git = result
         .is_ok(std.dir.stat(reach.root, string.slice(git, 1, string.byte_len(git))))
@@ -209,7 +256,8 @@ fn key_file(reach: Reach, key: String, path: String) -> Result[String, String] w
     if name == "" || name == "." || name == ".." {
         return Error("the key file \(path) of \(key) names no file")
     }
-    let folder = real_path(reach.root, reach.workspace, above)?
+    // The start may open this in another process, so it keeps the number of this one.
+    let (folder, _) = followed_path(reach.root, reach.base, above)?
     let file = if folder == "/" {
         "/\(name)"
     } else {
@@ -263,12 +311,12 @@ fn secret_row(
 
 // Keeps the policy file at `path` in what the review read, unless it is there already or no file is.
 fn read_policy(
-    reach: Reach,
+    dir: Dir,
     path: String,
     mut reviewed: compiler_flags_core.Reviewed,
 ) -> Result[(), String] waits {
     if result.is_err(compiler_flags_core.reviewed_policy(reviewed, path)) {
-        if let Some(take data) = prepared_run.policy_file(reach.dir, path)? {
+        if let Some(take data) = prepared_run.policy_file(dir, path)? {
             list.push(mut reviewed.policies, (clone(path), take data))
         }
     }
@@ -296,7 +344,12 @@ fn command_row(
         take chosen
     } else {
         // Its other profiles come from the bytes read for the first.
-        read_policy(reach, policy, mut reviewed)?
+        let dir = if installed {
+            reach.installed
+        } else {
+            reach.dir
+        }
+        read_policy(dir, policy, mut reviewed)?
         let data = compiler_flags_core.reviewed_policy(reviewed, policy)?
         if installed {
             let (take chosen, _) = check.installed_exec_profiles(take data, name, target)?
@@ -472,9 +525,9 @@ fn native_row(
     Error("\(key) grants Foreign \(interface), and no package it uses has that interface")
 }
 
-fn reviewed_manifest(package: AppPackage) -> compiler_flags_core.Reviewed {
+fn reviewed_manifest(raw: Bytes) -> compiler_flags_core.Reviewed {
     compiler_flags_core.Reviewed(
-        manifest: std.sha256.hex(package.raw_manifest),
+        manifest: std.sha256.hex(raw),
         sources: None,
         policies: [],
         key_files: [],
@@ -488,7 +541,8 @@ fn helper_subject(h: app_helpers.BundledHelper) -> String {
     "\(h.owner) helper \(h.slot)"
 }
 
-// A program whose rights the operator reviews: a member, or a helper that one ships.
+// A program whose rights the operator reviews: a member, a helper that one ships, or the package
+// that a command names outside an App. `package` is the path to its package.
 type Asked {
     subject: String,
     package: String,
@@ -514,19 +568,22 @@ fn starts_slot(slots: List[(String, String)], grant: app_grants.ResolvedGrant) -
     }
 }
 
-// Adds what one program may reach.
+// Adds what one program may reach. A `build` binds nothing, so the choices of whoever starts the
+// built program are listed instead. `limit` is the directory that ends the search for the package's
+// workspace, and `earlier` what a review of the same program read before.
 fn review_program(
     d: Dir,
     t: Dir,
     launcher: prepared_run.Launcher,
     packages: compiler_flags_core.PackageSource,
-    plan: AppPlan,
+    limit: Option[(u64, u64)],
+    build: bool,
+    earlier: Map[String, compiler_flags_core.Reviewed],
     reach: Reach,
     asked: Asked,
     mut review: app_authority.Review,
     mut reviewed: compiler_flags_core.Reviewed,
 ) -> Result[(), String] waits {
-    let build = plan.checked.selection.command == app_review_core.CMD_BUILD
     let key = view asked.subject
     let mut sources: Option[ForeignSources] = None
     for grant in asked.grants {
@@ -563,13 +620,19 @@ fn review_program(
             },
             "Foreign" => {
                 if option.is_none(sources) {
-                    let path = app_join_rel(plan.checked.workspace, asked.package)
                     let (
                         capture,
                         member,
                         standard,
                         take published,
-                    ) = compiler_flags_cli.capture_published(d, t, launcher, path, packages)?
+                    ) = compiler_flags_cli.capture_published(
+                        d,
+                        t,
+                        launcher,
+                        asked.package,
+                        packages,
+                        limit,
+                    )?
                     reviewed.sources = Some(std.sha256.hex(capture))
                     let input = check.member_check_input(capture, member, standard)?
                     let mut next = check.source_reads(false)
@@ -596,19 +659,12 @@ fn review_program(
                 }
             },
             "Secret" => {
-                if let Some(
-                    take row,
-                ) = secret_row(reach, key, grant, plan.reviewed, mut reviewed)? {
+                if let Some(take row) = secret_row(reach, key, grant, earlier, mut reviewed)? {
                     list.push(mut review.rows, take row)
                 }
             },
             _ => {
                 if grant.kind == "HostExec" {
-                    if plan.checked.selection.command == app_review_core.CMD_DEV {
-                        return Error(
-                            "\(key) declares HostExec, which hirsel dev does not start; use hirsel run",
-                        )
-                    }
                     reviewed.host_exec = !build
                 }
                 if let Some(take row) = app_authority.grant_row(key, grant) {
@@ -626,20 +682,20 @@ fn review_program(
     Ok(())
 }
 
-/// What `keys` may reach, for the operator to approve. A `build` binds nothing, so the choices of
-/// whoever starts the built program are listed instead. `plan.reviewed` keeps what it read, and holds
-/// what an earlier review of the same plan read until then.
+/// What `keys` may reach, for the operator to approve, and what the review read of each. `earlier` is
+/// what an earlier review of the same plan read.
 fn authority_review(
     d: Dir,
     t: Dir,
     launcher: prepared_run.Launcher,
     packages: compiler_flags_core.PackageSource,
-    mut plan: AppPlan,
+    plan: AppPlan,
     keys: List[String],
     target: String,
-) -> Result[app_authority.Review, String] waits {
+    earlier: Map[String, compiler_flags_core.Reviewed],
+) -> Result[(app_authority.Review, Map[String, compiler_flags_core.Reviewed]), String] waits {
     let build = plan.checked.selection.command == app_review_core.CMD_BUILD
-    let reach = reach_of(launcher, plan)?
+    let reach = reach_of(launcher, workspace_path(plan), None, None)?
     let mut kept: Map[String, compiler_flags_core.Reviewed] = map.new()
     let mut review = app_authority.Review(
         program: clone(plan.checked.key),
@@ -654,7 +710,15 @@ fn authority_review(
         ) = (map.get(plan.checked.grants, key), member_package(plan, key)) else {
             return Error("the grants of \(key) are unknown: its package manifest was not read")
         }
-        let mut reviewed = reviewed_manifest(package)
+        for grant in grants {
+            if grant.kind == "HostExec"
+                && plan.checked.selection.command == app_review_core.CMD_DEV {
+                return Error(
+                    "\(key) declares HostExec, which hirsel dev does not start; use hirsel run",
+                )
+            }
+        }
+        let mut reviewed = reviewed_manifest(package.raw_manifest)
         let mut helpers: List[app_helpers.BuiltHelper] = []
         for h in plan.checked.helpers {
             if h.owner != key {
@@ -671,7 +735,7 @@ fn authority_review(
         } else {
             for grant in grants {
                 if let Some(path) = app_grants.value(grant, "policy") && grant.kind == "Exec" {
-                    read_policy(reach, path, mut reviewed)?
+                    read_policy(reach.dir, path, mut reviewed)?
                 }
             }
             Some(clone(helper_starts(plan, key, reviewed, target, [], helpers)?.record))
@@ -681,11 +745,13 @@ fn authority_review(
             t,
             launcher,
             packages,
-            plan,
+            None,
+            build,
+            earlier,
             reach,
             Asked(
                 subject: clone(key),
-                package: clone(package.selector),
+                package: app_join_rel(plan.checked.workspace, package.selector),
                 grants: clone(grants),
                 record: take record,
                 slots: take slots,
@@ -700,17 +766,19 @@ fn authority_review(
                     "the grants of \(helper_subject(h.helper)) are unknown: its package manifest was not read",
                 )
             }
-            let mut read = reviewed_manifest(shipped)
+            let mut read = reviewed_manifest(shipped.raw_manifest)
             review_program(
                 d,
                 t,
                 launcher,
                 packages,
-                plan,
+                None,
+                build,
+                earlier,
                 reach,
                 Asked(
                     subject: helper_subject(h.helper),
-                    package: clone(h.helper.package),
+                    package: app_join_rel(plan.checked.workspace, h.helper.package),
                     grants: clone(h.helper.grants),
                     record: None,
                     slots: [],
@@ -723,16 +791,23 @@ fn authority_review(
         }
         map.insert(mut kept, clone(key), take reviewed)
     }
-    plan.reviewed = take kept
-    Ok(take review)
+    Ok((take review, take kept))
 }
 
-/// The manifest's Exec grant of `key` as a `--grant` value, which its launch accepts once the
-/// operator approved it.
-fn approved_exec(plan: AppPlan, key: String) -> Option[String] {
+// The grants of `key`, which are none when its package was not read.
+fn asked_grants(plan: AppPlan, key: String) -> List[app_grants.ResolvedGrant] {
+    match map.get(plan.checked.grants, key) {
+        Some(rows) => clone(rows),
+        None => [],
+    }
+}
+
+/// The Exec grant of `grants` as a `--grant` value, which the launch accepts once the operator
+/// approved it.
+fn approved_exec(grants: List[app_grants.ResolvedGrant]) -> Option[String] {
     let mut names: List[String] = []
     let mut head = ""
-    for grant in map.get(plan.checked.grants, key)? {
+    for grant in grants {
         if grant.kind == "Exec" || grant.kind == "InstalledExec" {
             head = "\(grant.kind)=\(app_grants.value(grant, "policy")?)"
             list.push(mut names, app_grants.value(grant, "profile")?)
@@ -747,15 +822,26 @@ fn approved_exec(plan: AppPlan, key: String) -> Option[String] {
 }
 
 /// What the launch of `key` takes as `--grant` values once the operator allowed the review.
-fn approved_grants(plan: AppPlan, key: String) -> Result[List[String], String] {
-    let mut out = approved_secrets(plan, key)?
-    // A program that ships helpers takes its own profiles from the same record as those.
-    if list.is_empty(owned_helpers(plan, key)) {
-        if let Some(take grant) = approved_exec(plan, key) {
-            list.push(mut out, take grant)
-        }
+fn approved_grants(
+    key: String,
+    grants: List[app_grants.ResolvedGrant],
+) -> Result[List[String], String] {
+    let mut out = approved_secrets(key, grants)?
+    if let Some(take grant) = approved_exec(grants) {
+        list.push(mut out, take grant)
     }
     Ok(take out)
+}
+
+/// `approved_grants` of the App's program `key`.
+fn approved_app_grants(plan: AppPlan, key: String) -> Result[List[String], String] {
+    let grants = asked_grants(plan, key)
+    // A program that ships helpers takes its own profiles from the same record as those.
+    if list.is_empty(owned_helpers(plan, key)) {
+        approved_grants(key, grants)
+    } else {
+        approved_secrets(key, grants)
+    }
 }
 
 /// `--grant` for each of `grants`, as `command` takes it.
@@ -772,13 +858,13 @@ pub fn grant_options(command: table.Command, grants: List[String]) -> List[parse
     out
 }
 
-/// The manifest's `Secret` grants of `key` as `--grant` values, which its launch accepts once
+/// The `Secret` grants of `grants` as `--grant` values, which the launch of `key` accepts once
 /// the operator approved them.
-fn approved_secrets(plan: AppPlan, key: String) -> Result[List[String], String] {
+fn approved_secrets(
+    key: String,
+    grants: List[app_grants.ResolvedGrant],
+) -> Result[List[String], String] {
     let mut out: List[String] = []
-    let Some(grants) = map.get(plan.checked.grants, key) else {
-        return Ok(take out)
-    }
     for grant in grants {
         if grant.kind != "Secret" {
             continue
@@ -800,6 +886,27 @@ fn approved_secrets(plan: AppPlan, key: String) -> Result[List[String], String] 
     Ok(take out)
 }
 
+/// Settles what `look` finds with the operator, and returns what the review that holds read. The
+/// question takes time, so an answer counts only for what a second look still finds.
+fn settle_review(
+    launcher: prepared_run.Launcher,
+    workspace: String,
+    ask: ApprovalAsk,
+    look: scoped fn(
+        Map[String, compiler_flags_core.Reviewed],
+    ) -> Result[(app_authority.Review, Map[String, compiler_flags_core.Reviewed]), String] waits,
+) -> Result[Map[String, compiler_flags_core.Reviewed], NotApproved] waits {
+    let (review, take read) = look(map.new()) ?=> |why| approval_broken(why)
+    if !settle_approval(launcher, workspace, ask, review)? {
+        return Ok(take read)
+    }
+    let (now, take reread) = look(read) ?=> |why| approval_broken(why)
+    if app_authority.digest(now) != app_authority.digest(review) {
+        return Error(approval_changed())
+    }
+    Ok(take reread)
+}
+
 /// Settles the grants of `keys` with the operator. Nothing has started, and nothing but the
 /// operator's own record was written, when it refuses. The caller checks the plan's inputs after.
 fn approve(
@@ -812,15 +919,20 @@ fn approve(
 ) -> Result[(), NotApproved] waits {
     let packages = compiler_flags_core.package_source(ask.commands, ask.request)
         ?=> |why| approval_broken(why)
-    let review = authority_review(d, t, launcher, packages, mut plan, keys, ask.target)
-        ?=> |why| approval_broken(why)
-    if settle_approval(launcher, workspace_path(plan), ask, review)? {
-        let now = authority_review(d, t, launcher, packages, mut plan, keys, ask.target)
-            ?=> |why| approval_broken(why)
-        if app_authority.digest(now) != app_authority.digest(review) {
-            return Error(approval_changed())
-        }
-    }
+    let read = settle_review(
+        launcher,
+        workspace_path(plan),
+        ask,
+        scoped fn(
+            earlier: Map[String, compiler_flags_core.Reviewed],
+        ) -> Result[
+            (app_authority.Review, Map[String, compiler_flags_core.Reviewed]),
+            String,
+        ] waits {
+            authority_review(d, t, launcher, packages, plan, keys, ask.target, earlier)
+        },
+    )?
+    plan.reviewed = take read
     app_review_core.approve_grants(mut plan.checked, keys)
     Ok(())
 }
