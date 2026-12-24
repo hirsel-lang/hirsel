@@ -42,8 +42,8 @@ type Recording {
     // Whether each body was written as it is, in a file whose other text is the same and that
     // gives it the same surroundings.
     written: List[bool],
-    // Whether each such body also spells no name that changed. Every name a body reads is a
-    // token of its text, so nothing such a body reads can have changed.
+    // Whether each such body also spells no name that changed. Indirect reads still
+    // have to match when any declaration changed.
     unchanged: List[bool],
     // The names that stand for something else than in `previous`.
     changes: NameChanges,
@@ -385,6 +385,7 @@ fn no_lookup_work() -> LookupWork {
 fn worker_index(idx: RevIndex) -> RevIndex {
     let mut own = empty_rev_index()
     own.owners = native.par_borrow_list(idx.owners)
+    own.unit_by_name = native.par_borrow_map(idx.unit_by_name)
     own.alias_by_name = native.par_borrow_map(idx.alias_by_name)
     own.aliases_named = idx.aliases_named
     own.alias_marks = native.par_borrow_list(idx.alias_marks)
@@ -561,10 +562,10 @@ fn dependency_hash(
     Some(alias_decl_hash(m, c, mut idx, a))
 }
 
-fn functions_named(idx: RevIndex, functions: List[String], mut asked: u64) -> bool {
-    for name in functions {
+fn reads_named(idx: RevIndex, declarations: List[(u64, String)], mut asked: u64) -> bool {
+    for (kind, name) in declarations {
         asked += 1
-        if name_index(idx.fn_by_name, name) == None {
+        if read_index(idx, kind, name) == None {
             return false
         }
     }
@@ -608,32 +609,27 @@ fn inspect_recorded(
     c.generic.maker = ir.narrow(i + 1)
     let unchanged = i < list.len(r.unchanged) && r.unchanged[i]
     let mut key: Digest = [0; 8]
-    if !unchanged {
+    let seen = was_revisited(work, i)
+    let keyed = !unchanged && !seen && r.rows[i] != NONE
+    if keyed {
         let signature = ext_fn_sig_hash(m, c, mut idx, ir.narrow(i))
         key = proof_key(m, c, mut idx, i, waits_as_entry(m, c, i, entry), signature)
         compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
     }
     // A body checked in an earlier round was given its reason there.
-    let seen = was_revisited(work, i)
     let mut miss = Miss(reason: compile_stats.REPLAY_FAILED, via: None)
     if !seen
         && replay_proof(m, mut c, mut idx, i, complete, r, unchanged, key, mut miss, mut stats)? {
         compile_stats.replayed(mut stats, i)
         return Ok((true, true))
     }
-    if unchanged {
-        let signature = ext_fn_sig_hash(m, c, mut idx, ir.narrow(i))
-        key = proof_key(m, c, mut idx, i, waits_as_entry(m, c, i, entry), signature)
-        compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
-    }
     let local_base = list.len(c.local_ty)
     let lifted_start = list.len(c.lifted)
     let called_start = list.len(c.called)
     let statics_start = list.len(c.literals.uses)
     let inst_start = list.len(c.generic.function_uses)
-    c.tracing = true
-    let outcome = inspect_alone(m, mut c, i, entry)
-    c.tracing = false
+    let outcome = collect_body(m, mut c, i, entry, complete && !requested(c))
+    let outside = replace(mut c.outside, ir.empty_list())
     compile_stats.spent(mut stats, compile_stats.BODY_CHECK, 1, 0)
     if !seen {
         let mut path: List[String] = ir.empty_list()
@@ -650,6 +646,11 @@ fn inspect_recorded(
         return Ok((good, false))
     }
     leave_items(mut c)
+    if !keyed {
+        let signature = ext_fn_sig_hash(m, c, mut idx, ir.narrow(i))
+        key = proof_key(m, c, mut idx, i, waits_as_entry(m, c, i, entry), signature)
+        compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
+    }
     let mut nodes = checkpoint_nodes(m, i)
     keep_span(mut c.spans, m.functions[i].body, nodes)
     nodes.first_token = token_of(m, m.functions[i].body)
@@ -675,6 +676,7 @@ fn inspect_recorded(
         statics_end: list.len(c.literals.uses),
         inst_start: inst_start,
         inst_end: list.len(c.generic.function_uses),
+        outside: take outside,
         traced: take traced,
         prelude_resource: facts.prelude_resource,
         program_box: facts.program_box,
@@ -748,6 +750,11 @@ fn replay_proof(
     if row.start > list.len(blob) || row.len > list.len(blob) - row.start {
         return Ok(false)
     }
+    // A discovery round only needs the requests. With the same body and declarations,
+    // a proof without requests has nothing to replay until the round that fills the columns.
+    if (!complete || requested(c)) && !row.asks && map.len(r.changes.by_name) == 0 {
+        return Ok(true)
+    }
     let mut pos = row.start
     let mut ok = true
     let front = unpack_front(blob, mut pos, mut ok)
@@ -770,9 +777,9 @@ fn replay_proof(
     // the round that makes them is not the last.
     // A signature can still change with the types it names.
     let named = if unchanged && map.len(r.changes.by_name) == 0 {
-        functions_named(idx, front.functions, mut asked)
+        reads_named(idx, front.declarations, mut asked)
     } else {
-        functions_match(m, c, mut idx, front.functions, front.signatures, mut asked)
+        reads_match(m, c, mut idx, front.declarations, front.signatures, mut asked)
     }
     compile_stats.spent(mut stats, compile_stats.BODY_VISITS, asked, 0)
     if !named && !row.asks {

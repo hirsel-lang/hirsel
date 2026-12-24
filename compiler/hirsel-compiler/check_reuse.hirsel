@@ -641,26 +641,199 @@ fn note_generic_instance(
     Some(k)
 }
 
-// A derived codec's name counts tokens, so after an edit the name can be another type's.
-// The functions a body reads keep their signatures beside their names.
-fn save_function(idx: RevIndex, mut seen: Map[String, u64], mut functions: List[String], f: u32) {
-    let name = ir.dup(idx.fn_names[int.widen(f)])
-    if name_index(seen, name) != None { return }
-    index_name(mut seen, ir.dup(name), list.len(functions))
-    ir.push(mut functions, take name)
+const READ_TYPE: u64 = 6
+
+pkg fn read_sum(mut c: Ctx, x: u32) {
+    ir.push(mut c.outside, decl_node(DECL_SUM, x))
 }
 
-fn function_signatures(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, functions: List[String], mut asked: u64) -> Option[Digest] {
-    let mut buf: Bytes = ir.empty_list()
-    for name in functions {
-        asked += 1
-        put_digest(mut buf, ext_fn_sig_hash(m, c, mut idx, name_index(idx.fn_by_name, name)?))
+fn collect_body(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    i: u64,
+    entry: Option[u32],
+    keep: bool,
+) -> Result[(bool, OwnFacts), Refusal] {
+    c.tracing = true
+    c.collecting = keep
+    if keep {
+        for t in c.signatures[i].params {
+            read_type(mut c.outside, t)
+        }
+        read_type(mut c.outside, c.signatures[i].result)
     }
-    Some(digest_bytes(buf))
+    let out = inspect_alone(m, mut c, i, entry)
+    c.collecting = false
+    c.tracing = false
+    take out
 }
 
-fn functions_match(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, functions: List[String], signatures: Digest, mut asked: u64) -> bool {
-    function_signatures(m, c, mut idx, functions, mut asked) == Some(signatures)
+fn read_type(mut outside: List[u64], t: u32) {
+    if t != types.NO_TYPE && int.widen(t) >= types.FIRST_COMPOSITE {
+        ir.push(mut outside, decl_node(READ_TYPE, t))
+    }
+}
+
+// Type queries include inferred arguments and fields whose names never appear in the caller.
+fn outside_rows(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    take work: List[u64],
+) -> List[u64] {
+    idx.read_epoch += 256
+    let mut rows: List[u64] = ir.empty_list()
+    let mut at = 0u64
+    while at < list.len(work) {
+        let node = work[at]
+        at += 1
+        let row = node & 0xFFFF_FFFF
+        let of = node >> 32
+        if of == READ_TYPE && (row < types.FIRST_COMPOSITE || row >= list.len(c.tys)) {
+            continue
+        }
+        if row >= list.len(idx.read_marks) {
+            let missing = row + 1 - list.len(idx.read_marks)
+            ir.fill(mut idx.read_marks, missing, 0)
+        }
+        let bit = 1u64 << of
+        let prior = idx.read_marks[row]
+        if prior < idx.read_epoch {
+            idx.read_marks[row] = idx.read_epoch | bit
+        } else if prior & bit != 0 {
+            continue
+        } else {
+            idx.read_marks[row] = prior | bit
+        }
+        if of != READ_TYPE {
+            ir.push(mut rows, node)
+            if of == DECL_SUM || of == DECL_RECORD {
+                let kind = if of == DECL_SUM {
+                    GENERIC_SUM
+                } else {
+                    GENERIC_RECORD
+                }
+                if let Some(
+                    k,
+                ) = instance_row(c.generic.instances, kind, ir.narrow(node & 0xFFFF_FFFF)) {
+                    ir.push(mut work, decl_node(of, c.generic.instances.rows[k].template))
+                }
+            }
+            continue
+        }
+        match c.tys[row] {
+            types.RecordOf(r) => ir.push(mut work, decl_node(DECL_RECORD, r)),
+            types.SumOf(x) => ir.push(mut work, decl_node(DECL_SUM, x)),
+            types.CompactRef(name: n, ..) => {
+                if let Some((kind, i)) = compact_decl(m, c, n) {
+                    let of = if kind == source.syntax.RECORD_NAME {
+                        DECL_RECORD
+                    } else {
+                        DECL_SUM
+                    }
+                    ir.push(mut work, decl_node(of, i))
+                }
+            },
+            types.Applied(base: base, args: args) => {
+                read_type(mut work, base)
+                read_type(mut work, args)
+            },
+            row => {
+                let (a, b, _) = row_parts(row)
+                read_type(mut work, a)
+                read_type(mut work, b)
+            },
+        }
+    }
+    take rows
+}
+
+fn put_read(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut buf: Bytes,
+    kind: u64,
+    i: u32,
+    name: String,
+) {
+    put_var(mut buf, kind)
+    if kind == DECL_MODULE {
+        put_str(mut buf, name)
+    } else if kind == DECL_FUNCTION {
+        put_digest(mut buf, ext_fn_sig_hash(m, c, mut idx, i))
+    } else if kind == DECL_CONSTANT {
+        put_digest(mut buf, const_dep_hash(m, c, mut idx, i))
+    } else {
+        put_digest(mut buf, decl_hash(m, c, mut idx, decl_node(kind, i)))
+    }
+}
+
+fn saved_declarations(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    take work: List[u64],
+) -> (List[(u64, String)], Digest) {
+    let mut buf: Bytes = ir.empty_list()
+    let mut out: List[(u64, String)] = ir.empty_list()
+    for node in outside_rows(m, c, mut idx, take work) {
+        let kind = node >> 32
+        let i = node & 0xFFFF_FFFF
+        let name = if kind == DECL_MODULE {
+            unit_scope(m, idx, i)
+        } else if kind == DECL_FUNCTION {
+            ir.dup(idx.fn_names[i])
+        } else if kind == DECL_CONSTANT {
+            ir.dup(idx.const_names[i])
+        } else {
+            decl_name(m, idx, node)
+        }
+        put_read(m, c, mut idx, mut buf, kind, ir.narrow(i), name)
+        ir.push(mut out, (kind, take name))
+    }
+    (take out, digest_bytes(buf))
+}
+
+fn read_index(idx: RevIndex, kind: u64, name: String) -> Option[u32] {
+    if kind == DECL_MODULE {
+        return name_index(idx.unit_by_name, name)
+    }
+    if kind == DECL_FUNCTION {
+        return name_index(idx.fn_by_name, name)
+    }
+    if kind == DECL_RECORD {
+        return name_index(idx.rec_by_name, name)
+    }
+    if kind == DECL_SUM {
+        return name_index(idx.sum_by_name, name)
+    }
+    if kind == DECL_ALIAS {
+        return name_index(idx.alias_by_name, name)
+    }
+    if kind == DECL_CONSTANT {
+        return name_index(idx.const_by_name, name)
+    }
+    None
+}
+
+fn reads_match(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    declarations: List[(u64, String)],
+    signatures: Digest,
+    mut asked: u64,
+) -> bool {
+    let mut buf: Bytes = ir.empty_list()
+    for (kind, name) in declarations {
+        asked += 1
+        let Some(i) = read_index(idx, kind, name) else {
+            return false
+        }
+        put_read(m, c, mut idx, mut buf, kind, i, name)
+    }
+    digest_bytes(buf) == signatures
 }
 
 fn capture_body(
@@ -692,8 +865,7 @@ fn capture_body(
         )
     }
     let (take statics, ordinals) = capture_literals(c, cap.statics_start, cap.statics_end)
-    let mut functions: List[String] = ir.empty_list()
-    let mut seen_fn: Map[String, u64] = map.new()
+    let mut outside = ir.dup(cap.outside)
     let mut exprs: List[SavedExpr] = ir.empty_list()
     for j in 0u64 .. list.len(cap.nodes.exprs) {
         let e = cap.nodes.exprs[j]
@@ -715,7 +887,7 @@ fn capture_body(
             if int.widen(raw_t) >= list.len(idx.fn_names) {
                 return None
             }
-            save_function(idx, mut seen_fn, mut functions, raw_t)
+            ir.push(mut outside, decl_node(DECL_FUNCTION, raw_t))
             FunctionTarget(ir.dup(idx.fn_names[int.widen(raw_t)]))
         } else if k == CONSTANT {
             if int.widen(raw_t) >= list.len(idx.const_names) {
@@ -872,7 +1044,7 @@ fn capture_body(
         if int.widen(f_id) >= list.len(idx.fn_names) {
             return None
         }
-        save_function(idx, mut seen_fn, mut functions, f_id)
+        ir.push(mut outside, decl_node(DECL_FUNCTION, f_id))
         ir.push(mut called, (ir.dup(idx.fn_names[int.widen(f_id)]), save_type(m, c, idx, mut ts, ty)))
     }
     let prelude_res = if cap.prelude_resource != NONE {
@@ -919,7 +1091,7 @@ fn capture_body(
         m, c, idx, mut ts, mut generic_reqs, mut seen_inst, declared, cap.fn_index, cap.nodes.first_token, visits,
     )?
     if !ts.ok { return None }
-    let mut unread = 0u64
+    let (take declarations, signatures) = saved_declarations(m, c, mut idx, take outside)
     let TypeSaver(pool: take type_pool, ..) = take ts
     Some(CachedBody(
         key: ir.dup(cap.key),
@@ -933,8 +1105,8 @@ fn capture_body(
         local_flags: take local_flags,
         lifted: take lifted,
         called: take called,
-        signatures: function_signatures(m, c, mut idx, functions, mut unread)?,
-        functions: take functions,
+        signatures: signatures,
+        declarations: take declarations,
         statics: take statics,
         static_count: map.len(ordinals),
         prelude_resource_off: prelude_res,
@@ -967,7 +1139,7 @@ fn replay_body(
         return Ok(false)
     }
     if !ready { return Ok(true) }
-    if missing || !named && !functions_match(m, c, mut idx, cached.functions, cached.signatures, mut asked) { return Ok(false) }
+    if missing || !named && !reads_match(m, c, mut idx, cached.declarations, cached.signatures, mut asked) { return Ok(false) }
     if requested(c) && list.is_empty(nodes.formats) { return Ok(true) }
     let encoded = list.len(c.statics) + list.len(cached.statics)
     let count = c.static_count + cached.static_count
@@ -1649,7 +1821,15 @@ fn round_with_session(
     let mut par_done = false;
     let mut par_moves_done = false
     if recorded && (complete || unnamed) {
-        reused_count = leave_unread(m, mut c, mut s.recording, work, mut settled, mut s.stats)
+        reused_count = leave_unread(
+            m,
+            mut c,
+            mut rev_idx,
+            mut s.recording,
+            work,
+            mut settled,
+            mut s.stats,
+        )
     }
     if one_shot && stable {
         if let Some(
@@ -1780,9 +1960,8 @@ fn round_with_session(
         let called_start = list.len(c.called)
         let statics_start = list.len(c.literals.uses)
         let inst_start = list.len(c.generic.function_uses)
-        c.tracing = true
-        let outcome = inspect_alone(m, mut c, i, entry)
-        c.tracing = false
+        let outcome = collect_body(m, mut c, i, entry, true)
+        let outside = replace(mut c.outside, ir.empty_list())
         compile_stats.spent(mut s.stats, compile_stats.BODY_CHECK, 1, 0)
         let (good, facts) = outcome?
         end_visit(mut c, mut work, i)
@@ -1809,6 +1988,7 @@ fn round_with_session(
                 statics_end: list.len(c.literals.uses),
                 inst_start: inst_start,
                 inst_end: list.len(c.generic.function_uses),
+                outside: take outside,
                 traced: replace(mut c.trace, ir.empty_list()),
                 prelude_resource: facts.prelude_resource,
                 program_box: facts.program_box,
