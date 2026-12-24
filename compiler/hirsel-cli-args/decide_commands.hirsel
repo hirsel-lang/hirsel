@@ -1,0 +1,175 @@
+/// Reads `op decide`. A form that this version cannot serve is refused here, by its name.
+pub fn decision_request(
+    commands: List[table.Command],
+    req: parse.Request,
+) -> Result[Plan, render.Output] {
+    let json = parse.has_option(commands, req, "--json")
+    let name = commands[req.command].name
+    if parse.has_option(commands, req, "--decision")
+        && parse.has_option(commands, req, "--approve") {
+        return Error(declined(
+            json,
+            name,
+            Class(Invalid()),
+            "invalid_input",
+            "--decision conflicts with --approve",
+        ))
+    }
+    let id = option.unwrap_or(clone(req.positional), "")
+    if string.starts_with(id, "store/") {
+        return Error(read_later(
+            json,
+            name,
+            "deciding a Store operation is not available yet; only a retirement host/CATALOG/REQUEST can be decided",
+        ))
+    }
+    let typed = "op decide asks for the decision at a terminal"
+    for (
+        flag,
+        instead,
+    ) in [
+        ("--decision", clone(typed)),
+        ("--approve", clone(typed)),
+        (
+            "--package-store",
+            "only a deployment needs it, and this version cannot decide deployments",
+        ),
+        ("--wait", "after the decision, wait with hirsel op get ID --wait"),
+    ] {
+        if parse.has_option(commands, req, flag) {
+            return Error(read_later(json, name, "\(flag) is not available yet; \(instead)"))
+        }
+    }
+    let context = startup_cmds.cli_opt_value(commands, req, "--context")
+    if let Some(saved) = context {
+        if string.starts_with(saved, "/") {
+            return Error(read_later(
+                json,
+                name,
+                "a context file is not available yet; give the name of a saved context to --context",
+            ))
+        }
+    }
+    let Some((hi, lo, request)) = operation_id(id) else {
+        return Error(declined(
+            json,
+            name,
+            Class(Invalid()),
+            "invalid_input",
+            "expected host/CATALOG/REQUEST with two 32-digit hexadecimal IDs",
+        ))
+    }
+    Ok(Plan(
+        name: clone(name),
+        contract: "submit",
+        json,
+        operation: DecideRequest(HostOperation(
+            context: take context,
+            hi,
+            lo,
+            request: take request,
+            wait: None,
+        )),
+    ))
+}
+
+fn decide_command(op: HostOperation, json: bool) -> List[String] {
+    let mut argv = read_command(op, json)
+    argv[2] = "decide"
+    take argv
+}
+
+fn undecided_end(op: HostOperation, json: bool, why: String) -> RetirementEnd {
+    let again = decide_command(op, json)
+    let mut end = retirement_end(
+        Blocked(),
+        "AwaitDecision",
+        "none",
+        "held", "\(why) To review and decide it, run \(shown_command(again)) at a terminal",
+    )
+    end.next = [(take again, "Review and decide the request at a terminal.")]
+    take end
+}
+
+fn unknown_decision(op: HostOperation, json: bool) -> RetirementEnd {
+    let again = decide_command(op, json)
+    let mut end = retirement_end(
+        Blocked(),
+        "Blocked",
+        "possible",
+        "unavailable", "no complete answer came back, so the host may have recorded this decision. Run \(shown_command(again)) again to see whether the request still waits, or \(read_later_hint(op))",
+    )
+    end
+        .next = [
+        (read_command(op, json), "Read the operation."),
+        (take again, "See whether the request still waits for a decision."),
+    ]
+    take end
+}
+
+/// Shows a held retirement as `op inspect` does and sends the decision typed at the terminal for
+/// exactly that plan. `confirm` shows a text there and returns the line typed, or None when there
+/// is no terminal.
+pub fn decide_operation(
+    plan: Plan,
+    op: HostOperation,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+    records: scoped fn(String, RequestChange) -> RequestAnswer waits,
+    tell: scoped fn(String) -> () waits,
+    confirm: scoped fn(String) -> Option[String] waits,
+) -> render.Output waits {
+    let review = match host_review(plan, op, resolve, issue, records) {
+        Ok(take review) => take review,
+        Error(refused) => return clone(refused),
+    }
+    let found = view review.found
+    if !found.retires {
+        return declined(
+            plan.json,
+            plan.name,
+            Class(Blocked()),
+            "unavailable",
+            "this request is not a retirement waiting for a decision; this version cannot decide deployments yet",
+        )
+    }
+    let name = group_label(found.group)
+    let asked = "\(shown_review(review))Type \(render.terminal(name)) to approve this retirement: "
+    let Some(typed) = confirm(asked) else {
+        return retirement_output(
+            plan,
+            op,
+            undecided_end(op, plan.json, "there is no terminal to ask at, so nothing was decided."),
+        )
+    }
+    if typed != name {
+        return retirement_output(
+            plan,
+            op,
+            undecided_end(op, plan.json, "the group was not typed, so nothing was decided."),
+        )
+    }
+    tell("hirsel: operation host/\(catalog_name(review.local))/\(op.request)\n")
+    let words: List[
+        String,
+    ] = [
+        "retire-approve",
+        "json", "\(op.hi)", "\(op.lo)",
+        clone(op.request),
+        clone(found.group.group), "\(found.group.incarnation)",
+        store_choice(found.group),
+        clone(found.intent),
+        clone(found.digest),
+    ]
+    let end = match issue("fleet_ask", clone(review.local.state), words) {
+        Ok((0, out, _)) => match retirement_reply(review.local, found.group, op.request, out) {
+            Some(after) => match decided_end(op, found.group, after, plan.json) {
+                Some(take end) => seen_end(take end, after),
+                None => unknown_decision(op, plan.json),
+            },
+            None => unknown_decision(op, plan.json),
+        },
+        _ => unknown_decision(op, plan.json),
+    }
+    retirement_output(plan, op, end)
+}

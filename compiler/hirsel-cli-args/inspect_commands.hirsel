@@ -113,6 +113,8 @@ pub fn saved_operation(
 /// A request as the host has it. `retires` is set while the host holds it as a retirement.
 type Inspection {
     raw: String,
+    phase: String,
+    digest: String,
     group: GroupRetirement,
     retires: bool,
     intent: String,
@@ -156,6 +158,8 @@ fn inspection(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[Insp
             .ok(int.parse(result.ok(std.json.text_field(doc, "incarnation"))?))?
         let mut found = Inspection(
             raw: clone(raw),
+            phase: clone(phase),
+            digest: "",
             group: GroupRetirement(
                 context: clone(op.context),
                 group: clone(name),
@@ -177,6 +181,7 @@ fn inspection(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[Insp
         if !result.is_ok(std.hex.decode_fixed32(digest)) {
             return None
         }
+        found.digest = clone(digest)
         let facts = std.json.field(doc, "facts")?
         if result.ok(std.json.text_field(facts, "stage"))? == "retirement" {
             found.retires = true
@@ -257,6 +262,84 @@ fn record_names(raw: Bytes) -> Option[(String, String)] {
     }
 }
 
+/// A request after comparing the host's copy with the one this user saved. `same` is set when
+/// there is a saved copy.
+type HostReview {
+    local: LocalCatalog,
+    found: Inspection,
+    same: bool,
+}
+
+fn host_inspection(
+    plan: Plan,
+    op: HostOperation,
+    local: LocalCatalog,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+) -> Result[Inspection, render.Output] waits {
+    let words: List[String] = ["inspect", "json", "\(op.hi)", "\(op.lo)", clone(op.request)]
+    let out = match issue("fleet_ask", clone(local.state), words) {
+        Error(why) => return Error(blocked(plan, why)),
+        Ok((0, take out, _)) => take out,
+        Ok(
+            (status, _, err),
+        ) => return Error(read_refusal(
+            plan,
+            status,
+            err,
+            "unknown_request",
+            "hirsel op inspect: ",
+        )),
+    }
+    match inspection(op, local, out) {
+        Some(take found) => Ok(take found),
+        None => Error(read_refusal(
+            plan,
+            65,
+            b"the host's reply does not describe this request",
+            "",
+            "",
+        )),
+    }
+}
+
+fn host_review(
+    plan: Plan,
+    op: HostOperation,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+    records: scoped fn(String, RequestChange) -> RequestAnswer waits,
+) -> Result[HostReview, render.Output] waits {
+    let (state, _) = read_target(plan, op, resolve)?
+    let local = LocalCatalog(state: take state, hi: op.hi, lo: op.lo)
+    let found = host_inspection(plan, op, local, issue)?
+    let place = "in $XDG_STATE_HOME/hirsel/operations (normally ~/.local/state/hirsel/operations)"
+    let (code, why) = match local_copy(op, local, found, records) {
+        NoCopy => return Ok(HostReview(local: take local, found: take found, same: false)),
+        SameCopy => return Ok(HostReview(local: take local, found: take found, same: true)),
+        DamagedCopy(
+            key,
+        ) => (
+            "filesystem", "the saved copy of this request is damaged or not private to you, so the host's plan is not shown. The record is \(key) \(place)",
+        ),
+        OtherCopy(
+            key,
+            field,
+        ) => (
+            "conflict", "the saved copy of this request differs from the host's in the field \(std.json.quote(field)), so the host's plan is not shown. The record is \(key) \(place)",
+        ),
+    }
+    Error(declined(plan.json, plan.name, Class(Blocked()), code, why))
+}
+
+fn shown_review(review: HostReview) -> String {
+    let saved = if review.same {
+        "the same request"
+    } else {
+        "none"
+    }
+    "\(review.found.text)local copy: \(saved)\n"
+}
+
 /// Shows what a request on the host would do, after comparing it with the copy this user saved.
 pub fn inspect_operation(
     plan: Plan,
@@ -265,55 +348,15 @@ pub fn inspect_operation(
     issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
     records: scoped fn(String, RequestChange) -> RequestAnswer waits,
 ) -> render.Output waits {
-    let (state, _) = match read_target(plan, op, resolve) {
-        Ok(take target) => take target,
+    let review = match host_review(plan, op, resolve, issue, records) {
+        Ok(take review) => take review,
         Error(refused) => return clone(refused),
     }
-    let local = LocalCatalog(state: clone(state), hi: op.hi, lo: op.lo)
-    let words: List[String] = ["inspect", "json", "\(op.hi)", "\(op.lo)", clone(op.request)]
-    let out = match issue("fleet_ask", state, words) {
-        Error(why) => return blocked(plan, why),
-        Ok((0, take out, _)) => take out,
-        Ok(
-            (status, _, err),
-        ) => return read_refusal(plan, status, err, "unknown_request", "hirsel op inspect: "),
-    }
-    let Some(found) = inspection(op, local, out) else {
-        return read_refusal(plan, 65, b"the host's reply does not describe this request", "", "")
-    }
-    let place = "in $XDG_STATE_HOME/hirsel/operations (normally ~/.local/state/hirsel/operations)"
-    let same = match local_copy(op, local, found, records) {
-        NoCopy => false,
-        SameCopy => true,
-        DamagedCopy(
-            key,
-        ) => return declined(
-            plan.json,
-            plan.name,
-            Class(Blocked()),
-            "filesystem", "the saved copy of this request is damaged or not private to you, so the host's plan is not shown. The record is \(key) \(place)",
-        ),
-        OtherCopy(
-            key,
-            field,
-        ) => return declined(
-            plan.json,
-            plan.name,
-            Class(Blocked()),
-            "conflict", "the saved copy of this request differs from the host's in the field \(std.json.quote(field)), so the host's plan is not shown. The record is \(key) \(place)",
-        ),
-    }
+    let found = view review.found
+    let same = review.same
     let approve = retire_words(found.group, false, plan.json)
     if !plan.json {
-        let mut text = clone(found.text)
-        string.push(
-            mut text,
-            if same {
-                "local copy: the same request\n"
-            } else {
-                "local copy: none\n"
-            },
-        )
+        let mut text = shown_review(review)
         if found.retires && same {
             string.push(
                 mut text, "To review and approve it, run at a terminal: \(render.terminal(shown_command(approve)))\n",
