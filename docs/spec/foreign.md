@@ -442,7 +442,10 @@ to P3 admits no archive whose row declares one.
 
 **No loading by name.** No list of any target holds `dlopen`, `dlsym`, `dlvsym`, `dlmopen`
 or any other entry that loads a library or finds a C symbol by name, and the native
-contract (FFI-1) forbids an archive to load code any other way. So a library that C code
+contract (FFI-1) forbids an archive to load code any other way. The runtime imports only
+`dlsym` of these: on Linux it finds a C library or system library function that an archive
+imports among the libraries the host's loader loaded at process start, and it loads none
+itself. So a library that C code
 would otherwise open with `dlopen`, as a windowing, graphics or audio client library often
 is on Linux, is declared in the row and linked like every other system library. The audit
 sees it in the manifest, in the foreign leaf and in the launch line. A library that may be

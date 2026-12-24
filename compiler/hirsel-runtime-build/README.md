@@ -220,7 +220,7 @@ compiler reads their names from the shell to learn what it supports.
 Shells and programs run on glibc 2.28 and later, whatever the build machine has. `glibc_version` in [shell.hirsel](shell.hirsel)
 pins the symbol version of each import, and any other import is refused. Bind the
 oldest version, never one newer than `GLIBC_2.28`. Before 2.34 the `pthread_*` imports
-came from `libpthread.so.0` and the `dl*` imports from `libdl.so.2`, so an image that
+came from `libpthread.so.0` and `dlsym` from `libdl.so.2`, so an image that
 uses them needs those libraries as well as `libc.so.6`. The empty shell needs only libc.
 
 A shell keeps what comes from `libpthread.so.0` and then `libdl.so.2` at the end of its dynamic
