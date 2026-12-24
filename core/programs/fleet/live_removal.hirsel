@@ -343,6 +343,10 @@ pub fn stream_message(
         let _ = record_nonuse(mut db, c.tables, d, from, coverage, sig)?
         return Ok(())
     }
+    if let Some(StreamCleared(receipt)) = decoded {
+        let _ = record_clearance(mut db, c.tables, d, from, receipt)?
+        return Ok(())
+    }
     if let Some(PlaceAsk(want)) = decoded {
         queue_want(mut d, c, from, incarnation, clone(want))
         return Ok(())
@@ -350,9 +354,7 @@ pub fn stream_message(
     let Some(StreamAsk(take request)) = take decoded else {
         return Ok(())
     }
-    if let Some(
-        take grant,
-    ) = grant_stream(mut db, c.tables, d.tables, d.signer, from, request)? {
+    if let Some(take grant) = grant_stream(mut db, c.tables, d.tables, d.signer, from, request)? {
         send_stream(mut hub, from, StreamGranted(take grant))
     }
     Ok(())
@@ -416,29 +418,45 @@ fn streams_proven(
     db: store.Db,
     d: Deliveries,
     place: u64,
-    generation: u64,
-    unfounded: bool,
+    removal: Removal,
+    recorded: DetachedHead,
 ) -> Result[bool, MoveError] waits {
     if !(stream_history_complete(store.snapshot(db)) ?=> |_| Storage) {
         return Ok(false)
     }
-    Ok(next_unproven_stream(db, d, place, generation, unfounded, None)? == None)
+    Ok(next_unproven_stream(db, d, place, removal, Some(clone(recorded)), None)? == None)
 }
 
 fn next_unproven_stream(
     db: store.Db,
     d: Deliveries,
     place: u64,
-    generation: u64,
-    unfounded: bool,
+    removal: Removal,
+    recorded: Option[DetachedHead],
     take after: Option[platform.operator.StreamEntry],
 ) -> Result[Option[platform.operator.StreamEntry], MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
+    let generation = removal.generation
+    let unfounded = match recorded {
+        Some(pin) => unfounded_pin(removal, pin),
+        None => false,
+    }
     let mut cursor = take after
     while let Some(take entry) = next_stream(db, d.tables, place, cursor)? {
         if !unfounded {
-            return Ok(Some(take entry))
+            let expected = match recorded {
+                Some(pin) => stream_clearing(d, removal, pin, entry),
+                None => None,
+            }
+            let held = store.get(reader, snap, d.tables.cleared, clone(entry)) ?=> |_| Storage
+            match (expected, held) {
+                (Some(want), Some(proof)) if proof.receipt.clearing == want => {
+                    cursor = Some(take entry)
+                    continue
+                },
+                _ => return Ok(Some(take entry)),
+            }
         }
         let Some(
             proof,
@@ -467,6 +485,32 @@ fn unfounded_pin(removal: Removal, recorded: DetachedHead) -> bool {
             && removal.retirement == None
     }
     false
+}
+
+fn stream_clearing(
+    d: Deliveries,
+    removal: Removal,
+    recorded: DetachedHead,
+    entry: platform.operator.StreamEntry,
+) -> Option[platform.operator.StreamClearing] {
+    let Some(pin) = view removal.retained else {
+        return None
+    }
+    let id = recorded.store?
+    if recorded.pair.epoch < 2
+        || recorded.pair != pin.pair
+        || recorded.generation != removal.generation {
+        return None
+    }
+    Some(platform.operator.StreamClearing(
+        fleet: fleet_key(d),
+        entry: clone(entry),
+        removal: removal.generation,
+        prefix: string.from(recorded.namespace.prefix),
+        store: id,
+        pair: clone(recorded.pair),
+        origin: store.Origin(epoch: recorded.pair.epoch, attempt: recorded.attempt, proof: Permit),
+    ))
 }
 
 fn next_stream(
@@ -562,6 +606,157 @@ fn record_nonuse(
     }
     let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
     Ok(done.value)
+}
+
+pub type ClearanceEvidence: codec + send {
+    receipt: platform.operator.StreamClearReceipt,
+    signer: Bytes
+}
+
+fn record_clearance(
+    mut db: store.Db,
+    control: ControlTables,
+    d: Deliveries,
+    from: u64,
+    receipt: platform.operator.StreamClearReceipt,
+) -> Result[bool, MoveError] waits {
+    let entry = view receipt.clearing.entry
+    if entry.node != from
+        || list.len(receipt.signature) != 64
+        || receipt.incarnation == 0
+        || receipt.revision == 0 {
+        return Ok(false)
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let place = entry.place
+    let Some(removal) = store.get(reader, snap, control.removals, place) ?=> |_| Storage else {
+        return Ok(false)
+    }
+    let Some(recorded) = store.get(reader, snap, control.detached, place) ?=> |_| Storage else {
+        return Ok(false)
+    }
+    if stream_clearing(d, removal, recorded, entry) != Some(clone(receipt.clearing)) {
+        return Ok(false)
+    }
+    let message = platform.operator.stream_clear_receipt_message(
+        receipt.clearing,
+        receipt.incarnation,
+        receipt.revision,
+    )
+    let ran = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(control.removals),
+            store.copy_env(d.tables),
+            (clone(receipt) : platform.operator.StreamClearReceipt),
+            take message,
+        ),
+        fn(mut tx, e) -> Result[bool, store.Error] {
+            let item = view e.2.clearing.entry
+            let Some(pending) = store.fetch(tx, e.0, item.place)? else {
+                return Ok(false)
+            }
+            let Retained(..) = pending.phase else {
+                return Ok(false)
+            }
+            if pending.generation != e.2.clearing.removal
+                || option.is_none(store.fetch(tx, e.1.streams, clone(item))?) {
+                return Ok(false)
+            }
+            let Some(key) = store.fetch(tx, e.1.catalog_keys, item.node)? else {
+                return Ok(false)
+            }
+            if !ed25519.verify(key, e.3, e.2.signature) {
+                return Ok(false)
+            }
+            if let Some(held) = store.fetch(tx, e.1.cleared, clone(item))? {
+                if held.receipt.clearing == e.2.clearing {
+                    return Ok(true)
+                }
+            }
+            store.put(
+                mut tx,
+                e.1.cleared,
+                clone(item),
+                ClearanceEvidence(receipt: clone(e.2), signer: clone(key)),
+            )?
+            Ok(true)
+        },
+    )
+        ?=> |_| Storage
+    let Committed(done) = ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    Ok(done.value)
+}
+
+/// Asks each holder only once Fleet time has passed the removal's end.
+fn request_clearance(
+    d: Deliveries,
+    control: ControlTables,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    place: u64,
+    removal: Removal,
+    now_ms: Option[u64],
+) -> Result[(), MoveError] waits {
+    let (Retained(until_ms), Some(now)) = (removal.phase, now_ms) else {
+        return Ok(())
+    }
+    if now < until_ms {
+        return Ok(())
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let Some(recorded) = store.get(reader, snap, control.detached, place) ?=> |_| Storage else {
+        return Ok(())
+    }
+    if unfounded_pin(removal, recorded) {
+        return Ok(())
+    }
+    let mut after: Option[platform.operator.StreamEntry] = None
+    while let Some(
+        take entry,
+    ) = next_unproven_stream(db, d, place, removal, Some(clone(recorded)), take after)? {
+        after = Some(clone(entry))
+        let node = entry.node
+        let local = node == host_links.local_node(hub)
+        if !local && !host_links.connected(hub, node) {
+            continue
+        }
+        let Some(take clearing) = stream_clearing(d, removal, recorded, entry) else {
+            return Ok(())
+        }
+        let Some(
+            take sig,
+        ) = sign_bytes(d.signer, platform.operator.stream_clear_message(clearing)) else {
+            return Error(Storage)
+        }
+        if !local {
+            send_stream(mut hub, node, StreamClearOrder(take clearing, take sig))
+            continue
+        }
+        let Some(net) = d.local_catalog_net else {
+            continue
+        }
+        if let Some(
+            StreamClearAnswer(Some(take receipt)),
+        ) = platform.operator.exchange(
+            net,
+            "fleet",
+            "operator.sock",
+            StreamClearAsk(take clearing, take sig),
+            REGISTRATION_FRAME,
+            At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+        ) {
+            let _ = record_clearance(mut db, control, d, node, receipt)?
+        }
+    }
+    Ok(())
 }
 
 fn request_nonuse(
@@ -1749,6 +1944,7 @@ pub fn erase_pump_at(
         }
         send_floors(d, db, mut hub, place, removal.generation)?
         request_nonuse(d, c.tables, mut db, mut hub, clock, place, removal.generation)?
+        request_clearance(d, c.tables, mut db, mut hub, clock, place, removal, now_ms)?
         let work = match removal.phase {
             ReadyToErase => record_erase_order(mut c, d, mut db, hub, place, removal, now_ms)?,
             Erasing

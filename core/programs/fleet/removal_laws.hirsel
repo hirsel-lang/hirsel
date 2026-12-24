@@ -1119,8 +1119,7 @@ fn bound_removal_case(
     let RemovalRecorded(_, Removed, _) = operator_ask(mut cl, RemovePlace(2)) else {
         fail("bound removal did not settle")
     }
-    let verified = result
-        .unwrap(store.read_place_tombstone(mut sweep_client, sweep_req, 15000))
+    let verified = result.unwrap(store.read_place_tombstone(mut sweep_client, sweep_req, 15000))
     if verified != installed_pair {
         fail("settled removal lost or altered its permanent tombstone")
     }
@@ -1675,6 +1674,221 @@ fn fleet_records_only_covered_stream_nonuse(
     move_done(take cl)
 }
 
+@test
+fn fleet_finish_waits_for_every_stream_clearance(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let mut public: Bytes = list.with_capacity(32)
+    let key = law_attestation(random, mut public)
+    bound_genesis(mut cl, clock, random, take public)
+    let _ = result
+        .unwrap(live.request_move(mut cl.control, mut cl.deliveries, mut cl.db, cl.root.hub, 2, 1))
+    let first = option.unwrap(law_grant(mut cl, law_stream_request(random, key, 2, 1, 6, 2, 254)))
+    let second = option.unwrap(law_grant(mut cl, law_stream_request(random, key, 2, 1, 6, 2, 255)))
+    let (generation, _, _, detach) = bound_removal_order(mut cl, clock, random)
+    let at = place_bucket(network, cl.port, cl.key, 2)
+    let prefix = string.from(at.bucket.prefix)
+    let installer = result.unwrap(live.place_client(at, tasks, clock, random))
+    let install = law_retiring_removal(installer, detach, None)
+    let TerminalInstalled(
+        pair,
+    ) = result
+        .unwrap(store.prepare_place_tombstone(
+        take installer,
+        random,
+        install,
+        ["bucket"],
+        15000,
+    )) else {
+        fail("the founded Place did not install its terminal tombstone")
+    }
+    let end = await_retained(mut cl, clock, random)
+    let clearing = platform.operator.StreamClearing(
+        fleet: live.fleet_key(cl.deliveries),
+        entry: clone(first.entry),
+        removal: generation,
+        prefix: take prefix,
+        store: option.unwrap(detach.store),
+        pair: clone(pair),
+        origin: store.Origin(epoch: pair.epoch, attempt: detach.auth.attempt, proof: Permit),
+    )
+    let mut frames = live.stream_frames()
+    cl.fleet_ms = Some(end - 1u64)
+    for _ in 0u64 .. 6 {
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+        if law_clear_order(mut frames, cl, clearing) {
+            fail("a holder was told to clear its stream inside the retention window")
+        }
+    }
+    cl.fleet_ms = Some(end + 1u64)
+    let asked = host.mono_ns(clock)
+    loop {
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+        if law_clear_order(mut frames, cl, clearing) {
+            break
+        }
+        check_time(clock, asked, "the holder was never asked to clear the frozen stream")
+    }
+    let mut foreign: Bytes = list.with_capacity(32)
+    let stranger = law_attestation(random, mut foreign)
+    let message = platform.operator.stream_clear_receipt_message(clearing, 3, 40)
+    send_law_clearance(mut cl, clock, random, stranger, clearing, message)
+    let nonuse = platform.operator.stream_nonuse_message(
+        platform.operator.StreamCoverage(
+            fleet: live.fleet_key(cl.deliveries),
+            entry: clone(first.entry),
+            through: first.generation,
+            removal: generation,
+        ),
+        true,
+    )
+    send_law_clearance(mut cl, clock, random, key, clearing, nonuse)
+    let request = platform.operator.stream_clear_message(clearing)
+    send_law_clearance(mut cl, clock, random, key, clearing, request)
+    for variant in 0u64 .. 8 {
+        let mut wrong: platform.operator.StreamClearing = clone(clearing)
+        match variant {
+            0 => {
+                wrong.entry.place += 1
+            },
+            1 => {
+                wrong.removal += 1
+            },
+            2 => {
+                wrong.pair.epoch += 1
+                wrong.origin.epoch += 1
+            },
+            3 => {
+                wrong.origin.attempt = store.AttemptId(hi: 1u64, lo: 1u64)
+            },
+            4 => {
+                wrong.entry.stream_lo += 2
+            },
+            5 => {
+                wrong.entry.incarnation -= 1
+            },
+            6 => {
+                wrong.store = store.StoreId(hi: 1u64, lo: 1u64)
+            },
+            _ => {
+                wrong.prefix = "f/place/3/"
+            },
+        }
+        let signed = platform.operator.stream_clear_receipt_message(wrong, 3, 40)
+        send_law_clearance(mut cl, clock, random, key, wrong, signed)
+    }
+    if law_clearances(cl) != 0u64 {
+        fail("a forged or mismatched clearance receipt was recorded")
+    }
+    for _ in 0u64 .. 2 {
+        send_law_clearance(mut cl, clock, random, key, clearing, message)
+    }
+    for _ in 0u64 .. 6 {
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+    }
+    if law_clearances(cl) != 1u64 || option.is_some(finish_designation(cl)) {
+        fail("one holder's receipt cleared more than its own stream entry")
+    }
+    let PendingStream(Some(left)) = operator_ask(mut cl, RemovalStream(2, generation, None)) else {
+        fail("the uncleared stream left the removal report")
+    }
+    let PendingStream(
+        None,
+    ) = operator_ask(mut cl, RemovalStream(2, generation, Some(clone(left)))) else {
+        fail("the cleared stream stayed in the removal report")
+    }
+    if left != second.entry {
+        fail("the removal report names the wrong outstanding stream")
+    }
+    let mut last: platform.operator.StreamClearing = clone(clearing)
+    last.entry = clone(second.entry)
+    let last_message = platform.operator.stream_clear_receipt_message(last, 3, 41)
+    send_law_clearance(mut cl, clock, random, key, last, last_message)
+    cl.control.erases_sent_ns = 0
+    let (_, erase, _, _) = erase_order_at(mut cl, clock, random, 1, detach.designation + 1)
+    if erase.step != FinishErase || erase.pinned != Some(clone(pair)) {
+        fail("both clearances did not authorize the final erase of the pinned pair")
+    }
+    move_done(take cl)
+}
+
+fn law_clear_order(
+    mut frames: live.StreamFrames,
+    cl: MoveCluster,
+    clearing: platform.operator.StreamClearing,
+) -> bool {
+    let mut heard = false
+    for event in cl.b.incoming {
+        if let Message(node: 0u64, incarnation: inc, data: wire, ..) = event {
+            if let Some(
+                StreamClearOrder(item, signature),
+            ) = live.stream_frame(mut frames, 0, inc, wire) {
+                if item == clearing
+                    && ed25519.verify(
+                        live.fleet_key(cl.deliveries),
+                        platform.operator.stream_clear_message(clearing),
+                        signature,
+                    ) {
+                    heard = true
+                }
+            }
+        }
+    }
+    heard
+}
+
+fn send_law_clearance(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    key: Secret[Bytes],
+    clearing: platform.operator.StreamClearing,
+    message: Bytes,
+) waits {
+    let mut sig: Bytes = list.with_capacity(64)
+    let _ = result.unwrap(secret.sign(key, Ed25519, random, message, mut sig))
+    relay_stream_wire(
+        mut cl,
+        clock,
+        random,
+        StreamCleared(platform.operator.StreamClearReceipt(
+            clearing: clone(clearing),
+            incarnation: 3,
+            revision: if clearing.entry.stream_lo == 255 {
+                41
+            } else {
+                40
+            },
+            signature: take sig,
+        )),
+    )
+}
+
+fn law_clearances(cl: MoveCluster) -> u64 waits {
+    let reader = result.unwrap(store.reader(cl.db))
+    let from: store.Bound[platform.operator.StreamEntry] = Unbounded
+    let mut rows = result
+        .unwrap(store.scan(
+        reader,
+        store.snapshot(cl.db),
+        cl.deliveries.tables.cleared,
+        from,
+        Unbounded,
+    ))
+    let mut count = 0u64
+    while let Some(_) = result.unwrap(store.next(reader, mut rows)) {
+        count += 1u64
+    }
+    count
+}
+
 fn relay_stream_proof(
     mut cl: MoveCluster,
     clock: Clock,
@@ -1682,19 +1896,19 @@ fn relay_stream_proof(
     coverage: platform.operator.StreamCoverage,
     sig: Bytes,
 ) waits {
+    relay_stream_wire(mut cl, clock, random, StreamUnused(clone(coverage), clone(sig)))
+}
+
+fn relay_stream_wire(mut cl: MoveCluster, clock: Clock, random: Random, receipt: live.Wire) waits {
     let start = host.mono_ns(clock)
     let mut frames = live.stream_frames()
     loop {
-        live.send_stream(mut cl.b.hub, 0, StreamUnused(clone(coverage), clone(sig)))
+        live.send_stream(mut cl.b.hub, 0, clone(receipt))
         move_step(mut cl, clock, random)
         for event in cl.root.incoming {
             if let Message(node: 1u64, incarnation: 6u64, data: received, ..) = event {
-                if let Some(
-                    StreamUnused(item, proof),
-                ) = live.stream_frame(mut frames, 1, 6, received) {
-                    if item == coverage && proof == sig {
-                        return
-                    }
+                if live.stream_frame(mut frames, 1, 6, received) == Some(clone(receipt)) {
+                    return
                 }
             }
         }
