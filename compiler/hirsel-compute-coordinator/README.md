@@ -26,7 +26,7 @@ generation.
 
 ```bash
 hirsel build hirsel-compute-coordinator --release \
-    --grant Args --grant Stderr --grant Clock --grant Tasks \
+    --grant Args --grant Stderr --grant Clock --grant Random --grant Tasks \
     --grant ReadOnlyDir=config --grant Dir=feed \
     --grant "Net=Listen $IP/32 $PORT-$PORT;Connect $WORKER_IP/32 $WPORT-$WPORT;Tls $WORKER $WPORT-$WPORT Roots=sha256:$ROOTS" \
     --grant 'Secret:tls=file:tls.key tls_serve' \
