@@ -1146,8 +1146,8 @@ The functions, by module:
 - `arc`: `new`;
 - `argon2`: `id`;
 - `box`: `new`, `unbox`;
-- `bytebuf`: `try_reserve_hint`, `with_tail`, `from_tail`, `append_inline`, `file_pair`,
-  `view_inline`, `append_within`, `within`, `append_uleb`;
+- `bytebuf`: `try_reserve_hint`, `with_tail`, `from_tail`, `append_inline`, `view_inline`,
+  `append_within`, `within`, `append_uleb`;
 - `cell`: `new`, `into_inner`;
 - `check`: `xxh3_short`, `xxh3_short_inline`, `xxh3_stripes`, `xxh3_blocks`, `xxh3_stripe`;
 - `clock`: `advance_common`;
