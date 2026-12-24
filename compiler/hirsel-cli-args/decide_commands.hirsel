@@ -17,11 +17,7 @@ pub fn decision_request(
     }
     let id = option.unwrap_or(clone(req.positional), "")
     if string.starts_with(id, "store/") {
-        return Error(read_later(
-            json,
-            name,
-            "deciding a Store operation is not available yet; only a retirement host/CATALOG/REQUEST can be decided",
-        ))
+        return Error(store_later(json, name))
     }
     let typed = "op decide asks for the decision at a terminal"
     for (
@@ -49,6 +45,14 @@ pub fn decision_request(
                 "a context file is not available yet; give the name of a saved context to --context",
             ))
         }
+    }
+    if let Some(path) = string.strip_prefix(id, "@") {
+        return Ok(Plan(
+            name: clone(name),
+            contract: "submit",
+            json,
+            operation: DecideSaved(SavedRead(context: take context, path: clone(path), wait: None)),
+        ))
     }
     let Some((hi, lo, request)) = operation_id(id) else {
         return Error(declined(
@@ -107,12 +111,199 @@ fn unknown_decision(op: HostOperation, json: bool) -> RetirementEnd {
     take end
 }
 
+// The first member that is not the same in both, by its path. `skip` names members of the top level.
+fn changed_member(
+    before: std.json.Json,
+    after: std.json.Json,
+    path: String,
+    skip: List[String],
+) -> Option[String] {
+    let (Obj(old), Obj(new)) = (before, after) else {
+        let mut old_text = ""
+        std.json.push_json(mut old_text, before)
+        let mut new_text = ""
+        std.json.push_json(mut new_text, after)
+        return if old_text == new_text {
+            None
+        } else {
+            Some(clone(path))
+        }
+    }
+    if !unique_object(before) || !unique_object(after) {
+        return Some(clone(path))
+    }
+    let named = scoped fn(key: String) -> String {
+        if string.is_empty(path) {
+            clone(key)
+        } else {
+            "\(path).\(key)"
+        }
+    }
+    let index = std.json.index(old)
+    for i in 0u64 .. seq.len(old) {
+        let Some((key, value)) = std.json.shown(index, i) else {
+            continue
+        }
+        if list.contains(skip, key) {
+            continue
+        }
+        let Some(other) = std.json.field(after, key) else {
+            return Some(named(key))
+        }
+        if let Some(found) = changed_member(value, other, named(key), []) {
+            return Some(take found)
+        }
+    }
+    let added = std.json.index(new)
+    for i in 0u64 .. seq.len(new) {
+        if let Some((key, _)) = std.json.shown(added, i) {
+            if !list.contains(skip, key) && option.is_none(std.json.field(before, key)) {
+                return Some(named(key))
+            }
+        }
+    }
+    None
+}
+
+// A digest differs whenever a fact does, so the facts are named first. A saved plan has no
+// submitter and no request bytes.
+fn changed_request(before: String, after: String) -> Option[String] {
+    region r {
+        let (
+            Ok(old),
+            Ok(new),
+        ) = (std.json.parse(r, clone(before)), std.json.parse(r, clone(after))) else {
+            return Some("format")
+        }
+        let last: List[String] = ["principal", "intent", "intent_digest", "plan_digest"]
+        if let Some(found) = changed_member(old, new, "", last) {
+            return Some(take found)
+        }
+        for name in last {
+            match (std.json.field(old, name), std.json.field(new, name)) {
+                (Some(a), Some(b)) => if let Some(found) = changed_member(a, b, name, []) {
+                    return Some(take found)
+                },
+                (None, None) => (),
+                _ => if string.ends_with(name, "_digest") {
+                    return Some(clone(name))
+                },
+            }
+        }
+        None
+    }
+}
+
+/// The operation that a saved plan names, and the request as that plan has it. A plan of a
+/// deployment is refused here, before any host is asked.
+pub fn saved_decision(
+    plan: Plan,
+    saved: SavedRead,
+    read: scoped fn(String) -> Result[Bytes, String] waits,
+) -> Result[(HostOperation, String), render.Output] waits {
+    let data = match read(saved.path) {
+        Ok(take data) => take data,
+        Error(why) => return Error(render.required(plan.name, "plan", why, plan.json)),
+    }
+    let named = saved_operation(
+        plan,
+        saved,
+        scoped fn(path: String) -> Result[Bytes, String] waits {
+            Ok(clone(data))
+        },
+    )?
+    let Read(op) = named.operation else {
+        return Error(damaged_plan(plan, "operation.id", "it names no host operation"))
+    }
+    region r {
+        let text = option.unwrap(string.view_utf8(data))
+        let doc = result.unwrap(std.json.parse(r, clone(text)))
+        if std.json.text_field(doc, "command") != Ok("host retire") {
+            return Error(no_deployments(plan))
+        }
+        let mut reviewed = ""
+        std.json.push_json(mut reviewed, option.unwrap(std.json.field(doc, "result")))
+        Ok((clone(op), take reviewed))
+    }
+}
+
+fn no_deployments(plan: Plan) -> render.Output {
+    read_later(
+        plan.json,
+        plan.name,
+        "this version cannot decide deployments yet, only the retirement of a group",
+    )
+}
+
+fn changed_end(
+    op: HostOperation,
+    json: bool,
+    since: String,
+    field: Option[String],
+) -> RetirementEnd {
+    let place = match field {
+        Some(name) => " in the field \(std.json.quote(name))",
+        None => "",
+    }
+    undecided_end(
+        op,
+        json, "the host's request differs from \(since)\(place), so nothing was decided.",
+    )
+}
+
+// The end of a request that waited for no decision when this command first read it.
+fn already_decided(plan: Plan, op: HostOperation, review: HostReview) -> render.Output {
+    let found = view review.found
+    let raw = string.into_bytes(clone(found.raw))
+    let Some(reply) = retirement_reply(review.local, found.group, op.request, raw) else {
+        return no_deployments(plan)
+    }
+    let why = if reply.phase == "failed" {
+        "this request was already decided or has failed, and its phase is failed: \(render.terminal(reply.detail)). Nothing was sent"
+    } else {
+        "this request was already decided, and its phase is \(reply.phase). Nothing was sent"
+    }
+    let mut end = retirement_end(Negative(), "Refused", "none", "conflict", why)
+    end.next = [(read_command(op, plan.json), "Read the operation.")]
+    retirement_output(plan, op, seen_end(take end, reply))
+}
+
+// The end of a request whose decision was sent. The host does not say whose decision it recorded,
+// so neither does this.
+fn ended_after(
+    op: HostOperation,
+    group: GroupRetirement,
+    reply: RetirementReply,
+    refusing: bool,
+    json: bool,
+) -> Option[RetirementEnd] {
+    let name = render.terminal(group_label(group))
+    let end = match reply.phase {
+        "failed" if refusing => retirement_end(
+            Success(),
+            "Completed",
+            "none",
+            "", "The request has ended and does not retire \(name): \(render.terminal(reply.detail)).\n",
+        ),
+        "retiring"
+            | "retired" if refusing => retirement_end(
+            Negative(),
+            "Refused",
+            "none",
+            "conflict", "the request was already approved, so it cannot be refused; its phase is \(reply.phase)",
+        ),
+        _ => decided_end(op, group, reply, json)?,
+    }
+    Some(seen_end(take end, reply))
+}
+
 /// Shows a held retirement as `op inspect` does and sends the decision typed at the terminal for
-/// exactly that plan. `confirm` shows a text there and returns the line typed, or None when there
-/// is no terminal.
+/// exactly that plan. `reviewed` is the request as a saved plan has it. `confirm` shows a text at
+/// the terminal and returns the line typed, or None when there is no terminal.
 pub fn decide_operation(
     plan: Plan,
     op: HostOperation,
+    reviewed: Option[String],
     resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
     issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
     records: scoped fn(String, RequestChange) -> RequestAnswer waits,
@@ -124,17 +315,22 @@ pub fn decide_operation(
         Error(refused) => return clone(refused),
     }
     let found = view review.found
-    if !found.retires {
-        return declined(
-            plan.json,
-            plan.name,
-            Class(Blocked()),
-            "unavailable",
-            "this request is not a retirement waiting for a decision; this version cannot decide deployments yet",
-        )
+    if found.phase != "awaiting a decision" {
+        return already_decided(plan, op, review)
     }
-    let name = group_label(found.group)
-    let asked = "\(shown_review(review))Type \(render.terminal(name)) to approve this retirement: "
+    if !found.retires {
+        return no_deployments(plan)
+    }
+    let group = view found.group
+    if let Some(saved) = reviewed {
+        if let Some(field) = changed_request(saved, found.raw) {
+            let end = changed_end(op, plan.json, "the saved plan", Some(field))
+            return retirement_output(plan, op, end)
+        }
+    }
+    let name = group_label(group)
+    let shown = render.terminal(name)
+    let asked = "\(shown_review(review))Type \(shown) to approve this retirement, or refuse to refuse it: "
     let Some(typed) = confirm(asked) else {
         return retirement_output(
             plan,
@@ -142,34 +338,67 @@ pub fn decide_operation(
             undecided_end(op, plan.json, "there is no terminal to ask at, so nothing was decided."),
         )
     }
-    if typed != name {
+    let refusing = typed == "refuse"
+    if !refusing && typed != name {
         return retirement_output(
             plan,
             op,
-            undecided_end(op, plan.json, "the group was not typed, so nothing was decided."),
+            undecided_end(
+                op,
+                plan.json, "the answer was neither \(shown) nor refuse, so nothing was decided.",
+            ),
         )
     }
     tell("hirsel: operation host/\(catalog_name(review.local))/\(op.request)\n")
-    let words: List[
-        String,
-    ] = [
-        "retire-approve",
+    let words: List[String] = [
+        if refusing {
+            "retire-refuse"
+        } else {
+            "retire-approve"
+        },
         "json", "\(op.hi)", "\(op.lo)",
         clone(op.request),
-        clone(found.group.group), "\(found.group.incarnation)",
-        store_choice(found.group),
+        clone(group.group), "\(group.incarnation)",
+        store_choice(group),
         clone(found.intent),
         clone(found.digest),
     ]
+    let seen = scoped fn(out: Bytes) -> Option[RetirementEnd] {
+        let reply = retirement_reply(review.local, group, op.request, out)?
+        ended_after(op, group, reply, refusing, plan.json)
+    }
     let end = match issue("fleet_ask", clone(review.local.state), words) {
-        Ok((0, out, _)) => match retirement_reply(review.local, found.group, op.request, out) {
-            Some(after) => match decided_end(op, found.group, after, plan.json) {
-                Some(take end) => seen_end(take end, after),
-                None => unknown_decision(op, plan.json),
+        Error(_) => unknown_decision(op, plan.json),
+        Ok((0, out, _)) => option.unwrap_or(seen(out), unknown_decision(op, plan.json)),
+        // 69: another plan waits by now. 65: the host's answer does not fit the reviewed request.
+        Ok((status, _, _)) if status == 69 || status == 65 => {
+            let unnamed = if status == 69 {
+                changed_end(op, plan.json, "the one shown", None)
+            } else {
+                unknown_decision(op, plan.json)
+            }
+            match host_inspection(plan, op, review.local, issue) {
+                Error(_) => take unnamed,
+                Ok(now) => if now.phase != "awaiting a decision" {
+                    option.unwrap_or(seen(string.into_bytes(clone(now.raw))), take unnamed)
+                } else {
+                    match changed_request(found.raw, now.raw) {
+                        Some(field) => changed_end(op, plan.json, "the one shown", Some(field)),
+                        None => take unnamed,
+                    }
+                },
+            }
+        },
+        Ok((status, _, err)) => match helper_refusal(status, err) {
+            Some((exit, code, why)) => {
+                let kind = match exit {
+                    Blocked => "Blocked",
+                    _ => "Refused",
+                }
+                retirement_end(exit, kind, "none", code, why)
             },
             None => unknown_decision(op, plan.json),
         },
-        _ => unknown_decision(op, plan.json),
     }
     retirement_output(plan, op, end)
 }
