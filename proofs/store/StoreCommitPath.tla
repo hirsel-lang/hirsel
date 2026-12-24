@@ -1,0 +1,488 @@
+-------------------------- MODULE StoreCommitPath --------------------------
+(*
+ * Bounded model of an acknowledged Directory write (STORE-SPEC §3.1-§3.6,
+ * §11.12a TEND-5): commits run beside the journal worker and a tended cut,
+ * and a crash can land between any two steps, recovery's own steps included.
+ *
+ * The journal is a chain of segments, each with an END file. The worker writes
+ * a group and acknowledges it; END follows, at the latest after `EndGroups`
+ * groups, synced or (for one quiet group) only written. A cut's pin
+ * waits for every acknowledgement and rotates to a new segment; its MANIFEST
+ * then replaces one slot, syncs the directory, replaces the other slot, syncs
+ * again, and only then are the covered segments removed. An open selects the
+ * newest valid slot, syncs the directory (O1), reads the segments, completes
+ * the mirror, sweeps leftovers and creates its own segment.
+ *
+ * Two crashes. A process death keeps every write and name the page cache holds.
+ * A power cut keeps what was synced and any subset of the rest: each unsynced
+ * name on its own, a prefix of an unsynced group (recovery stops at the first
+ * bad frame, so a prefix stands for every subset), and an unsynced END as the
+ * old value, the new one or a torn file. Damage makes one settled frame, or
+ * one MANIFEST slot, unreadable.
+ *
+ * Not modelled: the zero window, pack contents, FORK frames, failed host calls
+ * (§3.8) and readers. The §3.9 executable models and StoreForkJournal cover
+ * the first three.
+ *
+ * Mutant names one broken rule, or "none"; mutants.txt gives each one's text.
+ *)
+EXTENDS Integers, Sequences, FiniteSets
+
+CONSTANTS
+    MaxCommit,  \* commits issued, over the whole run
+    MaxGroup,   \* frames in one group
+    EndGroups,  \* END is synced at the latest after this many groups
+    MaxSeg,     \* segment numbers
+    MaxGen,     \* MANIFEST generations
+    RetireAt,   \* an idle recovery that finds this many segments retires them
+    MaxCrash,
+    CanDamage,  \* one frame or slot may go bad
+    Mutant
+
+Mutants == {"none", "ack_before_sync", "end_before_sync", "end_never_synced",
+            "end_before_header", "publish_live_head", "remove_before_mirror",
+            "answer_after_primary", "recovery_skips_o1", "recovery_skips_mirror",
+            "recovery_skips_sync", "middle_tail_ok", "keeps_orphan_end",
+            "retire_with_frames"}
+ASSUME Mutant \in Mutants
+
+Bad == -1       \* an unreadable frame, END or slot
+NoEnd == -2     \* an END file with no content yet
+Segs == 1..MaxSeg
+
+\* hdr: 0 the HEADER is not written, 1 it is durable. prev: the predecessor's
+\* valid end. f: the frames in the file (commit ids, or Bad); 1..dur are synced.
+\* endc, endd: END in the page cache and on disk, counted in frames.
+\* j, e: the names of the segment and of its END: 0 absent, 1 not settled, 2 durable.
+\* A removed name goes straight to 0 or stays, since a leftover is harmless.
+NoSeg == [hdr |-> 0, prev |-> 0, f |-> <<>>, dur |-> 0,
+          endc |-> NoEnd, endd |-> NoEnd, j |-> 0, e |-> 0]
+
+NoMan == [gen |-> 0, base |-> <<>>, first |-> 1]
+BadMan == [gen |-> Bad, base |-> <<>>, first |-> 1]
+Idle == [st |-> "idle", base |-> <<>>, seg |-> 0]
+NoPub == [step |-> 0, m |-> NoMan, slot |-> 0]
+
+VARIABLES
+    seg,        \* the segments on disk
+    slot,       \* the two MANIFEST slots: v what a process sees, d what is durable
+    mode,       \* "open", "down", or a recovery stage
+    top,        \* the newest commit id issued
+    head,       \* writer memory: every commit of the state it serves, in order
+    sent,       \* writer memory: commits of `head` that the worker has taken
+    w,          \* the worker: phase, frames in its group, groups since END's last sync
+    cur,        \* writer memory: the segment the worker writes
+    mk,         \* the segment being created: [n, step]; n = 0 for none
+    cut,        \* the cut in flight
+    pub,        \* the slot publication in flight
+    man,        \* writer memory: the installed MANIFEST
+    end,        \* recovery memory: valid frames of the last segment
+    acked,      \* caller knowledge: the longest prefix a caller holds as durable
+    answered,   \* caller knowledge: the newest generation a call returned
+    issued,     \* the state served just before the last crash
+    fault,      \* what the last recovery got wrong, for the invariants
+    torn,       \* a power cut since the store was last open tore an END
+    crashes,
+    damage      \* what went bad: "none", "frame" or "slot"
+
+vars == <<seg, slot, mode, top, head, sent, w, cur, mk, cut, pub, man, end, acked,
+          answered, issued, fault, torn, crashes, damage>>
+mem == <<top, head, sent, w, cur, mk, cut, pub, man, end>>
+ghost == <<acked, answered, issued, fault, torn, crashes, damage>>
+
+IsPrefix(a, b) == Len(a) <= Len(b) /\ a = SubSeq(b, 1, Len(a))
+Min(a, b) == IF a < b THEN a ELSE b
+Range(s) == {s[i] : i \in DOMAIN s}
+\* The number of leading good frames.
+Good(f) == IF Bad \in Range(f)
+           THEN (CHOOSE i \in DOMAIN f : f[i] = Bad /\ \A k \in 1..(i-1) : f[k] # Bad) - 1
+           ELSE Len(f)
+
+Quiet == [ph |-> "idle", k |-> 0, since |-> 0]
+
+Init ==
+    /\ seg = [n \in Segs |-> IF n = 1
+                THEN [NoSeg EXCEPT !.hdr = 1, !.endc = 0, !.endd = 0, !.j = 2, !.e = 2]
+                ELSE NoSeg]
+    /\ slot = [i \in 0..1 |-> [v |-> [NoMan EXCEPT !.gen = 1], d |-> [NoMan EXCEPT !.gen = 1]]]
+    /\ mode = "open" /\ top = 0 /\ head = <<>> /\ sent = 0 /\ w = Quiet /\ cur = 1
+    /\ mk = [n |-> 0, step |-> 0] /\ cut = Idle /\ pub = NoPub
+    /\ man = [NoMan EXCEPT !.gen = 1] /\ end = 0
+    /\ acked = <<>> /\ answered = 1 /\ issued = <<>> /\ fault = "none"
+    /\ torn = FALSE /\ crashes = 0 /\ damage = "none"
+
+SyncNames(s) == [n \in Segs |-> [s[n] EXCEPT !.j = IF @ = 1 THEN 2 ELSE @,
+                                             !.e = IF @ = 1 THEN 2 ELSE @]]
+SyncSlots(t) == [i \in 0..1 |-> [v |-> t[i].v, d |-> t[i].v]]
+
+-----------------------------------------------------------------------------
+\* The writer and the journal worker.
+
+\* The pin quantum holds the writer until the rotation is done.
+Blocked == mk.n # 0
+
+Commit ==
+    /\ mode = "open" /\ ~Blocked /\ top < MaxCommit
+    /\ top' = top + 1
+    /\ head' = Append(head, top + 1)
+    /\ UNCHANGED <<seg, slot, mode, sent, w, cur, mk, cut, pub, man, end, ghost>>
+
+\* One group's write, submitted and not complete.
+Write ==
+    /\ mode = "open" /\ w.ph = "idle" /\ sent < Len(head)
+    /\ w.since < EndGroups \/ Mutant = "end_never_synced"
+    /\ \E k \in 1..Min(MaxGroup, Len(head) - sent) :
+        /\ seg' = [seg EXCEPT ![cur].f = @ \o SubSeq(head, sent + 1, sent + k),
+                              ![cur].endc = IF Mutant = "end_before_sync"
+                                            THEN Len(seg[cur].f) + k ELSE @]
+        /\ w' = [w EXCEPT !.ph = "writing", !.k = k]
+        /\ sent' = sent + k
+    /\ UNCHANGED <<slot, mode, top, head, cur, mk, cut, pub, man, end, ghost>>
+
+\* The write completes: its bytes are durable (§3.3b).
+Durable ==
+    /\ mode = "open" /\ w.ph = "writing"
+    /\ seg' = [seg EXCEPT ![cur].dur = Len(seg[cur].f)]
+    /\ w' = [w EXCEPT !.ph = "written"]
+    /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
+
+Ack ==
+    /\ mode = "open"
+    /\ w.ph = (IF Mutant = "ack_before_sync" THEN "writing" ELSE "written")
+    /\ acked' = SubSeq(head, 1, sent)
+    \* The early acknowledgement still lets the write finish: the group settles later.
+    /\ w' = [w EXCEPT !.ph = IF Mutant = "ack_before_sync" THEN "late" ELSE "idle",
+                      !.since = @ + 1]
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, cur, mk, cut, pub, man, end,
+                   answered, issued, fault, torn, crashes, damage>>
+
+Late ==
+    /\ mode = "open" /\ w.ph = "late"
+    /\ seg' = [seg EXCEPT ![cur].dur = Len(seg[cur].f)]
+    /\ w' = [w EXCEPT !.ph = "idle"]
+    /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
+
+\* END names the segment's end. Due at the group limit; the deadline and an
+\* empty queue may run it earlier.
+SyncEnd ==
+    /\ mode = "open" /\ w.ph = "idle" /\ w.since > 0 /\ Mutant # "end_never_synced"
+    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f), ![cur].endd = Len(seg[cur].f)]
+    /\ w' = [w EXCEPT !.since = 0]
+    /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
+
+\* END written and not synced yet: a quiet group's END (§3.3 "Sparse
+\* publication"), or a due END whose write has not completed.
+BufferEnd ==
+    /\ mode = "open" /\ w.ph = "idle" /\ w.since > 0 /\ seg[cur].endc # Len(seg[cur].f)
+    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f)]
+    /\ UNCHANGED <<slot, mode, top, head, sent, w, cur, mk, cut, pub, man, end, ghost>>
+
+-----------------------------------------------------------------------------
+\* Creating segment mk.n (§3.2 "segment creation"), for a pin and for an open:
+\* the file, its HEADER, its END, END's sync, the directory's sync.
+
+Made(n, prev, step) ==
+    CASE step = 1 -> [seg EXCEPT ![n] = [NoSeg EXCEPT !.prev = prev, !.j = IF seg[n].j = 2 THEN 2 ELSE 1,
+                          !.endc = seg[n].endc, !.endd = seg[n].endd, !.e = seg[n].e]]
+      [] step = 2 -> IF Mutant = "end_before_header" THEN seg ELSE [seg EXCEPT ![n].hdr = 1]
+      [] step = 3 -> [seg EXCEPT ![n].endc = 0, ![n].endd = NoEnd, ![n].e = IF @ = 2 THEN 2 ELSE 1]
+      [] step = 4 -> [seg EXCEPT ![n].endd = 0]
+      [] step = 5 -> SyncNames([seg EXCEPT ![n].hdr = 1])
+
+\* The predecessor's valid end that the new HEADER names.
+PrevEnd == IF mode = "open" THEN Len(seg[cur].f) ELSE end
+
+Create ==
+    /\ mk.n # 0 /\ mk.step < 5
+    /\ mode \in {"open", "create"}
+    /\ seg' = Made(mk.n, PrevEnd, mk.step + 1)
+    /\ slot' = IF mk.step = 4 THEN SyncSlots(slot) ELSE slot
+    /\ mk' = [mk EXCEPT !.step = @ + 1]
+    /\ UNCHANGED <<mode, top, head, sent, w, cur, cut, pub, man, end, ghost>>
+
+-----------------------------------------------------------------------------
+\* The tended cut.
+
+\* AP16 step 0 drains the journal, then the rotation settles END.
+Pin ==
+    /\ mode = "open" /\ ~Blocked /\ cut.st = "idle" /\ pub.step = 0
+    /\ man.gen < MaxGen /\ cur < MaxSeg
+    /\ \A n \in Segs : n < man.first => seg[n].j = 0
+    /\ w.ph = "idle"
+    /\ sent = Len(head)
+    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f), ![cur].endd = Len(seg[cur].f)]
+    /\ w' = [w EXCEPT !.since = 0]
+    /\ cut' = [st |-> "pinned", base |-> head, seg |-> cur + 1]
+    /\ mk' = [n |-> cur + 1, step |-> 0]
+    /\ UNCHANGED <<slot, mode, top, head, sent, cur, pub, man, end, ghost>>
+
+Rotated ==
+    /\ mode = "open" /\ mk.n # 0 /\ mk.step = 5
+    /\ cur' = mk.n
+    /\ mk' = [n |-> 0, step |-> 0]
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cut, pub, man, end, ghost>>
+
+\* The packs are durable by now; commits have run since the pin.
+Publish ==
+    /\ mode = "open" /\ ~Blocked /\ cut.st = "pinned" /\ pub.step = 0
+    /\ pub' = [step |-> 1, slot |-> (man.gen + 1) % 2,
+               m |-> [gen |-> man.gen + 1, first |-> cut.seg,
+                     base |-> IF Mutant = "publish_live_head" THEN head ELSE cut.base]]
+    /\ cut' = [cut EXCEPT !.st = "publishing"]
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, man, end, ghost>>
+
+\* Steps 1 and 3 rename a synced file onto a slot; 2 and 4 sync the directory.
+Slots ==
+    /\ pub.step \in 1..4
+    /\ LET i == IF pub.step \in 1..2 THEN pub.slot ELSE 1 - pub.slot
+       IN IF pub.step \in {1, 3}
+          THEN /\ slot' = [slot EXCEPT ![i].v = pub.m]
+               /\ seg' = seg
+          ELSE /\ slot' = SyncSlots(slot)
+               /\ seg' = SyncNames(seg)
+    /\ pub' = [pub EXCEPT !.step = @ + 1]
+    /\ answered' = IF Mutant = "answer_after_primary" /\ pub.step = 1 /\ mode = "open"
+                   THEN pub.m.gen ELSE answered
+    /\ UNCHANGED <<mode, top, head, sent, w, cur, mk, cut, man, end,
+                   acked, issued, fault, torn, crashes, damage>>
+
+Install ==
+    /\ mode = "open" /\ cut.st = "publishing"
+    /\ pub.step = (IF Mutant = "remove_before_mirror" THEN 3 ELSE 5)
+    /\ man' = pub.m
+    /\ answered' = pub.m.gen
+    /\ cut' = Idle
+    /\ pub' = IF Mutant = "remove_before_mirror" THEN pub ELSE NoPub
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, end,
+                   acked, issued, fault, torn, crashes, damage>>
+
+\* remove_before_mirror: the sibling is replaced after the removals.
+LateMirror ==
+    /\ Mutant = "remove_before_mirror" /\ mode = "open" /\ cut.st = "idle" /\ pub.step = 5
+    /\ pub' = NoPub
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, cut, man, end, ghost>>
+
+\* One covered segment and its END, oldest first.
+Remove ==
+    /\ mode = "open" /\ ~Blocked
+    /\ \E n \in Segs :
+        /\ n < man.first /\ seg[n].j # 0
+        /\ \A k \in 1..(n-1) : seg[k].j = 0
+        /\ seg' = [seg EXCEPT ![n] = NoSeg]
+    /\ UNCHANGED <<slot, mode, top, head, sent, w, cur, mk, cut, pub, man, end, ghost>>
+
+-----------------------------------------------------------------------------
+\* Recovery, one stage at a time.
+
+Valid(i) == slot[i].v.gen > 0
+\* The valid slot with the newest generation.
+Pick == IF ~Valid(0) THEN 1
+        ELSE IF ~Valid(1) THEN 0
+        ELSE IF slot[0].v.gen >= slot[1].v.gen THEN 0 ELSE 1
+
+\* Step 2 with O1. Both slots unreadable is a refusal.
+Select ==
+    /\ mode = "down"
+    /\ IF Valid(0) \/ Valid(1)
+       THEN /\ man' = slot[Pick].v /\ mode' = "read" /\ fault' = fault
+            /\ IF Mutant = "recovery_skips_o1" THEN UNCHANGED <<slot, seg>>
+               ELSE slot' = SyncSlots(slot) /\ seg' = SyncNames(seg)
+       ELSE /\ man' = man /\ mode' = "refused" /\ fault' = "slots"
+            /\ UNCHANGED <<slot, seg>>
+    /\ UNCHANGED <<top, head, sent, w, cur, mk, cut, pub, end,
+                   acked, answered, issued, torn, crashes, damage>>
+
+\* Step 5's chain from first_live. A segment is there when its name is and its
+\* HEADER is whole. A whole END without a whole HEADER is refused.
+There(n) == n \in Segs /\ seg[n].j # 0
+Whole(n) == There(n) /\ seg[n].hdr = 1
+EndOf(n) == IF seg[n].e # 0 /\ seg[n].endc >= 0 THEN seg[n].endc ELSE NoEnd
+Last == CHOOSE n \in Segs \cup {0} :
+          /\ \A k \in man.first..n : Whole(k)
+          /\ n >= man.first - 1
+          /\ ~Whole(n + 1)
+
+\* The frames a segment gives, or Bad for a refusal.
+Reads(n) ==
+    IF n < Last
+    THEN IF Good(seg[n].f) >= seg[n+1].prev THEN seg[n+1].prev
+         ELSE IF Mutant = "middle_tail_ok" THEN Good(seg[n].f) ELSE Bad
+    ELSE IF EndOf(n) >= 0 /\ Good(seg[n].f) < EndOf(n) THEN Bad ELSE Good(seg[n].f)
+
+RECURSIVE Chain(_)
+Chain(n) == IF n < man.first THEN man.base
+            ELSE Chain(n - 1) \o SubSeq(seg[n].f, 1, Reads(n))
+
+Refused ==
+    \/ Last < man.first
+    \/ There(Last + 1) /\ (EndOf(Last + 1) >= 0 \/ There(Last + 2))
+    \/ \E n \in man.first..Last : Reads(n) = Bad
+
+\* Steps 5 and 6. Each segment is synced before it is read.
+ReadJournal ==
+    /\ mode = "read"
+    /\ IF Refused
+       THEN /\ mode' = "refused" /\ fault' = "journal"
+            /\ UNCHANGED <<seg, head, end, cur>>
+       ELSE /\ mode' = "retire" /\ fault' = fault
+            /\ head' = Chain(Last) /\ end' = Reads(Last) /\ cur' = Last
+            /\ seg' = IF Mutant = "recovery_skips_sync" THEN seg
+                      ELSE [n \in Segs |-> IF n \in man.first..Last
+                                           THEN [seg[n] EXCEPT !.dur = Len(seg[n].f)] ELSE seg[n]]
+    /\ UNCHANGED <<slot, top, sent, w, mk, cut, pub, man,
+                   acked, answered, issued, torn, crashes, damage>>
+
+Differ == slot[0].v # slot[1].v
+
+\* Step 2b's mirror barrier, before anything is removed or published. The
+\* publication's second half is the same one-slot replacement.
+Mirror ==
+    /\ mode = "retire" /\ pub.step = 0 /\ Differ /\ Mutant # "recovery_skips_mirror"
+    /\ LET good == IF slot[0].v = man THEN 0 ELSE 1
+       IN pub' = [step |-> 3, slot |-> good, m |-> man]
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, cut, man, end, ghost>>
+
+Settled == ~Differ \/ Mutant = "recovery_skips_mirror"
+
+\* Step 8's idle retirement: several segments and no frame in any of them.
+IdleChain == cur - man.first + 1 >= RetireAt /\ (head = man.base \/ Mutant = "retire_with_frames")
+
+Retire ==
+    /\ mode = "retire" /\ pub.step = 0 /\ Settled
+    /\ IdleChain /\ man.gen < MaxGen /\ cur # man.first
+    /\ pub' = [step |-> 1, slot |-> (man.gen + 1) % 2,
+               m |-> [man EXCEPT !.gen = @ + 1, !.first = cur]]
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, cut, man, end, ghost>>
+
+RecoveryPublished ==
+    /\ mode = "retire" /\ pub.step = 5
+    /\ man' = pub.m /\ pub' = NoPub
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, cut, end, ghost>>
+
+\* Leftovers below first_live, and an END left without its segment. The names
+\* are settled before the successor is created.
+Sweep ==
+    /\ mode = "retire" /\ pub.step = 0 /\ Settled
+    /\ ~(IdleChain /\ man.gen < MaxGen /\ cur # man.first)
+    /\ cur < MaxSeg
+    /\ seg' = [n \in Segs |->
+                 IF n < man.first THEN NoSeg
+                 ELSE IF n > cur /\ Mutant # "keeps_orphan_end"
+                      THEN [seg[n] EXCEPT !.e = 0, !.endc = NoEnd, !.endd = NoEnd]
+                 ELSE seg[n]]
+    /\ mode' = "create"
+    /\ mk' = [n |-> cur + 1, step |-> 0]
+    /\ UNCHANGED <<slot, top, head, sent, w, cur, cut, pub, man, end, ghost>>
+
+\* The writer starts. What it serves is now held as durable by whoever reads it.
+\* A damaged frame may cost acknowledged commits only as §3.4's residual says:
+\* at most the groups past the synced END, unless a power cut tore END.
+Lost == Len(acked) - Len(head)
+Verdict ==
+    IF ~IsPrefix(head, issued) THEN "invented"
+    ELSE IF man.gen < answered THEN "answer"
+    ELSE IF Lost <= 0 THEN "none"
+    ELSE IF damage # "frame" THEN "lost"
+    ELSE IF ~torn /\ Lost > EndGroups * MaxGroup THEN "unbounded"
+    ELSE "none"
+Open ==
+    /\ mode = "create" /\ mk.step = 5
+    /\ mode' = "open" /\ cur' = mk.n /\ mk' = [n |-> 0, step |-> 0]
+    /\ sent' = Len(head) /\ w' = Quiet
+    /\ fault' = IF fault = "none" THEN Verdict ELSE fault
+    /\ acked' = head /\ answered' = man.gen /\ issued' = head
+    /\ torn' = FALSE
+    /\ UNCHANGED <<seg, slot, top, head, cut, pub, man, end, crashes, damage>>
+
+-----------------------------------------------------------------------------
+\* Crashes and damage.
+
+Reset ==
+    /\ mode' = "down" /\ top' = top /\ head' = <<>> /\ sent' = 0 /\ w' = Quiet /\ cur' = 0
+    /\ mk' = [n |-> 0, step |-> 0] /\ cut' = Idle /\ pub' = NoPub
+    /\ man' = NoMan /\ end' = 0
+    /\ issued' = IF mode = "open" THEN head ELSE issued
+    /\ crashes' = crashes + 1
+
+Alive == mode \notin {"down", "refused"} /\ crashes < MaxCrash
+
+\* A group still in flight may reach the page cache in part.
+Cuttable(n) == IF mode = "open" /\ n = cur /\ w.ph \in {"writing", "late"}
+               THEN seg[n].dur..Len(seg[n].f) ELSE {Len(seg[n].f)}
+
+ProcessDeath ==
+    /\ Alive /\ Reset
+    /\ \E k \in (IF cur \in Segs THEN Cuttable(cur) ELSE {0}) :
+         seg' = IF cur \in Segs THEN [seg EXCEPT ![cur].f = SubSeq(@, 1, k)] ELSE seg
+    /\ UNCHANGED <<slot, acked, answered, fault, torn, damage>>
+
+\* Every segment's choices are independent; only an unsynced part has any.
+After(n) ==
+    LET s == seg[n]
+        js == IF s.j = 1 THEN {0, 2} ELSE {s.j}
+        es == IF s.e = 1 THEN {0, 2} ELSE {s.e}
+        ends == IF s.endc = s.endd THEN {s.endd} ELSE {s.endd, s.endc, Bad}
+    IN {[s EXCEPT !.f = SubSeq(s.f, 1, k), !.dur = k, !.j = a, !.e = b, !.endc = x, !.endd = x] :
+          k \in s.dur..Len(s.f), a \in js, b \in es, x \in ends}
+
+RECURSIVE Picks(_)
+Picks(n) == IF n = 0 THEN {<<>>} ELSE {Append(p, a) : p \in Picks(n - 1), a \in After(n)}
+
+PowerCut ==
+    /\ Alive /\ Reset
+    /\ \E pick \in Picks(MaxSeg) :
+        /\ seg' = pick
+        /\ torn' = (torn \/ \E n \in Segs : pick[n].endc = Bad)
+    /\ \E a \in {slot[0].v, slot[0].d}, b \in {slot[1].v, slot[1].d} :
+         slot' = [i \in 0..1 |-> IF i = 0 THEN [v |-> a, d |-> a] ELSE [v |-> b, d |-> b]]
+    /\ UNCHANGED <<acked, answered, fault, damage>>
+
+\* A settled frame or slot goes bad while nothing runs.
+DamageFrame ==
+    /\ mode = "down" /\ CanDamage /\ damage = "none"
+    /\ \E n \in Segs : \E i \in 1..seg[n].dur :
+        /\ seg[n].f[i] # Bad
+        /\ seg' = [seg EXCEPT ![n].f[i] = Bad]
+    /\ damage' = "frame"
+    /\ UNCHANGED <<slot, mode, mem, acked, answered, issued, fault, torn, crashes>>
+
+DamageSlot ==
+    /\ mode = "down" /\ CanDamage /\ damage = "none"
+    /\ \E i \in 0..1 :
+        /\ slot[i].v = slot[i].d
+        /\ slot' = [slot EXCEPT ![i] = [v |-> BadMan, d |-> BadMan]]
+    /\ damage' = "slot"
+    /\ UNCHANGED <<seg, mode, mem, acked, answered, issued, fault, torn, crashes>>
+
+Next ==
+    \/ Commit \/ Write \/ Durable \/ Ack \/ Late \/ SyncEnd \/ BufferEnd
+    \/ Create \/ Pin \/ Rotated \/ Publish \/ Slots \/ Install \/ LateMirror \/ Remove
+    \/ Select \/ ReadJournal \/ Mirror \/ Retire \/ RecoveryPublished \/ Sweep \/ Open
+    \/ ProcessDeath \/ PowerCut \/ DamageFrame \/ DamageSlot
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+\* Safety. `fault` is judged where recovery ends.
+
+\* An acknowledged commit, or one an earlier open served, is in every later open.
+AckedSurvives == fault # "lost"
+\* An open serves a prefix of what the crashed writer had committed: no gap, no
+\* commit twice, none that was never issued.
+PrefixOnly == fault # "invented"
+\* A call that returned with a cut's generation finds that generation again.
+AnswerSurvives == fault # "answer"
+\* No crash refuses an open. Only a damaged frame may.
+NoFalseCorrupt == fault # "slots" /\ (fault = "journal" => damage = "frame")
+\* §3.4: past a whole END, at most end_groups groups are at risk.
+LossBounded == fault # "unbounded"
+
+\* Reachability witnesses (violated means reached).
+NoCommitInCut == ~(mode = "open" /\ pub.step = 4 /\ Len(head) > Len(pub.m.base))
+NoSplitSlots  == ~(mode = "retire" /\ pub.step = 3 /\ pub.m.gen > slot[1 - pub.slot].v.gen
+                   /\ slot[1 - pub.slot].v.gen > 0)
+NoIdleRetire  == ~(mode = "retire" /\ pub.step = 1)
+NoOrphanEnd   == ~(mode = "retire" /\ cur < MaxSeg /\ seg[cur+1].j = 0 /\ seg[cur+1].e = 2)
+NoLostReply   == ~(mode = "create" /\ mk.step = 5 /\ Len(head) > Len(acked))
+NoTornLoss    == ~(mode = "create" /\ mk.step = 5 /\ torn /\ Lost > EndGroups * MaxGroup)
+=============================================================================
