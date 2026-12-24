@@ -693,9 +693,14 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
     startup both run this check. The check compares the root's file identity
     (device and inode) with the identities of the file and of each directory above it,
     so a symlink or another spelling of the path does not escape it.
+  - On Linux, a Dir grant whose root is on a proc filesystem, or is `/`, refuses startup
+    with `DirSecretOverlap` when any source is an `env:` source, naming the Dir and the
+    source. A proc filesystem shows the environment as a file. Native and embedded startup
+    both check the opened root, by its filesystem type and by device and inode.
 
   A hardlink to the source file that sits outside the Dir root has no ancestor in the
-  root, and the check does not catch it. An `Exec` grant is ambient authority: a process
+  root, and the check does not catch it. Nor does it detect a proc filesystem mounted at
+  another place below a granted directory. An `Exec` grant is ambient authority: a process
   it starts can read a Secret's source file, and this rule does not stop it.
 - **`secret.seal`.** This takes bytes the program already holds, such as a token a
   server minted during the run, together with a policy in canonical spelling (no `to`

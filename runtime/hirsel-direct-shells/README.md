@@ -1554,6 +1554,8 @@ Startup opens every Dir root and the file of every `file:` or `dotenv:` source,
 then compares each root's device and inode with the source's directory and all
 those above it. A root that matches, or an identity it cannot read, refuses with
 exit 103 before any source is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
+On Linux, a program with an `env:` source refuses the same way when a root is on a proc
+file system or is `/`.
 
 Startup also opens the ordinary Dirs of the entry wrapper that have a kind 26
 parameter row. A program with a `file:` or `dotenv:` source needs a row for each

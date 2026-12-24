@@ -85,7 +85,8 @@ Env allowlist. Wildcards and reserved prefixes are refused. Secret records
 bind indexed parameter names, a `file:`, `env:` or `dotenv:` source and a
 space-separated use policy. Before Env or any source is read, startup refuses an Env
 pattern that covers the variable of an `env:` source, and a Dir root that holds a source
-file, by device and inode. [One reader](bare/secret_source.hirsel) serves this runtime and
+file, by device and inode. On Linux it also refuses a Dir root on a proc file system or at
+`/` beside an `env:` source. [One reader](bare/secret_source.hirsel) serves this runtime and
 the Direct shells. Files must be nonempty private regular files of at most 1 MiB. The runtime
 checks metadata on the open descriptor, accounts for the bytes, and wipes
 them on last release and during cleanup after partial startup. MAC uses the

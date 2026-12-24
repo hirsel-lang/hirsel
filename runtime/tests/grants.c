@@ -472,7 +472,22 @@ static void sources(void) {
     assert(!setenv("ROOT"," a='b'#\t",1) && RUN() == 103);
     dirs[0] = (hirsel_view)VIEW("\0ro:apart");
     skip = 1;
-    assert(!RUN() && keyed == 3 && !unsetenv("ROOT"));
+    assert(!RUN() && keyed == 3);
+    // Both sources are variables, so no source file lies under a refused root.
+    hirsel_view dotenv = secret[1][1];
+    secret[1][1] = secret[0][1];
+    assert(!symlink("/proc","system"));
+    hirsel_view shown[] = {VIEW("/"),VIEW("\0ro:/"),VIEW("/proc/.."),VIEW("/proc"),VIEW("\0ro:/proc/self/."),VIEW("\0ro:system/.")};
+    for (unsigned i=0;i<sizeof shown/sizeof *shown;i++) {
+        dirs[0] = shown[i];
+        assert(RUN() == 103);
+    }
+    dirs[0] = (hirsel_view)VIEW("\0ro:apart");
+    assert(!RUN() && keyed == 4 && !unsetenv("ROOT"));
+    secret[0][1] = (hirsel_view)VIEW("file:value.key");
+    secret[1][1] = dotenv;
+    dirs[0] = (hirsel_view)VIEW("\0ro:system/.");
+    assert(!RUN() && keyed == 5 && !unlink("system"));
     config.directories_len = 0;
     config.parameters = grants;
     config.parameters_len = 3;
