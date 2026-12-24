@@ -535,7 +535,7 @@ and abort results. TLS-2 defines their plaintext effects.
   (Document 0, AlpnCount 1, TicketCache 2, CommittedCiphertext 3) for `Settings`.
 
 **Providers.** A provider without TLS delivers `Tls(Protocol(0))` for
-`TLS_CONNECT`, `TLS_HELLO` and `TLS_ACCEPT`. CAP-5 applies to the evaluator.
+`TLS_CONNECT`, `TLS_HELLO` and `TLS_ACCEPT`.
 A scripted peer supplies the handshake failure or the negotiated protocol and peer
 digest, the plaintext to receive and the plaintext it expects to be sent.
 `tls.connect` holds no client certificate; TLS-1 specifies the client that presents one
@@ -1817,7 +1817,7 @@ released, the runtime zeroes the bytes. A fetched secret is treated as a granted
 this chapter tells the two apart: it never satisfies a TLS half of `provide.net`
 (`send_secret` and `scram_sha256` give `Denied`).
 
-There is no `provide.cred`, and the model world grants no `Cred`.
+There is no `provide.cred`.
 
 **Replay.** `cred.fetch` is a provider operation
 ([CAP-5](capabilities.md#cap-5-provider-operations)) and passes the replay point at issue

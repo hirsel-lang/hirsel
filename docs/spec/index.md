@@ -223,7 +223,7 @@ archives, the `Foreign[I]` capability, the call ABI and its handles. The [`sqlit
 | library root, package archive, package store | [packages §1, §7](packages.md#1-canonical-library-content) |
 | lock, stale lock | [packages §8](packages.md#8-hirsellock) |
 | mapping propagate | [LANG-18](language.md#lang-18-errors) |
-| model world, simulation | [CAP-9](capabilities.md#cap-9-recording-is-outside-the-program) |
+| simulation | [CAP-9](capabilities.md#cap-9-recording-is-outside-the-program) |
 | outlives | [MEM-6](memory.md#mem-6-roots) |
 | packed, streamable | [MEM-12](memory.md#mem-12-region-sequences) |
 | pending result | [FAIL-9](failure.md#fail-9-pending-results) |

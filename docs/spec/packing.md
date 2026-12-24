@@ -669,7 +669,6 @@ from the one that evaluates and compiles. It reads no package image and holds no
 | macOS | yes | `Refused(Unsupported(reason))` |
 | iOS, and any host with no compiler worker | `Refused(Unavailable(reason))` | prelinked code only (PACK-5) |
 | freestanding `wasm32` | no grants | no grants |
-| a program run by the evaluator engine | yes, when its world designates a compiler | `compile_module` compiles; `admit_module` and `code.load` answer `Unsupported` |
 
 The worker is a separate process on every host that has one. Only an admitted
 module enters a pool. No host builds a `Code[F]` from source without loading a
@@ -1205,8 +1204,7 @@ The runtime keeps the bound's record there, linked on the task's context, until 
 close the innermost bound and take no slot. The slot is frame storage, reserved before the
 frame runs and covered by its stack check, so opening a step bound allocates nothing at any
 depth, and it carries no logical charge ([MEM-24](budgets.md#mem-24-logical-charges)). A
-run stop settles every record still linked before the task's stack is released. The
-evaluator keeps its bounds in its own task state and has no slot.
+run stop settles every record still linked before the task's stack is released.
 
 ## PACK-13: Executions and run stops
 

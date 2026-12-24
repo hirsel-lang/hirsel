@@ -551,21 +551,11 @@ terms sum to 16,515,072 bytes, which the reservation covers. The limit is
 one word of the task's context, at byte 24 of its first cache line, committed before the
 task first runs. A task takes its stack when it first runs; one cancelled before then may
 take none when releasing its inputs runs no user code. An `isolate` saves the word at entry
-and restores it when it returns or catches. The evaluator applies its build's allowance and
-margin to the bytes of its activations' frame slots.
+and restores it when it returns or catches.
 
-**The evaluator's task stacks.** Each evaluated task runs on its own stack of the default
-reservation above one guard page, switched by the evaluator on the thread that runs the
-program; a task is never an OS thread of its own. Its pages become writable from the top
-down: at each activation it enters and each provider operation it calls, the evaluator
-keeps 64 KiB below that point writable, growing by 16 KiB at a time. So a task's stack
-counts against the data limit for the pages made writable, as a native task's counts for
-the pages it touched, and a parked task keeps what it grew until it ends. A growth the
-host refuses is the run stop `HostMemory`; the evaluator's own calls past the last
-activation entered never reach the unwritable pages, so it never faults. A provider
-operation that needs more stack and never parks (signing, verifying, generating a key)
-runs on the thread's own stack while its task waits, as a native task runs such a call
-on its host stack.
+**Interpreted code.** `hirsel eval`, `std.guest.evaluate` and data hooks run on an
+interpreter, which uses no task stack. It admits 64 live activations, the entry included. The
+next one ends that evaluation with its own refusal, never with the cause `Stack`.
 
 ```hirsel
 fn depth(n: u64) -> u64 { if n == 0 { 0 } else { depth(n - 1) + 1 } }

@@ -584,7 +584,7 @@ For a `Dir`, the run opens the descriptor at the call's issue, with
 `O_RDONLY | O_DIRECTORY | O_CLOEXEC`. The callee owns it from then on and closes it exactly
 once. Bit 0 of `d_flags` is set when the `Dir` permits writing, and the other bits are zero.
 When the descriptor cannot be made, `d_fd` is -1 and the callee returns its own error. A `Dir`
-from `provide.dir` or a model world has no descriptor, so the call fails in FFI-6's preflight
+from `provide.dir` has no descriptor, so the call fails in FFI-6's preflight
 with `Fail("foreign call needs a host Dir")`.
 A function with a `take` parameter is a **release** of its kind. It has exactly the
 `Foreign` parameter and that one `take` parameter, and its result is `()` or a scalar, so the
