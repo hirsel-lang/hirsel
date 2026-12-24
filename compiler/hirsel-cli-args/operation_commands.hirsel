@@ -3,6 +3,8 @@ pub type HostOperation {
     hi: u64,
     lo: u64,
     request: String,
+    // The longest wait in milliseconds, 0 for no limit.
+    wait: Option[u64],
 }
 
 fn declined(
@@ -107,11 +109,22 @@ pub fn operation_read(
             "reading a Store operation is not available yet; only host/CATALOG/REQUEST can be read",
         ))
     }
+    let mut wait: Option[u64] = None
     if parse.has_option(commands, req, "--wait") {
-        return Error(read_later(
-            json,
-            "waiting for an operation is not available yet; run hirsel op get without --wait to read it once",
-        ))
+        let given = option.unwrap_or(startup_cmds.cli_opt_value(commands, req, "--wait"), "")
+        wait = match string.strip_prefix(given, "--wait=") {
+            None => Some(0),
+            Some(text) => match parse.wait_duration(text) {
+                Ok(ms) if ms > 0 => Some(ms),
+                _ => return Error(declined(
+                    json,
+                    "op get",
+                    Class(Invalid()),
+                    "invalid_input",
+                    "--wait=DURATION expects a positive duration such as 90s or 10m",
+                )),
+            },
+        }
     }
     if let Some(name) = context {
         if string.starts_with(name, "/") {
@@ -151,13 +164,18 @@ pub fn operation_read(
     }
     Ok(Plan(
         name: "op get",
-        contract: "read",
+        contract: if option.is_some(wait) {
+            "wait"
+        } else {
+            "read"
+        },
         json,
         operation: Read(HostOperation(
             context: take context,
             hi,
             lo,
             request: std.hex.encode(operation),
+            wait,
         )),
     ))
 }
@@ -188,7 +206,13 @@ fn read_target(
     } else {
         "text"
     }
-    Ok((clone(local.state), ["operation", take format, "\(op.hi)", "\(op.lo)", clone(op.request)]))
+    let mut args: List[
+        String,
+    ] = ["operation", take format, "\(op.hi)", "\(op.lo)", clone(op.request)]
+    if let Some(limit) = op.wait {
+        list.push(mut args, "\(limit)")
+    }
+    Ok((clone(local.state), take args))
 }
 
 fn phase_effect(phase: String) -> Option[(String, bool)] {
@@ -209,7 +233,82 @@ fn phase_effect(phase: String) -> Option[(String, bool)] {
     }
 }
 
-fn read_envelope(op: HostOperation, raw: String) -> Option[String] {
+fn read_command(op: HostOperation, json: bool) -> List[String] {
+    let mut argv: List[
+        String,
+    ] = ["hirsel", "op", "get", "host/\(op.hi:016x)\(op.lo:016x)/\(op.request)"]
+    if let Some(name) = op.context {
+        list.push(mut argv, "--context")
+        list.push(mut argv, clone(name))
+    }
+    if json {
+        list.push(mut argv, "--json")
+    }
+    take argv
+}
+
+fn read_later_hint(op: HostOperation) -> String {
+    let mut words: List[String] = []
+    for word in read_command(op, false) {
+        list.push(
+            mut words,
+            if string.contains(word, " ") {
+                std.json.quote(word)
+            } else {
+                clone(word)
+            },
+        )
+    }
+    let mut line = "read it later with: "
+    string.join(mut line, words, " ")
+    take line
+}
+
+type WaitEnd {
+    kind: String,
+    exit: table.ExitClass,
+    code: String,
+    why: String,
+}
+
+// The statuses of `fleet_ask operation` that carry the last state of a waited operation.
+fn wait_end(op: HostOperation, status: u8) -> Option[WaitEnd] {
+    let _ = op.wait?
+    match status {
+        68 => Some(WaitEnd(
+            kind: "Failed",
+            exit: Negative(),
+            code: "failed",
+            why: "the operation failed",
+        )),
+        69 => Some(WaitEnd(
+            kind: "AwaitDecision",
+            exit: Blocked(),
+            code: "held",
+            why: "the operation is waiting for a decision",
+        )),
+        70 => Some(WaitEnd(
+            kind: "Observed",
+            exit: Blocked(),
+            code: "pending",
+            why: "the host cannot tell yet whether the release was installed",
+        )),
+        71 => Some(WaitEnd(
+            kind: "Observed",
+            exit: Blocked(),
+            code: "deadline",
+            why: "the operation had not ended when the wait reached its time limit; it continues on the host",
+        )),
+        _ => None,
+    }
+}
+
+fn read_envelope(
+    plan: Plan,
+    op: HostOperation,
+    raw: String,
+    end: Option[WaitEnd],
+) -> Option[String] {
     region r {
         let Ok(doc) = std.json.parse(r, clone(raw)) else {
             return None
@@ -226,30 +325,73 @@ fn read_envelope(op: HostOperation, raw: String) -> Option[String] {
         let catalog = "\(op.hi:016x)\(op.lo:016x)"
         let id = "host/\(catalog)/\(op.request)"
         let next = if moving {
-            let mut argv: List[String] = ["hirsel", "op", "get", clone(id)]
-            if let Some(name) = op.context {
-                list.push(mut argv, "--context")
-                list.push(mut argv, clone(name))
-            }
-            list.push(mut argv, "--json")
-            render.argv_action(argv, Some("Read the operation again."))
+            render.argv_action(read_command(op, true), Some("Read the operation again."))
         } else {
             ""
         }
+        let (
+            kind,
+            exit,
+            diagnostics,
+            error,
+        ): (String, table.ExitClass, String, String) = match end {
+            None => (
+                if option.is_some(op.wait) {
+                    "Completed"
+                } else {
+                    "Observed"
+                },
+                Success(),
+                "[]",
+                "null",
+            ),
+            Some(end) => {
+                let class: render.Exit = Class(end.exit)
+                let mut refusal = render.refusal_envelope(
+                    plan.name,
+                    plan.contract,
+                    class,
+                    end.code,
+                    render.concern_for(class, end.code),
+                    end.why,
+                    None,
+                )
+                refusal.retry = if moving {
+                    RetryRead()
+                } else {
+                    NoRetry()
+                }
+                let (diagnostics, error) = render.refusal_members(refusal)
+                (clone(end.kind), clone(end.exit), take diagnostics, take error)
+            },
+        }
         Some(
-            "{\"v\":2,\"command\":\"op get\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"operation\":{\"kind\":\"host\",\"authority\":\"\(catalog)\",\"request_id\":\"\(op.request)\",\"id\":\"\(id)\",\"evidence\":\"authority_catalog\"},\"outcome\":{\"kind\":\"Observed\",\"effect\":\"\(effect)\",\"phase\":\"\(phase)\"},\"result\":\(raw),\"diagnostics\":[],\"error\":null,\"next\":[\(next)]}\n",
+            "{\"v\":2,\"command\":\"op get\",\"contract\":\"\(plan.contract)\",\"exit\":\(table.exit_code(exit)),\"exit_class\":\"\(table.exit_name(exit))\",\"operation\":{\"kind\":\"host\",\"authority\":\"\(catalog)\",\"request_id\":\"\(op.request)\",\"id\":\"\(id)\",\"evidence\":\"authority_catalog\"},\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(effect)\",\"phase\":\"\(phase)\"},\"result\":\(raw),\"diagnostics\":\(diagnostics),\"error\":\(error),\"next\":[\(next)]}\n",
         )
     }
 }
 
 fn read_output(plan: Plan, op: HostOperation, status: u8, out: Bytes, err: Bytes) -> render.Output {
-    if status == 0 {
+    if status == 130 && option.is_some(op.wait) {
+        return declined(
+            plan.json,
+            plan.name,
+            Class(Interrupted()),
+            "interrupted", "stopped waiting; the operation on the host is unchanged. To \(read_later_hint(op))",
+        )
+    }
+    let end = wait_end(op, status)
+    if status == 0 || option.is_some(end) {
+        let (exit, note) = match end {
+            Some(end) => (render.exit_status(Class(end.exit)), "hirsel: \(end.code): \(end.why)\n"),
+            None => (0u8, ""),
+        }
         if let Some(text) = string.view_utf8(out) {
             if !plan.json {
-                return render.Output(status: 0, out: clone(text), err: "")
+                return render.Output(status: exit, out: clone(text), err: take note)
             }
-            if let Some(reply) = read_envelope(op, clone(std.string.trim(text))) {
-                return render.Output(status: 0, out: take reply, err: "")
+            if let Some(reply) = read_envelope(plan, op, clone(std.string.trim(text)), end) {
+                return render.Output(status: exit, out: take reply, err: "")
             }
         }
         return declined(

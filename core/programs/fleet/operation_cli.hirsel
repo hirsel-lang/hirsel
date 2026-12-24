@@ -5,6 +5,23 @@ const CHANGED_CATALOG: u8 = 67
 
 const DENIED_READ: u8 = 77
 
+// How a wait ended when the operation did not complete. Its last state is on standard output.
+const OPERATION_FAILED: u8 = 68
+
+const OPERATION_HELD: u8 = 69
+
+const OPERATION_UNDECIDED: u8 = 70
+
+const WAIT_EXPIRED: u8 = 71
+
+const ASK_MS: u64 = 5000
+
+const FIRST_PAUSE_MS: u64 = 100
+
+const LONGEST_PAUSE_MS: u64 = 5000
+
+const SILENT_MS: u64 = 600000
+
 fn field(mut out: String, name: String, value: String) {
     string.push(mut out, ",\"\(name)\":")
     std.json.push_quoted(mut out, value)
@@ -220,6 +237,88 @@ fn operation_refusal(why: platform.operator.ClientError) -> (u8, String) {
     }
 }
 
+/// The exit a wait ends with in `phase`, or None while the operation is still running.
+fn ended(phase: platform.operator.Phase) -> Option[u8] {
+    match phase {
+        InstalledPhase(_, _, report) => match report.pause {
+            StartFailed(_) => Some(OPERATION_FAILED),
+            _ => Some(0),
+        },
+        RetiredPhase => Some(0),
+        FailedPhase(..) => Some(OPERATION_FAILED),
+        AwaitDecision(_) => Some(OPERATION_HELD),
+        UndecidedPhase(..) => Some(OPERATION_UNDECIDED),
+        AwaitInput(_)
+            | AdmittingPhase(_)
+            | AwaitConfirm(_)
+            | AssemblingPhase(_)
+            | PreparingPhase(_)
+            | PendingPhase(..)
+            | RetiringPhase
+            | AwaitStorePhase(_) => None,
+    }
+}
+
+fn may_answer_later(why: platform.operator.ClientError) -> bool {
+    match why {
+        Refusal(BusyClass, _) => true,
+        Exchange(Malformed) | Exchange(ReplyCapacity) => false,
+        Exchange(_) => true,
+        _ => false,
+    }
+}
+
+/// Repeats `ask` until the operation ends. The host has no signal for this that would not also
+/// take the operation over from the connection that owns it. A limit of 0 is no limit.
+fn await_operation(
+    c: Clock,
+    limit_ms: u64,
+    ask: scoped fn(
+        u64,
+    ) -> Result[platform.operator.OperationStatus, platform.operator.ClientError] waits,
+) -> Result[(platform.operator.OperationStatus, u8), (u8, String)] waits {
+    let started = host.mono_ns(c)
+    let mut last: Option[platform.operator.OperationStatus] = None
+    let mut heard = started
+    let mut pause = FIRST_PAUSE_MS
+    loop {
+        let spent = (host.mono_ns(c) - started) / 1000000
+        let left = if limit_ms == 0 {
+            LONGEST_PAUSE_MS
+        } else if spent < limit_ms {
+            limit_ms - spent
+        } else {
+            0u64
+        }
+        let silent = (host.mono_ns(c) - heard) / 1000000
+        if left == 0 || (limit_ms == 0 && silent >= SILENT_MS) {
+            let Some(take status) = replace(mut last, None) else {
+                return Error((75, "the host did not answer within the time limit"))
+            }
+            if silent <= ASK_MS + LONGEST_PAUSE_MS {
+                return Ok((take status, WAIT_EXPIRED))
+            }
+            return Error((
+                75, "the host has not answered for \(silent / 1000) seconds, so the state of the operation is unknown; check that the host is running, then read the operation again",
+            ))
+        }
+        match ask(std.order.min(left, ASK_MS)) {
+            Ok(take status) => {
+                if let Some(exit) = ended(status.phase) {
+                    return Ok((take status, exit))
+                }
+                last = Some(take status)
+                heard = host.mono_ns(c)
+            },
+            Error(why) => if option.is_none(last) || !may_answer_later(why) {
+                return Error(operation_refusal(why))
+            },
+        }
+        std.clock.sleep_ns(c, std.order.min(pause, left) * 1000000)
+        pause = std.order.min(pause * 2, LONGEST_PAUSE_MS)
+    }
+}
+
 fn ask_operation(
     n: Net,
     c: Clock,
@@ -242,7 +341,18 @@ fn ask_operation(
     let Ok(id) = std.hex.decode_string(given) else {
         return Error(refuse(err, "operation", "expected a hexadecimal operation ID", 64))
     }
-    if args.len(argv) != 5 || list.len(id) != 16 || (format != "text" && format != "json") {
+    let waiting = args.len(argv) == 6
+    let limit = if waiting {
+        zeroable_count_arg(argv, 5, int.U64_MAX)
+    } else {
+        Some(0u64)
+    }
+    let Some(limit_ms) = limit else {
+        return Error(refuse(err, "operation", "expected a wait limit in milliseconds", 64))
+    }
+    if (args.len(argv) != 5 && !waiting)
+        || list.len(id) != 16
+        || (format != "text" && format != "json") {
         return Error(refuse(err, "operation", "invalid local operator arguments", 64))
     }
     let client = platform.operator.unix_client(
@@ -252,19 +362,32 @@ fn ask_operation(
         platform.operator.MAX_FRAME,
     )
     let request = std.hex.encode(id)
-    match platform.operator.operation_status(client, id, within(c, 5000)) {
-        Ok(status) => {
+    let read = scoped fn(
+        ms: u64,
+    ) -> Result[platform.operator.OperationStatus, platform.operator.ClientError] waits {
+        platform.operator.operation_status(client, id, within(c, ms))
+    }
+    let answered = if waiting {
+        await_operation(c, limit_ms, read)
+    } else {
+        match read(ASK_MS) {
+            Ok(take status) => Ok((take status, 0u8)),
+            Error(why) => Error(operation_refusal(why)),
+        }
+    }
+    match answered {
+        Ok((status, exit)) => {
             let shown = if format == "json" {
                 operation_json(request, status)
             } else {
                 operation_text("host/\(hi:016x)\(lo:016x)/\(request)", status)
             }
             stdout.write(out, shown) ?=> |_| Exit(status: 74)
+            if exit != 0 {
+                return Error(Exit(status: exit))
+            }
             Ok(())
         },
-        Error(why) => {
-            let (status, detail) = operation_refusal(why)
-            Error(cli_support.refuse(err, "hirsel op get", detail, status))
-        },
+        Error((status, detail)) => Error(cli_support.refuse(err, "hirsel op get", detail, status)),
     }
 }

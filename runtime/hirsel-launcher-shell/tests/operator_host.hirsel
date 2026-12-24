@@ -5,6 +5,12 @@ fn report() -> platform.operator.Report {
     done
 }
 
+fn unstarted() -> platform.operator.Report {
+    let mut done = report()
+    done.pause = StartFailed("exit 3")
+    done
+}
+
 fn decision() -> platform.operator.Decision {
     platform.operator.Decision(
         gate_toolchain: None,
@@ -59,8 +65,23 @@ fn state(id: Bytes, phase: platform.operator.Phase) -> platform.operator.Answer 
     )
 }
 
-// The first byte of the operation ID selects what the host says about it.
-fn answer(ask: platform.operator.Ask, hi: u64, lo: u64) -> Option[platform.operator.Answer] {
+// What the host has been asked so far. A request that is not a read silences it for good.
+type Seen {
+    reads: Map[u8, u64],
+    changed: bool,
+}
+
+// The first byte of the operation ID selects what the host says about it. An operation that is
+// waited for moves on by the number of times it was read.
+fn answer(
+    mut seen: Seen,
+    ask: platform.operator.Ask,
+    hi: u64,
+    lo: u64,
+) -> Option[platform.operator.Answer] {
+    if seen.changed {
+        return None
+    }
     let attempt = platform.launcher.Attempt(hi: 1, lo: 2)
     match ask {
         IdentifyAsk => Some(CatalogAnswer(hi, lo)),
@@ -71,17 +92,57 @@ fn answer(ask: platform.operator.Ask, hi: u64, lo: u64) -> Option[platform.opera
         ) if h != hi || l != lo => Some(ErrorAnswer(ConflictClass, "catalog identity changed")),
         PinnedAsk(_, _, raw) => match platform.operator.decode_ask(raw)? {
             PlanAsk(id) => Some(held(id, hi, lo)),
-            StatusAsk(id) => match id[0] {
-                1 => Some(state(id, InstalledPhase(5, [170u8; 32], report()))),
-                2 => Some(state(id, UndecidedPhase(attempt, 6, "lost"))),
-                3 => Some(state(id, AwaitDecision(decision()))),
-                4 => Some(state([1u8; 16], InstalledPhase(5, [170u8; 32], report()))),
-                5 => None,
-                _ => Some(ErrorAnswer(UnknownRequestClass, "no request has this ID")),
+            StatusAsk(id) => {
+                let read = match map.get(seen.reads, id[0]) {
+                    Some(count) => count + 1,
+                    None => 1u64,
+                }
+                map.insert(mut seen.reads, id[0], read)
+                status(id, read)
             },
-            _ => Some(ErrorAnswer(ProtocolClass, "unexpected request")),
+            _ => {
+                seen.changed = true
+                None
+            },
         },
-        _ => Some(ErrorAnswer(ProtocolClass, "unexpected request")),
+        _ => {
+            seen.changed = true
+            None
+        },
+    }
+}
+
+fn status(id: Bytes, read: u64) -> Option[platform.operator.Answer] {
+    let attempt = platform.launcher.Attempt(hi: 1, lo: 2)
+    match id[0] {
+        1 => Some(state(id, InstalledPhase(5, [170u8; 32], report()))),
+        2 => Some(state(id, UndecidedPhase(attempt, 6, "lost"))),
+        3 => Some(state(id, AwaitDecision(decision()))),
+        4 => Some(state([1u8; 16], InstalledPhase(5, [170u8; 32], report()))),
+        5 => None,
+        7 => match read {
+            1 => Some(state(id, AssemblingPhase(attempt))),
+            2 | 4 => None,
+            3 => Some(ErrorAnswer(BusyClass, "one request at a time")),
+            5 => Some(state(id, PendingPhase(attempt, 5))),
+            6 => Some(state(id, AwaitStorePhase(report()))),
+            _ => Some(state(id, InstalledPhase(5, [170u8; 32], report()))),
+        },
+        8 => Some(state(id, AssemblingPhase(attempt))),
+        9 => Some(
+            if read == 1 {
+                state(id, PreparingPhase(attempt))
+            } else {
+                state(id, FailedPhase(InvalidClass, "bad recipe", report()))
+            },
+        ),
+        10 => Some(state(id, InstalledPhase(5, [170u8; 32], unstarted()))),
+        11 => if read == 1 {
+            Some(state(id, PreparingPhase(attempt)))
+        } else {
+            Some(state([1u8; 16], InstalledPhase(5, [170u8; 32], report())))
+        },
+        _ => Some(ErrorAnswer(UnknownRequestClass, "no request has this ID")),
     }
 }
 
@@ -93,6 +154,7 @@ pub fn main(a: Args, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
     }
     let mut listener = take opened
     stdout.write(out, "ready\n") ?=> |_| Exit(status: 1)
+    let mut seen = Seen(reads: map.new(), changed: false)
     let end: Until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 300000))
     while let Ok(take socket) = host.accept_unix(mut listener, end) {
         let (take rd, take wr) = net.split(take socket)
@@ -102,7 +164,7 @@ pub fn main(a: Args, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
             let Some(ask) = platform.operator.decode_ask(body) else {
                 break
             }
-            let Some(reply) = answer(ask, hi, lo) else {
+            let Some(reply) = answer(mut seen, ask, hi, lo) else {
                 break
             }
             let frame = option

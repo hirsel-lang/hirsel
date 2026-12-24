@@ -43,7 +43,7 @@ sudo install -d -m 0700 -o hirsel -g hirsel /var/lib/hirsel-cli
 sudo -u hirsel env HOME=/var/lib/hirsel-cli hirsel login /var/lib/hirsel --local
 ```
 
-Login prints the host's catalog ID, saves the context as `local` and makes it the active one. With the same `HOME`, `hirsel op get host/CATALOG/REQUEST` reads one operation from the host.
+Login prints the host's catalog ID, saves the context as `local` and makes it the active one. With the same `HOME`, `hirsel op get host/CATALOG/REQUEST` reads one operation from the host. Add `--wait` to read it until it ends; Ctrl-C stops the wait and leaves the operation unchanged.
 
 This version can't connect as an operator from another machine yet. Signing in with `hirsel login HOST:PORT --invitation FILE` comes in a follow-up.
 

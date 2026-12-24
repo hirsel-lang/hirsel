@@ -531,9 +531,26 @@ An ID the host does not know, or one that belongs to another host than the conte
 names, exits 1. A host that does not answer, or whose reply does not match the
 request, exits 75 and no state is shown.
 
-This version serves `hirsel login STATE --local` and one read of a host operation
+`--wait` reads the operation again until it ends, with pauses that grow from 100 ms
+to 5 s, and prints its last state:
+
+| The wait ends when | Exit | `outcome.kind` | `error.code` |
+|---|---|---|---|
+| the release is installed or the group retired | 0 | `Completed` | |
+| the operation failed, or the installed release did not start | 1 | `Failed` | `failed` |
+| the operation is held for a decision | 75 | `AwaitDecision` | `held` |
+| the host cannot tell whether the release was installed | 75 | `Observed` | `pending` |
+| DURATION has passed | 75 | `Observed` | `deadline` |
+
+Once the host has answered, a lost connection or a busy host does not end the wait.
+Without DURATION it stops with exit 75 after ten minutes without an answer. A first
+read that fails, an unknown ID and a reply that does not match end it at once, as
+without `--wait`. Ctrl-C exits 130, leaves the operation unchanged and prints the
+`op get` command that reads it later.
+
+This version serves `hirsel login STATE --local` and reads a host operation
 by its ID. It refuses the other forms by name with exit 75: `login --invitation`
-and, for `op get`, `--wait`, `@PLAN.json`, a Store operation and an absolute
+and, for `op get`, `@PLAN.json`, a Store operation and an absolute
 `--context` file. Signing in from another machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
