@@ -351,8 +351,10 @@ Each read and write carries its deadline. Between successful operations the task
 clock again, including when the next operation is ready. Every handler wait uses the
 earlier of its own deadline and the handler deadline. Check the handler deadline on return
 from the wait. Body reads, runner calls and reads obey this bound. A route's `steps` bounds pure computation (MEM-30). Before commit an expired
-first-head, idle, head or body deadline gives 408, and an expired handler deadline gives
-503. Both close the connection. After commit, timeout closes without another status.
+first-head, head or body deadline gives 408, and an expired handler deadline gives
+503. Both close the connection. A connection that has sent no byte of a request when its
+first-head or idle deadline expires closes without a reply or linger. Bytes that arrived
+before the close are still read. After commit, timeout closes without another status.
 
 The ingress applies `first_head_ms` from accept to each new HTTP/1.1 connection on both of
 its public ports, including port 80 when that port only redirects. The limit is the same

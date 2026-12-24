@@ -71,7 +71,7 @@ pub fn guard_read(
     reply.auth_end = end
 }
 
-type HeadResult: key = Ready | PeerClosed | Rejected(u16)
+type HeadResult: key = Ready | PeerClosed | IdleExpired | Rejected(u16)
 
 pub opaque type DrainSignal: send {
     deadline: Latest[Option[u64]]
@@ -127,6 +127,30 @@ fn receive_head(
     host.recv_bounded(mut r, mut b, allowance, At(c, deadline))
 }
 
+// Takes what has already arrived. A deadline just past the clock's reading never waits.
+fn receive_arrived(
+    mut r: ReadHalf,
+    mut b: Bytes,
+    c: Clock,
+    cfg: Config,
+) -> Result[u64, NetError] waits {
+    receive_head(mut r, mut b, c, host.mono_ns(c) + 1, cfg)
+}
+
+// Without a byte of a request there is nothing to answer: a client just sending one would take
+// a 408 as the answer to it.
+fn head_expired(mut r: ReadHalf, mut b: Bytes, c: Clock, cfg: Config) -> HeadResult waits {
+    if list.len(b) == 0 {
+        match receive_arrived(mut r, mut b, c, cfg) {
+            Ok(0) => return PeerClosed,
+            Ok(_) => {},
+            Error(TimedOut) => return IdleExpired,
+            Error(_) => return PeerClosed,
+        }
+    }
+    Rejected(408)
+}
+
 fn read_head(
     mut r: ReadHalf,
     mut b: Bytes,
@@ -146,13 +170,19 @@ fn read_head(
     if !first {
         if list.len(b) == 0 {
             let idle = clock.deadline_after_ms(start, cfg.idle_ms)
-            if host.mono_ns(c) >= idle {
-                return Rejected(408)
+            let waited = if host.mono_ns(c) >= idle {
+                Error(TimedOut)
+            } else {
+                receive_head(mut r, mut b, c, idle, cfg)
             }
-            match receive_head(mut r, mut b, c, idle, cfg) {
+            let received = match waited {
+                Error(TimedOut) => receive_arrived(mut r, mut b, c, cfg),
+                other => other,
+            }
+            match received {
                 Ok(0) => return PeerClosed,
                 Ok(_) => {},
-                Error(TimedOut) => return Rejected(408),
+                Error(TimedOut) => return IdleExpired,
                 Error(_) => return PeerClosed,
             }
         }
@@ -162,7 +192,7 @@ fn read_head(
     loop {
         let until = clamp_deadline(signal, deadline)
         if host.mono_ns(c) >= until {
-            return Rejected(408)
+            return head_expired(mut r, mut b, c, cfg)
         }
         match scan_head(b, mut h, mut cur, cfg.head_max, cfg.fields_max) {
             HeadComplete => return Ready,
@@ -180,7 +210,7 @@ fn read_head(
                 Rejected(400)
             },
             Ok(_) => {},
-            Error(TimedOut) => return Rejected(408),
+            Error(TimedOut) => return head_expired(mut r, mut b, c, cfg),
             Error(_) => return PeerClosed,
         }
     }
