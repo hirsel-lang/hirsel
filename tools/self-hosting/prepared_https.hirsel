@@ -44,6 +44,32 @@ type Channel {
 
 const IDLE_NS: u64 = 60000000000
 
+// The time a request has: the nanosecond all of it ends by, or the seconds each connect,
+// write or read may take.
+type Allowance = EndsBy(u64) | EachWithin(u64)
+
+fn step_deadline(clock: Clock, allowance: Allowance) -> u64 waits {
+    match allowance {
+        EndsBy(end) => end,
+        EachWithin(seconds) => {
+            int.saturating_add(host.mono_ns(clock), seconds * 1000000000)
+        },
+    }
+}
+
+fn channel(fd: u64, clock: Clock, allowance: Allowance) -> Channel {
+    match allowance {
+        EndsBy(deadline) => Channel(fd, deadline, idle: None),
+        EachWithin(
+            seconds,
+        ) => Channel(
+            fd,
+            deadline: 18446744073709551615,
+            idle: Some((clone(clock), seconds * 1000000000)),
+        ),
+    }
+}
+
 fn wire(
     ch: Channel,
     mut out: Bytes,
@@ -591,6 +617,7 @@ pub fn git_exchange(
     done
 }
 
+/// One request to a registry that may send nothing for `silence` seconds at a time.
 pub fn registry_request(
     clock: Clock,
     random: Random,
@@ -598,14 +625,30 @@ pub fn registry_request(
     url: String,
     body: Bytes,
     limit: u64,
-    deadline: u64,
+    silence: u64,
 ) -> Result[Bytes, String] waits {
     let method = if list.is_empty(body) {
         "GET"
     } else {
         "POST"
     }
-    https_request(clock, random, roots, url, method, b"", body, limit, deadline)
+    let Reply(
+        payload: take payload,
+        ..,
+    ) = https_reply(
+        clock,
+        random,
+        roots,
+        url,
+        method,
+        b"",
+        true,
+        body,
+        limit,
+        EachWithin(silence),
+        Public,
+    )?
+    Ok(take payload)
 }
 
 /// Posts one directory query and returns the reply with the release head it names.
@@ -621,7 +664,19 @@ pub fn directory_request(
     let Reply(
         release_head: take served,
         payload: take payload,
-    ) = https_reply(clock, random, roots, url, "POST", b"", true, body, limit, deadline, Public)?
+    ) = https_reply(
+        clock,
+        random,
+        roots,
+        url,
+        "POST",
+        b"",
+        true,
+        body,
+        limit,
+        EndsBy(deadline),
+        Public,
+    )?
     Ok((take payload, take served))
 }
 
@@ -656,7 +711,19 @@ pub fn https_exchange(
     let Reply(
         payload: take payload,
         ..,
-    ) = https_reply(clock, random, roots, url, verb, bearer, reuse, body, limit, deadline, Public)?
+    ) = https_reply(
+        clock,
+        random,
+        roots,
+        url,
+        verb,
+        bearer,
+        reuse,
+        body,
+        limit,
+        EndsBy(deadline),
+        Public,
+    )?
     Ok(take payload)
 }
 
@@ -665,8 +732,8 @@ pub fn registry_read(
     origin: String,
     url: String,
     limit: u64,
+    silence: u64,
 ) -> Result[Bytes, String] waits {
-    let deadline = int.saturating_add(host.mono_ns(network.clock), 60000000000u64)
     let Reply(
         payload: take payload,
         ..,
@@ -680,7 +747,7 @@ pub fn registry_read(
         false,
         b"",
         limit,
-        deadline,
+        EachWithin(silence),
         Registry(clone(origin)),
     )?
     Ok(take payload)
@@ -709,7 +776,7 @@ pub fn actions_identity(
         false,
         b"",
         65536,
-        deadline,
+        EndsBy(deadline),
         ActionsJob,
     ) {
         Ok(Reply(payload: take payload, ..)) => Ok(take payload),
@@ -738,7 +805,7 @@ fn https_reply(
     reuse: bool,
     body: Bytes,
     limit: u64,
-    deadline: u64,
+    allowance: Allowance,
     route: Route,
 ) -> Result[Reply, String] waits {
     let reach = admitted(route, url, bearer, option.is_some(roots))?
@@ -746,7 +813,7 @@ fn https_reply(
     let trust = if let Some(pem) = roots {
         std.x509_key.anchors_from_pem(pem) ?=> |_| "TLS verification failed: invalid roots"
     } else {
-        trust_roots(deadline)?
+        trust_roots(step_deadline(clock, allowance))?
     }
     let mut method = clone(verb)
     let mut current = clone(url)
@@ -762,14 +829,14 @@ fn https_reply(
             return Error("too many redirects")
         }
         list.push(mut seen, clone(current))
-        let fd = dial(dest, deadline)?
+        let fd = dial(dest, step_deadline(clock, allowance))?
         let mut location: Option[String] = None
         let mut served: Option[String] = None
         let mut payload: Bytes = []
         let mut status = 0u16
         let mut refused = false
         let done = http_exchange(
-            Channel(fd, deadline, idle: None),
+            channel(fd, clock, allowance),
             clock,
             random,
             trust,

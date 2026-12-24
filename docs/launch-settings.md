@@ -640,7 +640,7 @@ Bounds concurrent registry fetches. The host checks that it can fund their frame
 
 Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 60 seconds.
 
-Bounds the wait for the next byte of a registry response.
+Bounds each wait to connect to a registry, to send to it and to receive its next TLS record. A request may take longer than this while the registry keeps answering.
 
 <a id="build-recording"></a>
 
