@@ -1601,9 +1601,9 @@ starts in the App's workspace directory, as under `hirsel run`, and
 can take the HTTP address of one Place. Dev refuses any other address it asks for.
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
 manifest does not set.
-It also refuses an `app.grants` that leaves out a grant the Place's manifest declares, because
-dev builds a Place with every grant its manifest declares. A foreground program gets only the
-grants the App permits, as under `hirsel run`.
+Dev builds each Place and the foreground program with only the grants the App permits, as
+`hirsel run` does. It refuses a program whose entry takes a grant the App leaves out, and names
+that grant.
 
 **Addresses.** Dev binds to `127.0.0.1`. The public port defaults to a free one that dev
 chooses, and every other listener to port 0, so sessions from different checkouts can run
@@ -3105,7 +3105,7 @@ nothing:
    at the deadline is killed with its process group, and the verdict is `Red` with the one
    row `the tests had not all ended by the admission deadline`.
 5. **The binding.** `Admitted`'s summary gains `gate: Option[Green(tree, H, toolchain)]`.
-   Here `tree` is the SHA-256 of the tree's `launcher.Manifest` codec bytes, the bytes the
+   Here `tree` is the SHA-256 of the tree's `launcher.Manifest` bytes, the bytes the
    operator's Begin carried ("Source by content"), and `toolchain`
    the launcher's toolchain identity, and the host records all three in D's row. H is the
    content of the package's sources and does not move with the toolchain, so the toolchain
@@ -3259,14 +3259,28 @@ rebuilds, migrates, renames or drops, for display.
 **Source by content.** A source is sent as a manifest, not inline:
 
 ```text
-Manifest { package, grants, dirs, required_entries, files: List[ManifestFile] }
+Manifest { package, grants, dirs, required_entries, files: List[ManifestFile], withheld }
 ManifestFile { path: String, digest: H, len: u64 }
 ```
 
-`package`, `grants`, `dirs` and `required_entries` are the Tree's fields. `files` is sorted
+`package`, `grants`, `dirs`, `required_entries` and `withheld` are the Tree's fields. `files` is sorted
 by path with no repeats, and no path is a directory of another (`a` beside `a/b` is
 `Invalid`). Paths follow the Tree's rules, and the lengths add up to at most the content allowance. This one form replaces the inline `Source(tree)` on the operator socket.
 The launcher still receives a whole `launcher.Tree`, which the host assembles.
+
+`withheld` lists the grants to build the program without, as pairs of `u32` and `String`: a grant's
+place in the `Program.grants` of the package's own manifest, from 0 and with directories counted,
+and its text there. Places rise and never repeat. A manifest that withholds nothing ends after
+`files`. Otherwise the encoded list follows, and an empty list or a byte after it is refused. A
+program with fewer grants therefore has its own digest and request, and one that keeps every grant
+has the bytes it had before the field existed. A host that doesn't know the field refuses the
+longer form.
+
+The build refuses a place or text that doesn't match the package's manifest, and any `withheld` when
+that manifest declares no grants. `grants` and `dirs` that restate the manifest's list must leave
+the withheld ones out. A Decision shows each one under `grants.dropped` as `withheld PLACE: GRANT`.
+A release that stops withholding a grant always waits for a Decision, which shows it under
+`grants.added` as `no longer withheld PLACE: GRANT`. A hub source carries none.
 
 - **The group's blob set.** Each group has one set of blobs, kept in a host catalog table
   `blobs` keyed by (group incarnation, digest). It holds the blobs named by the manifest of
@@ -3309,7 +3323,8 @@ The launcher still receives a whole `launcher.Tree`, which the host assembles.
   and published dependencies reached through Toolchain rows. Fleet copies the
   list into Register or Begin without inferring approval from uploaded files.
   A member's `grants` and `dirs` become its tree's grant arguments. The CLI sends both
-  empty for a package that declares `Program.grants`, and the build follows the manifest.
+  empty for a package that declares `Program.grants`, and the build follows the manifest without
+  the member's `withheld` grants.
 - **Library release files.** For `LibraryAssets` carried by a saved pre-cutover desired row
   (fresh releases stage immutable files with [`app.place_assets`](app.md#app-1-one-value-in-ordinary-hirsel)),
   the operator binds the
@@ -3360,7 +3375,7 @@ What the host does where the rules above leave a choice, and why:
   tells no group what another linked. A lock that is not a version 1 lock is `Invalid`.
   This all-pins check covers operator group source only. A class
   `publish` verifies its pins through its own sealed view instead ("Published classes").
-- **Green names the manifest.** `Admitted.gate`'s `tree` is SHA-256 of the manifest's codec
+- **Green names the manifest.** `Admitted.gate`'s `tree` is SHA-256 of the manifest's
   bytes, the bytes the operator signed off on sending, not of the assembled tree.
 - **The CLI.** `hirsel deploy PACKAGE --source DIR` walks DIR: every regular
   file by its `/`-joined UTF-8 path, skipping any component that starts with `.`, and
@@ -4593,7 +4608,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
      whose missing objects the host requests from its client, or `Publication(root)`,
      whose objects the launcher reads from its own code store, or `Source(tree)`. A tree
      is the codec bytes of `launcher.Tree`: a package path, the grants and `--dir`
-     bindings to publish with, and the files (within the admitted content allowance, plain relative paths,
+     bindings to publish with, the manifest grants to build without, and the files (within the admitted content allowance, plain relative paths,
      no repeats). The launcher writes the files to fresh scratch and runs its own
      `hirsel build PACKAGE --emit recipe --code-store DIR --frozen` there as a child, under the launcher's compiler
      store, package store and code store and the toolchain's memory limit, which it

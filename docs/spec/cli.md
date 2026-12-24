@@ -1167,6 +1167,13 @@ build evidence. Omit `--emit`, `--recipe`, `--remote`, workspace selectors,
 `--product`, `--image`, `--show-settings` and `--manifest`.
 A build writes no [debug bundle](../debug-bundle.md); `hirsel debug bundle` does.
 
+`--withhold AT=GRANT` builds a recipe without one grant that the manifest lists. `AT` is the grant's
+place in `program.grants`, from 0 and with directories counted, and `GRANT` is how a review spells
+it, as in `--withhold '1=Clock'`. Repeat the option in rising order. The build fails when the
+manifest has no grants of its own, when `GRANT` is not what stands at `AT`, or when the entry takes
+a grant it leaves out. It needs `--emit recipe`. An App narrows its members with
+[`app.grants`](app.md) instead.
+
 ### Selected assembly
 
 `hirsel build PACKAGE --release --selection FILE` uses the machine code in a selection from

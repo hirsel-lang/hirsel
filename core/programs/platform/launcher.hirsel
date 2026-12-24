@@ -176,7 +176,11 @@ pub type Tree: codec + send {
     grants: List[String],
     dirs: List[String],
     files: List[places.TreeFile],
-    required_entries: List[RequiredEntry]
+    required_entries: List[RequiredEntry],
+    // The grants to build the program without. Each has its place in the grant list of the
+    // package's own manifest, from 0 and in rising order, and its text there. That list holds
+    // directories and other grants together, unlike `dirs` and `grants` above.
+    withheld: List[(u32, String)],
 }
 
 pub type RequiredEntry: codec + send {
@@ -184,12 +188,84 @@ pub type RequiredEntry: codec + send {
     key: Bytes
 }
 
-pub type Manifest: codec + send {
+/// A `Tree` with the digests of its files. `manifest_bytes` and `read_manifest` are its only
+/// encoding: requests and groups store those bytes, and their hash identifies a release.
+pub type Manifest: send {
+    package: String,
+    grants: List[String],
+    dirs: List[String],
+    required_entries: List[RequiredEntry],
+    files: List[ManifestFile],
+    withheld: List[(u32, String)],
+}
+
+// The bytes every manifest starts with. `withheld` follows them only when it is not empty, because
+// a release that withholds nothing must keep the bytes and the hash that are already stored.
+type ManifestBase: codec + send {
     package: String,
     grants: List[String],
     dirs: List[String],
     required_entries: List[RequiredEntry],
     files: List[ManifestFile]
+}
+
+/// Why `withheld` is not a list of grants to leave out, or `None`.
+pub fn withheld_fault(withheld: List[(u32, String)]) -> Option[String] {
+    for i in 1u64 .. list.len(withheld) {
+        let (at, grant) = view withheld[i]
+        if at <= withheld[i - 1u64].0 {
+            return Some("withheld grant \(at), `\(grant)`, is repeated or out of order")
+        }
+    }
+    None
+}
+
+pub fn manifest_bytes(m: Manifest) -> Result[Bytes, String] {
+    if let Some(take why) = withheld_fault(m.withheld) {
+        return Error(take why)
+    }
+    let base = ManifestBase(
+        package: clone(m.package),
+        grants: clone(m.grants),
+        dirs: clone(m.dirs),
+        required_entries: clone(m.required_entries),
+        files: clone(m.files),
+    )
+    let c: std.codec.Codec[ManifestBase] = std.codec.of()
+    let mut out: Bytes = list.new()
+    std.codec.encode(c, mut out, base) ?=> |_| "the source manifest does not encode"
+    if !list.is_empty(m.withheld) {
+        let tail: std.codec.Codec[List[(u32, String)]] = std.codec.of()
+        std.codec.encode(tail, mut out, m.withheld) ?=> |_| "the withheld grants do not encode"
+    }
+    Ok(take out)
+}
+
+/// Reads what `manifest_bytes` wrote, and nothing else.
+pub fn read_manifest(b: Bytes) -> Result[Manifest, String] {
+    let c: std.codec.Codec[ManifestBase] = std.codec.of()
+    let mut at = 0u64
+    let base = std.codec.take_with(b, mut at, c) ?=> |_| "the source is not a manifest"
+    let mut withheld: List[(u32, String)] = list.new()
+    if at < list.len(b) {
+        let tail: std.codec.Codec[List[(u32, String)]] = std.codec.of()
+        withheld = std.codec.decode_at(tail, b, at)
+            ?=> |_| "the manifest's list of withheld grants is cut off or has bytes after it"
+        if list.is_empty(withheld) {
+            return Error("the manifest has an empty list of withheld grants")
+        }
+        if let Some(take why) = withheld_fault(withheld) {
+            return Error("the manifest is refused: \(why)")
+        }
+    }
+    Ok(Manifest(
+        package: clone(base.package),
+        grants: clone(base.grants),
+        dirs: clone(base.dirs),
+        required_entries: clone(base.required_entries),
+        files: clone(base.files),
+        withheld: take withheld,
+    ))
 }
 
 pub type ClassAssetReuse: codec + send {
@@ -256,14 +332,13 @@ fn plain_path(path: String) -> bool noalloc {
     true
 }
 
-pub fn manifest_of(b: Bytes, source_bytes: u64, manifest_bytes: u64) -> Option[Manifest] {
-    if list.len(b) > manifest_bytes {
-        return None
+/// Reads the manifest of a new request, and checks its files and its size.
+pub fn manifest_of(b: Bytes, source_bytes: u64, most: u64) -> Result[Manifest, String] {
+    let invalid = "the source is not a manifest within its limits"
+    if list.len(b) > most {
+        return Error(invalid)
     }
-    let c: std.codec.Codec[Manifest] = std.codec.of()
-    let Ok(m) = std.codec.decode(c, b) else {
-        return None
-    }
+    let m = read_manifest(b)?
     let empty = sha256.hash(list.new())
     let mut paths: Map[Bytes, ()] = map.new()
     let mut total = 0u64
@@ -271,12 +346,12 @@ pub fn manifest_of(b: Bytes, source_bytes: u64, manifest_bytes: u64) -> Option[M
     while i < list.len(m.files) {
         let f = m.files[i]
         if !plain_path(f.path) || list.len(f.digest) != 32u64 || f.len > source_bytes - total {
-            return None
+            return Error(invalid)
         }
         if f.len == 0u64 {
             for k in 0 .. 32u64 {
                 if f.digest[k] != empty[k] {
-                    return None
+                    return Error(invalid)
                 }
             }
         }
@@ -284,7 +359,7 @@ pub fn manifest_of(b: Bytes, source_bytes: u64, manifest_bytes: u64) -> Option[M
         if i > 0u64 {
             match order.compare(m.files[i - 1u64].path, f.path) {
                 Less => (),
-                _ => return None,
+                _ => return Error(invalid),
             }
         }
         let mut key: Bytes = list.new()
@@ -298,21 +373,13 @@ pub fn manifest_of(b: Bytes, source_bytes: u64, manifest_bytes: u64) -> Option[M
         for ch in pb {
             if ch == 47u8 {
                 if let Some(_) = map.get(paths, prefix) {
-                    return None
+                    return Error(invalid)
                 }
             }
             list.push(mut prefix, ch)
         }
     }
-    Some(m)
-}
-
-pub fn recorded_manifest(b: Bytes) -> Option[Manifest] {
-    let c: std.codec.Codec[Manifest] = std.codec.of()
-    match std.codec.decode(c, b) {
-        Ok(take m) => Some(take m),
-        Error(_) => None,
-    }
+    Ok(take m)
 }
 
 pub fn foreign_or_exec(grant: String) -> bool {
