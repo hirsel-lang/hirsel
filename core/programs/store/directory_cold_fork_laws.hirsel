@@ -49,6 +49,56 @@ fn cold_fork_window(trace: List[std.sim.fs.IoEvent], window: u64) -> Result[Cold
     Error(Missing("cold fork root barrier"))
 }
 
+// The journal's I/O in the first window, in serving order. §3.3 lets END's own
+// sync run after the ack, on either side of a barrier, so it is left out.
+fn cold_fork_order(trace: List[std.sim.fs.IoEvent], seq: u64) -> Result[String, Error] {
+    let segment = types.capacity(manifest.disk_path("j-", seq, ""))?
+    let ending = types.capacity(manifest.disk_path("j-", seq, ".end"))?
+    let mut segment_node: Option[u64] = None
+    let mut end_node: Option[u64] = None
+    let mut seen = 0u64
+    let mut order = string.new()
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                seen += 1
+                if seen == 2 {
+                    return Ok(order)
+                }
+            },
+            DirectorySynced(_, names) => {
+                for (name, node) in names {
+                    if name == string.as_bytes(segment) {
+                        segment_node = Some(node)
+                    } else if name == string.as_bytes(ending) {
+                        end_node = Some(node)
+                    }
+                }
+            },
+            FileChanged(node) if seen == 1 => {
+                let file = if segment_node == Some(node) {
+                    "segment"
+                } else if end_node == Some(node) {
+                    "END"
+                } else {
+                    "other"
+                }
+                string.push(mut order, "\(file) write;")
+            },
+            FileSynced(node) if seen == 1 && end_node != Some(node) => {
+                let file = if segment_node == Some(node) {
+                    "segment"
+                } else {
+                    "other"
+                }
+                string.push(mut order, "\(file) sync;")
+            },
+            _ => (),
+        }
+    }
+    Error(Missing("cold fork root barrier"))
+}
+
 // Y1: wait for every queued group, so a fork sends no preceding group.
 fn cold_fork_drain(mut db: Db) -> Result[(), Error] waits {
     let preceding = Ticket(
@@ -202,6 +252,7 @@ fn cold_fork_reopen(
 type ColdForkIo {
     fork: ColdForkWindow,
     far: ColdForkWindow,
+    order: String,
     pack_bytes: u64
 }
 
@@ -282,7 +333,12 @@ fn cold_fork_io(
     }
     close(take db)?
     let trace = cold_fork_unmount(take m)
-    Ok(ColdForkIo(fork: cold_fork_window(trace, 0)?, far: cold_fork_window(trace, 1)?, pack_bytes))
+    Ok(ColdForkIo(
+        fork: cold_fork_window(trace, 0)?,
+        far: cold_fork_window(trace, 1)?,
+        order: cold_fork_order(trace, seq)?,
+        pack_bytes,
+    ))
 }
 
 @test
@@ -305,12 +361,11 @@ fn directory_cold_fork_reads_no_checkpoint_page(
                 } else {
                     "empty tail"
                 }
-                let text = "cold fork \(count) rows, \(pin_text), \(tail_text): fork reads \(io.fork.reads) (\(io.fork.read_bytes) B), writes \(io.fork.changed), syncs \(io.fork.synced); far leaf reads \(io.far.reads) (\(io.far.read_bytes) B); packs \(io.pack_bytes) B\n"
-                // §3.3: an isolated group is one durable segment write plus the END
-                // it publishes, both O_DSYNC; a hydration reads, a cut writes packs.
+                let text = "cold fork \(count) rows, \(pin_text), \(tail_text): fork reads \(io.fork.reads) (\(io.fork.read_bytes) B), journal I/O \(io.order) far leaf reads \(io.far.reads) (\(io.far.read_bytes) B); packs \(io.pack_bytes) B\n"
+                // §3.3: a group's segment write is durable before END names it, and
+                // both precede the ack; a hydration reads, a cut writes packs.
                 if io.fork.reads != 0
-                    || io.fork.changed > 2
-                    || io.fork.synced != io.fork.changed
+                    || io.order != "segment write;segment sync;END write;"
                     || io.far.reads == 0 {
                     fail(take text)
                 }
