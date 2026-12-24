@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The one bootstrap shim for native-ci. Exec reads its policy when a program is built and names each
 # tool by real path, so the first policy cannot come from an Exec-granted Hirsel program.
-# The runtime driver provides the input list. Approval text lives in exec_policy.hirsel.
+# The runtime driver provides the input list. Approval text lives in tools/ci/projection.
 #
 #   build.sh TARGET|all [KIT_DIR RT_BUILD [LIBSYSTEM_TBD]]   build target/hirsel-ci/TARGET/native-ci
 #       HIRSEL_CI_GIT_DIR=COMMON_GIT_DIR approves that directory, read-only, for a linked worktree
@@ -159,7 +159,7 @@ build() {
     sed -i "s|Program(module: Some(\"main\"))|Program(module: Some(\"main\"), grants: Some([Stdin, Stdout, Stderr, $grants]))|" "$stage/work/ci/hirsel.hdata"
     mkdir "$stage/compiler"
     cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-compiler} "$stage/compiler/"
-    cat "$native/emit.hirsel" tools/hirsel-ci/exec_policy.hirsel >"$stage/compiler/hirsel-compiler/main.hirsel"
+    cat "$native/emit.hirsel" tools/ci/projection/{exec,native}_policy.hirsel >"$stage/compiler/hirsel-compiler/main.hirsel"
     cat "$native/image.hirsel" >>"$stage/compiler/hirsel-compiler/native_object.hirsel"
     cat "$native/member.hirsel" >>"$stage/compiler/hirsel-compiler/check_package.hirsel"
     (

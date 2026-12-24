@@ -35,7 +35,7 @@ The generated policy names Git,
 Hirsel and the runtime builder by real path, restricts their command prefixes
 and fixes the checkout and child environment. Rebuild when these change.
 The first argument must approve the embedded policy and all three profiles.
-[exec_policy.hirsel](exec_policy.hirsel) generates both the approval file and
+[native_policy.hirsel](../ci/projection/native_policy.hirsel) generates both the approval file and
 the kernel constants that embed it; the build runs it through the staged
 emitter. `build.sh` is the only shell left here. Exec reads its policy when the
 program is built, naming each tool by real path, so something
@@ -222,7 +222,7 @@ Tests that start programs run only under an approval for their package:
 ```bash
 policy=target/tooling-exec.hdata
 hirsel_ci dev run origin/main \
-  --exec "tools/ci/tooling/exec_laws $commit $compiler $(sha256sum "$policy" | cut -d' ' -f1) $policy cat,sh"
+  --exec "tools/ci/projection/exec_laws $commit $compiler $(sha256sum "$policy" | cut -d' ' -f1) $policy cat,sh"
 ```
 
 Write the policy file yourself and read it before approving it. The runner never writes one. The approval names the

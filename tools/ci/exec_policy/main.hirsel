@@ -1,0 +1,410 @@
+// Prints the Exec policy one CI step approves. An Exec-granted program reads its policy when it is
+// built, so this program holds no Exec grant and writes the first one.
+//   hirsel run tools/ci/exec_policy --offline --grant Stdout --grant Stderr -- NAME KEY=VALUE... > FILE
+
+const SYSTEM: String = "/usr/bin:/bin"
+
+type Inputs {
+    given: List[(String, String)]
+}
+
+/// KEY=VALUE words: every required key once, optional keys at most once and nothing else. Every value
+/// is an absolute path but `path`, a search path.
+fn inputs(
+    words: List[String],
+    required: List[String],
+    optional: List[String],
+) -> Result[Inputs, String] {
+    let mut given: List[(String, String)] = []
+    for word in words {
+        let Some((key, value)) = string.split_once(word, "=") else {
+            return Error("expected KEY=VALUE, not `\(word)`")
+        }
+        if !list.contains(required, key) && !list.contains(optional, key) {
+            return Error("unexpected `\(key)`")
+        }
+        if list.any(
+            given,
+            scoped fn(entry: (String, String)) -> bool {
+                entry.0 == key
+            },
+        ) {
+            return Error("`\(key)` is given twice")
+        }
+        if value == "" || (key != "path" && !string.starts_with(value, "/")) {
+            return Error("`\(key)` needs an absolute path, not `\(value)`")
+        }
+        list.push(mut given, (string.from(key), string.from(value)))
+    }
+    let v = Inputs(given: given)
+    for key in required {
+        if at(v, key) == "" {
+            return Error("missing `\(key)`")
+        }
+    }
+    Ok(v)
+}
+
+fn at(v: Inputs, key: String) -> String {
+    for (name, value) in v.given {
+        if name == key {
+            return clone(value)
+        }
+    }
+    ""
+}
+
+fn fixed(key: String, value: String) -> (String, doc.exec_policy.Env) {
+    (clone(key), Fixed(clone(value)))
+}
+
+fn callers(mut env: List[(String, doc.exec_policy.Env)], keys: List[String]) {
+    for key in keys {
+        list.push(mut env, (clone(key), Caller))
+    }
+}
+
+fn profile(
+    name: String,
+    image: String,
+    argv0: String,
+    args: List[List[doc.exec_policy.Arg]],
+    env: List[(String, doc.exec_policy.Env)],
+    dirs: List[(String, String)],
+) -> doc.exec_policy.Profile {
+    doc.exec_policy.Profile(
+        name: clone(name),
+        image: clone(image),
+        argv0: clone(argv0),
+        args: clone(args),
+        env: clone(env),
+        dirs: clone(dirs),
+    )
+}
+
+/// The compiler with every argument, for a program that chooses its own commands.
+fn hirsel(
+    v: Inputs,
+    env: List[(String, doc.exec_policy.Env)],
+    dir: String,
+) -> doc.exec_policy.Profile {
+    profile("hirsel", at(v, "image"), "hirsel", [[Rest]], env, [(clone(dir), at(v, dir))])
+}
+
+fn qns_hirsel(v: Inputs) -> doc.exec_policy.Profile {
+    profile(
+        "hirsel",
+        at(v, "image"),
+        "hirsel",
+        [[Rest]],
+        [fixed("HOME", at(v, "home")), fixed("PATH", SYSTEM), fixed("TMPDIR", at(v, "temp"))],
+        [("root", at(v, "repo")), ("work", at(v, "work"))],
+    )
+}
+
+/// `endpoints` are the programs the gate builds under its work directory and starts through env.
+fn qns_local(v: Inputs, endpoints: List[String]) -> List[doc.exec_policy.Profile] {
+    let work: List[(String, String)] = [("work", at(v, "work"))]
+    let mut forms: List[List[doc.exec_policy.Arg]] = []
+    for name in endpoints {
+        list.push(mut forms, [Lit("\(at(v, "work"))/bin/\(name)"), Rest])
+    }
+    [
+        qns_hirsel(v),
+        profile("endpoint", at(v, "env"), "env", forms, [], work),
+        profile(
+            "identity", "\(at(v, "temp"))/identity",
+            "identity",
+            [[Lit("cert-ed25519"), Rest]],
+            [],
+            work,
+        ),
+    ]
+}
+
+fn qns_interop(v: Inputs) -> List[doc.exec_policy.Profile] {
+    let work: List[(String, String)] = [("work", at(v, "work"))]
+    let home = fixed("HOME", at(v, "home"))
+    let system = fixed("PATH", SYSTEM)
+    let compose: List[String] = ["COMPOSE_PROJECT_NAME", "COMPOSE_ANSI", "COMPOSE_PROGRESS"]
+    let mut docker: List[(String, doc.exec_policy.Env)] = [clone(home), clone(system)]
+    callers(mut docker, compose)
+    callers(
+        mut docker,
+        [
+            "CLIENT",
+            "SERVER",
+            "CERTS",
+            "CLIENT_WWW",
+            "CLIENT_DOWNLOADS",
+            "SERVER_WWW",
+            "SERVER_DOWNLOADS",
+        ],
+    )
+    let mut runner: List[
+        (String, doc.exec_policy.Env),
+    ] = [clone(home), fixed("PATH", "\(at(v, "temp"))/qns-venv/bin:\(SYSTEM)")]
+    callers(mut runner, compose)
+    [
+        qns_hirsel(v),
+        profile(
+            "docker",
+            at(v, "docker"),
+            "docker",
+            [
+                [Lit("build"), Rest],
+                [Lit("version"), Rest],
+                [Lit("pull"), Rest],
+                [Lit("image"), Lit("inspect"), Rest],
+                [Lit("ps"), Rest],
+                [Lit("compose"), Rest],
+            ],
+            docker,
+            work,
+        ),
+        profile(
+            "git",
+            at(v, "git"),
+            "git",
+            [
+                [Lit("-C"), Any, Lit("rev-parse"), Lit("HEAD")],
+                [Lit("-C"), Any, Lit("archive"), Lit("-o"), Any, Any],
+            ],
+            [clone(home), clone(system)],
+            work,
+        ),
+        profile(
+            "tar",
+            at(v, "tar"),
+            "tar",
+            [[Lit("-xf"), Any, Lit("-C"), Any]],
+            [clone(system)],
+            work,
+        ),
+        profile(
+            "tshark",
+            at(v, "tshark"),
+            "tshark",
+            [[Lit("--version")], [Lit("-n"), Lit("-r"), Rest]],
+            [home, clone(system)],
+            work,
+        ),
+        profile("editcap", at(v, "editcap"), "editcap", [[Lit("--version")]], [system], work),
+        profile("runner", at(v, "python"), "python", [[Lit("run.py"), Rest]], runner, work),
+    ]
+}
+
+fn proof_tools(v: Inputs) -> List[doc.exec_policy.Profile] {
+    let mut out: List[doc.exec_policy.Profile] = []
+    let mut env: List[
+        (String, doc.exec_policy.Env),
+    ] = [fixed("PATH", "\(at(v, "home"))/.elan/bin:\(SYSTEM)"), fixed("HOME", at(v, "home"))]
+    callers(mut env, ["TRACE_FILE", "LEAN_PATH", "LEAN_NUM_THREADS"])
+    for name in ["java", "lake", "git"] {
+        if at(v, name) != "" {
+            list.push(
+                mut out,
+                profile(
+                    name,
+                    at(v, name),
+                    name,
+                    [[Rest]],
+                    env,
+                    [("repo", at(v, "repo")), ("veil", at(v, "veil"))],
+                ),
+            )
+        }
+    }
+    if at(v, "image") != "" {
+        list.push(mut out, hirsel(v, [fixed("PATH", SYSTEM), fixed("HOME", at(v, "home"))], "repo"))
+    }
+    out
+}
+
+fn policy(name: String, words: List[String]) -> Result[List[doc.exec_policy.Profile], String] {
+    let jobs = fixed("HIRSEL_MAX_JOBS", "2")
+    match name {
+        "law-board" => {
+            let v = inputs(words, ["image", "path", "home", "repo"], [])?
+            let mut env: List[
+                (String, doc.exec_policy.Env),
+            ] = [fixed("PATH", at(v, "path")), fixed("HOME", at(v, "home")), jobs]
+            callers(mut env, ["TMPDIR"])
+            Ok([hirsel(v, env, "repo")])
+        },
+        "law-board-part" => {
+            let v = inputs(words, ["image", "path", "home", "cache", "repo"], [])?
+            let mut env: List[
+                (String, doc.exec_policy.Env),
+            ] = [
+                fixed("PATH", at(v, "path")),
+                fixed("HOME", at(v, "home")),
+                fixed("HIRSEL_CACHE_DIR", at(v, "cache")),
+                jobs,
+            ]
+            callers(mut env, ["TMPDIR"])
+            Ok([hirsel(v, env, "repo")])
+        },
+        "hirsel-test" => {
+            let v = inputs(words, ["image", "path", "home", "repo"], [])?
+            let mut env: List[
+                (String, doc.exec_policy.Env),
+            ] = [fixed("PATH", at(v, "path")), fixed("HOME", at(v, "home")), jobs]
+            callers(mut env, ["HIRSEL_CACHE_DIR", "TMPDIR"])
+            Ok([hirsel(v, env, "repo")])
+        },
+        "client-corpus" => {
+            let v = inputs(words, ["image", "path", "home", "repo"], [])?
+            Ok([
+                hirsel(
+                    v,
+                    [fixed("PATH", at(v, "path")), fixed("HOME", at(v, "home")), jobs],
+                    "repo",
+                ),
+            ])
+        },
+        "corpus-link" => {
+            let v = inputs(words, ["image", "path", "home", "work"], [])?
+            let mut env: List[
+                (String, doc.exec_policy.Env),
+            ] = [fixed("PATH", at(v, "path")), fixed("HOME", at(v, "home"))]
+            callers(mut env, ["XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"])
+            Ok([hirsel(v, env, "work")])
+        },
+        "recovery-fuzz" => {
+            let v = inputs(words, ["image", "home", "repo"], [])?
+            Ok([hirsel(v, [fixed("PATH", SYSTEM), fixed("HOME", at(v, "home"))], "repo")])
+        },
+        "mutants" | "test-runner" | "optimization" => {
+            let dir = if name == "mutants" {
+                "repo"
+            } else {
+                "work"
+            }
+            let v = inputs(words, ["image", "home", "cache", clone(dir)], [])?
+            Ok([
+                hirsel(
+                    v,
+                    [
+                        fixed("PATH", SYSTEM),
+                        fixed("HOME", at(v, "home")),
+                        fixed("HIRSEL_CACHE_DIR", at(v, "cache")),
+                    ],
+                    dir,
+                ),
+            ])
+        },
+        "compute" => {
+            let v = inputs(words, ["image", "work"], [])?
+            Ok([profile("host", at(v, "image"), "host", [[]], [], [("work", at(v, "work"))])])
+        },
+        "h3spec" => {
+            let v = inputs(words, ["image", "home", "temp", "repo", "work", "env"], [])?
+            let mut out = qns_local(v, ["endpoint-h3-local"])
+            let mut env: List[(String, doc.exec_policy.Env)] = [fixed("LANG", "C.UTF-8")]
+            callers(mut env, ["SSL_CERT_FILE", "SSL_CERT_DIR", "SYSTEM_CERTIFICATE_PATH"])
+            list.push(
+                mut out,
+                profile(
+                    "h3spec", "\(at(v, "temp"))/h3spec",
+                    "h3spec",
+                    [[Lit("--debug"), Rest]],
+                    env,
+                    [("work", at(v, "work"))],
+                ),
+            )
+            Ok(out)
+        },
+        "qns-loopback" => {
+            let v = inputs(words, ["image", "home", "temp", "repo", "work", "env"], [])?
+            Ok(qns_local(v, ["endpoint-hq-local", "endpoint-h3-local"]))
+        },
+        "qns-interop" => {
+            let v = inputs(
+                words,
+                [
+                    "image",
+                    "home",
+                    "temp",
+                    "repo",
+                    "work",
+                    "docker",
+                    "git",
+                    "tar",
+                    "tshark",
+                    "editcap",
+                    "python",
+                ],
+                [],
+            )?
+            Ok(qns_interop(v))
+        },
+        "proof-tools" => Ok(proof_tools(
+            inputs(words, ["home", "repo", "veil"], ["java", "lake", "git", "image"])?,
+        )),
+        _ => Error("no policy is named `\(name)`"),
+    }
+}
+
+/// `token` goes into the file, so the caller must create it readable by its owner alone.
+fn tiers(words: List[String], token: String) -> Result[List[doc.exec_policy.Profile], String] {
+    let v = inputs(words, ["gh", "git", "home", "repo"], [])?
+    let mut out: List[doc.exec_policy.Profile] = []
+    for name in ["gh", "git"] {
+        list.push(
+            mut out,
+            profile(
+                name,
+                at(v, name),
+                name,
+                [[Rest]],
+                [fixed("PATH", SYSTEM), fixed("HOME", at(v, "home")), fixed("GH_TOKEN", token)],
+                [("repo", at(v, "repo"))],
+            ),
+        )
+    }
+    Ok(out)
+}
+
+fn print(
+    made: Result[List[doc.exec_policy.Profile], String],
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    match made {
+        Ok(profiles) => {
+            stdout.write(out, doc.exec_policy.text(profiles)) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write_line(err, "exec-policy: \(why)")
+            Error(Exit(status: 2))
+        },
+    }
+}
+
+fn operands(argv: Args) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some(word) = args.get(argv, at) {
+        list.push(mut out, clone(word))
+        at += 1
+    }
+    out
+}
+
+pub fn main(argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let words = operands(argv)
+    if list.is_empty(words) {
+        return print(Error("expected NAME KEY=VALUE..."), out, err)
+    }
+    print(policy(words[0], list.slice(words, 1, list.len(words))), out, err)
+}
+
+pub fn status(argv: Args, vars: Env, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let made = match env.get(vars, "GH_TOKEN") {
+        Ok(Some(token)) => tiers(operands(argv), token),
+        _ => Error("missing GH_TOKEN"),
+    }
+    print(made, out, err)
+}
