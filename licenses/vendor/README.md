@@ -10,19 +10,19 @@ is pinned separately in the lock files.
 | assets | [assets](https://github.com/hirsel-lang/assets/tree/d50cc373f48ea020f9faa0a8ac842f881a8c355e) |
 | aws_sigv4 | [aws_sigv4](https://github.com/hirsel-lang/aws_sigv4/tree/427c7582460506d63bef034f1f01390d16ca527b) |
 | bitpack | [bitpack](https://github.com/hirsel-lang/bitpack/tree/1f33848e7f2552d5308958957f74b801f6893886) |
-| acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/b1454edc1fa1ff6e8830be1cfcecd8a7a6ffcb5c) |
+| acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/695637395dc974523c99a1fe9ff12a6cf034bd04) |
 | doc | [doc](https://github.com/hirsel-lang/doc/tree/614891f7b7a63f4c99582b07303bb5fb4e657eb4) |
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
 | git | [git](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd) |
 | h2 | [h2](https://github.com/hirsel-lang/h2/tree/ae9c17198604f56b5bf67595329164b71bc7a783) |
-| h3 | [h3](https://github.com/hirsel-lang/h3/tree/55bdf5227a85779937bfe0e91831b39d7013dba1) |
+| h3 | [h3](https://github.com/hirsel-lang/h3/tree/8a99cdb642855294e1c80d7f782ebb797e46caca) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
 | multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/907b2a1f0ce7dc9938ba3a381f7bb99e74925815) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/b184929b029bacf102e998bccd895ce0138558d9) |
-| quic | [quic](https://github.com/hirsel-lang/quic/tree/617200c4e5128c1e6da8569d0759beed61fd7a3a) |
-| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/33745553ff5b02bc23af4429f5fda93ca1c20e09) |
+| quic | [quic](https://github.com/hirsel-lang/quic/tree/1079e242892562dd95a70fc0dacae1229def8595) |
+| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/79424b6615b49447b0432554c75955ce76327964) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/cd6ebccec8a992a8874b7c78b78b0daec5641994) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The
