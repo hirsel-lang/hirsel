@@ -965,6 +965,8 @@ fn member_groups(
     graph: pack_export.GuestGraph,
     ids: Indices,
     names: List[String],
+    book: AddressBook,
+    mut linked: Linked,
 ) -> Result[List[List[Normalized]], String] {
     let mut rows: List[Option[Normalized]] = ir.empty_list()
     let mut callers: List[List[u32]] = ir.empty_list()
@@ -978,11 +980,22 @@ fn member_groups(
             return Error("duplicate CoreIR instance")
         }
         ir.map_insert(mut seen, ir.dup(instance.wire), true)
+        let function = normal_function(m, graph, n)
+        let written = if n < ids.direct {
+            map.get(book.functions, function)
+        } else {
+            map.get(book.made, instance.wire)
+        }
+        if let Some(at) = written {
+            map.insert(mut linked.known, function, at)
+        } else if n >= ids.direct {
+            map.insert(mut linked.made, function, ir.dup(instance.wire))
+        }
         ir.push(mut instances, take instance)
         ir.push(mut rows, None)
         ir.push(mut callers, ir.empty_list())
     }
-    let mut made = reached_forms(m, c, graph, ids, names, instances, mut digests)
+    let mut made = reached_forms(m, c, graph, ids, names, instances, mut digests, linked.known)
     let mut postorder: List[u32] = ir.empty_list()
     let mut pending: List[(u32, bool)] = [(0u32, false)]
     while let Some((id, exit)) = ir.pop(mut pending) {
@@ -991,7 +1004,7 @@ fn member_groups(
             ir.push(mut postorder, id)
             continue
         }
-        if option.is_some(rows[i]) || bodiless(m, graph, ids, id) {
+        if option.is_some(rows[i]) || bodiless(m, graph, ids, linked.known, id) {
             continue
         }
         let ready = match made {
@@ -1060,6 +1073,31 @@ fn member_groups(
     Ok(take groups)
 }
 
+// The addresses of the code that earlier entries of one checked program wrote (PROG-10).
+// An entry adds all of its graph or nothing, so no cycle is split.
+pkg type AddressBook {
+    functions: Map[u32, Inline[u8, 32]],
+    // An adapter, closure, finalizer or walk has no function number, so its instance names it.
+    made: Map[Bytes, Inline[u8, 32]],
+}
+
+pkg fn empty_book() -> AddressBook {
+    AddressBook(functions: map.new(), made: map.new())
+}
+
+// What one entry's graph is made of. Slots name each instance by `Normalized.function`.
+pkg type Linked {
+    members: List[u32],
+    known: Map[u32, Inline[u8, 32]],
+    made: Map[u32, Bytes],
+    // Whether a Place or a handoff ties the graph to its entry.
+    own: bool,
+}
+
+pkg fn nothing_linked() -> Linked {
+    Linked(members: ir.empty_list(), known: map.new(), made: map.new(), own: false)
+}
+
 // What every walk and layout of one checked program reads from all of it. Checked code
 // has many entries, so a caller that visits several builds this once.
 pkg type ProgramFacts {
@@ -1078,6 +1116,7 @@ pkg type ProgramFacts {
     walks: List[(u32, u32)],
     // The `send` and `cross` bounds of each type, which only a recipe's form states.
     crossing: List[u8],
+    book: AddressBook,
 }
 
 pkg fn program_facts(m: source.syntax.Module, c: check.Checked) -> ProgramFacts {
@@ -1098,6 +1137,7 @@ fn image_facts(m: source.syntax.Module, c: check.Checked) -> ProgramFacts {
         descriptors_of: map.new(),
         walks: recursive_walks(m, c),
         crossing: ir.empty_list(),
+        book: empty_book(),
     )
     for unit in m.units {
         ir.push(mut facts.paths, ir.dup(unit.name))
@@ -1146,8 +1186,8 @@ pub fn normalized(
     c: check.Checked,
     entry: u32,
 ) -> Result[List[List[Normalized]], String] {
-    let mut members: List[u32] = ir.empty_list()
-    normal_groups(m, c, program_facts(m, c), entry, false, false, mut members)
+    let mut linked = nothing_linked()
+    normal_groups(m, c, program_facts(m, c), entry, false, false, mut linked)
 }
 
 /// A native Program draws identities from its own runtime.
@@ -1156,20 +1196,20 @@ pub fn normalized_program(
     c: check.Checked,
     entry: u32,
 ) -> Result[List[List[Normalized]], String] {
-    let mut members: List[u32] = ir.empty_list()
-    normal_groups(m, c, program_facts(m, c), entry, true, false, mut members)
+    let mut linked = nothing_linked()
+    normal_groups(m, c, program_facts(m, c), entry, true, false, mut linked)
 }
 
 // The groups of a revision, which may name foreign code. The recipe writer refuses it.
-// Also adds to `members` each function the entry is made of. Foreign ones are in no group.
+// Writes only what the book does not hold. Foreign functions are in no group.
 pkg fn normalized_entry(
     m: source.syntax.Module,
     c: check.Checked,
     facts: ProgramFacts,
     entry: u32,
-    mut members: List[u32],
+    mut linked: Linked,
 ) -> Result[List[List[Normalized]], String] {
-    normal_groups(m, c, facts, entry, true, true, mut members)
+    normal_groups(m, c, facts, entry, true, true, mut linked)
 }
 
 fn normal_groups(
@@ -1179,7 +1219,7 @@ fn normal_groups(
     entry: u32,
     program: bool,
     foreign: bool,
-    mut members: List[u32],
+    mut linked: Linked,
 ) -> Result[List[List[Normalized]], String] {
     let paths = view facts.paths
     // Layout measurement can reach a callable type, such as a field of a
@@ -1225,7 +1265,8 @@ fn normal_groups(
         }
         measured = indices(m, c, facts, graph, paths, NormalizedBody, seeds, mut at)
     }
-    ir.extend(mut members, graph.members)
+    ir.extend(mut linked.members, graph.members)
+    linked.own = option.is_some(graph.place) || !list.is_empty(graph.handoffs)
     let mut ids = match measured {
         Ok(take ids) => take ids,
         Error(Layout(t)) if int.widen(t) < list.len(c.tys) => {
@@ -1322,7 +1363,7 @@ fn normal_groups(
     ids.scopes = scope_tables(m, c, graph, ids, names)?
     ids.primitives = primitive_pointers(ids)?
     ids.layouts = row_layouts(ids)
-    member_groups(m, c, graph, ids, names)
+    member_groups(m, c, graph, ids, names, facts.book, mut linked)
 }
 
 fn walk_normal(
@@ -1345,6 +1386,7 @@ fn walk_normal(
         foreign,
         false,
         drops,
+        facts.book.functions,
     ) {
         Ok(take g) => Ok(take g),
         Error(pack_export.MissingBody(i)) if int.widen(i) < list.len(m.functions) => {
