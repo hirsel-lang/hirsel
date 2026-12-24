@@ -329,7 +329,7 @@ publication resources.
 
 ### Portable App archives
 
-`hirsel pack app.hirsel -o notes.hpkg --offline` captures the checked composition, selected package closure and asset trees. The explicit composition path selects an App. A directory still selects library packing. The output must be new. Packing reopens the bytes before installing the file. `hirsel inspect notes.hpkg --json` shows the portable root, declarations, requirements, provenance, sites and inventory without launching a member.
+`hirsel pack app.hirsel -o notes.hpkg --offline` captures the checked composition, selected package closure and asset trees. The explicit composition path selects an App. A directory still selects library packing. The output must be new. Packing checks the foreign files of each captured member as library packing does, by [FFI-3](foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking), and captures the bytes that match their pins. Packing reopens the bytes before installing the file. `hirsel inspect notes.hpkg --json` shows the portable root, declarations, requirements, provenance, sites and inventory without launching a member.
 
 Use `http.origin_site(app.origin("web"), owner)` for a named host and `app.region_placement(owner, app.site_region("home"))` for a named placement. A created Place's wildcard uses `http.suffix_site(app.suffix("children"), configuration)`. Bind with `--set deploy.origin.web=one.example`, `--set deploy.region.home=local` or `--set 'deploy.suffix.children=*.one.example'`. These are operator inputs. Unknown, duplicate and incompatible bindings fail. The checker validates the resulting publications together. Unbound sites remain unresolved.
 
