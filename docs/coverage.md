@@ -85,7 +85,7 @@ A **site** is a place that a test can reach. There are two kinds:
 | `for` over an inclusive range (`a ..= b`), decision `.0` | the range has an item | the range is empty |
 | `for` over an inclusive range, decision `.1`, after each turn | that was the last item | another item follows |
 | `?` on a `Result` | it is `Error`, so the function returns | it is `Ok` |
-| `?` on an `Option` | it is `Some` | it is `None`, so the function returns |
+| `?` on an `Option` | it is `None`, so the function returns | it is `Some` |
 
 Nothing else is a site. `match` arms, guards, `if let` and `while let` patterns, `?=>`, and the two
 sides of `&&` and `||` are not counted. The arms inside a closure count for the function that holds it.
@@ -177,6 +177,9 @@ A `std.prop` property draws its data from `Config.seed`, which these options don
 must read its seed with `std.sim.world.test_seed` and store it there
 ([prop](../core/std/api/prop.md#sim-seeds)).
 
+In the toolchain repository, [seed campaigns](../tools/sim-campaign.md) run seeded tests on fresh
+seeds and keep their coverage.
+
 ## Work with saved profiles
 
 | Command | Does |
@@ -204,7 +207,7 @@ A profile is one JSON document. `--coverage-out` and `hirsel coverage merge -o` 
 
 | Field | Holds |
 |---|---|
-| `hirsel_coverage` | the format version, 3. Other versions are refused |
+| `hirsel_coverage` | the format version, 4. Other versions are refused, so save an older profile again |
 | `builds`, `scope` | the target and whether it was a release build; the packages that count |
 | `selection` | the number of tests and runs, and a digest of their names and seeds |
 | `runs`, `failed_runs`, `unobserved_runs` | how many runs were counted, how many of those failed, and how many were lost |

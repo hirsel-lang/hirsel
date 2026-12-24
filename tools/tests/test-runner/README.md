@@ -35,7 +35,7 @@ Nightly runs these:
 | `laws` | `--laws` reports the entry point and bounds of a property that changes its configuration, including one that takes `Tasks` and a corpus. |
 | `coverage_seeds` | `--coverage` folds a seeded sweep and counts passed and failed runs at each site. |
 | `coverage_laws` | `--laws` and `--coverage` each report the same rows alone and together, coverage keeps the test's own output, and a loop of five million steps stays observed. |
-| `coverage_runs` | `--coverage-runs` keeps one row per run and changes no total. |
+| `coverage_runs` | `--coverage-runs` keeps one row per run and changes no total. `?` reaches `yes` when it returns early, on an `Option` and on a `Result`. |
 | `coverage_targets` | `--coverage-targets` narrows the uncovered list to the given lines. |
 | `corpus` | A saved failure is replayed before a fresh search, a changed failure is told apart, and a stale case is retired. |
 | `rebind` | `--rebind-dir` moves one directory grant for one exact test or for a program run, keeps its rights and the other bindings, reuses no cached run and prints a receipt. |
