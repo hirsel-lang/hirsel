@@ -29,7 +29,7 @@ fn next_line(mut s: Spoken) -> Result[Option[String], String] waits {
     }
 }
 
-type Tally {
+type Tally: send {
     acked: u64,
     tried: u64,
     crashes: u64,
@@ -43,6 +43,30 @@ type Tally {
     thrown_out: u64,
     sound: u64,
     wasted: u64,
+    undecided: u64,
+    unsure: bool,
+    opened: u64,
+    cut: u64,
+}
+
+// The proxy in front of a case's server. Once commit `at` is on its way, the proxy
+// leaves the next head write in doubt.
+type Behind {
+    events: Receiver[Event],
+    aim: Latest[Aim],
+    at: Option[u64],
+}
+
+fn hear(b: Option[Behind], mut t: Tally) {
+    if let Some(b) = b {
+        while let Ok(e) = channel.try_receive(b.events) {
+            if e == Cut {
+                t.cut = t.cut + 1
+            } else {
+                t.opened = t.opened + 1
+            }
+        }
+    }
 }
 
 fn no_runs() -> Tally {
@@ -60,6 +84,10 @@ fn no_runs() -> Tally {
         thrown_out: 0,
         sound: 0,
         wasted: 0,
+        undecided: 0,
+        unsure: false,
+        opened: 0,
+        cut: 0,
     )
 }
 
@@ -79,6 +107,14 @@ fn number(text: String) -> Result[u64, String] {
     Ok(n)
 }
 
+fn salt_of(name: String) -> u64 {
+    let mut salt = 0u64
+    for b in string.as_bytes(name) {
+        salt = salt * 131 % 1000000007 + int.widen(b)
+    }
+    salt
+}
+
 /// The program's arguments: what it runs and what the Store may hold by now.
 fn words_for(mode: String, workload: String, t: Tally) -> List[String] {
     let how: String = if t.made {
@@ -89,7 +125,8 @@ fn words_for(mode: String, workload: String, t: Tally) -> List[String] {
     [clone(mode), clone(workload), take how, "\(t.acked)", "\(t.tried)", "\(t.crashes)"]
 }
 
-/// Runs the program once. Returns its last words when it finished.
+/// Runs the program once. True when it finished, and false when it was killed or
+/// ended `Undecided` (STORE-SPEC 12.3) after losing a connection.
 fn once(
     start: scoped fn(List[String]) -> Result[Spawned, ExecError] waits,
     c: Clock,
@@ -98,7 +135,10 @@ fn once(
     mut dice: std.rand.Pcg,
     mut marks: List[u64],
     mut t: Tally,
-) -> Result[Option[String], String] waits {
+    behind: Option[Behind],
+) -> Result[bool, String] waits {
+    hear(behind, mut t)
+    let before = t.cut
     let Spawned(
         take proc,
         take input,
@@ -116,7 +156,8 @@ fn once(
         killed = true
         t.in_open = t.in_open + 1
     }
-    let mut last: Option[String] = None
+    let mut done = false
+    let mut undecided = false
     while let Some(line) = next_line(mut said)? {
         let (word, rest) = match string.split_once(line, " ") {
             Some((a, b)) => (string.from(a), string.from(b)),
@@ -129,12 +170,11 @@ fn once(
                     std.process.kill(mut child) ?=> |_| "cannot kill"
                     return Error("held \(n), not \(t.acked)..\(t.tried)")
                 }
-                if n > t.acked {
-                    t.kept = t.kept + 1
+                if t.unsure {
+                    t.kept = t.kept + n - t.acked
+                    t.lost = t.lost + t.tried - n
                 }
-                if n < t.tried {
-                    t.lost = t.lost + 1
-                }
+                t.unsure = false
                 t.tried = n
                 opening = false
             }
@@ -142,6 +182,11 @@ fn once(
             t.acked = std.order.max(t.acked, n)
         } else if word == "TRY" {
             t.tried = std.order.max(t.tried, number(rest)?)
+            if let Some(b) = behind {
+                if t.undecided == 0 && b.at == Some(t.tried) {
+                    latest.publish(b.aim, arc.new(Next))
+                }
+            }
             if !killed && !list.is_empty(marks) && t.tried >= marks[0] {
                 list.remove(mut marks, 0)
                 let pauses: List[u64] = [0, 200000, 1000000, 3000000]
@@ -168,16 +213,28 @@ fn once(
                 t.sound = t.sound + marked
                 t.wasted = t.wasted + gone
             }
+        } else if word == "UNDECIDED" {
+            hear(behind, mut t)
+            if t.cut == before {
+                return Error("\(rest): undecided, but no connection was cut")
+            }
+            if let Some(b) = behind {
+                latest.publish(b.aim, arc.new(Off))
+            }
+            t.undecided = t.undecided + 1
+            t.unsure = true
+            undecided = true
         } else if word == "WRONG" {
             return Error(rest)
-        } else if word == "DONE" && !killed {
-            last = Some(rest)
+        } else if word == "DONE" {
+            done = true
         }
     }
     match std.process.wait(mut child, Never) ?=> |_| "cannot wait" {
-        Exited(0) => Ok(take last),
+        Exited(0) if done => Ok(true),
+        Exited(4) if undecided => Ok(false),
         Signalled(9) => if killed {
-            Ok(None)
+            Ok(false)
         } else {
             Error("killed from outside")
         },
@@ -194,40 +251,44 @@ fn drive_all(
     kills: u64,
     extra: List[String],
     commits: u64,
-) -> Result[String, String] waits {
-    let mut salt = 0u64
-    for b in string.as_bytes("\(mode)/\(workload)") {
-        salt = salt * 131 % 1000000007 + int.widen(b)
-    }
-    let mut dice = std.rand.new(seed, salt)
+    behind: Option[Behind],
+) -> Result[Tally, String] waits {
+    let mut dice = std.rand.new(seed, salt_of("\(mode)/\(workload)"))
     let mut marks = marks_in(mut dice, commits, kills)
     let mut t = no_runs()
-    let began = host.mono_ns(c)
-    let until = At(c, began + 170000000000)
+    let until = At(c, host.mono_ns(c) + 170000000000)
     while t.runs < 4 * (kills + 8) {
         t.runs = t.runs + 1
         let mut words = words_for(mode, workload, t)
         for word in extra {
             list.push(mut words, clone(word))
         }
-        if let Some(last) = once(start, c, until, words, mut dice, mut marks, mut t)? {
-            if string.ends_with(mode, "-cached")
-                && (t.thrown_out == 0 || t.sound == 0 || t.wasted > 0) {
+        let ended = match once(start, c, until, words, mut dice, mut marks, mut t, behind) {
+            Ok(ended) => ended,
+            Error(take why) => {
                 return Error(
-                    "Store did not use its pack cache: it replaced \(t.thrown_out) of \(t.worn) damaged tiles and \(t.wasted) of \(t.sound) sound ones",
+                    if t.undecided > 0 {
+                        "\(why), after ending undecided \(t.undecided) times"
+                    } else {
+                        take why
+                    },
                 )
-            }
-            if t.acked != commits {
-                return Error("acknowledged \(t.acked) of \(commits)")
-            }
-            let ms = (host.mono_ns(c) - began) / 1000000
-            let killed = "file_kills=\(t.crashes) commit_kills=\(t.in_commit) open_kills=\(t.in_open)"
-            let left = "unacked_kept=\(t.kept) unacked_lost=\(t.lost)"
-            let packs = "worn=\(t.worn) thrown_out=\(t.thrown_out) sound=\(t.sound) wasted=\(t.wasted)"
-            return Ok(
-                "commits=\(commits) runs=\(t.runs) \(killed) \(left) \(packs) ms=\(ms) | \(last)",
+            },
+        }
+        if !ended {
+            continue
+        }
+        if string.ends_with(mode, "-cached")
+            && (t.thrown_out == 0 || t.sound == 0 || t.wasted > 0) {
+            return Error(
+                "Store did not use its pack cache: it replaced \(t.thrown_out) of \(t.worn) damaged tiles and \(t.wasted) of \(t.sound) sound ones",
             )
         }
+        if t.acked != commits {
+            return Error("acknowledged \(t.acked) of \(commits)")
+        }
+        hear(behind, mut t)
+        return Ok(take t)
     }
     Error("too many runs")
 }

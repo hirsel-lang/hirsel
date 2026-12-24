@@ -2,8 +2,9 @@
 // the laws on simulated storage and `memory` a program with a Store in memory. The
 // rest is real storage: a disk with the process killed, a full disk, an S3 server
 // with the process killed, without and with a local pack cache that is damaged
-// between runs, and that server behind connections that drop. From the checkout
-// root, on Linux with openssl, and docker and curl for the last four.
+// between runs, that server behind connections that drop, and behind a proxy that
+// loses what would tell the Store how a head write ended. From the checkout root,
+// on Linux with openssl, and docker and curl for the last five.
 // Store is the one in KIT, so build KIT from this checkout:
 //
 //   KIT/hirsel build core/tools/store_real --frozen --grant Exec=host -o target/store-real
@@ -38,9 +39,8 @@ type Case: shareable + send {
     seed: u64,
 }
 
-// The S3 server's own port, and the one the Store connects to.
-type Servers: send {
-    origin: u16,
+type Server: shareable + send {
+    scheme: String,
     port: u16,
 }
 
@@ -49,12 +49,12 @@ type Lane: send {
     cases: List[Case],
     first: u64,
     kills: u64,
-    servers: Option[Servers],
+    server: Option[Server],
 }
 
 type Ended: send {
     at: u64,
-    outcome: Result[String, String],
+    outcome: Result[Tally, String],
 }
 
 fn say(out: Stdout, line: String) -> Result[(), Exit] waits {
@@ -310,7 +310,7 @@ fn commits_of(g: Rig, workload: String) -> Result[u64, String] waits {
     Ok(top)
 }
 
-fn make_bucket(g: Rig, origin: u16, name: String) -> Result[(), String] waits {
+fn make_bucket(g: Rig, s: Server, name: String) -> Result[(), String] waits {
     say_to(
         g,
         "",
@@ -326,10 +326,44 @@ fn make_bucket(g: Rig, origin: u16, name: String) -> Result[(), String] waits {
             "--aws-sigv4",
             "aws:amz:us-east-1:s3",
             "-X",
-            "PUT", "https://localhost:\(origin)/\(name)",
+            "PUT", "\(s.scheme)://localhost:\(s.port)/\(name)",
         ], "user = \"\(USER):\(g.password)\"\n",
     )?
     Ok(())
+}
+
+fn der_of(g: Rig, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(g.repo, mut raw, path) ?=> |_| "cannot read \(path)"
+    match std.pem.parse_any(raw, 65536) {
+        Ok(Some(take block)) => Ok(clone(block.der)),
+        _ => Error("\(path) is not PEM"),
+    }
+}
+
+fn proxy_for(g: Rig, c: Case) -> Result[Option[Proxy], String] waits {
+    if c.step == "drops" {
+        return Ok(Some(Cuts))
+    }
+    if c.step != "doubt" {
+        return Ok(None)
+    }
+    let key = secret.seal(der_of(g, "\(g.work)/certs/private.key")?, "tls_serve")
+        ?=> |_| "cannot use the server's key"
+    let identity = std.https.Identity(
+        names: ["localhost"],
+        chain: [der_of(g, "\(g.work)/certs/public.crt")?],
+        key: take key,
+    )
+    let Some(take site) = std.https.server([take identity]) else {
+        return Error("cannot use the server's certificate")
+    }
+    let doubt = if c.seed == 1 {
+        Written
+    } else {
+        Unwritten
+    }
+    Ok(Some(Aims(doubt, take site)))
 }
 
 fn killed(
@@ -337,17 +371,56 @@ fn killed(
     at_case: u64,
     c: Case,
     kills: u64,
-    servers: Option[Servers],
-) -> Result[String, String] waits {
+    server: Option[Server],
+) -> Result[Tally, String] waits {
     let name = "\(c.step)-\(c.mode)-\(c.workload)-\(c.seed)"
     let at = room(g, name)?
+    let commits = commits_of(g, c.workload)?
     let mut extra: List[String] = []
-    if let Some(s) = servers {
+    let mut behind: Option[Behind] = None
+    let mut proxy: Option[(Sender[()], Task[Result[(), String]])] = None
+    if let Some(s) = server {
         // A streamed Store's journal is named from its bucket's top, not from the
         // Store's own prefix, so each case has a bucket.
         let bucket = "modes-\(at_case)"
-        make_bucket(g, s.origin, bucket)?
-        extra = ["https://localhost:\(s.port)", "us-east-1", take bucket, "r/", clone(USER)]
+        make_bucket(g, s, bucket)?
+        let mut port = s.port
+        if let Some(take kind) = proxy_for(g, c)? {
+            let (
+                take listener,
+                addr,
+            ) = host.listen(g.net1, std.net.localhost(0), 64) ?=> |_| "cannot listen on loopback"
+            port = addr.port
+            let (stop, take stopped): (Sender[()], Receiver[()]) = channel.new(1)
+            let (tx, take events): (Sender[Event], Receiver[Event]) = channel.new(4096)
+            let aim = latest.new(arc.new(Off))
+            behind = Some(Behind(
+                events: take events,
+                aim: latest.handle(aim),
+                at: if c.step == "doubt" {
+                    Some(commits / 2)
+                } else {
+                    None
+                },
+            ))
+            let job = Dropper(
+                clock: g.clock,
+                net1: g.net1,
+                tasks: g.tasks,
+                origin: s.port,
+                listener: take listener,
+                proxy: take kind,
+                salt: salt_of(name),
+                aim: take aim,
+                events: take tx,
+                stop: take stopped,
+            )
+            proxy = Some((
+                take stop,
+                task.spawn(g.tasks, bytes 16777216, take job, drop_connections),
+            ))
+        }
+        extra = ["https://localhost:\(port)", "us-east-1", take bucket, "r/", clone(USER)]
     }
     let told = drive_all(
         scoped fn(words: List[String]) -> Result[Spawned, ExecError] waits {
@@ -362,10 +435,19 @@ fn killed(
         c.seed,
         kills,
         extra,
-        commits_of(g, c.workload)?,
-    )?
+        commits,
+        behind,
+    )
+    if let Some((take stop, take dropping)) = take proxy {
+        let _ = channel.send(stop, ())
+        (task.join(take dropping) ?=> |_| "the dropping proxy failed")?
+    }
+    let t = (take told)?
+    if c.step == "doubt" && t.undecided == 0 {
+        return Error("the lost head write did not leave the Store undecided")
+    }
     std.dir.remove_all(g.repo, at) ?=> |_| "cannot remove \(at)"
-    Ok(take told)
+    Ok(take t)
 }
 
 /// Runs the program to its end, over each planned crash. With no input it stops
@@ -406,7 +488,7 @@ fn until_end(g: Rig, id: String, c: Case, mut t: Tally) -> Result[String, String
 }
 
 /// `seed` is the free space in KB before the first run.
-fn on_full_disk(g: Rig, id: String, c: Case) -> Result[String, String] waits {
+fn on_full_disk(g: Rig, id: String, c: Case) -> Result[Tally, String] waits {
     let fill = "df -k /x | awk 'NR==2 {print ($4 - \(c.seed)) * 1024}'"
     let script = "cd /x; rm -rf home filler; mkdir home; echo unused > s3.key; echo unused > home/ca.crt; head -c \"$(\(fill))\" /dev/zero > filler"
     call(g, "", "docker", ["exec", clone(id), "sh", "-c", take script])?
@@ -428,17 +510,14 @@ fn on_full_disk(g: Rig, id: String, c: Case) -> Result[String, String] waits {
     if !string.starts_with(last, "DONE ") {
         return Error("with room again: \(last)")
     }
-    Ok("refusals=\(refused) | \(last)")
+    Ok(take t)
 }
 
 fn work_lane(take l: Lane) -> List[Ended] waits {
     let mut ended: List[Ended] = []
     let mut i = l.first
     while i < list.len(l.cases) {
-        list.push(
-            mut ended,
-            Ended(at: i, outcome: killed(l.rig, i, l.cases[i], l.kills, clone(l.servers))),
-        )
+        list.push(mut ended, Ended(at: i, outcome: killed(l.rig, i, l.cases[i], l.kills, l.server)))
         i = i + LANES
     }
     take ended
@@ -449,21 +528,22 @@ fn side_by_side(
     g: Rig,
     cases: List[Case],
     kills: u64,
-    servers: Option[Servers],
-) -> List[Result[String, String]] waits {
+    server: Option[Server],
+) -> List[Result[Tally, String]] waits {
     let mut lanes: List[Task[List[Ended]]] = []
     for first in 0 .. LANES {
-        let l = Lane(rig: share(g), cases: clone(cases), first, kills, servers: clone(servers))
-        list.push(mut lanes, task.spawn(g.tasks, bytes 8388608, take l, work_lane))
+        let l = Lane(rig: share(g), cases: clone(cases), first, kills, server: clone(server))
+        list.push(mut lanes, task.spawn(g.tasks, bytes 25165824, take l, work_lane))
     }
-    let mut all: List[Result[String, String]] = []
+    let mut all: List[Result[Tally, String]] = []
     for _ in cases {
         list.push(mut all, Error("it did not run"))
     }
     for take lane in take lanes {
         if let Ok(take ended) = task.join(take lane) {
             for take e in take ended {
-                all[e.at] = clone(e.outcome)
+                let Ended(at, outcome: take outcome) = take e
+                all[at] = take outcome
             }
         }
     }
@@ -497,35 +577,41 @@ fn port_of(raw: String) -> Result[u16, String] {
 
 fn with_server(
     g: Rig,
-    body: scoped fn(u16) -> Result[List[Result[String, String]], String] waits,
-) -> Result[List[Result[String, String]], String] waits {
+    scheme: String,
+    body: scoped fn(Server) -> Result[List[Result[Tally, String]], String] waits,
+) -> Result[List[Result[Tally, String]], String] waits {
+    let mut options: List[
+        String,
+    ] = [
+        "-e",
+        "MINIO_ROOT_USER",
+        "-e",
+        "MINIO_ROOT_PASSWORD",
+        "--entrypoint",
+        "timeout",
+        "-p",
+        "127.0.0.1::9000",
+        "--tmpfs",
+        "/data:mode=1777,size=1g",
+        "-v", "\(g.root)/\(g.work)/certs:/certs:ro",
+        clone(IMAGE),
+        "900",
+        clone(SERVER),
+        "server",
+        "/data",
+        "--address",
+        ":9000",
+    ]
+    if scheme == "https" {
+        list.push(mut options, "--certs-dir")
+        list.push(mut options, "/certs")
+    }
     with_container(
         g,
-        [
-            "-e",
-            "MINIO_ROOT_USER",
-            "-e",
-            "MINIO_ROOT_PASSWORD",
-            "--entrypoint",
-            "timeout",
-            "-p",
-            "127.0.0.1::9000",
-            "--tmpfs",
-            "/data:mode=1777,size=1g",
-            "-v", "\(g.root)/\(g.work)/certs:/certs:ro",
-            clone(IMAGE),
-            "900",
-            clone(SERVER),
-            "server",
-            "/data",
-            "--certs-dir",
-            "/certs",
-            "--address",
-            ":9000",
-        ],
-        scoped fn(id: String) -> Result[List[Result[String, String]], String] waits {
+        options,
+        scoped fn(id: String) -> Result[List[Result[Tally, String]], String] waits {
             let port = port_of(call(g, "", "docker", ["port", clone(id), "9000/tcp"])?)?
-            let site = "https://localhost:\(port)"
+            let site = "\(scheme)://localhost:\(port)"
             call(
                 g,
                 "",
@@ -545,44 +631,9 @@ fn with_server(
                     "--cacert", "\(g.work)/ca.crt", "\(site)/minio/health/live",
                 ],
             )?
-            body(port)
+            body(Server(scheme: clone(scheme), port))
         },
     )
-}
-
-fn behind_drops(
-    g: Rig,
-    cases: List[Case],
-    origin: u16,
-    out: Stdout,
-) -> Result[List[Result[String, String]], String] waits {
-    let (
-        take listener,
-        addr,
-    ) = host.listen(g.net1, std.net.localhost(0), 64) ?=> |_| "cannot listen on loopback"
-    let (stop, take stopped): (Sender[()], Receiver[()]) = channel.new(1)
-    let job = Dropper(
-        clock: g.clock,
-        net1: g.net1,
-        tasks: g.tasks,
-        origin,
-        listener: take listener,
-        seed: 9,
-        stop: take stopped,
-    )
-    let dropping = task.spawn(g.tasks, bytes 67108864, take job, drop_connections)
-    let all = side_by_side(g, cases, 0, Some(Servers(origin, port: addr.port)))
-    let _ = channel.send(stop, ())
-    let (seen, cut) = (task.join(take dropping) ?=> |_| "the dropping proxy failed")?
-    stdout.write(out, "drops: cut \(cut) of \(seen) connections\n") ?=> |_| "cannot print"
-    let mut fine = true
-    for outcome in all {
-        fine = fine && result.is_ok(outcome)
-    }
-    if cut == 0 && fine {
-        return Error("no connection was cut")
-    }
-    Ok(take all)
 }
 
 fn chosen(
@@ -613,7 +664,7 @@ fn chosen(
 fn told(
     out: Stdout,
     cases: List[Case],
-    outcomes: List[Result[String, String]],
+    outcomes: List[Result[Tally, String]],
 ) -> Result[bool, String] waits {
     let mut modes: List[String] = []
     let mut fine = true
@@ -631,17 +682,33 @@ fn told(
     for mode in modes {
         let mut ran = 0u64
         let mut passed = 0u64
+        let mut all = no_runs()
         for i in 0 .. list.len(cases) {
             let c = view cases[i]
             if c.mode == mode {
                 ran = ran + 1
-                if result.is_ok(outcomes[i]) {
+                if let Ok(t) = view outcomes[i] {
                     passed = passed + 1
+                    all.crashes = all.crashes + t.crashes + t.in_commit + t.in_open
+                    all.undecided = all.undecided + t.undecided
+                    all.kept = all.kept + t.kept
+                    all.lost = all.lost + t.lost
+                    all.opened = all.opened + t.opened
+                    all.cut = all.cut + t.cut
                 }
             }
         }
-        stdout.write(out, "\(cases[0].step) \(mode): \(passed) of \(ran) passed\n")
+        let ends = "\(all.crashes) kills, \(all.undecided) undecided"
+        let doubts = "commits in doubt: \(all.kept) kept, \(all.lost) lost"
+        let cuts = "cut \(all.cut) of \(all.opened) connections"
+        stdout.write(
+            out, "\(cases[0].step) \(mode): \(passed) of \(ran) passed (\(ends); \(doubts); \(cuts))\n",
+        )
             ?=> |_| "cannot print"
+        if cases[0].step == "drops" && passed == ran && all.cut == 0 {
+            stdout.write(out, "FAIL drops \(mode): no connection was cut\n") ?=> |_| "cannot print"
+            fine = false
+        }
     }
     Ok(fine)
 }
@@ -655,13 +722,18 @@ fn all_steps(g: Rig, kit: String, only: List[String], out: Stdout) -> Result[boo
     let ssd = chosen("ssd", disk, every, [1, 2, 3, 4], only)
     let full = chosen("full", disk, ["mixed_1"], [60, 120], only)
     let s3 = chosen("s3", bucket, every, [1, 2], only)
-    let mut on_storage = list.len(ssd) + list.len(full) + list.len(s3)
     let cached: List[
         String,
     ] = ["bucket-cached", "bucket-tiered-cached", "stream-cached", "stream-tiered-cached"]
     let packs = chosen("packs", cached, every, [1, 2], only)
-    let mut drops: List[List[Case]] = []
-    // Each has a server of its own, which keeps every object in memory.
+    // Each batch has a server of its own, which keeps every object in memory.
+    let mut batches: List[
+        (List[Case], String, u64),
+    ] = [
+        (take s3, "https", 5),
+        (take packs, "https", 5),
+        (chosen("doubt", bucket, ["mixed_1", "mixed_2"], [1, 2], only), "http", 0),
+    ]
     let pairs: List[List[String]] = [["bucket", "bucket-tiered"], ["stream", "stream-tiered"]]
     for modes in pairs {
         let some = chosen(
@@ -671,12 +743,12 @@ fn all_steps(g: Rig, kit: String, only: List[String], out: Stdout) -> Result[boo
             [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             only,
         )
-        on_storage = on_storage + list.len(some)
-        if !list.is_empty(some) {
-            list.push(mut drops, take some)
-        }
+        list.push(mut batches, (take some, "https", 0))
     }
-    on_storage = on_storage + list.len(packs)
+    let mut on_storage = list.len(ssd) + list.len(full)
+    for (cases, _, _) in batches {
+        on_storage = on_storage + list.len(cases)
+    }
     let programs = list.len(memory) + on_storage
     if list.is_empty(sim) && programs == 0 {
         return Error("no such case")
@@ -711,8 +783,8 @@ fn all_steps(g: Rig, kit: String, only: List[String], out: Stdout) -> Result[boo
                 clone(IMAGE),
                 "900",
             ],
-            scoped fn(id: String) -> Result[List[Result[String, String]], String] waits {
-                let mut all: List[Result[String, String]] = []
+            scoped fn(id: String) -> Result[List[Result[Tally, String]], String] waits {
+                let mut all: List[Result[Tally, String]] = []
                 for c in full {
                     list.push(mut all, on_full_disk(g, id, c))
                 }
@@ -721,23 +793,15 @@ fn all_steps(g: Rig, kit: String, only: List[String], out: Stdout) -> Result[boo
         )?
         fine = told(out, full, outcomes)? && fine
     }
-    for cases in [s3, packs] {
+    for (cases, scheme, kills) in batches {
         if list.is_empty(cases) {
             continue
         }
         let outcomes = with_server(
             g,
-            scoped fn(port: u16) -> Result[List[Result[String, String]], String] waits {
-                Ok(side_by_side(g, cases, 5, Some(Servers(origin: port, port))))
-            },
-        )?
-        fine = told(out, cases, outcomes)? && fine
-    }
-    for cases in drops {
-        let outcomes = with_server(
-            g,
-            scoped fn(port: u16) -> Result[List[Result[String, String]], String] waits {
-                behind_drops(g, cases, port, out)
+            scheme,
+            scoped fn(server: Server) -> Result[List[Result[Tally, String]], String] waits {
+                Ok(side_by_side(g, cases, kills, Some(clone(server))))
             },
         )?
         fine = told(out, cases, outcomes)? && fine
