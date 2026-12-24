@@ -96,7 +96,7 @@ record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 (12), and `stage_interval`, `entity_link`, `unit_state_slice`, `unit_time`,
 `runtime_counter`, `runtime_gap`, `runtime_loss_footer`, `producer_event` and
 `incident` (13), and the machine code of sampled functions (14).
-No `incident` row is written today.
+No `incident` row is written today, and the timeline leaves out any that a file holds.
 `host_stack_interval` records when a task ran host code, so a
 host-stack sample in `cpu_sample` names the task and source site that called it.
 `io_op` records each I/O operation, its callback time and its wait time.
@@ -560,10 +560,10 @@ hirsel prof timeline FILE.hprof --start-ns LO --end-ns HI --limit 512 --json
 hirsel prof view FILE.hprof.1 -o slow-event.html
 ```
 
-`hirsel prof timeline FILE.hprof` emits the plain version-2 timeline JSON
-object (`{"version":2,...}`). Passing `--json` wraps that same object in an
+`hirsel prof timeline FILE.hprof` emits the plain version-3 timeline JSON
+object (`{"version":3,...}`). Passing `--json` wraps that same object in an
 `{"exit_class":"ok","result":...}` envelope. `hirsel prof view` embeds the
-plain version-2 timeline object directly in the self-contained offline HTML
+plain version-3 timeline object directly in the self-contained offline HTML
 report. Open the local HTML directly, or drag either the plain timeline
 object or the `--json` envelope onto
 [hirsel.ai/profiler/](https://hirsel.ai/profiler/); the viewer handles both
@@ -575,10 +575,8 @@ open the HTML and compare it with the JSON from the same selection.
 
 Each task's `start_line` is the program line that started it, or null when it is not known.
 
-Both `prof timeline` and `prof view` accept the same half-open range and
-optional incident ID. No capture records an incident today, so `incident`
-is null and `--incident` is refused. An alarm's snapshot holds the slow
-event like any other.
+Both `prof timeline` and `prof view` accept the same half-open range.
+An alarm's snapshot holds the slow event like any other.
 An interval is selected when any of it lies in the range: it starts before
 the range ends and ends after the range starts. One that ends exactly where
 the range starts, or starts exactly where the range ends, is left out. An
@@ -834,7 +832,7 @@ do not name allocation sites. Use `hirsel prof run --mem=exact` for those.
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
 Except for `prof costs` and `prof stages` (which print text) and `prof timeline` (which emits a plain
-version-2 timeline object), every profile query emits a JSON object with `quality` and
+version-3 timeline object), every profile query emits a JSON object with `quality` and
 `result`. Passing `--json` to any profile query wraps that payload in an
 `{"exit_class":"ok","result":...}` envelope. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
@@ -884,11 +882,8 @@ rescaled. On Linux `sampling` holds the event's sampled total beside its
 [counted](#coverage) one. Contradictory samples by themselves leave the verdict alone, since
 skid makes a few of them normal in a user-only capture.
 
-Application events that the recorder refused, received too late or evicted, and incidents that
-overlapped or whose snapshot failed, have a warning each: `rejected_application_events`,
-`late_application_events`, `evicted_application_events`, `overlapping_incidents` and
-`failed_incident_snapshots`. The last two never appear today, because nothing counts
-incidents.
+Application events that the recorder refused, received too late or evicted have a warning each:
+`rejected_application_events`, `late_application_events` and `evicted_application_events`.
 
 ### Coverage
 

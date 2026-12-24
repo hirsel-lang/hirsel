@@ -1636,8 +1636,8 @@ hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
 hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--json]
 hirsel prof snapshot <FILE.hprof>
-hirsel prof timeline <FILE.hprof> [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N] [--json]
-hirsel prof view <FILE.hprof> -o FILE.html [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N]
+hirsel prof timeline <FILE.hprof> [--start-ns NS] [--end-ns NS] [--limit N] [--json]
+hirsel prof view <FILE.hprof> -o FILE.html [--start-ns NS] [--end-ns NS] [--limit N]
 hirsel prof symbolize PANIC-LOG IMAGE
 hirsel prof residue MODULE --inputs MANIFEST -o FILE -- FUNCTION...
 hirsel prof summary <FILE.hprof> [--limit N] [--json]
@@ -1670,9 +1670,9 @@ and refuses other `--set` keys such as
 [task observations](profiling.md#task-host-stack-and-io-observations). `prof run`
 cannot start a [rolling capture](profiling.md#rolling-capture).
 For [the offline timeline](profiling.md#offline-timeline), `prof timeline`
-emits the plain version-2 timeline JSON object, `--json` wraps that object in an
+emits the plain version-3 timeline JSON object, `--json` wraps that object in an
 `{"exit_class":"ok","result":...}` envelope, and `prof view` embeds the plain
-version-2 object directly in a self-contained offline HTML report (the viewer at
+version-3 object directly in a self-contained offline HTML report (the viewer at
 [hirsel.ai/profiler/](https://hirsel.ai/profiler/) accepts both the plain object
 and the `--json` envelope).
 
