@@ -685,7 +685,29 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   When a Place's host started it, the line ends after `is not bound`.
   A program built with `--grant 'Secret:…'` reads its sources at each start.
 
-  `file:<path>` takes every byte through EOF. `dotenv:<path>#<NAME>` uses the same
+  `file:<path>` takes every byte through EOF. The path names a regular file or a named
+  pipe, and its last component is not a symbolic link. `/dev/fd/<n>` never names a pipe
+  here: it is a symbolic link on Linux, and on macOS its identity changes when it is opened.
+  macOS accepts `/dev/fd/<n>` for a regular file, whose directory the overlap check below
+  then does not see. A native startup refuses a socket, a device or a directory without
+  opening it.
+
+  A native executable reads a pipe once, after every check that startup makes itself and
+  after it creates its directories. The checks of an `Exec` grant and of an installation's
+  directories follow it, so a start they refuse has already used the pipe. It opens the pipe, compares its identity (device and
+  inode) with the one it checked, reads from 1 to 65536 bytes to EOF and closes it.
+  Nothing looks up the path after that, so the writer may delete the pipe as soon as it has
+  written. Several pipes are read in parameter order, each to its end before the next is
+  opened. One writer must fill them in that order. Two parameters cannot name the same pipe.
+
+  Startup waits for the writer and for EOF without a time limit, and reports nothing as
+  ready meanwhile. SIGINT and SIGTERM end the wait as they end any process, and a
+  supervisor's start limit applies to it. Every start needs a new writer, including each
+  restart by `hirsel dev`. A describe launch does not open a pipe. A Place's start by its
+  host and every Store operation refuse one with `SecretSource`. Embedded startup refuses
+  one too, but opens it first, so its writer is not left waiting.
+
+  `dotenv:<path>#<NAME>` names a regular file. It uses the same
   OS file access checks and selects one assignment. The last `#` separates the nonempty
   path from the name. Both the selector and assignment names match `[A-Za-z_][A-Za-z0-9_]*`
   and compare byte for byte.
@@ -699,10 +721,10 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   Backslashes and dollar signs are literal in all values.
 
   A malformed designation is a command-line `SecretSource` refusal. An unreadable file,
-  a malformed line anywhere, or a missing, empty or repeated selected field refuses startup
+  an empty or longer pipe, a malformed line anywhere, or a missing, empty or repeated selected field refuses startup
   with `SecretSource` (exit 103). The diagnostic quotes only the designation.
-  Only the selected bytes enter the Secret. The reader wipes the file buffer on success
-  and refusal.
+  Only the selected bytes enter the Secret. The reader wipes the file or pipe
+  buffer on success and refusal.
 
   Startup refuses a grant through which the program could read a Secret's source as
   plain data:

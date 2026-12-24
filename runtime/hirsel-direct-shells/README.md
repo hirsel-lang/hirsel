@@ -1564,10 +1564,12 @@ matches no handle. A covered variable refuses with exit 103, and `EnvSecretOverl
 on stderr names it. The global ELF function `hirsel_core_launch_sources` reads each
 source and marks a shell that does all this.
 
-Startup opens every Dir root and the file of every `file:` or `dotenv:` source,
-then compares each root's device and inode with the source's directory and all
+Startup opens every Dir root and the regular file of every `file:` or `dotenv:`
+source. It takes the type and identity of a named pipe without opening it. Then
+it compares each root's device and inode with the source's directory and all
 those above it. A root that matches, or an identity it cannot read, refuses with
-exit 103 before any source is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
+exit 103 before any source is read. A pipe is opened and read last, after every
+check here and after the directories are created. `DirSecretOverlap` on stderr names the Dir parameter and the source.
 On Linux, a program with an `env:` source refuses the same way when a root is on a proc
 file system or is `/`.
 
