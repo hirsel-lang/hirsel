@@ -67,40 +67,41 @@ fn shell_text(
 ) -> Result[List[hcompiler.standalone.CodeFixup], String] {
     let mut fixups: List[hcompiler.standalone.CodeFixup] = []
     let arm = target == hcompiler.member.Aarch64Linux
-    let table = view obj.text_rela
-    for i in 0u64 .. list.len(table) / 24 {
-        let at = i * 24
-        let site: u64 = list.word_le(table, at)
-        let kind: u32 = list.word_le(table, at + 8)
-        let index: u32 = list.word_le(table, at + 12)
-        let offset: u64 = list.word_le(table, at + 16)
-        if !arm && index == DATA && kind == PC32 {
-            let addr = int.wrapping_add(offset, 4)
-            list.push(
+    for r in obj.text_relocs {
+        match r.kind {
+            TextPc32(Data, offset) if !arm => list.push(
                 mut fixups,
-                hcompiler.standalone.Pc32Data(site: site, data_offset: pool + addr, addend: -4),
-            )
-        } else if arm && index == DATA && kind == PAGE21 {
-            list.push(
+                hcompiler.standalone.Pc32Data(site: r.site, data_offset: pool + offset, addend: -4),
+            ),
+            TextArmPage21(Data, offset) if arm => list.push(
                 mut fixups,
-                hcompiler.standalone.Aarch64AdrpData(site: site, data_offset: pool + offset),
-            )
-        } else if arm && index == DATA && kind == PAGEOFF12 {
-            list.push(
+                hcompiler.standalone.Aarch64AdrpData(site: r.site, data_offset: pool + offset),
+            ),
+            TextArmPageOff12(Data, offset) if arm => list.push(
                 mut fixups,
-                hcompiler.standalone.Aarch64Low12Data(site: site, data_offset: pool + offset),
-            )
-        } else if arm && index == TEXT && (kind == PAGE21 || kind == PAGEOFF12) {
-            let fix = if kind == PAGE21 {
-                hcompiler.aarch64.Page21
-            } else {
-                hcompiler.aarch64.Low12
-            }
-            let word = hcompiler.aarch64.patch(fix, list.word_le(text, site), site, offset)
-                ?=> |_| "invalid ARM recipe reference"
-            list.set_word_le(mut text, site, word)
-        } else {
-            return Error("unsupported recipe shell text relocation")
+                hcompiler.standalone.Aarch64Low12Data(site: r.site, data_offset: pool + offset),
+            ),
+            TextArmPage21(Text, offset) if arm => {
+                let word = hcompiler.aarch64.patch(
+                    hcompiler.aarch64.Page21,
+                    list.word_le(text, r.site),
+                    r.site,
+                    offset,
+                )
+                    ?=> |_| "invalid ARM recipe reference"
+                list.set_word_le(mut text, r.site, word)
+            },
+            TextArmPageOff12(Text, offset) if arm => {
+                let word = hcompiler.aarch64.patch(
+                    hcompiler.aarch64.Low12,
+                    list.word_le(text, r.site),
+                    r.site,
+                    offset,
+                )
+                    ?=> |_| "invalid ARM recipe reference"
+                list.set_word_le(mut text, r.site, word)
+            },
+            _ => return Error("unsupported recipe shell text relocation"),
         }
     }
     argv_shell_start(mut text, mut fixups, start, entry, arm, pool, exec)?
@@ -274,7 +275,7 @@ fn shell_image(
         map.insert(mut exports, clone(symbol.name), true)
     }
     let listen = "hirsel_core_host_listen"
-    if map.contains(obj.externals, listen) && !map.contains(exports, listen) {
+    if has_external(obj, listen) && !map.contains(exports, listen) {
         return Error("this recipe calls `host.listen`, which needs the Tasks shell")
     }
     if exec != option.is_some(shell.exec_binding) {
@@ -288,10 +289,6 @@ fn shell_image(
     if !map.contains(exports, run) {
         return Ok(None)
     }
-    let mut names: Map[u32, String] = map.new()
-    for (name, index) in obj.externals {
-        map.insert(mut names, index, clone(name))
-    }
     let mut text = clone(obj.text)
     let arm = target == hcompiler.member.Aarch64Linux
     // The shell functions that linked bodies call. Each has a slot after the recipe's data, and
@@ -300,103 +297,82 @@ fn shell_image(
     let mut calls: List[(u64, u64)] = []
     let slot = (list.len(obj.data) + 7) / 8 * 8
     let mut relocs: List[hcompiler.standalone.DataReloc] = []
-    let table = view obj.data_rela
-    for i in 0u64 .. list.len(table) / 24 {
-        let at = i * 24
-        let site = pool + list.word_le::[u64](table, at)
-        let kind: u32 = list.word_le(table, at + 8)
-        let index: u32 = list.word_le(table, at + 12)
-        let offset: u64 = list.word_le(table, at + 16)
-        if kind == PC64 {
-            if index != TEXT || offset >= list.len(obj.text) {
-                return Error("invalid recipe descriptor target")
-            }
-            list.push(
-                mut relocs,
-                hcompiler.standalone.RelCodeDelta(site: site, code_offset: offset),
-            )
-            continue
-        }
-        if kind != ABS64 {
-            return Error("invalid recipe shell relocation")
-        }
-        if index == TEXT {
-            list.push(mut relocs, hcompiler.standalone.RelCode(site: site, code_offset: offset))
-        } else if index == DATA {
-            list.push(
-                mut relocs,
-                hcompiler.standalone.RelData(site: site, target_offset: pool + offset),
-            )
-        } else {
-            let Some(name) = map.get(names, index) else {
-                return Error("unknown recipe shell symbol")
-            }
-            if name == "hirsel_core_logical_source_table_v1" && site == pool + start.sources + 16 {
-                continue
-            }
-            if name == "hirsel_core_os_directory_ops" && site == pool + start.config + 104 {
-                continue
-            }
-            if name == "hirsel_core_os_process_ops" && site == pool + start.config + 112 {
-                continue
-            }
-            if name == "hirsel_core_os_socket_activation" && site == pool + start.config + 120 {
-                continue
-            }
-            if name == "hirsel_core_os_env_ops" && site == pool + start.config + 168 {
-                continue
-            }
-            if exec && name == "hirsel_core_os_exec_ops" && site == pool + start.config + 192 {
-                list.push(mut relocs, hcompiler.standalone.RelExecOps)
-                continue
-            }
-            if name == "hirsel_core_os_stdin_secret_ops" && site == pool + start.config + 240 {
-                continue
-            }
-            if name == "hirsel_core_os_cred_ops" && site == pool + start.config + 248 {
-                continue
-            }
-            if name == "hirsel_core_os_places_ops" && site == pool + start.config + 264 {
-                continue
-            }
-            if name == "hirsel_core_os_place_ops" && site == pool + start.config + 272 {
-                continue
-            }
-            if !map.contains(exports, name) {
-                let code_offset = list.len(text)
-                let body = memory_leaf(name, arm)
-                if !list.is_empty(body) {
-                    list.append(mut text, body)
-                } else if let Some((call, loads)) = calling_leaf(name, arm) {
-                    for (callee, load) in loads {
-                        if !map.contains(exports, callee) {
-                            return Ok(None)
-                        }
-                        let at = match list.position(
-                            called,
-                            fn(n: String) -> bool {
-                                n == callee
-                            },
-                        ) {
-                            Some(k) => k,
-                            None => {
-                                list.push(mut called, clone(callee))
-                                list.len(called) - 1
-                            },
-                        }
-                        list.push(mut calls, (code_offset + load, pool + slot + at * 8))
-                    }
-                    list.append(mut text, call)
-                } else {
-                    return Ok(None)
+    for r in obj.data_relocs {
+        let site = pool + r.site
+        match r.role {
+            KitOps => continue,
+            ExecOps => {
+                if exec {
+                    list.push(mut relocs, hcompiler.standalone.RelExecOps)
+                    continue
                 }
-                list.push(mut relocs, hcompiler.standalone.RelCode(site: site, code_offset))
-                continue
-            }
-            list.push(
-                mut relocs,
-                hcompiler.standalone.RelExport(site: site, name: clone(name), addend: 0),
-            )
+            },
+            Normal => {},
+        }
+        match r.kind {
+            DataPc64(offset) => {
+                if offset >= list.len(obj.text) {
+                    return Error("invalid recipe descriptor target")
+                }
+                list.push(
+                    mut relocs,
+                    hcompiler.standalone.RelCodeDelta(site: site, code_offset: offset),
+                )
+            },
+            DataAbs64(SectionTarget(Text, offset)) => {
+                list.push(mut relocs, hcompiler.standalone.RelCode(site: site, code_offset: offset))
+            },
+            DataAbs64(SectionTarget(Data, offset)) => {
+                list.push(
+                    mut relocs,
+                    hcompiler.standalone.RelData(site: site, target_offset: pool + offset),
+                )
+            },
+            DataAbs64(SectionTarget(Launch, _)) => {
+                return Error("invalid recipe shell relocation")
+            },
+            DataAbs64(ExternalTarget(index)) => {
+                let idx: u64 = int.widen(index)
+                if idx >= list.len(obj.externals) {
+                    return Error("unknown recipe shell symbol")
+                }
+                let name = view obj.externals[idx]
+                if !map.contains(exports, name) {
+                    let code_offset = list.len(text)
+                    let body = memory_leaf(name, arm)
+                    if !list.is_empty(body) {
+                        list.append(mut text, body)
+                    } else if let Some((call, loads)) = calling_leaf(name, arm) {
+                        for (callee, load) in loads {
+                            if !map.contains(exports, callee) {
+                                return Ok(None)
+                            }
+                            let at = match list.position(
+                                called,
+                                fn(n: String) -> bool {
+                                    n == callee
+                                },
+                            ) {
+                                Some(k) => k,
+                                None => {
+                                    list.push(mut called, clone(callee))
+                                    list.len(called) - 1
+                                },
+                            }
+                            list.push(mut calls, (code_offset + load, pool + slot + at * 8))
+                        }
+                        list.append(mut text, call)
+                    } else {
+                        return Ok(None)
+                    }
+                    list.push(mut relocs, hcompiler.standalone.RelCode(site: site, code_offset))
+                    continue
+                }
+                list.push(
+                    mut relocs,
+                    hcompiler.standalone.RelExport(site: site, name: clone(name), addend: 0),
+                )
+            },
         }
     }
     let at = list.len(text)
