@@ -174,6 +174,40 @@ fn descriptor_with_options(ctx: u64, key: u64, kind: u64, part: u64, opts: u64) 
     fd
 }
 
+// A caller that also needs the row's transport reads it first, so this check covers both.
+@private_kernel
+fn row_descriptor(row: u64, key: u64, part: u64) -> u64 noalloc {
+    let fd = if row == 0 {
+        0 - 1
+    } else {
+        rt.atomic_load64(row + 24, Acquire)
+    }
+    if row != 0 && socket_serves(row, key, part) {
+        fd
+    } else {
+        0 - 1
+    }
+}
+
+@private_kernel
+fn row_transport(row: u64) -> u64 noalloc {
+    if row == 0 {
+        0
+    } else {
+        rt.atomic_load64(row + 56, Acquire)
+    }
+}
+
+// The row can be closed or reissued while its caller waits.
+@private_kernel
+fn row_waited(row: u64, key: u64, part: u64, answer: Outcome) -> Outcome noalloc {
+    if answer.error == 0 && answer.status == 0u8 && !socket_serves(row, key, part) {
+        denied()
+    } else {
+        answer
+    }
+}
+
 @private_kernel
 pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
     let part = if (key & 3) == 0 {
@@ -658,8 +692,9 @@ pub fn hirsel_core_live_recv_ready(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let fd = descriptor(ctx, key, 2, 1)
-    let stream = tls_slot(ctx, key, 1)
+    let row = tls_row(ctx, key, 1)
+    let stream = row_transport(row)
+    let fd = row_descriptor(row, key, 1)
     let check = net_entry(ctx, kind, clock, at, site)
     if check.status != 0u8 {
         check
@@ -686,10 +721,11 @@ pub fn hirsel_core_live_recv_bounded(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let fd = descriptor(ctx, key, 2, 1)
+    let row = tls_row(ctx, key, 1)
+    let stream = row_transport(row)
+    let fd = row_descriptor(row, key, 1)
     let used = rt.load64(buf + 8)
     let cap = rt.load64(buf + 16)
-    let stream = tls_slot(ctx, key, 1)
     let check = net_entry(ctx, kind, clock, at, site)
     if check.status != 0u8 {
         check
@@ -724,8 +760,9 @@ pub fn hirsel_core_live_recv_bounded(
                 // @observe trace_io(ctx, 12, rc, 0)
                 if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = compiler_socket(ctx, key, 1)
+                    let outside = (rt.load64(row + 120) & 1) != 0
                     answer = wait_work(ctx, fd, 1, kind, clock, at, site, 0, true, outside)
+                    answer = row_waited(row, key, 1, answer)
                     // @observe trace_io(ctx, 10, 0, 0)
                 } else {
                     pending = false
@@ -762,18 +799,21 @@ pub fn hirsel_core_live_send_pair(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let fd = descriptor(ctx, key, 2, 2)
+    let row = tls_row(ctx, key, 2)
+    let stream = row_transport(row)
+    let fd = row_descriptor(row, key, 2)
     let mut answer = denied()
-    let stream = tls_slot(ctx, key, 2)
-    if stream != 0 {
+    if rt.sys_errno(fd) == 0 && stream != 0 {
         let io = [ctx, stream, rt.u64(kind), clock, at, site, 0u64, 0u64]
         answer = tls_send_pair(rt.ptr(io), prefix, tail)
     } else if rt.sys_errno(fd) == 0 {
         // @observe trace_io(ctx, 8, 26, site)
         answer = net_entry(ctx, kind, clock, at, site)
         let msg = rt.stack_alloc(88, 8)
-        pair_header(msg, prefix, tail)
         let mut pending = rt.load64(prefix + 8) != 0 || rt.load64(tail + 8) != 0
+        if pending {
+            pair_header(msg, prefix, tail)
+        }
         while pending && answer.error == 0 && answer.status == 0u8 {
             answer = net_cancel(ctx, true, site)
             if answer.error == 0 {
@@ -791,28 +831,28 @@ pub fn hirsel_core_live_send_pair(
                 // @observe trace_io(ctx, 12, rc, 0)
                 if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = compiler_socket(ctx, key, 2)
+                    let outside = (rt.load64(row + 120) & 1) != 0
                     answer = wait_work(ctx, fd, 4, kind, clock, at, site, 0, true, outside)
+                    answer = row_waited(row, key, 2, answer)
                     // @observe trace_io(ctx, 10, 0, 0)
                 } else {
                     pending = false
                     if rt.sys_errno(rc) != 0 {
                         answer = net_error(rt.sys_errno(rc))
                     } else {
-                        answer = sent_bytes(ctx, key, rc)
+                        answer = sent_bytes(row, key, rc)
                     }
                 }
             }
         }
         // @observe trace_complete(ctx, answer.written, answer)
     }
-    socket_sent(ctx, key, answer)
+    row_sent(row, key, answer)
 }
 
 @private_kernel
-fn sent_bytes(ctx: u64, key: u64, n: u64) -> Outcome noalloc {
-    let row = tls_row(ctx, key, 2)
-    if row != 0 && (rt.load64(row + 72) & 960) != 0 {
+fn sent_bytes(row: u64, key: u64, n: u64) -> Outcome noalloc {
+    if socket_serves(row, key, 2) && (rt.load64(row + 72) & 960) != 0 {
         rt.store64(row + 48, (rt.load64(row + 48) + n) & 0xffffffff)
     }
     result(n, 0, n)
@@ -822,15 +862,16 @@ fn sent_bytes(ctx: u64, key: u64, n: u64) -> Outcome noalloc {
 fn send_file(ctx: u64, key: u64, args: u64, raw: u8, site: u64) -> Outcome noalloc {
     let source = rt.load64(args + 8)
     let unavailable = result(0, 0x4000000400000008, 0)
+    let row = tls_row(ctx, key, 2)
     if recording(ctx)
         || key >> 63 != 0
         || (key & 3) == 3
         || c.hirsel_core_test_clock(ctx, 11u8, 0) {
         unavailable
-    } else if tls_slot(ctx, key, 2) != 0 {
+    } else if row_transport(row) != 0 {
         unavailable
     } else {
-        let fd = descriptor(ctx, key, 2, 2)
+        let fd = row_descriptor(row, key, 2)
         let file = if raw == 0u8 {
             file_ref(config_of(ctx), source, 16)
         } else {
@@ -849,7 +890,7 @@ fn send_file(ctx: u64, key: u64, args: u64, raw: u8, site: u64) -> Outcome noall
             } else {
                 rt.load64(file)
             }
-            send_file_ready(ctx, key, fd, input, args, site)
+            send_file_ready(ctx, row, key, fd, input, args, site)
         }
     }
 }
@@ -857,6 +898,7 @@ fn send_file(ctx: u64, key: u64, args: u64, raw: u8, site: u64) -> Outcome noall
 @private_kernel
 fn send_file_ready(
     ctx: u64,
+    row: u64,
     key: u64,
     fd: u64,
     input: u64,
@@ -911,19 +953,20 @@ fn send_file_ready(
                     site,
                     0,
                     true,
-                    compiler_socket(ctx, key, 2),
+                    (rt.load64(row + 120) & 1) != 0,
                 )
+                answer = row_waited(row, key, 2, answer)
             } else {
                 pending = false
                 if rt.sys_errno(rc) == 0 {
-                    answer = sent_bytes(ctx, key, sent + rc)
+                    answer = sent_bytes(row, key, sent + rc)
                 } else if sent != 0 {
-                    answer = sent_bytes(ctx, key, sent)
+                    answer = sent_bytes(row, key, sent)
                 } else {
                     answer = net_error(rt.sys_errno(rc))
                 }
             }
         }
     }
-    socket_sent(ctx, key, answer)
+    row_sent(row, key, answer)
 }

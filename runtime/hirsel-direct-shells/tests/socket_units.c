@@ -403,6 +403,56 @@ static uint8_t parks(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static uint8_t waits(Word ctx, Word *result, Word *half) {
+    char byte = 0;
+    Buffer buf = {&byte, 0, 1};
+    Outcome r = hirsel_core_host_recv_bounded(ctx, *half, &buf, 1, 1, 3, nanos() + 10000000000, 0);
+    assert(!r.status && buf.len == !r.error);
+    *result = r.error ? r.error : (Word)byte;
+    return 0;
+}
+
+static int next_descriptor(void) {
+    int fd = dup(0);
+    assert(fd >= 0 && !close(fd));
+    return fd;
+}
+
+// A socket goes away under a parked receive and the next one takes its descriptor. The
+// old receive must end refused, without the new socket's byte.
+static void reissued(Word ctx) {
+    uint16_t port;
+    int accepting = listener(&port), peers[2], number = next_descriptor();
+    Word tasks[2], got[2];
+    Outcome halves[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(next_descriptor() == number);
+        Word key = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+        peers[i] = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+        assert(peers[i] >= 0);
+        halves[i] = hirsel_core_net_split(ctx, key, 0);
+        ok(halves[i]);
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, &halves[i].value, waits, words, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+        for (unsigned turn = 0; turn < 64; ++turn) hirsel_core_direct_yield(ctx);
+        if (!i) {
+            hirsel_core_socket_drop(ctx, halves[i].value);
+            hirsel_core_socket_drop(ctx, halves[i].written);
+        }
+    }
+    assert(send(peers[1], "x", 1, MSG_NOSIGNAL) == 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        Join j = hirsel_core_join(ctx, tasks[i], &got[i], 0);
+        assert(!j.kind && !j.status && !j.causes);
+        close(peers[i]);
+    }
+    assert(got[0] == 1 && got[1] == 'x');
+    hirsel_core_socket_drop(ctx, halves[1].value);
+    hirsel_core_socket_drop(ctx, halves[1].written);
+    close(accepting);
+}
+
 static void *bursts(void *unused) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     assert(fd >= 0);
@@ -447,6 +497,8 @@ static void together(Word ctx, Body body) {
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     file_stream(ctx);
+    assert(!hirsel_core_live_sockets(cfg));
+    reissued(ctx);
     assert(!hirsel_core_live_sockets(cfg));
     together(ctx, streams);
     assert(!hirsel_core_live_sockets(cfg));
