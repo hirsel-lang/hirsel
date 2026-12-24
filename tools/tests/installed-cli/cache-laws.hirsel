@@ -1138,8 +1138,81 @@ fn an_app_build_accounts_for_each_program(root: Dir, x: Exec) waits {
     }
 }
 
+const SHOWS_ENVIRONMENT: String =
+    #|fn nothing() waits {}
+    #|pub fn main(t: Tasks, proc: Dir, vars: Env, out: Stdout) -> Result[(), Exit] waits {
+    #|    let _ = json.version()
+    #|    let _ = task.join(task.spawn(t, bytes 65536, nothing))
+    #|    let mut seen: Bytes = list.new()
+    #|    let Ok(()) = std.file.read(proc, mut seen, "self/environ") else { return Error(Exit(status: 9)) }
+    #|    let _ = stdout.write_bytes(out, seen)
+    #|    let events = match env.get(vars, "HIRSEL_PROFILE_EVENTS") {
+    #|        Ok(Some(path)) => clone(path),
+    #|        _ => "unset",
+    #|    }
+    #|    let _ = stdout.write(out, "read=\(events)\0")
+    #|    Ok(())
+    #|}
+    #|
+
+// Replaces the shell with the CLI, given two variables of one name after the shell's own.
+const TWICE: String =
+    #|import ctypes, os, sys
+    #|def words(them): return (ctypes.c_char_p * (len(them) + 1))(*them, None)
+    #|env = [k + b"=" + v for k, v in os.environb.items()] + [b"LAW_TWICE=marker-one", b"LAW_TWICE=marker-two"]
+    #|ctypes.CDLL(None).execve(os.fsencode(sys.argv[1]), words([os.fsencode(w) for w in sys.argv[1:]]), words(env))
+    #|
+
+// What the program was started with, one variable a line, without what the profiler sets. Its
+// recorders read some of that in the program, and `reads_events_path` checks what is for the program.
+fn program_environment(s: cli.Site) -> String waits {
+    let text = cli.get(s, "guest.out")
+    let mut kept = "\n"
+    let mut rest = clone(text)
+    while let Some((entry, after)) = string.split_once(rest, "\0") {
+        if !string.starts_with(entry, "HIRSEL_PROF") && !string.starts_with(entry, "read=") {
+            string.push(mut kept, "\(entry)\n")
+        }
+        rest = string.from(after)
+    }
+    take kept
+}
+
+// The program must read the profiler's own socket path, never the caller's value or a second entry.
+fn reads_events_path(s: cli.Site, options: String) waits {
+    let text = cli.get(s, "guest.out")
+    let Some((_, after)) = string.split_once(text, "\0HIRSEL_PROFILE_EVENTS=") else {
+        fail("prof run\(options) set no HIRSEL_PROFILE_EVENTS")
+    }
+    let Some((path, rest)) = string.split_once(after, "\0") else {
+        fail("unended environment")
+    }
+    if !string.starts_with(path, ".hirsel-prof-")
+        || string.contains(rest, "HIRSEL_PROFILE_EVENTS=")
+        || !string.contains(rest, "\0read=\(path)\0") {
+        fail("prof run\(options) gave the wrong HIRSEL_PROFILE_EVENTS: \(path)")
+    }
+}
+
+// Runs one command from a caller with variables that a program must see, and some it must not.
+// `--json` keeps the program's own output on descriptors 3 and 4.
+fn called(s: cli.Site, root: Dir, line: String) -> String waits {
+    let caller =
+        "LAW_EMPTY= LAW_ONE=marker-one LISTEN_FDS=1 LISTEN_LAW=x HIRSEL_LAW=x HIRSEL_PROFILE_EVENTS=marker-events HIRSEL_CACHE_DIR=\"$PWD/user-cache\""
+    let script = "\(caller) exec /usr/bin/python3 -I twice.py \(cli.image_path(root)) \(line) --json 3>guest.out 4>guest.err"
+    let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(script))]
+    let ran = cli.finish(line, cli.start_words(s, "shell", take words))
+    if ran.status != 0 {
+        fail("\(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
+    }
+    clone(ran.out)
+}
+
 @test
-fn a_profiled_run_builds_from_the_users_package_store_and_build_cache(root: Dir, x: Exec) waits {
+fn a_profiled_run_builds_from_the_users_cache_and_starts_the_program_that_run_starts(
+    root: Dir,
+    x: Exec,
+) waits {
     let s = cli.site(root, x, "prof-cache")
     package_files.json_archives(s)
     let json = package_files.published("json", "fixture.test/json", package_files.X, "Store")
@@ -1148,24 +1221,45 @@ fn a_profiled_run_builds_from_the_users_package_store_and_build_cache(root: Dir,
         package_files.stored("fixtures", package_files.X),
         package_files.stored("user-cache/packages", package_files.X),
     )
+    cli.put(s, "app/main.hirsel", SHOWS_ENVIRONMENT)
     cli.put(
         s,
-        "app/main.hirsel",
-        "pub fn main() -> Result[(), Exit] { let _ = json.version(); Ok(()) }\n",
+        "app/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [\(json), \(package_files.STD)], program: Some(Program(grants: Some([Tasks, ReadOnlyDir(\"/proc\"), Env([\"HIRSEL_PROFILE_EVENTS\"]), Stdout]))))\n",
     )
-    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", json))
+    cli.put(s, "twice.py", TWICE)
     let _ = accepted(s, root, "lock app")
     let _ = accepted(s, root, "build app --prof-markers -o built")
-    // `--json` keeps the program's own output on descriptors 3 and 4.
-    let run = "prof run app --json --out run.hprof 3>guest.out 4>guest.err"
-    let text = accepted(s, root, run)
-    if number(text, "/result/build/native/compiled") != Some(0)
-        || option.unwrap_or(number(text, "/result/build/native/reused"), 0) == 0 {
-        fail("the profiled run did not reuse the user's build cache: \(text)")
+    let _ = called(s, root, "run app")
+    cli.contains("the events path under run", cli.get(s, "guest.out"), "\0read=unset\0")
+    let plain = program_environment(s)
+    for entry in [
+        "LAW_EMPTY=",
+        "LAW_ONE=marker-one",
+        "LAW_TWICE=marker-one",
+        "LAW_TWICE=marker-two",
+    ] {
+        cli.contains("the program's variables under run", plain, "\n\(entry)\n")
+    }
+    for options in ["", " --tasks", " --mem"] {
+        let text = called(s, root, "prof run app\(options) --out run.hprof")
+        cli.same("the program's variables under prof run\(options)", program_environment(s), plain)
+        reads_events_path(s, options)
+        let profile = cli.get_bytes(s, "run.hprof")
+        if std.list.find_bytes(profile, 0, b"marker-") != None || string.contains(text, "marker-") {
+            fail("prof run\(options) wrote a variable's value")
+        }
+        cli.remove(s, "run.hprof")
+        if string.is_empty(options)
+            && (
+                number(text, "/result/build/native/compiled") != Some(0)
+                    || option.unwrap_or(number(text, "/result/build/native/reused"), 0) == 0
+            ) {
+            fail("the profiled run did not reuse the user's build cache: \(text)")
+        }
     }
 }
 
-// Runs one command as a user whose configuration is under HOME, which the profiler passes on.
+// Runs one command as a user whose configuration is under HOME, which the profiler passes to its build.
 fn at_home(s: cli.Site, root: Dir, line: String) -> String waits {
     let script = "unset XDG_CONFIG_HOME; HOME=\"$PWD/home\" HIRSEL_CACHE_DIR=\"$PWD/home/cache\" exec \(cli.image_path(root)) \(line)"
     let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(script))]

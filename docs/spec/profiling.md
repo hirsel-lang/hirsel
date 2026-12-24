@@ -159,6 +159,17 @@ and `--record` as unknown options, and refuses other `--set` keys
 such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
 (exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
+
+`hirsel run` and `prof run` both refuse a program that takes `HostExec`. To profile one, build
+it with `hirsel build PACKAGE --grant Exec=host --prof-markers -o APP`, then run the kit's
+`libexec/hirsel/prof exec APP --out FILE.hprof`.
+
+The executable gets the environment that [`hirsel run`](launch.md#child-environments) would
+give it, plus [`HIRSEL_PROFILE_EVENTS`](#producer-events-and-slow-event-alarms), which the
+profiler sets. The caller's variable of that name never reaches it.
+The lock and the build before it get only `HIRSEL_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME`, which
+select the user cache root. No variable's value is written to the profile or a report.
+
 The guest inherits standard streams by default, and the command returns the
 guest's exit code. `prof run --json` uses
 [structured execution](cli.md#structured-execution): guest output goes to file
@@ -438,10 +449,12 @@ what the retained history cannot support.
 
 ### Producer events and slow-event alarms
 
-A native UI host or a local tool can report timed operations during task
-profiling. Full and rolling runs share a private Unix stream socket
-in a mode-0700 directory. The launched host receives its absolute path in
-`HIRSEL_PROFILE_EVENTS`. The client runs with the operator's own
+A native UI host or a local tool can report timed operations to a Linux
+capture. `prof run` and `prof exec`, including rolling mode, each open a private
+Unix stream socket in a mode-0700 directory, with or without `--tasks`. They set
+`HIRSEL_PROFILE_EVENTS` in the environment of the program they start to its path,
+which is relative to the directory that the program starts in. A Hirsel program
+reads it through an `Env` grant that names `HIRSEL_PROFILE_EVENTS`. The client runs with the operator's own
 authority. No network listener, application grant, UI library or runtime
 marker is required. Treat other clients with access to that account as
 trusted reporters. The target PID identifies the observed process. It

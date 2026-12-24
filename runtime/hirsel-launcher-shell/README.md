@@ -287,6 +287,10 @@ standard output, is refused before spawn.
 The child leads its own session, and the launcher forwards SIGHUP, SIGINT, SIGQUIT and SIGTERM
 to it where their action is the default. The Linux launcher does the same for
 `libexec/hirsel/prof`, and at the third signal kills that helper's process group.
+Both launchers give `prof` the caller's `HIRSEL_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME`, for the
+build that it starts. The Linux launcher also carries the variables of bit 1, each with a `=`
+before its name. They have no effect on `prof` or the build. `prof run` removes the `=` and gives
+the program these variables alone, with the ones it sets itself.
 
 ## Private Linux reactor test controls
 
