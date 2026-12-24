@@ -64,8 +64,8 @@ variant must be visible to the reader even when the expected type selects it.
 There are no imports. Types and values have separate namespaces, and the grammar decides
 which one a name is read in: a name in a type position (LANG-5) is a type, and any other
 name is a value. A type name resolves, in order, to a builtin type name (LANG-10), a type
-of the current module or a type of the **prelude**, and declaring a type with a builtin
-type name is refused; a bare value name, with no dot, resolves to a local, a function or constant of the current
+of the current module or a type of the **prelude**, and declaring a type or a
+type parameter with a builtin type name is refused; a bare value name, with no dot, resolves to a local, a function or constant of the current
 module, a function of the prelude, a module of the current package, a dependency package or
 a core module. The prelude is the `core` module of the core library: every `pub`
 declaration in `core/core/core.hirsel` ([core](core.md)), and nothing else. The head `a`
