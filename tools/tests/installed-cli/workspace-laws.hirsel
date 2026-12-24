@@ -932,3 +932,215 @@ fn an_app_in_a_folder_is_the_same_app_from_everywhere(root: Dir, x: Exec) waits 
     assert(refused.status == 1 && refused.out == "")
     cli.contains("unlisted", refused.err, "unknown member package")
 }
+
+fn audit_since_json(s: cli.Site, line: String, status: u8) -> String waits {
+    let ran = cli.run_as(s, "hirsel", "\(line) --package-store ../packages")
+    if ran.status != status || ran.err != "" {
+        fail("\(line) exited \(ran.status), want \(status)\n\(ran.out)\(ran.err)")
+    }
+    clone(ran.out)
+}
+
+fn audit_since_text(s: cli.Site, line: String, status: u8, want: List[String]) -> String waits {
+    let ran = cli.run_as(s, "hirsel", "\(line) --package-store ../packages")
+    if ran.status != status || ran.err != "" {
+        fail("\(line) exited \(ran.status), want \(status)\n\(ran.out)\(ran.err)")
+    }
+    for piece in want {
+        cli.contains(line, ran.out, piece)
+    }
+    clone(ran.out)
+}
+
+@test
+fn audit_since_compares_git_anchors_and_preserves_provider_on_invalid_caller(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "audit-since")
+    cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"provider\", \"client\"])\n")
+    cli.put(
+        s,
+        "ws/provider/hirsel.hdata",
+        package_files.manifest("local/provider", "1.0.0", "api", ""),
+    )
+    cli.put(
+        s,
+        "ws/provider/api.hirsel",
+        "pub fn pick(a: Bytes, b: Bytes) -> View[Bytes] in a { view a }\n",
+    )
+    cli.put(
+        s,
+        "ws/client/hirsel.hdata", "pkg_v1.Package(name: \"local/client\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"use.hirsel\", \"use\")], dependencies: [\(package_files.path("lib", "local/provider", "../provider"))], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], grants: [], runs: [])))\n",
+    )
+    let caller =
+        "pub fn size(a: Bytes, mut b: Bytes) -> u64 {\n    let saved = lib.api.pick(a, b)\n    list.clear(mut b)\n    list.len(saved)\n}\n"
+    cli.put(s, "ws/client/use.hirsel", caller)
+    cli.put(
+        s,
+        "ws/client/laws.hirsel",
+        "@test\nfn size_keeps_b_alive() {\n    let mut b: Bytes = []\n    let _ = use.size([], mut b)\n}\n",
+    )
+    let _ = cli.pass(s, "lock ws")
+    let committed = shell(
+        s,
+        "cd ws && git init -q && git add -A && git -c user.name=Law -c user.email=law@example.test commit -q -m Base && git rev-parse HEAD",
+    )
+    if committed.status != 0 {
+        fail("cannot commit ws\n\(committed.out)\(committed.err)")
+    }
+    let base = string.from(string.slice(committed.out, 0, 40))
+    let at = cli.Site(x: s.x, home: s.home, name: "audit-since/ws")
+
+    let cmd = "audit --since \(base)"
+    let _ = audit_since_text(
+        at,
+        cmd,
+        0,
+        ["public API unchanged\n", "authority unchanged since \(base)\n"],
+    )
+    let same_json = audit_since_json(at, "\(cmd) --json", 0)
+    region r {
+        let doc = result.unwrap(std.json.parse(r, same_json))
+        assert(cli.u64_at(doc, "/v") == Some(2u64))
+        assert(cli.u64_at(doc, "/exit") == Some(0u64))
+        assert(cli.text_at(doc, "/exit_class") == Some("ok"))
+        assert(cli.text_at(doc, "/outcome/kind") == Some("Passed"))
+        assert(cli.text_at(doc, "/result/since") == Some(clone(base)))
+        assert(cli.text_at(doc, "/result/api/status") == Some("unchanged"))
+        assert(cli.count_at(doc, "/result/api/issues") == 0)
+        assert(cli.count_at(doc, "/result/api/changes") == 0)
+        assert(cli.text_at(doc, "/result/authority/status") == Some("unchanged"))
+        assert(cli.count_at(doc, "/result/authority/packages") == 0)
+        assert(cli.count_at(doc, "/diagnostics") == 0)
+        match std.json.pointer(doc, "/error") {
+            Some(Null) => (),
+            _ => fail("expected null /error"),
+        }
+    }
+
+    cli.put(
+        s,
+        "ws/provider/api.hirsel",
+        "pub fn pick(left: Bytes, b: Bytes) -> View[Bytes] in left { let x = view left; x }\n",
+    )
+    let _ = audit_since_text(
+        at,
+        cmd,
+        0,
+        ["public API unchanged\n", "authority unchanged since \(base)\n"],
+    )
+    let renamed_json = audit_since_json(at, "\(cmd) --json", 0)
+    region r {
+        let doc = result.unwrap(std.json.parse(r, renamed_json))
+        assert(cli.u64_at(doc, "/exit") == Some(0u64))
+        assert(cli.text_at(doc, "/outcome/kind") == Some("Passed"))
+        assert(cli.text_at(doc, "/result/api/status") == Some("unchanged"))
+        assert(cli.count_at(doc, "/result/api/issues") == 0)
+        assert(cli.count_at(doc, "/result/api/changes") == 0)
+        assert(cli.text_at(doc, "/result/authority/status") == Some("unchanged"))
+        assert(cli.count_at(doc, "/diagnostics") == 0)
+    }
+
+    cli.put(
+        s,
+        "ws/provider/api.hirsel",
+        "pub fn pick(left: Bytes, b: Bytes) -> View[Bytes] in b { view b }\n",
+    )
+    let invalid_out = audit_since_text(
+        at,
+        cmd,
+        2,
+        [
+            "public API invalid\n",
+            "working local/client@1:",
+            "OWN-10",
+            "  changed local/provider@1/api/pick: ",
+            "in parameter 0",
+            "in parameter 1",
+            "    caller client/use.hirsel local/client@1/use/size\n",
+            "    test client/laws.hirsel local/client@1/laws/size_keeps_b_alive\n", "authority unresolved since \(base)\n",
+        ],
+    )
+    assert(!std.string.contains(invalid_out, "public API unchanged"))
+    assert(!std.string.contains(invalid_out, "authority unchanged"))
+    let invalid_json = audit_since_json(at, "\(cmd) --json", 2)
+    region r {
+        let doc = result.unwrap(std.json.parse(r, invalid_json))
+        assert(cli.u64_at(doc, "/v") == Some(2u64))
+        assert(cli.u64_at(doc, "/exit") == Some(2u64))
+        assert(cli.text_at(doc, "/exit_class") == Some("invalid"))
+        assert(cli.text_at(doc, "/outcome/kind") == Some("Invalid"))
+        assert(cli.text_at(doc, "/error/code") == Some("audit_findings"))
+        assert(cli.text_at(doc, "/result/api/status") == Some("invalid"))
+        assert(cli.count_at(doc, "/result/api/issues") == 1)
+        let issue = option.unwrap_or(cli.text_at(doc, "/result/api/issues/0"), "")
+        cli.contains("issue", issue, "working local/client@1:")
+        cli.contains("issue", issue, "OWN-10")
+        assert(cli.count_at(doc, "/result/api/changes") == 1)
+        assert(
+            cli.text_at(doc, "/result/api/changes/0/symbol") == Some("local/provider@1/api/pick"),
+        )
+        assert(cli.text_at(doc, "/result/api/changes/0/change") == Some("changed"))
+        assert(cli.u64_at(doc, "/result/api/changes/0/old/anchor") == Some(0u64))
+        assert(cli.u64_at(doc, "/result/api/changes/0/new/anchor") == Some(1u64))
+        assert(cli.count_at(doc, "/result/api/changes/0/callers") == 1)
+        assert(
+            cli.text_at(doc, "/result/api/changes/0/callers/0/symbol")
+                == Some("local/client@1/use/size"),
+        )
+        assert(
+            cli.text_at(doc, "/result/api/changes/0/callers/0/file") == Some("client/use.hirsel"),
+        )
+        assert(cli.count_at(doc, "/result/api/changes/0/tests") == 1)
+        assert(
+            cli.text_at(doc, "/result/api/changes/0/tests/0/symbol")
+                == Some("local/client@1/laws/size_keeps_b_alive"),
+        )
+        assert(cli.text_at(doc, "/result/api/changes/0/tests/0/file") == Some("client/laws.hirsel"))
+        assert(cli.text_at(doc, "/result/authority/status") == Some("unresolved"))
+        assert(cli.count_at(doc, "/diagnostics") == 1)
+        assert(cli.text_at(doc, "/diagnostics/0/kind") == Some("input"))
+        cli.contains(
+            "diagnostic",
+            option.unwrap_or(cli.text_at(doc, "/diagnostics/0/message"), ""),
+            "OWN-10",
+        )
+    }
+
+    cli.put(
+        s,
+        "ws/client/use.hirsel",
+        "pub fn size(a: Bytes, mut b: Bytes) -> u64 {\n    let saved = lib.api.pick(a, b)\n    list.len(saved) + list.len(b)\n}\n",
+    )
+    let _ = audit_since_text(
+        at,
+        cmd,
+        0,
+        [
+            "public API changed\n",
+            "  changed local/provider@1/api/pick: ",
+            "    caller client/use.hirsel local/client@1/use/size\n",
+            "    test client/laws.hirsel local/client@1/laws/size_keeps_b_alive\n", "authority unchanged since \(base)\n",
+        ],
+    )
+    let changed_json = audit_since_json(at, "\(cmd) --json", 0)
+    region r {
+        let doc = result.unwrap(std.json.parse(r, changed_json))
+        assert(cli.u64_at(doc, "/exit") == Some(0u64))
+        assert(cli.text_at(doc, "/exit_class") == Some("ok"))
+        assert(cli.text_at(doc, "/outcome/kind") == Some("Passed"))
+        assert(cli.text_at(doc, "/result/api/status") == Some("changed"))
+        assert(cli.count_at(doc, "/result/api/issues") == 0)
+        assert(cli.count_at(doc, "/result/api/changes") == 1)
+        assert(
+            cli.text_at(doc, "/result/api/changes/0/symbol") == Some("local/provider@1/api/pick"),
+        )
+        assert(cli.u64_at(doc, "/result/api/changes/0/old/anchor") == Some(0u64))
+        assert(cli.u64_at(doc, "/result/api/changes/0/new/anchor") == Some(1u64))
+        assert(cli.count_at(doc, "/result/api/changes/0/callers") == 1)
+        assert(cli.count_at(doc, "/result/api/changes/0/tests") == 1)
+        assert(cli.text_at(doc, "/result/authority/status") == Some("unchanged"))
+        assert(cli.count_at(doc, "/diagnostics") == 0)
+    }
+}
