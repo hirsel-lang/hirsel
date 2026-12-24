@@ -89,6 +89,8 @@ fn echo(
         let mut time = string.new()
         string.push(mut time, "\(host.mono_ns(state.clock))")
         let _ = list.append(mut out, string.as_bytes(time))
+    } else if raw_path == string.as_bytes("/slow") {
+        host.sleep_until(state.clock, after_ms(host.mono_ns(state.clock), 40))
     } else if raw_path != string.as_bytes("/skip") {
         if let Some(inline) = std.http.inline_body(req) {
             let _ = list.append(mut out, inline)
@@ -428,6 +430,144 @@ fn request_scratch(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 @test
 fn http_request_scratch(tasks: Tasks) waits {
     network.simulated_whole(tasks, request_scratch)
+}
+
+// One answered request, then the whole batch in a single write.
+fn send_batch(n: Net, c: Clock, addr: Addr, batch: Bytes) -> Option[(ReadHalf, WriteHalf)] waits {
+    let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut input = take r
+    let mut output = take w
+    let end = after_ms(host.mono_ns(c), 15)
+    let mut received: Bytes = list.with_capacity(512)
+    if !client_send(mut output, b"GET /skip HTTP/1.1\r\nHost: a\r\n\r\n", At(c, end))
+        || client_head(mut input, mut received, c, end) != 200
+        || !client_send(mut output, batch, At(c, end)) {
+        return None
+    }
+    Some((take input, take output))
+}
+
+// HTTP-6. Requests that arrive together are answered in order, and no reply waits for a later
+// request's handler, is lost to its error or close, or outlives the write deadline.
+fn pipelined_batch(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (server, addr) = listen_for_law(n, c, tasks, test_config())
+    // What the client leaves out of its next request never delays the reply before it.
+    let unfinished: List[
+        Bytes,
+    ] = [
+        b"GET /skip HTTP/1.1\r\nHost: a\r\n\r\nGET /sk",
+        b"GET /skip HTTP/1.1\r\nHost: a\r\n\r\nPOST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nab",
+        b"GET /skip HTTP/1.1\r\nHost: a\r\n\r\nPOST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+    ]
+    for batch in unfinished {
+        let begun = host.mono_ns(c)
+        let Some((take r, take w)) = send_batch(n, c, addr, batch) else {
+            return false
+        }
+        let mut waiting = take r
+        let writer = take w
+        let mut early: Bytes = list.with_capacity(512)
+        if client_head(mut waiting, mut early, c, after_ms(begun, 10)) != 200
+            || host.mono_ns(c) != begun {
+            return false
+        }
+        let _ = take writer
+    }
+    let sent = host.mono_ns(c)
+    let Some(
+        (take r, take w),
+    ) = send_batch(
+        n,
+        c,
+        addr,
+        b"GET /skip HTTP/1.1\r\nHost: a\r\n\r\nGET /slow HTTP/1.1\r\nHost: a\r\n\r\n",
+    ) else {
+        return false
+    }
+    let mut input = take r
+    let output = take w
+    let mut received: Bytes = list.with_capacity(512)
+    for finished in [sent, after_ms(sent, 40)] {
+        if client_head(mut input, mut received, c, after_ms(sent, 60)) != 200
+            || host.mono_ns(c) != finished {
+            return false
+        }
+        list.clear(mut received)
+    }
+    let _ = take output
+    let mut oversized: Bytes = list.new()
+    let _ = list.append(
+        mut oversized,
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\naGET / HTTP/1.1\r\nHost: a\r\nX: ",
+    )
+    for _ in 0u64 .. 9000 {
+        list.push(mut oversized, b'x')
+    }
+    let endings: List[
+        (Bytes, List[(u16, Bytes)]),
+    ] = [
+        (take oversized, [(200, b"a"), (431, b"")]),
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\naPOST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20000\r\n\r\n",
+            [(200, b"a"), (413, b"")],
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\naBAD\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            [(200, b"a"), (400, b"")],
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\naPOST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1\r\n\r\nbGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            [(200, b"a"), (200, b"b")],
+        ),
+    ]
+    for (batch, replies) in endings {
+        let Some((take r, take w)) = send_batch(n, c, addr, batch) else {
+            return false
+        }
+        let mut ending = take r
+        let writer = take w
+        list.clear(mut received)
+        if !client_end(mut ending, mut received, At(c, after_ms(host.mono_ns(c), 60))) {
+            return false
+        }
+        let mut at: u64 = 0
+        for (status, body) in replies {
+            let mut h = std.http1.head()
+            if std.http1.response(list.slice(received, at, list.len(received)), mut h) != Complete
+                || h.status != status {
+                return false
+            }
+            let body_at = at + h.end
+            at = body_at + list.len(body)
+            if at > list.len(received) || list.slice(received, body_at, at) != body {
+                return false
+            }
+        }
+        if at != list.len(received) {
+            return false
+        }
+        let _ = take writer
+    }
+    // The five replies exceed what the connection takes from a client that reads none of them.
+    let mut large: Bytes = list.new()
+    for _ in 0u64 .. 5 {
+        let _ = list.append(mut large, b"GET /direct HTTP/1.1\r\nHost: a\r\n\r\n")
+    }
+    let Some((take r, take w)) = send_batch(n, c, addr, large) else {
+        return false
+    }
+    let mut stalled = take r
+    let writer = take w
+    host.sleep_until(c, after_ms(host.mono_ns(c), 50))
+    let mut late: Bytes = list.with_capacity(16384)
+    let _ = client_end(mut stalled, mut late, At(c, after_ms(host.mono_ns(c), 60)))
+    let _ = take writer
+    list.len(late) < 5 * 2048
+}
+
+@test
+fn http_pipelined_batch(tasks: Tasks) waits {
+    network.simulated_whole(tasks, pipelined_batch)
 }
 
 fn capture_reply(

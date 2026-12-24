@@ -152,20 +152,15 @@ fn head_expired(mut r: ReadHalf, mut b: Bytes, c: Clock, cfg: Config) -> HeadRes
 }
 
 fn read_head(
-    mut r: ReadHalf,
+    mut wire: WireBody,
     mut b: Bytes,
     mut h: http1.Head,
-    c: Clock,
     first: bool,
     start: u64,
     cfg: Config,
-    inbox: Sender[ConnectionSignal],
-    slot: u64,
-    turn: u64,
-    signal: Option[DrainSignal],
-    mut active: bool,
     mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> HeadResult waits {
+    let c = wire.clock
     let mut deadline = clock.deadline_after_ms(start, cfg.first_head_ms)
     if !first {
         if list.len(b) == 0 {
@@ -173,10 +168,10 @@ fn read_head(
             let waited = if host.mono_ns(c) >= idle {
                 Error(TimedOut)
             } else {
-                receive_head(mut r, mut b, c, idle, cfg)
+                receive_head(mut wire.reader, mut b, c, idle, cfg)
             }
             let received = match waited {
-                Error(TimedOut) => receive_arrived(mut r, mut b, c, cfg),
+                Error(TimedOut) => receive_arrived(mut wire.reader, mut b, c, cfg),
                 other => other,
             }
             match received {
@@ -190,9 +185,9 @@ fn read_head(
     }
     let mut cur = http1.cursor()
     loop {
-        let until = clamp_deadline(signal, deadline)
+        let until = clamp_deadline(wire.stop, deadline)
         if host.mono_ns(c) >= until {
-            return head_expired(mut r, mut b, c, cfg)
+            return head_expired(mut wire.reader, mut b, c, cfg)
         }
         match scan_head(b, mut h, mut cur, cfg.head_max, cfg.fields_max) {
             HeadComplete => return Ready,
@@ -200,17 +195,27 @@ fn read_head(
             HeadNeeds => {},
         }
         // A whole head commits with its route claim, a partial one before the next wait.
-        if list.len(b) != 0 && !commit_active(inbox, slot, turn, mut active, mut claim_rx) {
+        if list.len(b) != 0
+            && !commit_active(
+                wire.read_control.inbox,
+                wire.read_control.slot,
+                wire.turn,
+                mut wire.active,
+                mut claim_rx,
+            ) {
             return PeerClosed
         }
-        match receive_head(mut r, mut b, c, until, cfg) {
+        if list.len(wire.held) != 0 && !send_held(mut wire) {
+            return PeerClosed
+        }
+        match receive_head(mut wire.reader, mut b, c, until, cfg) {
             Ok(0) => return if list.len(b) == 0 {
                 PeerClosed
             } else {
                 Rejected(400)
             },
             Ok(_) => {},
-            Error(TimedOut) => return head_expired(mut r, mut b, c, cfg),
+            Error(TimedOut) => return head_expired(mut wire.reader, mut b, c, cfg),
             Error(_) => return PeerClosed,
         }
     }
@@ -361,12 +366,105 @@ fn body_refusal(b: WireBody, chunk_credit: u64) -> http_diagnostics.HandlerBudge
     }
 }
 
+const HELD_BYTES: u64 = 8192
+
+// Replies wait only while the connection has something to do without waiting itself. Every
+// wait, and every write that is not a held reply, comes after this.
+fn send_held(mut b: WireBody) -> bool waits {
+    if list.len(b.held) == 0 {
+        return true
+    }
+    let sent = write_succeeded(http_writer.write_until(
+        mut b.writer,
+        b.held,
+        string.as_bytes(""),
+        b.clock,
+        clock.deadline_after_ms(host.mono_ns(b.clock), b.write_ms),
+        b.stop,
+    ))
+    if sent {
+        b.held_replies = 0
+    }
+    b.scratch = replace(mut b.held, list.new())
+    list.clear(mut b.scratch)
+    b.scratch_at = 0
+    sent
+}
+
+// A finished reply that needs nothing but its own bytes and no check while it is written.
+fn plain_reply(r: Response) -> bool noalloc {
+    if option.is_some(r.auth_guard) || option.is_some(r.auth_end) || option.is_some(r.release) {
+        return false
+    }
+    match r.body {
+        OwnedBody(_) | SharedBody(_) => true,
+        _ => false,
+    }
+}
+
+// Holds a small reply while the client has already sent more, or sends it with those held.
+// None leaves the reply to the caller, with none held before it.
+fn gather_reply(
+    mut b: WireBody,
+    out: Bytes,
+    r: Response,
+    has_payload: bool,
+    close: bool,
+) -> Option[bool] waits {
+    let more = b.may_hold
+        && !close
+        && !b.route_claimed
+        && b.fault == None
+        && b.decoder.state == Finished
+        && b.input_at < list.len(b.input)
+        && b.scratch_at == list.len(b.scratch)
+    if !more && list.len(b.held) == 0 {
+        return None
+    }
+    let body = if !has_payload {
+        string.as_bytes("")
+    } else {
+        match r.body {
+            OwnedBody(data) => bytebuf.as_bytes(data),
+            SharedBody(data) => http_writer.shared_bytes(data),
+            _ => return None,
+        }
+    }
+    let head = list.len(out)
+    let fits = head <= HELD_BYTES && list.len(body) <= HELD_BYTES - head
+    if (!fits || head + list.len(body) > HELD_BYTES - list.len(b.held)) && !send_held(mut b) {
+        return Some(false)
+    }
+    if !fits {
+        return None
+    }
+    if list.capacity(b.held) == 0 {
+        b.held = replace(mut b.scratch, list.new())
+        b.scratch_at = 0
+        list.clear(mut b.held)
+        if list.capacity(b.held) < HELD_BYTES {
+            b.held = list.with_capacity(HELD_BYTES)
+        }
+    }
+    let _ = list.append(mut b.held, out)
+    let _ = list.append(mut b.held, body)
+    b.committed = true
+    if more {
+        b.held_replies += 1
+        return Some(true)
+    }
+    Some(send_held(mut b))
+}
+
 fn reject(mut b: WireBody, status: u16) -> Step waits {
     if b.committed || b.output_failed {
         return CloseConnection(PeerLost)
     }
     let mut one: Option[Receiver[ClaimReply]] = None
     if !commit_active(b.read_control.inbox, b.read_control.slot, b.turn, mut b.active, mut one) {
+        return CloseConnection(PeerLost)
+    }
+    if !send_held(mut b) {
         return CloseConnection(PeerLost)
     }
     match http_writer.reply_error_until(
@@ -407,6 +505,9 @@ fn send_response(
         Error(InvalidStream)
     } else {
         response_head(mut out, r, version, close, host.wall_ms(b.clock), mut cache)
+    }
+    if list.len(b.held) != 0 && (result.is_err(header) || !plain_reply(r)) && !send_held(mut b) {
+        return FinalReply(false)
     }
     if let Error(e) = header {
         if let HeadTooLarge(n) = e {
@@ -483,7 +584,14 @@ fn send_response(
         }
         return FinalReply(true)
     }
-    let sent = if !has_payload {
+    let gathered = if list.len(b.held) != 0 || b.input_at < list.len(b.input) {
+        gather_reply(mut b, out, r, has_payload, close)
+    } else {
+        None
+    }
+    let sent = if let Some(done) = gathered {
+        done
+    } else if !has_payload {
         write_succeeded(http_writer.write_guarded_progress(
             mut b.writer,
             out,
@@ -838,6 +946,8 @@ type Job[S: send]: send {
     deadline: u64,
     control: ReadControl,
     ends: Option[WorkerEnds],
+    // Told when the handler's task starts, if the connection holds replies.
+    started: Option[Sender[()]],
     binding: RequestBinding,
     reply: Option[Result[Outcome, HandlerError]],
     switch: Option[upgrade.Offer]
@@ -859,6 +969,11 @@ type HandlerChannels: send {
     replies: Receiver[Pull],
 }
 
+type HandlerStart: send {
+    tell: Sender[()],
+    told: Receiver[()]
+}
+
 // A request's head stays in one block for the whole connection.
 type HeadBox: send {
     head: http1.Head
@@ -869,6 +984,8 @@ type ConnPool: send {
     channels: Option[HandlerChannels],
     claim_rx: Option[Receiver[ClaimReply]],
     segments: Option[List[String]],
+    // Made when the connection first holds a reply.
+    start: Option[HandlerStart],
 }
 
 // The worker's channel ends. It leaves them in the job when the handler used neither.
@@ -981,6 +1098,10 @@ fn run_handler[S: send](
     held: Box[HeadBox],
     state: S,
 ) -> Result[Answer, HandlerError] waits {
+    if let Some(connection) = job.started {
+        // try_send-drop-ok: a signal still in the slot says the same
+        let _ = channel.try_send(connection, ())
+    }
     let meta = job.meta
     let frame = job.frame
     let clock = job.clock
@@ -1503,6 +1624,9 @@ fn handle[S: send, E: send, P: shareable + send](
             None
         }
         let max = entry.admission.requests_max
+        if !send_held(mut b) {
+            return (CloseConnection(PeerLost), take b)
+        }
         match claim(
             b.read_control.inbox,
             b.read_control.slot,
@@ -1539,6 +1663,18 @@ fn handle[S: send, E: send, P: shareable + send](
             (take r, take c, take a, take p)
         },
     }
+    let start_signal: Option[Sender[()]] = if list.len(b.held) == 0 {
+        None
+    } else {
+        if option.is_none(pool.start) {
+            let (tell, told): (Sender[()], Receiver[()]) = channel.new(1)
+            pool.start = Some(HandlerStart(tell: take tell, told: take told))
+        }
+        match view pool.start {
+            Some(start) => Some(channel.sender(start.tell)),
+            None => None,
+        }
+    }
     let job = box
         .new(Job(
         input: arc.share(b.input),
@@ -1561,6 +1697,7 @@ fn handle[S: send, E: send, P: shareable + send](
             slot: b.read_control.slot,
         ),
         ends: Some(WorkerEnds(requests: take requests, replies: take replies)),
+        started: take start_signal,
         binding: Unattempted,
         reply: None,
         switch: None,
@@ -1615,6 +1752,28 @@ fn handle[S: send, E: send, P: shareable + send](
     loop {
         let next = if option.is_some(rendered) {
             channel.receive_until(commands, Never)
+        } else if list.len(b.held) != 0 {
+            // The handler's task wakes this one as it starts, so this one runs again when the
+            // handler waits, ends or has used up its turn. Unless it has ended by then, the
+            // held replies go out.
+            if let Some(start) = view pool.start {
+                let end = clamp_deadline(b.stop, b.handler_deadline)
+                let _ = channel.receive_until(start.told, At(b.clock, end))
+            }
+            let early = channel.try_receive(commands)
+            let finished = match early {
+                Ok(HandlerDone) => true,
+                _ => false,
+            }
+            if !finished && !send_held(mut b) {
+                b.output_failed = true
+                task.cancel(mut child)
+                break
+            }
+            if let Error(Empty) = early {
+                continue
+            }
+            take early
         } else {
             let end = clamp_deadline(b.stop, b.handler_deadline)
             channel.receive_until(commands, At(b.clock, end))
@@ -1845,6 +2004,15 @@ fn handle[S: send, E: send, P: shareable + send](
         }
     }
     let mut job = take done
+    if list.len(b.held) != 0 {
+        let moves = match answer {
+            Ok(Switch) | Ok(StreamReply(..)) => true,
+            _ => false,
+        }
+        if moves && !send_held(mut b) {
+            return (CloseConnection(PeerLost), take b)
+        }
+    }
     let prepared: Result[Step, HandlerError] = match answer {
         Ok(Ordinary) => if let Some(Ok(Reply(mut reply))) = job.reply {
             Ok(handle_reply(

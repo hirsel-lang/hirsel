@@ -353,27 +353,22 @@ fn plain_connection[S: send, E: send, P: shareable + send, X: shareable + send, 
 }
 
 fn reply_head_error(
-    mut writer: WriteHalf,
+    mut b: WireBody,
     status: u16,
-    c: Clock,
-    write_ms: u64,
-    signal: Option[DrainSignal],
-    inbox: Sender[ConnectionSignal],
-    slot: u64,
-    turn: u64,
     first: bool,
-    mut active: bool,
     mut claim_rx: Option[Receiver[ClaimReply]],
 ) waits {
-    if !commit_active(inbox, slot, turn, mut active, mut claim_rx) {
+    let inbox = channel.sender(b.read_control.inbox)
+    let slot = b.read_control.slot
+    if !commit_active(inbox, slot, b.turn, mut b.active, mut claim_rx) || !send_held(mut b) {
         return
     }
     if write_succeeded(http_writer.reply_error_until(
-        mut writer,
+        mut b.writer,
         status,
-        c,
-        clock.deadline_after_ms(host.mono_ns(c), write_ms),
-        signal,
+        b.clock,
+        clock.deadline_after_ms(host.mono_ns(b.clock), b.write_ms),
+        b.stop,
     ))
         && first {
         let _ = channel.send(inbox, FirstResponse(slot))
@@ -392,6 +387,7 @@ fn begin_exchange(
     expect_continue: bool,
     relay_end: u64,
     handler_deadline: u64,
+    may_hold: bool,
 ) {
     b.input_at = decoder.trailer_bytes
     b.input = arc.new(take input)
@@ -402,6 +398,7 @@ fn begin_exchange(
     b.expect_continue = expect_continue
     b.relay_end = relay_end
     b.handler_deadline = handler_deadline
+    b.may_hold = may_hold
     b.fault = None
     b.committed = false
     b.handed = false
@@ -483,6 +480,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         fault: None,
         committed: false,
         handed: false,
+        held: list.new(),
+        held_replies: 0,
+        may_hold: false,
         active: false,
         route_claimed: false,
         abandoned_upload: false,
@@ -497,12 +497,18 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         },
     ))
     let mut unasked = false
+    let unobserved = option.is_none(signal)
+        && option.is_none(request_done)
+        && option.is_none(trace)
+        && option.is_none(binding)
+        && option.is_none(exchange_target)
     let mut moved: Option[SocketMove] = None
     let mut pool = ConnPool(
         head: Some(box.new(HeadBox(head: http1.head()))),
         channels: None,
         claim_rx: None,
         segments: None,
+        start: None,
     )
     loop {
         // Only the parsed field prefix is visible to request consumers.
@@ -514,40 +520,14 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         hb.head.count = 0
         // Without a stop channel nothing orders against the phase, so none is reported.
         b.active = option.is_none(signal)
-        match read_head(
-            mut b.reader,
-            mut input,
-            mut hb.head,
-            c,
-            first,
-            start,
-            cfg,
-            inbox,
-            slot,
-            turn,
-            signal,
-            mut b.active,
-            mut pool.claim_rx,
-        ) {
+        match read_head(mut b, mut input, mut hb.head, first, start, cfg, mut pool.claim_rx) {
             PeerClosed => break,
             IdleExpired => {
                 unasked = true
                 break
             },
             Rejected(status) => {
-                reply_head_error(
-                    mut b.writer,
-                    status,
-                    c,
-                    cfg.write_ms,
-                    signal,
-                    inbox,
-                    slot,
-                    turn,
-                    first,
-                    mut b.active,
-                    mut pool.claim_rx,
-                )
+                reply_head_error(mut b, status, first, mut pool.claim_rx)
                 break
             },
             Ready => {},
@@ -597,19 +577,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             let attributed = match (policy.resolve)(input, hb.head, peer, policy.prefixes) {
                 Ok(ip) => ip,
                 Error(status) => {
-                    reply_head_error(
-                        mut b.writer,
-                        status,
-                        c,
-                        cfg.write_ms,
-                        signal,
-                        inbox,
-                        slot,
-                        turn,
-                        first,
-                        mut b.active,
-                        mut pool.claim_rx,
-                    )
+                    reply_head_error(mut b, status, first, mut pool.claim_rx)
                     if let Some(mut active) = trace {
                         active.facts.status = status
                     }
@@ -622,20 +590,11 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 if !commit_active(inbox, slot, turn, mut b.active, mut pool.claim_rx) {
                     break
                 }
+                if !send_held(mut b) {
+                    break
+                }
                 if !change_source(inbox, slot, attributed) {
-                    reply_head_error(
-                        mut b.writer,
-                        503,
-                        c,
-                        cfg.write_ms,
-                        signal,
-                        inbox,
-                        slot,
-                        turn,
-                        first,
-                        mut b.active,
-                        mut pool.claim_rx,
-                    )
+                    reply_head_error(mut b, 503, first, mut pool.claim_rx)
                     if let Some(mut active) = trace {
                         active.facts.status = 503
                     }
@@ -648,19 +607,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         let (policy, fields) = match http_connection_fields.request_policy(input, view hb.head) {
             Ok(p) => p,
             Error(status) => {
-                reply_head_error(
-                    mut b.writer,
-                    status,
-                    c,
-                    cfg.write_ms,
-                    signal,
-                    inbox,
-                    slot,
-                    turn,
-                    first,
-                    mut b.active,
-                    mut pool.claim_rx,
-                )
+                reply_head_error(mut b, status, first, mut pool.claim_rx)
                 if let Some(mut active) = trace {
                     active.facts.status = status
                 }
@@ -688,19 +635,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         let frame = match wire {
             Ok(f) => f,
             Error(e) => {
-                reply_head_error(
-                    mut b.writer,
-                    e.status,
-                    c,
-                    cfg.write_ms,
-                    signal,
-                    inbox,
-                    slot,
-                    turn,
-                    first,
-                    mut b.active,
-                    mut pool.claim_rx,
-                )
+                reply_head_error(mut b, e.status, first, mut pool.claim_rx)
                 if let Some(mut active) = trace {
                     active.facts.status = e.status
                 }
@@ -715,6 +650,11 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             ContentLength(n) => n != 0 && n > list.len(input) - head_end,
             Chunked => true,
             CloseDelimited => true,
+        }
+        // Such a request can wait for its client or take the socket away.
+        if (need_scratch || policy.expect_continue || policy.upgrade_requested || policy.connect)
+            && !send_held(mut b) {
+            break
         }
         if need_scratch && list.capacity(b.scratch) == 0 {
             b.scratch = list.with_capacity(8192)
@@ -731,6 +671,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             policy.expect_continue,
             stream.lease_deadline(cfg.lease, completed),
             clock.deadline_after_ms(completed, cfg.handler_ms),
+            unobserved && !first,
         )
         // An idle connection holds no output buffer.
         let mut out: Bytes = list.with_capacity(cfg.out_cap)
@@ -961,6 +902,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             batch = 0
         }
     }
+    let _ = send_held(mut b)
+    completed_replies -= b.held_replies
     let WireBody(reader: take reader, writer: take writer, ..) = box.unbox(take b)
     if option.is_none(exchange_target) {
         // Queued before the shutdown, so it precedes any connection the peer opens on seeing it.

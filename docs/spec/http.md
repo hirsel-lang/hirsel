@@ -413,7 +413,17 @@ gives `TooLarge`.
 A short successful send commits its accepted prefix. Resume at the first unaccepted byte.
 Failure or unit timeout closes without a second response. Flush pending output before a
 body, handler or idle wait. The writer's buffer stays within `out_cap` even for a larger
-caller-owned body. At each ready request batch boundary the connection checks cancellation
+caller-owned body.
+
+When a client has already sent more of its next request, the connection may hold a finished
+reply and send it together with the next one, in order. It holds only complete replies of
+in-memory bytes, at most `I` bytes in all, in the exchange scratch, and only on a server without
+a stop channel, connection plan or trace. The handler of the next request gets one turn. If it has
+not finished by then, the held replies go out before the connection waits for it. They also go out
+before any read, any route claim, any reply that is not held, and close. The send has its own
+`write_ms`. A reply counts as sent only once that send succeeds.
+
+At each ready request batch boundary the connection checks cancellation
 (CONC-10).
 
 `Date` uses one wall-clock reading per response head and IMF-fixdate (RFC 9110 §§5.6.7,
@@ -712,7 +722,7 @@ promotion while the connection still owns its slot.
 | Reservation | Contents and release |
 |---|---|
 | 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. A refusal worker costs `R = T(0) + 64 + I`. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
-| 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + W + ch(1, reply) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H is the block that holds each parsed head in turn, and `ch(1, reply)` the channel that answers the connection's route claims. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain and finish share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
+| 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + W + ch(1, reply) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H is the block that holds each parsed head in turn, and `ch(1, reply)` the channel that answers the connection's route claims. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain, finish and held replies share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
 | 8–9 · Handler | X funds the job block and a task whose result holds the state handle, the head's block and the job block. The job block carries the request, the channel ends and then the handler outcome, which stays in place. The connection allocates it, so it does not count against `handler_bytes`. A handler that never uses its body leaves the channel ends in the block, and the next exchange reuses both channels. The target and its normalized segments draw on `handler_bytes`; the child gets the balance. It returns state on success. The connection funds the failure write independently. Measured response callbacks remain in the child’s account through their last flush. |
 | 13c · Stream handover | The handler funds one block of `round8(out_cap + state_max)` for the head and encoded state. The charge survives until the writer copies the head and the source releases the block. |
 | 13d · Relayed reply | The handler funds the boxed upstream connection from `handler_bytes`, including its wire buffer, final-head storage (HTTP-16), authority and encoding buffer. It stays charged there, as an owned reply body does, until the connection task drops the reply at the end of the body, before the next head is read. |
