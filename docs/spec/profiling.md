@@ -667,7 +667,7 @@ allocated bytes. `mem_attributed_ppm` is the share of allocated bytes with
 at least one resolved function, in parts per million. It is absent for
 zero traffic. Return addresses name a function only with the address the program
 was loaded at. CPU samples carry it. Without them the profiler reads it before
-the program's first instruction, except under `--runner` or where the
+the program's first instruction, except when an emulator runs the program or the
 system refuses. If no allocated byte has a function,
 `warnings` has `unnamed_allocation_sites`. Stack truncations and unavailable walks are separate counters.
 

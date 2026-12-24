@@ -286,7 +286,7 @@ environment names that the helper's manifest declares and `any_env` for a manife
 declares `Env` without a name. A grant selects a helper by that name. The runtime applies
 these rules at every start, and `exec.spawn` returns `Denied` when one of them refuses it:
 
-- No argument starts with `--hirsel-`, at any position.
+- No argument, at any position, is a program option: none starts with "--hirsel-".
 - Each variable is one that the helper declares, is given once, and does not start with
   `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. The build refuses a declaration of such a name. The
   helper receives nothing else, so it never inherits a variable.
@@ -297,7 +297,7 @@ A host profile in the same policy can start a helper through a launcher. In its 
 `Bundled("name")` stands for the helper's absolute path and `BundledSha256("prefix", "name")`
 for the prefix followed by the 64 hex digits of its recorded SHA-256. The caller passes
 neither: its arguments are matched against the rest of the form, and the first form that
-matches supplies them. Such a profile also passes no `--hirsel-` argument and no variable with
+matches supplies them. Such a profile also passes no program option and no variable with
 a reserved name. The launcher opens the helper by its path after the runtime has checked it,
 so a launcher that does not check the SHA-256 itself can start a file replaced in between.
 
