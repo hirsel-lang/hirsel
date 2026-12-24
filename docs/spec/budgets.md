@@ -484,12 +484,13 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   | `std.data.decode`, compiler witness | witness bytes | 32 | 1 |
   | `std.data.decode`, source | input bytes if within `input_bytes`, otherwise zero | 1 | 0 |
   | `int.parse` | input bytes | 16 | 0 |
-  | `string.from_utf8`, `view_utf8`, `is_utf8`, `validate_utf8`, the ASCII prefix | bytes | 256 | 0 |
-  | `string.from_utf8`, `view_utf8`, `is_utf8`, `validate_utf8`, past the prefix | bytes | 8 | 0 |
+  | `string.from_utf8`, `view_utf8`, `is_utf8`, `validate_utf8` and the repairs (`append_utf8_lossy_bytes`, `append_utf8_lossy`, `lossy_utf8`, `lossy_utf8_range`), the ASCII prefix | input bytes | 256 | 0 |
+  | the same functions, past the prefix | input bytes | 8 | 0 |
+  | the UTF-8 repairs, the text they append | bytes appended in all | 4096 | 0 |
   | base64 encoding | input bytes | 8 | 0 |
   | ASCII case mapping, `string.scalar_count` | bytes | 64 | 0 |
-  | `crc32c.update` | `input` | 4096 | 0 |
-  | `crc64nvme.update`, `check.xxh3_stripes` | `input`, `b` | 2048 | 0 |
+  | `crc32.update_bytes`, `crc32c.update` | `input` | 4096 | 0 |
+  | `crc64nvme.update`, `check.xxh3_stripes`, `check.xxh3_blocks` | `input`, `b` | 2048 | 0 |
   | `sha1.blocks`, `sha1.compress`, `sha256.blocks` | bytes (`64 × count` for blocks) | 256 | 0 |
   | `sha512.blocks` | `128 × count` | 32 | 0 |
   | `secret.aead_seal`, `aead_open`, `wrap`, `unwrap` | `aad` plus `plain` or `sealed`; the bytes of `s`; `blob` | 256 | 1 |
@@ -507,10 +508,10 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   | `secret.sign` with `Rs256` (to a 4096-bit modulus) | `msg` | 256 | 32768 |
   | SHA-3 and SHAKE absorption | input bytes | 32 | 0 |
   | SHA-3 and SHAKE public sponge permutation, ML-KEM key seed expansion | none | 1 | 64 |
-  | ML-KEM-768 public matrix rejection sampling | two candidates per draw | 32 | 0 |
-  | ML-KEM-768 public-key modulus check | coefficients | 32 | 0 |
-  | ML-KEM-768 key-generation rows or encapsulation, after public matrix preparation | none | 1 | 2048 |
-  | ML-KEM-768 decapsulation, after public matrix preparation | none | 1 | 4096 |
+  | ML-KEM-768 public matrix preparation in key generation, encapsulation and decapsulation, with all its sampling and the call's hash of the public key | none | 1 | 4096 |
+  | ML-KEM-768 public-key modulus check | 768 coefficients | 32 | 0 |
+  | ML-KEM-768 key-generation rows or encapsulation, besides the matrix | none | 1 | 2048 |
+  | ML-KEM-768 decapsulation, besides the matrix | none | 1 | 4096 |
   | `mldsa65.verify` | `msg` | 32 | 1024 |
   | `secret.sign` with `MlDsa65` | `msg` | 32 | 4096 |
 
@@ -525,10 +526,17 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   advancing cursor through that input. `string.from_utf8`, `view_utf8`, `is_utf8` and
   `validate_utf8` take the prefix row over the whole 32-byte blocks of ASCII the input starts
   with, when the input has at least 128 bytes, and the UTF-8 row over every other byte. A
-  shorter input has no prefix. A call on a fixed-size `Inline` (`sha1.block`, `sha256.block`,
-  `sha512.block`, `check.xxh3_stripe`, `check.xxh3_short_inline`) and `check.xxh3_short`, whose
-  input is at most 240 bytes, does work its types bound and takes none. A closure written in
-  core source takes a step at each entry, as any closure does.
+  shorter input has no prefix. A UTF-8 repair takes the same two rows over its input before it
+  appends anything, and the copy row once over everything it appends, replacements included,
+  each part before it is copied. It takes no step for a replacement as such. The ML-KEM
+  matrix weight is fixed because its sampling draws a number of bytes that is only known
+  once it ends. It is taken before the first draw, covers the sponge's work inside the
+  matrix, and is due whether an engine prepares the matrix or keeps it in the key. An ML-KEM
+  call takes its rows once its arguments pass. A call on a fixed-size `Inline`
+  (`sha1.block`, `sha256.block`, `sha512.block`, `check.xxh3_stripe`,
+  `check.xxh3_short_inline`) and `check.xxh3_short`, whose input is at most 240 bytes, does
+  work its types bound and takes none. A closure written in core source takes a step at each
+  entry, as any closure does.
 - **Depth steps.** A walk the engine generates over a value whose depth the value chooses
   takes a step at each level, so a bound of `n` stops it with `OutOfTime` after at most `n`
   levels, before the depth can exhaust the stack ([FAIL-15](failure.md#fail-15-run-stops)).

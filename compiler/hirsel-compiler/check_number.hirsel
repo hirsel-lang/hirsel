@@ -523,8 +523,14 @@ type CtStep: plain =
     // The run reached the constructor of this resource record.
     | CtResource(u32)
 
-// Take one reference step (MEM-30), or refuse the step past the run's bound.
+// Take one reference step (MEM-30), or refuse the step past the run's bound. A body whose
+// rows pay for its work takes none.
 fn ct_tick(mut ev: CtEval) -> bool {
+    ev.covered || ct_step(mut ev)
+}
+
+// Take one step whichever body runs.
+fn ct_step(mut ev: CtEval) -> bool {
     if ev.steps >= ev.limit {
         return false
     }
@@ -532,8 +538,14 @@ fn ct_tick(mut ev: CtEval) -> bool {
     true
 }
 
-// Take the work steps of `units` at `quantum` (MEM-30), or refuse past the bound.
+// Take the work steps of `units` at `quantum` (MEM-30), or refuse past the bound. A body
+// whose rows pay for its work takes none.
 fn ct_work(mut ev: CtEval, units: u64, quantum: u64) -> bool {
+    ev.covered || ct_row(mut ev, units, quantum)
+}
+
+// Take a row's steps whichever body runs.
+fn ct_row(mut ev: CtEval, units: u64, quantum: u64) -> bool {
     let n = units / quantum + if units % quantum == 0 { 0 } else { 1 }
     if n > ev.limit - ev.steps {
         return false
@@ -544,13 +556,41 @@ fn ct_work(mut ev: CtEval, units: u64, quantum: u64) -> bool {
 
 // Enter a call (MEM-34): one step, then one activation past those not yet returned.
 fn ct_enter(mut ev: CtEval) -> CtStep {
-    if !ct_tick(mut ev) {
+    let paid = ct_tick(mut ev)
+    ct_activate(ev, paid)
+}
+
+// Enter a call whose entry step was `paid`, unless too many are active.
+fn ct_activate(ev: CtEval, paid: bool) -> CtStep {
+    if !paid {
         return CtOutOfTime
     }
     if ev.active >= ev.activations {
         return CtActivations
     }
     CtOk(CtUnit)
+}
+
+// Which steps the body of guest function `index` takes for itself, as in a build.
+fn ct_body_steps(m: source.syntax.Module, mut ev: CtEval, index: u64) -> BodySteps {
+    let f = view m.functions[index]
+    let u = view m.units[int.widen(f.unit)]
+    if u.package == CORE_PACKAGE {
+        unit_body_steps(m, f, ct_pinned(m, mut ev, f.unit))
+    } else {
+        BodySteps(entry: true, caller: false, turns: true, probe: false)
+    }
+}
+
+// Whether core unit `unit` is a verifier unit, which takes a digest of its text to tell.
+fn ct_pinned(m: source.syntax.Module, mut ev: CtEval, unit: u32) -> bool {
+    for known in ev.pinned {
+        if known.0 == unit { return known.1 }
+    }
+    let u = view m.units[int.widen(unit)]
+    let pinned = pinned_verifier(u.package, u.module, m.source, u.start, u.len)
+    ir.push(mut ev.pinned, (unit, pinned))
+    pinned
 }
 
 // Run an initializer: its entry takes one step and is its first activation.
@@ -675,7 +715,8 @@ fn ct_called(
 ) -> CtGo {
     let at: u64 = int.widen(e.index)
     let kind = c.kind[at]
-    if kind != FUNCTION && !constructs(kind) && kind != CALL_VALUE {
+    // A work row is part of the operation it charges, so it is no call.
+    if kind != FUNCTION && !constructs(kind) && kind != CALL_VALUE && kind != WORK_STEPS {
         match ct_enter(mut ev) {
             CtOk(_) => {}
             other => return GoDone(other),
@@ -1109,14 +1150,23 @@ fn ct_params(
         ir.push(mut arg_vals, ev.ops[base + 2 * k])
     }
     ct_enter_takes(m, mut ev, args, arg_vals, held)
-    match ct_enter(mut ev) {
+    let at: u64 = int.widen(e.index)
+    // A closure takes its step at each entry, also from a covered body, which pays for its
+    // direct calls.
+    let closure = if let CtFn(..) = callee { true } else { false }
+    let (steps, paid) = if let CtFn(..) = callee {
+        (BodySteps(entry: true, caller: false, turns: true, probe: false), ct_step(mut ev))
+    } else {
+        let steps = ct_body_steps(m, mut ev, int.widen(c.target[at]))
+        (steps, !(steps.entry || steps.caller) || ct_tick(mut ev))
+    }
+    match ct_activate(ev, paid) {
         CtOk(_) => {}
         other => return ct_drop(mut ev, base, other),
     }
     if ev.depth >= CT_MAX_DEPTH {
         return ct_drop(mut ev, base, CtDeep)
     }
-    let at: u64 = int.widen(e.index)
     let saved_frame = ev.frame
     let locals = list.len(ev.locals)
     ev.frame = locals
@@ -1137,7 +1187,11 @@ fn ct_params(
     }
     ev.depth += 1
     ev.active += 1
-    ct_job(mut ev, e, JOB_CALL, locals, base, saved_frame, CtUnit)
+    let outer = CtBits(if ev.covered { 1u64 } else { 0 })
+    ct_job(mut ev, e, JOB_CALL, locals, base, saved_frame, outer)
+    // A covered body also pays for the ordinary helpers it calls. A helper that leaves its entry
+    // to nobody, such as a verifier's unbounded scan, keeps its own steps.
+    ev.covered = !steps.turns && !steps.probe || ev.covered && steps.entry && !closure
     GoEval(body)
 }
 
@@ -1153,6 +1207,7 @@ fn ct_returned(
 ) -> CtGo {
     ev.active -= 1
     ev.depth -= 1
+    ev.covered = j.v == CtBits(1)
     let Call(args: args, ..) = source.syntax.expr(m, j.e) else { return ct_drop(mut ev, j.a, CtNonConst) }
     let param_base = if c.kind[int.widen(j.e.index)] == FUNCTION { local_base[int.widen(c.target[int.widen(j.e.index)])] } else { 0 }
     let mut out_muts: List[CtVal] = ir.empty_list()

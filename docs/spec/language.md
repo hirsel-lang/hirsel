@@ -1192,9 +1192,9 @@ The functions, by module:
 - `sha512`: `blocks`, `block`;
 - `shared`: `new`;
 - `simd`: `splat`, `from`;
-- `string`: `with_capacity`, `append_base64_bytes`, `push_base64`, `append_utf8_lossy_bytes`,
-  `append_utf8_lossy`, `lossy_utf8`, `lossy_utf8_range`, `next_scalar`, `push_radix`, `push_fill`,
-  `push_within`, `fill_within`, `scalar_count`, `make_ascii_upper`, `make_ascii_lower`;
+- `string`: `with_capacity`, `append_base64_bytes`, `push_base64`, `append_utf8_lossy`, `lossy_utf8`,
+  `lossy_utf8_range`, `next_scalar`, `push_fill`, `push_within`, `fill_within`, `scalar_count`,
+  `make_ascii_upper`, `make_ascii_lower`;
 - `task`: `set`, `give_back`;
 - `telemetry`: `dim`.
 

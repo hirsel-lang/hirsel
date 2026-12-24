@@ -403,8 +403,8 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   stripe reads 64 bytes of `key`, starting at `offset` and advancing eight bytes
   per stripe. An incomplete stripe or a secret window outside the 192-byte key
   raises `Bounds` before any write. `check.xxh3_stripe` reads one inline stripe.
-  These calls admit no bytes. Each takes one step, and `xxh3_stripes` also takes the
-  work steps of `b` ([MEM-30](budgets.md#mem-30-step-bounds)). Vector and portable
+  These calls admit no bytes. Each takes one step, and `xxh3_stripes` and `xxh3_blocks`
+  also take the work steps of `b` ([MEM-30](budgets.md#mem-30-step-bounds)). Vector and portable
   kernels compute the same words ([SEM-8](semantics.md#sem-8-determinism)).
 - **Freestanding compute operations.** Digest and checksum kernels use only
   their arguments and debit the same steps and bytes as native execution.
