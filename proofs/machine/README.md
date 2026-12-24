@@ -69,18 +69,29 @@ Timing is not covered.
 
 ## Using a proof in a build
 
-[`Admission.lean`](HirselMachine/Admission.lean) is the statement that a build accepts:
-`Admits bundle selector arity result code`. [`Admitted.lean`](HirselMachine/Admitted.lean) proves it
-for the replacement above. For code of your own, start from the function's draft:
+[`Admission.lean`](HirselMachine/Admission.lean) has two statements:
+
+- `Implements subject selector arity result code` is what you prove, once. `subject` is what the
+  definition computes, without the places in its source file.
+- `Admits bundle selector arity result code` is what a build needs, about its own evidence. Hirsel
+  applies your theorem to that evidence and has the kernel evaluate `fits`: the target is right, the
+  whole definition is valid, places included, and it computes `subject`. So the proof holds
+  unchanged after the function moves in its file. No definition that can fail has an `Admits`, so
+  the place of a failure never matters. `failing_refused`, in
+  [`Implements.lean`](HirselMachine/Implements.lean), proves that.
+
+`implements_of`, also there, needs two things: what `subject` returns, and that the code returns the
+same. [`Admitted.lean`](HirselMachine/Admitted.lean) proves both for the replacement above. For code of
+your own, start from the function's draft:
 
 ```bash
 hirsel optimize extract app member.is_power_of_two --release -o draft
-cp draft/evidence.json proofs/checked-ir/CheckedIR/evidence.json
+cp draft/evidence.json proofs/machine/HirselMachine/is_power_of_two.json
 ```
 
-Write `EvidenceData.lean` as below, with the digests in that file. Edit `draft/function.s`, and
-prove `Admits` for its bytes. Then export the theorem after the names in
-[`shared-roots`](shared-roots), and pack it:
+Git ignores that file. `load_subject` reads it, but Lake doesn't notice when it changes, so then also touch
+the module. Edit `draft/function.s`, and prove `Implements` for its bytes. Then export the theorem
+after the names in [`shared-roots`](shared-roots), and pack it:
 
 ```bash
 lake build HirselMachine.Admitted
@@ -102,20 +113,20 @@ one build's evidence.
 
 | | `is_power_of_two` | `order.total` |
 | --- | --- | --- |
-| Whole export | 72.6 MB | 67.8 MB |
-| Shared, once for both, in two files | 66.8 MB, or 5.2 MB compressed | the same bytes |
-| Only in this proof | 5.8 MB, or 0.6 MB compressed | 1.0 MB, or 0.1 MB compressed |
+| Whole export | 68.6 MB | 68.0 MB |
+| Shared, once for both, in two files | 67.0 MB, or 5.2 MB compressed | the same bytes |
+| Only in this proof | 1.6 MB, or 0.2 MB compressed | 1.0 MB, or 0.1 MB compressed |
 
 `pack` checks that the export starts with the shared one. Then it writes the shared files to the user
 cache and the others beside `power.proof`, and `power.proof` lists them.
 [The files of a proof](../../docs/spec/cli-tools.md#the-files-of-a-proof) says how to give them to
-others. A proof with an older shared export still works, with that export's files.
+others.
 
 - **A proof that uses more** of Rattle or the evaluator than `shared-roots` reaches has that in its own
   parts. If other functions need it too, put its lemma last in `shared-roots`, so that the files that
   you have already stay the same up to there.
-- **A proof that you make again** after the function moved or its evidence changed keeps the parts before the
-  first change. So name your lemmas that don't depend on the evidence between `shared-roots` and the
+- **A proof that you make again** because the function computes something else keeps the parts before the
+  first change. So name your lemmas about the code between `shared-roots` and the
   theorem, such as `HirselMachine.total_runs` before `HirselMachine.totalAdmitted`.
 
 To keep the code and its proof through the updates of a customized package, give both to
@@ -124,9 +135,9 @@ To keep the code and its proof through the updates of a customized package, give
 The build refuses a proof whose first bytes are not the pinned export of `HirselMachine.Admission`.
 `ADMISSION` in
 [`prepared_recheck_machine.hirsel`](../../tools/self-hosting/prepared_recheck_machine.hirsel) has its
-length and SHA-256. A change here, in `proofs/checked-ir` or in Rattle that alters what `Admits`
-means also changes that export. Make the new one from `HirselMachine.Admission` with the first five
-names of `shared-roots`, and read the statement again before you pin it.
+length and SHA-256. A change here, in `proofs/checked-ir` or in Rattle that alters what the statements
+mean also changes that export. Make the new one from `HirselMachine.Admission` with the first five
+names of `shared-roots`, and read the statements again before you pin it.
 
 ## An example the compiler can't decide
 
@@ -142,7 +153,7 @@ return each * (first & 0x7fffffff) + each * (second & 0x7fffffff)
 [`total.s`](HirselMachine/total.s) adds the counts and multiplies once, in 23 bytes for the compiler's
 45. [`Total.lean`](HirselMachine/Total.lean) proves that the code returns that number, by
 distributivity, and `lake build` checks it. [`TotalAdmitted.lean`](HirselMachine/TotalAdmitted.lean)
-proves that the checked definition returns it too, for the evidence of a draft.
+proves that the checked definition returns it too.
 
 From the repository root, make the draft and put the new code under its label:
 
@@ -157,9 +168,7 @@ hirsel optimize select draft -o total.selection
 the evidence from the draft, prove it:
 
 ```bash
-cp draft/evidence.json proofs/checked-ir/CheckedIR/evidence.json
-jq -r '"import CheckedIR.ImportEvidence\nnamespace CheckedIR.EvidenceData\nload_checked_evidence \"evidence.json\" \"\(.build.image_sha256)\" \"\(.build.sources_sha256)\" \"\(.build.shell_sha256)\"\nend CheckedIR.EvidenceData"' \
-  draft/evidence.json > proofs/checked-ir/CheckedIR/EvidenceData.lean
+cp draft/evidence.json proofs/machine/HirselMachine/total.json
 cd proofs/machine
 lake build HirselMachine.TotalAdmitted
 lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > ../../shared.ndjson

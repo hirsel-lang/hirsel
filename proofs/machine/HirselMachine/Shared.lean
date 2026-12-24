@@ -1,3 +1,4 @@
+import HirselMachine.Implements
 import CheckedIR.Eval
 import HirselMachine.Admission
 import HirselMachine.Rattle.Product

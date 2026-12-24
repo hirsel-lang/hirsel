@@ -17,7 +17,7 @@ Ordinary Hirsel builds, tests, and self-hosting checks have no Lean dependency.
 - `CheckedIR/ImportEvidence.lean` — elaboration-time evidence loader checking provenance digests.
 - `CheckedIR/LivenessBitmap.lean` — all-`u64` proofs of `liveness.words_for`, `liveness.tail_mask`, and their composition.
 - `CheckedIR/LivenessBitmapContract.lean` — `fileProof`, independently pinned statement restatements, and axiom audit (`propext`, `Classical.choice`, `Quot.sound` only).
-- `CheckedIR/PowerOfTwo.lean`, `CheckedIR/PowerOfTwoContract.lean` — all-`u64` proof of `member.is_power_of_two` and `powerOfTwoProof`.
+- `CheckedIR/PowerOfTwoReference.lean`, `CheckedIR/PowerOfTwo.lean`, `CheckedIR/PowerOfTwoContract.lean` — all-`u64` proof of `member.is_power_of_two` and `powerOfTwoProof`.
 - `CheckedIR/SequenceRule.lean` — the independent Store sequence-rewrite model (`publish`, `publish_one`, `custody`, `refused`).
 - `CheckedIR/StoreSequence.lean`, `CheckedIR/StoreSequenceContract.lean` — all-input proof that Store's compiled `transfer.sequence_successor` (`7 x u32, bool -> bool`, three frame arguments) returns `SequenceRule.publish`'s verdict, and `storeSequenceProof`.
 - `CheckedIR/AxiomAudit.lean` — `audit_axioms`, shared by the contract modules.

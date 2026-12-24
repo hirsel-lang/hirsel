@@ -341,10 +341,12 @@ every input. That proof trusts:
 - the rest of the link. The build compares the function's code and its failure records with the
   finished executable, and nothing else
 
-With `--proof`, a Lean theorem takes the place of `equivalence`, `bdd` and `x86_model`. The build
-reads its statement, which has to be `HirselMachine.Admits` of the function's own evidence and of
-the selected bytes, and has the pinned Doppio check the whole proof. It pins the export of the
-module that defines `Admits`, so a proof can't give that name, or any other in the statement,
+With `--proof`, a Lean theorem takes the place of `equivalence`, `bdd` and `x86_model`. The proof's
+own theorem is `HirselMachine.Implements` of what a function computes and of the selected bytes. The
+build adds the function's own evidence and a theorem that applies the proof to it. The added theorem
+has to state `HirselMachine.Admits` of exactly that evidence and those bytes. The pinned Doppio checks
+the proof and what the build added, together. The build pins the export of the
+module that defines both, so a proof can't give those names, or any other in the statement,
 a meaning of its own. That theorem trusts:
 
 - the Lean definitions of the lowered body's meaning and of the calling convention, and

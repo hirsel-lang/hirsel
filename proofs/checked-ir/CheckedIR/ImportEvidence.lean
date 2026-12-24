@@ -40,7 +40,7 @@ deriving instance ToExpr for Dependencies
 deriving instance ToExpr for DefinitionEvidence
 deriving instance ToExpr for EvidenceBundle
 
-private def addDef (declName : Name) (ty val : Expr) : CommandElabM Unit := do
+def addDef (declName : Name) (ty val : Expr) : CommandElabM Unit := do
   liftTermElabM do
     let decl := Declaration.defnDecl {
       name := declName
@@ -51,6 +51,7 @@ private def addDef (declName : Name) (ty val : Expr) : CommandElabM Unit := do
       safety := DefinitionSafety.safe
     }
     addAndCompile decl
+    enableRealizationsForConst declName
 
 elab "load_checked_evidence " path:str img:str src:str shl:str : command => do
   let fileName := (← getFileName)

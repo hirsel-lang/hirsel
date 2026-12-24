@@ -215,6 +215,11 @@ private def checkNarrow : Bool :=
 theorem narrow_in_range_and_overflow : checkNarrow = true := by
   decide
 
+theorem rejects_missing_origin :
+    isErr (validateScalarBody { validNarrowBody with origins := [{ site := 0, cleaning := false }] }) =
+      true := by
+  decide
+
 /-- The shape the compiler emits for `f(a, b, c, d, e, x, y, z) = y`: five register
 parameters, the frame pointer as sixth entry parameter (value 5), and a placed
 read of frame field 1. -/

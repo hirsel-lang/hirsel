@@ -270,19 +270,26 @@ $ hirsel build app --release --selection power.selection -o app.bin
 #### Code with a Lean proof
 
 `--proof FILE` uses the edited code because of a theorem, and not the compiler's own check. The
-theorem has to say that exactly these bytes may stand for this function as it is compiled now:
+theorem has to say that exactly these bytes may stand for each function of this name that computes
+what this one does:
 
 ```lean
-theorem mine : HirselMachine.Admits EvidenceData.bundle "bits.is_power_of_two" 1 "bool" [72, 141, …]
+load_subject subject "evidence.json" "bits.is_power_of_two"
+theorem mine : HirselMachine.Implements subject "bits.is_power_of_two" 1 "bool" [72, 141, …]
 ```
 
-`EvidenceData.bundle` is what Lean reads from the draft's `evidence.json`. `FILE` is what
+`load_subject` reads what the function computes from the draft's `evidence.json`. `FILE` is what
 `hirsel optimize pack` makes of the Lean export of the whole proof.
 [Machine code that may replace a checked definition](../../proofs/machine/README.md) defines
-`Admits` and shows how to write and export a proof. One is about a function that takes up to six
+`Implements` and shows how to write and export a proof. One is about a function that takes up to six
 `u64`s, returns one number or `Bool` in a register, never fails and calls nothing. The code has the
-limits above, apart from the amount of work, and the definition includes the function's place in
-its file.
+limits above, apart from the amount of work.
+
+Hirsel applies the theorem to the function as it is compiled now, and has the result checked with the
+proof: that the definition is valid, that it computes what the theorem is about, and that the bytes
+may therefore stand for it. A proof still holds after the function moved in its file or a comment
+changed. It doesn't after a change in what the function computes, its name, its signature or the
+target.
 
 ```console
 $ hirsel optimize pack proof.ndjson --shared shared.ndjson -o power.proof
@@ -295,6 +302,10 @@ This needs [Doppio](https://github.com/leanprover/doppio), the proof checker, in
 to stage one with it. `hirsel update` keeps the proof
 [with the selection](#machine-code-with-a-lean-proof).
 
+A proof that Doppio rejects, or that is about something else, exits 1. If Doppio is missing, declines
+the proof, runs out of memory or is stopped, nobody knows whether the proof holds. That exits 3, names
+the proof, and uses neither the edited code nor the compiler's own.
+
 ##### The files of a proof
 
 The export of one proof is about 70 MB, and nearly all of it is the same for every function: what
@@ -304,13 +315,14 @@ the checked IR and the processor mean, and lemmas about them. So a proof is seve
 | --- | --- | --- |
 | The proof, a text that lists its parts | Where `-o` puts it | Under 2 KB |
 | Its own parts | Beside the proof | 100 KB to 1 MB together |
-| The shared parts | `machine-proofs` in the [user cache](cli.md#portable-compilation-cache) | 12 MB, once for all proofs |
+| The shared parts | `machine-proofs` in the [user cache](cli.md#portable-compilation-cache) | 5 MB, once for all proofs |
 
 ```stdout
 hirsel machine proof v1
-shared 59318176 0b32177794b461e2d0ba421b1731b2c53a27fbe44593e6da6c43f45a841539b2
-shared 7475793 SHA256
-own 1031948 SHA256
+shared 60665954 7c25aebac5427337162e133d34f31b2dc0871aea18931374259b24ab530b48e1
+shared 6312363 SHA256
+own 627855 SHA256
+own 357854 SHA256
 ```
 
 The parts, in this order, are the export. Each line has a part's length and the SHA-256 of its bytes
@@ -330,7 +342,7 @@ has the part:
 
 ```console
 $ hirsel optimize fetch power.proof --from https://proofs.example.test/lean
-power.proof: fetched 2 of 3 parts, 11885041 bytes
+power.proof: fetched 2 of 4 parts, 5182916 bytes
 ```
 
 `PLACE` is a directory, or an `https://` URL without redirects, that has each part under its SHA-256.
@@ -1610,8 +1622,7 @@ covers the selected code.
 
 #### Machine code with a Lean proof
 
-Give the proof of [such a selection](#code-with-a-lean-proof) beside it. Make both from a draft of
-`consumer/`, so that the theorem is about the function in your source.
+Give the proof of [such a selection](#code-with-a-lean-proof) beside it.
 
 ```sh
 hirsel update --try --optimize ../power.selection --proof ../power.proof -o ../power-review
@@ -1630,9 +1641,9 @@ hirsel build consumer --release --selection selections/example.test/bits@1/bits.
     --proof selections/proofs/SHA256 -o ../app
 ```
 
-At the next release, a trial checks each proof that a selection rests on. The code is carried while
-the theorem is about the function as it is in the candidate, at the same place in its file. If it
-isn't, the review lists the selection as a removal. You can then do one of two things:
+At the next release, a trial checks each proof that a selection rests on. The code is carried, with
+the same proof, while the function in the candidate computes what the theorem is about. If it
+doesn't, the review lists the selection as a removal. You can then do one of two things:
 
 - **Prove it again.** Copy the owner directory and put the review's `source/` in place of the copy's.
   Extract the function from the copy's `consumer/`, prove the theorem for that draft, and run the
@@ -1640,10 +1651,12 @@ isn't, the review lists the selection as a removal. You can then do one of two t
   for more than one selection.
 - **Give the code up.** Accept with `--approve-removals`.
 
-A `--proof` that fails the check, or that no selection rests on, ends the trial. Acceptance removes a proof
-that nothing rests on any more, with its own parts. An edited proof or part is refused, and a deleted
-one has to be given again. Without a shared part, no proof can be judged, so the trial ends and nothing
-is removed.
+A `--proof` that no selection rests on ends the trial. Acceptance removes a proof that nothing rests on
+any more, with its own parts. An edited proof or part is refused, and a deleted one has to be given
+again.
+
+If Doppio gives no verdict on a proof, or a shared part is missing, the trial or acceptance ends with
+status 3 and names the proof. It writes nothing, and the selection stays as it is.
 
 #### Comparing two source files
 
