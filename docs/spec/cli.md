@@ -635,11 +635,30 @@ A request that changed names the first field that differs. After a lost answer, 
 again: it reads the request first, and one that was decided is never decided again. The host does
 not say whose decision it recorded, so the command names the phase and not the person.
 
+### Refusing a held deployment
+
+`hirsel op decide` also takes a deployment that the host holds, by its ID or its saved plan. This version can
+only refuse it: `refuse` typed at the terminal does so, and any other answer decides nothing.
+**Not available in this version:** approving a deployment.
+
+The command shows what `op inspect` shows and says what a refusal deletes. The request always ends as
+failed, and what else happens depends on the group:
+
+| The request | A refusal |
+|---|---|
+| creates a group that the host has not made yet | deletes nothing |
+| made the group, whose first release still waits | deletes the group's registration: its settings, the settings of its Place classes and its Place namespace. The group has not run, so it has no Places and no Store |
+| releases to an installed group | deletes nothing: the installed release, its Store and its Places stay |
+
+The exits are those of a refused retirement in the table above. A saved plan counts only while the host's plan has
+the same digest. A member of a parked release cannot be refused alone and exits 1 with `conflict`: the
+operator who parked the release has to take it back first.
+
 This version serves `hirsel login STATE --local`, reads and inspects a host operation by its ID
-or its saved plan, reads a host's groups and node ledger, retires a group and decides a held retirement.
+or its saved plan, reads a host's groups and node ledger, retires a group, decides a held retirement and refuses a held deployment.
 It refuses the other forms by name with exit 75: `login --invitation`, `status --context dev`, an
 absolute `--context` file, a Store operation for `op get`, `op inspect` and `op decide`, and for `op decide`
-also a deployment and the options `--decision`, `--approve`, `--package-store` and `--wait`. Signing in
+also the approval of a deployment and the options `--decision`, `--approve`, `--package-store` and `--wait`. Signing in
 from another machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
@@ -721,7 +740,7 @@ Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE
 Every plan reports `result.topology`. It has `policy_digest`, `snapshot_revision`, `sample_age_seconds`, `reasons` and `failure_scenarios`, plus one entry per root in `roots`. Each root entry lists `required_capabilities`, eligible `regions`, the evaluated `target`, `profile`, `carrier`, `dependencies`, `headroom`, the state of each fact in `facts` and the facts not yet `Verified` in `missing_evidence`. A fact is `Verified`, `Declared` or `Unknown`. A declaration or a supplied digest whose object is not local is `Declared`, never `Verified`. An offline plan reads no snapshot and measures nothing. It reports `catalog`, `contact`, `store` and `headroom` as `Unknown`, and leaves `policy_digest`, `snapshot_revision` and `sample_age_seconds` null. The text output adds one `blocker` line: the first actionable local blocker, or `no local blocker` followed by how to plan against the Catalog. An offline plan opens no socket, starts no process and saves no operation receipt.
 An app release plan with `--offline --request-id D` also reads the parent operation this machine recorded for `D` and writes nothing. If no parent was recorded, `operation.recorded` is `false`. Otherwise `operation` carries the recorded `review_digest` and `children`, and `dispatch` is `none` before the first child could have been sent or `possible` after. When `dispatch` is `possible`, the `blocker` line is `OutcomeUnknown`, and a new plan never replaces the recorded children. If a child could have been sent but the recovery record is missing, the plan refuses with `OutcomeUnknown` and recreates nothing. A standalone package has no parent operation, so `--offline --request-id` refuses it.
 A refusal whose message starts with a typed reason gets the same `blocker REASON: next action (BOUNDARY)` line in the text output. When known, BOUNDARY names each `catalog/AUTHORITY` the operation touches (or the target authority) and the `--request-id` to resume with. The typed reasons are `NoContact`, `NoPermittedPath`, `ProfileTooLarge`, `TransitExhausted`, `OperatorRequired`, `CatalogChanged`, `AdmissionHeld`, `StoreUnreachable`, `NoIndependentWitness`, `NoEligibleTarget`, `OriginUnapproved`, `StalePlan` and `OutcomeUnknown`. The exit status and refusal code stay those of the owning command. A release deploy also prints `review DIGEST` and one `child ROLE GROUP catalog/AUTHORITY request ID (OPERATION)` line for each entry in `operation.children`.
-Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`. `hirsel op decide` settles a held decision; this version does so only for [a held retirement](#deciding-a-held-retirement).
+Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`. `hirsel op decide` settles a held decision; this version decides [a held retirement](#deciding-a-held-retirement) and can only [refuse a held deployment](#refusing-a-held-deployment).
 The command uses the selected host context. A source deployment publishes that package. Supply `--source ROOT` to resolve the manifest and source packages relative to a larger tree.
 For an attested recipe, `--code-store DIR` selects its local object store. Without it, deploy looks in the user's compiler store for loose or packed recipes. An offline plan with `--code-store` reports `recipe_resolved: true` when it reads and checks every bound recipe locally, with the objects it reaches; a damaged recipe or one built from other sources refuses the plan. If the default stores lack the recipe, the plan reports `recipe_resolved: false` and gives the hash and store paths in `recipe_unresolved`, and a release plan lists that slot in `unresolved`: a supplied digest whose object is not local is never reported as verified. The offline result lists roots whose templates, grants and sizing remain unchecked in `result.unchecked`. The list is empty when every root was checked. The outcome phase names any unchecked roots. The offline result also carries each root's sealed `secrets` by name and policy. Each HTTP front lists its `routes` in match order with prefix, exposure, methods and limits, header names only; each name reports `wildcard`; a TURN front reports `ttl_seconds`. The Program declares its grants.
 The operator admits an attested publisher with `--set deploy.trusted=true` or `--set deploy.trusted.MEMBER=true`; a member setting overrides the global one. The default author class admits source only.
@@ -789,7 +808,7 @@ The plan of a deploy that adds or changes a class shows its class line, with the
 
 Before submission the client saves the request identity, original precondition, input digest and local input coordinates in a private file under `$XDG_STATE_HOME/hirsel/operations` (default `~/.local/state/hirsel/operations`). It flushes the qualified operation ID on stderr. Resubmission takes the original bytes and request ID.
 
-**Not available in this version:** the rest of this section on `op decide`. It decides only [a held retirement](#deciding-a-held-retirement), at a terminal.
+**Not available in this version:** the rest of this section on `op decide`. At a terminal it decides [a held retirement](#deciding-a-held-retirement) and [refuses a held deployment](#refusing-a-held-deployment).
 
 `hirsel op decide OP [--decision FILE] [--wait[=DURATION]]` reads a `host_v1.Decision`. Use `--decision -` for standard input. Without a decision option the command reads an explicit verdict and any held fates from the controlling terminal. The digest identifies the exact plan returned by the host. For example, a decision with no held entries supplies `verdict: Approve, entries: []` and the plan's `plan_digest`. A refusal has no fates. An approval covers every held path or supplies a single `all: Some(Release)` or `all: Some(Cancel)`.
 

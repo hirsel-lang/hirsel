@@ -195,7 +195,7 @@ For an installed App, save and review the rollback with
 `hirsel rollback --revision REV --plan --plan-out rollback.json`.
 Submit that exact operation with `hirsel op decide @rollback.json`.
 The installation requires this separate decision. **Not available in this version:** `op decide`
-refuses a rollback with exit 75 and decides only [a held retirement](cli.md#deciding-a-held-retirement).
+cannot approve a rollback and can only [refuse](cli.md#refusing-a-held-deployment) one that the host holds.
 
 ## Debug commands
 

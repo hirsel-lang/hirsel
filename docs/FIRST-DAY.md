@@ -130,7 +130,7 @@ hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 
 Review the plan before approving it, and review each later held stage before deciding it.
 
-This version cannot decide a deployment: the last command exits 75 and changes nothing. `hirsel op decide` decides only [the retirement of a group](spec/cli.md#deciding-a-held-retirement).
+This version cannot approve a deployment, and the last command exits 75 and changes nothing because it has no `--wait` yet. Without `--wait`, `hirsel op decide` can [refuse a held deployment](spec/cli.md#refusing-a-held-deployment).
 
 ## Publish a library
 
