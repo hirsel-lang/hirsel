@@ -1225,11 +1225,17 @@ fn differential_judge_reports_model_split_and_missing_runs() -> Result[(), Strin
         ],
     )
     let first = "11 fails Overflow\n0 returns 1000000007\n1 returns 1000000010\n2 returns 10\n"
-    let agreeing = differential.judge(p, [0, 1, 2], [("a", clone(first)), ("b", clone(first))])
-    if !list.is_empty(agreeing) {
-        return Error("agreeing arms: \(list.len(agreeing)) findings")
+    let (
+        agreeing,
+        status,
+    ) = differential.judge(p, [0, 1, 2], [("a", clone(first)), ("b", clone(first))])
+    if !list.is_empty(agreeing.findings) || status != Agrees {
+        return Error("agreeing arms: \(list.len(agreeing.findings)) findings")
     }
-    let got = differential.judge(
+    let (
+        history,
+        reduction,
+    ) = differential.judge(
         p,
         [0, 1, 2],
         [
@@ -1246,11 +1252,240 @@ fn differential_judge_reports_model_split_and_missing_runs() -> Result[(), Strin
         Split(arm: "b", run: 1, first: "returns 1000000010", got: "returns 1000000009"),
         Missing(arm: "b", run: 2),
     ]
+    let got = view history.findings
     if got != want {
         return Error("findings: \(list.len(got))")
     }
-    if differential.failing(got) != [0, 1, 2] {
+    if reduction != Reduced(runs: [0], first: clone(want[0])) {
         return Error("failing runs")
+    }
+    Ok(())
+}
+
+type Edit: plain + key = Left | Right | LeftViaLocal
+
+type Session {
+    origin: Option[u64],
+    conflict: bool,
+}
+
+fn empty_session() -> Session {
+    Session(origin: None, conflict: false)
+}
+
+type Sessions {
+    warm: Session,
+    checkpoint: Session,
+}
+
+fn reset_edits() -> Sessions {
+    Sessions(warm: empty_session(), checkpoint: empty_session())
+}
+
+// All three helper bodies declare the same root. The unchanged caller
+// writes right, reads the view, then releases the view before its owner.
+fn field_oracle(edit: Edit) -> String {
+    match edit {
+        Right => "refuse OWN-10",
+        Left | LeftViaLocal => "accept cursor=1 read=17 release=view release=owner",
+    }
+}
+
+fn field_run(mut s: Session, edit: Edit, corrupt: bool) -> String {
+    let path = match edit {
+        Left => 0u64,
+        Right => 1u64,
+        LeftViaLocal => 0u64,
+    }
+    let previous = s.origin
+    if previous != Some(path) {
+        s.origin = Some(path)
+        s.conflict = path == 1
+    }
+    if s.conflict {
+        return "refuse OWN-10"
+    }
+    let mut fields: List[u64] = [17, 0]
+    fields[1] += 1
+    let mut trace = "accept cursor=\(fields[1]) read=\(fields[path])"
+    let mut held: List[String] = ["owner", "view"]
+    if corrupt && previous == Some(1) {
+        list.reverse(mut held)
+    }
+    while let Some(take name) = list.pop(mut held) {
+        string.push(mut trace, " release=\(name)")
+    }
+    trace
+}
+
+fn observe_edit(mut s: Sessions, id: u64, corrupt: bool) -> differential.Observation {
+    let edit: Edit = match id {
+        11 | 42 => Left,
+        7 => Right,
+        99 => LeftViaLocal,
+        _ => fail("unknown edit"),
+    }
+    let warm = field_run(mut s.warm, edit, false)
+    let mut restored = clone(s.checkpoint)
+    let checkpoint = field_run(mut restored, edit, corrupt)
+    s.checkpoint = take restored
+    differential.Observation(
+        model: Some(field_oracle(edit)),
+        arms: [("warm", Some(take warm)), ("checkpoint", Some(take checkpoint))],
+    )
+}
+
+fn pair(take model: String, take got: String) -> differential.Observation {
+    differential.Observation(model: Some(take model), arms: [("test", Some(take got))])
+}
+
+/// bug: Reducing a warm failure changes the first disagreement, or replay
+/// drifts unnoticed on agreeing events.
+/// oracle: Mutating right conflicts only with a right origin. On success
+/// the cursor reaches 1 and the view of 17 is released before its owner.
+@test
+fn differential_replays_complete_histories_and_preserves_the_first_disagreement() -> Result[
+    (),
+    String,
+] {
+    let ids: List[u64] = [11, 7, 42, 99]
+    let (
+        clean,
+        status,
+    ) = differential.compare(
+        ids,
+        reset_edits,
+        scoped fn(mut s: Sessions, id: u64) -> differential.Observation {
+            observe_edit(mut s, id, false)
+        },
+    )
+    let accepted = "accept cursor=1 read=17 release=view release=owner"
+    let expected: List[
+        String,
+    ] = [clone(accepted), "refuse OWN-10", clone(accepted), clone(accepted)]
+    if status != Agrees || list.len(clean.observations) != 4 {
+        return Error("fresh, warm and checkpoint histories diverged")
+    }
+    for i in 0u64 .. list.len(ids) {
+        let (id, row) = clean.observations[i]
+        if id != ids[i] || row.model != Some(clone(expected[i])) || list.len(row.arms) != 2 {
+            return Error("wrong field observation at edit \(id)")
+        }
+    }
+    let broken = scoped fn(mut s: Sessions, id: u64) -> differential.Observation {
+        observe_edit(mut s, id, true)
+    }
+    let target: differential.Finding = Model(
+        arm: "checkpoint",
+        run: 42,
+        want: clone(accepted),
+        got: "accept cursor=1 read=17 release=owner release=view",
+    )
+    for attempt in 0u64 .. 2 {
+        let (full, reduced) = differential.compare(ids, reset_edits, broken)
+        if list.len(full.observations) != 4
+            || full.first_index != Some(2)
+            || reduced != Reduced(runs: [7, 42], first: clone(target)) {
+            return Error("release-order failure changed on attempt \(attempt)")
+        }
+        let minimal = differential.replay([7, 42], reset_edits, broken)
+        if minimal.findings[0] != target || minimal.observations[1] != full.observations[2] {
+            return Error("changed disagreement after shrink")
+        }
+        for kept in [7u64, 42u64] {
+            if !list.is_empty(differential.replay([kept], reset_edits, broken).findings) {
+                return Error("single deletion still fails")
+            }
+        }
+    }
+
+    // Removing 5 exposes the same mismatch at 6. Removing 6 changes
+    // the observed value at 8. Neither is the failure being reduced.
+    let (_, tempted) = differential.compare(
+        [5, 6, 8],
+        scoped fn() -> u64 {
+            0
+        },
+        scoped fn(mut state: u64, id: u64) -> differential.Observation {
+            if id == 5 {
+                state = 1
+            } else if id == 6 {
+                if state == 0 {
+                    return pair("ok", "wrong")
+                }
+                state = 2
+            } else {
+                return pair(
+                    "ok",
+                    if state == 2 {
+                        "wrong"
+                    } else {
+                        "different"
+                    },
+                )
+            }
+            pair("ok", "ok")
+        },
+    )
+    if tempted
+        != Reduced(runs: [5, 6, 8], first: Model(arm: "test", run: 8, want: "ok", got: "wrong")) {
+        return Error("accepted a different disagreement")
+    }
+
+    for drift_at in [11u64, 99u64] {
+        let mut resets = 0u64
+        let (_, unstable) = differential.compare(
+            [11, 42, 99],
+            scoped fn() -> u64 {
+                resets += 1
+                resets
+            },
+            scoped fn(mut pass: u64, id: u64) -> differential.Observation {
+                if id == drift_at {
+                    return pair("cursor=\(pass)", "cursor=\(pass)")
+                }
+                pair(
+                    "ok",
+                    if id == 42 {
+                        "wrong"
+                    } else {
+                        "ok"
+                    },
+                )
+            },
+        )
+        if unstable != Inconclusive || resets != 2 {
+            return Error("reduced after an agreeing observation changed at \(drift_at)")
+        }
+    }
+
+    // The setup-only deletion probe leaves a stale observation for the
+    // next run. Confirming just the failure at 42 would miss it.
+    let mut previous = 0u64
+    let (_, late) = differential.compare(
+        [11, 42],
+        scoped fn() -> bool {
+            false
+        },
+        scoped fn(mut setup: bool, id: u64) -> differential.Observation {
+            let repeated = previous == 11
+            previous = id
+            if id == 11 {
+                setup = true
+                return pair("again=\(repeated)", "again=\(repeated)")
+            }
+            pair(
+                "ok",
+                if setup {
+                    "wrong"
+                } else {
+                    "ok"
+                },
+            )
+        },
+    )
+    if late != Inconclusive {
+        return Error("missed drift in the minimized history")
     }
     Ok(())
 }

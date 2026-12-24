@@ -296,59 +296,171 @@ fn outcome(transcript: String, k: u64) -> Option[String] {
     None
 }
 
-/// Judges each arm's transcript, `(arm, transcript)`, of the runs `keep` of
-/// `p`: every run against the model where it is fixed, and every run of
-/// every later arm against the first arm.
-pub fn judge(p: program.Program, keep: List[u64], arms: List[(String, String)]) -> List[Finding] {
-    let mut out: List[Finding] = list.new()
-    for k in keep {
-        let w = want(p.runs[k])
-        for i in 0u64 .. list.len(arms) {
-            let (arm, transcript) = arms[i]
-            let Some(got) = outcome(transcript, k) else {
-                list.push(mut out, Missing(arm: clone(arm), run: k))
-                continue
+/// One event's ordered model and arm observations. None means an open
+/// model prediction or a missing arm outcome, respectively.
+pub type Observation: key {
+    model: Option[String],
+    arms: List[(String, Option[String])],
+}
+
+pub type History: key {
+    observations: List[(u64, Observation)],
+    findings: List[Finding],
+    first_index: Option[u64],
+}
+
+pub type Reduction: key = Agrees | Inconclusive | Reduced(runs: List[u64], first: Finding)
+
+fn inspect(mut findings: List[Finding], id: u64, row: Observation) {
+    for i in 0u64 .. list.len(row.arms) {
+        let (arm, outcome) = row.arms[i]
+        let Some(got) = outcome else {
+            list.push(mut findings, Missing(arm: clone(arm), run: id))
+            continue
+        }
+        if let Some(w) = row.model {
+            if got != w {
+                list.push(
+                    mut findings,
+                    Model(arm: clone(arm), run: id, want: clone(w), got: clone(got)),
+                )
             }
-            if let Some(m) = w {
-                if got != m {
+        }
+        if i > 0 {
+            let (_, base) = row.arms[0]
+            if let Some(first) = base {
+                if got != first {
                     list.push(
-                        mut out,
-                        Model(arm: clone(arm), run: k, want: clone(m), got: clone(got)),
+                        mut findings,
+                        Split(arm: clone(arm), run: id, first: clone(first), got: clone(got)),
                     )
                 }
             }
-            if i > 0 {
-                let (first_arm, first) = arms[0]
-                if let Some(base) = outcome(first, k) {
-                    if got != base {
-                        list.push(
-                            mut out,
-                            Split(arm: clone(arm), run: k, first: base, got: take got),
-                        )
-                    }
-                }
+        }
+    }
+}
+
+/// Event IDs index the caller's immutable inputs. Only the executor's
+/// state advances between events, including those after the first split.
+pub fn replay[S](
+    ids: List[u64],
+    reset: scoped fn() -> S,
+    step: scoped fn(mut S, u64) -> Observation,
+) -> History {
+    let mut state = reset()
+    let mut rows: List[(u64, Observation)] = []
+    let mut findings: List[Finding] = []
+    let mut first: Option[u64] = None
+    for id in ids {
+        let row = step(mut state, id)
+        inspect(mut findings, id, row)
+        if first == None && !list.is_empty(findings) {
+            first = Some(list.len(rows))
+        }
+        list.push(mut rows, (id, take row))
+    }
+    History(observations: take rows, findings: take findings, first_index: first)
+}
+
+fn reproduces(
+    ids: List[u64],
+    original: History,
+    at: u64,
+    run: scoped fn(List[u64]) -> History,
+) -> Option[History] {
+    let trial = run(ids)
+    if trial != run(ids) {
+        return None
+    }
+    let Some(i) = trial.first_index else {
+        return None
+    }
+    if trial.findings[0] != original.findings[0]
+        || trial.observations[i] != original.observations[at] {
+        return None
+    }
+    Some(take trial)
+}
+
+fn shrink(ids: List[u64], original: History, run: scoped fn(List[u64]) -> History) -> Reduction {
+    if original != run(ids) {
+        return Inconclusive
+    }
+    let Some(at) = original.first_index else {
+        return Agrees
+    }
+    let mut keep: List[u64] = [ids[at]]
+    let mut witness = reproduces(keep, original, at, run)
+    if witness == None {
+        keep = clone(list.slice(ids, 0, at + 1))
+        witness = reproduces(keep, original, at, run)
+        if let Some(prefix) = witness {
+            if prefix.observations != list.slice(original.observations, 0, at + 1) {
+                return Inconclusive
             }
         }
     }
-    out
-}
-
-/// The runs the findings name, ascending, each once: the minimized program
-/// keeps only these and the shapes they call.
-pub fn failing(fs: List[Finding]) -> List[u64] {
-    let mut ks: List[u64] = list.new()
-    for f in fs {
-        let k = match f {
-            Model(run: run, ..) => run,
-            Split(run: run, ..) => run,
-            Missing(run: run, ..) => run,
-        }
-        if !list.contains(ks, k) {
-            list.push(mut ks, k)
+    let Some(take initial) = take witness else {
+        return Inconclusive
+    }
+    let mut last = take initial
+    // Restart after every successful deletion. The last full pass checks
+    // every single deletion against the same surviving history.
+    let mut i = 0u64
+    while i < list.len(keep) {
+        let mut trial = clone(keep)
+        let _ = list.remove(mut trial, i)
+        if let Some(take smaller) = reproduces(trial, original, at, run) {
+            keep = take trial
+            last = take smaller
+            i = 0
+        } else {
+            i += 1
         }
     }
-    list.sort_ordered(mut ks)
-    ks
+    if reproduces(keep, original, at, run) != Some(take last) {
+        return Inconclusive
+    }
+    Reduced(runs: take keep, first: clone(original.findings[0]))
+}
+
+/// Return the full original trace and a stable, single-deletion minimal
+/// witness for its first disagreement. Reset allocates fresh executor state
+/// for every attempt. IDs name events in the original history.
+pub fn compare[S](
+    ids: List[u64],
+    reset: scoped fn() -> S,
+    step: scoped fn(mut S, u64) -> Observation,
+) -> (History, Reduction) {
+    let original = replay(ids, reset, step)
+    let result = shrink(
+        ids,
+        original,
+        scoped fn(keep: List[u64]) -> History {
+            replay(keep, reset, step)
+        },
+    )
+    (take original, take result)
+}
+
+/// Replay the supplied arm transcripts. This selects a reproducer for
+/// these records. Only a live executor can establish engine repeatability.
+pub fn judge(
+    p: program.Program,
+    keep: List[u64],
+    arms: List[(String, String)],
+) -> (History, Reduction) {
+    compare(
+        keep,
+        scoped fn() -> () {},
+        scoped fn(mut _state: (), k: u64) -> Observation {
+            let mut observed: List[(String, Option[String])] = []
+            for (arm, transcript) in arms {
+                list.push(mut observed, (clone(arm), outcome(transcript, k)))
+            }
+            Observation(model: want(p.runs[k]), arms: take observed)
+        },
+    )
 }
 
 pub fn finding_text(p: program.Program, f: Finding) -> String {
