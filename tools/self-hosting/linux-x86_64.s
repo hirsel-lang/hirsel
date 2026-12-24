@@ -4407,7 +4407,7 @@
     finish
 
 .section .text.status_hook,"ax"
-    mov r9, rdi
+    mov r9, [rdi]
     mov edi, -100
     sub rsp, 24
     mov rax, 0x65732f636f72702f       # "/proc/self/status"
