@@ -1275,8 +1275,9 @@ bound to the same source; that is `hirsel update`. `--workspace` declares it in 
 workspace's dependency table and binds the member with `Inherit`. It verifies any archive and
 resolves the workspace before publishing the manifest. `--plan` reports the proposed bindings,
 file hashes, root and version changes, and export differences. The row's authority ceiling
-is exactly the `--allow` list (empty without it); a package whose authority card reaches a
-kind outside it is refused with exit 4 and `error.code: needs_allow`, naming the `--allow` list to
+is exactly the `--allow` list (empty without it). With several sources, each row gets only
+the listed kinds its own package reaches, and a listed kind that no source reaches is refused
+by name. A package whose authority card reaches a kind outside the list is refused with exit 4 and `error.code: needs_allow`, naming the `--allow` list to
 rerun with. A registry add prints its consent card (release, mode, scope proof, card, age,
 status, advisories, confusable names). `add` never reads a terminal. Add and update return a v2
 operator receipt under `--json`, one object on every exit. Exit 0 means the requested plan or edit succeeded, 1 means a

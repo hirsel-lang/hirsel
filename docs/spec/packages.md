@@ -1563,8 +1563,9 @@ or their own toolchain shipped.
 `hirsel add SOURCE...` accepts several sources as one edit. It resolves and checks
 the proposed bindings together before writing the manifest and lock. A refused
 source leaves both files unchanged. With several sources, each uses its default
-alias and `--allow` applies to every source. `--as` and `--root` take a single
-source.
+alias. `--allow` lists the kinds they reach together: each row gets only those its own
+package reaches, and a listed kind that no source reaches is refused. `--as` and
+`--root` take a single source.
 
 Each dependency row's `authority` bounds the kinds its package may reach.
 Omitting the list gives an empty ceiling. Check every command that lowers CoreIR,
@@ -1828,6 +1829,7 @@ typed (or the constructed GitHub URL), never a redirect target.
 
 **Consent (`--allow`).** `add` writes every non-toolchain row's ceiling as exactly
 `authority = [K...]` from `--allow K1,K2`; without the flag it writes `authority = []`.
+With several sources a row lists only those of the kinds that its own package reaches.
 Re-adding an existing row rewrites its ceiling the same way. When the added package's
 compiler-computed authority card reaches a kind `--allow` does not cover, `add` writes
 nothing and exits 4 with `code: needs-allow`; the message names the ceiling the row
