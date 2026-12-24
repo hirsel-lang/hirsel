@@ -105,7 +105,7 @@ has a 900-second TTL in case the operator itself is lost.
 
 # Work the worker pool has no room for
 
-`hirsel-perf boat overflow REQUEST [--machine default|large] [--base] [--now]` runs test work on one new
+`hirsel-perf boat overflow REQUEST [--machine default|large] [--now]` runs test work on one new
 Boat guest when the worker pool stays full. `REQUEST` is the JSON itself:
 
 ```json
@@ -119,7 +119,7 @@ Boat guest when the worker pool stays full. `REQUEST` is the JSON itself:
 folders of the checkout, because `tar` would follow a linked folder out of it. `names` is the SHA-256 of
 the list it checked. The command refuses an archive with any other names, and any name that leaves the
 checkout or belongs on this host. The guest checks both archives and the compiler image before
-it runs a part. `--base` starts from the runner snapshot. The command never changes a snapshot.
+it runs a part. Every guest starts fresh, never from a saved snapshot.
 `hirsel-perf boat overflow REQUEST --now` does not look at the pool. It is for measuring what a guest
 costs, not for work.
 
