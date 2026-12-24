@@ -911,9 +911,8 @@ descriptor passed over a socket duplicates authority to an open object that a by
 reconstruct. An approved pathname designates whichever peer occupies that slot, and that peer
 may act on what it receives, as an IP peer may.
 
-A run with a `Unix` rule probes once before `main` that it can bind and connect beneath a
-root as NET-13 does, even when it holds no `Dir`. Where it cannot, the run does not start and
-its one line names the missing operation.
+Opening its bound directories is all a start checks. A program whose root cannot be written to
+still starts, and `listen_unix` under that root gives `Denied`.
 
 Law: for every pair of Net rule lists, `net.narrow` keeps a `Unix` rule exactly when both
 lists hold it. Each operation that designates a Unix endpoint succeeds only under a matching
