@@ -1850,6 +1850,10 @@ fn an_app_run_delivers_its_inputs_in_place_of_the_callers_variables(root: Dir, x
     cli.put(s, "ws/show/main.hirsel", INPUT_READER)
     let _ = cli.pass(s, "lock ws")
     let api = "--attach show/API_URL=http://127.0.0.1:4100/v1"
+    let allow = "\(cli.image_path(root)) run ws \(api) -- one"
+    let _ = shell(
+        s, "export XDG_STATE_HOME=$PWD/state; echo remember | script -qec '\(allow)' /dev/null",
+    )
     for (
         options,
         status,
@@ -1865,7 +1869,7 @@ fn an_app_run_delivers_its_inputs_in_place_of_the_callers_variables(root: Dir, x
         ("\(api) --attach show/FEED=http://127.0.0.1:4200", 1u8, "invalid attachment"),
         ("\(api) --attach show/FEED=tcp://127.0.0.1", 1u8, "HOST:PORT"),
     ] {
-        let line = "API_URL=caller FEED=caller FEED_2=kept exec \(cli.image_path(root)) run ws \(options)"
+        let line = "XDG_STATE_HOME=$PWD/state API_URL=caller FEED=caller FEED_2=kept exec \(cli.image_path(root)) run ws \(options)"
         let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(line))]
         let ran = cli.finish(line, cli.start_words(s, "shell", take words))
         if ran.status != status {
@@ -2003,7 +2007,8 @@ fn hirsel_dev_runs_a_foreground_program_to_its_own_end(root: Dir, x: Exec) waits
     cli.put(s, "ws/show/main.hirsel", FOREGROUND)
     cli.put(s, "ws/art/a.txt", "")
     let _ = cli.pass(s, "lock ws")
-    let ran = cli.run_as(s, "hirsel", "dev ws -- now")
+    let inside = cli.Site(x: s.x, home: s.home, name: "app-dev/ws")
+    let ran = cli.run_as(inside, "hirsel", "dev . -- now")
     if ran.status != 7 || ran.out != "1\n" {
         fail("dev exited \(ran.status)\n\(ran.out)\(ran.err)")
     }
@@ -2013,7 +2018,7 @@ fn hirsel_dev_runs_a_foreground_program_to_its_own_end(root: Dir, x: Exec) waits
             _,
             Some(take stdout),
             Some(take stderr),
-        ) = cli.start(s, "hirsel", "dev ws") else {
+        ) = cli.start(inside, "hirsel", "dev .") else {
             fail("missing pipes")
         }
         let mut p = take child
@@ -2118,6 +2123,84 @@ fn hirsel_dev_says_which_place_kept_the_others_from_serving(root: Dir, x: Exec) 
 }
 
 /// oracle: docs/spec/cli.md, "Approving what an App asks for".
+/// bug: `dev` starts its foreground program before the operator allowed it or without its secret,
+/// or an edit that asks for more replaces or ends the program, or is never taken once allowed.
+@test
+fn hirsel_dev_keeps_the_allowed_program_until_an_edit_is_allowed(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "app-dev-approval")
+    cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"tool\"])\n")
+    cli.put(
+        s,
+        "ws/app.hirsel",
+        "pub fn compose() -> app.App {\n    let tool = app.program(\"tool\", \"tool\")\n    app.new(\"tools\", [app.entry(tool)])\n}\n",
+    )
+    let manifest =
+        "pkg_v1.Package(name: \"local/tool\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], program: Some(Program(grants: Some([Args, Process, Secret(parameter: \"key\", source: File(\"keys/key\"), policy: \"mac\"), Stdout]))))\n"
+    cli.put(s, "ws/tool/hirsel.hdata", manifest)
+    let program = cli.replace_all(
+        KEYED,
+        "pub fn main(key: Secret[Bytes]) -> Result[(), Exit] {\n    if proves(key) { Ok(()) } else { Error(Exit(status: 10)) }",
+        "pub fn main(given: Args, p: Process, key: Secret[Bytes], out: Stdout) -> Result[(), Exit] waits {\n    if !proves(key) { return Error(Exit(status: 10)) }\n    let _ = stdout.write(out, \"1\\n\")\n    if args.len(given) == 0 { host.stopped(p) }\n    Error(Exit(status: 7))",
+    )
+    cli.put(s, "ws/tool/main.hirsel", program)
+    cli.put(s, "keys/key", "Jefe")
+    cli.put(s, "keys/next", "Jefe")
+    let _ = cli.pass(s, "lock ws")
+    let hirsel = "XDG_STATE_HOME=$PWD/state \(cli.image_path(root))"
+    let asked = shell(s, "\(hirsel) dev ws --json -- now")
+    cli.contains("dev --json", asked.out, "\"approval_required\"")
+    cli.same("dev without an answer", "\(asked.status)", "1")
+    let Some((_, review)) = string.split_once(asked.out, "\"review\":") else {
+        fail("no review in:\n\(asked.out)")
+    }
+    let Some((_, rest)) = string.split_once(review, "\"digest\":\"") else {
+        fail("no digest in:\n\(asked.out)")
+    }
+    let Some((digest, _)) = string.split_once(rest, "\"") else {
+        fail("no digest in:\n\(asked.out)")
+    }
+    let session: List[
+        Bytes,
+    ] = [
+        clone(string.as_bytes("-c")),
+        string.into_bytes(
+            "export XDG_STATE_HOME=$PWD/state; exec \(cli.image_path(root)) dev ws --approve \(digest)",
+        ),
+    ]
+    let Spawned(
+        take child,
+        _,
+        Some(take stdout),
+        Some(take stderr),
+    ) = cli.start_words(s, "shell", take session) else {
+        fail("missing pipes")
+    }
+    let mut p = take child
+    let mut out = take stdout
+    let mut err = take stderr
+    if port_of(mut out) == None {
+        ended_early(take p, take err)
+    }
+    cli.put(s, "ws/tool/hirsel.hdata", cli.replace_all(manifest, "keys/key", "keys/next"))
+    let row = read_past(mut err, "", "keys/next")
+    let held = read_past(mut err, take row, "last version you allowed")
+    let allowed = shell(
+        s, "echo remember | script -qec '\(hirsel) run ws --package-store packages -- now' /dev/null",
+    )
+    cli.contains("the allowed edit", allowed.out, "1")
+    let _ = read_past(mut err, take held, "restart_needed")
+    let Ok(_) = exec.signal(mut p, SigTerm) else {
+        fail("cannot signal the session")
+    }
+    cli.same("stdout after the program started", cli.drain(take out), "")
+    let said = cli.drain(take err)
+    match exec.wait(mut p, Never) {
+        Ok(Exited(7)) => {},
+        _ => fail("dev did not end with the program's 7\n\(said)"),
+    }
+}
+
+/// oracle: docs/spec/cli.md, "Approving what an App asks for".
 /// bug: A denied, unanswered or unattended command starts the program, an edit to source asks
 /// again, a copied or recreated checkout is approved, `--approve` leaves a record, a foreign
 /// module is missing from the review or stops it, or a grant the App leaves out is asked about.
@@ -2136,8 +2219,7 @@ fn an_app_starts_only_with_what_its_operator_allowed(root: Dir, x: Exec) waits {
     )
     cli.put(
         s,
-        "ws/tool/hirsel.hdata",
-        "pkg_v1.Package(name: \"local/tool\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\"), (\"box.hirsel\", \"box\"), (\"lib.hirsel\", \"lib\")], dependencies: [], program: Some(Program(grants: Some([Dir(\"outside\"), Foreign(\"local/tool@1/box/Box\")]))), foreign: Some([(\"lib\", Wasm(symbols: \"fx_\", file: \"box.wasm\", sha256: \"\(pin)\"))]))\n",
+        "ws/tool/hirsel.hdata", "pkg_v1.Package(name: \"local/tool\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\"), (\"box.hirsel\", \"box\"), (\"lib.hirsel\", \"lib\")], dependencies: [], program: Some(Program(grants: Some([Dir(\"outside\"), Foreign(\"local/tool@1/box/Box\")]))), foreign: Some([(\"lib\", Wasm(symbols: \"fx_\", file: \"box.wasm\", sha256: \"\(pin)\"))]))\n",
     )
     cli.put_bytes(s, "ws/tool/box.wasm", module)
     cli.put(s, "ws/tool/box.hirsel", "pub opaque type Box {}\n")
@@ -2211,8 +2293,8 @@ fn an_app_starts_only_with_what_its_operator_allowed(root: Dir, x: Exec) waits {
 
 /// oracle: docs/spec/cli.md, "Approving what an App asks for", and docs/spec/tls.md, TLS-5.
 /// bug: A build needs a manifest secret's file or puts it in the program, a built program runs
-/// or names one secret only, or `run` binds a secret nobody allowed or shows a link for the file
-/// it leads to.
+/// or names one secret only, or `run` binds a secret nobody allowed or asks about a key file that
+/// is a link, which no start opens, or opens another file than the review showed.
 @test
 fn an_app_secret_binds_only_when_its_operator_allows_it(root: Dir, x: Exec) waits {
     let s = cli.site(root, x, "app-secret")
@@ -2241,14 +2323,18 @@ fn an_app_secret_binds_only_when_its_operator_allows_it(root: Dir, x: Exec) wait
         fail("the build exited \(built.status)\n\(built.err)")
     }
     cli.contains(
-        "the build", built.err, "tool: this program cannot be started directly yet, because nothing binds its secrets: key, token\n",
+        "the build",
+        built.err,
+        "tool: this program cannot be started directly yet, because nothing binds its secrets: key, token\n",
     )
     cli.put(s, "keys/token", "another key")
     cli.put(s, "keys/key", "Jefe")
     let direct = shell(s, "exec $(find out -type f -name tool)")
     cli.same("a direct start", "\(direct.status)", "103")
     cli.same(
-        "a direct start", direct.err, "Secret token is not bound: this program cannot be started directly\nSecret key is not bound: this program cannot be started directly\n",
+        "a direct start",
+        direct.err,
+        "Secret token is not bound: this program cannot be started directly\nSecret key is not bound: this program cannot be started directly\n",
     )
     cli.absent(s, "outside/started")
     let run = "\(hirsel) run ws --package-store packages"
@@ -2266,11 +2352,36 @@ fn an_app_secret_binds_only_when_its_operator_allows_it(root: Dir, x: Exec) wait
         fail("the approved run exited \(ran.status)\n\(ran.out)\(ran.err)")
     }
     cli.remove(s, "outside/started")
-    let linked = shell(s, "mv keys/key kept.key && ln -s ../kept.key keys/key && \(run)")
-    cli.contains("a linked key", "\(linked.out)\(linked.err)", "/kept.key)")
-    cli.absent(s, "outside/started")
+    // The manifest's `keys` is a link here, and leads to another key once the review is shown.
+    cli.put(s, "other/token", "another key")
+    cli.put(s, "other/key", "another key")
+    cli.put(s, "seen", "")
+    let answer =
+        "for i in $(seq 600); do grep -q 'Allow this' seen && break; sleep 0.1; done; ln -sfn other keys; echo once"
+    let switched = shell(
+        s, "mv keys real && ln -s real keys && (\(answer)) | script -qfec '\(run)' seen",
+    )
+    if switched.status != 0 || !cli.exists(s, "outside/started") {
+        fail("the run with a switched link exited \(switched.status)\n\(switched.out)")
+    }
+    cli.same("the switched link", shell(s, "readlink keys").out, "other\n")
+    cli.remove(s, "outside/started")
+    let _ = shell(s, "rm keys && mv real keys")
+    let _ = shell(s, "mv keys/key kept.key && ln -s ../kept.key keys/key")
+    for line in [clone(run), "\(hirsel) dev ws"] {
+        let linked = shell(s, line)
+        let said = "\(linked.out)\(linked.err)"
+        cli.contains(line, said, "the key file keys/key of tool is a symbolic link")
+        if linked.status == 0 || std.string.contains(said, "--approve") {
+            fail("\(line) asked about a linked key file\n\(said)")
+        }
+        cli.absent(s, "outside/started")
+    }
     // A grant beside the manifest's own would leave the program with one secret bound and one not.
-    for (line, why) in [
+    for (
+        line,
+        why,
+    ) in [
         ("build ws/tool -o mixed", "program already declares grants"),
         ("run ws/tool", "missing Secret binding for token"),
     ] {

@@ -1969,10 +1969,12 @@ default the current directory. Running sessions keep what they were given.
 `hirsel build` lists a relative directory without asking, because whoever starts the built program
 decides what it means. It lists each `Secret` too, and neither opens its source nor puts it in the
 program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run` and `dev` ask for each
-`Secret` before anything reads it, and a `File` source shows the file it leads to.
+`Secret` before anything reads it. A `File` source shows the file with every link above it
+followed, and the program opens that file. A key file that is itself a symbolic link is refused
+before the question.
 
 `hirsel dev` asks once, before anything starts. An edit that asks for more leaves the last allowed
-version serving, and the session names the new rows. It takes the edit once a record covers them,
+version running, and the session names the new rows. It takes the edit once a record covers them,
 or at the next start.
 
 ### Rebinding a local directory

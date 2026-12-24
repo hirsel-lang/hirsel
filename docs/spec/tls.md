@@ -682,6 +682,7 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   directly, that program prints one line for each such parameter and exits 103 before
   any of its code runs:
   `Secret <parameter> is not bound: this program cannot be started directly`.
+  When a Place's host started it, the line ends after `is not bound`.
   A program built with `--grant 'Secret:…'` reads its sources at each start.
 
   `file:<path>` takes every byte through EOF. `dotenv:<path>#<NAME>` uses the same
