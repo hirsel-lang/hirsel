@@ -284,13 +284,15 @@ A hosted App release uses the App key as the custom revision name. Hosted `Host`
 
 **External recipe binding.** `hirsel deploy` accepts repeatable `--recipe MEMBER=HASH` (64 lowercase hexadecimal digits) for App releases while preserving single `--recipe HASH` for an ordinary standalone package. Missing required keys, unknown or duplicate keys, malformed hashes, target or package mismatches, and contradictory source/artifact selections are refused. Recipe identity is checked independently of the captured `app.hirsel` fingerprint; authors never edit source to bind build artifacts. Offline planning (`--plan --offline`) performs no network access and distinguishes an absent required binding from a supplied digest whose object is missing locally, reporting the latter as unresolved.
 
-**Local root limits.** `hirsel run` binds the selected program's `app.program_root_limit`.
-`hirsel dev` binds program and Place roots by member key. An App can request a smaller
-development root. A larger one needs an explicit matching
-[`build.root_limit`](../launch-settings.md#build-root-limit) in the package or on the command
-line. Explicit roots must agree and fit the host envelope. A Place's root must also fit
-`app.memory` before compilation. When a new generation replaces a serving one, their combined
-roots must fit that release allowance. None of these declarations grants compiler or
+**Entry functions.** `hirsel build` and `hirsel run` enter each member at the function its reference names, or at `main.main` when it names none, with the grants of the package's manifest. The function is part of the program's identity. `run` refuses `--entry` for an App. `hirsel dev` refuses a Place whose reference names a function other than `main.main`.
+
+**Local root limits.** `hirsel build` and `hirsel run` bind each member's `app.root_limit` or
+`app.program_root_limit`. An explicit [`build.root_limit`](../launch-settings.md#build-root-limit),
+from `run`'s command line or else the package's manifest, must equal the App's. They refuse a
+different one with `APP-ROOT`. Without an explicit one, `build` takes the App's limit as it is, and
+`run` refuses one above the development default. `hirsel dev` refuses a Place's `app.root_limit`
+unless the package's manifest sets the same limit. A Place's root must also fit `app.memory`
+before compilation. When a new generation replaces a serving one, their combined roots must fit that release allowance. None of these declarations grants compiler or
 publication resources.
 
 **Hosted root limits.** A hosted `Host`, `Job` or created Place takes its root limit from `build.root_limit` in its own package's `hirsel.hdata`, and the App declares no `app.root_limit` or `app.program_root_limit` for it. Declaration and deploy differ here:

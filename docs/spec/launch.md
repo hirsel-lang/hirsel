@@ -1608,6 +1608,8 @@ Exec and Foreign grants, new classes and migrations, which it reports as held.
 An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
 refuses the other options, a selected job or local program, a site, an interface binding
 between members, a policy and a readiness rule before it starts the host.
+It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
+manifest does not set.
 It also refuses an `app.grants` that leaves out a grant the Place's manifest declares, because
 the build takes every declared grant.
 
