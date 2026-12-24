@@ -103,15 +103,11 @@ for target in "${targets[@]}"; do
         install -m400 "$sim/exec.descriptor" "$mac/exec-descriptor"
         install -m400 "$sim/libhirsel_direct_exec_v1.a" "$mac/"
         install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
-        # Security serves only the runtime, so no archive may declare it.
-        mkdir -p "$mac/system"
-        install -m400 tools/native-toolchain/darwin/*.symbols "$mac/system/"
-        rm -f "$mac/system/Security.symbols"
-        (cd "$mac/system" && sha256sum -- *.symbols >lists.sha256)
         # The Mac programs link these.
         mac=$work/toolchain/targets/aarch64-apple-darwin
         mkdir -p "$mac"
-        cp -R "$t/targets/aarch64-apple-darwin/." "$mac/"
+        # The stage left its own read-only `system` here.
+        cp -Rf "$t/targets/aarch64-apple-darwin/." "$mac/"
         install -m400 "$sim/libhirsel_direct_sim_v1.a" "$mac/"
         install -m400 "$sdk" "$mac/libSystem.tbd"
     fi
