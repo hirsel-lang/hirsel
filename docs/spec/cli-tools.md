@@ -211,6 +211,7 @@ builds.
 | Command | Result |
 |---|---|
 | `hirsel optimize extract PACKAGE MODULE.FUNCTION[@INSTANCE] --release -o DRAFT [--json]` | Compiles the program as `hirsel build --release` does, and writes the function's code to the new directory `DRAFT`. It takes the build's `--entry`, `--grant`, `--dir`, `--package-store`, `--locked`, `--offline` and `--frozen`. It reads and writes no cache. |
+| `hirsel optimize extract --recipe HASH MODULE.FUNCTION[@INSTANCE] --code-store DIR -o DRAFT [--runtime FILE] [--json]` | Does the same for a published recipe, built as `hirsel build --recipe` builds it, and says which [plan](cli.md#selected-assembly-for-a-recipe) that was. |
 | `hirsel optimize inspect DRAFT [--json]` | Shows which function the draft is of, and whether its edited code can be used. It writes nothing. |
 | `hirsel optimize select DRAFT [--proof FILE] -o SELECTION [--json]` | Writes the edited code to `SELECTION`, for [`hirsel build --selection`](cli.md#selected-assembly). An unchanged draft and code that can't be used exit 1 and write no file. |
 | `hirsel optimize pack EXPORT --shared EXPORT -o PROOF [--json]` | Writes a Lean export as [a proof](#the-files-of-a-proof) for `--proof`. `--shared` names the export that every such proof starts with. |

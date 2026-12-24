@@ -1,0 +1,348 @@
+// Reads or replaces the code of functions that come from a published recipe. The route that
+// compiles the recipe hands over each function the request names once its own code is made and
+// checked, puts what it gets back in the place of that code, and says where it ended up.
+
+pub type RecipeCode {
+    // To extract a function, or to apply selections.
+    request: AssemblyRequest,
+    encode: BodyEncoder,
+    // How the route compiles, as the build plan of a contract.
+    plan: String,
+    found: List[RecipeFunction],
+    // Where each function starts in the linked code, by its key.
+    starts: Map[Bytes, u64],
+    // The key of each replaced function, its code, and the key each reference has to lead to.
+    admitted: List[(Bytes, member.Member, List[Bytes])],
+    outcome: Option[AssemblyOutcome]
+}
+
+pub type RecipeFunction {
+    baseline: assembly.Baseline,
+    // What the route calls it, and the functions its references name. A reference to anything
+    // else has an empty key.
+    key: Bytes,
+    targets: List[Bytes],
+    member: member.Member
+}
+
+// The plan of a recipe that links alone, and of one that runs in the runtime's task shell.
+pub const STANDALONE_PLAN: String = "standalone"
+
+pub const CONTAINED_PLAN: String = "contained"
+
+pub fn recipe_code(take request: AssemblyRequest, encode: BodyEncoder) -> RecipeCode {
+    RecipeCode(
+        request: take request,
+        encode: encode,
+        plan: "",
+        found: [],
+        starts: map.new(),
+        admitted: [],
+        outcome: None,
+    )
+}
+
+// Starts again from nothing for a route that compiles as `plan`.
+pub fn start_recipe(mut work: Option[RecipeCode], plan: String) {
+    if let Some(mut w) = work {
+        w.plan = clone(plan)
+        w.found = []
+        w.starts = map.new()
+        w.admitted = []
+        w.outcome = None
+    }
+}
+
+fn swapped(text: String, old: String, new: String) -> String {
+    let mut out = ""
+    let mut rest = clone(text)
+    while let Some((before, after)) = string.split_once(rest, old) {
+        ir.put_text2(mut out, before, new)
+        rest = clone(after)
+    }
+    ir.put_text(mut out, rest)
+    take out
+}
+
+// The package and the function that a definition path names: `a.test%2Fb@1/m/f` is `m.f`.
+fn recipe_name(definition: String) -> (String, String) {
+    match string.split_once(definition, "/") {
+        Some((package, path)) => (swapped(package, "%2F", "/"), swapped(path, "/", ".")),
+        None => (clone(definition), ""),
+    }
+}
+
+// Whether the request is about the function at `definition`.
+pub fn wanted_recipe(work: Option[RecipeCode], definition: String) -> bool {
+    let Some(w) = view work else {
+        return false
+    }
+    let (package, name) = recipe_name(definition)
+    match view w.request {
+        ExtractFunction(selector) => selector_name(selector).0 == name,
+        ApplySelections(selections: selections, ..)
+            | RenewSelections(selections: selections, ..) => {
+            for one in selections {
+                if one.contract.function == name && one.contract.package == package {
+                    return true
+                }
+            }
+            false
+        }
+        DescribeSelections(..) => false,
+    }
+}
+
+// Hands over the code `x` made from `body`, where both call the function itself `id`. `targets`
+// has the key and the definition path of what each reference names.
+pub fn offer_recipe(
+    mut work: Option[RecipeCode],
+    definition: String,
+    signature: String,
+    scalars: Option[List[equivalence.Scalar]],
+    key: Bytes,
+    id: u32,
+    body: ir.Body,
+    x: member.Member,
+    targets: List[(Bytes, String)],
+) -> Result[(), String] {
+    if let Some(mut w) = work {
+        let (package, name) = recipe_name(definition)
+        let (take canon_body, take callees) = canonicalize_body(body, id)
+        let Some(raw) = (code.callable(w.encode))(canon_body, target_tag(x.header.target)) else {
+            return Error("`\(name)` has a body that can't be named")
+        }
+        let mut stored = clone(x)
+        // A recipe has no source text that a listing could name.
+        stored.exec.source.inlined = []
+        stored.exec.source.rows = []
+        let mut own = clone(stored)
+        own.header.origin = member.Function(id)
+        for k in 0u64 .. list.len(own.defs) {
+            own.defs[k].symbol = member.Function(id)
+        }
+        let canon = canonical_code(own, id, take callees)?
+        let mut keys: List[Bytes] = []
+        let mut references: List[String] = []
+        for (to, path) in targets {
+            ir.push(mut keys, clone(to))
+            ir.push(mut references, clone(path))
+        }
+        let contract = assembly.Contract(
+            package: take package,
+            function: take name,
+            signature: clone(signature),
+            instance: assembly.digest(raw),
+            target: target_name(x.header.target),
+            abi: "hirsel-x86-64-v1",
+            features: feature_names(required_cpu_features([clone(x)], x.header.target)),
+            plan: clone(w.plan),
+            references: take references,
+            stock: assembly.fragment_id(canon),
+        )
+        ir.push(
+            mut w.found,
+            RecipeFunction(
+                baseline: assembly.Baseline(
+                    contract: take contract,
+                    compiler: "",
+                    member: take canon,
+                    body: take canon_body,
+                    scalars: clone(scalars),
+                    // A theorem is about a checked definition, and a recipe has none.
+                    definition: None,
+                    places: [],
+                ),
+                key: clone(key),
+                targets: take keys,
+                member: take stored,
+            ),
+        )
+    }
+    Ok(())
+}
+
+const IMPORTING: String =
+    "its code refers to the runtime or to data, and selected code can only refer to functions"
+
+// Whether every reference of the function leads to another function of the recipe.
+fn linked_only(f: RecipeFunction) -> bool {
+    for t in f.targets {
+        if list.is_empty(t) {
+            return false
+        }
+    }
+    true
+}
+
+// Serves the request from the functions handed over. Gives the code that has to take the place of
+// the compiler's, by the key of its function.
+pub fn serve_recipe(mut work: Option[RecipeCode]) -> Result[List[(Bytes, member.Member)], String] {
+    let mut out: List[(Bytes, member.Member)] = []
+    if let Some(mut w) = work {
+        match clone(w.request) {
+            ExtractFunction(selector) => {
+                let (name, _) = selector_name(selector)
+                if list.is_empty(w.found) {
+                    return Error("the recipe has no code of its own for a function `\(name)`")
+                }
+                let mut all: List[assembly.Baseline] = []
+                for f in w.found {
+                    ir.push(mut all, clone(f.baseline))
+                }
+                let chosen = one_instance(all, selector)?
+                for f in w.found {
+                    if f.baseline.contract == chosen.contract && !linked_only(f) {
+                        return Error("`\(name)` can't be shown as assembly: \(IMPORTING)")
+                    }
+                }
+                w.outcome = Some(Extracted(baseline: take chosen, evidence: None))
+            }
+            ApplySelections(selections: selections, theorems: theorems) => {
+                let mut rows: List[AppliedCode] = []
+                for one in selections {
+                    select_recipe(mut w, one, theorems, mut rows)
+                        ?=> |why| refused_selection(one.contract, why)
+                }
+                for (key, x, _) in w.admitted {
+                    ir.push(mut out, (clone(key), clone(x)))
+                }
+                w.outcome = Some(Applied(rows: take rows, refused: []))
+            }
+            RenewSelections(..) => return Error("a selection for a recipe can't be renewed"),
+            DescribeSelections(..) => return Error("no proof is about the code of a recipe"),
+        }
+    }
+    Ok(take out)
+}
+
+fn select_recipe(
+    mut w: RecipeCode,
+    one: assembly.Selection,
+    theorems: List[assembly.Theorem],
+    mut rows: List[AppliedCode],
+) -> Result[(), String] {
+    let held = view one.contract
+    if held.plan != w.plan {
+        return Error("the build plan was `\(held.plan)` and this recipe's is `\(w.plan)`")
+    }
+    let mut named: List[(u32, assembly.Baseline)] = []
+    for i in 0u64 .. list.len(w.found) {
+        let now = view w.found[i].baseline
+        if now.contract.function == held.function && now.contract.package == held.package {
+            ir.push(mut named, (ir.narrow(i), clone(now)))
+        }
+    }
+    if list.is_empty(named) {
+        return Error("the recipe has no code of its own for it")
+    }
+    let chosen = chosen_instances(named, held, false)
+    if list.is_empty(chosen) {
+        return Error("no instance of it still has the lowered body `\(held.instance)`")
+    }
+    for k in chosen {
+        let f = view w.found[int.widen(named[k].0)]
+        for (other, _, _) in w.admitted {
+            if other == f.key {
+                return Error("another selection replaces the same function")
+            }
+        }
+        if !linked_only(f) {
+            return Error(clone(IMPORTING))
+        }
+        let (
+            take again,
+            take made,
+            take ground,
+        ) = assembly.apply(one, f.baseline, f.member, false, theorems)
+            ?=> |f| assembly.fault_text(f)
+        let len = made.sections[0].len
+        ir.push(
+            mut rows,
+            AppliedCode(
+                selection: take again,
+                ground: take ground,
+                embedded: None,
+                original: assembly.code_bytes(f.member),
+                code: assembly.code_bytes(made),
+                start: 0,
+                len: len,
+                records: list.len(made.bytes) - len,
+            ),
+        )
+        ir.push(mut w.admitted, (clone(f.key), take made, clone(f.targets)))
+    }
+    Ok(())
+}
+
+// Notes where the function with `key` starts in the linked code.
+pub fn note_recipe(mut work: Option[RecipeCode], key: Bytes, start: u64) {
+    if let Some(mut w) = work {
+        map.insert(mut w.starts, clone(key), start)
+    }
+}
+
+pub fn replaced_recipe(work: Option[RecipeCode]) -> bool {
+    match view work {
+        Some(w) => !list.is_empty(w.admitted),
+        None => false,
+    }
+}
+
+/// What came of the request, once the route that served it is done.
+pub fn recipe_outcome(work: Option[RecipeCode]) -> Result[Option[AssemblyOutcome], String] {
+    let Some(w) = view work else {
+        return Ok(None)
+    }
+    if let Some(Applied(rows: rows, ..)) = view w.outcome {
+        for r in rows {
+            if r.start == 0 {
+                return Error(
+                    "the code selected for `\(r.selection.contract.function)` was not placed",
+                )
+            }
+        }
+    }
+    if w.outcome == None {
+        return Error("the build did not serve the assembly request")
+    }
+    Ok(clone(w.outcome))
+}
+
+// Finds the replaced functions in the finished file, whose linked code starts at `base`. Every
+// byte is the one admitted, and every reference leads to the function it names.
+pub fn place_recipe(mut work: Option[RecipeCode], file: Bytes, base: u64) -> Result[(), String] {
+    if let Some(mut w) = work {
+        if let Some(Applied(rows: mut rows, ..)) = w.outcome {
+            for k in 0u64 .. list.len(w.admitted) {
+                let (key, x, targets) = view w.admitted[k]
+                let lost = "the executable does not hold the code selected for `\(rows[k].selection.contract.function)`"
+                let Some(start) = ir.map_get(w.starts, key) else {
+                    return Error(take lost)
+                }
+                let mut want = ir.dup(x.bytes)
+                for j in 0u64 .. list.len(x.refs) {
+                    let r = x.refs[j]
+                    let Some(to) = ir.map_get(w.starts, targets[j]) else {
+                        return Error(take lost)
+                    }
+                    if r.width != 4 || r.addend != -4 {
+                        return Error(take lost)
+                    }
+                    let next: i64 = int.narrow(start + r.field + 4)
+                    let to: i64 = int.narrow(to)
+                    let word: i32 = int.narrow(to - next)
+                    list.set_word_le(mut want, r.field, word)
+                }
+                let at = base + start
+                if at > list.len(file)
+                    || list.len(want) > list.len(file) - at
+                    || ir.slice_list(file, at, at + list.len(want)) != want {
+                    return Error(take lost)
+                }
+                rows[k].start = at
+            }
+        }
+    }
+    Ok(())
+}

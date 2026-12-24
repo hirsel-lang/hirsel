@@ -498,7 +498,16 @@ fn link_image(
     if options.target != "x86_64-unknown-linux-gnu" {
         return Error(UnsupportedTarget(string.from(options.target)))
     }
-    link_program(root, recipe, objects, options.entry_mode, limits, hcompiler.member.X86_64Linux)
+    let mut picks: Option[hcompiler.native.RecipeCode] = None
+    link_program(
+        root,
+        recipe,
+        objects,
+        options.entry_mode,
+        limits,
+        hcompiler.member.X86_64Linux,
+        mut picks,
+    )
 }
 
 fn link_program(
@@ -508,14 +517,18 @@ fn link_program(
     mode: EntryMode,
     limits: admission.publication.Limits,
     target: hcompiler.member.Target,
+    mut picks: Option[hcompiler.native.RecipeCode],
 ) -> Result[(u32, u64, u64, Bytes), DedicatedError] {
-    let (entry, take compiled) = compile_members(root, recipe, objects, mode, limits, target)?
+    let (
+        entry,
+        take compiled,
+    ) = compile_members(root, recipe, objects, mode, limits, target, mut picks)?
     if hcompiler.member.is_arm64(target) {
         let count = list.len(compiled)
         let (size, take image) = arm_image(take compiled, entry, target, recipe.launch)?
         return Ok((entry, count, size, take image))
     }
-    link_members(entry, take compiled, recipe.launch.unit, recipe.launch.exit_status)
+    link_members(entry, take compiled, recipe.launch.unit, recipe.launch.exit_status, mut picks)
 }
 
 fn compile_members(
@@ -525,6 +538,7 @@ fn compile_members(
     mode: EntryMode,
     limits: admission.publication.Limits,
     target: hcompiler.member.Target,
+    mut picks: Option[hcompiler.native.RecipeCode],
 ) -> Result[(u32, List[hcompiler.member.Member]), DedicatedError] {
     if !list.is_empty(recipe.foreign_modules) || !list.is_empty(recipe.archives) {
         return Error(UnsupportedConstruct(
@@ -786,7 +800,72 @@ fn compile_members(
             fault,
         ))),
     }
+    if option.is_some(picks) {
+        replace_members(mut picks, units, ir_bodies, mut compiled)
+            ?=> |why| SelectionRefused(take why)
+    }
     Ok((entry_fn_id, take compiled))
+}
+
+fn member_key(id: u32) -> Bytes {
+    let mut out: Bytes = []
+    list.put_word_le(mut out, id)
+    take out
+}
+
+// Hands over the code that the request of `picks` names, and puts selected code in its place.
+fn replace_members(
+    mut picks: Option[hcompiler.native.RecipeCode],
+    units: List[MemberUnit],
+    bodies: List[hcompiler.ir.Body],
+    mut compiled: List[hcompiler.member.Member],
+) -> Result[(), String] {
+    let mut labels: List[String] = []
+    for _ in compiled {
+        list.push(mut labels, "")
+    }
+    for u in units {
+        for f in 0u64 .. list.len(u.local_ids) {
+            if let Some(id) = u.local_ids[f] {
+                labels[int.widen(id)] = function_label(u.decoded, f)
+            }
+        }
+    }
+    for u in units {
+        for f in 0u64 .. list.len(u.local_ids) {
+            let Some(id) = u.local_ids[f] else {
+                continue
+            }
+            let i: u64 = int.widen(id)
+            if !hcompiler.native.wanted_recipe(picks, labels[i]) {
+                continue
+            }
+            let mut targets: List[(Bytes, String)] = []
+            for r in compiled[i].refs {
+                let hcompiler.member.Function(to) = r.target else {
+                    return Error("\(labels[i]): a reference that can't be placed")
+                }
+                list.push(mut targets, (member_key(to), clone(labels[int.widen(to)])))
+            }
+            let (signature, take scalars) = place_project.callable_shape(u.raw, u.decoded.module, f)
+            hcompiler.native.offer_recipe(
+                mut picks,
+                labels[i],
+                signature,
+                place_project.judged_scalars(labels[i], take scalars),
+                member_key(id),
+                id,
+                bodies[i],
+                compiled[i],
+                targets,
+            )?
+        }
+    }
+    for take (key, x) in hcompiler.native.serve_recipe(mut picks)? {
+        let id: u32 = list.word_le(key, 0)
+        compiled[int.widen(id)] = take x
+    }
+    Ok(())
 }
 
 fn link_members(
@@ -794,6 +873,7 @@ fn link_members(
     take compiled: List[hcompiler.member.Member],
     unit: bool,
     exit_status: bool,
+    mut picks: Option[hcompiler.native.RecipeCode],
 ) -> Result[(u32, u64, u64, Bytes), DedicatedError] {
     let next_fn_id = list.len(compiled)
     let start_member = build_start_member(entry_fn_id, unit, exit_status)?
@@ -811,6 +891,13 @@ fn link_members(
     }
     let code_bytes = list.len(linked.image)
     let elf = emit_elf64(linked.image, 0x3E)?
+    if option.is_some(picks) {
+        for i in 0u64 .. next_fn_id {
+            hcompiler.native.note_recipe(mut picks, member_key(int.narrow(i)), linked.starts[i + 1])
+        }
+        hcompiler.native.place_recipe(mut picks, elf, hcompiler.native.HEADER)
+            ?=> |why| SelectionRefused(take why)
+    }
     Ok((entry_fn_id, next_fn_id, code_bytes, take elf))
 }
 
@@ -885,6 +972,7 @@ fn runtime_process(
     take objects: RecipeObjects,
     take facts: List[Option[place_project.BodyFacts]],
     publication: bool,
+    mut picks: Option[hcompiler.native.RecipeCode],
     mut d: admission.publication.Debit,
 ) -> Result[place_project.Process, DedicatedError] {
     let r = view c.recipe
@@ -904,6 +992,7 @@ fn runtime_process(
         closure,
         main,
         publication,
+        mut picks,
         mut d,
     )
         ?=> |why| LinkFailed(take why)
@@ -952,7 +1041,8 @@ fn runtime_object(
     } else {
         false
     }
-    let proc_entry = runtime_process(c, take objects, [], publication, mut d)?
+    let mut picks: Option[hcompiler.native.RecipeCode] = None
+    let proc_entry = runtime_process(c, take objects, [], publication, mut picks, mut d)?
     let opts = StartupOptions(
         mode: clone(options.entry_mode),
         allowance: options.place_allowance,

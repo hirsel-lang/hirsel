@@ -1,0 +1,180 @@
+// Builds an executable from a recipe in a code store, and reads or replaces the code of its functions.
+
+fn assemble_stored(
+    d: Dir,
+    t: Dir,
+    store: String,
+    root: String,
+    take raw: Bytes,
+    host_triple: String,
+    mut plan: compiler_flags_core.NativePlan,
+    runtime: Option[Bytes],
+    mut picks: Option[native.RecipeCode],
+) -> Result[packed.assemble_dedicated.RecipeImage, String] waits {
+    if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"HIRRECIP" {
+        return Error("stale or unsupported recipe format. Publish a normalized recipe")
+    }
+    let digest = std.hex.decode_fixed32(root) ?=> |_| "invalid recipe root"
+    let read = scoped fn(kind: u8, hash: Inline[u8, 32], size: u64) -> Result[Bytes, String] waits {
+        let dir = object_dir(store, kind)?
+        let name = std.digest.to_hex(hash)
+        read_any_file(d, "\(dir)/\(name)", size)
+    }
+    let limits = recipe_limits()
+    let policy = scoped fn(path: String) -> Result[Bytes, String] waits {
+        let Some(rel) = compiler_flags_core.normalize_rel(clone(path)) else {
+            return Error("recipe Exec policy escapes the workspace")
+        }
+        let mut data: Bytes = []
+        std.file.read_bounded(d, mut data, rel, source.hdata.limits().bytes)
+            ?=> |_| "cannot read recipe Exec policy"
+        Ok(take data)
+    }
+    let shell = scoped fn(
+        triple: String,
+        exec: bool,
+    ) -> Result[Option[packed.assemble_dedicated.RecipeShell], String] waits {
+        if let Some(selected) = view runtime {
+            return Ok(Some(packed.assemble_dedicated.RecipeShell(
+                image: clone(selected),
+                helper: None,
+            )))
+        }
+        if triple != host_triple {
+            return Ok(None)
+        }
+        if exec {
+            let (take image, take helper) = prepared_run.exec_runtime(t)?
+            return Ok(Some(packed.assemble_dedicated.RecipeShell(
+                image: take image,
+                helper: Some(take helper),
+            )))
+        }
+        let mut live: Bytes = []
+        // A stage has only the plain shell. Linking then refuses what needs the Tasks shell.
+        let name = if let Error(NotFound) = host.stat(t, "tasks-shell") {
+            "shell"
+        } else {
+            "tasks-shell"
+        }
+        std.file.read_bounded(t, mut live, name, MAX_RUNTIME_BYTES)
+            ?=> |_| "cannot read staged \(name)"
+        if !driver_call.verify_runtime_shell(live) {
+            return Error("untrusted \(name)")
+        }
+        Ok(Some(packed.assemble_dedicated.RecipeShell(image: take live, helper: None)))
+    }
+    let built = packed.assemble_dedicated.assemble_recipe(
+        digest,
+        take raw,
+        read,
+        limits,
+        policy,
+        shell,
+        mut picks,
+    )?
+    let runtime_hash = if let Some(hash) = built.shell_digest {
+        Some(std.digest.to_hex(hash))
+    } else {
+        None
+    }
+    compiler_flags_core.recipe_target(mut plan, built.target, built.linked, runtime_hash)?
+    Ok(take built)
+}
+
+/// Builds the recipe `root` in `store`. Serves the assembly request of `plan`, and gives what
+/// came of it.
+pub fn built_recipe(
+    d: Dir,
+    t: Dir,
+    host_target: String,
+    mut plan: compiler_flags_core.NativePlan,
+    root: String,
+    store: String,
+) -> Result[(packed.assemble_dedicated.RecipeImage, Option[native.AssemblyOutcome]), String] waits {
+    let runtime = match view plan.runtime_path {
+        Some(path) => Some(check_runtime_path(d, path)?),
+        None => None,
+    }
+    let mut picks: Option[native.RecipeCode] = None
+    if let Some(ask) = view plan.assembly {
+        picks = Some(native.recipe_code(
+            driver_call.assembly_request(ask)?,
+            code.describe(driver_call.encode_body_key),
+        ))
+    }
+    let Ok(take raw) = read_any_file(d, "\(store)/recipes/\(root)", MAX_RECIPE_BYTES) else {
+        return Error("recipe \(root) not found in code store \(store)")
+    }
+    let image = assemble_stored(
+        d,
+        t,
+        store,
+        root,
+        take raw,
+        host_target,
+        mut plan,
+        runtime,
+        mut picks,
+    )?
+    Ok((take image, native.recipe_outcome(picks)?))
+}
+
+fn serve_assemble_recipe(
+    d: Dir,
+    t: Dir,
+    host_target: String,
+    take native: compiler_flags_core.NativePlan,
+    recipe_root: String,
+    store_dir: String,
+    output_path: String,
+    json: bool,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
+    let mut plan = take native
+    match built_recipe(d, t, host_target, mut plan, recipe_root, store_dir) {
+        Ok(
+            (built, assembly),
+        ) => save_native(output_path, built.image, built.linked, plan, assembly, json, save_exe),
+        Error(
+            msg,
+        ) => compiler_flags_core.invalid_output("build", "execute", json, Some("request"), msg),
+    }
+}
+
+fn save_native(
+    output_path: String,
+    image: Bytes,
+    linked: bool,
+    plan: compiler_flags_core.NativePlan,
+    assembly: Option[native.AssemblyOutcome],
+    json: bool,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
+    if let Error(msg) = save_exe(clone(output_path), clone(image)) {
+        if json {
+            return driver.json_build_write_refused(msg)
+        }
+        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+    }
+    if json {
+        let identity = std.digest.to_hex(std.sha256.hash(image))
+        let q_exe = std.json.quote(output_path)
+        let q_id = std.json.quote(identity)
+        let built = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":\(linked),\(compiler_flags_core.native_evidence(plan, compiler_flags_core.CompiledHere)),\"observation_mode\":false,\"debug_lines\":false\(driver_call.assembly_json(assembly))}"
+        let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":{\"accepted\":true,\"native\":\(built)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        return render.Output(status: 0u8, out: take out, err: "")
+    }
+    if !linked {
+        return render.Output(
+            status: 0u8,
+            out: "built relocatable object \(output_path) (link required)\n",
+            err: "",
+        )
+    }
+    render.Output(
+        status: 0u8,
+        out: "built \(output_path)\n\(driver_call.assembly_text(assembly))",
+        err: "",
+    )
+}

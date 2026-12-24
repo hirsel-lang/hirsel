@@ -1321,10 +1321,10 @@ and keeps no verdict, so it proves everything again each time, and a later build
   by Doppio, or is about other code or another computation
 - Doppio gives no verdict on a proof. The build then exits 3, and the selection may still be good
 
-`--selection` needs a `--release` build of a package for x86-64 Linux. It goes with none of
-`--recipe`, `--emit`, `--remote`, `--workspace`, `--member`, `--product`, `--image`,
-`--inputs`, `--show-settings`, `--manifest`, `--store`, `--code-store`, `--emit-evidence` and
-`--prof-markers`.
+`--selection` needs a `--release` build of a package for x86-64 Linux, or a
+[recipe](#selected-assembly-for-a-recipe). It goes with none of `--emit`, `--remote`,
+`--workspace`, `--member`, `--product`, `--image`, `--inputs`, `--show-settings`, `--manifest`,
+`--store`, `--emit-evidence` and `--prof-markers`, and with `--code-store` only for a recipe.
 
 With `--json`, `native.assembly` has a row for each replaced function:
 
@@ -1333,12 +1333,37 @@ With `--json`, `native.assembly` has a row for each replaced function:
 | `package`, `function`, `instance` | The function, and the digest of its lowered body. |
 | `disposition` | `replaced`. |
 | `original`, `selected` | The digests of the compiler's code and of the selected code. |
+| `plan` | The build plan the code was made for. |
 | `file_offset`, `bytes` | Where the executable has the code, and its length. |
 | `verification` | `established`. Any other verdict fails the build. |
 | `derivation`, `method`, `scope`, `assumptions` | How the code was established: `translation-validation` compares it with the lowered body, `theorem` had a proof checked, and `stock-reencoding` rebuilds the compiler's own code with other encodings of the same instructions, listed in `choices`. |
 | `proof` | For a `theorem`, the SHA-256 of the proof's file, which lists the SHA-256 of each part. |
-| `unchanged_inline_copies` | The functions that embed a copy of this one, which stays as the compiler makes it. |
+| `unchanged_inline_copies` | The functions that embed a copy of this one, which stays as the compiler makes it. Null for a recipe, which doesn't record them. |
 | `performance` | `unmeasured`. A shorter function is not always a faster one. |
+
+#### Selected assembly for a recipe
+
+`hirsel build --recipe HASH --code-store DIR --selection FILE` replaces code in the same way when
+it builds a published recipe. Make the draft from that recipe with
+[`hirsel optimize extract --recipe`](cli-tools.md#optimize-commands). The build changes nothing in
+the code store, and a later build without `--selection` gives the recipe's ordinary executable.
+
+A recipe is built with one of two plans, which the draft and the selection name:
+
+| Plan | Used for |
+| --- | --- |
+| `standalone` | A program that is linked alone. |
+| `contained` | A program that runs in the runtime's shell, as one with grants does. |
+
+Code for one plan is refused with the other, and so is code from a source build. The message names
+both plans. These are refused too:
+
+- a function whose code refers to the runtime or to data. With the `contained` plan that is every
+  function outside `core`, because each one checks the stack through the runtime
+- other code for a function of `core` or `std`, which may have to run in constant time. It takes
+  only other encodings of the same instructions
+- `--proof`, because a recipe has no checked definition that a proof could be about
+- a recipe for another target than x86-64 Linux, or one that this build can't link
 
 ### Embedded policy
 
@@ -1382,6 +1407,7 @@ Both refuse the options that measure, order or instrument the compile of an exec
 `--report-phases`, `--report-frames`, `--self-profile`, `--generate-trace`, `--metrics`,
 `--randomize`, `--prof-markers` and `--logical-charge-report`. `--recipe` also refuses every
 `--set` except `build.recording` and `host.remote.*`.
+`--recipe` takes [`--selection`](#selected-assembly-for-a-recipe).
 
 ### Workspace commands
 

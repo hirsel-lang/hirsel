@@ -1148,6 +1148,218 @@ fn implement(h: Host) -> Result[(), String] waits {
     refused(h, "updates/pick-kept", ["--plan"], "Restore the reviewed files")
 }
 
+/// The other way to compute what `BLEND` does.
+const SPLIT: String =
+    "mov rax, rdi\nand rax, rdx\nnot rdx\nand rdx, rsi\nor rax, rdx\nxor edx, edx\nret\n"
+
+/// A recipe is built by one of two routes. On each, selected code goes in, gives way to other code
+/// and goes out again, and every program is the one that a code store of its own gives.
+fn recipes(h: Host) -> Result[(), String] waits {
+    let dir = "updates/whole"
+    let hirsel = scoped fn(words: List[String]) -> Result[tool.command.Text, String] waits {
+        run(h, "hirsel", "updates", words)
+    }
+    let source = scoped fn(main: String, pick: String) -> Result[(), String] waits {
+        put(
+            h, "\(dir)/main.hirsel", "\(main)\n\nfn pick(x: u64, y: u64, m: u64) -> u64 { return \(pick) }\n",
+        )
+    }
+    put(
+        h, "\(dir)/hirsel.hdata",
+        "pkg_v1.Package(\n    name: \"local/whole\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"main.hirsel\", \"main\")],\n    dependencies: [],\n)\n",
+    )?
+    let process =
+        "pub fn main() -> Result[(), Exit] {\n    assert(string.is_utf8(b\"\\xe2\\x82\\xac\") && pick(2u64, 5u64, 3u64) == 6u64)\n    Ok(())\n}"
+    // A program that takes nothing links alone. An ordinary function of any other one checks the
+    // stack through the runtime, so only code of `core` can be selected there, in other encodings.
+    let routes: List[
+        (String, String, String, List[(String, String)]),
+    ] = [
+        (
+            "standalone",
+            "pub fn main() { let _ = pick(2u64, 5u64, 3u64) }",
+            "main.pick",
+            [("", BLEND), ("", SPLIT)],
+        ),
+        (
+            "contained",
+            clone(process),
+            "string.utf8_head",
+            [("sub rsp, dword 0x20", "sub rsp, byte 0x20"), ("jae near .L7", "jae short .L7")],
+        ),
+    ]
+    for (plan, main, function, codes) in routes {
+        let publish = scoped fn() -> Result[String, String] waits {
+            let done = hirsel([
+                "build",
+                "whole",
+                "--emit",
+                "recipe",
+                "--code-store", "\(plan)-store",
+                "--json",
+            ])?
+            let made = tool.command.success("published recipe", take done)?
+            Ok(at(doc.json.project(made, ["result"])?, "recipe"))
+        }
+        // Selects a draft with `new` in the place of `old`, or of all its code.
+        let select = scoped fn(
+            from: List[String],
+            old: String,
+            new: String,
+            name: String,
+        ) -> Result[(), String] waits {
+            let draft = "\(plan)-\(name)-draft"
+            let words: List[String] = ["optimize", "extract"]
+            let _ = tool.command.success(
+                "extracted function",
+                hirsel(into(into(take words, from), ["-o", clone(draft)]))?,
+            )?
+            let listing = text(h, "updates/\(draft)/function.s")?
+            let mark = if string.is_empty(old) {
+                "main.pick:\n"
+            } else {
+                clone(old)
+            }
+            let Some((head, tail)) = string.split_once(listing, mark) else {
+                return Error("no `\(mark)` in \(listing)")
+            }
+            let code = if string.is_empty(old) {
+                "\(head)\(mark)\(new)"
+            } else {
+                "\(head)\(new)\(tail)"
+            }
+            put(h, "updates/\(draft)/function.s", code)?
+            let _ = tool.command.success(
+                "selected code",
+                hirsel(["optimize", "select", draft, "-o", "\(plan)-\(name).selection"])?,
+            )?
+            Ok(())
+        }
+        source(main, "(x & m) | (y & ~m)")?
+        let root = publish()?
+        let stored = scoped fn(name: String) -> List[String] {
+            ["--recipe", clone(root), clone(name), "--code-store", "\(plan)-store"]
+        }
+        for i in 0u64 .. 2 {
+            select(stored(function), codes[i].0, codes[i].1, "code\(i)")?
+        }
+        let build = scoped fn(
+            recipe: String,
+            store: String,
+            picked: String,
+            out: String,
+        ) -> Result[tool.command.Text, String] waits {
+            let mut words: List[
+                String,
+            ] = [
+                "build",
+                "--recipe",
+                clone(recipe),
+                "--code-store",
+                clone(store),
+                "--json",
+                "-o",
+                clone(out),
+            ]
+            if !string.is_empty(picked) {
+                words = into(take words, ["--selection", "\(plan)-\(picked).selection"])
+            }
+            hirsel(words)
+        }
+        let kept = digests(h, "updates/\(plan)-store")?
+        let mut programs: List[Bytes] = []
+        for picked in ["", "code0", "code1"] {
+            let alone = "\(plan)-alone\(picked)"
+            copy_tree(h, "updates/\(plan)-store", "updates/\(alone)-store")?
+            let made = tool.command.success(
+                "program of a recipe",
+                build(root, "\(alone)-store", picked, alone)?,
+            )?
+            if !string.is_empty(picked) {
+                let used = rows(doc.json.project(made, ["result", "native"])?, "assembly")
+                tool.verdict.expect(
+                    list.len(used) == 1
+                        && at(used[0], "plan")
+                            == plan, "the build does not report the selected code: \(made)",
+                )?
+            }
+            success(
+                h,
+                "node",
+                [
+                    "--input-type=module",
+                    "--eval", "import {execFileSync} from 'node:child_process'; execFileSync('./updates/\(alone)')",
+                ],
+            )?
+            let program = image(h, "updates/\(alone)")?
+            tool.verdict.expect(
+                !list.contains(programs, program), "\(alone) is a program of other code",
+            )?
+            list.push(mut programs, take program)
+        }
+        for (
+            step,
+            picked,
+            i,
+        ) in [
+            ("one", "", 0u64),
+            ("two", "code0", 1u64),
+            ("three", "code1", 2u64),
+            ("four", "", 0u64),
+        ] {
+            let out = "\(plan)-\(step)"
+            let _ = tool.command.success(
+                "program of a recipe",
+                build(root, "\(plan)-store", picked, out)?,
+            )?
+            tool.verdict.expect(
+                image(h, "updates/\(out)")?
+                    == programs[i], "\(out) depends on the builds before it",
+            )?
+        }
+        tool.verdict.expect(
+            digests(h, "updates/\(plan)-store")? == kept,
+            "a build of a recipe changed the code store",
+        )?
+        let refuses = scoped fn(
+            recipe: String,
+            picked: String,
+            why: String,
+        ) -> Result[(), String] waits {
+            let done = build(recipe, "\(plan)-store", picked, "\(plan)-refused")?
+            tool.verdict.expect(
+                done.code != 0
+                    && string.contains(
+                        "\(done.err)\(done.out)",
+                        why,
+                    ), "expected \(why): \(done.code): \(done.err)\(done.out)",
+            )?
+            absent(h, "updates/\(plan)-refused")
+        }
+        source(process, "(x & m) | (y & ~m)")?
+        select(["whole", "main.pick", "--release"], "", BLEND, "source")?
+        refuses(root, "source", "this recipe's is `\(plan)`")?
+        if plan == "contained" {
+            let done = hirsel(into(
+                into(["optimize", "extract"], stored("main.pick")),
+                ["-o", "checked-draft"],
+            ))?
+            tool.verdict.expect(
+                done.code != 0
+                    && string.contains(
+                        done.err,
+                        "refers to the runtime",
+                    ), "extracted code that checks the stack: \(done.code): \(done.err)",
+            )?
+            continue
+        }
+        // The same answers from another body.
+        source(main, "(x & m) | (y & (m ^ 0xFFFFFFFFFFFFFFFFu64))")?
+        refuses(publish()?, "code0", "the lowered body was `")?
+    }
+    Ok(())
+}
+
 fn offsets(body: String) -> String {
     "const LOW: u64 = 0xFFFFFFFF\n\nfn static_offset(cursor: u64) -> u64 {\n    \(body)\n}\n\nfn first(p: pool.Pool) -> u64 { static_offset(p.uses[0]) }\n"
 }
@@ -1330,6 +1542,7 @@ fn updates(h: Host) -> Result[(), String] waits {
     passed(h, "unsafe updates", refusals(h))?
     passed(h, "optimized function", optimize(h))?
     passed(h, "machine code of a customized function", implement(h))?
+    passed(h, "machine code of a recipe", recipes(h))?
     passed(h, "compared source files", compares(h))?
     passed(h, "private Git proposal", tracked(h))?
     passed(h, "local app", local_app(h))?
