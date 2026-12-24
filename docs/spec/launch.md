@@ -5407,14 +5407,24 @@ sees only the names its operator set for it needs a carrier for those values, wh
 launches do not have yet.
 
 No `Env` grant covers a name starting `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`, whatever its
-patterns, under the launcher, `hirsel run` and `hirsel test` alike: `HIRSEL_` names are
+patterns and however the program starts: under the launcher, `hirsel run` and `hirsel test`,
+or as `./image`. `HIRSEL_` names are
 the toolchain's own (its child protocol and operator credentials), `LISTEN_` names are the
 activation's, and `LD_` and `DYLD_` names steer the dynamic loader before program code
-runs. So `Env=*` is every other name. The exceptions are the two names `hirsel test`
-hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md)),
+runs. So `Env=*` is every other name. Four names are not reserved: the two that `hirsel test`
+hands the program, `HIRSEL_TEST_SIM_SEED` and `HIRSEL_TEST_PROPERTY_CORPUS` ([cli](cli.md));
 `HIRSEL_PROFILE_EVENTS`, which the profiler sets
-([profiling](profiling.md#producer-events-and-slow-event-alarms)), and `HIRSEL_CONFINED`
-in a [helper that an App bundles](app.md#app-5-files-and-private-executables). `hirsel dev` runs the program in the developer's session and passes that session's
+([profiling](profiling.md#producer-events-and-slow-event-alarms)); and `HIRSEL_CONFINED`,
+which `hirsel-confine` sets for the program it starts. Whoever starts a program can set
+`HIRSEL_CONFINED`, so it is a hint and not proof of confinement. Within an App, only a
+[helper that the App bundles](app.md#app-5-files-and-private-executables) may declare it.
+
+The build refuses an `Env` grant, in a manifest or given with `--grant`, that names a reserved
+variable or holds a pattern whose text before the `*` starts with one of those four prefixes.
+Such a pattern is refused even if it matches one of the four readable names, as
+`HIRSEL_CONFINED*` does. `*` and `HIRSEL*` match other names, so they are valid.
+
+`hirsel dev` runs the program in the developer's session and passes that session's
 environment, as `hirsel run` does, less every `HIRSEL_` and `LISTEN_` name but
 `HIRSEL_NETWORK_SETTINGS`: those belong to whatever started the session (its launcher's
 descriptors, scratch, asset tree, tape and activation), and `hirsel dev` sets its child's

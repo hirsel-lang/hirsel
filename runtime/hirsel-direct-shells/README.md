@@ -1562,7 +1562,8 @@ with such a source needs a kind 7 row for each Env parameter, after the entry's
 bound rows and in any order with the kind 26 rows. Its second word points to a slot
 (pointer, length) holding the comma-separated patterns. The row has no mask bit and
 matches no handle. A covered variable refuses with exit 103, and `EnvSecretOverlap`
-on stderr names it. The global ELF function `hirsel_core_launch_sources` reads each
+on stderr names it. No pattern covers a
+[reserved name](../../docs/spec/launch.md#child-environments). The global ELF function `hirsel_core_launch_sources` reads each
 source and marks a shell that does all this.
 
 Startup opens every Dir root and the regular file of every `file:` or `dotenv:`

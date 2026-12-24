@@ -758,7 +758,8 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   plain data:
 
   - An `Env` grant whose patterns cover the variable of an `env:` source refuses startup
-    with `EnvSecretOverlap`, naming the variable.
+    with `EnvSecretOverlap`, naming the variable. No pattern covers a
+    [reserved name](launch.md#child-environments), so `Env=*` may stand beside `env:HIRSEL_KEY`.
   - A Dir grant (`--dir` or `ReadOnlyDir=`) whose root is the file of a `file:` or
     `dotenv:` source, or a directory above that file, refuses startup with
     `DirSecretOverlap`, naming the Dir and the source file. Native and embedded

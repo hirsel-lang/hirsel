@@ -22,7 +22,9 @@ and Deno's `--allow-env=NAMES` works the same way:
 hirsel run app --grant 'Env=HOME,LANG,APP_*'
 ```
 
-A pattern is an exact name or a prefix followed by `*`. `*` alone covers every name.
+A pattern is an exact name or a prefix followed by `*`. `*` alone covers every name but the
+[reserved ones](../../../docs/spec/launch.md#child-environments), which no grant covers: those
+starting `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`, with four exceptions.
 Patterns are comma-separated. A name is one or more bytes with no `=`, `,`, `*` or NUL.
 Bare `--grant Env` is refused with the required syntax, and full access is written
 explicitly as `Env=*`. A run whose Env patterns cover the variable of a `Secret` grant's
