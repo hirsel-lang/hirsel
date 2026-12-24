@@ -5,6 +5,7 @@
 // records. All drains share the launcher's record scratch.
 // Primary ring +96 holds the descriptor table, +104 its length, +112 the
 // shared scratch pointer, +120 the rescan flag, +128 the plan, +136 the PID.
+// A word after the last descriptor holds the staging rings of `stage_open`.
 // +232 is set for rings per CPU, +240 the peak ring count, +248 the errno that refused
 // hardware cycles.
 @private_kernel
@@ -164,7 +165,7 @@ fn group_scan(root: u64, counter: u64, fds: bool) -> u64 noalloc {
 fn group_start(root: u64, plan: u64, pid: u64, cpus: u64, flags: u64) -> u64 noalloc {
     rt.store64(root + 128, plan)
     rt.store64(root + 136, pid)
-    let slots = c.calloc(1024, 160)
+    let slots = c.calloc(1, 1024 * 160 + 8)
     rt.store64(root + 96, slots)
     let mut rc = 0 - 12
     if slots != 0 {
@@ -177,6 +178,9 @@ fn group_start(root: u64, plan: u64, pid: u64, cpus: u64, flags: u64) -> u64 noa
                 i = i + 1
                 cpu = online_cpu(cpus, i)
             }
+            if rc == 0 {
+                rc = stage_open(root)
+            }
         } else {
             rc = group_add(root, pid, 0 - 1, true, flags & 4)
             if rc == 0 && (flags & 4) == 0 {
@@ -187,11 +191,124 @@ fn group_start(root: u64, plan: u64, pid: u64, cpus: u64, flags: u64) -> u64 noa
     rc
 }
 
-// A thread's records are spread over the rings of the CPUs it ran on. Write
-// them in time order, as the reader consumes them. A live pass leaves the last
-// millisecond in place because another CPU may still publish an earlier record.
 @private_kernel
-fn group_merge(root: u64, perf: u64, live: u64) -> u64 noalloc {
+fn staging(root: u64) -> u64 noalloc {
+    rt.load64(root + 96) + 1024 * 160
+}
+
+@private_kernel
+fn stage_size(root: u64) -> u64 noalloc {
+    rt.load64(root + 64) + 2 * rt.load64(root + 8)
+}
+
+// The merge holds back the last millisecond. In a small ring that leaves no room for the
+// samples that follow, so each ring has a staging ring in the launcher's own memory, which
+// is not locked. It is laid out as the kernel's: a page, with the head at +1024 and the tail
+// at +1032, then twice the data. Its first word is the kernel's mapping and its second the
+// most that was pending there.
+@private_kernel
+fn stage_open(root: u64) -> u64 noalloc {
+    let size = (rt.load64(root + 104) + 1) * stage_size(root)
+    let map = rt.syscall(9, 0, size, 3, 0x4022, 0 - 1, 0)
+    if rt.sys_errno(map) != 0 {
+        map
+    } else {
+        rt.store64(staging(root), map)
+        0
+    }
+}
+
+@private_kernel
+fn stage_close(root: u64) noalloc {
+    let slots = rt.load64(root + 96)
+    if slots != 0 && rt.load64(staging(root)) != 0 {
+        let size = (rt.load64(root + 104) + 1) * stage_size(root)
+        let unmapped = rt.syscall(11, rt.load64(staging(root)), size)
+        rt.store64(staging(root), 0)
+    }
+}
+
+// Point the descriptor at its staging ring, for the length of one merge.
+@private_kernel
+fn stage_enter(ring: u64, stage: u64) noalloc {
+    if rt.load64(stage + 1024) == rt.load64(stage + 1032) {
+        // An empty one starts over, so only the memory that a burst needs is ever touched.
+        rt.store64(stage + 1024, 0)
+        rt.store64(stage + 1032, 0)
+    }
+    rt.store64(stage, rt.load64(ring))
+    rt.store64(stage + 8, rt.load64(ring + 56))
+    rt.store64(ring, stage)
+    rt.store64(ring + 8, 2 * rt.load64(ring + 8))
+    rt.store64(ring + 24, rt.load64(stage + 1032))
+}
+
+@private_kernel
+fn stage_leave(ring: u64) noalloc {
+    let stage = rt.load64(ring)
+    let base = rt.load64(stage)
+    rt.store64(ring, base)
+    rt.store64(ring + 8, rt.load64(ring + 8) / 2)
+    rt.store64(ring + 24, rt.load64(base + 1032))
+    rt.store64(ring + 56, rt.load64(stage + 8))
+}
+
+// Move what the kernel has published to the staging ring. If all of it does not fit, it
+// stays, because a record must not be split. An empty staging ring always has room.
+@private_kernel
+fn stage_fill(ring: u64) -> u64 noalloc {
+    let stage = rt.load64(ring)
+    let base = rt.load64(stage)
+    let page = rt.load64(ring + 64)
+    let room = rt.load64(ring + 8)
+    let tail = rt.load64(base + 1032)
+    let n = rt.atomic_load64(base + 1024, Acquire) - tail
+    let head = rt.load64(stage + 1024)
+    if n > room / 2 {
+        0 - 71
+    } else {
+        if n > rt.load64(stage + 8) {
+            rt.store64(stage + 8, n)
+        }
+        if n != 0 && n <= room - (head - rt.load64(stage + 1032)) {
+            let at = head & (room - 1)
+            let first = if room - at < n {
+                room - at
+            } else {
+                n
+            }
+            hirsel_core_prof_copy(base + page, room / 2, tail, stage + page + at, first)
+            hirsel_core_prof_copy(base + page, room / 2, tail + first, stage + page, n - first)
+            rt.store64(stage + 1024, head + n)
+            rt.atomic_store64(base + 1032, tail + n, Release)
+        }
+        0
+    }
+}
+
+// Write the staged records up to `limit`. Fill it again behind them, and go on if that
+// brought the next ones.
+@private_kernel
+fn stage_drain(ring: u64, perf: u64, limit: u64) -> u64 noalloc {
+    let mut rc = 0
+    let mut more = true
+    while more && rc == 0 {
+        rc = hirsel_core_prof_drain_until(ring, perf, limit)
+        let head = rt.load64(rt.load64(ring) + 1024)
+        if rc == 0 {
+            rc = stage_fill(ring)
+        }
+        more = rt.load64(ring + 152) == 0xffffffffffffffff
+            && rt.load64(rt.load64(ring) + 1024) != head
+    }
+    rc
+}
+
+// A thread's records are spread over the rings of the CPUs it ran on. Write
+// them in time order, as the reader consumes them. A live pass holds back the last
+// millisecond because another CPU may still publish an earlier record.
+@private_kernel
+pub fn hirsel_core_prof_merge(root: u64, perf: u64, live: u64) -> u64 noalloc {
     let none = 0xffffffffffffffff
     let count = rt.load64(root + 104)
     let slots = rt.load64(root + 96)
@@ -204,25 +321,28 @@ fn group_merge(root: u64, perf: u64, live: u64) -> u64 noalloc {
         }
         cutoff = now - 1000000
     }
+    let size = stage_size(root)
     let mut i = 0
-    while i <= count && rc == 0 {
-        let ring = if i == 0 {
-            root
-        } else {
-            slots + (i - 1) * 160
-        }
+    while i <= count {
+        let ring = ring_at(root, slots, i)
         rt.store64(ring + 80, rt.load64(root + 80))
-        rc = hirsel_core_prof_drain_until(ring, perf, 0)
+        stage_enter(ring, rt.load64(staging(root)) + i * size)
+        if rc == 0 {
+            rc = stage_fill(ring)
+        }
+        if rc == 0 {
+            rc = hirsel_core_prof_drain_until(ring, perf, 0)
+        }
         i = i + 1
     }
     let mut more = true
     while more && rc == 0 {
         let mut from = root
-        let mut first = rt.load64(root + 152)
+        let mut first = none
         let mut next = cutoff
         i = 0
-        while i < count {
-            let ring = slots + i * 160
+        while i <= count && rc == 0 {
+            let ring = ring_at(root, slots, i)
             let time = rt.load64(ring + 152)
             if time < first {
                 if first < next {
@@ -233,24 +353,41 @@ fn group_merge(root: u64, perf: u64, live: u64) -> u64 noalloc {
             } else if time < next {
                 next = time
             }
+            // Writing takes time, in which the kernel fills the other rings.
+            rc = stage_fill(ring)
             i = i + 1
         }
         if first >= cutoff {
             more = false
-        } else {
-            rc = hirsel_core_prof_drain_until(from, perf, next)
-            if rt.load64(from + 56) > rt.load64(root + 56) {
-                rt.store64(root + 56, rt.load64(from + 56))
-            }
+        } else if rc == 0 {
+            rc = stage_drain(from, perf, next)
         }
+    }
+    i = 0
+    while i <= count {
+        let ring = ring_at(root, slots, i)
+        stage_leave(ring)
+        if rt.load64(ring + 56) > rt.load64(root + 56) {
+            rt.store64(root + 56, rt.load64(ring + 56))
+        }
+        i = i + 1
     }
     rc
 }
 
 @private_kernel
+fn ring_at(root: u64, slots: u64, i: u64) -> u64 noalloc {
+    if i == 0 {
+        root
+    } else {
+        slots + (i - 1) * 160
+    }
+}
+
+@private_kernel
 fn group_drain(root: u64, perf: u64, live: u64) -> u64 noalloc {
     if rt.load64(root + 232) != 0 {
-        group_merge(root, perf, live)
+        hirsel_core_prof_merge(root, perf, live)
     } else {
         group_threads(root, perf, live)
     }
@@ -320,6 +457,7 @@ fn group_stop(root: u64) -> u64 noalloc {
 @private_kernel
 fn group_close(root: u64) -> u64 noalloc {
     tally_end(root, false)
+    stage_close(root)
     let mut i = 0
     while i < rt.load64(root + 104) {
         let slot = rt.load64(root + 96) + i * 160

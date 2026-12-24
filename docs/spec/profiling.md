@@ -234,6 +234,12 @@ the profiler tries smaller rings down to 64 pages before sampling, keeping
 the same stacks, frequency and event selection. Rolling captures use their
 own recorder budget.
 
+An event samples far above its rate for the first millisecond on each CPU, so a small ring
+must be emptied at once. On Linux the profiler empties the rings of a launch every millisecond into
+memory of its own, twice the size of a ring, and holds the last millisecond there until every CPU has
+published. It also asks for a 0.1 ms time slice, which needs no privilege. Since Linux 6.12 that
+lets it run soon after it wakes even on a CPU that the program keeps busy.
+
 When present, the `perf_buffers` JSON value in `run_meta` appears as an
 object in summary quality. It reports the data bytes per ring, peak
 simultaneous rings and mapped bytes, the highest pending byte count observed
