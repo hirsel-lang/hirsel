@@ -295,6 +295,8 @@ static uint8_t request(Context *ctx, void *result, void *input) {
         memset(a.pointer, 0xad, n);
         HirselCoreAllocation over = hirsel_core_frame_admit(ctx, 1, false);
         assert(!over.pointer && !over.capacity.available && over.capacity.requested == 1);
+        over = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
+        assert(!over.pointer && !over.capacity.available && over.capacity.requested == n);
         hirsel_core_free(a.pointer, n);
         assert(hirsel_core_frame_admit(ctx, n, false).pointer);
         hirsel_core_frame_refund(ctx, n);
@@ -788,6 +790,67 @@ static void concurrent_spawn_reuse(Context *ctx) {
     hirsel_core_limit_exit(ctx);
 }
 
+enum { Held = 440 };
+static Word *held[Held];
+
+static void hold(Context *ctx, Word i, Word n) {
+    held[i] = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0).pointer;
+    assert(held[i]);
+    for (Word k = 0; k < n / 8; ++k) assert(!held[i][k]);
+    held[i][0] = held[i][n / 8 - 1] = i + 1;
+}
+
+static void let_go(Word i, Word n) {
+    assert(held[i][0] == i + 1 && held[i][n / 8 - 1] == i + 1);
+    hirsel_core_free(held[i], n);
+    held[i] = NULL;
+}
+
+// The blocks fill three slabs and part of a fourth.
+static Word blocks_of(Word n) { return n == 64 ? 440 : n == 256 ? 200 : 50; }
+
+static uint8_t hold_many(Context *ctx, void *result, void *input) {
+    Word n = *(Word *)input, count = blocks_of(n);
+    for (Word i = 0; i < count; ++i) hold(ctx, i, n);
+    // Every third one goes back to a slab that mostly has given way.
+    for (Word i = 0; i < count; i += 3) let_go(i, n);
+    assert(hirsel_core_direct_yield(ctx));
+    // The other task returned the next third, so a few slabs are due for reuse.
+    for (Word i = 0; i < count; ++i)
+        if (!held[i]) hold(ctx, i, n);
+    *(Word *)result = count;
+    return 0;
+}
+
+static Word mapped_pages(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    Word pages;
+    assert(f && fscanf(f, "%lu", &pages) == 1 && !fclose(f));
+    return pages;
+}
+
+// A task fills slabs. Another task frees into them while their owner waits, and
+// empties them once it has ended. No block is handed out twice, every charge
+// comes back and every slab leaves.
+static void freed_by_another_task(Context *ctx) {
+    enum { Warm = 20, Rounds = 200 };
+    const Word sizes[] = {64, 256, 1000};
+    Word room = remaining(ctx), pages = 0;
+    for (Word round = 0; round < Warm + Rounds; ++round) {
+        if (round == Warm) pages = mapped_pages();
+        Word n = sizes[round % 3], count = blocks_of(n);
+        HirselCoreTask *t = spawn(ctx, hold_many, n);
+        assert(hirsel_core_direct_yield(ctx));
+        for (Word i = 1; i < count; i += 3) let_go(i, n);
+        assert(join(ctx, t) == count);
+        for (Word i = 0; i < count; ++i) let_go(i, n);
+        hirsel_core_refunds_drain(ctx);
+        assert(remaining(ctx) == room);
+    }
+    // One slab kept in each round would add 800 pages.
+    assert(mapped_pages() < pages + 200);
+}
+
 static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     assert(cfg && out);
     assert(join(ctx, spawn(ctx, request, 0)) == 1);
@@ -840,6 +903,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     idle_stack(ctx, true);
     stack_isolation(ctx);
     concurrent_spawn_reuse(ctx);
+    freed_by_another_task(ctx);
     live_stacks(ctx);
     return 0;
 }
