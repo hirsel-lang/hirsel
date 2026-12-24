@@ -689,6 +689,9 @@ fn pop_name(mut p: Person) -> String { replace(mut p.name, string.new()) }
 one that moves, use `replace` or a whole destructure:
 the refusal names the part, as a read of `r.f` that would move it (a tuple `(a.x, a.y)`
 built from moving fields), and offers its copy `clone(r.f)` or a view of it.
+The value of a block, `if`, `match` arm or `break` leaves the block's own locals behind, so a
+bare part of one of them would move that part and is refused wherever the value goes. A part
+that copies, a whole local, and a part of something that outlives the block are unaffected.
 `let T(a, b, ..) = take r` (whole destructure) marks `r` moved, makes each bound field an
 owner of the enclosing scope in pattern order, then drops the omitted fields in
 declaration order ([T3.7](#own-26-the-transition-table)). A resource is destructured only in
@@ -718,6 +721,20 @@ fn name_of(take p: Person) -> String { take p.name }      // refused: OWN-14
 ```hirsel
 type Person { name: String, age: u64 }
 fn age_of(p: Person) -> u64 { take p.age }                // refused: OWN-14, p.age copies
+```
+```hirsel
+type Person { name: String, age: u64 }
+fn person() -> Person { Person(name: "Ada", age: 36) }
+fn letters() -> u64 { string.byte_len({ let p = person(); p.name }) }   // refused: OWN-14
+```
+```hirsel
+type Person { name: String, age: u64 }
+fn person() -> Person { Person(name: "Ada", age: 36) }
+fn letters(o: Person) -> u64 {
+    let copied = string.byte_len({ let p = person(); clone(p.name) })
+    let whole = string.byte_len({ let p = person(); let Person(name: n, ..) = take p; n })
+    copied + whole + string.byte_len({ o.name }) + { let p = person(); p.age }
+}
 ```
 
 ### OWN-15: Match on an owned value
