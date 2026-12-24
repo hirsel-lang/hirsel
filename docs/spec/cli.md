@@ -1177,7 +1177,10 @@ whose machine frame is past the ceiling of
 and the build options, so `check` does not report it. `run`, `dev` and every
 other command that builds follow the same rules. `hirsel build` exits as `check`
 does, 1 when it refuses such a frame, and 2 when the build stopped for another
-reason after an accepted check.
+reason after an accepted check. `run` and `test` exit 1 when they refuse such a
+frame or one of the package's [foreign files](foreign.md), and 70 when the
+compiler, the linker or the launcher fails. `build` and `run` exit 1 for an
+`--entry` outside the package.
 
 To build a target-specific C archive, generate the header with `hirsel inspect . --foreign-header MODULE`.
 See [One program, several platforms](../building.md#one-program-several-platforms) for the recipe.
