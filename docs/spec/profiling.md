@@ -719,7 +719,9 @@ point's name. A run keeps 16 cache names of up to 32 bytes.
 The file is created with mode 0600 or appended to, and a symbolic link is not
 followed. If it cannot be opened, the program does not start and exits 103.
 A program that holds no `Tasks` and makes neither call ignores the variable.
-So does a [recording build](../recording.md#recording-builds).
+A [recording build](../recording.md#recording-builds) refuses it: the program does not
+start, writes `not started: a recording build takes no HIRSEL_MEMORY_REPORT` to standard
+error and exits 103, before a tape exists.
 The runtime removes the variable before the program runs, so a child process
 does not inherit it. A process with raised privileges ignores it. Start the built
 executable itself: `hirsel run` and `hirsel dev` keep every `HIRSEL_` name from

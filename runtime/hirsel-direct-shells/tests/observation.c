@@ -312,7 +312,11 @@ int main(int argc, char **argv) {
     uint8_t status;
     bool region_test = !strcmp(argv[1], "regions");
     bool slab_test = !strcmp(argv[1], "slabs");
-    if (!strcmp(argv[1], "points")) return hirsel_core_os_run_with_sources(input, 0, 0, points);
+    bool point_test = !strcmp(argv[1], "points");
+#ifdef __x86_64__
+    if (hirsel_core_tape_run && point_test) return recorded(input, points);
+#endif
+    if (point_test) return hirsel_core_os_run_with_sources(input, 0, 0, points);
 #ifdef __x86_64__
     if (hirsel_core_tape_run) {
         if (slab_test) retired_batch();
