@@ -20,7 +20,7 @@ type ResponseBody: send =
 
 pub opaque type Response: send {
     status: u16,
-    fields: List[http_writer.ResponseField],
+    fields: FieldLines,
     ready: Option[ReadyFields],
     body: ResponseBody,
     close: bool,
@@ -221,7 +221,7 @@ fn response_with(
     }
     Ok(Response(
         status,
-        fields: list.new(),
+        fields: no_lines(),
         ready: None,
         body: take body,
         close,
@@ -272,19 +272,42 @@ pub fn header(mut r: Response, take name: Bytes, take value: Bytes) -> Result[()
         r.invalid = true
         return Error(e)
     }
-    push_field(mut r, bytebuf.freeze(take name), bytebuf.freeze(take value))
+    push_field(mut r, name, value)
 }
 
 /// Response fields checked and laid out once, then sent with any number of responses.
 pub opaque type ReadyFields: shareable + send {
-    block: Shared[ReadyBlock]
+    block: Shared[FieldLines]
 }
 
-type ReadyBlock: shareable + cross {
+// Checked fields as they go on the wire. `singles` holds those that take a single value, and
+// `media` is the first Content-Type's value.
+type FieldLines: shareable + cross {
     lines: Bytes,
     count: u64,
     singles: u64,
     media: http1.Span
+}
+
+fn no_lines() -> FieldLines noalloc {
+    FieldLines(lines: list.new(), count: 0, singles: 0, media: http1.Span(start: 0, end: 0))
+}
+
+// Date is left out, since the connection writes its own.
+fn add_line(mut to: FieldLines, name: Bytes, value: Bytes) {
+    if http1.equal_ascii(name, b"date") {
+        return
+    }
+    list.append(mut to.lines, name)
+    list.append(mut to.lines, b": ")
+    let start = list.len(to.lines)
+    list.append(mut to.lines, value)
+    if to.media.end == 0 && http1.equal_ascii(name, b"content-type") {
+        to.media = http1.Span(start, end: list.len(to.lines))
+    }
+    list.append(mut to.lines, b"\r\n")
+    to.count += 1
+    to.singles |= http_connection_fields.single_field(name)
 }
 
 /// Checks each field as `header` does and lays them all out. A field that takes a single
@@ -301,33 +324,19 @@ pub fn ready_fields(fields: List[(Bytes, Bytes)]) -> Result[ReadyFields, Respons
         singles |= single
         size += list.len(name) + list.len(value) + 4
     }
-    let mut lines: Bytes = list.with_capacity(size)
-    let mut count = 0u64
-    let mut media = http1.Span(start: 0, end: 0)
+    let mut block = no_lines()
+    list.reserve(mut block.lines, size)
     for (name, value) in fields {
-        if http1.equal_ascii(name, b"date") {
-            continue
-        }
-        http_writer.append_field(mut lines, name, value)?
-        count += 1
-        if media.end == 0 && http1.equal_ascii(name, b"content-type") {
-            let end = list.len(lines) - 2
-            media = http1.Span(start: end - list.len(value), end)
-        }
+        add_line(mut block, name, value)
     }
-    Ok(ReadyFields(block: shared.new(ReadyBlock(lines: take lines, count, singles, media))))
+    Ok(ReadyFields(block: shared.new(take block)))
 }
 
 /// Adds the ready fields after the response's other fields, without copying them. A second
 /// set is HeaderInvalid, as is a field that takes a single value and is in both the set and
 /// the response, whichever came first.
 pub fn header_ready(mut r: Response, fields: ReadyFields) -> Result[(), ResponseError] noalloc {
-    let mut repeated = option.is_some(r.ready)
-    for f in r.fields {
-        let single = http_connection_fields.single_field(bytebuf.as_bytes(f.name))
-        repeated = repeated || fields.block.singles & single != 0
-    }
-    if repeated {
+    if option.is_some(r.ready) || fields.block.singles & r.fields.singles != 0 {
         r.invalid = true
         return Error(HeaderInvalid)
     }
@@ -337,11 +346,8 @@ pub fn header_ready(mut r: Response, fields: ReadyFields) -> Result[(), Response
 
 /// Matches the response Content-Type case-insensitively, excluding its parameters.
 pub fn has_media_type(r: Response, media: Bytes) -> bool noalloc {
-    for f in r.fields {
-        if http1.equal_ascii(bytebuf.as_bytes(f.name), string.as_bytes("content-type")) {
-            let raw = bytebuf.as_bytes(f.value)
-            return matches_media_type(raw, media)
-        }
+    if r.fields.media.end != 0 {
+        return matches_media_type(part(r.fields.lines, r.fields.media), media)
     }
     if let Some(ready) = r.ready {
         let block = view ready.block
@@ -360,31 +366,26 @@ pub type ContentType: key = TextPlain | ApplicationJson
 
 /// Appends a Content-Type whose name and value are valid by construction.
 pub fn content_type(mut r: Response, media: ContentType) -> Result[(), ResponseError] {
-    let name: FrozenBytes = b"Content-Type"
-    let value: FrozenBytes = match media {
-        TextPlain => b"text/plain",
-        ApplicationJson => b"application/json",
+    let value = match media {
+        TextPlain => "text/plain",
+        ApplicationJson => "application/json",
     }
-    push_field(mut r, take name, take value)
+    push_field(mut r, string.as_bytes("Content-Type"), string.as_bytes(value))
 }
 
-const RESPONSE_FIELDS: u64 = 8
+const RESPONSE_LINES: u64 = 128
 
-fn push_field(
-    mut r: Response,
-    take name: FrozenBytes,
-    take value: FrozenBytes,
-) -> Result[(), ResponseError] {
+fn push_field(mut r: Response, name: Bytes, value: Bytes) -> Result[(), ResponseError] {
     if let Some(ready) = r.ready {
-        if ready.block.singles & http_connection_fields.single_field(bytebuf.as_bytes(name)) != 0 {
+        if ready.block.singles & http_connection_fields.single_field(name) != 0 {
             r.invalid = true
             return Error(HeaderInvalid)
         }
     }
-    if list.is_empty(r.fields) {
-        list.reserve(mut r.fields, RESPONSE_FIELDS)
+    if list.is_empty(r.fields.lines) {
+        list.reserve(mut r.fields.lines, RESPONSE_LINES)
     }
-    list.push(mut r.fields, http_writer.ResponseField(name: take name, value: take value))
+    add_line(mut r.fields, name, value)
     Ok(())
 }
 
@@ -406,10 +407,7 @@ fn head_bytes(r: Response, out_cap: u64) -> u64 noalloc {
         OwnedBody(_) | SharedBody(_) => {},
         _ => return out_cap,
     }
-    let mut size = HEAD_LINES
-    for f in r.fields {
-        size += list.len(bytebuf.as_bytes(f.name)) + list.len(bytebuf.as_bytes(f.value)) + 4
-    }
+    let mut size = HEAD_LINES + list.len(r.fields.lines)
     if let Some(ready) = r.ready {
         size += list.len(ready.block.lines)
     }
@@ -434,13 +432,8 @@ fn response_head(
         http_writer.head_text(mut out, "Idempotent-Outcome: committed\r\n")?
         fields += 1
     }
-    for f in r.fields {
-        let name = bytebuf.as_bytes(f.name)
-        if !http1.equal_ascii(name, string.as_bytes("date")) {
-            http_writer.append_field(mut out, name, bytebuf.as_bytes(f.value))?
-            fields += 1
-        }
-    }
+    http_writer.append_head(mut out, r.fields.lines)?
+    fields += r.fields.count
     if let Some(ready) = r.ready {
         http_writer.append_head(mut out, ready.block.lines)?
         fields += ready.block.count
@@ -626,7 +619,7 @@ pub fn mark_refused(
     if !http_connection_fields.valid_field(b"Hirsel-Refused", value) {
         return Error(HeaderInvalid)
     }
-    push_field(mut reply, b"Hirsel-Refused", bytebuf.freeze(take value))
+    push_field(mut reply, string.as_bytes("Hirsel-Refused"), value)
 }
 
 pub fn target(r: Request) -> View[Bytes] in r noalloc {
