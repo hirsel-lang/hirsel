@@ -196,7 +196,8 @@ functions it calls may use `?` inside them. It is a shield: it observes no cance
 ([CONC-7](tasks.md#conc-7-cancellation-points)), though it may call `waits` operations, and
 it may spawn from its grant. It uses only the capabilities stored in the resource and its grant
 ([MEM-27](budgets.md#mem-27-finalizer-grants)); it cannot move, copy or return the
-resource.
+resource. The grants it reaches belong to the function whose literal makes the resource
+([CAP-10](capabilities.md#cap-10-reachability)).
 
 ```hirsel
 resource type File { handle: HostFile }
