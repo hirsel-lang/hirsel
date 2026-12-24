@@ -147,7 +147,7 @@ pub type BucketWhy: send =
     | ExpiresCurrent(Option[String])
     | MovesCode(Option[String])
     | InspectionDenied(BucketInspection)
-    | InspectionFailed(BucketInspection, s3.Error)
+    | InspectionFailed(BucketInspection, s3.Error, String)
 
 pub type ControlOpen = Unsafe(BucketWhy) | Unopened(store.Error)
 
@@ -160,7 +160,10 @@ pub fn check_bucket(
         Enabled => (),
         Suspended | Off => return Error(KeepsNoVersions),
         Denied => return Error(InspectionDenied(BucketVersioning)),
-        Unknown(take e) => return Error(InspectionFailed(BucketVersioning, take e)),
+        Unknown(take e) => {
+            let at = dialled(s3.bucket_config(client))
+            return Error(InspectionFailed(BucketVersioning, take e, take at))
+        },
     }
     let rules = match s3.inspect_retention(
         mut client,
@@ -169,7 +172,10 @@ pub fn check_bucket(
     ) {
         Answered(take found) => take found,
         Denied => return Error(InspectionDenied(BucketLifecycle)),
-        Unknown(take e) => return Error(InspectionFailed(BucketLifecycle, take e)),
+        Unknown(take e) => {
+            let at = dialled(s3.bucket_config(client))
+            return Error(InspectionFailed(BucketLifecycle, take e, take at))
+        },
     }
     let Some(days) = rules.noncurrent_days else {
         return Error(NeverFrees)
@@ -231,7 +237,46 @@ fn inspection_permission(inspection: BucketInspection) -> String {
     }
 }
 
-fn inspection_error(inspection: BucketInspection, e: s3.Error) -> String {
+// The host and port the client dials. The endpoint's other parts may hold secrets.
+fn dialled(b: s3.Bucket) -> String {
+    let unknown = "the configured S3 endpoint"
+    let Ok(parsed) = std.uri.parse(b.endpoint) else {
+        return unknown
+    }
+    let (Some(scheme), Some(Name(name))) = (parsed.scheme, parsed.host) else {
+        return unknown
+    }
+    let host_name = string.slice(b.endpoint, name.start, name.end)
+    let port = match std.uri.port_number(b.endpoint, parsed) {
+        Some(p) => int.widen(p),
+        None => if string.slice(b.endpoint, scheme.start, scheme.end) == "https" {
+            443u64
+        } else {
+            80u64
+        },
+    }
+    match b.style {
+        Virtual => "\(b.bucket).\(host_name):\(port)",
+        Path => "\(host_name):\(port)",
+    }
+}
+
+fn net_reason(e: NetError) -> String {
+    match e {
+        Denied => "permission denied",
+        Refused => "connection refused",
+        Unreachable => "host unreachable",
+        Reset => "connection reset",
+        TimedOut => "timed out",
+        Aborted => "aborted",
+        Tls(_) => "the TLS check failed",
+        Exhausted => "out of sockets or memory",
+        Other(code) => "system error \(code)",
+        _ => "network error",
+    }
+}
+
+fn inspection_error(inspection: BucketInspection, e: s3.Error, at: String) -> String {
     let reason = match e {
         Fatal(reason) | Retriable(reason) | Uncertain(reason) => reason,
         TooLarge => return "S3 reply was too large",
@@ -258,7 +303,14 @@ fn inspection_error(inspection: BucketInspection, e: s3.Error) -> String {
         },
         Deadline | Http(Deadline) => "S3 inspection deadline elapsed",
         Cancelled | Http(Cancelled) => "S3 inspection was cancelled",
-        Net(_) | Http(Connect(_)) | Http(Write(_)) | Http(Receive(_)) => "S3 transport failed",
+        // A host firewall's EACCES also arrives as Denied.
+        Http(
+            Connect(Denied),
+        ) => "connecting to \(at) was denied: the program's network permission or a host firewall does not allow it",
+        Http(Connect(cause)) => "connecting to \(at) failed: \(net_reason(cause))",
+        Http(Write(cause)) => "sending the request to \(at) failed: \(net_reason(cause))",
+        Http(Receive(cause)) => "receiving the reply from \(at) failed: \(net_reason(cause))",
+        Net(cause) => "no usable address for \(at): \(net_reason(cause))",
         Http(MalformedHead) | Http(BodyFraming) | Http(PrematureEof) => "malformed S3 HTTP reply",
         Http(_) => "S3 HTTP exchange failed",
         CredentialRefresh(_) => "S3 credential refresh failed",
@@ -311,9 +363,9 @@ pub fn bucket_text(g: BucketGuard, why: BucketWhy) -> String {
                 mut out, " cannot be inspected: S3 denied \(op) (HTTP 401 or 403); check \(permission) on the controller credential",
             )
         },
-        InspectionFailed(inspection, e) => {
+        InspectionFailed(inspection, e, at) => {
             let op = inspection_operation(inspection)
-            let detail = inspection_error(inspection, e)
+            let detail = inspection_error(inspection, e, at)
             string.push(mut out, " cannot be inspected: \(op): \(detail)")
         },
     }
