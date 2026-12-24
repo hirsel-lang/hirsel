@@ -17,6 +17,7 @@ extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, void *, uint8_t, Word);
 extern Outcome hirsel_core_host_connect(Word, Word, uint8_t, Word, Word, uint16_t, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_split(Word, Word, Word);
+extern Outcome hirsel_core_live_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
@@ -509,10 +510,16 @@ static Word whole(Word ctx, int *other) {
     return ok(hirsel_core_net_join(ctx, halves.value, halves.written, 0));
 }
 
-// The peer reads what the socket sends, then the end.
-static void usable(Word ctx, Word sock, int other) {
+// The socket still holds `unread`. Its peer reads what it sends, then the end.
+static void usable(Word ctx, Word sock, int other, const char *unread) {
     Outcome halves = hirsel_core_net_split(ctx, sock, 0);
     assert(ok(halves) && halves.written);
+    if (*unread) {
+        char byte[2] = {0};
+        Buffer in = {byte, 0, 1};
+        ok(hirsel_core_live_recv_bounded(ctx, halves.value, &in, 1, 0, 0, 0, 0));
+        assert(in.len == 1 && !strcmp(byte, unread));
+    }
     Word set = 0;
     Channel ch = hirsel_core_channel_new(ctx, 1, word, 0);
     assert(ch.sender && !ch.status);
@@ -550,11 +557,11 @@ static void parking(Word ctx) {
     assert(ok(parked(ctx, set, 26, second, 42, never)) == second);
     Outcome full = parked(ctx, set, 26, first, 43, never);
     assert(full.error == 14 && full.value == first);
-    usable(ctx, first, early);
+    usable(ctx, first, early, "x");
     assert(parked(ctx, set, 27, 0, (Word)ready, 0).error == 6);
     assert(ok(parked(ctx, set, 27, never, (Word)ready, 0)) == second);
     assert(ready[0] == 42 && ready[1] == 2);
-    usable(ctx, second, late);
+    usable(ctx, second, late, "");
 
     hirsel_core_socket_drop(ctx, set);
     hirsel_core_sender_drop(ch.sender);
