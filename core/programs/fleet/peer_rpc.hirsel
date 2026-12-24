@@ -370,7 +370,7 @@ fn row_after(h: HostLinks, after: u64) -> Option[fleet_kernel.roster.Member] {
 
 /// A pass over the roster asks for a row every 10 ms. Passes that find nothing
 /// new start this far apart; a changed row starts the next one at once.
-const SYNC_PASS_NS: u64 = 100000000
+const SYNC_PASS_NS: u64 = 2000000000
 
 fn sync_now(mut h: HostLinks) {
     h.sync_after = 0
@@ -403,6 +403,9 @@ fn sync_rows(mut h: HostLinks, now: u64) {
         || !connected(h, h.local.controller) {
         return
     }
+    if h.sync_started == 0 {
+        h.sync_started = now
+    }
     h.sync_after = int.saturating_add(now, 10000000)
     if let Some(m) = member(h, h.local.node) {
         if m.incarnation == h.local.incarnation && (m.status == Serving || m.status == Draining) {
@@ -416,30 +419,76 @@ fn sync_rows(mut h: HostLinks, now: u64) {
     let _ = transmit(mut h, controller, Join)
 }
 
-/// Control is committed and handled before Compute; consume one round of messages at a time.
-pub fn drive(
-    mut h: HostLinks,
-    mut socket: UdpSocket,
-    clock: Clock,
-    until: u64,
-    mut out: List[Incoming],
-) -> Result[(), LinkError] waits {
-    list.clear(mut out)
-    let now = host.mono_ns(clock)
-    expire_authority(mut h)
-    maintain(mut h, now)
-    compute_maintain(mut h, now)
-    place_data_maintain(mut h, now)
-    announce_rows(mut h)
-    sync_rows(mut h, now)
-    refill_reads(mut h)
-    place_data_refill_reads(mut h)
-    let mut events: List[quic.Event] = list.new()
-    quic.timeout(mut h.ep, mut events, now)
-    let next = send_round(mut h, clock, mut socket, now) ?=> |e| Network(e)
-    let wake = order.min(next, order.min(until, int.saturating_add(now, 10000000)))
-    receive_round(mut h, clock, mut socket, wake, mut events) ?=> |e| Network(e)
-    let at = host.mono_ns(clock)
+fn boot_to_mono(now_mono: u64, now_boot: u64, due_boot: u64) -> u64 noalloc {
+    if due_boot <= now_boot {
+        now_mono
+    } else {
+        int.saturating_add(now_mono, due_boot - now_boot)
+    }
+}
+
+pub fn links_deadline(h: HostLinks, now: u64) -> u64 {
+    let mut wake = GATE_CLOSED
+    let boot = boot_now(h)
+    if h.confirmed_until != 0 {
+        wake = order.min(wake, boot_to_mono(now, boot, h.confirmed_until))
+    }
+    if self_allowed(h) {
+        for m in member_rows(h) {
+            if let Some(link) = fleet_link(h, m.node) {
+                if link.ready && dialer(h, m.node) {
+                    wake = order.min(wake, link.keepalive)
+                }
+            } else if m.node != h.local.node
+                && m.status != Revoked
+                && m.status != Invited
+                && dialer(h, m.node) {
+                wake = order.min(wake, retry_at(h, m.node))
+            }
+            if h.local.node == h.local.controller
+                && m.node != h.local.node
+                && m.status != Revoked
+                && m.status != Invited {
+                if let Some(at) = fleet_kernel.health.last_heard(h.health, m.node) {
+                    let suspect_at = int.saturating_add(at, fleet_kernel.health.DIRECT_NS)
+                    if suspect_at > boot {
+                        wake = order.min(wake, boot_to_mono(now, boot, suspect_at))
+                    } else if option.copied(map.get(h.announced, m.node))
+                        != Some((m.revision, Suspect)) {
+                        wake = now
+                    }
+                }
+            }
+            if m.node != h.local.node && serving(m) && dialer(h, m.node) {
+                if let Some(fleet) = fleet_link(h, m.node) {
+                    if fleet.ready && authority_deadline(h, m.node) != None {
+                        if compute_ready_to_link(h)
+                            && !map.contains(h.compute.links, m.node)
+                            && result.is_ok(compute_budget(h, m)) {
+                            wake = order.min(wake, map.get_or(h.compute.retry, m.node, 0u64))
+                        }
+                        if place_data_ready_to_link(h)
+                            && !map.contains(h.place_data.links, m.node)
+                            && map.len(h.place_data.links) < h.place_data.policy.max_connections {
+                            wake = order.min(wake, map.get_or(h.place_data.retry, m.node, 0u64))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if h.local.node != h.local.controller && connected(h, h.local.controller) {
+        wake = order.min(wake, h.sync_after)
+    }
+    for (_, slot) in h.probes.probing {
+        if slot.waiting {
+            wake = order.min(wake, boot_to_mono(now, boot, slot.deadline))
+        }
+    }
+    wake
+}
+
+fn process_events(mut h: HostLinks, events: List[quic.Event], at: u64, mut out: List[Incoming]) {
     for event in events {
         match event {
             Connected(c: c, alpn: protocol) => {
@@ -508,7 +557,96 @@ pub fn drive(
     for event in events {
         place_data_event(mut h, event, at)
     }
+}
+
+/// Control is committed and handled before Compute; consume one round of messages at a time.
+pub fn drive(
+    mut h: HostLinks,
+    mut socket: UdpSocket,
+    clock: Clock,
+    until: u64,
+    mut out: List[Incoming],
+) -> Result[(), LinkError] waits {
+    list.clear(mut out)
+    let now = host.mono_ns(clock)
+    expire_authority(mut h)
+    maintain(mut h, now)
+    compute_maintain(mut h, now)
+    place_data_maintain(mut h, now)
+    announce_rows(mut h)
+    sync_rows(mut h, now)
+    refill_reads(mut h)
+    place_data_refill_reads(mut h)
+    let mut events: List[quic.Event] = list.new()
+    quic.timeout(mut h.ep, mut events, now)
+    let next = send_round(mut h, clock, mut socket, now) ?=> |e| Network(e)
+    let wake = order.min(next, order.min(until, links_deadline(h, now)))
+    receive_round(mut h, clock, mut socket, wake, mut events) ?=> |e| Network(e)
+    let at = host.mono_ns(clock)
+    process_events(mut h, events, at, mut out)
     Ok(())
+}
+
+pub fn step_port(
+    mut h: HostLinks,
+    mut port: UdpPort,
+    clock: Clock,
+    mut out: List[Incoming],
+) -> Result[(), LinkError] waits {
+    list.clear(mut out)
+    let now = host.mono_ns(clock)
+    expire_authority(mut h)
+    maintain(mut h, now)
+    compute_maintain(mut h, now)
+    place_data_maintain(mut h, now)
+    announce_rows(mut h)
+    sync_rows(mut h, now)
+    refill_reads(mut h)
+    place_data_refill_reads(mut h)
+    let mut events: List[quic.Event] = list.new()
+    quic.timeout(mut h.ep, mut events, now)
+    while let Ok(take arrival) = channel.try_receive(port.arrivals) {
+        match take arrival {
+            UdpPackets(take buf0, take packets, at) => {
+                let mut buf = take buf0
+                let rx_at = order.max(at, host.mono_ns(clock))
+                for p in packets {
+                    let UdpPacket(peer, at: start, len, truncated, ecn, ..) = p
+                    if truncated {
+                        quic.drop_truncated(mut h.ep)
+                    } else {
+                        quic.receive_datagram(
+                            mut h.ep,
+                            mut events,
+                            rx_at,
+                            peer,
+                            ecn,
+                            mut buf,
+                            start,
+                            len,
+                        )
+                    }
+                }
+                let _ = channel.send(port.cmds, UdpReuse(take buf, take packets))
+            },
+            UdpFailed(err) => return Error(Network(err)),
+        }
+    }
+    let at = host.mono_ns(clock)
+    process_events(mut h, events, at, mut out)
+    Ok(())
+}
+
+pub fn flush_port(
+    mut h: HostLinks,
+    mut port: UdpPort,
+    clock: Clock,
+) -> Result[u64, LinkError] waits {
+    let now = host.mono_ns(clock)
+    announce_rows(mut h)
+    sync_rows(mut h, now)
+    let next = send_round_port(mut h, clock, mut port, now) ?=> |e| Network(e)
+    Ok(order.min(next, links_deadline(h, host.mono_ns(clock))))
 }
 
 pub fn can_configure(h: HostLinks) -> bool {

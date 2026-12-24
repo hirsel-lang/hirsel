@@ -1,8 +1,8 @@
-const TURN_NS: u64 = 5000000u64
-
 const HOST_MS: u64 = 2000u64
 
 const NODE_POLL_NS: u64 = 1000000000u64
+
+const NODE_REPORT_NS: u64 = 1000000000u64
 
 const REPORT_NS: u64 = 100000000u64
 
@@ -199,6 +199,10 @@ fn ask_again(mut d: Desk, changed: bool) {
     d.want_more = true
     d.horizon = true
     d.registration_due = true
+    if changed {
+        d.needs_ns = 0u64
+        d.reported_ns = 0u64
+    }
     sweep_again(mut d.approval, false)
     sweep_again(mut d.execution, false)
     sweep_again(mut d.places, false)
@@ -214,7 +218,7 @@ fn ask_again(mut d: Desk, changed: bool) {
 /// Holds one question open at the host and passes each answer on: `true` for a
 /// change, `false` for the fallback. The full channel holds back the next wait,
 /// and the version sent with it brings any change made meanwhile.
-fn watch_host(n: Net, c: Clock, take to: Sender[bool]) waits {
+fn watch_host(n: Net, c: Clock, take to: Sender[bool], take wake: Sender[()]) waits {
     let mut seen = 0u64
     loop {
         let answer = platform.operator.exchange(
@@ -240,13 +244,69 @@ fn watch_host(n: Net, c: Clock, take to: Sender[bool]) waits {
         if let Error(_) = channel.send(to, changed) {
             return
         }
+        let _ = channel.try_send(wake, ())
     }
 }
 
 fn hear_host(mut d: Desk, from: Receiver[bool]) {
-    if let Ok(changed) = channel.try_receive(from) {
+    while let Ok(changed) = channel.try_receive(from) {
         ask_again(mut d, changed)
     }
+}
+
+fn desk_due_at(d: Desk, now: u64) -> Option[u64] {
+    let mut due: Option[u64] = None
+    let needs_due = d.want_more
+        || d.approval.due
+        || d.execution.due
+        || d.fork_seat.due
+        || d.fork_source.due
+        || d.cut_pin.due
+        || d.places.due
+        || d.release.due
+    if needs_due {
+        let at = if d.needs_ns == 0u64 {
+            now
+        } else {
+            int.saturating_add(d.needs_ns, PLACE_RESEND_NS)
+        }
+        due = Some(at)
+    }
+    if d.horizon && option.is_none(d.horizon_flight) {
+        due = Some(now)
+    }
+    if let Some((_, _, sent_ns)) = d.horizon_flight {
+        let at = int.saturating_add(sent_ns, PLACE_RESEND_NS)
+        due = Some(
+            match due {
+                Some(t) => order.min(t, at),
+                None => at,
+            },
+        )
+    }
+    for w in d.wants {
+        let at = int.saturating_add(w.sent_ns, PLACE_RESEND_NS)
+        due = Some(
+            match due {
+                Some(t) => order.min(t, at),
+                None => at,
+            },
+        )
+    }
+    if d.registration_due || d.registration.due || d.stream.due || option.is_some(d.pending) {
+        let at = if d.reported_ns == 0u64 {
+            now
+        } else {
+            int.saturating_add(d.reported_ns, REPORT_NS)
+        }
+        due = Some(
+            match due {
+                Some(t) => order.min(t, at),
+                None => at,
+            },
+        )
+    }
+    due
 }
 
 fn want_answered(mut wants: List[InFlight], place: u64) -> bool {
@@ -468,11 +528,11 @@ fn ask_host_due(
     if resend_wants(n, c, mut hub, controller, mut d.wants) {
         d.want_more = true
     }
-    if host.mono_ns(c) - d.needs_ns >= PLACE_RESEND_NS {
+    if d.needs_ns == 0u64 || host.mono_ns(c) - d.needs_ns >= PLACE_RESEND_NS {
         d.needs_ns = host.mono_ns(c)
         ask_needs(n, c, mut hub, controller, mut d)
     }
-    if host.mono_ns(c) - d.reported_ns >= REPORT_NS {
+    if d.reported_ns == 0u64 || host.mono_ns(c) - d.reported_ns >= REPORT_NS {
         d.reported_ns = host.mono_ns(c)
         ask_registrations(n, c, mut hub, controller, mut d)
         ask_streams(n, c, mut hub, controller, mut d)
@@ -674,8 +734,18 @@ pub fn main(
     let mut joined_controller = false
     let mut reported = 0u64
     let mut desk = open_desk(window)
+    let (wake_tx, wake_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut port = host_links.open_port(tasks, c, take socket, channel.sender(wake_tx))
     let (woken, wakes): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-    let _watch = task.spawn(tasks, bytes 1048576u64, n, c, take woken, watch_host)
+    let _watch = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        n,
+        c,
+        take woken,
+        channel.sender(wake_tx),
+        watch_host,
+    )
     let mut frames = live.stream_frames()
     let Some(take route_state) = live.route_host(r, tasks) else {
         return Error(refuse(err, "the ingress route stream did not start", 70u8))
@@ -684,6 +754,8 @@ pub fn main(
     let mut reporter = compute_host.reporter()
     let mut ready = false
     loop {
+        while let Ok(_) = channel.try_receive(wake_rx) {}
+        let mut report_now = false
         if checked == 0u64 || host.mono_ns(c) - checked >= NODE_POLL_NS {
             checked = host.mono_ns(c)
             journal = match task.try_join(take journal) {
@@ -716,6 +788,7 @@ pub fn main(
                     ready = status.enrolled == Some(node)
                         && status.incarnation == incarnation
                         && status.journal_ready
+                    report_now = true
                     Some((status.metadata_bytes, live.node_gauge(status, polled)))
                 },
                 _ => {
@@ -726,14 +799,13 @@ pub fn main(
             }
             record_poll(mut sample, take poll, std.clock.boot_ns(c))
         }
-        if let Error(
-            _,
-        ) = host_links.drive(mut hub, mut socket, c, host.mono_ns(c) + TURN_NS, mut incoming) {
+        if let Error(_) = host_links.step_port(mut hub, mut port, c, mut incoming) {
             return Error(refuse(err, "the Fleet links failed", 70u8))
         }
         let connected = host_links.connected(hub, controller)
         if connected && !joined_controller {
             ask_again(mut desk, true)
+            report_now = true
         }
         joined_controller = connected
         hear_host(mut desk, wakes)
@@ -1040,9 +1112,35 @@ pub fn main(
             }
         }
         ask_host_due(n, c, mut hub, controller, mut desk)
-        if host.mono_ns(c) - reported >= REPORT_NS {
-            reported = host.mono_ns(c)
+        let now = host.mono_ns(c)
+        if report_now || reported == 0u64 || now - reported >= NODE_REPORT_NS {
+            reported = now
             report_node(mut hub, controller, sample, std.clock.boot_ns(c))
+        }
+        let Ok(link_due) = host_links.flush_port(mut hub, mut port, c) else {
+            return Error(refuse(err, "the Fleet links failed", 70u8))
+        }
+        let at = host.mono_ns(c)
+        let mut next_due = order.min(
+            link_due,
+            order.min(
+                int.saturating_add(checked, NODE_POLL_NS),
+                int.saturating_add(reported, NODE_REPORT_NS),
+            ),
+        )
+        if desk.node {
+            let node_due = if polled == 0u64 {
+                at
+            } else {
+                int.saturating_add(polled, NODE_POLL_NS)
+            }
+            next_due = order.min(next_due, node_due)
+        }
+        if let Some(work_due) = desk_due_at(desk, at) {
+            next_due = order.min(next_due, work_due)
+        }
+        if next_due > at {
+            let _ = channel.receive_until(wake_rx, At(c, next_due))
         }
     }
 }

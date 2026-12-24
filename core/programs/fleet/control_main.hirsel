@@ -1,8 +1,12 @@
 const FRAME: u64 = 1048576u64
 
-const TURN_NS: u64 = 5000000u64
-
 const EXCHANGE_MS: u64 = 5000u64
+
+const WATCH_MS: u64 = 4000u64
+
+const WATCH_BACKOFF_NS: u64 = 100000000u64
+
+const WATCH_FRAME: u64 = 4096u64
 
 // A restarted controller waits out the last writer's hold on its Bucket, about 15 s.
 const READY_MS: u64 = 60000u64
@@ -22,15 +26,52 @@ type Accepter: send {
     listener: UnixListener,
     placement: bool,
     clock: Clock,
-    to: Sender[Request]
+    to: Sender[Request],
+    wake: Sender[()],
 }
 
 fn within(c: Clock, ms: u64) -> Until {
     At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
 }
 
+fn watch_founder(n: Net, c: Clock, take to: Sender[bool], take wake: Sender[()]) waits {
+    let mut seen = 0u64
+    loop {
+        let answer = platform.operator.exchange(
+            n,
+            "fleet",
+            "operator.sock",
+            LinkWaitAsk(seen),
+            WATCH_FRAME,
+            At(c, std.clock.deadline_after_ms(host.mono_ns(c), WATCH_MS)),
+        )
+        let changed = match answer {
+            Some(LinkWaitAnswer(version)) => {
+                let moved = version != seen
+                seen = version
+                moved
+            },
+            _ => {
+                seen = 0u64
+                std.clock.sleep_ns(c, WATCH_BACKOFF_NS)
+                true
+            },
+        }
+        if let Error(_) = channel.send(to, changed) {
+            return
+        }
+        let _ = channel.try_send(wake, ())
+    }
+}
+
 fn accept_operators(take seed: Accepter) -> () waits {
-    let Accepter(listener: take listener, placement, clock: clock, to: take to) = take seed
+    let Accepter(
+        listener: take listener,
+        placement,
+        clock: clock,
+        to: take to,
+        wake: take wake,
+    ) = take seed
     let mut l = take listener
     loop {
         let s = match host.accept_unix(mut l, Never) {
@@ -67,6 +108,7 @@ fn accept_operators(take seed: Accepter) -> () waits {
         if let Error(_) = channel.send(to, Request(ask: take asked, output: take output)) {
             return
         }
+        let _ = channel.try_send(wake, ())
     }
 }
 
@@ -715,7 +757,8 @@ pub fn main(
     ) else {
         return Error(refuse(err, "control", "cannot bind --listen", 75u8))
     }
-    let mut socket = take udp
+    let (wake_tx, wake_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut port = host_links.open_port(tasks, c, take udp, channel.sender(wake_tx))
     let Ok(take listener) = host.listen_unix(n, "fleet", "fleet.sock", 16u16) else {
         return Error(refuse(err, "control", "cannot listen on STATE/fleet.sock", 75u8))
     }
@@ -726,15 +769,42 @@ pub fn main(
     let _accepting = task.spawn(
         tasks,
         bytes 4194304u64,
-        Accepter(listener: take listener, placement: false, clock: c, to: channel.sender(to)),
+        Accepter(
+            listener: take listener,
+            placement: false,
+            clock: c,
+            to: channel.sender(to),
+            wake: channel.sender(wake_tx),
+        ),
         accept_operators,
     )
     let _placements = task.spawn(
         tasks,
         bytes 4194304u64,
-        Accepter(listener: take place_listener, placement: true, clock: c, to: take to),
+        Accepter(
+            listener: take place_listener,
+            placement: true,
+            clock: c,
+            to: take to,
+            wake: channel.sender(wake_tx),
+        ),
         accept_operators,
     )
+    let (founder_woken, founder_wakes): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let _founder_watch = if let Some(catalog_net) = deliveries.local_catalog_net {
+        live.founder_watch_start(mut deliveries)
+        Some(task.spawn(
+            tasks,
+            bytes 1048576u64,
+            catalog_net,
+            c,
+            take founder_woken,
+            channel.sender(wake_tx),
+            watch_founder,
+        ))
+    } else {
+        None
+    }
     let mut seen_version = store.version(store.snapshot(db))
     let mut beat_due = host.mono_ns(c)
     let mut bucket_due = std.clock.deadline_after_ms(host.mono_ns(c), BUCKET_CHECK_NS / 1000000)
@@ -744,15 +814,17 @@ pub fn main(
     }
     let mut routes = take route_state
     loop {
+        while let Ok(_) = channel.try_receive(wake_rx) {}
+        while let Ok(changed) = channel.try_receive(founder_wakes) {
+            live.founder_wake(mut deliveries, changed)
+        }
         if host.mono_ns(c) >= bucket_due {
             let mut observer = option.unwrap(replace(mut control.inspector, None))
             recheck_bucket(mut control, mut observer, guard, err)
             control.inspector = Some(take observer)
             bucket_due = std.clock.deadline_after_ms(host.mono_ns(c), BUCKET_CHECK_NS / 1000000)
         }
-        if let Error(
-            _,
-        ) = host_links.drive(mut hub, mut socket, c, host.mono_ns(c) + TURN_NS, mut incoming) {
+        if let Error(_) = host_links.step_port(mut hub, mut port, c, mut incoming) {
             return Error(refuse(err, "control", "the Fleet links failed", 75u8))
         }
         compute_host.collect(mut collector, mut hub, deliveries.compute_config, keys, c)
@@ -892,6 +964,20 @@ pub fn main(
             return Error(refuse(err, "control", why, 74u8))
         }
         live.control_settle(mut control, mut deliveries, hub)
+        let Ok(link_due) = host_links.flush_port(mut hub, mut port, c) else {
+            return Error(refuse(err, "control", "the Fleet links failed", 75u8))
+        }
+        let at = host.mono_ns(c)
+        let mut next_due = order.min(
+            link_due,
+            order.min(bucket_due, live.control_next_deadline(control, deliveries, at)),
+        )
+        if option.is_some(beat_ms) {
+            next_due = order.min(next_due, beat_due)
+        }
+        if next_due > at {
+            let _ = channel.receive_until(wake_rx, At(c, next_due))
+        }
     }
 }
 
