@@ -1644,8 +1644,9 @@ initialize [backup custody](#backup-custody-keys) there for the root's tenant be
 starting the session.
 
 While dev is running, `hirsel login STATE --local` with that directory selects the
-Catalog and replaces the `local` context. Every directory you own on the way to it
-must have mode 0700. Before creating the child, set
+Catalog and replaces the `local` context. That directory must be yours with mode 0700,
+and every folder above it must belong to you or root and not be writable by group or
+others. Before creating the child, set
 [retention](fleet.md#place-history-retention).
 The tenant's quota holds the fork budget. With no fork budget, `places.resolve_cut`
 answers `Busy` without starting work.
