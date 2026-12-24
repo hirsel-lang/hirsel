@@ -23,7 +23,7 @@ A Place is a durable service written in ordinary Hirsel: typed tables, transacti
 
 This program counts the files below the current directory and their bytes on disk.
 
-```hirsel
+```hirsel run
 // Counts the files below the current directory and their bytes on disk.
 const FAILED: Exit = Exit(status: 1u8)
 
