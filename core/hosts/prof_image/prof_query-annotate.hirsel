@@ -961,9 +961,13 @@ pub type DiffEntry {
     abs_delta: u64,
     p_value: f64,
     significant: bool,
+    base_share_pct: Option[f64],
+    head_share_pct: Option[f64],
+    normalized: Change,
 }
 
 pub type DiffResult {
+    base_quality: QualityReport,
     head_quality: QualityReport,
     event: String,
     // Why CPU time is not compared. There are no rows then.
@@ -973,6 +977,8 @@ pub type DiffResult {
     // For inclusive costs, the event in the base and in the head.
     inclusive: Option[(EventClasses, EventClasses)],
     rows: prof_export.Table[DiffEntry],
+    absolute: List[DiffEntry],
+    per_unit: List[DiffEntry],
     // Allocation traffic by source site when both captures recorded memory.
     allocations: Option[AllocDiff],
 }
@@ -1088,6 +1094,28 @@ pub fn query_diff(
     by_instance: bool,
     min_delta_pct_x100: u64,
     limit: u64,
+) -> Result[DiffResult, String] {
+    compare(
+        base,
+        head,
+        by_inclusive,
+        by_instance,
+        min_delta_pct_x100,
+        limit,
+        work(base, None)?,
+        work(head, None)?,
+    )
+}
+
+fn compare(
+    base: hprof_format.Hprof,
+    head: hprof_format.Hprof,
+    by_inclusive: bool,
+    by_instance: bool,
+    min_delta_pct_x100: u64,
+    limit: u64,
+    bw: Work,
+    hw: Work,
 ) -> Result[DiffResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
@@ -1241,6 +1269,9 @@ pub fn query_diff(
                 match_kind: mkind,
                 neg: neg,
                 abs_delta: abs_d,
+                base_share_pct: prof_export.ratio(kb, nb, 100.0),
+                head_share_pct: prof_export.ratio(kh, nh, 100.0),
+                normalized: normalized_change(number_value(bv), number_value(hv), bw, hw),
                 p_value: pv,
                 significant: false,
             ),
@@ -1266,7 +1297,7 @@ pub fn query_diff(
                         Some(v) => v,
                         None => int.U64_MAX,
                     }
-                    if lhs < rhs {
+                    if lhs < rhs && !large_change(d.normalized, min_delta_pct_x100) {
                         continue
                     }
                 }
@@ -1289,7 +1320,37 @@ pub fn query_diff(
     if option.is_some(withheld) {
         diffs = []
     }
+    let mut absolute: List[DiffEntry] = []
+    let mut per_unit: List[DiffEntry] = []
+    for row in diffs {
+        if !row.neg
+            && row.abs_delta > 0
+            && list.len(absolute) < limit
+            && (
+                row.match_kind == HeadOnly
+                    || large_change(
+                        change(number_value(row.base), number_value(row.head)),
+                        min_delta_pct_x100,
+                    )
+            ) {
+            list.push(mut absolute, clone(row))
+        }
+        if float.gt(option.unwrap_or(row.normalized.delta, 0.0), 0.0)
+            && large_change(row.normalized, min_delta_pct_x100) {
+            list.push(mut per_unit, clone(row))
+        }
+    }
+    std.list.sort_stable(
+        mut per_unit,
+        scoped fn(a: DiffEntry, b: DiffEntry) -> Order {
+            float.total_order(option.unwrap(b.normalized.delta), option.unwrap(a.normalized.delta))
+        },
+    )
+    list.truncate(mut per_unit, limit)
     Ok(DiffResult(
+        base_quality: take bq,
+        absolute: take absolute,
+        per_unit: take per_unit,
         head_quality: take hq,
         event: take ev,
         withheld: take withheld,
@@ -1315,6 +1376,12 @@ fn diff_match_name(m: DiffMatch) -> String {
 
 pub fn write_diff(mut doc: std.json.Builder, r: DiffResult) -> Result[(), String] {
     std.json.begin_object(mut doc)
+    diff_fields(mut doc, r, "")?
+    std.json.end_object(mut doc)
+    Ok(())
+}
+
+fn diff_fields(mut doc: std.json.Builder, r: DiffResult, path: String) -> Result[(), String] {
     std.json.builder_key(mut doc, "head_quality")
     write_quality(mut doc, r.head_quality)?
     std.json.builder_field_str(mut doc, "event", r.event)
@@ -1335,8 +1402,18 @@ pub fn write_diff(mut doc: std.json.Builder, r: DiffResult) -> Result[(), String
         write_incomplete(mut doc, "base_incomplete_stacks", base.incomplete, base.total.period)
         write_incomplete(mut doc, "head_incomplete_stacks", head.incomplete, head.total.period)
     }
-    std.json.builder_field_array(mut doc, "rows")
-    for d in r.rows.rows {
+    diff_rows(mut doc, "rows", r.rows.rows, path)
+    diff_rows(mut doc, "absolute_regressions", r.absolute, path)
+    diff_rows(mut doc, "per_work_unit_regressions", r.per_unit, path)
+    std.json.builder_field_bool(mut doc, "truncated", prof_export.truncated(r.rows))
+    std.json.builder_key(mut doc, "allocations")
+    write_alloc_diff(mut doc, r.allocations)
+    Ok(())
+}
+
+fn diff_rows(mut doc: std.json.Builder, key: String, rows: List[DiffEntry], path: String) {
+    std.json.builder_field_array(mut doc, key)
+    for d in rows {
         std.json.begin_object(mut doc)
         std.json.builder_field_str(mut doc, "function", d.function)
         std.json.builder_key(mut doc, "base")
@@ -1373,14 +1450,16 @@ pub fn write_diff(mut doc: std.json.Builder, r: DiffResult) -> Result[(), String
             ),
             None => std.json.builder_null(mut doc),
         }
+        write_value(mut doc, "base_share_pct", d.base_share_pct)
+        write_value(mut doc, "head_share_pct", d.head_share_pct)
+        write_value(mut doc, "share_delta_pp", difference(d.base_share_pct, d.head_share_pct))
+        write_delta(mut doc, "per_work_unit", d.normalized)
+        if !string.is_empty(path) {
+            write_drill(mut doc, path, d.function)
+        }
         std.json.end_object(mut doc)
     }
     std.json.end_array(mut doc)
-    std.json.builder_field_bool(mut doc, "truncated", prof_export.truncated(r.rows))
-    std.json.builder_key(mut doc, "allocations")
-    write_alloc_diff(mut doc, r.allocations)
-    std.json.end_object(mut doc)
-    Ok(())
 }
 
 // --- Query 13: Remarks Census (static remarks strictly separated from dynamic samples) ---
@@ -1604,7 +1683,10 @@ fn has_file_line(lines: List[FileLineKey], file: String, line: u32) -> bool noal
 
 // The primary event's samples and period over the whole capture.
 fn remarks_context(p: hprof_format.Hprof) -> Result[RemarksDynamicContext, String] {
-    let q = compute_quality(p)?
+    context_for(p, compute_quality(p)?)
+}
+
+fn context_for(p: hprof_format.Hprof, q: QualityReport) -> Result[RemarksDynamicContext, String] {
     let mut total_samples = 0u64
     let mut total_period = 0u64
     let apart = stacks_apart(p)
@@ -1906,4 +1988,398 @@ pub fn write_remarks(mut doc: std.json.Builder, r: RemarksResult) {
     std.json.end_array(mut doc)
     prof_export.write_table_cap(mut doc, r.groups)
     std.json.end_object(mut doc)
+}
+
+pub type Change {
+    base: Option[f64],
+    head: Option[f64],
+    delta: Option[f64],
+    delta_pct: Option[f64],
+}
+
+fn difference(base: Option[f64], head: Option[f64]) -> Option[f64] {
+    Some(head? - base?)
+}
+
+fn change(base: Option[f64], head: Option[f64]) -> Change {
+    let delta = difference(base, head)
+    let pct = match (base, delta) {
+        (Some(b), Some(d)) if float.gt(b, 0.0) => Some(100.0 * (d / b)),
+        _ => None,
+    }
+    Change(base: base, head: head, delta: delta, delta_pct: pct)
+}
+
+fn large_change(c: Change, min_pct: u64) -> bool {
+    if let Some(pct) = c.delta_pct {
+        return float.ge(float.abs(pct) * 100.0, real(min_pct))
+    }
+    float.gt(float.abs(option.unwrap_or(c.delta, 0.0)), 0.0)
+}
+
+fn incomparable(bw: Work, hw: Work) -> Option[String] {
+    if option.is_none(bw.count) || option.is_none(hw.count) {
+        return Some("missing work units")
+    }
+    if bw.unit != hw.unit {
+        return Some("work-unit names differ")
+    }
+    None
+}
+
+fn normalized_change(a: Option[f64], b: Option[f64], bw: Work, hw: Work) -> Change {
+    if option.is_some(incomparable(bw, hw)) {
+        return change(None, None)
+    }
+    change(per(a, bw), per(b, hw))
+}
+
+fn write_delta(mut b: std.json.Builder, name: String, c: Change) {
+    std.json.builder_field_object(mut b, name)
+    write_value(mut b, "base", c.base)
+    write_value(mut b, "head", c.head)
+    write_value(mut b, "delta", c.delta)
+    write_value(mut b, "delta_pct", c.delta_pct)
+    std.json.end_object(mut b)
+}
+
+type Figures {
+    names: List[String],
+    values: Map[String, Option[f64]],
+}
+
+fn figure(mut group: Figures, name: String, value: Option[f64]) {
+    if !map.contains(group.values, name) {
+        list.push(mut group.names, clone(name))
+    }
+    map.insert(mut group.values, clone(name), value)
+}
+
+fn metric_names(a: Figures, z: Figures) -> List[String] {
+    let mut names = clone(a.names)
+    for name in z.names {
+        if !map.contains(a.values, name) {
+            list.push(mut names, clone(name))
+        }
+    }
+    take names
+}
+
+fn metric_value(a: Figures, key: String) -> Option[f64] {
+    option.unwrap_or(option.copied(map.get(a.values, key)), None)
+}
+
+fn changed_text(mut out: String, kind: String, a: Figures, z: Figures, bw: Work, hw: Work) {
+    let mut shown = 0u64
+    for name in metric_names(a, z) {
+        let base = metric_value(a, name)
+        let head = metric_value(z, name)
+        let delta = difference(base, head)
+        let norm = normalized_change(base, head, bw, hw)
+        if float.gt(float.abs(option.unwrap_or(delta, 0.0)), 0.0)
+            || float.gt(float.abs(option.unwrap_or(norm.delta, 0.0)), 0.0) {
+            string.push(mut out, "\(kind) \(name) \(signed_value(delta))")
+            if option.is_some(norm.delta) {
+                string.push(mut out, " · per unit \(signed_value(norm.delta))")
+            }
+            string.push(mut out, "\n")
+            shown += 1
+            if shown == 3 {
+                break
+            }
+        }
+    }
+}
+
+fn changes(
+    mut b: std.json.Builder,
+    key: String,
+    a: Figures,
+    z: Figures,
+    bw: Work,
+    hw: Work,
+    limit: u64,
+) {
+    std.json.builder_field_object(mut b, key)
+    let names = metric_names(a, z)
+    std.json.builder_field_array(mut b, "rows")
+    for name in list.slice(names, 0, std.order.min(limit, list.len(names))) {
+        let base = metric_value(a, name)
+        let head = metric_value(z, name)
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "metric", name)
+        write_delta(mut b, "absolute", change(base, head))
+        write_delta(mut b, "per_work_unit", normalized_change(base, head, bw, hw))
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_bool(mut b, "truncated", list.len(names) > limit)
+    std.json.end_object(mut b)
+}
+
+fn figures(values: List[(String, Option[f64])]) -> Figures {
+    let mut group = Figures(names: [], values: map.new())
+    for (name, value) in values {
+        figure(mut group, name, value)
+    }
+    take group
+}
+
+type Breakdown {
+    causes: CausesResult,
+    metrics: Metrics,
+    stages: Figures,
+    waits: Figures,
+    io: Figures,
+    costs: Figures,
+}
+
+fn breakdown(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Breakdown, String] {
+    let causes = causes_for(p, limit, q)?
+    let sites = io_sites(p)?
+    let totals = metrics(p, causes, sites)?
+    let mut io = figures([])
+    for s in sites {
+        let key = "\(s.site)/\(s.operation)"
+        figure(mut io, "\(key) closed_ns", Some(real(s.total_ns)))
+        figure(mut io, "\(key) open", Some(real(s.open)))
+        figure(mut io, "\(key) ops", Some(real(s.ops)))
+        figure(mut io, "\(key) written", number_value(s.written))
+    }
+    let mut stages = figures([])
+    let st = prof_query_joins.query_stages_summary(p, int.U64_MAX)?
+    for row in st.limits.rows {
+        figure(mut stages, "\(row.stage) busy_ns", Some(real(row.busy_ns)))
+        figure(mut stages, "\(row.stage) most_busy_ns", Some(real(row.most_busy_ns)))
+        figure(mut stages, "\(row.stage) open_intervals", Some(real(row.open_intervals)))
+    }
+    for row in st.durations.rows {
+        figure(mut stages, "\(row.stage) \(row.entity_kind) closed_ns", Some(real(row.total_ns)))
+    }
+    let mut waits_by_cause = figures([])
+    for row in prof_query_joins.query_units(p, int.U64_MAX)?.waits.rows {
+        figure(
+            mut waits_by_cause, "\(row.state) \(row.cause) closed_ns",
+            number_value(row.total_ns),
+        )
+        figure(mut waits_by_cause, "\(row.state) \(row.cause) open_ns", Some(real(row.open_ns)))
+    }
+    let mut costs = figures([])
+    for row in costs_for(p, int.U64_MAX, q)?.rows.rows {
+        if let Some(o) = view row.observed {
+            let key = "\(row.file):\(row.line):\(row.col) \(row.kind) \(row.outcome)"
+            figure(mut costs, "\(key) executions", number_value(o.executions))
+            figure(mut costs, "\(key) copied_bytes", number_value(o.copied_bytes))
+            figure(mut costs, "\(key) exclusive_period", Some(real(o.exclusive.period)))
+        }
+    }
+    Ok(Breakdown(
+        causes: take causes,
+        metrics: take totals,
+        stages: take stages,
+        waits: take waits_by_cause,
+        io: take io,
+        costs: take costs,
+    ))
+}
+
+fn signed_value(n: Option[f64]) -> String {
+    if float.gt(option.unwrap_or(n, 0.0), 0.0) {
+        return "+\(display_number(n))"
+    }
+    display_number(n)
+}
+
+fn regression_text(mut out: String, rows: List[DiffEntry], path: String, normalized: bool) {
+    let label = if normalized {
+        "Per work unit"
+    } else {
+        "Absolute"
+    }
+    string.push(mut out, "\(label) regressions · \(list.len(rows)) shown\n")
+    for row in list.slice(rows, 0, std.order.min(5u64, list.len(rows))) {
+        let delta = if normalized {
+            row.normalized.delta
+        } else {
+            Some(real(row.abs_delta))
+        }
+        let pct = if normalized {
+            row.normalized.delta_pct
+        } else {
+            change(number_value(row.base), number_value(row.head)).delta_pct
+        }
+        let share = difference(row.base_share_pct, row.head_share_pct)
+        string.push(
+            mut out, "\(row.function) \(signed_value(delta)) (\(signed_value(pct))%) · share \(signed_value(share)) pp · significant \(row.significant)\n",
+        )
+        action_text(mut out, path, row.function)
+    }
+}
+
+pub fn comparison(
+    base: hprof_format.Hprof,
+    head: hprof_format.Hprof,
+    base_path: String,
+    head_path: String,
+    base_flag: Option[String],
+    head_flag: Option[String],
+    inclusive: bool,
+    instance: bool,
+    min_pct: u64,
+    limit: u64,
+    text: bool,
+) -> Result[String, String] {
+    let bw = work(base, base_flag)?
+    let hw = work(head, head_flag)?
+    let why = incomparable(bw, hw)
+    let r = compare(base, head, inclusive, instance, min_pct, limit, bw, hw)?
+    let bq = view r.base_quality
+    let a = breakdown(base, limit, bq)?
+    let z = breakdown(head, limit, r.head_quality)?
+    let mut command = "hirsel prof diff \(shell_word(base_path)) \(shell_word(head_path)) --text"
+    let mut args: List[
+        String,
+    ] = ["hirsel", "prof", "diff", clone(base_path), clone(head_path), "--text"]
+    for (
+        flag,
+        value,
+    ) in [("--work-units-base", clone(base_flag)), ("--work-units-head", clone(head_flag))] {
+        if let Some(v) = value {
+            string.push(mut command, " \(flag) \(shell_word(v))")
+            list.push(mut args, clone(flag))
+            list.push(mut args, clone(v))
+        }
+    }
+    if inclusive {
+        string.push(mut command, " --by inclusive")
+        list.push(mut args, "--by")
+        list.push(mut args, "inclusive")
+    }
+    if instance {
+        string.push(mut command, " --group instance")
+        list.push(mut args, "--group")
+        list.push(mut args, "instance")
+    }
+    if limit != 20 {
+        string.push(mut command, " --limit \(limit)")
+        list.push(mut args, "--limit")
+        list.push(mut args, "\(limit)")
+    }
+    if min_pct != 100 {
+        let mut pct = ""
+        std.float.push_fixed64(mut pct, real(min_pct) / 100.0, 2)
+        string.push(mut command, " --min-delta-pct \(pct)")
+        list.push(mut args, "--min-delta-pct")
+        list.push(mut args, take pct)
+    }
+    if text {
+        let mut out = "Reopen: \(command)\nBase · "
+        quality_text(mut out, base, bq, a.causes)
+        string.push(mut out, "Head · ")
+        quality_text(mut out, head, r.head_quality, z.causes)
+        if option.is_some(bw.count) || option.is_some(hw.count) {
+            string.push(
+                mut out, "Work · \(display_number(number_value(bw.count))) \(option.unwrap_or(clone(bw.unit), "units")) → \(display_number(number_value(hw.count))) \(option.unwrap_or(clone(hw.unit), "units"))\n",
+            )
+        }
+        for i in 0u64 .. list.len(a.metrics.totals) {
+            let (name, before) = a.metrics.totals[i]
+            let (_, after) = z.metrics.totals[i]
+            if option.is_some(before) || option.is_some(after) {
+                let per_unit = normalized_change(before, after, bw, hw)
+                string.push(
+                    mut out, "\(name) \(signed_value(difference(before, after))) · per unit \(signed_value(per_unit.delta))\n",
+                )
+            }
+        }
+        changed_text(mut out, "Stage", a.stages, z.stages, bw, hw)
+        changed_text(mut out, "Wait", a.waits, z.waits, bw, hw)
+        changed_text(mut out, "I/O", a.io, z.io, bw, hw)
+        changed_text(mut out, "Cost", a.costs, z.costs, bw, hw)
+        changed_text(
+            mut out,
+            "Residual",
+            figures(a.metrics.residuals),
+            figures(z.metrics.residuals),
+            bw,
+            hw,
+        )
+        if let Some(msg) = why {
+            string.push(mut out, "Per work unit incomparable · \(msg)\n")
+        }
+        if let Some(reason) = r.withheld {
+            string.push(mut out, "\(reason)\n")
+        } else {
+            string.push(
+                mut out, "\(r.event) · Holm tests within-run sample shares only. Between-run variance is unknown.\n",
+            )
+            for row in list.slice(r.rows.rows, 0, std.order.min(3u64, list.len(r.rows.rows))) {
+                if row.neg {
+                    string.push(
+                        mut out, "\(row.function) -\(row.abs_delta) (\(signed_value(change(number_value(row.base), number_value(row.head)).delta_pct))%)\n",
+                    )
+                }
+            }
+            regression_text(mut out, r.absolute, head_path, false)
+            if option.is_none(why) {
+                regression_text(mut out, r.per_unit, head_path, true)
+            }
+        }
+        return Ok(take out)
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "quality")
+    write_quality(mut b, bq)?
+    std.json.builder_field_object(mut b, "result")
+    diff_fields(mut b, r, head_path)?
+    write_command(mut b, command, args)
+    for (side, path) in [("base_archive", clone(base_path)), ("head_archive", clone(head_path))] {
+        std.json.builder_field_object(mut b, side)
+        write_reopen(mut b, path)
+        std.json.end_object(mut b)
+    }
+    std.json.builder_field_object(mut b, "work_units")
+    write_work(mut b, "base", bw)
+    write_work(mut b, "head", hw)
+    std.json.builder_field_str(
+        mut b,
+        "status",
+        if option.is_none(why) {
+            "comparable"
+        } else {
+            "incomparable"
+        },
+    )
+    std.json.builder_key(mut b, "reason")
+    std.json.builder_opt_str(mut b, why)
+    std.json.end_object(mut b)
+    write_uncertainty(mut b, "Holm-corrected tests of sample shares only")
+    std.json.builder_field_object(mut b, "deltas")
+    changes(
+        mut b,
+        "totals",
+        figures(a.metrics.totals),
+        figures(z.metrics.totals),
+        bw,
+        hw,
+        int.U64_MAX,
+    )
+    changes(
+        mut b,
+        "residuals",
+        figures(a.metrics.residuals),
+        figures(z.metrics.residuals),
+        bw,
+        hw,
+        int.U64_MAX,
+    )
+    changes(mut b, "stages", a.stages, z.stages, bw, hw, limit)
+    changes(mut b, "waits", a.waits, z.waits, bw, hw, limit)
+    changes(mut b, "io", a.io, z.io, bw, hw, limit)
+    changes(mut b, "costs", a.costs, z.costs, bw, hw, limit)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    Ok("\(std.json.finish_builder(take b))\n")
 }

@@ -226,6 +226,18 @@ fn task_recording_import_and_all_14_queries_match_rust_oracle(tasks: Tasks) wait
             && option.is_some(q_sum.losses),
     )
 
+    let report = result.unwrap(prof_query.report(p, "jobs", Some("4:req"), 5, false, false))
+    for part in [
+        "\"stages\":",
+        "\"memory\":",
+        "\"units\":",
+        "\"task_waits\":",
+        "\"losses\":",
+        "\"alloc_bytes\":256",
+        "\"alloc_count\":0.25",
+    ] {
+        assert(has_sub(report, part), part)
+    }
     // 2. tail (4 completed tasks with latencies [1,3,5,7] => p50=3, p95=7, p99=7; 1 censored; object_id > 2^53 quoted)
     // The capture lost task records, and none can be missing for a percentile to stand.
     let mut found = clone(p)
@@ -645,6 +657,8 @@ fn io_and_host_stack_records_are_attributed_by_site(tasks: Tasks) waits {
     let Ok(p) = prof_import.finalize(take b, run_meta(1000)) else {
         fail("finalize must succeed")
     }
+    let report = result.unwrap(prof_query.report(p, "io", Some("2:req"), 5, false, false))
+    assert(has_sub(report, "\"io_ns\":48.5") && has_sub(report, "\"io_written\":null"))
     let mut t1 = 0u64
     let mut t2 = 0u64
     for t in p.tasks {
@@ -3722,4 +3736,187 @@ fn source_quality_separates_verified_unverified_and_excluded_stale_lines(tasks: 
     }
     let _ = take d
     result.unwrap(task.join(take server))
+}
+
+@test
+fn durable_reports_reopen_and_compare_equal_shares(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 1048576)
+    let server = task.spawn(tasks, bytes 4194304, Disk(port: take port, clock: c), serve_disk)
+    let path = "Sam's run.hprof"
+    let quoted = "'Sam'\\''s run.hprof'"
+    let mut p = result.unwrap(hprof_format.decode(chain_of_eight(10)))
+    for (
+        key,
+        value,
+    ) in [
+        ("prof.revision", "rev-42"),
+        ("prof.work_unit_name", "req"),
+        ("prof.scenario", "warm"),
+        ("cpu_loss_read.cycles", "available"),
+    ] {
+        hprof_format.meta_set(mut p.meta, key, value, false)
+    }
+    for (
+        key,
+        value,
+    ) in [
+        ("prof.work_units", "10"),
+        ("cpu_period_retained.cycles", "2000"),
+        ("cpu_period_drained.cycles", "2000"),
+        ("cpu_period_counted.cycles", "2000"),
+        ("cpu_throttled.cycles", "0"),
+    ] {
+        hprof_format.meta_set(mut p.meta, key, value, true)
+    }
+    result.unwrap(std.file.write(d, path, hprof_format.encode(p)))
+    for op in ["summary", "causes"] {
+        let json = result.unwrap(main.run_query(d, ["query", clone(op), clone(path), "--json"]))
+        assert(result.is_ok(std.json.size(json)))
+        for part in [
+            std.json.quote("hirsel prof summary \(quoted)"),
+            std.json.quote("hirsel prof annotate \(quoted) 'app/f6'"),
+            "\"work_units\":{\"count\":10,\"unit\":\"req\",\"source\":\"archive\"}",
+            "\"revision\":\"rev-42\"",
+            "\"build_id\":null",
+            "\"compiler_id\":null",
+            "\"per_work_unit\":{\"wall_ns\":1000",
+            "\"cpu_ns\":null",
+            "\"cycles\":200",
+            "\"alloc_bytes\":9.6",
+            "\"alloc_count\":0.2",
+            "\"io_ns\":null",
+            "\"samples_total\":200",
+            "\"retained_period\":2000",
+            "\"drained_period\":2000",
+            "\"samples_lost\":0",
+            "\"residuals\":",
+            "\"between_run_variance\":null",
+            "\"source_status\":\"unverified\"",
+            "\"costs\":",
+            "\"io_sites\":",
+        ] {
+            assert(has_sub(json, part), part)
+        }
+        let text = result
+            .unwrap(main.run_query(
+            d,
+            ["query", clone(op), clone(path), "--work-units", "5:op", "--text"],
+        ))
+        assert(has_sub(text, "Reopen: hirsel prof summary \(quoted)"))
+        assert(has_sub(text, "self 1000 · inclusive 2000"))
+        assert(has_sub(text, "400/op") && has_sub(text, "Residuals"))
+        assert(result
+            .is_err(main.run_query(d, ["query", clone(op), clone(path), "--work-units", "0"])))
+    }
+    for i in 0u64 .. list.len(p.cpu_samples) {
+        p.cpu_samples[i].period *= 2
+    }
+    let (functions, lines) = result.unwrap(prof_import.cpu_summaries(p))
+    p.fn_cpu_summary = take functions
+    p.line_cpu_summary = take lines
+    for key in [
+        "cpu_period_retained.cycles",
+        "cpu_period_drained.cycles",
+        "cpu_period_counted.cycles",
+    ] {
+        hprof_format.meta_set(mut p.meta, key, "4000", true)
+    }
+    result.unwrap(std.file.write(d, "double", hprof_format.encode(p)))
+    let same = result.unwrap(main.run_query(d, ["query", "diff", clone(path), clone(path)]))
+    assert(has_sub(same, "\"absolute_regressions\":[],\"per_work_unit_regressions\":[]"))
+    let diff = result.unwrap(main.run_query(d, ["query", "diff", clone(path), "double", "--json"]))
+    assert(result.is_ok(std.json.size(diff)))
+    assert(has_sub(diff, std.json.quote("hirsel prof diff \(quoted) 'double' --text")))
+    for part in [
+        "\"delta\":1000,\"delta_pct\":100",
+        "\"share_delta_pp\":0",
+        "\"significant\":false",
+        "\"absolute_regressions\":[{",
+        "\"per_work_unit_regressions\":[{",
+        "\"stages\":",
+        "\"waits\":",
+        "\"costs\":",
+        "\"io\":",
+        "\"residuals\":",
+    ] {
+        assert(has_sub(diff, part), part)
+    }
+    region heap {
+        let doc = result.unwrap(std.json.parse(heap, diff))
+        let row = option
+            .unwrap(std.json.pointer(doc, "/result/per_work_unit_regressions/0/per_work_unit"))
+        for (
+            key,
+            n,
+        ) in [
+            ("base", 100.0f64),
+            ("head", 200.0f64),
+            ("delta", 100.0f64),
+            ("delta_pct", 100.0f64),
+        ] {
+            assert(near(option.unwrap(std.json.as_f64(option.unwrap(std.json.field(row, key)))), n))
+        }
+    }
+    let text = result.unwrap(main.run_query(d, ["query", "diff", clone(path), "double", "--text"]))
+    assert(has_sub(text, "Reopen: hirsel prof diff \(quoted) 'double' --text"))
+    assert(has_sub(text, "+100%") && has_sub(text, "hirsel prof callers 'double' 'app/f6'"))
+    let reverse = result.unwrap(main.run_query(d, ["query", "diff", "double", clone(path)]))
+    assert(
+        has_sub(reverse, "\"delta\":-1000,\"delta_pct\":-50") && has_sub(reverse, "\"delta\":-100"),
+    )
+    let mismatch = result
+        .unwrap(main.run_query(
+        d,
+        ["query", "diff", clone(path), "double", "--work-units-head", "20:op"],
+    ))
+    assert(
+        has_sub(mismatch, "\"status\":\"incomparable\"")
+            && has_sub(mismatch, "\"per_work_unit_regressions\":[]"),
+    )
+    let fewer = result
+        .unwrap(main.run_query(
+        d,
+        [
+            "query",
+            "diff",
+            clone(path),
+            clone(path),
+            "--work-units-base",
+            "20",
+            "--work-units-head",
+            "10",
+        ],
+    ))
+    assert(has_sub(fewer, "\"absolute_regressions\":[],\"per_work_unit_regressions\":[{"))
+    hprof_format.meta_set(mut p.meta, "source_stale", "1", true)
+    hprof_format.meta_set(mut p.meta, "cpu_loss_read.cycles", "unavailable", false)
+    hprof_format.meta_set(mut p.meta, "cpu_period_drained.cycles", "5000", true)
+    let partial = result.unwrap(prof_query.report(p, path, None, 2, false, false))
+    assert(
+        has_sub(partial, "\"source_status\":\"stale\"")
+            && has_sub(partial, "\"samples_lost\":null"),
+    )
+    assert(
+        has_sub(partial, "\"counted_period\":null") && has_sub(partial, "\"actionable_costs\":[]"),
+    )
+    let _ = take d
+    result.unwrap(task.join(take server))
+}
+
+@test
+fn durable_reports_keep_copy_counts_and_open_stage_bounds() {
+    let p = cost_capture(Some(count_bytes([(0x401100u64, 25u64), (0x401110u64, 3u64)])))
+    let report = result.unwrap(prof_query.report(p, "counted", None, 5, false, false))
+    assert(has_sub(report, "\"copied_bytes\":10400") && has_sub(report, "\"executions\":25"))
+    assert(has_sub(report, "\"per_work_unit\":{\"wall_ns\":null"))
+    let mut b = prof_import.new_builder(1)
+    stage_marks(mut b, 9, 1, 1, (5, None))
+    stage_marks(mut b, 10, 1, 1, (100, Some(200)))
+    let staged = result.unwrap(prof_import.finalize(take b, run_meta(1000)))
+    let text = result.unwrap(prof_query.report(staged, "staged", None, 5, false, true))
+    assert(
+        has_sub(text, "head_run") && has_sub(text, "1 open") && has_sub(text, "closed 100 ns"),
+        text,
+    )
 }

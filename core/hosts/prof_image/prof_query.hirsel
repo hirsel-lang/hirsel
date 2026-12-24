@@ -1164,6 +1164,10 @@ fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
         std.json.builder_key(mut b, "inclusive_total")
         prof_export.write_count(mut b, r.inclusive_total)
         std.json.builder_field_bool(mut b, "inclusive_total_is_minimum", r.is_minimum)
+        std.json.builder_field_object(mut b, "incomplete")
+        write_count_field(mut b, "apart", r.incomplete.apart)
+        write_count_field(mut b, "failed", r.incomplete.failed)
+        std.json.end_object(mut b)
         std.json.builder_key(mut b, "sample_count")
         prof_export.write_count(mut b, r.sample_count)
         std.json.end_object(mut b)
@@ -2376,13 +2380,25 @@ pub fn query_summary(p: hprof_format.Hprof, limit: u64) -> Result[SummaryResult,
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let lim = if limit > 5 {
-        5u64
-    } else {
-        limit
-    }
-    let q = compute_quality(p)?
-    let causes = query_causes(p, lim)?
+    summary_for(p, limit, false, compute_quality(p)?)
+}
+
+fn summary_for(
+    p: hprof_format.Hprof,
+    limit: u64,
+    direct: bool,
+    q: QualityReport,
+) -> Result[SummaryResult, String] {
+    let lim = std.order.min(5u64, limit)
+    let causes = causes_for(
+        p,
+        if direct {
+            limit
+        } else {
+            lim
+        },
+        q,
+    )?
     let mut hotspots: List[Hotspot] = list.new()
     for c in q.classes {
         let mut rows: List[TotalRow] = list.new()
@@ -2398,7 +2414,9 @@ pub fn query_summary(p: hprof_format.Hprof, limit: u64) -> Result[SummaryResult,
         None
     }
     let stages = prof_query_joins.query_stages_summary(p, lim)?
-    let units = if list.len(p.unit_times) > 0 || list.len(p.unit_state_slices) > 0 {
+    let units = if !list.is_empty(p.task_slices)
+        || list.len(p.unit_times) > 0
+        || list.len(p.unit_state_slices) > 0 {
         Some(prof_query_joins.query_units(p, lim)?)
     } else {
         None
@@ -2420,8 +2438,15 @@ pub fn query_summary(p: hprof_format.Hprof, limit: u64) -> Result[SummaryResult,
 
 pub fn write_summary(mut b: std.json.Builder, s: SummaryResult) {
     std.json.begin_object(mut b)
+    summary_fields(mut b, s, "")
+    std.json.end_object(mut b)
+}
+
+fn summary_fields(mut b: std.json.Builder, s: SummaryResult, path: String) {
     std.json.builder_key(mut b, "causes")
-    write_causes(mut b, s.causes)
+    std.json.begin_object(mut b)
+    cause_fields(mut b, s.causes, path)
+    std.json.end_object(mut b)
     std.json.builder_field_object(mut b, "hotspots")
     for h in s.hotspots {
         std.json.builder_key(mut b, h.event)
@@ -2448,5 +2473,525 @@ pub fn write_summary(mut b: std.json.Builder, s: SummaryResult) {
         std.json.builder_key(mut b, "losses")
         prof_query_joins.write_losses(mut b, l)
     }
+}
+
+pub fn shell_word(value: String) -> String {
+    let mut out = "'"
+    std.string.push_replaced(mut out, value, "'", "'\\''")
+    string.push(mut out, "'")
+    take out
+}
+
+pub fn reopen(path: String) -> String {
+    "hirsel prof summary \(shell_word(path))"
+}
+
+fn write_command(mut b: std.json.Builder, command: String, args: List[String]) {
+    std.json.builder_field_str(mut b, "reopen_command", command)
+    std.json.builder_field_array(mut b, "reopen_argv")
+    for arg in args {
+        std.json.builder_string(mut b, arg)
+    }
+    std.json.end_array(mut b)
+}
+
+pub fn write_reopen(mut b: std.json.Builder, path: String) {
+    std.json.builder_field_str(mut b, "archive_path", path)
+    write_command(mut b, reopen(path), ["hirsel", "prof", "summary", clone(path)])
+}
+
+pub fn write_archives(mut b: std.json.Builder, path: String, cuts: u64) {
+    write_reopen(mut b, path)
+    std.json.builder_field_array(mut b, "snapshots")
+    for i in 0u64 .. cuts {
+        std.json.begin_object(mut b)
+        write_reopen(mut b, "\(path).\(i + 1)")
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+fn drill(op: String, path: String, name: String) -> String {
+    "hirsel prof \(op) \(shell_word(path)) \(shell_word(name))"
+}
+
+fn write_drill(mut b: std.json.Builder, path: String, name: String) {
+    std.json.builder_field_str(mut b, "annotate_command", drill("annotate", path, name))
+    std.json.builder_field_str(mut b, "callers_command", drill("callers", path, name))
+}
+
+pub type Work {
+    count: Option[u64],
+    unit: Option[String],
+    source: String,
+}
+
+fn nonempty_meta(p: hprof_format.Hprof, key: String) -> Option[String] {
+    let value = hprof_format.meta_get(p, key)?
+    if string.is_empty(value) {
+        return None
+    }
+    Some(take value)
+}
+
+pub fn work(p: hprof_format.Hprof, flag: Option[String]) -> Result[Work, String] {
+    let mut count: Option[u64] = None
+    let mut unit: Option[String] = None
+    let mut source = "none"
+    if let Some(raw) = flag {
+        let n = if let Some((n, name)) = string.split_once(raw, ":") {
+            if string.is_empty(string.trim(name)) || string.contains(name, ":") {
+                return Error("expected positive work units N[:UNIT]")
+            }
+            unit = Some(string.from(name))
+            string.from(n)
+        } else {
+            clone(raw)
+        }
+        count = Some(int.parse_uint(n, 10) ?=> |_| "expected positive work units N[:UNIT]")
+        source = "flag"
+    } else {
+        count = hprof_format.meta_u64(p, "prof.work_units")?
+        if option.is_some(count) {
+            source = "archive"
+            unit = nonempty_meta(p, "prof.work_unit_name")
+        }
+    }
+    if count == Some(0u64) {
+        return Error("work units must be positive")
+    }
+    Ok(Work(count: count, unit: take unit, source: take source))
+}
+
+fn write_work(mut b: std.json.Builder, key: String, w: Work) {
+    std.json.builder_field_object(mut b, key)
+    std.json.builder_key(mut b, "count")
+    prof_export.write_optional_count(mut b, w.count)
+    std.json.builder_key(mut b, "unit")
+    std.json.builder_opt_str(mut b, w.unit)
+    std.json.builder_field_str(mut b, "source", w.source)
     std.json.end_object(mut b)
+}
+
+fn per(value: Option[f64], w: Work) -> Option[f64] {
+    Some(value? / real(w.count?))
+}
+
+fn number_value(n: Option[u64]) -> Option[f64] {
+    Some(real(n?))
+}
+
+fn write_value(mut b: std.json.Builder, key: String, n: Option[f64]) {
+    std.json.builder_key(mut b, key)
+    match n {
+        None => std.json.builder_null(mut b),
+        Some(x) => std.json.builder_f64(mut b, x),
+    }
+}
+
+fn display_number(n: Option[f64]) -> String {
+    let Some(value) = n else {
+        return "?"
+    }
+    let mut s = ""
+    if float.eq(float.floor(value), value) {
+        std.float.push_fixed64(mut s, value, 0)
+    } else {
+        std.float.push_fixed64(mut s, value, 3)
+    }
+    take s
+}
+
+fn source_status(p: hprof_format.Hprof) -> Result[String, String] {
+    if option.unwrap_or(hprof_format.meta_u64(p, "source_stale")?, 0) > 0 {
+        return Ok("stale")
+    }
+    let verified = option.unwrap_or(hprof_format.meta_u64(p, "source_verified_lines")?, 0)
+    if verified > 0 && verified >= list.len(p.source_snippets) {
+        return Ok("verified")
+    }
+    Ok("unverified")
+}
+
+fn provenance(p: hprof_format.Hprof) -> Result[List[(String, Option[String])], String] {
+    let mut fields: List[(String, Option[String])] = []
+    for key in [
+        "revision",
+        "compiler_id",
+        "workload",
+        "config",
+        "scenario",
+        "replicate",
+        "build_report_digest",
+    ] {
+        list.push(mut fields, (clone(key), nonempty_meta(p, "prof.\(key)")))
+    }
+    for key in ["build_id", "image_digest", "target", "cmdline", "capture_mode"] {
+        list.push(mut fields, (clone(key), nonempty_meta(p, key)))
+    }
+    list.push(mut fields, ("source_status", Some(source_status(p)?)))
+    Ok(take fields)
+}
+
+fn timing(p: hprof_format.Hprof) -> Result[List[(String, Option[u64])], String] {
+    let start = hprof_format.meta_u64(p, "start_ns")?
+    let duration = hprof_format.meta_u64(p, "duration_ns")?
+    let end = match (start, duration) {
+        (Some(t), Some(n)) => int.checked_add(t, n),
+        _ => None,
+    }
+    Ok([
+        ("freq_hz", hprof_format.meta_u64(p, "freq_hz")?),
+        ("window_start_ns", start),
+        ("window_end_ns", end),
+        ("duration_ns", duration),
+    ])
+}
+
+fn measured(c: CausesResult, event: String) -> Option[f64] {
+    for s in c.sampling {
+        if s.event == event {
+            return number_value(s.counted)
+        }
+    }
+    None
+}
+
+type Metrics {
+    totals: List[(String, Option[f64])],
+    residuals: List[(String, Option[f64])],
+}
+
+fn metrics(p: hprof_format.Hprof, c: CausesResult, io: List[IoSite]) -> Result[Metrics, String] {
+    let mut bytes_allocated: f64 = 0.0
+    let mut allocations: f64 = 0.0
+    for a in p.mem_alloc_agg {
+        bytes_allocated += real(a.estimated_bytes_x1000) / 1000.0
+        allocations += real(a.estimated_count_x1000) / 1000.0
+    }
+    let traffic = c.memory_recorded || !list.is_empty(p.mem_alloc_agg)
+    let mut wait_ns: f64 = 0.0
+    let mut waited = false
+    for span in p.task_slices {
+        if span.state == "waiting" {
+            if let Some(end) = span.end_ns && option.is_none(span.boundary) {
+                wait_ns += real(int.saturating_sub(end, span.start_ns))
+                waited = true
+            }
+        }
+    }
+    let mut io_ns: f64 = 0.0
+    let mut ops: f64 = 0.0
+    let mut written: f64 = 0.0
+    let mut known = !list.is_empty(io)
+    for site in io {
+        io_ns += real(site.total_ns)
+        ops += real(site.ops)
+        if let Some(n) = site.written {
+            written += real(n)
+        } else {
+            known = false
+        }
+    }
+    let x = view c.residuals
+    Ok(Metrics(
+        totals: [
+            ("wall_ns", number_value(hprof_format.meta_u64(p, "duration_ns")?)),
+            ("cpu_ns", measured(c, "cpu-clock")),
+            ("cycles", measured(c, "cycles")),
+            ("instructions", measured(c, "instructions")),
+            (
+                "alloc_bytes",
+                if traffic {
+                    Some(bytes_allocated)
+                } else {
+                    None
+                },
+            ),
+            (
+                "alloc_count",
+                if traffic {
+                    Some(allocations)
+                } else {
+                    None
+                },
+            ),
+            (
+                "io_ops",
+                if !list.is_empty(io) {
+                    Some(ops)
+                } else {
+                    None
+                },
+            ),
+            (
+                "io_ns",
+                if !list.is_empty(io) {
+                    Some(io_ns)
+                } else {
+                    None
+                },
+            ),
+            (
+                "io_written",
+                if known {
+                    Some(written)
+                } else {
+                    None
+                },
+            ),
+            (
+                "wait_ns",
+                if waited {
+                    Some(wait_ns)
+                } else {
+                    None
+                },
+            ),
+            (
+                "path_wait_ns",
+                if c.tasks_recorded {
+                    Some(real(c.path.waiting_ns))
+                } else {
+                    None
+                },
+            ),
+            (
+                "path_io_ns",
+                if c.tasks_recorded {
+                    Some(real(c.path.io_ns))
+                } else {
+                    None
+                },
+            ),
+        ],
+        residuals: [
+            ("omitted_tail_ns", Some(real(x.omitted_tail_ns))),
+            ("unobserved_ns", Some(real(c.path.unobserved_ns - x.omitted_tail_ns))),
+            ("hidden_by_limit_ns", Some(real(x.hidden_by_limit_ns))),
+            ("withheld_ns", Some(real(x.withheld_ns))),
+            ("cpu_hidden_by_limit_ns", Some(real(x.cpu_hidden_by_limit_ns))),
+            ("cpu_withheld_ns", Some(real(x.cpu_withheld_ns))),
+            ("profiler_ns", Some(real(c.cpu.profiler_ns))),
+            ("unnamed_ns", Some(real(c.cpu.unnamed_ns))),
+            ("unsampled_ns", Some(real(c.cpu.unsampled_ns))),
+        ],
+    ))
+}
+
+fn write_uncertainty(mut b: std.json.Builder, within: String) {
+    std.json.builder_field_object(mut b, "uncertainty")
+    std.json.builder_field_str(mut b, "within_run_sampling", within)
+    std.json.builder_field_null(mut b, "between_run_variance")
+    std.json.end_object(mut b)
+}
+
+fn metrics_text(mut out: String, fields: List[(String, Option[f64])], w: Work) {
+    for (name, value) in fields {
+        string.push(mut out, " \(name)=\(display_number(value))")
+        if option.is_some(w.count) && option.is_some(value) {
+            string.push(
+                mut out, " (\(display_number(per(value, w)))/\(option.unwrap_or(clone(w.unit), "unit")))",
+            )
+        }
+    }
+    string.push(mut out, "\n")
+}
+
+fn quality_text(mut out: String, p: hprof_format.Hprof, q: QualityReport, c: CausesResult) {
+    string.push(
+        mut out, "\(q.verdict) · \(c.samples_attributable)/\(c.samples_total) attributable samples · \(c.cpu_attribution)",
+    )
+    for warning in q.warnings {
+        string.push(mut out, " \(warning)")
+    }
+    string.push(
+        mut out, "\nLosses · samples \(display_number(number_value(c.samples_lost))) · runtime \(display_number(number_value(c.events_lost))) (\(c.runtime_loss_status))\n",
+    )
+    let mut detail = false
+    for m in p.meta {
+        if string.starts_with(m.key, "cpu_pmu_unavailable.")
+            || string.starts_with(m.key, "cpu_loss_read.")
+            || string.starts_with(m.key, "cpu_throttled") {
+            string.push(mut out, "\(m.key)=\(m.value) ")
+            detail = true
+        }
+    }
+    if detail {
+        string.push(mut out, "\n")
+    }
+    for t in c.sampling {
+        string.push(
+            mut out, "\(t.event) retained \(t.sampled) · drained \(display_number(number_value(t.drained))) · counted \(display_number(number_value(t.counted)))\n",
+        )
+    }
+}
+
+fn action_text(mut out: String, path: String, name: String) {
+    string.push(mut out, "  \(drill("annotate", path, name))\n  \(drill("callers", path, name))\n")
+}
+
+fn write_actions(mut b: std.json.Builder, s: SummaryResult, path: String, w: Work) {
+    std.json.builder_field_array(mut b, "actionable_costs")
+    for h in s.hotspots {
+        for row in h.rows {
+            if row.self_total == 0 {
+                continue
+            }
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "event", h.event)
+            std.json.builder_field_str(mut b, "function", row.key)
+            write_count_field(mut b, "self_total", row.self_total)
+            write_count_field(mut b, "inclusive_total", row.inclusive_total)
+            std.json.builder_field_bool(mut b, "inclusive_total_is_minimum", row.is_minimum)
+            write_value(mut b, "self_per_work_unit", per(Some(real(row.self_total)), w))
+            write_value(mut b, "inclusive_per_work_unit", per(Some(real(row.inclusive_total)), w))
+            write_drill(mut b, path, row.key)
+            std.json.end_object(mut b)
+        }
+    }
+    std.json.end_array(mut b)
+}
+
+pub fn report(
+    p: hprof_format.Hprof,
+    path: String,
+    flag: Option[String],
+    limit: u64,
+    causes: bool,
+    text: bool,
+) -> Result[String, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let w = work(p, flag)?
+    let q = compute_quality(p)?
+    let s = summary_for(p, limit, causes, q)?
+    let c = view s.causes
+    let lim = std.order.min(5u64, limit)
+    let costs = costs_for(p, lim, q)?
+    let io = io_sites(p)?
+    let figures = metrics(p, c, io)?
+    let fields = provenance(p)?
+    let times = timing(p)?
+    if text {
+        let mut out = "Reopen: \(reopen(path))\n"
+        for (key, value) in fields {
+            if let Some(v) = value {
+                string.push(mut out, "\(key)=\(v) ")
+            }
+        }
+        string.push(mut out, "\n")
+        for (key, value) in times {
+            if let Some(n) = value {
+                string.push(mut out, "\(key)=\(n) ")
+            }
+        }
+        string.push(mut out, "\n")
+        quality_text(mut out, p, q, c)
+        if let Some(n) = w.count {
+            string.push(
+                mut out, "Work · \(n) \(option.unwrap_or(clone(w.unit), "units")) (\(w.source))\n",
+            )
+        }
+        string.push(mut out, "Totals")
+        metrics_text(mut out, figures.totals, w)
+        string.push(mut out, "Residuals")
+        metrics_text(mut out, figures.residuals, Work(count: None, unit: None, source: "none"))
+        for stage in s.stages.limits.rows {
+            string.push(
+                mut out, "Stage \(stage.stage) · busy \(stage.busy_ns)..\(stage.most_busy_ns) ns · \(stage.open_intervals) open\n",
+            )
+        }
+        for stage in s.stages.durations.rows {
+            string.push(
+                mut out, "Stage \(stage.stage) · closed \(stage.total_ns) ns · \(stage.boundary_intervals) boundary\n",
+            )
+        }
+        if let Some(u) = view s.units {
+            for wait in u.waits.rows {
+                string.push(
+                    mut out, "Wait \(wait.state) \(wait.cause) · closed \(display_number(number_value(wait.total_ns))) ns · open ≥\(wait.open_ns) ns\n",
+                )
+            }
+        }
+        for site in list.slice(io, 0, std.order.min(lim, list.len(io))) {
+            string.push(
+                mut out, "I/O \(site.site)/\(site.operation) · \(site.ops) ops · \(site.total_ns) ns · \(site.open) open\n",
+            )
+        }
+        for cost in costs.rows.rows {
+            string.push(mut out, "\(cost.kind) \(cost.file):\(cost.line) · \(cost.outcome)")
+            if let Some(o) = view cost.observed {
+                string.push(
+                    mut out, " · \(display_number(number_value(o.executions))) executions · \(display_number(number_value(o.copied_bytes))) copied bytes",
+                )
+            }
+            string.push(mut out, "\n")
+        }
+        for h in s.hotspots {
+            for row in h.rows {
+                let bound = if row.is_minimum {
+                    "≥"
+                } else {
+                    ""
+                }
+                string.push(
+                    mut out, "\(h.event) \(row.key) · self \(row.self_total) · inclusive \(bound)\(row.inclusive_total)\n",
+                )
+                if row.self_total > 0 {
+                    action_text(mut out, path, row.key)
+                }
+            }
+        }
+        string.push(
+            mut out,
+            "Intervals describe within-run sampling. Between-run variance is unknown.\n",
+        )
+        string.push(mut out, causes_text(c))
+        return Ok(take out)
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "quality")
+    write_quality(mut b, q)?
+    std.json.builder_field_object(mut b, "result")
+    if causes {
+        cause_fields(mut b, c, path)
+    } else {
+        summary_fields(mut b, s, path)
+    }
+    write_reopen(mut b, path)
+    std.json.builder_field_object(mut b, "provenance")
+    for (key, value) in fields {
+        std.json.builder_key(mut b, key)
+        std.json.builder_opt_str(mut b, value)
+    }
+    for (key, value) in times {
+        std.json.builder_key(mut b, key)
+        prof_export.write_optional_count(mut b, value)
+    }
+    std.json.end_object(mut b)
+    write_work(mut b, "work_units", w)
+    std.json.builder_field_object(mut b, "totals")
+    for (key, n) in figures.totals {
+        write_value(mut b, key, n)
+    }
+    std.json.end_object(mut b)
+    std.json.builder_field_object(mut b, "per_work_unit")
+    for (key, n) in figures.totals {
+        write_value(mut b, key, per(n, w))
+    }
+    std.json.end_object(mut b)
+    std.json.builder_key(mut b, "costs")
+    write_costs(mut b, costs)
+    std.json.builder_key(mut b, "io_sites")
+    write_io_sites(mut b, prof_export.capped(take io, lim))
+    std.json.builder_key(mut b, "host_sites")
+    write_host_sites(mut b, prof_export.capped(host_sites(p)?, lim))
+    write_uncertainty(mut b, "95% intervals on sampled causes")
+    write_actions(mut b, s, path, w)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    Ok("\(std.json.finish_builder(take b))\n")
 }

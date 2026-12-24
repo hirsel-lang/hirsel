@@ -131,10 +131,14 @@ fn set_stage(status: u64, stage: u64) noalloc {
 }
 
 @private_kernel
-fn structured(argv: u64) -> bool noalloc {
+fn structured(argv: u64, exec: bool) -> bool noalloc {
     let op = rt.load64(argv)
     let mut found = false
-    if op != 0 && c.strlen(op) == 3 && rt.load32(op) == 0x6e7572 {
+    if op != 0
+        && (
+            (!exec && c.strlen(op) == 3 && rt.load32(op) == 0x6e7572)
+                || (exec && c.strlen(op) == 4 && rt.load32(op) == 0x63657865)
+        ) {
         let mut i = 8
         let mut word = rt.load64(argv + i)
         while word != 0 && !found {
@@ -180,7 +184,7 @@ const next_format: u64 = 0x756c252c
 
 @private_kernel
 fn respond(exe: u64, limits: u64, args: u64, status: u64, rc: u64) -> u64 noalloc {
-    let word = rt.stack_alloc(80, 8)
+    let word = rt.stack_alloc(104, 8)
     let stage = rt.load32(status + 4)
     let errno = if rc == 0 {
         0
@@ -189,7 +193,8 @@ fn respond(exe: u64, limits: u64, args: u64, status: u64, rc: u64) -> u64 noallo
     }
     let mut n = c.snprintf(word, 32, rt.global(result_format), stage)
     n = n + c.snprintf(word + n, 24, rt.global(next_format), errno)
-    let _ = c.snprintf(word + n, 24, rt.global(next_format), rt.load32(status))
+    n = n + c.snprintf(word + n, 24, rt.global(next_format), rt.load32(status))
+    let _ = c.snprintf(word + n, 24, rt.global(next_format), rt.load64(status + 16))
     rt.store64(args + 8, word)
     let mut failed = rt.syscall(8, rt.load64(status + 8), 0, 0)
     if failed == 0 {
@@ -514,6 +519,7 @@ fn supervise(
     plan_end: u64,
     buf: u64,
     status: u64,
+    report_fd: u64,
 ) -> u64 noalloc {
     let mode = rt.load64(plan)
     let first = if rt.load64(plan + 56) & 64 != 0 {
@@ -750,6 +756,9 @@ fn supervise(
                             }
                         }
                         if flight != 0 {
+                            if rc == 0 {
+                                rt.store64(status + 16, rt.load64(flight + 440))
+                            }
                             if rt.load64(flight + 48) != 0 {
                                 close_file(rt.load64(flight + 48))
                             }
@@ -810,6 +819,19 @@ fn supervise(
                             } else if rc == 0 {
                                 rc = publish(result, output, buf)
                             }
+                            if rc == 0 && mode != 4 && rt.load64(status + 8) == 0 {
+                                let saved = rt.stack_alloc(48, 8)
+                                rt.store64(saved, 0x3d6465766173)
+                                rt.store64(saved + 40, 0x756c25)
+                                let _ = c.snprintf(
+                                    saved + 6,
+                                    32,
+                                    saved + 40,
+                                    rt.load64(status + 16),
+                                )
+                                rt.store64(args + 8, saved)
+                                rc = invoke(0, 0, exe, dir, args, report_fd)
+                            }
                             close_file(result)
                         }
                     }
@@ -856,12 +878,13 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
             skip = 3
         }
     }
-    let json = skip < argc && structured(argv + 8 * skip)
+    let json = skip < argc && structured(argv + 8 * skip, false)
+    let exec_json = skip < argc && structured(argv + 8 * skip, true)
     if json {
         set_stage(status, guest_streams(buf))
     }
     let exe = checked_image(buf)
-    let args = c.calloc(argc + 2, 8)
+    let args = c.calloc(argc + 3, 8)
     let tag = rt.stack_alloc(16, 8)
     rt.store64(tag, 0x006e616c70)
     let mut rc = exe
@@ -875,7 +898,14 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
         }
         rt.store64(args, rt.load64(argv))
         rt.store64(args + 8, tag)
-        rt.copy(args + 16, argv + 8 * skip, (argc - skip) * 8)
+        let cwd = rt.stack_alloc(4104, 8)
+        rt.store64(cwd, 0x3d647763)
+        if rt.sys_errno(rt.syscall(79, cwd + 4, 4096)) == 0 {
+            rt.store64(args + 16, cwd)
+            rt.copy(args + 24, argv + 8 * skip, (argc - skip) * 8)
+        } else {
+            rt.copy(args + 16, argv + 8 * skip, (argc - skip) * 8)
+        }
         let planfd = rt.syscall(319, tag, 1)
         rc = planfd
         if json && rt.sys_errno(planfd) == 0 {
@@ -901,7 +931,34 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
                 if size >= 84 && size <= 4194304 {
                     let plan = rt.syscall(9, 0, size, 3, 2, planfd, 0)
                     if rt.sys_errno(plan) == 0 {
-                        rc = supervise(exe, cli, args, envp, plan, plan + size, buf, status)
+                        let report_fd = if exec_json {
+                            rt.syscall(72, 1, 1030, 3)
+                        } else {
+                            1
+                        }
+                        if rt.sys_errno(report_fd) != 0 {
+                            rc = report_fd
+                        } else {
+                            rc = if exec_json && prof_dup(2, 1) != 1 {
+                                0 - 9
+                            } else {
+                                supervise(
+                                    exe,
+                                    cli,
+                                    args,
+                                    envp,
+                                    plan,
+                                    plan + size,
+                                    buf,
+                                    status,
+                                    report_fd,
+                                )
+                            }
+                            if exec_json {
+                                let restored = prof_dup(report_fd, 1)
+                                close_file(report_fd)
+                            }
+                        }
                     }
                 }
             }
@@ -949,8 +1006,8 @@ const denied_format: Inline[
 @private_kernel
 pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
     let buf = rt.syscall(9, 0, 270336, 3, 34, 0 - 1, 0)
-    let status = rt.stack_alloc(16, 8)
-    rt.zero(status, 16)
+    let status = rt.stack_alloc(24, 8)
+    rt.zero(status, 24)
     let mut rc = buf
     if rt.sys_errno(buf) == 0 {
         let op = rt.load64(argv + 8)
