@@ -1059,7 +1059,8 @@ Reject duplicate prefixes, malformed trust or contradictory trust for the same o
 The toolchain ships a built-in `Global` route: the public origin with the release, status and
 legal keys of its deployed discovery document and that document's quorum, `Preview` until
 witnessed selection is activated. User routes still win by longest prefix, and a user `Global`
-row replaces the built-in one.
+row replaces the built-in one. The user's `host.registry` settings apply to every route,
+the built-in one included.
 A manifest, remote index, redirect or fetched dependency cannot supply trust or reroute
 a scope. Never fall back from a failing private route to the public one. Key caches and
 verified checkpoints by origin, log and trust policy. Changing a URL for a pinned manifest

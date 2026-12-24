@@ -23,31 +23,31 @@ fn route_value(
     Ok(take text)
 }
 
-fn optional_field(
-    doc: source.hdata.Document,
-    node: source.hdata.NodeId,
-    name: String,
-) -> Result[Option[source.hdata.NodeId], String] {
-    let Some(
-        value,
-    ) = source.hdata.field(doc, node, name) ?=> |_| "config.hdata: duplicate \(name)" else {
-        return Ok(None)
-    }
-    Ok(dep_edit_core.dep_cfg_some(doc, value))
-}
-
-fn configured_freshness(doc: source.hdata.Document) -> Result[u64, String] {
+/// The seconds the user's config gives `host.registry.NAME`, or `default` where it gives none.
+fn registry_seconds(doc: source.hdata.Document, name: String, default: u64) -> Result[u64, String] {
     let mut at = source.hdata.root()
-    for name in ["host", "registry", "witness_fresh_s"] {
-        let Some(next) = optional_field(doc, at, name)? else {
-            return Ok(86400)
+    for part in ["host", "registry", clone(name)] {
+        let Some(
+            value,
+        ) = source.hdata.field(doc, at, part) ?=> |_| "config.hdata: duplicate \(part)" else {
+            return Ok(default)
         }
-        at = next
+        if dep_edit_core.dep_cfg_is(doc, value, source.hdata.NAME, "None") {
+            return Ok(default)
+        }
+        let Some(inner) = dep_edit_core.dep_cfg_some(doc, value) else {
+            return Error(
+                "\(config_site(doc, "config.hdata", value)): write `\(part)` as Some(...) or None",
+            )
+        }
+        at = inner
     }
-    let Some(seconds) = dep_edit_core.dep_cfg_u32(doc, at) else {
-        return Error("config.hdata: invalid witness_fresh_s")
+    let Some(seconds) = dep_edit_core.dep_cfg_u64(doc, at) else {
+        return Error(
+            "\(config_site(doc, "config.hdata", at)): `host.registry.\(name)` must be a whole number of seconds that fits in a u64",
+        )
     }
-    Ok(int.widen(seconds))
+    Ok(seconds)
 }
 
 pub type GitCredentialSpec = BearerFile(String) | BasicTokenFile(user: String, file: String)
@@ -348,24 +348,31 @@ pub fn configured_git_auth(data: Bytes, path: String) -> Result[List[GitAuthRout
     validate_user_config(doc, path)
 }
 
-/// The routes in one user's `hirsel/config.hdata`. An empty prefix is the global route.
+/// The routes in one user's `hirsel/config.hdata`. An empty prefix is the global route, which
+/// is the public registry under the user's limits where the file names no other.
 pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
     let doc = source.hdata.read(clone(data), source.hdata.limits())
         ?=> |r| source.hdata.format_refusal("config.hdata", data, r)
     let _ = validate_user_config(doc, "config.hdata")?
+    let freshness = registry_seconds(doc, "witness_fresh_s", WITNESS_FRESH_S)?
+    let min_age = registry_seconds(doc, "min_age_s", MIN_AGE_S)?
     let mut entries: List[(String, Trust)] = []
+    let mut public = public_trust()?
+    public.freshness = freshness
+    public.min_age = min_age
     let Some(
         rows,
     ) = source.hdata.field(doc, source.hdata.root(), "routes")
         ?=> |_| "config.hdata: duplicate routes" else {
-        return Ok(entries)
+        return Ok([("", take public)])
     }
-    let freshness = configured_freshness(doc)?
+    let mut global = false
     let size = source.hdata.node(doc, rows).count
     for i in 0u32 .. size {
         let row = source.hdata.child(doc, rows, i)
         let prefix = route_field(doc, row, "prefix")?
         let scope = if dep_edit_core.dep_cfg_is(doc, prefix, source.hdata.NAME, "Global") {
+            global = true
             ""
         } else if dep_edit_core.dep_cfg_is(doc, prefix, source.hdata.CALL, "HostPrefix") {
             let Some(
@@ -404,19 +411,32 @@ pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
                     legal_key: pkg_archive_core.read_digest(legal, mut at)?,
                     witnesses: take witnesses,
                     freshness,
+                    min_age,
                 ),
             ),
         )
     }
+    if !global {
+        list.push(mut entries, ("", take public))
+    }
     Ok(take entries)
 }
 
-/// The user's routes with each command-line pin replacing the route it names.
+/// The user's routes with each command-line pin replacing the route it names, under the limits
+/// the user's config sets for every route.
 pub fn pinned_routes(
     configured: List[(String, Trust)],
     pins: List[(String, Trust)],
 ) -> Result[Routes, String] {
-    let mut rows = clone(pins)
+    let mut rows: List[(String, Trust)] = []
+    for (scope, pin) in pins {
+        let mut trust = clone(pin)
+        if let Some((_, user)) = list.first(configured) {
+            trust.freshness = user.freshness
+            trust.min_age = user.min_age
+        }
+        list.push(mut rows, (clone(scope), take trust))
+    }
     for (prefix, trust) in configured {
         let mut replaced = false
         for (scope, _) in pins {

@@ -45,7 +45,7 @@ if [[ ${3:-} == --install-only ]]; then
     cd "$tmp/client"
     route() {
         cat >"$XDG_CONFIG_HOME/hirsel/config.hdata" <<CONFIG
-user_v1.Config(routes:[Route(prefix:Global,url:"$origin",release_key:"$1",status_key:"$status",legal_key:"$(printf %s "$legal" | xxd -r -p | base64 -w0)",quorum:Preview)])
+user_v1.Config(routes:[Route(prefix:Global,url:"$origin",release_key:"$1",status_key:"$status",legal_key:"$(printf %s "$legal" | xxd -r -p | base64 -w0)",quorum:Preview)]${2:+,host:Some(ClientHost(registry:Some(RegistryClient(min_age_s:Some($2)))))})
 CONFIG
     }
     cat >hirsel.hdata <<'MANIFEST'
@@ -82,6 +82,16 @@ MANIFEST
         rm "$tmp/$scope/$fault"
     done
     refuse_add offline install.test/parent@1 --offline
+    route "$log" 5000000000
+    refuse_add "5000000000-second cooldown" install.test/parent@1
+    for pin in "" "install.test,$origin,$log,$status,$legal"; do
+        if HIRSEL_CACHE_DIR="$tmp/cache" "$cli" pkg add --roots "$tmp/$scope/ca.pem" ${pin:+--registry "$pin"} parent install.test/parent@1 >"$tmp/error" 2>&1; then
+            exit 1
+        fi
+        grep -F "5000000000-second cooldown" "$tmp/error" || { cat "$tmp/error" >&2; exit 1; }
+        untouched
+    done
+    route "$log"
     refuse_add "1.2.0 is not published" install.test/parent@1.2.0
     "$cli" add install.test/parent@1 --plan --package-store packages
     untouched

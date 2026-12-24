@@ -14,6 +14,15 @@ hirsel add hirsel.ai/archive@1.0.2
 
 `hirsel add` binds a library in the current package. Adding a major (`hirsel.ai/archive@1`) selects the newest version that has cleared the 72-hour cooldown. Pin an exact version when you want a newly published build right away.
 
+Set [`host.registry.min_age_s`](launch-settings.md#host-registry-min-age-s) in `~/.config/hirsel/config.hdata` to change the cooldown. This waits 7 days:
+
+```hdata
+user_v1.Config(
+    routes: [],
+    host: Some(ClientHost(registry: Some(RegistryClient(min_age_s: Some(604800))))),
+)
+```
+
 `hirsel update` moves bindings you already have. With no argument it re-reads every binding and selects the newest root that every edge accepts. `hirsel update hirsel.ai/archive@1.0.3` moves every member that binds `hirsel.ai/archive@1` to that exact release together. When `hirsel add` refuses a version because another member pins the current one, it prints the `hirsel update` command that moves them all.
 
 A Git binding that names a branch or tag moves with `hirsel update`. One that names only a commit stays there, and `hirsel update` prints the `hirsel add` command that changes it. `hirsel add` takes a branch, a tag or a full 40-digit commit, never a shortened one.
