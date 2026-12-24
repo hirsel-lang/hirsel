@@ -1147,11 +1147,12 @@ fn install_cut(
     )
     db.accounting.checkpointed = generation
     db.accounting.tiered_reserve = cut_pager_reserve(db, delta)
-    if db.accounting.changes == pin_changes {
+    let unchanged = db.accounting.changes == pin_changes
+    if unchanged {
         db.accounting.resident = base.account
         db.accounting.settled = pin_changes
+        db.accounting.tiered = settled_tiered
     }
-    db.accounting.tiered = settled_tiered
     db.accounting.page_resident = resident_pages
     let mut staged_now = take staged
     let wants_emitted = match emitted_out {
@@ -1162,12 +1163,18 @@ fn install_cut(
         emitted_out = Some(replace(mut staged_now.emitted, map.new()))
     }
     let leased_step = build_leased_step(db, delta)
-    let held_delta = install_tiered_holders(mut db, take delta, take staged_now)
+    let held_delta = if unchanged {
+        install_tiered_holders(mut db, take delta, take staged_now)
+    } else {
+        take delta
+    }
     pages.install_head_slots(mut db.holders, take slots)
     install_holder_delta(mut db, take held_delta)
-    install_cut_banks(mut db, take banks)
-    if let Some(take bases) = take tail_bases {
-        pages.set_holder_bases(mut db.holders, Some(take bases))
+    if unchanged {
+        install_cut_banks(mut db, take banks)
+        if let Some(take bases) = take tail_bases {
+            pages.set_holder_bases(mut db.holders, Some(take bases))
+        }
     }
     record_leased_step(mut db, take leased_step)
     queue_removals(mut db, take removals)
@@ -1436,6 +1443,36 @@ fn tend_cut(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
     }
 }
 
+// Inspect the hydrated pin. Even an idle compaction can retire class 3/4
+// packs and relocate resident chunks, requiring an atomic holder install.
+fn cut_needs_atomic_install(db: Db) -> bool {
+    let packs = disk_state(db).packs
+    if std.omap.len(manifest.direct_packs(packs).stamps.values) != 0 {
+        return true
+    }
+    for head in pages.holder_heads(db.holders) {
+        if pages.tiered_collections(head.roots.collections.root) {
+            return true
+        }
+    }
+    for pin in pages.holder_pins(db.holders) {
+        if pages.tiered_collections(pin.roots.collections.root) {
+            return true
+        }
+    }
+    let mut inventory = std.omap.range(
+        manifest.pack_locations(packs).packs.values,
+        Unbounded,
+        Unbounded,
+    )
+    while let Some((_, pack)) = std.omap.next(mut inventory) forever {
+        if pack.class == 3 || pack.class == 4 {
+            return true
+        }
+    }
+    false
+}
+
 // One cut quantum: the pin of a due cut, or the next stage of the one in
 // flight. On objects@1 every commit waits from pin to publish (TEND-6), so
 // its cut is one quantum; a Tiered cut is one quantum until the install
@@ -1490,6 +1527,12 @@ fn tend_cut_quantum(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
                     keep_refused_releases(mut db, releasing)
                     return Error(refuse_requested_pin(mut db, take asked, take problem))
                 },
+            }
+            if cut_needs_atomic_install(db) {
+                if let Error(take problem) = finish_tended_cut(mut db) {
+                    return Error(refuse_requested_pin(mut db, take asked, take problem))
+                }
+                return Ok(Install)
             }
             Ok(Pin)
         },

@@ -673,27 +673,7 @@ fn disk_test_tend_cut_commits_preserve_directory_allocation(
     let limits = Limits(rows: 64, byte_limit: 262144, postings: 4096)
     let mut next_key = 0u64
     for round in 0u64 .. 16 {
-        // Grow past checkpoint_bytes (below TEND-6 high-water 2 * checkpoint_bytes)
-        // so the next tend quantum pins a multi-quantum cut. The values are
-        // incompressible, so COMMIT_ZSTD1 frames still count toward the cut.
-        while !cut_due(db) limit 64 {
-            let batch_end = next_key + 128
-            let seeded = run(
-                mut db,
-                None,
-                (copy_env(t), next_key, batch_end),
-                fn(mut tx: Tx, env: (Table[u64, u64], u64, u64)) -> Result[(), Error] {
-                    for k in env.1 .. env.2 {
-                        put(mut tx, env.0, k, splitmix64(k))?
-                    }
-                    Ok(())
-                },
-            )?
-            if let Committed(_) = seeded {} else {
-                fail("batch commit did not commit")
-            }
-            next_key = batch_end
-        }
+        next_key = tend_fill_journal(mut db, t, next_key, None)?
         let mut cut_pinned = false
         let mut installed = false
         let mut overlapped_commits = 0u64
@@ -932,4 +912,189 @@ fn disk_test_relief_quanta_paces_and_gates_only_at_pin(
         fail("TEND-6 relief law: backpressure left U at or above H_w")
     }
     close(take db)
+}
+
+fn tend_fill_journal(
+    mut db: Db,
+    t: Table[u64, u64],
+    first: u64,
+    steps: Option[u64],
+) -> Result[u64, Error] waits {
+    let mut next_key = first
+    while !cut_due(db) limit 64 {
+        let batch_end = next_key + 128
+        let seeded = run(
+            mut db,
+            steps,
+            (copy_env(t), next_key, batch_end),
+            fn(mut tx: Tx, env: (Table[u64, u64], u64, u64)) -> Result[(), Error] {
+                for k in env.1 .. env.2 {
+                    put(mut tx, env.0, k, splitmix64(k))?
+                }
+                Ok(())
+            },
+        )?
+        blob_law_done(take seeded, "tend seed")?
+        next_key = batch_end
+    }
+    Ok(next_key)
+}
+
+fn tend_start_cut(mut db: Db, rows: Table[u64, u64]) -> Result[CutStage, Error] waits {
+    let _ = tend_fill_journal(mut db, rows, 0, Some(BLOB_LAW_STEPS))?
+    for _ in 0u64 .. 64 {
+        if let Cut(stage) = tend_law(mut db)?.did {
+            return Ok(stage)
+        }
+    }
+    Error(Missing("tend did not start a cut"))
+}
+
+fn tend_blob_cut(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    pending: bool,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    opts.checkpoint_bytes = 32768
+    let mut db = open_funded(tasks, dir, c, r, opts)?
+    let mut schema = declare(db, Migrate)?
+    let declared: TableDecl[u64, u64] = declare_table(mut schema, "rows")?
+    let rows = finish(mut schema, take declared)?
+    let files = declare_blobs(
+        mut schema,
+        "direct",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    )?
+    let _ = seal(mut db, take schema)?
+    let upload = blob_law_begin(mut db, files)?
+    if pending {
+        let _ = blob_law_append(mut db, files, upload, 0, 1, 4096)?
+        assert(std.omap.len(manifest.direct_packs(disk_state(db).packs).stamps.values) != 0)
+    }
+    let stage = tend_start_cut(mut db, rows)?
+    if pending {
+        lix_write(mut db, rows, 0, None)?
+        lix_write(mut db, rows, 99999, Some(77))?
+        let _ = tend_until_idle(mut db)?
+    } else {
+        let Pin = stage else {
+            return Error(Missing("expected Pin"))
+        }
+        let _ = blob_law_append(mut db, files, upload, 0, 1, 4096)?
+    }
+    let named = blob_law_attach(mut db, files, 11, upload)?
+    close(take db)?
+    let mut opened = open_funded(tasks, dir, c, r, opts)?
+    let rd = reader(opened)?
+    let held = snapshot(opened)
+    if pending {
+        assert(get(rd, held, rows, 0)? == None)
+        assert(get(rd, held, rows, 99999)? == Some(77))
+        let Install = stage else {
+            return Error(Missing("expected Install"))
+        }
+    }
+    assert(blob_info(rd, held, files, 11)? == Some(clone(named)))
+    blob_law_reads(rd, held, files, named, blob_law_widths(1, 4096, 0))?
+    close(take opened)
+}
+
+@test
+fn disk_test_tend_pending_blob_preserves_edits(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    tend_blob_cut(d, c, r, tasks, true)
+}
+
+@test
+fn disk_test_tend_first_blob_after_pin(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    tend_blob_cut(d, c, r, tasks, false)
+}
+
+@test
+fn disk_test_tend_empty_tiered_first_insert(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut opts = l70_open_options(268435456)?
+    opts.checkpoint_bytes = 32768
+    let mut db = open_funded(tasks, dir, c, r, opts)?
+    let (
+        rows,
+        cold,
+    ) = law_pair(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+        "cold",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    set_residency(mut db, cold.id, Tiered(compress: false))?
+    assert(db.accounting.tiered == 0)
+    let stage = tend_start_cut(mut db, rows)?
+    let written = run(
+        mut db,
+        Some(BLOB_LAW_STEPS),
+        copy_env(cold),
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, t, 3, 42)
+        },
+    )?
+    blob_law_done(take written, "first Tiered insert")?
+    let _ = tend_until_idle(mut db)?
+    assert(db.accounting.tiered != 0)
+    close(take db)?
+    let mut opened = open_funded(tasks, dir, c, r, opts)?
+    assert(get(reader(opened)?, snapshot(opened), cold, 3)? == Some(42))
+    let Install = stage else {
+        return Error(Missing("expected Install"))
+    }
+    close(take opened)
+}
+
+@test
+fn disk_test_tend_live_fork_after_pin(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    opts.checkpoint_bytes = 32768
+    let mut db = open_funded(tasks, dir, c, r, opts)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let Pin = tend_start_cut(mut db, rows)? else {
+        return Error(Missing("expected Pin"))
+    }
+    let from = snapshot(db)
+    let (child, ticket) = fork(mut db, "child", from)?
+    assert(journal_mark(ticket) != 0)
+    lix_write(mut db, rows, 1, None)?
+    let _ = tend_until_idle(mut db)?
+    close(take db)?
+    let mut opened = open_funded(tasks, dir, c, r, opts)?
+    assert(option.unwrap(branch(opened, "child")).id == child.id)
+    assert(get(reader(opened)?, snapshot_of(opened, child)?, rows, 1)? == Some(splitmix64(1)))
+    assert(get(reader(opened)?, snapshot(opened), rows, 1)? == None)
+    close(take opened)
 }
