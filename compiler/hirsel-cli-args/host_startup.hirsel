@@ -710,6 +710,8 @@ pub type ActivationStep =
     | StartUnit(u64)
     | RestartUnit(u64)
     | ConfirmMain(u64, u64)
+    | ResetUnit(u64)
+    | UnitText(u64)
 
 pub fn activation_words(step: ActivationStep) -> (u64, u64, u64) {
     match step {
@@ -748,6 +750,8 @@ pub fn activation_words(step: ActivationStep) -> (u64, u64, u64) {
         RestartUnit(n) => (8, n, 0),
         ConfirmMain(n, pid) => (9, n, pid),
         PrimaryGroup(n) => (10, n, 0),
+        ResetUnit(n) => (11, n, 0),
+        UnitText(n) => (12, n, 0),
     }
 }
 
@@ -820,12 +824,15 @@ fn service_accounts(
     Ok(missing)
 }
 
-fn service_state(
-    subject: u64,
-    status: u8,
-    body: String,
-    allow_absent: bool,
-) -> Result[(bool, u64), String] {
+type UnitState {
+    running: bool,
+    // Neither running nor cleanly stopped: failed, or between two starts.
+    unsettled: bool,
+    pid: u64,
+    drop_ins: List[String]
+}
+
+fn unit_name(subject: u64) -> String {
     let units = [
         "hirsel.service",
         "hirsel-runner.service",
@@ -834,41 +841,146 @@ fn service_state(
         "hirsel-quic.socket",
         "hirsel-fleet-control.service",
     ]
+    clone(units[subject])
+}
+
+fn service_state(
+    subject: u64,
+    status: u8,
+    body: String,
+    allow_absent: bool,
+) -> Result[UnitState, String] {
+    let unit = unit_name(subject)
     let mut at = 0u64
     let mut props: Map[String, String] = map.new()
-    let denied = "systemd unit identity or state mismatch"
+    let unread = "systemd gave no readable state for \(unit) (systemctl show, status \(status))"
     while let Some((line, next)) = string.next_line(body, at) {
         at = next
         let Some((key, value)) = string.split_once(line, "=") else {
-            return Error(denied)
+            return Error(unread)
         }
         if map.contains(props, key) {
-            return Error(denied)
+            return Error(unread)
         }
         map.insert(mut props, clone(key), clone(value))
     }
     let load = value(props, "LoadState", "")
     let state = value(props, "ActiveState", "")
     let path = value(props, "FragmentPath", "")
-    if value(props, "DropInPaths", "") != "" {
-        return Error(denied)
-    }
-    let pid: u64 = int.parse(value(props, "MainPID", "0")) ?=> |_| denied
+    let pid: u64 = int.parse(value(props, "MainPID", "0")) ?=> |_| unread
+    // A failed unit whose file is gone stays listed until it is reset.
     if allow_absent
         && (status == 0 || status == 4)
         && load == "not-found"
         && path == ""
-        && state == "inactive"
+        && (state == "inactive" || state == "failed")
         && pid == 0 {
-        return Ok((false, 0))
+        return Ok(UnitState(running: false, unsettled: false, pid: 0, drop_ins: []))
     }
-    if status != 0
-        || load != "loaded"
-        || path != "/etc/systemd/system/\(units[subject])"
-        || (state != "active" && state != "inactive" && state != "failed") {
-        return Error(denied)
+    if status != 0 || load == "" || state == "" {
+        return Error(unread)
     }
-    Ok((state == "active", pid))
+    let own = "/etc/systemd/system/\(unit)"
+    if path != "" && path != own {
+        return Error("\(unit) is loaded from \(path), not \(own); remove that unit and repeat")
+    }
+    if load != "loaded" || path == "" {
+        return Error("systemd reports \(unit) as \(load); see systemctl status \(unit)")
+    }
+    let mut drop_ins: List[String] = []
+    at = 0
+    while let Some((file, next)) = string.next_split(value(props, "DropInPaths", ""), at, " ") {
+        at = next
+        if file != "" {
+            list.push(mut drop_ins, clone(file))
+        }
+    }
+    Ok(UnitState(
+        running: state == "active",
+        unsettled: state != "active" && state != "inactive",
+        pid,
+        drop_ins: take drop_ins,
+    ))
+}
+
+// `systemctl cat` prints the unit file and then each drop-in, each under a line with its path.
+// The unit starts the program, as the account and on the state directory, that `hirsel up` checks.
+fn check_drop_ins(
+    subject: u64,
+    drop_ins: List[String],
+    call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
+) -> Result[(), String] waits {
+    if list.is_empty(drop_ins) {
+        return Ok(())
+    }
+    let unit = unit_name(subject)
+    let (status, body) = call(UnitText(subject))?
+    if status != 0 {
+        return Error("cannot read the drop-ins of \(unit) (systemctl cat, status \(status))")
+    }
+    let fixed: List[
+        String,
+    ] = [
+        "ExecStart",
+        "User",
+        "Group",
+        "DynamicUser",
+        "RootDirectory",
+        "RootImage",
+        "StateDirectory",
+        "Delegate",
+        "DelegateSubgroup",
+        "ListenStream",
+        "ListenDatagram",
+        "FileDescriptorName",
+        "Service",
+    ]
+    let mut ours: Map[String, String] = map.new()
+    let mut file = ""
+    let mut continued = false
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(body, at) {
+        at = next
+        let line = string.trim(raw)
+        if let Some(path) = string.strip_prefix(line, "# ") && list.contains(drop_ins, path) {
+            file = clone(path)
+            continued = false
+            continue
+        }
+        if string.starts_with(line, "#") || string.starts_with(line, ";") {
+            continue
+        }
+        let part = continued
+        continued = string.ends_with(line, "\\")
+        if part {
+            continue
+        }
+        let Some((left, right)) = string.split_once(line, "=") else {
+            continue
+        }
+        let key = string.trim(left)
+        let given = string.trim(right)
+        if file == "" {
+            map.insert(mut ours, clone(key), clone(given))
+        } else if list.contains(fixed, key) && value(ours, key, "") != given {
+            return Error(
+                "\(file) overrides \(key) of \(unit), which hirsel up sets; remove \(key) from that file, run systemctl daemon-reload and repeat",
+            )
+        }
+    }
+    Ok(())
+}
+
+fn manager_step(
+    step: ActivationStep,
+    what: String,
+    call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
+) -> Result[(), String] waits {
+    let (status, _) = call(step)?
+    if status != 0 {
+        return Error("systemctl \(what) failed with status \(status)")
+    }
+    Ok(())
 }
 
 fn activate_units(
@@ -881,44 +993,43 @@ fn activate_units(
         return Error("unit preflight refused")
     }
     let changed = preview == 3
-    let mut active: List[u64] = []
+    let mut live = false
     for n in subjects {
         let (code, body) = call(InspectUnit(n))?
-        let (running, _) = service_state(n, code, body, true)?
-        if running {
+        let unit = service_state(n, code, body, true)?
+        check_drop_ins(n, unit.drop_ins, call)?
+        if unit.running || unit.pid != 0 {
             if runner && changed {
                 return Error("RunnerBusy: stop the active supervisor before changing the profile")
             }
-            list.push(mut active, n)
+            live = true
         }
     }
     if service_accounts(runner, call)? {
-        if !list.is_empty(active)
-            || call(Provision(runner))?.0 != 0
-            || service_accounts(runner, call)? {
+        if live || call(Provision(runner))?.0 != 0 || service_accounts(runner, call)? {
             return Error("service identities unavailable")
         }
     }
     if changed && call(PublishUnits(runner))?.0 != 0 {
         return Error("cannot install managed unit files")
     }
-    if changed && call(ReloadUnits)?.0 != 0 {
-        return Error("systemd reload failed")
+    if changed {
+        manager_step(ReloadUnits, "daemon-reload", call)?
     }
     for n in subjects {
+        let name = unit_name(n)
         let (code, body) = call(InspectUnit(n))?
-        let (running, _) = service_state(n, code, body, false)?
-        if call(EnableUnit(n))?.0 != 0 {
-            return Error("systemd enable failed")
+        let unit = service_state(n, code, body, false)?
+        check_drop_ins(n, unit.drop_ins, call)?
+        manager_step(EnableUnit(n), "enable \(name)", call)?
+        if unit.unsettled {
+            manager_step(ResetUnit(n), "reset-failed \(name)", call)?
         }
-        if changed || !running {
-            let start = if running {
-                RestartUnit(n)
+        if changed || !unit.running {
+            if unit.running || unit.unsettled {
+                manager_step(RestartUnit(n), "restart \(name)", call)?
             } else {
-                StartUnit(n)
-            }
-            if call(start)?.0 != 0 {
-                return Error("systemd activation failed")
+                manager_step(StartUnit(n), "start \(name)", call)?
             }
         }
     }
@@ -930,14 +1041,17 @@ fn activate_units(
         0u64
     }
     let (status, body) = call(InspectUnit(main))?
-    let (running, pid) = service_state(main, status, body, false)?
-    if running && pid > 1 && pid <= 2147483647 {
-        let (again, now) = call(ConfirmMain(main, pid))?
-        if service_state(main, again, now, false)? == (true, pid) {
+    let first = service_state(main, status, body, false)?
+    if first.running && first.pid > 1 && first.pid <= 2147483647 {
+        let (again, now) = call(ConfirmMain(main, first.pid))?
+        let second = service_state(main, again, now, false)?
+        if second.running && second.pid == first.pid {
             return Ok(())
         }
     }
-    Error("systemd did not confirm a live main process")
+    Error(
+        "\(unit_name(main)) did not keep a live main process; see journalctl -u \(unit_name(main))",
+    )
 }
 
 pub fn activate_install(
