@@ -1,0 +1,798 @@
+// A recipe keeps a value of several parts in a slot of several words and reaches each part through
+// the slot's address. Where every such access is known, the slot becomes one-word slots, one for
+// each part, and `pr_promote` turns those into values. A source build writes the parts as values.
+
+// How the accesses to one word of a slot cut it into parts.
+type SplitWord: plain {
+    // For each byte a part shorter than the word starts at, four bits that give its length.
+    parts: u64,
+    // The bytes those parts cover.
+    taken: u64,
+    // Whether two different parts share a byte.
+    crossed: bool,
+    // Whether the whole word is read, and whether it is given a value not known here.
+    read: bool,
+    given: bool,
+    // The bits of every constant the whole word is given.
+    bits: u64,
+    // The first slot of the word's parts.
+    slot: u64
+}
+
+// The place an address names in the frame: a slot, bytes from its start, and the bytes read or
+// written there, or 0 where it only leads to another address.
+type SplitPlace: plain {
+    slot: u64,
+    past: u64,
+    width: u64,
+    signed: bool
+}
+
+type SplitFrame {
+    // For each value, the slot whose address it is some bytes past, or `PR_CONSTANT`.
+    top: List[u64],
+    past: List[u64],
+    // The bytes that hold all of a value.
+    size: List[u8],
+    places: List[Option[SplitPlace]],
+    // The first of each slot's words in `words`, and whether only known accesses reach the slot.
+    first: List[u64],
+    known: List[bool],
+    words: List[SplitWord]
+}
+
+fn sp_place(b: ir.Body, f: SplitFrame, a: u64) -> Option[SplitPlace] {
+    let row = b.addresses[a]
+    let (s, past) = match row.base {
+        ir.SlotBase(s) => (int.widen::[u32, u64](s.id), 0u64),
+        ir.ValueBase(v) if f.top[ir.value_name(v)] < PR_CONSTANT => {
+            (f.top[ir.value_name(v)], f.past[ir.value_name(v)])
+        }
+        _ => return None,
+    }
+    let (far, width, signed) = if row.steps.len == 0 {
+        (0u64, 8u64, false)
+    } else if row.steps.len > 1 {
+        return None
+    } else {
+        match b.steps[int.widen(row.steps.start)] {
+            ir.Field(n) => (int.widen::[u32, u64](n) * 8, 8u64, false),
+            ir.Lane(offset: o, width: w, signed: signed) => {
+                (int.widen::[u32, u64](o), int.widen::[u8, u64](w), signed)
+            }
+            ir.Byte(v) if f.top[ir.value_name(v)] == PR_CONSTANT => {
+                (f.past[ir.value_name(v)], 0u64, false)
+            }
+            _ => return None,
+        }
+    }
+    match int.checked_add(past, far) {
+        Some(at) => Some(SplitPlace(slot: s, past: at, width: width, signed: signed)),
+        None => None,
+    }
+}
+
+fn sp_mask(width: u64) -> u64 {
+    if width >= 8 {
+        18446744073709551615
+    } else {
+        (1u64 << (8 * width)) - 1
+    }
+}
+
+fn sp_size(bits: u64) -> u8 {
+    if bits < 256 {
+        1
+    } else if bits < 65536 {
+        2
+    } else if bits < 4294967296 {
+        4
+    } else {
+        8
+    }
+}
+
+// Follows the addresses of slots and the constants in them through the body.
+fn sp_follow(b: ir.Body, flow: PrFlow, mut f: SplitFrame) {
+    for t in flow.order {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[k] {
+                ir.Const(result: r, bits: bits) => {
+                    f.top[ir.value_name(r)] = PR_CONSTANT
+                    f.past[ir.value_name(r)] = bits
+                    f.size[ir.value_name(r)] = sp_size(bits)
+                }
+                ir.Compare(result: r, ..) => {
+                    f.size[ir.value_name(r)] = 1
+                }
+                ir.Read(result: r, address: a) => {
+                    let steps = b.addresses[int.widen(a.id)].steps
+                    if steps.len == 0 {
+                        continue
+                    }
+                    if let ir.Lane(width: w, signed: false, ..) = b.steps[ir.end(steps) - 1] {
+                        f.size[ir.value_name(r)] = w
+                    }
+                }
+                ir.Locate(result: r, address: a) => {
+                    if let Some(p) = sp_place(b, f, int.widen(a.id)) {
+                        f.top[ir.value_name(r)] = p.slot
+                        f.past[ir.value_name(r)] = p.past
+                    }
+                }
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+                    let (a, c) = (ir.value_name(l), ir.value_name(x))
+                    if f.top[c] != PR_CONSTANT {
+                        continue
+                    }
+                    if op == ir.BitAnd {
+                        f.size[ir.value_name(r)] = f.size[c]
+                    }
+                    if op == ir.Add && (ty == ir.I64 || ty == ir.U64) && f.top[a] < PR_CONSTANT {
+                        if let Some(sum) = int.checked_add(f.past[a], f.past[c]) {
+                            f.top[ir.value_name(r)] = f.top[a]
+                            f.past[ir.value_name(r)] = sum
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn sp_lose(mut f: SplitFrame, v: ir.ValueId) {
+    let s = f.top[ir.value_name(v)]
+    if s < PR_CONSTANT {
+        f.known[s] = false
+    }
+}
+
+// The slots `uses` names are reached by more than the accesses followed here.
+fn sp_lose_all(b: ir.Body, mut f: SplitFrame, uses: List[u64]) {
+    let values: u64 = int.widen(b.values)
+    for u in uses {
+        if u < values {
+            sp_lose(mut f, ir.ValueId(id: ir.narrow(u)))
+        } else if let Some(p) = f.places[u - values] {
+            f.known[p.slot] = false
+        }
+    }
+}
+
+// Notes a read, or a write of `value`. False where the access leaves its slot.
+fn sp_note(
+    b: ir.Body,
+    mut f: SplitFrame,
+    a: ir.AddressId,
+    value: Option[ir.ValueId],
+    whole: bool,
+) -> bool {
+    let Some(p) = f.places[int.widen(a.id)] else {
+        return true
+    }
+    let at = f.first[p.slot] + p.past / 8
+    if p.past + p.width > (f.first[p.slot + 1] - f.first[p.slot]) * 8 || p.past >= PR_FAILS {
+        return false
+    }
+    let lane = p.past % 8
+    if p.width == 0 || lane % p.width != 0 || whole {
+        f.known[p.slot] = false
+        return true
+    }
+    if p.width == 8 {
+        match value {
+            None => {
+                f.words[at].read = true
+            }
+            Some(v) => {
+                let n = ir.value_name(v)
+                if f.top[n] == PR_CONSTANT {
+                    f.words[at].bits = f.words[at].bits | f.past[n]
+                } else {
+                    f.words[at].given = true
+                }
+            }
+        }
+        return true
+    }
+    let held = f.words[at].parts >> (4 * lane) & 15
+    let over = ((1u64 << p.width) - 1) << lane
+    if held != p.width {
+        if f.words[at].taken & over != 0 {
+            f.words[at].crossed = true
+        }
+        f.words[at].parts = f.words[at].parts | p.width << (4 * lane)
+        f.words[at].taken = f.words[at].taken | over
+    }
+    true
+}
+
+// Whether each part of a word gets a slot of its own.
+fn sp_apart(w: SplitWord) -> bool {
+    !w.crossed && !w.read && !w.given
+}
+
+// Whether one part from the start of the word is all it ever holds.
+fn sp_alone(w: SplitWord) -> bool {
+    !w.crossed && !w.given && w.parts < 16 && w.bits & ~sp_mask(w.parts) == 0
+}
+
+fn sp_parts(w: SplitWord) -> u64 {
+    if w.parts == 0 || !sp_apart(w) {
+        return 1
+    }
+    let mut n = 0u64
+    for lane in 0u64 .. 8 {
+        if w.parts >> (4 * lane) & 15 != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+type SplitOut {
+    insts: List[ir.Inst],
+    origins: List[ir.Origin],
+    origin: ir.Origin,
+    next: u32
+}
+
+fn sp_put(mut out: SplitOut, inst: ir.Inst) {
+    ir.push(mut out.insts, inst)
+    ir.push(mut out.origins, out.origin)
+}
+
+fn sp_const(mut out: SplitOut, bits: u64) -> ir.ValueId {
+    let v = ir.ValueId(id: out.next)
+    out.next += 1
+    sp_put(mut out, ir.Const(result: v, bits: bits))
+    v
+}
+
+fn sp_op(
+    mut out: SplitOut,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    left: ir.ValueId,
+    bits: u64,
+    result: Option[ir.ValueId],
+) -> ir.ValueId {
+    let right = sp_const(mut out, bits)
+    sp_join(mut out, op, ty, left, right, result)
+}
+
+fn sp_join(
+    mut out: SplitOut,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    left: ir.ValueId,
+    right: ir.ValueId,
+    result: Option[ir.ValueId],
+) -> ir.ValueId {
+    let v = match result {
+        Some(r) => r,
+        None => {
+            out.next += 1
+            ir.ValueId(id: out.next - 1)
+        }
+    }
+    sp_put(mut out, ir.Binary(op: op, ty: ty, result: v, left: left, right: right, fail: None))
+    v
+}
+
+// Reads the part of the word at `a` that `p` names into `r`.
+fn sp_read(mut out: SplitOut, w: SplitWord, p: SplitPlace, a: ir.AddressId, r: ir.ValueId) {
+    let bare = p.width == 8 || sp_apart(w) || sp_alone(w)
+    if p.width == 8 || (bare && !p.signed) {
+        sp_put(mut out, ir.Read(result: r, address: a))
+        return
+    }
+    let lane = if bare {
+        0u64
+    } else {
+        p.past % 8
+    }
+    let word = ir.ValueId(id: out.next)
+    out.next += 1
+    sp_put(mut out, ir.Read(result: word, address: a))
+    if p.signed {
+        let up = sp_op(mut out, ir.Shl, ir.U64, word, 64 - 8 * (lane + p.width), None)
+        let _ = sp_op(mut out, ir.Shr, ir.I64, up, 64 - 8 * p.width, Some(r))
+        return
+    }
+    if lane == 0 {
+        let _ = sp_op(mut out, ir.BitAnd, ir.U64, word, sp_mask(p.width), Some(r))
+    } else if lane + p.width == 8 {
+        let _ = sp_op(mut out, ir.Shr, ir.U64, word, 8 * lane, Some(r))
+    } else {
+        let down = sp_op(mut out, ir.Shr, ir.U64, word, 8 * lane, None)
+        let _ = sp_op(mut out, ir.BitAnd, ir.U64, down, sp_mask(p.width), Some(r))
+    }
+}
+
+// Writes `v` to the part of the word at `a` that `p` names. `held` is the word before, if known.
+// Returns the word after, if known.
+fn sp_write(
+    mut out: SplitOut,
+    f: SplitFrame,
+    w: SplitWord,
+    p: SplitPlace,
+    a: ir.AddressId,
+    v: ir.ValueId,
+    held: Option[u64],
+) -> Option[u64] {
+    let n = ir.value_name(v)
+    let mask = sp_mask(p.width)
+    let fixed = if f.top[n] == PR_CONSTANT {
+        Some(f.past[n] & mask)
+    } else {
+        None
+    }
+    let bare = sp_apart(w) || sp_alone(w)
+    let shift = if bare {
+        0u64
+    } else {
+        8 * (p.past % 8)
+    }
+    let kept = if bare {
+        Some(0u64)
+    } else {
+        match held {
+            Some(x) => Some(x & ~(mask << shift)),
+            None => None,
+        }
+    }
+    if let (Some(x), Some(k)) = (fixed, kept) {
+        let all = k | x << shift
+        let c = sp_const(mut out, all)
+        sp_put(mut out, ir.Store(address: a, value: c))
+        return Some(all)
+    }
+    let mut part = v
+    if int.widen(f.size[n]) > p.width {
+        part = sp_op(mut out, ir.BitAnd, ir.U64, part, mask, None)
+    }
+    if shift != 0 {
+        part = sp_op(mut out, ir.Shl, ir.U64, part, shift, None)
+    }
+    let whole = match kept {
+        Some(0) => part,
+        Some(k) => sp_op(mut out, ir.BitOr, ir.U64, part, k, None),
+        None => {
+            let word = ir.ValueId(id: out.next)
+            out.next += 1
+            sp_put(mut out, ir.Read(result: word, address: a))
+            let rest = sp_op(mut out, ir.BitAnd, ir.U64, word, ~(mask << shift), None)
+            sp_join(mut out, ir.BitOr, ir.U64, rest, part, None)
+        }
+    }
+    sp_put(mut out, ir.Store(address: a, value: whole))
+    None
+}
+
+fn sp_frame(b: ir.Body) -> SplitFrame {
+    let n = pr_slots(b)
+    let values: u64 = int.widen(b.values)
+    let mut f = SplitFrame(
+        top: ir.empty_list(),
+        past: ir.empty_list(),
+        size: ir.empty_list(),
+        places: list.with_capacity(list.len(b.addresses)),
+        first: list.with_capacity(n + 1),
+        known: ir.empty_list(),
+        words: ir.empty_list(),
+    )
+    ir.fill(mut f.top, values, PR_NONE)
+    ir.fill(mut f.past, values, 0)
+    ir.fill(mut f.size, values, 8)
+    ir.fill(mut f.known, n, true)
+    let mut total = 0u64
+    for s in 0u64 .. n {
+        ir.push(mut f.first, total)
+        total += if s < list.len(b.slot_words) && b.slot_words[s] > 1 {
+            int.widen(b.slot_words[s])
+        } else {
+            1
+        }
+    }
+    ir.push(mut f.first, total)
+    ir.fill(
+        mut f.words,
+        total,
+        SplitWord(parts: 0, taken: 0, crossed: false, read: false, given: false, bits: 0, slot: 0),
+    )
+    f
+}
+
+// Finds the slots only plain reads and writes reach. False where one leaves its slot.
+fn sp_known(b: ir.Body, mut f: SplitFrame) -> bool {
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(b.addresses) {
+        let p = sp_place(b, f, i)
+        if let Some(q) = p && q.past >= PR_FAILS {
+            return false
+        }
+        ir.push(mut f.places, p)
+        if option.is_none(p) {
+            if b.addresses[i].base == ir.StackBase {
+                return false
+            }
+            ir.address_operands(b, ir.AddressId(id: ir.narrow(i)), mut uses)
+        }
+    }
+    sp_lose_all(b, mut f, uses)
+    for inst in b.insts {
+        ir.clear(mut uses)
+        match inst {
+            ir.Const(..) | ir.Literal(..) | ir.Tick(..) | ir.Place(fail: None, ..) => {}
+            ir.Binary(result: r, ..) if f.top[ir.value_name(r)] < PR_CONSTANT => {}
+            ir.Locate(result: r, address: a) => {
+                if f.top[ir.value_name(r)] >= PR_CONSTANT {
+                    ir.push(mut uses, ir.address_name(b, a))
+                }
+            }
+            ir.Read(result: r, address: a) => {
+                if !sp_note(b, mut f, a, None, sp_vector(b, r)) {
+                    return false
+                }
+            }
+            ir.Store(address: a, value: v) => {
+                sp_lose(mut f, v)
+                if !sp_note(b, mut f, a, Some(v), sp_vector(b, v)) {
+                    return false
+                }
+            }
+            other => ir.operands(b, other, mut uses, mut defs),
+        }
+        sp_lose_all(b, mut f, uses)
+    }
+    ir.clear(mut uses)
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, t, mut uses)
+    }
+    sp_lose_all(b, mut f, uses)
+    true
+}
+
+fn sp_vector(b: ir.Body, v: ir.ValueId) -> bool {
+    v.id >= b.packed.start && int.widen(v.id) < ir.end(b.packed)
+}
+
+// Numbers the slots that stay from zero and the parts after them: an exposed slot keeps those
+// below it out of `pr_promote`.
+fn sp_number(mut w: ir.Body, mut f: SplitFrame) {
+    let mut kept: List[u32] = ir.empty_list()
+    let mut moved: List[u64] = ir.empty_list()
+    for s in 0u64 .. list.len(f.known) {
+        ir.push(mut moved, list.len(kept))
+        if !f.known[s] {
+            ir.push(mut kept, ir.narrow(f.first[s + 1] - f.first[s]))
+        }
+    }
+    let mut next = list.len(kept)
+    for s in 0u64 .. list.len(f.known) {
+        if f.known[s] {
+            for i in f.first[s] .. f.first[s + 1] {
+                f.words[i].slot = next
+                next += sp_parts(f.words[i])
+            }
+        }
+    }
+    w.slot_words = take kept
+    for i in 0u64 .. list.len(w.addresses) {
+        match f.places[i] {
+            Some(p) if f.known[p.slot] => {
+                let slot = ir.SlotId(id: ir.narrow(sp_slot(f, p)))
+                w.addresses[
+                    i
+                ] = ir.AddressRow(base: ir.SlotBase(slot), steps: ir.Range(start: 0, len: 0))
+            }
+            _ => if let ir.SlotBase(s) = w.addresses[i].base {
+                let to = ir.SlotId(id: ir.narrow(moved[int.widen(s.id)]))
+                w.addresses[i].base = ir.SlotBase(to)
+            },
+        }
+    }
+}
+
+// The slot of the part `p` names, or of the first in its word.
+fn sp_slot(f: SplitFrame, p: SplitPlace) -> u64 {
+    let at = f.first[p.slot] + p.past / 8
+    if at >= f.first[p.slot + 1] {
+        return f.words[f.first[p.slot]].slot
+    }
+    let w = f.words[at]
+    let mut slot = w.slot
+    if p.width < 8 && w.parts != 0 && sp_apart(w) {
+        for lane in 0u64 .. p.past % 8 {
+            if w.parts >> (4 * lane) & 15 != 0 {
+                slot += 1
+            }
+        }
+    }
+    slot
+}
+
+pkg fn split_slots(b: ir.Body, mut k: Known) -> Option[ir.Body] {
+    if !sp_locates(b) {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = pr_count(b, mut defs)
+    if !pr_single(b, take defs) || !know_flow(b, mut k) {
+        return None
+    }
+    let Some(flow) = view k.flow else {
+        return None
+    }
+    let mut f = sp_frame(b)
+    sp_follow(b, flow, mut f)
+    if !sp_known(b, mut f) || !list.contains(f.known, true) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    sp_number(mut w, mut f)
+    let mut out = SplitOut(
+        insts: list.with_capacity(list.len(b.insts) + list.len(b.insts) / 4),
+        origins: list.with_capacity(list.len(b.insts) + list.len(b.insts) / 4),
+        origin: ir.origin(0, false, 0),
+        next: b.values,
+    )
+    // The words a block is known to have given a constant, and which block that was.
+    let mut held: List[(u64, u64)] = ir.empty_list()
+    ir.fill(mut held, list.len(f.words), (PR_NONE, 0))
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(out.insts)
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[k]
+            out.origin = b.origins[k]
+            let (a, value, result): (ir.AddressId, Option[ir.ValueId], ir.ValueId) = match inst {
+                ir.Locate(result: r, ..) | ir.Binary(result: r, ..) => {
+                    let s = f.top[ir.value_name(r)]
+                    if s >= PR_CONSTANT || !f.known[s] {
+                        sp_put(mut out, inst)
+                    }
+                    continue
+                }
+                ir.Read(result: r, address: a) => (a, None, r),
+                ir.Store(address: a, value: v) => (a, Some(v), v),
+                _ => {
+                    sp_put(mut out, inst)
+                    continue
+                }
+            }
+            let Some(p) = f.places[int.widen(a.id)] else {
+                sp_put(mut out, inst)
+                continue
+            }
+            if !f.known[p.slot] {
+                sp_put(mut out, inst)
+                continue
+            }
+            let at = f.first[p.slot] + p.past / 8
+            let part = f.words[at]
+            let Some(v) = value else {
+                sp_read(mut out, part, p, a, result)
+                continue
+            }
+            if p.width == 8 {
+                let fixed = f.top[ir.value_name(v)] == PR_CONSTANT
+                let bits = f.past[ir.value_name(v)]
+                held[at] = if fixed {
+                    (t, bits)
+                } else {
+                    (PR_NONE, 0)
+                }
+                if part.parts == 0 || !sp_apart(part) {
+                    sp_put(mut out, inst)
+                    continue
+                }
+                // Each part takes its bits of the constant.
+                let mut slot = part.slot
+                for lane in 0u64 .. 8 {
+                    let width = part.parts >> (4 * lane) & 15
+                    if width == 0 {
+                        continue
+                    }
+                    let mut to = a
+                    if slot != part.slot {
+                        to = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+                        ir.push(
+                            mut w.addresses,
+                            ir.AddressRow(
+                                base: ir.SlotBase(ir.SlotId(id: ir.narrow(slot))),
+                                steps: ir.Range(start: 0, len: 0),
+                            ),
+                        )
+                        sp_put(mut out, ir.Place(address: to, fail: None))
+                    }
+                    let c = sp_const(mut out, bits >> (8 * lane) & sp_mask(width))
+                    sp_put(mut out, ir.Store(address: to, value: c))
+                    slot += 1
+                }
+                continue
+            }
+            let (since, bits) = held[at]
+            let before = if since == t {
+                Some(bits)
+            } else {
+                None
+            }
+            held[at] = match sp_write(mut out, f, part, p, a, v, before) {
+                Some(x) => (t, x),
+                None => (PR_NONE, 0),
+            }
+        }
+        w.blocks[t]
+            .insts = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(out.insts) - start))
+    }
+    let SplitOut(insts: take insts, origins: take origins, next: next, ..) = take out
+    w.insts = take insts
+    w.origins = take origins
+    w.values = next
+    Some(w)
+}
+
+// Whether the body takes some slot's address.
+fn sp_locates(b: ir.Body) -> bool {
+    for inst in b.insts {
+        if let ir.Locate(address: a, ..) = inst {
+            if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Simplifies switches and redundant 0/1 comparisons on boolean values so branches test the
+// underlying comparison or 0/1 block parameter directly.
+fn pr_bool_tests(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
+    let n: u64 = int.widen(w.values)
+    let mut is_bool: List[bool] = ir.empty_list()
+    ir.fill(mut is_bool, n, false)
+    let mut is_const: List[bool] = ir.empty_list()
+    ir.fill(mut is_const, n, false)
+    let mut cval: List[u64] = ir.empty_list()
+    ir.fill(mut cval, n, 0)
+    let mut def_at: List[u64] = ir.empty_list()
+    ir.fill(mut def_at, n, PR_NONE)
+    for k in 0u64 .. list.len(w.insts) {
+        match w.insts[k] {
+            ir.Compare(result: r, ..) => {
+                let id = ir.value_name(r)
+                is_bool[id] = true
+                def_at[id] = k
+            }
+            ir.Const(result: r, bits: bits) => {
+                let id = ir.value_name(r)
+                is_const[id] = true
+                cval[id] = bits
+                if bits <= 1 {
+                    is_bool[id] = true
+                }
+            }
+            _ => {}
+        }
+    }
+    // Block parameters passed only 0/1 values on every reachable incoming edge are boolean.
+    let mut param_bool: List[bool] = ir.empty_list()
+    ir.fill(mut param_bool, n, false)
+    for t in f.order {
+        if t == 0 || f.exc[t] || list.is_empty(f.preds[t]) {
+            continue
+        }
+        let ps = w.blocks[t].params
+        for i in 0u64 .. int.widen(ps.len) {
+            param_bool[ir.value_name(w.pool[int.widen(ps.start) + i])] = true
+        }
+    }
+    for e in 0u64 .. list.len(w.edges) {
+        if f.src[e] == PR_NONE {
+            continue
+        }
+        let edge = w.edges[e]
+        let t: u64 = int.widen(edge.target.id)
+        if t == 0 || f.exc[t] {
+            continue
+        }
+        let ps = w.blocks[t].params
+        for i in 0u64 .. int.widen(ps.len) {
+            let p = ir.value_name(w.pool[int.widen(ps.start) + i])
+            if !param_bool[p] {
+                continue
+            }
+            if i >= int.widen(edge.args.len) {
+                param_bool[p] = false
+                continue
+            }
+            let arg = ir.value_name(w.pool[int.widen(edge.args.start) + i])
+            if !is_bool[arg] {
+                param_bool[p] = false
+            }
+        }
+    }
+    for v in 0u64 .. n {
+        if param_bool[v] {
+            is_bool[v] = true
+        }
+    }
+    let mut changed = false
+    for t in f.order {
+        let ir.Switch(value: x, arms: arms, otherwise: o) = w.blocks[t].term else {
+            continue
+        }
+        if !is_bool[ir.value_name(x)] {
+            continue
+        }
+        let mut e0 = o
+        let mut e1 = o
+        let mut has0 = false
+        let mut has1 = false
+        for i in int.widen(arms.start) .. ir.end(arms) {
+            if w.arms[i].key == 0 && !has0 {
+                e0 = w.arms[i].edge
+                has0 = true
+            } else if w.arms[i].key == 1 && !has1 {
+                e1 = w.arms[i].edge
+                has1 = true
+            }
+        }
+        w.blocks[t].term = if e0 == e1 {
+            ir.Jump(e0)
+        } else {
+            ir.Branch(condition: x, yes: e1, no: e0)
+        }
+        changed = true
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut dropped = false
+    for t in f.order {
+        let ir.Branch(condition: cond, yes: y, no: no) = w.blocks[t].term else {
+            continue
+        }
+        let cid = ir.value_name(cond)
+        let k = def_at[cid]
+        if k == PR_NONE {
+            continue
+        }
+        let ir.Compare(op: op, left: l, right: x, ..) = w.insts[k] else {
+            continue
+        }
+        if op != ir.Eq && op != ir.Ne {
+            continue
+        }
+        let lid = ir.value_name(l)
+        let xid = ir.value_name(x)
+        let pair = if is_bool[lid] && is_const[xid] && cval[xid] <= 1 {
+            Some((l, cval[xid]))
+        } else if is_bool[xid] && is_const[lid] && cval[lid] <= 1 {
+            Some((x, cval[lid]))
+        } else {
+            None
+        }
+        let Some((p, bits)) = pair else {
+            continue
+        }
+        let same = (op == ir.Eq && bits == 1) || (op == ir.Ne && bits == 0)
+        w.blocks[t].term = if same {
+            ir.Branch(condition: p, yes: y, no: no)
+        } else {
+            ir.Branch(condition: p, yes: no, no: y)
+        }
+        uses[ir.value_name(p)] += 1
+        uses[cid] -= 1
+        if uses[cid] == 0 {
+            gone[k] = true
+            dropped = true
+        }
+        changed = true
+    }
+    if dropped {
+        pr_apply(mut w, ir.empty_list(), gone)
+    }
+    changed
+}

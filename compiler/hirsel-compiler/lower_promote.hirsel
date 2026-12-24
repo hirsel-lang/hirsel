@@ -53,6 +53,14 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
     }
     let mut w = ir.dup(b)
     let _ = know_flow(b, mut k)
+    let pre_bool = match view k.flow {
+        Some(f) => pr_bool_tests(mut w, f, mut uses),
+        None => false,
+    }
+    if pre_bool {
+        let _ = know_flow(w, mut k)
+        uses = pr_uses(w)
+    }
     let threaded = match view k.flow {
         Some(f) => {
             pr_clear_tests(mut w, f)
@@ -75,8 +83,42 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         None => false,
     }
     let forwarded = pr_local_slots(mut w)
-    let trimmed = pr_trim(mut w)
-    if threaded || direct || promoted || forwarded || trimmed {
+    let mut trimmed = pr_trim(mut w)
+    let mut rethreaded = false
+    let mut post_bool = false
+    if promoted || forwarded {
+        let mut u2 = pr_uses(w)
+        post_bool = match view k.flow {
+            Some(f) => pr_bool_tests(mut w, f, mut u2),
+            None => false,
+        }
+        if post_bool {
+            let _ = know_flow(w, mut k)
+            u2 = pr_uses(w)
+        }
+        rethreaded = match view k.flow {
+            Some(f) => {
+                pr_clear_tests(mut w, f)
+                pr_hand_on(mut w, f, mut u2)
+                pr_thread(mut w, f, mut u2)
+            }
+            None => false,
+        }
+        if rethreaded {
+            let _ = know_flow(w, mut k)
+            if pr_trim(mut w) {
+                trimmed = true
+            }
+        }
+    }
+    if pre_bool
+        || threaded
+        || direct
+        || promoted
+        || forwarded
+        || trimmed
+        || post_bool
+        || rethreaded {
         Some(w)
     } else {
         None
@@ -517,9 +559,14 @@ fn pr_append(mut w: ir.Body, r: ir.Range, more: Option[ir.ValueId]) -> ir.Range 
 fn pr_thread(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
     let mut has_test = false
     for block in w.blocks {
-        if let ir.Branch(..) = block.term && block.insts.len == 0 && block.params.len != 0 {
-            has_test = true
-            break
+        if block.insts.len == 0 && block.params.len != 0 {
+            match block.term {
+                ir.Branch(..) | ir.Switch(..) => {
+                    has_test = true
+                    break
+                }
+                _ => {}
+            }
         }
     }
     if !has_test {
@@ -549,8 +596,9 @@ fn pr_thread(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
             if blk.insts.len != 0 || edge.args.len != blk.params.len {
                 break
             }
-            let ir.Branch(condition: c, yes: y, no: n) = blk.term else {
-                break
+            let c = match blk.term {
+                ir.Branch(condition: c, ..) | ir.Switch(value: c, ..) => c,
+                _ => break,
             }
             let i = pr_param_index(w, t, c)
             if i == PR_NONE {
@@ -577,39 +625,49 @@ fn pr_thread(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
             let arg = w.pool[int.widen(edge.args.start) + i]
             let Some(bits) = ir.map_get(consts, arg.id) else {
                 // A jump into the test branches on the passed value itself.
-                let s = src[e]
-                if let ir.Jump(j) = w.blocks[s].term && int.widen(j.id) == e {
-                    let yes = pr_bypass(mut w, mut uses, edge, t, y)
-                    let no = pr_bypass(mut w, mut uses, edge, t, n)
-                    pr_unused(w, mut uses, edge)
-                    uses[ir.value_name(arg)] += 1
-                    w.edges[e] = yes
-                    ir.push(mut w.edges, no)
-                    w.blocks[s]
-                        .term = ir.Branch(
-                        condition: arg,
-                        yes: j,
-                        no: ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1)),
-                    )
-                    // Either new edge may pass a constant that decides another test.
-                    ir.push(mut src, s)
-                    changed = true
-                    hops += 1
-                    continue
+                if let ir.Branch(yes: y, no: n, ..) = blk.term {
+                    let s = src[e]
+                    if let ir.Jump(j) = w.blocks[s].term && int.widen(j.id) == e {
+                        let yes = pr_bypass(mut w, mut uses, edge, t, y)
+                        let no = pr_bypass(mut w, mut uses, edge, t, n)
+                        pr_unused(w, mut uses, edge)
+                        uses[ir.value_name(arg)] += 1
+                        w.edges[e] = yes
+                        ir.push(mut w.edges, no)
+                        w.blocks[s]
+                            .term = ir.Branch(
+                            condition: arg,
+                            yes: j,
+                            no: ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1)),
+                        )
+                        // Either new edge may pass a constant that decides another test.
+                        ir.push(mut src, s)
+                        changed = true
+                        hops += 1
+                        continue
+                    }
                 }
                 break
             }
-            let bypass = pr_bypass(
-                mut w,
-                mut uses,
-                edge,
-                t,
-                if bits != 0 {
+            let chosen = match blk.term {
+                ir.Branch(yes: y, no: n, ..) => if bits != 0 {
                     y
                 } else {
                     n
                 },
-            )
+                ir.Switch(arms: arms, otherwise: o, ..) => {
+                    let mut to = o
+                    for k in int.widen(arms.start) .. ir.end(arms) {
+                        if w.arms[k].key == bits {
+                            to = w.arms[k].edge
+                            break
+                        }
+                    }
+                    to
+                }
+                _ => break,
+            }
+            let bypass = pr_bypass(mut w, mut uses, edge, t, chosen)
             pr_unused(w, mut uses, edge)
             w.edges[e] = bypass
             changed = true
