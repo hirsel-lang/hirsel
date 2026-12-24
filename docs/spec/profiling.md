@@ -96,6 +96,7 @@ record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 (12), and `stage_interval`, `entity_link`, `unit_state_slice`, `unit_time`,
 `runtime_counter`, `runtime_gap`, `runtime_loss_footer`, `producer_event` and
 `incident` (13), and the machine code of sampled functions (14).
+No `incident` row is written today.
 `host_stack_interval` records when a task ran host code, so a
 host-stack sample in `cpu_sample` names the task and source site that called it.
 `io_op` records each I/O operation, its callback time and its wait time.
@@ -435,13 +436,12 @@ runtime events and their disjoint fates (`runtime_events_retained`,
 the names in `quality`. A null value is unavailable. `prof losses` reports
 what the retained history cannot support.
 
-### Producer events and retained incidents
+### Producer events and slow-event alarms
 
 A native UI host or a local tool can report timed operations during task
 profiling. Full and rolling runs share a private Unix stream socket
 in a mode-0700 directory. The launched host receives its absolute path in
-`HIRSEL_PROFILE_EVENTS`. In rolling mode a local client can also read the
-link `FILE.hprof.control/events`. The client runs with the operator's own
+`HIRSEL_PROFILE_EVENTS`. The client runs with the operator's own
 authority. No network listener, application grant, UI library or runtime
 marker is required. Treat other clients with access to that account as
 trusted reporters. The target PID identifies the observed process. It
@@ -485,7 +485,7 @@ any after it, and those on a connection over capacity.
 
 | Operation | Additional fields |
 | --- | --- |
-| `begin` | `kind` is `frame`, `input`, `layout`, `paint`, `gpu`, `work` or `wait`. Supply `start_ns`, `tid` and `thread_start_ns`. Optional fields are `correlation`, paired `unit_id` and `runtime_id`, boolean `clipped`, frame `expected_ns` and rolling `threshold_ns`. |
+| `begin` | `kind` is `frame`, `input`, `layout`, `paint`, `gpu`, `work` or `wait`. Supply `start_ns`, `tid` and `thread_start_ns`. Optional fields are `correlation`, paired `unit_id` and `runtime_id`, boolean `clipped`, frame `expected_ns` and, outside rolling mode, `threshold_ns`. |
 | `end` | `end_ns` records application completion. A frame can also carry `submitted_ns`, the time of actual submission on the reported thread. |
 | `present` | After submission send `callback_ns` and `presentation`. Use `presented` with a positive `presented_ns` between submission and callback, `missing` for a callback without a usable timestamp, or `unavailable` for an explicit lack of presentation evidence. |
 
@@ -499,27 +499,23 @@ a callback. Ending without a submission leaves presentation unavailable.
 `clipped` declares incomplete producer timing. Neither overlap nor a
 nominal refresh interval establishes a missed presentation or its cause.
 
-A positive `threshold_ns` opts a rolling span into disk retention. The
-observer watches from `start_ns` through completion, including an outstanding
-presentation callback. It checks the clock independently of the producer,
-pins the current event history on crossing and requests a runtime cut
-through the same token used by `prof snapshot`. It accepts subsequent
-updates for those pinned identities for 250 ms from detection. The
-runtime cut stays fixed. A later callback cannot extend its coverage.
-A stopped target can shorten the tail. A busy cut can lose a trigger.
-Additional simultaneous breaches count as overlaps. A publication error
-is reported on stderr and counted in subsequent profiles.
+A positive `threshold_ns` sets an alarm for the event. When its `end` shows
+that it lasted at least that long, the profiler requests an incident
+snapshot, and collection goes on. The check runs only at the `end`, so an
+event that never ends raises no alarm. The time from the end to a
+presentation callback does not count. A window can have one event with an
+alarm open at a time. Rolling mode has no alarms, and a `begin` with
+`threshold_ns` is refused there.
+
+A snapshot is a profile of everything recorded up to its time. The first is
+`FILE.hprof.1`, the next `FILE.hprof.2` and so on, and `FILE.hprof` itself is
+written at the end. Nothing deletes them or limits their number. Alarms that
+arrive while a snapshot is being written get theirs afterwards.
 
 There are at most 16 simultaneous clients and 128 window lifetimes per
-connection. The observer keeps at most 1024 recent events, one pinned
-copy and one copy in publication. It evicts unwatched records first and
-refuses new begins if all slots have alarms. These are observer resources
-separate from the target recorder. The one retained incident is
-`FILE.hprof.incident.hprof`. It has no time expiry. A successful new
-incident replaces it atomically. Each staged or retained `.hprof` file
-is limited to 64 MiB. A failed stage leaves the previous complete file
-in place. Existing manual and runtime request snapshots keep their
-independent numbered names.
+connection. The observer keeps at most 1024 recent events. It drops the
+oldest one without an open alarm first, and refuses a new `begin` if every
+event has one.
 
 Here is a minimal Linux producer for a worker in the observed host.
 The sleep stands in for an operation. In a UI, enqueue the begin before
@@ -548,7 +544,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                    window=1, sequence=1)
         now = time.monotonic_ns
         first = now()
-        watch = dict(threshold_ns=50_000_000) if h["rolling"] else {}
+        watch = {} if h["rolling"] else dict(threshold_ns=50_000_000)
         send(**key, op="begin", kind="work", start_ns=first,
              tid=threading.get_native_id(), thread_start_ns=first, **watch)
         time.sleep(0.080)
@@ -559,9 +555,9 @@ PY
 ### Offline timeline
 
 ```text
-hirsel prof timeline FILE.hprof.incident.hprof
+hirsel prof timeline FILE.hprof
 hirsel prof timeline FILE.hprof --start-ns LO --end-ns HI --limit 512 --json
-hirsel prof view FILE.hprof.incident.hprof --incident ID -o incident.html
+hirsel prof view FILE.hprof.1 -o slow-event.html
 ```
 
 `hirsel prof timeline FILE.hprof` emits the plain version-2 timeline JSON
@@ -574,16 +570,15 @@ object or the `--json` envelope onto
 locally without uploading the file.
 
 The [Linux profiler gate](../../tools/tests/prof-gate/README.md) checks
-timeline output and HTML generation, and its Mac check runs every command there. To inspect an incident in a browser,
+timeline output and HTML generation, and its Mac check runs every command there. To inspect a slow event in a browser,
 open the HTML and compare it with the JSON from the same selection.
 
 Each task's `start_line` is the program line that started it, or null when it is not known.
 
 Both `prof timeline` and `prof view` accept the same half-open range and
-optional incident ID. The incident ID is
-`session:source:window:sequence`. A stale ID refuses selection after
-replacement. The event ID omits the session prefix. Selection preserves
-the trigger even when the row cap or time range would exclude it.
+optional incident ID. No capture records an incident today, so `incident`
+is null and `--incident` is refused. An alarm's snapshot holds the slow
+event like any other.
 An interval is selected when any of it lies in the range: it starts before
 the range ends and ends after the range starts. One that ends exactly where
 the range starts, or starts exactly where the range ends, is left out. An
@@ -601,9 +596,8 @@ and `clipped` lists out-of-range fields plus `producer` when reported.
 The default cap is 1024 rows per track, configurable from 1 to 4096.
 Stacks are leaf first, up to 64 frames. The selection reports truncation.
 
-`incident` separates threshold crossing, observer detection, runtime
-cut and finalization. Compare those with the per-worker retained bounds
-and `coverage` before drawing conclusions. A runtime writer's registration
+Compare the per-worker retained bounds and `coverage` before drawing
+conclusions. A runtime writer's registration
 and an OS thread observed by sampling have distinct worker IDs even with
 the same TID. Writer bounds begin at the first retained event, possibly
 unknown. An active writer or unfinished task has a null end. A slice's
@@ -893,7 +887,8 @@ skid makes a few of them normal in a user-only capture.
 Application events that the recorder refused, received too late or evicted, and incidents that
 overlapped or whose snapshot failed, have a warning each: `rejected_application_events`,
 `late_application_events`, `evicted_application_events`, `overlapping_incidents` and
-`failed_incident_snapshots`.
+`failed_incident_snapshots`. The last two never appear today, because nothing counts
+incidents.
 
 ### Coverage
 
