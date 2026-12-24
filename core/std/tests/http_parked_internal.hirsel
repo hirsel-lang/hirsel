@@ -361,6 +361,96 @@ fn wakes_together(n: Net, c: Clock, tasks: Tasks) -> List[u64] waits {
     wakes(n, c, tasks, [0, 0, 0, 0, 0, 0, 0, 0])
 }
 
+fn send_later(take input: Writing) waits {
+    let Writing(half: take half, at: at, clock: clock) = take input
+    let mut w = take half
+    host.sleep_until(clock, at)
+    sent(mut w, b"two|end")
+}
+
+// Reusing one 1-slot parked set and tag across two connections when each leaves unread bytes
+// buffered across a re-park and a stale readiness notice stays queued in `notes`.
+fn reused_slot_leftover_and_stale_notice(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let (take opened, addr) = listening(n)
+    let mut listener = take opened
+    let (take wake, take notes): (Sender[u64], Receiver[u64]) = channel.new(2)
+    let stale = channel.sender(wake)
+    let (take made, id) = result.unwrap(sockets(wake, 9, 1))
+    let mut set = take made
+
+    // Connection 1 on slot tag 7: 7 pre-parked bytes fit in the 8-byte simulated queue.
+    let Ends(near: take near1, far: take far1) = joined(n, mut listener, addr)
+    let (_, take w1_raw) = net.split(take near1)
+    let mut w1 = take w1_raw
+    sent(mut w1, b"one|two")
+    assert(result.is_ok(add(id, take far1, 7, 0xffffffffffffffff)))
+    let (take woken1, tag1, why1) = result.unwrap(next(mut set, notes, c))
+    assert(tag1 == 7 && why1 == 0)
+    let (take r1_raw, take fw1_raw) = net.split(take woken1)
+    let mut r1 = take r1_raw
+    let mut head1: Bytes = list.with_capacity(4)
+    while list.len(head1) < 4 {
+        let need = 4 - list.len(head1)
+        assert(result.unwrap(host.recv_bounded(mut r1, mut head1, need, Never)) > 0)
+    }
+    assert(head1 == b"one|")
+    let rejoined1 = result.unwrap(net.join(take r1, take fw1_raw))
+    assert(result.is_ok(add(id, take rejoined1, 7, 0xffffffffffffffff)))
+    let (take again1, tag1_again, why1_again) = result.unwrap(next(mut set, notes, c))
+    assert(tag1_again == 7 && why1_again == 0)
+    drop(take w1)
+    let (take r1_tail_raw, _) = net.split(take again1)
+    let mut r1_tail = take r1_tail_raw
+    assert(drained(mut r1_tail) == b"two")
+    drop(take r1_tail)
+
+    // Connection 2 reuses slot tag 7 while a stale readiness notice sits in `notes`.
+    let Ends(near: take near2, far: take far2) = joined(n, mut listener, addr)
+    let (_, take w2_raw) = net.split(take near2)
+    let send_at = host.mono_ns(c) + 20000000
+    let writer = task.spawn(
+        tasks,
+        bytes 65536,
+        Writing(half: take w2_raw, at: send_at, clock: c),
+        send_later,
+    )
+    assert(result.is_ok(add(id, take far2, 7, 0xffffffffffffffff)))
+    let _ = channel.try_send(stale, 9)
+    let (take woken2, tag2, why2) = result.unwrap(next(mut set, notes, c))
+    assert(tag2 == 7 && why2 == 0 && host.mono_ns(c) >= send_at)
+    let (take r2_raw, take fw2_raw) = net.split(take woken2)
+    let mut r2 = take r2_raw
+    let mut head2: Bytes = list.with_capacity(4)
+    while list.len(head2) < 4 {
+        let need = 4 - list.len(head2)
+        assert(result.unwrap(host.recv_bounded(mut r2, mut head2, need, Never)) > 0)
+    }
+    assert(head2 == b"two|")
+    let rejoined2 = result.unwrap(net.join(take r2, take fw2_raw))
+    assert(result.is_ok(add(id, take rejoined2, 7, 0xffffffffffffffff)))
+    let (take again2, tag2_again, why2_again) = result.unwrap(next(mut set, notes, c))
+    assert(tag2_again == 7 && why2_again == 0)
+    result.unwrap(task.join(take writer))
+    let (take r2_tail_raw, _) = net.split(take again2)
+    let mut r2_tail = take r2_tail_raw
+    drained(mut r2_tail) == b"end"
+}
+
+@test
+fn a_reused_slot_handles_leftover_bytes_and_stale_readiness_notices(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    seed_grant: Env,
+) waits {
+    assert(reused_slot_leftover_and_stale_notice(n, c, tasks))
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        reused_slot_leftover_and_stale_notice,
+    ))
+}
+
 // A simulated run gives sockets back in the order of arrival, and the same seed gives the
 // same order when several arrive at one instant.
 @test
@@ -370,5 +460,13 @@ fn a_simulated_set_wakes_in_a_repeatable_order(tasks: Tasks) waits {
         let first = support.simulated(tasks, seed, wakes_together)
         assert(support.simulated(tasks, seed, wakes_together) == first)
         assert(list.len(first) == 8)
+        let mut seen = 0u64
+        for tag in first {
+            assert(tag < 8)
+            let bit = 1u64 << tag
+            assert((seen & bit) == 0)
+            seen |= bit
+        }
+        assert(seen == 0xff)
     }
 }

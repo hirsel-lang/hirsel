@@ -1597,3 +1597,212 @@ fn duplex_upload_expires_on_stalled_upstream_write(n: Net, c: Clock, tasks: Task
     let _ = std.task.cancel_join(take server)
     true
 }
+
+fn has_only_strict_crlf(raw: Bytes) -> bool {
+    let n = list.len(raw)
+    if n < 4 || list.slice(raw, n - 4, n) != b"\r\n\r\n" {
+        return false
+    }
+    for i in 0u64 .. n {
+        let b = raw[i]
+        if b == 10 && (i == 0 || raw[i - 1] != 13) {
+            return false
+        }
+        if b == 13 && (i + 1 >= n || raw[i + 1] != 10) {
+            return false
+        }
+    }
+    true
+}
+
+fn relay_lf_route(
+    req: std.http.Request,
+    scratch: Region,
+    mut out: std.http.Responder,
+    s: Relay,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let start = host.mono_ns(s.clock)
+    let until = std.order.min(std.http.handler_deadline(req), after_ms(start, s.head_ms))
+    let mut raw_fields: List[(Bytes, Bytes)] = list.new()
+    std.http.relay_fields(req, mut raw_fields)
+    let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(raw_fields))
+    for (name, value) in raw_fields {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: result.unwrap(string.from_utf8(clone(name))),
+                value: Public(clone(value)),
+            ),
+        )
+    }
+    let ask = match std.http_client.relay_request(req, take headers) {
+        Ok(take r) => take r,
+        Error(e) => return gateway(e),
+    }
+    let mut up = match std.http_client.dial(
+        s.net,
+        s.upstream,
+        "upstream.test",
+        s.clock,
+        ask,
+        until,
+    ) {
+        Ok(take c) => take c,
+        Error(e) => return gateway(e),
+    }
+    if let Error(e) = std.http_client.finish_request(mut up, 18446744073709551615) {
+        return gateway(e)
+    }
+    let status = std.http_client.status(std.http_client.head(up))
+    let mut fields: List[(Bytes, Bytes)] = list.new()
+    std.http_client.relay_fields(up, mut fields)
+    let mut reply = std.http.response_relayed(status, take up, s.idle_ms)?
+    for (name, value) in fields {
+        std.http.header(mut reply, name, value)?
+    }
+    Ok(Reply(take reply))
+}
+
+fn serve_lf_proxy(
+    take l: Listener,
+    c: Clock,
+    tasks: Tasks,
+    take cfg: std.http.Config,
+    take s: Relay,
+) waits {
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take l)
+    let mut routes: std.router.Builder[Relay] = std.router.builder()
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/relay-lf",
+        std.router.Route(
+            handler: Waiting(relay_lf_route),
+            body_max: None,
+            upgrade_bytes: None,
+            stream_bytes: None,
+            steps: None,
+        ),
+    ))
+    let (err, _sink) = std.sim.io.capture_stderr(bytes 1024, None)
+    result
+        .unwrap(std.http.serve(
+        Listeners(take listeners, None),
+        c,
+        tasks,
+        err,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        take s,
+    ))
+}
+
+// Strict CRLF upstream: refuses any request head containing a bare LF or bare CR.
+fn strict_crlf_upstream(take held: Listener, c: Clock, count: u64) -> List[Bytes] waits {
+    let mut listener = take held
+    let mut seen: List[Bytes] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let (take socket, _) = result.unwrap(host.accept(mut listener, Never))
+        let (take r, take w) = net.split(take socket)
+        let mut input = take r
+        let mut output = take w
+        let raw = option.unwrap(upstream_request(mut input, c))
+        let reply = if has_only_strict_crlf(raw) {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nstrict-crlf"
+        } else {
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\nbare-lf"
+        }
+        let _ = std.net.send_all(mut output, reply, b"", At(c, after_ms(host.mono_ns(c), 1000)))
+        list.push(mut seen, take raw)
+    }
+    take seen
+}
+
+fn raw_exchange(n: Net, c: Clock, addr: Addr, request: Bytes, ms: u64) -> Bytes waits {
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut input = take r
+    let mut output = take w
+    let until = At(c, after_ms(host.mono_ns(c), ms))
+    let _ = std.net.send_all(mut output, request, b"", until)
+    let mut wire: Bytes = list.with_capacity(4096)
+    let _ = read_reply(mut input, mut wire, 0, false, until)
+    take wire
+}
+
+// RFC 9112 §2.2: std.http1 accepts bare-LF line endings at ingress, and relaying
+// through std.http_client normalizes every forwarded request line, field line,
+// and head terminator to strict CRLF for a strict upstream while stripping
+// hop-by-hop fields.
+fn http_relay_normalizes_bare_lf_to_strict_upstream(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let local = std.net.localhost(0)
+    let (take up_listener, up_addr) = result.unwrap(host.listen(n, local, 4))
+    let up_task = task.spawn(tasks, bytes 65536, take up_listener, c, 2u64, strict_crlf_upstream)
+    let (take proxy_listener, proxy_addr) = result.unwrap(host.listen(n, local, 4))
+    let state = Relay(
+        tasks,
+        net: n,
+        clock: c,
+        upstream: up_addr,
+        head_ms: 1000,
+        idle_ms: 1000,
+        total_ms: None,
+    )
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        take proxy_listener,
+        c,
+        tasks,
+        relay_config(),
+        state,
+        serve_lf_proxy,
+    )
+    let mixed_wire = raw_exchange(
+        n,
+        c,
+        proxy_addr,
+        b"GET /relay-lf HTTP/1.1\nHost: a\nX-Trace: 42\r\nX-Mode: bare-lf\nConnection: X-Hop\nX-Hop: drop\n\n",
+        1000,
+    )
+    let pure_lf_wire = raw_exchange(
+        n,
+        c,
+        proxy_addr,
+        b"GET /relay-lf?k=1 HTTP/1.1\nHost: a\nX-Pure-Lf: yes\n\n",
+        1000,
+    )
+    let upstream_seen = result.unwrap(task.join(take up_task))
+    let _ = std.task.cancel_join(take server)
+    let mut h1 = std.http1.head()
+    let mut h2 = std.http1.head()
+    assert(
+        std.http1.response(mixed_wire, mut h1) == Complete
+            && h1.status == 200
+            && list.slice(mixed_wire, h1.end, list.len(mixed_wire)) == b"strict-crlf",
+    )
+    assert(
+        std.http1.response(pure_lf_wire, mut h2) == Complete
+            && h2.status == 200
+            && list.slice(pure_lf_wire, h2.end, list.len(pure_lf_wire)) == b"strict-crlf",
+    )
+    assert(list.len(upstream_seen) == 2)
+    assert(has_only_strict_crlf(upstream_seen[0]))
+    assert(has_only_strict_crlf(upstream_seen[1]))
+    assert(
+        upstream_seen[0]
+            == b"GET /relay-lf HTTP/1.1\r\nHost: upstream.test\r\nX-Trace: 42\r\nX-Mode: bare-lf\r\nContent-Length: 0\r\n\r\n",
+    )
+    assert(
+        upstream_seen[1]
+            == b"GET /relay-lf?k=1 HTTP/1.1\r\nHost: upstream.test\r\nX-Pure-Lf: yes\r\nContent-Length: 0\r\n\r\n",
+    )
+    true
+}
+
+@test
+fn http_relay_normalizes_bare_lf_to_strict_upstream_law(tasks: Tasks) -> Result[(), ()] waits {
+    network.simulated(tasks, http_relay_normalizes_bare_lf_to_strict_upstream)
+    Ok(())
+}
