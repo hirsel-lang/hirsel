@@ -1111,8 +1111,11 @@ static void reused(Word ctx) {
 static void refusals(Word ctx) {
     Channel ch = hirsel_core_channel_new(ctx, 1, word, 0);
     assert(ch.sender && !ch.status);
-    Outcome none = parked(ctx, ch.sender, 25, 9, 100000, 0);
+    // The budget of 1 MiB holds 5000 records, but not the calls that 5000 served sockets make.
+    Outcome none = parked(ctx, ch.sender, 25, 9, 5000, 0);
     assert(none.error == 13 && !none.value);
+    // Two of these do not fit at once.
+    for (int i = 0; i < 2; ++i) drop_set(parked_set(ctx, 2000));
     // A tape has no entry for the order in which parked sockets wake.
     Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot, tape[6] = {0};
     *slot = (Word)tape;
