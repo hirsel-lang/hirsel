@@ -734,12 +734,16 @@ Every unsuccessful run carries the same two facts on both outputs:
 
 - **Repro line.** One POSIX shell command, `hirsel test --all DIR --exact DEFINITION [--seed S]
   SETTINGS…`, that run from the same directory selects only that test
-  at that seed and reproduces its run. DIR is the package operand as typed (`.` when omitted).
-  SETTINGS are every option of the original command as typed, in order, except selection
-  (`--filter`, `--exact`, `--group`, `--entry`, `--failed`, `--list`), rounds (`--sim`, `--seed`,
-  `--seeds`, `--seed-base`), scheduling (`-j`, `--fail-fast`) and
-  report options (`--json`, `--laws`, `--test-outputs`), which change what is reported but not
-  what runs. A word with a shell
+  at that seed and reproduces its run. DIR is the package operand as typed, or the member
+  that `--member` names (`.` when neither is given). SETTINGS are the options of the original
+  command as typed, in order, that choose what is built, what the run observes or where it
+  runs, `--laws`, `--local`, `--package-store` and `--group` among them. Left out are the other
+  selection options (`--filter`, `--exact`, `--entry`, `--failed`, `--list`, `--refusals`),
+  rounds (`--seed`, `--seeds`, `--seed-base`), scheduling (`-j`, `--fail-fast`),
+  compile limits (`--timeout`, `--compile-timeout`), use of the lock, network and test cache
+  (`--locked`, `--frozen`, `--offline`, `--test-cache`, `--no-cache-write`), and options that
+  only write a report or a file (`--json`, `--test-outputs`, `--report-phases`,
+  `--self-profile`, `--generate-trace`, `--metrics`, `--record`). A word with a shell
   metacharacter is single-quoted. The terminal prints it as `  repro: LINE` under the
   failure row. The terminal summary prints one repro for each failure group.
 - **`failure`.** Under `--json` the row has `failure: {kind, site, detail}` and
