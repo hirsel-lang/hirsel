@@ -33,11 +33,6 @@ def prepare(compiler, work, *, events=False):
     return runner.relative_to(work), lock_runner(ROOT, compiler, runner)
 
 
-def replay(compiler, package, inputs, tape, work, *, diagnose=False):
-    flags = ["--diagnose"] if diagnose else []
-    return replayed([compiler, "tape", "replay", package, *inputs, "--tape", tape, *flags], work)
-
-
 def replayed(command, work):
     completed = subprocess.run(command, cwd=work, capture_output=True, text=True)
     verdicts = [line for line in completed.stderr.splitlines() if line.startswith("replay: ")]
@@ -54,6 +49,19 @@ def replayed(command, work):
             "stderr": completed.stderr}
 
 
+def sealed(compiler, tape, transcript, work):
+    """Replay `tape` from its retained image and compare what it prints with the recorded run."""
+    outputs = work / f"{tape.stem}.replayed"
+    result = replayed([compiler, "tape", "replay", tape, "--outputs", outputs.name], work)
+    if result["status"] == "clean" and (outputs / "stdout").read_bytes() != transcript:
+        result["status"] = "failed"
+    return result
+
+
+def changed(compiler, tape, package, flags, work):
+    return replayed([compiler, "tape", "replay", tape, "--candidate", package, *flags], work)
+
+
 def check(compiler, work):
     package, flags = prepare(compiler, work)
     tape = work / "call.tape"
@@ -64,14 +72,11 @@ def check(compiler, work):
     ], cwd=work, stdout=subprocess.PIPE, check=True)
     if recorded.stdout != (42).to_bytes(8, "little"):
         raise ValueError("the recorded call did not return 42")
-    outputs = work / "replayed"
-    result = replayed([compiler, "tape", "replay", tape, "--outputs", outputs.name], work)
-    if result["status"] == "clean" and (outputs / "stdout").read_bytes() != recorded.stdout:
-        result["status"] = "failed"
+    result = sealed(compiler, tape, recorded.stdout, work)
     source = work / package / FIXTURE
     source.write_text(source.read_text().replace("WITNESS_ADD: u64 = 1u64",
                                                  "WITNESS_ADD: u64 = 2u64"))
-    control = replayed([compiler, "tape", "replay", tape, "--candidate", package, *flags], work)
+    control = changed(compiler, tape, package, flags, work)
     result["diagnose_control"] = control
     if (control["status"] != "different" or "replay: revision differs" not in control["verdicts"]
             or not any(line.startswith("replay: Diverged(Arg)") for line in control["verdicts"])):
@@ -101,7 +106,7 @@ def runner_events(compiler, work):
     if record(repeat_tape) != transcript:
         raise ValueError("fixed-seed Runner transcripts differ")
     replays = {
-        recording.name: replay(compiler, package, inputs, recording, work)
+        recording.name: sealed(compiler, recording, transcript, work)
         for recording in (tape, repeat_tape)
     }
     result = dict(replays[tape.name])
@@ -127,7 +132,7 @@ def runner_events(compiler, work):
         if original.count(old) != 1:
             raise ValueError(f"missing unique {name} control")
         candidate.write_text(original.replace(old, new))
-        control = replay(compiler, package, inputs, tape, work, diagnose=True)
+        control = changed(compiler, tape, package, flags, work)
         result[name] = control
         if control["exit"] != 1 or "replay: revision differs" not in control["verdicts"] or not any(
                 line.startswith("replay: Diverged(Arg) at ") and re.search(site, line)
