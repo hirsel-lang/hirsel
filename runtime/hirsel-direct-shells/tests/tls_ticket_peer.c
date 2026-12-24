@@ -79,7 +79,7 @@ static void connect_case(SSL_CTX *ctx, int port) {
         assert(len == 2 && !memcmp(proto, "h2", 2));
         char buf[8];
         assert(SSL_read(s, buf, sizeof buf) == 8 && !memcmp(buf, "accepted", 8));
-        assert(received == ((scenario >= FIRST && scenario <= NEW_KEY) || scenario == OTHER_SNI ||
+        assert(received == ((scenario >= LONG_CHAIN && scenario <= NEW_KEY) || scenario == OTHER_SNI ||
                             scenario == OTHER_LEAF ? 2 : 0));
         assert(SSL_write(s, "ok", 2) == 2);
     }

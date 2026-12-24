@@ -52,6 +52,22 @@ static Address accept_peer(Word ctx, Word listener, int ports) {
     }
 }
 
+// The certificate under a signature that alone fills two records and more.
+static Buffer oversized(Buffer cert) {
+    enum { SIGNATURE = 40000 };
+    static unsigned char wide[SIGNATURE + 4096];
+    const unsigned char *der = cert.data;
+    size_t n = 8 + (der[6] << 8 | der[7]);
+    n += 2 + der[n + 1];
+    memcpy(wide, der, n);
+    unsigned char head[] = {3, 0x82, SIGNATURE >> 8, SIGNATURE & 255};
+    memcpy(wide + n, head, sizeof head);
+    n += sizeof head + SIGNATURE;
+    wide[2] = (n - 4) >> 8;
+    wide[3] = (n - 4) & 255;
+    return (Buffer){wide, n, 0};
+}
+
 static void serve(Word ctx, Address a, Word old, Word fresh, int scenario) {
     Word input[] = {a.value, 0,0,0};
     Word hello = ok(hirsel_core_host_io(ctx, 224, 0, input, 0, 0));
@@ -59,7 +75,8 @@ static void serve(Word ctx, Address a, Word old, Word fresh, int scenario) {
     int alternate = scenario == OTHER_LEAF;
     Buffer leaf = file(alternate ? "server/alpha-ed25519.der" : "server/alpha.der", der);
     Buffer key = file(alternate ? "server/alpha-ed25519.p8" : "server/alpha.p8", doc);
-    Buffer *certs[] = {&leaf}, chain = {certs,1,0}, policy = {"tls_serve",9,0};
+    Buffer extra = oversized(leaf), *certs[] = {&leaf, &extra};
+    Buffer chain = {certs, scenario == LONG_CHAIN ? 2 : 1, 0}, policy = {"tls_serve",9,0};
     Word signing = ok(hirsel_core_secret_seal(ctx, &key, &policy, 0));
     Buffer http = {"h2",2,0}, *protocols[] = {&http}, alpn = {protocols,1,0};
     time_ms = issued;
