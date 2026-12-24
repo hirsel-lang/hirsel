@@ -1968,6 +1968,10 @@ Where the file system does not report when a directory was created, only `once` 
 offered. `hirsel approval forget [DIR] [--json]` removes every record of the checkout at `DIR`, by
 default the current directory. Running sessions keep what they were given.
 
+The program compiles from the manifest, and starts with the `Exec` policies, that the review read,
+and with `Foreign` from the sources it read. An edit to one of them in between is refused, or has no
+effect until the next review.
+
 `hirsel build` lists a relative directory without asking, because whoever starts the built program
 decides what it means. It lists each `Secret` too, and neither opens its source nor puts it in the
 program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run` and `dev` ask for each

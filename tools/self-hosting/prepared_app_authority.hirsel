@@ -210,57 +210,33 @@ fn key_file(reach: Reach, key: String, path: String) -> Result[String, String] w
     Ok(take file)
 }
 
-/// Finds where each key file of `key` lies now, so that the start opens the file that the review
-/// shows even when a link above it changes in between.
-fn place_key_files(
-    launcher: prepared_run.Launcher,
-    mut plan: AppPlan,
-    key: String,
-) -> Result[(), String] waits {
-    let Some(grants) = map.get(plan.checked.grants, key) else {
-        return Ok(())
-    }
-    let reach = reach_of(launcher, plan)?
-    let mut files: List[(String, String)] = []
-    for grant in grants {
-        if grant.kind != "Secret" {
-            continue
-        }
-        if let (
-            Some((form, path)),
-            Some(parameter),
-        ) = (secret_source(grant), view grant.parameter) && form == "File" {
-            list.push(mut files, (clone(parameter), key_file(reach, key, path)?))
-        }
-    }
-    map.insert(mut plan.key_files, clone(key), take files)
-    Ok(())
-}
-
-fn placed_keys(plan: AppPlan, key: String) -> List[(String, String)] {
-    match map.get(plan.key_files, key) {
-        Some(files) => clone(files),
-        None => [],
-    }
-}
-
 // A `File` source names the file it leads to, as a directory does, so that a link above it shows
-// its target and an approval of a relative path holds only where it was given.
+// its target and an approval of a relative path holds only where it was given. The start opens the
+// file kept here. A review that repeats an `earlier` one starts from the file that one showed, so a
+// link above it that was switched in between changes nothing.
 fn secret_row(
     reach: Reach,
     key: String,
     grant: app_grants.ResolvedGrant,
-    placed: List[(String, String)],
+    earlier: Map[String, compiler_flags_core.Reviewed],
+    mut reviewed: compiler_flags_core.Reviewed,
 ) -> Result[Option[app_authority.Row], String] waits {
     let mut shown = clone(grant)
     if let Some((form, path)) = secret_source(grant) && form == "File" {
-        let mut found = clone(path)
-        for (parameter, file) in placed {
-            if grant.parameter == Some(clone(parameter)) {
-                found = clone(file)
+        let Some(parameter) = view grant.parameter else {
+            return Error("a Secret of \(key) names no parameter")
+        }
+        let mut from = clone(path)
+        if let Some(before) = map.get(earlier, key) {
+            for (name, file) in before.key_files {
+                if name == parameter {
+                    from = clone(file)
+                }
             }
         }
-        let text = placed_text(reach, key_file(reach, key, found)?)?
+        let file = key_file(reach, key, from)?
+        let text = placed_text(reach, file)?
+        list.push(mut reviewed.key_files, (clone(parameter), take file))
         for i in 0u64 .. list.len(shown.values) {
             if shown.values[i].0 == "source" {
                 shown.values[i] = ("source", "File(\(text))")
@@ -275,6 +251,7 @@ fn command_row(
     key: String,
     grant: app_grants.ResolvedGrant,
     target: String,
+    mut reviewed: compiler_flags_core.Reviewed,
 ) -> Result[app_authority.Row, String] waits {
     let (
         Some(policy),
@@ -282,7 +259,12 @@ fn command_row(
     ) = (app_grants.value(grant, "policy"), app_grants.value(grant, "profile")) else {
         return Error("\(grant.kind) of \(key) names no policy or profile")
     }
-    let data = prepared_run.policy_bytes(reach.dir, "\(policy) \(name)")?
+    // Its other profiles come from the bytes read for the first.
+    if result.is_err(compiler_flags_core.reviewed_policy(reviewed, policy)) {
+        let data = prepared_run.policy_bytes(reach.dir, "\(policy) \(name)", None)?
+        list.push(mut reviewed.policies, (clone(policy), take data))
+    }
+    let data = compiler_flags_core.reviewed_policy(reviewed, policy)?
     let installed = grant.kind == "InstalledExec"
     let profiles = if installed {
         let (take chosen, _) = check.installed_exec_profiles(take data, name, target)?
@@ -423,23 +405,15 @@ fn native_row(
     Error("\(key) grants Foreign \(interface), and no package it uses has that interface")
 }
 
-fn member_package(plan: AppPlan, key: String) -> Result[String, String] {
-    for row in plan.rows {
-        if row.key == key && app_member_kind(row.kind) {
-            return Ok(clone(row.package))
-        }
-    }
-    Error("no package for \(key)")
-}
-
 /// What `keys` may reach, for the operator to approve. A `build` binds nothing, so the choices of
-/// whoever starts the built program are listed instead.
+/// whoever starts the built program are listed instead. `plan.reviewed` keeps what it read, and holds
+/// what an earlier review of the same plan read until then.
 fn authority_review(
     d: Dir,
     t: Dir,
     launcher: prepared_run.Launcher,
     packages: compiler_flags_core.PackageSource,
-    plan: AppPlan,
+    mut plan: AppPlan,
     keys: List[String],
     target: String,
 ) -> Result[app_authority.Review, String] waits {
@@ -447,10 +421,20 @@ fn authority_review(
     let reach = reach_of(launcher, plan)?
     let mut rows: List[app_authority.Row] = []
     let mut listed: List[app_authority.Row] = []
+    let mut kept: Map[String, compiler_flags_core.Reviewed] = map.new()
     for key in keys {
-        let Some(grants) = map.get(plan.checked.grants, key) else {
+        let (
+            Some(grants),
+            Some(package),
+        ) = (map.get(plan.checked.grants, key), member_package(plan, key)) else {
             return Error("the grants of \(key) are unknown: its package manifest was not read")
         }
+        let mut reviewed = compiler_flags_core.Reviewed(
+            manifest: std.sha256.hex(package.raw_manifest),
+            sources: None,
+            policies: [],
+            key_files: [],
+        )
         let mut sources: Option[ForeignSources] = None
         for grant in grants {
             match grant.kind {
@@ -469,17 +453,18 @@ fn authority_review(
                     }
                 },
                 "Exec" | "InstalledExec" => {
-                    list.push(mut rows, command_row(reach, key, grant, target)?)
+                    list.push(mut rows, command_row(reach, key, grant, target, mut reviewed)?)
                 },
                 "Foreign" => {
                     if option.is_none(sources) {
-                        let path = app_join_rel(plan.checked.workspace, member_package(plan, key)?)
+                        let path = app_join_rel(plan.checked.workspace, package.selector)
                         let (
                             capture,
                             member,
                             standard,
                             take published,
                         ) = compiler_flags_cli.capture_published(d, t, launcher, path, packages)?
+                        reviewed.sources = Some(std.sha256.hex(capture))
                         let input = check.member_check_input(capture, member, standard)?
                         let mut next = check.source_reads(false)
                         let mut m = check.read_member(
@@ -509,7 +494,9 @@ fn authority_review(
                     }
                 },
                 "Secret" => {
-                    if let Some(take row) = secret_row(reach, key, grant, placed_keys(plan, key))? {
+                    if let Some(
+                        take row,
+                    ) = secret_row(reach, key, grant, plan.reviewed, mut reviewed)? {
                         list.push(mut rows, take row)
                     }
                 },
@@ -520,7 +507,9 @@ fn authority_review(
                 },
             }
         }
+        map.insert(mut kept, clone(key), take reviewed)
     }
+    plan.reviewed = take kept
     Ok(app_authority.Review(
         program: clone(plan.checked.key),
         target: clone(target),
@@ -609,17 +598,12 @@ fn approve(
     mut plan: AppPlan,
     keys: List[String],
 ) -> Result[(), NotApproved] waits {
-    if plan.checked.selection.command != app_review_core.CMD_BUILD {
-        for key in keys {
-            place_key_files(launcher, mut plan, key) ?=> |why| approval_broken(why)
-        }
-    }
     let packages = compiler_flags_core.package_source(ask.commands, ask.request)
         ?=> |why| approval_broken(why)
-    let review = authority_review(d, t, launcher, packages, plan, keys, ask.target)
+    let review = authority_review(d, t, launcher, packages, mut plan, keys, ask.target)
         ?=> |why| approval_broken(why)
     if settle_approval(launcher, workspace_path(plan), ask, review)? {
-        let now = authority_review(d, t, launcher, packages, plan, keys, ask.target)
+        let now = authority_review(d, t, launcher, packages, mut plan, keys, ask.target)
             ?=> |why| approval_broken(why)
         if app_authority.digest(now) != app_authority.digest(review) {
             return Error(approval_changed())

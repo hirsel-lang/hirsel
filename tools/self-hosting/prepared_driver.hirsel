@@ -1206,7 +1206,8 @@ fn test_grants(
             if !list.contains(allowed, "Exec=\(policy)") {
                 return Error(CheckFailed("missing matching --grant Exec"))
             }
-            let data = policy_bytes(launcher.workspace, policy) ?=> |why| CheckFailed(clone(why))
+            let data = policy_bytes(launcher.workspace, policy, None)
+                ?=> |why| CheckFailed(clone(why))
             let grant = native.policy_grant(test_input_path(policy), take data)
                 ?=> |why| CheckFailed(clone(why))
             exec = Some(take grant)
@@ -1402,12 +1403,12 @@ fn emit_image(
         let (
             mut gs,
             take binding,
-        ) = run_grants(launcher.workspace, given, root) ?=> |why| CheckFailed(clone(why))
+        ) = run_grants(launcher.workspace, given, root, request.native.reviewed)
+            ?=> |why| CheckFailed(clone(why))
         installed_run = binding != None
-        if declared_grants(entry.streams, input.bindings, given)
-            ?=> |why| CheckFailed(clone(why)) {
+        if declared_grants(entry.streams, input.bindings, given) ?=> |why| CheckFailed(clone(why)) {
             repeated = Some(
-                repeated_grants(gs, request.native.key_files) ?=> |why| CheckFailed(clone(why)),
+                repeated_grants(gs, request.native.reviewed) ?=> |why| CheckFailed(clone(why)),
             )
         } else {
             program_grants(mut entry.streams, mut entry.dir_count, gs)
@@ -1850,7 +1851,11 @@ fn run_directory(path: String) -> Result[(Dir, u64, u64), IoError] waits {
 
 // A run image is anonymous. Its caller supplies the installation explicitly,
 // never through argv[0], the process working directory or a kit-wide default.
-fn run_installation(root: String, value: String) -> Result[(native.Grant, String), String] waits {
+fn run_installation(
+    root: String,
+    value: String,
+    reviewed: Option[compiler_flags_core.Reviewed],
+) -> Result[(native.Grant, String), String] waits {
     let Some(relative) = string.strip_prefix(root, "/") else {
         return Error("--install-root must be absolute")
     }
@@ -1874,6 +1879,11 @@ fn run_installation(root: String, value: String) -> Result[(native.Grant, String
     let read = read_installed_all(mut policy, 16777216)
     let _ = host.close(take policy)
     let data = read ?=> |_| "cannot read \(problem)"
+    if let Some(held) = view reviewed {
+        if compiler_flags_core.reviewed_policy(held, path)? != data {
+            return Error("installed \(problem) is not the one the review showed")
+        }
+    }
     let pin = "\(dev)/\(ino)/\(std.sha256.hex(data))/\(root)"
     let (take grant, files) = native.installed_run_grant(value, root, take data, host_triple())?
     // The entire record, including non-executable assets, is checked on
@@ -1963,22 +1973,31 @@ fn installed_run_key(
     standalone.sha256_bytes(string.as_bytes(evaluator.remote_test_client_plan.digest(take fields)))
 }
 
-// The grant for a built program's policy, read relative to `cwd`.
+// The grant for a built program's policy, read relative to `cwd` unless a review read it.
 pub fn policy_file_grant(
     cwd: Dir,
     exec: check.ExecUse,
     target: String,
+    reviewed: Option[compiler_flags_core.Reviewed],
 ) -> Result[native.Grant, String] waits {
     if !exec.installed {
-        return native.policy_grant(exec.policy, policy_bytes(cwd, exec.policy)?)
+        return native.policy_grant(exec.policy, policy_bytes(cwd, exec.policy, reviewed)?)
     }
     let _ = native.installed_policy(exec.policy)?
-    native.installed_grant(exec.policy, policy_bytes(cwd, exec.policy)?, target)
+    native.installed_grant(exec.policy, policy_bytes(cwd, exec.policy, reviewed)?, target)
 }
 
-pub fn policy_bytes(cwd: Dir, value: String) -> Result[Bytes, String] waits {
+/// The policy file that `value` names, as `reviewed` holds it or as `cwd` does now.
+pub fn policy_bytes(
+    cwd: Dir,
+    value: String,
+    reviewed: Option[compiler_flags_core.Reviewed],
+) -> Result[Bytes, String] waits {
     let Some((path, _)) = string.rsplit_once(value, " ") else {
         return Error("expected Exec=FILE NAME[,NAME]")
+    }
+    if let Some(held) = view reviewed {
+        return compiler_flags_core.reviewed_policy(held, path)
     }
     let local = if string.starts_with(path, "/") {
         driver.path_beneath(cwd, path)
@@ -1998,6 +2017,7 @@ pub fn run_grants(
     cwd: Dir,
     given: List[String],
     root: Option[String],
+    reviewed: Option[compiler_flags_core.Reviewed],
 ) -> Result[(List[native.Grant], Option[String]), String] waits {
     let mut installed: Option[native.Grant] = None
     let mut binding: Option[String] = None
@@ -2012,7 +2032,7 @@ pub fn run_grants(
             if binding != None {
                 return Error("duplicate InstalledExec grant")
             }
-            let (take grant, take pin) = run_installation(path, value)?
+            let (take grant, take pin) = run_installation(path, value, reviewed)?
             installed = Some(take grant)
             binding = Some(take pin)
         }
@@ -2020,7 +2040,7 @@ pub fn run_grants(
     if root != None && binding == None {
         return Error("--install-root requires an InstalledExec grant")
     }
-    let (take grants, _) = spec_grants(cwd, given, host_triple(), take installed)?
+    let (take grants, _) = spec_grants(cwd, given, host_triple(), take installed, reviewed)?
     Ok((take grants, take binding))
 }
 
@@ -2030,6 +2050,7 @@ pub fn spec_grants(
     specs: List[String],
     target: String,
     take installed: Option[native.Grant],
+    reviewed: Option[compiler_flags_core.Reviewed],
 ) -> Result[(List[native.Grant], bool), String] waits {
     let mut grants: List[native.Grant] = []
     let mut live_shell = false
@@ -2041,17 +2062,17 @@ pub fn spec_grants(
         } else if let Some(rule) = string.strip_prefix(spec, "Disclose=") {
             native.disclosure_grant(rule)
         } else if let Some(value) = string.strip_prefix(spec, "Exec=") {
-            native.policy_grant(value, policy_bytes(cwd, value)?)?
+            native.policy_grant(value, policy_bytes(cwd, value, reviewed)?)?
         } else if let Some(value) = string.strip_prefix(spec, "LaunchExec=") {
             let Some((_, name)) = string.rsplit_once(value, " ") else {
                 return Error("expected LaunchExec=FILE NAME")
             }
-            native.launch_exec_grant(name, policy_bytes(cwd, value)?)?
+            native.launch_exec_grant(name, policy_bytes(cwd, value, reviewed)?)?
         } else if let Some(value) = string.strip_prefix(spec, "InstalledExec=") {
             let exec = check.ExecUse(installed: true, policy: clone(value))
             match replace(mut pending, None) {
                 Some(take g) => take g,
-                None => policy_file_grant(cwd, exec, target)?,
+                None => policy_file_grant(cwd, exec, target, reviewed)?,
             }
         } else if spec == "Stdout" || spec == "Stderr" || spec == "Stdin" || spec == "Args" {
             let ty = if spec == "Stdout" {
@@ -2178,11 +2199,11 @@ type Repeated {
     secrets: List[native.Grant],
 }
 
-// What `given` binds once `declared_grants` accepted it. A secret in `key_files` binds the file
-// there.
+// What `given` binds once `declared_grants` accepted it. A secret binds the key file
+// `reviewed` found.
 fn repeated_grants(
     given: List[native.Grant],
-    key_files: List[(String, String)],
+    reviewed: Option[compiler_flags_core.Reviewed],
 ) -> Result[Repeated, String] {
     let mut out = Repeated(exec: None, secrets: [])
     for g in given {
@@ -2191,12 +2212,14 @@ fn repeated_grants(
             continue
         }
         let mut bound = clone(g)
-        for (parameter, file) in key_files {
-            if string.starts_with(g.value, "\(parameter)=") {
-                let Some((_, policy)) = string.rsplit_once(g.value, " ") else {
-                    return Error("the Secret \(parameter) names no policy")
+        if let Some(held) = view reviewed {
+            for (parameter, file) in held.key_files {
+                if string.starts_with(g.value, "\(parameter)=") {
+                    let Some((_, policy)) = string.rsplit_once(g.value, " ") else {
+                        return Error("the Secret \(parameter) names no policy")
+                    }
+                    bound.value = "\(parameter)=file:\(file) \(policy)"
                 }
-                bound.value = "\(parameter)=file:\(file) \(policy)"
             }
         }
         list.push(mut out.secrets, take bound)
