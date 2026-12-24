@@ -51,7 +51,7 @@ packed:
 	    cd $(OUT)
 	    ./laws
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
-	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
@@ -111,7 +111,7 @@ packed-rounds:
 	    state=$$PWD/$$rounds/$$case
 	    cp -R state "$$state"
 	    printf '%s%s' "$${case:0:1}" $(ROUNDS) > "$$state/rounds"
-	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" "$$rounds/host-run" "$$state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" "$$rounds/host-run" "$$state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
@@ -159,7 +159,7 @@ assembly-run:
 	mkdir -m700 scratch
 	touch store secret
 	./platform "$$kit" scratch store secret
-	coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD/state" dev-launcher "$$PWD/platform" test 41783 2>&1; }
+	coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD/state" dev-launcher "$$PWD/platform" test 21783 2>&1; }
 	parent=$$TEST_PID
 	channel=$${TEST[0]}
 	passed=0
@@ -222,7 +222,7 @@ catalog-run:
 	    1073741824 "$$compiler" "$$(id -u)" - 8388608 1024 8388608 8388608 64 64 "$$PWD" linux-x86_64 1000 4 0 dedicated) || status=$$?
 	test "$$status" = 64
 	test "$$(find positional | sort | xargs)" = "positional positional/assets positional/catalog"
-	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 41784 >host.log 2>&1 &
+	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 21784 >host.log 2>&1 &
 	parent=$$!
 	stop_test_host() {
 	    if test "$$(ps -o comm= -p "$$parent")" = host-run; then kill -TERM "$$parent"; fi
@@ -380,13 +380,13 @@ publish-run:
 	    end_host
 	)
 	declare -A runs
-	case_run uploads 41785 "$$good" & runs[uploads]=$$!
-	case_run lost 41786 "$$good" & runs[lost]=$$!
-	case_run local 41787 "$$bad" & runs[local]=$$!
-	case_run keyless 41788 "" & runs[keyless]=$$!
-	case_run badkey 41789 "$$bad" & runs[badkey]=$$!
-	case_run unlisted 41790 "" & runs[unlisted]=$$!
-	case_run failures 41791 "$$good" & runs[failures]=$$!
+	case_run uploads 21785 "$$good" & runs[uploads]=$$!
+	case_run lost 21786 "$$good" & runs[lost]=$$!
+	case_run local 21787 "$$bad" & runs[local]=$$!
+	case_run keyless 21788 "" & runs[keyless]=$$!
+	case_run badkey 21789 "$$bad" & runs[badkey]=$$!
+	case_run unlisted 21790 "" & runs[unlisted]=$$!
+	case_run failures 21791 "$$good" & runs[failures]=$$!
 	red=0
 	for name in "$${!runs[@]}"; do
 	    wait "$${runs[$$name]}" || { echo "publish: $$name failed" >&2; red=1; }
