@@ -109,6 +109,18 @@ fn adopt(ctx: u64, fd: u64, kind: u64) -> Outcome noalloc {
     adopt_scoped(ctx, fd, kind, 0)
 }
 
+// A socket that arrived from another process, which can still hold it. Closing the
+// descriptor here then leaves it in the poller, so bit 58 of the row asks for its removal.
+// Nobody else knows the row yet.
+@private_kernel
+fn adopt_received(ctx: u64, fd: u64, kind: u64) -> Outcome noalloc {
+    let r = adopt(ctx, fd, kind)
+    if r.error == 0 {
+        rt.store64(socket_at(socket_table(ctx), (r.value >> 2) & 0x7ffffff), 1 << 58)
+    }
+    r
+}
+
 @private_kernel
 fn adopt_scoped(ctx: u64, fd: u64, kind: u64, net: u64) -> Outcome noalloc {
     adopt_configured(ctx, fd, kind, net, 0, 0)
@@ -254,6 +266,9 @@ pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
                 rt.store64(head, row)
                 c_void.hirsel_core_shared_pending(ctx)
             } else {
+                if rt.load64(row + 16) == 1 || rt.load64(row + 16) == 2 {
+                    c_void.hirsel_core_io_closed(ctx, row)
+                }
                 socket_destroy(table, row)
             }
         }
@@ -392,6 +407,8 @@ fn wait_transport(
 }
 
 // A wait on `outside` work, such as a compiler call, keeps `clock.idle` from returning.
+// `fd` is a listener's or stream's designation, or the descriptor of anything else. The
+// caller of a wait by designation has just found the socket not ready.
 @private_kernel
 fn wait_work(
     ctx: u64,
@@ -435,6 +452,17 @@ fn wait_work(
         )
         let stop = net_cancel(ctx, issued, site)
         if stop.error != 0 || stop.status != 0u8 {
+            if fd >> 57 == 1 && rc != 0 && rt.sys_errno(rc) == 0 {
+                c_void.hirsel_core_io_unused(
+                    ctx,
+                    fd,
+                    if events == 1 {
+                        1
+                    } else {
+                        2
+                    },
+                )
+            }
             stop
         } else if rc == 0 {
             result(0, 6, 0)
@@ -543,6 +571,7 @@ fn accept_retries() -> u64 noalloc {
 @private_kernel
 fn accept_peer(
     ctx: u64,
+    key: u64,
     fd: u64,
     addr: u64,
     kind: u8,
@@ -579,10 +608,12 @@ fn accept_peer(
                 release_buffers(false, rt.load64(charge))
                 rt.store64(charge, 0)
             }
-            if (error == 4 || peer_aborted(error)) && rt.load64(retries) != 0 {
+            if error == 4 {
+                pending = true
+            } else if peer_aborted(error) && rt.load64(retries) != 0 {
                 rt.store64(retries, rt.load64(retries) - 1)
             } else if shared_again(peer) {
-                answer = wait_ready(ctx, fd, 1, kind, clock, at, site)
+                answer = wait_ready(ctx, key, 1, kind, clock, at, site)
             } else {
                 pending = false
                 answer = if error == 0 {
@@ -626,7 +657,19 @@ pub fn hirsel_core_live_accept(
         }
         let charge = rt.stack_alloc(8, 8)
         rt.store64(charge, 0)
-        let mut answer = accept_peer(ctx, fd, addr, kind, clock, at, site, retries, asked, charge)
+        let mut answer = accept_peer(
+            ctx,
+            key,
+            fd,
+            addr,
+            kind,
+            clock,
+            at,
+            site,
+            retries,
+            asked,
+            charge,
+        )
         let mut pending = true
         while pending && answer.error == 0 && answer.status == 0u8 {
             let peer = answer.value
@@ -653,6 +696,7 @@ pub fn hirsel_core_live_accept(
                     rt.store64(retries, rt.load64(retries) - 1)
                     answer = accept_peer(
                         ctx,
+                        key,
                         fd,
                         addr,
                         kind,
@@ -706,8 +750,48 @@ pub fn hirsel_core_live_recv_ready(
         let io = [ctx, stream, rt.u64(kind), clock, at, site, 0u64, 0u64]
         tls_receive(rt.ptr(io), 0, 0)
     } else {
-        wait_transport(ctx, fd, 1, kind, clock, at, site, 0, true)
+        socket_readable(ctx, row, key, fd, kind, clock, at, site)
     }
+}
+
+// Waits without reading, so it asks the kernel itself before every wait.
+@private_kernel
+fn socket_readable(
+    ctx: u64,
+    row: u64,
+    key: u64,
+    fd: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let mut answer = net_deadline(ctx, kind, clock, at, true, site)
+    let mut pending = true
+    while pending && answer.error == 0 && answer.status == 0u8 {
+        answer = net_cancel(ctx, true, site)
+        if answer.error == 0 && answer.status == 0u8 {
+            let events = if apple() {
+                1
+            } else {
+                0x2001
+            }
+            let look = [fd | (events << 32)]
+            let n = c.hirsel_core_host_poll(rt.ptr(look), 1, 0)
+            if n == 0 {
+                answer = row_waited(
+                    row,
+                    key,
+                    1,
+                    wait_work(ctx, key, 1, kind, clock, at, site, 0, true, false),
+                )
+            } else if n != (0 - 4) {
+                pending = false
+                answer = net_error(rt.sys_errno(n))
+            }
+        }
+    }
+    answer
 }
 
 @private_kernel
@@ -758,10 +842,12 @@ pub fn hirsel_core_live_recv_bounded(
                     },
                 )
                 // @observe trace_io(ctx, 12, rc, 0)
-                if shared_again(rc) {
+                if rc == 0 - 4 {
+                    pending = true
+                } else if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
                     let outside = (rt.load64(row + 120) & 1) != 0
-                    answer = wait_work(ctx, fd, 1, kind, clock, at, site, 0, true, outside)
+                    answer = wait_work(ctx, key, 1, kind, clock, at, site, 0, true, outside)
                     answer = row_waited(row, key, 1, answer)
                     // @observe trace_io(ctx, 10, 0, 0)
                 } else {
@@ -829,10 +915,12 @@ pub fn hirsel_core_live_send_pair(
                     },
                 )
                 // @observe trace_io(ctx, 12, rc, 0)
-                if shared_again(rc) {
+                if rc == 0 - 4 {
+                    pending = true
+                } else if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
                     let outside = (rt.load64(row + 120) & 1) != 0
-                    answer = wait_work(ctx, fd, 4, kind, clock, at, site, 0, true, outside)
+                    answer = wait_work(ctx, key, 4, kind, clock, at, site, 0, true, outside)
                     answer = row_waited(row, key, 2, answer)
                     // @observe trace_io(ctx, 10, 0, 0)
                 } else {
@@ -942,10 +1030,12 @@ fn send_file_ready(
                 sent = rc
                 rc = send_range(fd, input, offset, n)
             }
-            if sent == 0 && shared_again(rc) {
+            if sent == 0 && rc == 0 - 4 {
+                pending = true
+            } else if sent == 0 && shared_again(rc) {
                 answer = wait_work(
                     ctx,
-                    fd,
+                    key,
                     4,
                     kind,
                     clock,
