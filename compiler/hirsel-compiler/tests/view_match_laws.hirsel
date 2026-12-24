@@ -2041,3 +2041,254 @@ fn a_holder_reads_through_to_another_modules_generic_type() -> Result[(), ()] {
     assert(ran.leaked == 0)
     Ok(())
 }
+
+@test
+fn source_cursor_loans_track_input_without_holding_the_cursor() -> Result[(), ()] {
+    let lib =
+        #|pub opaque scoped type Cursor { input: View[Bytes], pos: u64 }
+        #|pub type Err: key = Short | Bounds
+        #|pub fn new(input: Bytes) -> Cursor in input noalloc { Cursor(input: view input, pos: 0) }
+        #|pub fn take_bytes(mut c: Cursor, n: u64) -> Result[View[Bytes], Err] in source(c) noalloc {
+        #|    if n > list.len(c.input) - c.pos { return Error(Short) }
+        #|    let start = c.pos
+        #|    c.pos += n
+        #|    Ok(list.slice(c.input, start, c.pos))
+        #|}
+        #|pub fn sub(mut c: Cursor, n: u64) -> Result[Cursor, Err] in source(c) noalloc {
+        #|    if n > list.len(c.input) - c.pos { return Error(Short) }
+        #|    let start = c.pos
+        #|    c.pos += n
+        #|    Ok(Cursor(input: list.slice(c.input, start, c.pos), pos: 0))
+        #|}
+        #|
+    let cursor_ok =
+        #|pub fn both(input: Bytes) -> u64 noalloc {
+        #|    let mut c = lib.new(input)
+        #|    let Ok(a) = lib.take_bytes(mut c, 1) else { return 0 }
+        #|    let Ok(b) = lib.take_bytes(mut c, 1) else { return 0 }
+        #|    list.len(a) + list.len(b)
+        #|}
+        #|
+    let cursor_mut_bad =
+        #|pub fn both(take raw: Bytes) -> u64 {
+        #|    let mut input = take raw
+        #|    let Ok(a) = ({
+        #|        let mut c = lib.new(input)
+        #|        lib.take_bytes(mut c, 1)
+        #|    }) else { return 0 }
+        #|    list.clear(mut input)
+        #|    list.len(a)
+        #|}
+        #|
+    let cursor_mut_ok =
+        #|pub fn both(take raw: Bytes) -> u64 {
+        #|    let mut input = take raw
+        #|    let n = {
+        #|        let mut c = lib.new(input)
+        #|        let Ok(a) = lib.take_bytes(mut c, 1) else { return 0 }
+        #|        list.len(a)
+        #|    }
+        #|    list.clear(mut input)
+        #|    n
+        #|}
+        #|
+    let sub_ok =
+        #|pub fn nested(take raw: Bytes) -> u64 {
+        #|    let mut input = take raw
+        #|    let n = {
+        #|        let mut c = lib.new(input)
+        #|        let Ok(take raw_inner) = lib.sub(mut c, 1) else { return 0 }
+        #|        let mut inner = take raw_inner
+        #|        let Ok(a) = lib.take_bytes(mut inner, 1) else { return 0 }
+        #|        let Ok(b) = lib.take_bytes(mut c, 1) else { return 0 }
+        #|        list.len(a) + list.len(b)
+        #|    }
+        #|    list.clear(mut input)
+        #|    n
+        #|}
+        #|
+    let sub_bad =
+        #|pub fn nested(take raw: Bytes) -> u64 {
+        #|    let mut input = take raw
+        #|    let Ok(a) = ({
+        #|        let mut c = lib.new(input)
+        #|        let Ok(take raw_inner) = lib.sub(mut c, 1) else { return 0 }
+        #|        let mut inner = take raw_inner
+        #|        lib.take_bytes(mut inner, 1)
+        #|    }) else { return 0 }
+        #|    list.clear(mut input)
+        #|    list.len(a)
+        #|}
+        #|
+    let cursor_held = swap(
+        lib,
+        "in source(c) noalloc {\n    if n > list.len(c.input) - c.pos { return Error(Short) }\n    let start = c.pos\n    c.pos += n\n    Ok(list.slice(c.input, start, c.pos))",
+        "in c noalloc {\n    if n > list.len(c.input) - c.pos { return Error(Short) }\n    let start = c.pos\n    c.pos += n\n    Ok(list.slice(c.input, start, c.pos))",
+    )
+    if let Error(
+        why,
+    ) = access_twins(
+        [("lib", clone(lib)), ("main", cursor_mut_bad)],
+        [("lib", clone(lib)), ("main", cursor_mut_ok)],
+        "OWN-10",
+        "`input` is viewed",
+        [check.BorrowSite, check.WholeLoanSite, check.LaterSite],
+        [check.AnchorSite, check.NarrowSite],
+    ) {
+        fail("cursor_mut: \(why)")
+    }
+    if let Error(
+        why,
+    ) = access_twins(
+        [("lib", cursor_held), ("main", clone(cursor_ok))],
+        [("lib", clone(lib)), ("main", cursor_ok)],
+        "OWN-10",
+        "`c` is viewed",
+        [check.BorrowSite, check.AnchorSite, check.WholeLoanSite, check.LaterSite],
+        [check.NarrowSite],
+    ) {
+        fail("cursor_held: \(why)")
+    }
+    if let Error(
+        why,
+    ) = access_twins(
+        [("lib", clone(lib)), ("main", sub_bad)],
+        [("lib", lib), ("main", sub_ok)],
+        "OWN-10",
+        "`input` is viewed",
+        [check.BorrowSite, check.WholeLoanSite, check.LaterSite],
+        [check.AnchorSite, check.NarrowSite],
+    ) {
+        fail("sub: \(why)")
+    }
+    Ok(())
+}
+
+@test
+fn opaque_owning_reader_freezes_while_scoped_scan_callback_preserves_first() -> Result[(), ()] {
+    let lib =
+        #|pub opaque type Reader { input: Bytes, at: u64 }
+        #|pub fn reader(take input: Bytes) -> Reader noalloc { Reader(input: take input, at: 0) }
+        #|pub fn pos(r: Reader) -> u64 noalloc { r.at }
+        #|pub fn next(mut r: Reader, n: u64) -> View[Bytes] in r noalloc {
+        #|    let start = r.at
+        #|    assert(n <= list.len(r.input) - start)
+        #|    r.at += n
+        #|    list.slice(r.input, start, r.at)
+        #|}
+        #|pub opaque scoped type Scan { input: View[Bytes], at: u64 }
+        #|pub fn read(mut s: Scan, n: u64) -> View[Bytes] in source(s) noalloc {
+        #|    let start = s.at
+        #|    assert(n <= list.len(s.input) - start)
+        #|    s.at += n
+        #|    list.slice(s.input, start, s.at)
+        #|}
+        #|pub fn visit(mut r: Reader, f: scoped fn(mut Scan) -> bool noalloc) -> bool noalloc {
+        #|    let mut scan = Scan(input: view r.input, at: r.at)
+        #|    let result = f(mut scan)
+        #|    r.at = scan.at
+        #|    result
+        #|}
+        #|
+    let callback_client =
+        #|pub fn equal_chunks(mut r: lib.Reader, width: u64) -> bool noalloc {
+        #|    lib.visit(mut r, scoped fn(mut s: lib.Scan) -> bool noalloc {
+        #|        let first = lib.read(mut s, width)
+        #|        let second = lib.read(mut s, list.len(first))
+        #|        first == second
+        #|    })
+        #|}
+        #|
+    let direct_dynamic =
+        #|pub fn equal_chunks(mut r: lib.Reader, width: u64) -> bool noalloc {
+        #|    let first = lib.next(mut r, width)
+        #|    let second = lib.next(mut r, list.len(first))
+        #|    first == second
+        #|}
+        #|
+    let direct_fixed =
+        #|pub fn equal_chunks(mut r: lib.Reader, width: u64) -> bool noalloc {
+        #|    let first = lib.next(mut r, width)
+        #|    let second = lib.next(mut r, width)
+        #|    first == second
+        #|}
+        #|
+    let owned_source_lib = swap(
+        lib,
+        "pub fn next(mut r: Reader, n: u64) -> View[Bytes] in r noalloc",
+        "pub fn next(mut r: Reader, n: u64) -> View[Bytes] in source(r) noalloc",
+    )
+    if let Error(
+        why,
+    ) = access_twins(
+        [("lib", clone(lib)), ("main", direct_dynamic)],
+        [("lib", clone(lib)), ("main", clone(callback_client))],
+        "OWN-10",
+        "`r` is viewed",
+        [check.BorrowSite, check.AnchorSite, check.WholeLoanSite, check.LaterSite],
+        [check.NarrowSite],
+    ) {
+        fail("owned_reader: \(why)")
+    }
+    if let Error(
+        why,
+    ) = access_twins(
+        [("lib", clone(lib)), ("main", direct_fixed)],
+        [("lib", clone(lib)), ("main", clone(callback_client))],
+        "OWN-10",
+        "`r` is viewed",
+        [check.BorrowSite, check.AnchorSite, check.WholeLoanSite, check.LaterSite],
+        [check.NarrowSite],
+    ) {
+        fail("owned_reader_fixed_width: \(why)")
+    }
+    if let Error(
+        why,
+    ) = access_refusal(
+        [("lib", owned_source_lib), ("main", callback_client)],
+        "OWN-20",
+        "source requires a borrowed scoped parameter",
+        [],
+        [],
+    ) {
+        fail("owned_source: \(why)")
+    }
+    let app =
+        #|fn equal_chunks(mut r: lib.Reader, width: u64) -> bool noalloc {
+        #|    lib.visit(mut r, scoped fn(mut s: lib.Scan) -> bool noalloc {
+        #|        let first = lib.read(mut s, width)
+        #|        let second = lib.read(mut s, list.len(first))
+        #|        first == second
+        #|    })
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut r = lib.reader(clone(b"ababa"))
+        #|    let same = lib.visit(mut r, scoped fn(mut s: lib.Scan) -> bool noalloc {
+        #|        let first = lib.read(mut s, 2)
+        #|        let second = lib.read(mut s, list.len(first))
+        #|        first == second && list.len(first) == 2 && first[0] == b'a' && first[1] == b'b'
+        #|    })
+        #|    if !same || lib.pos(r) != 4 { return 1 }
+        #|    let tail = lib.visit(mut r, scoped fn(mut s: lib.Scan) -> bool noalloc {
+        #|        let rest = lib.read(mut s, 1)
+        #|        list.len(rest) == 1 && rest[0] == b'a'
+        #|    })
+        #|    if !tail || lib.pos(r) != 5 { return 2 }
+        #|    let mut other = lib.reader(clone(b"abac"))
+        #|    if equal_chunks(mut other, 2) || lib.pos(other) != 4 { return 3 }
+        #|    42
+        #|}
+        #|
+    let mut m = inc_read_units([("lib", lib), ("main", app)])
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("runtime check refused: \(r.message)"),
+    }
+    let Ok(take bodies) = native.bodies(m, c, member.X86_64Linux) else {
+        fail("not lowered")
+    }
+    let ran = rn_start_in(rn_vm(), c, bodies)
+    assert(ran.result == Some([42u64]))
+    assert(ran.leaked == 0)
+    Ok(())
+}
