@@ -205,7 +205,7 @@ fn read_head(
             ) {
             return PeerClosed
         }
-        if list.len(wire.held) != 0 && !send_held(mut wire) {
+        if wire.held != 0 && !send_held(mut wire) {
             return PeerClosed
         }
         match receive_head(mut wire.reader, mut b, c, until, cfg) {
@@ -372,7 +372,7 @@ const HELD_BYTES: u64 = 8192
 // Replies wait only while the connection has something to do without waiting itself. Every
 // wait, and every write that is not a held reply, comes after this.
 fn send_held(mut b: WireBody) -> bool waits {
-    if list.len(b.held) == 0 {
+    if b.held == 0 {
         return true
     }
     let mut at = host.mono_ns(b.clock)
@@ -386,7 +386,7 @@ fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) wai
     let mut started = false
     let sent = write_succeeded(http_writer.write_with_progress(
         mut b.writer,
-        b.held,
+        b.scratch,
         b"",
         b.clock,
         mut at,
@@ -396,10 +396,7 @@ fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) wai
         mut started,
         None,
     ))
-    if sent {
-        b.held_replies = 0
-    }
-    b.scratch = replace(mut b.held, list.new())
+    b.held = 0
     list.clear(mut b.scratch)
     b.scratch_at = 0
     (sent, started)
@@ -423,12 +420,17 @@ fn plain_reply(r: Response) -> bool noalloc {
 
 // Only while no reply is held and no body byte in `scratch` is unread.
 fn open_held(mut b: WireBody, room: u64) {
-    b.held = replace(mut b.scratch, list.new())
     b.scratch_at = 0
-    list.clear(mut b.held)
-    if list.capacity(b.held) < room {
-        b.held = list.with_capacity(room)
+    list.clear(mut b.scratch)
+    if list.capacity(b.scratch) < room {
+        b.scratch = list.with_capacity(room)
     }
+}
+
+// Everything in `scratch` is now finished replies.
+fn note_held(mut b: WireBody) noalloc {
+    b.held = list.len(b.scratch)
+    b.scratch_at = b.held
 }
 
 // Holds a 503 for a request without a body. False leaves the request to a closing reply.
@@ -445,14 +447,15 @@ fn hold_refusal(mut b: WireBody, mut input: Bytes, h: http1.Head) -> bool waits 
     }
     let head = string.as_bytes(http_writer.refusal_head(503))
     let rest = string.as_bytes("Content-Length: 0\r\n\r\n")
-    if list.len(b.held) + list.len(head) + list.len(rest) > HELD_BYTES && !send_held(mut b) {
+    if b.held + list.len(head) + list.len(rest) > HELD_BYTES && !send_held(mut b) {
         return false
     }
-    if list.len(b.held) == 0 {
+    if b.held == 0 {
         open_held(mut b, HELD_BYTES)
     }
-    let _ = list.append(mut b.held, head)
-    let _ = list.append(mut b.held, rest)
+    let _ = list.append(mut b.scratch, head)
+    let _ = list.append(mut b.scratch, rest)
+    note_held(mut b)
     list.drop_prefix(mut input, h.end)
     true
 }
@@ -494,7 +497,7 @@ fn lay_reply(
         && !b.route_claimed
         && b.decoder.state == Finished
         && b.input_at < list.len(b.input)
-    let max = if more || list.len(b.held) != 0 {
+    let max = if more || b.held != 0 {
         HELD_BYTES
     } else {
         LONE_REPLY_BYTES
@@ -505,13 +508,13 @@ fn lay_reply(
     }
     let need = head + list.len(body)
     let until = clock.deadline_after_ms(at, cfg.write_ms)
-    if need > HELD_BYTES - list.len(b.held) {
+    if need > HELD_BYTES - b.held {
         if !send_held(mut b) {
             return Some(FinalReply(false))
         }
         at = host.mono_ns(b.clock)
     }
-    if list.len(b.held) == 0 {
+    if b.held == 0 {
         open_held(
             mut b,
             if more {
@@ -521,15 +524,14 @@ fn lay_reply(
             },
         )
     }
-    let start = list.len(b.held)
-    if let Error(_) = response_head(mut b.held, r, version, close, b.clock, at, mut cache) {
-        list.truncate(mut b.held, start)
+    if let Error(_) = response_head(mut b.scratch, r, version, close, b.clock, at, mut cache) {
+        list.truncate(mut b.scratch, b.held)
         return None
     }
-    let _ = list.append(mut b.held, body)
+    let _ = list.append(mut b.scratch, body)
+    note_held(mut b)
     let sent = if more {
         b.committed = true
-        b.held_replies += 1
         true
     } else {
         let (done, started) = send_held_until(mut b, mut at, until)
@@ -1979,7 +1981,7 @@ fn handle[S: send, E: send, P: shareable + send](
             (take r, take c, take a, take p)
         },
     }
-    let start_signal: Option[Sender[()]] = if list.len(b.held) == 0 {
+    let start_signal: Option[Sender[()]] = if b.held == 0 {
         None
     } else {
         if option.is_none(pool.start) {
@@ -2068,7 +2070,7 @@ fn handle[S: send, E: send, P: shareable + send](
     loop {
         let next = if option.is_some(rendered) {
             channel.receive_until(commands, Never)
-        } else if list.len(b.held) != 0 {
+        } else if b.held != 0 {
             // The handler's task wakes this one as it starts, so this one runs again when the
             // handler waits, ends or has used up its turn. Unless it has ended by then, the
             // held replies go out.
@@ -2310,7 +2312,7 @@ fn handle[S: send, E: send, P: shareable + send](
     }
     pass_buffered(mut b, head_end, meta, frame, cfg)
     let mut job = take done
-    if list.len(b.held) != 0 {
+    if b.held != 0 {
         let moves = match answer {
             Ok(Switch) | Ok(StreamReply(..)) => true,
             _ => false,
