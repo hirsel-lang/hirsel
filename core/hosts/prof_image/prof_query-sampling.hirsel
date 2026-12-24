@@ -18,6 +18,24 @@ const RANKING_SAMPLES: f64 = 20.0
 // capture and a counter's own start account for less.
 const SAMPLED_CLOSE: f64 = 0.99
 
+// The longest that the kernel can stop a throttled event: one tick of its slowest clock,
+// 100 Hz.
+const THROTTLE_NS: u64 = 10000000
+
+// Where time without a sample went, in nanoseconds, each the least that the capture proves.
+// The parts are zero when it proves nothing.
+type Missing {
+    // Whole sample periods without a sample, beyond what a throttle can take.
+    skipped: u64,
+    // The rest of each gap that began with a throttled sample.
+    throttled: u64,
+    // Less than a period, after the last sample of a thread that ended.
+    unfinished: u64,
+    // Whether most samples are of threads with one or two, whose unfinished periods are a
+    // large part of their time.
+    short_threads: bool,
+}
+
 // One event's totals over the whole capture. `counted` is None when `uncounted`
 // says why there is no count, and `estimated` when its counter took turns on
 // the hardware, so the kernel saw only a part of the work.
@@ -30,8 +48,11 @@ pub type CpuTotals {
     estimated: bool,
     throttled: u64,
     late: bool,
+    // The event's own samples, and every event's.
+    taken: u64,
     kept: u64,
     lost: u64,
+    missing: Missing,
 }
 
 // Whether an event's samples can name the wrong function. A sample names the instruction
@@ -41,11 +62,123 @@ fn samples_late(event: String) -> bool {
     !std.list.contains(["cycles", "ref-cycles", "bus-cycles", "cpu-clock", "runtime"], event)
 }
 
+// A capture holds no throttle's time and no thread's CPU time. So a gap between two samples
+// proves something only as far as the threads cannot have slept through it: together they
+// slept for no longer than their lifetimes exceed the counted time.
+fn missing_time(
+    p: hprof_format.Hprof,
+    event: String,
+    sampled: u64,
+    counted: Option[u64],
+    throttled: u64,
+    lost: u64,
+) -> Result[Missing, String] {
+    let mut out = Missing(skipped: 0, throttled: 0, unfinished: 0, short_threads: false)
+    let hz = option.unwrap_or(hprof_format.meta_u64(p, "freq_hz")?, 0)
+    let Some(counted) = counted else {
+        return Ok(out)
+    }
+    if hz == 0 || hz > 1000000000 || lost != 0 {
+        return Ok(out)
+    }
+    let period = 1000000000 / hz
+    let mut held = 0u64
+    let mut taken = 0u64
+    let mut times: Map[u64, List[u64]] = map.new()
+    for s in p.cpu_samples {
+        if s.event == event {
+            held = int.saturating_add(held, s.period)
+            taken += 1
+            let mut own = option.unwrap_or(map.remove(mut times, s.thread_id), [])
+            list.push(mut own, s.ts_ns)
+            map.insert(mut times, s.thread_id, take own)
+        }
+    }
+    // A rolling window can have dropped samples.
+    if held != sampled {
+        return Ok(out)
+    }
+    let mut few = 0u64
+    for (_, own) in times {
+        if list.len(own) < 3 {
+            few += list.len(own)
+        }
+    }
+    // No processor reaches 10 GHz.
+    let scale = if event == "cpu-clock" {
+        1u64
+    } else {
+        10
+    }
+    out
+        .short_threads = few * 2 > taken
+        && counted / scale / 3 < int.saturating_mul(period, list.len(p.threads))
+    if event != "cpu-clock" {
+        return Ok(out)
+    }
+    let from = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
+    let to = int.saturating_add(from, option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0))
+    let mut alive = 0u64
+    let mut gaps = 0u64
+    let mut rest = 0u64
+    for t in p.threads {
+        let start = std.order.max(t.start_ns, from)
+        let end = option.unwrap_or(t.end_ns, to)
+        alive = int.saturating_add(alive, int.saturating_sub(end, start))
+        let mut own = option.unwrap_or(map.remove(mut times, t.id), [])
+        std.list.sort_ordered(mut own)
+        let mut last = start
+        for i in 0u64 .. list.len(own) {
+            let late = int.saturating_sub(int.saturating_sub(own[i], last), period)
+            // The fewest periods that leave less than a throttle can take.
+            let skipped = if throttled == 0 {
+                late / period * period
+            } else if late < THROTTLE_NS {
+                0
+            } else {
+                std.order.min(late, ((late - THROTTLE_NS) / period + 1) * period)
+            }
+            out.skipped = int.saturating_add(out.skipped, skipped)
+            if i != 0 {
+                gaps += 1
+                rest = int.saturating_add(rest, late - skipped)
+            }
+            last = own[i]
+        }
+        let tail = int.saturating_sub(end, last)
+        out.skipped = int.saturating_add(out.skipped, tail / period * period)
+        if option.is_some(t.end_ns) {
+            out.unfinished = int.saturating_add(out.unfinished, tail % period)
+        }
+    }
+    // A sample of a thread that the capture does not list.
+    if !map.is_empty(times) {
+        out.skipped = 0
+        out.unfinished = 0
+        return Ok(out)
+    }
+    let slept = int.saturating_sub(alive, counted)
+    out.skipped = int.saturating_sub(out.skipped, slept)
+    out.unfinished = int.saturating_sub(out.unfinished, slept)
+    // Any gap without a throttle could have the longest rest.
+    let others = int.saturating_mul(int.saturating_sub(gaps, throttled), THROTTLE_NS)
+    out.throttled = int.saturating_sub(rest, int.saturating_add(slept, others))
+    Ok(out)
+}
+
 // None for a capture that keeps no totals.
 fn cpu_totals(p: hprof_format.Hprof, event: String) -> Result[Option[CpuTotals], String] {
     let lost = require_counter(p, "samples_lost")?
     let Some(sampled) = hprof_format.meta_u64(p, "cpu_period_sampled.\(event)")? else {
         return Ok(None)
+    }
+    let counted = hprof_format.meta_u64(p, "cpu_period_counted.\(event)")?
+    let throttled = require_counter(p, "cpu_throttled.\(event)")?
+    let mut taken = 0u64
+    for s in p.cpu_samples {
+        if s.event == event {
+            taken += 1
+        }
     }
     Ok(Some(CpuTotals(
         event: clone(event),
@@ -55,13 +188,15 @@ fn cpu_totals(p: hprof_format.Hprof, event: String) -> Result[Option[CpuTotals],
             clone(event)
         },
         sampled: sampled,
-        counted: hprof_format.meta_u64(p, "cpu_period_counted.\(event)")?,
+        counted: counted,
         uncounted: option.unwrap_or(hprof_format.meta_get(p, "cpu_period_uncounted.\(event)"), ""),
         estimated: hprof_format.meta_u64(p, "cpu_period_estimated.\(event)")? == Some(1),
-        throttled: require_counter(p, "cpu_throttled.\(event)")?,
+        throttled: throttled,
         late: samples_late(event),
+        taken: taken,
         kept: list.len(p.cpu_samples),
         lost: lost,
+        missing: missing_time(p, event, sampled, counted, throttled, lost)?,
     )))
 }
 
@@ -126,6 +261,78 @@ fn few_samples(c: EventClasses) -> bool {
     float.lt(c.evidence, RANKING_SAMPLES)
 }
 
+fn push_ms(mut out: String, ns: u64) {
+    std.float.push_fixed64(mut out, option.unwrap_or(prof_export.ratio(ns, 1000000, 1.0), 0.0), 1)
+    string.push(mut out, " ms")
+}
+
+// What took the time that no sample stands for, as far as the capture shows, and what to do
+// about it. It starts with a period unless it is empty.
+fn shortfall_cause(t: CpuTotals) -> String {
+    let m = t.missing
+    if m.short_threads {
+        return clone(
+            ". Most samples are of threads with only one or two, and the unfinished period at the end of a thread is not sampled: raise host.prof.cpu_hz, or give each thread more CPU time",
+        )
+    }
+    let whole = int.saturating_sub(option.unwrap_or(t.counted, 0), t.sampled)
+    let shown = int.saturating_add(m.skipped, int.saturating_add(m.throttled, m.unfinished))
+    let mut out = ""
+    if shown != 0 && shown <= whole {
+        string.push(mut out, ". Of the ")
+        push_ms(mut out, whole)
+        string.push(mut out, " without a sample,")
+        let mut parts: List[String] = []
+        let skipped = if t.throttled == 0 {
+            "was whole sample periods"
+        } else {
+            "was whole sample periods, longer than a throttle lasts"
+        }
+        for (
+            ns,
+            what,
+        ) in [
+            (m.skipped, skipped),
+            (m.throttled, "followed a throttle"),
+            (m.unfinished, "was unfinished periods at the ends of threads"),
+        ] {
+            if ns != 0 {
+                let mut part = " at least "
+                push_ms(mut part, ns)
+                string.push(mut part, " \(what)")
+                list.push(mut parts, take part)
+            }
+        }
+        string.join(mut out, parts, ",")
+        if shown < whole {
+            string.push(mut out, ", and ")
+            push_ms(mut out, whole - shown)
+            string.push(mut out, " is unexplained")
+        }
+    }
+    // Only a cpu-clock timer skips whole periods, so for another event most samples being
+    // throttled is enough.
+    let mostly = if t.event == "cpu-clock" {
+        m.throttled > whole / 2
+    } else {
+        int.saturating_mul(t.throttled, 2) >= t.taken
+    }
+    if t.throttled != 0 && mostly {
+        string.push(
+            mut out, ". The kernel throttled sampling \(plural(t.throttled, "time")): lower host.prof.cpu_hz, or raise kernel.perf_event_max_sample_rate if it is no higher than the kernel's clock rate",
+        )
+    } else if t.lost != 0 {
+        string.push(
+            mut out, ". \(plural(t.lost, "record")) did not fit the sample buffers: lower host.prof.cpu_hz",
+        )
+    } else if t.throttled != 0 && shown == 0 {
+        string.push(
+            mut out, ". The kernel throttled sampling \(plural(t.throttled, "time")), but the capture does not show how much of the rest that took",
+        )
+    }
+    take out
+}
+
 // What the samples stand for, and what took the rest.
 fn shortfall(c: EventClasses, t: CpuTotals) -> String {
     let mut share = ""
@@ -135,13 +342,7 @@ fn shortfall(c: EventClasses, t: CpuTotals) -> String {
     } else {
         "samples the kernel took"
     }
-    let cause = if t.throttled != 0 {
-        ". The kernel throttled sampling \(plural(t.throttled, "time")): lower host.prof.cpu_hz, or raise kernel.perf_event_max_sample_rate if it is no higher than the kernel's clock rate"
-    } else if t.lost != 0 {
-        ". \(plural(t.lost, "record")) did not fit the sample buffers: lower host.prof.cpu_hz"
-    } else {
-        ""
-    }
+    let cause = shortfall_cause(t)
     let which = if borrows(c) {
         " of the primary event, taken beside these,"
     } else {

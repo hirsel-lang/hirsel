@@ -928,8 +928,13 @@ events when `sampled_fraction` is low.
 
 A ranking needs samples for at least 75% of
 the counted period. Below that it is withheld, because the missing time does not
-fall evenly on every function. `reason` states the share and, if the
-kernel throttled the sampler, says to lower `host.prof.cpu_hz` or raise the ceiling. Below 90% the
+fall evenly on every function. `reason` states the share and what took the rest, as far as the
+capture shows. For `cpu-clock` that is the least time in whole sample periods without a sample, in
+what followed a throttle and in unfinished periods at the ends of threads. The remainder is called
+unexplained. A capture holds no CPU time per thread and no time of a throttle, so these are zero for
+threads that mostly wait. `reason` says to lower `host.prof.cpu_hz` or raise the ceiling only if
+throttling took most of the missing time, or, for another event, if it stopped at least half of the
+samples. If most samples are of threads with only one or two, it says to raise the rate. Below 90% the
 ranking is shown and the summary warns with `cpu_sampling_shortfall`. Without a
 counted total, `uncounted` says why there is none, and for the primary event the summary warns
 with `uncounted_cpu_total`. The share is then the samples kept out of those kept and lost, and
