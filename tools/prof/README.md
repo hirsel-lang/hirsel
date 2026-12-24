@@ -118,6 +118,7 @@ Linux `self-check` measures live process clocks and max RSS without perf.
 Darwin `exec APP --mem --out FILE` records native allocations only, with the
 same memory rate setting as on Linux. It names sites from the `APP.dSYM` beside
 the executable, and refuses a program it cannot read before starting it.
+Ctrl-C ends the program, and what it allocated until then is saved.
 Darwin `self-check --out FILE` samples the calling thread. Darwin
 `attach PID --duration SECONDS --out FILE` requires Mach task access, which
 macOS refuses unless the profiler or the target has the entitlement for it, and
