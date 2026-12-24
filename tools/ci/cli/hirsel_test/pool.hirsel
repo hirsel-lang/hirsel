@@ -1,6 +1,11 @@
 // Where the suites of one run go under `--pool`: the worker pool, or one Boat guest that
 // `hirsel-perf boat overflow` starts when the pool stays full. A suite whose grants reach the
-// network, host programs, a secret or another directory runs here.
+// network, host programs, a secret or another directory runs here. Of a native Store suite only the
+// laws that need such a grant stay.
+
+/// Holds about 1,000 files open, and the pool's supervisor allows a job 512. Remove this exception
+/// with the Compute rollout, whose launcher allows 4,096.
+const NEEDS_MORE_FILES: String = "store@1/store/recovery_table_live_follower_capture"
 
 pub type Answer: key {
     code: u64,
@@ -24,24 +29,156 @@ fn place_name(p: Place) -> Option[String] {
     }
 }
 
-fn may_leave(r: Ready) -> Option[Prepared] {
-    match r {
-        Runs(p) => {
-            let grants = view p.plan.grants
-            if option.is_none(p.tally.refusal)
-                && list.all(
-                    grants,
-                    scoped fn(g: String) -> bool {
-                        list.contains(["Clock", "Random", "Tasks", "Dir=."], g)
-                    },
-                ) {
-                Some(clone(p))
-            } else {
-                None
-            }
+/// The grants that hold nothing of this host.
+fn portable(grants: List[String]) -> bool {
+    list.all(
+        grants,
+        scoped fn(g: String) -> bool {
+            list.contains(["Clock", "Random", "Tasks", "Dir=."], g)
         },
-        Listed(_) => None,
+    )
+}
+
+/// `laws` that are not in `others`, in their order.
+fn without(laws: List[String], others: List[String]) -> List[String] {
+    let mut out: List[String] = []
+    for law in laws {
+        if !list.contains(others, law) {
+            list.push(mut out, clone(law))
+        }
     }
+    out
+}
+
+/// The selected laws that may run on another host. `base` starts a `hirsel test` of the package.
+fn leaving(
+    h: Host,
+    p: Plan,
+    base: List[String],
+    cwd: String,
+    env: List[(String, String)],
+) -> Result[List[String], String] waits {
+    if portable(p.grants) {
+        return Ok(clone(p.selected))
+    }
+    if p.package != STORE || p.backend != "direct" || p.check_crash_sim_trace {
+        return Ok([])
+    }
+    let mut named = clone(base)
+    list.push(mut named, "--exact")
+    list.push(mut named, clone(NEEDS_MORE_FILES))
+    match list_definitions(h, named, cwd, env, [])? {
+        Ok(found) => if found != [clone(NEEDS_MORE_FILES)] {
+            return Error("\(NEEDS_MORE_FILES) stays off the pool but is no Store law")
+        },
+        Error(
+            r,
+        ) => return Error(
+            "\(NEEDS_MORE_FILES) stays off the pool but is no Store law: \(refusal_text(r))",
+        ),
+    }
+    let mut rest = without(p.selected, [clone(NEEDS_MORE_FILES)])
+    let mut more = true
+    while more && !list.is_empty(rest) {
+        // Without grants the CLI refuses the laws and names them. `--link-only` runs none even if
+        // no law needs a grant.
+        let mut cmd = clone(base)
+        list.push(mut cmd, "--json")
+        list.push(mut cmd, "--link-only")
+        for law in rest {
+            list.push(mut cmd, "--exact")
+            list.push(mut cmd, clone(law))
+        }
+        let ran = hirsel(h, cmd, env, cwd)?
+        let (home, unnamed) = bound_here(ran.code, ran.out, rest)?
+        rest = without(rest, home)
+        more = unnamed
+    }
+    Ok(rest)
+}
+
+/// The `laws` that a refused run without grants names for a grant of this host, and whether it left
+/// some of them unnamed.
+pub fn bound_here(
+    code: u64,
+    out: String,
+    laws: List[String],
+) -> Result[(List[String], bool), String] {
+    let bad = "cannot tell which laws need a grant of this host"
+    let envelope = doc.json.parse(string.from(string.trim(out))) ?=> |e| "\(bad): \(e)"
+    let Some(refusal) = test_refusal(envelope) else {
+        return if code == 0 {
+            Ok(([], false))
+        } else {
+            Error("\(bad): exit \(code)")
+        }
+    }
+    let why = option.unwrap_or(doc.json.str_at(refusal.error, "message"), string.new())
+    let mut home: List[String] = []
+    let mut unnamed = false
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(why, at, "\n") {
+        at = next
+        let Some(lacks) = string.strip_prefix(line, "missing --grant ") else {
+            return Error("\(bad): \(why)")
+        }
+        let Some((grant, needed)) = string.split_once(lacks, ", needed by ") else {
+            return Error("\(bad): \(why)")
+        }
+        if list.contains(["Clock", "Random", "Tasks", "Fs"], string.from(grant)) {
+            continue
+        }
+        let mut names = string.from(needed)
+        if let Some((some, _)) = string.split_once(needed, " and ") {
+            names = string.from(some)
+            unnamed = true
+        }
+        let mut from = 0u64
+        while let Some((name, then)) = string.next_split(names, from, ", ") {
+            from = then
+            if !list.contains(laws, string.from(name)) {
+                return Error("\(bad): \(why)")
+            }
+            list.push(mut home, string.from(name))
+        }
+    }
+    Ok((home, unnamed))
+}
+
+/// The `hirsel test` arguments that run `laws` of a prepared suite: all it selected, or the ones
+/// that leave or stay. Laws that leave get only grants that hold nothing of this host.
+fn words(ready: Prepared, laws: List[String]) -> List[String] {
+    let p = view ready.plan
+    let mut cmd = clone(ready.head)
+    let leaves = laws == ready.leaving
+    for g in p.grants {
+        let given = if leaves && g == "Fs" {
+            "Dir=."
+        } else {
+            clone(g)
+        }
+        if !leaves || portable([clone(given)]) {
+            list.push(mut cmd, "--grant")
+            list.push(mut cmd, take given)
+        }
+    }
+    let whole = laws == p.selected
+    if !whole || p.selection_mode != "package" {
+        for law in laws {
+            list.push(mut cmd, "--exact")
+            list.push(mut cmd, clone(law))
+        }
+    }
+    // The first shard owns the refusal cases, so all shards together run the whole suite. A split
+    // suite checks them once, with the laws that leave.
+    if (
+        string.starts_with(p.selection_mode, "shard:1/")
+            || (!whole && p.selection_mode == "package")
+    )
+        && (leaves || list.is_empty(ready.leaving)) {
+        list.push(mut cmd, "--refusals")
+    }
+    cmd
 }
 
 /// What `boat overflow` answered for `parts` runs: their reports, or None when nothing ran. A
@@ -123,12 +260,15 @@ fn places(h: Host, r: Run, files: String, ready: List[Ready]) -> Result[Away, St
     let o = view r.o
     let mut parts: List[doc.json.Value] = []
     for one in ready {
-        let Some(p) = may_leave(one) else {
+        let Runs(p) = one else {
+            continue
+        }
+        if list.is_empty(p.leaving) {
             continue
         }
         for _ in 0u64 .. p.plan.repeat {
             let mut argv: List[doc.json.Value] = []
-            for w in p.argv {
+            for w in words(p, p.leaving) {
                 list.push(mut argv, Str(clone(w)))
             }
             let cwd = if p.cwd == "" {
@@ -188,19 +328,28 @@ fn places(h: Host, r: Run, files: String, ready: List[Ready]) -> Result[Away, St
     let mut out: List[Place] = []
     let mut at = 0u64
     for one in ready {
-        let place = match may_leave(one) {
-            None => Here,
-            Some(p) => match found {
+        let repeat = match one {
+            Runs(p) => if list.is_empty(p.leaving) {
+                0u64
+            } else {
+                p.plan.repeat
+            },
+            Listed(_) => 0,
+        }
+        let place = if repeat == 0 {
+            Here
+        } else {
+            match found {
                 None => OnPool,
                 Some(all) => {
                     let mut own: List[Answer] = []
-                    for i in at .. at + p.plan.repeat {
+                    for i in at .. at + repeat {
                         list.push(mut own, clone(all[i]))
                     }
-                    at += p.plan.repeat
+                    at += repeat
                     OnBoat(take own)
                 },
-            },
+            }
         }
         list.push(mut out, take place)
     }

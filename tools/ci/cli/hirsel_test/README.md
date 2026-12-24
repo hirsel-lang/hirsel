@@ -34,8 +34,14 @@ The laws run with `hirsel test tools/ci/cli --all`.
 
 `--pool FILES` sends every suite whose grants are only Clock, Random, Tasks and `Dir=.` to the worker
 pool. If the pool stays full, all of them go to one Boat guest instead, with the same compiler,
-sources and selection. Other suites run here as before. `FILES` lists the checkout paths the tests
-need, one a line:
+sources and selection. Other suites run here as before.
+
+A native Store suite is split. Its laws that need another grant, such as Net or Stdout, run here with
+the suite's own grants, and so does `NEEDS_MORE_FILES` in `pool.hirsel`, a law that opens more files
+than the pool allows. Both halves count in one receipt, which lists the laws under `stayed_here`. The
+run fails if that law no longer exists.
+
+`FILES` lists the checkout paths the tests need, one a line:
 
 ```bash
 git ls-files compiler core/vendor core/std > "$work/pool.files"
