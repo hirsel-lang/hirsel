@@ -91,7 +91,8 @@ cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_launcher "$out/launcher
 cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_broker "$out/broker.o" -o "$out/job-broker"
 ```
 
-The holder laws need no privilege. The second run is in another PID namespace, so the
+The `host` mode of the [native driver](../hirsel-native-tests/README.md) runs the holder laws
+each night. They need no privilege. The second run is in another PID namespace, so the
 host must let users create one. A container has its own and serves as well.
 
 ```bash
