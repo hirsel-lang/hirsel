@@ -478,11 +478,18 @@ fn emit_movdqu_pair(mut a: Asm, at: At, pair: MovdquPair) -> Result[(), EncodeFa
 // moves; larger runs use a 16-byte SSE2 counted loop.
 const STRAIGHT_COPY_WORDS: u64 = 16
 
-// `movdqu xmm, [rbp + index + d]` (0x6F) or `movdqu [rbp + index + d], xmm` (0x7F).
+// Copies from this many words on move 64 bytes per round, shorter ones 32: most copy loops are
+// shorter, and each pair in a round adds to the program's size.
+const WIDE_ROUND_WORDS: u64 = 32
+
+// A 16-byte load of `xmm` from [rbp + index + d] (0x6F, or 0x10 a byte shorter) or its store
+// there (0x7F or 0x11).
 fn xmm_indexed_op(mut a: Asm, opcode: u8, xmm: u8, index: u8, d: i64) -> Result[(), EncodeFault] {
     let short = d >= -128 && d <= 127
     start(mut a)
-    byte(mut a, 0xF3)?
+    if opcode != 0x10 && opcode != 0x11 {
+        byte(mut a, 0xF3)?
+    }
     if xmm >= 8 || index >= 8 {
         byte(mut a, 0x40 | ((xmm >> 3) << 2) | ((index >> 3) << 1))?
     }
@@ -639,6 +646,63 @@ fn emit_pshufd_swap(mut a: Asm, xmm: u8) -> Result[(), EncodeFault] {
     )
 }
 
+// Exchanges the halves of xmm0 or xmm1 with `shufps`, a byte shorter than `pshufd`.
+fn emit_shufps_swap(mut a: Asm, xmm: u8) -> Result[(), EncodeFault] {
+    insn(
+        mut a,
+        if xmm == 0 {
+            b"\x0f\xc6\xc0\x4e"
+        } else {
+            b"\x0f\xc6\xc9\x4e"
+        },
+    )
+}
+
+// Copies pairs `from` to `end` of `run` without a loop, two at a time.
+fn emit_pairs(
+    mut a: Asm,
+    at: At,
+    run: CopyRun,
+    swap: bool,
+    from: u64,
+    end: u64,
+    short: bool,
+) -> Result[bool, EncodeFault] {
+    let (load, store) = if short {
+        (0x10u8, 0x11u8)
+    } else {
+        (0x6F, 0x7F)
+    }
+    let mut p = from
+    while p < end {
+        let both = p + 1 < end
+        if !emit_xmm_pair_side(mut a, at, load, 0, run.src, run.src_step, p)?
+            || both && !emit_xmm_pair_side(mut a, at, load, 1, run.src, run.src_step, p + 1)? {
+            return Ok(false)
+        }
+        if swap {
+            for x in 0u64
+                .. if both {
+                    2
+                } else {
+                    1
+                } {
+                if short {
+                    emit_shufps_swap(mut a, ir.narrow(x))?
+                } else {
+                    emit_pshufd_swap(mut a, ir.narrow(x))?
+                }
+            }
+        }
+        if !emit_xmm_pair_side(mut a, at, store, 0, run.dst, run.dst_step, p)?
+            || both && !emit_xmm_pair_side(mut a, at, store, 1, run.dst, run.dst_step, p + 1)? {
+            return Ok(false)
+        }
+        p += 2
+    }
+    Ok(true)
+}
+
 // Straight-line 16-byte SSE2 copy for disjoint runs up to `STRAIGHT_COPY_WORDS` words.
 // Never modifies CPU flags or requires a free GPR.
 fn copy_straight_sse2(
@@ -662,33 +726,7 @@ fn copy_straight_sse2(
     }
     let mark = list.len(a.bytes)
     let marked = list.len(a.insns)
-    let pairs = run.n / 2
-    let mut fits = true
-    let mut p = 0u64
-    while p < pairs && fits {
-        if p + 1 < pairs {
-            fits = emit_xmm_pair_side(mut a, at, 0x6F, 0, run.src, run.src_step, p)?
-                && emit_xmm_pair_side(mut a, at, 0x6F, 1, run.src, run.src_step, p + 1)?
-            if fits && swap {
-                emit_pshufd_swap(mut a, 0)?
-                emit_pshufd_swap(mut a, 1)?
-            }
-            if fits {
-                fits = emit_xmm_pair_side(mut a, at, 0x7F, 0, run.dst, run.dst_step, p)?
-                    && emit_xmm_pair_side(mut a, at, 0x7F, 1, run.dst, run.dst_step, p + 1)?
-            }
-            p += 2
-        } else {
-            fits = emit_xmm_pair_side(mut a, at, 0x6F, 0, run.src, run.src_step, p)?
-            if fits && swap {
-                emit_pshufd_swap(mut a, 0)?
-            }
-            if fits {
-                fits = emit_xmm_pair_side(mut a, at, 0x7F, 0, run.dst, run.dst_step, p)?
-            }
-            p += 1
-        }
-    }
+    let mut fits = emit_pairs(mut a, at, run, swap, 0, run.n / 2, false)?
     if fits && run.n % 2 == 1 {
         if let (
             Some(ws),
@@ -726,16 +764,19 @@ fn xmm_side_access(
     up: u8,
     down: u8,
     span: i64,
+    pair: u64,
 ) -> Result[bool, EncodeFault] {
+    let skip = 16 * pair
+    let ahead: i64 = ir.narrow(skip)
     match s {
         InSlot(off) => {
             let Some(o): Option[i64] = int.try_narrow(off) else {
                 return Ok(false)
             }
             let d = if rise {
-                -8 - o + span
+                -8 - o + span + ahead
             } else {
-                -16 - o - span
+                -16 - o - span - ahead
             }
             if rel32(d) == None {
                 return Ok(false)
@@ -754,12 +795,12 @@ fn xmm_side_access(
         }
         InField(base: b, offset: off) => {
             let low = if rise {
-                off
+                off + skip
             } else {
-                if off < 8 {
+                if off < 8 + skip {
                     return Ok(false)
                 }
-                off - 8
+                off - 8 - skip
             }
             if low > 2147483647 {
                 return Ok(false)
@@ -770,7 +811,57 @@ fn xmm_side_access(
     Ok(true)
 }
 
-// Counted 16-byte SSE2 copy loop for disjoint runs above `STRAIGHT_COPY_WORDS`.
+// A free register whose use takes no REX prefix, or any free one.
+fn short_free_reg(avoid: u64) -> Option[u8] {
+    for r in [machine.RDX, machine.RCX, machine.RSI, machine.RDI] {
+        if avoid & reg_bit(r) == 0 {
+            return Some(r)
+        }
+    }
+    free_reg(avoid)
+}
+
+fn rebased(s: Side, base: u8) -> Side {
+    match s {
+        InSlot(_) => s,
+        InField(offset: off, ..) => InField(base: base, offset: off),
+    }
+}
+
+// Copies the pairs of `run` from `looped` on and its odd word, and leaves the last word in
+// `run.tmp` where that is live.
+fn copy_rest(
+    mut a: Asm,
+    at: At,
+    run: CopyRun,
+    swap: bool,
+    looped: u64,
+    live: u64,
+) -> Result[bool, EncodeFault] {
+    if !emit_pairs(mut a, at, run, swap, looped, run.n / 2, true)? {
+        return Ok(false)
+    }
+    let odd = run.n % 2 == 1
+    if !odd && live & reg_bit(run.tmp) == 0 {
+        return Ok(true)
+    }
+    let (
+        Some(ws),
+        Some(wd),
+    ) = (
+        side_word_at(run.src, run.src_step, run.n - 1),
+        side_word_at(run.dst, run.dst_step, run.n - 1),
+    ) else {
+        return Ok(false)
+    }
+    Ok(
+        emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
+            && (!odd || emit_scalar_side(mut a, at, 0x89, run.tmp, wd)?),
+    )
+}
+
+// Counted 16-byte SSE2 copy loop for disjoint runs above `STRAIGHT_COPY_WORDS`, with as many
+// pairs per round as its size and its short jump allow.
 fn copy_loop_sse2(
     mut a: Asm,
     at: At,
@@ -781,8 +872,34 @@ fn copy_loop_sse2(
     if run.n <= STRAIGHT_COPY_WORDS || !copy_disjoint(run) {
         return Ok(None)
     }
+    let mut each = if run.n >= WIDE_ROUND_WORDS {
+        4u64
+    } else {
+        2
+    }
+    while each > 0 {
+        let done = copy_rounds_sse2(mut a, at, run, live, budget, each)?
+        if done != None {
+            return Ok(done)
+        }
+        each = each / 2
+    }
+    Ok(None)
+}
+
+// The copy loop with `each` pairs per round, after the pairs and the word that fill no round.
+fn copy_rounds_sse2(
+    mut a: Asm,
+    at: At,
+    run: CopyRun,
+    live: u64,
+    budget: u64,
+    each: u64,
+) -> Result[Option[bool], EncodeFault] {
     let pairs = run.n / 2
-    let Some(span): Option[i64] = int.try_narrow(pairs * 16) else {
+    let looped = pairs - pairs % each
+    let step: i32 = ir.narrow(16 * each)
+    let Some(span): Option[i64] = int.try_narrow(looped * 16) else {
         return Ok(None)
     }
     if span > 2147483647 {
@@ -790,6 +907,7 @@ fn copy_loop_sse2(
     }
     let src_up = rises(run.src, run.src_step)
     let dst_up = rises(run.dst, run.dst_step)
+    let swap = src_up != dst_up
     let mut avoid = live | reg_bit(machine.RAX) | reg_bit(run.tmp)
     let mut base: Option[(u8, bool)] = None
     if let InField(base: b, ..) = run.src {
@@ -805,21 +923,48 @@ fn copy_loop_sse2(
     let need_down = is_slot(run.src) && !src_up || is_slot(run.dst) && !dst_up
     let mut up = machine.RAX
     let mut down = machine.RAX
+    let mut wrote = reg_bit(run.tmp)
     if need_up {
-        let Some(r) = free_reg(avoid) else {
+        let Some(r) = short_free_reg(avoid) else {
             return Ok(None)
         }
         up = r
         avoid = avoid | reg_bit(r)
+        wrote = wrote | reg_bit(r)
     }
     if need_down {
-        let Some(r) = free_reg(avoid) else {
+        let Some(r) = short_free_reg(avoid) else {
             return Ok(None)
         }
         down = r
+        avoid = avoid | reg_bit(r)
+        wrote = wrote | reg_bit(r)
     }
     let mark = list.len(a.bytes)
     let marked = list.len(a.insns)
+    let mut fits = copy_rest(mut a, at, run, swap, looped, live)?
+    // The loop moves its base: the base itself when nothing reads it again, else a copy, or
+    // itself put back after the loop when no register is free for one.
+    let mut src = run.src
+    let mut dst = run.dst
+    let mut back_to_start = false
+    if let Some((b, rise)) = base {
+        let mut moved = b
+        if live & reg_bit(b) != 0 || !scratch_reg(b) {
+            if let Some(r) = short_free_reg(avoid) {
+                reg_op(mut a, 0x89, b, r)?
+                moved = r
+            } else {
+                back_to_start = true
+            }
+        }
+        if !back_to_start {
+            wrote = wrote | reg_bit(moved)
+        }
+        src = rebased(src, moved)
+        dst = rebased(dst, moved)
+        base = Some((moved, rise))
+    }
     let amount: u32 = ir.narrow(span)
     if need_up {
         start(mut a)
@@ -840,74 +985,54 @@ fn copy_loop_sse2(
         le32(mut a, amount)?
     }
     let top = list.len(a.bytes)
-    let mut fits = xmm_side_access(mut a, 0x6F, 0, run.src, src_up, up, down, span)?
-    if fits && src_up != dst_up {
-        emit_pshufd_swap(mut a, 0)?
+    let width: u64 = if each == 1 {
+        1
+    } else {
+        2
+    }
+    let mut p = 0u64
+    while fits && p < each {
+        for x in 0u64 .. width {
+            let r: u8 = ir.narrow(x)
+            fits = fits && xmm_side_access(mut a, 0x10, r, src, src_up, up, down, span, p + x)?
+        }
+        if swap {
+            for x in 0u64 .. width {
+                emit_shufps_swap(mut a, ir.narrow(x))?
+            }
+        }
+        for x in 0u64 .. width {
+            let r: u8 = ir.narrow(x)
+            fits = fits && xmm_side_access(mut a, 0x11, r, dst, dst_up, up, down, span, p + x)?
+        }
+        p += width
     }
     if fits {
-        fits = xmm_side_access(mut a, 0x7F, 0, run.dst, dst_up, up, down, span)?
-    }
-    if fits {
-        if let Some((b, rise)) = base {
-            adjust(
-                mut a,
-                b,
-                if rise {
-                    0
-                } else {
-                    5
-                },
-                16,
-            )?
+        let (forth, back) = if let Some((_, true)) = base {
+            (0u8, 5u8)
+        } else {
+            (5, 0)
+        }
+        if let Some((b, _)) = base {
+            adjust(mut a, b, forth, step)?
         }
         if need_up {
-            adjust(mut a, up, 0, 16)?
+            adjust(mut a, up, 0, step)?
         }
         if need_down {
-            adjust(mut a, down, 5, 16)?
+            adjust(mut a, down, 5, step)?
         }
         start(mut a)
         byte(mut a, 0x75)?
-        let back: i64 = ir.narrow(top) - ir.narrow(list.len(a.bytes) + 1)
-        if back < -128 || back > 127 {
+        let far: i64 = ir.narrow(top) - ir.narrow(list.len(a.bytes) + 1)
+        if far < -128 || far > 127 {
             fits = false
         } else {
-            let b: i8 = ir.narrow(back)
+            let b: i8 = ir.narrow(far)
             byte(mut a, int.truncate(b))?
         }
-        if fits {
-            if let Some((b, rise)) = base {
-                adjust(
-                    mut a,
-                    b,
-                    if rise {
-                        5
-                    } else {
-                        0
-                    },
-                    ir.narrow(amount),
-                )?
-            }
-        }
-        if fits && run.n % 2 == 1 {
-            if let (
-                Some(ws),
-                Some(wd),
-            ) = (
-                side_word_at(run.src, run.src_step, run.n - 1),
-                side_word_at(run.dst, run.dst_step, run.n - 1),
-            ) {
-                fits = emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
-                    && emit_scalar_side(mut a, at, 0x89, run.tmp, wd)?
-            } else {
-                fits = false
-            }
-        } else if fits && live & reg_bit(run.tmp) != 0 {
-            if let Some(ws) = side_word_at(run.src, run.src_step, run.n - 1) {
-                fits = emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
-            } else {
-                fits = false
-            }
+        if let Some((b, _)) = base && back_to_start {
+            adjust(mut a, b, back, ir.narrow(amount))?
         }
     }
     if !fits || list.len(a.bytes) - mark >= run.bytes || list.len(a.bytes) - mark > budget {
@@ -915,13 +1040,7 @@ fn copy_loop_sse2(
         ir.truncate(mut a.insns, marked)
         return Ok(None)
     }
-    Ok(Some(
-        !(
-            need_up && up == machine.R10
-                || need_down && down == machine.R10
-                || run.tmp == machine.R10
-        ),
-    ))
+    Ok(Some(wrote & reg_bit(machine.R10) == 0))
 }
 
 fn fill_splat_xmm0(mut a: Asm, run: FillRun) -> Result[(), EncodeFault] {
@@ -1027,7 +1146,7 @@ fn fill_loop_sse2(
         le32(mut a, amount)?
     }
     let top = list.len(a.bytes)
-    let mut fits = xmm_side_access(mut a, 0x7F, 0, run.dst, rise, c, c, span)?
+    let mut fits = xmm_side_access(mut a, 0x7F, 0, run.dst, rise, c, c, span, 0)?
     if fits {
         if let Some(b) = base {
             adjust(

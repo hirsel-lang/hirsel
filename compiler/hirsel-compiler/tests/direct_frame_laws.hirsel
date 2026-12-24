@@ -547,6 +547,14 @@ const COPY_LEA: u8 = 1
 
 const COPY_FIELD: u8 = 2
 
+// A field of the record at r9, which a run's successors may free.
+const COPY_R9: u8 = 3
+
+// A field of the record whose address slot `COPY_HOME` holds, loaded into r10 for each word.
+const COPY_R10: u8 = 4
+
+const COPY_HOME: u64 = 4000
+
 const COPY_RBP: u64 = 0x70000000
 
 const COPY_RBX: u64 = 0x90000000
@@ -562,6 +570,10 @@ fn copy_addr(s: CopySide, k: u64) -> u64 {
     let at = copy_at(s, k)
     if s.kind == COPY_FIELD {
         COPY_RBX + at
+    } else if s.kind == COPY_R9 {
+        copy_reg_start(9) + at
+    } else if s.kind == COPY_R10 {
+        copy_mem(map.new(), COPY_RBP - 8 - COPY_HOME) + at
     } else {
         COPY_RBP - 8 - at
     }
@@ -645,9 +657,17 @@ fn copy_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) {
         }
         let op = code[pc]
         pc += 1
-        if movdqu {
-            let load = code[pc] == 0x6F
-            assert(op == 0x0F && (load || code[pc] == 0x7F))
+        if op == 0x0F && !movdqu && code[pc] == 0xC6 {
+            let m = code[pc + 1]
+            assert(code[pc + 2] == 0x4E && (m == 0xC0 || m == 0xC9))
+            let x: u64 = int.widen(m & 7)
+            let low = xmm[2 * x]
+            xmm[2 * x] = xmm[2 * x + 1]
+            xmm[2 * x + 1] = low
+            pc += 3
+        } else if movdqu || op == 0x0F && (code[pc] == 0x10 || code[pc] == 0x11) {
+            let load = code[pc] == 0x6F || code[pc] == 0x10
+            assert(!movdqu || op == 0x0F && (load || code[pc] == 0x7F))
             let (x, addr, len) = copy_operand(code, pc + 1, rex, regs)
             pc += 1 + len
             for half in 0u64 .. 2 {
@@ -740,8 +760,21 @@ fn copy_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) {
 fn copy_ops(mut ops: List[machine.Op], s: CopySide, k: u64, load: bool) {
     let at = copy_at(s, k)
     let rax = machine.RAX
-    if s.kind == COPY_FIELD {
-        list.push(mut ops, machine.Field(base: machine.RBX, offset: int.narrow(at)))
+    if s.kind == COPY_FIELD || s.kind == COPY_R9 || s.kind == COPY_R10 {
+        let base = if s.kind == COPY_FIELD {
+            machine.RBX
+        } else if s.kind == COPY_R9 {
+            machine.R9
+        } else {
+            machine.R10
+        }
+        if s.kind == COPY_R10 {
+            list.push(
+                mut ops,
+                machine.Move(dst: machine.Reg(machine.R10), src: machine.Slot(COPY_HOME)),
+            )
+        }
+        list.push(mut ops, machine.Field(base: base, offset: int.narrow(at)))
         list.push(
             mut ops,
             if load {
@@ -946,11 +979,27 @@ fn x86_copy_runs_copy_every_word_and_keep_live_registers() -> Result[(), ()] {
             CopySide(kind: COPY_SLOT, start: 300, step: 8),
             CopySide(kind: COPY_SLOT, start: 308, step: 8),
         ),
+        (
+            23,
+            CopySide(kind: COPY_SLOT, start: 16, step: 8),
+            CopySide(kind: COPY_R9, start: 0, step: 8),
+        ),
+        (
+            39,
+            CopySide(kind: COPY_R9, start: 304, step: -8),
+            CopySide(kind: COPY_SLOT, start: 16, step: 8),
+        ),
+        (
+            34,
+            CopySide(kind: COPY_R10, start: 0, step: 8),
+            CopySide(kind: COPY_SLOT, start: 16, step: 8),
+        ),
     ]
     let freed: List[
         List[u8],
     ] = [
         [],
+        [machine.R11],
         [machine.R11, machine.R9],
         [machine.RDX, machine.RCX],
         [machine.R11, machine.R10, machine.RDX],
@@ -962,6 +1011,13 @@ fn x86_copy_runs_copy_every_word_and_keep_live_registers() -> Result[(), ()] {
             for k in 0u64 .. n {
                 copy_ops(mut ops, src, k, true)
                 copy_ops(mut ops, dst, k, false)
+            }
+            // The code after the run loads r10 again in some cases and reads it as left in others.
+            if src.kind == COPY_R10 && list.len(kills) == 2 {
+                list.push(
+                    mut ops,
+                    machine.Move(dst: machine.Reg(machine.R10), src: machine.Slot(COPY_HOME)),
+                )
             }
             for r in kills {
                 list.push(mut ops, machine.Imm(dst: r, bits: 0))
@@ -1017,6 +1073,8 @@ fn x86_copy_runs_copy_every_word_and_keep_live_registers() -> Result[(), ()] {
                     regs[r]
                         == if killed {
                             0
+                        } else if src.kind == COPY_R10 && r == int.widen(machine.R10) {
+                            copy_addr(src, 0)
                         } else {
                             copy_reg_start(r)
                         },
@@ -1025,7 +1083,7 @@ fn x86_copy_runs_copy_every_word_and_keep_live_registers() -> Result[(), ()] {
         }
     }
     // Only runs above 16 words and overlapping slot copies take a counted loop.
-    assert(looped == 2 * (list.len(freed) - 1))
+    assert(looped == 5 * (list.len(freed) - 1))
     Ok(())
 }
 
