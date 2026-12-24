@@ -679,6 +679,12 @@
     # Allocates 32-byte list header [data=0, len=0, cap=0, charge=0] with 0 logical charge.
     # The runtime clears every block it hands out, here and in the functions below.
     sub rsp, 56
+    mov rdi, r14
+    mov esi, 32
+    xor edx, edx
+    IMPORT
+    test rax, rax
+    jne .Ltln_got
     mov QWORD PTR [rsp], 0
     mov QWORD PTR [rsp+8], 0
     lea rdi, [rsp+16]
@@ -691,6 +697,7 @@
     mov rax, [rsp+16]
     test rax, rax
     je .Ltln_oom
+.Ltln_got:
     add rsp, 56
     xor edx, edx
     ret
@@ -711,6 +718,15 @@
     mov rcx, rdi
     add rcx, 16
     jb .Ltma_ovf
+    mov [rsp+48], rcx
+    mov rdi, r14
+    mov rdx, rsi
+    mov rsi, rcx
+    IMPORT
+    test rax, rax
+    jne .Ltma_got
+    mov rcx, [rsp+48]
+    mov rsi, [rsp+56]
     mov QWORD PTR [rsp], 0
     mov QWORD PTR [rsp+8], 0
     lea rdi, [rsp+16]
@@ -722,6 +738,7 @@
     mov rax, [rsp+16]
     test rax, rax
     je .Ltma_oom
+.Ltma_got:
     mov rcx, [rsp+56]
     mov [rax], rcx
     add rax, 16
@@ -744,13 +761,22 @@
 .section .text.task_free
     test rdi, rdi
     je .Ltf_empty
-    sub rsp, 8
+    sub rsp, 24
     sub rdi, 16
+    mov [rsp+8], rdi
     mov rdx, [rdi]
     mov rsi, rdi
     mov rdi, r14
     IMPORT
-    add rsp, 8
+    movzx eax, al
+    test eax, eax
+    jne .Ltf_done
+    mov rsi, [rsp+8]
+    mov rdx, [rsi]
+    mov rdi, r14
+    IMPORT
+.Ltf_done:
+    add rsp, 24
 .Ltf_empty:
     xor edx, edx
     ret
@@ -766,13 +792,34 @@
     mov rdx, [rdi+24]
     mov rdi, r14
     IMPORT
+    movzx eax, al
+    test eax, eax
+    je .Ltfl_data
 .Ltfl_hdr:
     mov rsi, [rsp+8]
     xor edx, edx
     mov rdi, r14
     IMPORT
+    movzx eax, al
+    test eax, eax
+    je .Ltfl_header
     add rsp, 24
 .Ltfl_empty:
+    xor edx, edx
+    ret
+.Ltfl_data:
+    mov rax, [rsp+8]
+    mov rsi, [rax]
+    mov rdx, [rax+24]
+    mov rdi, r14
+    IMPORT
+    jmp .Ltfl_hdr
+.Ltfl_header:
+    mov rsi, [rsp+8]
+    xor edx, edx
+    mov rdi, r14
+    IMPORT
+    add rsp, 24
     xor edx, edx
     ret
 
@@ -820,7 +867,6 @@
     mov rax, r11
     mul rsi
     jo .Ltlr_ovf
-    mov [rsp+104], rax
     test rax, rax
     jne .Ltlr_phys_ok
     mov eax, 8
@@ -835,6 +881,20 @@
     add rax, 7
     jb .Ltlr_chg_ovf
     and rax, -8
+    cmp QWORD PTR [rsp+80], 32
+    ja .Ltlr_chg_done
+    mov [rsp+104], r10
+    mov [rsp+112], rax
+    mov rdi, r14
+    mov rsi, r10
+    mov rdx, rax
+    IMPORT
+    mov [rsp+16], rax
+    mov rdi, rax
+    test rax, rax
+    jne .Ltlr_got
+    mov r10, [rsp+104]
+    mov rax, [rsp+112]
     jmp .Ltlr_chg_done
 .Ltlr_ovf:
     # The allocator refuses an overflow with the room its budget has.
@@ -855,6 +915,7 @@
     mov rdi, [rsp+16]
     test rdi, rdi
     je .Ltlr_oom
+.Ltlr_got:
     # Copy old_len * stride bytes. Spare capacity is never read, so it stays as allocated.
     mov r8, [rsp+48]
     mov rsi, [r8]
@@ -886,6 +947,14 @@
     mov rsi, [r8]
     test rsi, rsi
     je .Ltlr_commit
+    mov rdx, [r8+24]
+    mov rdi, r14
+    IMPORT
+    movzx eax, al
+    test eax, eax
+    jne .Ltlr_commit
+    mov r8, [rsp+48]
+    mov rsi, [r8]
     mov rdx, [r8+24]
     mov rdi, r14
     IMPORT

@@ -355,6 +355,9 @@ void *hirsel_core_alloc_admitted(const HirselCoreContext *, HirselCoreLimitRecor
     size_t alignment, uint8_t kind);
 HirselCoreLimitRecord *hirsel_core_block_payer(void *);
 void hirsel_core_free_value(const HirselCoreContext *, void *, uint64_t);
+/* These make no call. NULL or false changed nothing: take the general function then. */
+void *hirsel_core_alloc_small(const HirselCoreContext *, uint64_t bytes, uint64_t charge);
+bool hirsel_core_free_small(const HirselCoreContext *, void *, uint64_t charge);
 /* Recipe borrows its descriptor from the still-live parent frame. */
 bool hirsel_core_release_buffer(HirselCoreContext *, void *buffer, uint64_t charge, void *carrier, HirselCoreDropRecipe, uint64_t site);
 bool hirsel_core_resource_release(HirselCoreContext *, void *resource, HirselCoreDropRecipe, uint64_t storage, uint64_t site);

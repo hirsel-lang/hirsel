@@ -588,6 +588,11 @@
 
 .section .text.task_list_new
     str x30, [sp, #-48]!
+    mov x0, x28
+    mov x1, #32
+    mov x2, xzr
+    IMPORT
+    cbnz x0, .Ltln_got
     add x8, sp, #16
     mov x0, x28
     mov x1, xzr
@@ -599,6 +604,7 @@
     IMPORT
     ldr x0, [sp, #16]
     cbz x0, .Ltln_oom
+.Ltln_got:
     ldr x30, [sp], #48
     RETURN
 .Ltln_oom:
@@ -614,8 +620,14 @@
 .section .text.task_map_alloc
     stp x30, x20, [sp, #-48]!
     mov x20, x1
-    adds x2, x0, #16
+    adds x1, x0, #16
     b.cs .Ltma_ovf
+    str x1, [sp, #40]
+    mov x0, x28
+    mov x2, x20
+    IMPORT
+    cbnz x0, .Ltma_got
+    ldr x2, [sp, #40]
     add x8, sp, #16
     mov x0, x28
     mov x1, xzr
@@ -626,6 +638,7 @@
     IMPORT
     ldr x0, [sp, #16]
     cbz x0, .Ltma_oom
+.Ltma_got:
     str x20, [x0], #16
     ldp x30, x20, [sp], #48
     RETURN
@@ -646,10 +659,19 @@
 
 .section .text.task_free
     cbz x0, .Ltf_empty
-    sub x1, x0, #16
-    ldr x2, [x1]
+    stp x30, x19, [sp, #-16]!
+    sub x19, x0, #16
+    ldr x2, [x19]
+    mov x1, x19
     mov x0, x28
-    CALL
+    IMPORT
+    tbnz w0, #0, .Ltf_done
+    ldr x2, [x19]
+    mov x1, x19
+    mov x0, x28
+    IMPORT
+.Ltf_done:
+    ldp x30, x19, [sp], #16
 .Ltf_empty:
     RETURN
 
@@ -662,13 +684,28 @@
     ldr x2, [x19, #24]
     mov x0, x28
     IMPORT
+    tbz w0, #0, .Ltfl_data
 .Ltfl_hdr:
     mov x0, x28
     mov x1, x19
     mov x2, xzr
     IMPORT
+    tbz w0, #0, .Ltfl_header
     ldp x30, x19, [sp], #16
 .Ltfl_empty:
+    RETURN
+.Ltfl_data:
+    ldr x1, [x19]
+    ldr x2, [x19, #24]
+    mov x0, x28
+    IMPORT
+    b .Ltfl_hdr
+.Ltfl_header:
+    mov x0, x28
+    mov x1, x19
+    mov x2, xzr
+    IMPORT
+    ldp x30, x19, [sp], #16
     RETURN
 
 .section .text.task_list_reserve
@@ -712,6 +749,18 @@
     adds x25, x25, #7
     b.cs .Ltlr_chg_ovf
     and x25, x25, #-8
+    cmp x3, #32
+    b.hi .Ltlr_chg_done
+    stp x2, x3, [sp, #96]
+    mov x0, x28
+    mov x1, x2
+    mov x2, x25
+    IMPORT
+    str x0, [sp, #64]
+    mov x11, x0
+    cbnz x0, .Ltlr_got
+    ldp x2, x3, [sp, #96]
+    mov x5, xzr
     b .Ltlr_chg_done
 .Ltlr_ovf:
     // The allocator refuses an overflow with the room its budget has.
@@ -729,6 +778,7 @@
     IMPORT
     ldr x11, [sp, #64]
     cbz x11, .Ltlr_oom
+.Ltlr_got:
     ldr x12, [x19]
     ldr x13, [x19, #8]
     mul x13, x13, x20
@@ -750,6 +800,11 @@
 .Ltlr_free_old:
     ldr x1, [x19]
     cbz x1, .Ltlr_commit
+    ldr x2, [x19, #24]
+    mov x0, x28
+    IMPORT
+    tbnz w0, #0, .Ltlr_commit
+    ldr x1, [x19]
     ldr x2, [x19, #24]
     mov x0, x28
     IMPORT
