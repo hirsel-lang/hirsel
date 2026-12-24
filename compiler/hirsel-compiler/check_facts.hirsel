@@ -7,9 +7,9 @@ type SavedFacts {
 }
 
 type FactsHead {
-    // Where the generic copies begin, and their names in order.
+    // Where the generic copies begin.
     declared: u64,
-    copies: List[String],
+    copies: CopyNames,
     // What the check runs, or walks for a rule of its own, beside checking each body.
     roots: List[bool],
     // What a finalizer names. Whoever builds its record may come to run it.
@@ -27,6 +27,11 @@ type FactsHead {
     // the operation.
     advice: List[(u32, u32, u32, String)]
 }
+
+// What tells the generic copies of one program from those of another. A build that goes on from an
+// earlier one has the same copies in the same places or begins again, so a digest is enough. A
+// short check finds the copy that a body asks for by its name.
+type CopyNames = Named(List[String]) | Sealed(Digest)
 
 const FACT_CLOCK: u64 = 1
 const FACT_FORWARDS: u64 = 2
@@ -56,7 +61,16 @@ fn pack_facts(a: AuthorityFacts, head: FactsHead) -> Bytes {
     put_var(mut buf, head.steps)
     put_var(mut buf, head.encoded)
     put_var(mut buf, head.literals)
-    for name in view head.copies { par_put_bytes(mut buf, string.as_bytes(name)) }
+    match view head.copies {
+        Named(names) => {
+            put_bool(mut buf, true)
+            for name in view names { par_put_bytes(mut buf, string.as_bytes(name)) }
+        }
+        Sealed(digest) => {
+            put_bool(mut buf, false)
+            put_digest(mut buf, digest)
+        }
+    }
     put_var(mut buf, list.len(head.advice))
     for (i, at, len, operation) in view head.advice {
         put_var(mut buf, int.widen(i))
@@ -152,8 +166,15 @@ fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
     let encoded = rd_var(buf, mut pos, mut ok)
     let literals = rd_var(buf, mut pos, mut ok)
     if !ok || declared > n { return None }
-    let mut copies: List[String] = ir.empty_list()
-    for _ in declared .. n { ir.push(mut copies, par_rd_str(buf, mut pos, mut ok)) }
+    let named = rd_var(buf, mut pos, mut ok)
+    if named > 1 { return None }
+    let copies = if named == 0 {
+        Sealed(rd_digest(buf, mut pos, mut ok))
+    } else {
+        let mut names: List[String] = ir.empty_list()
+        for _ in declared .. n { ir.push(mut names, par_rd_str(buf, mut pos, mut ok)) }
+        Named(take names)
+    }
     let mut advice: List[(u32, u32, u32, String)] = ir.empty_list()
     for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
         let i = rd_var(buf, mut pos, mut ok)
@@ -209,14 +230,15 @@ fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
 // Puts what a short check learned in place of what `saved` says of the same functions. `fresh`
 // numbers the functions of a program that read only some bodies, those in `read`, and `names` are
 // its names, and `linked` those a revision is made of. A copy it made anew goes behind those that are saved. None when a body that was read
-// names a copy that is neither.
+// names a copy that is neither, or when only a digest of the names was saved.
 fn merge_facts(
     take saved: SavedFacts, fresh: AuthorityFacts, read: List[bool], linked: List[bool], names: List[String],
 ) -> Option[SavedFacts] {
     let SavedFacts(facts: take old, head: take kept) = take saved
     let mut head = take kept
     let declared = head.declared
-    let mut copies = replace(mut head.copies, ir.empty_list())
+    let Named(take listed) = replace(mut head.copies, Named(ir.empty_list())) else { return None }
+    let mut copies = take listed
     let mut places: Map[String, u64] = map.new()
     for k in 0u64 .. list.len(copies) { ir.map_insert(mut places, ir.dup(copies[k]), declared + k) }
     let mut to: List[u64] = ir.empty_list()
@@ -233,6 +255,22 @@ fn merge_facts(
         }
     }
     let n = declared + list.len(copies)
+    let facts = merge_rows(old, fresh, read, to, n)?
+    while list.len(head.roots) < n {
+        ir.push(mut head.roots, false)
+        ir.push(mut head.dropped, false)
+        ir.push(mut head.linked, false)
+    }
+    for i in 0u64 .. list.len(read) {
+        if read[i] { head.linked[to[i]] = linked[i] }
+    }
+    head.copies = Named(take copies)
+    Some(SavedFacts(facts: take facts, head: take head))
+}
+
+// The facts of `n` functions: those of `fresh` for each in `read`, which goes to its place in `to`,
+// and those of `old` for the others. None when a body that was read names one without a place.
+fn merge_rows(old: AuthorityFacts, fresh: AuthorityFacts, read: List[bool], to: List[u64], n: u64) -> Option[AuthorityFacts] {
     let mut from: List[u64] = ir.empty_list()
     ir.fill(mut from, n, NO_PLACE)
     for i in 0u64 .. list.len(read) {
@@ -275,16 +313,7 @@ fn merge_facts(
         }
     }
     if !whole { return None }
-    while list.len(head.roots) < n {
-        ir.push(mut head.roots, false)
-        ir.push(mut head.dropped, false)
-        ir.push(mut head.linked, false)
-    }
-    for i in 0u64 .. list.len(read) {
-        if read[i] { head.linked[to[i]] = linked[i] }
-    }
-    head.copies = take copies
-    Some(SavedFacts(facts: take a, head: take head))
+    Some(take a)
 }
 
 const NO_PLACE: u64 = 0xffffffffffffffff
@@ -308,8 +337,13 @@ fn saved_facts(
     m: source.syntax.Module, c: Ctx, entry: MemberEntry, scope: AuthorityScope, facts: AuthorityFacts, names: List[String],
 ) -> Bytes {
     let declared = c.generic.functions
-    let mut copies: List[String] = ir.empty_list()
-    for i in declared .. list.len(m.functions) { ir.push(mut copies, ir.dup(names[i])) }
+    let copies = if c.inspection.enabled {
+        let mut kept: List[String] = ir.empty_list()
+        for i in declared .. list.len(m.functions) { ir.push(mut kept, ir.dup(names[i])) }
+        Named(take kept)
+    } else {
+        Sealed(seal_names(names, declared))
+    }
     let mut linked = ir.dup(c.unread.linked)
     ir.fill(mut linked, list.len(m.functions) - list.len(linked), false)
     pack_facts(facts, FactsHead(
@@ -318,6 +352,14 @@ fn saved_facts(
         guard: facts_guard(entry, scope), steps: copy_steps(c.generic.instances), encoded: list.len(c.statics) + c.unread.encoded,
         literals: c.static_count + c.unread.count, advice: cleanup_places(m, c.kind, c.target, c.types, c.tys),
     ))
+}
+
+// Seals how many functions there are behind the first `declared`, and their names in order.
+fn seal_names(names: List[String], declared: u64) -> Digest {
+    let mut buf: Bytes = ir.empty_list()
+    put_u64(mut buf, list.len(names) - declared)
+    for i in declared .. list.len(names) { par_put_bytes(mut buf, string.as_bytes(names[i])) }
+    digest_bytes(buf)
 }
 
 fn facts_guard(entry: MemberEntry, scope: AuthorityScope) -> Digest {
