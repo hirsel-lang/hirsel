@@ -1288,6 +1288,10 @@ kind and error. The last two columns give the other `Outcome` fields.
 | 22 | shared_reserve | client, room, key | 0 | 0 |
 | 23 | shared_forget | key | 0 | 0 |
 | 24 | drop | | 0 | 0 |
+| 25 | parked_sockets | note, limit | parked set | 0 |
+| 26 | parked_add | socket, tag, until | socket | 0 |
+| 27 | parked_take | now, ready* | socket | 0 |
+| 28 | parked_due | | ns, or u64 max | 0 |
 
 Use mode 24 or `hirsel_core_socket_drop(ctx, set)` once. The set owns its
 own sender and consumes every added half, including on refusal. Only modes
@@ -1297,6 +1301,12 @@ u64 words of `RxStampAbi`, `TxStampAbi` and `TcpInfoAbi` respectively.
 An absent RX stamp is two zero words. The standard Net error word uses 6
 for TimedOut, 14 for NoSpace, 5 for Reset and `8 | (code << 32)` for Other.
 Drain reads and writable wakes through TimedOut before parking for a note.
+
+Mode 25 takes a channel like mode 0. Its set holds idle plain sockets without a
+task, and only modes 24 and 26 to 28 apply to it. Mode 26 names the socket in
+`value` even when it refuses, and the socket then stays the caller's. The two
+`ready` words are the tag and the reason: 0 for bytes, 1 for an end or a
+failure, 2 for the deadline. Dropping the set closes the sockets it holds.
 
 The runtime uses nonblocking live TCP and Unix sockets and asynchronous served
 Net calls. Mode 19 returns Other(EINVAL) on plain and provided streams.
