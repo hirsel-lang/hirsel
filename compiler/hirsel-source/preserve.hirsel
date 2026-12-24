@@ -1,0 +1,488 @@
+// Decides whether two bodies of one function return the same value for every input. The fragment
+// is one unsigned word in and the same type out, computed by straight-line `&`, `|` and `^` with
+// constants. No operator there moves a bit, so each result bit depends only on the input bit at
+// its own position, and the results for all zeros and all ones are the whole truth table.
+//
+// Nothing in the fragment calls, loops, branches, allocates, fails or takes a step. Anything else
+// is refused, never sampled.
+
+/// The largest source file a comparison reads.
+pub const MAX_SOURCE: u64 = 16777216
+
+// Bounds the recursion, because a chain of operators nests as deep as it is long.
+const MAX_DEPTH: u64 = 256
+
+// The bytes of a function's body, braces included.
+type Body: plain {
+    start: u64,
+    end: u64,
+}
+
+/// A body's results for the all-zero and the all-one input.
+pub type Table: plain + key {
+    zeros: u64,
+    ones: u64,
+}
+
+pub type Verdict: key =
+// Both bodies return the same value for every input.
+    Preserved(Table)
+    // They return different values for this input.
+    | Differs(input: u64, before: u64, after: u64)
+    // The comparison says nothing about these bodies.
+    | Unsupported(String)
+
+/// What was compared. The texts are the exact bodies.
+pub type Comparison {
+    function: String,
+    // The type of the parameter and of the result, or empty when the function has another shape.
+    word: String,
+    before: String,
+    after: String,
+    // Whether the files agree outside this function's body.
+    surroundings: bool,
+    // Whether code after the body keeps the line and column that a failure there reports.
+    places: bool,
+    verdict: Verdict,
+}
+
+type Value: plain {
+    table: Table,
+    // Whether a typed name, suffix or ascription fixes the type of the value.
+    typed: bool,
+}
+
+type Reading {
+    module: syntax.Module,
+    ty: u8,
+}
+
+fn fault_reason(f: syntax.Fault) -> String {
+    match f {
+        syntax.Lexical(r) => lex.refusal_text(r.code),
+        syntax.Syntax(code: code, ..) => syntax.fault_text(code),
+    }
+}
+
+fn parsed(source: Bytes) -> Result[syntax.Module, String] {
+    let m = syntax.read(clone(source), MAX_SOURCE)
+        ?=> |f| "The source does not parse: \(fault_reason(f))."
+    Ok(take m)
+}
+
+fn spelled(m: syntax.Module, token: u32) -> String {
+    string.lossy_utf8(syntax.spelling(m, token))
+}
+
+fn find(m: syntax.Module, name: String) -> Result[u64, String] {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(m.functions) {
+        if spelled(m, m.functions[i].name) == name {
+            if found != None {
+                return Error("The file declares \(name) more than once.")
+            }
+            found = Some(i)
+        }
+    }
+    match found {
+        Some(i) => Ok(i),
+        None => Error("The file declares no function \(name)."),
+    }
+}
+
+fn body_of(m: syntax.Module, i: u64) -> Result[Body, String] {
+    let body = m.functions[i].body
+    if body.index == syntax.NO_BODY {
+        return Error("\(spelled(m, m.functions[i].name)) has no body.")
+    }
+    let span = syntax.expr_span(m, body)
+    Ok(Body(start: int.widen(span.start), end: lex.end(span)))
+}
+
+fn place(source: Bytes, name: String) -> Result[Body, String] {
+    let m = parsed(source)?
+    body_of(m, find(m, name)?)
+}
+
+/// The exact body of the function `name`, braces included.
+pub fn body(source: Bytes, name: String) -> Result[String, String] {
+    let at = place(source, name)?
+    Ok(string.lossy_utf8(list.slice(source, at.start, at.end)))
+}
+
+/// The functions whose bodies differ, when everything outside function bodies is the same.
+pub fn changed(before: Bytes, after: Bytes) -> Result[List[String], String] {
+    let old = parsed(before)?
+    let new = parsed(after)?
+    let outside: String = "The edit changes source outside a function body."
+    if list.len(old.functions) != list.len(new.functions) {
+        return Error(take outside)
+    }
+    let mut out: List[String] = []
+    let mut a = 0u64
+    let mut b = 0u64
+    for i in 0u64 .. list.len(old.functions) {
+        let x = body_of(old, i)?
+        let y = body_of(new, i)?
+        if x.start < a
+            || y.start < b
+            || list.slice(before, a, x.start) != list.slice(after, b, y.start) {
+            return Error(take outside)
+        }
+        if list.slice(before, x.start, x.end) != list.slice(after, y.start, y.end) {
+            list.push(mut out, spelled(old, old.functions[i].name))
+        }
+        a = x.end
+        b = y.end
+    }
+    if list.slice(before, a, list.len(before)) != list.slice(after, b, list.len(after)) {
+        return Error(take outside)
+    }
+    Ok(take out)
+}
+
+/// `source` with another body for the function `name`.
+pub fn with_body(source: Bytes, name: String, text: String) -> Result[Bytes, String] {
+    let at = place(source, name)?
+    let mut out: Bytes = clone(list.slice(source, 0, at.start))
+    list.append(mut out, string.as_bytes(text))
+    list.append(mut out, list.slice(source, at.end, list.len(source)))
+    let again = place(out, name)?
+    if again.start != at.start || again.end != at.start + string.byte_len(text) {
+        return Error("The replacement is not one function body.")
+    }
+    Ok(take out)
+}
+
+fn word_type(m: syntax.Module, id: syntax.TypeId) -> Option[u8] {
+    let syntax.Named(name: name, args: args) = syntax.type_expr_of(m, id) else {
+        return None
+    }
+    if args.len != 0 {
+        return None
+    }
+    let text = spelled(m, name)
+    for ty in [number.U8, number.U16, number.U32, number.U64] {
+        if number.name(ty) == text {
+            return Some(ty)
+        }
+    }
+    None
+}
+
+// The type and parameter name of a function that takes one unsigned word and returns its type.
+fn shape(m: syntax.Module, i: u64) -> Result[(u8, String), String] {
+    let f = view m.functions[i]
+    if f.generics.len != 0
+        || f.outlives.len != 0
+        || f.waits
+        || f.source_result
+        || f.test
+        || f.codec_value
+        || f.private_kernel
+        || f.secret_fn
+        || f.params.len != 1 {
+        return Error("Only an ordinary function of one unsigned integer is compared.")
+    }
+    let p = m.params[int.widen(f.params.start)]
+    let ty = match word_type(m, p.ty) {
+        Some(ty) => ty,
+        None => return Error("The parameter is not u8, u16, u32 or u64."),
+    }
+    let same = match f.result {
+        Some(id) => word_type(m, id) == Some(ty),
+        None => false,
+    }
+    if p.mode != syntax.PLAIN || !same {
+        return Error("The parameter is not taken and returned as the same plain type.")
+    }
+    Ok((ty, spelled(m, p.name)))
+}
+
+fn placed(r: Reading, id: syntax.ExprId, why: String) -> String {
+    let at: u64 = int.widen(syntax.expr_span(r.module, id).start)
+    let mut line = 1u64
+    for i in 0u64 .. at {
+        if r.module.source[i] == b'\n' {
+            line += 1
+        }
+    }
+    "Line \(line): \(why)"
+}
+
+fn constant(r: Reading, name: String) -> Option[syntax.ExprId] {
+    for c in r.module.constants {
+        if spelled(r.module, c.name) == name
+            && word_type(r.module, c.ty) == Some(r.ty)
+            && c.value.index != syntax.NO_BODY {
+            return Some(c.value)
+        }
+    }
+    None
+}
+
+// `names` holds the values in scope, latest last. A constant's own value sees none of them.
+fn value(
+    r: Reading,
+    id: syntax.ExprId,
+    names: List[(String, Table)],
+    constants: bool,
+    depth: u64,
+) -> Result[Value, String] {
+    if depth == 0 {
+        return Error(placed(r, id, "the expression is too deep to compare."))
+    }
+    match syntax.expr(r.module, id) {
+        syntax.Literal(token) => {
+            let t = syntax.token(r.module, token)
+            let n = number.integer(r.module.source, t, r.ty, false)
+                ?=> |code| placed(
+                    r,
+                    id,
+                    if code == number.OUT_OF_RANGE {
+                        "the literal does not fit \(number.name(r.ty))."
+                    } else {
+                        "the literal is not \(number.name(r.ty))."
+                    },
+                )
+            Ok(Value(
+                table: Table(zeros: n.magnitude, ones: n.magnitude),
+                typed: number.suffix_type(r.module.source, t.span) != 0,
+            ))
+        },
+        syntax.Name(token) => {
+            let name = spelled(r.module, token)
+            let mut found: Option[Table] = None
+            for (known, table) in names {
+                if known == name {
+                    found = Some(table)
+                }
+            }
+            if let Some(table) = found {
+                return Ok(Value(table: table, typed: true))
+            }
+            if constants {
+                if let Some(at) = constant(r, name) {
+                    let held = value(r, at, [], false, depth - 1)?
+                    return Ok(Value(table: held.table, typed: true))
+                }
+            }
+            Error(placed(
+                r,
+                id, "\(name) is neither a local nor a \(number.name(r.ty)) constant of this file.",
+            ))
+        },
+        syntax.Binary(op: op, left: left, right: right, ..) => {
+            if op != syntax.BIT_AND && op != syntax.BIT_OR && op != syntax.BIT_XOR {
+                return Error(placed(r, id, "only `&`, `|` and `^` are compared."))
+            }
+            let a = value(r, left, names, constants, depth - 1)?
+            let b = value(r, right, names, constants, depth - 1)?
+            let apply = scoped fn(x: u64, y: u64) -> u64 {
+                if op == syntax.BIT_AND {
+                    x & y
+                } else if op == syntax.BIT_OR {
+                    x | y
+                } else {
+                    x ^ y
+                }
+            }
+            Ok(Value(
+                table: Table(
+                    zeros: apply(a.table.zeros, b.table.zeros),
+                    ones: apply(a.table.ones, b.table.ones),
+                ),
+                typed: a.typed || b.typed,
+            ))
+        },
+        syntax.Ascribe(value: inner, ty: ty, ..) => {
+            if word_type(r.module, ty) != Some(r.ty) {
+                return Error(placed(r, id, "the ascribed type is not \(number.name(r.ty))."))
+            }
+            let held = value(r, inner, names, constants, depth - 1)?
+            Ok(Value(table: held.table, typed: true))
+        },
+        _ => Error(placed(
+            r,
+            id,
+            "only names, constants and straight-line `&`, `|` and `^` are compared.",
+        )),
+    }
+}
+
+// The truth table of the function at row `i`.
+fn table(take m: syntax.Module, i: u64) -> Result[(u8, Table), String] {
+    let (ty, parameter) = shape(m, i)?
+    let r = Reading(module: take m, ty: ty)
+    let at = r.module.functions[i].body
+    let syntax.Block(stmts: stmts, tail: Some(tail), ..) = syntax.expr(r.module, at) else {
+        return Error("The body does not end in a value.")
+    }
+    let mut names: List[
+        (String, Table),
+    ] = [(clone(parameter), Table(zeros: 0, ones: number.limit(ty, false)))]
+    let start: u64 = int.widen(stmts.start)
+    for k in start .. start + int.widen(stmts.len) {
+        let syntax.Let(
+            name: name,
+            mutable: mutable,
+            ty: written,
+            value: held,
+            ..,
+        ) = r.module.stmts[k] else {
+            return Error("The body has a statement other than `let`.")
+        }
+        if mutable {
+            return Error(placed(r, held, "`let mut` is not compared."))
+        }
+        let v = value(r, held, names, true, MAX_DEPTH)?
+        let typed = match written {
+            Some(id) => {
+                if word_type(r.module, id) != Some(ty) {
+                    return Error(placed(r, held, "the local is not \(number.name(ty))."))
+                }
+                true
+            },
+            None => v.typed,
+        }
+        if !typed {
+            return Error(placed(r, held, "the local needs a type or a suffix."))
+        }
+        list.push(mut names, (spelled(r.module, name), v.table))
+    }
+    Ok((ty, value(r, tail, names, true, MAX_DEPTH)?.table))
+}
+
+// The declaration from its name to its body, one token to a line.
+fn header(m: syntax.Module, i: u64) -> String {
+    let f = view m.functions[i]
+    let mut out = "\(f.visibility) \(f.noalloc)"
+    if let syntax.Block(token: open, ..) = syntax.expr(m, f.body) {
+        for t in f.name .. open {
+            string.push(mut out, "\n\(spelled(m, t))")
+        }
+    }
+    take out
+}
+
+fn column(source: Bytes, at: u64) -> u64 {
+    let mut n = 0u64
+    while n < at && source[at - n - 1] != b'\n' {
+        n += 1
+    }
+    n
+}
+
+fn line(source: Bytes, at: u64) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. at {
+        if source[i] == b'\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+fn blank_to_line_end(source: Bytes, at: u64) -> bool {
+    for i in at .. list.len(source) {
+        if source[i] == b'\n' {
+            return true
+        }
+        if source[i] != b' ' && source[i] != b'\t' && source[i] != b'\r' {
+            return false
+        }
+    }
+    true
+}
+
+fn judge(take old: syntax.Module, i: u64, take new: syntax.Module, j: u64) -> (String, Verdict) {
+    let word = match shape(old, i) {
+        Ok((ty, _)) => number.name(ty),
+        Error(_) => "",
+    }
+    if header(old, i) != header(new, j) {
+        return (take word, Unsupported("The declaration changed, not only its body."))
+    }
+    let (ty, a) = match table(take old, i) {
+        Ok(pair) => pair,
+        Error(why) => return (take word, Unsupported("Before: \(why)")),
+    }
+    let b = match table(take new, j) {
+        Ok((_, held)) => held,
+        Error(why) => return (take word, Unsupported("After: \(why)")),
+    }
+    let verdict = if a.zeros != b.zeros {
+        Differs(input: 0, before: a.zeros, after: b.zeros)
+    } else if a.ones != b.ones {
+        Differs(input: number.limit(ty, false), before: a.ones, after: b.ones)
+    } else {
+        Preserved(a)
+    }
+    (take word, take verdict)
+}
+
+/// Compares the function `name` in two versions of one file. An error means that there is nothing
+/// to compare. The files need not agree elsewhere, and neither is type-checked here.
+pub fn compare(before: Bytes, after: Bytes, name: String) -> Result[Comparison, String] {
+    let old = parsed(before) ?=> |e| "Before: \(e)"
+    let new = parsed(after) ?=> |e| "After: \(e)"
+    let i = find(old, name) ?=> |e| "Before: \(e)"
+    let j = find(new, name) ?=> |e| "After: \(e)"
+    let x = body_of(old, i)?
+    let y = body_of(new, j)?
+    let (take word, take verdict) = judge(take old, i, take new, j)
+    Ok(Comparison(
+        function: clone(name),
+        word: take word,
+        before: string.lossy_utf8(list.slice(before, x.start, x.end)),
+        after: string.lossy_utf8(list.slice(after, y.start, y.end)),
+        surroundings: list.slice(before, 0, x.start) == list.slice(after, 0, y.start)
+            && list.slice(before, x.end, list.len(before))
+                == list.slice(after, y.end, list.len(after)),
+        places: line(before, x.end) == line(after, y.end)
+            && (
+                column(before, x.end) == column(after, y.end)
+                    || blank_to_line_end(before, x.end) && blank_to_line_end(after, y.end)
+            ),
+        verdict: take verdict,
+    ))
+}
+
+pub fn preserved(c: Comparison) -> bool {
+    match c.verdict {
+        Preserved(_) => true,
+        _ => false,
+    }
+}
+
+/// One sentence about the verdict.
+pub fn reason(c: Comparison) -> String {
+    match c.verdict {
+        Preserved(_) => "Both bodies of \(c.function) return the same \(c.word) for every input.",
+        Differs(
+            input: input,
+            before: old,
+            after: new,
+        ) => "\(c.function)(\(input)) was \(old) and would be \(new).",
+        Unsupported(why) => "\(c.function) cannot be compared. \(why)",
+    }
+}
+
+/// What the comparison leaves to other checks, whatever its verdict.
+pub fn unchecked(c: Comparison) -> List[String] {
+    let mut out: List[String] = ["Neither file was compiled."]
+    if !c.surroundings {
+        list.push(
+            mut out, "The files also differ outside \(c.function). Nothing compares that part.",
+        )
+    }
+    if !c.places {
+        list.push(
+            mut out, "Code after \(c.function) moved, so a failure there reports another place.",
+        )
+    }
+    list.push(
+        mut out, "The new body is a new revision of \(c.function). Its speed was not measured.",
+    )
+    take out
+}

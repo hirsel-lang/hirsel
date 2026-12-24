@@ -2044,6 +2044,24 @@ when some draft passed. Require a nonempty, fully executed passing owner
 suite on the exact selected tree. Retirements, including replacements and
 edits now identical upstream, require explicit approval of the combined diff.
 
+A function can also ship an optimized body. `.hirsel-origin.json` then records the file, the
+function, its reference body and its optimized body. The owner's behavior is the source with
+every reference body in place. Merge, account for and select that behavior first. Then attach
+each optimized body whose function still returns the same value as the merged reference for
+every input, and test the resulting bytes. A body that no longer matches, was edited, or is
+now the reference is not attached. It stays in the review with its cause and needs the same
+explicit approval as a retired edit. Never record it as an ordinary edit instead.
+
+The comparison is decided for a closed fragment and refused elsewhere: one unsigned word in and
+the same type out, computed by `&`, `|` and `^` with constants. No operator there moves a bit
+or can fail, so the results for all zeros and all ones are the complete truth table. A passing
+test is never evidence for it. An optimization review allows no change outside function
+bodies, and its candidate must give the same observations as the owner's version. A recorded
+body or a saved verdict is only a claim, so each trial and acceptance compares again. The
+shipped body is ordinary source with its own revision
+([PROG-9](programs.md#prog-9-code-descriptors)). The compiler never takes the comparison as
+leave to replace one body with another (R28).
+
 Use the same concrete observations on each version. The local preservation
 policy proposes the changed answer when only one side changed. If both sides
 changed differently and multiple passing answers remain, present a choice.

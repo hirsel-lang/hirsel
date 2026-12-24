@@ -36,6 +36,13 @@ Useful options:
 Exit codes: `0` proved, `1` disproved/unsupported/failed, `2` usage or contract
 refusal, `3` inconclusive (e.g. timeout).
 
+## Comparing two source files
+
+`hirsel verify --before FILE --after FILE --function NAME` compares one function in two source
+files. It uses no claim file, prover or compiled body.
+[CLI tools](spec/cli-tools.md#optimizing-a-function-without-changing-it) defines its fragment,
+report and exit codes.
+
 ## Prover-Independent Boundary
 
 ### 1. Canonical Evidence (`hirsel.evidence.v2`)

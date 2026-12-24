@@ -1210,9 +1210,18 @@ fn destination(output: Option[String], inputs: List[String]) -> Result[(), Strin
     }
 }
 
-/// Records the supplier that later updates compare against.
-fn record(mut output: Tree, base: Tree, take origin: Json, graph: Json) {
+/// Records the supplier that later updates compare against, and the optimized bodies.
+fn record(
+    mut output: Tree,
+    base: Tree,
+    take origin: Json,
+    graph: Json,
+    rows: List[source_review_core.Optimization],
+) {
     let mut row = take origin
+    if !list.is_empty(rows) {
+        source_review_core.set(mut row, "optimizations", source_review_core.records(rows))
+    }
     source_review_core.set(mut row, "generated", source_review_core.generated(output))
     source_review_core.set(mut row, "binding", source_review_core.get(graph, "binding"))
     source_review_core.replace_dir(mut output, "base", base)
@@ -1254,7 +1263,7 @@ fn customize(
     )
     let (take made, take graph) = planned(env, limit, state, source, false)?
     let mut output = take made
-    record(mut output, source, clone(origin), graph)
+    record(mut output, source, clone(origin), graph, [])
     if !source_review_core.equal(read_tree(path, limit)?, source)
         || !source_review_core.equal(read_tree(checks, limit)?, consumer) {
         return Error("The release or consumer changed during capture.")
@@ -1308,19 +1317,32 @@ fn expected(root: String, reference: Option[String]) -> Result[Json, String] wai
 /// The exact inputs that a proposal or an acceptance must still find when it is written.
 type Held {
     root: String,
-    incoming: String,
+    // Without an incoming release, the recorded one stands in for it.
+    incoming: Option[String],
     inputs: source_review_core.Inputs,
 }
 
 fn fresh(held: Held, limit: u64) -> Result[(), String] waits {
     let i = view held.inputs
     let reference = source_review_core.str(source_review_core.get(i.git, "reference"))
-    if !source_review_core.equal(read_tree(held.root, limit)?, i.state)
-        || !source_review_core.equal(read_tree(held.incoming, limit)?, i.incoming)
+    let supplied = match view held.incoming {
+        Some(path) => source_review_core.equal(read_tree(path, limit)?, i.incoming),
+        None => true,
+    }
+    if !supplied
+        || !source_review_core.equal(read_tree(held.root, limit)?, i.state)
         || !source_review_core.same(expected(held.root, reference)?, i.git) {
         return Error(source_review_core.STALE)
     }
     Ok(())
+}
+
+fn read_from(held: Held) -> List[String] {
+    let mut out: List[String] = [clone(held.root)]
+    if let Some(path) = view held.incoming {
+        list.push(mut out, clone(path))
+    }
+    take out
 }
 
 fn propose(
@@ -1332,8 +1354,13 @@ fn propose(
 ) -> Result[Json, String] waits {
     let limit = o.limits[3]
     let i = view held.inputs
-    let mut read: List[String] = [clone(held.root), clone(held.incoming)]
-    let draft = match view o.draft {
+    let mut read = read_from(held)
+    let named = if option.is_some(o.optimize) {
+        view o.optimize
+    } else {
+        view o.draft
+    }
+    let draft = match named {
         Some(path) => {
             list.push(mut read, clone(path))
             Some(read_tree(path, limit)?)
@@ -1424,11 +1451,13 @@ fn accept(
     if leaf != "source" {
         return Error("Expected REVIEW/source.")
     }
-    destination(o.output, [clone(held.root), clone(held.incoming), clone(dir)])?
+    let mut read = read_from(held)
+    list.push(mut read, clone(dir))
+    destination(o.output, read)?
     let tree = read_tree(dir, limit)?
     let review = source_review_core.read_review(tree)?
     let draft = source_review_core.sub(tree, "source")
-    source_review_core.approve(i, o, report, review, draft)?
+    let kept = source_review_core.approve(i, o, report, review, draft)?
     let mut b = source_review_core.budget(o)
     let (
         take made,
@@ -1445,7 +1474,8 @@ fn accept(
     source_review_core.confirm(review, draft, row)?
     let mut output = take made
     let supplier = source_review_core.get(report, "incoming")
-    record(mut output, i.incoming, clone(supplier), source_review_core.get(row, "graph"))
+    let graph = source_review_core.get(row, "graph")
+    record(mut output, i.incoming, clone(supplier), graph, kept.rows)
     fresh(held, limit)?
     if !source_review_core.equal(read_tree(dir, limit)?, tree) {
         return Error("The reviewed source changed before acceptance.")
@@ -1534,7 +1564,10 @@ fn execute(env: Env, o: source_review_core.Options, launch: Launch) -> Result[Js
             "Generated bindings, lock or package files changed. Restore the reviewed files before updating.",
         )
     }
-    let local = source_review_core.sub(state, "source")
+    let current = source_review_core.current(
+        source_review_core.sub(state, "source"),
+        source_review_core.recorded(origin)?,
+    )
     let consumer = source_review_core.sub(state, "consumer")
     if !bound(consumer, base, origin)? {
         return Error(
@@ -1562,8 +1595,8 @@ fn execute(env: Env, o: source_review_core.Options, launch: Launch) -> Result[Js
         ("compiler", Str(clone(env.compiler))),
         ("workspace", Str(source_review_core.root(state))),
         ("supplier", take origin),
-        ("local", Str(source_review_core.root(local))),
-        ("local_changes", source_review_core.diff(base, local)),
+        ("local", Str(source_review_core.root(current.shipped))),
+        ("local_changes", source_review_core.diff(base, current.plain)),
         ("consumer", release(consumer, "consumer")?),
         ("next", Str("Choose --incoming DIR --try --output DIR.")),
     ])
@@ -1574,45 +1607,67 @@ fn execute(env: Env, o: source_review_core.Options, launch: Launch) -> Result[Js
             source_review_core.strings(source_review_core.paths(state)),
         )
     }
-    let Some(path) = view o.incoming else {
-        if !o.plan {
-            return Error("Trials require a complete incoming release.")
-        }
-        source_review_core.set(
-            mut report,
-            "missing",
-            source_review_core.strings(["complete incoming release"]),
-        )
-        return Ok(take report)
+    if o.trial
+        && option.is_none(o.incoming)
+        && option.is_none(o.draft)
+        && option.is_none(o.optimize) {
+        return Error("Name what to try with --incoming DIR, --draft DIR or --optimize DIR.")
     }
-    let incoming = read_tree(path, limit)?
-    source_review_core.set(mut report, "incoming", release(incoming, path)?)
-    source_review_core.set(mut report, "supplier_changes", source_review_core.diff(base, incoming))
-    if package(incoming)?.id != package(base)?.id {
-        return Error(
-            "The incoming identity or major changed. Select a new supplier explicitly with --customize.",
-        )
+    let supplied = match view o.incoming {
+        Some(path) => clone(path),
+        None => option.unwrap_or(
+            source_review_core.str(source_review_core.at(report, ["supplier", "path"])),
+            "base",
+        ),
+    }
+    let incoming = match view o.incoming {
+        Some(path) => read_tree(path, limit)?,
+        None => clone(base),
     }
     let held = Held(
         root: take root,
-        incoming: clone(path),
+        incoming: clone(o.incoming),
         inputs: source_review_core.Inputs(
             state: take state,
             base: take base,
-            local: take local,
+            current: take current,
             incoming: take incoming,
             cases: take cases,
             git: take git,
         ),
     )
+    let i = view held.inputs
+    if o.plan {
+        let (take merged, _) = source_review_core.carry(i.base, i.current.plain, i.incoming)
+        let rows = source_review_core.optimizations(i, source_review_core.attach(i, merged))?
+        if !list.is_empty(rows) {
+            source_review_core.set(mut report, "optimizations", Arr(take rows))
+        }
+        if option.is_none(o.incoming) {
+            let missing = source_review_core.strings(["complete incoming release"])
+            source_review_core.set(mut report, "missing", take missing)
+            return Ok(take report)
+        }
+    }
+    source_review_core.set(mut report, "incoming", release(i.incoming, supplied)?)
+    source_review_core.set(
+        mut report,
+        "supplier_changes",
+        source_review_core.diff(i.base, i.incoming),
+    )
+    if package(i.incoming)?.id != package(i.base)?.id {
+        return Error(
+            "The incoming identity or major changed. Select a new supplier explicitly with --customize.",
+        )
+    }
     if o.trial {
         return propose(env, o, held, take report, launch)
     }
     if option.is_some(o.accept) {
         return accept(env, o, held, report, launch)
     }
-    let i = view held.inputs
-    let (_, take ours) = planned(env, limit, i.state, i.local, source_review_core.local_stock(i))?
+    let stock = source_review_core.local_stock(i)
+    let (_, take ours) = planned(env, limit, i.state, i.current.shipped, stock)?
     let (_, take theirs) = planned(env, limit, i.state, i.incoming, true)?
     source_review_core.set(
         mut report,

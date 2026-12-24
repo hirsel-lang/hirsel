@@ -113,6 +113,11 @@ fn only_a_draft_that_loses_an_edited_line_removes_the_edit() {
         let (_, removals) = accounting(base, local, incoming, tree_of([("a.hirsel", clone(draft))]))
         assert(list.is_empty(removals) != removed)
     }
+    // The release left the file alone, so a draft may edit further lines but not the edited one.
+    for (draft, removed) in [("ONE\ntwo\nmore\n", false), ("1\ntwo\nthree\n", true)] {
+        let (_, removals) = accounting(base, local, base, tree_of([("a.hirsel", clone(draft))]))
+        assert(list.is_empty(removals) != removed)
+    }
     // The merge keeps the local line in an overlap, but someone has to choose it.
     let rival = tree_of([("a.hirsel", "1\ntwo\nTHREE\n")])
     let (_, removals) = accounting(base, local, rival, tree_of([("a.hirsel", "ONE\ntwo\nTHREE\n")]))
@@ -183,7 +188,7 @@ fn inputs(base: Tree, local: Tree, incoming: Tree) -> Inputs {
     Inputs(
         state: empty(),
         base: clone(base),
-        local: clone(local),
+        current: current(local, []),
         incoming: clone(incoming),
         cases: ["subject.answer()"],
         git: Null,
@@ -310,7 +315,7 @@ fn a_failed_preview_is_named_where_it_blocks() waits {
     assert(string.contains(preview(review), named))
     let mut chosen = plain_options([])
     chosen.accept = Some("sha256:0")
-    let Error(take why) = approve(i, chosen, review, review, i.local) else {
+    let Error(take why) = approve(i, chosen, review, review, i.current.plain) else {
         fail("an unchecked proposal was approved")
     }
     // Both runs of one preview failed alike, so the cause is named once.
@@ -319,10 +324,167 @@ fn a_failed_preview_is_named_where_it_blocks() waits {
     }
     assert(string.contains(before, "unchecked") && !string.contains(after, named))
     chosen.accept = Some("sha256:1")
-    let Error(take other) = approve(i, chosen, review, review, i.local) else {
+    let Error(take other) = approve(i, chosen, review, review, i.current.plain) else {
         fail("another digest was approved")
     }
     assert(string.contains(other, "stale") && !string.contains(other, named))
+}
+
+const WIDE: String = "{ (x & 255) & 15 }"
+
+const NARROW: String = "{ x & 15 }"
+
+fn masked(body: String, note: String) -> String {
+    "fn low(x: u64) -> u64 \(body)\n\n\n\nfn bonus() -> u64 { \(note) }\n"
+}
+
+fn owned(base: Tree, local: String, incoming: Tree) -> Inputs {
+    let row = Optimization(
+        path: "a.hirsel",
+        function: "low",
+        before: clone(WIDE),
+        after: clone(NARROW),
+    )
+    let mut i = inputs(base, base, incoming)
+    i.current = current(release(local, "0"), [take row])
+    take i
+}
+
+fn proposed(i: Inputs, o: Options, given: Option[Tree]) -> Result[Proposal, String] waits {
+    let mut spent = budget(o)
+    propose(
+        i,
+        o,
+        Obj([("schema", Str(SCHEMA))]),
+        given,
+        mut spent,
+        scoped fn(tree: Tree, _stock: bool, mut b: Budget) -> Json {
+            let _ = spend(mut b)
+            Obj([
+                ("passed", Bool(true)),
+                ("source", Str(root(tree))),
+                ("tests", Obj([])),
+                ("observations", strings(["same"])),
+            ])
+        },
+        scoped fn(mut b: Budget) -> bool {
+            b.exhausted
+        },
+        scoped fn(_t: Tree, mut _b: Budget) -> Result[Tree, String] {
+            Error("no repair")
+        },
+    )
+}
+
+fn accepted(i: Inputs, made: Proposal, retire: bool) -> Result[Variant, String] {
+    let review = read_review(made.tree)?
+    let mut o = plain_options([])
+    o.accept = str(get(review, "digest"))
+    o.incoming = Some("next")
+    o.retire = retire
+    approve(i, o, review, review, sub(made.tree, "source"))
+}
+
+/// bug: An upgrade drops, keeps or rewrites an optimized body without saying so, although every
+/// bug: trial passes: the unedited release wins a tie, or the body no longer matches its reference.
+@test
+fn an_upgrade_accounts_for_every_optimized_body() waits {
+    let base = release(masked(WIDE, "2"), "0")
+    let mine = masked(NARROW, "3")
+    for (incoming, disposition, ships) in [
+        // The release changes neither function. The edit and the optimized body both stay.
+        (masked(WIDE, "2"), "carried", masked(NARROW, "3")),
+        // The release rewrites the body and keeps its results.
+        (masked("{ x & 15 & 255 }", "2"), "carried", masked(NARROW, "3")),
+        // The release has another result for 255. The tests cannot tell.
+        (masked("{ x & 31 }", "2"), "stale", masked("{ x & 31 }", "3")),
+        (masked("{ x % 16 }", "2"), "stale", masked("{ x % 16 }", "3")),
+        (masked(NARROW, "2"), "absorbed", masked(NARROW, "3")),
+    ] {
+        let i = owned(base, mine, release(incoming, "9"))
+        let made = match proposed(i, plain_options([]), None) {
+            Ok(take p) => take p,
+            Error(why) => fail(why),
+        }
+        let row = items(get(made.report, "optimizations"))[0]
+        assert(same(get(row, "disposition"), Str(clone(disposition))), text(row))
+        let source = sub(made.tree, "source")
+        assert(data_of(source, "a.hirsel") == Ok(clone(string.as_bytes(ships))), text(row))
+        let without = accepted(i, made, false)
+        assert(result.is_ok(without) == (disposition == "carried"), text(row))
+        let Ok(kept_now) = accepted(i, made, true) else {
+            fail("an approved removal was refused")
+        }
+        assert(list.is_empty(kept_now.rows) == (disposition != "carried"))
+    }
+}
+
+/// bug: A wrong or widened candidate becomes a review because its tests pass.
+@test
+fn an_optimization_review_binds_a_proved_body() waits {
+    let base = release(masked(WIDE, "2"), "0")
+    let i = inputs(base, release(masked(WIDE, "3"), "0"), base)
+    let mut o = plain_options([])
+    o.optimize = Some("copy")
+    let tried = scoped fn(a: String, b: String) -> Result[Proposal, String] waits {
+        proposed(i, o, Some(release(a, b)))
+    }
+    let Error(wrong) = tried(masked("{ x & 7 }", "3"), "0") else {
+        fail("a wrong body was proposed")
+    }
+    assert(string.contains(wrong, "low(18446744073709551615) was 15 and would be 7"), wrong)
+    for (
+        a,
+        b,
+    ) in [
+        (masked("{ x % 16 }", "3"), "0"),
+        (masked(NARROW, "4"), "0"),
+        (masked(NARROW, "3"), "1"),
+        (masked(WIDE, "3"), "0"),
+    ] {
+        assert(result.is_err(tried(a, b)), a)
+    }
+    let Ok(take made) = tried(masked(NARROW, "3"), "0") else {
+        fail("a proved body was refused")
+    }
+    let v = match accepted(i, made, false) {
+        Ok(take v) => take v,
+        Error(why) => fail(why),
+    }
+    assert(list.len(v.rows) == 1 && v.rows[0].function == "low")
+    assert(v.rows[0].before == WIDE && v.rows[0].after == NARROW)
+    // The same bytes with another claim about the reference are not what was reviewed.
+    let mut forged = clone(made.report)
+    let mut row = clone(items(get(forged, "optimizations"))[0])
+    set(mut row, "before", Str("{ x & 7 }"))
+    set(mut forged, "optimizations", Arr([take row]))
+    assert(result.is_err(reopen(i, forged, sub(made.tree, "source"))))
+}
+
+/// bug: A hand edit of an optimized function, or of a constant that it reads, is taken for the
+/// bug: recorded optimization, and the next update restores the old body over the edit.
+@test
+fn an_edited_optimization_is_ordinary_source_again() {
+    let read = "const LOW: u64 = 15\nfn low(x: u64) -> u64 { x & 15 }\n"
+    let row = Optimization(
+        path: "a.hirsel",
+        function: "low",
+        before: "{ x & LOW }",
+        after: clone(NARROW),
+    )
+    let held = current(tree_of([("a.hirsel", clone(read))]), [clone(row)])
+    assert(list.len(held.rows) == 1 && list.is_empty(held.lost))
+    for (old, new) in [("= 15", "= 7"), ("x & 15", "x & 3")] {
+        let Some((a, b)) = string.split_once(read, old) else {
+            fail(old)
+        }
+        let edited = tree_of([("a.hirsel", "\(a)\(new)\(b)")])
+        let v = current(edited, [clone(row)])
+        assert(
+            equal(v.plain, edited) && list.len(v.lost) == 1 && v.lost[0].0 == "a.hirsel:low",
+            new,
+        )
+    }
 }
 
 /// Every flag beyond an ordinary update asks for a review, even when the rest is malformed.
@@ -337,6 +499,8 @@ fn a_malformed_review_never_becomes_an_ordinary_update() {
         [("--incoming", Some("next")), ("--plan", None), ("--try", None)],
         [("--output", Some("out"))],
         [("--draft", Some("d")), ("--plan", None)],
+        [("--optimize", Some("d")), ("--plan", None)],
+        [("--optimize", Some("d")), ("--try", None), ("-o", Some("c")), ("--draft", Some("d"))],
         [("--accept", Some("sha256:0"))],
         [("--approve-removals", None)],
         [("--repair", None)],

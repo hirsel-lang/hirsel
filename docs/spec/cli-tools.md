@@ -1341,8 +1341,9 @@ its output before you repeat it.
 | `--plan [--incoming DIR]` | Lists your changes, the retained checks and anything missing. With a release, also lists its changes and resolves both graphs. Runs no package code and writes nothing. |
 | `--incoming DIR --try -o REVIEW` | Checks and tests the candidates in private copies. Writes only the review directory. |
 | `--review REVIEW` | Prints the saved proposal after checking that its source is unchanged. |
-| `--try --draft DIR` | Adds a source directory that you, a colleague or an agent edited to the trial. `--repair` also applies safe `hirsel fix` edits to a copy. A repair that would change a manifest or grant is refused. |
-| `--accept DIGEST --draft REVIEW/source --incoming DIR` | Checks that every input is unchanged, reruns the final checks and writes that reviewed tree. |
+| `--try --draft DIR -o REVIEW` | Adds a source directory that you, a colleague or an agent edited to the trial, with or without `--incoming`. `--repair` also applies safe `hirsel fix` edits to a copy. A repair that would change a manifest or grant is refused. |
+| `--try --optimize DIR -o REVIEW` | Tries a copy of `source/` in which only function bodies differ. Refuses it unless each body returns the same value as yours for every input. |
+| `--accept DIGEST --draft REVIEW/source` | Checks that every input is unchanged, reruns the final checks and comparisons, and writes that reviewed tree. If the trial had `--incoming DIR`, name the same release. |
 | `--review REVIEW --discard DIGEST` | Removes a proposal nobody has changed. |
 
 An owner directory at the root of a Git repository can use `--git-ref refs/hirsel/next` for
@@ -1379,10 +1380,70 @@ means that the command produced its result, so read `state` too: `editable`, `pl
 `unchecked`, `accepted` or `discarded`. A refusal exits 2. `checks_ran` and `search_unfinished`
 qualify a trial. `supplier`, `local`, `incoming`, `consumer`, `compiler`, `workspace` and `git`
 identify the inputs. `local_changes`, `supplier_changes`, `changes`, `proposed_diff`,
-`unresolved` and `removals` describe the review. Each row of `trials` has its roles, graph,
+`unresolved` and `removals` describe the review. Each row of `optimizations` has the function, both
+bodies and a `disposition`. A `proposed` or `carried` body is in the candidate, with its
+`evidence`. One that is `stale`, `edited`, `absorbed` or `withdrawn` is not kept as an
+optimization, and its `reason` says why. Each row of `trials` has its roles, graph,
 checks and observations, or the reason it did not run. `proposed_trial` is the zero-based row
 that `candidate` came from. `location`, `digest`, `example` and `next` let another person or
 agent continue from the saved review.
+
+#### Optimizing a function without changing it
+
+Suppose that `source/render.hirsel` in the walkthrough also holds this function, and `display`
+calls it.
+
+```hirsel
+fn low(x: u64) -> u64 { (x & 255u64) & 15u64 }
+```
+
+To propose a shorter body, edit a copy of `source/` and try it with `--optimize`. No new release
+is needed. Without `--incoming`, the recorded base stands in for one.
+
+```sh
+cp -R source ../faster
+sed -i 's/(x & 255u64) & 15u64/x \& 15u64/' ../faster/render.hirsel
+hirsel update --try --optimize ../faster -o ../faster-review
+hirsel update --draft ../faster-review/source --accept DIGEST -o ../optimized
+```
+
+The trial compares each edited body with your own version of the function for every input. If
+one input gives another value, the command names it and writes no review, whatever your tests
+say. The owner directory records the body that you replaced beside the new one. `--plan` lists
+both.
+
+At the next release, a trial merges your edits with the replaced bodies in place. It then puts
+each optimized body back if it still computes what the merged source computes. When it does not,
+the review keeps the merged body and lists `render.hirsel:low` as a removal, which acceptance
+refuses without `--approve-removals`. To undo an optimization yourself, put the old body back in
+`source/`, or in the copy that you pass to `--optimize`.
+
+The comparison covers a function that takes one `u8`, `u16`, `u32` or `u64` and returns the same
+type. Its body can use `&`, `|`, `^`, parentheses, literals, typed `let` bindings, ascriptions and
+constants declared in the same file. Everything else is refused, including arithmetic, shifts,
+calls, branches and imported constants. The edit can change only function bodies. Use `--draft`
+for any other edit.
+
+A comparison proves which value the function returns. The new body is a new
+[revision](programs.md#prog-9-code-descriptors) like any edit, and code after it can report
+other lines. Nothing here measures speed.
+
+Library and compiler authors can run the same comparison on any two source files, for example in
+CI. It reads the two files, needs no package and writes nothing.
+
+```sh
+hirsel verify --before old.hirsel --after new.hirsel --function low --json
+```
+
+| Exit | Verdict | Meaning |
+|---|---|---|
+| 0 | `preserved` | Both bodies return the same value for every input. `table` has the results for all zeros and all ones, which decide every bit. |
+| 1 | `differs` | `counterexample` has an input and both results. |
+| 2 | | A file or the function cannot be read, or the arguments are wrong. |
+| 3 | `unsupported` | The comparison says nothing. `reason` names the first obstacle. |
+
+`before_root` and `after_root` are the SHA-256 digests of the two files. `unchecked` lists what the
+verdict leaves open. Neither file is compiled, so check both in their own package too.
 
 ## Auditing dependencies
 

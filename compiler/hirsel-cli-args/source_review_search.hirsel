@@ -29,7 +29,8 @@ pub fn spend(mut b: Budget) -> bool {
 pub type Inputs {
     state: Tree,
     base: Tree,
-    local: Tree,
+    // The owner's source. Its plain tree is the behavior that every candidate is compared with.
+    current: Variant,
     incoming: Tree,
     cases: List[String],
     git: Json,
@@ -37,13 +38,13 @@ pub type Inputs {
 
 /// The recorded release still runs from its archive until the owner edits it.
 pub fn local_stock(i: Inputs) -> bool {
-    has(i.state, STOCK) && equal(i.local, i.base)
+    has(i.state, STOCK) && equal(i.current.shipped, i.base)
 }
 
 type Search {
     trials: List[Json],
     seen: List[(String, bool)],
-    choices: List[(Tree, u64)],
+    choices: List[(Variant, u64)],
 }
 
 fn attempt(
@@ -79,7 +80,7 @@ fn attempt(
 fn chosen_at(s: Search, index: u64) -> bool {
     list.any(
         s.choices,
-        scoped fn(c: (Tree, u64)) -> bool {
+        scoped fn(c: (Variant, u64)) -> bool {
             c.1 == index
         },
     )
@@ -90,15 +91,16 @@ fn offer(
     mut b: Budget,
     i: Inputs,
     role: String,
-    tree: Tree,
+    v: Variant,
     trial: scoped fn(Tree, bool, mut Budget) -> Json waits,
     expired: scoped fn(mut Budget) -> bool waits,
 ) -> Option[u64] waits {
-    let index = attempt(mut s, mut b, role, tree, equal(tree, i.incoming), trial, expired)?
-    match eligible(i.base, i.local, i.incoming, tree) {
+    let stock = equal(v.shipped, i.incoming)
+    let index = attempt(mut s, mut b, role, v.shipped, stock, trial, expired)?
+    match eligible(i.base, i.current.plain, i.incoming, v.plain) {
         Error(take why) => set(mut s.trials[index], "ineligible", Str(take why)),
         Ok(_) => if is_true(get(s.trials[index], "passed")) && !chosen_at(s, index) {
-            list.push(mut s.choices, (clone(tree), index))
+            list.push(mut s.choices, (clone(v), index))
         },
     }
     Some(index)
@@ -147,7 +149,8 @@ fn satisfies(s: Search, index: u64, desired: List[(u64, Json)]) -> bool {
 }
 
 /// Prefers a draft that keeps every settled answer. An open answer keeps the carried edits on
-/// display, because only the owner can settle it. Otherwise the fewest lost edits win.
+/// display, because only the owner can settle it. Otherwise the fewest lost edits and lost
+/// optimizations win.
 fn select(
     s: Search,
     i: Inputs,
@@ -157,7 +160,7 @@ fn select(
 ) -> Option[u64] {
     let consistent = list.any(
         s.choices,
-        scoped fn(c: (Tree, u64)) -> bool {
+        scoped fn(c: (Variant, u64)) -> bool {
             satisfies(s, c.1, desired)
         },
     )
@@ -174,7 +177,7 @@ fn select(
                 1u64
             }
         } else {
-            list.len(accounting(i.base, i.local, i.incoming, s.choices[n].0).1)
+            list.len(account(i, s.choices[n].0).1)
         }
         let better = match best {
             None => true,
@@ -191,7 +194,8 @@ fn select(
 }
 
 /// Tries the unedited release first, then the local edits carried onto it, then the carried
-/// source without one edited file at a time.
+/// source without one edited file at a time. Edits are carried between reference sources, and the
+/// optimized bodies that still match go on last, so each trial runs the source that would ship.
 pub fn propose(
     i: Inputs,
     o: Options,
@@ -203,23 +207,30 @@ pub fn propose(
     repair: scoped fn(Tree, mut Budget) -> Result[Tree, String] waits,
 ) -> Result[Proposal, String] waits {
     let mut out = take report
-    let mut s = Search(trials: [], seen: [], choices: [])
-    let stock = offer(mut s, mut b, i, "incoming", i.incoming, trial, expired)
-    let previous = attempt(mut s, mut b, "previous", i.base, true, trial, expired)
-    let local = attempt(mut s, mut b, "local", i.local, local_stock(i), trial, expired)
-    let (take whole, take unresolved) = carry(i.base, i.local, i.incoming)
-    let carried = offer(mut s, mut b, i, "carry", whole, trial, expired)
-    let fixed = option.is_some(given) || o.repair
-    let mut draft = match given {
-        Some(tree) => clone(tree),
+    let (take merged, take unresolved) = carry(i.base, i.current.plain, i.incoming)
+    let whole = attach(i, merged)
+    // A copy that is not proved ends here, before anything runs.
+    let mut chosen = match given {
+        Some(tree) => if option.is_some(o.optimize) {
+            optimized(i, tree)?
+        } else {
+            settle(i, tree, merged)
+        },
         None => clone(whole),
     }
+    let mut s = Search(trials: [], seen: [], choices: [])
+    let untouched = settle(i, i.incoming, i.incoming)
+    let stock = offer(mut s, mut b, i, "incoming", untouched, trial, expired)
+    let previous = attempt(mut s, mut b, "previous", i.base, true, trial, expired)
+    let local = attempt(mut s, mut b, "local", i.current.shipped, local_stock(i), trial, expired)
+    let carried = offer(mut s, mut b, i, "carry", whole, trial, expired)
+    let fixed = option.is_some(given) || o.repair
     let mut selected: Option[u64] = None
     if fixed {
         if o.repair && !expired(mut b) {
-            match repair(draft, mut b) {
+            match repair(chosen.shipped, mut b) {
                 Ok(take tree) => {
-                    draft = take tree
+                    chosen = settle(i, tree, merged)
                 },
                 Error(take why) => if b.exhausted {
                     set(mut out, "repair", Str(take why))
@@ -228,7 +239,7 @@ pub fn propose(
                 },
             }
         }
-        selected = offer(mut s, mut b, i, "draft", draft, trial, expired)
+        selected = offer(mut s, mut b, i, "draft", chosen, trial, expired)
     } else {
         let settled = match carried {
             Some(n) => chosen_at(s, n),
@@ -236,13 +247,20 @@ pub fn propose(
         }
         if !settled {
             for source_files in [true, false] {
-                for path in changed(whole, i.incoming) {
+                for path in changed(merged, i.incoming) {
                     if string.ends_with(path, ".hirsel") != source_files || expired(mut b) {
                         continue
                     }
-                    let mut without = clone(whole)
+                    let mut without = clone(merged)
                     adopt(mut without, i.incoming, path)
-                    let _ = offer(mut s, mut b, i, "without \(path)", without, trial, expired)
+                    let _ = offer(
+                        mut s,
+                        mut b,
+                        i, "without \(path)",
+                        attach(i, without),
+                        trial,
+                        expired,
+                    )
                 }
             }
         }
@@ -285,18 +303,26 @@ pub fn propose(
     }
     let mut pick: Option[u64] = None
     if fixed {
-        for n in 0u64 .. list.len(s.choices) {
-            if selected == Some(s.choices[n].1) {
-                pick = Some(n)
+        if let Some(index) = selected {
+            let mut agrees = true
+            if option.is_some(o.optimize) {
+                for n in 0u64 .. list.len(i.cases) {
+                    agrees = agrees && same(observed(s, local, n), observed(s, selected, n))
+                }
+            }
+            if !agrees {
+                let why = "The optimized source answers a fixed expression differently."
+                set(mut s.trials[index], "ineligible", Str(why))
+            } else if chosen_at(s, index) {
+                pick = Some(index)
             }
         }
-    } else {
-        pick = select(s, i, desired, open, carried)
+    } else if let Some(n) = select(s, i, desired, open, carried) {
+        chosen = clone(s.choices[n].0)
+        pick = Some(s.choices[n].1)
     }
     let checked = option.is_some(pick)
-    if let Some(n) = pick {
-        let index = s.choices[n].1
-        draft = clone(s.choices[n].0)
+    if let Some(index) = pick {
         set(mut out, "proposed_trial", number(index))
         for k in 0u64 .. list.len(examples) {
             set(mut examples[k], "proposed", observed(s, Some(index), k))
@@ -317,7 +343,12 @@ pub fn propose(
     for row in s.trials {
         ran = ran || !is_null(get(row, "tests"))
     }
-    let (take rows, take removals) = accounting(i.base, i.local, i.incoming, draft)
+    let draft = view chosen.shipped
+    let (take rows, take removals) = account(i, chosen)
+    let kept_bodies = optimizations(i, chosen)?
+    if !list.is_empty(kept_bodies) {
+        set(mut out, "optimizations", Arr(take kept_bodies))
+    }
     set(mut out, "example", take example)
     set(mut out, "observations", Arr(take examples))
     set(mut out, "unresolved", strings(unresolved))
@@ -327,7 +358,7 @@ pub fn propose(
     set(mut out, "commands", number(b.used))
     set(mut out, "changes", Arr(take rows))
     set(mut out, "removals", strings(removals))
-    set(mut out, "proposed_diff", diff(i.local, draft))
+    set(mut out, "proposed_diff", diff(i.current.shipped, draft))
     set(mut out, "candidate", Str(root(draft)))
     set(
         mut out,
@@ -419,14 +450,15 @@ pub fn read_review(tree: Tree) -> Result[Json, String] {
     Ok(take report)
 }
 
-/// Checks everything about an acceptance that does not need another run.
+/// Checks everything about an acceptance that does not need another run, and returns the reviewed
+/// source with its optimizations.
 pub fn approve(
     i: Inputs,
     o: Options,
     report: Json,
     review: Json,
     draft: Tree,
-) -> Result[(), String] {
+) -> Result[Variant, String] {
     if str(get(review, "digest")) != o.accept {
         return Error(
             "The digest is stale. Review the proposal again and accept the digest it shows.",
@@ -439,6 +471,10 @@ pub fn approve(
     for key in ["workspace", "git", "compiler", "consumer", "supplier", "cases", "policy"] {
         fresh = fresh && same(get(review, key), get(report, key))
     }
+    if option.is_none(o.incoming)
+        && !same(at(review, ["incoming", "root"]), at(report, ["incoming", "root"])) {
+        return Error("This review tried a release. Name the same release with --incoming DIR.")
+    }
     // The path is where the release was read. Its root is what was reviewed.
     for key in ["root", "id", "version", "manifest", "missing", "supplier_tests"] {
         fresh = fresh
@@ -449,13 +485,15 @@ pub fn approve(
             "The proposal is stale. Its inputs changed after the trial. Try the update again.",
         )
     }
-    let (_, take removals) = accounting(i.base, i.local, i.incoming, draft)
+    let v = reopen(i, review, draft)?
+    let (_, take removals) = account(i, v)
     if !list.is_empty(removals) && !o.retire {
         return Error(
             "Review and approve removals with --approve-removals: \(text(strings(removals))).",
         )
     }
-    eligible(i.base, i.local, i.incoming, draft)
+    eligible(i.base, i.current.plain, i.incoming, v.plain)?
+    Ok(take v)
 }
 
 /// Compares the repeated run with the reviewed one.
