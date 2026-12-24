@@ -31,7 +31,13 @@ type TraceTask {
     // Minor and major faults, voluntary and involuntary switches of the
     // dispatching threads, then the readings when the dispatch began.
     kernel: Inline[u64, 4],
-    kernel_base: Inline[u64, 4]
+    kernel_base: Inline[u64, 4],
+    // The start: when, on which thread, by which task and from which code address.
+    created: u64,
+    thread: u64,
+    parent_unit: u64,
+    parent: u64,
+    site: u64
 }
 
 // The kernel's own counts for this thread. A refused call leaves every later
@@ -107,8 +113,9 @@ fn trace_waited(item: u64, reason: u64, elapsed: u64) noalloc {
     rt.store64(at, rt.load64(at) + elapsed)
 }
 
+// A context names its task as the task's number and, in the low 13 bits, its row.
 @private_kernel
-fn trace_task(ctx: u64) -> u64 noalloc {
+fn trace_key(ctx: u64) -> u64 noalloc {
     if ctx == 0 || (ctx & 1) != 0 {
         0
     } else {
@@ -116,12 +123,73 @@ fn trace_task(ctx: u64) -> u64 noalloc {
     }
 }
 
+// The task's row, or zero when it has none or an ended task's row was used again.
+@private_kernel
+fn trace_task(ctx: u64) -> u64 noalloc {
+    let key = trace_key(ctx)
+    let mut item = 0
+    if key != 0 {
+        let p = trace_current()
+        if p != 0 {
+            item = p + rt.offset_of(Trace, identities) + (key & 8191) * bytes[TraceTask]
+            if rt.load64(item + rt.offset_of(TraceTask, id)) != key >> 13 {
+                item = 0
+            }
+        }
+    }
+    item
+}
+
+@private_kernel
+fn trace_retired(p: u64) -> u64 noalloc {
+    p + rt.offset_of(Trace, identities) + 8192 * bytes[TraceTask]
+}
+
+// A free row, or 8192. Once all are used, the task that ended first gives up its
+// row and its totals join the last one.
+@private_kernel
+fn trace_place(p: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(Trace, p)
+    let mut index = state.tasks
+    if index >= 8192 {
+        index = 8192
+        if state.ended != 0 {
+            index = state.ended - 1
+            let item = p + rt.offset_of(Trace, identities) + index * bytes[TraceTask]
+            state.ended = rt.load64(item + rt.offset_of(TraceTask, kernel_base))
+            rt.atomic_store64(item + rt.offset_of(TraceTask, id), 0, Release)
+            let mut i = rt.offset_of(TraceTask, running)
+            while i < rt.offset_of(TraceTask, kernel_base) {
+                let sum = trace_retired(p) + i
+                rt.store64(sum, rt.load64(sum) + rt.load64(item + i))
+                i = i + 8
+            }
+            rt.zero(item, bytes[TraceTask])
+        }
+    }
+    index
+}
+
+// Put an ended task's row last in the list of rows to use again. The list is linked
+// through the readings of a dispatch, which an ended task has no use for.
+@private_kernel
+fn trace_retire(p: u64, item: u64) noalloc {
+    let state = rt.borrow_mut(Trace, p)
+    let row = (item - p - rt.offset_of(Trace, identities)) / bytes[TraceTask] + 1
+    rt.store64(item + rt.offset_of(TraceTask, kernel_base), 0)
+    if state.ended == 0 {
+        state.ended = row
+    } else {
+        rt.store64(state.ended_last + rt.offset_of(TraceTask, kernel_base), row)
+    }
+    state.ended_last = item
+}
+
 @private_kernel
 fn trace_create(parent: u64, ctx: u64) noalloc {
     let p = trace_current()
     if p != 0 {
-        let start = rt.stack_alloc(40, 8)
-        rt.zero(start, 40)
+        let mut site = 0
         if parent != 0 {
             // The code address the spawn returns to in the program, or zero. The
             // compiler's spawn adapters keep no frame pointer, so a frame walk
@@ -147,69 +215,66 @@ fn trace_create(parent: u64, ctx: u64) noalloc {
             }
             if at != 0 {
                 let mut i = 16
-                let mut found = 0
                 while i != 0 {
                     i = i - 1
                     if rt.arm64() == 1 {
                         let w = rt.load32(at + i)
                         // ldr x30, [sp], #32; ldp x30, x9, [sp], #16
                         if w == 0xf84207fe || w == 0xa8c127fe {
-                            found = rt.load64(prev + 16)
+                            site = rt.load64(prev + 16)
                         }
                         // ldp x30, x19, [sp, #32]
                         if w == 0xa9424ffe {
-                            found = rt.load64(prev + 48)
+                            site = rt.load64(prev + 48)
                         }
                     } else {
                         let w = rt.load64(at + i)
                         // add rsp, n; test edx, edx
                         if (w & 0xffff80ffffff) == 0xd28500c48348 {
-                            found = rt.load64(((w >> 24) & 127) + prev + 16)
+                            site = rt.load64(((w >> 24) & 127) + prev + 16)
                         }
                     }
                 }
-                rt.store64(start + 32, found)
             }
         }
         let tid = rt.syscall(186)
         lock(p)
         let state = rt.borrow_mut(Trace, p)
         let ts = now()
-        if (state.tasks + 1) * bytes[TraceTask]
-            > rt.offset_of(Trace, blocks) - rt.offset_of(Trace, identities) {
-            trace_loss(p, stream(p, 0), ts, 1)
+        let index = trace_place(p)
+        if index == 8192 {
+            if state.unfollowed == 0 {
+                state.unfollowed_first = ts
+            }
+            state.unfollowed = state.unfollowed + 1
+            state.unfollowed_last = ts
         } else {
-            let item = p + rt.offset_of(Trace, identities) + state.tasks * bytes[TraceTask]
+            let item = p + rt.offset_of(Trace, identities) + index * bytes[TraceTask]
             state.tasks = state.tasks + 1
             let t = rt.borrow_mut(TraceTask, item)
             let from = trace_task(parent)
-            let unit = trace_task(rt.load64(ctx + 520))
+            // A unit has the number of its first task.
+            let unit = trace_key(rt.load64(ctx + 520)) >> 13
             t.unit = if unit == 0 {
                 state.tasks
             } else {
-                rt.load64(unit)
+                unit
             }
-            t.id = state.tasks
             t.since = ts
-            rt.store64(idle_task(ctx) + rt.offset_of(IdleTask, trace), item)
-            rt.store64(start, t.unit)
-            rt.store64(start + 8, t.id)
+            t.created = ts
+            t.thread = tid
+            t.site = site
             if from != 0 {
-                rt.store64(start + 16, rt.load64(from))
-                rt.store64(start + 24, rt.load64(from + 8))
+                t.parent_unit = rt.load64(from)
+                t.parent = rt.load64(from + 8)
             }
-            trace_emit_tid(p, ts, tid, 1, start, 5)
+            rt.atomic_store64(item + rt.offset_of(TraceTask, id), state.tasks, Release)
+            rt.store64(idle_task(ctx) + rt.offset_of(IdleTask, trace), (state.tasks << 13) | index)
             let ready = [t.unit, t.id, 0u64, 0u64, 0u64]
             trace_emit_tid(p, ts, tid, 2, rt.ptr(ready), 5)
         }
         unlock(p)
     }
-}
-
-@private_kernel
-fn trace_counter(p: u64, ts: u64, tid: u64, id: u64, code: u64, value: u64) noalloc {
-    let words = [code, 3u64, id, value]
-    trace_emit_tid(p, ts, tid, 27, rt.ptr(words), 4)
 }
 
 // The waiting task calls this when it runs again, before it looks at why it woke.
@@ -318,6 +383,9 @@ fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
             }
             t.state = state
             t.reason = reason
+            if state == 4 {
+                trace_retire(p, item)
+            }
             if state == 2 {
                 t.due = 0
                 t.cancelled = rt.u64(hirsel_core_cancel_visible(ctx))
@@ -326,28 +394,6 @@ fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
             trace_emit_tid(p, ts, tid, 4, rt.ptr(run), 3)
             let stop_words = [t.unit, t.id, state, reason, 0u64]
             trace_emit_tid(p, ts, tid, 2, rt.ptr(stop_words), 5)
-            if state == 4 {
-                trace_counter(p, ts, tid, t.id, 8, t.allocations)
-                trace_counter(p, ts, tid, t.id, 14, t.allocated)
-                let capture = rt.borrow(Trace, p)
-                if capture.memory_lost == 0 {
-                    trace_counter(p, ts, tid, t.id, 15, t.peak)
-                    trace_counter(p, ts, tid, t.id, 16, t.live)
-                }
-                trace_counter(p, ts, tid, t.id, 17, t.running)
-                trace_counter(p, ts, tid, t.id, 18, t.ready)
-                let mut blocked = 0
-                let mut i = 1
-                while i < 8 {
-                    if i != 4 {
-                        blocked = blocked + rt.load64(item + rt.offset_of(TraceTask, waits) + 8 * i)
-                    }
-                    i = i + 1
-                }
-                let timed = rt.load64(item + rt.offset_of(TraceTask, waits) + 32)
-                trace_counter(p, ts, tid, t.id, 19, blocked)
-                trace_counter(p, ts, tid, t.id, 20, t.off_cpu + t.unsplit + timed)
-            }
             changed = true
         }
         // A parked task keeps its deadline until it is woken.
@@ -434,14 +480,9 @@ fn trace_joined(root: u64, ctx: u64) noalloc {
 }
 
 // Queue mutations hold the destination lock. The searching worker alone
-// writes its search totals. Neither path takes the capture lock or writes
-// to the file. trace_finish reads the rows, after all claimants have joined.
+// writes its search totals. Neither path takes the capture lock.
 type TraceWorker {
-    // Where this queue's next row goes. A multiple of 8192 has no rows behind it.
-    used: u64,
-    lost: u64,
-    first: u64,
-    last: u64,
+    attempts: u64,
     tid: u64,
     outcome: u64,
     searches: Inline[u64, 5],
@@ -455,44 +496,67 @@ type TraceWorker {
     woken: u64,
     signalled: u64,
     stage: u64,
-    cpu: u64
+    cpu: u64,
+    // Only in the worker's own copy: where its totals are, and its open block.
+    row: u64,
+    block: u64
 }
 
 @private_kernel
 fn trace_worker(w: u64) -> u64 noalloc {
-    w + rt.offset_of(Worker, profile)
+    rt.load64(w + rt.offset_of(Worker, profile) + rt.offset_of(TraceWorker, row))
 }
 
 @private_kernel
-fn trace_worker_start(w: u64, index: u64) noalloc {}
+fn trace_worker_start(w: u64, index: u64) noalloc {
+    let own = w + rt.offset_of(Worker, profile)
+    let p = trace_current()
+    let q = rt.borrow_mut(TraceWorker, own)
+    q.row = if p == 0 || index >= 256 {
+        own
+    } else {
+        p + rt.offset_of(Trace, workers) + index * bytes[TraceWorker]
+    }
+}
 
+// Every attempt has a row, so a queue's rows are numbered without gaps. The row of
+// a task that is not followed names unit zero. A block held open for a whole turn
+// of the ring is skipped, and its first row's number shows how old it is.
 @private_kernel
 fn trace_queue(w: u64, t: u64, gen: u64, worker: u64, code: u64) noalloc {
     let p = trace_current()
     if p != 0 {
-        let item = trace_task(rt.load64(t + 16))
         let q = rt.borrow_mut(TraceWorker, trace_worker(w))
-        let ts = now()
-        // The entity key preserves the generation, run-local unit and
-        // destination (post) or executing worker (claim). Count one event.
-        // A task past the last identity has no unit to name.
-        let named = item != 0 && (gen >> 52) == 0 && worker <= 65535
-        if named && (q.used & 8191) == 0 && q.used < bytes[Inline[u64, 4194304]] {
-            q.used = rt.atomic_fetch_add64(p + rt.offset_of(Trace, turns), 8192, Relaxed)
-        }
-        if !named || q.used >= bytes[Inline[u64, 4194304]] {
-            if q.lost == 0 {
-                q.first = ts
+        let own = rt.borrow_mut(TraceWorker, w + rt.offset_of(Worker, profile))
+        let mut at = own.block
+        if at == 0 || rt.load64(at + 8) == 255 {
+            if at != 0 {
+                rt.atomic_store64(at, 0, Release)
             }
-            q.lost = q.lost + 1
-            q.last = ts
-        } else {
-            let at = p + rt.offset_of(Trace, queues) + q.used
-            rt.store64(at, ts)
-            rt.store64(at + 8, rt.syscall(186))
-            rt.store64(at + 16, code)
-            rt.store64(at + 24, ((gen >> 20) << 32) | (rt.load64(item) << 16) | worker)
-            q.used = q.used + 32
+            at = 0
+            let mut tries = 4096
+            while tries != 0 && at == 0 {
+                tries = tries - 1
+                let turn = rt.atomic_fetch_add64(p + rt.offset_of(Trace, turns), 1, Relaxed)
+                let next = p + rt.offset_of(Trace, queues) + (turn & 4095) * 8192
+                if rt.atomic_cas64(next, 0, 1, AcqRel) == 0 {
+                    at = next
+                    rt.atomic_store64(at + 8, 0, Release)
+                    rt.store64(at + 16, rt.borrow(Worker, w).index)
+                    rt.store64(at + 24, q.attempts)
+                }
+            }
+            own.block = at
+        }
+        q.attempts = q.attempts + 1
+        if at != 0 {
+            let used = rt.load64(at + 8)
+            let row = at + 32 + used * 32
+            rt.store64(row, now())
+            rt.store64(row + 8, (rt.syscall(186) << 32) | (worker << 16) | code)
+            rt.store64(row + 16, trace_key(rt.load64(t + 16)) >> 13)
+            rt.store64(row + 24, gen >> 20)
+            rt.atomic_store64(at + 8, used + 1, Release)
         }
     }
 }
@@ -622,38 +686,4 @@ fn trace_unit(w: u64) noalloc {
 }
 
 @private_kernel
-fn trace_worker_finish(pool: u64, count: u64) noalloc {
-    let p = trace_current()
-    if p != 0 {
-        lock(p)
-        let mut i = 0
-        while i < count {
-            let q = rt.borrow(TraceWorker, trace_worker(worker_at(pool, i)))
-            let mut j = 0
-            if q.lost != 0 {
-                trace_counter_losses(p, q.first, q.last, q.lost)
-            }
-            j = 0
-            while j < 5 {
-                let total = [85 + j, 14u64, i, q.searches[j]]
-                trace_emit_tid(p, now(), q.tid, 27, rt.ptr(total), 4)
-                j = j + 1
-            }
-            j = 0
-            while j < 13 {
-                let total = [90 + j, 15u64, i, q.totals[j]]
-                trace_emit_tid(p, now(), q.tid, 27, rt.ptr(total), 4)
-                j = j + 1
-            }
-            i = i + 1
-        }
-        i = 0
-        while i < 4 {
-            let at = p + rt.offset_of(Trace, pool) + 8 * i
-            let total = [103 + i, 16u64, 0u64, rt.atomic_exchange64(at, 0, AcqRel)]
-            trace_emit(p, now(), 27, rt.ptr(total), 4)
-            i = i + 1
-        }
-        unlock(p)
-    }
-}
+fn trace_worker_finish(pool: u64, count: u64) noalloc {}

@@ -564,7 +564,7 @@ fn supervise(
                         let none = rt.stack_alloc(8, 8)
                         rt.store64(none, 0)
                         // The caller's variables that the launcher carries are for the program.
-                        let build_env = child_environment(envp, false, none, 0, 0)
+                        let build_env = child_environment(envp, false, none, none, 0, 0)
                         if build_env == 0 {
                             0 - 12
                         } else {
@@ -646,28 +646,47 @@ fn supervise(
                         if rc == 0 {
                             // Keep --debug in its own plan slot. The child runs in
                             // the original cwd, the reader in this private directory.
-                            let settings = rt.stack_alloc(96, 8)
-                            let child_settings = if mode == 3
-                                || (
-                                    (mode == 1 || mode == 5)
-                                        && rt.load8(item) == 0
-                                        && is_profile_tasks(navigate(item))
-                                ) {
-                                run_observation(settings, scratch, paths + 96)
-                                settings
-                            } else {
+                            let settings = if mode != 3 {
                                 navigate(item)
+                            } else if (rt.load64(plan + 56) & 32) != 0 {
+                                rt.global(profile_tasks)
+                            } else {
+                                rt.global(profile_tasks) + 23
+                            }
+                            let place = rt.stack_alloc(64, 8)
+                            rt.store8(place, 0)
+                            let mut recording = 0
+                            // The file a capture job keeps its recording in. An existing one
+                            // stays as it is and refuses the job before the program starts.
+                            let mut kept = 0
+                            if mode != 2 && mode != 6 && is_profile_tasks(settings) {
+                                recording = make_recording(paths + 96)
+                                if rt.sys_errno(recording) != 0 {
+                                    set_stage(status, 10)
+                                    rc = recording
+                                    recording = 0
+                                } else {
+                                    recording_place(place, recording)
+                                    if mode != 3 && rt.load8(item) != 0 {
+                                        kept = fresh(0 - 100, item)
+                                        if rt.sys_errno(kept) != 0 {
+                                            rc = kept
+                                            kept = 0
+                                        }
+                                    }
+                                }
                             }
                             let environment = child_environment(
                                 envp,
                                 mode == 3,
-                                child_settings,
+                                settings,
+                                place,
                                 flight,
                                 rt.load64(plan + 72),
                             )
                             if environment == 0 {
                                 rc = 0 - 12
-                            } else {
+                            } else if rc == 0 {
                                 rc = capture(
                                     exe,
                                     dir,
@@ -695,6 +714,24 @@ fn supervise(
                                     rc = rc + rt.global(perf_denied)
                                 }
                             }
+                            if recording != 0 {
+                                let taken = rc == 0 && recording_taken(recording)
+                                if taken {
+                                    let leaf = fresh(dir, paths + 96)
+                                    rc = keep_recording(recording, leaf, buf)
+                                    close_file(leaf)
+                                    if rc == 0 && kept != 0 {
+                                        rc = keep_recording(recording, kept, buf)
+                                    }
+                                }
+                                if kept != 0 {
+                                    close_file(kept)
+                                    if !taken || rc != 0 {
+                                        let removed = rt.syscall(263, 0 - 100, item, 0)
+                                    }
+                                }
+                                close_file(recording)
+                            }
                         }
                         if flight != 0 {
                             if rt.load64(flight + 48) != 0 {
@@ -718,7 +755,7 @@ fn supervise(
                     }
                 }
                 let refused = mode == 5 && rt.load32(status) != 0
-                if rc == 0 && !refused && mode != 2 && mode != 3 && rt.load8(item) != 0 {
+                if rc == 0 && !refused && mode == 6 && rt.load8(item) != 0 {
                     rc = stage_path(item, dir, paths + 96, buf)
                 }
                 if rc == 0 && !refused && debug_dir != 0 {
@@ -924,6 +961,8 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
                 96,
                 if rt.load32(status + 4) == 8 {
                     rt.global(denied_format)
+                } else if rt.load32(status + 4) == 10 {
+                    rt.global(recording_format)
                 } else {
                     fmt
                 },
@@ -948,11 +987,160 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
     }
 }
 
-// HIRSEL_PROFILE=<scratch>/observations, HIRSEL_PROFILE_TASKS=1.
-// Only the launcher supplies these paths. Ambient controls cannot redirect them.
-const profile_path: Inline[u64, 2] = [0x505f4c4553524948, 0x3d454c49464f52]
+const recording_setting: Inline[
+    u64,
+    5,
+] = [0x505f4c4553524948, 0x2f3d454c49464f52, 0x756c252f636f7270, 0, 0x756c252f64662f]
 
 const profile_tasks: Inline[u64, 3] = [0x505f4c4553524948, 0x545f454c49464f52, 0x313d534b5341]
+
+// hirsel: not started: cannot make the 99 MiB task recording (errno %lu)
+const recording_format: Inline[
+    u64,
+    9,
+] = [
+    0x203a6c6573726968,
+    0x7261747320746f6e,
+    0x6e6163203a646574,
+    0x656b616d20746f6e,
+    0x2039392065687420,
+    0x6b7361742042694d,
+    0x6964726f63657220,
+    0x6e7272652820676e,
+    0xa29756c25206f,
+]
+
+// HIRSOBS7, the layout of the runtime recorder's Trace and of recording.hirsel: a header, 8,193
+// task rows of 352 bytes, 4,096 queue blocks of 8 KiB and 1,024 event segments of 64 KiB.
+@private_kernel
+fn recording_rows() -> u64 noalloc {
+    64056
+}
+
+@private_kernel
+fn recording_blocks() -> u64 noalloc {
+    2947992
+}
+
+@private_kernel
+fn recording_segments() -> u64 noalloc {
+    36502424
+}
+
+@private_kernel
+fn recording_size() -> u64 noalloc {
+    103611288
+}
+
+// The memory a task-recording program writes into. Every page exists before the program
+// starts, and no holder can change its size.
+@private_kernel
+fn make_recording(name: u64) -> u64 noalloc {
+    let fd = rt.syscall(319, name, 3)
+    let mut rc = fd
+    if rt.sys_errno(fd) == 0 {
+        rc = rt.syscall(285, fd, 0, 0, recording_size())
+        while rc == 0 - 4 {
+            rc = rt.syscall(285, fd, 0, 0, recording_size())
+        }
+        if rc == 0 {
+            let words = [0x3753424f53524948u64, recording_size(), 8192, 4096, 1024]
+            rc = hirsel_core_prof_write(fd, rt.ptr(words), 40)
+        }
+        // F_ADD_SEALS: SEAL, SHRINK and GROW.
+        if rc == 0 {
+            rc = rt.syscall(72, fd, 1033, 7)
+        }
+        if rc == 0 {
+            rc = fd
+        } else {
+            close_file(fd)
+        }
+    }
+    rc
+}
+
+// Whether the program took the recording.
+@private_kernel
+fn recording_taken(fd: u64) -> bool noalloc {
+    let attached = rt.stack_alloc(8, 8)
+    rt.syscall(17, fd, attached, 8, 40) == 8 && rt.load64(attached) != 0
+}
+
+@private_kernel
+fn copy_range(src: u64, dest: u64, from: u64, len: u64, buf: u64) -> u64 noalloc {
+    let mut at = 0
+    let mut rc = 0
+    while at < len && rc == 0 {
+        let n = rt.syscall(
+            17,
+            src,
+            buf,
+            if len - at < 65536 {
+                len - at
+            } else {
+                65536
+            },
+            from + at,
+        )
+        if n == 0 || (rt.sys_errno(n) != 0 && n != 0 - 4) {
+            rc = 0 - 5
+        } else if n != 0 - 4 {
+            let place = rt.syscall(8, dest, from + at, 0)
+            rc = if place == from + at {
+                hirsel_core_prof_write(dest, buf, n)
+            } else {
+                0 - 5
+            }
+            at = at + n
+        }
+    }
+    rc
+}
+
+// Keeps the parts of the recording that the program used, each at its place, and leaves the
+// rest a hole. The program may have written any count.
+@private_kernel
+fn keep_recording(src: u64, dest: u64, buf: u64) -> u64 noalloc {
+    let mut rc = dest
+    if rt.sys_errno(dest) == 0 {
+        rc = copy_range(src, dest, 0, recording_rows(), buf)
+        let counts = rt.stack_alloc(152, 8)
+        if rc == 0 && rt.syscall(17, src, counts, 152, 0) != 152 {
+            rc = 0 - 5
+        }
+        if rc == 0 {
+            let rows = clamped(rt.load64(counts + 64), 8192)
+            rc = copy_range(src, dest, recording_rows(), rows * 352, buf)
+        }
+        if rc == 0 {
+            // The last row, which sums the ones used again.
+            rc = copy_range(src, dest, recording_blocks() - 352, 352, buf)
+        }
+        if rc == 0 {
+            let blocks = clamped(rt.load64(counts + 144), 4096)
+            rc = copy_range(src, dest, recording_blocks(), blocks * 8192, buf)
+        }
+        if rc == 0 {
+            // Segment 1 is the first, and 1,024 takes the place before it.
+            let segments = clamped(rt.load64(counts + 96) + 1, 1024)
+            rc = copy_range(src, dest, recording_segments(), segments * 65536, buf)
+        }
+        if rc == 0 {
+            rc = copy_range(src, dest, recording_size() - 8, 8, buf)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn clamped(n: u64, most: u64) -> u64 noalloc {
+    if n < most {
+        n
+    } else {
+        most
+    }
+}
 
 @private_kernel
 fn is_profile_tasks(p: u64) -> bool noalloc {
@@ -961,18 +1149,13 @@ fn is_profile_tasks(p: u64) -> bool noalloc {
         && rt.load64(p + 8) == 0x545f454c49464f52
         && rt.load32(p + 16) == 0x534b5341
         && rt.load16(p + 20) == 0x313d
-        && rt.load8(p + 23) == 0
 }
 
 @private_kernel
-fn run_observation(out: u64, scratch: u64, leaf: u64) noalloc {
-    let n = c.strlen(scratch)
-    let size = c.strlen(leaf)
-    rt.copy(out, rt.global(profile_path), 15)
-    rt.copy(out + 15, scratch, n)
-    rt.store8(out + 15 + n, 47)
-    rt.copy(out + 16 + n, leaf, size + 1)
-    rt.copy(out + 17 + n + size, rt.global(profile_tasks), 24)
+fn recording_place(out: u64, recording: u64) noalloc {
+    let setting = rt.global(recording_setting)
+    let n = c.snprintf(out, 40, setting, rt.syscall(39))
+    let rest = c.snprintf(out + n, 24, setting + 32, recording)
 }
 
 // The entries of `parent`, then what this capture sets. The launcher puts a `=` before each
@@ -983,6 +1166,7 @@ fn child_environment(
     parent: u64,
     carried: bool,
     settings: u64,
+    place: u64,
     flight: u64,
     rate: u64,
 ) -> u64 noalloc {
@@ -996,7 +1180,7 @@ fn child_environment(
         count = count + 1;
         at = navigate(at)
     }
-    let out = c.calloc(n + count + 3, 8)
+    let out = c.calloc(n + count + 4, 8)
     if out != 0 {
         let mut i = 0
         let mut j = 0
@@ -1027,6 +1211,10 @@ fn child_environment(
         }
         if flight != 0 {
             rt.store64(out + j * 8, flight + 64);
+            j = j + 1
+        }
+        if rt.load8(place) != 0 {
+            rt.store64(out + j * 8, place)
             j = j + 1
         }
         at = settings

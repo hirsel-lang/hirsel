@@ -1,0 +1,470 @@
+// The memory a task-recording program writes into, HIRSOBS7. The program may have been
+// killed at any instruction, so every count, offset and length in it is checked before use.
+// It becomes the runtime observation stream that prof_rolling decodes.
+
+const SIZE: u64 = 103611264
+
+const STREAMS: u64 = 544
+
+const WORKERS: u64 = 6688
+
+const TASKS: u64 = 64032
+
+const QUEUES: u64 = 2947968
+
+const EVENTS: u64 = 36502400
+
+const TASK_ROWS: u64 = 8192
+
+const TASK_BYTES: u64 = 352
+
+const WORKER_ROWS: u64 = 256
+
+const WORKER_BYTES: u64 = 224
+
+const SEGMENT: u64 = 65536
+
+const SEGMENTS: u64 = 1024
+
+const BLOCK: u64 = 8192
+
+const BLOCKS: u64 = 4096
+
+type Stream {
+    tid: u64,
+    records: u64,
+    counters: u64,
+    lost_records: u64,
+    lost_counters: u64,
+}
+
+type Block {
+    at: u64,
+    queue: u64,
+    first: u64,
+    rows: u64,
+}
+
+fn newest_first(a: Block, b: Block) -> Order noalloc {
+    order.compare(b.first, a.first)
+}
+
+type Output {
+    out: Bytes,
+    streams: List[Stream],
+    known: Map[u64, u64],
+    end: u64,
+}
+
+fn damaged(what: String) -> String {
+    "damaged task recording: \(what)"
+}
+
+fn word(raw: Bytes, at: u64) -> Result[u64, String] {
+    let Some(n) = object.word_at(raw, at, U64Le) else {
+        return Error(damaged("it ends early"))
+    }
+    Ok(n)
+}
+
+fn sum(a: u64, b: u64) -> Result[u64, String] {
+    match int.checked_add(a, b) {
+        Some(n) if n <= int.U64_MAX / 4 => Ok(n),
+        _ => Error(damaged("a figure too large to add up")),
+    }
+}
+
+fn stream_of(mut o: Output, tid: u64) -> u64 {
+    if let Some(i) = map.get(o.known, tid) {
+        return i
+    }
+    let i = list.len(o.streams)
+    map.insert(mut o.known, tid, i)
+    list.push(
+        mut o.streams,
+        Stream(tid: tid, records: 0, counters: 0, lost_records: 0, lost_counters: 0),
+    )
+    i
+}
+
+fn write(mut o: Output, ts: u64, tid: u64, kind: u16, sequence: u64, words: List[u64]) {
+    let who: u32 = int.truncate(tid)
+    let count: u16 = int.truncate(list.len(words))
+    list.put_word_le(mut o.out, ts)
+    list.put_word_le(mut o.out, who)
+    list.put_word_le(mut o.out, kind)
+    list.put_word_le(mut o.out, count)
+    list.put_word_le(mut o.out, 0u32)
+    list.put_word_le(mut o.out, sequence)
+    for w in words {
+        list.put_word_le(mut o.out, w)
+    }
+}
+
+// Writes one record the recording implies on the stream of the thread it belongs to.
+fn add(mut o: Output, ts: u64, tid: u64, kind: u16, words: List[u64]) {
+    let i = stream_of(mut o, tid)
+    if kind == 27 {
+        o.streams[i].counters += 1
+    } else {
+        o.streams[i].records += 1
+    }
+    if ts > o.end {
+        o.end = ts
+    }
+    write(mut o, ts, o.streams[i].tid, kind, i, words)
+}
+
+// The kept segments, oldest first. Their numbers have no gap, and each sits where its
+// number puts it.
+fn segments(raw: Bytes, newest: u64) -> Result[List[(u64, u64)], String] {
+    let mut found: List[(u64, u64)] = list.new()
+    let mut n = if newest >= SEGMENTS {
+        newest - SEGMENTS + 1
+    } else {
+        1
+    }
+    while n <= newest {
+        let at = EVENTS + n % SEGMENTS * SEGMENT
+        let number = word(raw, at)?
+        let used = word(raw, at + 8)?
+        if used > SEGMENT || (used != 0 && used < 16) {
+            return Error(damaged("event segment length"))
+        }
+        // A kill while the oldest segment was given up leaves it empty or whole, but
+        // without its new number.
+        if number == n {
+            list.push(mut found, (at, used))
+        } else if n != newest || (used != 0 && (n <= SEGMENTS || number != n - SEGMENTS)) {
+            return Error(damaged("event segment number"))
+        }
+        n += 1
+    }
+    Ok(take found)
+}
+
+fn copy_events(mut o: Output, raw: Bytes, at: u64, used: u64) -> Result[u64, String] {
+    let mut oldest = int.U64_MAX
+    let mut i = 16u64
+    while i < used {
+        if used - i < 28 {
+            return Error(damaged("event length"))
+        }
+        let mut c = std.cursor.new(list.slice(raw, at + i, at + used))
+        let ts = result.unwrap(std.cursor.take_le::[u64](mut c))
+        let tid = result.unwrap(std.cursor.take_le::[u32](mut c))
+        let kind = result.unwrap(std.cursor.take_le::[u16](mut c))
+        let count = result.unwrap(std.cursor.take_le::[u16](mut c))
+        let extra = result.unwrap(std.cursor.take_le::[u32](mut c))
+        let sequence = result.unwrap(std.cursor.take_le::[u64](mut c))
+        let words: u64 = int.widen(count)
+        let n = 28 + 8 * words
+        if extra != 0 || n > used - i {
+            return Error(damaged("event length"))
+        }
+        if kind < 2 || kind > 27 || (kind > 11 && kind < 24) {
+            return Error(damaged("event kind"))
+        }
+        if sequence >= list.len(o.streams) || o.streams[sequence].tid != int.widen(tid) {
+            return Error(damaged("event thread"))
+        }
+        if kind == 27 {
+            o.streams[sequence].counters += 1
+        } else {
+            o.streams[sequence].records += 1
+        }
+        if ts < oldest {
+            oldest = ts
+        }
+        if ts > o.end {
+            o.end = ts
+        }
+        list.append(mut o.out, list.slice(raw, at + i, at + i + n))
+        i += n
+    }
+    Ok(oldest)
+}
+
+// Each queue's newest unbroken run of rows. Returns how many rows that leaves out.
+fn copy_queues(mut o: Output, raw: Bytes, attempts: List[u64]) -> Result[u64, String] {
+    let mut blocks: List[List[Block]] = list.new()
+    for _ in 0u64 .. WORKER_ROWS {
+        list.push(mut blocks, list.new())
+    }
+    for b in 0u64 .. BLOCKS {
+        let at = QUEUES + b * BLOCK
+        let open = word(raw, at)?
+        let rows = word(raw, at + 8)?
+        if open > 1 || rows > 255 {
+            return Error(damaged("queue block"))
+        }
+        if rows != 0 {
+            let queue = word(raw, at + 16)?
+            let first = word(raw, at + 24)?
+            if queue >= WORKER_ROWS || first > attempts[queue] || rows > attempts[queue] - first {
+                return Error(damaged("queue row number"))
+            }
+            list.push(mut blocks[queue], Block(at, queue, first, rows))
+        }
+    }
+    let mut lost = 0u64
+    for q in 0u64 .. WORKER_ROWS {
+        std.list.sort_stable(mut blocks[q], newest_first)
+        let mut kept = 0u64
+        let mut next: Option[u64] = None
+        for i in 0u64 .. list.len(blocks[q]) {
+            let b = view blocks[q][i]
+            let end = b.first + b.rows
+            if let Some(n) = next {
+                if end > n {
+                    return Error(damaged("queue rows overlap"))
+                }
+                if end < n {
+                    break
+                }
+            }
+            next = Some(b.first)
+            for r in 0u64 .. b.rows {
+                let at = b.at + 32 + r * 32
+                let ts = word(raw, at)?
+                let who = word(raw, at + 8)?
+                let unit = word(raw, at + 16)?
+                let turn = word(raw, at + 24)?
+                let code = who & 65535
+                let worker = (who >> 16) & 65535
+                if code < 80 || code > 84 || worker >= WORKER_ROWS {
+                    return Error(damaged("queue row"))
+                }
+                // The profile's row has 16 bits for the unit and 32 for its turn.
+                if unit != 0 && unit <= 65535 && turn >> 32 == 0 {
+                    kept += 1
+                    add(
+                        mut o,
+                        ts,
+                        who >> 32,
+                        27,
+                        [code, 13, (turn << 32) | (unit << 16) | worker, 1],
+                    )
+                }
+            }
+        }
+        lost += attempts[q] - kept
+    }
+    Ok(lost)
+}
+
+fn copy_task(
+    mut o: Output,
+    raw: Bytes,
+    at: u64,
+    created: u64,
+    oldest: u64,
+    end: u64,
+    memory: bool,
+) -> Result[bool, String] {
+    let id = word(raw, at + 8)?
+    if id == 0 {
+        return Ok(false)
+    }
+    let unit = word(raw, at)?
+    let state = word(raw, at + 16)?
+    let since = word(raw, at + 32)?
+    let start = word(raw, at + 312)?
+    let tid = word(raw, at + 320)?
+    let parent = word(raw, at + 336)?
+    if id > created
+        || unit == 0
+        || unit > id
+        || state > 4
+        || word(raw, at + 24)? > 7
+        || parent >= id
+        || word(raw, at + 328)? > parent
+        || start > since
+        || tid >> 32 != 0 {
+        return Error(damaged("task row"))
+    }
+    add(mut o, start, tid, 1, [unit, id, word(raw, at + 328)?, parent, word(raw, at + 344)?])
+    if state == 4 && since < oldest {
+        add(mut o, since, tid, 2, [unit, id, 4, 0, 0])
+    }
+    let last = if state == 4 {
+        since
+    } else {
+        end
+    }
+    let mut blocked = 0u64
+    for i in 1u64 .. 8 {
+        if i != 4 {
+            blocked = sum(blocked, word(raw, at + 152 + 8 * i)?)?
+        }
+    }
+    let mut apart = sum(word(raw, at + 64)?, word(raw, at + 72)?)?
+    apart = sum(apart, word(raw, at + 184)?)?
+    let mut totals: List[
+        (u64, u64),
+    ] = [
+        (8, word(raw, at + 80)?),
+        (12, word(raw, at + 232)?),
+        (13, word(raw, at + 240)?),
+        (14, word(raw, at + 88)?),
+        (17, word(raw, at + 48)?),
+        (18, word(raw, at + 56)?),
+        (19, blocked),
+        (20, apart),
+    ]
+    if memory {
+        list.push(mut totals, (15, word(raw, at + 104)?))
+        list.push(mut totals, (16, word(raw, at + 96)?))
+    }
+    for (code, value) in totals {
+        if (code != 12 && code != 13) || value != 0 {
+            add(mut o, last, tid, 27, [code, 3, id, value])
+        }
+    }
+    Ok(true)
+}
+
+pub fn stream(raw: Bytes) -> Result[Bytes, String] {
+    if list.len(raw) != SIZE || word(raw, 8)? != SIZE {
+        return Error(damaged("size"))
+    }
+    let attached = word(raw, 16)?
+    let finished = word(raw, 24)?
+    let writers = word(raw, 32)?
+    let created = word(raw, 40)?
+    let unfollowed = word(raw, 48)?
+    if attached == 0 {
+        return Error("the program recorded no tasks")
+    }
+    if writers == 0 || writers > 256 || (finished != 0 && finished < attached) {
+        return Error(damaged("header"))
+    }
+    let mut o = Output(out: b"HIRSOBS6", streams: list.new(), known: map.new(), end: attached)
+    let mut tried: List[(u64, u64)] = list.new()
+    for i in 0u64 .. writers {
+        let at = STREAMS + 24 * i
+        let tid = word(raw, at)?
+        if tid >> 32 != 0 || map.contains(o.known, tid) {
+            return Error(damaged("thread"))
+        }
+        let _ = stream_of(mut o, tid)
+        list.push(mut tried, (word(raw, at + 8)?, word(raw, at + 16)?))
+    }
+    let mut oldest = int.U64_MAX
+    let kept = segments(raw, word(raw, 72)?)?
+    for (at, used) in kept {
+        let first = copy_events(mut o, raw, at, used)?
+        if first < oldest {
+            oldest = first
+        }
+    }
+    for i in 0u64 .. writers {
+        let (records, counters) = tried[i]
+        if o.streams[i].records > records || o.streams[i].counters > counters {
+            return Error(damaged("record count"))
+        }
+        let missed = records - o.streams[i].records
+        let uncounted = counters - o.streams[i].counters
+        o.streams[i].lost_records = missed
+        o.streams[i].lost_counters = uncounted
+    }
+    if oldest == int.U64_MAX {
+        oldest = o.end
+    }
+    let mut attempts: List[u64] = list.new()
+    for w in 0u64 .. WORKER_ROWS {
+        list.push(mut attempts, word(raw, WORKERS + WORKER_BYTES * w)?)
+    }
+    let unread = copy_queues(mut o, raw, attempts)?
+    o.streams[0].lost_counters = sum(o.streams[0].lost_counters, unread)?
+    let end = if finished == 0 {
+        o.end
+    } else {
+        finished
+    }
+    let memory_lost = word(raw, 88)?
+    let mut present = 0u64
+    let mut seen: Map[u64, ()] = map.new()
+    for i in 0u64 .. TASK_ROWS {
+        let at = TASKS + TASK_BYTES * i
+        if copy_task(mut o, raw, at, created, oldest, end, memory_lost == 0)? {
+            present += 1
+            let id = word(raw, at + 8)?
+            if map.contains(seen, id) {
+                return Error(damaged("task number"))
+            }
+            map.insert(mut seen, id, ())
+        }
+    }
+    if present > created {
+        return Error(damaged("task count"))
+    }
+    let root = o.streams[0].tid
+    for w in 0u64 .. WORKER_ROWS {
+        let at = WORKERS + WORKER_BYTES * w
+        let tid = word(raw, at + 8)?
+        if tid >> 32 != 0 {
+            return Error(damaged("worker thread"))
+        }
+        if tid != 0 {
+            for j in 0u64 .. 18 {
+                let kind = if j < 5 {
+                    14u64
+                } else {
+                    15u64
+                }
+                add(mut o, end, tid, 27, [85u64 + j, kind, w, word(raw, at + 24 + 8 * j)?])
+            }
+        }
+    }
+    for j in 0u64 .. 4 {
+        add(mut o, end, root, 27, [103 + j, 16, 0, word(raw, 128 + 8 * j)?])
+    }
+    for route in 0u64 .. 3 {
+        let at = 160 + 128 * route
+        if word(raw, at + 120)? != 0 || word(raw, at + 104)? != 0 {
+            for j in 0u64 .. 16 {
+                add(mut o, end, root, 27, [32 + route * 16 + j, 3, 0, word(raw, at + 8 * j)?])
+            }
+        }
+    }
+    let outside = word(raw, 80)?
+    if outside != 0 {
+        add(mut o, end, root, 27, [14, 3, 0, outside])
+    }
+
+    // Tasks whose rows were used again are missing like those never followed.
+    o.streams[0].lost_records = sum(o.streams[0].lost_records, sum(created - present, unfollowed)?)?
+    let last = o.end
+    for i in 0u64 .. list.len(o.streams) {
+        let Stream(tid, records, counters, lost_records, lost_counters) = clone(o.streams[i])
+        if lost_records != 0 {
+            write(mut o, last, tid, 28, i, [1, lost_records, attached, last, 1])
+        }
+        let missed = if i == 0 {
+            memory_lost
+        } else {
+            0
+        }
+        if missed != 0 {
+            let from = word(raw, 96)?
+            let to = word(raw, 104)?
+            if from < attached || to < from || to > last {
+                return Error(damaged("memory loss"))
+            }
+            write(mut o, last, tid, 28, i, [1, missed, from, to, 16])
+        }
+        if lost_counters != 0 {
+            write(mut o, last, tid, 28, i, [1, lost_counters, attached, last, 27])
+        }
+        let lost = sum(sum(lost_records, missed)?, lost_counters)?
+        let all = sum(lost, records + counters)?
+        write(mut o, last, tid, 65535, i, [lost, missed, 0, all, 1])
+    }
+    if finished != 0 {
+        let count = list.len(o.streams)
+        write(mut o, last, 0, 65534, int.U64_MAX, [count, 1, 0])
+    }
+    let Output(out, ..) = take o
+    Ok(take out)
+}

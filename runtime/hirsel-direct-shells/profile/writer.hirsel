@@ -1,50 +1,94 @@
-// Linux diagnostic shell only. The run owns the arena through the final
-// worker join. Never allocate through the observed allocator or write to
-// the file while holding a scheduler lock.
+// Linux diagnostic shell only. The launcher makes the recording's memory and
+// reads it once the program is gone, however it ended. Never allocate through
+// the observed allocator while holding a scheduler lock.
 type TraceWriter {
     tid: u64,
-    attempts: u64,
-    lost: u64,
-    first: u64,
-    last: u64
+    records: u64,
+    counters: u64
 }
 
 type Trace {
+    // Private to the program.
     mutex: u64,
-    fd: u64,
-    used: u64,
-    writers: u64,
-    tasks: u64,
     token: u64,
-    outside: u64,
-    memory_lost: u64,
-    memory_first: u64,
-    memory_last: u64,
-    // Counters, queue turns included. They are not task records.
-    counters_lost: u64,
-    counters_first: u64,
-    counters_last: u64,
-    kernel_lost: u64,
-    limit: u64,
+    // The first and last row of the ended tasks: its number from 1, and its address.
+    ended: u64,
+    ended_last: u64,
     // The program's code segment, and how many addresses from its start have the
     // 23 bytes after them inside it too. That is zero when the segment is not known.
     code: u64,
     code_room: u64,
     callbacks: Observers,
-    streams: Inline[u64, 1280],
-    // 8192 task identities, 39 words each.
-    identities: Inline[u64, 319488],
     blocks: Inline[u64, 262144],
-    crossings: Inline[u64, 48],
+    // The recording, from here to the end. A writer raises a stream's count, writes
+    // the record, then publishes the segment's new length, so what a kill leaves
+    // unfinished is counted and never read.
+    magic: u64,
+    size: u64,
+    // How many task rows, queue blocks and event segments the file has room for.
+    rows_room: u64,
+    blocks_room: u64,
+    segments_room: u64,
+    attached: u64,
+    finished: u64,
+    writers: u64,
+    tasks: u64,
+    unfollowed: u64,
+    unfollowed_first: u64,
+    unfollowed_last: u64,
+    // The newest event segment. The first one is number 1.
+    segment: u64,
+    outside: u64,
+    memory_lost: u64,
+    memory_first: u64,
+    memory_last: u64,
+    kernel_lost: u64,
+    turns: u64,
     // Wake calls, wakes sent, refund batches and refunded bytes.
     pool: Inline[u64, 4],
-    // Bytes of queue rows given out, 8192 at a time, to the workers that fill them.
-    turns: u64,
+    crossings: Inline[u64, 48],
+    streams: Inline[TraceWriter, 256],
+    workers: Inline[TraceWorker, 256],
+    // The last row sums the tasks whose rows were used again.
+    identities: Inline[TraceTask, 8193],
+    // 4096 blocks: open, rows published, queue, number of the first row, 255 rows.
     queues: Inline[u64, 4194304],
+    // 1024 segments: number, bytes used with these two words, records.
     events: Inline[u64, 8388608]
 }
 
 const trace_path: Inline[u64, 2] = [0x505f4c4553524948, 0x454c49464f52]
+
+const trace_refusal: Inline[
+    u64,
+    4,
+] = [0x7261747320746f6e, 0x524948203a646574, 0x464f52505f4c4553, 0x3d454c49]
+
+// " cannot be opened", " has the wrong size", " is not sealed", " cannot be mapped",
+// " is another version" and " is already in use", 24 bytes each.
+const trace_causes: Inline[
+    u64,
+    18,
+] = [
+    0x20746f6e6e616320,
+    0x656e65706f206562,
+    0xa64,
+    0x6568742073616820,
+    0x7320676e6f727720,
+    0xa657a69,
+    0x20746f6e20736920,
+    0xa64656c616573,
+    0x0,
+    0x20746f6e6e616320,
+    0x657070616d206562,
+    0xa64,
+    0x746f6e6120736920,
+    0x7372657620726568,
+    0xa6e6f69,
+    0x65726c6120736920,
+    0x75206e6920796461,
+    0xa6573,
+]
 
 const trace_tasks: Inline[u64, 3] = [0x505f4c4553524948, 0x545f454c49464f52, 0x534b5341]
 
@@ -78,6 +122,47 @@ pub fn hirsel_core_prof_write(fd: u64, buf: u64, len: u64) -> u64 noalloc {
         }
     }
     rc
+}
+
+// Map the launcher's file behind the private part, so one address reaches both.
+// Returns zero, or the address of the cause once the program must not start.
+@private_kernel
+fn trace_attach(path: u64, slot: u64) -> u64 noalloc {
+    let causes = rt.global(trace_causes)
+    let room = rt.offset_of(Trace, magic)
+    let size = bytes[Trace] - room
+    let fd = rt.u64(c.open(path, 0x80002i32, 0u32)) & 0xffffffff
+    let mut cause = causes
+    if fd >> 31 == 0 {
+        // F_GET_SEALS. Without SEAL, SHRINK and GROW another holder could cut the file
+        // short, and the program's next record would be a bus error.
+        let seals = rt.syscall(72, fd, 1034, 0)
+        if rt.syscall(8, fd, 0, 2) != size {
+            cause = causes + 24
+        } else if rt.sys_errno(seals) != 0 || (seals & 7) != 7 {
+            cause = causes + 48
+        } else {
+            let base = pages(bytes[Trace] + 65536)
+            let p = base + ((0 - base - room) & 65535)
+            cause = causes + 72
+            // MAP_SHARED, MAP_FIXED and MAP_POPULATE.
+            if rt.syscall(9, p + room, size, 3, 0x8011, fd, 0) == p + room {
+                let state = rt.borrow(Trace, p)
+                cause = causes + 96
+                if state.magic == 0x3753424f53524948 && state.size == size {
+                    cause = if rt.atomic_cas64(p + rt.offset_of(Trace, attached), 0, now(), AcqRel)
+                        == 0 {
+                        rt.atomic_store64(slot, p, Release)
+                        0
+                    } else {
+                        causes + 120
+                    }
+                }
+            }
+        }
+        let closed = c.close(rt.i32(fd))
+    }
+    cause
 }
 
 // Startup has already copied the environment that host commands inherit. The recording belongs
@@ -122,36 +207,33 @@ fn trace_open(ctx: u64, config: u64) -> u64 noalloc {
     if path != 0 && tasks != 0 && rt.load8(tasks) == 49 && rt.load8(tasks + 1) == 0
     // @record && replaying(config)
     {
-        // Exclusive, no-follow, close-on-exec. Never truncate an existing path.
-        let fd = c.open(path, 0xa00c1i32, 384u32)
-        if fd >= 0i32 {
-            p = pages(bytes[Trace])
-            let state = rt.borrow_mut(Trace, p)
-            state.fd = rt.u64(fd)
-            state.limit = bytes[Inline[u64, 8388608]]
-            if hirsel_core_prof_observation_header(state.fd, rt.stack_alloc(8, 8)) != 0
-                || rt.atomic_cas64(trace_slot(), 0, p, AcqRel) != 0 {
-                let closed = c.close(fd)
-                unmap(p, bytes[Trace])
-                p = 0
-            } else {
-                // AT_PHNUM and AT_PHDR. A Hirsel program's code segment starts with
-                // the program headers, so its row has the address of the first
-                // row, which describes the headers themselves.
-                let rows = c.getauxval(5)
-                let headers = c.getauxval(3)
-                let mut row = headers + 56 * rows
-                rt.store64(p + rt.offset_of(Trace, code), headers)
-                while row > headers {
-                    row = row - 56
-                    if rt.load32(row + 4) == 5 && rt.load64(row + 16) == rt.load64(headers + 16) {
-                        rt.store64(p + rt.offset_of(Trace, code_room), rt.load64(row + 40) - 23)
-                    }
-                }
-                trace_create(0, ctx)
-                trace_install(p)
+        let cause = trace_attach(path, trace_slot())
+        if cause != 0 {
+            let buf = new_text()
+            append_text(buf, rt.global(trace_refusal), 28)
+            quote_text(buf, path, c.strlen(path), 34)
+            append_text(buf, cause, c.strlen(cause))
+            diagnostic(0, rt.load64(buf), rt.load64(buf + 8))
+            stop(103)
+        }
+        // Foreign code that starts a program copies the environment itself.
+        let cleared = c.unsetenv(rt.global(trace_path)) + c.unsetenv(rt.global(trace_tasks))
+        p = trace_current()
+        // AT_PHNUM and AT_PHDR. A Hirsel program's code segment starts with
+        // the program headers, so its row has the address of the first
+        // row, which describes the headers themselves.
+        let rows = c.getauxval(5)
+        let headers = c.getauxval(3)
+        let mut row = headers + 56 * rows
+        rt.store64(p + rt.offset_of(Trace, code), headers)
+        while row > headers {
+            row = row - 56
+            if rt.load32(row + 4) == 5 && rt.load64(row + 16) == rt.load64(headers + 16) {
+                rt.store64(p + rt.offset_of(Trace, code_room), rt.load64(row + 40) - 23)
             }
         }
+        trace_create(0, ctx)
+        trace_install(p)
     }
     p
 }
@@ -161,42 +243,8 @@ fn stream(p: u64, i: u64) -> u64 noalloc {
     p + rt.offset_of(Trace, streams) + bytes[TraceWriter] * i
 }
 
-@private_kernel
-fn trace_loss(p: u64, w: u64, ts: u64, kind: u64) noalloc {
-    if kind == 27 {
-        trace_counter_losses(p, ts, ts, 1)
-    } else {
-        let writer = rt.borrow_mut(TraceWriter, w)
-        writer.attempts = writer.attempts + 1
-        if writer.lost == 0 || ts < writer.first {
-            writer.first = ts
-        }
-        writer.lost = writer.lost + 1
-        if ts > writer.last {
-            writer.last = ts
-        }
-    }
-}
-
-@private_kernel
-fn trace_counter_losses(p: u64, ts: u64, end: u64, count: u64) noalloc {
-    let state = rt.borrow_mut(Trace, p)
-    if state.counters_lost == 0 || ts < state.counters_first {
-        state.counters_first = ts
-    }
-    if end > state.counters_last {
-        state.counters_last = end
-    }
-    state.counters_lost = state.counters_lost + count
-}
-
-// Caller holds the capture lock. Keep sequence stable for a Linux TID.
-// A saturated stream drops the suffix, never overwriting an earlier task.
-@private_kernel
-fn trace_emit(p: u64, ts: u64, kind: u64, words: u64, count: u64) noalloc {
-    trace_emit_tid(p, ts, rt.syscall(186), kind, words, count)
-}
-
+// Caller holds the capture lock. Keep sequence stable for a Linux TID. A full
+// ring gives up its oldest segment.
 @private_kernel
 fn trace_emit_tid(p: u64, ts: u64, tid: u64, kind: u64, words: u64, count: u64) noalloc {
     let state = rt.borrow_mut(Trace, p)
@@ -204,32 +252,37 @@ fn trace_emit_tid(p: u64, ts: u64, tid: u64, kind: u64, words: u64, count: u64) 
     while i < state.writers && rt.load64(stream(p, i)) != tid {
         i = i + 1
     }
-    if i == 256 {
-        trace_loss(p, stream(p, 0), ts, kind)
+    let w = stream(p, i & 255)
+    if i < 256 && i == state.writers {
+        rt.store64(w, tid)
+        state.writers = i + 1
+    }
+    // Program counters are not task records.
+    let tally = if kind == 27 {
+        w + 16
     } else {
-        let w = stream(p, i)
-        let writer = rt.borrow_mut(TraceWriter, w)
-        if i == state.writers {
-            writer.tid = tid
-            state.writers = i + 1
+        w + 8
+    }
+    rt.store64(tally, rt.load64(tally) + 1)
+    if i < 256 {
+        let events = p + rt.offset_of(Trace, events)
+        let mut at = events + (state.segment & 1023) * 65536
+        if state.segment == 0 || rt.load64(at + 8) + 28 + count * 8 > 65536 {
+            state.segment = state.segment + 1
+            at = events + (state.segment & 1023) * 65536
+            rt.atomic_store64(at + 8, 0, Release)
+            rt.atomic_store64(at, state.segment, Release)
+            rt.atomic_store64(at + 8, 16, Release)
         }
-        if state.used + 28 + count * 8 > state.limit {
-            state.limit = 0
-            trace_loss(p, w, ts, kind)
-        } else {
-            let at = p + rt.offset_of(Trace, events) + state.used
-            let n = hirsel_core_prof_observation(at, ts, tid, kind, i, words, count, words, 0)
-            state.used = state.used + n
-            writer.attempts = writer.attempts + 1
-        }
+        let used = rt.load64(at + 8)
+        let n = hirsel_core_prof_observation(at + used, ts, tid, kind, i, words, count, words, 0)
+        rt.atomic_store64(at + 8, used + n, Release)
     }
 }
 
 @private_kernel
-fn trace_trailer(fd: u64, tid: u64, kind: u64, seq: u64, words: u64, count: u64) -> u64 noalloc {
-    let buf = rt.stack_alloc(80, 8)
-    let n = hirsel_core_prof_observation(buf, now(), tid, kind, seq, words, count, words, 0)
-    hirsel_core_prof_write(fd, buf, n)
+fn trace_emit(p: u64, ts: u64, kind: u64, words: u64, count: u64) noalloc {
+    trace_emit_tid(p, ts, rt.syscall(186), kind, words, count)
 }
 
 @private_kernel
@@ -242,67 +295,6 @@ fn trace_finish(p: u64) noalloc {
             AcqRel,
         )
         let old = rt.atomic_exchange64(trace_slot(), 0, AcqRel)
-        trace_crossings_finish(p)
-        let state = rt.borrow(Trace, p)
-        if state.outside != 0 {
-            trace_counter(p, now(), rt.syscall(186), 0, 14, state.outside)
-        }
-        // The rows go last, so they never take the room of a total. A worker can
-        // stop with its block partly filled, and the rest of that block is zero.
-        let mut i = 0
-        while i < state.turns && i < bytes[Inline[u64, 4194304]] {
-            let at = p + rt.offset_of(Trace, queues) + i
-            if rt.load64(at) != 0 {
-                let event = [rt.load64(at + 16), 13u64, rt.load64(at + 24), 1u64]
-                trace_emit_tid(p, rt.load64(at), rt.load64(at + 8), 27, rt.ptr(event), 4)
-            }
-            i = i + 32
-        }
-        let mut rc = hirsel_core_prof_write(state.fd, p + rt.offset_of(Trace, events), state.used)
-        i = 0
-        while i < state.writers && rc == 0 {
-            let w = rt.borrow(TraceWriter, stream(p, i))
-            if w.lost != 0 {
-                let gap = [1u64, w.lost, w.first, w.last, 1u64]
-                rc = trace_trailer(state.fd, w.tid, 28, i, rt.ptr(gap), 5)
-            }
-            if rc == 0 {
-                let missed = if i == 0 {
-                    state.memory_lost
-                } else {
-                    0
-                }
-                if missed != 0 {
-                    let memory_gap = [1u64, missed, state.memory_first, state.memory_last, 16u64]
-                    rc = trace_trailer(state.fd, w.tid, 28, i, rt.ptr(memory_gap), 5)
-                }
-                let counters = if i == 0 {
-                    state.counters_lost
-                } else {
-                    0
-                }
-                if counters != 0 && rc == 0 {
-                    let gap = [1u64, counters, state.counters_first, state.counters_last, 27u64]
-                    rc = trace_trailer(state.fd, w.tid, 28, i, rt.ptr(gap), 5)
-                }
-                let footer = [
-                    w.lost + missed + counters,
-                    missed,
-                    0u64,
-                    w.attempts + missed + counters,
-                    1u64,
-                ]
-                if rc == 0 {
-                    rc = trace_trailer(state.fd, w.tid, 65535, i, rt.ptr(footer), 5)
-                }
-            }
-            i = i + 1
-        }
-        if rc == 0 {
-            let end = [state.writers, 1u64, 0u64]
-            rc = trace_trailer(state.fd, 0, 65534, 0xffffffffffffffff, rt.ptr(end), 3)
-        }
-        let closed = c.close(rt.i32(state.fd))
-        unmap(p, bytes[Trace])
+        rt.atomic_store64(p + rt.offset_of(Trace, finished), now(), Release)
     }
 }
