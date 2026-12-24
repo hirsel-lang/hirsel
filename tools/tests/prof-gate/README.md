@@ -150,6 +150,93 @@ EOF
 "$scratch/gate" "--hirsel-exec=$policy $names" $mode
 ```
 
-The command prints the scratch path. Keep `run.hprof` and `mem.hprof`
+The command prints the scratch path. On a Mac, use the [Mac check](#mac-check). Keep `run.hprof` and `mem.hprof`
 for the [target checks](../../prof/README.md#release-kits). Each invocation uses a
 fresh directory because the profiler refuses to overwrite a capture.
+
+## Mac check
+
+`mac` runs every command of `hirsel prof` on a Mac. Run the block below there from the checkout
+root, saved as `mac-gate.sh`:
+
+- `bash mac-gate.sh KIT` checks an installed kit, the folder that holds `hirsel` and `toolchain`.
+- `PROF=PROGRAM` names a profiler to use in place of the kit's own, for a kit without one.
+- `LINUX=DIR` names a copy of the scratch folder that a full run of the gate left on Linux, made
+  with a kit of the same version. The cases that only read a capture run on it again. Without
+  it they are gaps, because a Mac can't record tasks or times of day.
+
+The answers come from `known`, as they do on Linux. Apple's `dwarfdump`, from Xcode's command
+line tools, names the sampled addresses. Some cases press Ctrl-C during a capture, and some
+expect a refusal. The `gap` lines at the end say what a Mac can't do yet and why. A command of
+`prof --help` with no case fails.
+
+```bash
+set -eu
+kit=$(cd "$1" && pwd)
+h=$kit/hirsel
+# The only place that knows where the profiler is.
+prof=${PROF:-$kit/toolchain/libexec/hirsel/prof}
+[ -x "$prof" ] || { echo "no profiler at $prof: name one with PROF" >&2; exit 64; }
+d=tools/tests/prof-gate
+mkdir -p target
+scratch=$(mktemp -d target/prof-gate-XXXXXX)
+work=$(cd "$scratch" && pwd -P)
+trap 'rm -rf "$work"' EXIT
+export HIRSEL_CACHE_DIR=$work/cache HIRSEL_MAX_JOBS=${HIRSEL_MAX_JOBS:-4}
+cp -R "$d/known" "$d/residue/kernel.hirsel" "$work/"
+cp "$d/residue/inputs.json" "$work/residue.json"
+# A program that its own user could rewrite is refused.
+cp "$prof" "$work/prof"
+chmod 0555 "$work/prof"
+if [ -n "${PROF:-}" ]; then
+  # As the installed command starts its own profiler, apart from the two that it runs itself.
+  printf 'case $2 in builds|residue|--help) exec "%s" "$@" ;; esac\nshift\nexec "%s" --cli "%s" "$@"\n' "$h" "$prof" "$h" > "$work/kit"
+else
+  printf 'exec "%s" "$@"\n' "$h" > "$work/kit"
+fi
+if [ -n "${LINUX:-}" ]; then
+  cp -R "$LINUX" "$work/linux"
+  cp "$work/kit" "$work/linux/kit"
+  # The cases write these again, and an export never replaces a file.
+  rm -f "$work"/linux/*.{folded,pprof,html}
+fi
+(
+  cd "$work"
+  "$h" build known --frozen --release -o known.bin
+  cp known.bin.dSYM/Contents/Resources/DWARF/known.bin known.sym
+  # macOS samples a program only when it is signed for that.
+  echo '<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>' > allow.plist
+  cp known.bin allowed.bin
+  codesign -s - -f --entitlements allow.plist allowed.bin
+  printf 'echo $$\nexec ./allowed.bin "$@"\n' > allowed
+  HIRSEL_MEMORY_REPORT=points ./known.bin lists
+  id=$(dwarfdump --uuid known.bin | awk '{ gsub("-", ""); print tolower($2) }')
+  pc=$(dwarfdump --debug-info known.sym | awk '/main\/left"/ { f = 1 } f && /low_pc/ { gsub("[()]", "", $2); print $2; exit }')
+  # A return address at the start of a function would belong to the one before.
+  printf 'stack backtrace:\nexecutable uuid: %s load bias: 0x0\n   0: 0x%x\n' "$id" $((pc + 16)) > panic.txt
+  report() {
+    echo "{\"v\":$1,\"command\":\"build\",\"result\":{\"native\":{\"reused\":0},\"phases\":[{\"name\":\"check\",\"ns\":$2}],\"reachable\":{\"bodies\":$3},\"rechecked\":$3}}"
+  }
+  report 2 160000000 400 > large.json
+  report 2 10000000 100 > small.json
+  report 1 10000000 100 > old.json
+)
+names=kit,allowed,prof,dwarfdump,vmmap,pgrep
+run='[("HOME",Fixed("'$HOME'")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("'$HIRSEL_CACHE_DIR'")), ("HIRSEL_MAX_JOBS",Fixed("'$HIRSEL_MAX_JOBS'"))]'
+{
+  echo 'exec_v1.Policy(profiles: ['
+  while read -r name image script; do
+    echo "  (\"$name\", Profile(image: \"$image\", argv0: \"$image\", args: [[${script:+Lit(\"$script\"), }Rest]], env: $run, dirs: [(\"work\", \"$work\")${LINUX:+, (\"linux\", \"$work/linux\")}])),"
+  done <<EOF
+kit /bin/sh kit
+allowed /bin/sh allowed
+prof $work/prof
+dwarfdump /usr/bin/dwarfdump
+vmmap /usr/bin/vmmap
+pgrep /usr/bin/pgrep
+EOF
+  echo '])'
+} > "$scratch/exec.hdata"
+"$h" build "$d" --frozen --grant Args --grant "Exec=$scratch/exec.hdata $names" --dir "$work" --grant Clock --grant Stdout -o "$scratch/gate"
+"$scratch/gate" "--hirsel-exec=$scratch/exec.hdata $names" mac
+```

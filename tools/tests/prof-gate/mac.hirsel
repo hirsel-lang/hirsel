@@ -1,0 +1,392 @@
+// The gate on a Mac. The profiler there reads every capture but makes only two kinds, so the
+// cases that need another kind read captures that the gate left on Linux.
+const LEFT: String = "local/known@1/main/left"
+
+// Bytes that `lists` allocates, and the most of them alive at once. The program's own
+// allocations add less than 1%.
+const LISTED: f64 = 295698432.0
+
+const ALIVE: f64 = 33619968.0
+
+fn on_mac() -> List[Case] {
+    let mut whole = ask(
+        true,
+        "exec ./known.bin --mem --set host.prof.mem_rate=1 --out mem.hprof -- lists",
+        [],
+    )
+    whole.program = "prof"
+    let mut cases: List[Case] = [
+        // A check 16 times slower for 4 times the code.
+        ask(true, "builds large.json small.json", [Says("check 4.00")]),
+        refuse(true, "builds old.json", "version 1"),
+        take whole,
+        ask(
+            true,
+            "peak-mem mem.hprof --limit 1000 --json",
+            [
+                Between("quality > mem_allocated_bytes", LISTED, LISTED * 1.01),
+                Between("quality > peak_live_bytes", ALIVE, ALIVE * 1.01),
+                Is("quality > mem_records_lost", "0"),
+            ],
+        ),
+        ask(
+            true,
+            "peak-mem mem.hprof --limit 1000 --json",
+            [
+                Is(
+                    "result > peak_callsites > def_path=local/known@1/main/keep > allocated_bytes=33554432 > live_count",
+                    "32",
+                ),
+                Is(
+                    "result > allocations > def_path=local/known@1/main/churn > observed_bytes=262144000 > observed_count",
+                    "4000",
+                ),
+            ],
+        ),
+        refuse(
+            true,
+            "run --tasks nowhere --out none.hprof",
+            "`--tasks` isn't available on macOS yet",
+        ),
+        refuse(true, "run nowhere", "isn't available on macOS yet"),
+        refuse(true, "replay --tape known.bin --out none.hprof", "isn't available on macOS yet"),
+        refuse(true, "top known.bin", "not a .hprof profile"),
+        refuse(true, "remarks known.bin", "no compiler remarks"),
+        refuse(true, "costs known.bin", "no compiler remarks"),
+    ]
+    for c in all_cases() {
+        if c.words == "memory points"
+            || c.words == "symbolize panic.txt known.bin"
+            || string.starts_with(c.words, "residue ") {
+            list.push(mut cases, clone(c))
+        }
+    }
+    take cases
+}
+
+// The cases that only read what the gate made on Linux.
+fn from_linux() -> List[Case] {
+    let mut cases: List[Case] = []
+    for c in all_cases() {
+        let command = words_in(c.words, " ")[0]
+        // The installed command refuses a missing HEAD by itself, before it starts the profiler.
+        let mut here = c.need == Any
+            && c.program == "hirsel"
+            && string.is_empty(c.takes)
+            && c.words != "diff before.hprof --json"
+        for other in ["run", "replay", "attach", "builds", "residue", "symbolize", "memory"] {
+            here = here && command != other
+        }
+        if here {
+            list.push(mut cases, clone(c))
+        }
+    }
+    take cases
+}
+
+fn cannot() -> List[String] {
+    [
+        "run: its sampler uses Linux perf events, so it is only refused here",
+        "replay: the runtime that records tasks is built for x86-64 Linux only",
+        "timeline, view: a capture made on a Mac has no clock to place its events on",
+        "remarks, costs: a Mac build writes no remarks, so they read a file from Linux",
+        "builds: a Mac build measures no phases, so the reports are written by hand",
+        "annotate: attach on a Mac stores addresses without names or lines",
+        "attach: Ctrl-C saves nothing, because the capture is written when the time is up",
+    ]
+}
+
+fn soon(g: Gate, ms: u64) -> Until {
+    At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), ms))
+}
+
+// The cells at `path` of a report.
+fn found(text: String, path: String) -> Result[List[Cell], String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "invalid JSON"
+        let report = std.json.object_field(doc, "result") ?=> |_| "missing result"
+        Ok(cells(report, path))
+    }
+}
+
+fn hex(text: String) -> Result[u64, String] {
+    if let Some(digits) = std.string.strip_prefix(text, "0x") {
+        return hex(digits)
+    }
+    Ok(std.int.parse_uint(text, 16) ?=> |_| "\(text) is no address")
+}
+
+// How far the system moved the program from the addresses that its debug file states.
+fn moved(g: Gate, pid: String) -> Result[u64, String] waits {
+    let map = string.lossy_utf8(start(g, "vmmap", [clone(pid)])?.out)
+    for text in words_in(map, "\n") {
+        if string.starts_with(text, "__TEXT ") && string.ends_with(text, "allowed.bin") {
+            for word in words_in(text, " ") {
+                if let Some((from, _)) = string.split_once(word, "-") {
+                    return Ok(hex(from)? - 0x100000000)
+                }
+            }
+        }
+    }
+    Error("vmmap shows no program text")
+}
+
+// Whether Apple's own tool places `address` in `function`.
+fn lies_in(g: Gate, address: u64, function: String) -> Result[bool, String] waits {
+    let said = start(g, "dwarfdump", ["--lookup", "\(address)", "known.sym"])?
+    Ok(string.contains(string.lossy_utf8(said.out), "(\"\(function)\")"))
+}
+
+// `holds` spends its time in `left`, which only `split` calls.
+fn sampled(g: Gate, pid: String) -> Result[(), String] waits {
+    let slide = moved(g, pid)?
+    let _ = prof(g, ["attach", clone(pid), "--duration", "1", "--out", "cpu.hprof"], 0)?
+    let top = prof(g, ["top", "cpu.hprof", "--limit", "1000", "--json"], 0)?
+    let samples = found(top, "quality > samples_total")?[0].number
+    // At most one a millisecond, and the sampler's own work makes them fewer.
+    within("samples in a second", option.unwrap_or(samples, 0.0), 500.0, 1000.0)?
+    if found(top, "quality > samples_lost")?[0].text != "0" {
+        return Error("lost samples")
+    }
+    let places = found(top, "result > rows > * > function")?
+    let costs = found(top, "result > rows > * > self_total")?
+    if list.is_empty(places) || list.len(places) != list.len(costs) {
+        return Error("no costs by address")
+    }
+    let mut inside: f64 = 0.0
+    let mut all: f64 = 0.0
+    for i in 0u64 .. list.len(places) {
+        let cost = option.unwrap_or(costs[i].number, 0.0)
+        all += cost
+        if lies_in(g, hex(places[i].text)? - slide, LEFT)? {
+            inside += cost
+        }
+    }
+    within("time in `left`", inside / all, 0.98, 1.0)?
+    let hot = clone(places[0].text)
+    let callers = prof(g, ["callers", "cpu.hprof", clone(hot), "--depth", "1", "--json"], 0)?
+    let by = found(callers, "result > depth=1 > name")?
+    // A caller is known by its return address, which may be the first of the next function.
+    if list.is_empty(by) || !lies_in(g, hex(by[0].text)? - slide - 1, "local/known@1/main/split")? {
+        return Error("`split` is not the caller of `left`")
+    }
+    let callees = prof(g, ["callees", "cpu.hprof", clone(by[0].text), "--depth", "1", "--json"], 0)?
+    for c in found(callees, "result > depth=1 > name")? {
+        if c.text == hot {
+            return Ok(())
+        }
+    }
+    Error("`left` is not among what `split` calls")
+}
+
+// The last word of each folded line is what its stack cost.
+fn folded_total(text: String) -> Result[f64, String] {
+    let mut sum: f64 = 0.0
+    for stack in words_in(text, "\n") {
+        let Some((_, cost)) = string.rsplit_once(stack, " ") else {
+            return Error("no cost in \(stack)")
+        }
+        let parsed: Result[u64, ParseError] = int.parse(cost)
+        sum += real(parsed ?=> |_| "no cost in \(stack)")
+    }
+    Ok(sum)
+}
+
+fn exported(g: Gate, name: String, low: f64, high: f64) -> Result[(), String] waits {
+    let to = "\(name).folded"
+    let mut words: List[
+        String,
+    ] = ["export", "\(name).hprof", "--format", "folded", "--out", clone(to)]
+    if name == "mem" {
+        list.push(mut words, "--mem")
+    }
+    let _ = prof(g, words, 0)?
+    within(to, folded_total(string.lossy_utf8(read(g.work, to)?))?, low, high)
+}
+
+// Presses Ctrl-C a second after `program` starts, and answers how it ended.
+fn interrupted(g: Gate, program: String, words: List[String]) -> Result[Termination, String] waits {
+    let mut cmd = launch(g, program, words)
+    cmd.io = Streams(stdin: Discard, stdout: Discard, stderr: Discard)
+    let Spawned(take child, _, _, _) = exec.spawn(g.x, take cmd) ?=> |_| "could not launch it"
+    let mut p = take child
+    std.clock.sleep_ns(g.clock, 1000000000)
+    exec.signal(mut p, SigInt) ?=> |_| "could not interrupt it"
+    let ended = exec.wait(mut p, soon(g, 5000)) ?=> |_| "Ctrl-C did not end it"
+    Ok(take ended)
+}
+
+// Neither a process whose command line holds `words` nor an unfinished file may stay behind.
+// The installed command starts the profiler in a session of its own, which Ctrl-C must reach.
+fn nothing_left(g: Gate, words: String) -> Result[(), String] waits {
+    if start(g, "pgrep", ["-f", clone(words)])?.code != 1 {
+        return Error("a process still runs `\(words)`")
+    }
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(g.work, mut files, None) ?=> |_| "cannot list the folder"
+    for f in files {
+        if string.starts_with(f.name, ".heap") || string.starts_with(f.name, "cut.hprof.") {
+            return Error("\(f.name) stays behind")
+        }
+    }
+    Ok(())
+}
+
+fn cut_attach(g: Gate, mut on: Proc, pid: String) -> Result[(), String] waits {
+    let (
+        program,
+        args,
+    ) = installed(g, ["attach", clone(pid), "--duration", "30", "--out", "cut.hprof"])
+    let ended = interrupted(g, program, args)?
+    if let Exited(0) = ended {
+        return Error("a cut capture counts as a success")
+    }
+    let Error(TimedOut) = exec.wait(mut on, soon(g, 100)) else {
+        return Error("the program ended with it")
+    }
+    if result.is_ok(read(g.work, "cut.hprof")) {
+        return Error("it left a capture")
+    }
+    nothing_left(g, "attach \(pid)")
+}
+
+fn cut_exec(g: Gate) -> Result[(), String] waits {
+    let words = words_in(
+        "exec ./known.bin --mem --set host.prof.mem_rate=1 --out cut-mem.hprof -- holds",
+        " ",
+    )
+    let Exited(130) = interrupted(g, "prof", words)? else {
+        return Error("it did not exit with 130")
+    }
+    nothing_left(g, "known.bin holds")?
+    let peak = prof(g, ["peak-mem", "cut-mem.hprof", "--json"], 0)?
+    let alive = found(peak, "result > peak_callsites > allocated_bytes=1048576 > live_count")?
+    if list.is_empty(alive) || alive[0].text != "1" {
+        return Error("the saved capture lacks the list that the program held")
+    }
+    Ok(())
+}
+
+fn own_thread(g: Gate) -> Result[(), String] waits {
+    if start(g, "prof", ["self-check", "--out", "self.hprof"])?.code != 0 {
+        return Error("self-check failed")
+    }
+    let top = prof(g, ["top", "self.hprof", "--json"], 0)?
+    let samples = option.unwrap_or(found(top, "quality > samples_total")?[0].number, 0.0)
+    let ns = option.unwrap_or(found(top, "quality > duration_ns")?[0].number, 0.0)
+    within("samples at one a millisecond", samples, 1.0, ns / 1000000.0 + 1.0)
+}
+
+// What `attach` left must read alike to the commands that need no names.
+fn after_attach() -> List[Case] {
+    [
+        ask(
+            true,
+            "schema cpu.hprof --json",
+            [
+                Share(
+                    "result > tables > name=cpu_sample > rows",
+                    "quality > samples_total",
+                    1.0,
+                    1.0,
+                ),
+            ],
+        ),
+        ask(
+            true,
+            "summary cpu.hprof --json",
+            [Between("quality > duration_ns", 1000000000.0, 1100000000.0)],
+        ),
+        ask(
+            true,
+            "snapshot cpu.hprof",
+            [Is("trigger", "exit"), Between("quality > samples_total", 500.0, 1000.0)],
+        ),
+        ask(
+            true,
+            "diff cpu.hprof cpu.hprof --json",
+            [
+                Is("result > statistical_noise", "true"),
+                Between("result > rows > * > delta", 0.0, 0.0),
+            ],
+        ),
+    ]
+}
+
+fn run_all(g: Gate, out: Stdout, mut score: Score, cases: List[Case]) waits {
+    let facts = Facts(image: "", counts: [], from: 0, to: 0, samples: 0.0, rate: 0.0)
+    for c in cases {
+        settle(out, mut score, c.words, once(g, c, facts))
+    }
+}
+
+/// Runs in the folder that the README's block sets up. `linux` in it, if there, is a copy of
+/// the scratch folder that the gate left on Linux.
+fn mac(g: Gate, out: Stdout, mut score: Score) -> Result[(), String] waits {
+    let own = on_mac()
+    let there = from_linux()
+    let last = after_attach()
+    let mut cases = clone(own)
+    for c in there {
+        list.push(mut cases, clone(c))
+    }
+    for c in last {
+        list.push(mut cases, clone(c))
+    }
+    // `sampled` runs these three.
+    for words in ["attach PID", "callers cpu.hprof", "callees cpu.hprof"] {
+        list.push(mut cases, ask(true, words, []))
+    }
+    let mut missing = ""
+    for key in declared(prof(g, ["--help"], 0)?) {
+        if !string.contains(key, " ") && !covered(key, cases) {
+            string.push(mut missing, " \(key)")
+        }
+    }
+    let cover = if string.is_empty(missing) {
+        Ok(())
+    } else {
+        Error("no case for\(missing)")
+    }
+    settle(out, mut score, "every command has a case", cover)
+    run_all(g, out, mut score, own)
+    settle(
+        out,
+        mut score,
+        "folded stacks hold every byte allocated",
+        exported(g, "mem", LISTED, LISTED * 1.01),
+    )
+    let (take child, take pid) = target(g, "allowed", "holds")?
+    let mut p = take child
+    // The script answers its process ID before the program starts.
+    std.clock.sleep_ns(g.clock, 500000000)
+    settle(out, mut score, "attach finds the one loop and its caller", sampled(g, pid))
+    settle(
+        out,
+        mut score,
+        "folded stacks hold the second sampled",
+        exported(g, "cpu", 900000000.0, 1000000000.0),
+    )
+    run_all(g, out, mut score, last)
+    settle(out, mut score, "Ctrl-C ends attach and not the program", cut_attach(g, mut p, pid))
+    let _ = exec.signal(mut p, SigKill)
+    settle(out, mut score, "Ctrl-C ends exec and saves what it saw", cut_exec(g))
+    settle(out, mut score, "self-check samples its own thread", own_thread(g))
+    match std.dir.narrow(g.work, "linux") {
+        Ok(dir) => {
+            let copied = Gate(x: g.x, work: dir, clock: g.clock, at: "linux", script: true)
+            for c in there {
+                if result.is_ok(read(copied.work, words_in(c.words, " ")[1])) {
+                    run_all(copied, out, mut score, [clone(c)])
+                } else {
+                    gap(out, mut score, "\(c.words): the Linux run left no such capture")
+                }
+            }
+        },
+        Error(_) => gap(out, mut score, "\(list.len(there)) cases need captures made on Linux"),
+    }
+    for why in cannot() {
+        gap(out, mut score, why)
+    }
+    Ok(())
+}

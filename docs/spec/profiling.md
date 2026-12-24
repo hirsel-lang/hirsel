@@ -536,7 +536,7 @@ object or the `--json` envelope onto
 locally without uploading the file.
 
 The [Linux profiler gate](../../tools/tests/prof-gate/README.md) checks
-timeline output and HTML generation. To inspect an incident in a browser,
+timeline output and HTML generation, and its Mac check runs every command there. To inspect an incident in a browser,
 open the HTML and compare it with the JSON from the same selection.
 
 Each task's `start_line` is the program line that started it, or null when it is not known.
