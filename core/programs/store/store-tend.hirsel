@@ -1,9 +1,13 @@
 // STORE-SPEC §11.12a TEND-1–TEND-9: Store's maintenance. `tend` runs one
 // quantum of the debt class TEND-9 selects. A cut runs as stages over the
-// image its pin shared, so no commit plans a cut (TEND-5).
+// image its pin shared, outside the committing attempt (TEND-5).
 
 pub type CutStage =
     Pin
+    | Hydrate
+    | Load
+    | IndexTables
+    | IndexDirectory
     | Participants
     | Staging
     | Account
@@ -57,13 +61,15 @@ type PendingPinReleases = NoReleases | QueuedReleases(List[String]) | RefusedRel
 // the published names not yet unlinked, and TEND-9's rotation.
 type TendState {
     flight: Option[CutFlight],
+    releasing: Option[manifest.LocationRelease],
     purge: Option[PurgePass],
     last_tend_bytes: u64,
     largest_gap: u64,
-    // TEND-6 relief pacing: uncovered bytes at the last cut quantum and at the
-    // previous relief_quanta check, so light turns pace without shrinking `largest_gap`.
+
     relief_mark: u64,
-    relief_seen: u64,
+    relief_return: u64,
+    prior_steps: u64,
+    paced: u64,
     removals: List[RemovalName],
     removed: u64,
     // Names a live lease covered at their Remove quantum (TEND-7). The next
@@ -101,11 +107,14 @@ type TendState {
 fn tend_state() -> TendState {
     TendState(
         flight: None,
+        releasing: None,
         purge: None,
         last_tend_bytes: 0,
         largest_gap: 0,
         relief_mark: 0,
-        relief_seen: 0,
+        relief_return: 0,
+        prior_steps: 0,
+        paced: 0,
         removals: list.new(),
         removed: 0,
         held: list.new(),
@@ -228,7 +237,10 @@ type LayoutWork =
     )
 
 type CutWork =
-    WorkParticipants
+    WorkHydrate(cursor: manifest.CutHydration)
+    | WorkRelease(held: manifest.HydratedCut)
+    | WorkLoad(load: Option[CutLoad])
+    | WorkParticipants
     | WorkStaging(
         held: List[manifest.HeldPage],
         roots: List[pages.Roots],
@@ -243,6 +255,7 @@ type CutWork =
         staging: TieredStaging,
     )
     | WorkAccount(
+        cursor: Option[manifest.CutAccount],
         staged: pager.TieredCutStage,
         holders: List[manifest.HeldPage],
         branches: List[u32],
@@ -255,8 +268,8 @@ type CutWork =
         heads: u64,
         base: manifest.PageRetryBase,
     )
-    | WorkClosure(plan: CutBasis)
-    | WorkFrames(plan: CutBasis, attempt: CutAttempt)
+    | WorkClosure(plan: CutBasis, selection: Option[(manifest.MoveWalk, manifest.Moves)])
+    | WorkFrames(plan: CutBasis, attempt: CutAttempt, walk: manifest.FrameWalk)
     | WorkLayout(plan: CutBasis, attempt: CutAttempt, layout: LayoutWork)
     | WorkLists(
         plan: CutBasis,
@@ -274,6 +287,14 @@ type CutWork =
         tiered: u64,
         emission: manifest.CutEmission,
     )
+    | WorkIndex(
+        plan: CutBasis,
+        attempt: CutAttempt,
+        layout: manifest.PagedCutLayout,
+        record: Bytes,
+        writer: Option[manifest.IndexWriter],
+        ready: bool,
+    )
     | WorkRetire(
         plan: CutBasis,
         attempt: CutAttempt,
@@ -288,6 +309,7 @@ type CutWork =
         banks: CutBanks,
         tail_bases: pages.TailBases,
         resident_pages: u64,
+        releasing: Option[manifest.LocationRelease],
     )
 
 // A pinned cut (TEND-5 Pin): the holder records and counters it shares, the
@@ -308,11 +330,24 @@ type CutFlight {
     // the generation.
     changes: u64,
     drain_groups: u64,
-    started: u64
+    started: u64,
+    remaining: u64,
+    steps: u64,
+    commit_pin: bool
+}
+
+fn cut_emitted(work: CutWork) -> bool {
+    match work {
+        WorkEmit(tiered, emission, ..) => tiered != 0 || emission.emitted,
+        WorkIndex(..) | WorkRetire(..) | WorkPublish(..) | WorkInstall(..) => true,
+        _ => false,
+    }
 }
 
 fn work_stage(work: CutWork) -> CutStage {
     match work {
+        WorkHydrate(..) | WorkRelease(..) => Hydrate,
+        WorkLoad(..) => Load,
         WorkParticipants => Participants,
         WorkStaging(..) | WorkPlanning(..) => Staging,
         WorkAccount(..) => Account,
@@ -322,6 +357,8 @@ fn work_stage(work: CutWork) -> CutStage {
         WorkLayout(..) => Layout,
         WorkLists(..) => Lists,
         WorkEmit(..) => Emit,
+        WorkIndex(ready: true, ..) => IndexDirectory,
+        WorkIndex(..) => IndexTables,
         WorkRetire(..) => Retire,
         WorkPublish(..) => Publish,
         WorkInstall(..) => Install,
@@ -342,8 +379,15 @@ fn pin_cut(
         delta = orphan_owner3_delta(db)
     }
     healthy(db)?
-    hydrate_checkpoint_holders(mut db)?
-    load_cut_locations(mut db)?
+    let loading = option.is_some(manifest.pack_locations(disk_state(db).packs).pending)
+    let frames = checkpoint_frame_count(db, loading)
+    let initial = if has_lazy_checkpoint(db) {
+        WorkHydrate(cursor: begin_cut_hydration(db, frames)?)
+    } else if loading {
+        WorkLoad(load: None)
+    } else {
+        WorkParticipants
+    }
     edit_disk(
         mut db.mode,
         scoped fn(mut state: DiskState) {
@@ -391,7 +435,7 @@ fn pin_cut(
     }
     note_relief_progress(mut db)
     Ok(CutFlight(
-        work: WorkParticipants,
+        work: take initial,
         delta: take delta,
         target,
         pack_bytes,
@@ -404,6 +448,9 @@ fn pin_cut(
         changes: db.accounting.changes,
         drain_groups,
         started,
+        remaining: initial_cut_steps(db, loading, frames),
+        steps: 0,
+        commit_pin: false,
     ))
 }
 
@@ -427,6 +474,16 @@ fn plan_quantum(
     units: u64,
 ) -> Result[CutWork, Error] waits {
     match take work {
+        WorkHydrate(..) | WorkRelease(..) => fail("store: hydration updates both holder tables"),
+        WorkLoad(load: take load) => {
+            let Some(take state) = take load else {
+                return Ok(WorkLoad(load: Some(start_cut_load(db)?)))
+            }
+            match cut_load_units(mut db, take state, order.min(units, 1536))? {
+                Some(take next) => Ok(WorkLoad(load: Some(take next))),
+                None => Ok(WorkParticipants),
+            }
+        },
         WorkParticipants => {
             let participants = manifest.disk_allocation(
                 scoped fn() -> Result[manifest.CutParticipants, Error] {
@@ -491,14 +548,41 @@ fn plan_quantum(
             raise_materialized_pin(mut flight.delta, staged)
             let holders = pager.sealed_cut_holders(take held, staged)?
             Ok(WorkAccount(
+                cursor: None,
                 staged: take staged,
                 holders: take holders,
                 branches: take branches,
                 heads,
             ))
         },
-        WorkAccount(staged: take staged, holders: take holders, branches: take branches, heads) => {
-            let base = cut_page_base(disk_state(db).packs, holders, staged)?
+        WorkAccount(
+            cursor: take cursor,
+            staged: take staged,
+            holders: take holders,
+            branches: take branches,
+            heads,
+        ) => {
+            let installed = disk_state(db).packs
+            let progress = match take cursor {
+                None => manifest.start_account(
+                    installed,
+                    holders,
+                    pager.emitted_blob_packs(staged)?,
+                )?,
+                Some(take state) => manifest.account_units(take state, order.min(units, 160))?,
+            }
+            if !manifest.account_done(progress) {
+                return Ok(WorkAccount(
+                    cursor: Some(take progress),
+                    staged: take staged,
+                    holders: take holders,
+                    branches: take branches,
+                    heads,
+                ))
+            }
+            let mut base = manifest.finish_account(take progress, pager.tiered_cut_roots(staged))?
+            manifest.adopt_direct_packs(mut base.locations, installed, staged.direct)?
+            pager.list_tiered_cut(mut base.locations, staged)?
             Ok(WorkLineage(
                 staged: take staged,
                 holders: take holders,
@@ -557,6 +641,7 @@ fn plan_quantum(
                 Error(take problem) => return Error(take problem),
             }
             Ok(WorkClosure(
+                selection: None,
                 plan: CutBasis(
                     staged: take settled,
                     holders: take holders,
@@ -570,20 +655,59 @@ fn plan_quantum(
                 ),
             ))
         },
-        WorkClosure(plan: take plan) => {
-            let selected = manifest.disk_allocation(
-                scoped fn() -> Result[manifest.Moves, Error] {
-                    Ok(manifest.select_moves(
-                        plan.base.locations,
-                        false,
-                        disk_state(db).options.compact_permille,
-                        plan.damaged,
-                        cut_move_floor(db, flight.pack_bytes),
-                    ))
-                },
-            )
+        WorkClosure(plan: take plan, selection: take selection) => {
+            let begin = option.is_none(selection)
+            let selected = match take selection {
+                None => manifest.disk_allocation(
+                    scoped fn() -> Result[(manifest.MoveWalk, manifest.Moves), Error] {
+                        Ok((
+                            manifest.move_walk(
+                                plan.base.locations,
+                                false,
+                                disk_state(db).options.compact_permille,
+                                plan.damaged,
+                                cut_move_floor(db, flight.pack_bytes),
+                            ),
+                            manifest.no_moves(),
+                        ))
+                    },
+                ),
+                Some(take held) => Ok(take held),
+            }
             let moves = match take selected {
-                Ok(take ready) => take ready,
+                Ok((take pending, take marks)) => {
+                    if begin && units == 1 {
+                        return Ok(WorkClosure(
+                            plan: take plan,
+                            selection: Some((take pending, take marks)),
+                        ))
+                    }
+                    let mut cursor = take pending
+                    let mut moved = take marks
+                    match manifest.select_move_units(
+                        plan.base.locations,
+                        mut cursor,
+                        mut moved,
+                        order.min(
+                            if begin {
+                                units - 1
+                            } else {
+                                units
+                            },
+                            256,
+                        ),
+                    ) {
+                        Ok(
+                            false,
+                        ) => return Ok(WorkClosure(
+                            plan: take plan,
+                            selection: Some((take cursor, take moved)),
+                        )),
+                        Ok(true) => take moved,
+                        Error(Full(Allocation(_))) => manifest.no_moves(),
+                        Error(take problem) => return Error(take problem),
+                    }
+                },
                 Error(Full(Allocation(_))) => manifest.no_moves(),
                 Error(take problem) => return Error(take problem),
             }
@@ -610,12 +734,24 @@ fn plan_quantum(
                     first: false,
                 ),
             }
-            Ok(WorkFrames(plan: take plan, attempt: take attempt))
+            Ok(WorkFrames(plan: take plan, attempt: take attempt, walk: manifest.frame_walk()))
         },
-        WorkFrames(plan: take plan, attempt: take attempt) => {
+        WorkFrames(plan: take plan, attempt: take attempt, walk: take walk) => {
             let separate_levels = purge_active(db) || attempt.moves.spent
-            match plan_cut_frames(plan.base, plan.holders, attempt.moves.marks, separate_levels) {
-                Ok(take emission) => {
+            let mut cursor = take walk
+            match manifest.frame_units(
+                plan.base.locations,
+                attempt.moves.marks,
+                plan.holders,
+                separate_levels,
+                mut cursor,
+                order.min(units, 224),
+            ) {
+                Ok(
+                    false,
+                ) => Ok(WorkFrames(plan: take plan, attempt: take attempt, walk: take cursor)),
+                Ok(true) => {
+                    let emission = manifest.planned_frames(take cursor)
                     let layout = start_layout(
                         take emission,
                         plan.staged.next_pack,
@@ -630,7 +766,7 @@ fn plan_quantum(
             }
         },
         WorkLayout(plan: take plan, attempt: take attempt, layout: take layout) => {
-            match layout_quantum(plan.base, take layout, flight.pack_bytes, units) {
+            match layout_quantum(plan.base, take layout, flight.pack_bytes, order.min(units, 384)) {
                 Ok(
                     LaidOut(
                         candidate: take candidate,
@@ -743,7 +879,15 @@ fn plan_quantum(
             let mut output = take buffers
             let mut written = tiered
             let mut at = take emission
-            match emit_quantum(db, plan, take cut_plan, mut output, mut written, mut at, units) {
+            match emit_quantum(
+                db,
+                plan,
+                take cut_plan,
+                mut output,
+                mut written,
+                mut at,
+                order.min(units, 96),
+            ) {
                 Ok(
                     (take layout, false),
                 ) => Ok(WorkEmit(
@@ -756,7 +900,9 @@ fn plan_quantum(
                 )),
                 Ok((take layout, true)) => {
                     let manifest.PackBuffers(out: take record, ..) = take output
-                    Ok(WorkRetire(
+                    Ok(WorkIndex(
+                        writer: None,
+                        ready: false,
                         plan: take plan,
                         attempt: take attempt,
                         layout: take layout,
@@ -768,21 +914,111 @@ fn plan_quantum(
                 ) => attempt_refused(mut db, take plan, take attempt, take problem),
             }
         },
+        WorkIndex(
+            plan: take plan,
+            attempt: take attempt,
+            layout: take layout,
+            record: take record,
+            writer: take writer,
+            ready,
+        ) => {
+            let mut candidate = take layout
+            let progress = match take writer {
+                None => {
+                    let cleaning = if purge_active(db) {
+                        manifest.EraseTables
+                    } else {
+                        manifest.MoveTables
+                    }
+                    match manifest.start_index(log_directory(db)?, db.store, candidate, cleaning) {
+                        Ok(take opened) => Ok(Some((take opened, false))),
+                        Error(take problem) => Error(take problem),
+                    }
+                },
+                Some(take active) => {
+                    if ready {
+                        match manifest.finish_index(take active, mut candidate) {
+                            Ok(()) => Ok(None),
+                            Error(take problem) => Error(take problem),
+                        }
+                    } else {
+                        let mut writing = take active
+                        match manifest.index_units(
+                            mut writing,
+                            mut candidate,
+                            order.min(units, 1024),
+                        ) {
+                            Ok(done) => Ok(Some((take writing, done))),
+                            Error(take problem) => Error(take problem),
+                        }
+                    }
+                },
+            }
+            match take progress {
+                Ok(
+                    Some((take next, done)),
+                ) => Ok(WorkIndex(
+                    plan: take plan,
+                    attempt: take attempt,
+                    layout: take candidate,
+                    record: take record,
+                    writer: Some(take next),
+                    ready: done,
+                )),
+                Ok(
+                    None,
+                ) => Ok(WorkRetire(
+                    plan: take plan,
+                    attempt: take attempt,
+                    layout: take candidate,
+                    record: take record,
+                )),
+                Error(
+                    take problem,
+                ) => attempt_refused(mut db, take plan, take attempt, take problem),
+            }
+        },
         WorkRetire(
             plan: take plan,
             attempt: take attempt,
             layout: take layout,
             record: take record,
         ) => {
-            match retire_cut(db, flight, plan, take layout, take record, write_seal) {
-                Ok(take prepared) => Ok(WorkPublish(plan: take plan, prepared: take prepared)),
+            if option.is_some(db.tend.releasing) {
+                release_quantum(mut db, units)
+                return Ok(WorkRetire(
+                    plan: take plan,
+                    attempt: take attempt,
+                    layout: take layout,
+                    record: take record,
+                ))
+            }
+            let prepared = match retire_cut(
+                db,
+                flight,
+                plan,
+                take layout,
+                take record,
+                write_seal,
+            ) {
+                Ok(take ready) => take ready,
                 Error(
                     take problem,
-                ) => attempt_refused(mut db, take plan, take attempt, take problem),
+                ) => return attempt_refused(mut db, take plan, take attempt, take problem),
             }
+            if let Error(
+                take problem,
+            ) = manifest.sync_pack_directory(log_directory(db)?, prepared.manifest) {
+                return Error(cut_io_error(mut db, take problem))
+            }
+            Ok(WorkPublish(plan: take plan, prepared: take prepared))
         },
         WorkPublish(plan: take plan, prepared: take prepared) => {
             let mut basis = take plan
+            if !pager.tiered_cut_stage_empty(basis.staged)
+                && flight.changes != db.accounting.changes {
+                return Error(Missing("changed checkpoint holders"))
+            }
             let settled_tiered = history.prepare_tiered_install(
                 mut basis.staged,
                 prepared.pages.locations,
@@ -827,6 +1063,8 @@ fn plan_quantum(
             let resident_pages = manifest.resident_location_charge(prepared.pages.locations)
             let d = log_directory(db)?
             {
+                let (_, take record) = disk_read_page_manifest("MANIFEST.tmp", prepared.manifest)?
+                manifest.validate_lineage_forks("MANIFEST.tmp", record, basis.lineage_rows.forks)?
                 let verify_packs = transfer.leased(disk_state(db).transfer)
                 validate_cut_pages(
                     d,
@@ -837,9 +1075,12 @@ fn plan_quantum(
                     disk_state(db).packs,
                 )?
             }
-            if let Error(
-                take problem,
-            ) = manifest.publish_page_manifest_bytes(d, prepared.manifest) {
+            let releasing = manifest.release_locations(
+                manifest.pack_locations(disk_state(db).packs),
+                basis.base.locations,
+                pager.tiered_cut_roots(basis.staged),
+            )?
+            if let Error(take problem) = manifest.publish_manifest_slots(d, prepared.manifest) {
                 return Error(cut_io_error(mut db, take problem))
             }
             if prof.enabled() {
@@ -862,6 +1103,7 @@ fn plan_quantum(
                 tiered: settled_tiered,
             )
             Ok(WorkInstall(
+                releasing: take releasing,
                 plan: take basis,
                 prepared: take prepared,
                 account,
@@ -890,6 +1132,7 @@ fn attempt_refused(
     if let Full(Allocation(_)) = problem {
         if tried.first && (map.len(tried.moves.marks) != 0 || tried.relocated) {
             return Ok(WorkFrames(
+                walk: manifest.frame_walk(),
                 plan: take plan,
                 attempt: CutAttempt(
                     moves: manifest.no_moves(),
@@ -1008,9 +1251,9 @@ fn layout_quantum(
         ) => {
             let (take known, take placing, placed) = (
                 if placed_run == 0 {
-                    manifest.place_layout_units(candidate, blobs, at, units)
+                    manifest.place_layout_units(take candidate, blobs, at, units)
                 } else {
-                    manifest.place_layout_units(candidate, data_pages, at, units)
+                    manifest.place_layout_units(take candidate, data_pages, at, units)
                 }
             )?
             if !placed {
@@ -1132,6 +1375,7 @@ fn install_cut(
         ..,
     ) = take flight
     let WorkInstall(
+        releasing: take releasing,
         plan: take plan,
         prepared: take prepared,
         account,
@@ -1168,6 +1412,7 @@ fn install_cut(
             install_tiered_compaction(mut state, take candidate)
         },
     )
+    db.tend.releasing = take releasing
     db.accounting.checkpointed = generation
     db.accounting.tiered_reserve = cut_pager_reserve(db, delta)
     let unchanged = txn.apply_pinned_cut_account(mut db.accounting, account)
@@ -1278,6 +1523,16 @@ fn removal_leased(db: Db, name: RemovalName) -> bool {
     }
 }
 
+fn release_quantum(mut db: Db, units: u64) {
+    let done = match db.tend.releasing {
+        Some(mut pending) => manifest.release_units(mut pending, units),
+        None => false,
+    }
+    if done {
+        db.tend.releasing = None
+    }
+}
+
 fn removals_owed(db: Db) -> u64 {
     list.len(db.tend.removals) - db.tend.removed
 }
@@ -1328,11 +1583,81 @@ fn cut_quantum(
     let work = replace(mut flying.work, WorkParticipants)
     if let WorkInstall(..) = work {
         flying.work = take work
+        db.tend.prior_steps = flying.steps + 1
         let installed = install_cut(mut db, take flying, mut emitted_out)?
         set_cut_owed(mut db, None)
         return Ok(Some(installed))
     }
-    let next_work = plan_quantum(mut db, mut flying, take work, write_seal, units)?
+    let finished_frames = match work {
+        WorkFrames(..) => true,
+        _ => false,
+    }
+    let loading = match work {
+        WorkHydrate(..) | WorkRelease(..) | WorkLoad(..) => true,
+        _ => false
+    }
+    let next_work = match take work {
+        WorkHydrate(cursor: take cursor) => {
+            let mut walk = take cursor
+            if walk.ready {
+                let mut held = manifest.finish_hydration(take walk)?
+                pages.hydrate_pinned(mut flying.pinned, held.loaded)
+                hydrate_live_holders(mut db, mut held.loaded, Some(held.added))?
+                WorkRelease(held: take held)
+            } else if !list.is_empty(walk.stack) {
+                let _ = manifest.hydration_units(mut walk, order.min(units, 320))?
+                WorkHydrate(cursor: take walk)
+            } else if !walk.catching_up && has_lazy_checkpoint(db) {
+                let roots = types.capacity(pages.state_roots(types.capacity(current_state(db))?))?
+                let Some(lazy) = view disk_state(db).lazy else {
+                    fail("store: checkpoint already resident")
+                }
+                manifest.catch_up_hydration(mut walk, roots, lazy.snapshots)?
+                WorkHydrate(cursor: take walk)
+            } else {
+                let released = manifest.release_hydration_cache(mut walk, units)
+                walk.ready = released
+                WorkHydrate(cursor: take walk)
+            }
+        },
+        WorkRelease(held: take held) => {
+            let mut release = take held
+            if manifest.forget_hydration(mut release, order.min(units, 8192)) {
+                if option.is_some(manifest.pack_locations(disk_state(db).packs).pending) {
+                    WorkLoad(load: None)
+                } else {
+                    WorkParticipants
+                }
+            } else {
+                WorkRelease(held: take release)
+            }
+        },
+        take next => plan_quantum(mut db, mut flying, take next, write_seal, units)?,
+    }
+    if !loading {
+        flying.steps += 1
+    }
+    flying
+        .remaining = order.max(
+        int.saturating_sub(flying.remaining, 1),
+        minimum_cut_steps(next_work),
+    )
+    if let WorkLoad(load: None) = next_work {
+        let frames = checkpoint_frame_count(db, true)
+        flying.remaining = initial_cut_steps(db, false, frames) + 2 + frames / 350
+    }
+    if let WorkParticipants = next_work {
+        flying.remaining = initial_cut_steps(db, false, checkpoint_frame_count(db, false))
+    }
+    if let WorkLayout(layout: Drafting(emission, draft, ..), ..) = view next_work {
+        if finished_frames && list.is_empty(draft.run.frames) {
+            let count = list.len(emission.blobs) + list.len(emission.pages)
+            flying.remaining = 18 + count / 384 * 2 + count / 72 + count / 512
+        }
+    }
+    if let WorkRetire(..) = next_work {
+        flying.remaining = 4
+    }
     flying.work = take next_work
     db.tend.flight = Some(take flying)
     Ok(None)
@@ -1415,6 +1740,9 @@ fn drive_cut_with_limit(
         fail("store: a pinned cut ends at its install")
     }
     let installed = host.mono_ns(db.clock)
+    while option.is_some(db.tend.releasing) forever {
+        release_quantum(mut db, db.limits.frame)
+    }
     let attempts = removals_owed(db)
     // Bounded by the names the install queued; each quantum unlinks one or more.
     while removals_owed(db) != 0 forever {
@@ -1454,7 +1782,7 @@ fn tend_class(db: Db) -> Option[TendClass] {
         class = next_tend_class(class)
         let owed = match class {
             TendCut => tend_cut_ready(db),
-            TendRemoval => removals_owed(db) != 0,
+            TendRemoval => removals_owed(db) != 0 || option.is_some(db.tend.releasing),
             TendProjector => projector_owed(db),
         }
         if owed {
@@ -1474,36 +1802,6 @@ fn tend_cut(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
             Error(take problem)
         },
     }
-}
-
-// Inspect the hydrated pin. Even an idle compaction can retire class 3/4
-// packs and relocate resident chunks, requiring an atomic holder install.
-fn cut_needs_atomic_install(db: Db) -> bool {
-    let packs = disk_state(db).packs
-    if std.omap.len(manifest.direct_packs(packs).stamps.values) != 0 {
-        return true
-    }
-    for head in pages.holder_heads(db.holders) {
-        if pages.tiered_collections(head.roots.collections.root) {
-            return true
-        }
-    }
-    for pin in pages.holder_pins(db.holders) {
-        if pages.tiered_collections(pin.roots.collections.root) {
-            return true
-        }
-    }
-    let mut inventory = std.omap.range(
-        manifest.pack_locations(packs).packs.values,
-        Unbounded,
-        Unbounded,
-    )
-    while let Some((_, pack)) = std.omap.next(mut inventory) forever {
-        if pack.class == 3 || pack.class == 4 {
-            return true
-        }
-    }
-    false
 }
 
 // One cut quantum: the pin of a due cut, or the next stage of the one in
@@ -1539,7 +1837,7 @@ fn tend_cut_quantum(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
             }
             let asked = projector_pin_of(requested)
             let releasing = released_pin_names(db, requested)
-            if !is_disk(db) || object_writer_open(db) || db.accounting.tiered != 0 {
+            if !is_disk(db) || object_writer_open(db) || atomic_cut(db) {
                 if let Error(take problem) = cut_install(mut db, take requested) {
                     keep_refused_releases(mut db, releasing)
                     return Error(refuse_requested_pin(mut db, take asked, take problem))
@@ -1561,7 +1859,7 @@ fn tend_cut_quantum(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
                     return Error(refuse_requested_pin(mut db, take asked, take problem))
                 },
             }
-            if cut_needs_atomic_install(db) {
+            if atomic_cut(db) {
                 if let Error(take problem) = finish_tended_cut(mut db) {
                     return Error(refuse_requested_pin(mut db, take asked, take problem))
                 }
@@ -1850,8 +2148,18 @@ fn finish_tended_cut(mut db: Db) -> Result[(), Error] waits {
 fn tend_debt(db: Db, take did: Tended) -> Debt {
     let cut = match db.tend.flight {
         Some(flight) => Some(work_stage(flight.work)),
-        None => if tend_cut_ready(db) {
+        None => if option.is_some(db.tend.releasing)
+            && (
+                match tend_class(db) {
+                    Some(TendRemoval) => true,
+                    _ => false
+                }
+            ) {
+            Some(Remove)
+        } else if tend_cut_ready(db) {
             Some(Pin)
+        } else if option.is_some(db.tend.releasing) {
+            Some(Remove)
         } else {
             None
         },
@@ -1931,6 +2239,10 @@ pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] wai
                 },
                 Error(take problem) => return Error(Store(take problem)),
             }
+        },
+        TendRemoval if option.is_some(db.tend.releasing) => {
+            release_quantum(mut db, limits.rows)
+            Cut(Remove)
         },
         TendRemoval => match remove_quantum(mut db, limits.rows) {
             Ok(n) => Removed(n),

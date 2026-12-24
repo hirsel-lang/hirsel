@@ -1,8 +1,3 @@
-// STORE-SPEC §11.12a TEND-6: journal relief and backpressure. Within a quarter
-// of H_w of it the owner runs the cut as `tend` quanta between its calls. A commit
-// that still leaves the journal's uncovered bytes at or above H_w runs the owed
-// cut's quanta inline.
-
 // TEND-6 backpressure: H_w = min(2 × checkpoint_bytes, J − F).
 fn journal_high_water(db: Db) -> u64 {
     let options = disk_state(db).options
@@ -121,8 +116,11 @@ fn tend_cut_ready(db: Db) -> bool {
         return false
     }
     let queue = queue_accounting(disk_state(db))
+    if queue.since_cut == queue.uncovered && queue.since_cut > spread_start(db) && spread_cut(db) {
+        return true
+    }
     let high = journal_high_water(db)
-    // A single draft and placement with two emits takes 16 turns including Pin.
+    // A single draft and placement with two emits takes 20 turns including Pin.
     // Leave one more gap for a turn that crosses the threshold, including any
     // unnoted growth since the last tend entry so a sudden burst widens the lead
     // at once.
@@ -130,58 +128,142 @@ fn tend_cut_ready(db: Db) -> bool {
         db.tend.largest_gap,
         int.saturating_sub(queue.since_cut, db.tend.last_tend_bytes),
     )
-    let lead = order.min(high / 4, int.saturating_mul(gap, 17))
+    let lead = order.min(high / 4, int.saturating_mul(gap, 21))
     queue.since_cut == queue.uncovered && queue.since_cut > high - lead
 }
 
-// TEND-6 relief: U is within the largest lead, a quarter of H_w, of H_w with
-// a cut in flight, due or ready to pin early. An early pin falls inside it, and
-// U only grows until that cut publishes.
+fn atomic_cut(db: Db) -> bool {
+    let disk = disk_state(db)
+    if db.accounting.tiered != 0
+        || std.omap.len(manifest.direct_packs(disk.packs).stamps.values) != 0 {
+        return true
+    }
+    for head in pages.holder_heads(db.holders) {
+        if pages.tiered_collections(head.roots.collections.root) {
+            return true
+        }
+    }
+    for pin in pages.holder_pins(db.holders) {
+        if pages.tiered_collections(pin.roots.collections.root) {
+            return true
+        }
+    }
+    let mut inventory = std.omap.range(
+        manifest.pack_locations(disk.packs).packs.values,
+        Unbounded,
+        Unbounded,
+    )
+    while let Some((_, pack)) = std.omap.next(mut inventory) forever {
+        if pack.class == 3 || pack.class == 4 {
+            return true
+        }
+    }
+    false
+}
+
+fn spread_cut(db: Db) -> bool {
+    directory_journal(db) && (option.is_some(db.tend.flight) || !atomic_cut(db))
+}
+
+fn cut_finish(db: Db) -> u64 {
+    let high = journal_high_water(db)
+    let mark = disk_state(db).options.checkpoint_bytes
+    high - int.saturating_sub(high, mark) / 4
+}
+
+fn spread_start(db: Db) -> u64 {
+    let mark = disk_state(db).options.checkpoint_bytes
+    if has_lazy_checkpoint(db) && checkpoint_frame_count(db, true) >= 131072 {
+        return mark / 4
+    }
+    mark
+}
+
+fn spread_due(db: Db) -> bool {
+    let queue = queue_accounting(disk_state(db))
+    if let Some(held) = view db.tend.flight {
+        return directory_journal(db)
+            && (held.commit_pin || queue.uncovered > disk_state(db).options.checkpoint_bytes)
+    }
+    let mark = disk_state(db).options.checkpoint_bytes
+    (
+        queue.since_cut > mark
+            || (queue.since_cut == queue.uncovered && queue.since_cut > spread_start(db))
+    )
+        && spread_cut(db)
+}
+
 fn relief_due(db: Db) -> bool {
     if !is_disk(db) {
         return false
     }
     let high = journal_high_water(db)
-    queue_accounting(disk_state(db)).uncovered > high - high / 4 && tend_cut_ready(db)
+    spread_due(db)
+        || (queue_accounting(disk_state(db)).uncovered > high - high / 4 && tend_cut_ready(db))
 }
 
 fn note_relief_progress(mut db: Db) {
-    if !is_disk(db) {
-        return ()
-    }
-    let uncovered = queue_accounting(disk_state(db)).uncovered
-    db.tend.relief_mark = uncovered
-    db.tend.relief_seen = uncovered
-}
-
-// Conservative count of cut quanta left from the current cut stage to Install.
-fn cut_quanta_remaining(db: Db) -> u64 {
-    match view db.tend.flight {
-        None => if directory_journal(db) && db.accounting.tiered == 0 {
-            16
-        } else {
-            1
-        },
-        Some(flight) => match view flight.work {
-            WorkParticipants => 15,
-            WorkStaging(..) => 14,
-            WorkPlanning(..) => 13,
-            WorkAccount(..) => 12,
-            WorkLineage(..) => 11,
-            WorkClosure(..) => 10,
-            WorkFrames(..) => 9,
-            WorkLayout(..) => 8,
-            WorkLists(..) => 6,
-            WorkEmit(..) => 5,
-            WorkRetire(..) => 3,
-            WorkPublish(..) => 2,
-            WorkInstall(..) => 1,
-        },
+    if is_disk(db) {
+        db.tend.relief_mark = queue_accounting(disk_state(db)).uncovered
     }
 }
 
-/// Whether the journal is within a quarter of H_w of it with a cut in flight,
-/// due or ready to pin early (TEND-6). The next `tend` serves that cut.
+fn checkpoint_frame_count(db: Db, loading: bool) -> u64 {
+    let known = manifest.pack_locations(disk_state(db).packs)
+    let mut frames = std.omap.len(known.frames.values)
+    if loading {
+        let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
+        while let Some((_, pack)) = std.omap.next(mut inventory) forever {
+            frames += int.widen(pack.frames)
+        }
+    }
+    frames
+}
+
+fn initial_cut_steps(db: Db, loading: bool, frames: u64) -> u64 {
+    let estimate = if db.tend.prior_steps == 0 {
+        20 + order.min(queue_accounting(disk_state(db)).uncovered / 13000, frames / 16 + 4)
+    } else {
+        order.max(
+            db.tend.prior_steps,
+            order.min(queue_accounting(disk_state(db)).uncovered / 10000, frames / 16 + 4),
+        )
+    }
+    if loading {
+        estimate
+            + 2
+            + frames / 550
+            + if has_lazy_checkpoint(db) {
+                frames / 160
+            } else {
+                0
+            }
+    } else {
+        estimate
+    }
+}
+
+fn minimum_cut_steps(work: CutWork) -> u64 {
+    match work {
+        WorkHydrate(..) | WorkRelease(..) | WorkLoad(..) => 19,
+        WorkParticipants => 18,
+        WorkStaging(..) => 17,
+        WorkPlanning(..) => 16,
+        WorkAccount(..) => 15,
+        WorkLineage(..) => 14,
+        WorkClosure(..) => 13,
+        WorkFrames(..) => 12,
+        WorkLayout(..) => 9,
+        WorkLists(..) => 8,
+        WorkEmit(..) => 7,
+        WorkIndex(ready: true, ..) => 4,
+        WorkIndex(..) => 5,
+        WorkRetire(..) => 3,
+        WorkPublish(..) => 2,
+        WorkInstall(..) => 1,
+    }
+}
+
 pub fn relief_owed(db: Db) -> bool {
     relief_due(db)
 }
@@ -194,41 +276,27 @@ pub fn relief_needs_gate(db: Db) -> bool {
     option.is_none(db.tend.flight)
 }
 
-/// The cut quanta the owner owes after a committing turn (TEND-6): none unless
-/// relief is owed. When starting a cut (`Pin`), returns at least 1 quantum and
-/// scales up immediately if a burst left narrow room below H_w. While a cut is
-/// in flight, paces remaining stages across the room left below H_w from
-/// uncovered journal growth accumulated since the last cut quantum, so light
-/// turns space single quanta apart while heavy bursts run proportionally more
-/// quanta and still finish before H_w. Does not shrink `largest_gap`.
+fn spread_share(remaining: u64, growth: u64, room: u64) -> u64 {
+    if growth >= room {
+        return remaining
+    }
+    int.saturating_mul(remaining, growth) / room
+}
+
 pub fn relief_quanta(mut db: Db) -> u64 {
-    if !is_disk(db) {
-        return 0
-    }
-    let uncovered = queue_accounting(disk_state(db)).uncovered
-    if uncovered < db.tend.relief_mark {
-        db.tend.relief_mark = uncovered
-    }
-    if uncovered < db.tend.relief_seen {
-        db.tend.relief_seen = uncovered
-    }
-    let turn_gap = int.saturating_sub(uncovered, db.tend.relief_seen)
-    db.tend.relief_seen = uncovered
     if !relief_due(db) {
         return 0
     }
-    let room = int.saturating_sub(journal_high_water(db), uncovered)
-    let remaining = cut_quanta_remaining(db)
-    if room == 0 {
-        return remaining
+    let Some(flight) = view db.tend.flight else {
+        return 1
     }
-    let pace = int.saturating_mul(remaining, 3)
-    if option.is_none(db.tend.flight) {
-        let earned = int.saturating_mul(turn_gap, pace) / room
-        return order.max(1, earned)
+    let uncovered = queue_accounting(disk_state(db)).uncovered
+    let finish = cut_finish(db)
+    if uncovered >= finish {
+        return flight.remaining
     }
-    let since_quantum = int.saturating_sub(uncovered, db.tend.relief_mark)
-    int.saturating_mul(since_quantum, pace) / room
+    let mark = order.min(uncovered, db.tend.relief_mark)
+    spread_share(flight.remaining, uncovered - mark, finish - mark)
 }
 
 // A commit that hands over a frame and leaves U ≥ H_w with a cut due or in
@@ -265,9 +333,53 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
         }
         db.tend.backpressure_removals = removals_owed(db) != 0
     }
+    release_quantum(mut db, db.limits.frame)
     recount_dirty_images(mut db)?
-    if !cut_forced(db, 0) {
+    let forced = cut_forced(db, 0)
+    if forced && queue_accounting(disk_state(db)).since_cut >= journal_high_water(db) {
+        if let Some(held) = view db.tend.flight {
+            if held.commit_pin && !cut_emitted(held.work) {
+                if let NoHolderChange = held.delta {
+                    db.tend.flight = None
+                }
+            }
+        }
+    }
+    let spread = spread_due(db)
+    if !forced && !spread {
         return Ok(())
+    }
+    let mut owed = if spread {
+        relief_quanta(mut db)
+    } else {
+        0
+    }
+    let uncovered_now = queue_accounting(disk_state(db)).uncovered
+    let finish = spread && uncovered_now >= cut_finish(db)
+    if !forced && !finish && cut_finish(db) - uncovered_now > 262144 {
+        if let Some(held) = view db.tend.flight {
+            if let WorkHydrate(..) | WorkLoad(..) = held.work {
+                let now = host.mono_ns(db.clock)
+                let gap = int.saturating_sub(now, db.tend.relief_return)
+                db.tend.relief_return = now
+                let credit = int.saturating_sub(uncovered_now, db.tend.relief_mark)
+                if gap < 650000 && credit < 81920 {
+                    return Ok(())
+                }
+                owed = order.min(owed, 2)
+            }
+        }
+    }
+    if !forced && !finish && owed == 0 {
+        return Ok(())
+    }
+    if !forced && !finish {
+        if let Some(flight) = view db.tend.flight {
+            let mark = db.tend.relief_mark
+            let room = cut_finish(db) - mark
+            let used = int.saturating_mul(owed, room)
+            db.tend.relief_mark = mark + 1 + (used - 1) / flight.remaining
+        }
     }
     // The cut runs inline on the commit path: one Cut span per relief, keyed by
     // the batch whose commit crossed H_w, with the quanta it ran as its width.
@@ -290,8 +402,13 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
         mark_cut_wait(prof.value(waiting), prof.value(batch), prof.EDGE_BEGIN)
     }
     let mut quanta = 0u64
-    let relieved = relieve_cut(mut db, mut quanta)
-    db.tend.backpressured = int.saturating_add(db.tend.backpressured, quanta)
+    let relieved = relieve_cut(mut db, mut quanta, owed, finish)
+    db.tend.relief_return = host.mono_ns(db.clock)
+    if forced {
+        db.tend.backpressured = int.saturating_add(db.tend.backpressured, quanta)
+    } else {
+        db.tend.paced = int.saturating_add(db.tend.paced, quanta)
+    }
     if prof.enabled() {
         mark_cut_wait(prof.value(waiting), prof.value(batch), prof.EDGE_END)
         prof.mark(
@@ -329,19 +446,25 @@ fn mark_cut_wait(waiting: u64, batch: u64, edge: u64) noalloc {
     }
 }
 
-fn relieve_cut(mut db: Db, mut quanta: u64) -> Result[(), Error] waits {
+fn relieve_cut(mut db: Db, mut quanta: u64, owed: u64, finish: bool) -> Result[(), Error] waits {
     // Bounded: each publish lowers U by the prefix it covers, and each attempt
     // restarts the dirty count. A refused cut
     // ends the relief, since an objects@1 refusal leaves its cut owed and
     // would be refused again.
     let had_removals = removals_owed(db) != 0
-    let mut pinned_here = false
+    let mut pinned_here = match view db.tend.flight {
+        Some(held) => held.commit_pin,
+        None => false,
+    }
     let mut installed = false
-    while cut_forced(db, 0) forever {
+    while cut_forced(db, 0) || (!installed && (finish || quanta < owed)) forever {
         quanta += 1u64
         match tend_cut(mut db, db.limits.frame) {
             Ok(Pin) => {
                 pinned_here = true
+                if let Some(mut flight) = db.tend.flight {
+                    flight.commit_pin = true
+                }
             },
             Ok(Install) => {
                 if directory_journal(db) {

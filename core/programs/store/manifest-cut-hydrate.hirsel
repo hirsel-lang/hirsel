@@ -1,0 +1,257 @@
+pkg type CutHydration: send {
+    reader: CheckpointReader,
+    empty: Arc[page_layout.Page],
+    stack: List[(Arc[page_layout.Page], u64)],
+    loaded: Map[u64, Arc[page_layout.Page]],
+    blobs: Map[u64, Arc[Bytes]],
+    blob_keys: List[u64],
+    charged: Map[u64, ()],
+    before: u64,
+    after: u64,
+    catching_up: bool,
+    ready: bool,
+    release: List[u64]
+}
+
+pkg fn begin_hydration(
+    d: Dir,
+    id: store.StoreId,
+    record: PageManifest,
+    roots: List[pages.PageRoots],
+    take shared: Arc[pages.CheckpointReadCache],
+    take loaded: Map[u64, Arc[page_layout.Page]],
+    frames: u64,
+) -> Result[CutHydration, store.Error] waits {
+    let mut stack: List[(Arc[page_layout.Page], u64)] = list.new()
+    let mut backing: Option[Arc[pages.DirectoryTree]] = None
+    let mut seen: Map[u64, ()] = map.new()
+    let mut before = 0u64
+    types.capacity(list.try_reserve(mut stack, list.len(roots)))?
+    for holder in roots {
+        if let Some(tree) = view holder.collections.checkpoint {
+            backing = Some(arc.share(tree))
+            list.push(mut stack, (arc.share(holder.collections.root), 0))
+            before = int.saturating_add(
+                before,
+                pages.page_image_charge(holder.collections.root, mut seen)?,
+            )
+        }
+    }
+    let mut ready = take loaded
+    let mut charged: Map[u64, ()] = map.new()
+    let mut release: List[u64] = list.new()
+    types.capacity(map.try_reserve(mut ready, frames))?
+    types.capacity(map.try_reserve(mut charged, frames))?
+    types.capacity(list.try_reserve(mut release, frames))?
+    let reader = match view backing {
+        Some(tree) => open_checkpoint_reader_with_cache(d, tree, Some(take shared), true)?,
+        None => open_checkpoint_reader_mode(
+            d,
+            id,
+            option.unwrap(record.checkpoint),
+            record.next_stamp,
+            true,
+        )?,
+    }
+    Ok(CutHydration(
+        reader: take reader,
+        empty: page_layout.empty(0, 0, Collection),
+        stack: take stack,
+        loaded: take ready,
+        blobs: map.new(),
+        blob_keys: list.new(),
+        charged: take charged,
+        before,
+        after: 0,
+        catching_up: false,
+        ready: false,
+        release: take release,
+    ))
+}
+
+pkg fn hydration_units(mut walk: CutHydration, units: u64) -> Result[bool, store.Error] waits {
+    for _ in 0 .. units {
+        let Some((take page, from)) = list.pop(mut walk.stack) else {
+            return Ok(true)
+        }
+        let image = page_layout.image_of(page)
+        let stamp = page_layout.stamp(image)
+        let cached = match view walk.reader.shared {
+            Some(shared) => Some(view shared.decoded),
+            None => None,
+        }
+        let mut descend = false
+        if !map.contains(walk.loaded, stamp)
+            && (page_layout.level(image) != 0 || page_layout.key_domain(image) == CollectionMap) {
+            for slot in from .. page_layout.count(image) {
+                let child = match option.unwrap(page_layout.child_slot(page, slot)) {
+                    HotPage(kid) => {
+                        let key = page_layout.stamp(page_layout.image_of(kid))
+                        if key == 0 || map.contains(walk.loaded, key) {
+                            continue
+                        }
+                        arc.share(kid)
+                    },
+                    ColdPage(ptr) => {
+                        if ptr.stamp == 0 || map.contains(walk.loaded, ptr.stamp) {
+                            continue
+                        }
+                        let found = match cached {
+                            Some(decoded) => pages.decoded_page(decoded, ptr),
+                            None => None,
+                        }
+                        match take found {
+                            Some(take hit) => take hit,
+                            None => reader_load_collection_page(mut walk.reader, ptr)?,
+                        }
+                    },
+                }
+                types.capacity(list.try_reserve(mut walk.stack, 2))?
+                list.push(mut walk.stack, (arc.share(page), slot + 1))
+                list.push(mut walk.stack, (take child, 0))
+                descend = true
+                break
+            }
+        }
+        if !descend
+            && !map.contains(walk.loaded, stamp)
+            && page_layout.level(image) == 0
+            && page_layout.key_domain(image) != CollectionMap {
+            let mut slot = from
+            while let Some(edge) = page_layout.blob_slot(page, int.narrow(slot)) limit 65536 {
+                slot += 1
+                if let ColdBlob(ptr) = edge {
+                    if !map.contains(walk.blobs, ptr.stamp) {
+                        let found = match view walk.reader.shared {
+                            Some(shared) => pages.decoded_blob(shared.decoded, ptr),
+                            None => None,
+                        }
+                        let body = match take found {
+                            Some(take hit) => take hit,
+                            None => reader_load_blob(mut walk.reader, ptr)?,
+                        }
+                        types.capacity(map.try_reserve(mut walk.blobs, 1))?
+                        types.capacity(list.try_reserve(mut walk.blob_keys, 1))?
+                        map.insert(mut walk.blobs, ptr.stamp, take body)
+                        list.push(mut walk.blob_keys, ptr.stamp)
+                        types.capacity(list.try_reserve(mut walk.stack, 1))?
+                        list.push(mut walk.stack, (arc.share(page), slot))
+                        descend = true
+                        break
+                    }
+                }
+            }
+        }
+        if !descend {
+            let cache = clone(walk.reader.shared)
+            let decoded = match view cache {
+                Some(shared) => Some(view shared.decoded),
+                None => None,
+            }
+            let (
+                take hydrated,
+                _,
+            ) = hydrate_page_node(
+                mut walk.reader,
+                page,
+                walk.empty,
+                None,
+                decoded,
+                mut walk.loaded,
+                mut walk.blobs,
+            )?
+            if !walk.catching_up {
+                walk
+                    .after = int.saturating_add(
+                    walk.after,
+                    pages.page_image_charge(hydrated, mut walk.charged)?,
+                )
+            }
+            types.capacity(list.try_reserve(mut walk.release, 1))?
+            list.push(mut walk.release, stamp)
+        }
+    }
+    Ok(list.is_empty(walk.stack))
+}
+
+// Visit one snapshot of edits since Pin. A second moving target could
+// starve the cut. The final swap resolves only changes since this pass.
+// The writer already charged these edits, so keep the pinned delta fixed.
+pkg fn catch_up_hydration(
+    mut walk: CutHydration,
+    roots: List[pages.PageRoots],
+    extras: Map[u64, Arc[page_layout.Page]],
+) -> Result[(), store.Error] {
+    walk.catching_up = true
+    types.capacity(list.try_reserve(mut walk.stack, list.len(roots) + map.len(extras)))?
+    for holder in roots {
+        if option.is_some(holder.collections.checkpoint) {
+            list.push(mut walk.stack, (arc.share(holder.collections.root), 0))
+        }
+    }
+    for (_, root) in extras {
+        list.push(mut walk.stack, (arc.share(root), 0))
+    }
+    Ok(())
+}
+
+// Bulk reads have already closed their files. Retire the buffers in
+// batches before closing the remaining handles and swapping holder roots.
+pkg fn release_hydration_cache(mut walk: CutHydration, units: u64) -> bool {
+    if !list.is_empty(walk.blob_keys) {
+        for _ in 0 .. order.min(units, 2048) {
+            let Some(stamp) = list.pop(mut walk.blob_keys) else {
+                break
+            }
+            let _ = map.remove(mut walk.blobs, stamp)
+        }
+        return false
+    }
+    let packs = order.min(list.len(walk.reader.dirty_packs), order.min(units, 48))
+    for _ in 0 .. packs {
+        let Some(seq) = list.pop(mut walk.reader.dirty_packs) else {
+            break
+        }
+        let _ = map.remove(mut walk.reader.packs, seq)
+    }
+    for _ in 0 .. order.min(units - packs, 1024) {
+        let Some(key) = list.pop(mut walk.reader.dirty_nodes) else {
+            break
+        }
+        let _ = map.remove(mut walk.reader.nodes, key)
+    }
+    list.is_empty(walk.reader.dirty_packs) && list.is_empty(walk.reader.dirty_nodes)
+}
+
+pkg type HydratedCut: send {
+    loaded: Map[u64, Arc[page_layout.Page]],
+    added: u64,
+    release: List[u64]
+}
+
+pkg fn finish_hydration(take walk: CutHydration) -> Result[HydratedCut, store.Error] waits {
+    let CutHydration(
+        reader: take reader,
+        loaded: take loaded,
+        before,
+        after,
+        release: take release,
+        ..,
+    ) = take walk
+    close_checkpoint_reader(take reader)?
+    Ok(HydratedCut(
+        loaded: take loaded,
+        added: int.saturating_sub(after, before),
+        release: take release,
+    ))
+}
+
+pkg fn forget_hydration(mut held: HydratedCut, units: u64) -> bool {
+    for _ in 0 .. units {
+        let Some(stamp) = list.pop(mut held.release) else {
+            return true
+        }
+        let _ = map.remove(mut held.loaded, stamp)
+    }
+    list.is_empty(held.release)
+}

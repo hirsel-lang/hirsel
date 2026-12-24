@@ -1,0 +1,271 @@
+type TableMoves: send {
+    reclaimed: Map[u64, ()],
+    moves: List[(u64, u64, u64)],
+    budget: u64
+}
+
+type PackTable: send {
+    at: u64,
+    seq: u64,
+    places: Heap[(u64, u64)],
+    resume: Option[u64],
+    slot: u64,
+    draft: TableDraft,
+    pack: Option[(HostFile, format.DiskHeader)]
+}
+
+pkg type IndexWriter: send {
+    id: store.StoreId,
+    output: IndexOutput,
+    rows: Bytes,
+    zstd: ZstdSlot,
+    cleaning: IndexCleaning,
+    plan: Option[TableMoves],
+    next: u64,
+    fresh: u64,
+    moved: u64,
+    table: Option[PackTable]
+}
+
+fn index_writer(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    locations: PageLocations,
+    removals: List[u64],
+    cleaning: IndexCleaning,
+    funded: bool,
+) -> Result[IndexWriter, store.Error] {
+    Ok(IndexWriter(
+        id,
+        output: index_output(d, id, seq, funded)?,
+        rows: directory_rows(locations, removals)?,
+        zstd: zstd_slot(),
+        cleaning,
+        plan: None,
+        next: 0,
+        fresh: 0,
+        moved: 0,
+        table: None,
+    ))
+}
+
+pkg fn start_index(
+    d: Dir,
+    id: store.StoreId,
+    layout: PagedCutLayout,
+    cleaning: IndexCleaning,
+) -> Result[IndexWriter, store.Error] {
+    index_writer(
+        d,
+        id,
+        layout.lists.run_packs.next_pack,
+        layout.locations,
+        layout.lists.removals,
+        cleaning,
+        false,
+    )
+}
+
+pkg fn index_units(
+    mut writer: IndexWriter,
+    mut layout: PagedCutLayout,
+    units: u64,
+) -> Result[bool, store.Error] waits {
+    let mut spilled: Option[FrameSpill] = None
+    table_units(mut writer, mut layout.locations, mut spilled, units)
+}
+
+pkg fn finish_index(
+    take writer: IndexWriter,
+    mut layout: PagedCutLayout,
+) -> Result[(), store.Error] waits {
+    let Some(frontier) = int.checked_add(writer.output.seq, 1) else {
+        return Error(Limit(Ids))
+    }
+    let retired = finish_index_pack(take writer, mut layout.locations)?
+    retire_index_files(mut layout, retired, frontier)
+}
+
+fn table_units(
+    mut writer: IndexWriter,
+    mut locations: PageLocations,
+    mut spilled: Option[FrameSpill],
+    units: u64,
+) -> Result[bool, store.Error] waits {
+    let mut room = units
+    while room != 0 forever {
+        if let Some(take state) = replace(mut writer.table, None) {
+            let mut active = take state
+            if !pack_table_units(
+                mut writer.output,
+                writer.id,
+                mut locations,
+                mut active,
+                mut writer.zstd,
+                mut room,
+            )? {
+                writer.table = Some(take active)
+                return Ok(false)
+            }
+            let PackTable(at, draft: take draft, ..) = take active
+            let table = finish_table(mut writer.output, take draft)?
+            if option.is_some(writer.plan) {
+                if table.root.pack != 0 {
+                    writer.moved += index_table_bytes(table)
+                }
+                set_row_table(mut writer.rows, at, table)?
+            } else if table.root.pack != 0 {
+                writer.fresh += index_table_bytes(table)
+                set_row_table(mut writer.rows, at, table)?
+            }
+            continue
+        }
+        let i = writer.next
+        let mut at = i * DIRECTORY_SHAPE.width
+        room -= 1
+        if let Some(mut plan) = writer.plan {
+            if i == list.len(plan.moves) {
+                return Ok(true)
+            }
+            let (_, seq, row) = plan.moves[i]
+            writer.next += 1
+            if writer.moved >= plan.budget {
+                let _ = map.remove(mut plan.reclaimed, seq)
+                continue
+            }
+            at = row * DIRECTORY_SHAPE.width
+        } else {
+            if at == list.len(writer.rows) {
+                writer
+                    .plan = Some(
+                    plan_table_moves(locations, writer.rows, writer.fresh, writer.cleaning)?,
+                )
+                writer.next = 0
+                continue
+            }
+            writer.next += 1
+            if directory_table(writer.rows, at).root.pack != 0 {
+                continue
+            }
+        }
+        let seq: u64 = list.word_le(writer.rows, at)
+        if let Some(mut spill) = spilled {
+            if map.contains(spill.heads, seq) {
+                let class = option.unwrap(disk_index_get(locations.packs, seq)).class
+                let table = write_spilled_table(
+                    mut writer.output,
+                    writer.id,
+                    mut spill,
+                    seq,
+                    class,
+                    mut writer.zstd,
+                )?
+                if table.root.pack != 0 {
+                    writer.fresh += index_table_bytes(table)
+                    set_row_table(mut writer.rows, at, table)?
+                }
+                continue
+            }
+        }
+        writer
+            .table = Some(PackTable(
+            at,
+            seq,
+            places: heap.new(),
+            resume: Some(0),
+            slot: 0,
+            draft: table_draft(writer.output),
+            pack: None,
+        ))
+    }
+    Ok(false)
+}
+
+fn pack_table_units(
+    mut output: IndexOutput,
+    id: store.StoreId,
+    mut locations: PageLocations,
+    mut active: PackTable,
+    mut zstd: ZstdSlot,
+    mut room: u64,
+) -> Result[bool, store.Error] waits {
+    let seq = active.seq
+    if let Some(start) = active.resume {
+        let held = disk_allocation(
+            fn() -> Result[core.Cell[Heap[(u64, u64)]], store.Error] {
+                Ok(cell.new(heap.new()))
+            },
+        )?
+        cell.set(held, replace(mut active.places, heap.new()))
+        let budget = room
+        let (
+            take places,
+            resume,
+            left,
+        ) = disk_allocation(
+            scoped fn() -> Result[(Heap[(u64, u64)], Option[u64], u64), store.Error] {
+                let mut ordered = cell.replace(held, heap.new())
+                let mut left = budget
+                let mut members = std.omap.range(
+                    locations.members.values,
+                    Included((seq, start)),
+                    Included((seq, 18446744073709551615u64)),
+                )
+                while let Some(((_, stamp), _)) = std.omap.next(mut members) forever {
+                    if left == 0 {
+                        return Ok((take ordered, Some(stamp), left))
+                    }
+                    left -= 1
+                    let place = option.unwrap(disk_index_get(locations.frames, stamp)).place
+                    heap.push(mut ordered, (place.offset, stamp))
+                }
+                Ok((take ordered, None, left))
+            },
+        )?
+        active.places = take places
+        active.resume = resume
+        room = left
+        if option.is_some(resume) {
+            return Ok(false)
+        }
+    }
+    while heap.len(active.places) != 0 forever {
+        if room == 0 {
+            return Ok(false)
+        }
+        room -= 1
+        let (_, stamp) = option.unwrap(heap.pop(mut active.places))
+        let place = option.unwrap(disk_index_get(locations.frames, stamp)).place
+        active.slot += 1
+        let missing = option.is_none(
+            option.unwrap(disk_index_get(locations.frames, place.stamp)).wire_digest,
+        )
+        if missing {
+            let class = option.unwrap(disk_index_get(locations.frames, place.stamp)).class
+            if option.is_none(active.pack) {
+                active.pack = Some(open_unindexed_pack(output.d, id, seq)?)
+            }
+            let digest = match active.pack {
+                Some(
+                    (mut file, header),
+                ) => unindexed_frame_digest(mut file, header, id, place, class, mut zstd)?,
+                None => return Error(format.disk_fault(paged_pack_path(seq)?, 0, Absent)),
+            }
+            let _ = types
+                .capacity(disk_index_update(
+                mut locations.frames,
+                place.stamp,
+                frame_edge_charge,
+                fn(mut row: FrameLocation) {
+                    row.wire_digest = Some(digest)
+                },
+            ))?
+        }
+        let row = option.unwrap(disk_index_get(locations.frames, place.stamp))
+        let frame = CheckpointFrame(place, class: row.class, digest: option.unwrap(row.wire_digest))
+        add_table_frame(mut output, mut active.draft, frame, row.outgoing)?
+    }
+    close_unindexed_pack(mut active.pack)?
+    Ok(true)
+}

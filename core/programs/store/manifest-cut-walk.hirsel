@@ -1,0 +1,329 @@
+pkg type CutAccount: send {
+    known: PageLocations,
+    fresh: List[FreshVisit],
+    unlink: List[(u64, IncomingEdge)]
+}
+
+pkg fn start_account(
+    installed: PackDiskState,
+    after: List[HeldPage],
+    resident: Map[u64, pages.PagePack],
+) -> Result[CutAccount, store.Error] {
+    disk_allocation(
+        scoped fn() -> Result[CutAccount, store.Error] {
+            let known = prepare_direct_locations(installed, resident)?
+            let before = pack_owners(installed)
+            let mut stamps: Map[IncomingEdge, u64] = map.new()
+            let mut fresh: List[FreshVisit] = list.new()
+            let mut unlink: List[(u64, IncomingEdge)] = list.new()
+            for i in 0 .. list.len(after) {
+                let held = after[list.len(after) - i - 1]
+                let stamp = page_layout.stamp(page_layout.image_of(held.root))
+                map.insert(mut stamps, held.source, stamp)
+                if stamp != map.get_or(before, held.source, 0) {
+                    list.push(mut fresh, VisitFresh(arc.share(held.root), held.source))
+                }
+            }
+            for (source, stamp) in before {
+                if stamp != map.get_or(stamps, source, 0) {
+                    list.push(mut unlink, (stamp, source))
+                }
+            }
+            Ok(CutAccount(known: take known, fresh: take fresh, unlink: take unlink))
+        },
+    )
+}
+
+pkg fn account_units(take state: CutAccount, units: u64) -> Result[CutAccount, store.Error] {
+    let owned = disk_allocation(
+        fn() -> Result[core.Cell[Option[CutAccount]], store.Error] {
+            Ok(cell.new(None))
+        },
+    )?
+    cell.set(owned, Some(take state))
+    disk_allocation(
+        scoped fn() -> Result[CutAccount, store.Error] {
+            let CutAccount(
+                known: take prior,
+                fresh: take pending,
+                unlink: take removed,
+            ) = option.unwrap(cell.replace(owned, None))
+            let mut known = take prior
+            let mut fresh = take pending
+            let mut unlink = take removed
+            let mut dead = no_dead_frames()
+            for _ in 0 .. units {
+                if let Some(take visit) = list.pop(mut fresh) {
+                    visit_fresh(mut known, take visit, 0, mut fresh)?
+                } else if let Some((stamp, owner)) = list.pop(mut unlink) {
+                    unlink_one(mut known, stamp, owner, mut dead, mut unlink)?
+                } else {
+                    break
+                }
+            }
+            if !list.is_empty(dead.stamps) {
+                drop_dead_frames(mut known, mut dead)?
+            }
+            Ok(CutAccount(known: take known, fresh: take fresh, unlink: take unlink))
+        },
+    )
+}
+
+pkg fn account_done(state: CutAccount) -> bool {
+    list.is_empty(state.fresh) && list.is_empty(state.unlink)
+}
+
+pkg fn finish_account(
+    take state: CutAccount,
+    roots: List[pages.PageRoots],
+) -> Result[PageRetryBase, store.Error] {
+    let CutAccount(known: take locations, ..) = take state
+    let account = disk_allocation(
+        scoped fn() -> Result[u64, store.Error] {
+            Ok(pages.page_row_account(roots))
+        },
+    )?
+    Ok(PageRetryBase(locations: take locations, account))
+}
+
+pkg type FrameWalk: send {
+    next: u64,
+    stack: List[(Arc[page_layout.Page], u64)],
+    output: CutFrames,
+    buckets: Map[u64, List[PageWrite]],
+    rank: u64,
+    bucket: List[PageWrite]
+}
+
+pkg fn frame_walk() -> FrameWalk {
+    FrameWalk(
+        next: 0,
+        stack: list.new(),
+        output: empty_cut_frames(),
+        buckets: map.new(),
+        rank: 0,
+        bucket: list.new(),
+    )
+}
+
+fn plan_page_units(
+    known: PageLocations,
+    marked: Map[u64, ()],
+    mut stack: List[(Arc[page_layout.Page], u64)],
+    mut output: CutFrames,
+    mut room: u64,
+) -> Result[(), store.Error] {
+    while room != 0 forever {
+        let Some((take root, from)) = list.pop(mut stack) else {
+            break
+        }
+        room -= 1
+        let image = page_layout.image_of(root)
+        let stamp = page_layout.stamp(image)
+        if from == 0 {
+            if !requires_emit(known, marked, stamp) || map.contains(output.emitted, stamp) {
+                continue
+            }
+            types.capacity(map.try_reserve(mut output.emitted, 1))?
+            map.insert(mut output.emitted, stamp, ())
+        }
+        let scanned = if may_own_edges(root) {
+            page_layout.count(image)
+        } else {
+            0
+        }
+        let mut descend = false
+        for slot in from .. scanned {
+            match page_layout.owning_edge(image, slot) {
+                Some(PageEdge(child)) => {
+                    if child.stamp != 0
+                        && page_layout.tiered_root_at(image, slot) == None
+                        && requires_emit(known, marked, child.stamp) {
+                        let body = option.unwrap(page_layout.child(root, slot))
+                        types.capacity(list.try_reserve(mut stack, 2))?
+                        list.push(mut stack, (arc.share(root), slot + 1))
+                        list.push(mut stack, (take body, 0))
+                        descend = true
+                        break
+                    }
+                },
+                Some(BlobEdge(reference)) => {
+                    if requires_emit(known, marked, reference.stamp)
+                        && !map.contains(output.emitted, reference.stamp) {
+                        let body = option.unwrap(page_layout.body(root, reference.body))
+                        types.capacity(list.try_reserve(mut output.blobs, 1))?
+                        types.capacity(map.try_reserve(mut output.emitted, 1))?
+                        list.push(
+                            mut output.blobs,
+                            BlobWrite(stamp: reference.stamp, body: take body),
+                        )
+                        map.insert(mut output.emitted, reference.stamp, ())
+                        types.capacity(list.try_reserve(mut stack, 1))?
+                        list.push(mut stack, (arc.share(root), slot + 1))
+                        descend = true
+                        break
+                    }
+                },
+                None => (),
+            }
+        }
+        if !descend {
+            types.capacity(list.try_reserve(mut output.pages, 1))?
+            list.push(mut output.pages, PageWrite(stamp, body: take root))
+        }
+    }
+    Ok(())
+}
+
+pkg fn frame_units(
+    known: PageLocations,
+    marked: Map[u64, ()],
+    holders: List[HeldPage],
+    separate: bool,
+    mut walk: FrameWalk,
+    units: u64,
+) -> Result[bool, store.Error] {
+    let mut room = units
+    while room != 0 && (!list.is_empty(walk.stack) || walk.next < list.len(holders)) forever {
+        if list.is_empty(walk.stack) {
+            types.capacity(list.try_reserve(mut walk.stack, 1))?
+            list.push(mut walk.stack, (arc.share(holders[walk.next].root), 0))
+            walk.next += 1
+        }
+        plan_page_units(known, marked, mut walk.stack, mut walk.output, mut room)?
+    }
+    if !list.is_empty(walk.stack) || walk.next < list.len(holders) {
+        return Ok(false)
+    }
+    if !separate {
+        return Ok(true)
+    }
+    while room != 0 && walk.rank == 0 forever {
+        let Some(take item) = list.pop(mut walk.output.pages) else {
+            walk.rank = 1
+            break
+        }
+        let rank = page_rank(item.body)
+        let mut bucket = option.unwrap_or(map.remove(mut walk.buckets, rank), list.new())
+        types.capacity(list.try_reserve(mut bucket, 1))?
+        list.push(mut bucket, take item)
+        types.capacity(map.try_reserve(mut walk.buckets, 1))?
+        map.insert(mut walk.buckets, rank, take bucket)
+        room -= 1
+    }
+    while room != 0 forever {
+        if let Some(take item) = list.pop(mut walk.bucket) {
+            list.push(mut walk.output.pages, take item)
+            room -= 1
+        } else if map.is_empty(walk.buckets) {
+            return Ok(true)
+        } else {
+            walk.bucket = option.unwrap_or(map.remove(mut walk.buckets, walk.rank - 1), list.new())
+            walk.rank += 1
+        }
+    }
+    Ok(false)
+}
+
+pkg fn planned_frames(take walk: FrameWalk) -> CutFrames {
+    let FrameWalk(output: take output, ..) = take walk
+    take output
+}
+
+pkg type LocationRelease: send {
+    roots: List[Arc[page_layout.Page]],
+    children: List[List[page_layout.Slot]],
+    frames: List[Arc[std.omap.Node[u64, FrameLocation]]],
+    members: List[Arc[std.omap.Node[(u64, u64), ()]]],
+    families: List[Arc[std.omap.Node[u64, List[u64]]]]
+}
+
+fn release_roots[K: ordered + shareable + send, V: shareable + send](
+    prior: DiskIndex[K, V],
+    basis: DiskIndex[K, V],
+) -> Result[List[Arc[std.omap.Node[K, V]]], store.Error] {
+    let mut pending: List[Arc[std.omap.Node[K, V]]] = list.new()
+    let mut depth = 0u64
+    for root in [std.omap.root(prior.values), std.omap.root(basis.values)] {
+        if let Some(node) = root {
+            depth = order.max(depth, std.omap.node_level(node))
+            types.capacity(list.try_reserve(mut pending, 1))?
+            list.push(mut pending, arc.share(node))
+        }
+    }
+    types.capacity(list.try_reserve(mut pending, 32 * depth))?
+    Ok(take pending)
+}
+
+pkg fn release_locations(
+    prior: PageLocations,
+    basis: PageLocations,
+    staged: List[pages.Roots],
+) -> Result[Option[LocationRelease], store.Error] {
+    if std.omap.len(prior.frames.values) + std.omap.len(basis.frames.values) < 4096 {
+        return Ok(None)
+    }
+    let mut roots: List[Arc[page_layout.Page]] = list.new()
+    let mut children: List[List[page_layout.Slot]] = list.new()
+    types.capacity(list.try_reserve(mut roots, list.len(staged)))?
+    types.capacity(list.try_reserve(mut children, 2 * 65))?
+    for holder in staged {
+        list.push(mut roots, arc.share(holder.collections.root))
+    }
+    Ok(Some(LocationRelease(
+        roots: take roots,
+        children: take children,
+        frames: release_roots(prior.frames, basis.frames)?,
+        members: release_roots(prior.members, basis.members)?,
+        families: release_roots(prior.families, basis.families)?,
+    )))
+}
+
+fn release_nodes[K: ordered + shareable + send, V: shareable + send](
+    mut pending: List[Arc[std.omap.Node[K, V]]],
+    mut room: u64,
+) -> bool {
+    while room != 0 forever {
+        let Some(take held) = list.pop(mut pending) else {
+            return true
+        }
+        room -= 1
+        let mut node = take held
+        if std.omap.node_level(node) != 0
+            && option.is_some(arc.with_unique(mut node, fn(mut _unique: std.omap.Node[K, V]) {})) {
+            for i in 0 .. std.omap.node_count(node) {
+                list.push(mut pending, option.unwrap(std.omap.node_child(node, i)))
+            }
+        }
+    }
+    list.is_empty(pending)
+}
+
+pkg fn release_units(mut old: LocationRelease, units: u64) -> bool {
+    let mut room = order.min(units, 384)
+    while room != 0 && (!list.is_empty(old.roots) || !list.is_empty(old.children)) forever {
+        room -= 1
+        let root = if let Some(take slots) = list.pop(mut old.children) {
+            let mut kids = take slots
+            let next = list.pop(mut kids)
+            if !list.is_empty(kids) {
+                list.push(mut old.children, take kids)
+            }
+            let Some(HotPage(take child)) = take next else {
+                continue
+            }
+            take child
+        } else {
+            option.unwrap(list.pop(mut old.roots))
+        }
+        let children = page_layout.release_children(take root)
+        if !list.is_empty(children) {
+            list.push(mut old.children, take children)
+        }
+    }
+    list.is_empty(old.roots)
+        && list.is_empty(old.children)
+        && release_nodes(mut old.frames, mut room)
+        && release_nodes(mut old.members, mut room)
+        && release_nodes(mut old.families, mut room)
+}

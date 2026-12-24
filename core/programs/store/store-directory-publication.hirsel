@@ -272,13 +272,7 @@ fn retire_cut(
     write_seal: scoped fn(mut Bytes, format.DiskContext, u32) -> Result[(), Error] waits,
 ) -> Result[PreparedDiskCut, Error] waits {
     let d = log_directory(db)?
-    let mut layout = take emitted
-    let cleaning = if purge_active(db) {
-        manifest.EraseTables
-    } else {
-        manifest.MoveTables
-    }
-    manifest.write_checkpoint_index(d, db.store, mut layout, cleaning)?
+    let layout = take emitted
     let segment_packs = leased_segment_packs(d, db, flight.seq)?
     let (
         take pages,
@@ -327,53 +321,70 @@ fn retire_cut(
     ))
 }
 
-fn load_cut_locations(mut db: Db) -> Result[(), Error] waits {
-    let (added, take known) = {
-        let installed = manifest.pack_locations(disk_state(db).packs)
-        if let None = view installed.pending {
-            return Ok(())
-        }
-        let mut actual_images: Map[u64, u16] = map.new()
-        let lists = manifest.pack_lists(disk_state(db).packs)
-        pages.collect_page_image_widths(lists.packs, mut actual_images)
-        pages.collect_page_image_widths(lists.deferred, mut actual_images)
-        pages.collect_page_image_widths(lists.lineage, mut actual_images)
-        for head in pages.holder_heads(db.holders) {
-            pages.collect_page_image_widths(head.roots.collections.root, mut actual_images)
-            pages.collect_page_image_widths(head.roots.streams.root, mut actual_images)
-            pages.collect_page_image_widths(head.roots.catalog.root, mut actual_images)
-            if let Some(keyed) = head.roots.keyed {
-                for slot in 0 .. pages.KEYED_TREE_COUNT {
-                    pages.collect_page_image_widths(
-                        pages.keyed_tree_slot(keyed, slot).root,
-                        mut actual_images,
-                    )
+type CutLoad {
+    pending: List[Arc[page_layout.Page]],
+    actual: Map[u64, u16],
+    index: manifest.CheckpointLoad
+}
+
+fn start_cut_load(db: Db) -> Result[CutLoad, Error] waits {
+    let pending = manifest.disk_allocation(
+        scoped fn() -> Result[List[Arc[page_layout.Page]], Error] {
+            let mut pending: List[Arc[page_layout.Page]] = list.new()
+            let lists = manifest.pack_lists(disk_state(db).packs)
+            list.push(mut pending, arc.share(lists.packs))
+            list.push(mut pending, arc.share(lists.deferred))
+            list.push(mut pending, arc.share(lists.lineage))
+            for head in pages.holder_heads(db.holders) {
+                list.push(mut pending, arc.share(head.roots.collections.root))
+                list.push(mut pending, arc.share(head.roots.streams.root))
+                list.push(mut pending, arc.share(head.roots.catalog.root))
+                if let Some(keyed) = head.roots.keyed {
+                    for slot in 0 .. pages.KEYED_TREE_COUNT {
+                        list.push(mut pending, arc.share(pages.keyed_tree_slot(keyed, slot).root))
+                    }
                 }
             }
-        }
-        for held in pages.holder_pins(db.holders) {
-            pages.collect_page_image_widths(held.roots.collections.root, mut actual_images)
-            pages.collect_page_image_widths(held.roots.streams.root, mut actual_images)
-            pages.collect_page_image_widths(held.roots.catalog.root, mut actual_images)
-            if let Some(keyed) = held.roots.keyed {
-                for slot in 0 .. pages.KEYED_TREE_COUNT {
-                    pages.collect_page_image_widths(
-                        pages.keyed_tree_slot(keyed, slot).root,
-                        mut actual_images,
-                    )
+            for held in pages.holder_pins(db.holders) {
+                list.push(mut pending, arc.share(held.roots.collections.root))
+                list.push(mut pending, arc.share(held.roots.streams.root))
+                list.push(mut pending, arc.share(held.roots.catalog.root))
+                if let Some(keyed) = held.roots.keyed {
+                    for slot in 0 .. pages.KEYED_TREE_COUNT {
+                        list.push(mut pending, arc.share(pages.keyed_tree_slot(keyed, slot).root))
+                    }
                 }
             }
-        }
-        let known = manifest.load_checkpoint_locations(
-            log_directory(db)?,
-            db.store,
-            installed,
-            actual_images,
-        )?
-        let added = manifest.location_storage_charge(known) -
-            manifest.location_storage_charge(installed)
-        (added, take known)
+            Ok(take pending)
+        },
+    )?
+    let index = manifest.begin_checkpoint_load(
+        log_directory(db)?,
+        db.store,
+        manifest.pack_locations(disk_state(db).packs),
+    )?
+    let mut actual: Map[u64, u16] = map.new()
+    types.capacity(map.try_reserve(mut actual, checkpoint_frame_count(db, true)))?
+    Ok(CutLoad(pending: take pending, actual: take actual, index: take index))
+}
+
+fn cut_load_units(
+    mut db: Db,
+    take state: CutLoad,
+    units: u64,
+) -> Result[Option[CutLoad], Error] waits {
+    let mut load = take state
+    if !list.is_empty(load.pending) {
+        let _ = pages.collect_page_image_widths(mut load.pending, mut load.actual, units)?
+        return Ok(Some(take load))
     }
+    if !manifest.checkpoint_load_units(mut load.index, load.actual, units)? {
+        return Ok(Some(take load))
+    }
+    let CutLoad(index: take complete, ..) = take load
+    let known = manifest.finish_checkpoint_load(take complete)?
+    let added = manifest.location_storage_charge(known) -
+        manifest.location_storage_charge(manifest.pack_locations(disk_state(db).packs))
     write_disk(
         mut db.mode,
         take known,
@@ -382,6 +393,16 @@ fn load_cut_locations(mut db: Db) -> Result[(), Error] waits {
         },
     )
     db.accounting.page_resident = int.saturating_add(db.accounting.page_resident, added)
+    Ok(None)
+}
+
+fn load_cut_locations(mut db: Db) -> Result[(), Error] waits {
+    if option.is_some(manifest.pack_locations(disk_state(db).packs).pending) {
+        let mut pending = Some(start_cut_load(db)?)
+        while let Some(take state) = replace(mut pending, None) forever {
+            pending = cut_load_units(mut db, take state, 512)?
+        }
+    }
     Ok(())
 }
 
@@ -401,6 +422,38 @@ fn has_lazy_checkpoint(db: Db) -> bool {
 // roots and never hydrates (AP18).
 fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
     let mut loaded: Map[u64, Arc[page_layout.Page]] = map.new()
+    hydrate_live_holders(mut db, mut loaded, None)
+}
+
+fn begin_cut_hydration(db: Db, frames: u64) -> Result[manifest.CutHydration, Error] waits {
+    let state = disk_state(db)
+    let Some(lazy) = view state.lazy else {
+        fail("store: checkpoint already resident")
+    }
+    let Some(held) = view lazy.checkpoint else {
+        fail("store: checkpoint already resident")
+    }
+    let mut loaded: Map[u64, Arc[page_layout.Page]] = map.new()
+    if let Some(load) = view lazy.load {
+        pages.collect_loaded_pages(load, mut loaded)?
+    }
+    let roots = types.capacity(pages.state_roots(types.capacity(current_state(db))?))?
+    manifest.begin_hydration(
+        log_directory(db)?,
+        db.store,
+        held,
+        roots,
+        latest.read(lazy.read_cache),
+        take loaded,
+        frames,
+    )
+}
+
+fn hydrate_live_holders(
+    mut db: Db,
+    mut loaded: Map[u64, Arc[page_layout.Page]],
+    added_at_pin: Option[u64],
+) -> Result[(), Error] waits {
     let (record, extra_roots, read_cache) = {
         let DiskDb(state) = view db.mode else {
             return Ok(())
@@ -412,6 +465,7 @@ fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
             return Ok(())
         }
         let mut extras: Map[u64, Arc[page_layout.Page]] = map.new()
+        types.capacity(map.try_reserve(mut extras, map.len(lazy.snapshots)))?
         for (stamp, page) in lazy.snapshots {
             map.insert(mut extras, stamp, arc.share(page))
         }
@@ -422,7 +476,6 @@ fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
     }
     let d = log_directory(db)?
     let before_roots = (types.capacity(pages.state_roots(types.capacity(current_state(db))?)))?
-    let before_charge = manifest.resident_images(before_roots, None)
     let (
         take all,
         take hydrated_extra,
@@ -433,11 +486,17 @@ fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
         before_roots,
         extra_roots,
         Some(take read_cache),
-        take loaded,
+        mut loaded,
     )?
-    let after_charge = manifest.resident_images(all, None)
-    let added = int.saturating_sub(after_charge, before_charge)
+    let added = match added_at_pin {
+        Some(n) => n,
+        None => int.saturating_sub(
+            manifest.resident_images(all, None)?,
+            manifest.resident_images(before_roots, None)?,
+        ),
+    }
     let mut hydrated_map: Map[u64, Arc[page_layout.Page]] = take hydrated_extra
+    types.capacity(map.try_reserve(mut hydrated_map, list.len(before_roots)))?
     for i in 0 .. list.len(before_roots) {
         if option.is_some(before_roots[i].collections.checkpoint) {
             map.insert(
@@ -475,6 +534,9 @@ fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
 // budget, and adopts the pages a reader already loaded. A failure leaves the
 // store lazy: the operation that needs the damaged frame reports it.
 fn settle_lazy_load(mut db: Db) waits {
+    if let Some(CutFlight(work: WorkHydrate(..), ..)) = view db.tend.flight {
+        return ()
+    }
     if !has_lazy_checkpoint(db) {
         return ()
     }

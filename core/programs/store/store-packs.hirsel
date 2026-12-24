@@ -174,18 +174,21 @@ pkg fn layout_placing() -> LayoutPlacing {
     LayoutPlacing(pack: 0, slot: 0, offset: 72)
 }
 
-// One layout quantum in an allocation scope. The persistent location table
-// copies the paths it touches from `known`, so a refusal refuses the cut and
-// leaves `known` as it was.
 pkg fn place_layout_units(
-    known: PageLocations,
+    take known: PageLocations,
     layout: PackRun,
     at: LayoutPlacing,
     units: u64,
 ) -> Result[(PageLocations, LayoutPlacing, bool), store.Error] {
+    let owned = disk_allocation(
+        fn() -> Result[core.Cell[Option[PageLocations]], store.Error] {
+            Ok(cell.new(None))
+        },
+    )?
+    cell.set(owned, Some(take known))
     disk_allocation(
         scoped fn() -> Result[(PageLocations, LayoutPlacing, bool), store.Error] {
-            let mut placed = share_page_locations(known)
+            let mut placed = option.unwrap(cell.replace(owned, None))
             let mut next = LayoutPlacing(pack: at.pack, slot: at.slot, offset: at.offset)
             let done = apply_pack_layout_units(mut placed, layout, mut next, units)?
             Ok((take placed, take next, done))
@@ -382,8 +385,6 @@ pkg fn emit_located_frame(
     ))
 }
 
-// The pack's places are installed together once every frame is emitted, so the
-// frame index is shared and its nodes copied once per pack, not once per frame.
 // One pack's emission across quanta (TEND-2): the places of the frames encoded
 // so far into the output buffer, in offset order, and the next frame's slot.
 pkg type PackEmission: send {
@@ -441,10 +442,17 @@ pkg fn emit_pack_frame(
 
 // Installs the places of a pack whose every frame is encoded.
 pkg fn finish_pack(mut known: PageLocations, emission: PackEmission) -> Result[(), store.Error] {
+    install_pack_frames(mut known, emission.emitted)
+}
+
+fn install_pack_frames(
+    mut known: PageLocations,
+    emitted: List[CheckpointFrame],
+) -> Result[(), store.Error] {
     let updated = disk_allocation(
         scoped fn() -> Result[DiskIndex[u64, FrameLocation], store.Error] {
             let mut frames = disk_index_share(known.frames)
-            for frame in emission.emitted {
+            for frame in emitted {
                 let _ = types
                     .capacity(disk_index_update(
                     mut frames,
@@ -529,11 +537,24 @@ pkg type CutEmission: send {
     run: u64,
     pack: u64,
     open: Option[PackEmission],
+    file: Option[HostFile],
+    written: u64,
+    synced: u64,
+    emitted: bool,
     pending_packs: List[(u64, u64, HostFile)]
 }
 
 pkg fn cut_emission() -> CutEmission {
-    CutEmission(run: 0, pack: 0, open: None, pending_packs: list.new())
+    CutEmission(
+        run: 0,
+        pack: 0,
+        open: None,
+        file: None,
+        written: 0,
+        synced: 0,
+        emitted: false,
+        pending_packs: list.new(),
+    )
 }
 
 // Batches `fsync` + `close` then `rename` across every open `.tmp` pack written
@@ -548,7 +569,7 @@ pkg fn flush_pending_packs(
     let mut seqs: List[u64] = list.with_capacity(list.len(pending))
     while list.len(pending) != 0 limit list.len(pending) {
         let (seq, size, take file) = list.remove(mut pending, 0)
-        disk_sync_file(take file, size)?
+        disk_sync_written(take file, size)?
         list.push(mut seqs, seq)
     }
     for seq in seqs {
@@ -581,32 +602,71 @@ pkg fn pack_units(
         Some(take open) => take open,
         None => begin_pack(id, layout.class, pack, mut buffers.out)?,
     }
-    let mut done = 0u64
-    while emission.slot < pack.end && (done < units || done == 0) limit pack.end - pack.first {
-        emit_pack_frame(id, layout, pack, known, mut emission, mut buffers.out)?
-        done += 1
-    }
-    if emission.slot < pack.end {
+    if emission.slot == pack.first {
+        string.truncate(mut buffers.destination, 0)
+        string.push(mut buffers.destination, "p-\(pack.seq)")
+        string.truncate(mut buffers.temporary, 0)
+        string.push(mut buffers.temporary, buffers.destination)
+        string.push(mut buffers.temporary, ".tmp")
+        at.file = Some(disk_io(host.open(d, buffers.temporary, Write))?)
+    } else if emission.slot == pack.end && at.written == list.len(buffers.out) {
+        return publish_emitted_pack(d, mut buffers, mut at, pack.seq, more_packs)
+    } else if at.written - at.synced >= 1048576 {
+        if let Some(mut file) = at.file {
+            disk_io(host.sync(mut file))?
+        }
+        at.synced = at.written
         at.open = Some(take emission)
         return Ok(())
     }
-    finish_pack(mut known, emission)?
-    string.truncate(mut buffers.destination, 0)
-    string.push(mut buffers.destination, "p-\(pack.seq)")
-    string.truncate(mut buffers.temporary, 0)
-    string.push(mut buffers.temporary, buffers.destination)
-    string.push(mut buffers.temporary, ".tmp")
-    if !more_packs && list.len(at.pending_packs) == 0 {
-        disk_write_synced(d, buffers.temporary, buffers.out)?
+    let first = list.len(emission.emitted)
+    let before = list.len(buffers.out)
+    let mut done = 0u64
+    while emission.slot < pack.end
+        && at.written + 524288 > list.len(buffers.out)
+        && (done < units || done == 0) limit pack.end - pack.first {
+        emit_pack_frame(id, layout, pack, known, mut emission, mut buffers.out)?
+        done += 1
+        if list.len(buffers.out) - before >= 524288 {
+            break
+        }
+    }
+    install_pack_frames(mut known, list.slice(emission.emitted, first, list.len(emission.emitted)))?
+    let end = order.min(list.len(buffers.out), at.written + 524288)
+    if let Some(mut file) = at.file {
+        if let Error(e) = host.write(mut file, list.slice(buffers.out, at.written, end)) {
+            return Error(Io(e.error))
+        }
+    }
+    at.written = end
+    if emission.slot == pack.end && end == list.len(buffers.out) && end <= 524288 {
+        return publish_emitted_pack(d, mut buffers, mut at, pack.seq, more_packs)
+    }
+    at.open = Some(take emission)
+    Ok(())
+}
+
+fn publish_emitted_pack(
+    d: Dir,
+    mut buffers: PackBuffers,
+    mut at: CutEmission,
+    seq: u64,
+    more_packs: bool,
+) -> Result[(), store.Error] waits {
+    let file = option.unwrap(replace(mut at.file, None))
+    if !more_packs && list.is_empty(at.pending_packs) {
+        disk_sync_written(take file, at.written)?
         disk_io(host.rename(d, buffers.temporary, buffers.destination))?
     } else {
-        let opened = disk_write_unsynced(d, buffers.temporary, buffers.out)?
         types.capacity(list.try_reserve(mut at.pending_packs, 1))?
-        list.push(mut at.pending_packs, (pack.seq, list.len(buffers.out), take opened))
+        list.push(mut at.pending_packs, (seq, at.written, take file))
         if list.len(at.pending_packs) >= PENDING_PACK_BATCH {
             flush_pending_packs(d, mut buffers, mut at)?
         }
     }
+    at.emitted = true
+    at.written = 0
+    at.synced = 0
     at.pack += 1
     Ok(())
 }
@@ -744,7 +804,26 @@ pkg fn select_moves(
     whole: Map[u64, ()],
     floor: Option[u64],
 ) -> Moves {
+    let mut walk = move_walk(known, lists, permille, whole, floor)
     let mut moves = no_moves()
+    while !move_units(known, mut walk, mut moves, map.new(), 18446744073709551615u64) forever {}
+    take moves
+}
+
+pkg type MoveWalk: send {
+    ranked: List[(u64, u64)],
+    at: u64,
+    resume: u64,
+    left: Option[u64]
+}
+
+pkg fn move_walk(
+    known: PageLocations,
+    lists: bool,
+    permille: u64,
+    whole: Map[u64, ()],
+    floor: Option[u64],
+) -> MoveWalk {
     let mut sparse: List[(u64, u64)] = list.new()
     let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
     while let Some((seq, pack)) = std.omap.next(mut inventory) forever {
@@ -752,10 +831,10 @@ pkg fn select_moves(
             continue
         }
         if map.contains(whole, seq) {
-            let _ = move_pack(known, seq, None, mut moves)
+            list.push(mut sparse, (0, seq))
         } else if pack.frames > 1 && pages.below_live_fraction(pack, permille) {
             let share = int.saturating_mul(pack.live, 1048576) / pack.payload_bytes
-            list.push(mut sparse, (share, seq))
+            list.push(mut sparse, (share + 1, seq))
         }
     }
     list.sort_ordered(mut sparse)
@@ -763,38 +842,84 @@ pkg fn select_moves(
     if let Some(least) = floor {
         left = Some(order.max(least, int.saturating_mul(known.fresh, 2)))
     }
-    for (_, seq) in sparse {
-        left = move_pack(known, seq, left, mut moves)
-        if moves.spent {
-            break
-        }
-    }
-    take moves
+    MoveWalk(ranked: take sparse, at: 0, resume: 0, left)
 }
 
-// Moves a pack's frames in stamp order while any budget is left, so the last
-// one may pass it. Returns what remains.
-fn move_pack(known: PageLocations, seq: u64, budget: Option[u64], mut moves: Moves) -> Option[u64] {
-    let mut left = budget
-    let mut members = std.omap.range(
-        known.members.values,
-        Included((seq, 0u64)),
-        Included((seq, 18446744073709551615u64)),
-    )
-    while let Some(((_, stamp), _)) = std.omap.next(mut members) forever {
-        if map.contains(moves.marks, stamp) {
-            continue
+fn move_units(
+    known: PageLocations,
+    mut walk: MoveWalk,
+    mut moves: Moves,
+    prior: Map[u64, ()],
+    units: u64,
+) -> bool {
+    let mut room = units
+    while walk.at < list.len(walk.ranked) forever {
+        let (rank, seq) = walk.ranked[walk.at]
+        let mut members = std.omap.range(
+            known.members.values,
+            Included((seq, walk.resume)),
+            Included((seq, 18446744073709551615u64)),
+        )
+        while let Some(((_, stamp), _)) = std.omap.next(mut members) forever {
+            if room == 0 {
+                walk.resume = stamp
+                return false
+            }
+            room -= 1
+            if map.contains(moves.marks, stamp) || map.contains(prior, stamp) {
+                continue
+            }
+            if rank != 0 && walk.left == Some(0) {
+                moves.spent = true
+                return true
+            }
+            let width = mark_additional(known, mut moves.marks, prior, stamp)
+            if rank != 0 {
+                if let Some(budgeted) = walk.left {
+                    walk.left = Some(int.saturating_sub(budgeted, width))
+                }
+            }
         }
-        if left == Some(0) {
-            moves.spent = true
-            break
-        }
-        let width = mark_moved(known, mut moves.marks, stamp)
-        if let Some(budgeted) = left {
-            left = Some(int.saturating_sub(budgeted, width))
-        }
+        walk.at += 1
+        walk.resume = 0
     }
-    left
+    true
+}
+
+pkg fn select_move_units(
+    known: PageLocations,
+    mut walk: MoveWalk,
+    mut moves: Moves,
+    units: u64,
+) -> Result[bool, store.Error] {
+    let (
+        take batch,
+        at,
+        resume,
+        left,
+        done,
+    ) = disk_allocation(
+        scoped fn() -> Result[(Moves, u64, u64, Option[u64], bool), store.Error] {
+            let mut cursor = MoveWalk(
+                ranked: clone(walk.ranked),
+                at: walk.at,
+                resume: walk.resume,
+                left: walk.left,
+            )
+            let mut batch = no_moves()
+            let done = move_units(known, mut cursor, mut batch, moves.marks, units)
+            Ok((take batch, cursor.at, cursor.resume, cursor.left, done))
+        },
+    )?
+    types.capacity(map.try_reserve(mut moves.marks, map.len(batch.marks)))?
+    for (stamp, _) in batch.marks {
+        map.insert(mut moves.marks, stamp, ())
+    }
+    moves.spent = batch.spent
+    walk.at = at
+    walk.resume = resume
+    walk.left = left
+    Ok(done)
 }
 
 pkg fn encode_pack_row(pack: pages.PagePack) -> Bytes {
@@ -1062,7 +1187,7 @@ pkg fn write_page_cut(
 ) -> Result[PagedCutLayout, store.Error] waits {
     let mut at = cut_emission()
     let mut layout = take cut
-    // Bounded by the cut's packs: each call writes one.
+    // Each turn advances encoding, a write, sync, or rename.
     loop forever {
         let (
             take next,

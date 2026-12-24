@@ -389,8 +389,389 @@ fn tend2_plan_case(fill: u8) -> Result[(), String] {
     Ok(())
 }
 
+fn tend2_pin(mut db: Db) -> Result[(), Error] waits {
+    let cap = disk_state(db).options.pack_bytes
+    let limit = cut_output_bytes(cap, db.limits)
+    assert(option.is_none(db.tend.flight))
+    let mut flight = pin_cut(mut db, NoHolderChange, None, cap, limit)?
+    flight.commit_pin = true
+    db.tend.flight = Some(take flight)
+    Ok(())
+}
+
 @test
-fn test_tend2_cut_quantum_units() -> Result[(), String] waits {
+fn tend2_direct_and_fork(d: Dir, tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, dir, c, r, opts)?
+    let mut schema = declare(db, Migrate)?
+    let files = declare_blobs(
+        mut schema,
+        "direct",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    )?
+    let _ = seal(mut db, take schema)?
+    let upload = blob_law_begin(mut db, files)?
+    tend2_pin(mut db)?
+    let _ = blob_law_append(mut db, files, upload, 0, 1, 4096)?
+    assert(option.is_none(db.tend.flight) && atomic_cut(db))
+    let named = blob_law_attach(mut db, files, 11, upload)?
+    let _ = checkpoint(mut db)?
+    blob_law_reads(reader(db)?, snapshot(db), files, named, blob_law_widths(1, 4096, 0))?
+    close(take db)?
+    let opened = open_funded(tasks, dir, c, r, opts)?
+    blob_law_reads(reader(opened)?, snapshot(opened), files, named, blob_law_widths(1, 4096, 0))?
+    close(take opened)?
+    let path = disk_test_directory(d)
+    let mut parent = open_funded(tasks, path, c, r, opts)?
+    let _ = law_table(mut parent, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut parent, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    retirement_put(mut parent, rows, 0)?
+    close(take parent)?
+    let mut current = open_funded(tasks, path, c, r, opts)?
+    tend2_pin(mut current)?
+    let Hydrate = tend_cut(mut current, 1)? else {
+        fail("expected lazy reopen")
+    }
+    let source = snapshot(current)
+    let (_, ticket) = fork(mut current, "child", source)?
+    durable(mut current, ticket)?
+    assert(law_resident_scan(current))
+    retirement_put(mut current, rows, 1)?
+    close(take current)?
+    let back = open_funded(tasks, path, c, r, opts)?
+    let child = option.unwrap(branch(back, "child"))
+    let forked = snapshot_of(back, child)?
+    assert(get(reader(back)?, forked, rows, 0)? == Some(100))
+    assert(get(reader(back)?, forked, rows, 1)? == None)
+    assert(get(reader(back)?, snapshot(back), rows, 1)? == Some(101))
+    close(take back)
+}
+
+@test
+fn tend2_empty_tiered_cut(d: Dir, tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    let opts = l70_open_options(200135528u64)?
+    let mut db = open_funded(tasks, d, c, r, l70_source_plan(opts, 1460))?
+    let rows = residency_rows(mut db, 0)?
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    assert(atomic_cut(db))
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(BLOB_LAW_STEPS),
+        copy_env(rows),
+        fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
+            put(mut tx, t, 0, residency_value(0))
+        },
+    )? else {
+        fail("first tiered insert")
+    }
+    close(take db)?
+    let back = open_funded(tasks, d, c, r, opts)?
+    residency_check_rows(back, snapshot(back), rows, 1)?
+    close(take back)
+}
+
+@test
+fn tend2_close_and_park(d: Dir, tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    for commit in [false, true] {
+        for emitted in [false, true] {
+            for parks in [false, true] {
+                let path = disk_test_directory(d)
+                let opts = journal_crash_options()
+                let mut db = open_funded(tasks, path, c, r, opts)?
+                let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+                let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+                retirement_put(mut db, rows, 0)?
+                let gen = db.accounting.checkpointed
+                tend2_pin(mut db)?
+                if let Some(mut flight) = db.tend.flight {
+                    flight.commit_pin = commit
+                }
+                if emitted {
+                    loop limit 256 {
+                        let Some(flight) = view db.tend.flight else {
+                            fail("missed emit")
+                        }
+                        if cut_emitted(flight.work) {
+                            break
+                        }
+                        let _ = tend_cut(mut db, 1)?
+                    }
+                }
+                retirement_put(mut db, rows, 1)?
+                if parks {
+                    park(take db)?
+                } else {
+                    close(take db)?
+                }
+                let (_, record) = read_page_manifest_file(path)?
+                let expected = if commit && emitted && !parks {
+                    gen + 2
+                } else {
+                    gen + 1
+                }
+                assert(record.generation == expected)
+                let back = open_funded(tasks, path, c, r, opts)?
+                for k in 0u64 .. 2 {
+                    assert(get(reader(back)?, snapshot(back), rows, k)? == Some(k + 100))
+                }
+                close(take back)?
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn tend2_index_failure_retry(d: Dir, tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    let path = disk_test_directory(d)
+    let opts = journal_crash_options()
+    let mut db = open_funded(tasks, path, c, r, opts)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    retirement_put(mut db, rows, 0)?
+    let gen = db.accounting.checkpointed
+    tend2_pin(mut db)?
+    let mut blocked = string.new()
+    loop limit 512 {
+        if let Some(CutFlight(work: WorkIndex(layout, ready: true, ..), ..)) = view db.tend.flight {
+            blocked = string.from("p-\(layout.lists.run_packs.next_pack).tmp")
+            break
+        }
+        let _ = tend_cut(mut db, 1)?
+    }
+    host.mkdir(path, blocked) ?=> Io
+    let Error(Poisoned(_)) = tend_cut(mut db, 1) else {
+        fail("index write was not refused")
+    }
+    host.remove_tree(path, blocked) ?=> Io
+    assert(db.accounting.checkpointed == gen && option.is_none(db.tend.flight))
+    let _ = close(take db)
+    let mut retry = open_funded(tasks, path, c, r, opts)?
+    assert(get(reader(retry)?, snapshot(retry), rows, 0)? == Some(100))
+    let _ = checkpoint(mut retry)?
+    close(take retry)?
+    let back = open_funded(tasks, path, c, r, opts)?
+    assert(get(reader(back)?, snapshot(back), rows, 0)? == Some(100))
+    close(take back)
+}
+
+@test
+fn tend2_lazy_failure_retry(d: Dir, tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    for stage in [Hydrate, Load] {
+        let path = disk_test_directory(d)
+        let opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+        let mut db = open_funded(tasks, path, c, r, opts)?
+        let rows = residency_rows(mut db, 80)?
+        close(take db)?
+        let mut opened = open_funded(tasks, path, c, r, opts)?
+        let gen = opened.accounting.checkpointed
+        tend2_pin(mut opened)?
+        loop limit 4096 {
+            let Some(flight) = view opened.tend.flight else {
+                fail("missing lazy cut")
+            }
+            if o5_stage_rank(work_stage(flight.work)) == o5_stage_rank(stage) {
+                break
+            }
+            let _ = tend_cut(mut opened, 1)?
+        }
+        let mut names: List[String] = list.new()
+        let mut files: List[std.dir.Entry] = list.new()
+        std.dir.list(path, mut files, None) ?=> |_| Missing("lazy cut fixture")
+        for entry in files {
+            if string.starts_with(entry.name, "p-") {
+                host.rename(path, entry.name, "lost-\(entry.name)") ?=> Io
+                list.push(mut names, clone(entry.name))
+            }
+        }
+        let mut refused = false
+        for _ in 0 .. 4096u64 {
+            let Some(flight) = view opened.tend.flight else {
+                break
+            }
+            if o5_stage_rank(work_stage(flight.work)) != o5_stage_rank(stage) {
+                break
+            }
+            match tend_cut(mut opened, 1) {
+                Error(Corrupt(_)) | Error(Io(NotFound)) => {
+                    refused = true
+                    break
+                },
+                Error(take problem) => return Error(take problem),
+                Ok(_) => (),
+            }
+        }
+        for name in names {
+            host.rename(path, "lost-\(name)", name) ?=> Io
+        }
+        assert(
+            refused && opened.accounting.checkpointed == gen && option.is_none(opened.tend.flight),
+        )
+        healthy(opened)?
+        let _ = checkpoint(mut opened)?
+        close(take opened)?
+        let back = open_funded(tasks, path, c, r, opts)?
+        residency_check_rows(back, snapshot(back), rows, 80)?
+        close(take back)?
+    }
+    Ok(())
+}
+
+fn tend2_progress(db: Db) -> (u64, u64, u64) {
+    let Some(held) = view db.tend.flight else {
+        return (0, 0, 0)
+    }
+    match held.work {
+        WorkHydrate(
+            cursor,
+        ) => (map.len(cursor.loaded), map.len(cursor.blobs), list.len(cursor.release)),
+        WorkRelease(held: backing) => (0, 0, list.len(backing.release)),
+        WorkLoad(load: Some(load)) => {
+            let rows = match view load.index.table {
+                Some(active) => list.len(active.rows) + (list.len(active.raw) + 4095) / 4096,
+                None => 0u64,
+            }
+            (
+                rows,
+                std.omap.len(load.index.known.frames.values),
+                std.omap.len(load.index.known.members.values),
+            )
+        },
+        WorkAccount(
+            cursor: None,
+            ..,
+        ) => (std.omap.len(manifest.pack_locations(disk_state(db).packs).frames.values), 0, 0),
+        WorkAccount(cursor: Some(cursor), ..) => (std.omap.len(cursor.known.frames.values), 0, 0),
+        WorkClosure(selection: Some((cursor, _)), ..) => (cursor.at, 0, 0),
+        WorkFrames(walk, ..) => (list.len(walk.output.pages), list.len(walk.output.blobs), 0),
+        WorkLayout(layout: Drafting(draft, ..), ..) => (list.len(draft.run.frames), 0, 0),
+        WorkLayout(layout: Placing(at, ..), ..) => (at.slot, 0, 0),
+        WorkEmit(emission, ..) => match view emission.open {
+            Some(pack) => (list.len(pack.emitted), 0, 0),
+            None => (0, 0, 0),
+        },
+        WorkIndex(writer: Some(writer), ..) => match view writer.table {
+            Some(active) => (heap.len(active.places), active.slot, writer.next),
+            None => (0, 0, writer.next),
+        },
+        _ => (0, 0, 0),
+    }
+}
+
+@test
+fn test_tend2_cut_quantum_units(tasks: Tasks) -> Result[(), String] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(3790)
+    let (
+        take db,
+        _,
+        root,
+        take server,
+    ) = tend_store(tasks, c, r, true, O5_SEED_ROWS) ?=> |_| string.from("TEND-2: seed failed")
+    let (take opened, rows) = o5_reopen(tasks, c, r, take db, root)?
+    let mut active = take opened
+    let mut commits = 0u64
+    let main = main_branch(active)
+    while !cut_owed(active) limit 512 {
+        let Ok(
+            Committed(_),
+        ) = csim_commit(
+            mut active,
+            main,
+            rows,
+            tend_edits((commits * 97) % O5_SEED_ROWS, 4, 1u8),
+        ) else {
+            return Error("TEND-2: write failed")
+        }
+        commits += 1
+    }
+    let generation = active.accounting.checkpointed
+    let expected = o5_expected(commits)
+    let mut seen: Map[u64, u64] = map.new()
+    if option.is_some(active.tend.flight) {
+        map.insert(mut seen, o5_stage_rank(Pin), 1)
+    }
+    let limits = Limits(rows: 1, byte_limit: 1048576, postings: 4096)
+    for _ in 0 .. 8192u64 {
+        let before = tend_debt(active, Idle)
+        let old_charge = active.accounting.page_resident
+        let previous = tend2_progress(active)
+        let old_removals = removals_owed(active)
+        let debt = tend(mut active, limits) ?=> |_| string.from("TEND-2: refused a one-unit step")
+        match debt.did {
+            Cut(ran) => {
+                let rank = o5_stage_rank(ran)
+                let Some(due) = before.cut else {
+                    return Error("TEND-2: unsolicited cut")
+                }
+                if o5_stage_rank(due) != rank {
+                    return Error("TEND-2: skipped the owed stage")
+                }
+                if let Some(next) = debt.cut {
+                    if o5_stage_rank(next) == rank {
+                        let after = tend2_progress(active)
+                        if after.0 > previous.0 + 1
+                            || after.1 > previous.1 + 1
+                            || after.2 > previous.2 + 1 {
+                            return Error(string.from(
+                                "TEND-2: stage \(rank) advanced more than one row",
+                            ))
+                        }
+                        if let Some(
+                            CutFlight(work: WorkRelease(..), ..),
+                        ) = view active.tend.flight {
+                            if previous.2 > after.2 + 1 {
+                                return Error("TEND-2: released multiple pages")
+                            }
+                        }
+                    }
+                }
+                let visits = map.get_or(seen, rank, 0)
+                map.insert(mut seen, rank, visits + 1)
+                if rank != o5_stage_rank(Install) && active.accounting.checkpointed != generation {
+                    return Error("TEND-2: installed a partial cut")
+                }
+                if let Some(Load) = debt.cut {
+                    if option.is_none(manifest.pack_locations(disk_state(active).packs).pending)
+                        || active.accounting.page_resident != old_charge {
+                        return Error("TEND-2: published a partial load")
+                    }
+                }
+            },
+            Removed(n) => {
+                if n != 1 || old_removals != removals_owed(active) + 1 {
+                    return Error("TEND-2: wrong removal count")
+                }
+                let rank = o5_stage_rank(Remove)
+                let visits = map.get_or(seen, rank, 0)
+                map.insert(mut seen, rank, visits + 1)
+            },
+            Idle => break,
+            _ => return Error("TEND-2: unexpected projector"),
+        }
+    }
+    for rank in 0 ..= o5_stage_rank(Hydrate) {
+        if !map.contains(seen, rank) {
+            return Error(string.from("TEND-2: skipped stage \(rank)"))
+        }
+    }
+    for stage in [Hydrate, Load, Account, Closure, Frames, Layout, Emit, IndexTables, Remove] {
+        if map.get_or(seen, o5_stage_rank(stage), 0) < 2 {
+            return Error(string.from("TEND-2: unstepped stage \(o5_stage_rank(stage))"))
+        }
+    }
+    let snap = snapshot_of(active, main_branch(active))
+        ?=> |_| string.from("TEND-2: snapshot failed")
+    let actual = o5_read(active, rows, snap) ?=> |_| string.from("TEND-2: read failed")
+    if !o5_same(actual, expected) || active.accounting.checkpointed != generation + 1 {
+        return Error("TEND-2: unit steps changed the cut image")
+    }
+    drop(take active)
+    let _ = sim_disk_unmount(take root, take server)
     for case in tend2_queue_cases() {
         tend2_drain_case(case)?
     }
@@ -674,7 +1055,7 @@ fn disk_test_tend_cut_commits_preserve_directory_allocation(
     let mut next_key = 0u64
     for round in 0u64 .. 16 {
         next_key = tend_fill_journal(mut db, t, next_key, None)?
-        let mut cut_pinned = false
+        let mut cut_pinned = option.is_some(db.tend.flight)
         let mut installed = false
         let mut overlapped_commits = 0u64
         for _ in 0u64 .. 256 {
@@ -730,18 +1111,6 @@ fn disk_test_tend_cut_commits_preserve_directory_allocation(
     close(take db)
 }
 
-// TEND-6 relief pacing & gating law:
-// 1. Peeking `relief_quanta` on light turns below the relief zone does not
-//    collapse `largest_gap`, so the early-pin lead stays wide.
-// 2. Starting a cut (`Pin`) needs the gate (`relief_needs_gate == true`,
-//    `tend_needs_gate == true`) and paces to 1 quantum on a light turn.
-// 3. In-flight stages do not need the gate (`relief_needs_gate == false`,
-//    `tend_needs_gate == false`) and accumulate uncovered bytes so light turns
-//    emit 0 or 1 quantum instead of firing every turn.
-// 4. An abrupt burst scales up `relief_quanta` immediately so the cut still
-//    finishes below H_w with zero backpressure quanta.
-// 5. Hard backpressure fallback still triggers and relieves when commits cross
-//    H_w without calling `tend`.
 @test
 fn disk_test_relief_quanta_paces_and_gates_only_at_pin(
     d: Dir,
@@ -758,133 +1127,27 @@ fn disk_test_relief_quanta_paces_and_gates_only_at_pin(
     let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
     let limits = Limits(rows: 64, byte_limit: 262144, postings: 4096)
     let mut next_key = 0u64
-    // 1. Build a real gap via one tend entry, then commit single-row turns while
-    //    peeking `relief_quanta` each turn until entering the relief zone.
-    for _ in 0u64 .. 32 {
-        if !typed_put(mut db, t, next_key, splitmix64(next_key)) {
-            fail("TEND-6 relief law: initial commit failed")
+    let finish = 65536u64 + 49152
+    let generation = db.accounting.checkpointed
+    let mut skipped = false
+    let mut stepped = false
+    let mut burst = false
+    let mut served = false
+    let mut gap = 0u64
+    for turn in 0u64 .. 2048 {
+        let before = accounts(db).journal
+        let paid = db.tend.paced
+        let left = match view db.tend.flight {
+            Some(flight) => flight.remaining,
+            None => 0u64
         }
-        next_key += 1
-    }
-    let _ = tend_needs_gate(mut db)
-    let gap_before = db.tend.largest_gap
-    if gap_before == 0 {
-        fail("TEND-6 relief law: expected non-zero largest_gap after initial batch")
-    }
-    while !relief_owed(db) limit 2048 {
-        if !typed_put(mut db, t, next_key, splitmix64(next_key)) {
-            fail("TEND-6 relief law: light commit failed")
-        }
-        next_key += 1
-        let q = relief_quanta(mut db)
-        if q != 0 {
-            if !relief_owed(db) {
-                fail("TEND-6 relief law: relief_quanta returned non-zero outside relief zone")
-            }
-            if q > 1 {
-                fail("TEND-6 relief law: light Pin turn requested \(q) quanta")
-            }
-            break
-        }
-    }
-    if db.tend.largest_gap < gap_before {
-        fail("TEND-6 relief law: relief_quanta shrank largest_gap")
-    }
-    if !relief_owed(db) || !relief_needs_gate(db) || !tend_needs_gate(mut db) {
-        fail("TEND-6 relief law: expected Pin to be owed and require the gate")
-    }
-    let pin_debt = match tend(mut db, limits) {
-        Ok(debt) => debt,
-        Error(take problem) => return Error(projector_refusal(take problem)),
-    }
-    match pin_debt.did {
-        Cut(Pin) => (),
-        _ => fail("TEND-6 relief law: expected Cut(Pin) on first relief quantum"),
-    }
-    if relief_needs_gate(db) || tend_needs_gate(mut db) {
-        fail("TEND-6 relief law: in-flight cut stage must not require the gate")
-    }
-    // 2. Light turns while in flight: must see skipped (0) turns and never > 1 quantum.
-    let mut skipped = 0u64
-    let mut stepped = 0u64
-    for _ in 0u64 .. 64 {
-        if !relief_owed(db) || option.is_none(db.tend.flight) {
-            break
-        }
-        if !typed_put(mut db, t, next_key, splitmix64(next_key)) {
-            fail("TEND-6 relief law: in-flight light commit failed")
-        }
-        next_key += 1
-        let q = relief_quanta(mut db)
-        if q == 0 {
-            skipped += 1
-        } else if q > 1 {
-            fail("TEND-6 relief law: light in-flight turn requested \(q) quanta")
+        let mark = db.tend.relief_mark
+        let width = if before > 85000 && !burst {
+            512u64
         } else {
-            if relief_needs_gate(db) {
-                fail("TEND-6 relief law: in-flight stage requested gate")
-            }
-            let _ = match tend(mut db, limits) {
-                Ok(debt) => debt,
-                Error(take problem) => return Error(projector_refusal(take problem)),
-            }
-            stepped += 1
+            1u64
         }
-    }
-    if skipped == 0 || stepped == 0 {
-        fail(
-            "TEND-6 relief law: expected both skipped (\(skipped)) and paced (\(stepped)) light turns",
-        )
-    }
-    // 3. Abrupt burst while still in flight: scales up quanta and finishes before H_w.
-    if option.is_some(db.tend.flight) {
-        let burst_end = next_key + 128
-        let committed = run(
-            mut db,
-            None,
-            (copy_env(t), next_key, burst_end),
-            fn(mut tx: Tx, env: (Table[u64, u64], u64, u64)) -> Result[(), Error] {
-                for k in env.1 .. env.2 {
-                    put(mut tx, env.0, k, splitmix64(k))?
-                }
-                Ok(())
-            },
-        )?
-        if let Committed(_) = committed {} else {
-            fail("TEND-6 relief law: burst commit failed")
-        }
-        next_key = burst_end
-        let burst_q = relief_quanta(mut db)
-        if burst_q < 2 {
-            fail("TEND-6 relief law: burst turn only earned \(burst_q) quanta")
-        }
-        for _ in 0 .. burst_q {
-            if !relief_owed(db) {
-                break
-            }
-            let debt = match tend(mut db, limits) {
-                Ok(debt) => debt,
-                Error(take problem) => return Error(projector_refusal(take problem)),
-            }
-            if let Cut(Install) = debt.did {
-                break
-            }
-        }
-        while option.is_some(db.tend.flight) limit 32 {
-            let _ = match tend(mut db, limits) {
-                Ok(debt) => debt,
-                Error(take problem) => return Error(projector_refusal(take problem)),
-            }
-        }
-    }
-    if accounts(db).backpressure_quanta != 0 {
-        fail("TEND-6 relief law: relief path triggered inline backpressure")
-    }
-    // 4. Hard backpressure fallback: committing past H_w without calling tend
-    //    must still trigger inline backpressure and bring U back below H_w.
-    let mut crossed = false
-    for _ in 0u64 .. 256 {
-        let end = next_key + 128
+        let end = next_key + width
         let committed = run(
             mut db,
             None,
@@ -897,19 +1160,93 @@ fn disk_test_relief_quanta_paces_and_gates_only_at_pin(
             },
         )?
         if let Committed(_) = committed {} else {
-            fail("TEND-6 relief law: backpressure commit failed")
+            fail("TEND-6: write failed")
         }
         next_key = end
-        if accounts(db).backpressure_quanta != 0 {
-            crossed = true
+        let after = accounts(db).journal
+        if db.accounting.checkpointed != generation {
             break
         }
+        if after >= finish || after >= high {
+            fail("TEND-6: cut missed the finish line")
+        }
+        let ran = db.tend.paced - paid
+        if after <= 65536 {
+            if ran != 0 || !relief_needs_gate(db) {
+                fail("TEND-6: premature cut")
+            }
+            if turn == 31 {
+                let _ = tend_needs_gate(mut db)
+                gap = db.tend.largest_gap
+            }
+            let _ = relief_quanta(mut db)
+            if db.tend.largest_gap < gap {
+                fail("TEND-6: peek shrank largest gap")
+            }
+        } else {
+            if !relief_owed(db) || relief_needs_gate(db) || tend_needs_gate(mut db) {
+                fail("TEND-6: bad in-flight gate")
+            }
+            if left == 0 {
+                if ran != 1 {
+                    fail("TEND-6: crossing did not pin")
+                }
+            } else {
+                let allowed = (after - mark) * left / (finish - mark)
+                if ran != allowed {
+                    fail("TEND-6: paid \(ran), bytes earned \(allowed)")
+                }
+                if width == 1 {
+                    skipped = skipped || ran == 0
+                    stepped = stepped || ran == 1
+                    if ran > 1 {
+                        fail("TEND-6: stacked light turn")
+                    }
+                } else {
+                    if ran < 2 {
+                        fail("TEND-6: burst failed to accelerate")
+                    }
+                    burst = true
+                }
+                if stepped && !served {
+                    let debt = tend(mut db, limits) ?=> projector_refusal
+                    if let Cut(_) = debt.did {} else {
+                        fail("TEND-6: relief lost priority")
+                    }
+                    if db.tend.relief_mark != after || relief_quanta(mut db) != 0 {
+                        fail("TEND-6: charged a tended step twice")
+                    }
+                    served = true
+                }
+            }
+        }
     }
-    if !crossed {
-        fail("TEND-6 relief law: untended commits never triggered backpressure fallback")
+    if !skipped
+        || !stepped
+        || !burst
+        || !served
+        || db.accounting.checkpointed != generation + 1
+        || accounts(db).backpressure_quanta != 0 {
+        fail("TEND-6: spread did not finish before backpressure")
     }
-    if accounts(db).journal >= high {
-        fail("TEND-6 relief law: backpressure left U at or above H_w")
+    let large = run(
+        mut db,
+        None,
+        (copy_env(t), next_key),
+        fn(mut tx: Tx, env: (Table[u64, u64], u64)) -> Result[(), Error] {
+            for k in env.1 .. env.1 + 16384 {
+                put(mut tx, env.0, k, splitmix64(k))?
+            }
+            Ok(())
+        },
+    )?
+    if let Committed(_) = large {} else {
+        fail("TEND-6: large write failed")
+    }
+    if accounts(db).backpressure_quanta == 0
+        || accounts(db).journal >= high
+        || option.is_some(db.tend.flight) {
+        fail("TEND-6: oversized write did not finish its cut")
     }
     close(take db)
 }
@@ -921,7 +1258,7 @@ fn tend_fill_journal(
     steps: Option[u64],
 ) -> Result[u64, Error] waits {
     let mut next_key = first
-    while !cut_due(db) limit 64 {
+    while option.is_none(db.tend.flight) && !cut_due(db) limit 64 {
         let batch_end = next_key + 128
         let seeded = run(
             mut db,
@@ -942,6 +1279,10 @@ fn tend_fill_journal(
 
 fn tend_start_cut(mut db: Db, rows: Table[u64, u64]) -> Result[CutStage, Error] waits {
     let _ = tend_fill_journal(mut db, rows, 0, Some(BLOB_LAW_STEPS))?
+    if let Some(flight) = view db.tend.flight {
+        assert(flight.commit_pin)
+        return Ok(Pin)
+    }
     for _ in 0u64 .. 64 {
         if let Cut(stage) = tend_law(mut db)?.did {
             return Ok(stage)

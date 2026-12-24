@@ -594,6 +594,20 @@ fn unlink_source(
     source: IncomingEdge,
     mut batch: DeadFrames,
 ) -> Result[(), store.Error] {
+    let mut pending: List[(u64, IncomingEdge)] = [(stamp, source)]
+    while let Some((next, owner)) = list.pop(mut pending) forever {
+        unlink_one(mut known, next, owner, mut batch, mut pending)?
+    }
+    Ok(())
+}
+
+fn unlink_one(
+    mut known: PageLocations,
+    stamp: u64,
+    source: IncomingEdge,
+    mut batch: DeadFrames,
+    mut pending: List[(u64, IncomingEdge)],
+) -> Result[(), store.Error] {
     if stamp == 0 {
         return Ok(())
     }
@@ -651,7 +665,7 @@ fn unlink_source(
         let child = children[slot]
         if !family_holds(known, mut others, child)
             && !list.contains(list.slice(children, 0, slot), child) {
-            unlink_source(mut known, child, FamilySource(family), mut batch)?
+            list.push(mut pending, (child, FamilySource(family)))
         }
     }
     Ok(())
@@ -688,10 +702,19 @@ pkg fn relocation_ancestors(known: PageLocations, bodies: List[u64]) -> Map[u64,
 // written with it, and returns the frame bytes newly marked. A fresh page is
 // written anyway, and so are the pages above it.
 pkg fn mark_moved(known: PageLocations, mut marked: Map[u64, ()], stamp: u64) -> u64 {
+    mark_additional(known, mut marked, map.new(), stamp)
+}
+
+fn mark_additional(
+    known: PageLocations,
+    mut marked: Map[u64, ()],
+    prior: Map[u64, ()],
+    stamp: u64,
+) -> u64 {
     let mut width = 0u64
     let mut pending: List[u64] = [stamp]
     while let Some(moved) = list.pop(mut pending) forever {
-        if map.contains(marked, moved) {
+        if map.contains(marked, moved) || map.contains(prior, moved) {
             continue
         }
         let Some(location) = disk_index_get(known.frames, moved) else {
@@ -734,6 +757,73 @@ pkg fn record_fresh_tree(
     class: u8,
     source: IncomingEdge,
 ) -> Result[(), store.Error] {
+    let mut pending: List[FreshVisit] = [VisitFresh(arc.share(root), source)]
+    while let Some(take next) = list.pop(mut pending) forever {
+        visit_fresh(mut known, take next, class, mut pending)?
+    }
+    Ok(())
+}
+
+type FreshVisit: shareable + send =
+    VisitFresh(Arc[page_layout.Page], IncomingEdge)
+    | VisitBlob(page_layout.BlobRef, IncomingEdge)
+    | FinishFresh(Arc[page_layout.Page], IncomingEdge, List[u64], u64)
+
+fn visit_fresh(
+    mut known: PageLocations,
+    take visit: FreshVisit,
+    class: u8,
+    mut pending: List[FreshVisit],
+) -> Result[(), store.Error] {
+    let (take root, source) = match take visit {
+        VisitFresh(take page, held) => (take page, held),
+        VisitBlob(reference, owner) => {
+            if map_has_location(known, reference.stamp) {
+                return add_page_source(mut known, reference.stamp, owner)
+            }
+            // An unwritten frame's place carries its length, so its charge
+            // and the cut's changed bytes are known before the layout.
+            let mut place = page_layout.unlocated_frame(reference.stamp)
+            place.logical = int.truncate(8 + reference.len)
+            place.wire = int.truncate(8 + reference.wire)
+            let direct = match disk_index_get(known.packs, reference.pack) {
+                Some(pack) => pack.class == 4,
+                None => false,
+            }
+            return insert_location(
+                mut known,
+                if direct {
+                    page_layout.blob_frame(reference)
+                } else {
+                    place
+                },
+                if direct {
+                    4
+                } else {
+                    1
+                },
+                0,
+                list.new(),
+                0,
+                Some(owner),
+            )
+        },
+        FinishFresh(take page, held, take outgoing, family) => {
+            let image = page_layout.image_of(page)
+            let mut place = page_layout.unlocated_frame(page_layout.stamp(image))
+            place.logical = int.truncate(page_layout.sealed_size(image))
+            place.wire = place.logical
+            return insert_location(
+                mut known,
+                place,
+                class,
+                image_width(image),
+                take outgoing,
+                family,
+                Some(held),
+            )
+        },
+    }
     let image = page_layout.image_of(root)
     let stamp = page_layout.stamp(image)
     if stamp == 0 || map_has_location(known, stamp) {
@@ -767,6 +857,7 @@ pkg fn record_fresh_tree(
     }
     let mut held = family_edges(take copies)
     let owner = FamilySource(family)
+    let mut children: List[FreshVisit] = list.new()
     for i in 0 .. list.len(outgoing) {
         if family_holds(known, mut held, outgoing[i]) {
             continue
@@ -781,51 +872,19 @@ pkg fn record_fresh_tree(
                 let Some(descendant) = page_layout.child(root, slot) else {
                     return Error(format.disk_fault("MANIFEST", 72, Dangling(child.stamp)))
                 }
-                record_fresh_tree(mut known, descendant, class, owner)?
+                list.push(mut children, VisitFresh(take descendant, owner))
             },
             Some(BlobEdge(reference)) => {
-                // An unwritten frame's place carries its length, so its charge
-                // and the cut's changed bytes are known before the layout.
-                let mut place = page_layout.unlocated_frame(reference.stamp)
-                place.logical = int.truncate(8 + reference.len)
-                place.wire = int.truncate(8 + reference.wire)
-                let direct = match disk_index_get(known.packs, reference.pack) {
-                    Some(pack) => pack.class == 4,
-                    None => false,
-                }
-                insert_location(
-                    mut known,
-                    if direct {
-                        page_layout.blob_frame(reference)
-                    } else {
-                        place
-                    },
-                    if direct {
-                        4
-                    } else {
-                        1
-                    },
-                    0,
-                    list.new(),
-                    0,
-                    Some(owner),
-                )?
+                list.push(mut children, VisitBlob(reference, owner))
             },
             None => (),
         }
     }
-    let mut place = page_layout.unlocated_frame(stamp)
-    place.logical = int.truncate(page_layout.sealed_size(image))
-    place.wire = place.logical
-    insert_location(
-        mut known,
-        place,
-        class,
-        image_width(image),
-        take outgoing,
-        family,
-        Some(source),
-    )
+    list.push(mut pending, FinishFresh(take root, source, take outgoing, family))
+    while let Some(take child) = list.pop(mut children) forever {
+        list.push(mut pending, take child)
+    }
+    Ok(())
 }
 
 pkg type HeldPage: shareable + send {
@@ -913,53 +972,25 @@ pkg fn plan_tree_frames(
     root: Arc[page_layout.Page],
     mut output: CutFrames,
 ) {
-    let image = page_layout.image_of(root)
-    let stamp = page_layout.stamp(image)
-    if !requires_emit(known, marked, stamp) || map.contains(output.emitted, stamp) {
-        return
-    }
-    map.insert(mut output.emitted, stamp, ())
-    let scanned = if may_own_edges(root) {
-        page_layout.count(image)
-    } else {
-        0
-    }
-    for slot in 0 .. scanned {
-        match page_layout.owning_edge(image, slot) {
-            Some(PageEdge(child)) => {
-                if child.stamp != 0
-                    && page_layout.tiered_root_at(image, slot) == None
-                    && requires_emit(known, marked, child.stamp) {
-                    let body = option.unwrap(page_layout.child(root, slot))
-                    plan_tree_frames(known, marked, body, mut output)
-                }
-            },
-            Some(BlobEdge(reference)) => {
-                if requires_emit(known, marked, reference.stamp)
-                    && !map.contains(output.emitted, reference.stamp) {
-                    let body = option.unwrap(page_layout.body(root, reference.body))
-                    list.push(mut output.blobs, BlobWrite(stamp: reference.stamp, body: take body))
-                    map.insert(mut output.emitted, reference.stamp, ())
-                }
-            },
-            None => (),
-        }
-    }
-    list.push(mut output.pages, PageWrite(stamp: stamp, body: arc.share(root)))
+    let mut stack: List[(Arc[page_layout.Page], u64)] = [(arc.share(root), 0)]
+    let mut room = 18446744073709551615u64
+    let _ = result.unwrap(plan_page_units(known, marked, mut stack, mut output, mut room))
 }
 
-// Puts the pages in level order, collection-map pages last. A child still
-// comes before every page that points to it.
+fn page_rank(page: Arc[page_layout.Page]) -> u64 {
+    let image = page_layout.image_of(page)
+    let tree = match page_layout.key_domain(image) {
+        Unprefixed => 0u64,
+        Collection => 1u64,
+        CollectionMap => 2u64
+    }
+    256 * tree + int.widen(page_layout.level(image))
+}
+
 pkg fn order_levels(mut cut: CutFrames) {
     let mut ranks: List[(u64, u64)] = list.with_capacity(list.len(cut.pages))
     for slot in 0 .. list.len(cut.pages) {
-        let image = page_layout.image_of(cut.pages[slot].body)
-        let tree = match page_layout.key_domain(image) {
-            Unprefixed => 0u64,
-            Collection => 1u64,
-            CollectionMap => 2u64
-        }
-        list.push(mut ranks, (256 * tree + int.widen(page_layout.level(image)), slot))
+        list.push(mut ranks, (page_rank(cut.pages[slot].body), slot))
     }
     list.sort_ordered(mut ranks)
     let mut ordered: List[PageWrite] = list.with_capacity(list.len(ranks))

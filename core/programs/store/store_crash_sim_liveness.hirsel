@@ -327,7 +327,7 @@ fn tend_settle_plans_no_cut(tasks: Tasks) -> Result[(), String] waits {
 
 const O5_SEED_ROWS: u64 = 1024
 
-const O5_STAGES: u64 = 14
+const O5_STAGES: u64 = 18
 
 fn o5_stage_rank(s: CutStage) -> u64 {
     match s {
@@ -341,10 +341,14 @@ fn o5_stage_rank(s: CutStage) -> u64 {
         Layout => 7,
         Lists => 8,
         Emit => 9,
-        Retire => 10,
-        Publish => 11,
-        Install => 12,
-        Remove => 13,
+        IndexTables => 10,
+        IndexDirectory => 11,
+        Retire => 12,
+        Publish => 13,
+        Install => 14,
+        Remove => 15,
+        Load => 16,
+        Hydrate => 17,
     }
 }
 
@@ -452,22 +456,40 @@ fn o5_read(db: Db, rows: Table[u64, Bytes], s: Snapshot) -> Result[Map[u64, u8],
 // every commit durable, run quanta until stage `target` has run, then cut
 // power. After recovery every row reads its edit, `tend` reaches idle, and
 // no pack file leaks. None when the cut finished without running `target`.
+fn o5_reopen(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    take db: Db,
+    root: Dir,
+) -> Result[(Db, Table[u64, Bytes]), String] waits {
+    close(take db) ?=> |_| string.from("O5: seed close failed")
+    let dir = host.open_dir(root, "store") ?=> |_| string.from("O5: seed directory missing")
+    let mut options = csim_publication_options()
+    options.create = false
+    let mut opened = open_funded(tasks, dir, c, r, options)
+        ?=> |_| string.from("O5: seed reopen failed")
+    let rows = csim_schema(mut opened) ?=> |_| string.from("O5: seed schema missing")
+    Ok((take opened, rows))
+}
+
 fn o5_cut_point(tasks: Tasks, target: u64) -> Result[Option[()], String] waits {
     let (c, _) = provide.clock(0, 0)
     let r = provide.random(3800 + target)
     let options = csim_publication_options()
-    let (take db, rows, root, take server) = match tend_store(tasks, c, r, true, O5_SEED_ROWS) {
+    let (take db, _, root, take server) = match tend_store(tasks, c, r, true, O5_SEED_ROWS) {
         Ok(take made) => take made,
         Error(_) => return Error(string.from("O5: the store for stage \(target) did not open")),
     }
-    let mut owned = take db
+    let (take opened, rows) = o5_reopen(tasks, c, r, take db, root)?
+    let mut owned = take opened
     if let Error(_) = tend_until_idle(mut owned) {
         return Error(string.from("O5: the seeded store for stage \(target) did not settle"))
     }
     let main = main_branch(owned)
     let mut commits = 0u64
     let mut newest: Option[Ticket] = None
-    while !cut_due(owned) && commits < 512 limit 512 {
+    while !cut_owed(owned) && commits < 512 limit 512 {
         match csim_commit(
             mut owned,
             main,
@@ -484,14 +506,17 @@ fn o5_cut_point(tasks: Tasks, target: u64) -> Result[Option[()], String] waits {
     let Some(t) = newest else {
         return Error(string.from("O5: no commit for stage \(target)"))
     }
-    if !cut_due(owned) {
+    if !cut_owed(owned) {
         return Error(string.from("O5: no cut fell due for stage \(target)"))
     }
     if let Error(_) = durable(mut owned, t) {
         return Error(string.from("O5: the commits for stage \(target) did not become durable"))
     }
-    let mut reached = false
+    let mut reached = option.is_some(owned.tend.flight) && target == o5_stage_rank(Pin)
     for _ in 0u64 .. 4096 {
+        if reached {
+            break
+        }
         let debt = match tend_law(mut owned) {
             Ok(take debt) => take debt,
             Error(
@@ -579,7 +604,7 @@ fn o5_cut_point(tasks: Tasks, target: u64) -> Result[Option[()], String] waits {
 @test
 fn tend_cut_survives_power_cut_at_each_stage(tasks: Tasks) -> Result[(), String] waits {
     let mut missed = string.new()
-    for target in 0 .. O5_STAGES {
+    for target in 0 ..= o5_stage_rank(Hydrate) {
         if let None = o5_cut_point(tasks, target)? {
             string.push(mut missed, " \(target)")
         }
@@ -676,18 +701,19 @@ fn o5_interleave_point(tasks: Tasks, after: u64) -> Result[Option[()], String] w
     let (c, _) = provide.clock(0, 0)
     let r = provide.random(4100 + after)
     let options = csim_publication_options()
-    let (take db, rows, root, take server) = match tend_store(tasks, c, r, true, O5_SEED_ROWS) {
+    let (take db, _, root, take server) = match tend_store(tasks, c, r, true, O5_SEED_ROWS) {
         Ok(take made) => take made,
         Error(_) => return Error(string.from("O5: the store for quantum \(after) did not open")),
     }
-    let mut owned = take db
+    let (take opened, rows) = o5_reopen(tasks, c, r, take db, root)?
+    let mut owned = take opened
     if let Error(_) = tend_until_idle(mut owned) {
         return Error(string.from("O5: the seeded store for quantum \(after) did not settle"))
     }
     let main = main_branch(owned)
     let mut commits = 0u64
     let mut newest: Option[Ticket] = None
-    while !cut_due(owned) && commits < 512 limit 512 {
+    while !cut_owed(owned) && commits < 512 limit 512 {
         match csim_commit(
             mut owned,
             main,
@@ -704,7 +730,7 @@ fn o5_interleave_point(tasks: Tasks, after: u64) -> Result[Option[()], String] w
     let Some(t) = newest else {
         return Error(string.from("O5: no commit for quantum \(after)"))
     }
-    if !cut_due(owned) {
+    if !cut_owed(owned) {
         return Error(string.from("O5: no cut fell due for quantum \(after)"))
     }
     if let Error(_) = durable(mut owned, t) {

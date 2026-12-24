@@ -57,11 +57,10 @@ fn load_table_rows(
     pack: u64,
     class: u8,
     rows: List[TablePosition],
+    mut stamps: Heap[u64],
     actual_images: Map[u64, u16],
     mut waiting: Map[u64, WaitingFrame],
 ) -> Result[(), store.Error] {
-    let mut stamps: List[u64] = list.new()
-    types.capacity(list.try_reserve(mut stamps, list.len(rows)))?
     for i in 0 .. list.len(rows) {
         let row = rows[list.len(rows) - 1 - i]
         let stamp: u64 = list.word_le(raw, row.at + 8)
@@ -111,19 +110,28 @@ fn load_table_rows(
         if !disk_index_insert(mut known.frames, place.stamp, take location, frame_edge_charge) {
             return Error(format.disk_fault(path, place.offset, Order))
         }
-        list.push(mut stamps, place.stamp)
+        heap.push(mut stamps, place.stamp)
     }
+    Ok(())
+}
+
+fn install_members(
+    mut known: PageLocations,
+    path: String,
+    pack: u64,
+    mut stamps: Heap[u64],
+    count: u64,
+) -> Result[(), store.Error] {
     // A table supplies a complete pack. Its live stamps are unique after
     // the frame inserts above. Build that range without a search per member.
-    if !list.is_empty(stamps) {
+    if count != 0 {
         let Some(next) = int.checked_add(pack, 1u64) else {
             return Error(format.disk_fault(path, 0, Order))
         }
-        list.sort_ordered(mut stamps)
         let mut keys: List[(u64, u64)] = list.new()
-        types.capacity(list.try_reserve(mut keys, list.len(stamps)))?
-        for stamp in stamps {
-            list.push(mut keys, (pack, stamp))
+        types.capacity(list.try_reserve(mut keys, count))?
+        for _ in 0 .. count {
+            list.push(mut keys, (pack, option.unwrap(heap.pop(mut stamps))))
         }
         let members = std.omap.from_sorted(
             mut known.members.ids,
@@ -135,7 +143,7 @@ fn load_table_rows(
             .values = std.omap.graft(
             mut known.members.ids,
             known.members.values,
-            (pack, 0),
+            keys[0u64],
             (next, 0),
             members,
         )
@@ -143,74 +151,235 @@ fn load_table_rows(
     Ok(())
 }
 
-// A cut prepares a private copy. On failure the installed cache still names
-// its checkpoint, and a retry starts from the same immutable index.
-pkg fn load_checkpoint_locations(
+type LoadingTable: send {
+    table: IndexTable,
+    visits: List[TableVisit],
+    end: u64,
+    raw: Bytes,
+    rows: List[TablePosition],
+    left: u64,
+    seq: u64,
+    class: u8,
+    path: String,
+    stamps: Heap[u64]
+}
+
+type LoadBatch {
+    known: PageLocations,
+    waiting: Map[u64, WaitingFrame],
+    table: LoadingTable,
+    room: u64
+}
+
+fn load_batch(mut batch: LoadBatch, actual: Map[u64, u16]) -> Result[(), store.Error] {
+    if batch.table.left == 0 {
+        let count = order.min(batch.room, heap.len(batch.table.stamps))
+        install_members(
+            mut batch.known,
+            batch.table.path,
+            batch.table.seq,
+            mut batch.table.stamps,
+            count,
+        )?
+        batch.room -= count
+        return Ok(())
+    }
+    let count = order.min(batch.room, batch.table.left)
+    let from = batch.table.left - count
+    load_table_rows(
+        mut batch.known,
+        batch.table.path,
+        batch.table.raw,
+        batch.table.seq,
+        batch.table.class,
+        list.slice(batch.table.rows, from, batch.table.left),
+        mut batch.table.stamps,
+        actual,
+        mut batch.waiting,
+    )?
+    batch.room -= count
+    batch.table.left = from
+    Ok(())
+}
+
+pkg type CheckpointLoad: send {
+    known: PageLocations,
+    input: IndexInput,
+    directory: CheckpointDirectory,
+    path: String,
+    waiting: Map[u64, WaitingFrame],
+    left: u64,
+    table: Option[LoadingTable]
+}
+
+pkg fn begin_checkpoint_load(
     d: Dir,
     id: store.StoreId,
     base: PageLocations,
-    actual_images: Map[u64, u16],
-) -> Result[PageLocations, store.Error] waits {
+) -> Result[CheckpointLoad, store.Error] waits {
     let Some(current) = view base.pending else {
         return Error(format.disk_fault("MANIFEST", 72, Malformed))
     }
     let root = option.unwrap(base.checkpoint)
-    let path = paged_pack_path(root.pack)?
-    let mut known = share_page_locations(base)
     let mut waiting: Map[u64, WaitingFrame] = map.new()
     visit_manifest_sources(mut waiting, current, expect_frame)?
-    let mut high = map.len(waiting)
+    let mut frames = 0u64
+    let mut inventory = std.omap.range(base.packs.values, Unbounded, Unbounded)
+    while let Some((_, pack)) = std.omap.next(mut inventory) forever {
+        frames = int.saturating_add(frames, int.widen(pack.frames))
+    }
+    types.capacity(map.try_reserve(mut waiting, frames))?
     let mut input = index_input(d, id)
     let directory = read_checkpoint_directory(mut input, root)?
-    let rows = view directory.packs.levels[0u64]
-    let count = list.len(rows) / DIRECTORY_SHAPE.width
-    for i in 0 .. count {
-        let at = DIRECTORY_SHAPE.width * (count - 1 - i)
+    let left = list.len(directory.packs.levels[0u64]) / DIRECTORY_SHAPE.width
+    Ok(CheckpointLoad(
+        known: share_page_locations(base),
+        input: take input,
+        directory: take directory,
+        path: paged_pack_path(root.pack)?,
+        waiting: take waiting,
+        left,
+        table: None,
+    ))
+}
+
+pkg fn checkpoint_load_units(
+    mut load: CheckpointLoad,
+    actual_images: Map[u64, u16],
+    units: u64,
+) -> Result[bool, store.Error] waits {
+    let root = option.unwrap(load.known.checkpoint)
+    let mut room = units
+    while room != 0 && (load.left != 0 || option.is_some(load.table)) forever {
+        if let Some(take held) = replace(mut load.table, None) {
+            let mut active = take held
+            let done = list.len(active.raw)
+            let width = index_table_bytes(active.table)
+            if done < width {
+                let chunk = order.min(
+                    width - done,
+                    order.min(INDEX_CHUNK, int.saturating_mul(room, CHECKPOINT_NODE_MAX)),
+                )
+                let part = index_bytes(
+                    mut load.input,
+                    active.table.root.pack,
+                    active.table.start + done,
+                    chunk,
+                )?
+                types.capacity(list.try_reserve(mut active.raw, chunk))?
+                list.append(mut active.raw, part)
+                room -= 1 + (chunk - 1) / CHECKPOINT_NODE_MAX
+                load.table = Some(take active)
+                continue
+            }
+            if let Some(visit) = list.pop(mut active.visits) {
+                let start = list.len(active.rows)
+                table_node(
+                    active.raw,
+                    active.path,
+                    active.table,
+                    visit,
+                    active.seq,
+                    active.class,
+                    mut active.end,
+                    mut active.rows,
+                    mut active.visits,
+                    room,
+                    fn(at: u64, row: TableRow) -> TablePosition {
+                        TablePosition(at, links: row.links)
+                    },
+                )?
+                room = int.saturating_sub(room, order.max(1u64, list.len(active.rows) - start))
+                active.left = list.len(active.rows)
+                load.table = Some(take active)
+                continue
+            }
+            let work = disk_allocation(
+                fn() -> Result[core.Cell[Option[LoadBatch]], store.Error] {
+                    Ok(cell.new(None))
+                },
+            )?
+            cell.set(
+                work,
+                Some(LoadBatch(
+                    known: replace(mut load.known, new_page_locations()),
+                    waiting: replace(mut load.waiting, map.new()),
+                    table: take active,
+                    room,
+                )),
+            )
+            let LoadBatch(
+                known: take known,
+                waiting: take waiting,
+                table: take next,
+                room: left,
+            ) = disk_allocation(
+                scoped fn() -> Result[LoadBatch, store.Error] {
+                    let mut batch = option.unwrap(cell.replace(work, None))
+                    load_batch(mut batch, actual_images)?
+                    Ok(take batch)
+                },
+            )?
+            load.known = take known
+            load.waiting = take waiting
+            room = left
+            if next.left != 0 || heap.len(next.stamps) != 0 {
+                load.table = Some(take next)
+            }
+            continue
+        }
+        load.left -= 1
+        room -= 1
+        let rows = view load.directory.packs.levels[0u64]
+        let at = DIRECTORY_SHAPE.width * load.left
         let seq: u64 = list.word_le(rows, at)
-        let class = directory_pack(path, rows, at)?.class
-        let Some(pack) = disk_index_get(known.packs, seq) else {
-            return Error(format.disk_fault(path, root.node.offset, Dangling(seq)))
+        let class = directory_pack(load.path, rows, at)?.class
+        let Some(pack) = disk_index_get(load.known.packs, seq) else {
+            return Error(format.disk_fault(load.path, root.node.offset, Dangling(seq)))
         }
         if pack.class != class {
-            return Error(format.disk_fault(path, root.node.offset, Malformed))
+            return Error(format.disk_fault(load.path, root.node.offset, Malformed))
         }
         let table = directory_table(rows, at)
         if table.root.pack == 0 {
             continue
         }
-        // Removal leaves map capacity unchanged. Repack between tables
-        // after a fourfold drop, before reading another table into memory.
-        let left = map.len(waiting)
-        high = order.max(high, left)
-        if high >= 4096 && left <= high / 4 {
-            waiting = clone(waiting)
-            high = left
-        }
-        let raw = index_bytes(mut input, table.root.pack, table.start, index_table_bytes(table))?
-        let frames = project_table(
-            raw,
-            seq,
-            class,
+        checked_table(load.path, table)?
+        load
+            .table = Some(LoadingTable(
+            raw: list.new(),
+            rows: list.new(),
+            left: 0,
             table,
-            fn(at: u64, row: TableRow) -> TablePosition {
-                TablePosition(at, links: row.links)
-            },
-        )?
-        load_table_rows(
-            mut known,
-            paged_pack_path(table.root.pack)?,
-            raw,
+            visits: table_visits(table),
+            end: 72,
             seq,
             class,
-            frames,
-            actual_images,
-            mut waiting,
-        )?
+            path: paged_pack_path(table.root.pack)?,
+            stamps: heap.new(),
+        ))
     }
+    Ok(load.left == 0 && option.is_none(load.table))
+}
+
+pkg fn finish_checkpoint_load(
+    take load: CheckpointLoad,
+) -> Result[PageLocations, store.Error] waits {
+    let CheckpointLoad(
+        known: take base,
+        input: take held,
+        directory: take directory,
+        path,
+        waiting,
+        ..,
+    ) = take load
+    let mut input = take held
     close_index_input(mut input)?
+    let root = option.unwrap(base.checkpoint)
     if !map.is_empty(waiting) {
         return Error(format.disk_fault(path, root.node.offset, Dangling(map.len(waiting))))
     }
+    let mut known = take base
     known.index_files = shared_index_files(loaded_index_files(directory, root)?)
     known.directory = Some(arc.new(take directory))
     known.pending = None
@@ -219,4 +388,15 @@ pkg fn load_checkpoint_locations(
 
 pkg fn install_checkpoint_locations(mut state: PackDiskState, take known: PageLocations) {
     state.installed.locations = take known
+}
+
+pkg fn load_checkpoint_locations(
+    d: Dir,
+    id: store.StoreId,
+    base: PageLocations,
+    actual_images: Map[u64, u16],
+) -> Result[PageLocations, store.Error] waits {
+    let mut load = begin_checkpoint_load(d, id, base)?
+    while !checkpoint_load_units(mut load, actual_images, 512)? forever {}
+    finish_checkpoint_load(take load)
 }
