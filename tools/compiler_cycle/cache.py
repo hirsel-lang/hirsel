@@ -562,7 +562,7 @@ def _each_program(cli: Path, names: tuple[str, ...], root: Path) -> list[str]:
 def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = ROOT, shared: bool = False) -> Path:
     """Build programs `names` for `target` with this machine's `kit` into the new directory `out`, beside a PROGRAM_LIST.
 
-    The name `dev` stands for all that `hirsel dev` starts.
+    The name `dev` stands for all that serving a Place with `hirsel dev` and calling it starts.
 
     The user cache keeps each under a key of everything it is built from. A `shared` call also takes images from the
     remote cache and sends it those it built from a commit. Releases and seeds carry only programs built for them."""
