@@ -1,5 +1,6 @@
+// `Held[Choice]` in a signature gives the headers a copy to make, without which a session keeps none.
 fn session_lib(variants: String, width: String) -> String {
-    "pub type Choice = \(variants)\npub fn pick(c: Choice) -> u64 { match c { First => 1u64, other => 2u64 } }\npub fn width\(width)\n"
+    "pub type Held[T] { item: T }\npub fn hold(c: Choice) -> Held[Choice] { Held(item: c) }\npub type Choice = \(variants)\npub fn pick(c: Choice) -> u64 { match c { First => 1u64, other => 2u64 } }\npub fn width\(width)\n"
 }
 
 // `count` callers of `width`, so one edit of its result refuses more bodies than a session's history holds.
@@ -15,45 +16,78 @@ fn session_manifest(extra: String) -> String {
     "pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"lib.hirsel\", \"lib\"), (\"main.hirsel\", \"main\")], dependencies: []\(extra))\n"
 }
 
-fn session_workspace(manifest: String, lib: String, main_text: String) -> compiler.Workspace {
-    let mut files: List[compiler.WorkspaceFile] = list.new()
-    for (
-        path,
-        body,
-    ) in [
-        ("hirsel.hdata", clone(manifest)),
-        ("lib.hirsel", clone(lib)),
-        ("main.hirsel", clone(main_text)),
-    ] {
+// The files of one state of a workspace, by member and path.
+type SessionFiles = List[(String, String, String)]
+
+fn session_root(manifest: String, lib: String, main_text: String) -> SessionFiles {
+    [
+        (clone(diagnostics.ROOT_MEMBER), "hirsel.hdata", clone(manifest)),
+        (clone(diagnostics.ROOT_MEMBER), "lib.hirsel", clone(lib)),
+        (clone(diagnostics.ROOT_MEMBER), "main.hirsel", clone(main_text)),
+    ]
+}
+
+fn session_open(files: SessionFiles) -> workspace.Provider {
+    let mut members: List[compiler.WorkspaceMember] = list.new()
+    let mut dirs: List[String] = list.new()
+    for (dir, path, body) in files {
+        let mut at = 0u64
+        while at < list.len(dirs) && dirs[at] != dir {
+            at += 1
+        }
+        if at == list.len(dirs) {
+            list.push(mut dirs, clone(dir))
+            list.push(
+                mut members,
+                compiler.WorkspaceMember(directory: clone(dir), files: list.new()),
+            )
+        }
         list.push(
-            mut files,
+            mut members[at].files,
             compiler.WorkspaceFile(path: clone(path), content: clone(string.as_bytes(body))),
         )
     }
-    compiler.Workspace(
-        members: [
-            compiler.WorkspaceMember(directory: clone(diagnostics.ROOT_MEMBER), files: take files),
-        ],
-        pins: list.new(),
-        target: "host",
-        include_tests: false,
+    let mut root: Option[Bytes] = None
+    if dirs[0] != diagnostics.ROOT_MEMBER {
+        let mut names = ""
+        for dir in dirs {
+            names = "\(names)\"\(dir)\", "
+        }
+        root = Some(clone(string.as_bytes("pkg_v1.Workspace(members: [\(names)])\n")))
+    }
+    let mut p = workspace.new()
+    workspace.open(
+        mut p,
+        compiler.Workspace(
+            members: take members,
+            pins: list.new(),
+            target: "host",
+            include_tests: false,
+        ),
+        take root,
+        None,
+        None,
     )
+    take p
 }
 
-fn session_edits(manifest: String, lib: String, main_text: String) -> List[compiler.WorkspaceEdit] {
+// What turns the files `was` into `files`.
+fn session_edits(was: SessionFiles, files: SessionFiles) -> List[compiler.WorkspaceEdit] {
     let mut edits: List[compiler.WorkspaceEdit] = list.new()
-    for (
-        path,
-        body,
-    ) in [
-        ("hirsel.hdata", clone(manifest)),
-        ("lib.hirsel", clone(lib)),
-        ("main.hirsel", clone(main_text)),
-    ] {
+    for (dir, path, _) in was {
+        let mut kept = false
+        for (d, f, _) in files {
+            kept = kept || d == dir && f == path
+        }
+        if !kept {
+            list.push(mut edits, Delete(directory: clone(dir), path: clone(path)))
+        }
+    }
+    for (dir, path, body) in files {
         list.push(
             mut edits,
             Put(
-                directory: clone(diagnostics.ROOT_MEMBER),
+                directory: clone(dir),
                 file: compiler.WorkspaceFile(
                     path: clone(path),
                     content: clone(string.as_bytes(body)),
@@ -64,11 +98,19 @@ fn session_edits(manifest: String, lib: String, main_text: String) -> List[compi
     take edits
 }
 
-// Every published diagnostic, then the hover and the definition at every byte of both files.
-fn session_answers(p: workspace.Provider, lib: String, main_text: String) -> List[String] {
+// Every published diagnostic, then the hover and the definition at every byte of the source files.
+fn session_answers(p: workspace.Provider, files: SessionFiles) -> List[String] {
     let mut out: List[String] = list.new()
     let mut docs: List[text.Document] = list.new()
-    for (path, body) in [("/ws/lib.hirsel", clone(lib)), ("/ws/main.hirsel", clone(main_text))] {
+    for (dir, file, body) in files {
+        if file == "hirsel.hdata" {
+            continue
+        }
+        let path = if dir == diagnostics.ROOT_MEMBER {
+            "/ws/\(file)"
+        } else {
+            "/ws/\(dir)/\(file)"
+        }
         list.push(
             mut docs,
             text.open_document("file://\(path)", clone(path), 1, clone(string.as_bytes(body))),
@@ -104,17 +146,10 @@ fn session_answers(p: workspace.Provider, lib: String, main_text: String) -> Lis
     take out
 }
 
-fn session_expect_cold(
-    live: workspace.Provider,
-    step: String,
-    manifest: String,
-    lib: String,
-    main_text: String,
-) {
-    let mut cold = workspace.new()
-    workspace.open(mut cold, session_workspace(manifest, lib, main_text), None, None, None)
-    let warm = session_answers(live, lib, main_text)
-    let fresh = session_answers(cold, lib, main_text)
+fn session_expect_cold(live: workspace.Provider, step: String, files: SessionFiles) {
+    let cold = session_open(files)
+    let warm = session_answers(live, files)
+    let fresh = session_answers(cold, files)
     for i in 0u64 .. list.len(fresh) {
         if i == list.len(warm) {
             fail("\(step): the open server lacks \(fresh[i])")
@@ -131,31 +166,40 @@ fn session_expect_cold(
 // One edit: its name, the refusals after it, the bodies it may check, and the manifest and both files.
 type SessionStep = (String, Option[u64], Option[u64], String, String, String)
 
-// After each step a server that stayed open answers as one opened on the same files.
 fn session_replay(steps: List[SessionStep]) {
-    let mut live = workspace.new()
-    for i in 0u64 .. list.len(steps) {
-        let (step, want, most, manifest, lib_text, main_text) = view steps[i]
-        if i == 0 {
-            workspace.open(
-                mut live,
-                session_workspace(manifest, lib_text, main_text),
-                None,
-                None,
-                None,
-            )
-        } else {
-            workspace.edit(mut live, session_edits(manifest, lib_text, main_text))
+    let mut states: List[SessionState] = list.new()
+    for (step, want, most, manifest, lib_text, main_text) in steps {
+        list.push(
+            mut states,
+            (clone(step), clone(want), clone(most), session_root(manifest, lib_text, main_text)),
+        )
+    }
+    session_follow(states)
+}
+
+// A state of any files: its name, the refusals in it, the bodies it may check, and the files.
+type SessionState = (String, Option[u64], Option[u64], SessionFiles)
+
+// After each step a server that stayed open answers as one opened on the same files.
+fn session_follow(states: List[SessionState]) {
+    let mut live = session_open(states[0].3)
+    for i in 0u64 .. list.len(states) {
+        let (step, want, most, files) = view states[i]
+        if i != 0 {
+            workspace.edit(mut live, session_edits(states[i - 1].3, files))
         }
         let (checked, _) = workspace.last_work_stats(live)
         if let Some(n) = view most && checked > n {
             fail("\(step): \(checked) bodies checked, expected at most \(n)")
         }
-        let refused = list.len(workspace.diagnostics(live).members[0].diagnostics.rows)
+        let mut refused = 0u64
+        for member in workspace.diagnostics(live).members {
+            refused += list.len(member.diagnostics.rows)
+        }
         if let Some(n) = view want && n != refused {
             fail("\(step): \(refused) refusals, expected \(n)")
         }
-        session_expect_cold(live, step, manifest, lib_text, main_text)
+        session_expect_cold(live, step, files)
     }
 }
 
@@ -499,24 +543,108 @@ fn a_body_put_back_resolves_the_names_now_in_scope() -> Result[(), ()] {
 fn a_loop_without_a_limit_is_reported_beside_a_refused_body() -> Result[(), ()] {
     let main_text =
         "fn spin(n: u64) -> u64 { let mut i = 0u64; while i < n { i += 1 }; i }\nfn bad() -> u64 { missing }\n"
-    let mut p = workspace.new()
     let manifest = session_manifest(", stated_loops: Some(true)")
-    workspace.open(
-        mut p,
-        session_workspace(
-            manifest,
-            session_lib("First | Second", "(n: u64) -> u64 { n }"),
-            main_text,
-        ),
-        None,
-        None,
-        None,
-    )
+    let lib = session_lib("First | Second", "(n: u64) -> u64 { n }")
+    let p = session_open(session_root(manifest, lib, main_text))
     let answer = workspace.diagnostics(p)
     let mut lines: List[u64] = list.new()
     for row in answer.members[0].diagnostics.rows {
         list.push(mut lines, row.at.line)
     }
     assert(lines == [1, 2])
+    Ok(())
+}
+
+fn session_member(name: String, sources: String, needs: String) -> String {
+    "pkg_v1.Package(name: \"local/\(name)\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(sources)], dependencies: [\(needs)])\n"
+}
+
+// A package `app` that calls the package `lib`, whose bodies are given. It depends on it when `linked`.
+fn session_pair(
+    sources: String,
+    linked: bool,
+    bodies: List[(String, String)],
+    width: String,
+) -> SessionFiles {
+    let needs = if linked {
+        "(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))"
+    } else {
+        ""
+    }
+    let mut files: SessionFiles = [
+        ("app", "hirsel.hdata", session_member("app", clone(sources), clone(needs))),
+    ]
+    for (path, body) in bodies {
+        list.push(mut files, ("app", clone(path), clone(body)))
+    }
+    list.push(
+        mut files,
+        ("lib", "hirsel.hdata", session_member("lib", "(\"lib.hirsel\", \"lib\")", "")),
+    )
+    list.push(
+        mut files,
+        (
+            "lib",
+            "lib.hirsel", "pub type Held[T] { item: T }\npub fn hold(n: u64) -> Held[u64] { Held(item: n) }\npub fn width(n: u64) -> u64 { \(width) }\npub fn first[T](v: List[T]) -> u64 { list.len(v) }\n",
+        ),
+    )
+    take files
+}
+
+fn session_app(text: String) -> List[(String, String)] {
+    [("main.hirsel", clone(text))]
+}
+
+// A dependency, files that come and go, and another package's bodies all change what a name means
+// without touching the function that uses it.
+@test
+fn names_from_other_files_and_packages_are_looked_up_again() -> Result[(), ()] {
+    let one = "(\"main.hirsel\", \"main\")"
+    let two = "(\"main.hirsel\", \"main\"), (\"more.hirsel\", \"more\")"
+    let direct = "pub fn main_val() -> u64 { lib.width(3u64) + lib.first([1u64]) }\n"
+    let calls = "pub fn main_val() -> u64 { more.extra(3u64) + lib.first([1u64]) }\n"
+    let extra = "pub fn extra(n: u64) -> u64 { lib.width(n) }\n"
+    let both: List[
+        (String, String),
+    ] = [("main.hirsel", clone(calls)), ("more.hirsel", clone(extra))]
+    session_follow([
+        ("open", Some(0), None, session_pair(one, true, session_app(direct), "n")),
+        (
+            "a dependency's body",
+            Some(0),
+            None,
+            session_pair(one, true, session_app(direct), "n + 1u64"),
+        ),
+        // Both packages report it.
+        (
+            "a dependency's body refused",
+            Some(2),
+            None,
+            session_pair(one, true, session_app(direct), "missing"),
+        ),
+        (
+            "a dependency's body put back",
+            Some(0),
+            None,
+            session_pair(one, true, session_app(direct), "n"),
+        ),
+        (
+            "the dependency removed",
+            Some(1),
+            None,
+            session_pair(one, false, session_app(direct), "n"),
+        ),
+        ("the dependency added", Some(0), None, session_pair(one, true, session_app(direct), "n")),
+        ("a file missing", Some(1), None, session_pair(one, true, session_app(calls), "n")),
+        ("a file added", Some(0), None, session_pair(two, true, both, "n")),
+        ("a body beside it", Some(0), None, session_pair(two, true, both, "n + 2u64")),
+        (
+            "the file removed",
+            Some(1),
+            None,
+            session_pair(one, true, session_app(calls), "n + 2u64"),
+        ),
+        ("undo", Some(0), None, session_pair(two, true, both, "n + 2u64")),
+    ])
     Ok(())
 }
