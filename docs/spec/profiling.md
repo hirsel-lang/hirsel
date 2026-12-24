@@ -796,6 +796,12 @@ signal that killed it. At most one has a value. Both are null when the end was n
 an attach, a rolling snapshot or a macOS capture. The summary's text says when a program failed
 and when its end is unknown.
 
+On Linux SIGHUP, SIGINT, SIGQUIT or SIGTERM to `prof` does not discard the capture. `prof run`
+and `prof exec` pass the first one to the program, wait for it to end and write the profile. A
+second kills the program with SIGKILL, and the profile is still written. The death of the process
+that started `prof`, as when Ctrl+C ends `hirsel prof run`, counts as a SIGINT. Under
+`prof attach` such a signal ends the capture and the program is not signalled.
+
 Query results encode
 unsigned integers above 2^53 as decimal strings.
 The `truncated_stacks` warning applies when more than 0.5% of received CPU
@@ -1458,15 +1464,16 @@ The task switch controls join collection too. `runtime_trace_complete` says
 only whether END arrived. Compare `runtime_workers_expected` with
 `runtime_workers_observed` for coverage and `runtime_workers_retired` for
 retirement. Missing END leaves the expected
-count unknown. Without a runtime stream, task, join and memory collection
+count and every lost total unknown. Those totals have no `run_meta` key then, and
+JSON quality gives them as null. Without a runtime stream, task, join and memory collection
 are disabled. `run_meta` and JSON quality expose `cpu_enabled`, `tasks_enabled`,
 `joins_enabled` and `memory_enabled`. CPU refers to the sampling event
 actually selected. An absent key means unknown.
 
 `runtime_events_lost` sums received footer totals. The located counts
 `runtime_tasks_lost`, `runtime_joins_lost`, `runtime_memory_lost` and
-`runtime_cpu_lost` come from gaps, including those received before a
-truncated footer. With all workers accounted for, `mem_records_emitted`
+`runtime_cpu_lost` come from gaps. The loss ledger keeps the gaps received
+before a truncated end. With all workers accounted for, `mem_records_emitted`
 sums producer attempts and `mem_records_lost` subtracts received records
 from that sum. Otherwise only observed memory drops are reported and
 the attempt count is absent. Observations take no scheduler turn and add

@@ -290,7 +290,8 @@ Kind 28 reports losses, and lost counters apart from lost task records.
 After a retention lookup overflows, subsequent peak and end counts stay
 null. Inspect `runtime_trace_complete`, `runtime_events_lost`,
 `runtime_memory_lost` and `runtime_unpaired_events` before using totals.
-An interrupted run may lack the final records and footers.
+The records are written when the program ends by itself. A program that a
+signal kills leaves none, so its losses are unknown and not 0.
 
 ### Wire records and socket scope
 
