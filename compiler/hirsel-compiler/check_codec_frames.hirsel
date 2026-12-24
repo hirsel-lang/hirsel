@@ -5,58 +5,117 @@ fn frame_base(name: String) -> String {
     }
 }
 
-// Only exact applications can share a typed stack. Reject nested or
-// argument-changing mentions rather than recursing outside the frame loop.
-fn frame_group(
-    m: source.syntax.Module,
-    name: String,
-    ranges: List[source.syntax.Range],
-    payloads: Map[String, List[Part]],
+// A type that a frame loop builds in its own frames, beside the loop's root: another
+// declaration of the cycle, or a container that holds one inside another container.
+type Target {
+    ty: String,
     sum: bool,
-    payload: bool,
+    cases: List[Case],
+}
+
+// Finds the containers in type `id` that need frames of their own and adds them to `targets`.
+// `held` says that a field or payload holds the type itself, which reads its container in place.
+// Only exact applications can share a typed stack, so another mention of a member is refused.
+fn frame_type(
+    m: source.syntax.Module,
+    id: source.syntax.TypeId,
     names: Map[String, String],
+    members: Map[String, bool],
+    held: bool,
+    mut targets: List[Target],
 ) -> bool {
-    let base = frame_base(name)
-    let suffix = string.slice(name, string.byte_len(base), string.byte_len(name))
-    for r in ranges {
-        for i in low(r) .. high(r) {
-            let ty = m.fields[i].ty
-            let Some(s) = shape_of(m, ty, names) else {
-                return false
-            }
-            let mut named: List[String] = ir.empty_list()
-            match s {
-                Seq(item: e) if e == name || !payload && map.contains(payloads, e) => continue,
-                With(ty: e) if (!payload || !sum) && map.contains(payloads, e) => continue,
-                With(ty: e) | Maybe(item: e) if sum && payload && e == name => continue,
-                Outcome(ok: ok, err: err) if !payload => {
-                    let source.syntax.Named(args: a, ..) = source.syntax.type_expr_of(m, ty) else {
-                        return false
-                    }
-                    if !map.contains(payloads, ok) {
-                        codec_mentions(m, m.type_args[low(a)], names, mut named)
-                    }
-                    if !map.contains(payloads, err) {
-                        codec_mentions(m, m.type_args[low(a) + 1], names, mut named)
-                    }
-                },
-                Table(value: e, ..) if e == name => {
-                    let source.syntax.Named(args: a, ..) = source.syntax.type_expr_of(m, ty) else {
-                        return false
-                    }
-                    codec_mentions(m, m.type_args[low(a)], names, mut named)
-                },
-                _ => codec_mentions(m, ty, names, mut named),
-            }
-            for n in named {
-                if n == base
-                    || !map.is_empty(payloads) && map.contains(payloads, ir.cat2(n, suffix)) {
+    let (Some(shape), Some(text)) = (shape_of(m, id, names), codec_spelling(m, id, names)) else {
+        return false
+    }
+    if map.contains(members, text) || !frame_mentions(m, id, names, members) {
+        return true
+    }
+    let source.syntax.Named(args: a, ..) = source.syntax.type_expr_of(m, id) else {
+        return false
+    }
+    let ctors: List[String] = match shape {
+        Seq(..) => [],
+        Table(..) => if frame_mentions(m, m.type_args[low(a)], names, members) {
+            return false
+        } else {
+            []
+        },
+        Maybe(..) => ["Some"],
+        Outcome(..) => ["Ok", "Error"],
+        _ => return false,
+    }
+    let sum = !held && !list.is_empty(ctors)
+    let mut known = false
+    for t in targets {
+        known = known || t.ty == text
+    }
+    if !held && !known {
+        let mut cases: List[Case] = ir.empty_list()
+        if !sum {
+            let whole = Part(
+                label: "",
+                shape: ir.dup(shape),
+                text: ir.dup(text),
+                wire: "",
+                default: "",
+            )
+            ir.push(mut cases, frame_case("", [take whole]))
+        } else if list.len(ctors) == 1 {
+            ir.push(mut cases, frame_case("None", ir.empty_list()))
+        }
+        if sum {
+            for i in 0u64 .. list.len(ctors) {
+                let arg = m.type_args[low(a) + i]
+                let Some(item) = codec_spelling(m, arg, names) else {
                     return false
                 }
+                // The codec of any other type says whether its encoding can be empty.
+                let shape = if frame_mentions(m, arg, names, members) {
+                    match shape_of(m, arg, names) {
+                        Some(take s) => take s,
+                        None => return false,
+                    }
+                } else {
+                    With(ty: ir.dup(item))
+                }
+                let part = Part(
+                    label: "",
+                    shape: take shape,
+                    text: take item,
+                    wire: "",
+                    default: "",
+                )
+                ir.push(mut cases, frame_case(ctors[i], [take part]))
             }
+        }
+        ir.push(mut targets, Target(ty: take text, sum, cases: take cases))
+    }
+    for i in low(a) .. high(a) {
+        if !frame_type(m, m.type_args[i], names, members, sum, mut targets) {
+            return false
         }
     }
     true
+}
+
+fn frame_case(name: String, take parts: List[Part]) -> Case {
+    Case(name: ir.dup(name), wire: "", previous: ir.empty_list(), removed: false, parts: take parts)
+}
+
+fn frame_mentions(
+    m: source.syntax.Module,
+    id: source.syntax.TypeId,
+    names: Map[String, String],
+    members: Map[String, bool],
+) -> bool {
+    let mut named: List[String] = ir.empty_list()
+    codec_mentions(m, id, names, mut named)
+    for (member, _) in members {
+        if list.contains(named, frame_base(member)) {
+            return true
+        }
+    }
+    false
 }
 
 fn frame_fields(prefix: String, xs: List[String]) -> String {
@@ -87,7 +146,11 @@ fn frame_saved(k: u64) -> List[String] {
     xs
 }
 
+// A container's only case has no name: its one part is the whole value.
 fn frame_value(c: Case, sum: bool) -> String {
+    if string.is_empty(c.name) {
+        return "take d_p0"
+    }
     if sum && list.is_empty(c.parts) {
         return ir.dup(c.name)
     }
@@ -101,8 +164,18 @@ fn frame_value(c: Case, sum: bool) -> String {
     frame_fields(ir.cat2(c.name, "("), fields)
 }
 
+// One state of the loop: a record, a container or one case of a sum, whose finished value
+// `d_ready<home>` takes. With `tags` it reads the tag of a sum other than the root instead, and
+// that many cases follow it.
+type FrameSlot {
+    case: Case,
+    home: u64,
+    sum: bool,
+    tags: u64,
+}
+
 // Zero enters the root. The declaration's cases occupy 1..count, followed
-// by the payload records. Each suspended field has its own typed stack.
+// by the other targets. Each suspended field has its own typed stack.
 type FrameEdge {
     parent: u64,
     field: u64,
@@ -333,13 +406,12 @@ fn frame_resume(mut l: Lets, c: Case, r: u64, e: FrameEdge, mut stacks: String) 
 
 fn frame_segment(
     mut l: Lets,
-    c: Case,
+    slot: FrameSlot,
     v: u64,
     from: u64,
     edges: List[FrameEdge],
-    count: u64,
-    sum: bool,
 ) -> String {
+    let c = view slot.case
     let mut s = ir.empty_text()
     let mut r = 0u64
     for k in from .. list.len(c.parts) {
@@ -365,12 +437,7 @@ fn frame_segment(
             ir.put_text5(mut s, "let d_p", ir.int_text(k), " = ", take_part(mut l, p.shape), "\n")
         }
     }
-    let dest = if v < count {
-        0u64
-    } else {
-        v + 1
-    }
-    ir.cat6(s, "d_ready", ir.int_text(dest), " = Some(", frame_value(c, sum && v < count), ")\n")
+    ir.cat6(s, "d_ready", ir.int_text(slot.home), " = Some(", frame_value(c, slot.sum), ")\n")
 }
 
 fn frame_decode(
@@ -378,10 +445,13 @@ fn frame_decode(
     name: String,
     original: List[Case],
     sum: bool,
-    payloads: Map[String, List[Part]],
+    others: List[Target],
 ) -> String {
-    let mut cases = ir.dup(original)
-    let count = list.len(cases)
+    let count = list.len(original)
+    let mut slots: List[FrameSlot] = ir.empty_list()
+    for c in original {
+        ir.push(mut slots, FrameSlot(case: ir.dup(c), home: 0, sum, tags: 0))
+    }
     let mut targets: Map[String, u64] = map.new()
     map.insert(mut targets, ir.dup(name), 0)
     let mut stacks = ir.cat3(
@@ -389,35 +459,39 @@ fn frame_decode(
         name,
         "] = None\n",
     )
-    for (record, fields) in payloads {
-        let pc = list.len(cases) + 1
-        map.insert(mut targets, ir.dup(record), pc)
-        ir.push(
-            mut cases,
-            Case(
-                name: frame_base(record),
-                wire: "",
-                previous: ir.empty_list(),
-                removed: false,
-                parts: ir.dup(fields),
-            ),
-        )
-        ir.put_text5(
-            mut stacks,
-            "let mut d_ready",
-            ir.int_text(pc),
-            ": Option[",
-            record,
-            "] = None\n",
-        )
+    let mut tagged = sum
+    let mut enter = if sum {
+        "if d_pc == 0 { d_pc = 1 + int.widen(std.codec.take_tag(d_b, mut d_at, \(count))?) }"
+    } else {
+        "if d_pc == 0 { d_pc = 1 }"
+    }
+    for t in others {
+        let pc = list.len(slots) + 1
+        map.insert(mut targets, ir.dup(t.ty), pc)
+        if t.sum {
+            let tags = list.len(t.cases)
+            tagged = true
+            ir.push(
+                mut slots,
+                FrameSlot(case: frame_case("", ir.empty_list()), home: pc, sum: true, tags),
+            )
+            ir.put_text(
+                mut enter, " else if d_pc == \(pc) { d_pc = \(pc + 1) + int.widen(std.codec.take_tag(d_b, mut d_at, \(tags))?) }",
+            )
+        }
+        for c in t.cases {
+            ir.push(mut slots, FrameSlot(case: ir.dup(c), home: pc, sum: t.sum, tags: 0))
+        }
+        ir.put_text(mut stacks, "let mut d_ready\(pc): Option[\(t.ty)] = None\n")
     }
     let mut edges: List[FrameEdge] = ir.empty_list()
-    for v in 0u64 .. list.len(cases) {
-        if cases[v].removed {
+    for v in 0u64 .. list.len(slots) {
+        let c = view slots[v].case
+        if c.removed {
             continue
         }
-        for k in 0u64 .. list.len(cases[v].parts) {
-            if let Outcome(ok: ok, err: err) = cases[v].parts[k].shape {
+        for k in 0u64 .. list.len(c.parts) {
+            if let Outcome(ok: ok, err: err) = c.parts[k].shape {
                 if let Some(child) = map.get(targets, ok) {
                     ir.push(
                         mut edges,
@@ -432,7 +506,7 @@ fn frame_decode(
                 }
                 continue
             }
-            let t = match cases[v].parts[k].shape {
+            let t = match c.parts[k].shape {
                 Seq(item: t) | Maybe(item: t) | With(ty: t) | Table(value: t, ..) => ir.dup(t),
                 _ => continue,
             }
@@ -442,25 +516,21 @@ fn frame_decode(
         }
     }
     let mut body = "loop {\n"
-    if sum {
-        ir.put_text(
-            mut body,
-            ir.numbered(
-                "let d_start = d_at\nif d_pc == 0 { d_pc = 1 + int.widen(std.codec.take_tag(d_b, mut d_at, ",
-                count,
-                ")?) }\n",
-            ),
-        )
-    } else {
-        ir.put_text(mut body, "if d_pc == 0 { d_pc = 1 }\n")
+    if tagged {
+        ir.put_text(mut body, "let d_start = d_at\n")
     }
-    for v in 0u64 .. list.len(cases) {
+    ir.put_text2(mut body, enter, "\n")
+    for v in 0u64 .. list.len(slots) {
+        let slot = view slots[v]
+        if slot.tags > 0 {
+            continue
+        }
         ir.put_text(mut body, ir.numbered("if d_pc == ", v + 1, " {\n"))
-        if cases[v].removed {
+        if slot.case.removed {
             ir.put_text(mut body, "return Error(std.codec.invalid_at(d_start))\n")
         } else {
-            if sum && v < count {
-                if let Some(test) = empty_parts(mut l, cases[v].parts) {
+            if slot.sum {
+                if let Some(test) = empty_parts(mut l, slot.case.parts) {
                     ir.put_text3(
                         mut body,
                         "if ",
@@ -469,23 +539,23 @@ fn frame_decode(
                     )
                 }
             }
-            ir.put_text(mut body, frame_segment(mut l, cases[v], v, 0, edges, count, sum))
+            ir.put_text(mut body, frame_segment(mut l, slot, v, 0, edges))
         }
         ir.put_text(mut body, "} else ")
     }
     for r in 0u64 .. list.len(edges) {
         let e = edges[r]
-        let c = view cases[e.parent]
-        ir.put_text(mut body, ir.numbered("if d_pc == ", list.len(cases) + 1 + r, " {\n"))
-        ir.put_text(mut body, frame_resume(mut l, c, r, e, mut stacks))
-        ir.put_text(mut body, frame_segment(mut l, c, e.parent, e.field + 1, edges, count, sum))
+        let slot = view slots[e.parent]
+        ir.put_text(mut body, ir.numbered("if d_pc == ", list.len(slots) + 1 + r, " {\n"))
+        ir.put_text(mut body, frame_resume(mut l, slot.case, r, e, mut stacks))
+        ir.put_text(mut body, frame_segment(mut l, slot, e.parent, e.field + 1, edges))
         ir.put_text(mut body, "} else ")
     }
     ir.put_text(
         mut body,
         ir.numbered(
             "{ return Error(std.codec.invalid_at(d_at)) }\nlet Some(d_r) = list.pop(mut d_ts) else { return Ok(option.unwrap(take d_ready0)) }\nd_pc = ",
-            list.len(cases) + 1,
+            list.len(slots) + 1,
             " + d_r\n}\n",
         ),
     )

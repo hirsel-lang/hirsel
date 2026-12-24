@@ -590,10 +590,10 @@ fn schema_start(m: source.syntax.Module, mut l: Lets, path: String, g: source.sy
 }
 
 // Appends the codec of record `r`, named `name` with schema path `path`.
-// A `frames` record reaches itself and decodes through `frame_decode`.
+// A record that reaches itself has `frames`, and decodes through `frame_decode`.
 fn record_codec(
     m: source.syntax.Module, mut out: String, r: u64, base: String, path: String,
-    iterative: bool, frames: bool, payloads: Map[String, List[Part]],
+    iterative: bool, frames: Option[View[List[Target]]],
 ) {
     let rec = m.records[r]
     let phantom = phantom_parameters(m, GENERIC_RECORD, r)
@@ -608,9 +608,9 @@ fn record_codec(
     }
     let Some(removed) = parts_of(m, rec.removed_fields, true, names) else { return }
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
-    let body = if iterative && frames && (!map.is_empty(payloads) || walk_parts(parts, name)) {
+    let body = if let Some(others) = frames && iterative && (!list.is_empty(others) || walk_parts(parts, name)) {
         let whole = Case(name: ir.dup(base), wire: ir.empty_text(), previous: ir.empty_list(), removed: false, parts: ir.dup(parts))
-        frame_encode(mut l, name, [whole], false, payloads)
+        frame_encode(mut l, name, [whole], false, others)
     } else {
         let mut body = ir.empty_text()
         for p in parts {
@@ -621,9 +621,9 @@ fn record_codec(
     }
     emit_function(mut out, mut l,
         ir.cat6("fn codec$encode_", key, params, "(d_x: ", name, ", d_out: std.codec.Sink) -> Result[(), std.codec.EncodeError]"), body)
-    let body = if frames {
+    let body = if let Some(others) = frames {
         let whole = Case(name: ir.dup(base), wire: ir.empty_text(), previous: ir.empty_list(), removed: false, parts: ir.dup(parts))
-        frame_decode(mut l, name, [whole], false, payloads)
+        frame_decode(mut l, name, [whole], false, others)
     } else {
         let mut body = ir.cat3("    Ok(", base, "(\n")
         for p in parts {
@@ -746,10 +746,10 @@ fn sum_decode(mut l: Lets, cases: List[Case]) -> String {
 }
 
 // Appends the codec of sum `s`, named `name` with schema path `path`.
-// A `frames` sum reaches itself and decodes through `frame_decode`.
+// A sum that reaches itself has `frames`, and decodes through `frame_decode`.
 fn sum_codec(
     m: source.syntax.Module, mut out: String, s: u64, base: String, path: String,
-    iterative: bool, frames: bool, payloads: Map[String, List[Part]],
+    iterative: bool, frames: Option[View[List[Target]]],
 ) {
     let sum = m.sums[s]
     let phantom = phantom_parameters(m, GENERIC_SUM, s)
@@ -770,8 +770,8 @@ fn sum_codec(
         ))
     }
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
-    let body = if iterative && frames && (!map.is_empty(payloads) || walk_cases(cases, name)) {
-        frame_encode(mut l, name, cases, true, payloads)
+    let body = if let Some(others) = frames && iterative && (!list.is_empty(others) || walk_cases(cases, name)) {
+        frame_encode(mut l, name, cases, true, others)
     } else {
         let mut body = "    match d_x {\n"
         for tag in 0u64 .. list.len(cases) {
@@ -794,7 +794,7 @@ fn sum_codec(
     emit_function(mut out, mut l,
         ir.cat6("fn codec$encode_", key, params, "(d_x: ", name, ", d_out: std.codec.Sink) -> Result[(), std.codec.EncodeError]"), body)
     let count = list.len(cases)
-    let body = if frames { frame_decode(mut l, name, cases, true, payloads) } else { sum_decode(mut l, cases) }
+    let body = if let Some(others) = frames { frame_decode(mut l, name, cases, true, others) } else { sum_decode(mut l, cases) }
     emit_function(mut out, mut l,
         ir.cat6("fn codec$decode_", key, params, "(d_b: Bytes, mut d_at: u64) -> Result[", name, ", std.codec.DecodeError]"), body)
     let mut body = schema_start(m, mut l, path, sum.generics, phantom)
@@ -906,9 +906,9 @@ const NO_VERTEX: u64 = 0xffffffffffffffff
 // A module's codec declarations, one vertex per name.
 type CodecGraph {
     index: Map[String, u64],
-    self_edge: List[bool],
     unsupported: List[bool],
-    payloads: Map[String, Map[String, List[Part]]],
+    // What the frame loop of each declaration that has one builds beside it.
+    loops: Map[String, List[Target]],
 }
 
 // The index probes, vertex and edge steps and probed name bytes of codec cycle checks.
@@ -993,15 +993,56 @@ fn codec_graph(m: source.syntax.Module, rows: CodecRows, mut visits: u64, mut wo
     }
     let mut unsupported: List[bool] = ir.empty_list()
     ir.fill(mut unsupported, n, false)
-    let mut payloads: Map[String, Map[String, List[Part]]] = map.new()
-    for group in shared_cycles(next, mut work) {
-        if let Some((name, records)) = recursive_payloads(m, group, declarations, first_sum) {
-            ir.map_insert(mut payloads, take name, take records)
-        } else {
+    let mut loops: Map[String, List[Target]] = map.new()
+    let mut groups = shared_cycles(next, mut work)
+    let mut grouped: List[bool] = ir.empty_list()
+    ir.fill(mut grouped, n, false)
+    for g in groups {
+        for v in g { grouped[v] = true }
+    }
+    for v in 0u64 .. n {
+        if self_edge[v] && !grouped[v] { ir.push(mut groups, [v]) }
+    }
+    while let Some(group) = ir.pop(mut groups) {
+        let root = loop_root(m, group, declarations, first_sum, self_edge)
+        let Some((name, targets)) = loop_targets(m, root, group, declarations, first_sum) else {
             for v in group { unsupported[v] = true }
+            continue
+        }
+        ir.map_insert(mut loops, take name, take targets)
+        // The codec of another member decodes through this loop. One on a cycle that misses the
+        // root needs a loop of its own, or its codec would call itself once per level.
+        let size = list.len(group)
+        if size == 1 { continue }
+        let mut place: Map[u64, u64] = map.new()
+        for i in 0u64 .. size {
+            if group[i] != root { map.insert(mut place, group[i], i) }
+        }
+        let mut rest: List[List[u64]] = list.with_capacity(size)
+        for v in group {
+            let mut out: List[u64] = ir.empty_list()
+            if v != root {
+                for w in next[v] {
+                    if let Some(i) = map.get(place, w) { ir.push(mut out, i) }
+                }
+            }
+            ir.push(mut rest, take out)
+        }
+        let mut alone: List[bool] = ir.empty_list()
+        for v in group { ir.push(mut alone, v != root && self_edge[v]) }
+        for inner in shared_cycles(rest, mut work) {
+            let mut members: List[u64] = ir.empty_list()
+            for i in inner {
+                ir.push(mut members, group[i])
+                alone[i] = false
+            }
+            ir.push(mut groups, take members)
+        }
+        for i in 0u64 .. size {
+            if alone[i] { ir.push(mut groups, [group[i]]) }
         }
     }
-    CodecGraph(index: take index, self_edge: take self_edge, unsupported: take unsupported, payloads: take payloads)
+    CodecGraph(index: take index, unsupported: take unsupported, loops: take loops)
 }
 
 // A sum dispatches on the tag. In a group of records, anchor the loop
@@ -1022,57 +1063,93 @@ fn record_anchor(m: source.syntax.Module, group: List[u64], declarations: List[u
     None
 }
 
-fn recursive_payloads(
-    m: source.syntax.Module, group: List[u64], declarations: List[u64], first_sum: u64,
-) -> Option[(String, Map[String, List[Part]])] {
+// The member whose loop builds the others. A sum that holds itself needs a loop anyway.
+fn loop_root(
+    m: source.syntax.Module, group: List[u64], declarations: List[u64], first_sum: u64, self_edge: List[bool],
+) -> u64 {
     let mut root = NO_VERTEX
     for v in group {
         if v < first_sum { continue }
-        if root != NO_VERTEX { return None }
-        root = v
+        if root == NO_VERTEX || self_edge[v] && !self_edge[root] || self_edge[v] == self_edge[root] && v < root {
+            root = v
+        }
     }
-    if root == NO_VERTEX { root = record_anchor(m, group, declarations)? }
-    let is_sum = root >= first_sum
-    let (name, g) = if is_sum {
-        let sum = m.sums[declarations[root]]
-        if sum.via != None { return None }
-        (own_spelling(m, sum.name, false), sum.generics)
+    if root != NO_VERTEX { return root }
+    if list.len(group) == 1 { return group[0] }
+    option.unwrap_or(record_anchor(m, group, declarations), group[0])
+}
+
+fn loop_member(m: source.syntax.Module, i: u64, sum: bool) -> (u32, source.syntax.Range, bool) {
+    if sum {
+        let s = m.sums[i]
+        (s.name, s.generics, s.via == None)
     } else {
-        let rec = m.records[declarations[root]]
-        (own_spelling(m, rec.name, false), rec.generics)
+        let r = m.records[i]
+        (r.name, r.generics, r.via == None)
     }
-    let (_, applied) = codec_parameters(m, g, name, ir.empty_list())?
-    let mut payloads: Map[String, List[Part]] = map.new()
+}
+
+// The spelled name of `root` and what its loop builds beside it, or None for a cycle that no
+// loop can follow. Every member is written in the type parameters of `root`.
+fn loop_targets(
+    m: source.syntax.Module, root: u64, group: List[u64], declarations: List[u64], first_sum: u64,
+) -> Option[(String, List[Target])] {
+    let (root_name, g, _) = loop_member(m, declarations[root], root >= first_sum)
+    let mut members: Map[String, bool] = map.new()
     for v in group {
-        if v == root { continue }
-        let rec = m.records[declarations[v]]
-        if rec.via != None || rec.generics.len != g.len { return None }
-        let (_, ty) = codec_parameters(m, g, own_spelling(m, rec.name, false), ir.empty_list())?
-        ir.map_insert(mut payloads, take ty, ir.empty_list())
+        let (t, own, structural) = loop_member(m, declarations[v], v >= first_sum)
+        if !structural || own.len != g.len { return None }
+        let (_, ty) = codec_parameters(m, g, own_spelling(m, t, false), ir.empty_list())?
+        ir.map_insert(mut members, take ty, true)
     }
+    let mut targets: List[Target] = ir.empty_list()
+    let mut held: List[Target] = ir.empty_list()
     for v in group {
-        if v >= first_sum { continue }
-        let rec = m.records[declarations[v]]
-        if rec.via != None { return None }
+        let (t, own, _) = loop_member(m, declarations[v], v >= first_sum)
         let mut names: Map[String, String] = map.new()
         for i in 0u64 .. int.widen(g.len) {
-            let p = m.generics[low(rec.generics) + i]
+            let p = m.generics[low(own) + i]
             if p.is_region { return None }
             ir.map_insert(mut names, token_text(m, p.name), parameter_name(m, m.generics[low(g) + i].name))
         }
-        if !frame_group(m, applied, [rec.fields, rec.removed_fields], payloads, is_sum, v != root, names) { return None }
+        let spelled = own_spelling(m, t, false)
+        let mut cases: List[Case] = ir.empty_list()
+        // A removed field or variant only appears in the schema.
+        let mut gone: List[Target] = ir.empty_list()
+        if v >= first_sum {
+            let sum = m.sums[declarations[v]]
+            for k in low(sum.variants) .. high(sum.variants) {
+                let x = m.variants[k]
+                let removed = x.removed != source.syntax.NO_TOKEN
+                for i in low(x.fields) .. high(x.fields) {
+                    let ok = if removed {
+                        frame_type(m, m.fields[i].ty, names, members, true, mut gone)
+                    } else {
+                        frame_type(m, m.fields[i].ty, names, members, true, mut held)
+                    }
+                    if !ok { return None }
+                }
+                let mut c = frame_case(token_text(m, x.name), parts_of(m, x.fields, false, names)?)
+                c.removed = removed
+                ir.push(mut cases, take c)
+            }
+        } else {
+            let rec = m.records[declarations[v]]
+            for i in low(rec.fields) .. high(rec.fields) {
+                if !frame_type(m, m.fields[i].ty, names, members, true, mut held) { return None }
+            }
+            for i in low(rec.removed_fields) .. high(rec.removed_fields) {
+                if !frame_type(m, m.fields[i].ty, names, members, true, mut gone) { return None }
+            }
+            ir.push(mut cases, frame_case(spelled, parts_of(m, rec.fields, true, names)?))
+        }
         if v != root {
-            let (_, ty) = codec_parameters(m, g, own_spelling(m, rec.name, false), ir.empty_list())?
-            ir.map_insert(mut payloads, take ty, parts_of(m, rec.fields, true, names)?)
+            let (_, ty) = codec_parameters(m, g, spelled, ir.empty_list())?
+            ir.push(mut targets, Target(ty: take ty, sum: v >= first_sum, cases: take cases))
         }
     }
-    if is_sum {
-        let sum = m.sums[declarations[root]]
-        for k in low(sum.variants) .. high(sum.variants) {
-            if !frame_group(m, applied, [m.variants[k].fields], payloads, true, false, parameter_names(m, sum.generics)) { return None }
-        }
-    }
-    Some((take name, take payloads))
+    for t in held { ir.push(mut targets, ir.dup(t)) }
+    Some((own_spelling(m, root_name, false), take targets))
 }
 
 // Strongly connected components of two or more declarations.
@@ -1140,7 +1217,7 @@ pkg fn shared_cycles(next: List[List[u64]], mut work: CodecGraphWork) -> List[Li
 fn cycle_of(g: CodecGraph, name: String, mut work: CodecGraphWork) -> (bool, bool) {
     let v = probe(g.index, name, mut work)
     if v == NO_VERTEX { return (false, false) }
-    (g.self_edge[v] || ir.map_contains(g.payloads, name), g.unsupported[v])
+    (ir.map_contains(g.loops, name), g.unsupported[v])
 }
 
 fn via_codec(
@@ -1228,16 +1305,7 @@ fn standard_codecs(
             } else if !((core || std_pkg) && !has_name(reached, name)) {
                 if unsupported { continue }
                 let path = definition_path(m, u, name)
-                if let Some(payloads) = map.get(graph.payloads, spelled) {
-                    record_codec(m, mut out, r, spelled, path, iterative, true, payloads)
-                    for o in outputs { record_output(m, mut out, o, r) }
-                    continue
-                }
-                if frames {
-                    let Some((_, applied)) = codec_parameters(m, rec.generics, spelled, ir.empty_list()) else { continue }
-                    if !frame_group(m, applied, [rec.fields], map.new(), false, false, parameter_names(m, rec.generics)) { continue }
-                }
-                record_codec(m, mut out, r, spelled, path, iterative, frames, map.new())
+                record_codec(m, mut out, r, spelled, path, iterative, map.get(graph.loops, spelled))
                 for o in outputs { record_output(m, mut out, o, r) }
             }
         }
@@ -1260,21 +1328,10 @@ fn standard_codecs(
         }
         if (core || std_pkg) && !has_name(reached, name) { continue }
         let spelled = own_spelling(m, sum.name, false)
-        let (frames, unsupported) = cycle_of(graph, spelled, mut work)
+        let (_, unsupported) = cycle_of(graph, spelled, mut work)
         if unsupported { continue }
         let path = definition_path(m, u, name)
-        if let Some(payloads) = map.get(graph.payloads, spelled) {
-            sum_codec(m, mut out, s, spelled, path, iterative, true, payloads)
-            for o in outputs { sum_output(m, mut out, o, s) }
-            continue
-        }
-        let mut ranges: List[source.syntax.Range] = ir.empty_list()
-        for k in low(sum.variants) .. high(sum.variants) { ir.push(mut ranges, m.variants[k].fields) }
-        if frames {
-            let Some((_, applied)) = codec_parameters(m, sum.generics, spelled, ir.empty_list()) else { continue }
-            if !frame_group(m, applied, ranges, map.new(), true, false, parameter_names(m, sum.generics)) { continue }
-        }
-        sum_codec(m, mut out, s, spelled, path, iterative, frames, map.new())
+        sum_codec(m, mut out, s, spelled, path, iterative, map.get(graph.loops, spelled))
         for o in outputs { sum_output(m, mut out, o, s) }
     }
     if std_pkg { in_std(out) } else { out }
