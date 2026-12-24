@@ -175,6 +175,7 @@ type ConnectionStart[S: send, P: shareable + send]: send {
     slot: u64,
     // Tells this connection from a later one in the same slot.
     turn: u64,
+    desk: Option[http_desk.Desk],
     stop: Option[DrainSignal],
     completion: Completion,
     request_done: Option[fn(S, RequestEnd) waits]
@@ -304,6 +305,7 @@ fn plain_connection[S: send, E: send, P: shareable + send, X: shareable + send, 
         inbox: take inbox,
         slot,
         turn,
+        desk: take desk,
         stop: take signal,
         completion: take notice,
         request_done,
@@ -341,6 +343,7 @@ fn plain_connection[S: send, E: send, P: shareable + send, X: shareable + send, 
         mut completion.trace,
         slot,
         turn,
+        take desk,
         signal,
         request_done,
         take exchange_target,
@@ -431,6 +434,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     mut trace: Option[RequestTrace],
     slot: u64,
     turn: u64,
+    take desk: Option[http_desk.Desk],
     signal: Option[DrainSignal],
     request_done: Option[fn(S, RequestEnd) waits],
     take exchange_target: Option[ExchangeTarget],
@@ -510,7 +514,11 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         segments: None,
         start: None,
     )
+    let mut batch_turn = http_desk.new_turn(accepted)
+    let mut place: Option[http_desk.Place] = None
+    let mut refusing = false
     loop {
+        let fresh = list.len(input) == 0
         // Only the parsed field prefix is visible to request consumers.
         // A fresh cursor supplies the other request offsets before Ready.
         let mut hb = match replace(mut pool.head, None) {
@@ -531,6 +539,43 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 break
             },
             Ready => {},
+        }
+        if fresh {
+            refusing = false
+            if let Some(d) = view desk {
+                match http_desk.start_batch(d, mut batch_turn, host.mono_ns(c)) {
+                    Free => {},
+                    Placed(take got) => {
+                        place = Some(take got)
+                    },
+                    Refused => {
+                        refusing = true
+                    },
+                }
+            }
+        }
+        if refusing {
+            if !hold_refusal(mut b, mut input, view hb.head) {
+                reply_head_error(mut b, 503, first, mut pool.claim_rx)
+                break
+            }
+            pool.head = Some(take hb)
+            if first {
+                let _ = channel.send(inbox, FirstResponse(slot))
+            }
+            first = false
+            if list.len(input) == 0 {
+                if !send_held(mut b) {
+                    break
+                }
+                start = host.mono_ns(c)
+                if option.is_some(signal) {
+                    if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
+                        break
+                    }
+                }
+            }
+            continue
         }
         // HTTP-11: each head binds the current router once, before attribution or
         // route selection, and keeps it through dispatch and any promotion.
@@ -892,6 +937,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             widen_input(mut input, cfg)
             let _ = list.append(mut input, list.slice(b.scratch, b.scratch_at, list.len(b.scratch)))
         }
+        if list.len(input) == 0 {
+            place = None
+        }
         first = false
         batch += 1
         if batch == 16 {
@@ -900,6 +948,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
     }
     let _ = send_held(mut b)
+    place = None
     completed_replies -= b.held_replies
     let WireBody(reader: take reader, writer: take writer, ..) = box.unbox(take b)
     if option.is_none(exchange_target) {
@@ -1184,7 +1233,13 @@ fn cancel_owner(mut seats: http_seats.Seats[HttpSlot, PromotedSlot], slot: u64) 
     )
 }
 
-fn refuse(mut slots: List[RefusalSlot], take socket: Socket, at: u64) noalloc {
+fn refuse(
+    mut slots: List[RefusalSlot],
+    take socket: Socket,
+    at: u64,
+    mut scrap: Bytes,
+    c: Clock,
+) waits {
     for i in 0 .. list.len(slots) {
         if !slots[i].busy {
             let job = RefusalJob(socket: take socket, at)
@@ -1194,6 +1249,22 @@ fn refuse(mut slots: List[RefusalSlot], take socket: Socket, at: u64) noalloc {
             return
         }
     }
+    if list.len(slots) != 0 {
+        refuse_now(take socket, mut scrap, c)
+    }
+}
+
+const SCRAP_BYTES: u64 = 8192
+
+// Never waits: a socket that was just accepted has room for the reply. Closing with unread
+// bytes would reset the connection, and the client could lose the reply.
+fn refuse_now(take socket: Socket, mut scrap: Bytes, c: Clock) waits {
+    let (take input, take output) = net.split(take socket)
+    let mut r = take input
+    let mut w = take output
+    list.clear(mut scrap)
+    let _ = host.recv_bounded(mut r, mut scrap, SCRAP_BYTES, At(c, host.mono_ns(c) + 1))
+    let _ = http_writer.reply_error_until(mut w, 503, c, host.mono_ns(c) + 1000000, None)
 }
 
 /// HTTP-15 supervisor reservation (caller owns routes/ingress/listeners; kernel buffers outside).
@@ -1850,6 +1921,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     }
     let child_bytes = bytes_for_connection(settings)
     let connection_task = option.unwrap(charge.task(bytes[()], child_bytes))
+    let (desk, _desk_task) = http_desk.open(tasks, http_slots, c)
+    let mut scrap: Bytes = list.with_capacity(SCRAP_BYTES)
     let mut in_first_phase: u64 = 0
     let mut generation: u64 = 0
     let mut turn: u64 = 0
@@ -1937,7 +2010,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         claim_closing(mut group.seats, mut held)
                         list.push(mut waiting, take held)
                     } else {
-                        refuse(mut group.refusals, take socket, at)
+                        refuse(mut group.refusals, take socket, at, mut scrap, c)
                     }
                 } else {
                     // A refused reservation and a recoverable failure inside the
@@ -1951,7 +2024,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     let owned_state = match take made {
                         Ok(Ok(Ok(take state))) => take state,
                         _ => {
-                            refuse(mut group.refusals, take socket, at)
+                            refuse(mut group.refusals, take socket, at, mut scrap, c)
                             continue
                         },
                     }
@@ -1964,7 +2037,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     ) {
                         Ok(take x) => take x,
                         Error((cap, _)) => {
-                            refuse(mut group.refusals, take socket, at)
+                            refuse(mut group.refusals, take socket, at, mut scrap, c)
                             let requested = int.saturating_add(cap.requested, connection_task)
                             // try_send-drop-ok: a busy diagnostic worker must not block acceptance
                             let _ = channel.try_send(
@@ -1986,6 +2059,11 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         Some(policy) => Some(arc.share(policy)),
                         None => None,
                     }
+                    let own_desk = if option.is_none(exchange_target) {
+                        Some(http_desk.another(desk))
+                    } else {
+                        None
+                    }
                     let opening = ConnectionStart(
                         tasks,
                         reports: channel.sender(reports),
@@ -2002,6 +2080,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         inbox: channel.sender(tx),
                         slot: vacant,
                         turn,
+                        desk: take own_desk,
                         stop: share_signal(signal),
                         completion: take completion,
                         request_done,
@@ -2044,7 +2123,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             ) = take returned
                             let mut unarmed = take rejected
                             unarmed.armed = false
-                            refuse(mut group.refusals, take declined, at)
+                            refuse(mut group.refusals, take declined, at, mut scrap, c)
                             // try_send-drop-ok: a busy diagnostic worker must not block acceptance
                             let _ = channel.try_send(reports, ConnectionAdmission(cap))
                         },

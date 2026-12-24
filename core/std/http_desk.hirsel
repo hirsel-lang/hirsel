@@ -1,0 +1,287 @@
+// Keeps order when one `std.http` server has more work than its processor can do. A batch is the
+// requests a connection has sent when the server reads from it. While the processor keeps up,
+// batches start at once. When its queue has stood for a while, `PLACES` batches run at a time,
+// up to `LINE` wait in order, and the rest are refused while that is still cheap.
+// How long the processor's queue must stand before batches wait for a place, and how long
+// nothing may be refused before they stop.
+const STANDING_NS: u64 = 100000000
+
+const SAMPLE_NS: u64 = 1000000
+
+const RECHECK_NS: u64 = 200000
+
+const SHORT_NS: u64 = 100000
+
+const PLACES: u64 = 16
+
+const LINE: u64 = 64
+
+type Batch: send {
+    // When the connection's last served batch began, or when it was accepted.
+    since: u64,
+    reply: Sender[bool]
+}
+
+type DeskNote: send = Asked(Batch) | Left | Ran(u64)
+
+type Pace: shareable + send {
+    busy: bool,
+    // While calm, no sample is due before this.
+    next: u64
+}
+
+pkg opaque type Desk: send {
+    pace: Latest[Pace],
+    begun: Sender[()],
+    notes: Sender[DeskNote]
+}
+
+pkg opaque resource type Place: send {
+    notes: Sender[DeskNote]
+} drop(place) noalloc {
+    // try_send-drop-ok: the desk keeps room for one end and one question from every connection
+    let _ = channel.try_send(place.notes, Left)
+}
+
+pkg opaque type BatchTurn {
+    since: u64,
+    tx: Option[Sender[bool]],
+    rx: Option[Receiver[bool]]
+}
+
+pkg type Served = Free | Placed(Place) | Refused
+
+type Book {
+    held: List[Batch],
+    running: u64
+}
+
+pkg fn new_turn(accepted: u64) -> BatchTurn noalloc {
+    BatchTurn(since: accepted, tx: None, rx: None)
+}
+
+pkg fn open(tasks: Tasks, slots: u64, c: Clock) -> (Desk, Task[()]) {
+    let (begun, begun_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let room = option.unwrap(note_room(slots))
+    let (notes, notes_rx): (Sender[DeskNote], Receiver[DeskNote]) = channel.new(room)
+    let pace = latest.new(arc.new(Pace(busy: false, next: 0)))
+    let child = task.spawn(
+        tasks,
+        bytes option.unwrap(own_bytes(slots)),
+        tasks,
+        take begun_rx,
+        take notes_rx,
+        channel.sender(notes),
+        latest.handle(pace),
+        slots,
+        c,
+        keep_desk,
+    )
+    (Desk(pace: take pace, begun: take begun, notes: take notes), take child)
+}
+
+pkg fn another(d: Desk) -> Desk noalloc {
+    Desk(
+        pace: latest.handle(d.pace),
+        begun: channel.sender(d.begun),
+        notes: channel.sender(d.notes),
+    )
+}
+
+pkg fn start_batch(desk: Desk, mut turn: BatchTurn, now: u64) -> Served waits {
+    let pace = latest.read(desk.pace)
+    if !pace.busy {
+        if now >= pace.next {
+            // try_send-drop-ok: one pending notice is enough to start a sample
+            let _ = channel.try_send(desk.begun, ())
+        }
+        return Free
+    }
+    if option.is_none(turn.tx) {
+        let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+        turn.tx = Some(take tx)
+        turn.rx = Some(take rx)
+    }
+    let (Some(tx), Some(rx)) = (view turn.tx, view turn.rx) else {
+        return Free
+    }
+    let asked = Batch(since: turn.since, reply: channel.sender(tx))
+    if let Error(_) = channel.send(desk.notes, Asked(take asked)) {
+        return Free
+    }
+    // The desk may have just stopped keeping order. This notice makes it read the question.
+    // try_send-drop-ok: a notice that is already pending does the same
+    let _ = channel.try_send(desk.begun, ())
+    let Ok(serve) = channel.receive(rx) else {
+        return Free
+    }
+    if !serve {
+        return Refused
+    }
+    turn.since = now
+    match Place(notes: channel.sender(desk.notes)) {
+        Ok(take place) => Placed(take place),
+        Error(_) => Free,
+    }
+}
+
+fn answer(mut k: Book, i: u64, serve: bool) {
+    let asked = list.remove(mut k.held, i)
+    // try_send-drop-ok: a connection asks one question at a time, so only an ended one fails
+    if let Ok(()) = channel.try_send(asked.reply, serve) {
+        if serve {
+            k.running += 1
+        }
+    }
+}
+
+fn note_batch(mut k: Book, take note: DeskNote) {
+    match take note {
+        Asked(take asked) => list.push(mut k.held, take asked),
+        Left => {
+            k.running = int.saturating_sub(k.running, 1)
+        },
+        Ran(_) => {},
+    }
+}
+
+fn last_served(held: List[Batch]) -> u64 noalloc {
+    let mut best = 0u64
+    for i in 1 .. list.len(held) {
+        if held[i].since > held[best].since {
+            best = i
+        }
+    }
+    best
+}
+
+// Woken tasks overtake ready ones. Only a new task waits behind every task that is ready.
+fn queue_delay(at: u64, c: Clock) -> u64 noalloc {
+    host.mono_ns(c) - at
+}
+
+fn note_delay(take notes: Sender[DeskNote], at: u64, c: Clock) waits {
+    let _ = channel.send(notes, Ran(host.mono_ns(c) - at))
+}
+
+fn keep_desk(
+    tasks: Tasks,
+    take begun: Receiver[()],
+    take notes: Receiver[DeskNote],
+    take own: Sender[DeskNote],
+    take pace: Latest[Pace],
+    slots: u64,
+    c: Clock,
+) waits {
+    let mut k = Book(held: list.with_capacity(slots), running: 0)
+    while let Ok(_) = channel.receive(begun) {
+        let from = host.mono_ns(c)
+        loop {
+            while let Ok(take note) = channel.try_receive(notes) {
+                note_batch(mut k, take note)
+            }
+            while list.len(k.held) != 0 {
+                answer(mut k, 0, true)
+            }
+            let child = task.spawn(tasks, bytes 256, host.mono_ns(c), c, queue_delay)
+            let Ok(delay) = task.join(take child) else {
+                break
+            }
+            if delay < SHORT_NS {
+                break
+            }
+            if host.mono_ns(c) - from >= STANDING_NS {
+                latest.publish(pace, arc.new(Pace(busy: true, next: 0)))
+                keep_order(tasks, notes, own, mut k, c)
+                break
+            }
+            host.sleep_until(c, host.mono_ns(c) + SAMPLE_NS)
+        }
+        latest.publish(pace, arc.new(Pace(busy: false, next: host.mono_ns(c) + SAMPLE_NS)))
+    }
+}
+
+fn keep_order(
+    tasks: Tasks,
+    notes: Receiver[DeskNote],
+    own: Sender[DeskNote],
+    mut k: Book,
+    c: Clock,
+) waits {
+    let mut now = host.mono_ns(c)
+    let mut refused_at = now
+    let mut probe: Option[Task[()]] = None
+    let mut probed = now
+    let mut room = PLACES
+    let mut by_age = false
+    loop {
+        let waiting = list.len(k.held) != 0
+        if option.is_none(probe) && now - probed >= RECHECK_NS && waiting {
+            probe = Some(task.spawn(tasks, bytes 256, channel.sender(own), now, c, note_delay))
+        }
+        let until = now
+            + if waiting {
+                RECHECK_NS
+            } else {
+                STANDING_NS
+            }
+        let mut next = channel.receive_until(notes, At(c, until))
+        now = host.mono_ns(c)
+        while let Ok(take note) = take next {
+            if let Ran(delay) = view note {
+                // A handler that waits for something else holds a place and leaves the queue short.
+                if delay < SHORT_NS && k.running >= room {
+                    room += 1 + room / 16
+                } else if delay >= 4 * SHORT_NS && room > PLACES {
+                    room -= 1 + (room - PLACES) / 16
+                }
+                probe = None
+                probed = now
+            }
+            note_batch(mut k, take note)
+            next = match channel.try_receive(notes) {
+                Ok(take more) => Ok(take more),
+                Error(_) => Error(Empty),
+            }
+        }
+        while list.len(k.held) != 0 && k.running < room {
+            answer(mut k, 0, true)
+        }
+        // Refusing only the newest would leave a client that asks again to chance. Refusing only
+        // the last served would never reach a line full of new connections.
+        while list.len(k.held) > LINE {
+            refused_at = now
+            by_age = !by_age
+            let i = if by_age {
+                last_served(k.held)
+            } else {
+                list.len(k.held) - 1
+            }
+            answer(mut k, i, false)
+        }
+        if list.len(k.held) == 0 && now - refused_at >= STANDING_NS {
+            return
+        }
+    }
+}
+
+fn note_room(slots: u64) -> Option[u64] noalloc {
+    int.checked_add(int.checked_mul(slots, 2u64)?, 2u64)
+}
+
+fn own_bytes(slots: u64) -> Option[u64] noalloc {
+    int.checked_add(charge.seq(bytes[Batch], slots)?, 1024u64)
+}
+
+pkg fn storage(slots: u64) -> Option[u64] noalloc {
+    let mut total = charge.task(bytes[()], own_bytes(slots)?)?
+    for term in [
+        charge.latest()?,
+        charge.counted(bytes[Pace])?,
+        charge.channel(bytes[()], 1u64)?,
+        charge.channel(bytes[DeskNote], note_room(slots)?)?,
+    ] {
+        total = int.checked_add(total, term)?
+    }
+    Some(total)
+}
