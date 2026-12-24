@@ -619,6 +619,213 @@ fn http_rested_connection(tasks: Tasks) waits {
     network.simulated(tasks, rested_connection)
 }
 
+resource type RestFactoryDrop: send {
+    id: u64,
+    dropped: Sender[u64]
+} drop(g) {
+    let _ = channel.try_send(g.dropped, g.id)
+}
+
+type RestFactoryState: send {
+    id: u64,
+    clock: Clock,
+    observed: Sender[(u64, u64)],
+    guard: RestFactoryDrop
+}
+
+fn rest_factory_reply(
+    req: std.http.Request,
+    _region: Region,
+    mut _out: std.http.Responder,
+    state: RestFactoryState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    if std.http.path(req) == b"/slow" {
+        host.sleep_until(state.clock, after_ms(host.mono_ns(state.clock), 40))
+    }
+    let mut buf = string.from("")
+    let tag: u64 = match std.http.query_param(req, mut buf, "c") {
+        Ok(true) => match int.parse_uint(buf, 10) {
+            Ok(n) => n,
+            Error(_) => 99u64,
+        },
+        _ => 0u64,
+    }
+    let _ = channel.try_send(state.observed, (tag, state.id))
+    Ok(Reply(std.http.response(200, list.new(), false)?))
+}
+
+fn rest_factory_routes() -> std.router.Router[RestFactoryState] {
+    let mut b: std.router.Builder[RestFactoryState] = std.router.builder()
+    result
+        .unwrap(std.router.add(
+        mut b,
+        "GET",
+        "/{tail...}",
+        std.router.Route(
+            handler: Waiting(rest_factory_reply),
+            body_max: None,
+            upgrade_bytes: None,
+            stream_bytes: None,
+            steps: None,
+        ),
+    ))
+    result.unwrap(std.router.build(take b))
+}
+
+fn rest_factory_supervisor_bytes(cfg: std.http.Config, state_bytes: u64) -> u64 {
+    option
+        .unwrap(std.http.supervisor_bytes(
+        cfg,
+        bytes[std.router.Router[RestFactoryState]],
+        bytes[Option[()]],
+        1,
+        state_bytes,
+        bytes[RestFactoryState],
+        0,
+        0,
+        None,
+        None,
+    ))
+}
+
+type RestFactoryJob: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    cfg: std.http.Config,
+    routes: std.router.Router[RestFactoryState],
+    state_bytes: u64,
+    ids: Receiver[u64],
+    created: Sender[u64],
+    observed: Sender[(u64, u64)],
+    dropped: Sender[u64],
+    stop: Option[Receiver[u64]]
+}
+
+fn run_rest_factory_server(take job: RestFactoryJob) waits {
+    let RestFactoryJob(
+        listener: take listener,
+        clock,
+        tasks,
+        cfg: take cfg,
+        routes: take routes,
+        state_bytes,
+        ids: take ids,
+        created: take created,
+        observed: take observed,
+        dropped: take dropped,
+        stop: take stop,
+    ) = take job
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let make: scoped[view] fn() -> RestFactoryState = fn() -> RestFactoryState {
+        let id = result.unwrap(channel.try_receive(ids))
+        let _ = channel.try_send(created, id)
+        let guard = result.unwrap(RestFactoryDrop(id, dropped: channel.sender(dropped)))
+        RestFactoryState(id, clock, observed: channel.sender(observed), guard: take guard)
+    }
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        clock,
+        tasks,
+        discard_diagnostics(),
+        take cfg,
+        take routes,
+        state_bytes,
+        make,
+        take stop,
+    ))
+}
+
+fn factory_rested_connection(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut cfg = test_config()
+    cfg.http_max = 1
+    cfg.conns_max = 1
+    cfg.idle_ms = 20000
+    let state_bytes = 256u64
+    let budget = rest_factory_supervisor_bytes(cfg, state_bytes) + 1024
+    let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+    let (id_tx, id_rx): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let (created_tx, created_rx): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let (obs_tx, obs_rx): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(16)
+    let (drop_tx, drop_rx): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    for id in 1u64 .. 5u64 {
+        result.unwrap(channel.send(id_tx, id))
+    }
+    let server = task.spawn(
+        tasks,
+        bytes budget,
+        RestFactoryJob(
+            listener: take listener,
+            clock: c,
+            tasks,
+            cfg: take cfg,
+            routes: rest_factory_routes(),
+            state_bytes,
+            ids: take id_rx,
+            created: take created_tx,
+            observed: take obs_tx,
+            dropped: take drop_tx,
+            stop: Some(take stop),
+        ),
+        run_rest_factory_server,
+    )
+    let raw = string.as_bytes("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut input = take r
+    let mut output = take w
+    assert(empty_get(mut output, mut input, raw, c, after_ms(host.mono_ns(c), 80)) == 200)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == (0u64, 1u64))
+    for _ in 0u64 .. 2 {
+        host.sleep_until(c, after_ms(host.mono_ns(c), 9000))
+        let excess = result.unwrap(host.connect(n, addr, Never))
+        let (bad_in, _) = net.split(take excess)
+        let mut refused = take bad_in
+        let mut got: Bytes = list.with_capacity(512)
+        assert(client_head(mut refused, mut got, c, after_ms(host.mono_ns(c), 80)) == 503)
+        let until = after_ms(host.mono_ns(c), 80)
+        assert(client_send(mut output, list.slice(raw, 0, 9), At(c, until)))
+        host.sleep_until(c, after_ms(host.mono_ns(c), 2))
+        let rest = list.slice(raw, 9, list.len(raw))
+        assert(empty_get(mut output, mut input, rest, c, until) == 200)
+        assert(result.unwrap(channel.try_receive(obs_rx)) == (0u64, 1u64))
+    }
+    host.sleep_until(c, after_ms(host.mono_ns(c), 9000))
+    drop(take output)
+    let mut tail: Bytes = list.with_capacity(16)
+    assert(client_end(mut input, mut tail, At(c, after_ms(host.mono_ns(c), 80))))
+    assert(
+        result.unwrap(channel.receive_until(drop_rx, At(c, after_ms(host.mono_ns(c), 50)))) == 1u64,
+    )
+    let (r2, w2) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut last = take r2
+    let mut last_out = take w2
+    assert(empty_get(mut last_out, mut last, raw, c, after_ms(host.mono_ns(c), 80)) == 200)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == (0u64, 2u64))
+    let idle_at = host.mono_ns(c)
+    assert(client_end(mut last, mut tail, At(c, after_ms(idle_at, 20080))))
+    assert(host.mono_ns(c) >= after_ms(idle_at, 19990))
+    let _ = channel.send(halt, after_ms(host.mono_ns(c), 40))
+    assert(result.is_ok(task.join(take server)))
+    let mut made = 0u64
+    while let Ok(_) = channel.try_receive(created_rx) {
+        made += 1
+    }
+    let second_drop = result.unwrap(channel.try_receive(drop_rx))
+    let no_extra_drop = match channel.try_receive(drop_rx) {
+        Error(_) => true,
+        Ok(_) => false,
+    }
+    list.len(tail) == 0 && made == 2 && second_drop == 2u64 && no_extra_drop
+}
+
+@test
+fn http_factory_rested_connection(tasks: Tasks) waits {
+    network.simulated(tasks, factory_rested_connection)
+}
+
 // More clients ask at once than the byte budget can serve. Each waits past `first_head_ms` for its
 // turn and gets its reply, the connections that were served give way, and a silent client expires.
 fn crowded_budget(n: Net, c: Clock, tasks: Tasks) -> bool waits {
@@ -665,6 +872,113 @@ fn crowded_budget(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 @test
 fn http_crowded_budget(tasks: Tasks) waits {
     network.simulated_whole(tasks, crowded_budget)
+}
+
+// Same crowded budget as `crowded_budget`, under `serve_with_factory`: sockets waiting for
+// room never call the factory until admitted (the silent client expires with 0 factory calls),
+// every served client keeps its one state across rounds, and every state drops once on stop.
+fn factory_crowded_budget(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut cfg = test_config()
+    cfg.http_max = 8
+    cfg.sockets_max = 8
+    cfg.conns_max = 8
+    cfg.ip_sockets_max = 8
+    cfg.handler_bytes = 100000
+    cfg.first_head_ms = 50
+    cfg.idle_ms = 20000
+    let state_bytes = 256u64
+    let all = rest_factory_supervisor_bytes(cfg, state_bytes)
+    cfg.http_max = 7
+    let connection = all - rest_factory_supervisor_bytes(cfg, state_bytes)
+    cfg.http_max = 8
+    let two = all - 6 * connection + 20000
+    let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 16))
+    let (id_tx, id_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (created_tx, created_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (obs_tx, obs_rx): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(32)
+    let (drop_tx, drop_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    for id in 1u64 .. 12u64 {
+        result.unwrap(channel.send(id_tx, id))
+    }
+    let server = task.spawn(
+        tasks,
+        bytes two,
+        RestFactoryJob(
+            listener: take listener,
+            clock: c,
+            tasks,
+            cfg: take cfg,
+            routes: rest_factory_routes(),
+            state_bytes,
+            ids: take id_rx,
+            created: take created_tx,
+            observed: take obs_tx,
+            dropped: take drop_tx,
+            stop: Some(take stop),
+        ),
+        run_rest_factory_server,
+    )
+    let mut inputs: List[ReadHalf] = list.with_capacity(6)
+    let mut outputs: List[WriteHalf] = list.with_capacity(6)
+    for _ in 0u64 .. 6 {
+        let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+        list.push(mut inputs, take r)
+        list.push(mut outputs, take w)
+    }
+    let (r, _silent) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut silent = take r
+    let reqs = [
+        b"GET /slow?c=0 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /slow?c=1 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /slow?c=2 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /slow?c=3 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /slow?c=4 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /slow?c=5 HTTP/1.1\r\nHost: a\r\n\r\n",
+    ]
+    let mut seen_state: List[u64] = list.with_capacity(6)
+    for _ in 0u64 .. 6 {
+        list.push(mut seen_state, 0u64)
+    }
+    for _ in 0u64 .. 3 {
+        let sent = host.mono_ns(c)
+        for i in 0u64 .. 6 {
+            assert(client_send(mut outputs[i], reqs[i], At(c, after_ms(sent, 10))))
+        }
+        for i in 0u64 .. 6 {
+            let mut got: Bytes = list.with_capacity(512)
+            assert(client_head(mut inputs[i], mut got, c, after_ms(sent, 200)) == 200)
+        }
+        for _ in 0u64 .. 6 {
+            let (tag, id) = result.unwrap(channel.try_receive(obs_rx))
+            assert(tag < 6 && id != 0)
+            if seen_state[tag] == 0 {
+                seen_state[tag] = id
+            } else {
+                assert(seen_state[tag] == id)
+            }
+        }
+        assert(host.mono_ns(c) >= after_ms(sent, 115))
+        host.sleep_until(c, after_ms(host.mono_ns(c), 1000))
+    }
+    let mut tail: Bytes = list.with_capacity(16)
+    assert(client_end(mut silent, mut tail, At(c, host.mono_ns(c) + 1)) && list.len(tail) == 0)
+    let _ = channel.send(halt, after_ms(host.mono_ns(c), 100))
+    assert(result.is_ok(task.join(take server)))
+    let mut made = 0u64
+    while let Ok(_) = channel.try_receive(created_rx) {
+        made += 1
+    }
+    let mut dropped = 0u64
+    while let Ok(_) = channel.try_receive(drop_rx) {
+        dropped += 1
+    }
+    made == 6 && dropped == 6
+}
+
+@test
+fn http_factory_crowded_budget(tasks: Tasks) waits {
+    network.simulated_whole(tasks, factory_crowded_budget)
 }
 
 // Requests and a stop that arrive around the moment an idle connection gives up its task.

@@ -251,18 +251,20 @@ fn change_source(inbox: Sender[ConnectionSignal], slot: u64, ip: Ip) -> bool wai
 fn connection[S: send, E: send, P: shareable + send](
     take opening: ConnectionStart[S, P],
     take state: E,
-    run: fn(take Box[ConnectionStart[S, P]], take E) waits,
+    take parked: Option[Sender[(u64, E)]],
+    run: fn(take Box[ConnectionStart[S, P]], take E, take Option[Sender[(u64, E)]]) waits,
 ) waits {
     if let Some(desk) = view opening.desk {
         http_desk.started(desk)
     }
     // This task pays for the block: the supervisor may have nothing left to pay with.
-    run(box.new(take opening), take state)
+    run(box.new(take opening), take state, take parked)
 }
 
 fn shared_connection[S: shareable + send](
     take opening: Box[ConnectionStart[S, ()]],
     take state: Arc[S],
+    take parked: Option[Sender[(u64, Arc[S])]],
 ) waits {
     let run: fn(
         mut Job[S],
@@ -278,6 +280,7 @@ fn shared_connection[S: shareable + send](
         mut held,
         take unbound,
         mut context,
+        take parked,
         run,
         DirectCall(run: direct_shared),
         notify,
@@ -285,7 +288,11 @@ fn shared_connection[S: shareable + send](
     )
 }
 
-fn owned_connection[S: send](take opening: Box[ConnectionStart[S, ()]], take state: Box[S]) waits {
+fn owned_connection[S: send](
+    take opening: Box[ConnectionStart[S, ()]],
+    take state: Box[S],
+    take parked: Option[Sender[(u64, Box[S])]],
+) waits {
     let run: fn(
         mut Job[S],
         Box[HeadBox],
@@ -300,6 +307,7 @@ fn owned_connection[S: send](take opening: Box[ConnectionStart[S, ()]], take sta
         mut held,
         take unbound,
         mut context,
+        take parked,
         run,
         DirectCall(run: direct_owned),
         notify,
@@ -455,11 +463,13 @@ fn rest_ms(
 }
 
 // Gives an idle connection's socket to the idle set, or gives the connection back.
-cold fn rest(
+cold fn rest[E: send](
     take b: Box[WireBody],
     cfg: Config,
     set: u64,
     until: u64,
+    mut state: Option[E],
+    parked: Option[Sender[(u64, E)]],
     mut completion: Completion,
 ) -> Option[Box[WireBody]] {
     let WireBody(
@@ -475,12 +485,20 @@ cold fn rest(
     ) = box.unbox(take b)
     let slot = control.slot
     let (take reader, take writer) = match net.join(take r, take w) {
-        Ok(take socket) => match http_parked.add(set, take socket, slot, until) {
-            Ok(()) => {
-                completion.slot = RestedChild(slot)
-                return None
+        Ok(take socket) => match parked {
+            Some(tx) => match http_parked.add(set, take socket, slot, until) {
+                Ok(()) => {
+                    if let Some(take held) = replace(mut state, None) {
+                        // try_send-drop-ok: capacity is http_slots; Closed means the
+                        // supervisor already exited and dropping the returned state cleans it.
+                        let _ = channel.try_send(tx, (slot, take held))
+                    }
+                    completion.slot = RestedChild(slot)
+                    return None
+                },
+                Error((take kept, _)) => net.split(take kept),
             },
-            Error((take kept, _)) => net.split(take kept),
+            None => net.split(take socket),
         },
         Error(Unjoined(take kept_reader, take kept_writer)) => (take kept_reader, take kept_writer),
     }
@@ -615,6 +633,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     mut state: Option[E],
     take binding: Option[HeadState[P, X, C, E]],
     mut context: Option[C],
+    take parked: Option[Sender[(u64, E)]],
     invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
     direct: DirectCall[S, E],
     notify: fn(fn(S, RequestEnd) waits, E, RequestEnd) waits,
@@ -745,7 +764,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 let Some(set) = idle_set else {
                     break
                 }
-                let Some(take kept) = rest(take b, cfg, set, end, mut completion) else {
+                let Some(
+                    take kept,
+                ) = rest(take b, cfg, set, end, mut state, parked, mut completion) else {
                     return
                 }
                 b = take kept
@@ -1691,13 +1712,25 @@ fn idle_end(idle: Option[SharedReceive]) -> u64 noalloc {
     }
 }
 
+fn drain_parked[E: send](parked_rx: Option[Receiver[(u64, E)]], mut rested: List[Option[E]]) {
+    if let Some(rx) = parked_rx {
+        while let Ok((slot, take state)) = channel.try_receive(rx) {
+            rested[slot] = Some(take state)
+        }
+    }
+}
+
 // Frees the slot of a connection that has no task.
-fn end_rested(
+fn end_rested[E: send](
     mut group: ServerTasks,
+    mut rested: List[Option[E]],
     mut waiting: List[WaitingSocket],
     mut in_first_phase: u64,
     slot: u64,
 ) {
+    if slot < list.len(rested) {
+        rested[slot] = None
+    }
     if let Some(take seat) = http_seats.end(mut group.seats, slot) {
         group.resting -= 1
         slot_ended(mut waiting, Some(slot), seat.ip, seat.held.first)
@@ -1708,7 +1741,12 @@ fn end_rested(
 }
 
 // Joins the task of a connection that is now in the idle set.
-fn end_giving(mut group: ServerTasks, slot: u64) -> bool waits {
+fn end_giving[E: send](
+    mut group: ServerTasks,
+    slot: u64,
+    parked_rx: Option[Receiver[(u64, E)]],
+    mut rested: List[Option[E]],
+) -> bool waits {
     let giving = http_seats.with_connection(
         mut group.seats,
         slot,
@@ -1721,6 +1759,7 @@ fn end_giving(mut group: ServerTasks, slot: u64) -> bool waits {
         return false
     }
     let _ = task.join(take child)
+    drain_parked(parked_rx, mut rested)
     group.resting += 1
     group.freed = true
     true
@@ -1757,8 +1796,9 @@ type Arrival {
 }
 
 // For a socket whose connection task the budget has no room for.
-fn decline(
+fn decline[E: send](
     mut group: ServerTasks,
+    mut rested: List[Option[E]],
     mut waiting: List[WaitingSocket],
     mut in_first_phase: u64,
     mut turn: u64,
@@ -1769,12 +1809,14 @@ fn decline(
     idle_set: Option[u64],
     take socket: Socket,
     arrival: Arrival,
+    take state: Option[E],
     c: Clock,
 ) waits {
     let slot = arrival.slot
     if !may_wait(group, idle_set, desk) {
+        drop(take state)
         if !arrival.fresh {
-            end_rested(mut group, mut waiting, mut in_first_phase, slot)
+            end_rested(mut group, mut rested, mut waiting, mut in_first_phase, slot)
         }
         if http_desk.shedding(desk) {
             http_desk.client_lost(desk)
@@ -1785,6 +1827,9 @@ fn decline(
     http_desk.set_room(desk, mut line, Spent)
     group.freed = false
     if !arrival.fresh {
+        if slot < list.len(rested) {
+            rested[slot] = take state
+        }
         held = Some(HeldSocket(socket: take socket, slot))
         return
     }
@@ -1809,8 +1854,11 @@ fn decline(
     turn = int.wrapping_add(turn, 1)
     in_first_phase += 1
     group.resting += 1
+    if slot < list.len(rested) {
+        rested[slot] = take state
+    }
     if let Error((take kept, _)) = http_parked.add(set, take socket, slot, arrival.until) {
-        end_rested(mut group, mut waiting, mut in_first_phase, slot)
+        end_rested(mut group, mut rested, mut waiting, mut in_first_phase, slot)
         refuse(mut group.refusals, take kept, arrival.at, mut scrap, desk, c)
     }
 }
@@ -1999,12 +2047,14 @@ fn commit_read_slot(
     )
 }
 
-fn drain_done[Q: send, R: send, K: send](
+fn drain_done[E: send, Q: send, R: send, K: send](
     mut group: ServerTasks,
     tasks: Tasks,
     tx: Sender[ConnectionSignal],
     done_tx: Sender[ChildSlot],
     done_rx: Receiver[ChildSlot],
+    parked_rx: Option[Receiver[(u64, E)]],
+    mut rested: List[Option[E]],
     has_context: bool,
     mut retiring: List[Option[R]],
     mut follow: List[Option[R]],
@@ -2028,7 +2078,7 @@ fn drain_done[Q: send, R: send, K: send](
                 )
             },
             RestedChild(i) => {
-                let _ = end_giving(mut group, i)
+                let _ = end_giving(mut group, i, parked_rx, mut rested)
             },
             HttpChild(i) => {
                 let ended = http_seats.end(mut group.seats, i)
@@ -2177,15 +2227,14 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     take cfg: Config,
     take routing: HeadRouting[S, P],
     make_state: scoped[view] fn() -> Result[ConnectionPlan[E, R], Capacity],
-    run: fn(take Box[ConnectionStart[S, P]], take E) waits,
+    run: fn(take Box[ConnectionStart[S, P]], take E, take Option[Sender[(u64, E)]]) waits,
     hooks: StreamHooks[Q, R, K],
     make_session: scoped[view] fn(u64, Option[R], mut Option[K]) -> Option[upgrade.Session[U]],
     request_done: Option[fn(S, RequestEnd) waits],
     hooked: bool,
     needs_retirement: fn(R) -> bool,
     retire: fn(take R) waits,
-    // Any task can serve the next request of a connection.
-    resumable: bool,
+    factory_bytes: Option[u64],
     take incoming: Option[Receiver[u64]],
 ) -> Result[(), ServeError] waits {
     if !valid_config(cfg) {
@@ -2277,6 +2326,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let (done_tx, done_rx): (Sender[ChildSlot], Receiver[ChildSlot]) = channel.new(done_cap)
     let mut waiting: List[WaitingSocket] = list.with_capacity(http_slots)
     let slot_wait_ms = order.max(1u64, order.min(SLOT_WAIT_MS, settings.refuse_ms / 5))
+    let mut rested: List[Option[E]] = list.new()
+    let mut parked_rx: Option[Receiver[(u64, E)]] = None
+    let mut parked_tx: Option[Sender[(u64, E)]] = None
     let refusals: List[RefusalSlot] = list.with_capacity(settings.refuse_max)
     let acceptors: List[Task[()]] = list.with_capacity(sources + 1)
     let allocated_group = ServerTasks(
@@ -2342,14 +2394,23 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     }
     let child_bytes = bytes_for_connection(settings)
     let connection_task = option.unwrap(charge.task(bytes[()], child_bytes))
+    let complete_bytes = option.unwrap(completion_bytes())
     let (desk, mut start_line, _desk_task) = http_desk.open(tasks, http_slots, c)
     let mut scrap: Bytes = list.with_capacity(SCRAP_BYTES)
     let mut idle: Option[SharedReceive] = None
     let mut idle_set: Option[u64] = None
-    if resumable && plain && !has_context && settings.idle_ms > REST_MS {
+    if plain && !has_context && settings.idle_ms > REST_MS && http_slots > 0 {
         let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(1)
         // Without a set every idle connection keeps its task.
         if let Ok((take set, id)) = http_parked.sockets(notes, 0, http_slots) {
+            let (st_tx, st_rx): (Sender[(u64, E)], Receiver[(u64, E)]) = channel.new(http_slots)
+            let mut states: List[Option[E]] = list.with_capacity(http_slots)
+            for _ in 0 .. http_slots {
+                list.push(mut states, None)
+            }
+            rested = take states
+            parked_tx = Some(take st_tx)
+            parked_rx = Some(take st_rx)
             idle = Some(take set)
             idle_set = Some(id)
             list.push(
@@ -2423,6 +2484,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 tx,
                 done_tx,
                 done_rx,
+                parked_rx,
+                mut rested,
                 has_context,
                 mut retiring,
                 mut follow,
@@ -2472,7 +2535,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         took_idle = option.is_some(ready)
         if let Some((take socket, slot, reason)) = take ready {
             woken += 1
-            if end_giving(mut group, slot) {
+            if end_giving(mut group, slot, parked_rx, mut rested) {
                 // The socket was ready before the end of the task that gave it was seen.
                 drain_done(
                     mut group,
@@ -2480,6 +2543,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     tx,
                     done_tx,
                     done_rx,
+                    parked_rx,
+                    mut rested,
                     has_context,
                     mut retiring,
                     mut follow,
@@ -2497,7 +2562,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             }
             let Some(known) = peer else {
                 discard_socket(take socket)
-                end_rested(mut group, mut waiting, mut in_first_phase, slot)
+                end_rested(mut group, mut rested, mut waiting, mut in_first_phase, slot)
                 if stopping && !has_sockets(group) {
                     return Ok(())
                 }
@@ -2585,55 +2650,134 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         at,
                         until: clock.deadline_after_ms(at, settings.first_head_ms),
                     )
-                    if fresh
-                        && http_desk.last_room(start_line) == Spent
-                        && may_wait(group, idle_set, desk) {
-                        decline(
-                            mut group,
-                            mut waiting,
-                            mut in_first_phase,
-                            mut turn,
-                            mut start_line,
-                            mut held,
-                            mut scrap,
-                            desk,
-                            idle_set,
-                            take socket,
-                            arrival,
-                            c,
-                        )
-                        looking = true
-                        continue
+                    let existing_state: Option[E] = if !fresh && vacant < list.len(rested) {
+                        replace(mut rested[vacant], None)
+                    } else {
+                        None
                     }
-                    // A refused reservation and a recoverable failure inside the
-                    // factory both decline only this socket (HTTP-15). Effects the
-                    // factory performed before failing are not undone.
-                    let made = isolate(
-                        fn() -> Result[ConnectionPlan[E, R], Capacity] {
-                            make_state()
+                    let owned_state: ConnectionPlan[E, R] = match take existing_state {
+                        Some(take state) => {
+                            let no_retire: Option[R] = None
+                            ConnectionPlan(state: take state, retire: take no_retire)
                         },
-                    )
-                    let owned_state = match take made {
-                        Ok(Ok(Ok(take state))) => take state,
-                        _ => {
-                            decline(
-                                mut group,
-                                mut waiting,
-                                mut in_first_phase,
-                                mut turn,
-                                mut start_line,
-                                mut held,
-                                mut scrap,
-                                desk,
-                                idle_set,
-                                take socket,
-                                arrival,
-                                c,
+                        None => {
+                            if fresh
+                                && http_desk.last_room(start_line) == Spent
+                                && may_wait(group, idle_set, desk) {
+                                decline(
+                                    mut group,
+                                    mut rested,
+                                    mut waiting,
+                                    mut in_first_phase,
+                                    mut turn,
+                                    mut start_line,
+                                    mut held,
+                                    mut scrap,
+                                    desk,
+                                    idle_set,
+                                    take socket,
+                                    arrival,
+                                    None,
+                                    c,
+                                )
+                                looking = true
+                                continue
+                            }
+                            if let Some(f_bytes) = factory_bytes {
+                                let needed = if may_wait(group, idle_set, desk) {
+                                    int.saturating_add(
+                                        int.saturating_add(complete_bytes, connection_task),
+                                        int.saturating_add(f_bytes, 32u64),
+                                    )
+                                } else {
+                                    int.saturating_add(complete_bytes, connection_task)
+                                }
+                                if let Error(cap) = (bound bytes needed {}) {
+                                    decline(
+                                        mut group,
+                                        mut rested,
+                                        mut waiting,
+                                        mut in_first_phase,
+                                        mut turn,
+                                        mut start_line,
+                                        mut held,
+                                        mut scrap,
+                                        desk,
+                                        idle_set,
+                                        take socket,
+                                        arrival,
+                                        None,
+                                        c,
+                                    )
+                                    looking = option.is_some(idle)
+                                    room = busy(group)
+                                    // try_send-drop-ok: a busy diagnostic worker must not block acceptance
+                                    let _ = channel.try_send(reports, ConnectionAdmission(cap))
+                                    continue
+                                }
+                            }
+                            // A refused reservation and a recoverable failure inside the
+                            // factory both decline only this socket (HTTP-15). Effects the
+                            // factory performed before failing are not undone.
+                            let made = isolate(
+                                fn() -> Result[ConnectionPlan[E, R], Capacity] {
+                                    make_state()
+                                },
                             )
-                            looking = option.is_some(idle)
-                            continue
+                            match take made {
+                                Ok(Ok(Ok(take state))) => take state,
+                                Ok(Error(_)) => {
+                                    if !arrival.fresh {
+                                        end_rested(
+                                            mut group,
+                                            mut rested,
+                                            mut waiting,
+                                            mut in_first_phase,
+                                            vacant,
+                                        )
+                                    }
+                                    if http_desk.shedding(desk) {
+                                        http_desk.client_lost(desk)
+                                    }
+                                    refuse(
+                                        mut group.refusals,
+                                        take socket,
+                                        arrival.at,
+                                        mut scrap,
+                                        desk,
+                                        c,
+                                    )
+                                    looking = option.is_some(idle)
+                                    continue
+                                },
+                                _ => {
+                                    decline(
+                                        mut group,
+                                        mut rested,
+                                        mut waiting,
+                                        mut in_first_phase,
+                                        mut turn,
+                                        mut start_line,
+                                        mut held,
+                                        mut scrap,
+                                        desk,
+                                        idle_set,
+                                        take socket,
+                                        arrival,
+                                        None,
+                                        c,
+                                    )
+                                    looking = option.is_some(idle)
+                                    room = busy(group)
+                                    continue
+                                },
+                            }
                         },
                     }
+                    let ConnectionPlan(
+                        state: take connection_state,
+                        retire: take retirement,
+                    ) = take owned_state
                     let completion = match Completion(
                         done: channel.sender(done_tx),
                         wake: channel.sender(tx),
@@ -2645,6 +2789,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         Error((cap, _)) => {
                             decline(
                                 mut group,
+                                mut rested,
                                 mut waiting,
                                 mut in_first_phase,
                                 mut turn,
@@ -2655,6 +2800,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                 idle_set,
                                 take socket,
                                 arrival,
+                                Some(take connection_state),
                                 c,
                             )
                             looking = option.is_some(idle)
@@ -2668,16 +2814,16 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             continue
                         },
                     }
-                    let ConnectionPlan(
-                        state: take connection_state,
-                        retire: take retirement,
-                    ) = take owned_state
                     let secure = match tls {
                         Some(mut t) => Some(https.another(mut t)),
                         None => None,
                     }
                     let connection_source = match source {
                         Some(policy) => Some(arc.share(policy)),
+                        None => None,
+                    }
+                    let connection_parked = match parked_tx {
+                        Some(st_tx) => Some(channel.sender(st_tx)),
                         None => None,
                     }
                     let counted = option.is_none(exchange_target)
@@ -2713,6 +2859,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         bytes child_bytes,
                         take opening,
                         take connection_state,
+                        take connection_parked,
                         run,
                         connection,
                     ) {
@@ -2754,7 +2901,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             }
                         },
                         Error((cap, take refused)) => {
-                            let (take returned, _, _) = take refused
+                            let (take returned, take returned_state, _, _) = take refused
                             let ConnectionStart(
                                 socket: take declined,
                                 completion: take rejected,
@@ -2764,6 +2911,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             unarmed.armed = false
                             decline(
                                 mut group,
+                                mut rested,
                                 mut waiting,
                                 mut in_first_phase,
                                 mut turn,
@@ -2774,6 +2922,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                 idle_set,
                                 take declined,
                                 arrival,
+                                Some(take returned_state),
                                 c,
                             )
                             looking = option.is_some(idle)
@@ -3069,6 +3218,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             tx,
             done_tx,
             done_rx,
+            parked_rx,
+            mut rested,
             has_context,
             mut retiring,
             mut follow,

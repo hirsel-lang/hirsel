@@ -456,9 +456,12 @@ over `drain_max`, the response carries `Connection: close`. Drain uses fixed scr
 halves even on scratch allocation failure. A successful upgrade transfers the socket without
 drain or finish.
 
-When `serve` or `serve_with_stop` serves `Listeners` or a `UnixIngress` and `idle_ms` is longer
+When `serve`, `serve_with_stop` or `serve_with_factory` serves `Listeners` or a `UnixIngress` and `idle_ms` is longer
 than 1 s, a connection that has been idle for 1 s gives up its task. Its socket waits in one
-idle set per server, and the connection reservation is refunded. A new connection that has sent
+idle set per server, and the connection reservation is refunded. Under `serve_with_factory` the
+connection keeps its state value and its `state_bytes` charge while resting and moves that same
+state back into the next task; the factory never runs twice for one connection, and the state
+drops once on every exit. A new connection that has sent
 nothing for 1 s does the same and keeps its `first_head_ms` deadline. The
 connection keeps its slot, its source and its idle deadline. When bytes or an error arrive, the
 supervisor starts a task for it again, which reads the next head as before. An end with nothing
@@ -470,7 +473,8 @@ while a recording is made.
 A server with an idle set may have less memory than all its HTTP slots need at once. A
 connection whose reservation is refused then waits for room, whether it is new or comes from
 the set, as long as another task of the server runs whose end can give room. A new
-connection takes its slot and waits in the set until it has bytes or `first_head_ms` ends. The
+connection takes its slot and waits in the set until it has bytes or `first_head_ms` ends; under
+`serve_with_factory` it holds no state while waiting and calls the factory only when admitted. The
 supervisor holds the first socket that has bytes and no room, and takes no other from the set
 until it has started that one's task. It tries when a task ends and every 50 ms. A socket whose
 bytes arrived before the supervisor looked at its deadline is served however long it then
@@ -802,7 +806,7 @@ promotion while the connection still owns its slot.
 
 | Reservation | Contents and release |
 |---|---|
-| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. The idle set costs 128 bytes, 408 for each HTTP slot, `ch(1, u64)` and `T(0) + 64`. A refusal worker costs `R = T(0) + 64 + I`, and refusals without a slot share one buffer of `I`. The overload task costs `T(0) + 1024`, with `ch(1, notice)`, channels of 64 and 32 notices for the overload count, a channel of one notice per HTTP slot, and one shared flag. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
+| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. The idle set costs 128 bytes, 408 for each HTTP slot, `ch(1, u64)`, `T(0) + 64`, one resting-state slot per HTTP slot, and `ch(max(http_slots, 1), (u64, state_handle))`. A refusal worker costs `R = T(0) + 64 + I`, and refusals without a slot share one buffer of `I`. The overload task costs `T(0) + 1024`, with `ch(1, notice)`, channels of 64 and 32 notices for the overload count, a channel of one notice per HTTP slot, and one shared flag. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
 | 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + W + ch(1, reply) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H is the block that holds each parsed head in turn, and `ch(1, reply)` the channel that answers the connection's route claims. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain, finish and held replies share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
 | 8–9 · Handler | X funds the job block and a task whose result holds the state handle, the head's block and the job block. The job block carries the request, the channel ends and then the handler outcome, which stays in place. The connection allocates it, so it does not count against `handler_bytes`. A handler that never uses its body leaves the channel ends in the block, and the next exchange reuses both channels. The target and its normalized segments draw on `handler_bytes`; the child gets the balance. It returns state on success. The connection funds the failure write independently. Measured response callbacks remain in the child’s account through their last flush. |
 | 13c · Stream handover | The handler funds one block of `round8(out_cap + state_max)` for the head and encoded state. The charge survives until the writer copies the head and the source releases the block. |
@@ -827,9 +831,11 @@ covers them even when a new connection uses the slot. `U_max` includes the large
 **Connection factory failure.** The supervisor calls each connection state factory, such as
 `serve_with_factory`'s `make_state` or a connection plan, inside
 [`isolate`](failure.md#fail-16-isolation) and funds the call itself. It reserves the
-cause cell first, then admits the factory's allowance F. Three outcomes refuse only that socket: a
+cause cell first, then admits the factory's allowance F. Three outcomes decline only that socket: a
 refused cell, a refused allowance, and a failure that `isolate` catches inside the factory, such as
-exhausting the allowance or calling `fail`. The socket is refused like any other. The listener, every other connection and later
+exhausting the allowance or calling `fail`. A caught failure inside the factory always refuses the
+socket immediately; a refused reservation waits for room when the server has an idle set and
+another task runs (HTTP-7), and otherwise refuses the socket like any other. The listener, every other connection and later
 admissions continue. A refused reservation never enters the factory. A caught failure cleans and
 refunds the factory's allocations. Its other effects persist, including sends, cell and log
 writes and provider operations (FAIL-16). `isolate` does not catch a `Cancelled` failure or a run

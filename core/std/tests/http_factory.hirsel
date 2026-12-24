@@ -186,10 +186,14 @@ fn eventually_served(n: Net, c: Clock, addr: Addr, until: Until) -> bool waits {
 /// than the supervisor's budget could hold those allocations, so it keeps
 /// entering the factory only if every failure refunds them.
 fn contained(n: Net, c: Clock, tasks: Tasks, mode: u64, refuse_max: u64) -> bool waits {
-    let config = factory_config(refuse_max)
+    let mut config = factory_config(refuse_max)
     let refused_entry = mode == 0
+    if refused_entry {
+        config.idle_ms = 1000
+    }
     let (budget, hold) = if refused_entry {
         let mut one = factory_config(refuse_max)
+        one.idle_ms = 1000
         one.http_max = 1
         (factory_budget(one), STATE_BYTES / 2)
     } else {
@@ -300,5 +304,434 @@ fn factory_failure_refuses_only_its_socket_law(tasks: Tasks, seed_grant: Env) wa
         tasks,
         support.seed(seed_grant, 1),
         factory_failure_refuses_only_its_socket,
+    ))
+}
+
+resource type StateDrop: send {
+    id: u64,
+    dropped: Sender[u64]
+} drop(s) {
+    let _ = channel.try_send(s.dropped, s.id)
+}
+
+type TrackedState: send {
+    id: u64,
+    pad: Bytes,
+    clock: Clock,
+    observed: Sender[u64],
+    guard: StateDrop
+}
+
+type TrackedServer: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    config: std.http.Config,
+    routes: std.router.Router[TrackedState],
+    hold: u64,
+    next_id: Receiver[u64],
+    created: Sender[u64],
+    observed: Sender[u64],
+    dropped: Sender[u64],
+    fail_next: Receiver[u64],
+    stop: Receiver[u64]
+}
+
+fn tracked_reply(
+    _req: std.http.Request,
+    _region: Region,
+    mut _out: std.http.Responder,
+    state: TrackedState,
+) -> Result[std.http.Outcome, std.http.ResponseError] {
+    let _ = channel.try_send(state.observed, state.id)
+    Ok(Reply(std.http.response(204, list.new(), false)?))
+}
+
+fn tracked_slow_reply(
+    _req: std.http.Request,
+    _region: Region,
+    mut _out: std.http.Responder,
+    state: TrackedState,
+) -> Result[std.http.Outcome, std.http.ResponseError] waits {
+    host.sleep_until(state.clock, std.clock.deadline_after_ms(host.mono_ns(state.clock), 40))
+    let _ = channel.try_send(state.observed, state.id)
+    Ok(Reply(std.http.response(204, list.new(), false)?))
+}
+
+fn run_tracked_server(take job: TrackedServer) -> Result[(), std.http.ServeError] waits {
+    let TrackedServer(
+        listener: take listener,
+        clock,
+        tasks,
+        config: take config,
+        routes: take routes,
+        hold,
+        next_id: take next_id,
+        created: take created,
+        observed: take observed,
+        dropped: take dropped,
+        fail_next: take fail_next,
+        stop: take stop,
+    ) = take job
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let make: scoped[view] fn() -> TrackedState = fn() -> TrackedState {
+        let id = result.unwrap(channel.try_receive(next_id))
+        let _ = channel.try_send(created, id)
+        let guard = result.unwrap(StateDrop(id, dropped: channel.sender(dropped)))
+        if let Ok(_) = channel.try_receive(fail_next) {
+            fail("tracked factory failure")
+        }
+        TrackedState(
+            id,
+            pad: list.with_capacity(hold),
+            clock,
+            observed: channel.sender(observed),
+            guard: take guard,
+        )
+    }
+    let (log, _) = provide.stderr(bytes 0, None)
+    std.http.serve_with_factory(
+        take listeners,
+        clock,
+        tasks,
+        log,
+        take config,
+        take routes,
+        STATE_BYTES,
+        make,
+        Some(take stop),
+    )
+}
+
+fn tracked_routes() -> std.router.Router[TrackedState] {
+    let mut builder: std.router.Builder[TrackedState] = std.router.builder()
+    result.unwrap(std.router.add(mut builder, "GET", "/", std.router.raw(tracked_reply)))
+    result
+        .unwrap(std.router.add(
+        mut builder,
+        "GET",
+        "/slow",
+        std.router.Route(
+            handler: Waiting(tracked_slow_reply),
+            body_max: None,
+            upgrade_bytes: None,
+            stream_bytes: None,
+            steps: None,
+        ),
+    ))
+    result.unwrap(std.router.build(take builder))
+}
+
+fn tracked_budget(cfg: std.http.Config, state_bytes: u64) -> u64 {
+    option
+        .unwrap(std.http.supervisor_bytes(
+        cfg,
+        bytes[std.router.Router[TrackedState]],
+        bytes[Option[()]],
+        1,
+        state_bytes,
+        bytes[TrackedState],
+        0,
+        0,
+        None,
+        None,
+    ))
+}
+
+fn send_path(mut w: WriteHalf, data: Bytes, until: Until) -> bool waits {
+    let end = list.len(data)
+    let mut at = 0u64
+    while at < end {
+        match host.send_pair(mut w, list.slice(data, at, end), b"", until) {
+            Ok(0) => return false,
+            Ok(n) => {
+                at += n
+            },
+            Error(_) => return false,
+        }
+    }
+    true
+}
+
+fn drain_u64s(rx: Receiver[u64]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    while let Ok(v) = channel.try_receive(rx) {
+        list.push(mut out, v)
+    }
+    take out
+}
+
+fn count_id(xs: List[u64], id: u64) -> u64 {
+    let mut n = 0u64
+    for v in xs {
+        if v == id {
+            n += 1
+        }
+    }
+    n
+}
+
+// Resting connections of `serve_with_factory` keep the same state across rests, call the
+// factory once per admitted connection, and drop each state once on client close, idle
+// expiry, server stop, and caught factory failure.
+fn factory_rest_lifecycle(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut cfg = factory_config(1)
+    cfg.http_max = 3
+    cfg.sockets_max = 3
+    cfg.conns_max = 3
+    cfg.ip_sockets_max = 3
+    cfg.idle_ms = 20000
+    cfg.first_head_ms = 5000
+    let budget = tracked_budget(cfg, STATE_BYTES)
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (id_tx, id_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (created_tx, created_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (obs_tx, obs_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (drop_tx, drop_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (fail_tx, fail_rx): (Sender[u64], Receiver[u64]) = channel.new(4)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    for id in 1u64 .. 8u64 {
+        result.unwrap(channel.send(id_tx, id))
+    }
+    let server = task.spawn(
+        tasks,
+        bytes budget,
+        TrackedServer(
+            listener: take listener,
+            clock: c,
+            tasks,
+            config: take cfg,
+            routes: tracked_routes(),
+            hold: 64,
+            next_id: take id_rx,
+            created: take created_tx,
+            observed: take obs_tx,
+            dropped: take drop_tx,
+            fail_next: take fail_rx,
+            stop: take stop,
+        ),
+        run_tracked_server,
+    )
+    let raw = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+
+    // Connection 1: serves, rests twice, answers with the same state, then closes while resting.
+    let (take r1, take w1) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in1 = take r1
+    let mut out1 = take w1
+    let u1 = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(send_path(mut out1, raw, u1) && answer(mut in1, u1) == 204)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == 1)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 2000))
+    let u2 = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(send_path(mut out1, raw, u2) && answer(mut in1, u2) == 204)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == 1)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 2000))
+    drop(take out1)
+    drop(take in1)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 50))
+    let d1 = drain_u64s(drop_rx)
+    assert(list.len(d1) == 1 && d1[0] == 1)
+
+    // Connection 2: serves, rests, then expires at idle_ms.
+    let (take r2, take w2) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in2 = take r2
+    let mut out2 = take w2
+    let u3 = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(send_path(mut out2, raw, u3) && answer(mut in2, u3) == 204)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == 2)
+    let idle_at = host.mono_ns(c)
+    assert(answer(mut in2, At(c, std.clock.deadline_after_ms(idle_at, 20200))) == 0)
+    assert(host.mono_ns(c) >= std.clock.deadline_after_ms(idle_at, 19990))
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 50))
+    let d2 = drain_u64s(drop_rx)
+    assert(list.len(d2) == 1 && d2[0] == 2)
+    drop(take out2)
+    drop(take in2)
+
+    // Connection 3: factory fails after creating StateDrop(3) -> refused, dropped once.
+    result.unwrap(channel.send(fail_tx, 1))
+    let u_fail = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(silent(n, addr, u_fail) == 503)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 50))
+    let d3 = drain_u64s(drop_rx)
+    assert(list.len(d3) == 1 && d3[0] == 3)
+
+    // Connection 4: serves, rests, then server stops cleanly.
+    let (take r4, take w4) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in4 = take r4
+    let mut out4 = take w4
+    let u4 = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(send_path(mut out4, raw, u4) && answer(mut in4, u4) == 204)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == 4)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 2000))
+    let stop_at = host.mono_ns(c)
+    assert(result.is_ok(channel.send(halt, std.clock.deadline_after_ms(stop_at, 100))))
+    assert(answer(mut in4, At(c, std.clock.deadline_after_ms(stop_at, 200))) == 0)
+    assert(
+        match task.join(take server) {
+            Ok(Ok(())) => true,
+            _ => false,
+        },
+    )
+    let d4 = drain_u64s(drop_rx)
+    assert(list.len(d4) == 1 && d4[0] == 4)
+    let made = drain_u64s(created_rx)
+    list.len(made) == 4 && made[0] == 1 && made[1] == 2 && made[2] == 3 && made[3] == 4
+}
+
+// A resting connection refunds its task budget while keeping its `state_bytes` charge.
+// A waking connection whose new task hits Capacity waits in `held` with its same state,
+// and stopping while held drops the state once.
+fn factory_rest_keeps_charge_and_held_state(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut cfg = factory_config(1)
+    cfg.http_max = 4
+    cfg.sockets_max = 4
+    cfg.conns_max = 4
+    cfg.ip_sockets_max = 4
+    cfg.idle_ms = 20000
+    cfg.first_head_ms = 5000
+    let all_zero = tracked_budget(cfg, 0)
+    let mut cfg3 = factory_config(1)
+    cfg3.http_max = 3
+    cfg3.sockets_max = 4
+    cfg3.conns_max = 4
+    cfg3.ip_sockets_max = 4
+    cfg3.idle_ms = 20000
+    cfg3.first_head_ms = 5000
+    let slot_task = all_zero - tracked_budget(cfg3, 0)
+    // Room for 1 running task plus 2 full state allowances.
+    let budget = all_zero - 3 * slot_task + 2 * STATE_BYTES + 20000
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (id_tx, id_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (created_tx, created_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (obs_tx, obs_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (drop_tx, drop_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let (_fail_tx, fail_rx): (Sender[u64], Receiver[u64]) = channel.new(4)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    for id in 1u64 .. 8u64 {
+        result.unwrap(channel.send(id_tx, id))
+    }
+    let server = task.spawn(
+        tasks,
+        bytes budget,
+        TrackedServer(
+            listener: take listener,
+            clock: c,
+            tasks,
+            config: take cfg,
+            routes: tracked_routes(),
+            hold: STATE_BYTES - 2048,
+            next_id: take id_rx,
+            created: take created_tx,
+            observed: take obs_tx,
+            dropped: take drop_tx,
+            fail_next: take fail_rx,
+            stop: take stop,
+        ),
+        run_tracked_server,
+    )
+    let raw = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    let slow = b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n"
+
+    // Conn 1 connects, answers, and rests -> task refunded, state 1 stays charged.
+    let (take r1, take w1) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in1 = take r1
+    let mut out1 = take w1
+    let u1 = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(send_path(mut out1, raw, u1) && answer(mut in1, u1) == 204)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == 1)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1500))
+
+    // Conn 2 connects (only fits because Conn 1's task was refunded), answers, and rests.
+    let (take r2, take w2) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in2 = take r2
+    let mut out2 = take w2
+    let u2 = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(send_path(mut out2, raw, u2) && answer(mut in2, u2) == 204)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == 2)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1500))
+
+    // Both tasks are refunded (busy == 0), but both states keep their state_bytes charge,
+    // so Conn 3 cannot fund both its state and its task: it is refused with 503 and its
+    // state (id 3) is dropped immediately on spawn failure / refusal.
+    assert(silent(n, addr, At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))) == 503)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 50))
+    let d_refused = drain_u64s(drop_rx)
+    assert(list.len(d_refused) == 1 && d_refused[0] == 3)
+
+    // Conn 1 wakes for /slow (takes the 1 task); while Conn 1 runs, Conn 2 sends 5 bytes
+    // (fits in the simulated pipe), wakes and hits Capacity -> waits in `held` keeping
+    // state 2 -> wakes when Conn 1 rests -> answers with the same state 2.
+    let sent = host.mono_ns(c)
+    assert(send_path(mut out1, slow, At(c, std.clock.deadline_after_ms(sent, 200))))
+    host.sleep_until(c, std.clock.deadline_after_ms(sent, 10))
+    assert(send_path(mut out2, b"GET /", At(c, std.clock.deadline_after_ms(sent, 30))))
+    assert(answer(mut in1, At(c, std.clock.deadline_after_ms(sent, 200))) == 204)
+    assert(send_path(
+        mut out2,
+        b" HTTP/1.1\r\nHost: a\r\n\r\n",
+        At(c, std.clock.deadline_after_ms(sent, 200)),
+    ))
+    assert(answer(mut in2, At(c, std.clock.deadline_after_ms(sent, 200))) == 204)
+    let seen_first = result.unwrap(channel.try_receive(obs_rx))
+    let seen_second = result.unwrap(channel.try_receive(obs_rx))
+    assert(seen_first == 1 && seen_second == 2)
+
+    // Close Conn 1 -> drops state 1 and refunds its state_bytes -> Conn 4 can now be admitted.
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1500))
+    drop(take out1)
+    drop(take in1)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 50))
+    let d_closed = drain_u64s(drop_rx)
+    assert(list.len(d_closed) == 1 && d_closed[0] == 1)
+    let (take r4, take w4) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in4 = take r4
+    let mut out4 = take w4
+    let u4 = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+    assert(send_path(mut out4, raw, u4) && answer(mut in4, u4) == 204)
+    assert(result.unwrap(channel.try_receive(obs_rx)) == 4)
+
+    // Let Conn 2 and Conn 4 rest, then hold Conn 4 behind Conn 2's /slow and stop while held.
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 1500))
+    let held_at = host.mono_ns(c)
+    assert(send_path(mut out2, slow, At(c, std.clock.deadline_after_ms(held_at, 200))))
+    host.sleep_until(c, std.clock.deadline_after_ms(held_at, 10))
+    assert(send_path(mut out4, b"GET /", At(c, std.clock.deadline_after_ms(held_at, 30))))
+    host.sleep_until(c, std.clock.deadline_after_ms(held_at, 20))
+    assert(result.is_ok(channel.send(halt, std.clock.deadline_after_ms(host.mono_ns(c), 200))))
+    assert(
+        match task.join(take server) {
+            Ok(Ok(())) => true,
+            _ => false,
+        },
+    )
+    drop(take out2)
+    drop(take in2)
+    drop(take out4)
+    drop(take in4)
+    let made = drain_u64s(created_rx)
+    let drops = drain_u64s(drop_rx)
+    list.len(made) == 4
+        && count_id(made, 1) == 1
+        && count_id(made, 2) == 1
+        && count_id(made, 3) == 1
+        && count_id(made, 4) == 1
+        && list.len(drops) == 2
+        && count_id(drops, 2) == 1
+        && count_id(drops, 4) == 1
+}
+
+@test
+fn http_factory_rest_lifecycle_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), factory_rest_lifecycle))
+}
+
+@test
+fn http_factory_rest_keeps_charge_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        factory_rest_keeps_charge_and_held_state,
     ))
 }
