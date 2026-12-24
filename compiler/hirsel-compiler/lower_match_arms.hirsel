@@ -292,7 +292,9 @@ fn gives_part(
     patterns.bound(m, c, a.pattern, mut locals)
     if !shown || !release_shows(m, c, st) {
         let mut reach = ir.dup(locals)
-        if !needs_drop(m, c, mut l, type_at(c, a.body)) || !names_part(m, c, mut reach, a.body) {
+        let given = type_at(c, a.body)
+        let may_view = needs_drop(m, c, mut l, given) || borrows_temp(m, c.tys, given)
+        if !may_view || !names_part(m, c, mut reach, a.body) {
             return false
         }
     }
@@ -462,8 +464,9 @@ fn opens_resource(m: source.syntax.Module, c: check.Checked, p: source.syntax.Pa
     }
 }
 
-// Whether a value that `e` ends with views a place in one of `locals`. Adds the names that an
-// inner pattern or `let` binds to such a view.
+// Whether a value that `e` ends with may view a place in one of `locals`: a value whose type can
+// hold a view does, unless what it holds is known. Adds the names that an inner pattern or `let`
+// binds to such a view.
 fn names_part(
     m: source.syntax.Module,
     c: check.Checked,
@@ -496,11 +499,42 @@ fn names_part(
             }
             false
         }
-        _ => match lent_from_step(m, c, e) {
-            Some(x) => names_part(m, c, mut locals, x),
-            None => false,
-        },
+        Tuple(items: r, ..) | Elements(items: r, ..) => any_names_part(m, c, mut locals, r),
+        Call(args: r, ..) if builds(m, c, e) => any_names_part(m, c, mut locals, r),
+        _ => {
+            if let Some(x) = lent_from_step(m, c, e) {
+                return names_part(m, c, mut locals, x)
+            }
+            match source.syntax.expr(m, e) {
+                Literal(..) => false,
+                Moved(operand: x, ..) => names_part(m, c, mut locals, x),
+                Call(args: r, ..) => {
+                    let unknown = c.kind[int.widen(e.index)] == check.FUNCTION
+                        && lent_argument(m, c, e) == None
+                    (unknown || borrows_temp(m, c.tys, type_at(c, e)))
+                        && any_names_part(m, c, mut locals, r)
+                }
+                _ => borrows_temp(m, c.tys, type_at(c, e)),
+            }
+        }
     }
+}
+
+// `names_part` for any of `items` that is more than a plain value.
+fn any_names_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut locals: List[u32],
+    items: source.syntax.Range,
+) -> bool {
+    let mut any = false
+    for i in check.low(items) .. check.high(items) {
+        let x = m.args[i].value
+        if !types.plain(m, c.tys, c.field_ty, type_at(c, x)) {
+            any = names_part(m, c, mut locals, x) || any
+        }
+    }
+    any
 }
 
 // Adds the names that a `let` of block `e` binds to a view of a place in one of `locals`.
@@ -526,8 +560,59 @@ fn bind_parts(
     }
 }
 
-// What the value of `e` is lent from, one step back: the base of a field or an element, or the
-// argument that a call's result borrows.
+// The payload of `e` when it is an `Ok` or a `Some` that lends what its payload lends.
+fn wrapped(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[source.syntax.ExprId] {
+    let at: u64 = int.widen(e.index)
+    if makes_error(m, c, e) || borrows_temp(m, c.tys, c.types[at]) {
+        return None
+    }
+    payload(m, c, e)
+}
+
+// The payload of `e` when it is a variant of an `Option` or a `Result` that has one.
+fn payload(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[source.syntax.ExprId] {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Call(
+            args: r,
+            ..,
+        ) if c.kind[at] == check.VARIANT
+            && r.len == 1
+            && wraps(c, c.types[at]) => Some(check.arg(m, r, 0).value),
+        _ => None,
+    }
+}
+
+// Whether `e` borrows no place: static text, or `None`.
+fn lends_nothing(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    static_text(m, c, e)
+        || c.kind[at] == check.VARIANT
+            && types.option_of(c.tys, c.types[at]) != None
+            && payload(m, c, e) == None
+}
+
+fn wraps(c: check.Checked, t: u32) -> bool {
+    types.option_of(c.tys, t) != None || result_parts(c, t) != None
+}
+
+fn branches(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        If(..) | Match(..) | Block(..) | Loop(..) => true,
+        _ => false,
+    }
+}
+
+// What the value of `e` is lent from, one step back: the base of a field or an element, the
+// argument that a call's result borrows, or the payload of an `Ok` or a `Some`.
 fn lent_from_step(
     m: source.syntax.Module,
     c: check.Checked,
@@ -541,6 +626,9 @@ fn lent_from_step(
             | Ascribe(value: b, ..) => Some(b),
         Moved(mode: md, operand: b, ..) if md == source.syntax.VIEW => Some(b),
         Call(args: args, ..) => {
+            if let Some(x) = payload(m, c, e) {
+                return Some(x)
+            }
             let kind = c.kind[int.widen(e.index)]
             let i = if kind == check.LIST_SLICE
                 || kind == check.STRING_SLICE
@@ -653,8 +741,19 @@ fn lent_each(
                     return false
                 }
                 for y in value_ends(m, c, l, x) {
-                    let still = c.types[int.widen(y.index)] == types.NEVER || static_text(m, c, y)
+                    let still = c.types[int.widen(y.index)] == types.NEVER || lends_nothing(m, c, y)
                     if !still && !lent_each(m, c, l, y, exit, true, mut names) {
+                        return false
+                    }
+                }
+                return true
+            }
+            Tuple(items: r, ..) => {
+                for i in check.low(r) .. check.high(r) {
+                    let y = m.args[i].value
+                    let still = types.plain(m, c.tys, c.field_ty, c.types[int.widen(y.index)])
+                        || lends_nothing(m, c, y)
+                    if !still && !lent_each(m, c, l, y, exit, inner, mut names) {
                         return false
                     }
                 }
