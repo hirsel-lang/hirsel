@@ -1,0 +1,243 @@
+pub type Run: key {
+    at: u64,
+    kit: String,
+    revision: String,
+    source: String,
+    config: String,
+    method: String
+}
+
+pub fn run_of(raw: String, at: u64) -> Result[Run, String] {
+    region g {
+        let Ok(j) = std.json.parse(g, raw) else {
+            return Error("invalid run.json")
+        }
+        let r = Run(
+            at: std.json.u64_field(j, "at") ?=> |_| "missing run time",
+            kit: std.json.text_field(j, "kit") ?=> |_| "missing kit",
+            revision: std.json.text_field(j, "revision") ?=> |_| "missing kit revision",
+            source: std.json.text_field(j, "source") ?=> |_| "missing source revision",
+            config: std.json.text_field(j, "config") ?=> |_| "missing box and configuration",
+            method: std.json.text_field(j, "method") ?=> |_| "missing workload digest",
+        )
+        if r.at != at
+            || !model.wire.is_hex(r.kit, 64)
+            || !model.wire.is_commit(r.revision)
+            || !model.wire.is_commit(r.source)
+            || string.is_empty(r.config)
+            || r.method != method() {
+            return Error("run time, provenance or scaling workload mismatch")
+        }
+        Ok(r)
+    }
+}
+
+pub type Cell: key {
+    units: String,
+    wall: u64,
+    cpu: u64,
+    instructions: u64,
+    peak: u64,
+    drill: workflow.Drill
+}
+
+fn counts(
+    n: u64,
+    edit: String,
+    d: workflow.Did,
+    reference: workflow.Did,
+) -> Result[String, String] {
+    let (Some(bodies), Some(units)) = (reference.rechecked, reference.compiled) else {
+        return Error("missing reference counts")
+    }
+    if reference.restored != Some(false)
+        || reference.reused != Some(0)
+        || reference.units_reused != Some(0)
+        || reference.covered != (Some(3), Some(n + n / 32 + 3))
+        || bodies < n
+        || units < n {
+        return Error("reference must rebuild the whole fixture")
+    }
+    if edit == "noop" {
+        if d.restored != Some(true)
+            || d.compiled != Some(0)
+            || d.units_reused != Some(0)
+            || d.rechecked != Some(0) {
+            return Error("noop did not restore the image")
+        }
+        return Ok("image hit, native 0/0")
+    }
+    let changed = if edit == "body" {
+        1u64
+    } else {
+        n
+    }
+    if d.restored != Some(false)
+        || d.covered != reference.covered
+        || d.rechecked != Some(changed)
+        || d.reused != Some(bodies - changed)
+        || d.compiled != Some(changed)
+        || d.units_reused != Some(units - changed) {
+        return Error(
+            "expected checks \(changed)/\(bodies - changed), native \(changed)/\(units - changed), got \(show(d.rechecked))/\(show(d.reused)), \(show(d.compiled))/\(show(d.units_reused))",
+        )
+    }
+    Ok("checks \(changed)/\(bodies - changed), native \(changed)/\(units - changed)")
+}
+
+pub fn cell(
+    n: u64,
+    edit: String,
+    meta: String,
+    raw: String,
+    reference: String,
+    output: String,
+) -> Result[Cell, String] {
+    let expected = n * (n - 1) / 2
+        + n * 12
+        + 28
+        + (
+            if edit == "noop" {
+                0u64
+            } else {
+                1u64
+            }
+        )
+        + (
+            if edit == "dependent" {
+                n
+            } else {
+                0u64
+            }
+        )
+    if output != "\(expected)\n" {
+        return Error("wrong program output, expected \(expected)")
+    }
+    let units = counts(n, edit, workflow.told(raw, edit)?, workflow.told(reference, "reference")?)?
+    region g {
+        let Ok(j) = std.json.parse(g, meta) else {
+            return Error("invalid measurement")
+        }
+        let image = std.json.text_field(j, "image") ?=> |_| "missing image"
+        if !model.wire.is_hex(image, 64) || std.json.text_field(j, "reference") != Ok(image) {
+            return Error("image differs from reference")
+        }
+        let wall = std.json.u64_field(j, "wall_ns") ?=> |_| "missing wall"
+        let drill = workflow.drilled(raw, Release, Some(wall))
+        if let Some(why) = drill.error {
+            return Error(clone(why))
+        }
+        if edit != "noop" {
+            let reason = if edit == "body" {
+                ("body_changed", 1u64)
+            } else {
+                ("dependency_changed", n)
+            }
+            if drill.reasons != [reason] {
+                return Error("unexpected invalidation reasons")
+            }
+        }
+        Ok(Cell(
+            units: units,
+            wall: wall,
+            cpu: std.json.u64_field(j, "cpu_ns") ?=> |_| "missing CPU",
+            instructions: std.json.u64_field(j, "instructions") ?=> |_| "missing instructions",
+            peak: std.json.u64_field(j, "peak_kib") ?=> |_| "missing peak RSS",
+            drill: drill,
+        ))
+    }
+}
+
+fn show(n: Option[u64]) -> String {
+    match n {
+        Some(x) => "\(x)",
+        None => "NA",
+    }
+}
+
+fn delta(now: Option[u64], before: Option[u64]) -> String {
+    match (now, before) {
+        (Some(a), Some(b)) => if a >= b {
+            "+\(a - b)"
+        } else {
+            "-\(b - a)"
+        },
+        _ => "NA",
+    }
+}
+
+fn previous(base: Option[Cell], path: String) -> (Option[u64], Option[u64], Option[u64]) {
+    if let Some(b) = base {
+        for s in b.drill.stages {
+            if s.path == path {
+                return (s.elapsed_ns, s.cpu_ns, s.instructions_u)
+            }
+        }
+    }
+    (None, None, None)
+}
+
+fn top(d: workflow.Drill, cpu: bool) -> Option[u64] {
+    if !d.complete || list.is_empty(d.stages) {
+        return None
+    }
+    let mut sum = 0u64
+    for s in d.stages {
+        if s.within == None {
+            let value = if cpu {
+                s.cpu_ns
+            } else {
+                s.instructions_u
+            }
+            sum = int.checked_add(sum, value?)?
+        }
+    }
+    Some(sum)
+}
+
+pub const HEADER: String =
+    "size\tedit\tstage\twall_ns\tcpu_ns\tinstructions_u\tself_ns\tworker_ns\tpeak_kib\tdelta_wall_ns\tdelta_cpu_ns\tdelta_instructions_u\tcount\tbytes_read\tbytes_written\tother_bytes\n"
+
+pub fn describe(n: u64, edit: String, c: Cell, base: Option[Cell], mut page: String) -> String {
+    let (wall, cpu, ins) = match base {
+        Some(b) => (Some(b.wall), Some(b.cpu), Some(b.instructions)),
+        None => (None, None, None),
+    }
+    string.push(
+        mut page, "\(n)\t\(edit)\tcommand\t\(c.wall)\t\(c.cpu)\t\(c.instructions)\tNA\tNA\t\(c.peak)\t\(delta(Some(c.wall), wall))\t\(delta(Some(c.cpu), cpu))\t\(delta(Some(c.instructions), ins))\tNA\tNA\tNA\tNA\n",
+    )
+    let mut largest = 0u64
+    let mut growth = "no comparable stage increase"
+    let mut partial = !c.drill.complete || list.is_empty(c.drill.stages)
+    let mut proof = string.new()
+    for s in c.drill.stages {
+        let (w, p, i) = previous(base, s.path)
+        string.push(
+            mut page, "\(n)\t\(edit)\t\(s.path)\t\(show(s.elapsed_ns))\t\(show(s.cpu_ns))\t\(show(s.instructions_u))\t\(show(s.exclusive_ns))\t\(show(s.worker_work_ns))\tNA\t\(delta(s.elapsed_ns, w))\t\(delta(s.cpu_ns, p))\t\(delta(s.instructions_u, i))\t\(show(s.count))\t\(show(s.bytes_read))\t\(show(s.bytes_written))\t\(show(s.bytes_unclassified))\n",
+        )
+        if s.path == "check/bodies/proof_decode" {
+            proof = ", \(show(s.count)) proof decodes"
+        }
+        partial = partial || s.elapsed_ns == None || s.cpu_ns == None || s.instructions_u == None
+        if let (Some(a), Some(b)) = (s.instructions_u, i) {
+            if a > b && a - b > largest {
+                largest = a - b
+                growth = "\(s.path) +\(largest) instructions"
+            }
+        }
+    }
+    string.push(
+        mut page, "\(n)\t\(edit)\toutside\t\(show(c.drill.unattributed_ns))\t\(delta(Some(c.cpu), top(c.drill, true)))\t\(delta(Some(c.instructions), top(c.drill, false)))\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\n",
+    )
+    let change = if base == None {
+        ""
+    } else {
+        ", Δ \(delta(Some(c.instructions), ins)), \(growth)"
+    }
+    let coverage = if partial {
+        "partial"
+    } else {
+        "measured"
+    }
+    "\(c.units)\(proof), \(c.instructions) instructions\(change), wall \(c.wall) ns, CPU \(c.cpu) ns, RSS \(c.peak) KiB, stages \(coverage), outside \(show(c.drill.unattributed_ns)) ns"
+}
