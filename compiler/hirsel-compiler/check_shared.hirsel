@@ -9,6 +9,7 @@ pub type SharedCheck {
     // The first program, without what the rounds do not read.
     terms: Option[MemberEntry],
     state: Option[Ctx],
+    scan: Option[MemberScan],
     local_base: List[u32],
     facts: Option[AuthorityFacts],
     bodies: List[Option[BodyNodes]],
@@ -24,6 +25,7 @@ pub fn no_shared_check() -> SharedCheck {
         tests: ir.empty_list(),
         terms: None,
         state: None,
+        scan: None,
         local_base: ir.empty_list(),
         facts: None,
         bodies: ir.empty_list(),
@@ -111,6 +113,100 @@ pub fn keep_shared_tests(
         entry.suite[i] = together.suite[i]
     }
     true
+}
+
+type MemberScan {
+    grants: Map[u32, u64],
+    refs: List[u32],
+    words: List[u32],
+    lending: List[u64],
+    uses: ModuleUses
+}
+
+// Only facts of the resolved bodies, before a program chooses its calls and adds its literals.
+pub type ModuleUses {
+    mentions: List[u32],
+    captured: List[bool],
+    assigned: List[bool],
+    values: List[bool],
+    literals: List[Digest],
+    codes: bool,
+    type_text: bool
+}
+
+pkg fn module_uses(m: source.syntax.Module, c: Checked) -> ModuleUses {
+    let locals = list.len(c.local_ty)
+    let mut uses = ModuleUses(
+        mentions: ir.empty_list(),
+        captured: ir.empty_list(),
+        assigned: ir.empty_list(),
+        values: ir.empty_list(),
+        literals: ir.empty_list(),
+        codes: false,
+        type_text: false,
+    )
+    ir.fill(mut uses.mentions, locals, 0)
+    ir.fill(mut uses.captured, locals, false)
+    ir.fill(mut uses.assigned, locals, false)
+    ir.fill(mut uses.values, list.len(m.functions), false)
+    for e in 0u64 .. list.len(c.kind) {
+        let kind = c.kind[e]
+        if kind == LOCAL {
+            uses.mentions[int.widen(c.target[e])] += 1
+        } else if kind == FUNCTION_VALUE {
+            let f: u64 = int.widen(c.target[e])
+            if f < list.len(m.functions) {
+                uses.values[f] = true
+            }
+        } else if kind == CODE_IDENTITY || kind == CODE_REVISION {
+            uses.codes = true
+        } else if kind == CODE_TYPE_TEXT {
+            uses.type_text = true
+        }
+    }
+    for lifted in c.lifted {
+        let captures = types.scoped_callable(c.tys, lifted.ty)
+        for id in lifted.captures {
+            uses.mentions[int.widen(id)] += 1
+            if captures {
+                uses.captured[int.widen(id)] = true
+            }
+        }
+    }
+    for s in m.stmts {
+        if let Assign(target: x, ..) = s && c.kind[int.widen(x.index)] == LOCAL {
+            if let Name(..) = source.syntax.expr(m, x) {
+                uses.assigned[int.widen(c.target[int.widen(x.index)])] = true
+            }
+        }
+    }
+    take uses
+}
+
+fn keep_scan(
+    m: source.syntax.Module,
+    mut held: SharedCheck,
+    mut c: Checked,
+    take lending: List[u64],
+) {
+    let Some(state) = view held.state else {
+        return
+    }
+    let mut uses = module_uses(m, c)
+    let mut at = 0u64
+    for _ in 0u64 .. state.static_count {
+        ir.push(mut uses.literals, record_digest(state.statics, at))
+        at = next_static(state.statics, at)
+    }
+    c.module_uses = Some(ir.dup(uses))
+    held
+        .scan = Some(MemberScan(
+        grants: ir.dup(c.resource_grants),
+        refs: ir.dup(c.place_refs),
+        words: ir.dup(ir.slice_list(c.settled_words, 0, list.len(state.tys))),
+        lending: take lending,
+        uses: take uses,
+    ))
 }
 
 fn hold_state(mut s: Session, c: Ctx, local_base: List[u32], bodies: List[Option[BodyNodes]]) {
@@ -205,9 +301,15 @@ pub fn finish_shared(
         ir.dup(held.local_base),
         Some(ir.dup(entry)),
         false,
+        held.scan,
         mut account,
     )?
-    settle_member(m, mut checked, take bodies)?
+    let lending = if let Some(saved) = view held.scan {
+        ir.dup(saved.lending)
+    } else {
+        lending_results(m, checked)
+    }
+    settle_member(m, mut checked, take bodies, held.scan, lending)?
     checked.proofs = ir.dup(held.proofs)
     compile_stats.lap(mut account, compile_stats.FINISH, list.len(m.functions))
     if list.is_empty(keys.fn_units) && !list.is_empty(held.names) {
@@ -231,6 +333,8 @@ fn settle_member(
     m: source.syntax.Module,
     mut checked: Checked,
     take bodies: List[Option[BodyNodes]],
+    scan: Option[MemberScan],
+    lending: List[u64],
 ) -> Result[(), Refusal] {
     if let Some(take refusal) = refuse_revisions(m, checked) {
         return Error(take refusal)
@@ -238,8 +342,13 @@ fn settle_member(
     if let Some(take refusal) = refuse_hooks(m, checked) {
         return Error(take refusal)
     }
-    mark_lent(m, mut checked)
-    checked.settled_words = types.settled_words(m, checked.tys, checked.field_ty)
+    mark_results(m, mut checked, lending)
+    let prefix = if let Some(saved) = view scan {
+        ir.dup(saved.words)
+    } else {
+        ir.empty_list()
+    }
+    checked.settled_words = types.settle_from(m, checked.tys, checked.field_ty, take prefix)
     checked.body_nodes = take bodies
     Ok(())
 }
