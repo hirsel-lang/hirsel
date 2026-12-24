@@ -211,7 +211,7 @@ Source inspection returns the checked plan in `result`. Local offline deployment
 
 Each member has separate grant evidence.
 
-- `requested_grants` comes from the package manifest, or from `app.grants` for a configuration without a package. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
+- `requested_grants` comes from the package manifest, or from `app.grants` for a configuration without a package. Each `Net` entry shows its rule with its whole reach, as in `Net(Connect(cidr: "10.0.0.0/8", first_port: 443, last_port: 443))`, and `app.program_grants` keeps a rule by naming that same text. A recipe may have no rule outside the member's effective grants. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
 - `permitted_grants` is the narrowed set. A configuration's ceiling also constrains its created Places. A ceiling by itself grants no authority.
 - `grant_resolution` records `["Resolved"]` or `["Pending", reason, origin]`. Only resolved members have an `effective_grants` entry. An empty entry positively records zero rights. Missing evidence and required operator approval remain pending. A recipe or final publication requires resolved rights within both applicable ceilings.
 
