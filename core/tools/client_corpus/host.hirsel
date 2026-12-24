@@ -191,9 +191,32 @@ pub fn succeed(
     Ok(take out)
 }
 
+const LOG_MAX: u64 = 65536
+
+const LOG_CHUNK: u64 = 4096
+
+// Keeps the first LOG_MAX bytes and reads on, so that a full pipe never blocks the writer.
+fn read_log(take half: ReadHalf) -> Bytes waits {
+    let mut pipe = take half
+    let mut data: Bytes = list.new()
+    let mut scratch: Bytes = list.with_capacity(LOG_CHUNK)
+    loop {
+        list.clear(mut scratch)
+        match host.recv_bounded(mut pipe, mut scratch, LOG_CHUNK, Never) {
+            Ok(0) | Error(_) => break,
+            Ok(n) => {
+                if list.len(data) + n <= LOG_MAX {
+                    list.append(mut data, scratch)
+                }
+            },
+        }
+    }
+    data
+}
+
 /// Starts a Place profile with its stdin held open and reads the port it prints on its first
 /// line. Runs `client` with `client_args` and the Place's WebSocket URL to completion, then
-/// closes the Place's stdin and waits. Returns the Place's exit status.
+/// closes the Place's stdin and waits. A failure of either carries the Place's stderr.
 pub fn against_place(
     h: Host,
     place: String,
@@ -201,20 +224,44 @@ pub fn against_place(
     client: String,
     client_args: List[String],
     client_path: String,
-) -> Result[u64, String] waits {
+) -> Result[(), String] waits {
     let Ok(
-        Spawned(take child, take i, take o, _),
+        Spawned(take child, Some(take input), Some(take port), Some(take errors)),
     ) = exec.spawn(h.programs, launch(place, list.new(), list.new(), place_path, Piped)) else {
         return Error("cannot launch \(place) (is it in the Exec policy?)")
     }
+    let log = task.spawn(h.tasks, bytes 2 * LOG_MAX + 2 * LOG_CHUNK, take errors, read_log)
+    let served = serve(
+        h,
+        place,
+        take child,
+        take input,
+        take port,
+        client,
+        client_args,
+        client_path,
+    )
+    let said = match task.join(take log) {
+        Ok(take data) => string.from(string.trim(std.utf8.lossy(data))),
+        Error(_) => "(not read)",
+    }
+    served ?=> |e| "\(e)\n\(place) stderr: \(said)"
+    Ok(())
+}
+
+// Owns the Place's process, so the Place has ended when this returns.
+fn serve(
+    h: Host,
+    place: String,
+    take child: Proc,
+    take input: WriteHalf,
+    take port: ReadHalf,
+    client: String,
+    client_args: List[String],
+    client_path: String,
+) -> Result[(), String] waits {
     let mut proc = take child
-    let Some(take input) = take i else {
-        return Error("\(place) has no stdin pipe")
-    }
-    let Some(take half) = take o else {
-        return Error("\(place) has no stdout pipe")
-    }
-    let mut pipe = take half
+    let mut pipe = take port
     let mut line: Bytes = list.new()
     let mut scratch: Bytes = list.with_capacity(1)
     while !list.contains(line, b'\n') {
@@ -227,9 +274,9 @@ pub fn against_place(
         list.append(mut line, scratch)
     }
     let text = string.trim(std.utf8.lossy(line))
-    let port: u64 = int.parse(string.from(text)) ?=> |_| "\(place) printed '\(text)', not a port"
+    let number: u64 = int.parse(string.from(text)) ?=> |_| "\(place) printed '\(text)', not a port"
     let mut words = clone(client_args)
-    list.push(mut words, "ws://127.0.0.1:\(port)/hirsel")
+    list.push(mut words, "ws://127.0.0.1:\(number)/hirsel")
     let ran = run(h, client, words, list.new(), client_path)
     let _ = take input
     let t = exec.wait(mut proc, Never) ?=> |_| "cannot wait for \(place)"
@@ -238,5 +285,9 @@ pub fn against_place(
         let why = string.trim(std.utf8.lossy(ran.err))
         return Error("\(client) exited \(ran.code): \(why)")
     }
-    Ok(status(t))
+    let code = status(t)
+    if code != 0 {
+        return Error("\(place) exited \(code)")
+    }
+    Ok(())
 }
