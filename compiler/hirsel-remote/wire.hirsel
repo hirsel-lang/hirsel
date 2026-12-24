@@ -15,6 +15,42 @@ pub fn reply(status: u16) -> Reply {
     Reply(status, headers: [], body: [])
 }
 
+/// A refusal with its reason. The client prints `why`, so it is fixed text and never
+/// quotes the request, a credential or another caller's attempt.
+pub fn refuse(status: u16, why: String) -> Reply {
+    Reply(
+        status,
+        headers: [("Content-Type", "text/plain; charset=utf-8")],
+        body: clone(string.as_bytes(why)),
+    )
+}
+
+fn meaning(status: u16) -> String {
+    match status {
+        400 => "the request is malformed or lacks a required field",
+        401 => "the bearer is not accepted",
+        403 => "the bearer has no authority for this request",
+        404 => "the service has no such route",
+        413 => "the request is larger than the service accepts",
+        415 => "the service does not accept this content type",
+        503 => "the service has stopped taking requests",
+        _ => "",
+    }
+}
+
+type Refused {
+    status: u16,
+    why: String,
+}
+
+fn malformed(why: String) -> Refused {
+    Refused(status: 400, why: clone(why))
+}
+
+fn unproven() -> Refused {
+    Refused(status: 401, why: meaning(401))
+}
+
 pub fn hex(text: String, digits: u64) -> bool noalloc {
     if string.byte_len(text) != digits {
         return false
@@ -101,9 +137,9 @@ fn same(a: Inline[u8, 32], b: Inline[u8, 32]) -> bool {
     std.hmac.equal(bytebuf.view_inline(a, 0, 32), bytebuf.view_inline(b, 0, 32))
 }
 
-fn text(input: Bytes, span: std.http1.Span) -> Result[String, u16] {
+fn text(input: Bytes, span: std.http1.Span) -> Result[String, Refused] {
     let Some(value) = string.view_utf8(list.slice(input, span.start, span.end)) else {
-        return Error(400)
+        return Error(malformed("the request head is not valid text"))
     }
     Ok(clone(value))
 }
@@ -121,7 +157,7 @@ fn receive(
     c: Clock,
     again: bool,
     admit: scoped fn(Request, u64) -> Result[(), u16],
-) -> Result[Option[Request], u16] waits {
+) -> Result[Option[Request], Refused] waits {
     let until = if again {
         At(c, std.clock.deadline_after_ms(host.mono_ns(c), 500))
     } else {
@@ -133,25 +169,25 @@ fn receive(
     loop {
         let room = std.http1.HEAD_MAX - list.len(raw)
         if room == 0 {
-            return Error(431)
+            return Error(Refused(status: 431, why: "the request head is too long"))
         }
         match host.recv_bounded(mut reader, mut raw, room, until) {
             Error(_) | Ok(0) => {
                 if again && list.is_empty(raw) {
                     return Ok(None)
                 }
-                return Error(400)
+                return Error(malformed("the request head did not arrive"))
             },
             _ => (),
         }
         match std.http1.resume(raw, mut h, mut cursor) {
             Complete => break,
             Partial => continue,
-            _ => return Error(400),
+            _ => return Error(malformed("the request head is not valid HTTP")),
         }
     }
     if h.version != 1 {
-        return Error(400)
+        return Error(malformed("the request is not HTTP/1.1"))
     }
     let mut fields: Map[String, String] = map.new()
     let mut bearer = ""
@@ -162,12 +198,12 @@ fn receive(
         let value = text(raw, field.value)?
         if name == "authorization" {
             if !string.is_empty(bearer) || string.is_empty(value) {
-                return Error(401)
+                return Error(unproven())
             }
             bearer = take value
         } else {
             if map.contains(fields, name) || name == "transfer-encoding" {
-                return Error(400)
+                return Error(malformed("the request repeats a header or is chunked"))
             }
             map.insert(mut fields, take name, take value)
         }
@@ -179,23 +215,23 @@ fn receive(
     }
     let path = text(raw, h.target)?
     let Some(tag) = authorized(access, bearer, audience) else {
-        return Error(401)
+        return Error(unproven())
     }
     if map.contains(fields, "hirsel-principal") {
-        return Error(400)
+        return Error(malformed("the request names its own principal"))
     }
     if !map.contains(fields, "host") {
-        return Error(400)
+        return Error(malformed("the request has no Host header"))
     }
     let length = match map.get(fields, "content-length") {
         None => 0u64,
         Some(
             val,
         ) => int.parse_decimal_span(string.as_bytes(val), 0, string.byte_len(val), int.U64_MAX)
-            ?=> |_| 400u16,
+            ?=> |_| malformed("the request length is invalid"),
     }
     if length > limit || length > int.U64_MAX - h.end {
-        return Error(413)
+        return Error(Refused(status: 413, why: meaning(413)))
     }
     let mut request = Request(
         method: text(raw, h.method)?,
@@ -205,7 +241,7 @@ fn receive(
     )
     if string.starts_with(request.path, "/v1/") {
         if option.is_some(audience) {
-            return Error(401)
+            return Error(unproven())
         }
         map.insert(
             mut request.fields,
@@ -213,16 +249,18 @@ fn receive(
             std.hex.encode(bytebuf.view_inline(tag, 0, 32)),
         )
     }
-    admit(request, length)?
+    admit(request, length) ?=> |status| Refused(status, why: meaning(status))
     let end = h.end + length
     if list.len(raw) > end {
-        return Error(400)
+        return Error(malformed("the request is longer than its declared length"))
     }
     list.reserve(mut raw, end - list.len(raw))
     while list.len(raw) < end {
         let next = list.len(raw) + order.min(CHUNK, end - list.len(raw))
-        if (std.net.read_exact_to(mut reader, mut raw, next, phase(c)) ?=> |_| 400u16) != Complete {
-            return Error(400)
+        let read = std.net.read_exact_to(mut reader, mut raw, next, phase(c))
+            ?=> |_| malformed("the request body did not arrive")
+        if read != Complete {
+            return Error(malformed("the request body did not arrive"))
         }
     }
     request.body = clone(list.slice(raw, h.end, end))
@@ -288,13 +326,21 @@ pkg fn serve_connection(
         let mut keep = false
         let answer = match receive(mut reader, token, limit, c, served > 0, admit) {
             Ok(None) => return Ok(served),
-            Error(status) => reply(status),
+            Error(why) => if depot {
+                reply(why.status)
+            } else {
+                refuse(why.status, why.why)
+            },
             Ok(Some(take request)) => {
                 let lasting = depot && served + 1 < DEPOT_REQUESTS && persistent(request)
                 match dispatch(take request) {
                     Error(code) => {
                         keep = lasting && code == 404
-                        reply(code)
+                        if depot {
+                            reply(code)
+                        } else {
+                            refuse(code, meaning(code))
+                        }
                     },
                     Ok(take r) => {
                         keep = lasting && (r.status == 200 || r.status == 206 || r.status == 304)

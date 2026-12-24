@@ -50,6 +50,13 @@ worker validate each declaration against the same policy. Worker advertisements
 carry the process incarnation and a sample sequence. Only a redeemed worker
 credit authorizes source transfer.
 
+## Refusals
+
+An HTTP refusal carries a short plain-text reason, which the client prints after the
+status. The reason is fixed text: it never quotes the request, a credential or another
+caller's attempt. The client escapes anything outside printable ASCII, and prints the
+status alone if the reason is missing, longer than 200 bytes or not UTF-8.
+
 ## Observations
 
 With `observe.role` set to `coordinator-NAME`, the coordinator also replaces
