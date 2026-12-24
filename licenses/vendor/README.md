@@ -23,7 +23,7 @@ is pinned separately in the lock files.
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/b184929b029bacf102e998bccd895ce0138558d9) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/b334bae240ae0a4ca371bd6f3f1549ce668072e4) |
 | dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/3ca1476b4bbfb64cdad196e94ea7ef93731a4ca6) |
-| s3 | [s3](https://github.com/hirsel-lang/s3/tree/326ffbd483cc7ca13106f6a93445f97442f00656) |
+| s3 | [s3](https://github.com/hirsel-lang/s3/tree/4b248381370d43d2ff67d1ae271e1143b8066ce8) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The
 standalone Git client is outside this distribution. Multipath and path_keys
