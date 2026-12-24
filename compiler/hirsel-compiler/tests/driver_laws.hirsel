@@ -645,6 +645,101 @@ fn a_refused_constant_hides_no_independent_refusal() -> Result[(), ()] {
     Ok(())
 }
 
+// `m` with each body in `rows` as a stub that asks for nothing, as an editor checks it aside, and
+// with no result when `cleared`.
+fn without_bodies(m: source.syntax.Module, rows: List[u64], cleared: bool) -> (source.syntax.Module, List[check.Stub]) {
+    let mut out = clone(m)
+    let mut stubs: List[check.Stub] = list.new()
+    let none = source.syntax.Range(start: 0, len: 0)
+    for i in rows {
+        let name = out.functions[i].name
+        if cleared { out.functions[i].result = None }
+        let at = source.lex.Span(start: source.lex.span_of(source.syntax.token(out, name)).start, len: 0)
+        let block = source.syntax.add_expr(
+            mut out.exprs, source.syntax.Block(stmts: none, tail: None, label: source.syntax.NO_TOKEN, token: name), at,
+        )
+        out.functions[i].body = source.syntax.add_expr(
+            mut out.exprs, source.syntax.Loop(body: block, limit: None, label: source.syntax.NO_TOKEN, token: name), at,
+        )
+        list.push(mut stubs, check.Stub(function: i, cleared: cleared))
+    }
+    (take out, take stubs)
+}
+
+// Beside a refused program its session checks the tree without some of the refused bodies. It finds
+// there what a session that has seen no program finds: the same refusals, or the same program down to
+// the numbers of its types and copies, so nothing that a refused body asked for is in it.
+@test
+fn a_check_aside_finds_what_a_new_session_finds() -> Result[(), ()] {
+    let held = "type Only[T] { item: T }\nfn after(c: Only[u32]) -> Only[u64] { Only(item: 1u64) }\n"
+    let plain = "type Only[T] { item: T }\nfn after(c: u32) -> u64 { 1u64 }\n"
+    // The key is a copy that this body is the first to ask for, with its headers alone checked.
+    let asks = "type Tag[T]: key { item: T }\nfn asks[T](x: T) -> u64 { let a: Map[Tag[u16], u8] = map.new(); map.len(a) }\n"
+    let asks_wrong = swap(asks, "map.len(a)", "missing")
+    let last = "fn last[T](x: T) -> List[Tag[u16]] { list.new() }\nfn calls() -> u64 { list.len(last(1u8)) + deep(1u8) }\nfn deep[T](x: T) -> u64 { deeper(Only(item: x)) }\nfn deeper[T](x: T) -> u64 { deepest(Only(item: x)) }\nfn deepest[T](x: T) -> u64 { let a = Only(item: x); 1u64 }\n"
+    let bare = "type Tag[T]: key { item: T }\nfn asks[T](x: T) -> u64 { 1u64 }\nfn last[T](x: T) -> List[u16] { list.new() }\nfn calls() -> u64 { list.len(last(1u8)) }\nfn deep[T](x: T) -> u64 { 1u64 }\nfn deeper[T](x: T) -> u64 { 1u64 }\nfn deepest[T](x: T) -> u64 { 1u64 }\n"
+    let ok = "fn own() -> u64 { 1u64 }\n"
+    let wrong = "fn own() -> u64 { true }\n"
+    let mut s = check.session()
+    for (step, src, want) in [
+        ("opened", "\(held)\(asks)\(last)\(ok)", 0u64),
+        ("an ordinary body", "\(held)\(asks)\(last)\(wrong)", 1u64),
+        ("a generic body that nothing calls", "\(held)\(asks_wrong)\(last)\(ok)", 1u64),
+        ("both", "\(held)\(asks_wrong)\(last)\(wrong)", 2u64),
+        ("both after an edit of a body", "\(held)\(asks_wrong)\(last)\(swap(wrong, "true", "false"))", 2u64),
+        ("a header that asks for no copy", "\(plain)\(asks_wrong)\(ok)", 1u64),
+        ("headers with copies again", "\(held)\(asks)\(last)\(ok)", 0u64),
+        ("the same declarations, which ask for no copy", "\(plain)\(bare)\(wrong)", 1u64),
+        ("corrected", "\(held)\(asks)\(last)\(ok)", 0u64),
+    ] {
+        let m = diagnostic_graph("", false, "app@1", src)?
+        let mut whole = clone(m)
+        let Ok(report) = driver.inspect(mut s, mut whole) else { return Error(()) }
+        let mut rows: List[u64] = list.new()
+        for row in report.refusals {
+            let check.FunctionItem(i) = row.0 else { return Error(()) }
+            list.push(mut rows, i)
+        }
+        if list.len(rows) != want { fail("\(step): \(list.len(rows)) refusals, expected \(want)") }
+        for left in 0u64 .. list.len(rows) + 2 {
+            let cleared = left > list.len(rows)
+            let mut some: List[u64] = list.new()
+            for k in 0u64 .. list.len(rows) {
+                if list.len(rows) == 1 || k != left { list.push(mut some, rows[k]) }
+            }
+            let (take one, take stubs) = without_bodies(m, some, cleared)
+            let (take two, take same) = without_bodies(m, some, cleared)
+            let (mut tree, mut other) = (take one, take two)
+            let mut new = check.session()
+            let Ok((seen, a)) = driver.inspect_aside(mut s, mut tree, take stubs) else { return Error(()) }
+            let Ok((fresh, b)) = driver.inspect_aside(mut new, mut other, take same) else { return Error(()) }
+            let mut found: List[(source.lex.Span, String)] = list.new()
+            for row in seen.refusals { list.push(mut found, (row.1.span, clone(row.1.message))) }
+            let mut clean: List[(source.lex.Span, String)] = list.new()
+            for row in fresh.refusals { list.push(mut clean, (row.1.span, clone(row.1.message))) }
+            if found != clean || seen.emits != fresh.emits { fail("\(step): other refusals with stub set \(left)") }
+            if option.is_some(view a) != option.is_some(view b) { fail("\(step): accepted by one alone with stub set \(left)") }
+            if let Some(x) = view a {
+                let Some(y) = view b else { return Error(()) }
+                if x.tys != y.tys { fail("\(step): other types with stub set \(left)") }
+                if x.types != y.types || x.kind != y.kind || x.target != y.target || x.field_ty != y.field_ty
+                    || x.local_ty != y.local_ty || x.local_base != y.local_base || x.binds != y.binds {
+                    fail("\(step): other facts with stub set \(left)")
+                }
+                for i in 0u64 .. list.len(m.functions) {
+                    if x.signatures[i].params != y.signatures[i].params || x.signatures[i].result != y.signatures[i].result {
+                        fail("\(step): another signature with stub set \(left)")
+                    }
+                }
+                if list.len(tree.functions) != list.len(other.functions) || list.len(tree.records) != list.len(other.records) {
+                    fail("\(step): other copies with stub set \(left)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 @test
 fn failed_bodies_block_replayed_callers() -> Result[(), ()] {
     let mut s = check.session()
