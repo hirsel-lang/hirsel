@@ -48,6 +48,11 @@ implementation lane starts.
 | `StoreCommitPath.tla` | An acknowledged Directory write (§3.1 to §3.6, §11.12a TEND-5): commits beside the journal worker and a tended cut, segment creation, both MANIFEST slots, removal, and recovery step by step, with a process death or a power cut between any two steps and one damaged frame or slot. See "Commit path" below. |
 | `StoreHeadClaim.tla` | A standalone Bucket Place's head (§12.3): genesis, claim and advance as conditional PUTs that can be lost, land late or be sent twice, with opens that can die at any step. See "Bucket head claims" below. |
 | `StorePurge.tla` | Directory reclamation (§15.6): cuts that move live values out of partly live packs, removal under pins and reader leases, and what `PurgeVerified` and `PurgeBlocked` promise about the bytes on disk, with a process death or a power cut between any two steps. See "Directory purge" below. |
+| `StoreCapture.tla` | An online Directory backup (§15.1, §15.2): the copy runs file by file while the writer commits and cuts, with a crash of either side. See "Backup and restore" below. |
+| `StoreRestore.tla` | A writable restore into a Directory (§15.3 R1 to R5): retries, two processes at once, and a process death or a power cut between any two steps. |
+| `StoreSecondStart.tla` | Several starts of one Place on one host and one stream (§12.11.4, §12.11.5): sealed tails read at their own epoch, and which acknowledgements stand. See "Second start on one host" below. |
+| `StoreSnapshot.tla` | Snapshots held through checkpoints, compaction and pack removal, on a Directory and on a Bucket (§13.5): what a lease keeps, how it ends, and promotion to a pin. See "Held snapshots" below. |
+| `StoreErase.tla` | The final erase of a retired Place, request by request (§12.3 "The end"), beside the janitor and creates that land late. `StoreHorizon` takes it as one step. See "The final erase" below. |
 | `TraceStoreRetention.tla` | Trace validation: each row of a crash-sim retention trace is one `StoreRetention` action whose result equals what the sim observed, with every head's presence and reach at each publication (below). |
 | `TraceStoreForkJournal.tla` | Trace validation of the crash sim's fork trace against `StoreForkJournal` (below). |
 | `mutants.txt` | The seeded one-rule mutants and the invariant that must catch each. |
@@ -129,6 +134,22 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `SlotsUsable` (`StorePurge`) | §15.6; §3.4 | At every step either MANIFEST slot opens the store: its packs are synced and hold every value the head and the pin read, and its journal gives the current rows. |
 | `LeaseReadable` | §15.6 | A reader's files stay until it releases them. |
 | `CertHolds` | §15.6 | After `PurgeVerified` no file holds a value the current rows don't, and a scoped `PurgeBlocked` leaves only the named holds' values. A power cut brings none back. |
+| `ImageIsPoint` (`StoreCapture`) | §15.1, §15.2 | A stamped image holds exactly the state at the moment the lease was taken, whatever ran during the copy. |
+| `CaptureReads` | §15.1 | Every file the copy still needs exists. |
+| `PointDurable` | §15.1 | The source still has the captured point after any crash. |
+| `OpenWhole` (`StoreRestore`) | §15.3 R3 to R5 | An ordinary open of the target finds no Store or a whole one, also after a power cut. |
+| `OneChild` | §15.3 R3 | Every success of one attempt names the same child. |
+| `DoneStays` | §15.3 R5 | After a success the child opens, also after a power cut. |
+| `AckedKept` (`StoreSecondStart`) | §12.11.4 | An acknowledged frame is in the history every reader recovers. |
+| `FencedGone` | §12.11.4, §12.11.5 | A frame reported `Fenced` never enters the history, whatever still lands. |
+| `StateIsHistory` | §12.11.5 | The newest start's state is exactly the history plus its own waiting frames. |
+| `HeldReads` (`StoreSnapshot`) | §13.5 | While its lease is live, a Snapshot can read every value it was captured with, its tail base's included. |
+| `ReadTruth` | §13.5 | A read whose lease ended answers `Reclaimed`. It never reports a removed pack as damage. |
+| `RootsListed` | §13.5, §13.6 | The head and the pin live in packs the current MANIFEST lists. |
+| `NothingEarly` (`StoreErase`) | §12.3 "The end" | Nothing is deleted before the window ends, by a finish or by the janitor. |
+| `CanFinish` | §12.3 | A finish that stopped at any point can still be done: its check is in the head, or the proof it needs is still stored. |
+| `DoneClean` | §12.3 | A finish that answers leaves only the head and what landed late. |
+| `JanitorFree` | §12.3, §12.2 | After that answer the janitor is never refused. |
 
 ## Results (bounds in `store.hirsel` `store_bounds`)
 
@@ -151,6 +172,12 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreHeadClaim` (`head_claim`: three opens, each writing only its CLAIM entry) | no error; 752,311 distinct states, depth 30, 15 s on 2 workers |
 | `StoreHeadClaim` (`head_claim_writes`: two opens, three more writes) | no error; 63,975 distinct states, depth 37, 2 s on 2 workers. The module's 9 mutants are caught and its 6 witnesses reached, each in under 3 s |
 | `StorePurge` (`purge`: two values, one pin, one lease, seven files, one crash) | no error; 1,244,379 distinct states, depth 48, 16 s on 2 workers. Its 9 mutants are caught and its 5 witnesses reached |
+| `StoreCapture` (`capture`: three frames, two cuts, one crash) | no error; 139,411 distinct states, depth 20. Its 6 mutants are caught and its 4 witnesses reached |
+| `StoreRestore` (`restore`: two processes, two packs, two crashes) | no error; 572 distinct states, depth 16. Its 6 mutants are caught and its 5 witnesses reached |
+| `StoreSecondStart` (`second_start`: three starts, three frames, three batches, one cut) | no error; 255,340 distinct states, depth 25, 4 s on 2 workers. Its 6 mutants are caught and its 6 witnesses reached |
+| `StoreSnapshot` (`snapshot`: a Bucket; two keys, two stamps, three cuts, two Snapshots, one leased generation) | no error; 1,178,744 distinct states, depth 19, 24 s on 2 workers. The module's 8 mutants are caught and its 6 witnesses reached |
+| `StoreSnapshot` (`snapshot_directory`: two keys, three stamps, four cuts, one Snapshot) | no error; 1,316,679 distinct states, depth 20, 23 s on 2 workers |
+| `StoreErase` (`erase`: two finishes, the janitor, two late creates) | no error; 8,525 distinct states, depth 26, 1 s. Its 6 mutants are caught and its 6 witnesses reached |
 | `StoreRetention` v2157 | `RetainReachable` violated: the 3160 hole (`traces/tiered-idle-v2157.txt`) |
 | `StoreRetention` v2157_restart | `Progress` violated (`traces/tiered-idle-v2157-restart.txt`) |
 | `StoreCatchUp` v2161 | no error; 577,192 distinct states, depth 15, about 7 s |
@@ -174,8 +201,8 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreHorizon` removal across three revisions (`horizon_retire3`: 2 bases, 1, 3 then 1 days, own home) | no error; 1,865,098 distinct states, depth 20, about 32 s on 2 workers |
 | `StoreHorizon` mutants and witnesses | 14 of 14 caught, each in under 25 s, and 9 of 9 reached, each in under 3 s |
 | `StoreSequence` (`sequence`) | no error; 6,748 distinct states, depth 16 |
-| Mutants | 111 of 111 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 13 `StoreCommitPath`, 9 each `StoreHeadClaim` and `StorePurge`, 8 each `StoreStreamPark` and `StoreInPlace`, 6 `StoreSequence`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
-| Reachability witnesses | 90 of 90 reached, each in under 8 s: 6 each on `StoreCommitPath` and `StoreHeadClaim`, 5 on `StorePurge`, 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
+| Mutants | 143 of 143 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 13 `StoreCommitPath`, 9 each `StoreHeadClaim` and `StorePurge`, 8 `StoreSnapshot`, 6 each `StoreCapture`, `StoreRestore`, `StoreSecondStart` and `StoreErase`, 8 each `StoreStreamPark` and `StoreInPlace`, 6 `StoreSequence`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
+| Reachability witnesses | 117 of 117 reached, each in under 8 s: 6 each on `StoreCommitPath` and `StoreHeadClaim`, 5 on `StorePurge`, 4 on `StoreCapture`, 5 on `StoreRestore`, 6 each on `StoreSecondStart`, `StoreSnapshot` and `StoreErase`, 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
 | §3.9 models (`models/`) | 40 of 40 laws pass, about 30 s |
 | Whole default run | 2,020 s on 2026-11-30 (shared host; the two retention baselines are most of it). Hosted CI splits it into one cell per module |
 
@@ -504,6 +531,52 @@ dry run may not sync, so `CertHolds` does not cover its answer across a power cu
 
 What it leaves out: page levels, stale separators, Tiered's deferred frees, the probe allowance, an
 inventory that cannot be read, and torn slots and journal tails (`StoreCommitPath`).
+
+## Backup and restore
+
+`StoreCapture` gives every frame its own number. A pack or segment is the set of frames in it, so
+the image can be compared with the captured point frame by frame. The case that matters most is a
+frame that was written but never acknowledged when a writer died: it stays in its segment, past the
+end recovery gives the successor, and the copy must stop before it.
+
+`StoreRestore` keeps two values for each name, the one a process sees and the one on disk. A power
+cut picks either, name by name. Its unmodified run first failed `OpenWhole`: a try that died between
+the `EXPORT` rename and the directory sync left a fence the next try trusted without a sync. The
+program had the same fault. `retry_trusts_fence` keeps it as a mutant, and
+`test_la5_backup_fresh_child` covers it in the program.
+
+What they leave out: Bucket sources and targets, direct packs, forks, sealed sources, a second
+capture under one lease, and damaged bytes.
+
+## Second start on one host
+
+A later start on the same host claims the Place while the service may still serve the one before it.
+Both write one stream, so a batch create that was outstanding when the later start scanned the
+stream can land inside its live range. Each batch row has one epoch, and a tail is read only at the
+epoch that wrote it. What it leaves out: another host's claim, a new incarnation, a settle and the
+park (`StoreStreamPark`), and the bytes of entries.
+
+## Held snapshots
+
+`StoreSnapshot` splits a read into its resolution and the arrival of the frame, so a lease can end
+between the two. On a Directory a lease ends when its last share drops. On `objects@1` and `sim@1`
+time or a newer capture can also end it, and the Snapshot then answers `Reclaimed`.
+
+What it leaves out: the steps of a cut and crashes (`StoreCommitPath`; a crash ends every Snapshot),
+probes and deadlists (`StoreRetention`), followers, forks and pages.
+
+## The final erase
+
+`StoreErase` starts at the installed tombstone. A finish records its passed check in the head (the
+gate) before the first delete, so a finish stopped later needs none of the objects it has erased.
+Given the gate, deleting the receipt last is no longer what makes a retry safe.
+
+A create that was sent twice can land after its object was deleted. When that object was the
+receipt, the janitor used to refuse the Place from then on. It now accepts a head that has the gate.
+`janitor_ignores_gate` keeps the old rule as a mutant, and L54r (e) covers it in the program.
+
+What it leaves out: when a window ends (`StoreHorizon`), a restore that is still reading, and two
+finishes with different designations.
 
 ## Fork journal durability
 
