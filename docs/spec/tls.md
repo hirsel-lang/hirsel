@@ -175,8 +175,9 @@ pub fn connect_over(n: Net, take r: ReadHalf, take w: WriteHalf, name: String, t
 
 After a successful CONNECT exchange over a verified HTTPS proxy session, pass its
 halves to `tls.connect_over`. It performs the client handshake above over that
-session. The caller must consume the proxy reply exactly, as for STARTTLS. Only
-the outer handshake can present a client certificate.
+session. The caller must consume the proxy reply exactly, as for STARTTLS. To
+present a client certificate to the origin, use `connect_over_presenting` (client
+certificates, below).
 
 Cancellation pending at entry raises `Cancelled` before any effect (CONC-7).
 The first failing check below refuses before issue. No inner bytes are sent.
@@ -211,10 +212,11 @@ returns `Aborted`. The table above applies with these distinctions.
 
 The returned handshake, `verified_name`, peer digest, SCRAM channel binding and
 `tls_send` checks all use the origin. The proxy's verified name and
-`mtls_client_id` authority never transfer. No secret policy changes.
+`mtls_client_id` authority never transfer, and neither handshake is offered the
+other's certificate. No secret policy changes.
 Inner tickets are scoped separately from direct tickets, with the resumption
 checks above. Replay follows the same admission as `connect`. The standalone
-recording shell refuses both operations and live Net grants before execution.
+recording shell refuses every client handshake and live Net grants before execution.
 No handshake wire bytes, tickets, keys or secret material enter a tape.
 
 **Client certificates.**
@@ -234,6 +236,16 @@ verified name is `name`. `tls.connect` itself does not change: it holds no crede
 Presenting is a second operation because it takes a `Secret[Bytes]` and a chain that no plain
 client has, as `accept_verified` stands beside `accept`
 ([TLS-9](#tls-9-server-handshake)).
+
+```hirsel core
+pub fn connect_over_presenting(n: Net, take r: ReadHalf, take w: WriteHalf, name: String, trust: Trust, chain: List[Bytes], key: Secret[Bytes], alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+```
+
+`tls.connect_over_presenting` is `tls.connect_over` with the same requirement, for the
+origin behind an HTTPS proxy. The proxy sees neither the chain nor a signature: both
+travel inside the inner session. The two sessions can present different identities, or
+the same one if both keys' policies allow it. The rules below hold for the inner
+handshake as they do for `connect_presenting`.
 
 - **Chain.** `chain` holds DER certificates in RFC 8446 §4.4.2 order, leaf first, as
   `tls.accept` takes them. They are public bytes the program holds. Verifying the chain,
@@ -274,15 +286,15 @@ client has, as `accept_verified` stands beside `accept`
   and the server decides. `tls.accept_verified` refuses it as `Certificate(Absent)`, which
   the client reads as `Tls(Protocol(116))` at its first receive.
 
-These checks run in order before issue, after `connect`'s five. Each closes `s` and has no
-other host effect:
+These checks run in order before issue, after `connect`'s five or `connect_over`'s four.
+Each closes the socket and has no other host effect:
 
 6. No `mtls_client_id` pattern of `key` covers `name`: `Denied`.
 7. `chain` breaks the limits of `tls.accept`'s check 2, including the server certificate
    chain entry limit and the 65,535-byte Certificate message that `accept_verified` reads:
    `Tls(Chain)`.
 
-These results join `connect`'s table:
+These results join the tables of `connect` and `connect_over`:
 
 | case | result |
 |---|---|
@@ -290,13 +302,13 @@ These results join `connect`'s table:
 | the server sent no CertificateRequest | `Tls(Unrequested)` |
 | the server's request names no signature scheme `key` signs | `Tls(Protocol(0))` |
 
-**The use.** `mtls_client_id(<patterns>)` permits `tls.connect_presenting` with the secret
-as the client's private key, on a handshake whose verification name one of the
-comma-separated TLS-3 patterns covers. The patterns name the servers the identity may be
-shown to, as `tls_send` patterns name the servers a secret may be sent to. The name is the
-one the handshake verifies under the `Tls` rule that covers it (TLS-3), so the rule's trust
-is the authority for it. Without patterns a program could authenticate as the key's owner
-to every server its `Net` reaches that trusts the same issuer.
+**The use.** `mtls_client_id(<patterns>)` permits `tls.connect_presenting` and
+`tls.connect_over_presenting` with the secret as the client's private key, on a handshake whose
+verification name one of the comma-separated TLS-3 patterns covers. The patterns name the
+servers the identity may be shown to, as `tls_send` patterns name the servers a secret may be
+sent to. The name is the one the handshake verifies under the `Tls` rule that covers it (TLS-3),
+so the rule's trust is the authority for it. Without patterns a program could authenticate as
+the key's owner to every server its `Net` reaches that trusts the same issuer.
 
 - The use always carries patterns. The bare word `mtls_client_id` is `Invalid`, and so is
   a bare `*` pattern, as for `tls_send` (TLS-5). There is no command-line sugar: a grant
@@ -339,19 +351,20 @@ on replay has no bytes ([recording](../recording.md#credentials)). The issue fra
 layout differs for every `TLS_CONNECT`, so the build takes the next tape format word, and
 a tape of another word is `UnsupportedFormat`.
 
-On a socket of `provide.net` the runtime runs the seven checks before issue, then issues
+On a socket of `provide.net` the runtime runs every check above before issue, then issues
 `Present(socket, name, alpn, system, chain)`: `Handshake`'s fields, then the chain's run of
 entries. The key is never sent: the server sees neither its bytes nor its designation. The
 server answers `Secured(h)` or `Failed(e)`. It does no cryptography and reports a key
 mismatch or an absent request itself, with `Failed(Tls(Key))` or
 `Failed(Tls(Unrequested))`. No signature is made, so a granted key passes here as a
-granted serving key does on a served `accept`.
+granted serving key does on a served `accept`. `connect_over_presenting` issues the same
+request over a served TLS stream.
 
 The laws are in [Laws](#laws).
 
 ### TLS-2: Plaintext on a TLS stream
 
-The halves from `tls.connect` and `tls.connect_over` are ordinary halves. The rules of
+The halves from every client handshake are ordinary halves. The rules of
 [NET-1](net.md#net-1-socket-operation-declarations) and
 [NET-7](net.md#net-7-owned-connections) hold for them, with the following meanings:
 
@@ -433,13 +446,13 @@ Two things are required for a handshake. The socket must exist, which means its
   `System` handshake.
 
 Coverage requires a matching name, peer port and trust in the same rule, before issue.
-For `connect_over`, as for `connect` after plain CONNECT, the port is the proxy's
-socket port. For example, reaching `origin.example:443` through an HTTPS proxy on
-3128 needs a `Connect` rule for the proxy address on 3128, `Tls proxy.example
-3128-3128 System` for the outer session and `Tls origin.example 3128-3128 System`
-for the inner one. Replace either trust with its own roots pin when needed.
-Granting only port 443 for the origin does not cover this handshake. A ceiling
-must also allow tunnelling for the inner handshake (NET-6).
+For `connect_over` and `connect_over_presenting`, as for `connect` after plain CONNECT,
+the port is the proxy's socket port. For example, reaching `origin.example:443` through an
+HTTPS proxy on 3128 needs a `Connect` rule for the proxy address on 3128, `Tls
+proxy.example 3128-3128 System` for the outer session and `Tls origin.example 3128-3128
+System` for the inner one. Replace either trust with its own roots pin when needed.
+Granting only port 443 for the origin does not cover this handshake. A ceiling must also
+allow tunnelling for the inner handshake (NET-6).
 
 `net.narrow` intersects `Tls` rules as it intersects the other rules. Name patterns
 intersect as sets of names: an exact name with a pattern that covers it gives the exact
@@ -476,9 +489,9 @@ operations already use, followed by these fields, which an external provider can
 - `trust`, where 0 is System and 1 is Roots;
 - `roots`, a borrowed buffer that is empty for System;
 - `alpn`, a pointer to a run of length-prefixed entries, and its length;
-- `chain`, `connect_presenting`'s run of entries as in `TlsAcceptRequest`, empty for
+- `chain`, a presenting handshake's run of entries as in `TlsAcceptRequest`, empty for
   `connect`;
-- `key`, `connect_presenting`'s key designation, 0 for `connect`;
+- `key`, a presenting handshake's key designation, 0 for `connect`;
 - `protocol_out`, a caller buffer of capacity 255;
 - `peer_out`, 32 bytes;
 - `binding_out`, a caller buffer of capacity 64, whose length stays 0 when the leaf gives
@@ -584,7 +597,7 @@ most once:
 | `traffic_import(<dir>)` | `schedule.import_traffic`, with the secret as a TLS 1.3 or QUIC traffic secret, making a schedule of direction `<dir>` (TLS-8) |
 | `quic_early_import(<dir>)` | `tls.quic_early_keys`, with the secret as a QUIC 0-RTT client early traffic secret, making a single-direction `Application` schedule of direction `<dir>`, `send` or `receive` (TLS-8) |
 | `sframe_import(<dir>)` | `schedule.import_sframe`, with the secret as an RFC 9605 base key. `<dir>` is `receive`, or `send,<kid>,<bits>`, which names the KIDs the holder may seal (TLS-8, SFrame schedules) |
-| `mtls_client_id(<patterns>)` | `tls.connect_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
+| `mtls_client_id(<patterns>)` | `tls.connect_presenting` or `tls.connect_over_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
 | `store_restore` | `hse1.open` and `hse1.recipient` with the secret as the ML-KEM-1024 key of one recipient of a sealed object ([HSE1](core-crypto.md#hse1-sealed-objects)). This use is exclusive. |
 
 Two more uses, `stdout_plain` and `host_stdin(<role>)`, give the bytes away in plaintext. Only

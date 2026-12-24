@@ -29,6 +29,11 @@ proxy and another for `name`. The second rule's ports cover the port the socket 
 connected to, which is the proxy's. For `api.example.test:443` through a proxy on
 port 8443, the rule for `api.example.test` must cover 8443, not 443.
 
+`tls.connect_over_presenting(n, r, w, name, trust, chain, key, alpn, until)` also
+presents a client certificate to that server, with `chain`, `key` and results as in
+`connect_presenting`. The proxy never sees it. A certificate for the proxy itself
+goes to the `tls.connect_presenting` call that opened the outer stream.
+
 Two layers are the limit. A third, a plain TCP half, halves of different streams
 or a grant whose `SocketCeiling` has `allow_tls_tunnel: false` gives `Denied`. A
 grant without a `SocketCeiling` allows it; once `net.narrow` has removed it, no

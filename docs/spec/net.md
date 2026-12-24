@@ -388,7 +388,8 @@ halves unchanged and still usable, and nothing else happens:
 
 1. `r` and `w` are not the two halves of one socket.
 2. The socket is a TLS stream of either depth. To open an origin session through an
-   HTTPS proxy, pass the proxy halves to [`tls.connect_over`](tls.md#tls-1-client-handshake).
+   HTTPS proxy, pass the proxy halves to [`tls.connect_over`](tls.md#tls-1-client-handshake) or
+   `tls.connect_over_presenting`.
 3. The socket is outside TCP. `host.connect` and `host.accept` both create TCP sockets
    whose halves can rejoin. A program that rejoins an accepted socket must have read with
    `max_receive` equal to the bytes its pre-protocol needs, as the STARTTLS client below
@@ -449,11 +450,12 @@ its kind, and empty intersections are dropped. A kind the list lacks is dropped,
 narrow only removes authority; narrowing by one rule is a list of one. `SocketCeiling`
 bounds socket options and TLS tunnelling monotonically ([CAP-7](capabilities.md#cap-7-attenuation)): a
 `Net` grant with no `SocketCeiling` permits all valid `TcpOptions`/`UdpOptions` up to host
-allowances and permits `tls.connect_over`. Listing one or more `SocketCeiling` entries installs their pointwise minimum on
+allowances and permits TLS tunnelling. Listing one or more `SocketCeiling` entries installs their pointwise minimum on
 `u32` fields, logical AND on `bool` fields and bitwise AND on `allowed_dscp`; omitting `SocketCeiling` when `n` already
 carries a ceiling retains `n`'s existing ceiling so narrowing never widens authority. Requests
 exceeding the active ceiling return `Denied` before issue. A stated ceiling that omits
-`allow_tls_tunnel` means false. Only `tls.connect_over` requires this permission.
+`allow_tls_tunnel` means false. Only `tls.connect_over` and
+`tls.connect_over_presenting` require this permission.
 Its `Tls` rule uses the underlying socket's peer port. For an HTTPS proxy on 3128
 tunnelling to an origin on 443, grant `Connect` to the proxy on 3128 and
 `Tls proxy.example,origin.example 3128-3128 System` when both use system trust.

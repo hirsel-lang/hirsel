@@ -245,6 +245,22 @@ fn reusable_407(
 
 type TunnelReply: key = Established | RetryBasic(bool)
 
+// A proxy that refuses the client certificate can reset the connection before CONNECT is
+// written. Its alert is then still readable.
+fn proxy_verdict(
+    mut reader: ReadHalf,
+    take e: http_client.FetchError,
+    until: Until,
+) -> http_client.FetchError waits {
+    if let Http(Write(Reset)) = e {
+        let mut wire: Bytes = list.with_capacity(1)
+        if let Error(Tls(Protocol(d))) = host.recv_bounded(mut reader, mut wire, 1, until) {
+            return Proxy(Handshake(Tls(Protocol(d))))
+        }
+    }
+    e
+}
+
 fn connect_request(
     mut reader: ReadHalf,
     mut writer: WriteHalf,
@@ -267,7 +283,9 @@ fn connect_request(
         list.append(mut request, string.as_bytes("\r\n"))
     }
     list.append(mut request, string.as_bytes("\r\n"))
-    proxy_send(mut writer, request, b"", until)?
+    if let Error(take e) = proxy_send(mut writer, request, b"", until) {
+        return Error(proxy_verdict(mut reader, take e, until))
+    }
     let mut wire: Bytes = list.with_capacity(1024)
     let mut head = http1.head()
     loop {
@@ -289,6 +307,8 @@ fn connect_request(
             Ok(_) => (),
             Error(TimedOut) => return Error(Http(Deadline)),
             Error(Aborted) => return Error(Http(Cancelled)),
+            // A TLS 1.3 proxy refuses a client certificate after our side has finished.
+            Error(Tls(Protocol(d))) => return Error(Proxy(Handshake(Tls(Protocol(d))))),
             Error(e) => return Error(Http(Receive(e))),
         }
     }
@@ -320,6 +340,20 @@ fn proxy_presenting(
     until: Until,
 ) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits {
     tls.connect_presenting(n, take socket, name, roots, chain, key, alpn, until)
+}
+
+fn origin_presenting(
+    n: Net,
+    take reader: ReadHalf,
+    take writer: WriteHalf,
+    name: String,
+    roots: Trust,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    alpn: List[String],
+    until: Until,
+) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits {
+    tls.connect_over_presenting(n, take reader, take writer, name, roots, chain, key, alpn, until)
 }
 
 fn proxy_stream(
@@ -398,6 +432,7 @@ fn https_tunnel(
     take reader: ReadHalf,
     take writer: WriteHalf,
     trust: Trust,
+    presenting: Option[Presenting],
     site: Arc[Site],
     deadline: u64,
 ) -> Result[http_client.Connection, http_client.FetchError] waits {
@@ -416,11 +451,23 @@ fn https_tunnel(
             http_error,
         )
     }
-    let (
-        take input,
-        take output,
-        _,
-    ) = match tls.connect_over(n, take reader, take writer, site.host, trust, alpn, until) {
+    let inner = match presenting {
+        Some(
+            p,
+        ) => origin_presenting(
+            n,
+            take reader,
+            take writer,
+            site.host,
+            trust,
+            p.chain,
+            p.key,
+            alpn,
+            until,
+        ),
+        None => tls.connect_over(n, take reader, take writer, site.host, trust, alpn, until),
+    }
+    let (take input, take output, _) = match take inner {
         Ok(take stream) => take stream,
         Error(e) => return Error(Http(http_client.connect_error(e))),
     }
@@ -450,7 +497,16 @@ fn connect_via_proxy_ip(
                 take writer,
             ) = connect_tunnel(n, c, trust, site, proxy, proxy_addr, deadline)?
             if http_client.proxy_is_https(proxy.route) {
-                return https_tunnel(n, c, take reader, take writer, trust, site, deadline)
+                return https_tunnel(
+                    n,
+                    c,
+                    take reader,
+                    take writer,
+                    trust,
+                    presenting,
+                    site,
+                    deadline,
+                )
             }
             match net.join(take reader, take writer) {
                 Ok(take tunnel) => take tunnel,

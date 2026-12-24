@@ -654,6 +654,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 220 | 0 | connect | socket, name*, trust, roots*, alpn*, until, clock, deadline, profile, receipt-out, peer-out[4] | TLS socket | selection |
 | 220 | 1 | connect_presenting | same 14 words, chain*, key | TLS socket | selection |
 | 220 | 2 | connect_over | read half, name*, trust, roots*, alpn*, until, clock, deadline, 0, receipt-out, peer-out[4], write half | TLS socket | selection |
+| 220 | 3 | connect_over_presenting | first 14 words of mode 2, chain*, key, write half | TLS socket | selection |
 | 224 | 0 | hello | socket, until, clock, deadline | owning Hello | 0 |
 | 224 | 1 | server_name | hello, out* | out* | name bytes |
 | 224 | 2 | alpn_offers | hello, out* | out* | offer count |
@@ -1227,7 +1228,8 @@ lengths followed by each DER certificate. Neither key material nor the
 key designation crosses the port.
 
 The capability symbols are `hirsel_core_tls_connect_live`,
-`hirsel_core_tls_connect_presenting`, `hirsel_core_tls_connect_over`, `hirsel_core_tls_server`,
+`hirsel_core_tls_connect_presenting`, `hirsel_core_tls_connect_over`,
+`hirsel_core_tls_connect_over_presenting`, `hirsel_core_tls_server`,
 `hirsel_core_tls_accept_with_tickets` (op 224 mode 4),
 `hirsel_core_tls_accept_verified_v2` (op 224 mode 5) and
 `hirsel_core_tls_verified_name` (op 224 mode 6).

@@ -203,7 +203,7 @@ pub type Timing: key + send {
 }
 pub fn timing(deadline_ns: u64, connect_ns: Option[u64], silence_ns: Option[u64]) -> Timing noalloc
 pub fn set_silence(mut c: Connection, silence_ns: Option[u64]) noalloc
-pub type ProxyError: send = InvalidUrl | UnsupportedScheme | Refused(u16) | AuthRequired | UnsupportedAuth(String) | MalformedResponse | TunnelClosed | Handshake(NetError) | OriginIdentity
+pub type ProxyError: send = InvalidUrl | UnsupportedScheme | Refused(u16) | AuthRequired | UnsupportedAuth(String) | MalformedResponse | TunnelClosed | Handshake(NetError)
 pub opaque type Proxy: shareable + send
 pub type ProxyPolicy: send = NoProxy | Route(Proxy)
 pub fn proxy(url: String, no_proxy: String) -> Result[Proxy, ProxyError]
@@ -219,13 +219,13 @@ pub fn proxy_for(policy: ProxyPolicy, host: String, port: u16, secure: bool) -> 
 pub type RedirectHop: send { from_url: String, to_url: String, status: u16, hop: u8, same_origin: bool, https: bool }
 pub fn limits(body_max: u64) -> Limits
 pub opaque type Pool
-pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyProfile(tls.TlsProfile) | ProxyScheme
+pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyIdentity | ProxyProfile(tls.TlsProfile) | ProxyScheme
 pub fn pool_bytes(trust: Trust, cfg: Limits) -> Result[u64, PoolError] noalloc
 pub fn pool(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, cfg: Limits) -> Result[Pool, PoolError]
 pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
 pub fn pool_with_proxy(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], take proxy: ProxyPolicy, cfg: Limits) -> Result[Pool, PoolError]
-pub fn pool_with_tls_proxy(n: Net, c: Clock, tasks: Tasks, take trust: Trust, take proxy: Proxy, take proxy_trust: Trust, take proxy_identity: Option[Identity], cfg: Limits) -> Result[Pool, PoolError]
+pub fn pool_with_tls_proxy(n: Net, c: Clock, tasks: Tasks, take trust: Trust, take identities: List[Identity], take proxy: Proxy, take proxy_trust: Trust, take proxy_identity: Option[Identity], cfg: Limits) -> Result[Pool, PoolError]
 pub opaque type Client: send
 pub fn handle(p: Pool) -> Client noalloc
 pub fn share(cl: Client) -> Client noalloc
@@ -279,7 +279,8 @@ waiter queue and limits. The pool owns `Net` and `Trust`.
 
 `pool_with_proxy` accepts an `https://` proxy (default port 443) with `PublicWeb1`.
 It verifies both peers with the pool trust. Use `pool_with_tls_proxy` for separate proxy
-trust or a client identity scoped to the proxy. This constructor requires an HTTPS proxy.
+trust or a client identity scoped to the proxy. This constructor requires an HTTPS proxy
+and gives `ProxyIdentity` when the identity does not cover the proxy's host.
 By default a CONNECT request includes any Basic credentials from the proxy URL.
 Pass the route through `proxy_challenge_basic` to wait for a 407 offering Basic.
 The client retries once, reusing a persistent connection after consuming the reply
@@ -296,11 +297,11 @@ and `Tls` for each TLS peer on the proxy port. A failure to verify the proxy giv
 comma-separated TLS-3 patterns (`api.example.com`, `*.example.com`, an IP literal), a
 leaf-first chain and its key. Construction narrows each key to
 `mtls_client_id(<names>)` and drops the caller's holder; `Identity(i)` is the first entry
-whose narrowing is refused or which repeats an earlier entry's pattern. An HTTPS proxy
-cannot carry an origin client certificate. A covered proxied HTTPS hop gives
-`Proxy(OriginIdentity)` before dialing. Every other `https` hop,
+whose narrowing is refused or which repeats an earlier entry's pattern. Every `https` hop,
 redirects included, presents the entry with the most specific pattern covering its host
-(exact, then the longest wildcard), or nothing when none covers it. An idle connection is
+(exact, then the longest wildcard), or nothing when none covers it. Both proxy
+constructors take the same table for origins, tunnelled or bypassed. It is never offered
+to the proxy, and `proxy_identity` is never offered to an origin. An idle connection is
 reused only by a hop that selects the same entry. A server that asks for no certificate
 gives `Http(Connect(Tls(Unrequested)))`; one that refuses the certificate gives
 `Uncertain(Receive(Tls(Protocol(d))))` at the first receive. See [client
@@ -477,8 +478,8 @@ roots, rounded up to 8, change it: each slot keeps two copies of the roots, and 
 `Settings` refusal as `pool`, and `PoolSize` means the charge does not fit in a `u64`.
 HTTPS proxy pools reserve 65536 more bytes per slot for the inner TLS session.
 For `pool_with_tls_proxy` each slot adds twice the separately rounded proxy roots length.
-The caller's trust value and identity list, and each fetch's own storage, are charged
-separately. The exact terms are in the [fetch
+The caller's trust value, the origins' identities, the proxy's identity and each fetch's
+own storage are charged separately, and presenting one adds nothing per slot. The exact terms are in the [fetch
 specification](../../../docs/spec/http.md#http-18-client-fetch-redirects-decoding-and-reuse).
 
 ```hirsel

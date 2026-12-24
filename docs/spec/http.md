@@ -847,10 +847,13 @@ and `Http(Cancelled)`.
 Construction refuses a profile other than `PublicWeb1` with `ProxyProfile(profile)`.
 The ordinary proxy pool uses the same trust for both sessions. `pool_with_tls_proxy`
 requires an HTTPS proxy (`ProxyScheme` otherwise) and accepts independent proxy trust
-and a proxy-only client identity. The identity must cover the proxy name (`Identity(0)`
-otherwise). If an HTTPS origin selects a client identity through an HTTPS proxy, refuse
-that hop with `Proxy(OriginIdentity)` before dialing. Bypassed origins use normal
-identity selection.
+and a proxy-only client identity. The identity must cover the proxy name
+(`ProxyIdentity` otherwise). It is kept apart from the origins' identity table: the
+proxy is never offered an entry of that table, and an origin is never offered the
+proxy's identity, also when both have the same host name. Origins select from their
+table whether they are proxied or bypassed (client identity, below). A proxy that
+refuses the client's certificate gives `Proxy(Handshake(Tls(Protocol(d))))`, also when
+its alert arrives in place of the CONNECT reply.
 
 **Redirects.** The pool binds
 [`host.http_client.redirects`](../operator-settings.md#host-http-client-redirects) when it opens.
@@ -952,10 +955,10 @@ add the separately rounded length of its proxy roots to `r`. Each HTTPS proxy sl
 also reserves 65536 bytes for the inner TLS session. No other limit enters it.
 Invalid limits give `Settings` and an unrepresentable charge gives `PoolSize`, from both
 `pool_bytes` and construction. The charge excludes the caller's trust value, identity
-list and every fetch's own storage. The pool pays for the
-origin key, lease and connection wherever they travel. A fetch pays for its own URL, rebuilt
-headers, reply channel, head copy and decoder. A parked connection leaves no charge on its
-handler.
+lists and every fetch's own storage. Presenting an identity adds nothing to it, also
+inside a tunnel. The pool pays for the origin key, lease and connection wherever they
+travel. A fetch pays for its own URL, rebuilt headers, reply channel, head copy and
+decoder. A parked connection leaves no charge on its handler.
 
 **Streamed bodies.** `upload` leases a connection for the URL's origin as a hop does, and
 sends the head of a request whose body is HTTP-17's `Fixed(n)` or `Chunked`. `upload_write`
@@ -1016,7 +1019,7 @@ connection errors give `Http(e)`.
 ```hirsel signatures std/http_client
 pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
-pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyProfile(tls.TlsProfile) | ProxyScheme
+pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyIdentity | ProxyProfile(tls.TlsProfile) | ProxyScheme
 ```
 
 `pool_presenting` is `pool` with a table of client identities, and `pool` is
@@ -1038,9 +1041,10 @@ belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client
 - **Selection.** A hop to an `https` origin takes the entry holding the most specific
   pattern that covers its host, with the host normalised as TLS-1's verification name. An
   exact name comes before a wildcard, and a longer wildcard before a shorter one. The port
-  takes no part. The `Tls` and `Connect` rules of `n` bound the ports. Outside HTTPS
-  proxy tunnels, with an entry the
-  dial is `tls.connect_presenting_profiled` with its chain and key. With none it is `tls.connect_profiled`. Both use the profile supplied when the pool was opened.
+  takes no part. The `Tls` and `Connect` rules of `n` bound the ports. With an entry the
+  dial is `tls.connect_presenting_profiled` with its chain and key. With none it is
+  `tls.connect_profiled`. Both use the profile supplied when the pool was opened. Inside an
+  HTTPS proxy's session they are `tls.connect_over_presenting` and `tls.connect_over`.
   An `http` origin has no handshake and no identity.
 - **Authority.** Selection grants nothing. Every presenting dial passes TLS-1's checks
   before issue, including the `Tls` rule and the key's `mtls_client_id` pattern for the
@@ -1069,15 +1073,15 @@ belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client
   accepted.
 - **Charge.** Construction builds the table under the limit current at the call, before
   the pool's reservation: each entry's patterns, its narrowed key and its chain, which
-  moves into the table and is shared with each presenting dial. A refused allocation is
-  `Budget(c)` and makes nothing.
+  moves into the table and is shared with each presenting dial. A proxy's identity is
+  built and charged the same way. A refused allocation is `Budget(c)` and makes nothing.
 - **Recording.** A presenting dial is TLS-1's `TLS_CONNECT` issue, which carries the chain
   and the key's designation and policy. The pool adds no replay point and no frame field.
   Selection is computed from the URL and the table, so a replay selects the same entries
   and reuses the same connections.
 
 *Laws.* Each is a case of the fetch laws in
-[`http_fetch_identity.hirsel`](../../core/std/tests/http_fetch_identity.hirsel). A loopback
+[`http_fetch_identity.hirsel`](../../core/std/tests/http_fetch_identity.hirsel), except FE20. A loopback
 `tls.accept_verified` server under a `TlsClient` rule answers with its
 `tls.verified_name`, and a loopback `tls.accept` server answers with a fixed body. The
 pool resolves URL hosts, so the servers listen on `127.0.0.1` and `127.0.0.2` under one
@@ -1102,6 +1106,14 @@ laws](tls.md#laws) signs the client leaf `alpha.test`, and the pool holds one en
   an uncovered name gives `Uncertain(Receive(Tls(Protocol(116))))`, and that server's
   `accept_verified` gave `Certificate(Absent)`. *Oracle:* the second server's verifier and
   RFC 8446 §6.2's alert code.
+- **FE20.** It catches an identity shown to the wrong peer of a tunnel. In
+  [`https_proxy.hirsel`](../../core/std/tests/https_proxy.hirsel) the proxy and the origin
+  share one host name, and each demands a client certificate from its own CA. A 407 with a
+  close, a reused tunnel and a redirect to an uncovered origin leave each peer with its own
+  leaf, and the uncovered origin asks for none. With the identities swapped the proxy's
+  refusal is `Proxy(Handshake(Tls(Protocol(48))))`, and with the proxy's identity at the
+  origin the origin's is `Uncertain(Receive(Tls(Protocol(48))))`. *Oracle:* the two servers'
+  verifiers and RFC 8446 §6.2's alert code.
 
 ### HTTP-19: Content-coding negotiation and dynamic compression safety
 
