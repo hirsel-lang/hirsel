@@ -215,6 +215,8 @@ type RevIndex {
     open_at: Map[u64, u64],
     open_own: Map[u64, Digest],
     open_low: u64,
+    // Whether the walk met more open declarations than it may recurse through.
+    deep: bool,
     // A report lists the declarations a hash refers to in `named`, and leaves them unhashed.
     // A digest made while `naming` is on is incomplete, so nothing may cache one.
     naming: bool,
@@ -494,6 +496,7 @@ fn empty_rev_index() -> RevIndex {
         open_at: map.new(),
         open_own: map.new(),
         open_low: 0,
+        deep: false,
         naming: false,
         named: ir.empty_list(),
     )
@@ -865,6 +868,16 @@ fn decl_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, node: u64) -> D
     if let Some(d) = decl_walk(m, c, mut idx, node) {
         return d
     }
+    if idx.deep {
+        idx.deep = false
+        ir.clear(mut idx.open)
+        idx.open_at = map.new()
+        idx.open_own = map.new()
+        decl_loop(m, c, mut idx, node)
+        if let Some(d) = ir.map_get(idx.decl_hashes, node) {
+            return d
+        }
+    }
     let mut buf: Bytes = ir.empty_list()
     put_u8(mut buf, 0xEE)
     put_str(mut buf, decl_name(m, idx, node))
@@ -876,7 +889,12 @@ fn put_decl_ref(mut buf: Bytes, m: source.syntax.Module, c: Ctx, mut idx: RevInd
         ir.push(mut idx.named, node)
         return
     }
-    match decl_walk(m, c, mut idx, node) {
+    let finished = if list.is_empty(idx.open) {
+        Some(decl_hash(m, c, mut idx, node))
+    } else {
+        decl_walk(m, c, mut idx, node)
+    }
+    match finished {
         Some(d) => {
             put_u8(mut buf, 1)
             put_digest(mut buf, d)
@@ -885,6 +903,84 @@ fn put_decl_ref(mut buf: Bytes, m: source.syntax.Module, c: Ctx, mut idx: RevInd
             put_u8(mut buf, 0)
             put_str(mut buf, decl_name(m, idx, node))
         }
+    }
+}
+
+// The declarations that the own hash of `node` refers to, a constant's among them.
+fn decl_refs(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, node: u64) -> List[u64] {
+    idx.naming = true
+    let _ = own_hash(m, c, mut idx, node)
+    idx.naming = false
+    replace(mut idx.named, ir.empty_list())
+}
+
+// A declaration that `decl_loop` is in, the lowest place that it reaches and what it refers to.
+type OpenDecl { node: u64, at: u64, low: u64, refs: List[u64], next: u64 }
+
+// Finishes `node` as `decl_walk` does, for a chain of declarations of any length. It lists what
+// each refers to first, and hashes it once all of that is finished or in its own component.
+fn decl_loop(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, node: u64) {
+    let mut path: List[OpenDecl] = ir.empty_list()
+    let mut enter = Some(node)
+    loop {
+        if let Some(next) = enter {
+            let at = list.len(idx.open)
+            ir.map_insert(mut idx.open_at, next, at)
+            ir.push(mut idx.open, next)
+            let refs = decl_refs(m, c, mut idx, next)
+            ir.push(mut path, OpenDecl(node: next, at: at, low: at, refs: take refs, next: 0))
+            enter = None
+        }
+        let top = list.len(path) - 1
+        if path[top].next < list.len(path[top].refs) {
+            let to = path[top].refs[path[top].next]
+            path[top].next += 1
+            if to >> 32 == DECL_CONSTANT
+                || ir.map_contains(idx.settled_decls, to)
+                || ir.map_contains(idx.decl_hashes, to) {
+                continue
+            }
+            if let Some(at) = ir.map_get(idx.open_at, to) {
+                if at < path[top].low {
+                    path[top].low = at
+                }
+            } else {
+                enter = Some(to)
+            }
+            continue
+        }
+        let Some(done) = ir.pop(mut path) else { return }
+        if done.low < done.at {
+            let outer = list.len(path) - 1
+            if done.low < path[outer].low {
+                path[outer].low = done.low
+            }
+            continue
+        }
+        for k in done.at .. list.len(idx.open) {
+            let member = idx.open[k]
+            let own = own_hash(m, c, mut idx, member)
+            ir.map_insert(mut idx.open_own, member, own)
+        }
+        close_component(m, mut idx, done.at)
+        if list.is_empty(path) {
+            return
+        }
+    }
+}
+
+// How many declarations may be open before a loop takes over from the recursion.
+const OPEN_DECLS: u64 = 256
+
+fn own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, node: u64) -> Digest {
+    let kind = node >> 32
+    let i: u32 = ir.narrow(node & 0xFFFF_FFFF)
+    if kind == DECL_RECORD {
+        record_own_hash(m, c, mut idx, i)
+    } else if kind == DECL_SUM {
+        sum_own_hash(m, c, mut idx, i)
+    } else {
+        alias_own_hash(m, c, mut idx, i)
     }
 }
 
@@ -902,17 +998,16 @@ fn decl_walk(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, node: u64) -> O
     }
     let outer_low = idx.open_low
     let at = list.len(idx.open)
+    idx.deep = idx.deep || at >= OPEN_DECLS
+    if idx.deep {
+        return None
+    }
     ir.map_insert(mut idx.open_at, node, at)
     ir.push(mut idx.open, node)
     idx.open_low = at
-    let kind = node >> 32
-    let i: u32 = ir.narrow(node & 0xFFFF_FFFF)
-    let own = if kind == DECL_RECORD {
-        record_own_hash(m, c, mut idx, i)
-    } else if kind == DECL_SUM {
-        sum_own_hash(m, c, mut idx, i)
-    } else {
-        alias_own_hash(m, c, mut idx, i)
+    let own = own_hash(m, c, mut idx, node)
+    if idx.deep {
+        return None
     }
     ir.map_insert(mut idx.open_own, node, own)
     let low = idx.open_low
