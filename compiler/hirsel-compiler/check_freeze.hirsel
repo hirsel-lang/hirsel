@@ -253,7 +253,7 @@ fn freeze_branches(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId)
             for i in low(r) .. high(r) {
                 let mark = list.len(c.frozen)
                 freeze_branches(m, mut c, m.arms[i].body)?
-                lift_arm_loans(m, mut c, x, m.arms[i].pattern, mark)?
+                lift_arm_loans(m, mut c, x, m.arms[i].pattern, mark, false)?
                 if !is_block(m, m.arms[i].body) { freeze_lifted(mut c, m.arms[i].body) }
             }
         }
@@ -292,12 +292,18 @@ fn taking_expr(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool
     }
 }
 
+fn has_scoped_callable(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    type_holds(m, c, t, fn(x: u32) -> bool { types.scoped_callable(c.tys, x) })
+}
+
 fn replaceable_scoped(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
     if reader_borrow(m, c, x) { return false }
+    if let Some(local) = root_local(m, c, x) && c.local_view[int.widen(local)] { return false }
     let t = c.types[int.widen(x.index)]
     if int.widen(t) < types.FIRST_COMPOSITE { return false }
     match c.tys[int.widen(t)] {
         types.OptionOf(el) => owning_type(m, c, el),
+        types.RecordOf(..) => !has_scoped_callable(m, c, t),
         _ => false,
     }
 }
@@ -549,16 +555,31 @@ fn freeze_value(
     let reader = types.has_view_field(m, c.tys, c.types[at])
     match source.syntax.expr(m, e) {
         Field(base: b, ..) | Index(base: b, ..)
-            if root_local(m, c, e) == None && (reader || !types.plain(m, c.tys, c.field_ty, c.types[at])) => {
+            if root_local(m, c, e) == None && (stored || reader || !types.plain(m, c.tys, c.field_ty, c.types[at])) => {
             return freeze_value(m, mut c, b, stored)
         }
-        Block(stmts: r, tail: Some(x), ..) => {
+        Block(stmts: r, tail: tail, ..) => {
             view_lets(m, mut c, r)
             freeze_lifted(mut c, e)
-            return freeze_value(m, mut c, x, stored)
+            if stored {
+                for y in exit_values(m, e) {
+                    let mark = list.len(c.frozen)
+                    freeze_value(m, mut c, y, true)?
+                    ir.truncate(mut c.frozen, mark)
+                }
+            }
+            if let Some(x) = tail { return freeze_value(m, mut c, x, stored) }
+            return Ok(())
         }
         Loop(body: b, ..) => {
             freeze_lifted(mut c, b)
+            if stored {
+                for y in exit_values(m, e) {
+                    let mark = list.len(c.frozen)
+                    freeze_value(m, mut c, y, true)?
+                    ir.truncate(mut c.frozen, mark)
+                }
+            }
             return Ok(())
         }
         Bound(body: x, ..) | StepBound(body: x, ..) | RegionBlock(body: x, ..) | Entered(body: x, ..) => {
@@ -581,7 +602,7 @@ fn freeze_value(
                 } else {
                     let mark = list.len(c.frozen)
                     freeze_value(m, mut c, a.body, stored)?
-                    lift_arm_loans(m, mut c, x, a.pattern, mark)?
+                    lift_arm_loans(m, mut c, x, a.pattern, mark, stored)?
                     if !is_block(m, a.body) { freeze_lifted(mut c, a.body) }
                 }
             }
@@ -595,6 +616,8 @@ fn freeze_value(
                 let a = m.args[i]
                 let input = c.kind[int.widen(a.value.index)]
                 let view_local = input == LOCAL && c.local_view[int.widen(c.target[int.widen(a.value.index)])]
+                let field_view = kind == RECORD && reader
+                    && direct_view(m, m.fields[low(m.records[int.widen(c.target[at])].fields) + int.widen(c.arg_field[i])].ty)
                 if a.mode == source.syntax.VIEW || views_owned_callback(m, c, at, args, i - low(args))
                     || kind == RECORD && (input == LIST_SLICE || input == VIEW_FIELD || view_local) {
                     if !freeze_read(m, mut c, a.value) && !static_place(m, c, a.value) {
@@ -605,6 +628,7 @@ fn freeze_value(
                         ))
                     }
                 } else if optional
+                    || field_view
                     || kind == VARIANT && sum_view(m, c, at, args, i - low(args))
                     || is_view_option(c, c.types[int.widen(a.value.index)])
                     || direct_view_fn(m, c, a.value)
@@ -622,11 +646,20 @@ fn freeze_value(
         || byte_list && kind == SAME_WORDS {
         if !freeze_read(m, mut c, e) {
             if let Call(args: r, ..) = source.syntax.expr(m, e) && r.len > 0 {
-                freeze_value(m, mut c, arg(m, r, 0).value, stored)?
+                let x = arg(m, r, 0).value
+                if stored && !static_place(m, c, x) && !gives_view(m, c, x) {
+                    return Error(refuse(m, token_of(m, x), "OWN-20", "a scoped result needs a stable place"))
+                }
+                freeze_value(m, mut c, x, stored)?
             }
         }
     } else if let Moved(mode: md, operand: x, ..) = source.syntax.expr(m, e) {
-        if md == source.syntax.VIEW && !freeze_read(m, mut c, e) { freeze_value(m, mut c, x, stored)? }
+        if md == source.syntax.VIEW && !freeze_read(m, mut c, e) {
+            if stored && !static_place(m, c, x) && !gives_view(m, c, x) {
+                return Error(refuse(m, token_of(m, x), "OWN-20", "a scoped result needs a stable place"))
+            }
+            freeze_value(m, mut c, x, stored)?
+        }
     } else if kind == FUNCTION {
         let f = m.functions[int.widen(c.target[at])]
         let Some(t) = f.result else {
@@ -664,14 +697,21 @@ fn freeze_value(
                     let row = list.len(c.frozen) - 1
                     c.frozen[row].declared = t.anchor
                     c.frozen[row].carried = c.frozen[row].carried || f.source_result
-                } else if reader && !f.source_result && !gives_view(m, c, x) {
-                    let why = "a scoped result needs a stable place: bind the value it reads with `let` first"
+                } else if !f.source_result && (reader || stored && !static_place(m, c, x)) && !gives_view(m, c, x) {
+                    let why = if reader {
+                        "a scoped result needs a stable place: bind the value it reads with `let` first"
+                    } else {
+                        "a scoped result needs a stable place"
+                    }
                     return Error(refuse(m, token_of(m, x), "OWN-20", take why))
                 } else {
                     freeze_value(m, mut c, x, stored)?
                 }
             }
         }
+    } else if stored && !reader && !optional && kind != VARIANT && kind != CONSTANT
+        && root_local(m, c, e) != None {
+        let _ = freeze_read(m, mut c, e)
     }
     Ok(())
 }
@@ -894,7 +934,9 @@ fn check_loans(
         let retained = h.kept
             || h.holder != int.widen(NONE)
                 && c.local_mut[w.base + h.holder]
-                && keeps_view(c, c.local_ty[w.base + h.holder])
+                && (keeps_view(c, c.local_ty[w.base + h.holder])
+                    || viewing(m, c, w, h.holder)
+                    || scoped_reader(m, c, c.local_ty[w.base + h.holder]))
         if retained && (whole || lent_overlaps(m, c, x, lent, h.place)) {
             return Error(loan_error(m, at, x, loan(local, h.place), source.syntax.NO_TOKEN))
         }

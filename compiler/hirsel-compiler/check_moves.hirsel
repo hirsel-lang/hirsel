@@ -1123,6 +1123,14 @@ fn moving_call_args(
             return Error(refuse(m, token_of(m, a.value), "OWN-19", "an inline byte view requires an immediate borrowing call"))
         }
         if a.mode == source.syntax.MUT {
+            if let Some(root) = root_local(m, c, a.value) {
+                let rk = int.widen(root) - w.base
+                let rt = c.local_ty[int.widen(root)]
+                if !w.owning[rk] && !scoped_reader(m, c, rt) && !keeps_view(c, rt)
+                    && (w.views[rk] || w.indexed[rk] || c.local_view[int.widen(root)]) {
+                    return Error(refuse(m, token_of(m, a.value), "OWN-8", "cannot pass a view as `mut`"))
+                }
+            }
             let actual = c.types[int.widen(a.value.index)]
             if kind == FUNCTION || kind == CALL_VALUE || kind == HANDLE_CALL || kind == ISOLATE {
                 w.callback_use = a.value.index
@@ -1431,7 +1439,11 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             // OWN-3: `let` copies a view, so a second name of one is the same view.
             let built = ty == None && bind_view_tuple(m, mut c, w, local, v)
             let of_views = built || names_view_tuple(m, c, w, v)
-            if local != NONE && !c.local_mut[int.widen(local)] && (of_views || ty == None && names_view(m, c, w, v)) {
+            let copied_plain = local != NONE && c.local_mut[int.widen(local)]
+                && !c.local_view[int.widen(local)]
+                && types.plain(m, c.tys, c.field_ty, c.local_ty[int.widen(local)])
+            if local != NONE && !copied_plain
+                && (of_views || ty == None && (names_view(m, c, w, v) || view_branch(m, c, w, v))) {
                 c.local_view[int.widen(local)] = true
             }
             let projected = local != NONE && c.local_view[int.widen(local)]
@@ -1518,7 +1530,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if read == initial && anchor == source.syntax.NO_TOKEN { note_made(m, c, mut w, k, v) }
             w.views[
                 k
-            ] = payload || view_value(m, c, w, v) && !literal_view(m, v) || view_branch(m, c, w, v)
+            ] = !copied_plain && (payload || view_value(m, c, w, v) && !literal_view(m, v) || view_branch(m, c, w, v))
             w.view_tuples[k] = of_views
             let named_view = match ty { Some(t) => direct_view(m, t), None => false }
             let static_view_val = static_value(m, c, w, v)
@@ -1549,6 +1561,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     last
                 }
                 let mut name = anchor
+                let mut all_anchored = true
                 while name <= end {
                     let Some(root) = active_root(m, w, name) else {
                         return Error(refuse(m, name, "OWN-19", "unknown anchor"))
@@ -1566,7 +1579,8 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                         ),
                     )
                     if scoped_reader(m, c, c.local_ty[int.widen(local)])
-                        || c.local_mut[int.widen(local)] && keeps_view(c, c.local_ty[int.widen(local)]) {
+                        || c.local_mut[int.widen(local)]
+                            && (keeps_view(c, c.local_ty[int.widen(local)]) || viewing(m, c, w, k)) {
                         let j = int.widen(root) - w.base
                         let turns = list.len(w.heads)
                         keep(
@@ -1585,16 +1599,21 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     }
                     let j = int.widen(root) - w.base
                     ir.push(mut w.slot_roots, (k, j))
-                    if option_view_item(m, t) != None && !list.is_empty(w.anchored) {
-                        w.anchored[k] = w.anchored[j]
+                    if !list.is_empty(w.anchored) {
+                        all_anchored = all_anchored && w.anchored[j]
                     }
                     name += 2
                 }
+                if !list.is_empty(w.anchored)
+                    && (option_view_item(m, t) != None || direct_view(m, t) || scoped_reader(m, c, c.local_ty[int.widen(local)])) {
+                    w.anchored[k] = all_anchored
+                }
                 check_slot_source(m, c, w, k, initial, read, v)?
             }
-            if !list.is_empty(w.anchored) && scoped_reader(m, c, c.local_ty[int.widen(local)]) {
+            if !list.is_empty(w.anchored) && anchor == source.syntax.NO_TOKEN
+                && (scoped_reader(m, c, c.local_ty[int.widen(local)]) || viewing(m, c, w, k)) {
                 w.anchored[k] = anchored(m, c, w, v)
-            } else if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] {
+            } else if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] && anchor == source.syntax.NO_TOKEN {
                 let derived = (by_view || !types.plain(m, c.tys, c.field_ty, c.types[at]))
                     && anchored(m, c, w, v)
                 w.anchored[k] = derived
@@ -1603,10 +1622,11 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if !list.is_empty(w.anchored) && !c.local_mut[int.widen(local)] {
                 note_parts(m, c, mut w, k, v, c.types[at], !by_view && types.plain(m, c.tys, c.field_ty, c.types[at]))
             }
-            if !w.owning[k]
-                && c.local_mut[int.widen(local)]
-                && owning_type(m, c, c.local_ty[int.widen(local)]) {
-                return Error(refuse(m, n, "OWN-8", "cannot make a view mutable"))
+            if !w.owning[k] && c.local_mut[int.widen(local)]
+                && !scoped_reader(m, c, c.local_ty[int.widen(local)])
+                && !keeps_view(c, c.local_ty[int.widen(local)])
+                && (w.views[k] || w.indexed[k]) {
+                c.local_view[int.widen(local)] = true
             }
             w.names[k] = n
             ir.push(mut w.active, local)
@@ -1616,7 +1636,12 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
         }
         Eval(x) => walk(m, mut c, mut w, x, false),
         Assign(op: op, target: x, value: v, ..) => {
+            let target = c.types[int.widen(x.index)]
+            if op == source.syntax.SET && (captured_scoped_target(m, c, w, x, target) || literal_install(m, c, x, v)) {
+                return captured_scoped_assign(m, mut c, mut w, x, v)
+            }
             if c.kind[int.widen(x.index)] == VIEW_FIELD || callback_field_write(m, c, x, v) {
+                let is_vf = c.kind[int.widen(x.index)] == VIEW_FIELD
                 if !walk(m, mut c, mut w, x, false)? { return Ok(false) }
                 let mark = reserve_target(m, c, mut w, op, x)
                 let alive = walk(m, mut c, mut w, v, false)?
@@ -1624,21 +1649,48 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 if !alive {
                     return Ok(false)
                 }
-                if c.kind[int.widen(x.index)] == FIELD {
+                if is_vf && !is_view_option(c, target)
+                    && (written_take(m, v) != None || !borrowed(m, c, w, v) && !static_place(m, c, v)) {
+                    return Error(refuse(m, token_of(m, v), "OWN-8", "cannot assign an owned value to a view"))
+                }
+                if !is_vf || !preserves_reader_anchor(m, c, x, v) {
                     step_write(m, mut c, w, x)?
+                }
+                if is_vf && op == source.syntax.SET {
+                    install_view(m, mut c, mut w, x, v, false)?
                 }
                 call_check_write(m, c, w, x)?
                 return Ok(true)
             }
-            let target = c.types[int.widen(x.index)]
-            if op == source.syntax.SET && (captured_scoped_target(m, c, w, x, target) || literal_install(m, c, x, v)) {
-                return captured_scoped_assign(m, mut c, mut w, x, v)
+            let whole = whole_install(m, c, op, x)
+            if let Some(root) = root_local(m, c, x) {
+                let rk = int.widen(root) - w.base
+                let rt = c.local_ty[int.widen(root)]
+                if !w.owning[rk] && !scoped_reader(m, c, rt) && !keeps_view(c, rt)
+                    && (w.views[rk] || w.indexed[rk] || c.local_view[int.widen(root)]) {
+                    if !whole || op != source.syntax.SET {
+                        return Error(refuse(m, token_of(m, x), "OWN-12", "cannot write through a view"))
+                    }
+                    let mark = reserve_target(m, c, mut w, op, x)
+                    let alive = walk(m, mut c, mut w, v, false)?
+                    ir.truncate(mut w.call_holds, mark)
+                    if !alive { return Ok(false) }
+                    if written_take(m, v) != None || !borrowed(m, c, w, v) && !static_place(m, c, v) {
+                        return Error(refuse(m, token_of(m, v), "OWN-8", "cannot assign an owned value to a view"))
+                    }
+                    if settled(c, w, root) {
+                        return Error(refuse(m, token_of(m, x), "OWN-12", "assignment to an immutable binding"))
+                    }
+                    step_write(m, mut c, w, x)?
+                    install_view(m, mut c, mut w, x, v, true)?
+                    w.state[rk] = LIVE
+                    return Ok(true)
+                }
             }
             if scoped_reader(m, c, target) && !replaceable_scoped(m, c, x) && !rewritable(m, c, w, op, x)
                 || types.scoped_callable(c.tys, target) {
                 return Error(refuse(m, token_of(m, x), "OWN-12", "cannot replace a scoped borrow"))
             }
-            let whole = whole_install(m, c, op, x)
             if !whole && !walk(m, mut c, mut w, x, false)? { return Ok(false) }
             let mark = reserve_target(m, c, mut w, op, x)
             let alive = slot_value(m, mut c, mut w, op, x, v)?
@@ -1832,7 +1884,11 @@ fn arm_bindings(
             } else if let Some(local) = subject {
                 takes = n > 0 && spelled(m, n - 1, "take")
                     || mutable && n > 1 && spelled(m, n - 2, "take")
-                if mutable && !takes && !c.local_mut[int.widen(local)] {
+                let lk = int.widen(local) - w.base
+                let lt = c.local_ty[int.widen(local)]
+                if mutable && !takes && (!c.local_mut[int.widen(local)]
+                    || !w.owning[lk] && !scoped_reader(m, c, lt) && !keeps_view(c, lt)
+                        && (c.local_view[int.widen(local)] || w.views[lk] || w.indexed[lk])) {
                     return Error(refuse(m, n, "OWN-15", "a pattern cannot borrow a view mutably"))
                 }
             }

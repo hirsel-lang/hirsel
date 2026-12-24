@@ -111,9 +111,11 @@ fn let_of(m: source.syntax.Module, c: Ctx, local: u32, at: source.syntax.ExprId)
 fn rewritable(m: source.syntax.Module, c: Ctx, w: Flow, op: u8, x: source.syntax.ExprId) -> bool {
     if !whole_install(m, c, op, x) { return false }
     let at: u64 = int.widen(x.index)
-    let types.RecordOf(..) = c.tys[int.widen(c.types[at])] else { return false }
+    let t = c.types[at]
+    let types.RecordOf(..) = c.tys[int.widen(t)] else { return false }
     let k = int.widen(c.target[at]) - w.base
-    k >= w.first + int.widen(w.params.len) && slot_has_roots(w, k)
+    if !c.local_mut[w.base + k] || c.local_view[w.base + k] { return false }
+    slot_has_roots(w, k) || !has_scoped_callable(m, c, t)
 }
 
 // Hold the target `x` of an assignment while its value is walked, and give the mark to
@@ -492,7 +494,6 @@ fn check_statement(
                     return Error(refuse(m, n, "OWN-8", "a local written `View[T]` cannot be `mut`: bind the next view with a new `let`"))
                 }
                 Some(tt) if tt.anchor != source.syntax.NO_TOKEN && direct_view(m, tt) => {
-                    if mutable { return Error(refuse(m, n, "OWN-8", "cannot make a view mutable")) }
                     let Some(_) = local_of(m, c, tt.anchor) else { return Error(refuse(m, tt.anchor, "LANG-7", "unknown anchor")) }
                     let Named(args: a, ..) = source.syntax.type_expr_of(m, tt) else { return Error(refuse(m, tt.anchor, "OWN-19", REGION_VALUE)) }
                     view_decl = true
@@ -567,15 +568,19 @@ fn check_statement(
                 if !diverges { return Error(refuse(m, n, "LANG-11", "a binding needs a value")) }
             }
             // A call returning a direct `View[T]` binds a view.
-            // `let mut` copies a plain payload into its own slot.
-            let copied = mutable && types.plain(m, c.tys, c.field_ty, got)
+            // `let mut` copies a plain payload into its own slot unless `view` is written.
+            let explicit_view = match source.syntax.expr(m, v) {
+                Moved(mode: md, ..) => md == source.syntax.VIEW,
+                _ => false,
+            }
+            let copied = mutable && !explicit_view && types.plain(m, c.tys, c.field_ty, got)
             let projected = declared == types.NO_TYPE && !copied
                 && (c.kind[int.widen(v.index)] == INLINE_VIEW || projected_view(m, c, v) || direct_view_fn(m, c, v))
             if projected && n > 0 && spelled(m, n - 1, "take") {
                 return Error(refuse(m, n, "OWN-15", "a pattern cannot take through a view"))
             }
             let bound = if declared == types.NO_TYPE { got } else { declared }
-            let local = bind(mut c, n, bound, mutable && !projected && !view_decl && !through)
+            let local = bind(mut c, n, bound, mutable)
             // A local literal's descriptor is known even under a wider annotation.
             // Never infer this promise for an incoming or replaceable callback.
             if !mutable && c.kind[int.widen(v.index)] == CLOSURE
@@ -584,7 +589,7 @@ fn check_statement(
                 let reads = view_captures(m, c, lift.captures, lift.writes) && !receives_scoped(m, c, lift)
                 if reads { ir.map_insert(mut c.view_literals, local, true) }
             }
-            c.local_view[int.widen(local)] = projected || view_decl || through
+            c.local_view[int.widen(local)] = projected || view_decl || through || mutable && declared == types.NO_TYPE && explicit_view
             if projected {
                 if let Moved(..) = source.syntax.expr(m, v) {
                     c.kind[int.widen(v.index)] = VIEW_BINDING
@@ -669,8 +674,14 @@ fn check_statement(
             c.arg = outer
             let got = got?
             expect(m, c, v, got, rhs)?
+            let writable_vf = c.kind[int.widen(x.index)] == VIEW_FIELD
+                && let_of(m, c, local, x) != None
+                && match source.syntax.expr(m, x) {
+                    Field(base: b, ..) => !projected_view(m, c, b),
+                    _ => false,
+                }
             if reader_borrow(m, c, x) && !(op == source.syntax.SET
-                && (preserves_reader_anchor(m, c, x, v) || callback_field_write(m, c, x, v))) {
+                && (writable_vf || preserves_reader_anchor(m, c, x, v) || callback_field_write(m, c, x, v))) {
                 return Error(refuse(m, token_of(m, x), "OWN-12", "cannot replace a scoped borrow"))
             }
             if got == types.NEVER {
@@ -1965,7 +1976,7 @@ fn lent_subject(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, p: sou
 // A loan since `mark` of a name pattern `p` binds outlives its arm, so it is a loan of the
 // subject `x` too. A branch giving unrelated views leaves the subject free.
 fn lift_arm_loans(
-    m: source.syntax.Module, mut c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, mark: u64,
+    m: source.syntax.Module, mut c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, mark: u64, stored: bool,
 ) -> Result[(), Refusal] {
     let mut lent: List[Frozen] = ir.empty_list()
     let mut keep = mark
@@ -1976,24 +1987,24 @@ fn lift_arm_loans(
         }
     }
     ir.truncate(mut c.frozen, keep)
-    lift_subject(m, mut c, x, p, lent)
+    lift_subject(m, mut c, x, p, lent, stored)
 }
 
 // The loans `lent` of names that pattern `p` binds are loans of the subject `x`: of the item that
 // each name was bound to where `x` is written as a tuple.
 fn lift_subject(
-    m: source.syntax.Module, mut c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, lent: List[Frozen],
+    m: source.syntax.Module, mut c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, lent: List[Frozen], stored: bool,
 ) -> Result[(), Refusal] {
     if let Tuple(items: r, ..) = source.syntax.expr(m, x) {
         match source.syntax.pattern_of(m, p) {
             TuplePattern(items: parts, ..) if parts.len == r.len => {
                 for i in 0u64 .. int.widen(r.len) {
-                    lift_subject(m, mut c, arg(m, r, i).value, m.pat_fields[low(parts) + i].pattern, lent)?
+                    lift_subject(m, mut c, arg(m, r, i).value, m.pat_fields[low(parts) + i].pattern, lent, stored)?
                 }
                 return Ok(())
             },
             Alt(items: parts) => {
-                for i in low(parts) .. high(parts) { lift_subject(m, mut c, x, m.pat_fields[i].pattern, lent)? }
+                for i in low(parts) .. high(parts) { lift_subject(m, mut c, x, m.pat_fields[i].pattern, lent, stored)? }
                 return Ok(())
             },
             _ => {},
@@ -2007,7 +2018,12 @@ fn lift_subject(
         carried = carried && through_view(m, c, f.place)
     }
     if through {
-        if !freeze_read(m, mut c, x) { return freeze_binding(m, mut c, x) }
+        if !freeze_read(m, mut c, x) {
+            if stored && !static_place(m, c, x) && !gives_view(m, c, x) {
+                return Error(refuse(m, token_of(m, x), "OWN-20", "a scoped result needs a stable place"))
+            }
+            return freeze_value(m, mut c, x, stored)
+        }
         if carried && source.syntax.names_place(m, x) { c.frozen[list.len(c.frozen) - 1].carried = true }
     }
     Ok(())
@@ -2035,9 +2051,11 @@ fn install_view(
     m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.syntax.ExprId, v: source.syntax.ExprId, whole: bool,
 ) -> Result[(), Refusal] {
     let t = c.types[int.widen(x.index)]
-    if !keeps_view(c, t) && !scoped_reader(m, c, t) { return Ok(()) }
     let Some(local) = root_local(m, c, x) else { return Ok(()) }
     let k = int.widen(local) - w.base
+    let view_slot = whole && viewing(m, c, w, k)
+    let vf = c.kind[int.widen(x.index)] == VIEW_FIELD
+    if !keeps_view(c, t) && !scoped_reader(m, c, t) && !vf && !view_slot { return Ok(()) }
     let mark = list.len(c.frozen)
     let from = list.len(w.held)
     freeze_value(m, mut c, v, true)?
@@ -2049,7 +2067,10 @@ fn install_view(
     ir.truncate(mut c.frozen, mark)
     if !list.is_empty(w.anchored) && w.anchored[k] && !anchored(m, c, w, v)
         && (whole || !within_result(m, c, w, k, from, v)) {
-        return Error(refuse(m, token_of(m, v), "OWN-20", "returned view is not derived from its anchor"))
+        if keeps_view(c, c.local_ty[w.base + k]) {
+            return Error(refuse(m, token_of(m, v), "OWN-20", "returned view is not derived from its anchor"))
+        }
+        w.anchored[k] = false
     }
     if k < w.first || k - w.first >= int.widen(w.params.len)
         || m.params[low(w.params) + k - w.first].mode != source.syntax.MUT { return Ok(()) }
