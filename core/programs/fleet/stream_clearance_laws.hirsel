@@ -11,6 +11,7 @@ type HolderInput: send =
     | Relayed(Bytes, Sender[Option[platform.operator.Answer]])
     | Operated(Bytes, Sender[Option[platform.operator.Answer]])
     | Reach(bool)
+    | LoseReceipt
     | Stop
 
 /// What the holder's catalog did with a clear request, or with its helper's result.
@@ -18,6 +19,7 @@ type HolderEvent: send =
     Unreached
     | Queued
     | Answered(platform.operator.StreamClearReceipt)
+    | Lost(platform.operator.StreamClearReceipt)
     | Cleared(u64, u64)
 
 type HolderSeat: send {
@@ -100,6 +102,7 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
     platform.enable_fleet_journal(mut h.catalog)
     result.unwrap(channel.send(ready, result.unwrap(platform.catalog_public_key(h.catalog))))
     let mut reached = true
+    let mut losing = false
     while let Ok(take input) = channel.receive(inputs) {
         match take input {
             Turn(take turn) => {
@@ -110,30 +113,33 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
             },
             Relayed(body, take reply) => {
                 let clearing = asks_to_clear(body)
-                let answer = if reached {
+                let mut answer = if reached {
                     holder_answer(mut h, clock, LinkAsked(1, body))
                 } else {
                     None
                 }
                 if clearing {
-                    note_clear_answer(events, reached, answer)
+                    lose_receipt(events, reached, mut losing, mut answer)
                 }
                 let _ = channel.send(reply, take answer)
             },
             Operated(body, take reply) => {
                 let clearing = asks_to_clear(body)
-                let answer = if reached {
+                let mut answer = if reached {
                     holder_answer(mut h, clock, Asked(1, Uid(0), body))
                 } else {
                     None
                 }
                 if clearing {
-                    note_clear_answer(events, reached, answer)
+                    lose_receipt(events, reached, mut losing, mut answer)
                 }
                 let _ = channel.send(reply, take answer)
             },
             Reach(up) => {
                 reached = up
+            },
+            LoseReceipt => {
+                losing = true
             },
             Stop => break,
         }
@@ -147,6 +153,24 @@ fn asks_to_clear(body: Bytes) -> bool {
         Ok(StreamClearAsk(_, _)) => true,
         _ => false,
     }
+}
+
+/// Reports a clear request's answer, and drops the first signed receipt once `losing`.
+fn lose_receipt(
+    events: Sender[HolderEvent],
+    reached: bool,
+    mut losing: bool,
+    mut answer: Option[platform.operator.Answer],
+) waits {
+    if losing {
+        if let Some(StreamClearAnswer(Some(receipt))) = answer {
+            result.unwrap(channel.send(events, Lost(clone(receipt))))
+            losing = false
+            answer = None
+            return
+        }
+    }
+    note_clear_answer(events, reached, answer)
 }
 
 fn note_clear_answer(
@@ -609,6 +633,7 @@ type HolderSeen {
     unreached: u64,
     queued: u64,
     receipts: List[platform.operator.StreamClearReceipt],
+    lost: List[platform.operator.StreamClearReceipt],
     clears: List[(u64, u64)]
 }
 
@@ -682,7 +707,13 @@ fn clearing_law(
         removal: take removal,
         frames: live.stream_frames(),
         sid,
-        seen: HolderSeen(unreached: 0, queued: 0, receipts: list.new(), clears: list.new()),
+        seen: HolderSeen(
+            unreached: 0,
+            queued: 0,
+            receipts: list.new(),
+            lost: list.new(),
+            clears: list.new(),
+        ),
     )
 }
 
@@ -705,6 +736,7 @@ fn clearing_step(mut law: ClearingLaw) waits {
             Queued => {
                 law.seen.queued += 1
             },
+            Lost(take receipt) => list.push(mut law.seen.lost, take receipt),
             Answered(take receipt) => list.push(mut law.seen.receipts, take receipt),
             Cleared(inc, revision) => list.push(mut law.seen.clears, (inc, revision)),
         }
@@ -891,4 +923,66 @@ fn fleet_removal_waits_for_its_own_absent_catalog(
     err: Stderr,
 ) -> Result[(), ()] waits {
     absent_holder_law(network, clock, random, tasks, err, CLEAR_CONTROLLER)
+}
+
+/// The helper cleared the stream and its catalog signed the receipt, but the answer was lost.
+fn lost_receipt_law(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    node: u64,
+) -> Result[(), ()] waits {
+    let mut law = clearing_law(network, clock, random, tasks, node)
+    result.unwrap(channel.send(law.holder.inputs, LoseReceipt))
+    start_clearing(mut law, err)
+    let asked = host.mono_ns(clock)
+    while list.len(law.seen.lost) == 0 {
+        check_outstanding(mut law)
+        clearing_step(mut law)
+        check_time(clock, asked, "the holder never signed its clearance")
+    }
+    let final_raw = await_finish(mut law)
+    let Some(saved) = clearance_row(law.cl, law.removal.clearing.entry) else {
+        fail("the retried clearance was not saved")
+    }
+    if list.len(law.seen.receipts) == 0 {
+        fail("the retry got no receipt")
+    }
+    for receipt in law.seen.receipts {
+        if receipt != law.seen.lost[0] {
+            fail("the retry got other evidence than the lost reply")
+        }
+    }
+    if saved.receipt != law.seen.lost[0] {
+        fail("the saved clearance is not the lost one")
+    }
+    if list.len(law.seen.clears) != 1
+        || law.seen.clears[0] != (saved.receipt.incarnation, saved.receipt.revision) {
+        fail("the retry cleared the stream again")
+    }
+    settle_cleared_removal(take law, final_raw)
+}
+
+@test
+fn fleet_removal_retries_a_lost_clearance_receipt(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    lost_receipt_law(network, clock, random, tasks, err, 3)
+}
+
+@test
+fn fleet_removal_retries_its_own_lost_clearance_receipt(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    lost_receipt_law(network, clock, random, tasks, err, CLEAR_CONTROLLER)
 }
