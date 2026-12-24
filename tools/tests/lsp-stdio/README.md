@@ -70,7 +70,10 @@ A last argument `broken` is the other case, under its own name: it puts an error
 source, requires the first check to refuse it, and expects a refusal after every edit.
 
 After that, `server.jsonl` gets one line per sample in the form `tools/perf/runners/longlived.hirsel` judges,
-plus `disk_bytes`, the size of the process's own cache. For `lsp`, `launcher.jsonl` holds the
+plus `disk_bytes`, the size of the process's own cache without the packs in `packs/g1`. `check`
+gets a store of 1 MiB. It also fails when its rounds store more in those packs than a copy of
+the program each, or when `hirsel cache gc` cannot bring the store within its capacity at the end.
+For `lsp`, `launcher.jsonl` holds the
 same for the `hirsel` process that started the server. The charge is read from the process's
 memory, so the driver has to be the one that starts it.
 
