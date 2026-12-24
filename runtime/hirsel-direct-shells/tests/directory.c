@@ -1566,6 +1566,84 @@ static void launch_cwd_relative(void) {
     assert(!fchdir(home) && !close(home) && !rmdir(tmp));
 }
 
+static char granted[4096], slots[2][4200];
+
+static Outcome root_of(Word ctx, Word dir, char *out, Word room) {
+    Word operand[] = {(Word)out, room};
+    return hirsel_core_host_io(ctx, 209, dir, (Buffer *)operand, 0, 0);
+}
+
+static void root_is(Word ctx, Word dir) {
+    char bytes[4096];
+    Word n = strlen(granted);
+    memset(bytes, '#', sizeof bytes);
+    assert(ok(root_of(ctx, dir, bytes, n - 1)) == n && bytes[0] == '#');
+    assert(ok(root_of(ctx, dir, bytes, n)) == n);
+    assert(!memcmp(bytes, granted, n) && bytes[n] == '#');
+}
+
+static uint8_t read_root(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word ro = 1UL << 62;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0), view = hirsel_core_entry_grant(cfg, 0, 1);
+    Word kept = ok(hirsel_core_host_dir_restrict(ctx, dir, 48, 0));
+    Word none = ok(hirsel_core_host_dir_restrict(ctx, dir, 16, 0));
+    Word child = ok(hirsel_core_host_op(ctx, 43, dir, &(Buffer){"a", 1, 0}, 0, 0));
+    Word file = ok(hirsel_core_host_op(ctx, 0, dir, &(Buffer){"f", 1, 0}, 4, 0));
+    // The launcher may free its input once the program has started.
+    memset(slots, '#', sizeof slots);
+    root_is(ctx, dir);
+    root_is(ctx, dir | ro);
+    root_is(ctx, view);
+    root_is(ctx, kept);
+    root_is(ctx, ok(hirsel_core_host_dir_restrict(ctx, kept, 32, 0)));
+    denied(hirsel_core_host_dir_restrict(ctx, none, 32, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, child, 32, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, dir, 64, 0));
+    Word refused[] = {none, child, file, hirsel_core_entry_grant(cfg, 0, 2), hirsel_core_entry_grant(cfg, 0, 3)};
+    char bytes[4096];
+    for (unsigned i = 0; i < sizeof refused / sizeof *refused; ++i)
+        denied(root_of(ctx, refused[i], bytes, sizeof bytes));
+    return 0;
+}
+
+static uint8_t started(Word ctx, Word cfg, Word out) {
+    (void)ctx; (void)cfg; (void)out;
+    return 0;
+}
+
+// The path is the text the grant names, here through a link.
+static void launch_read_root(void) {
+    char tmp[] = "read-root-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("root", 0700) && !mkdir("root/a", 0700) && !symlink(".", "link"));
+    assert(realpath(".", granted) && strlen(granted) < 4000);
+    strcat(granted, "/link/root");
+#define VIEW(i, rights) memcpy(slots[i], "\0view:" rights ":", sizeof(rights) + 7)
+#define VIEWED(i, rights) (Word)slots[i], sizeof(rights) + 6 + strlen(granted)
+    VIEW(0, "rw:discover_cwd,read_root");
+    VIEW(1, "ro:read_root");
+    strcpy(slots[0] + sizeof("rw:discover_cwd,read_root") + 6, granted);
+    strcpy(slots[1] + sizeof("ro:read_root") + 6, granted);
+    Word params[] = {0, 0, 0, 1, 0, 2, 0, 3};
+    Word dirs[] = {VIEWED(0, "rw:discover_cwd,read_root"), VIEWED(1, "ro:read_root"),
+                   (Word)"root", 4, (Word)"\0view:rw:discover_cwd:root", 26};
+#undef VIEWED
+#undef VIEW
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 4, [7] = (Word)params, [8] = 4};
+    assert(!hirsel_core_os_run(input, 0, read_root));
+    assert(!unlink("root/f") && !rmdir("root/a") && !rmdir("root") && !unlink("link") && !chdir("..") && !rmdir(tmp));
+    // Each would open, or could name a second spelling of the same directory.
+    static const char *const refused[] = {".", "/tmp/", "//tmp", "/tmp/.", "/tmp/../tmp"};
+    for (unsigned i = 0; i <= sizeof refused / sizeof *refused; ++i) {
+        const char *path = i ? refused[i - 1] : "/";
+        char slot[64] = "\0view:ro:read_root:";
+        strcpy(slot + 19, path);
+        Word one[] = {0, 0}, at[] = {(Word)slot, 19 + strlen(path)};
+        Word start[40] = {1048576, [3] = (Word)at, [4] = 1, [7] = (Word)one, [8] = 1};
+        assert(hirsel_core_os_run(start, 0, started) == (i ? 103 : 0));
+    }
+}
+
 #ifdef __x86_64__
 static uint8_t begun(Word ctx, Word cfg, Word out) {
     (void)ctx; (void)cfg; (void)out;
@@ -1626,6 +1704,7 @@ int main(void) {
     launch_writable_views();
     launch_private();
     launch_cwd_relative();
+    launch_read_root();
 #ifdef __x86_64__
     launch_without_openat2();
 #endif

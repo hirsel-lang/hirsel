@@ -66,6 +66,13 @@ reasons are `permission denied`, `not a directory` and `cannot be opened`. A
 not started: socket directory grant `LABEL` (PATH): directory does not exist
 ```
 
+A `view:` slot that lists `read_root` needs an absolute path in UTF-8 without an empty, `.` or
+`..` part, or the start is refused with that reason. The shell copies that path into the directory's record.
+`hirsel_core_dir_root_io` marks support for `hirsel_core_host_io(ctx, 209, dir, operand, 0,
+site)`. The operand is a destination and its room in bytes. Success returns the path's length
+in `value` and writes it only when it fits. A directory without the right gives error 2, as
+does one opened below or served by another program.
+
 A program whose grant names `discover_cwd` needs `openat2` when it starts below that
 directory. If the kernel or a sandbox filter refuses the call, the run exits 103 before
 it starts, with one of these reasons. The shell tries the call first and reads the kernel
@@ -94,7 +101,7 @@ a taken name. A short output buffer gives `NoSpace` without modifying the buffer
 Op 86 (`host.sync_dir_at`) validates the path against escape or traversal,
 rejects symlinks in any component, returns `Result[(), IoError]`, and never
 retains a file descriptor across the call.
-Child directories and files inherit the opening view. `host_dir_restrict`
+Child directories and files inherit the opening view without its `read_root`. `host_dir_restrict`
 accepts only a subset of the low rights. An empty subset drops inspection
 and preserves read-only access. The original view and open files keep their
 own rights.

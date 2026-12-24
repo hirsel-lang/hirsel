@@ -49,6 +49,7 @@ one directory keep separate rights, even across a rename.
 | `dir.read_link(d, name, mut out)` | `host.ReadLinkData` | Appends the entire target and returns its byte count. Insufficient room gives `NoSpace` and leaves `out` unchanged. |
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
+| `dir.root(d)` | `host.ReadRoot` | The absolute path that granted `d`, as written. |
 | `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 
 Each name is one `Component`. The path of `dir.open_regular_at` is one or more components
@@ -74,6 +75,13 @@ never follows the target. No right authorizes starting a program.
 program declares `Dir("/")`, which grants the whole filesystem and is
 [marked in its policy](../../../docs/spec/cli.md#embedded-policy). The call needs the
 launcher's registry, so a build refuses it beside an `Exec` or `InstalledDir` grant.
+
+`dir.root` gives the text of the grant: the path in the manifest, or the one that
+`--rebind-dir` put in its place. If a symbolic link is part of that path, it names the
+link and not its target. The last part can't be a link, because a launch refuses such a
+grant. Only a [`DirView`](../../../docs/spec/capabilities.md) that lists `ReadRoot` has the
+right. `Denied` answers a call on any other directory, on one opened below it and in a test. The text gives no access: a program still opens everything
+through `d`.
 
 These operations require live execution. Recording and replay refuse them.
 Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin

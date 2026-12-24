@@ -13,13 +13,21 @@ const link_right: Inline[u64, 2] = [0x6c5f657461657263, 0x6b6e69]
 // discover_cwd
 const cwd_right: Inline[u64, 2] = [0x7265766f63736964, 0x6477635f]
 
+// read_root
+const root_right: Inline[u64, 2] = [0x6f6f725f64616572, 0x74]
+
 // The low byte of a record's rights holds the public DirRight bits:
-// read_link_data, classify_executable, create_executable, create_link and
-// discover_cwd. The bits above it are local to the descriptor registry.
+// read_link_data, classify_executable, create_executable, create_link,
+// discover_cwd and read_root. The bits above it are local to the descriptor registry.
 // Restricting to the empty set drops every public right but never read_only.
 @private_kernel
 fn discover_cwd() -> u64 noalloc {
     16
+}
+
+@private_kernel
+fn read_root() -> u64 noalloc {
+    32
 }
 
 @private_kernel
@@ -87,13 +95,29 @@ fn file_key(id: u64, kind: u64) -> u64 noalloc {
 
 @private_kernel
 fn registry_record(cfg: u64, held: u64, kind: u64, rights: u64) -> Outcome noalloc {
-    let p = c.calloc(1, 72)
+    named_record(cfg, held, kind, rights, 0, 0)
+}
+
+@private_kernel
+fn named_record(
+    cfg: u64,
+    held: u64,
+    kind: u64,
+    rights: u64,
+    name: u64,
+    n: u64,
+) -> Outcome noalloc {
+    let p = c.calloc(1, 72 + n)
     if p == 0 {
         result(0, 0xc00000005, 0)
     } else {
         rt.store64(p + 16, kind)
         rt.store64(p + 56, held)
         rt.store64(p + 64, rights)
+        if n != 0 {
+            rt.store64(p + 48, 16 + n)
+            rt.copy(p + 72, name, n)
+        }
         let id = insert(cfg, p)
         let tag = if kind == 15 {
             0
@@ -101,6 +125,20 @@ fn registry_record(cfg: u64, held: u64, kind: u64, rights: u64) -> Outcome noall
             file_tag()
         }
         result(id | tag, 0, 0)
+    }
+}
+
+// A directory record with read_root also holds the path it was granted by.
+@private_kernel
+fn root_record(cfg: u64, fd: u64, rights: u64, path: u64, n: u64) -> Outcome noalloc {
+    if rt.sys_errno(fd) != 0 {
+        file_error(fd)
+    } else {
+        let answer = named_record(cfg, fd, 15, rights, path, n)
+        if answer.error != 0 {
+            let rc = c.hirsel_core_host_close(fd)
+        }
+        answer
     }
 }
 
@@ -131,6 +169,8 @@ fn file_right(p: u64, n: u64) -> u64 noalloc {
         8
     } else if matches_text(p, n, rt.global(cwd_right), 12) {
         discover_cwd()
+    } else if matches_text(p, n, rt.global(root_right), 9) {
+        read_root()
     } else {
         0
     }
@@ -165,13 +205,44 @@ fn dir_bits(dir: u64, id: u64) -> u64 noalloc {
     let bits = rt.load64(dir + 8)
     if (id & 0x4000000000000000) != 0 {
         let kept = if (bits & view_inspect()) != 0 {
-            view_inspect() | discover_cwd() | 3
+            view_inspect() | discover_cwd() | read_root() | 3
         } else {
             0
         }
         (bits & kept) | read_only()
     } else {
         bits
+    }
+}
+
+// The rights of what is opened below a directory. The root's path stays with the root.
+@private_kernel
+fn below_bits(dir: u64, id: u64) -> u64 noalloc {
+    dir_bits(dir, id) & 0xffffffffffffffdf
+}
+
+// The bytes of the path that a record with read_root keeps after its rights.
+@private_kernel
+fn root_size(dir: u64) -> u64 noalloc {
+    rt.load64(dir - 8) - 16
+}
+
+// Operation 209: copies the path a directory was granted by into `operand[0]`, which has room
+// for `operand[1]` bytes. The value is the length needed. A shorter buffer is left alone.
+// The symbol marks a shell that has the operation.
+@private_kernel
+pub fn hirsel_core_dir_root_io(ctx: u64, id: u64, operand: u64, site: u64) -> Outcome noalloc {
+    let dir = file_ref(config_of(ctx), id, 15)
+    if dir == 0 || operand == 0 || (dir_bits(dir, id) & read_root()) == 0 {
+        result(0, 2, 0)
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else {
+        let n = root_size(dir)
+        if n <= rt.load64(operand + 8) {
+            rt.copy(rt.load64(operand), dir + 16, n)
+        }
+        result(n, 0, 0)
     }
 }
 
@@ -182,7 +253,7 @@ pub fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, subset: u8, site: u64) -
     let bits = rt.u64(subset)
     if p == 0 {
         c.hirsel_core_served_restrict(ctx, id, bits, site)
-    } else if bits >= 32 || (dir_bits(p, id) & bits) != bits {
+    } else if bits >= 64 || (dir_bits(p, id) & bits) != bits {
         result(0, 2, 0)
     } else {
         let selected = if bits == 0 {
@@ -190,12 +261,13 @@ pub fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, subset: u8, site: u64) -
         } else {
             view_inspect()
         }
-        file_record(
-            cfg,
-            duplicate_directory(rt.load64(p)),
-            15,
-            bits | selected | (dir_bits(p, id) & read_only()),
-        )
+        let rights = bits | selected | (dir_bits(p, id) & read_only())
+        let fd = duplicate_directory(rt.load64(p))
+        if (bits & read_root()) != 0 {
+            root_record(cfg, fd, rights, p + 16, root_size(p))
+        } else {
+            file_record(cfg, fd, 15, rights)
+        }
     }
 }
 
@@ -365,7 +437,7 @@ fn regular(
                     let closed = c.hirsel_core_host_close(fd)
                     result(0, file_error(0 - 1).error, 1)
                 } else {
-                    file_record(cfg, fd, 16, dir_bits(dir, id) | (rt.u64(mode) << 16))
+                    file_record(cfg, fd, 16, below_bits(dir, id) | (rt.u64(mode) << 16))
                 }
             }
         }
@@ -760,7 +832,7 @@ fn child_directory(ctx: u64, id: u64, dir: u64, name: u64, site: u64) -> Outcome
         if rt.sys_errno(fd) == 20 {
             result(0, 2, 0)
         } else {
-            file_record(config_of(ctx), fd, 15, dir_bits(dir, id))
+            file_record(config_of(ctx), fd, 15, below_bits(dir, id))
         }
     }
 }

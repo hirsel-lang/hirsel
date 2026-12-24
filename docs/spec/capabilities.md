@@ -147,7 +147,7 @@ launch transport that cannot carry the view.
 
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
-`ClassifyExecutable`, `CreateExecutable`, `CreateLink` and `DiscoverCwd`. An unknown or repeated
+`ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd` and `ReadRoot`. An unknown or repeated
 choice fails checking. A read-only view rejects either create right. No
 command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
 to every view.
@@ -163,6 +163,13 @@ right. A read-only grant holds it only when a `DirView` lists it. A program whos
 entry takes a `Dir` and reaches `dir.cwd_relative` uses the launcher's registry, so
 the refusals of `ReadOnlyDirView` beside `Exec` and `InstalledDir` apply to it.
 A served directory and a directory in a test answer `Denied`.
+
+A view with `ReadRoot` lets `dir.root` read the absolute path it was granted by, so that one
+program serves several installations. Its path must be absolute and spelled one way: without
+`.`, `..`, `//` or a trailing `/`. The path `/` itself is allowed. The launcher opens the same
+text that the program reads.
+`--rebind-dir` changes both. No other directory grant has the right, and nothing opened below
+the view gets it. `dir.restrict` keeps it only when listed.
 
 A `Dir("/")` grant covers the whole filesystem. No program has it by default. The
 build and `hirsel inspect --binary` [mark it](cli.md#embedded-policy). No directory right allows starting a process.
