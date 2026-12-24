@@ -356,9 +356,14 @@ fn put_own_facts(
     }
 }
 
-// What every constant holds, its literals by what they are, and the literals that are alike. Which
-// of the others a body names follows from its text.
-fn constants_digest(m: source.syntax.Module, c: Checked, idx: LoweringIndex) -> Digest {
+// What every constant holds or is lowered from, its literals by what they are, and the literals
+// that are alike. Which of the others a body names follows from its text.
+fn constants_digest(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    mut names: RowNames,
+) -> Digest {
     let mut buf: Bytes = [0x7f]
     put_u64(mut buf, list.len(c.const_words))
     for k in 0u64 .. list.len(c.const_words) {
@@ -380,6 +385,18 @@ fn constants_digest(m: source.syntax.Module, c: Checked, idx: LoweringIndex) -> 
                 put_static_cursor(mut buf, idx, c.bits[at])
             } else {
                 put_u64(mut buf, c.bits[at])
+            }
+            if list.is_empty(words) {
+                let held = list.len(buf)
+                names.body = list.len(c.signatures) + 1 + k
+                names.types = 0
+                names.pooled = false
+                names.loose = false
+                put_initializer(mut buf, m, c, mut idx, mut names, m.constants[k].value)
+                // Every body that names this one is read.
+                if names.loose || names.pooled {
+                    ir.truncate(mut buf, held)
+                }
             }
         }
     }
@@ -453,10 +470,36 @@ fn put_constant(
     }
     let x = m.constants[k].value
     if list.is_empty(words) && !c.constant[e] && x.index != source.syntax.NO_BODY {
-        names.loose = true
-        hash_expr_structure(mut buf, m, x)
-        put_reads(mut buf, m, c, mut idx, mut names, written_nodes(m, x), 0)
+        put_initializer(mut buf, m, c, mut idx, mut names, x)
     }
+}
+
+// The initializer `x` that a constant is lowered from, with those it leads to.
+fn put_initializer(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    mut names: RowNames,
+    x: source.syntax.ExprId,
+) {
+    let nodes = written_nodes(m, x)
+    for e in nodes.exprs {
+        let kind = c.kind[int.widen(e)]
+        let made = kind == RECORD || kind == VARIANT
+        // Code past this expression belongs to a function.
+        if kind == FUNCTION
+            || kind == FUNCTION_VALUE
+            || kind == CLOSURE
+            || kind == CALL_VALUE
+            || map.contains(c.formats, e)
+            || !made
+                && source.syntax.form(m, source.syntax.ExprId(index: e)) == source.syntax.CALL_TAG {
+            names.loose = true
+        }
+    }
+    hash_expr_structure(mut buf, m, x)
+    put_reads(mut buf, m, c, mut idx, mut names, nodes, 0)
 }
 
 // Whether the literal at `cursor` is a type's text that another literal equals. A check adds those
@@ -506,6 +549,8 @@ fn put_reads(
         } else if kind == CALL_VALUE {
             put_row_type(mut buf, m, c, mut idx, mut names, raw)
             if types.is_integer(c.types[at]) && !types.is_signed(c.types[at]) {
+                // This follows from the functions that a value can name.
+                names.loose = true
                 put_u8(mut buf, target_spans(m, c, mut names, raw))
             }
         } else if kind == RECORD {
@@ -741,7 +786,7 @@ fn put_body_row(
             if names.pooled {
                 flags = flags | READS_POOL
             }
-            if names.loose || flags & (READS_POOL | DISPATCHES) != 0 {
+            if names.loose || names.pooled {
                 kept = [0; 8]
             }
         }
@@ -817,15 +862,14 @@ fn keep_body_row(
     }
     ir.push(mut rows.reads, saved.reads[old])
     ir.push(mut rows.basis, saved.basis[old])
-    // Whether callers embed it depends on the functions it calls.
-    ir.push(
-        mut rows.flags,
-        if inline_own(m, c, i) {
-            OWN_EMBEDS
-        } else {
-            0
-        },
-    )
+    // Whether callers embed it depends on the functions it calls. What a value it calls can name
+    // is compared for all such bodies at once.
+    let own = if inline_own(m, c, i) {
+        OWN_EMBEDS
+    } else {
+        0
+    }
+    ir.push(mut rows.flags, saved.flags[old] & DISPATCHES | own)
     ir.push(mut rows.ends, ir.narrow(list.len(rows.calls)))
     true
 }
@@ -847,13 +891,7 @@ pub fn body_rows(
     let bound = body_rows_bound(m, c, idx, header_counts, view_ptrs, inline_loans, verifier_units)
     let n = list.len(c.signatures)
     let known = bound != [0; 8]
-    let values = if known {
-        constants_digest(m, c, idx)
-    } else {
-        [0; 8]
-    }
     let held = known && saved.bound == bound
-    let same = held && saved.values == values && saved.context == c.around.all
     let functions = if held {
         ir.dup(saved.functions)
     } else if known {
@@ -877,6 +915,12 @@ pub fn body_rows(
         }
     }
     ir.fill(mut names.seen, list.len(c.tys), 0u64)
+    let values = if known {
+        constants_digest(m, c, mut idx, mut names)
+    } else {
+        [0; 8]
+    }
+    let same = held && saved.values == values && saved.context == c.around.all
     let mut rows = BodyRows(
         bound: bound,
         shape: if held {
