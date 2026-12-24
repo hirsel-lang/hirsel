@@ -1088,7 +1088,7 @@ one line on standard error, `not started: Exec=host ` followed by one of:
 
 | Text | Cause |
 | --- | --- |
-| `runs only as a standalone executable, outside a launcher` | the environment or arguments carry launcher state. The option [`--hirsel-secret`](tls.md#tls-5-secrets)<!-- doc-ref: external --> is not launcher state |
+| `runs only as a standalone executable, outside a launcher` | the environment or arguments carry launcher state. The option [`--hirsel-secret`<!-- doc-ref: external -->](tls.md#tls-5-secrets) is not launcher state |
 | `cannot open the working directory` | the directory is gone or cannot be searched |
 | `cannot read the environment` | there is no memory for the copy |
 | `has a malformed binding` | the executable's grants disagree |

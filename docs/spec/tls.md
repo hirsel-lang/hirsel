@@ -697,7 +697,7 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   | a parameter without a source | `Secret <parameter> is not bound: give it a source with --hirsel-secret=<parameter>=file:PATH` |
   | a second source for a parameter | `Secret <parameter> already has a source` |
   | a source for a parameter that the build bound | `Secret <parameter> was bound at build` |
-  | a name that is no `Secret` parameter of the program | `--hirsel-secret names no Secret of this program` |
+  | a name that is no `Secret` parameter of the program | `--hirsel-secret names no Secret of this program`<!-- doc-ref: external --> |
   | another kind of source, `sealed:` included | `SecretSource: Secret <parameter>` |
 
   Every later refusal also names such a source as `Secret <parameter>`, because the text
