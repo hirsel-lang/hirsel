@@ -346,24 +346,10 @@ fn reply_head_error(
 
 const INPUT_START: u64 = 2048
 
-// The connection has one shared block for its input, empty while a head is read. Nothing else
-// holds the block before a request begins or after it ends.
-fn trade_input(mut held: Arc[Bytes], take input: Bytes) -> Bytes {
-    let mut other = Some(take input)
-    option.unwrap(arc.with_unique(
-        mut held,
-        scoped fn(mut inside: Bytes) {
-            other = Some(replace(mut inside, option.unwrap(replace(mut other, None))))
-        },
-    ))
-    option.unwrap(take other)
-}
-
 // Every field of the connection's block that belongs to one exchange. The rest holds for the
 // whole connection, so a new field must be set here unless it does too.
 fn begin_exchange(
     mut b: WireBody,
-    take input: Bytes,
     frame: Framing,
     head_end: u64,
     head_count: u64,
@@ -373,14 +359,14 @@ fn begin_exchange(
     relay_end: u64,
     handler_deadline: u64,
     may_hold: bool,
-) -> Bytes {
+) {
+    let head_bytes = head_end - b.input_at
     b.input_at = head_end
-    let vacant = trade_input(mut b.input, take input)
     if b.held == 0 {
         list.clear(mut b.scratch)
         b.scratch_at = 0
     }
-    next_body(mut b.decoder, frame, head_end, head_count, body_max)
+    next_body(mut b.decoder, frame, head_bytes, head_count, body_max)
     b.accepts_trailers = accepts_trailers
     b.expect_continue = expect_continue
     b.relay_end = relay_end
@@ -396,11 +382,11 @@ fn begin_exchange(
     b.status = 0
     b.response_bytes = 0
     b.binding = Unattempted
-    take vacant
 }
 
 // Apart from the loop, so the record's fields take no room on a waiting connection's stack.
 cold fn open_wire(
+    take input: Arc[Bytes],
     take r: ReadHalf,
     take w: WriteHalf,
     c: Clock,
@@ -412,7 +398,7 @@ cold fn open_wire(
 ) -> Box[WireBody] {
     box
         .new(WireBody(
-        input: arc.new(list.new()),
+        input: take input,
         input_at: 0,
         reader: take r,
         writer: take w,
@@ -477,6 +463,7 @@ cold fn rest(
     mut completion: Completion,
 ) -> Option[Box[WireBody]] {
     let WireBody(
+        input: take input,
         reader: take r,
         writer: take w,
         clock: c,
@@ -497,14 +484,23 @@ cold fn rest(
         },
         Error(Unjoined(take kept_reader, take kept_writer)) => (take kept_reader, take kept_writer),
     }
-    Some(open_wire(take reader, take writer, c, cfg, take control, turn, take stop, take exchange))
+    Some(open_wire(
+        take input,
+        take reader,
+        take writer,
+        c,
+        cfg,
+        take control,
+        turn,
+        take stop,
+        take exchange,
+    ))
 }
 
 // Refuses every whole request that has arrived, starting with the one in `h`. False when the
 // connection has to end.
 cold fn refuse_batch(
     mut b: WireBody,
-    mut input: Bytes,
     mut h: http1.Head,
     first: bool,
     cfg: Config,
@@ -512,17 +508,17 @@ cold fn refuse_batch(
 ) -> bool waits {
     let mut unanswered = first
     loop {
-        if !hold_refusal(mut b, mut input, h) {
+        if !hold_refusal(mut b, h) {
             reply_head_error(mut b, 503, unanswered, mut claim_rx)
             return false
         }
         unanswered = false
-        if list.len(input) == 0 {
+        if b.input_at == list.len(b.input) {
             return send_held(mut b)
         }
         h.count = 0
-        let mut cur = http1.cursor()
-        if scan_head(input, mut h, mut cur, cfg.head_max, cfg.fields_max) != HeadComplete {
+        let mut cur = http1.cursor_at(b.input_at)
+        if scan_head(b.input, mut h, mut cur, cfg.head_max, cfg.fields_max) != HeadComplete {
             return true
         }
     }
@@ -573,26 +569,26 @@ cold fn close_wire(
 }
 
 // Whether the client has already ended its side. More of what it sent can arrive here.
-cold fn client_ended(
-    mut r: ReadHalf,
-    mut input: Bytes,
-    head_end: u64,
-    c: Clock,
-    cfg: Config,
-) -> bool waits {
-    let surplus = list.len(input) - head_end
-    if surplus > cfg.pipeline_max {
+cold fn client_ended(mut b: WireBody, head_end: u64, cfg: Config) -> bool waits {
+    let c = b.clock
+    let len = list.len(b.input)
+    let surplus = len - head_end
+    // The head has been read where it is, so the input cannot move to make room.
+    if surplus > cfg.pipeline_max || len >= input_max(cfg) {
         return false
     }
-    if list.len(input) == list.capacity(input) {
+    let mut input = trade_input(mut b.input, list.new())
+    if len == list.capacity(input) {
         widen_input(mut input, cfg)
     }
-    let room = order.min(8192, cfg.pipeline_max + 1 - surplus)
-    match host.recv_bounded(mut r, mut input, room, At(c, host.mono_ns(c) + 1)) {
+    let room = order.min(order.min(8192, input_max(cfg) - len), cfg.pipeline_max + 1 - surplus)
+    let ended = match host.recv_bounded(mut b.reader, mut input, room, At(c, host.mono_ns(c) + 1)) {
         Ok(n) => n == 0,
         Error(TimedOut) => false,
         Error(_) => true,
     }
+    let _ = trade_input(mut b.input, take input)
+    ended
 }
 
 // The time a client's reset has to answer a reply that it can no longer receive.
@@ -660,7 +656,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     // Most heads are small and most open connections are idle, so the buffer starts small.
     // It grows to its full size once, between exchanges, while the handler and output
     // allowances are unspent.
-    let mut input: Bytes = list.with_capacity(order.min(INPUT_START, input_max(cfg)))
+    let input: Bytes = list.with_capacity(order.min(INPUT_START, input_max(cfg)))
     let mut first = unanswered
     let mut idle_set = offered_set
     let mut current_source = charged
@@ -677,6 +673,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         slot: slot,
     )
     let mut b = open_wire(
+        arc.new(take input),
         take r,
         take w,
         c,
@@ -692,6 +689,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         && option.is_none(completion.trace)
         && option.is_none(binding)
         && option.is_none(exchange_target)
+    // What the input's block holds while a receive has the input.
+    let mut spare: Bytes = list.new()
     let mut moved: Option[SocketMove] = None
     let mut pool = ConnPool(
         head: Some(box.new(HeadBox(head: http1.head()))),
@@ -701,7 +700,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         start: None,
     )
     loop {
-        let fresh = list.len(input) == 0
+        let fresh = b.input_at == list.len(b.input)
         // Only the parsed field prefix is visible to request consumers.
         // A fresh cursor supplies the other request offsets before Ready.
         let mut hb = match replace(mut pool.head, None) {
@@ -711,16 +710,32 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         hb.head.count = 0
         // Without a stop channel nothing orders against the phase, so none is reported.
         b.active = option.is_none(signal)
-        let completed = match read_head(
-            mut b,
-            mut input,
-            mut hb.head,
-            first,
-            start,
-            cfg,
-            rest_ms(idle_set, note, desk),
-            mut pool.claim_rx,
-        ) {
+        let waiting = if fresh {
+            None
+        } else {
+            read_waiting(b, mut hb.head, start, cfg)
+        }
+        let read = match waiting {
+            Some(found) => found,
+            None => {
+                let mut input = trade_input(mut b.input, take spare)
+                list.drop_prefix(mut input, b.input_at)
+                b.input_at = 0
+                let found = read_head(
+                    mut b,
+                    mut input,
+                    mut hb.head,
+                    first,
+                    start,
+                    cfg,
+                    rest_ms(idle_set, note, desk),
+                    mut pool.claim_rx,
+                )
+                spare = trade_input(mut b.input, take input)
+                found
+            },
+        }
+        let completed = match read {
             PeerClosed => break,
             IdleExpired => {
                 unasked = true
@@ -750,10 +765,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 ended_early = false
             }
             if http_desk.looked_at(load) && !ended_early {
-                ended_early = client_ended(mut b.reader, mut input, hb.head.end, c, cfg)
+                ended_early = client_ended(mut b, hb.head.end, cfg)
             }
             if refusing {
-                if !refuse_batch(mut b, mut input, mut hb.head, first, cfg, mut pool.claim_rx) {
+                if !refuse_batch(mut b, mut hb.head, first, cfg, mut pool.claim_rx) {
                     break
                 }
                 pool.head = Some(take hb)
@@ -762,7 +777,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 }
                 first = false
                 start = host.mono_ns(c)
-                if list.len(input) == 0 && option.is_some(signal) {
+                if b.input_at == list.len(b.input) && option.is_some(signal) {
                     if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
                         break
                     }
@@ -782,7 +797,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
             let mut connection_context = take carried
             if let Some(start_trace) = head_state.request_trace {
-                completion.trace = start_trace(mut connection_context, input, hb.head)
+                completion.trace = start_trace(mut connection_context, b.input, hb.head)
             }
             if let Some(mut held) = state {
                 (head_state.bind)(mut held, (head_state.state)(snapshot), take connection_context)
@@ -791,8 +806,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
         }
         if let Some(expected) = exchange_target {
-            if part(input, hb.head.target) != expected.target
-                || part(input, hb.head.method) != expected.method {
+            if part(b.input, hb.head.target) != expected.target
+                || part(b.input, hb.head.method) != expected.method {
                 if !commit_active(inbox, slot, turn, mut b.active, mut pool.claim_rx) {
                     break
                 }
@@ -811,7 +826,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
         }
         if let Some(policy) = source {
-            let attributed = match (policy.resolve)(input, hb.head, peer, policy.prefixes) {
+            let attributed = match (policy.resolve)(b.input, hb.head, peer, policy.prefixes) {
                 Ok(ip) => ip,
                 Error(status) => {
                     reply_head_error(mut b, status, first, mut pool.claim_rx)
@@ -841,7 +856,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 current_source = next_source
             }
         }
-        let policy = match http_connection_fields.request_policy(input, view hb.head) {
+        let policy = match http_connection_fields.request_policy(b.input, view hb.head) {
             Ok(p) => p,
             Error(status) => {
                 reply_head_error(mut b, status, first, mut pool.claim_rx)
@@ -855,7 +870,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         // Framing validates the wire length. handle selects the route limit
         // before exposing inline bytes, reading the body or sending Continue.
         let framed = http_connection_fields.frame_fields(
-            input,
+            b.input,
             view hb.head,
             18446744073709551615u64,
         )
@@ -883,7 +898,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         let head_count = hb.head.count
         let need_scratch = match frame {
             Empty => false,
-            ContentLength(n) => n != 0 && n > list.len(input) - head_end,
+            ContentLength(n) => n != 0 && n > list.len(b.input) - head_end,
             Chunked => true,
             CloseDelimited => true,
         }
@@ -899,9 +914,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             && !policy.connect
             && policy.accepts_trailers
         pool.head = Some(take hb)
-        let vacant = begin_exchange(
+        begin_exchange(
             mut b,
-            take input,
             frame,
             head_end,
             head_count,
@@ -1003,8 +1017,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             ending
         }
         finish_request_trace(mut completion.trace, trace_end)
-        input = trade_input(mut b.input, take vacant)
         if let MoveSocket = step {
+            let input = trade_input(mut b.input, list.new())
             let SocketMove(
                 route: take route,
                 offer: take accepted_offer,
@@ -1130,10 +1144,13 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 break
             }
         }
-        list.drop_prefix(mut input, b.input_at)
         if b.scratch_at < list.len(b.scratch) {
+            let mut input = trade_input(mut b.input, list.new())
+            list.drop_prefix(mut input, b.input_at)
+            b.input_at = 0
             widen_input(mut input, cfg)
             let _ = list.append(mut input, list.slice(b.scratch, b.scratch_at, list.len(b.scratch)))
+            let _ = trade_input(mut b.input, take input)
         }
         first = false
         batch += 1
