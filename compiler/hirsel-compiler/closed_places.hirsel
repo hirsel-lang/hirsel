@@ -635,9 +635,9 @@ fn kept_inside(
     mark: u64,
 ) -> Result[(), Issue] {
     if !w.terminated
-        && list.len(w.owned_text) > mark
+        && reads_owner(w, mark)
         && !types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)])
-        && !fresh_owner_expr(m, c, ids, w, x, true) {
+        && value_lent(m, c, ids, w, x, mark) {
         return Error(Expression(x.index))
     }
     Ok(())
@@ -682,6 +682,27 @@ fn result_value(
     callable_as(m, c, ids, mut w, x, want, output)
 }
 
+// The value `v` of a branch `x`. What the branch does not give away stays with its owner, so
+// what the branches join only reads it.
+fn branch_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    v: u32,
+    output: u32,
+) -> u32 {
+    let t = c.types[int.widen(x.index)]
+    if !w.normal
+        || w.terminated
+        || !types.owns(m, c.tys, c.field_ty, t, 0)
+        || fresh_owner_expr(m, c, ids, w, x, true) {
+        return v
+    }
+    lent_place(c, ids, mut w, v, t, output)
+}
+
 // Lower the value of a branch whose join has type `want`. A holder of `want`
 // gives its payload.
 fn joined_value(
@@ -694,10 +715,14 @@ fn joined_value(
     output: u32,
 ) -> Result[u32, Issue] {
     if becomes_pair(c, x, want) {
-        return callable_as(m, c, ids, mut w, x, want, output)
+        let before = list.len(w.owned_text)
+        let pair = callable_as(m, c, ids, mut w, x, want, output)?
+        end_condition(mut w, before)
+        return Ok(pair)
     }
     if !gives_payload(c, w, x, want) {
-        return scoped_value(m, c, ids, mut w, x, output)
+        let v = scoped_value(m, c, ids, mut w, x, output)?
+        return Ok(branch_value(m, c, ids, mut w, x, v, output))
     }
     let mark = list.len(w.owned_text)
     let v = payload_to(m, c, ids, mut w, x, want, output)?
@@ -715,10 +740,17 @@ fn only_value(
     want: u32,
     output: u32,
 ) -> Result[u32, Issue] {
-    if gives_payload(c, w, x, want) {
-        return payload_to(m, c, ids, mut w, x, want, output)
+    let mark = list.len(w.owned_text)
+    let v = if gives_payload(c, w, x, want) {
+        payload_to(m, c, ids, mut w, x, want, output)?
+    } else {
+        callable_as(m, c, ids, mut w, x, want, output)?
     }
-    callable_as(m, c, ids, mut w, x, want, output)
+    if w.normal && !w.terminated {
+        let (held, row) = leaving(m, c, ids, mut w, x, v, mark)
+        end_temporaries(mut w, mark, held, row)
+    }
+    Ok(branch_value(m, c, ids, mut w, x, v, output))
 }
 
 // Release the owners above `mark` while a result waits to leave.
@@ -779,7 +811,7 @@ fn release_late(mut w: Writer, take late: List[(u32, u32)]) {
     while let Some((value, row)) = ir.pop(mut late) {
         hold(mut w, value, row)
     }
-    release_text(mut w, mark)
+    release_leaving(mut w, mark, check.NONE, None)
 }
 
 fn return_value(
@@ -973,7 +1005,7 @@ fn lasting_text(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
 }
 
 fn release_text(mut w: Writer, mark: u64) {
-    release_leaving(mut w, mark, check.NONE, None)
+    settle_leaving(mut w, mark, check.NONE, None)
 }
 
 fn local(w: Writer, key: u32) -> Result[u32, Issue] {
@@ -1164,6 +1196,18 @@ fn fresh_owner_expr(
     x: source.syntax.ExprId,
     is_task: bool,
 ) -> bool {
+    fresh_value(m, c, ids, w, x, is_task) || taken_out(m, c, ids, w, x)
+}
+
+// `fresh_owner_expr` for the value of `x` before an arm copies it.
+fn fresh_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    is_task: bool,
+) -> bool {
     let i: u64 = int.widen(x.index)
     let kind = c.kind[i]
     if kind == check.LOCAL {
@@ -1189,7 +1233,8 @@ fn fresh_owner_expr(
         || is_task && (kind == check.HANDLE_TAKE || kind == check.HANDLE_CALL) {
         return true
     }
-    if w.normal && (kind == check.INTO_BYTES || kind == check.FREEZE_BYTES)
+    if w.normal
+        && (kind == check.INTO_BYTES || kind == check.OF_BYTES || kind == check.FREEZE_BYTES)
         || kind == check.HANDLE_CALL && check.payload_clone(m, x.index)
         || intrinsic_site(m, c, x) {
         return true
@@ -1226,7 +1271,9 @@ fn fresh_owner_expr(
         Bound(body: b, ..)
             | StepBound(body: b, ..)
             | RegionBlock(body: b, ..) => fresh_owner_expr(m, c, ids, w, b, is_task),
-        Block(tail: Some(y), ..) => fresh_owner_expr(m, c, ids, w, y, is_task),
+        Block(tail: Some(y), ..) => {
+            fresh_owner_expr(m, c, ids, w, y, is_task) || copied_out(m, c, ids, w, x)
+        },
         Loop(..) => !ir.map_contains(w.lent_loops, x.index),
         If(yes: y, no: Some(n), ..) => {
             let y_div = c.types[int.widen(y.index)] == types.NEVER
@@ -1244,7 +1291,7 @@ fn fresh_owner_expr(
                 }
                 live = true
                 if !fresh_owner_expr(m, c, ids, w, body, is_task) {
-                    return false
+                    return copied_out(m, c, ids, w, x)
                 }
             }
             live
@@ -1423,7 +1470,35 @@ fn owned_subject(
             && fresh_owner_expr(m, c, ids, w, x, true)
 }
 
+// A temporary lives to the end of its statement, unless what a `let` binds reads it. A value
+// that `_` discards ends there too.
 fn statement(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    s: u64,
+) -> Result[(), Issue] {
+    let mark = list.len(w.owned_text)
+    statement_body(m, c, ids, mut w, s)?
+    match m.stmts[s] {
+        Let(name: name, value: value, ..) if !check.spelled(m, name, "_") => {
+            end_temporaries(mut w, mark, check.NONE, None)
+            name_shown(m, c, ids, mut w, c.binds[s], value, mark)
+        },
+        _ => end_condition(mut w, mark),
+    }
+    Ok(())
+}
+
+fn named_local(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, x) {
+        Moved(..) => false,
+        _ => c.kind[int.widen(x.index)] == check.LOCAL,
+    }
+}
+
+fn statement_body(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
@@ -1446,6 +1521,10 @@ fn statement(
                 bind(mut w, key, output)
                 return Ok(())
             }
+            // A name that `_` discards keeps what it owns.
+            if check.spelled(m, name, "_") && named_local(m, c, x) {
+                return Ok(())
+            }
             let t = c.local_ty[int.widen(key)]
             let lent = match written {
                 Some(ty) => check.mentions_view(m, ty),
@@ -1463,10 +1542,14 @@ fn statement(
                 move_callable(m, c, ids, mut w, x, check.NONE)?
             } else if payload_read {
                 let value = held_content(m, c, ids, mut w, x, t)?
-                match declared(c, ids, t) {
+                let copied = match declared(c, ids, t) {
                     Some(layout) if !lent => snapshot(mut w, layout, value),
                     _ => value,
                 }
+                if !lent {
+                    release_text(mut w, mark)
+                }
+                copied
             } else {
                 expression(m, c, ids, mut w, x)?
             }

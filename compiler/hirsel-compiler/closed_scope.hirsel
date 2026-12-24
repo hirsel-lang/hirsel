@@ -816,13 +816,20 @@ fn expression_to(
     } else {
         None
     }
+    if w.normal && !opens_late(m, x) && !copied_out(m, c, ids, w, x) {
+        open_subjects(m, c, ids, mut w, x)?
+    }
     let before = list.len(w.ended)
     let mark = list.len(w.owned_text)
-    let mut value = expression_value(m, c, ids, mut w, x, output)?
+    let mut value = if ends_subject(m, c, ids, w, x) {
+        let_value(m, c, ids, mut w, x, output)?
+    } else {
+        expression_value(m, c, ids, mut w, x, output)?
+    }
     if w.normal && !w.terminated {
         end_operands(m, c, mut w, x, before)
         value = settled(m, c, ids, mut w, x, value, output, mark)
-        if ir.map_contains(ids.read_operands, x.index) {
+        if read_operand_held(ids, x) {
             hold_read(m, c, ids, mut w, x, value)?
         }
     }
@@ -929,6 +936,175 @@ fn names_local(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprI
     }
 }
 
+// What `w.settled` says of an owner: no live value reads it, so it ends with its
+// statement, condition, operand, arm or block (LANG-6), or the next call takes it.
+const ENDING: u32 = 1
+
+const MOVING: u32 = 2
+
+// A part of a constructed value reads the owner, which stays held after the parts are given away.
+const LENT: u32 = 3
+
+// Leave the owners above `mark` for the end of the scope around them.
+fn settle_leaving(mut w: Writer, mark: u64, value: u32, row: Option[u32]) {
+    if !w.normal || w.terminated {
+        release_leaving(mut w, mark, value, row)
+        return
+    }
+    for at in mark .. list.len(w.owned_text) {
+        let owner = w.owned_text[at]
+        bind_row(mut w.settled, owner, ENDING)
+    }
+}
+
+fn is_ending(w: Writer, owner: u32) -> bool {
+    row_for(w.settled, owner) == Some(ENDING)
+}
+
+// Whether a live value may read an owner above `mark`.
+fn reads_owner(w: Writer, mark: u64) -> bool {
+    for at in mark .. list.len(w.owned_text) {
+        if !is_ending(w, w.owned_text[at]) {
+            return true
+        }
+    }
+    false
+}
+
+// A finished part that owns nothing reads the owners above `mark`.
+fn lend_part(mut w: Writer, mark: u64) {
+    if !w.normal || w.terminated {
+        return
+    }
+    for at in mark .. list.len(w.owned_text) {
+        let owner = w.owned_text[at]
+        if !is_ending(w, owner) {
+            bind_row(mut w.settled, owner, LENT)
+        }
+    }
+}
+
+// Whether a value of type `t` can hold a loan.
+fn may_show(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    match c.tys[int.widen(t)] {
+        types.OptionOf(part) => may_show(m, c, part),
+        types.ResultOf(ok: a, err: b) => may_show(m, c, a) || may_show(m, c, b),
+        types.TupleOf(head: a, rest: b) => may_show(m, c, a) || may_show(m, c, b),
+        _ => {
+            !types.plain(m, c.tys, c.field_ty, t)
+                && (
+                    !types.owns(m, c.tys, c.field_ty, t, 0)
+                        || types.has_view_field(m, c.tys, t)
+                        || types.lends_slot(c.tys, t)
+                )
+        },
+    }
+}
+
+// Whether the value of `x` may read an owner above `mark`: it is not a new value, or a part
+// that it was made with reads one.
+fn value_lent(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    mark: u64,
+) -> bool {
+    if !fresh_owner_expr(m, c, ids, w, x, true) {
+        return true
+    }
+    if !may_show(m, c, c.types[int.widen(x.index)]) {
+        return false
+    }
+    if mark == list.len(w.owned_text) {
+        return false
+    }
+    let shown = shown_by(m, c, ids, w, x)
+    for at in mark .. list.len(w.owned_text) {
+        let owner = w.owned_text[at]
+        if row_for(w.settled, owner) == Some(LENT) || list.contains(shown, owner) {
+            return true
+        }
+    }
+    false
+}
+
+// The value under construction now owns its parts above `mark`. Temporaries stay.
+fn forget_parts(mut w: Writer, mark: u64) {
+    let mut left: List[u32] = ir.empty_list()
+    if w.normal && !w.terminated {
+        for at in mark .. list.len(w.owned_text) {
+            let owner = w.owned_text[at]
+            if is_ending(w, owner) || row_for(w.settled, owner) == Some(LENT) {
+                ir.push(mut left, owner)
+            }
+        }
+    }
+    ir.truncate(mut w.owned_text, mark)
+    for owner in left {
+        ir.push(mut w.owned_text, owner)
+    }
+}
+
+// Release the temporaries above `mark` while a result waits, and leave the
+// owners that a live value reads.
+fn end_temporaries(mut w: Writer, mark: u64, value: u32, row: Option[u32]) {
+    if !w.normal || w.terminated {
+        return
+    }
+    let mut pending: Option[u32] = None
+    if value != check.NONE && releases_fallible(w, mark) {
+        pending = staged(mut w, value, row)
+    }
+    let mut at = list.len(w.owned_text)
+    while at > mark {
+        at -= 1
+        let owner = w.owned_text[at]
+        if !is_ending(w, owner) {
+            continue
+        }
+        for k in at + 1 .. list.len(w.owned_text) {
+            w.owned_text[k - 1] = w.owned_text[k]
+        }
+        let _ = ir.pop(mut w.owned_text)
+        if let Some(result) = pending {
+            ir.push(mut w.owned_text, result)
+        }
+        drop_temporary(mut w, owner)
+        if pending != None {
+            let _ = ir.pop(mut w.owned_text)
+        }
+    }
+}
+
+// Release everything a condition or operand made, once its value is known.
+fn end_condition(mut w: Writer, mark: u64) {
+    if w.normal && !w.terminated {
+        release_leaving(mut w, mark, check.NONE, None)
+    }
+}
+
+// The callee owns its moved arguments once it is entered (FAIL-3), so the call
+// unwinds without them.
+fn hand_over(mut w: Writer) {
+    let mut left: List[u32] = ir.empty_list()
+    for owner in w.owned_text {
+        if row_for(w.settled, owner) != Some(MOVING) {
+            ir.push(mut left, owner)
+        }
+    }
+    if list.len(left) == list.len(w.owned_text) {
+        return
+    }
+    w.owned_text = take left
+    if w.call_cleanup != check.NONE {
+        w.call_cleanup = check.NONE
+        let cleanup = cleanup_target(mut w)
+        w.call_cleanup = cleanup
+    }
+}
+
 // Release what `x` held above `mark` once its result no longer reads it. A
 // view keeps its owners held for the scope around it.
 fn settled(
@@ -941,7 +1117,7 @@ fn settled(
     output: u32,
     mark: u64,
 ) -> u32 {
-    if list.len(w.owned_text) <= mark {
+    if !reads_owner(w, mark) {
         return value
     }
     let t = c.types[int.widen(x.index)]
@@ -953,8 +1129,8 @@ fn settled(
         return value
     }
     let row = leaving_row(m, c, ids, w, x)
-    if option.is_some(row) {
-        release_leaving(mut w, mark, value, row)
+    if option.is_some(row) && !value_lent(m, c, ids, w, x, mark) {
+        settle_leaving(mut w, mark, value, row)
     }
     value
 }
@@ -1258,6 +1434,23 @@ fn mark_moves(m: source.syntax.Module, c: check.Checked, mut ids: Indices, j: u6
                     mark_lent(m, c, mut ids, p)
                 }
                 mark_escaping(m, c, mut ids, p, m.arms[a].body)
+                let body = m.arms[a].body
+                let arm = ids.normal
+                    && (check.spelled(m, token, "match") || check.spelled(m, token, "if"))
+                if arm {
+                    let mut locals: List[u32] = ir.empty_list()
+                    patterns.bound(m, c, p, mut locals)
+                    for local in locals {
+                        ir.map_insert(mut ids.matched, local, v)
+                    }
+                }
+                if arm && copied(m, c, c.types[int.widen(body.index)]) {
+                    ir.map_insert(mut ids.arm_bodies, body.index, (ir.narrow(j), v, p))
+                }
+                // Taking a part ends the local as a whole, so its owner must see that.
+                if c.kind[at] == check.LOCAL && pattern_takes_owner(m, c, ids, p) {
+                    ir.map_insert(mut ids.moved_locals, c.target[at], true)
+                }
             }
         },
         _ => {},
@@ -1558,6 +1751,11 @@ fn hold_field(
     }
 }
 
+// Whether writing `x` already gives its value an owner, so its reader adds none.
+fn read_operand_held(ids: Indices, x: source.syntax.ExprId) -> bool {
+    ir.map_contains(ids.read_operands, x.index)
+}
+
 // Own a value that is only read, through a pointer of its own: the value's
 // pointer can carry the cleared move flag of the local it came from.
 fn hold_read(
@@ -1615,7 +1813,9 @@ fn held_operand(
         return read_base(m, c, ids, mut w, x)
     }
     let v = expression(m, c, ids, mut w, x)?
-    hold_read(m, c, ids, mut w, x, v)?
+    if !read_operand_held(ids, x) {
+        hold_read(m, c, ids, mut w, x, v)?
+    }
     Ok(declared_place(mut w, 1, v, layout.row))
 }
 

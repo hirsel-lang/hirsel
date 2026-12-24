@@ -129,6 +129,12 @@ type Indices {
     moved_locals: Map[u32, bool],
     // Pattern bindings that name part of a place another owner still holds.
     lent_locals: Map[u32, bool],
+    // The match, subject and pattern of an arm, by its body.
+    arm_bodies: Map[u32, (u32, source.syntax.ExprId, source.syntax.PatId)],
+    // The values a function gives back as a view, which read nothing that ends with it.
+    given_views: Map[u32, bool],
+    // The subject of the match whose arm binds each local.
+    matched: Map[u32, source.syntax.ExprId],
     // Uses of a local that give its value to another owner.
     moves: Map[u32, bool],
     // Arguments that a built-in only reads, see `reads_in_place`.
@@ -720,6 +726,9 @@ fn indices(
         limit_functions: map.new(),
         moved_locals: map.new(),
         lent_locals: map.new(),
+        arm_bodies: map.new(),
+        given_views: map.new(),
+        matched: map.new(),
         moves: map.new(),
         read_operands: map.new(),
         byte_uses: map.new(),
@@ -957,16 +966,26 @@ fn index_graph(
             }
         }
         include_type(m, c, mut ids, c.signatures[i].result)?
+        let lends = anchored(m, graph.members[k])
         let end: u64 = int.widen(m.functions[i].body.index)
         for j in graph.starts[k] .. end + 1 {
             at.expression = ir.narrow(j)
             index_expression(m, c, mut ids, j, ir.narrow(k))?
             if ids.normal {
                 mark_moves(m, c, mut ids, j, sig.result)
+                let x = source.syntax.ExprId(index: ir.narrow(j))
+                if let Return(value: Some(v), ..) = source.syntax.expr(m, x) {
+                    if lends {
+                        mark_given(m, c, mut ids, v)
+                    }
+                }
             }
         }
         if ids.normal && m.functions[i].body.index != source.syntax.NO_BODY {
             mark_moved(m, c, mut ids, m.functions[i].body, sig.result)
+            if lends {
+                mark_given(m, c, mut ids, m.functions[i].body)
+            }
         }
     }
     at = unmeasured()
@@ -1748,6 +1767,7 @@ fn apply_call(
     let mark = list.len(w.owned_text)
     let mut values: List[u32] = ir.empty_list()
     let mut kept: List[u32] = ir.empty_list()
+    let mut moved: List[u32] = ir.empty_list()
     for k in check.low(args) .. check.high(args) {
         let x = m.args[k].value
         let t = sig.params[k - check.low(args)]
@@ -1806,6 +1826,20 @@ fn apply_call(
             && !list.contains(list.slice(w.owned_text, before, list.len(w.owned_text)), v) {
             hold_read(m, c, ids, mut w, x, v)?
         }
+        // The callee owns this argument once it is entered, and the caller until then.
+        if w.normal
+            && sig.modes[k - check.low(args)] == source.syntax.TAKE
+            && t == c.types[int.widen(x.index)]
+            && form != check.LOCAL
+            && v != check.NONE
+            && types.owns(m, c.tys, c.field_ty, t, 0)
+            && fresh_owner_expr(m, c, ids, w, x, true)
+            && !list.contains(list.slice(w.owned_text, before, list.len(w.owned_text)), v) {
+            if let Some(layout) = declared(c, ids, t) {
+                hold(mut w, v, layout.row)
+                ir.push(mut moved, w.owned_text[list.len(w.owned_text) - 1])
+            }
+        }
         if v == check.NONE
             && option.is_some(ir.map_get(ids.unit_params, (signature, k - check.low(args)))) {
             let ptr = unit_place(ids, mut w)?
@@ -1820,6 +1854,9 @@ fn apply_call(
     if kind == 0 && output == check.NONE {
         snapshot_arguments(m, c, ids, mut w, sig, args, mut values)
     }
+    for owner in moved {
+        bind_row(mut w.settled, owner, MOVING)
+    }
     let result = prepared_call(
         m,
         c,
@@ -1833,6 +1870,15 @@ fn apply_call(
         values,
         output,
     )?
+    if !list.is_empty(kept) && w.normal && !w.terminated {
+        for at in mark .. list.len(w.owned_text) {
+            let owner = w.owned_text[at]
+            if !list.contains(kept, owner) {
+                bind_row(mut w.settled, owner, ENDING)
+            }
+        }
+        return Ok(result)
+    }
     if !list.is_empty(kept) {
         // The result still reads these. The enclosing scope releases them.
         let mut rest: List[u32] = ir.empty_list()
@@ -1863,6 +1909,6 @@ fn apply_call(
     } else {
         None
     }
-    release_leaving(mut w, mark, result, row)
+    settle_leaving(mut w, mark, result, row)
     Ok(result)
 }

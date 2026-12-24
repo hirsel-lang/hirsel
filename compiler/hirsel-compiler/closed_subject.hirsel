@@ -1,0 +1,1298 @@
+// Whether the value of `x`, in the arm of `p`, may read what `p` binds.
+fn reads_bound(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    p: source.syntax.PatId,
+    x: source.syntax.ExprId,
+) -> bool {
+    match first_bound(m, c, p) {
+        Some(first) => reads_from(value_reads(m, c, ids, w, x), first),
+        None => false,
+    }
+}
+
+// Whether `reads` has a local bound at `first` or further in. Locals are numbered in order.
+fn reads_from(reads: List[u32], first: u32) -> bool {
+    for local in reads {
+        if local >= first {
+            return true
+        }
+    }
+    false
+}
+
+fn add_reads(mut all: List[u32], more: List[u32]) {
+    for local in more {
+        if !list.contains(all, local) {
+            ir.push(mut all, local)
+        }
+    }
+}
+
+// The locals that the value of `x` may read. `NONE` stands for any local.
+fn value_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> List[u32] {
+    let reads = shown_reads(m, c, ids, w, x)
+    if ends_taken(m, c, ids, w, x, reads) {
+        ir.empty_list()
+    } else {
+        reads
+    }
+}
+
+// `value_reads` for the value of `x` before an arm copies it.
+fn shown_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> List[u32] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    if t == types.NEVER || types.plain(m, c.tys, c.field_ty, t) {
+        return ir.empty_list()
+    }
+    match source.syntax.expr(m, x) {
+        Block(..) | Match(..) => {
+            let reads = given_reads(m, c, ids, w, x)
+            return if copies_given(m, c, ids, w, x, reads) {
+                ir.empty_list()
+            } else {
+                reads
+            }
+        },
+        _ => (),
+    }
+    if let Some(ends) = passed_on(m, x) {
+        return all_reads(m, c, ids, w, ends)
+    }
+    // An owner can still borrow what its call or its parts read.
+    let called = c.kind[i] == check.FUNCTION
+        && (anchored(m, c.target[i]) || lends_result(m, ids, c.target[i]))
+    let built = c.kind[i] == check.VARIANT || c.kind[i] == check.RECORD
+    if !called && !built && fresh_value(m, c, ids, w, x, true) {
+        return ir.empty_list()
+    }
+    match source.syntax.expr(m, x) {
+        // One that is moved out as a whole reads nothing it leaves behind.
+        Name(
+            ..,
+        ) if c.kind[i]
+            == check
+                .LOCAL => if ir.map_contains(ids.moved_locals, c.target[i])
+            && !ir.map_contains(ids.lent_locals, c.target[i]) {
+            ir.empty_list()
+        } else {
+            [c.target[i]]
+        },
+        // A variant without fields reads nothing.
+        Name(..) | Field(..) if c.kind[i] == check.VARIANT => ir.empty_list(),
+        Field(base: y, ..) | Index(base: y, ..) => part_reads(m, c, ids, w, y),
+        Try(value: y, ..) => value_reads(m, c, ids, w, y),
+        Call(args: args, ..) if called || built => {
+            let lender = if called {
+                anchor_param(m, c.target[i])
+            } else {
+                None
+            }
+            let mut read: List[source.syntax.ExprId] = ir.empty_list()
+            for k in check.low(args) .. check.high(args) {
+                if lender == None || lender == Some(k - check.low(args)) {
+                    ir.push(mut read, m.args[k].value)
+                }
+            }
+            all_reads(m, c, ids, w, read)
+        },
+        _ => [check.NONE],
+    }
+}
+
+// The locals that a part of `x` reads. A part stays in its local, which another path may move.
+fn part_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> List[u32] {
+    let i: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        Name(..) if c.kind[i] == check.LOCAL => [c.target[i]],
+        _ => value_reads(m, c, ids, w, x),
+    }
+}
+
+fn all_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    all: List[source.syntax.ExprId],
+) -> List[u32] {
+    let mut reads: List[u32] = ir.empty_list()
+    for x in all {
+        add_reads(mut reads, value_reads(m, c, ids, w, x))
+    }
+    reads
+}
+
+// The locals that the ends of the block or match `x` may read.
+fn given_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> List[u32] {
+    if let Match(subject: s, arms: arms, ..) = source.syntax.expr(m, x) {
+        return arm_reads(m, c, ids, w, s, arms, ends_named(m, c, ids, w, x))
+    }
+    let ends = check.block_ends(m, x)
+    let mut reads = all_reads(m, c, ids, w, ends)
+    let Block(stmts: stmts, tail: Some(y), ..) = source.syntax.expr(m, x) else {
+        return reads
+    }
+    let shown = list.len(ends) == 1 && c.kind[int.widen(y.index)] == check.LOCAL
+    for back in check.low(stmts) .. check.high(stmts) {
+        let s = check.high(stmts) - 1 - (back - check.low(stmts))
+        if let Let(mutable: false, value: v, ..) = m.stmts[s] {
+            let local = c.binds[s]
+            // A name for a view reads what the view reads.
+            if local != check.NONE
+                && list.contains(reads, local)
+                && (shown && c.target[int.widen(y.index)] == local || names_view(m, c, local, v)) {
+                let mut through = value_reads(m, c, ids, w, v)
+                for other in reads {
+                    if other != local {
+                        add_reads(mut through, [other])
+                    }
+                }
+                reads = take through
+            }
+        }
+    }
+    reads
+}
+
+// Whether `reads` has a local at `first` or further in that an arm binds in the subject it owns.
+// Such a subject lives until the value has been used, which a loop cannot give it.
+fn reads_matched(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    reads: List[u32],
+    first: u32,
+) -> bool {
+    for local in reads {
+        if let Some(s) = ir.map_get(ids.matched, local) {
+            if local >= first && (owned_subject(m, c, ids, w, s) || owns_error(m, c, ids, w, s)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn names_view(
+    m: source.syntax.Module,
+    c: check.Checked,
+    local: u32,
+    v: source.syntax.ExprId,
+) -> bool {
+    c.local_view[int.widen(local)]
+        || match source.syntax.expr(m, v) {
+            Moved(mode: mode, ..) => mode == source.syntax.VIEW,
+            _ => false,
+        }
+}
+
+// The locals that the arms of a match on `s` may read. What an arm reads of its own subject
+// comes from where the subject does, unless the pattern has `named` it as an owner.
+fn arm_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    s: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    named: bool,
+) -> List[u32] {
+    let mut reads: List[u32] = ir.empty_list()
+    for k in check.low(arms) .. check.high(arms) {
+        let a = view m.arms[k]
+        let first = first_bound(m, c, a.pattern)
+        let mut part = part_of(m, c, a.pattern, a.body)
+        for local in value_reads(m, c, ids, w, a.body) {
+            if named
+                || local == check.NONE
+                || !reads_from([local], option.unwrap_or(first, check.NONE)) {
+                add_reads(mut reads, [local])
+            } else {
+                part = true
+            }
+        }
+        if part && !named {
+            add_reads(mut reads, value_reads(m, c, ids, w, s))
+        }
+    }
+    reads
+}
+
+// Mark `x`, which a function gives back as a view, and the values that it is made of.
+fn mark_given(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    x: source.syntax.ExprId,
+) {
+    let kind = c.kind[int.widen(x.index)]
+    ir.map_insert(mut ids.given_views, x.index, true)
+    let parts: List[source.syntax.ExprId] = match source.syntax.expr(m, x) {
+        Field(base: y, ..) | Index(base: y, ..) | Try(value: y, ..) => [y],
+        Tuple(items: args, ..) => {
+            let mut items: List[source.syntax.ExprId] = ir.empty_list()
+            for k in check.low(args) .. check.high(args) {
+                ir.push(mut items, m.args[k].value)
+            }
+            items
+        },
+        Call(args: args, ..) if args.len != 0 && views_first(kind) => {
+            [m.args[check.low(args)].value]
+        },
+        Call(
+            args: args,
+            ..,
+        ) if kind == check.FUNCTION
+            || kind == check.VARIANT
+            || kind == check.RECORD => lending_args(m, c, ids, x, args),
+        _ => option.unwrap_or(passed_on(m, x), []),
+    }
+    for y in parts {
+        mark_given(m, c, mut ids, y)
+    }
+}
+
+// Whether a built-in call of `kind` gives a view of its first argument alone.
+fn views_first(kind: u8) -> bool {
+    kind == check.LIST_SLICE
+        || kind == check.STRING_SLICE
+        || kind == check.SAME_WORDS
+        || check.borrows_first(kind)
+}
+
+// Whether `x` is a `let` pattern that names parts of an owner.
+fn ends_named(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    match source.syntax.expr(m, x) {
+        Match(subject: s, token: token, ..) => {
+            check.spelled(m, token, "let")
+                && (owned_subject(m, c, ids, w, s) || owns_error(m, c, ids, w, s))
+        },
+        _ => false,
+    }
+}
+
+// Whether the block or `let` pattern `x` ends an owner that its value may read, so the value
+// leaves as a copy. `reads` is what the value may read.
+fn copies_given(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    reads: List[u32],
+) -> bool {
+    let t = c.types[int.widen(x.index)]
+    if !w.normal
+        || list.is_empty(reads)
+        || !copied(m, c, t)
+        || ir.map_contains(ids.given_views, x.index) {
+        return false
+    }
+    match source.syntax.expr(m, x) {
+        Block(stmts: stmts, ..) => {
+            for s in check.low(stmts) .. check.high(stmts) {
+                if let Let(..) = m.stmts[s] {
+                    if c.binds[s] != check.NONE {
+                        return reads_from(reads, c.binds[s])
+                    }
+                }
+            }
+            false
+        },
+        Match(arms: arms, ..) => {
+            ends_named(m, c, ids, w, x)
+                && match first_bound(m, c, m.arms[check.low(arms)].pattern) {
+                    Some(first) => reads_from(reads, first),
+                    None => false,
+                }
+        },
+        _ => false,
+    }
+}
+
+// Whether the arm of `p` binds a part of its subject as `mut`, or takes one on some path.
+fn arm_takes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    p: source.syntax.PatId,
+) -> bool {
+    let mut locals: List[u32] = ir.empty_list()
+    patterns.bound(m, c, p, mut locals)
+    for local in locals {
+        if c.local_mut[int.widen(local)]
+            || ir.map_contains(ids.moved_locals, local)
+                && !ir.map_contains(ids.lent_locals, local) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether `x` is the body of an arm that takes a part of the subject on some path, and `reads`,
+// what its value may read, has such a part. The subject ends with the arm, so the value is a copy.
+fn ends_taken(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    reads: List[u32],
+) -> bool {
+    if !w.normal
+        || list.is_empty(reads)
+        || !copied(m, c, c.types[int.widen(x.index)])
+        || ir.map_contains(ids.given_views, x.index) {
+        return false
+    }
+    let Some((_, s, p)) = ir.map_get(ids.arm_bodies, x.index) else {
+        return false
+    }
+    if !arm_takes(m, c, ids, p) || !owned_subject(m, c, ids, w, s) && !owns_error(m, c, ids, w, s) {
+        return false
+    }
+    match first_bound(m, c, p) {
+        Some(first) => reads_from(reads, first),
+        None => false,
+    }
+}
+
+// Whether the arm body `x` leaves as a copy because its arm takes the subject.
+fn taken_out(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    ir.map_contains(ids.arm_bodies, x.index)
+        && ends_taken(m, c, ids, w, x, shown_reads(m, c, ids, w, x))
+}
+
+// Whether a value of type `t` that reads an owner about to end leaves as a copy.
+fn copied(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    types.owns(m, c.tys, c.field_ty, t, 0) && check.can_copy(m, c, t)
+}
+
+// Whether the value of `x` leaves as a copy.
+fn copied_out(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    if !w.normal || !copied(m, c, c.types[int.widen(x.index)]) {
+        return false
+    }
+    match source.syntax.expr(m, x) {
+        Block(..) | Match(..) => copies_given(m, c, ids, w, x, given_reads(m, c, ids, w, x)),
+        _ => false,
+    }
+        || taken_out(m, c, ids, w, x)
+}
+
+// Whether `x` is a `let` pattern or an arm whose value leaves as a copy.
+fn ends_subject(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    match source.syntax.expr(m, x) {
+        Match(..) => copied_out(m, c, ids, w, x),
+        _ => taken_out(m, c, ids, w, x),
+    }
+}
+
+fn row_of(c: check.Checked, ids: Indices, t: u32) -> Option[u32] {
+    Some(declared(c, ids, t)?.row)
+}
+
+// Copy the value `v` of `x` out of the owners above `mark`, then release them.
+fn copy_out(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    v: u32,
+    output: u32,
+    mark: u64,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let to = if points_at(w, v, output) {
+        check.NONE
+    } else {
+        output
+    }
+    let made = clone_value(m, c, ids, mut w, t, v, to, x)?
+    if w.output_live && points_at(w, made, w.output) {
+        release_leaving(mut w, mark, check.NONE, None)
+    } else {
+        release_leaving(mut w, mark, made, Some(layout.row))
+    }
+    Ok(made)
+}
+
+// The value of the `let` pattern or arm `x`, which ends what the pattern names (LANG-6).
+fn let_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    output: u32,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    // The subject lives until the copy is made.
+    open_subjects(m, c, ids, mut w, x)?
+    if taken_out(m, c, ids, w, x) {
+        let v = expression_value(m, c, ids, mut w, x, check.NONE)?
+        if w.terminated {
+            return Ok(v)
+        }
+        let made = copy_out(m, c, ids, mut w, x, v, output, mark)?
+        if let Some((at, _, _)) = ir.map_get(ids.arm_bodies, x.index) {
+            end_outer(mut w, at)?
+        }
+        return Ok(made)
+    }
+    let Match(arms: arms, ..) = source.syntax.expr(m, x) else {
+        return Error(Expression(x.index))
+    }
+    let body = m.arms[check.low(arms)].body
+    let named = if fresh_owner_expr(m, c, ids, w, body, true) {
+        output
+    } else {
+        check.NONE
+    }
+    let v = expression_value(m, c, ids, mut w, x, named)?
+    if w.terminated || fresh_owner_expr(m, c, ids, w, body, true) {
+        return Ok(v)
+    }
+    copy_out(m, c, ids, mut w, x, v, output, mark)
+}
+
+// Whether `x` is a local that `p` binds, or a part of one.
+fn part_of(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+    x: source.syntax.ExprId,
+) -> bool {
+    match source.syntax.expr(m, x) {
+        Field(base: y, ..) | Index(base: y, ..) => part_of(m, c, p, y),
+        Name(..) if c.kind[int.widen(x.index)] == check.LOCAL => match first_bound(m, c, p) {
+            Some(first) => c.target[int.widen(x.index)] >= first,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+// The first local that `p` binds.
+fn first_bound(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> Option[u32] {
+    let at: u64 = int.widen(p.index)
+    let fields = match source.syntax.pattern_of(m, p) {
+        Bind(..) if c.pat_kind[at] == patterns.P_BIND => return Some(c.pat_target[at]),
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        Alt(items: fs) => fs,
+        _ => return None,
+    }
+    let mut first: Option[u32] = None
+    for k in check.low(fields) .. check.high(fields) {
+        if let Some(key) = first_bound(m, c, m.pat_fields[k].pattern) {
+            first = match first {
+                Some(old) if old < key => Some(old),
+                _ => Some(key),
+            }
+        }
+    }
+    first
+}
+
+// Whether the value of an arm up to `end_at` reads what the arm binds. With `failed` the
+// subject owns only its error.
+fn arms_read(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    arms: source.syntax.Range,
+    end_at: u64,
+    failed: bool,
+) -> bool {
+    for k in check.low(arms) .. end_at {
+        let p = m.arms[k].pattern
+        let at: u64 = int.widen(p.index)
+        let lent = failed && c.pat_kind[at] == patterns.P_TAG && c.pat_target[at] == 0
+        if !lent && reads_bound(m, c, ids, w, p, m.arms[k].body) {
+            return true
+        }
+    }
+    false
+}
+
+// The value of the `match` at `x` reads the subject only through what an arm binds. If no arm
+// up to `end_at` gives such a value, its `owners` end with the statement. With `failed` the subject owns only its error.
+fn end_unread(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    end_at: u64,
+    owners: List[u32],
+    failed: bool,
+) {
+    if !w.normal
+        || w.terminated
+        || types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)])
+        || fresh_owner_expr(m, c, ids, w, x, true) {
+        return
+    }
+    if arms_read(m, c, ids, w, arms, end_at, failed) {
+        return
+    }
+    for owner in owners {
+        bind_row(mut w.settled, owner, ENDING)
+    }
+}
+
+// The matches in `x` whose value reads the subject that they own, from a place where some
+// paths have no such subject. `split` says that `x` itself is on such a path.
+fn lent_subjects(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    split: bool,
+    mut out: List[(u32, u32, u64)],
+) {
+    let t = c.types[int.widen(x.index)]
+    if t == types.NEVER || types.plain(m, c.tys, c.field_ty, t) {
+        return
+    }
+    let mut own: List[(u32, u32, u64)] = ir.empty_list()
+    own_subjects(m, c, ids, w, x, split, mut own)
+    let mut inner: List[(u32, u32, u64)] = ir.empty_list()
+    let mut parted = split
+    match source.syntax.expr(m, x) {
+        Match(arms: arms, ..) => {
+            parted = split || arms.len > 1
+        },
+        If(..) | Loop(..) => {
+            parted = true
+        },
+        Block(..) => {
+            parted = split || list.len(check.block_ends(m, x)) > 1
+        },
+        _ => (),
+    }
+    if let Some(ends) = passed_on(m, x) {
+        for y in ends {
+            // A copy reads no subject, and a `match` on every path opens its own.
+            if !copied_out(m, c, ids, w, y) && (parted || !opens_late(m, y)) {
+                lent_subjects(m, c, ids, w, y, parted, mut inner)
+            }
+        }
+    }
+    // The subject of an `if let` ends after those inside it, even if no value reads it.
+    if list.is_empty(own) && !list.is_empty(inner) {
+        if let Match(subject: s, arms: arms, token: token) = source.syntax.expr(m, x) {
+            if check.spelled(m, token, "if") {
+                if let Some((row, size)) = lent_subject(m, c, ids, w, s, arms, true) {
+                    ir.push(mut own, (x.index, row, size))
+                }
+            }
+        }
+    }
+    for site in own {
+        ir.push(mut out, site)
+    }
+    for site in inner {
+        ir.push(mut out, site)
+    }
+}
+
+// End the subject of the match at `x`, held in `owners`, with the arm `a`: an arm that may take a
+// part of it ends the rest, and an `if let` that `passed` ends one that its value does not read.
+fn end_arm(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    a: source.syntax.Arm,
+    owners: List[u32],
+    passed: bool,
+) -> Result[(), Issue] {
+    if !w.normal
+        || w.terminated
+        || taken_out(m, c, ids, w, a.body)
+        || reads_bound(m, c, ids, w, a.pattern, a.body) {
+        return Ok(())
+    }
+    if ir.map_contains(w.beyond, x.index) {
+        return if passed || arm_takes(m, c, ids, a.pattern) {
+            end_outer(mut w, x.index)
+        } else {
+            Ok(())
+        }
+    }
+    if arm_takes(m, c, ids, a.pattern) {
+        for owner in owners {
+            if let Some(flag) = row_for(w.move_guards, owner) {
+                let _ = end_flagged(mut w, flag)?
+            }
+        }
+    }
+    Ok(())
+}
+
+// `lent_subjects` for the match `x` alone.
+fn own_subjects(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    split: bool,
+    mut out: List[(u32, u32, u64)],
+) {
+    let Match(subject: s, arms: arms, token: token) = source.syntax.expr(m, x) else {
+        return
+    }
+    let mut taken = false
+    for k in check.low(arms) .. check.high(arms) {
+        taken = taken || taken_out(m, c, ids, w, m.arms[k].body)
+    }
+    if split || taken || !check.spelled(m, token, "match") {
+        if let Some((row, size)) = lent_subject(m, c, ids, w, s, arms, taken) {
+            ir.push(mut out, (x.index, row, size))
+        }
+    }
+    for k in check.low(arms) .. check.high(arms) {
+        let p = m.arms[k].pattern
+        if opens_resource(m, c, ids, p) && reads_bound(m, c, ids, w, p, m.arms[k].body) {
+            lent_parts(m, c, ids, p, mut out)
+        }
+    }
+}
+
+// Whether the record pattern `p` gives each field of its owned subject an owner. A `match` that
+// takes no part keeps the subject whole.
+fn splits_record(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    t: u32,
+    p: source.syntax.PatId,
+    keyword: String,
+) -> bool {
+    !single_owned_owner(m, c, t) && (keyword != "match" || pattern_takes_owner(m, c, ids, p))
+}
+
+// Bind an arm of a match. With `opens` the match owns its subject.
+fn bind_subject(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    subject: u32,
+    site: u32,
+    opens: bool,
+) -> Result[(), Issue] {
+    w.opening = opens
+    let bound = bind_parts(m, c, ids, mut w, p, subject, site)
+    w.opening = false
+    take bound
+}
+
+// Whether an arm with the pattern `p` may take the match's subject `s` apart: the match owns
+// all of it, or only its error and `p` matches that.
+fn opens_arm(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    s: source.syntax.ExprId,
+    p: source.syntax.PatId,
+    owned: bool,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    owned
+        || c.pat_kind[at] == patterns.P_TAG && c.pat_target[at] != 0 && owns_error(m, c, ids, w, s)
+}
+
+// The owners that `p` binds when it takes a resource apart.
+fn lent_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    p: source.syntax.PatId,
+    mut out: List[(u32, u32, u64)],
+) {
+    let at: u64 = int.widen(p.index)
+    if c.pat_kind[at] == patterns.P_BIND {
+        let t = c.pat_ty[at]
+        if types.owns(m, c.tys, c.field_ty, t, 0) {
+            if let Some(layout) = declared(c, ids, t) {
+                ir.push(mut out, (part_site(p), layout.row, layout.size))
+            }
+        }
+        return
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        _ => return,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        lent_parts(m, c, ids, m.pat_fields[k].pattern, mut out)
+    }
+}
+
+// Where `w.beyond` keeps the owner of a part. Expressions are numbered from zero.
+fn part_site(p: source.syntax.PatId) -> u32 {
+    p.index + 2147483648
+}
+
+// Own the part `v` that the pattern `p` binds to `local`, in this scope or in the owner made
+// for it before the branches.
+fn own_part(
+    mut w: Writer,
+    p: source.syntax.PatId,
+    local: u32,
+    v: u32,
+    home: u32,
+    row: u32,
+) -> Result[u32, Issue] {
+    let Some((at, flag)) = ir.map_get(w.beyond, part_site(p)) else {
+        track_place_owner(mut w, local, v, home, row)?
+        return Ok(v)
+    }
+    end_outer(mut w, part_site(p))?
+    transfer(mut w, at, home)
+    set_flag(mut w, flag, 1)?
+    let held = address_of(mut w, at, row)
+    bind_row(mut w.move_guards, held, flag)
+    if local != check.NONE {
+        bind_row(mut w.move_flags, local, flag)
+    }
+    Ok(held)
+}
+
+// The row and size of what a match owns of its subject `s`, if the value of an arm reads it or
+// the match must hold it for another reason, `held`.
+fn lent_subject(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    s: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    held: bool,
+) -> Option[(u32, u64)] {
+    let t = c.types[int.widen(s.index)]
+    if case_count(m, c, t) == 0 {
+        // A pattern that takes a record apart leaves no whole to own.
+        let p = m.arms[check.low(arms)].pattern
+        if arms.len != 1
+            || !types.is_product(c.tys, t)
+            || pattern_takes_owner(m, c, ids, p)
+            || opens_resource(m, c, ids, p) {
+            return None
+        }
+    }
+    let layout = declared(c, ids, t)?
+    let owned = owned_subject(m, c, ids, w, s)
+    let row = if owned {
+        layout.row
+    } else {
+        error_row(m, c, ids, w, s)
+    }
+    if row == check.NONE || !held && !arms_read(m, c, ids, w, arms, check.high(arms), !owned) {
+        return None
+    }
+    Some((row, layout.size))
+}
+
+// Make the scope around `x` own the subjects that its value may read. Each owner is there
+// before a branch runs, with a flag that says whether it holds a subject yet.
+fn open_subjects(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[(), Issue] {
+    let mut sites: List[(u32, u32, u64)] = ir.empty_list()
+    lent_subjects(m, c, ids, w, x, false, mut sites)
+    open_sites(mut w, sites)
+}
+
+// Whether `x` is a `match`, which opens these owners once it holds its subject. Owners end in
+// reverse order, so those of its arms end first.
+fn opens_late(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, x) {
+        Match(token: token, ..) => check.spelled(m, token, "match"),
+        _ => false,
+    }
+}
+
+// `open_subjects` for the match `x` alone. Its subject made the owners above `mark`, which what
+// the arms bind may read.
+fn open_own(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    mark: u64,
+) -> Result[(), Issue] {
+    let mut sites: List[(u32, u32, u64)] = ir.empty_list()
+    if let Match(subject: s, arms: arms, ..) = source.syntax.expr(m, x) {
+        for k in check.low(arms) .. check.high(arms) {
+            let mut locals: List[u32] = ir.empty_list()
+            patterns.bound(m, c, m.arms[k].pattern, mut locals)
+            for local in locals {
+                name_shown(m, c, ids, mut w, local, s, mark)
+            }
+        }
+    }
+    if w.normal
+        && opens_late(m, x)
+        && !types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) {
+        own_subjects(m, c, ids, w, x, false, mut sites)
+    }
+    open_sites(mut w, sites)
+}
+
+// Open what `opens_late` put off.
+fn open_arms(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[(), Issue] {
+    if w.normal && opens_late(m, x) {
+        open_subjects(m, c, ids, mut w, x)?
+    }
+    Ok(())
+}
+
+fn open_sites(mut w: Writer, sites: List[(u32, u32, u64)]) -> Result[(), Issue] {
+    for (site, row, size) in sites {
+        if ir.map_contains(w.beyond, site) {
+            continue
+        }
+        let at = declared_slot(mut w, row, size)
+        let v = address_of(mut w, at, row)
+        track_place_owner(mut w, check.NONE, v, at, row)?
+        let Some(flag) = row_for(w.move_guards, v) else {
+            return Error(Expression(site))
+        }
+        set_flag(mut w, flag, 0)?
+        ir.map_insert(mut w.beyond, site, (at, flag))
+    }
+    Ok(())
+}
+
+// Give the subject `v` of the match `x` to its owner: the one made before the branches, or
+// one in this scope.
+fn hold_subject(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    subject: source.syntax.ExprId,
+    v: u32,
+    owned: bool,
+) -> Result[u32, Issue] {
+    if w.terminated || !owned && !owns_error(m, c, ids, w, subject) {
+        return Ok(v)
+    }
+    let t = c.types[int.widen(subject.index)]
+    let Some((at, flag)) = ir.map_get(w.beyond, x.index) else {
+        return if owned {
+            own_subject(c, ids, mut w, t, v)
+        } else {
+            Ok(own_error(mut w, check.NONE, v, subject.index)?.0)
+        }
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    // A loop may come here again before its value is known.
+    end_outer(mut w, x.index)?
+    let home = if owned {
+        let from = declared_place(mut w, 1, v, layout.row)
+        transfer(mut w, at, from)
+        at
+    } else {
+        let Some(parts) = split_parts(w, v) else {
+            return Error(Expression(subject.index))
+        }
+        copy_parts(c, ids, mut w, t, at, parts, 1)?
+        joined_parts(c, ids, mut w, t, at, check.NONE)?
+    }
+    set_flag(mut w, flag, 1)?
+    let value = address_of(mut w, home, layout.row)
+    bind_row(mut w.move_guards, value, flag)
+    Ok(value)
+}
+
+// Release what the owner made before the branches for `site` holds, if there is one.
+fn end_outer(mut w: Writer, site: u32) -> Result[(), Issue] {
+    let Some((_, flag)) = ir.map_get(w.beyond, site) else {
+        return Ok(())
+    }
+    if end_flagged(mut w, flag)? {
+        Ok(())
+    } else {
+        Error(Expression(site))
+    }
+}
+
+// Release what the owner that `flag` guards still holds. False if no such owner is in scope.
+fn end_flagged(mut w: Writer, flag: u32) -> Result[bool, Issue] {
+    let all = ir.dup(w.owned_text)
+    for k in 0u64 .. list.len(all) {
+        let owner = all[k]
+        if row_for(w.move_guards, owner) == Some(flag) {
+            for next in k + 1 .. list.len(all) {
+                w.owned_text[next - 1] = all[next]
+            }
+            let _ = ir.pop(mut w.owned_text)
+            drop_temporary(mut w, owner)
+            w.owned_text = take all
+            set_flag(mut w, flag, 0)?
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Run the statements of block `x`, then give its value and release what the block owns.
+fn block_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    stmts: source.syntax.Range,
+    tail: Option[source.syntax.ExprId],
+    output: u32,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let outer = w.output_live
+    let mark = list.len(w.owned_text)
+    for s in check.low(stmts) .. check.high(stmts) {
+        statement(m, c, ids, mut w, s)?
+        if w.terminated {
+            ir.truncate(mut w.owned_text, mark)
+            w.output_live = outer
+            return Ok(check.NONE)
+        }
+    }
+    let before = list.len(w.owned_text)
+    let mut row: Option[u32] = None
+    let mut held = check.NONE
+    let mut v = check.NONE
+    if let Some(y) = tail {
+        let whole = leaves_owner(m, c, w, y, mark)
+        let copies = !whole && copied_out(m, c, ids, w, x)
+        let split = releases_fallible(w, mark) && owns_error(m, c, ids, w, y)
+        let named = if split || copies && !fresh_owner_expr(m, c, ids, w, y, true) {
+            check.NONE
+        } else {
+            output
+        }
+        let value = if whole {
+            take_local(m, c, ids, mut w, y, named)?
+        } else if gives_payload(c, w, y, t) {
+            held_content(m, c, ids, mut w, y, t)?
+        } else {
+            callable_as(m, c, ids, mut w, y, t, named)?
+        }
+        if copies && !w.terminated && !fresh_owner_expr(m, c, ids, w, y, true) {
+            let made = copy_out(m, c, ids, mut w, x, value, output, mark)?
+            w.output_live = outer
+            return Ok(made)
+        }
+        if !w.output_live || !points_at(w, value, w.output) {
+            let (from, owned) = leaving(m, c, ids, mut w, y, value, mark)
+            held = from
+            row = owned
+        }
+        v = value
+    }
+    leave_block(m, c, ids, mut w, tail, mark, before, held, row)?
+    w.output_live = outer
+    given(c, ids, mut w, t, v, output)
+}
+
+// Record the owners above `mark` that the new `local` reads and does not own, with those that the
+// locals its value `x` reads do.
+fn name_shown(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    local: u32,
+    x: source.syntax.ExprId,
+    mark: u64,
+) {
+    if !w.normal
+        || w.terminated
+        || local == check.NONE
+        || types.plain(m, c.tys, c.field_ty, c.local_ty[int.widen(local)]) {
+        return
+    }
+    let mut all = shown_by(m, c, ids, w, x)
+    let made = fresh_owner_expr(m, c, ids, w, x, true)
+    for at in mark .. list.len(w.owned_text) {
+        let owner = w.owned_text[at]
+        let own = option.is_some(row_for(w.move_guards, owner))
+            && row_for(w.move_guards, owner) == row_for(w.move_flags, local)
+        if !own && !is_ending(w, owner) && (!made || row_for(w.settled, owner) == Some(LENT)) {
+            add_reads(mut all, [owner])
+        }
+    }
+    if !list.is_empty(all) {
+        ir.map_insert(mut w.shown, local, take all)
+    }
+}
+
+// The unnamed owners that the value of `x` may still read through locals.
+fn shown_by(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> List[u32] {
+    let mut locals: List[u32] = ir.empty_list()
+    let mut all: List[u32] = ir.empty_list()
+    show_locals(m, c, ids, x, mut locals)
+    for local in locals {
+        if local == check.NONE {
+            for (_, owners) in w.shown {
+                add_reads(mut all, owners)
+            }
+        } else if let Some(owners) = map.get(w.shown, local) {
+            add_reads(mut all, owners)
+        }
+    }
+    all
+}
+
+// The arguments whose loans the value of the call `x` may carry.
+fn lending_args(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> List[source.syntax.ExprId] {
+    let i: u64 = int.widen(x.index)
+    let mut found: List[source.syntax.ExprId] = ir.empty_list()
+    let lender = if c.kind[i] == check.FUNCTION {
+        if !anchored(m, c.target[i]) && !lends_result(m, ids, c.target[i]) {
+            return found
+        }
+        anchor_param(m, c.target[i])
+    } else {
+        None
+    }
+    for k in check.low(args) .. check.high(args) {
+        if lender == None || lender == Some(k - check.low(args)) {
+            ir.push(mut found, m.args[k].value)
+        }
+    }
+    found
+}
+
+// The locals whose loans the value of `x` may carry, also when it takes them. `check.NONE`
+// stands for any of them.
+fn show_locals(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+    mut out: List[u32],
+) {
+    let i: u64 = int.widen(x.index)
+    if c.types[i] == types.NEVER || types.plain(m, c.tys, c.field_ty, c.types[i]) {
+        return
+    }
+    match source.syntax.expr(m, x) {
+        Name(..) | Field(..) if c.kind[i] == check.VARIANT => (),
+        Literal(..) => (),
+        Name(..) => if c.kind[i] == check.LOCAL {
+            add_reads(mut out, [c.target[i]])
+        },
+        Field(base: y, ..)
+            | Index(base: y, ..)
+            | Try(value: y, ..)
+            | Ascribe(value: y, ..)
+            | Moved(operand: y, ..)
+            | Bound(body: y, ..)
+            | StepBound(body: y, ..)
+            | RegionBlock(body: y, ..) => show_locals(m, c, ids, y, mut out),
+        If(yes: y, no: Some(n), ..) => {
+            show_locals(m, c, ids, y, mut out)
+            show_locals(m, c, ids, n, mut out)
+        },
+        Block(..) | Loop(..) => {
+            for y in check.block_ends(m, x) {
+                show_locals(m, c, ids, y, mut out)
+            }
+        },
+        Match(subject: s, arms: arms, ..) => {
+            for k in check.low(arms) .. check.high(arms) {
+                let mut shown: List[u32] = ir.empty_list()
+                show_locals(m, c, ids, m.arms[k].body, mut shown)
+                if let Some(first) = first_bound(m, c, m.arms[k].pattern) {
+                    if reads_from(shown, first) {
+                        show_locals(m, c, ids, s, mut out)
+                    }
+                }
+                add_reads(mut out, shown)
+            }
+        },
+        Tuple(items: args, ..) | Elements(items: args, ..) => {
+            for k in check.low(args) .. check.high(args) {
+                show_locals(m, c, ids, m.args[k].value, mut out)
+            }
+        },
+        Call(args: args, ..) => {
+            for y in lending_args(m, c, ids, x, args) {
+                show_locals(m, c, ids, y, mut out)
+            }
+            if c.kind[i] == check.CALL_VALUE || c.kind[i] == check.HANDLE_CALL {
+                add_reads(mut out, [check.NONE])
+            }
+        },
+        _ => add_reads(mut out, [check.NONE]),
+    }
+}
+
+// Release what the block of the tail `x` owns. Temporaries that its value reads, of the tail above
+// `before` or of a `let`, stay for the scope around the block.
+fn leave_block(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: Option[source.syntax.ExprId],
+    mark: u64,
+    before: u64,
+    held: u32,
+    row: Option[u32],
+) -> Result[(), Issue] {
+    let mut kept = mark
+    if let Some(y) = x {
+        if !w.normal {
+            kept_inside(m, c, ids, w, y, before)?
+        }
+        let t = c.types[int.widen(y.index)]
+        if !w.terminated && !types.plain(m, c.tys, c.field_ty, t) {
+            let shows = may_show(m, c, t) || !fresh_owner_expr(m, c, ids, w, y, true)
+            let mut lent: List[u32] = if shows {
+                shown_by(m, c, ids, w, y)
+            } else {
+                []
+            }
+            if reads_owner(w, before) && value_lent(m, c, ids, w, y, before) {
+                end_temporaries(mut w, before, held, row)
+                add_reads(mut lent, list.slice(w.owned_text, before, list.len(w.owned_text)))
+            }
+            let mut stay: List[u32] = ir.empty_list()
+            let mut rest: List[u32] = ir.empty_list()
+            for at in mark .. list.len(w.owned_text) {
+                let owner = w.owned_text[at]
+                if list.contains(lent, owner) {
+                    bind_row(mut w.settled, owner, LENT)
+                    ir.push(mut stay, owner)
+                } else {
+                    ir.push(mut rest, owner)
+                }
+            }
+            if !list.is_empty(stay) {
+                kept = mark + list.len(stay)
+                ir.truncate(mut w.owned_text, mark)
+                add_reads(mut w.owned_text, stay)
+                add_reads(mut w.owned_text, rest)
+            }
+        }
+    }
+    release_leaving(mut w, kept, held, row)
+    Ok(())
+}
+
+// The value of an arm cannot read parts that the arm `a` took out of its subject, which
+// end with the arm.
+fn parts_unread(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    a: source.syntax.Arm,
+    mark: u64,
+) -> Result[(), Issue] {
+    if w.normal
+        && !w.terminated
+        && reads_owner(w, mark)
+        && reads_bound(m, c, ids, w, a.pattern, a.body) {
+        return Error(Expression(a.body.index))
+    }
+    Ok(())
+}
