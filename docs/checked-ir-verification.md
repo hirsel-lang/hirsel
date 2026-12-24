@@ -123,7 +123,7 @@ read as data and never run. A native producer command (`hirsel verify
 installation:
 
 1. decompresses the installed base (`verify/checked-ir/base.zst`) and the proof
-   suffix with `std.zstd` within fixed limits (4 MiB evidence, 16 MiB image,
+   suffix with `std.zstd` within fixed limits (4 MiB evidence, 32 MiB image,
    8 MiB per frame, 32 MiB suffix) and requires the base's pinned length and
    SHA-256;
 2. reads the reconstructed export, refusing axioms, opaques and quotients in the

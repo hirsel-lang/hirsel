@@ -223,7 +223,7 @@ class SessionV1Client:
         return self._abort_and_read_stderr()
 
 
-LAYOUT_LIMIT = 16 << 20
+LAYOUT_LIMIT = 32 << 20
 # The bounded runner stops every local invocation at 300 s; end the session first.
 SESSION_LIMIT_S = 295
 
