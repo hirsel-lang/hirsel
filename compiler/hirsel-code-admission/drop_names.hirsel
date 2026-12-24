@@ -13,16 +13,27 @@ type DropNames {
     expanded: List[List[u64]],
     transfers: List[List[PlaceTransfer]],
     cleans: Bytes,
-    // By type: two when its values have something to release, zero unasked.
+    // By type: two when its values have something to release, one when not,
+    // zero unasked. Two bits up, the same for whether they can hold what
+    // they do not own.
     owned: Bytes,
     // By parameter: whether the caller may release what is behind it.
     releases: Bytes,
+    // By tracked place: whether a type says what is there is lent.
+    lent: Bytes,
+    // By address: whether the value there can be, or hold, a lent one.
+    holds: Bytes,
+    // By tracked place: where its path starts.
+    roots: List[u64],
 }
 
 type PlaceTransfer {
     target: u64,
     sources: List[u64],
 }
+
+// Marks an end that passes on loans and nothing else.
+const ONLY_LOANS: u64 = 0x8000000000000000
 
 fn drop_root(w: WordPaths, id: u64) -> Projection {
     w.paths[word_root(w, id)]
@@ -69,15 +80,20 @@ const MAX_TRACKED: u64 = 16384
 
 fn exact_name(w: WordPaths, node: u64) -> bool { w.paths[node].tag != 8 }
 
-fn track(mut n: DropNames, node: u64, mut d: Debit) -> Result[bool, AdmissionError] {
-    if option.is_some(map.get(n.index, node)) { return Ok(false) }
+fn track(mut n: DropNames, node: u64, lent: bool, mut d: Debit) -> Result[Option[u64], AdmissionError] {
+    if let Some(q) = map.get(n.index, node) {
+        if !lent || n.lent[q] != 0 { return Ok(None) }
+        n.lent[q] = 1
+        return Ok(Some(q))
+    }
     let q = list.len(n.tracked)
     if q >= MAX_TRACKED { return Error(InvalidCoreIr("a body follows more than \(MAX_TRACKED) owned places")) }
     row(mut d, q, 8)?
-    charge(mut d, 32)?
+    charge(mut d, 48)?
     map.insert(mut n.index, node, q)
+    list.push(mut n.lent, if lent { 1u8 } else { 0u8 })
     list.push(mut n.tracked, node)
-    Ok(true)
+    Ok(Some(q))
 }
 
 fn read_pointer(w: WordPaths, node: u64) -> bool {
@@ -265,12 +281,24 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
         list.push(mut kept, if frees { 1u8 } else { 0u8 })
     }
     let mut n = DropNames(words: take w, releases: take kept, bank: bank, tracked: list.new(), index: map.new(), below: list.new(), hits: adjacency(bank),
-        shadow: list.new(), expanded: list.new(), transfers: list.with_capacity(list.len(b.edges)), cleans: take cleans, owned: take owned)
-    let mut joins: List[(u64, u64)] = list.new()
+        shadow: list.new(), expanded: list.new(), transfers: list.with_capacity(list.len(b.edges)), cleans: take cleans, owned: take owned, lent: list.new(), holds: list.new(), roots: list.new())
+    track_lent(raw, m, b, p, mut n, mut d)?
+    let mut joins: List[(u64, u64, u64)] = list.new()
     for inst in b.instructions {
-        let act = owner_act(raw, b, p, n.cleans, modes, inst)?
+        let mut act = owner_act(raw, b, p, n.cleans, modes, inst)?
+        if !list.is_empty(n.holds) { if let Keeps = act {
+            // What owns nothing may still be lent.
+            let r = view inst.operands.refs
+            if (inst.opcode == 22 || inst.opcode == 44) && keeps_loan(n, r[1]) { act = Copies(r[0].id, r[1].id) }
+        } }
+        let ends = if list.is_empty(n.holds) { copy_nodes(b, act) } else { passing(b, n, inst, act) }
+        if let Some(pair) = ends {
+            let copied = option.is_some(copy_nodes(b, act))
+            copy_ends(pair, copied, inst.opcode == 56, mut n, mut joins, mut d)?
+            if inst.opcode == 59 { copy_ends((pair.1, pair.0, 0), copied, false, mut n, mut joins, mut d)? }
+        }
         match act {
-            Copies(..) | Borrows(..) | Moves(..) | Holds(..) | Takes(..) => copy_ends(b, p, act, mut n, mut joins, mut d)?,
+            Copies(..) | Borrows(..) | Moves(..) | Holds(..) | Takes(..) => {},
             Releases(r) | Drops(r) => track_named(mut n, local_id(b, r), mut d)?,
             Exchanges(x, y) => {
                 track_named(mut n, local_id(b, x), mut d)?
@@ -283,24 +311,49 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
     }
     // A release of a part counts at the same part of every copy.
     let mut across: Map[u64, List[u64]] = map.new()
-    for (x, y) in joins {
-        charge(mut d, 128)?
-        for (s, e) in [(x, y), (y, x)] {
-            let mut ends = if let Some(take old) = map.remove(mut across, s) { take old } else { list.new() }
-            if !has_node(ends, e) { list.push(mut ends, e) }
-            map.insert(mut across, s, take ends)
+    // A loan somewhere in a place may be in any part that is copied.
+    let named = if list.is_empty(n.holds) { 0u64 } else { list.len(n.words.paths) }
+    charge(mut d, named*33)?
+    let mut parts = adjacency(named)
+    let mut linked = filled(named, 0)
+    for (x, y, only) in joins {
+        add_node(mut across, x, y | only, mut d)?
+        if only == 0 { add_node(mut across, y, x, mut d)? }
+        if list.is_empty(n.holds) { continue }
+        let mut at = x
+        while linked[at] == 0 && n.words.paths[at].tag != 255 && n.words.paths[at].tag != 0 {
+            linked[at] = 1
+            let up = n.words.paths[at].parent
+            list.push(mut parts[up], at)
+            at = up
         }
     }
-    let mut q = 0u64
-    while q < list.len(n.tracked) {
+    // A place found lent after its turn takes another.
+    let mut again: List[u64] = list.new()
+    let mut next = 0u64
+    loop {
+        let q = if let Some(k) = list.pop(mut again) { k } else { next }
+        if q == list.len(n.tracked) { break }
+        if q == next { next += 1 }
         let node = n.tracked[q]
-        q += 1
+        let lent = n.lent[q] != 0
+        let mut inner: List[u64] = list.new()
+        if lent && node < named { inner = clone(parts[node]) }
+        while let Some(s) = list.pop(mut inner) {
+            for k in parts[s] { list.push(mut inner, k) }
+            let Some(ends) = map.get(across, s) else { continue }
+            for e in ends {
+                if let Some(k) = track(mut n, uncut(n.words, e & (ONLY_LOANS-1)), true, mut d)? { if k < next { list.push(mut again, k) } }
+            }
+        }
         let mut at = node
         loop {
             if let Some(ends) = map.get(across, at) {
                 for e in ends {
-                    let x = copy_projection(mut n.words, node, at, e, mut d)?
-                    if exact_name(n.words, x) { let _ = track(mut n, x, mut d)? }
+                    if !lent && e >= ONLY_LOANS { continue }
+                    let x = copy_projection(mut n.words, node, at, e & (ONLY_LOANS-1), mut d)?
+                    if !lent && !exact_name(n.words, x) { continue }
+                    if let Some(k) = track(mut n, uncut(n.words, x), lent, mut d)? { if k < next { list.push(mut again, k) } }
                 }
             }
             if n.words.paths[at].tag == 255 { break }
@@ -308,7 +361,17 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
         }
     }
     index_join_places(raw, b, mut n, mut d)?
+    n.roots = list.with_capacity(list.len(n.tracked))
+    for node in n.tracked { list.push(mut n.roots, word_root(n.words, node)) }
     Ok(take n)
+}
+
+fn add_node(mut to: Map[u64, List[u64]], key: u64, node: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    charge(mut d, 64)?
+    let mut all = if let Some(take old) = map.remove(mut to, key) { take old } else { list.new() }
+    if !has_node(all, node) { list.push(mut all, node) }
+    map.insert(mut to, key, take all)
+    Ok(())
 }
 
 // The places whose value has something to release.
@@ -324,12 +387,12 @@ fn owning_places(raw: Bytes, m: Module, b: LocalBody, recipes: Bytes, mut owned:
 
 fn owned_type(raw: Bytes, m: Module, ty: u32, recipes: Bytes, mut owned: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
     let t: u64 = int.widen(ty)
-    if owned[t] == 0 {
+    if (owned[t] & 3) == 0 {
         let held = d.decoded
-        owned[t] = if recipes[t] == 3 || row_buffer(raw, m, t, mut d)? { 2u8 } else { 1u8 }
+        owned[t] = owned[t] | (if recipes[t] == 3 || row_buffer(raw, m, t, mut d)? { 2u8 } else { 1u8 })
         d.decoded = held
     }
-    Ok(owned[t] == 2)
+    Ok((owned[t] & 2) != 0)
 }
 
 // The parts a case set here has to release.
@@ -341,12 +404,12 @@ fn track_case(raw: Bytes, m: Module, b: LocalBody, recipes: Bytes, r: Reference,
     let mut at = r.end
     let case = index(raw, mut at)?
     let row = view m.tables.shapes[int.widen(ty)]
-    let _ = track(mut n, node, mut d)?
+    let _ = track(mut n, node, false, mut d)?
     let fields = view row.cases[int.widen(case)]
     for k in fields.start .. fields.end {
         if !owned_field(raw, m, row.field_ranges[k], recipes, mut n.owned, mut d)? { continue }
         let part = intern_word(mut n.words, node, 2, case, int.narrow(k-fields.start), mut d)?
-        if exact_name(n.words, part) { let _ = track(mut n, part, mut d)? }
+        if exact_name(n.words, part) { let _ = track(mut n, part, false, mut d)? }
     }
     Ok(())
 }
@@ -366,7 +429,7 @@ fn track_named(mut n: DropNames, id: u64, mut d: Debit) -> Result[(), AdmissionE
     for offset in [0u64, n.bank] {
         for k in 0u64 .. list.len(n.words.names[offset+id]) {
             let node = n.words.names[offset+id][k]
-            if exact_name(n.words, node) { let _ = track(mut n, node, mut d)? }
+            if exact_name(n.words, node) { let _ = track(mut n, node, false, mut d)? }
         }
     }
     Ok(())
@@ -386,7 +449,7 @@ fn track_call(raw: Bytes, m: Module, b: LocalBody, p: Places, id: u32, mut n: Dr
     for offset in [0u64, n.bank] {
         for k in 0u64 .. list.len(n.words.names[offset+at]) {
             let node = n.words.names[offset+at][k]
-            let _ = track(mut n, node, mut d)?
+            let _ = track(mut n, node, false, mut d)?
         }
     }
     Ok(())
@@ -404,27 +467,33 @@ fn copy_nodes(b: LocalBody, act: OwnerAct) -> Option[(u64, u64, u8)] {
     }
 }
 
-fn copy_ends(b: LocalBody, p: Places, act: OwnerAct, mut n: DropNames, mut joins: List[(u64, u64)], mut d: Debit) -> Result[(), AdmissionError] {
-    let Some((from, to, held)) = copy_nodes(b, act) else { return Ok(()) }
-    track_named(mut n, from, mut d)?
-    track_named(mut n, to, mut d)?
-    for x in end_nodes(mut n, from, held == 1, mut d)? {
-        for y in end_nodes(mut n, to, held == 2, mut d)? {
-            row(mut d, list.len(joins), 16)?
-            list.push(mut joins, (x, y))
+// Pairs the names of the two ends. A place with no name of its own can
+// still pass on a loan, and a list given an element holds it in such a place.
+fn copy_ends(ends: (u64, u64, u8), copied: bool, element: bool, mut n: DropNames, mut joins: List[(u64, u64, u64)], mut d: Debit) -> Result[(), AdmissionError] {
+    let (from, to, held) = ends
+    if copied {
+        track_named(mut n, from, mut d)?
+        track_named(mut n, to, mut d)?
+    }
+    for x in end_nodes(mut n, from, held == 1, copied, mut d)? {
+        for y in end_nodes(mut n, to, held == 2, copied, mut d)? {
+            let into = if element { intern_word(mut n.words, y, 4, 0, 0, mut d)? } else { y }
+            row(mut d, list.len(joins), 24)?
+            let exact = copied && exact_name(n.words, x) && exact_name(n.words, y)
+            list.push(mut joins, (x, into, if exact { 0u64 } else { ONLY_LOANS }))
         }
     }
     Ok(())
 }
 
-fn end_nodes(mut n: DropNames, id: u64, held: bool, mut d: Debit) -> Result[List[u64], AdmissionError] {
+fn end_nodes(mut n: DropNames, id: u64, held: bool, copied: bool, mut d: Debit) -> Result[List[u64], AdmissionError] {
     let mut out: List[u64] = list.new()
     for offset in [0u64, n.bank] {
         for k in 0u64 .. list.len(n.words.names[offset+id]) {
             let mut node = n.words.names[offset+id][k]
             if held { node = intern_word(mut n.words, node, 0, 0, 0, mut d)? }
-            if !exact_name(n.words, node) { continue }
-            let _ = track(mut n, node, mut d)?
+            if exact_name(n.words, node) { if copied { let _ = track(mut n, node, false, mut d)? } }
+            else if list.is_empty(n.holds) { continue }
             list.push(mut out, node)
         }
     }
@@ -460,7 +529,7 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
                 let x = append_place(mut n.words, base, node, mut d)?
                 for q in 0u64 .. list.len(n.tracked) {
                     if overlaps(n.words, n.tracked[q], x) {
-                        let _ = track(mut n, node, mut d)?
+                        let _ = track(mut n, node, false, mut d)?
                         break
                     }
                 }
@@ -486,7 +555,7 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
                         let root = drop_root(n.words, node)
                         if root.x != 3 || root.parent != v { continue }
                         let x = append_place(mut n.words, base, node, mut d)?
-                        if track(mut n, uncut(n.words, x), mut d)? { changed = true }
+                        if option.is_some(track(mut n, uncut(n.words, x), false, mut d)?) { changed = true }
                     }
                 }
             }
