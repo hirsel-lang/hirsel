@@ -200,29 +200,19 @@ def stage(pinset, stage, compiler=None, *, fetch=False, env=None, package_store=
     return sources
 
 
-def stage_repository(directory, compiler, name, alias, cohort):
+def realtime(directory, compiler, cohort=REALTIME):
+    """The realtime checkout at the cohort's pins, under DIRECTORY."""
     matches = [(revision, members) for revision, members in repositories(cohort, compiler).items()
-               if alias in members]
+               if 'dtls' in members]
     if not matches:
-        raise ValueError(f'{cohort}: missing {alias} pin')
+        raise ValueError(f'{cohort}: missing dtls pin')
     (revision, members), = matches
-    member = members[alias]['member']
-    checkout = directory / (name if revision[2] == 'Store' else f'{name}-{revision[1]}')
+    checkout = directory / ('realtime' if revision[2] == 'Store' else f'realtime-{revision[1]}')
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f'{name}-', dir=directory) as scratch:
+    with tempfile.TemporaryDirectory(prefix='realtime-', dir=directory) as scratch:
         staged = Path(scratch) / 'source'
         stage_members(cohort, staged, revision, members, compiler, fetch=True)
         if checkout.exists():
             checkout = Path(scratch).with_suffix('.ready')
         staged.rename(checkout)
-    return checkout, checkout / member
-
-
-def realtime(directory, compiler, cohort=REALTIME):
-    checkout, _ = stage_repository(directory, compiler, 'realtime', 'dtls', cohort)
     return checkout
-
-
-def quic(directory, compiler, cohort=REALTIME):
-    _, package = stage_repository(directory, compiler, 'quic', 'quic', cohort)
-    return package
