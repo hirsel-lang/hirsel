@@ -112,7 +112,8 @@ hirsel-release` so release packing refuses any omitted, tampered, or unverified
 sidecar, and `smoke` exercises `hirsel docs search` when the sidecar is present.
 GitHub Actions candidate workflows (`release.yml`, `_dist-pipeline.yml`,
 `release-macos.yml`) hold no signing key by design and therefore require no new CI
-secret.
+secret. A candidate thus has no documentation sidecar. Its front door expects
+`hirsel docs` to refuse and name `hirsel explain index`; a release must show its docs.
 
 The Linux build stages the kit with the seed
 compiler (`tools/self-hosting/bootstrap_zero_rust.sh` and `build_3target_kits.sh`),
