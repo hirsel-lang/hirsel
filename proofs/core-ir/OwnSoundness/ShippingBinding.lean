@@ -1,4 +1,5 @@
 import OwnSoundness.Fixture
+import OwnSoundness.FieldBorrow
 import OwnSoundness.UnitTransfer
 
 /-!
@@ -8,7 +9,7 @@ Maps the shipping Hirsel compiler's pre-lowering ownership checks
 (`compiler/hirsel-compiler/check_moves.hirsel`, `check_freeze.hirsel`),
 lowering and cleanup (`lower_drop.hirsel`, `lower_resource.hirsel`,
 `lower_match.hirsel`), and checked-body evidence export (`evidence.hirsel`)
-to `OwnSoundness` across five explicit slices:
+to `OwnSoundness` across five explicit slices and a field correspondence table:
 
 1. **Joins and moves** (`Join`): `check_moves.hirsel`'s `LIVE`/`MOVED`/`MAYBE`
    three-state merge (`join`, `available`, `used`) and `lower_drop.hirsel`'s
@@ -16,6 +17,7 @@ to `OwnSoundness` across five explicit slices:
 2. **Anchor rewrites and view holds** (`Anchor`): `check_freeze.hirsel`'s
    `Held`/`touch`/`released` and `check_moves.hirsel`'s `view_parameter`
    against `Model.lean`'s `Borrow`, `.lend`, `.write`, `.drop` (OWN-20, R3).
+   The field table (`fieldAnchor`) records model expectations pending a shipping law.
 3. **Finalization and failing paths** (`FailPath`): `lower_drop.hirsel`'s
    `pop_hold`/`drop_leaving` and `lower_resource.hirsel`'s `drop_resource`
    failure-edge cleanup chains.
@@ -373,6 +375,208 @@ theorem anchor_refused_faults {c : AnchorCase} {k : Fault} (h : anchorVerdict c 
   have haux := anchor_aux c
   rw [h] at haux
   exact ⟨reachable_of_faults haux, rejected_of_faults haux⟩
+
+/-! ## 2b. Field anchors. These are model expectations for compiler correspondence. -/
+
+open FieldBorrow
+
+inductive FieldCase where
+  | readerCursor | lruOrder | nestedSibling
+  | rewriteField | rewriteAncestor | rewriteWhole | rewriteDescendant
+  | dropField | dropAncestor | dropWhole
+  | siblingOrigin | otherRootOrigin | wholeOrigin
+  | overlappingGroups | outsideWrite
+  | calleeWidening | wrapperForward | wrapperWidening | wrapperReadWidening
+  | callbackStable | callbackWidening | callbackNarrowing
+  | wholeReadData | wholeReadCursor | wholeReadParent | wholeReadWhole
+  | deepSibling | deepAncestor | lruReplace | duplicateMember | mutableOrigin
+  | readOnlyWrite | unsortedPaths | restoreData | errorClear | unknownMut
+deriving DecidableEq, Repr
+
+inductive FieldProbe where
+  | effect (origin target : FieldPath) (op : Change)
+  | restore
+  | errorExit
+  | boundary (binding : Binding)
+  | inferred (access : ParamAccess) (origin target : FieldPath)
+  | callback (binding : Binding) (first : FieldPath)
+
+def FieldProbe.body : FieldProbe → Prog
+  | .effect origin target op => program (place origin) target op
+  | .restore =>
+    { program (place [0]) [0] .write with
+      blocks := [⟨[], .other [.lend 0, .write 0, .write 0, .use 1] []⟩] }
+  | .errorExit =>
+    { program (place [0]) [0] .write with
+      blocks := [
+        ⟨[⟨[.lend 0], none, false⟩, ⟨[], some 1, false⟩], .other [.use 1] []⟩,
+        ⟨[], .other [.write 0, .use 1] []⟩
+      ] }
+  | .boundary binding => binding.body
+  | .inferred _ origin target => program (place origin) target .write
+  | .callback b first =>
+    { b.body with
+      names := fun a => if a == 2 then [place first] else b.body.names a
+      blocks := [
+        ⟨[], .other [.lend 0, .write 2] [⟨1, [], []⟩]⟩,
+        ⟨[], .other [] [⟨2, [], []⟩, ⟨3, [], []⟩]⟩,
+        ⟨[], .other [.write 0] [⟨1, [], []⟩]⟩,
+        ⟨[], .other [.use 1] []⟩
+      ] }
+
+def FieldProbe.check : FieldProbe → Option Rule
+  | .effect .. | .restore | .errorExit => none
+  | .boundary binding => binding.check
+  | .callback b first =>
+    if b.allowed.access != b.requested then some .recapture
+    else if covers b.allowed.access.writes (place first) then b.check else some .writeAccess
+  | .inferred a origin target =>
+    if !a.partialLoan then some .invalidSignature
+    else if !covers a.writes (place target) then some .writeAccess
+    else if !apart [origin] a.writes then some .frozen
+    else none
+
+def FieldProbe.Valid : FieldProbe → Prop
+  | .effect .. | .restore | .errorExit => True
+  | .boundary b => b.Valid
+  | .callback b first =>
+    b.allowed.access = b.requested ∧ covers b.allowed.access.writes (place first) = true ∧ b.Valid
+  | .inferred a origin target =>
+    a.partialLoan = true ∧ covers a.writes (place target) = true ∧ apart [origin] a.writes = true
+
+private def reader : Scope := ⟨⟨"data", [[0]]⟩, ⟨"cursor", [[1]]⟩⟩
+
+private def lru : Scope :=
+  ⟨⟨"items", [[1], [2]]⟩, ⟨"order", [[3], [4], [6], [7]]⟩⟩
+
+private def nested : Scope :=
+  ⟨⟨"state", [[0, 0]]⟩, ⟨"commands", [[0, 1], [1]]⟩⟩
+
+private def forwarded : Scope :=
+  ⟨⟨"session.state", [[0, 0]]⟩, ⟨"session.commands", [[0, 1]]⟩⟩
+
+private def wholeReadCursor : ParamAccess := ⟨[[]], [[1]]⟩
+
+private def deep : FieldPath := List.replicate 9 0
+
+private def call (s t : Scope) (origin : Pl) (target : FieldPath) : Binding :=
+  ⟨s, t.access, s.shared.paths, origin, target⟩
+
+/-- Each row specifies the actual result place and the change before its next
+use. Boundary rows also give entry and requested permissions independently. -/
+def fieldAnchor : FieldCase → FieldProbe
+  | .readerCursor => .boundary (call reader reader (place [0]) [1])
+  | .lruOrder => .boundary (call lru lru (place [2]) [6])
+  | .nestedSibling => .effect [0, 0] [0, 1] .write
+  | .rewriteField => .effect [0] [0] .write
+  | .rewriteAncestor => .effect [0, 0] [0] .write
+  | .rewriteWhole => .effect [0, 0] [] .write
+  | .rewriteDescendant => .effect [0] [0, 0] .write
+  | .dropField => .effect [0] [0] .drop
+  | .dropAncestor => .effect [0, 0] [0] .drop
+  | .dropWhole => .effect [0, 0] [] .drop
+  | .siblingOrigin => .boundary (call reader reader (place [1]) [1])
+  | .otherRootOrigin => .boundary (call reader reader { place [0] with root := 1 } [1])
+  | .wholeOrigin => .boundary (call reader reader (place []) [1])
+  | .overlappingGroups =>
+    let bad := { lru with exclusive := ⟨"order", [[1, 0], [4]]⟩ }
+    .boundary (call bad bad (place [2]) [4])
+  | .outsideWrite => .boundary (call reader reader (place [0]) [2])
+  | .calleeWidening =>
+    let more := { reader with exclusive := ⟨"cursor", [[1], [2]]⟩ }
+    .boundary (call reader more (place [0]) [1])
+  | .wrapperForward => .boundary (call nested forwarded (place [0, 0]) [0, 1])
+  | .wrapperWidening => .boundary (call forwarded nested (place [0, 0]) [0, 1])
+  | .wrapperReadWidening =>
+    let more := { reader with shared := ⟨"source", [[0], [2]]⟩ }
+    .boundary (call reader more (place [0]) [1])
+  | .callbackStable =>
+    let reset := { reader with exclusive := ⟨"reset", [[1]]⟩ }
+    .callback (call reader reset (place [0]) [1]) [1]
+  | .callbackWidening =>
+    .callback ⟨reader, ⟨[], [[0]]⟩, [[0]], place [0], [0]⟩ [1]
+  | .callbackNarrowing =>
+    .callback ⟨lru, ⟨[[1]], [[3]]⟩, [[1]], place [1], [3]⟩ [6]
+  | .wholeReadData => .inferred wholeReadCursor [0] [1]
+  | .wholeReadCursor => .inferred wholeReadCursor [1] [1]
+  | .wholeReadParent => .inferred ⟨[[]], [[1, 0]]⟩ [1] [1, 0]
+  | .wholeReadWhole => .inferred wholeReadCursor [] [1]
+  | .deepSibling => .inferred ⟨[deep ++ [0]], [deep ++ [1]]⟩ (deep ++ [0]) (deep ++ [1])
+  | .deepAncestor => .effect (deep ++ [0]) deep .write
+  | .lruReplace => .effect [2] [2] .write
+  | .duplicateMember =>
+    let bad := { reader with shared := ⟨"data", [[0], [0]]⟩ }
+    .boundary (call bad bad (place [0]) [1])
+  | .restoreData => .restore
+  | .errorClear => .errorExit
+  | .unknownMut => .effect [0] [] .write
+  | .readOnlyWrite => .boundary (call reader reader (place [0]) [0])
+  | .unsortedPaths => .inferred ⟨[[2], [0]], [[1]]⟩ [0] [1]
+  | .mutableOrigin => .boundary ⟨reader, reader.access, [[1]], place [1], [1]⟩
+
+/-- A static refusal and a reachable machine fault are distinct observations. -/
+def fieldVerdict : FieldCase → Option Rule × Option Fault
+  | .wholeReadData | .deepSibling | .readerCursor | .lruOrder
+  | .nestedSibling | .wrapperForward | .callbackStable =>
+    (none, none)
+  | .rewriteField | .rewriteAncestor | .rewriteWhole | .rewriteDescendant
+  | .restoreData | .errorClear | .unknownMut
+  | .deepAncestor | .lruReplace | .dropField | .dropAncestor | .dropWhole => (none, some .danglingView)
+  | .siblingOrigin | .wholeOrigin => (some .resultOrigin, some .danglingView)
+  | .otherRootOrigin => (some .resultOrigin, none)
+  | .duplicateMember | .overlappingGroups => (some .groups, none)
+  | .readOnlyWrite => (some .writeAccess, some .danglingView)
+  | .unsortedPaths => (some .invalidSignature, none)
+  | .outsideWrite => (some .writeAccess, none)
+  | .calleeWidening | .wrapperWidening | .wrapperReadWidening => (some .widening, none)
+  | .callbackWidening => (some .recapture, some .danglingView)
+  | .callbackNarrowing => (some .recapture, none)
+  | .wholeReadCursor | .wholeReadParent | .wholeReadWhole | .mutableOrigin =>
+    (some .frozen, some .danglingView)
+
+theorem field_rules (c : FieldCase) :
+    (fieldAnchor c).check = (fieldVerdict c).1 := by
+  cases c <;> rfl
+
+theorem field_valid_iff (c : FieldCase) :
+    (fieldAnchor c).Valid ↔ (fieldVerdict c).1 = none := by
+  rw [← field_rules]
+  cases fieldAnchor c with
+  | effect _ _ _ | restore | errorExit => simp [FieldProbe.Valid, FieldProbe.check]
+  | boundary _ => exact binding_valid_iff.symm
+  | callback b first =>
+    by_cases same : b.allowed.access = b.requested
+    · cases h : covers b.requested.writes (place first) <;>
+        simp [FieldProbe.Valid, FieldProbe.check, same, h, binding_valid_iff]
+    · simp [FieldProbe.Valid, FieldProbe.check, same]
+  | inferred a origin target =>
+    cases h : a.partialLoan <;> cases hw : covers a.writes (place target) <;>
+      cases hf : apart [origin] a.writes <;>
+      simp [FieldProbe.Valid, FieldProbe.check, h, hw, hf]
+
+private def fieldStart : Nat → Option AState
+  | 0 => some AState.init
+  | _ => some { AState.init with lend := fun k => k == 0 }
+
+private theorem field_execution (c : FieldCase) :
+    let P := (fieldAnchor c).body
+    match (fieldVerdict c).2 with
+    | none => validate P fieldStart = true
+    | some k => P.wf = true ∧ faults P [k] 5 = true := by
+  cases c <;> (dsimp only [fieldVerdict]; first | exact ⟨rfl, rfl⟩ | exact rfl)
+
+theorem field_accepted_sound {c : FieldCase} (h : (fieldVerdict c).2 = none) :
+    Accepted (fieldAnchor c).body ∧ ∀ k, ¬ Reachable (fieldAnchor c).body (.fault k) := by
+  have check := field_execution c
+  rw [h] at check
+  have ha : Accepted (fieldAnchor c).body := ⟨fieldStart, check⟩
+  exact ⟨ha, sound ha⟩
+
+theorem field_refused_faults {c : FieldCase} {k : Fault} (h : (fieldVerdict c).2 = some k) :
+    Reachable (fieldAnchor c).body (.fault k) ∧ ¬ Accepted (fieldAnchor c).body := by
+  have check := field_execution c
+  rw [h] at check
+  exact ⟨reachable_of_faults check.2, rejected_of_faults check.2⟩
 
 /-! ## 3. Finalization and failing paths (`lower_drop.hirsel` + `lower_resource.hirsel`) -/
 

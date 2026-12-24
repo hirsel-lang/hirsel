@@ -45,7 +45,8 @@ theorem of "What is proved" is removed or its statement changes (`OwnSoundness/S
 | `OwnSoundness/Fixture.lean` | What a fixture verdict states; `rejected_of_faults`, which turns a run the search finds into `¬ Accepted`. |
 | `OwnSoundness/ProgFixture.lean` | Frozen bodies read off the earlier analysis, with their verdicts. Nothing regenerates it. |
 | `OwnSoundness/Correspondence.lean` | Source bodies over one resource, their `Prog`s, verdicts and source-rule refusals, and the table the shipping agreement law runs. |
-| `OwnSoundness/ShippingBinding.lean` | Pointer joins (`joins := [0]`), anchor rewrites and view holds (OWN-20, R3), failing-path finalization, and checked-body/revision evidence binding (`CheckedBinding`). |
+| `OwnSoundness/FieldBorrow.lean` | Static record fields, permissions and result paths for a single receiver, and proofs for a loan followed by mutation and use. |
+| `OwnSoundness/ShippingBinding.lean` | Pointer joins (`joins := [0]`), anchor rewrites and view holds (OWN-20, R3), field cases (`fieldAnchor`), failing-path finalization, and checked-body/revision evidence binding (`CheckedBinding`). |
 | `OwnSoundness/ExplicitDrop.lean` | One slot under explicit drop and its source rule. |
 | `OwnSoundness/Statements.lean` | The full statement of each theorem under "What is proved", proved by the theorem. |
 
@@ -76,6 +77,14 @@ from the entry of the body to the configuration `c`.
 | `ShippingBinding.join_accepted_sound`, `join_refused_faults` | All 80 `(BranchOp × BranchOp × AfterOp)` combinations of the 3-state `LIVE`/`MOVED`/`MAYBE` lattice: accepted cases lower to an `Accepted` 4-block CFG with exact-once finalization on both branches; refused cases reach `.useAfterDrop`/`.doubleDrop` and are `¬ Accepted`. |
 | `ShippingBinding.ptr_join_accepted_sound`, `ptr_join_refused_faults` | Pointer-join CFG cases (`joins := [0]`) across two slots: accepted cases are `Accepted`; refused cases reach `.useAfterDrop`/`.doubleDrop` and are `¬ Accepted`. |
 | `ShippingBinding.anchor_accepted_sound`, `anchor_refused_faults` | Anchor/view-hold cases (OWN-20, R3): accepted cases are `Accepted`; refused cases reach `.danglingView` or `.viewDrop` and are `¬ Accepted`. |
+| `FieldBorrow.disjoint_write` | A write disjoint from the origin followed by use of the view is `Accepted` and reaches no fault. |
+| `FieldBorrow.overlap_fault`, `ancestor_fault` | Writing or dropping an overlapping path, including any ancestor or the root, before use reaches `.danglingView` and rules out `Accepted`. |
+| `FieldBorrow.forwarding_trans`, `parent_covers`, `whole_surface` | Permission containment composes. A parent covers any finite extension. Whole mutable access covers any summary, and whole shared access covers a summary with no writes. |
+| `FieldBorrow.partial_not_whole` | A valid direct partial signature in this fragment has mode 1, loan 3 and source 0. No write permission covers the root. |
+| `FieldBorrow.binding_valid_iff`, `binding_sound` | The boundary check succeeds exactly for valid bindings. Every valid binding gives an `Accepted` body with no reachable fault. |
+| `FieldBorrow.freeze_change`, `private_regroup` | A change in the freeze decision implies a different concrete contract in either direction. A local field borrow can become unsafe despite unchanged public part names. |
+| `ShippingBinding.field_rules`, `field_valid_iff` | The static rule for each field case agrees with the table. Absence of a static refusal is equivalent to validity of the supplied permissions. |
+| `ShippingBinding.field_accepted_sound`, `field_refused_faults` | Each field program with no expected fault is `Accepted` and fault-free. Each expected fault is reachable and implies `¬ Accepted`. |
 | `ShippingBinding.fail_path_accepted_sound`, `fail_path_refused_faults` | Failing-path cleanup CFG cases: accepted cases are `Accepted` and finalize exact-once on both normal and error paths; refused cases reach `.doubleDrop`/`.useAfterDrop` and are `¬ Accepted`. |
 | `ShippingBinding.binding_matches_iff` | A well-formed `CheckedBinding` matches iff selector, `sourcesSha256`, `bodySha256`, `codeSha256`, `imageSha256`, `producerSha256`, and `memberRevision` all agree; unanchored or stale bindings are rejected. |
 
@@ -101,6 +110,39 @@ project fails if the law's table is not the one `Correspondence.lean` computes.
 
 Both are by kernel evaluation (`decide +kernel`) over the listed bodies. They are facts
 about those bodies, not a correspondence theorem.
+
+### Field correspondence awaiting the shipping law
+
+`FieldBorrow.program` maps each field index to a static `PStep` of the form
+`(0, index, 0)`. Slot 0 holds the receiver, slot 1 is another possible owner, and
+slot 2 holds the result. A `Borrow` records the actual origin. The program lends,
+writes or drops, then uses the view. The proofs quantify over arbitrary finite
+paths. The empty path is the whole receiver. A child write also invalidates a
+view of its parent. A whole read with only a cursor write preserves a data view.
+
+The contract fragment models one receiver after substitution and expansion of
+named parts. For `mut r: Reader {data, mut cursor}` with `in r.data`, the shared
+part expands to `input` and the writable part to `at`. The bound on a returned
+place is checked independently of the next call's writes. A read may use a write
+grant. Only writes conflict with live read-only results. The partial signature
+predicate checks canonical paths and direct place anchors for this fragment of
+CoreIR v22. It distinguishes whole reads with partial writes from whole exclusivity.
+Indirect function values use the whole permission bound. At a loop back edge the
+same captured receiver must have exactly the same access, even after narrowing.
+
+`ShippingBinding.fieldAnchor` and `fieldVerdict` pair 36 cases with an expected
+static rule and an independent machine outcome. For example, an alternate owner
+violates the declared result even when a write to the original receiver is safe.
+An effect-only row supplies no declaration to check. The table covers Reader,
+Lru, nested and forwarded paths, writes restored before use, a failure edge,
+and callback loops with a real back edge. Its checks include disjoint siblings
+below nine inline fields. The table is separate from the 580-body shipping law.
+
+For incremental checking, `private_regroup` exhibits a local caller borrowing
+field 2 when `cursor` grows from `{at}` to `{at, stats}`. A write to `stats` now
+faults on the later use. Callers that can name private fields need a dependency
+on the concrete expansion, including for previously refused bodies. The example
+uses equality of labels and paths and makes no claim about cache implementation.
 
 ### Tested
 
@@ -135,10 +177,15 @@ edits, and emits zero evidence on ownership refusal).
 * No theorem says `check_moves.hirsel` accepts only bodies whose lowering is `Accepted`,
   or that the shipping lowering of a body is the `Prog` `lower` gives. `lower` is the
   model's reading of a body; the evaluator run checks its outcome, not its shape.
-* Bodies outside the case grammar: more than one resource, fields and parts of places
-  (the checker refuses moving a field; the model has field places), pointer parameters
-  and their joins, `match`, closures, calls that take a resource by `mut`, and loops
-  that run other than twice.
+* The shipping law still needs to compare the field table against a tested compiler
+  revision, including diagnostics, admitted instructions and runtime behavior.
+  The model assumes resolved inline paths. It does not prove opacity or layout
+  resolution, inference or SCC convergence, carried origins, the v22 codec or
+  signature digest, pointer provenance, optimizer behavior, allocation or copy
+  counts, API invalidation or warm-session parity.
+* Other bodies outside the 580-body case grammar include more than one resource,
+  pointer parameters and their joins, `match`, closures, calls that take a resource
+  by `mut`, and loops that run other than twice.
 * Drop flags: the lowering's flags are observed only through what is finalized; they are
   not related to the model's `cells`.
 * consume, forge, stale and ledger: no shipping construct in the suite lowers to those
@@ -154,7 +201,7 @@ backward propagation covers every finite path to an observation before the next
 definition. `no_stale_use` gives the safety consequence for such a path. These
 theorems assume the graph includes the execution edges and observations.
 
-No body the checker accepts is rejected by the model.
+Among the 580 cases in the shipping law, no body the checker accepts is rejected by the model.
 
 ## Scope and idealizations
 

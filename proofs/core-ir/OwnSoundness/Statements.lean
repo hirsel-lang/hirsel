@@ -133,6 +133,111 @@ example (expected actual : CheckedBinding) :
     expected.matches actual = true ↔ expected.wellFormed = true ∧ expected = actual :=
   binding_matches_iff expected actual
 
+open FieldBorrow in
+example {origin : Pl} {target : FieldPath}
+    (h : overlap origin (place target) = false) :
+    Accepted (program origin target .write) ∧
+    ∀ k, ¬ Reachable (program origin target .write) (.fault k) :=
+  disjoint_write h
+
+open FieldBorrow in
+example {origin target : FieldPath} (op : Change)
+    (h : overlap (place origin) (place target) = true) :
+    Reachable (program (place origin) target op) (.fault .danglingView) ∧
+    ¬ Accepted (program (place origin) target op) :=
+  overlap_fault op h
+
+open FieldBorrow in
+example {origin target : FieldPath} (op : Change)
+    (h : inside (place target) (place origin) = true) :
+    Reachable (program (place origin) target op) (.fault .danglingView) ∧
+    ¬ Accepted (program (place origin) target op) :=
+  ancestor_fault op h
+
+open FieldBorrow in
+example {inner middle outer : ParamAccess}
+    (a : inner.fits middle = true) (b : middle.fits outer = true) :
+    inner.fits outer = true :=
+  forwarding_trans a b
+
+open FieldBorrow in
+example (base sub : FieldPath) :
+    inside (place base) (place (base ++ sub)) = true :=
+  parent_covers base sub
+
+open FieldBorrow in
+example (a : ParamAccess) (mutable : Bool) (shared : mutable = false → a.writes = []) :
+    a.fits (whole mutable) = true :=
+  whole_surface a mutable shared
+
+open FieldBorrow in
+example {b : BorrowContract} {mode loan source : Nat} {indirect : Bool}
+    (h : b.partialSignature mode loan source indirect = true) :
+    mode = 1 ∧ loan = 3 ∧ source = 0 ∧ indirect = false ∧
+    covers b.access.writes (place []) = false :=
+  partial_not_whole h
+
+open FieldBorrow in
+example {b : Binding} : b.check = none ↔ b.Valid :=
+  binding_valid_iff
+
+open FieldBorrow in
+example :
+    let c : BorrowContract := ⟨⟨[[]], [[1]]⟩, [[0]]⟩
+    c.partialSignature 1 3 0 false = true ∧
+    c.partialSignature 1 3 0 true = false ∧
+    c.partialSignature 3 3 0 false = false ∧
+    c.partialSignature 1 3 1 false = false ∧
+    c.partialSignature 1 0 0 false = false ∧
+    ({ c with results := [[0], [0, 1]] }).partialSignature 1 3 0 false = false ∧
+    ({ c with access := ⟨[[1, 0]], [[1]]⟩ }).access.partialLoan = false ∧
+    ({ c with access := ⟨[[1]], [[1, 0]]⟩ }).access.partialLoan = true ∧
+    (whole true).partialLoan = false ∧ (whole false).partialLoan = false ∧
+    (whole true).fits c.access = false ∧ c.access.fits (whole true) = true := by
+  decide +kernel
+
+open FieldBorrow in
+example {b : Binding} (ok : b.Valid) :
+    Accepted b.body ∧ ∀ k, ¬ Reachable b.body (.fault k) :=
+  binding_sound ok
+
+open FieldBorrow in
+example {a b : BorrowContract} {live : FieldPath}
+    (changed : apart [live] a.access.writes ≠ apart [live] b.access.writes) :
+    a ≠ b :=
+  freeze_change changed
+
+open FieldBorrow in
+example :
+    let before : Scope := ⟨⟨"data", [[0]]⟩, ⟨"cursor", [[1]]⟩⟩
+    let after : Scope := { before with exclusive := ⟨"cursor", [[1], [2]]⟩ }
+    before.surface = after.surface ∧ before.concrete ≠ after.concrete ∧
+    apart [[2]] before.access.writes = true ∧ apart [[2]] after.access.writes = false ∧
+    Accepted (program (place [2]) [1] .write) ∧
+    Reachable (program (place [2]) [2] .write) (.fault .danglingView) ∧
+    ¬ Accepted (program (place [2]) [2] .write) :=
+  private_regroup
+
+open ShippingBinding in
+example (c : FieldCase) :
+    (fieldAnchor c).check = (fieldVerdict c).1 :=
+  field_rules c
+
+open ShippingBinding in
+example (c : FieldCase) :
+    (fieldAnchor c).Valid ↔ (fieldVerdict c).1 = none :=
+  field_valid_iff c
+
+open ShippingBinding in
+example {c : FieldCase} (h : (fieldVerdict c).2 = none) :
+    Accepted (fieldAnchor c).body ∧ ∀ k, ¬ Reachable (fieldAnchor c).body (.fault k) :=
+  field_accepted_sound h
+
+open ShippingBinding in
+example {c : FieldCase} {k : Fault} (h : (fieldVerdict c).2 = some k) :
+    Reachable (fieldAnchor c).body (.fault k) ∧ ¬ Accepted (fieldAnchor c).body :=
+  field_refused_faults h
+
 namespace ShippingBinding.Transfer
 
 variable {e : Entry} {s t : State} {c : Crossing} {i j : Site} {a : Allocator}

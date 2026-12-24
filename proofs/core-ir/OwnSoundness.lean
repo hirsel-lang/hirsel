@@ -58,6 +58,9 @@ analysis that passes every check, over tables that pass the checks of `Prog.wf`.
   corresponding to `check_moves.hirsel`, `check_freeze.hirsel`, `lower_drop.hirsel`,
   `lower_resource.hirsel`, and `evidence.hirsel`.
 * `ExplicitDrop`: one slot under explicit drop and its source rule.
+* `FieldBorrow`: field paths, named parts, permission containment, and live
+  view preservation and invalidation. `ShippingBinding.fieldAnchor` enumerates
+  model cases awaiting compiler correspondence.
 
 ## Axioms
 
@@ -246,5 +249,95 @@ info: 'Hirsel.CoreIR.Own.ShippingBinding.binding_matches_iff' depends on axioms:
 -/
 #guard_msgs in
 #print axioms ShippingBinding.binding_matches_iff
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.disjoint_write' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.disjoint_write
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.overlap_fault' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.overlap_fault
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.ancestor_fault' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.ancestor_fault
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.forwarding_trans' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.forwarding_trans
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.parent_covers' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.parent_covers
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.whole_surface' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.whole_surface
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.partial_not_whole' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.partial_not_whole
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.binding_valid_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.binding_valid_iff
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.binding_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.binding_sound
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.freeze_change' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms FieldBorrow.freeze_change
+
+/--
+info: 'Hirsel.CoreIR.Own.FieldBorrow.private_regroup' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms FieldBorrow.private_regroup
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.field_rules' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.field_rules
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.field_valid_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.field_valid_iff
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.field_accepted_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.field_accepted_sound
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.field_refused_faults' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.field_refused_faults
 
 end Hirsel.CoreIR.Own
