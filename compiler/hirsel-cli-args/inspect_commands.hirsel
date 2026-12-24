@@ -21,3 +21,233 @@ pub fn show_saved(
     }
     saved_plan.show(path, text, 2, plan.json)
 }
+
+/// A request as the host has it. `retires` is set while the host holds it as a retirement.
+type Inspection {
+    raw: String,
+    group: GroupRetirement,
+    retires: bool,
+    intent: String,
+    text: String,
+}
+
+// Every member below `x` on a line of its own, named by its path.
+fn fact_lines(mut out: String, prefix: String, x: std.json.Json, skip: List[String]) {
+    let Obj(fields) = x else {
+        return saved_plan.field(mut out, prefix, x)
+    }
+    let index = std.json.index(fields)
+    for i in 0u64 .. seq.len(fields) {
+        let Some((key, v)) = std.json.shown(index, i) else {
+            continue
+        }
+        if list.contains(skip, key) {
+            continue
+        }
+        let name = if string.is_empty(prefix) {
+            clone(key)
+        } else {
+            "\(prefix) \(key)"
+        }
+        fact_lines(mut out, name, v, [])
+    }
+}
+
+fn inspection(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[Inspection] {
+    let raw = clone(std.string.trim(string.view_utf8(out)?))
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return None
+        }
+        if !unique_object(doc) || std.json.text_field(doc, "request") != Ok(clone(op.request)) {
+            return None
+        }
+        let phase = result.ok(std.json.text_field(doc, "phase"))?
+        let name = result.ok(std.json.text_field(doc, "group"))?
+        let incarnation: u64 = result
+            .ok(int.parse(result.ok(std.json.text_field(doc, "incarnation"))?))?
+        let mut found = Inspection(
+            raw: clone(raw),
+            group: GroupRetirement(
+                context: clone(op.context),
+                group: clone(name),
+                incarnation,
+                delete_store: false,
+                plan: false,
+                request: None,
+            ),
+            retires: false,
+            intent: "",
+            text: "host/\(catalog_name(local))/\(op.request): \(render.terminal(phase))\n",
+        )
+        if phase != "awaiting a decision" {
+            fact_lines(mut found.text, "", doc, ["request", "phase"])
+            string.push(mut found.text, "No decision is waiting.\n")
+            return Some(take found)
+        }
+        let digest = result.ok(std.json.text_field(doc, "plan_digest"))?
+        if !result.is_ok(std.hex.decode_fixed32(digest)) {
+            return None
+        }
+        let facts = std.json.field(doc, "facts")?
+        if result.ok(std.json.text_field(facts, "stage"))? == "retirement" {
+            found.retires = true
+            found.intent = clone(result.ok(std.json.text_field(doc, "intent"))?)
+            found.group.delete_store = std.json.text_field(facts, "store") == Ok("delete")
+            let review = retirement_review(local, found.group, facts)?
+            string.push(mut found.text, review)
+            fact_lines(mut found.text, "submitted by", std.json.field(doc, "principal")?, [])
+        } else {
+            string.push(mut found.text, "This is a deployment waiting for a decision.\n")
+            fact_lines(
+                mut found.text,
+                "",
+                doc,
+                ["request", "phase", "stage", "facts", "plan_digest", "intent_digest"],
+            )
+            fact_lines(mut found.text, "", facts, [])
+        }
+        string.push(mut found.text, "plan digest: \(render.terminal(digest))\n")
+        Some(take found)
+    }
+}
+
+/// What this user's saved request says about the operation.
+type LocalCopy = NoCopy | SameCopy | DamagedCopy(String) | OtherCopy(String, String)
+
+// A failed retirement's successor reuses the record name, so a record is a copy of this request
+// only if its ID or its intent is this one's.
+fn local_copy(
+    op: HostOperation,
+    local: LocalCatalog,
+    found: Inspection,
+    records: scoped fn(String, RequestChange) -> RequestAnswer waits,
+) -> LocalCopy waits {
+    let choices: List[bool] = if found.retires {
+        [found.group.delete_store]
+    } else {
+        [false, true]
+    }
+    for delete_store in choices {
+        let mut group = clone(found.group)
+        group.delete_store = delete_store
+        let key = retirement_key(local, group)
+        let raw = match records(key, LookRequest) {
+            RequestMissing => continue,
+            RequestStored(raw) => clone(raw),
+            _ => return DamagedCopy(take key),
+        }
+        let Some((request, intent)) = record_names(raw) else {
+            return DamagedCopy(take key)
+        }
+        if request != op.request && (!found.retires || intent != found.intent) {
+            continue
+        }
+        if request != op.request {
+            return OtherCopy(take key, "request")
+        }
+        if let Error(field) = saved_retirement(local, group, raw) {
+            return OtherCopy(take key, clone(field))
+        }
+        if found.retires && intent != found.intent {
+            return OtherCopy(take key, "intent")
+        }
+        return SameCopy
+    }
+    NoCopy
+}
+
+fn record_names(raw: Bytes) -> Option[(String, String)] {
+    let text = string.view_utf8(raw)?
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(text)) else {
+            return None
+        }
+        let request = result.ok(std.json.text_field(doc, "request"))?
+        let intent = result.ok(std.json.text_field(doc, "intent"))?
+        Some((clone(request), clone(intent)))
+    }
+}
+
+/// Shows what a request on the host would do, after comparing it with the copy this user saved.
+pub fn inspect_operation(
+    plan: Plan,
+    op: HostOperation,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+    records: scoped fn(String, RequestChange) -> RequestAnswer waits,
+) -> render.Output waits {
+    let (state, _) = match read_target(plan, op, resolve) {
+        Ok(take target) => take target,
+        Error(refused) => return clone(refused),
+    }
+    let local = LocalCatalog(state: clone(state), hi: op.hi, lo: op.lo)
+    let words: List[String] = ["inspect", "json", "\(op.hi)", "\(op.lo)", clone(op.request)]
+    let out = match issue("fleet_ask", state, words) {
+        Error(why) => return blocked(plan, why),
+        Ok((0, take out, _)) => take out,
+        Ok(
+            (status, _, err),
+        ) => return read_refusal(plan, status, err, "unknown_request", "hirsel op inspect: "),
+    }
+    let Some(found) = inspection(op, local, out) else {
+        return read_refusal(plan, 65, b"the host's reply does not describe this request", "", "")
+    }
+    let place = "in $XDG_STATE_HOME/hirsel/operations (normally ~/.local/state/hirsel/operations)"
+    let same = match local_copy(op, local, found, records) {
+        NoCopy => false,
+        SameCopy => true,
+        DamagedCopy(
+            key,
+        ) => return declined(
+            plan.json,
+            plan.name,
+            Class(Blocked()),
+            "filesystem", "the saved copy of this request is damaged or not private to you, so the host's plan is not shown. The record is \(key) \(place)",
+        ),
+        OtherCopy(
+            key,
+            field,
+        ) => return declined(
+            plan.json,
+            plan.name,
+            Class(Blocked()),
+            "conflict", "the saved copy of this request differs from the host's in the field \(std.json.quote(field)), so the host's plan is not shown. The record is \(key) \(place)",
+        ),
+    }
+    let approve = retire_words(found.group, false, plan.json)
+    if !plan.json {
+        let mut text = clone(found.text)
+        string.push(
+            mut text,
+            if same {
+                "local copy: the same request\n"
+            } else {
+                "local copy: none\n"
+            },
+        )
+        if found.retires && same {
+            string.push(
+                mut text, "To review and approve it, run at a terminal: \(render.terminal(shown_command(approve)))\n",
+            )
+        }
+        return render.Output(status: 0, out: take text, err: "")
+    }
+    let next = if found.retires && same {
+        render.argv_action(approve, Some("Review and approve the retirement at a terminal."))
+    } else {
+        ""
+    }
+    let word = if same {
+        "same"
+    } else {
+        "none"
+    }
+    let Some(open) = string.strip_suffix(found.raw, "}") else {
+        return read_refusal(plan, 65, b"", "", "")
+    }
+    match read_envelope(plan, op, "\(open),\"local_copy\":\"\(word)\"}", None, next) {
+        Some(reply) => render.Output(status: 0, out: clone(reply), err: ""),
+        None => read_refusal(plan, 65, b"the host's reply does not describe this request", "", ""),
+    }
+}
