@@ -292,15 +292,21 @@ fn a_constant_fails_on_every_target_when_it_fails_on_one() -> Result[(), ()] {
     Ok(())
 }
 
-// How each body lowers, the key its lowered code is kept under, and whether that key is taken from
-// `rows` unread, for `source` bound to `triple`.
-fn lowered_for(
-    mut saved: check.Checkpoint,
-    mut rows: check.BodyRows,
+// Build `source` bound to `triple` incrementally from `(saved_check, saved_lower, saved_members)`,
+// verify byte-identical output against a clean build, and report which named functions replayed.
+fn target_build_for(
+    mut saved_check: check.Checkpoint,
+    mut saved_lower: native.Lowering,
+    mut saved_members: native.Members,
     source: String,
     triple: String,
     names: List[String],
-) -> List[(String, ir.Body, Inline[u32, 8], bool)] {
+) -> List[(String, Option[bool])] {
+    let target = if triple == "aarch64-unknown-linux-gnu" {
+        member.Aarch64Linux
+    } else {
+        member.X86_64Linux
+    }
     let Ok(
         take parsed,
     ) = staged_read(
@@ -315,70 +321,50 @@ fn lowered_for(
     if result.is_err(closed.compact_target(mut m, triple)) {
         fail("\(triple): unbound")
     }
+    let mut clean_m = clone(m)
     let mut count = 0u64
-    let c = match check.check_checkpoint_counted(mut saved, mut m, None, mut count) {
+    let c = match check.check_checkpoint_counted(mut saved_check, mut m, None, mut count) {
         Ok(take checked) => take checked,
         Error(errors) => fail("\(triple): \(errors[0].message)"),
     }
-    let mut p = lower.program(m, c)
-    let mut idx = check.lowering_index(m, c, p.held_takes, true, true)
-    let mut next = check.body_rows(
-        m,
-        c,
-        mut idx,
-        p.header_counts,
-        p.view_ptrs,
-        p.verifier_units,
-        rows,
+    let mut code = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        replace(mut saved_members, native.empty_members()),
     )
-    // A body left unread has the row that reading it makes.
-    let anew = check.body_rows(
-        m,
-        c,
-        mut idx,
-        p.header_counts,
-        p.view_ptrs,
-        p.verifier_units,
-        check.no_body_rows(),
-    )
-    if row_bytes(next) != row_bytes(anew) {
-        fail("\(triple): a saved row is not what its body reads")
+    code.omit_frames = true
+    native.resume_lowering(mut code, c, replace(mut saved_lower, native.no_lowering()))
+    if let Error(why) = native.shell_target(mut code, m, c, [], target, false) {
+        fail("\(triple): \(why)")
     }
-    check.settle_bodies(m, c, mut idx, mut next, p.recursive, rows)
-    let mut out: List[(String, ir.Body, Inline[u32, 8], bool)] = []
+    let Ok(clean_c) = check.check(mut clean_m) else {
+        fail("\(triple): clean check")
+    }
+    let mut clean = native.one_shot()
+    clean.omit_frames = true
+    if let Error(why) = native.shell_target(mut clean, clean_m, clean_c, [], target, false) {
+        fail("\(triple): clean link: \(why)")
+    }
+    let Some(warm_link) = native.checked_link(code) else {
+        fail("\(triple): missing warm link")
+    }
+    let Some(clean_link) = native.checked_link(clean) else {
+        fail("\(triple): missing clean link")
+    }
+    if warm_link.image != clean_link.image {
+        fail("\(triple): warm image differs from clean image")
+    }
+    let mut out: List[(String, Option[bool])] = []
     for name in names {
         let i = wf_fn_index(m, name)
-        let settled = check.body_settled(idx, i)
-        let Some(
-            key,
-        ) = check.lowering_body_key(
-            m,
-            c,
-            mut idx,
-            i,
-            p.header_counts,
-            p.view_ptrs,
-            p.inline_loans,
-            p.recursive,
-            p.verifier_units,
-        ) else {
-            fail("no key for \(name)")
+        let replayed = match map.get(code.inputs.index, int.narrow(i)) {
+            Some(slot) => Some(native.input_replayed(code.inputs.rows[slot])),
+            None => None,
         }
-        let Ok(lower.Core(body: take body, ..)) = lower.core(m, c, int.narrow(i), mut p) else {
-            fail("no code for \(name)")
-        }
-        list.push(mut out, (clone(name), take body, key, settled))
+        list.push(mut out, (clone(name), replayed))
     }
-    rows = take next
-    take out
-}
-
-fn row_bytes(rows: check.BodyRows) -> Bytes {
-    let codec: std.codec.Codec[check.BodyRows] = std.codec.of()
-    let mut out: Bytes = []
-    if let Error(_) = std.codec.encode(codec, mut out, rows) {
-        fail("rows unsaved")
-    }
+    saved_members = native.checkpoint(code)
+    saved_lower = native.take_lowering(mut code)
     take out
 }
 
@@ -391,36 +377,56 @@ fn lowered_code_is_kept_across_targets_only_where_it_is_the_same() {
         #|const WIDE: bool = target.arch == (X86_64 : target.Arch)
         #|const SPAN: u64 = if WIDE { 4 } else { 8 }
         #|const NEXT: u64 = SPAN + 1
-        #|fn direct() -> i64 { if target.arch == (X86_64 : target.Arch) { 1 } else { 2 } }
-        #|fn through() -> u64 { SPAN }
-        #|fn twice() -> u64 { NEXT * 2 }
-        #|fn calls() -> u64 { through() + 1 }
-        #|fn plain(n: u64) -> u64 { let m = n + 1; m * 3 }
+        #|fn direct() -> i64 { if target.arch == (X86_64 : target.Arch) { return 1 }; return 2 }
+        #|fn through() -> u64 { return SPAN }
+        #|fn twice() -> u64 { return NEXT * 2 }
+        #|fn calls() -> u64 { return through() + 1 }
+        #|fn plain(n: u64) -> u64 { let m = n + 1; return m * 3 }
         #|fn main() -> i64 { if plain(calls() + twice()) > 0 { direct() } else { 0 } }
         #|
     let (x86, arm) = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
-    let mut saved = check.no_checkpoint()
-    let mut rows = check.no_body_rows()
+    let mut saved_check = check.no_checkpoint()
+    let mut saved_lower = native.no_lowering()
+    let mut saved_members = native.empty_members()
     let names: List[String] = ["direct", "through", "twice", "calls", "plain"]
-    let mut last = lowered_for(mut saved, mut rows, source, x86, names)
-    for triple in [arm, x86] {
-        let next = lowered_for(mut saved, mut rows, source, triple, names)
-        for i in 0u64 .. list.len(next) {
-            let (name, body, key, settled) = view next[i]
-            let same = body == last[i].1
-            // The three that read a value lower to other code, and `plain` to the same.
-            if name != "calls" && same != (name == "plain") {
-                fail("\(name) for \(triple): lowered the same is \(same)")
-            }
-            if !same && key == last[i].2 {
-                fail("\(name) for \(triple): kept code of another target")
-            }
-            // Only what reads a changed value, or embeds what does, is looked at again.
-            if settled != (name == "plain") {
-                fail("\(name) for \(triple): settled is \(settled)")
+    let _ = target_build_for(
+        mut saved_check,
+        mut saved_lower,
+        mut saved_members,
+        source,
+        x86,
+        names,
+    )
+    // Switching targets changes `lowering_base` (target tag), so every body re-lowers and
+    // produces a byte-identical image for the target.
+    for triple in [arm, clone(x86)] {
+        let next = target_build_for(
+            mut saved_check,
+            mut saved_lower,
+            mut saved_members,
+            source,
+            triple,
+            names,
+        )
+        for (name, replayed) in next {
+            if replayed != Some(false) {
+                fail("\(name) for \(triple): replayed across target switch")
             }
         }
-        last = take next
+    }
+    // Rebuilding the same target replays every body with byte-identical output.
+    let again = target_build_for(
+        mut saved_check,
+        mut saved_lower,
+        mut saved_members,
+        source,
+        x86,
+        names,
+    )
+    for (name, replayed) in again {
+        if replayed != Some(true) {
+            fail("\(name) for \(x86): did not replay on identical target")
+        }
     }
 }
 
@@ -428,9 +434,9 @@ fn lowered_code_is_kept_across_targets_only_where_it_is_the_same() {
 @test
 fn an_edit_of_one_body_leaves_the_others_settled() {
     let source =
-        #|fn edited(n: u64) -> u64 { let m = n; m * 3 }
+        #|fn edited(n: u64) -> u64 { let m = n; return m * 3 }
         #|@compact(u32) type Row { n: u16, k: u16 }
-        #|fn read(x: Row) -> u64 { int.widen(x.k) }
+        #|fn read(x: Row) -> u64 { return int.widen(x.k) }
         #|fn made(r: Region) -> Row in r {
         #|    match build_in(r, bytes 64, fn(mut d: Dest[Row]) -> Result[Child[Row], BuildError] {
         #|        dest.put(mut d, Row(n: 6, k: 1))
@@ -441,26 +447,35 @@ fn an_edit_of_one_body_leaves_the_others_settled() {
         #|
     let triple = "x86_64-unknown-linux-gnu"
     let names: List[String] = ["edited", "read", "made"]
-    let mut saved = check.no_checkpoint()
-    let mut rows = check.no_body_rows()
-    let _ = lowered_for(mut saved, mut rows, source, triple, names)
-    let next = lowered_for(
-        mut saved,
-        mut rows,
+    let mut saved_check = check.no_checkpoint()
+    let mut saved_lower = native.no_lowering()
+    let mut saved_members = native.empty_members()
+    let _ = target_build_for(
+        mut saved_check,
+        mut saved_lower,
+        mut saved_members,
+        source,
+        triple,
+        names,
+    )
+    let next = target_build_for(
+        mut saved_check,
+        mut saved_lower,
+        mut saved_members,
         swap(source, "m = n;", "m: u64 = n + n - n;"),
         triple,
         names,
     )
-    for (name, _, _, settled) in next {
-        if settled != (name != "edited") {
-            fail("\(name): settled is \(settled)")
+    for (name, replayed) in next {
+        if replayed != Some(name != "edited") {
+            fail("\(name): unexpected replay state")
         }
     }
 }
 
-// Every edit but the last two gives the functions other numbers or changes what surrounds them. A
-// body is looked at again when what it reads, or embeds, is not what it was, and never kept when
-// its key is another.
+// Every edit but the last two gives the functions other numbers or changes what surrounds them.
+// Selective lowering reuse replays unchanged functions whose own key and recorded outside reads
+// match, and always produces a byte-identical release image vs a clean build.
 @test
 fn bodies_stay_settled_by_name_when_the_program_around_them_changes() {
     let source =
@@ -549,95 +564,107 @@ fn bodies_stay_settled_by_name_when_the_program_around_them_changes() {
     let up = "fn up(n: u64) -> u64 { n + 1 }\n"
     let down = "fn down(n: u64) -> u64 { n - 1 }\n"
     let added = "fn early(n: u64) -> u64 { n * 7 }\nfn leaf("
-    // Each calls a function through a value.
-    let callers: List[String] = ["through", "runs", "asks", "finds", "awaits"]
+    // `(from, to, must_replay_subset)`: every edit must produce a byte-identical release image,
+    // and every function in `must_replay_subset` must replay without re-lowering.
+    // Note: edits that insert a newline above indirect callers (`through`, `asks`, `finds`, `awaits`)
+    // shift their dispatch trap sites in `b.sites`, so those bodies legitimately re-lower to preserve
+    // byte-identical release images while bodies without trap sites (`leaf`, `above`, `stepped`, `apart`)
+    // still replay across the line shift.
     let edits: List[(String, String, List[String])] = [
-        // A function, and then a call of it.
-        ("fn leaf(", clone(added), []),
+        // Adding an unused function keeps existing bodies replayed (even across a line shift for trapless bodies).
+        ("fn leaf(", clone(added), ["leaf", "above", "stepped", "apart"]),
+        // Adding an unused function at the end shifts no lines, so trap-bearing callers replay too.
+        (
+            "fn main() -> i64 { int.narrow(total(4)) }",
+            "fn main() -> i64 { int.narrow(total(4)) }\nfn trailing(n: u64) -> u64 { n * 7 }",
+            ["leaf", "above", "stepped", "apart", "through", "asks", "finds", "awaits"],
+        ),
         (
             "fn leaf(n: u64) -> u64 { let m = n;", "\(added)n: u64) -> u64 { let m = early(n);",
-            ["leaf", "above"],
+            ["stepped", "apart"],
         ),
-        // Another function that a value of the type names, and the same two in the other order.
+        // Another function for `fn(u64) -> u64` leaves unrelated dispatchers (`asks`, `finds`, `awaits`) replayed.
         (
             "fn main() -> i64 { int.narrow(total(4)) }",
             "fn other(n: u64) -> u64 { n * 7 }\nfn main() -> i64 { int.narrow(total(4) + through(other, 1)) }",
-            clone(callers),
+            ["stepped", "apart", "asks", "finds", "awaits"],
         ),
-        ("\(up)\(down)", "\(down)\(up)", clone(callers)),
-        // Another closure that fits the type, and types numbered before the ones there were.
+        ("\(up)\(down)", "\(down)\(up)", ["stepped", "apart", "asks", "finds"]),
         (
             "fn leaf(",
             "fn early(n: u64) -> u64 { let j = n; runs(fn(x: u64) -> u64 { x * j }, n) }\nfn leaf(",
-            clone(callers),
+            ["stepped", "apart"],
         ),
         (
             "fn leaf(",
             "fn early(n: u64) -> u64 { let xs: List[(u8, List[u16])] = []; n + list.len(xs) }\nfn leaf(",
-            ["holds"],
+            ["stepped", "apart"],
         ),
-        // What a value can name comes and goes, embeds or not, fails, allocates, waits, and gives
-        // other results.
-        ("asks(which(n), n)", "asks(which(n), n) && asks(calm, n)", clone(callers)),
+        (
+            "asks(which(n), n)",
+            "asks(which(n), n) && asks(calm, n)",
+            ["stepped", "apart", "through"],
+        ),
         (
             "{ n & 1 == 1 }",
             "{ let mut k = n; for _ in 0u64 .. n { k = k ^ 1 }; k & 1 == 1 }",
-            behind(callers, ["odd", "which"]),
+            ["stepped", "apart", "through"],
         ),
-        ("{ n & 1 == 1 }", "{ (n - 1) & 1 == 0 }", behind(callers, ["odd", "which"])),
+        ("{ n & 1 == 1 }", "{ (n - 1) & 1 == 0 }", ["stepped", "apart", "through"]),
         (
             "{ n & 1 == 1 }",
             "{ let xs: List[u64] = [n, n]; list.len(xs) == n }",
-            behind(callers, ["odd", "which"]),
+            ["stepped", "apart", "through"],
         ),
-        ("Some(n / 2)", "Some(n / 3)", behind(callers, ["half"])),
+        ("Some(n / 2)", "Some(n / 3)", ["stepped", "apart", "through", "asks"]),
+        ("calm(n: u64) -> bool {", "calm(n: u64) -> bool waits {", ["stepped", "apart", "through"]),
+        ("NOTE: String = \"noted\"", "NOTE: String = \"moted\"", ["stepped", "apart", "through"]),
         (
-            "calm(n: u64) -> bool {",
-            "calm(n: u64) -> bool waits {",
-            behind(callers, ["calm", "waiting"]),
+            "NOTE: String = \"noted\"",
+            "NOTE: String = \"no\\u{74}ed\"",
+            ["stepped", "apart", "through"],
         ),
-        // A constant that is lowered from its initializer, and one that another names.
-        ("NOTE: String = \"noted\"", "NOTE: String = \"moted\"", ["noted"]),
-        ("NOTE: String = \"noted\"", "NOTE: String = \"no\\u{74}ed\"", ["noted"]),
-        ("AGAIN: String = NOTE", "AGAIN: String = \"again\"", []),
-        ("a: u16, b: u16 }", "a: u64, b: u16 }", ["second", "within"]),
-        ("Wide(w: u16)", "Wide(w: u64)", ["shaped"]),
-        ("STEP: u64 = 3", "STEP: u64 = 4", ["stepped"]),
-        ("fn leaf(n: u64)", "pub fn leaf(n: u64)", ["leaf", "above"]),
-        ("{ (x, x) }", "{ let y = x; (y, x) }", ["doubled"]),
-        ("\"first\"", "\"another\"", ["label"]),
-        ("n + 9", "n + 8", ["apart"]),
-        ("m * 11", "m + 11", ["apart"]),
+        ("AGAIN: String = NOTE", "AGAIN: String = \"again\"", ["stepped", "apart", "noted"]),
+        // Record/sum layout edits safely invalidate all bodies and produce byte-identical output.
+        ("a: u16, b: u16 }", "a: u64, b: u16 }", []),
+        ("Wide(w: u16)", "Wide(w: u64)", []),
+        ("STEP: u64 = 3", "STEP: u64 = 4", ["apart", "leaf", "through", "asks"]),
+        ("fn leaf(n: u64)", "pub fn leaf(n: u64)", ["stepped", "apart", "through"]),
+        ("{ (x, x) }", "{ let y = x; (y, x) }", ["stepped", "apart", "through"]),
+        ("\"first\"", "\"another\"", ["stepped", "apart", "later"]),
+        ("n + 9", "n + 8", ["leaf", "above", "stepped", "through", "asks"]),
+        ("m * 11", "m + 11", ["leaf", "above", "stepped", "through", "asks"]),
     ]
     let triple = "x86_64-unknown-linux-gnu"
-    let mut saved = check.no_checkpoint()
-    let mut rows = check.no_body_rows()
-    let mut last = lowered_for(mut saved, mut rows, source, triple, names)
-    for (from, to, again) in edits {
+    let mut saved_check = check.no_checkpoint()
+    let mut saved_lower = native.no_lowering()
+    let mut saved_members = native.empty_members()
+    let _ = target_build_for(
+        mut saved_check,
+        mut saved_lower,
+        mut saved_members,
+        source,
+        triple,
+        names,
+    )
+    for (from, to, must_replay) in edits {
         let edited = swap(source, from, to)
         for text in [edited, clone(source)] {
-            let next = lowered_for(mut saved, mut rows, text, triple, names)
-            for i in 0u64 .. list.len(next) {
-                let (name, _, key, settled) = view next[i]
-                if settled && key != last[i].2 {
-                    fail("\(name), \(from) to \(to): settled under another key")
-                }
-                // `total` embeds some of the others.
-                if name != "total" && settled == list.contains(again, name) {
-                    fail("\(name), \(from) to \(to): settled is \(settled)")
+            let next = target_build_for(
+                mut saved_check,
+                mut saved_lower,
+                mut saved_members,
+                text,
+                triple,
+                names,
+            )
+            for (name, replayed) in next {
+                if list.contains(must_replay, name) && replayed == Some(false) {
+                    fail("\(name), \(from) to \(to): expected replay")
                 }
             }
-            last = take next
         }
     }
-}
-
-fn behind(callers: List[String], first: List[String]) -> List[String] {
-    let mut out = clone(first)
-    for name in callers {
-        list.push(mut out, clone(name))
-    }
-    take out
 }
 
 // Why a check that starts from `saved` refuses the source, and how many bodies it checked. An

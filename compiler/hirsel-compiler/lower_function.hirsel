@@ -32,6 +32,7 @@ pub type Program {
     // The facts outside its own row that the last body lowered read (`lower_outside`), in the
     // order it read them. One can come more than once.
     outside: List[u64],
+    outside_flags: u8,
     function_ids: Map[u32, Inline[u32, 8]],
     // What names each handler table type a Place adopts or runs (`lower_place`).
     table_ids: Map[u32, Inline[u32, 8]],
@@ -51,6 +52,9 @@ pub type Program {
     mentions: List[u32],
     // Whether a statement assigns the whole of each local.
     assigned: List[bool],
+    // Whether `mentions` and `assigned` cover the whole module, or only marked bodies.
+    all_locals: bool,
+    body_locals: List[bool],
     // Each type that a held type is made from, by name (`held_payload_types`).
     held_takes: List[(u32, u32)],
     data_decoder: Option[u64],
@@ -107,6 +111,7 @@ fn blank() -> Program {
         lines: ir.empty_list(),
         known: ir.empty_list(),
         outside: ir.empty_list(),
+        outside_flags: 0u8,
         function_ids: map.new(),
         table_ids: map.new(),
         read: ir.empty_list(),
@@ -119,6 +124,8 @@ fn blank() -> Program {
         captured: ir.empty_list(),
         mentions: ir.empty_list(),
         assigned: ir.empty_list(),
+        all_locals: false,
+        body_locals: ir.empty_list(),
         held_takes: ir.empty_list(),
         data_decoder: None,
         protected_functions: ir.empty_list(),
@@ -264,7 +271,9 @@ pkg fn lowered(
     if let Error(why) = view p.admission {
         return Error(ir.dup(why))
     }
+    ensure_body_locals(m, c, mut p, index)
     ir.clear(mut p.outside)
+    p.outside_flags = 0u8
     let result = signature_of(c, mut p, index).result
     let mut l = fresh(c, result, replace(mut p, blank()))
     if c.observe_laws {
@@ -1055,9 +1064,12 @@ type ObservedProbe {
 
 pub opaque type Probes: codec {
     base: Option[Inline[u32, 8]],
+    around_all: Inline[u32, 8],
+    view_ptrs: List[u8],
     rows: Map[Inline[u32, 8], Probe],
     bodies: check.BodyRows,
     reads: BodyReads,
+    recursive: List[bool],
     lowered: u64,
     reused: u64,
 }
@@ -1065,20 +1077,15 @@ pub opaque type Probes: codec {
 pub fn probes() -> Probes {
     Probes(
         base: None,
+        around_all: [0; 8],
+        view_ptrs: ir.empty_list(),
         rows: map.new(),
         bodies: check.no_body_rows(),
         reads: no_body_reads(),
+        recursive: ir.empty_list(),
         lowered: 0,
         reused: 0,
     )
-}
-
-fn settled_key(saved: Probes, idx: check.LoweringIndex, i: u64) -> Option[Inline[u32, 8]] {
-    if !check.body_settled(idx, i) {
-        return None
-    }
-    let row = view map.get(saved.rows, check.fn_canonical_id(idx, i)?)?
-    row.body
 }
 
 pub fn probe_work(rows: Probes) -> (u64, u64) {
@@ -1254,12 +1261,12 @@ fn valid_probe(p: Program, row: ObservedProbe) -> bool {
 }
 
 fn resolve_probe_callees(
-    lidx: check.LoweringIndex,
+    mut lidx: check.LoweringIndex,
     callees: List[Inline[u32, 8]],
 ) -> Option[List[u32]] {
     let mut out: List[u32] = list.with_capacity(list.len(callees))
     for k in callees {
-        ir.push(mut out, check.resolve_fn_id(lidx, k)?)
+        ir.push(mut out, check.resolve_fn_id(mut lidx, k)?)
     }
     Some(take out)
 }
@@ -1287,8 +1294,86 @@ pub fn program(m: source.syntax.Module, c: check.Checked) -> Program {
     let mut next = probes()
     let mut marks = check.type_marks(c)
     let mut p = planned(m, c, None, probes(), mut next, mut marks)
+    prepare_all_locals(m, c, mut p)
     p.bodies = Whole
     p
+}
+
+/// Populate `p.mentions` and `p.assigned` for every body in the module (used before parallel
+/// workers borrow `p`, or in whole-program lowering).
+pub fn prepare_all_locals(m: source.syntax.Module, c: check.Checked, mut p: Program) {
+    if p.all_locals {
+        return
+    }
+    if let Some(shared) = view c.module_uses {
+        p.mentions = ir.dup(shared.mentions)
+        p.assigned = ir.dup(shared.assigned)
+    } else {
+        let check.ModuleUses(
+            mentions: take mentions,
+            assigned: take assigned,
+            ..,
+        ) = check.module_uses(m, c)
+        p.mentions = take mentions
+        p.assigned = take assigned
+    }
+    p.all_locals = true
+}
+
+fn ensure_body_locals(m: source.syntax.Module, c: check.Checked, mut p: Program, index: u64) {
+    if p.all_locals {
+        return
+    }
+    let n = list.len(c.signatures)
+    if index >= n {
+        return
+    }
+    if list.is_empty(p.body_locals) {
+        let locals = list.len(c.local_ty)
+        ir.fill(mut p.mentions, locals, 0)
+        ir.fill(mut p.assigned, locals, false)
+        ir.fill(mut p.body_locals, n, false)
+        for lifted in c.lifted {
+            for id in lifted.captures {
+                p.mentions[int.widen(id)] += 1
+            }
+        }
+    }
+    if p.body_locals[index] {
+        return
+    }
+    p.body_locals[index] = true
+    let nf = list.len(m.functions)
+    let root = if index < nf {
+        let f = view m.functions[index]
+        if f.generics.len > 0 || check.signature_only(f) || f.body.index == source.syntax.NO_BODY {
+            return
+        }
+        f.body
+    } else {
+        let k = index - nf
+        if k >= list.len(c.lifted) {
+            return
+        }
+        c.lifted[k].body
+    }
+    let nodes = check.written_nodes(m, root)
+    for e in nodes.exprs {
+        let at: u64 = int.widen(e)
+        if c.kind[at] == check.LOCAL {
+            p.mentions[int.widen(c.target[at])] += 1
+        }
+    }
+    for s in nodes.stmts {
+        if let Assign(
+            target: x,
+            ..,
+        ) = m.stmts[int.widen(s)] && c.kind[int.widen(x.index)] == check.LOCAL {
+            if let Name(..) = source.syntax.expr(m, x) {
+                p.assigned[int.widen(c.target[int.widen(x.index)])] = true
+            }
+        }
+    }
 }
 
 pub fn planned(
@@ -1349,7 +1434,7 @@ pub type PlanStart {
     program: Program,
     index: check.LoweringIndex,
     base: Option[Inline[u32, 8]],
-    width: List[u64],
+    shared_values: List[bool],
 }
 
 pub fn plan_program(
@@ -1371,23 +1456,23 @@ pub fn plan_program(
     }
     let locals = list.len(c.local_ty)
     ir.fill(mut p.positions, locals, 0)
-    let mut values: List[bool] = ir.empty_list()
+    let mut shared_values: List[bool] = ir.empty_list()
     if let Some(shared) = view c.module_uses {
         p.mentions = ir.dup(shared.mentions)
         p.captured = ir.dup(shared.captured)
         p.assigned = ir.dup(shared.assigned)
+        p.all_locals = true
+        shared_values = ir.dup(shared.values)
     } else {
-        let check.ModuleUses(
-            mentions: take counts,
-            captured: take captured,
-            assigned: take assigned,
-            values: take made,
-            ..,
-        ) = check.module_uses(m, c)
-        p.mentions = take counts
-        p.captured = take captured
-        p.assigned = take assigned
-        values = take made
+        ir.fill(mut p.captured, locals, false)
+        for lifted in c.lifted {
+            if !types.scoped_callable(c.tys, lifted.ty) {
+                continue
+            }
+            for id in lifted.captures {
+                p.captured[int.widen(id)] = true
+            }
+        }
     }
     ir.fill(mut p.need, list.len(c.tys), 0u8)
     if p.tasks {
@@ -1435,22 +1520,6 @@ pub fn plan_program(
         }
         ir.push(mut p.header_counts, count)
     }
-    if let Some(shared) = view c.module_uses {
-        plan_view_ptrs(m, c, mut p, shared.values)
-    } else {
-        plan_view_ptrs(m, c, mut p, values)
-    }
-    let mut width: List[u64] = ir.empty_list()
-    for i in 0u64 .. n {
-        ir.push(
-            mut width,
-            if is_view_ptr(mut p, i) {
-                0u64
-            } else {
-                result_width(m, c, i)
-            },
-        )
-    }
     let mut lidx = check.lowering_index(
         m,
         c,
@@ -1469,7 +1538,7 @@ pub fn plan_program(
         )),
         None => None,
     }
-    PlanStart(program: take p, index: take lidx, base: base, width: take width)
+    PlanStart(program: take p, index: take lidx, base: base, shared_values: take shared_values)
 }
 
 /// `previous` is from the last build under the base of `start`, or empty.
@@ -1485,7 +1554,7 @@ pub fn plan_bodies(
         program: take planned,
         index: take index,
         base: base,
-        width: take width,
+        shared_values: take shared_values,
     ) = take start
     let mut p = take planned
     let mut lidx = take index
@@ -1496,23 +1565,38 @@ pub fn plan_bodies(
     let mut queue: List[u64] = ir.empty_list()
     current = probes()
     let testing = c.test_entry || !list.is_empty(c.test_dispatch)
-    if base != None || testing || c.entry != None && !p.tasks {
-        current
-            .bodies = check.body_rows(
-            m,
-            c,
-            mut lidx,
-            p.header_counts,
-            p.view_ptrs,
-            p.verifier_units,
-            previous.bodies,
-        )
+    let has_rows = base != None || testing || c.entry != None && !p.tasks
+    if has_rows {
+        current.bodies = check.body_rows(m, c, mut lidx, previous.bodies)
     }
     if !check.rows_tell(m, c, lidx, current.bodies) {
         p.admission = Error(check.LEFT_OUT)
     }
+    current.around_all = c.around.all
+    current
+        .view_ptrs = plan_view_ptrs(
+        m,
+        c,
+        mut p,
+        shared_values,
+        lidx,
+        current.bodies,
+        has_rows,
+        previous.around_all,
+        previous.view_ptrs,
+    )
+    let mut width: List[u64] = ir.empty_list()
+    for i in 0u64 .. n {
+        ir.push(
+            mut width,
+            if is_view_ptr(mut p, i) {
+                0u64
+            } else {
+                result_width(m, c, i)
+            },
+        )
+    }
     plan_inline_loans(m, c, current.bodies, mut p)
-    check.note_lent(mut current.bodies, p.header_counts, p.inline_loans)
     current.reads = body_reads(m, c, lidx, current.bodies, previous.reads, mut p.admission)
     p.read = demanded(m, c, p, width, current.reads)
     let mut open: List[bool] = ir.empty_list()
@@ -1534,10 +1618,14 @@ pub fn plan_bodies(
     if testing {
         queue = reached_only(check.tests_reach(c, current.bodies), queue, mut open, mut queued)
     }
-    plan_recursion(c, current.bodies, mut p)
-    check.settle_bodies(m, c, mut lidx, mut current.bodies, p.recursive, previous.bodies)
+    plan_recursion(c, current.bodies, previous.bodies, previous.recursive, mut p)
     p.single = check.single_users(lidx)
     ir.clear(mut p.leaves)
+    current.recursive = if !p.check_all {
+        ir.dup(p.recursive)
+    } else {
+        ir.empty_list()
+    }
     if let Error(_) = view p.admission {
         return (take p, take lidx)
     }
@@ -1560,6 +1648,8 @@ pub fn plan_bodies(
         }
     }
     let mut prepared: List[Option[ObservedProbe]] = if base != None && !same && limit > 0 {
+        prepare_all_locals(m, c, mut p)
+        check.prepare_worker_literals(c, mut lidx)
         initial_probes(m, c, p, lidx, queue)
     } else {
         []
@@ -1575,8 +1665,6 @@ pub fn plan_bodies(
         }
         let key = if let Some(row) = view candidate {
             row.body
-        } else if let Some(kept) = settled_key(previous, lidx, i) && same && next < limit {
-            Some(kept)
         } else if next < limit {
             check.lowering_body_key(
                 m,
@@ -1607,8 +1695,8 @@ pub fn plan_bodies(
                     if saved.body == key && (!saved.indexed || saved.own_raw == ir.narrow(i)) {
                         if let Some(
                             take resolved_callees,
-                        ) = resolve_probe_callees(lidx, saved.callees) {
-                            let same_words = numbered_words(lidx, saved)
+                        ) = resolve_probe_callees(mut lidx, saved.callees) {
+                            let same_words = numbered_words(mut lidx, saved)
                             if same_words != None
                                 && native.planned(p, check.NONE, resolved_callees) == saved.seen {
                                 let same_words = option.unwrap_or(take same_words, ir.empty_list())
@@ -1743,12 +1831,12 @@ fn named_words(
     Some((take out, take functions))
 }
 
-fn numbered_words(lidx: check.LoweringIndex, saved: Probe) -> Option[List[(u32, u64)]] {
+fn numbered_words(mut lidx: check.LoweringIndex, saved: Probe) -> Option[List[(u32, u64)]] {
     let mut out = ir.dup(saved.same)
     for k in 0u64 .. list.len(out) {
         if out[k].0 >= FUNCTION_NUMBER {
             let id = list.get(saved.functions, out[k].1)?
-            out[k] = (out[k].0, int.widen(check.resolve_fn_id(lidx, id)?))
+            out[k] = (out[k].0, int.widen(check.resolve_fn_id(mut lidx, id)?))
         }
     }
     Some(take out)

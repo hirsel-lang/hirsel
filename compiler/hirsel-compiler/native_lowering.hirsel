@@ -1,0 +1,2262 @@
+// Selective lowering reuse backed by per-body recorded `lower_outside` reads and flat `fn_proofs`.
+
+const OWN_NONE: u8 = 0
+
+const OWN_PROOF: u8 = 1
+
+const OWN_AST: u8 = 2
+
+const OWN_LITERAL: u8 = 3
+
+const FLAG_REC_VAL: u8 = 1
+
+const FLAG_NAMED_VAL: u8 = 2
+
+const FLAG_REC_KNOWN: u8 = 64
+
+const FLAG_NAMED_KNOWN: u8 = 128
+
+const LEAF_SINGLE_BIT: u8 = 16
+
+const FACT_UNCHECKED: u8 = 0
+
+const FACT_MATCH: u8 = 1
+
+const FACT_CHANGED: u8 = 2
+
+const FACT_VISITING: u8 = 3
+
+const DEFAULT_CONV_DIGEST: Digest = [0xa2u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+
+const DEFAULT_RESULT_DIGEST: Digest = [0xa3u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+
+const EVERY_RESULT_WORD: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+type SavedFacts: codec {
+    nf: u64,
+    names: List[Digest],
+    around_all: Digest,
+    sig_env: Digest,
+    arc_payloads: Digest,
+    type_decls: List[(Digest, Digest)],
+    files: List[Digest],
+    unit_names: List[String],
+    unit_lens: List[u64],
+    unit_bodies: List[Digest],
+    unit_body_ok: List[bool],
+    fn_sigs: List[Option[Digest]],
+    fn_embeds: List[Option[Digest]],
+    fn_embed_modes: Bytes,
+    fn_convs: List[Option[Digest]],
+    fn_results: List[Option[Digest]],
+    fn_in_called: Bytes,
+    fn_flags: Bytes,
+    fn_leaves: Bytes,
+    const_ids: List[Digest],
+    const_vals: List[Digest],
+    const_raws: List[u32],
+    target_tys: List[(u32, Digest, bool, bool)],
+    target_vals: List[Digest],
+    held_ids: List[u32],
+    held_vals: List[Digest],
+}
+
+fn no_saved_facts() -> SavedFacts {
+    SavedFacts(
+        nf: 0,
+        names: ir.empty_list(),
+        around_all: [0; 8],
+        sig_env: [0; 8],
+        arc_payloads: [0; 8],
+        type_decls: ir.empty_list(),
+        files: ir.empty_list(),
+        unit_names: ir.empty_list(),
+        unit_lens: ir.empty_list(),
+        unit_bodies: ir.empty_list(),
+        unit_body_ok: ir.empty_list(),
+        fn_sigs: ir.empty_list(),
+        fn_embeds: ir.empty_list(),
+        fn_embed_modes: ir.empty_list(),
+        fn_convs: ir.empty_list(),
+        fn_results: ir.empty_list(),
+        fn_in_called: ir.empty_list(),
+        fn_flags: ir.empty_list(),
+        fn_leaves: ir.empty_list(),
+        const_ids: ir.empty_list(),
+        const_vals: ir.empty_list(),
+        const_raws: ir.empty_list(),
+        target_tys: ir.empty_list(),
+        target_vals: ir.empty_list(),
+        held_ids: ir.empty_list(),
+        held_vals: ir.empty_list(),
+    )
+}
+
+type FactCache {
+    has_saved: bool,
+    same_layout: bool,
+    preserve_fact_slots: bool,
+    fast_sigs: bool,
+    type_decls_ok: bool,
+    cur_n: u64,
+    cur_nf: u64,
+    new_to_old: List[u32],
+    old_to_new: List[u32],
+    file_same: List[bool],
+    const_by_id: Map[Digest, u32],
+    const_indexed: bool,
+    sig_state: Bytes,
+    embed_state: Bytes,
+    conv_state: Bytes,
+    result_state: Bytes,
+    rec_state: Bytes,
+    leaf_state: Bytes,
+    named_state: Bytes,
+    const_state: Bytes,
+    target_state: Bytes,
+    held_state: Bytes,
+    old_const_to_new: List[u32],
+    old_target_to_new: List[u32],
+    old_held_to_new: List[u32],
+    next_const_by_raw: Map[u64, u64],
+    next_target_by_key: Map[u64, u64],
+    next_held_by_id: Map[u32, u64],
+}
+
+fn empty_fact_cache() -> FactCache {
+    FactCache(
+        has_saved: false,
+        same_layout: false,
+        preserve_fact_slots: false,
+        fast_sigs: false,
+        type_decls_ok: false,
+        cur_n: 0,
+        cur_nf: 0,
+        new_to_old: ir.empty_list(),
+        old_to_new: ir.empty_list(),
+        file_same: ir.empty_list(),
+        const_by_id: map.new(),
+        const_indexed: false,
+        sig_state: ir.empty_list(),
+        embed_state: ir.empty_list(),
+        conv_state: ir.empty_list(),
+        result_state: ir.empty_list(),
+        rec_state: ir.empty_list(),
+        leaf_state: ir.empty_list(),
+        named_state: ir.empty_list(),
+        const_state: ir.empty_list(),
+        target_state: ir.empty_list(),
+        held_state: ir.empty_list(),
+        old_const_to_new: ir.empty_list(),
+        old_target_to_new: ir.empty_list(),
+        old_held_to_new: ir.empty_list(),
+        next_const_by_raw: map.new(),
+        next_target_by_key: map.new(),
+        next_held_by_id: map.new(),
+    )
+}
+
+fn matched_fn_places(cur_names: List[Digest], old_names: List[Digest]) -> (List[u32], List[u32]) {
+    let n = list.len(cur_names)
+    let mut new_to_old: List[u32] = list.with_capacity(n)
+    let mut places: Map[Digest, u32] = map.new()
+    for k in 0u64 .. list.len(old_names) {
+        let name = old_names[k]
+        let place = if ir.map_contains(places, name) {
+            check.NONE
+        } else {
+            ir.narrow(k)
+        }
+        ir.map_insert(mut places, name, place)
+    }
+    let mut old_to_new: List[u32] = ir.empty_list()
+    ir.fill(mut old_to_new, list.len(old_names), check.NONE)
+    let mut shared: List[bool] = ir.empty_list()
+    ir.fill(mut shared, list.len(old_names), false)
+    for i in 0u64 .. n {
+        let place = option.unwrap_or(ir.map_get(places, cur_names[i]), check.NONE)
+        ir.push(mut new_to_old, place)
+        if place == check.NONE {
+            continue
+        }
+        let user = old_to_new[int.widen(place)]
+        if user == check.NONE {
+            old_to_new[int.widen(place)] = ir.narrow(i)
+        } else {
+            new_to_old[int.widen(user)] = check.NONE
+            new_to_old[i] = check.NONE
+            shared[int.widen(place)] = true
+        }
+    }
+    for k in 0u64 .. list.len(old_to_new) {
+        if shared[k] {
+            old_to_new[k] = check.NONE
+        }
+    }
+    (take new_to_old, take old_to_new)
+}
+
+fn init_fact_cache(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut lidx: check.LoweringIndex,
+    mut batch: Batch,
+) -> FactCache {
+    let n = list.len(c.signatures)
+    let nf = list.len(m.functions)
+    let (eligible, has_saved, same_layout, new_to_old, old_to_new, next_names) = {
+        let cur_names = check.fn_ids_view(lidx)
+        let eligible = !list.is_empty(cur_names) && list.len(cur_names) == n
+        let saved = view s.inputs.facts
+        let old_n = list.len(saved.names)
+        let has_saved = eligible
+            && old_n > 0
+            && list.len(saved.fn_flags) == old_n
+            && list.len(saved.fn_leaves) == old_n
+            && list.len(s.inputs.fn_proofs) == old_n
+        let same_layout = has_saved && saved.nf == nf && saved.names == cur_names
+        let (new_to_old, old_to_new) = if has_saved && !same_layout {
+            matched_fn_places(cur_names, saved.names)
+        } else {
+            (ir.empty_list(), ir.empty_list())
+        }
+        let next_names = if eligible {
+            ir.dup(cur_names)
+        } else {
+            ir.empty_list()
+        }
+        (eligible, has_saved, same_layout, take new_to_old, take old_to_new, take next_names)
+    }
+    let saved = view s.inputs.facts
+    let same_around = has_saved && c.around.all != [0; 8] && saved.around_all == c.around.all
+    let cur_arc = if eligible {
+        check.arc_payloads_key(m, c, mut lidx)
+    } else {
+        [0; 8]
+    }
+    let same_arc = has_saved && saved.arc_payloads == cur_arc
+    let cur_sig_env = if eligible {
+        check.signature_env_digest(m, c, mut lidx)
+    } else {
+        [0; 8]
+    }
+    let same_sig_env = has_saved && saved.sig_env == cur_sig_env
+    let type_decls_ok = if !has_saved || !same_arc {
+        false
+    } else if same_around {
+        true
+    } else {
+        check.type_decls_compatible(m, c, mut lidx, saved.type_decls)
+    }
+    let fast_sigs = same_layout && same_around && same_sig_env && same_arc
+    let n_units = list.len(m.units)
+    let mut unit_names: List[String] = list.with_capacity(n_units)
+    let mut unit_lens: List[u64] = list.with_capacity(n_units)
+    for u in 0u64 .. n_units {
+        ir.push(mut unit_names, ir.dup(m.units[u].name))
+        ir.push(mut unit_lens, m.units[u].len)
+    }
+    let mut unit_bodies: List[Digest] = ir.empty_list()
+    ir.fill(mut unit_bodies, n_units, [0u32; 8])
+    let mut unit_body_ok: List[bool] = ir.empty_list()
+    let has_texts = list.len(c.texts) == nf
+    ir.fill(mut unit_body_ok, n_units, has_texts)
+    if has_texts {
+        for f in 0u64 .. nf {
+            let u: u64 = int.widen(m.functions[f].unit)
+            if u >= n_units {
+                continue
+            }
+            let d = c.texts[f]
+            if d == [0u32; 8] {
+                if !check.signature_only(m.functions[f]) {
+                    unit_body_ok[u] = false
+                }
+                continue
+            }
+            let prev = unit_bodies[u]
+            let mix: u32 = ir.narrow(f + 1)
+            unit_bodies[
+                u
+            ] = [
+                prev[0] ^ d[0] ^ mix,
+                prev[1] ^ d[1],
+                prev[2] ^ d[2],
+                prev[3] ^ d[3],
+                prev[4] ^ d[4],
+                prev[5] ^ d[5],
+                prev[6] ^ d[6],
+                prev[7] ^ d[7],
+            ]
+        }
+    }
+    let mut file_same: List[bool] = ir.empty_list()
+    ir.fill(mut file_same, n_units, false)
+    if has_saved
+        && !list.is_empty(c.around.files)
+        && list.len(c.around.files) == n_units
+        && !list.is_empty(saved.files)
+        && list.len(saved.files) == list.len(saved.unit_names)
+        && list.len(saved.unit_lens) == list.len(saved.unit_names)
+        && list.len(saved.unit_bodies) == list.len(saved.unit_names)
+        && list.len(saved.unit_body_ok) == list.len(saved.unit_names) {
+        if list.len(saved.unit_names) == n_units && saved.unit_names == unit_names {
+            for u in 0u64 .. n_units {
+                file_same[
+                    u
+                ] = unit_body_ok[u]
+                    && saved.unit_body_ok[u]
+                    && saved.unit_lens[u] == unit_lens[u]
+                    && saved.files[u] == c.around.files[u]
+                    && saved.unit_bodies[u] == unit_bodies[u]
+            }
+        } else {
+            let mut by_name: Map[String, u64] = map.new()
+            for k in 0u64 .. list.len(saved.unit_names) {
+                ir.map_insert(mut by_name, ir.dup(saved.unit_names[k]), k)
+            }
+            for u in 0u64 .. n_units {
+                if let Some(k) = ir.map_get(by_name, unit_names[u]) {
+                    file_same[
+                        u
+                    ] = unit_body_ok[u]
+                        && saved.unit_body_ok[k]
+                        && saved.unit_lens[k] == unit_lens[u]
+                        && saved.files[k] == c.around.files[u]
+                        && saved.unit_bodies[k] == unit_bodies[u]
+                }
+            }
+        }
+    }
+    let preserve_fact_slots = same_layout
+        && list.len(saved.const_ids) <= list.len(m.constants) * 2 + 64
+        && list.len(saved.target_tys) <= 256
+        && list.len(saved.held_ids) <= 64
+    let mut next_facts = no_saved_facts()
+    if eligible {
+        next_facts.nf = nf
+        next_facts.names = take next_names
+        next_facts.around_all = c.around.all
+        next_facts.sig_env = cur_sig_env
+        next_facts.arc_payloads = cur_arc
+        next_facts.type_decls = if same_around && !list.is_empty(saved.type_decls) {
+            ir.dup(saved.type_decls)
+        } else {
+            check.type_decls_table(m, c, mut lidx)
+        }
+        next_facts.files = ir.dup(c.around.files)
+        next_facts.unit_names = take unit_names
+        next_facts.unit_lens = take unit_lens
+        next_facts.unit_bodies = take unit_bodies
+        next_facts.unit_body_ok = take unit_body_ok
+        ir.fill(mut next_facts.fn_sigs, n, None)
+        ir.fill(mut next_facts.fn_embeds, n, None)
+        ir.fill(mut next_facts.fn_embed_modes, n, 0u8)
+        ir.fill(mut next_facts.fn_convs, n, None)
+        ir.fill(mut next_facts.fn_results, n, None)
+        next_facts.fn_in_called = list.with_capacity(n)
+        for i in 0u64 .. n {
+            ir.push(
+                mut next_facts.fn_in_called,
+                if check.fn_in_called(lidx, i) {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+        }
+        ir.fill(mut next_facts.fn_flags, n, 0u8)
+        ir.fill(mut next_facts.fn_leaves, n, 0u8)
+        if preserve_fact_slots {
+            next_facts.const_ids = ir.dup(saved.const_ids)
+            next_facts.const_vals = ir.dup(saved.const_vals)
+            next_facts.const_raws = ir.dup(saved.const_raws)
+            next_facts.target_tys = ir.dup(saved.target_tys)
+            next_facts.target_vals = ir.dup(saved.target_vals)
+            next_facts.held_ids = ir.dup(saved.held_ids)
+            next_facts.held_vals = ir.dup(saved.held_vals)
+        }
+        batch.next.fn_proofs = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            ir.push(mut batch.next.fn_proofs, None)
+        }
+    }
+    batch.next.facts = take next_facts
+    let mut cache = empty_fact_cache()
+    cache.has_saved = has_saved
+    cache.same_layout = same_layout
+    cache.preserve_fact_slots = preserve_fact_slots
+    cache.fast_sigs = fast_sigs
+    cache.type_decls_ok = type_decls_ok
+    cache.cur_n = n
+    cache.cur_nf = nf
+    cache.new_to_old = take new_to_old
+    cache.old_to_new = take old_to_new
+    cache.file_same = take file_same
+    if has_saved {
+        ir.fill(mut cache.sig_state, n, FACT_UNCHECKED)
+        ir.fill(mut cache.embed_state, n, FACT_UNCHECKED)
+        ir.fill(mut cache.conv_state, n, FACT_UNCHECKED)
+        ir.fill(mut cache.result_state, n, FACT_UNCHECKED)
+        ir.fill(mut cache.rec_state, n, FACT_UNCHECKED)
+        ir.fill(mut cache.leaf_state, n, FACT_UNCHECKED)
+        ir.fill(mut cache.named_state, n, FACT_UNCHECKED)
+        ir.fill(mut cache.const_state, list.len(saved.const_ids), FACT_UNCHECKED)
+        ir.fill(mut cache.target_state, list.len(saved.target_tys), FACT_UNCHECKED)
+        ir.fill(mut cache.held_state, list.len(saved.held_ids), FACT_UNCHECKED)
+        ir.fill(mut cache.old_const_to_new, list.len(saved.const_ids), check.NONE)
+        ir.fill(mut cache.old_target_to_new, list.len(saved.target_tys), check.NONE)
+        ir.fill(mut cache.old_held_to_new, list.len(saved.held_ids), check.NONE)
+    }
+    take cache
+}
+
+fn old_fn_slot(cache: FactCache, new_i: u64) -> Option[u64] {
+    if !cache.has_saved || new_i >= cache.cur_n {
+        return None
+    }
+    if cache.same_layout {
+        return Some(new_i)
+    }
+    let old = cache.new_to_old[new_i]
+    if old == check.NONE {
+        None
+    } else {
+        Some(int.widen(old))
+    }
+}
+
+fn new_fn_slot(cache: FactCache, old_i: u64) -> Option[u64] {
+    if !cache.has_saved {
+        return None
+    }
+    if cache.same_layout {
+        if old_i < cache.cur_n {
+            return Some(old_i)
+        }
+        return None
+    }
+    if old_i >= list.len(cache.old_to_new) {
+        return None
+    }
+    let cur = cache.old_to_new[old_i]
+    if cur == check.NONE {
+        None
+    } else {
+        Some(int.widen(cur))
+    }
+}
+
+fn convention_digest(p: lower.Program, f: u64) -> Digest {
+    let hc = if f < list.len(p.header_counts) {
+        p.header_counts[f]
+    } else {
+        0u64
+    }
+    let vp = f < list.len(p.view_ptrs) && p.view_ptrs[f]
+    let has_loans = f < list.len(p.inline_loans) && !list.is_empty(p.inline_loans[f])
+    if hc == 0 && !vp && !has_loans {
+        return DEFAULT_CONV_DIGEST
+    }
+    let mut buf: Bytes = [0xa2u8]
+    ir.put_word_le(mut buf, hc)
+    ir.put_byte(
+        mut buf,
+        if vp {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    if has_loans {
+        let loans = view p.inline_loans[f]
+        ir.put_word_le(mut buf, list.len(loans))
+        for (stride, size) in loans {
+            ir.put_word_le(mut buf, stride)
+            ir.put_word_le(mut buf, size)
+        }
+    } else {
+        ir.put_word_le(mut buf, 0u64)
+    }
+    check.digest_bytes(buf)
+}
+
+fn result_words_digest(p: lower.Program, lidx: check.LoweringIndex, f: u64) -> Digest {
+    let read = if f < list.len(p.read) {
+        p.read[f]
+    } else {
+        EVERY_RESULT_WORD
+    }
+    let has_known = f < list.len(p.known) && !list.is_empty(p.known[f])
+    if read == EVERY_RESULT_WORD && !has_known {
+        return DEFAULT_RESULT_DIGEST
+    }
+    let mut buf: Bytes = [0xa3u8]
+    ir.put_word_le(mut buf, read)
+    if has_known {
+        let words = view p.known[f]
+        ir.put_word_le(mut buf, list.len(words))
+        for word in words {
+            ir.put_word_le(mut buf, word.0)
+            let target_id = if word.0 >= lower.FUNCTION_NUMBER {
+                match ir.map_get(p.function_ids, ir.narrow::[u64, u32](word.1)) {
+                    Some(d) => Some(d),
+                    None => check.fn_canonical_id(lidx, word.1),
+                }
+            } else {
+                None
+            }
+            match target_id {
+                Some(d) => {
+                    ir.put_byte(mut buf, 1u8)
+                    append_digest(mut buf, d)
+                }
+                None => {
+                    ir.put_byte(mut buf, 0u8)
+                    ir.put_word_le(mut buf, word.1)
+                }
+            }
+        }
+    } else {
+        ir.put_word_le(mut buf, 0u64)
+    }
+    check.digest_bytes(buf)
+}
+
+fn compute_own_key(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    i: u64,
+) -> Option[(u8, Digest)] {
+    let nf = list.len(m.functions)
+    if i < nf {
+        if let Some(d) = check.own_proof_key(m, c, lidx, p.verifier_units, i) {
+            return Some((OWN_PROOF, d))
+        }
+        if let Some(d) = check.own_ast_key(m, c, mut lidx, p.verifier_units, i) {
+            return Some((OWN_AST, d))
+        }
+        return None
+    }
+    if i < list.len(c.signatures) {
+        if let Some(d) = check.own_literal_key(m, c, mut lidx, i) {
+            return Some((OWN_LITERAL, d))
+        }
+    }
+    None
+}
+
+fn check_own_key(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    i: u64,
+    mode: u8,
+    expected: Digest,
+) -> bool {
+    if mode == OWN_PROOF {
+        check.own_proof_key(m, c, lidx, p.verifier_units, i) == Some(expected)
+    } else if mode == OWN_AST {
+        check.own_ast_key(m, c, mut lidx, p.verifier_units, i) == Some(expected)
+    } else if mode == OWN_LITERAL {
+        check.own_literal_key(m, c, mut lidx, i) == Some(expected)
+    } else {
+        false
+    }
+}
+
+fn validate_sig(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut lidx: check.LoweringIndex,
+    old_f: u64,
+    new_f: u64,
+) -> bool {
+    let st = cache.sig_state[new_f]
+    if st == FACT_MATCH {
+        return true
+    }
+    if st == FACT_CHANGED {
+        return false
+    }
+    if old_f >= list.len(saved.fn_sigs) {
+        cache.sig_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let Some(expected) = saved.fn_sigs[old_f] else {
+        cache.sig_state[new_f] = FACT_CHANGED
+        return false
+    }
+    if cache.fast_sigs
+        && new_f < cache.cur_nf
+        && old_f == new_f
+        && old_f < list.len(saved.fn_in_called)
+        && check.fn_in_called(lidx, new_f) == (saved.fn_in_called[old_f] != 0) {
+        cache.sig_state[new_f] = FACT_MATCH
+        if new_f < list.len(next_facts.fn_sigs) && option.is_none(next_facts.fn_sigs[new_f]) {
+            next_facts.fn_sigs[new_f] = Some(expected)
+        }
+        return true
+    }
+    let actual = check.fn_sig_key(m, c, mut lidx, new_f)
+    if new_f < list.len(next_facts.fn_sigs) {
+        next_facts.fn_sigs[new_f] = Some(actual)
+    }
+    if actual == expected {
+        cache.sig_state[new_f] = FACT_MATCH
+        true
+    } else {
+        cache.sig_state[new_f] = FACT_CHANGED
+        false
+    }
+}
+
+fn validate_embed(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    old_f: u64,
+    new_f: u64,
+) -> bool {
+    let st = cache.embed_state[new_f]
+    if st == FACT_MATCH {
+        return true
+    }
+    if st == FACT_CHANGED {
+        return false
+    }
+    if !cache.type_decls_ok
+        || old_f >= list.len(saved.fn_embeds)
+        || old_f >= list.len(saved.fn_embed_modes) {
+        cache.embed_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let mode = saved.fn_embed_modes[old_f]
+    let Some(expected) = saved.fn_embeds[old_f] else {
+        cache.embed_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let ok = check_own_key(m, c, p, mut lidx, new_f, mode, expected)
+    if ok {
+        cache.embed_state[new_f] = FACT_MATCH
+        if new_f < list.len(next_facts.fn_embeds) && option.is_none(next_facts.fn_embeds[new_f]) {
+            next_facts.fn_embeds[new_f] = Some(expected)
+            next_facts.fn_embed_modes[new_f] = mode
+        }
+        true
+    } else {
+        cache.embed_state[new_f] = FACT_CHANGED
+        false
+    }
+}
+
+fn validate_conv(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    p: lower.Program,
+    old_f: u64,
+    new_f: u64,
+) -> bool {
+    let st = cache.conv_state[new_f]
+    if st == FACT_MATCH {
+        return true
+    }
+    if st == FACT_CHANGED {
+        return false
+    }
+    if old_f >= list.len(saved.fn_convs) {
+        cache.conv_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let Some(expected) = saved.fn_convs[old_f] else {
+        cache.conv_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let actual = convention_digest(p, new_f)
+    if new_f < list.len(next_facts.fn_convs) {
+        next_facts.fn_convs[new_f] = Some(actual)
+    }
+    if actual == expected {
+        cache.conv_state[new_f] = FACT_MATCH
+        true
+    } else {
+        cache.conv_state[new_f] = FACT_CHANGED
+        false
+    }
+}
+
+fn validate_result(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    p: lower.Program,
+    lidx: check.LoweringIndex,
+    old_f: u64,
+    new_f: u64,
+) -> bool {
+    let st = cache.result_state[new_f]
+    if st == FACT_MATCH {
+        return true
+    }
+    if st == FACT_CHANGED {
+        return false
+    }
+    if old_f >= list.len(saved.fn_results) {
+        cache.result_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let Some(expected) = saved.fn_results[old_f] else {
+        cache.result_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let actual = result_words_digest(p, lidx, new_f)
+    if new_f < list.len(next_facts.fn_results) {
+        next_facts.fn_results[new_f] = Some(actual)
+    }
+    if actual == expected {
+        cache.result_state[new_f] = FACT_MATCH
+        true
+    } else {
+        cache.result_state[new_f] = FACT_CHANGED
+        false
+    }
+}
+
+fn validate_rec(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    p: lower.Program,
+    old_f: u64,
+    new_f: u64,
+) -> bool {
+    let st = cache.rec_state[new_f]
+    if st == FACT_MATCH {
+        return true
+    }
+    if st == FACT_CHANGED {
+        return false
+    }
+    if old_f >= list.len(saved.fn_flags) || saved.fn_flags[old_f] & FLAG_REC_KNOWN == 0 {
+        cache.rec_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let expected = saved.fn_flags[old_f] & FLAG_REC_VAL != 0
+    let actual = new_f < list.len(p.recursive) && p.recursive[new_f]
+    if new_f < list.len(next_facts.fn_flags) {
+        let mut f = next_facts.fn_flags[new_f] | FLAG_REC_KNOWN
+        if actual {
+            f = f | FLAG_REC_VAL
+        }
+        next_facts.fn_flags[new_f] = f
+    }
+    if actual == expected {
+        cache.rec_state[new_f] = FACT_MATCH
+        true
+    } else {
+        cache.rec_state[new_f] = FACT_CHANGED
+        false
+    }
+}
+
+fn validate_named(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    lidx: check.LoweringIndex,
+    old_f: u64,
+    new_f: u64,
+) -> bool {
+    let st = cache.named_state[new_f]
+    if st == FACT_MATCH {
+        return true
+    }
+    if st == FACT_CHANGED {
+        return false
+    }
+    if old_f >= list.len(saved.fn_flags) || saved.fn_flags[old_f] & FLAG_NAMED_KNOWN == 0 {
+        cache.named_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let expected = saved.fn_flags[old_f] & FLAG_NAMED_VAL != 0
+    let actual = check.fn_in_called(lidx, new_f)
+    if new_f < list.len(next_facts.fn_flags) {
+        let mut f = next_facts.fn_flags[new_f] | FLAG_NAMED_KNOWN
+        if actual {
+            f = f | FLAG_NAMED_VAL
+        }
+        next_facts.fn_flags[new_f] = f
+    }
+    if actual == expected {
+        cache.named_state[new_f] = FACT_MATCH
+        true
+    } else {
+        cache.named_state[new_f] = FACT_CHANGED
+        false
+    }
+}
+
+fn leaf_fast_unchanged(
+    saved: SavedFacts,
+    prev_bodies: check.BodyRows,
+    cur_bodies: check.BodyRows,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut lidx: check.LoweringIndex,
+    old_f: u64,
+    new_f: u64,
+    depth: u64,
+) -> bool {
+    if depth > 12 || !cache.type_decls_ok || new_f >= cache.cur_nf {
+        return false
+    }
+    if check.kept_body(lidx, new_f) != Some(old_f) {
+        return false
+    }
+    if !validate_sig(saved, mut cache, mut next_facts, m, c, mut lidx, old_f, new_f) {
+        return false
+    }
+    if !check.body_own_embeds(cur_bodies, new_f) {
+        return !check.body_own_embeds(prev_bodies, old_f)
+    }
+    let (callees, own_rec) = check.named_calls(cur_bodies, new_f)
+    if own_rec {
+        return false
+    }
+    for h in callees {
+        if h >= cache.cur_nf {
+            return false
+        }
+        let Some(old_h) = old_fn_slot(cache, h) else {
+            return false
+        }
+        if !validate_sig(saved, mut cache, mut next_facts, m, c, mut lidx, old_h, h) {
+            return false
+        }
+        if check.body_own_embeds(cur_bodies, h) || check.body_own_embeds(prev_bodies, old_h) {
+            if !leaf_fast_unchanged(
+                saved,
+                prev_bodies,
+                cur_bodies,
+                mut cache,
+                mut next_facts,
+                m,
+                c,
+                mut lidx,
+                old_h,
+                h,
+                depth + 1,
+            ) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn validate_leaf(
+    saved: SavedFacts,
+    prev_bodies: check.BodyRows,
+    cur_bodies: check.BodyRows,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    old_f: u64,
+    new_f: u64,
+) -> bool {
+    let st = cache.leaf_state[new_f]
+    if st == FACT_MATCH {
+        return true
+    }
+    if st == FACT_CHANGED {
+        return false
+    }
+    if old_f >= list.len(saved.fn_leaves) {
+        cache.leaf_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let expected = saved.fn_leaves[old_f]
+    if expected == 0 {
+        cache.leaf_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let expected_single = (expected & LEAF_SINGLE_BIT) != 0
+    let cur_single = new_f < list.len(p.single) && p.single[new_f]
+    if expected_single != cur_single {
+        cache.leaf_state[new_f] = FACT_CHANGED
+        return false
+    }
+    if st != FACT_VISITING {
+        cache.leaf_state[new_f] = FACT_VISITING
+        if leaf_fast_unchanged(
+            saved,
+            prev_bodies,
+            cur_bodies,
+            mut cache,
+            mut next_facts,
+            m,
+            c,
+            mut lidx,
+            old_f,
+            new_f,
+            0,
+        ) {
+            cache.leaf_state[new_f] = FACT_MATCH
+            if new_f < list.len(next_facts.fn_leaves) && next_facts.fn_leaves[new_f] == 0 {
+                next_facts.fn_leaves[new_f] = expected
+            }
+            return true
+        }
+    }
+    if check.left_unread(m, c, new_f) {
+        cache.leaf_state[new_f] = FACT_CHANGED
+        return false
+    }
+    let actual = lower.leaf_facts_only(m, c, mut p, new_f)
+    if new_f < list.len(next_facts.fn_leaves) {
+        next_facts.fn_leaves[new_f] = actual
+    }
+    if actual == expected {
+        cache.leaf_state[new_f] = FACT_MATCH
+        true
+    } else {
+        cache.leaf_state[new_f] = FACT_CHANGED
+        false
+    }
+}
+
+fn resolve_const_slot(
+    m: source.syntax.Module,
+    mut lidx: check.LoweringIndex,
+    mut cache: FactCache,
+    hint: u32,
+    cid: Digest,
+) -> Option[u64] {
+    let hi: u64 = int.widen(hint)
+    if hi < list.len(m.constants) && check.const_canonical_id(m, mut lidx, hi) == Some(cid) {
+        return Some(hi)
+    }
+    if !cache.const_indexed {
+        cache.const_indexed = true
+        for k in 0u64 .. list.len(m.constants) {
+            if let Some(d) = check.const_canonical_id(m, mut lidx, k) {
+                let slot = if ir.map_contains(cache.const_by_id, d) {
+                    check.NONE
+                } else {
+                    ir.narrow(k)
+                }
+                ir.map_insert(mut cache.const_by_id, d, slot)
+            }
+        }
+    }
+    let k = ir.map_get(cache.const_by_id, cid)?
+    if k == check.NONE {
+        None
+    } else {
+        Some(int.widen(k))
+    }
+}
+
+fn validate_const(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut lidx: check.LoweringIndex,
+    old_slot: u64,
+) -> Option[u64] {
+    if old_slot >= list.len(saved.const_ids) {
+        return None
+    }
+    let st = cache.const_state[old_slot]
+    if st == FACT_MATCH {
+        return Some(int.widen(cache.old_const_to_new[old_slot]))
+    }
+    if st == FACT_CHANGED {
+        return None
+    }
+    let cid = saved.const_ids[old_slot]
+    let Some(
+        new_k,
+    ) = resolve_const_slot(m, mut lidx, mut cache, saved.const_raws[old_slot], cid) else {
+        cache.const_state[old_slot] = FACT_CHANGED
+        return None
+    }
+    let Some(actual) = check.const_value_key(m, c, mut lidx, new_k) else {
+        cache.const_state[old_slot] = FACT_CHANGED
+        return None
+    }
+    if actual != saved.const_vals[old_slot] {
+        cache.const_state[old_slot] = FACT_CHANGED
+        return None
+    }
+    let new_slot = if cache.preserve_fact_slots {
+        next_facts.const_raws[old_slot] = ir.narrow(new_k)
+        ir.map_insert(mut cache.next_const_by_raw, new_k, old_slot)
+        old_slot
+    } else if let Some(existing) = ir.map_get(cache.next_const_by_raw, new_k) {
+        existing
+    } else {
+        let slot = list.len(next_facts.const_ids)
+        ir.push(mut next_facts.const_ids, cid)
+        ir.push(mut next_facts.const_vals, actual)
+        ir.push(mut next_facts.const_raws, ir.narrow(new_k))
+        ir.map_insert(mut cache.next_const_by_raw, new_k, slot)
+        slot
+    }
+    cache.const_state[old_slot] = FACT_MATCH
+    cache.old_const_to_new[old_slot] = ir.narrow(new_slot)
+    Some(new_slot)
+}
+
+fn validate_target(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    old_slot: u64,
+) -> Option[u64] {
+    if old_slot >= list.len(saved.target_tys) {
+        return None
+    }
+    let st = cache.target_state[old_slot]
+    if st == FACT_MATCH {
+        return Some(int.widen(cache.old_target_to_new[old_slot]))
+    }
+    if st == FACT_CHANGED {
+        return None
+    }
+    let (hint_ft, td, literals, saved_whole) = saved.target_tys[old_slot]
+    let cur_whole = p.bodies == lower.Whole
+    if saved_whole != cur_whole {
+        cache.target_state[old_slot] = FACT_CHANGED
+        return None
+    }
+    let Some(new_ft) = check.resolve_callable_type(m, c, mut lidx, hint_ft, td) else {
+        cache.target_state[old_slot] = FACT_CHANGED
+        return None
+    }
+    let actual = check.targets_key(m, c, lidx, new_ft, literals, cur_whole)
+    if actual != saved.target_vals[old_slot] {
+        cache.target_state[old_slot] = FACT_CHANGED
+        return None
+    }
+    let mut raw_key = int.widen::[u32, u64](new_ft) * 2
+    if literals {
+        raw_key += 1
+    }
+    let new_slot = if cache.preserve_fact_slots {
+        next_facts.target_tys[old_slot] = (new_ft, td, literals, cur_whole)
+        ir.map_insert(mut cache.next_target_by_key, raw_key, old_slot)
+        old_slot
+    } else if let Some(existing) = ir.map_get(cache.next_target_by_key, raw_key) {
+        existing
+    } else {
+        let slot = list.len(next_facts.target_tys)
+        ir.push(mut next_facts.target_tys, (new_ft, td, literals, cur_whole))
+        ir.push(mut next_facts.target_vals, actual)
+        ir.map_insert(mut cache.next_target_by_key, raw_key, slot)
+        slot
+    }
+    cache.target_state[old_slot] = FACT_MATCH
+    cache.old_target_to_new[old_slot] = ir.narrow(new_slot)
+    Some(new_slot)
+}
+
+fn validate_held(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    old_slot: u64,
+) -> Option[u64] {
+    if old_slot >= list.len(saved.held_ids) {
+        return None
+    }
+    let st = cache.held_state[old_slot]
+    if st == FACT_MATCH {
+        return Some(int.widen(cache.old_held_to_new[old_slot]))
+    }
+    if st == FACT_CHANGED {
+        return None
+    }
+    let held = saved.held_ids[old_slot]
+    let actual = check.held_payloads_key(m, c, mut lidx, p.held_takes, held)
+    if actual != saved.held_vals[old_slot] {
+        cache.held_state[old_slot] = FACT_CHANGED
+        return None
+    }
+    let new_slot = if cache.preserve_fact_slots {
+        ir.map_insert(mut cache.next_held_by_id, held, old_slot)
+        old_slot
+    } else if let Some(existing) = ir.map_get(cache.next_held_by_id, held) {
+        existing
+    } else {
+        let slot = list.len(next_facts.held_ids)
+        ir.push(mut next_facts.held_ids, held)
+        ir.push(mut next_facts.held_vals, actual)
+        ir.map_insert(mut cache.next_held_by_id, held, slot)
+        slot
+    }
+    cache.held_state[old_slot] = FACT_MATCH
+    cache.old_held_to_new[old_slot] = ir.narrow(new_slot)
+    Some(new_slot)
+}
+
+// Validate every fact in `outside` against `saved`, returning `Some((remapped_outside, remapped))`
+// when all facts match. Also fills `embedded` with any `EMBEDDED` new function indices.
+fn validate_outside(
+    saved: SavedFacts,
+    prev_bodies: check.BodyRows,
+    cur_bodies: check.BodyRows,
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    outside: List[u64],
+    mut embedded: List[u64],
+) -> Option[(List[u64], bool)] {
+    let len = list.len(outside)
+    let mut remapped = false
+    let mut out: List[u64] = ir.empty_list()
+    for k in 0u64 .. len {
+        let entry = outside[k]
+        let kind: u8 = ir.narrow(entry >> 32)
+        let old_id = entry & 0xFFFF_FFFFu64
+        let new_id = if kind == lower.CONSTANT_VALUE {
+            validate_const(saved, mut cache, mut next_facts, m, c, mut lidx, old_id)?
+        } else if kind == lower.TARGETS {
+            validate_target(saved, mut cache, mut next_facts, m, c, p, mut lidx, old_id)?
+        } else if kind == lower.HELD_PAYLOADS {
+            validate_held(saved, mut cache, mut next_facts, m, c, p, mut lidx, old_id)?
+        } else {
+            let new_f = new_fn_slot(cache, old_id)?
+            let ok = if kind == lower.SIGNATURE {
+                validate_sig(saved, mut cache, mut next_facts, m, c, mut lidx, old_id, new_f)
+            } else if kind == lower.EMBEDDED {
+                ir.push(mut embedded, new_f)
+                validate_embed(saved, mut cache, mut next_facts, m, c, p, mut lidx, old_id, new_f)
+            } else if kind == lower.CONVENTION {
+                validate_conv(saved, mut cache, mut next_facts, p, old_id, new_f)
+            } else if kind == lower.RESULT_WORDS {
+                validate_result(saved, mut cache, mut next_facts, p, lidx, old_id, new_f)
+            } else if kind == lower.RECURSION {
+                validate_rec(saved, mut cache, mut next_facts, p, old_id, new_f)
+            } else if kind == lower.LEAF {
+                validate_leaf(
+                    saved,
+                    prev_bodies,
+                    cur_bodies,
+                    mut cache,
+                    mut next_facts,
+                    m,
+                    c,
+                    mut p,
+                    mut lidx,
+                    old_id,
+                    new_f,
+                )
+            } else if kind == lower.NAMED_VALUE {
+                validate_named(saved, mut cache, mut next_facts, lidx, old_id, new_f)
+            } else {
+                false
+            }
+            if !ok {
+                return None
+            }
+            new_f
+        }
+        if new_id != old_id {
+            if !remapped {
+                remapped = true
+                out = list.with_capacity(len)
+                for j in 0u64 .. k {
+                    ir.push(mut out, outside[j])
+                }
+            }
+            ir.push(mut out, lower.outside_fact(kind, new_id))
+        } else if remapped {
+            ir.push(mut out, entry)
+        }
+    }
+    Some((take out, remapped))
+}
+
+fn site_matches(
+    cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    expected: String,
+    embedded: List[u64],
+    mut marks: check.TypeMarks,
+) -> bool {
+    let mut unchanged = match check.body_unit(m, c, i) {
+        Some(u) => int.widen(u) < list.len(cache.file_same) && cache.file_same[int.widen(u)],
+        None => false,
+    }
+    if unchanged {
+        for g in embedded {
+            if g >= list.len(m.functions) {
+                unchanged = false
+                break
+            }
+            let gu: u64 = int.widen(m.functions[g].unit)
+            if gu >= list.len(cache.file_same) || !cache.file_same[gu] {
+                unchanged = false
+                break
+            }
+        }
+    }
+    if unchanged {
+        return true
+    }
+    match check.body_sites_for(m, c, i, embedded, mut marks) {
+        Some(actual) => actual == expected,
+        None => false,
+    }
+}
+
+fn all_fn_refs(ids: List[u32], n: u64) -> bool {
+    for id in ids {
+        if int.widen(id) >= n {
+            return false
+        }
+    }
+    true
+}
+
+// Replay function `id` (`id < n`) via `s.inputs.fn_proofs` + `s.inputs.facts`, or helper (`id >= n`)
+// via `s.inputs.proofs`.
+fn replay_member_discovery(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    mut p: lower.Program,
+    base: Option[Digest],
+    mut lidx: check.LoweringIndex,
+    mut marks: check.TypeMarks,
+) -> Option[(member.Member, List[u32])] {
+    let current_base = base?
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    if i >= n {
+        return replay_helper_discovery(s, mut batch, m, c, id, mut p, current_base, mut lidx)
+    }
+    let old_i = old_fn_slot(cache, i)?
+    let Some(saved) = view s.inputs.fn_proofs[old_i] else {
+        return None
+    }
+    if saved.base != current_base || !cache.type_decls_ok {
+        return None
+    }
+    if saved.indexed && saved.own_raw != id {
+        return None
+    }
+    if saved.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 {
+        return None
+    }
+    if !check_own_key(m, c, p, mut lidx, i, saved.own_mode, saved.own_key) {
+        return None
+    }
+    if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+        if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
+            return None
+        }
+    }
+    let mut embedded: List[u64] = ir.empty_list()
+    let (
+        take remapped_outside,
+        remapped,
+    ) = validate_outside(
+        s.inputs.facts,
+        lower.planned_calls(s.inputs.probes),
+        lower.planned_calls(batch.next.probes),
+        mut cache,
+        mut batch.next.facts,
+        m,
+        c,
+        mut p,
+        mut lidx,
+        saved.outside,
+        mut embedded,
+    )?
+    if let Some(expected_site) = view saved.site {
+        if !site_matches(cache, m, c, i, expected_site, embedded, mut marks) {
+            return None
+        }
+    }
+    let h_start = list.len(p.helpers)
+    let edges = if cache.same_layout && saved.fn_only_edges {
+        ir.dup(saved.raw_edges)
+    } else {
+        let Some(
+            take resolved,
+        ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
+            forget_helpers(mut p, mut batch, h_start)
+            return None
+        }
+        take resolved
+    }
+    if lower.bounds_current(p, edges, saved.queries) != premises.Match {
+        forget_helpers(mut p, mut batch, h_start)
+        return None
+    }
+    let callees = if cache.same_layout && saved.fn_only_callees {
+        ir.dup(saved.raw_callees)
+    } else {
+        let Some(
+            take resolved,
+        ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
+            forget_helpers(mut p, mut batch, h_start)
+            return None
+        }
+        take resolved
+    }
+    let Some(take item) = stored_member(mut batch, id, saved.fingerprint, callees) else {
+        forget_helpers(mut p, mut batch, h_start)
+        return None
+    }
+    ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, ir.dup(callees)))
+    if cache.same_layout && !remapped && saved.own_raw == id {
+        ir.push(mut batch.kept_proofs, (i, old_i))
+    } else if i < list.len(batch.next.fn_proofs) {
+        let next_outside = if remapped {
+            take remapped_outside
+        } else {
+            ir.dup(saved.outside)
+        }
+        let fn_only_e = all_fn_refs(edges, n)
+        let fn_only_c = all_fn_refs(callees, n)
+        batch.next.fn_proofs[
+            i
+        ] = Some(SavedDiscovery(
+            base: saved.base,
+            own_mode: saved.own_mode,
+            own_key: saved.own_key,
+            outside: take next_outside,
+            outside_flags: saved.outside_flags,
+            pool_digest: saved.pool_digest,
+            queries: ir.dup(saved.queries),
+            site: ir.dup(saved.site),
+            edges: ir.dup(saved.edges),
+            raw_edges: if fn_only_e {
+                ir.dup(edges)
+            } else {
+                ir.empty_list()
+            },
+            fn_only_edges: fn_only_e,
+            fingerprint: saved.fingerprint,
+            callees: ir.dup(saved.callees),
+            raw_callees: if fn_only_c {
+                take callees
+            } else {
+                ir.empty_list()
+            },
+            fn_only_callees: fn_only_c,
+            indexed: saved.indexed,
+            own_raw: id,
+        ))
+    }
+    batch.next.replayed += 1
+    push_bare(mut batch, m, n, p, id)
+    let last_row = list.len(batch.next.rows) - 1
+    batch.next.rows[last_row].reused = true
+    batch.next.rows[last_row].replayed = true
+    Some((take item, take edges))
+}
+
+fn replay_helper_discovery(
+    s: Session,
+    mut batch: Batch,
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    mut p: lower.Program,
+    current_base: Digest,
+    mut lidx: check.LoweringIndex,
+) -> Option[(member.Member, List[u32])] {
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    let lk = member_lowering_id(m, c, p, mut lidx, i)?
+    let Some(saved) = map.get(s.inputs.proofs, lk) else {
+        return None
+    }
+    let body = helper_body_key(m, c, p, mut lidx, i)?
+    if saved.base != current_base || saved.own_key != body {
+        return None
+    }
+    let h_start = list.len(p.helpers)
+    let Some(take edges) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
+        forget_helpers(mut p, mut batch, h_start)
+        return None
+    }
+    let Some(
+        take callees,
+    ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
+        forget_helpers(mut p, mut batch, h_start)
+        return None
+    }
+    let Some(take item) = stored_member(mut batch, id, saved.fingerprint, callees) else {
+        forget_helpers(mut p, mut batch, h_start)
+        return None
+    }
+    ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, take callees))
+    ir.map_insert(mut batch.next.proofs, lk, ir.dup(saved))
+    batch.next.replayed += 1
+    push_bare(mut batch, m, n, p, id)
+    let last_row = list.len(batch.next.rows) - 1
+    batch.next.rows[last_row].reused = true
+    batch.next.rows[last_row].replayed = true
+    Some((take item, take edges))
+}
+
+fn helper_body_key(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    i: u64,
+) -> Option[Digest] {
+    let n = list.len(c.signatures)
+    if i < n {
+        return None
+    }
+    let idx = i - n
+    if idx >= list.len(p.helpers) {
+        return None
+    }
+    let (action, arg) = p.helpers[idx]
+    check.lowering_helper_key(
+        m,
+        c,
+        mut lidx,
+        action,
+        arg,
+        p.header_counts,
+        lower.is_finalizer_helper(action),
+        lower.is_fn_helper(action),
+        lower.is_dispatch_helper(action),
+    )
+}
+
+fn record_outside_facts(
+    mut cache: FactCache,
+    mut next_facts: SavedFacts,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    raw_outside: List[u64],
+    mut embedded: List[u64],
+) -> Option[List[u64]] {
+    let n = list.len(c.signatures)
+    let mut out: List[u64] = list.with_capacity(list.len(raw_outside))
+    for entry in raw_outside {
+        let kind: u8 = ir.narrow(entry >> 32)
+        let id = entry & 0xFFFF_FFFFu64
+        if kind == lower.CONSTANT_VALUE {
+            let slot = if let Some(existing) = ir.map_get(cache.next_const_by_raw, id) {
+                existing
+            } else {
+                let cid = check.const_canonical_id(m, mut lidx, id)?
+                let val = check.const_value_key(m, c, mut lidx, id)?
+                let s = list.len(next_facts.const_ids)
+                ir.push(mut next_facts.const_ids, cid)
+                ir.push(mut next_facts.const_vals, val)
+                ir.push(mut next_facts.const_raws, ir.narrow(id))
+                ir.map_insert(mut cache.next_const_by_raw, id, s)
+                s
+            }
+            ir.push(mut out, lower.outside_fact(kind, slot))
+        } else if kind == lower.TARGETS {
+            let slot = if let Some(existing) = ir.map_get(cache.next_target_by_key, id) {
+                existing
+            } else {
+                let ft: u32 = ir.narrow(id / 2)
+                let literals = (id & 1) != 0
+                let whole = p.bodies == lower.Whole
+                let td = check.lowering_type_digest(m, c, mut lidx, ft)
+                let val = check.targets_key(m, c, lidx, ft, literals, whole)
+                let s = list.len(next_facts.target_tys)
+                ir.push(mut next_facts.target_tys, (ft, td, literals, whole))
+                ir.push(mut next_facts.target_vals, val)
+                ir.map_insert(mut cache.next_target_by_key, id, s)
+                s
+            }
+            ir.push(mut out, lower.outside_fact(kind, slot))
+        } else if kind == lower.HELD_PAYLOADS {
+            let held: u32 = ir.narrow(id)
+            let slot = if let Some(existing) = ir.map_get(cache.next_held_by_id, held) {
+                existing
+            } else {
+                let val = check.held_payloads_key(m, c, mut lidx, p.held_takes, held)
+                let s = list.len(next_facts.held_ids)
+                ir.push(mut next_facts.held_ids, held)
+                ir.push(mut next_facts.held_vals, val)
+                ir.map_insert(mut cache.next_held_by_id, held, s)
+                s
+            }
+            ir.push(mut out, lower.outside_fact(kind, slot))
+        } else {
+            if id >= n || id >= list.len(next_facts.fn_flags) {
+                return None
+            }
+            if kind == lower.SIGNATURE {
+                if option.is_none(next_facts.fn_sigs[id]) {
+                    next_facts.fn_sigs[id] = Some(check.fn_sig_key(m, c, mut lidx, id))
+                }
+            } else if kind == lower.EMBEDDED {
+                ir.push(mut embedded, id)
+                if option.is_none(next_facts.fn_embeds[id]) {
+                    let (emode, ekey) = compute_own_key(m, c, p, mut lidx, id)?
+                    next_facts.fn_embeds[id] = Some(ekey)
+                    next_facts.fn_embed_modes[id] = emode
+                }
+            } else if kind == lower.CONVENTION {
+                if option.is_none(next_facts.fn_convs[id]) {
+                    next_facts.fn_convs[id] = Some(convention_digest(p, id))
+                }
+            } else if kind == lower.RESULT_WORDS {
+                if option.is_none(next_facts.fn_results[id]) {
+                    next_facts.fn_results[id] = Some(result_words_digest(p, lidx, id))
+                }
+            } else if kind == lower.RECURSION {
+                if next_facts.fn_flags[id] & FLAG_REC_KNOWN == 0 {
+                    let mut f = next_facts.fn_flags[id] | FLAG_REC_KNOWN
+                    if id < list.len(p.recursive) && p.recursive[id] {
+                        f = f | FLAG_REC_VAL
+                    }
+                    next_facts.fn_flags[id] = f
+                }
+            } else if kind == lower.LEAF {
+                if next_facts.fn_leaves[id] == 0 {
+                    next_facts.fn_leaves[id] = lower.leaf_facts_only(m, c, mut p, id)
+                }
+            } else if kind == lower.NAMED_VALUE {
+                if next_facts.fn_flags[id] & FLAG_NAMED_KNOWN == 0 {
+                    let mut f = next_facts.fn_flags[id] | FLAG_NAMED_KNOWN
+                    if check.fn_in_called(lidx, id) {
+                        f = f | FLAG_NAMED_VAL
+                    }
+                    next_facts.fn_flags[id] = f
+                }
+            } else {
+                return None
+            }
+            ir.push(mut out, entry)
+        }
+    }
+    Some(take out)
+}
+
+fn save_member_discovery(
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    mut p: lower.Program,
+    base: Option[Digest],
+    has_sites: bool,
+    indexed: bool,
+    edges: List[u32],
+    queries: List[u32],
+    raw_outside: List[u64],
+    outside_flags: u8,
+    mut lidx: check.LoweringIndex,
+    mut marks: check.TypeMarks,
+) {
+    let Some(current_base) = base else {
+        return
+    }
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    let Some((fingerprint, take callees)) = pending_fingerprint(batch, id) else {
+        return
+    }
+    if i >= n {
+        let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
+            return
+        }
+        let Some(digest) = helper_body_key(m, c, p, mut lidx, i) else {
+            return
+        }
+        let Some(take saved_edges) = save_refs(m, c, p, mut lidx, edges) else {
+            return
+        }
+        let Some(take saved_callees) = save_refs(m, c, p, mut lidx, callees) else {
+            return
+        }
+        ir.map_insert(
+            mut batch.next.proofs,
+            lk,
+            SavedDiscovery(
+                base: current_base,
+                own_mode: OWN_NONE,
+                own_key: digest,
+                outside: ir.empty_list(),
+                outside_flags: 0u8,
+                pool_digest: None,
+                queries: ir.empty_list(),
+                site: None,
+                edges: take saved_edges,
+                raw_edges: ir.empty_list(),
+                fn_only_edges: false,
+                fingerprint: fingerprint,
+                callees: take saved_callees,
+                raw_callees: ir.empty_list(),
+                fn_only_callees: false,
+                indexed: indexed,
+                own_raw: id,
+            ),
+        )
+        return
+    }
+    if outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 || i >= list.len(batch.next.fn_proofs) {
+        return
+    }
+    let Some((own_mode, own_key)) = compute_own_key(m, c, p, mut lidx, i) else {
+        return
+    }
+    let mut embedded: List[u64] = ir.empty_list()
+    let Some(
+        take outside,
+    ) = record_outside_facts(
+        mut cache,
+        mut batch.next.facts,
+        m,
+        c,
+        mut p,
+        mut lidx,
+        raw_outside,
+        mut embedded,
+    ) else {
+        return
+    }
+    let Some(take saved_edges) = save_refs(m, c, p, mut lidx, edges) else {
+        return
+    }
+    let Some(take saved_callees) = save_refs(m, c, p, mut lidx, callees) else {
+        return
+    }
+    let site = if !has_sites {
+        None
+    } else {
+        let Some(take at) = check.body_sites_for(m, c, i, embedded, mut marks) else {
+            return
+        }
+        Some(take at)
+    }
+    let pool_digest = if outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+        Some(check.statics_pool_digest(c, mut lidx))
+    } else {
+        None
+    }
+    let fn_only_e = all_fn_refs(edges, n)
+    let fn_only_c = all_fn_refs(callees, n)
+    batch.next.fn_proofs[
+        i
+    ] = Some(SavedDiscovery(
+        base: current_base,
+        own_mode: own_mode,
+        own_key: own_key,
+        outside: take outside,
+        outside_flags: outside_flags,
+        pool_digest: pool_digest,
+        queries: ir.dup(queries),
+        site: take site,
+        edges: take saved_edges,
+        raw_edges: if fn_only_e {
+            ir.dup(edges)
+        } else {
+            ir.empty_list()
+        },
+        fn_only_edges: fn_only_e,
+        fingerprint: fingerprint,
+        callees: take saved_callees,
+        raw_callees: if fn_only_c {
+            take callees
+        } else {
+            ir.empty_list()
+        },
+        fn_only_callees: fn_only_c,
+        indexed: indexed,
+        own_raw: id,
+    ))
+}
+
+fn fn_proof_header_holds(
+    s: Session,
+    cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    id: u32,
+    base: Option[Digest],
+) -> bool {
+    let Some(current_base) = base else {
+        return false
+    }
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    if i >= n {
+        let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
+            return false
+        }
+        let Some(saved) = map.get(s.inputs.proofs, lk) else {
+            return false
+        }
+        return saved.base == current_base && (!saved.indexed || saved.own_raw == id)
+    }
+    let Some(old_i) = old_fn_slot(cache, i) else {
+        return false
+    }
+    let Some(saved) = view s.inputs.fn_proofs[old_i] else {
+        return false
+    }
+    saved.base == current_base
+        && cache.type_decls_ok
+        && (!saved.indexed || saved.own_raw == id)
+        && saved.outside_flags & lower.OUTSIDE_UNCACHEABLE == 0
+}
+
+fn fn_replay_checks_out(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    id: u32,
+    base: Option[Digest],
+) -> bool {
+    if !fn_proof_header_holds(s, cache, m, c, p, mut lidx, id, base) {
+        return false
+    }
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    if i >= n {
+        let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
+            return false
+        }
+        let Some(saved) = map.get(s.inputs.proofs, lk) else {
+            return false
+        }
+        return helper_body_key(m, c, p, mut lidx, i) == Some(saved.own_key)
+    }
+    let Some(old_i) = old_fn_slot(cache, i) else {
+        return false
+    }
+    let Some(saved) = view s.inputs.fn_proofs[old_i] else {
+        return false
+    }
+    if !check_own_key(m, c, p, mut lidx, i, saved.own_mode, saved.own_key) {
+        return false
+    }
+    if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+        if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
+            return false
+        }
+    }
+    let mut embedded: List[u64] = ir.empty_list()
+    option
+        .is_some(validate_outside(
+        s.inputs.facts,
+        lower.planned_calls(s.inputs.probes),
+        lower.planned_calls(batch.next.probes),
+        mut cache,
+        mut batch.next.facts,
+        m,
+        c,
+        mut p,
+        mut lidx,
+        saved.outside,
+        mut embedded,
+    ))
+}
+
+// Append an omitted function slot from `saved` into `next_facts` as a ghost slot so carried
+// proofs for omitted test selections can still reference it when those tests return.
+fn intern_ghost_fn(
+    saved: SavedFacts,
+    mut next_facts: SavedFacts,
+    mut next_fn_proofs: List[Option[SavedDiscovery]],
+    mut ghost_map: Map[u64, u64],
+    old_f: u64,
+) -> Option[u64] {
+    if let Some(slot) = ir.map_get(ghost_map, old_f) {
+        return Some(slot)
+    }
+    if old_f >= list.len(saved.names) || old_f >= list.len(saved.fn_flags) {
+        return None
+    }
+    let slot = list.len(next_facts.names)
+    ir.push(mut next_facts.names, saved.names[old_f])
+    ir.push(mut next_facts.fn_sigs, saved.fn_sigs[old_f])
+    ir.push(mut next_facts.fn_embeds, saved.fn_embeds[old_f])
+    ir.push(mut next_facts.fn_embed_modes, saved.fn_embed_modes[old_f])
+    ir.push(mut next_facts.fn_convs, saved.fn_convs[old_f])
+    ir.push(mut next_facts.fn_results, saved.fn_results[old_f])
+    ir.push(
+        mut next_facts.fn_in_called,
+        if old_f < list.len(saved.fn_in_called) {
+            saved.fn_in_called[old_f]
+        } else {
+            0u8
+        },
+    )
+    ir.push(mut next_facts.fn_flags, saved.fn_flags[old_f])
+    ir.push(
+        mut next_facts.fn_leaves,
+        if old_f < list.len(saved.fn_leaves) {
+            saved.fn_leaves[old_f]
+        } else {
+            0u8
+        },
+    )
+    ir.push(mut next_fn_proofs, None)
+    ir.map_insert(mut ghost_map, old_f, slot)
+    Some(slot)
+}
+
+// Validate and prepare carried unreached function proofs for test selections (`s.inputs.carry`).
+// Any function present in `m.functions` whose proof is now outdated is dropped here.
+// Any function omitted from this test selection is kept (with ghost fact slots) provided every
+// dependency that IS present in this selection still matches `saved`.
+fn prepare_carried_fns(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    base: Option[Digest],
+    mut lidx: check.LoweringIndex,
+    mut marks: check.TypeMarks,
+) {
+    if !s.inputs.carry || !cache.has_saved || s.inputs.lent {
+        return
+    }
+    let Some(current_base) = base else {
+        return
+    }
+    if !cache.type_decls_ok {
+        return
+    }
+    let saved_facts = view s.inputs.facts
+    let mut kept_slots: List[bool] = ir.empty_list()
+    ir.fill(mut kept_slots, list.len(batch.next.fn_proofs), false)
+    for (new_i, _) in batch.kept_proofs {
+        if new_i < list.len(kept_slots) {
+            kept_slots[new_i] = true
+        }
+    }
+    let mut ghost_map: Map[u64, u64] = map.new()
+    for old_i in 0u64 .. list.len(s.inputs.fn_proofs) {
+        let Some(saved) = view s.inputs.fn_proofs[old_i] else {
+            continue
+        }
+        if saved.base != current_base || saved.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 {
+            continue
+        }
+        if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+            if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
+                continue
+            }
+        }
+        if let Some(new_i) = new_fn_slot(cache, old_i) {
+            if new_i >= list.len(batch.next.fn_proofs)
+                || kept_slots[new_i]
+                || option.is_some(view batch.next.fn_proofs[new_i]) {
+                continue
+            }
+            if !check_own_key(m, c, p, mut lidx, new_i, saved.own_mode, saved.own_key) {
+                continue
+            }
+            let mut embedded: List[u64] = ir.empty_list()
+            let Some(
+                (take remapped_outside, remapped),
+            ) = validate_outside(
+                saved_facts,
+                lower.planned_calls(s.inputs.probes),
+                lower.planned_calls(batch.next.probes),
+                mut cache,
+                mut batch.next.facts,
+                m,
+                c,
+                mut p,
+                mut lidx,
+                saved.outside,
+                mut embedded,
+            ) else {
+                continue
+            }
+            if let Some(expected_site) = view saved.site {
+                if !site_matches(cache, m, c, new_i, expected_site, embedded, mut marks) {
+                    continue
+                }
+            }
+            if cache.same_layout && !remapped && saved.own_raw == ir.narrow(new_i) {
+                ir.push(mut batch.carried_kept, (new_i, old_i, saved.fingerprint))
+            } else {
+                let mut cloned = ir.dup(saved)
+                if remapped {
+                    cloned.outside = take remapped_outside
+                }
+                cloned.own_raw = ir.narrow(new_i)
+                cloned.fn_only_edges = false
+                cloned.raw_edges = ir.empty_list()
+                cloned.fn_only_callees = false
+                cloned.raw_callees = ir.empty_list()
+                ir.push(mut batch.carried_remapped, (new_i, take cloned))
+            }
+            continue
+        }
+        // Omitted from this selection (e.g. another test function not selected in this run).
+        let mut ok = true
+        let mut next_outside: List[u64] = list.with_capacity(list.len(saved.outside))
+        for entry in saved.outside {
+            let kind: u8 = ir.narrow(entry >> 32)
+            let old_id = entry & 0xFFFF_FFFFu64
+            if kind == lower.CONSTANT_VALUE {
+                match validate_const(
+                    saved_facts,
+                    mut cache,
+                    mut batch.next.facts,
+                    m,
+                    c,
+                    mut lidx,
+                    old_id,
+                ) {
+                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    None => {
+                        ok = false
+                        break
+                    }
+                }
+            } else if kind == lower.TARGETS {
+                match validate_target(
+                    saved_facts,
+                    mut cache,
+                    mut batch.next.facts,
+                    m,
+                    c,
+                    p,
+                    mut lidx,
+                    old_id,
+                ) {
+                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    None => {
+                        ok = false
+                        break
+                    }
+                }
+            } else if kind == lower.HELD_PAYLOADS {
+                match validate_held(
+                    saved_facts,
+                    mut cache,
+                    mut batch.next.facts,
+                    m,
+                    c,
+                    p,
+                    mut lidx,
+                    old_id,
+                ) {
+                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    None => {
+                        ok = false
+                        break
+                    }
+                }
+            } else if let Some(new_f) = new_fn_slot(cache, old_id) {
+                let matched = if kind == lower.SIGNATURE {
+                    validate_sig(
+                        saved_facts,
+                        mut cache,
+                        mut batch.next.facts,
+                        m,
+                        c,
+                        mut lidx,
+                        old_id,
+                        new_f,
+                    )
+                } else if kind == lower.EMBEDDED {
+                    validate_embed(
+                        saved_facts,
+                        mut cache,
+                        mut batch.next.facts,
+                        m,
+                        c,
+                        p,
+                        mut lidx,
+                        old_id,
+                        new_f,
+                    )
+                } else if kind == lower.CONVENTION {
+                    validate_conv(saved_facts, mut cache, mut batch.next.facts, p, old_id, new_f)
+                } else if kind == lower.RESULT_WORDS {
+                    validate_result(
+                        saved_facts,
+                        mut cache,
+                        mut batch.next.facts,
+                        p,
+                        lidx,
+                        old_id,
+                        new_f,
+                    )
+                } else if kind == lower.RECURSION {
+                    validate_rec(saved_facts, mut cache, mut batch.next.facts, p, old_id, new_f)
+                } else if kind == lower.LEAF {
+                    validate_leaf(
+                        saved_facts,
+                        lower.planned_calls(s.inputs.probes),
+                        lower.planned_calls(batch.next.probes),
+                        mut cache,
+                        mut batch.next.facts,
+                        m,
+                        c,
+                        mut p,
+                        mut lidx,
+                        old_id,
+                        new_f,
+                    )
+                } else if kind == lower.NAMED_VALUE {
+                    validate_named(
+                        saved_facts,
+                        mut cache,
+                        mut batch.next.facts,
+                        lidx,
+                        old_id,
+                        new_f,
+                    )
+                } else {
+                    false
+                }
+                if !matched {
+                    ok = false
+                    break
+                }
+                ir.push(mut next_outside, lower.outside_fact(kind, new_f))
+            } else {
+                match intern_ghost_fn(
+                    saved_facts,
+                    mut batch.next.facts,
+                    mut batch.next.fn_proofs,
+                    mut ghost_map,
+                    old_id,
+                ) {
+                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    None => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue
+        }
+        let Some(
+            ghost_slot,
+        ) = intern_ghost_fn(
+            saved_facts,
+            mut batch.next.facts,
+            mut batch.next.fn_proofs,
+            mut ghost_map,
+            old_i,
+        ) else {
+            continue
+        }
+        let mut cloned = ir.dup(saved)
+        cloned.outside = take next_outside
+        cloned.fn_only_edges = false
+        cloned.raw_edges = ir.empty_list()
+        cloned.fn_only_callees = false
+        cloned.raw_callees = ir.empty_list()
+        ir.push(mut batch.carried_remapped, (ghost_slot, take cloned))
+    }
+}
+
+fn put_proof_digest(mut out: Bytes, d: Digest) {
+    for w in d {
+        ir.put_word_le(mut out, int.widen::[u32, u64](w))
+    }
+}
+
+fn encode_saved_proof_entry(facts: SavedFacts, row: SavedDiscovery) -> (Bytes, Bytes) {
+    let mut key: Bytes = []
+    put_proof_digest(mut key, row.base)
+    ir.push(mut key, row.own_mode)
+    put_proof_digest(mut key, row.own_key)
+    ir.push(mut key, row.outside_flags)
+    match row.pool_digest {
+        Some(d) => {
+            ir.push(mut key, 1u8)
+            put_proof_digest(mut key, d)
+        },
+        None => ir.push(mut key, 0u8),
+    }
+    match view row.site {
+        Some(s) => {
+            ir.push(mut key, 1u8)
+            let raw = string.as_bytes(s)
+            ir.put_word_le(mut key, list.len(raw))
+            ir.extend(mut key, raw)
+        },
+        None => ir.push(mut key, 0u8),
+    }
+    ir.put_word_le(mut key, list.len(row.outside))
+    for fact in row.outside {
+        let kind: u8 = int.truncate(fact >> 32)
+        let id: u64 = fact & 0xFFFF_FFFF
+        ir.push(mut key, kind)
+        if kind == lower.SIGNATURE {
+            if id < list.len(facts.names) {
+                put_proof_digest(mut key, facts.names[id])
+            }
+            if id < list.len(facts.fn_sigs) {
+                if let Some(d) = facts.fn_sigs[id] {
+                    ir.push(mut key, 1u8)
+                    put_proof_digest(mut key, d)
+                } else {
+                    ir.push(mut key, 0u8)
+                    put_proof_digest(mut key, facts.around_all)
+                    put_proof_digest(mut key, facts.sig_env)
+                    put_proof_digest(mut key, facts.arc_payloads)
+                    if id < list.len(facts.fn_in_called) {
+                        ir.push(mut key, facts.fn_in_called[id])
+                    }
+                }
+            }
+        } else if kind == lower.EMBEDDED {
+            if id < list.len(facts.names) {
+                put_proof_digest(mut key, facts.names[id])
+            }
+            if id < list.len(facts.fn_embed_modes) {
+                ir.push(mut key, facts.fn_embed_modes[id])
+            }
+            if id < list.len(facts.fn_embeds) {
+                if let Some(d) = facts.fn_embeds[id] {
+                    ir.push(mut key, 1u8)
+                    put_proof_digest(mut key, d)
+                } else {
+                    ir.push(mut key, 0u8)
+                }
+            }
+        } else if kind == lower.CONVENTION {
+            if id < list.len(facts.names) {
+                put_proof_digest(mut key, facts.names[id])
+            }
+            if id < list.len(facts.fn_convs) {
+                if let Some(d) = facts.fn_convs[id] {
+                    put_proof_digest(mut key, d)
+                }
+            }
+        } else if kind == lower.RESULT_WORDS {
+            if id < list.len(facts.names) {
+                put_proof_digest(mut key, facts.names[id])
+            }
+            if id < list.len(facts.fn_results) {
+                if let Some(d) = facts.fn_results[id] {
+                    put_proof_digest(mut key, d)
+                }
+            }
+        } else if kind == lower.RECURSION {
+            if id < list.len(facts.names) {
+                put_proof_digest(mut key, facts.names[id])
+            }
+            if id < list.len(facts.fn_flags) {
+                ir.push(mut key, facts.fn_flags[id] & (FLAG_REC_KNOWN | FLAG_REC_VAL))
+            }
+        } else if kind == lower.LEAF {
+            if id < list.len(facts.names) {
+                put_proof_digest(mut key, facts.names[id])
+            }
+            if id < list.len(facts.fn_leaves) {
+                ir.push(mut key, facts.fn_leaves[id])
+            }
+        } else if kind == lower.NAMED_VALUE {
+            if id < list.len(facts.names) {
+                put_proof_digest(mut key, facts.names[id])
+            }
+            if id < list.len(facts.fn_flags) {
+                ir.push(mut key, facts.fn_flags[id] & (FLAG_NAMED_KNOWN | FLAG_NAMED_VAL))
+            }
+        } else if kind == lower.CONSTANT_VALUE {
+            if id < list.len(facts.const_ids) && id < list.len(facts.const_vals) {
+                put_proof_digest(mut key, facts.const_ids[id])
+                put_proof_digest(mut key, facts.const_vals[id])
+            }
+        } else if kind == lower.TARGETS {
+            if id < list.len(facts.target_tys) && id < list.len(facts.target_vals) {
+                let (_, ty_key, has_ty, _) = facts.target_tys[id]
+                ir.push(
+                    mut key,
+                    if has_ty {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
+                put_proof_digest(mut key, ty_key)
+                put_proof_digest(mut key, facts.target_vals[id])
+            }
+        } else if kind == lower.HELD_PAYLOADS {
+            if id < list.len(facts.held_ids) && id < list.len(facts.held_vals) {
+                ir.put_word_le(mut key, int.widen::[u32, u64](facts.held_ids[id]))
+                put_proof_digest(mut key, facts.held_vals[id])
+            }
+        }
+    }
+    let mut value: Bytes = []
+    put_proof_digest(mut value, row.fingerprint)
+    ir.put_word_le(mut value, list.len(row.edges))
+    ir.put_word_le(mut value, list.len(row.callees))
+    (take key, take value)
+}
+
+/// Canonical `(admission_key, compiled_summary)` pairs for every saved proof in `inputs`.
+pub fn saved_proof_entries(inputs: Inputs) -> List[(Bytes, Bytes)] {
+    let mut out: List[(Bytes, Bytes)] = []
+    for entry in inputs.fn_proofs {
+        if let Some(row) = view entry {
+            ir.push(mut out, encode_saved_proof_entry(inputs.facts, row))
+        }
+    }
+    for (_, row) in inputs.proofs {
+        ir.push(mut out, encode_saved_proof_entry(inputs.facts, row))
+    }
+    take out
+}

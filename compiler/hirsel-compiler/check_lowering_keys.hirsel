@@ -27,13 +27,11 @@ pub opaque type LoweringIndex {
     owners: List[String],
     fn_ids: List[Digest],
     fn_by_id: Map[Digest, u32],
+    fn_by_id_ready: bool,
     in_called: List[bool],
     // Whether each body can be embedded: 0 until it is judged, then 1 if not and 2 if so.
     embeds: List[u8],
     single: List[bool],
-    // Bodies whose key, and whose release site, equal those the last lowering saved.
-    settled: List[bool],
-    placed: List[bool],
     // For each body the one of the saved rows it reads as, or `NONE`, and for each function of
     // those rows its number now. Nothing in the second while no number changed.
     kept: List[u32],
@@ -56,6 +54,7 @@ pub opaque type LoweringIndex {
     fn_sigs: List[Option[Digest]],
     body_state: List[u8],
     body_val: List[Digest],
+    const_ids: List[Option[Digest]],
     // The place of each type of an unfinished cycle in the walk, or 0.
     visit: List[u64],
     completed: List[u64],
@@ -67,6 +66,7 @@ pub opaque type LoweringIndex {
     hashed: u64,
     statics_hash: Option[Digest],
     // Each static record by what it holds, and which of those that hold the same it is.
+    literals_ready: bool,
     literal_ids: List[Digest],
     literal_by_id: Map[Digest, u32],
     // Marks those that hold the same as another, so that its place decides which it is.
@@ -543,11 +543,10 @@ pub fn lowering_index(
             owners: ir.empty_list(),
             fn_ids: ir.empty_list(),
             fn_by_id: map.new(),
+            fn_by_id_ready: true,
             in_called: ir.empty_list(),
             embeds: ir.empty_list(),
             single: ir.empty_list(),
-            settled: ir.empty_list(),
-            placed: ir.empty_list(),
             kept: ir.empty_list(),
             renamed: ir.empty_list(),
             numbered: false,
@@ -565,6 +564,7 @@ pub fn lowering_index(
             fn_sigs: ir.empty_list(),
             body_state: ir.empty_list(),
             body_val: ir.empty_list(),
+            const_ids: ir.empty_list(),
             visit: ir.empty_list(),
             completed: ir.empty_list(),
             place: 0,
@@ -572,6 +572,7 @@ pub fn lowering_index(
             lowest: LEADS_NOWHERE,
             hashed: 0,
             statics_hash: None,
+            literals_ready: true,
             literal_ids: ir.empty_list(),
             literal_by_id: map.new(),
             literal_alike: ir.empty_list(),
@@ -631,11 +632,10 @@ pub fn lowering_index(
         owners: take owners,
         fn_ids: take fn_ids,
         fn_by_id: map.new(),
+        fn_by_id_ready: false,
         in_called: take in_called,
         embeds: take embeds,
         single: ir.empty_list(),
-        settled: ir.empty_list(),
-        placed: ir.empty_list(),
         kept: ir.empty_list(),
         renamed: ir.empty_list(),
         numbered: scoped_root(c) || task_root(c),
@@ -653,6 +653,7 @@ pub fn lowering_index(
         fn_sigs: take fn_sigs,
         body_state: take body_state,
         body_val: take body_val,
+        const_ids: ir.empty_list(),
         visit: take visit,
         completed: ir.empty_list(),
         place: 0,
@@ -660,16 +661,11 @@ pub fn lowering_index(
         lowest: LEADS_NOWHERE,
         hashed: 0,
         statics_hash: None,
+        literals_ready: false,
         literal_ids: ir.empty_list(),
         literal_by_id: map.new(),
         literal_alike: ir.empty_list(),
     )
-    number_literals(c, mut idx, build_reverse)
-    if build_reverse {
-        for i in 0u64 .. n {
-            ir.map_insert(mut idx.fn_by_id, idx.fn_ids[i], ir.narrow(i))
-        }
-    }
     take idx
 }
 
@@ -727,11 +723,10 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         owners: share_list(idx.owners, shared),
         fn_ids: share_list(idx.fn_ids, shared),
         fn_by_id: map.new(),
+        fn_by_id_ready: false,
         in_called: share_list(idx.in_called, shared),
         embeds: ir.dup(idx.embeds),
         single: ir.dup(idx.single),
-        settled: ir.empty_list(),
-        placed: ir.empty_list(),
         kept: ir.empty_list(),
         renamed: ir.empty_list(),
         numbered: idx.numbered,
@@ -749,6 +744,7 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         fn_sigs: take fn_sigs,
         body_state: take body_state,
         body_val: take body_val,
+        const_ids: ir.empty_list(),
         visit: take visit,
         completed: ir.empty_list(),
         place: 0,
@@ -756,10 +752,23 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         lowest: LEADS_NOWHERE,
         hashed: 0,
         statics_hash: idx.statics_hash,
-        literal_ids: share_list(idx.literal_ids, shared),
+        literals_ready: idx.literals_ready,
+        literal_ids: if idx.literals_ready {
+            share_list(idx.literal_ids, shared)
+        } else {
+            ir.empty_list()
+        },
         literal_by_id: map.new(),
         literal_alike: ir.empty_list(),
     )
+}
+
+pub fn fn_ids_view(idx: LoweringIndex) -> View[List[Digest]] in idx {
+    view idx.fn_ids
+}
+
+pub fn fn_in_called(idx: LoweringIndex, i: u64) -> bool {
+    i < list.len(idx.in_called) && idx.in_called[i]
 }
 
 pub fn fn_canonical_id(idx: LoweringIndex, i: u64) -> Option[Digest] {
@@ -770,7 +779,13 @@ pub fn fn_canonical_id(idx: LoweringIndex, i: u64) -> Option[Digest] {
     }
 }
 
-pub fn resolve_fn_id(idx: LoweringIndex, id: Digest) -> Option[u32] {
+pub fn resolve_fn_id(mut idx: LoweringIndex, id: Digest) -> Option[u32] {
+    if !idx.fn_by_id_ready {
+        idx.fn_by_id_ready = true
+        for i in 0u64 .. list.len(idx.fn_ids) {
+            ir.map_insert(mut idx.fn_by_id, idx.fn_ids[i], ir.narrow(i))
+        }
+    }
     ir.map_get(idx.fn_by_id, id)
 }
 
@@ -840,6 +855,7 @@ fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i:
         put_bool(mut buf, f.codec_value)
         put_bool(mut buf, f.private_kernel)
         put_bool(mut buf, f.secret_fn)
+        put_bool(mut buf, signature_only(f))
         put_bool(mut buf, signature_only(f) && foreign_unit(m, f.unit))
         match f.result {
             Some(rt) => {
@@ -852,11 +868,20 @@ fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i:
         }
     } else {
         put_u8(mut buf, 0)
-        put_type_key(mut buf, m, c, mut idx, c.lifted[i - list.len(m.functions)].ty)
+        let lit = view c.lifted[i - list.len(m.functions)]
+        put_type_key(mut buf, m, c, mut idx, lit.ty)
+        put_u64(mut buf, list.len(lit.captures))
+        for cap in lit.captures {
+            put_type_key(mut buf, m, c, mut idx, c.local_ty[int.widen(cap)])
+        }
     }
     let out = digest_bytes(buf)
     idx.fn_sigs[i] = Some(out)
     out
+}
+
+pub fn fn_sig_key(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i: u64) -> Digest {
+    fn_sig_digest(m, c, mut idx, i)
 }
 
 pub fn lowering_eligible(c: Checked) -> bool {
@@ -940,6 +965,18 @@ pub fn lowering_base(
             let ei: u64 = int.widen(e)
             if ei < list.len(c.signatures) {
                 put_digest(mut buf, fn_sig_digest(m, c, mut idx, ei))
+            }
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match c.startup_target {
+        Some(st) => {
+            put_u8(mut buf, 1)
+            let si: u64 = int.widen(st)
+            if si < list.len(idx.fn_ids) {
+                put_digest(mut buf, idx.fn_ids[si])
+            } else {
+                put_u32(mut buf, st)
             }
         }
         None => put_u8(mut buf, 0),
@@ -1561,12 +1598,12 @@ fn lowering_body_key_nodes(
             }
             if let Some(cursor) = ir.map_get(c.const_static, raw_t) {
                 put_u8(mut buf, 1)
-                put_static_cursor(mut buf, idx, cursor)
+                put_static_cursor(mut buf, c, mut idx, cursor)
             } else {
                 put_u8(mut buf, 0)
             }
             for leaf in leaves {
-                put_static_cursor(mut buf, idx, words[leaf.leaf])
+                put_static_cursor(mut buf, c, mut idx, words[leaf.leaf])
             }
             if !c.constant[j] && list.is_empty(words) {
                 let x = m.constants[cid].value
@@ -1581,7 +1618,7 @@ fn lowering_body_key_nodes(
                 put_u8(mut buf, c.kind[xa])
                 hash_expr_structure(mut buf, m, x)
                 if is_static_checked(m, c, x.index) {
-                    put_static_cursor(mut buf, idx, c.bits[xa])
+                    put_static_cursor(mut buf, c, mut idx, c.bits[xa])
                 } else {
                     put_u64(mut buf, c.bits[xa])
                 }
@@ -1636,10 +1673,10 @@ fn lowering_body_key_nodes(
         }
         put_bool(mut buf, c.constant[j])
         if k == CODE_REVISION || k == CODE_IDENTITY {
-            put_static_cursor(mut buf, idx, c.bits[j])
+            put_static_cursor(mut buf, c, mut idx, c.bits[j])
             put_digest(mut buf, statics_digest(c, mut idx))
         } else if is_static_checked(m, c, e) {
-            put_static_cursor(mut buf, idx, c.bits[j])
+            put_static_cursor(mut buf, c, mut idx, c.bits[j])
         } else {
             put_u64(mut buf, c.bits[j])
         }
@@ -1671,7 +1708,7 @@ fn lowering_body_key_nodes(
             put_u32(mut buf, pt)
         }
         if pk == patterns.P_VALUE && is_static_bytes_type(c, pty) {
-            put_static_cursor(mut buf, idx, c.pat_bits[j])
+            put_static_cursor(mut buf, c, mut idx, c.pat_bits[j])
         } else {
             put_u64(mut buf, c.pat_bits[j])
         }
@@ -1925,4 +1962,827 @@ pub fn lowering_helper_key(
         put_callable_targets(mut buf, m, c, mut idx, header_counts, arg, false)
     }
     Some(digest_bytes(buf))
+}
+
+// --- Step 4 Part 3: O(1) own-body keys and canonical outside-fact digests ---
+
+fn put_own_header_flags(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    verifier_units: List[bool],
+    i: u64,
+) {
+    put_digest(mut buf, idx.fn_ids[i])
+    put_bool(mut buf, c.entry == Some(ir.narrow(i)))
+    let f = view m.functions[i]
+    let unit: u64 = int.widen(f.unit)
+    let package = m.units[unit].package
+    put_bool(mut buf, package == CORE_PACKAGE)
+    put_bool(mut buf, package <= STD_PACKAGE)
+    put_bool(mut buf, f.unit > program_units(m))
+    put_bool(mut buf, unit < list.len(verifier_units) && verifier_units[unit])
+    if idx.numbered {
+        put_u64(mut buf, task_number(m, c, i))
+    }
+}
+
+/// O(1) own-body key from checker proofs and source text digests, covering only body `i`'s own
+/// code and flags (all outside reads are validated separately through `lower_outside`).
+/// Works even when `left_unread(m, c, i)` is true, because the checker preserves `c.proofs[i]`
+/// and `c.texts[i]` for unread bodies.
+pub fn own_proof_key(
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    verifier_units: List[bool],
+    i: u64,
+) -> Option[Digest] {
+    if i >= list.len(m.functions)
+        || i >= list.len(idx.fn_ids)
+        || signature_only(m.functions[i])
+        || i >= list.len(c.proofs)
+        || c.proofs[i] == [0; 8]
+        || i >= list.len(c.texts)
+        || c.texts[i] == [0; 8]
+        || runs_check(c, i) {
+        return None
+    }
+    let mut buf: Bytes = list.with_capacity(112)
+    put_u8(mut buf, 0x91)
+    put_own_header_flags(mut buf, m, c, idx, verifier_units, i)
+    put_digest(mut buf, c.proofs[i])
+    put_digest(mut buf, c.texts[i])
+    Some(digest_bytes(buf))
+}
+
+fn put_own_nodes(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    nodes: BodyNodes,
+    base: u64,
+    end: u64,
+    check_locals: bool,
+) -> Option[()] {
+    put_digest(mut buf, nodes.structure)
+    put_u64(mut buf, list.len(nodes.exprs))
+    for e in nodes.exprs {
+        let j: u64 = int.widen(e)
+        let k = c.kind[j]
+        if k == CODE_REVISION && ir.map_contains(c.revision_errors, e) {
+            return None
+        }
+        let raw_t = c.target[j]
+        if (k == FUNCTION || k == FUNCTION_VALUE)
+            && data_operation(m, int.widen(raw_t), "witness") {
+            return None
+        }
+        let expr_ty = c.types[j]
+        put_type_key(mut buf, m, c, mut idx, expr_ty)
+        if let Some(plan) = map.get(c.formats, e) {
+            put_u8(mut buf, 1)
+            for id in format_helpers(plan) {
+                let tid: u64 = int.widen(id)
+                if tid < list.len(idx.fn_ids) {
+                    put_u8(mut buf, 1)
+                    put_digest(mut buf, idx.fn_ids[tid])
+                } else {
+                    put_u8(mut buf, 0)
+                    put_u32(mut buf, id)
+                }
+            }
+        } else {
+            put_u8(mut buf, 0)
+        }
+        put_u8(mut buf, k)
+        if k == CONSTANT {
+            let cid: u64 = int.widen(raw_t)
+            if let Some(cname) = const_canonical_id(m, mut idx, cid) {
+                put_u8(mut buf, 1)
+                put_digest(mut buf, cname)
+            } else {
+                put_u8(mut buf, 0)
+                put_u32(mut buf, raw_t)
+            }
+        } else if k == CALL_VALUE {
+            put_type_key(mut buf, m, c, mut idx, raw_t)
+        } else if is_local_expr(m, e, k, raw_t) {
+            if check_locals {
+                put_u32(mut buf, local_offset(raw_t, base, end)?)
+            } else {
+                put_u32(mut buf, raw_t)
+            }
+        } else if k == CLOSURE {
+            let lifted_id: u64 = int.widen(raw_t)
+            if lifted_id >= list.len(c.lifted) {
+                return None
+            }
+            let row = view c.lifted[lifted_id]
+            let first: u64 = int.widen(row.first)
+            if check_locals && (first < base || first > end) {
+                return None
+            }
+            let lifted_fn = list.len(m.functions) + lifted_id
+            if lifted_fn < list.len(idx.fn_ids) {
+                put_digest(mut buf, idx.fn_ids[lifted_fn])
+            }
+            put_u32(
+                mut buf,
+                if check_locals {
+                    ir.narrow(first - base)
+                } else {
+                    row.first
+                },
+            )
+            put_type_key(mut buf, m, c, mut idx, row.ty)
+            put_u64(mut buf, list.len(row.captures))
+            for cap in row.captures {
+                put_u32(
+                    mut buf,
+                    if check_locals {
+                        local_offset(cap, base, end)?
+                    } else {
+                        cap
+                    },
+                )
+            }
+            put_u64(mut buf, list.len(row.writes))
+            for w in row.writes {
+                put_u32(
+                    mut buf,
+                    if check_locals {
+                        local_offset(w, base, end)?
+                    } else {
+                        w
+                    },
+                )
+            }
+        } else if k == FUNCTION || k == FUNCTION_VALUE {
+            let tid: u64 = int.widen(raw_t)
+            if tid < list.len(idx.fn_ids) {
+                put_u8(mut buf, 1)
+                put_digest(mut buf, idx.fn_ids[tid])
+            } else {
+                put_u8(mut buf, 0)
+                put_u32(mut buf, raw_t)
+            }
+        } else if k == RECORD {
+            if int.widen(raw_t) < list.len(m.records) {
+                let rec = view m.records[int.widen(raw_t)]
+                put_qualified_name(mut buf, m, idx.owners, rec.unit, rec.name)
+            } else {
+                put_u32(mut buf, raw_t)
+            }
+        } else {
+            put_u32(mut buf, raw_t)
+        }
+        if k == HANDLE_TAKE && types.is_held(expr_ty) {
+            let expr_id = source.syntax.ExprId(index: e)
+            if let source.syntax.Call(args: a, ..) = source.syntax.expr(m, expr_id) && a.len > 0 {
+                let inner_ty = c.types[int.widen(m.args[low(a)].value.index)]
+                put_type_key(mut buf, m, c, mut idx, inner_ty)
+            }
+        }
+        put_bool(mut buf, c.constant[j])
+        if k == CODE_REVISION || k == CODE_IDENTITY {
+            put_static_cursor(mut buf, c, mut idx, c.bits[j])
+        } else if is_static_checked(m, c, e) {
+            put_static_cursor(mut buf, c, mut idx, c.bits[j])
+        } else {
+            put_u64(mut buf, c.bits[j])
+        }
+    }
+    put_u64(mut buf, list.len(nodes.stmts))
+    for s in nodes.stmts {
+        let b = c.binds[int.widen(s)]
+        if b == NONE {
+            put_u8(mut buf, 0)
+        } else {
+            put_u8(mut buf, 1)
+            put_u32(
+                mut buf,
+                if check_locals {
+                    local_offset(b, base, end)?
+                } else {
+                    b
+                },
+            )
+        }
+    }
+    put_u64(mut buf, list.len(nodes.pats))
+    for p in nodes.pats {
+        let j: u64 = int.widen(p)
+        let pk = c.pat_kind[j]
+        let pt = c.pat_target[j]
+        let pty = c.pat_ty[j]
+        put_type_key(mut buf, m, c, mut idx, pty)
+        put_u8(mut buf, pk)
+        if pk == patterns.P_BIND {
+            put_u32(
+                mut buf,
+                if check_locals {
+                    local_offset(pt, base, end)?
+                } else {
+                    pt
+                },
+            )
+        } else if pk == patterns.P_RECORD && pt != NONE && int.widen(pt) < list.len(m.records) {
+            let rec = view m.records[int.widen(pt)]
+            put_qualified_name(mut buf, m, idx.owners, rec.unit, rec.name)
+        } else {
+            put_u32(mut buf, pt)
+        }
+        if pk == patterns.P_VALUE && is_static_bytes_type(c, pty) {
+            put_static_cursor(mut buf, c, mut idx, c.pat_bits[j])
+        } else {
+            put_u64(mut buf, c.pat_bits[j])
+        }
+        put_u64(mut buf, c.pat_high[j])
+    }
+    put_u64(mut buf, list.len(nodes.pat_fields))
+    for k in nodes.pat_fields {
+        put_u32(mut buf, c.pat_field[int.widen(k)])
+    }
+    put_u64(mut buf, list.len(nodes.args))
+    for a in nodes.args {
+        put_u32(mut buf, c.arg_field[int.widen(a)])
+    }
+    Some(())
+}
+
+/// Own-body AST key for body `i` (`i < len(m.functions)`) without hashing outside callees,
+/// constants' values, conventions, recursion, or dispatch targets (all covered by `lower_outside`).
+pub fn own_ast_key(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    verifier_units: List[bool],
+    i: u64,
+) -> Option[Digest] {
+    if i >= list.len(m.functions) || i >= list.len(c.local_base) || signature_only(m.functions[i]) {
+        return None
+    }
+    if left_unread(m, c, i) {
+        return None
+    }
+    let base: u64 = int.widen(c.local_base[i])
+    let end = function_local_end(c, i)
+    if base > end || end > list.len(c.local_ty) || end > list.len(c.local_mut) {
+        return None
+    }
+    let nodes = if i < list.len(c.body_nodes) {
+        match view c.body_nodes[i] {
+            Some(existing) => ir.dup(existing),
+            None => {
+                let mut rebuilt = checkpoint_nodes(m, i)
+                rebuilt.first_token = token_of(m, m.functions[i].body)
+                take rebuilt
+            }
+        }
+    } else {
+        let mut rebuilt = checkpoint_nodes(m, i)
+        rebuilt.first_token = token_of(m, m.functions[i].body)
+        take rebuilt
+    }
+    let mut buf: Bytes = list.with_capacity(192 + list.len(nodes.exprs) * 20)
+    put_u8(mut buf, 0x92)
+    put_own_header_flags(mut buf, m, c, idx, verifier_units, i)
+    put_u64(mut buf, end - base)
+    for local in base .. end {
+        put_type_key(mut buf, m, c, mut idx, c.local_ty[local])
+        put_bool(mut buf, c.local_mut[local])
+    }
+    put_own_nodes(mut buf, m, c, mut idx, nodes, base, end, true)?
+    let span = source.syntax.expr_span(m, m.functions[i].body)
+    put_piece(mut buf, m.source, int.widen(span.start), source.lex.end(span))
+    Some(digest_bytes(buf))
+}
+
+/// Own-body key for a lifted closure `i >= len(m.functions)`, covering its own signature/captures
+/// and body AST (all outside reads are validated separately through `lower_outside`).
+pub fn own_literal_key(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    i: u64,
+) -> Option[Digest] {
+    let nf = list.len(m.functions)
+    if i < nf || i - nf >= list.len(c.lifted) || i >= list.len(idx.fn_ids) {
+        return None
+    }
+    let owner = literal_owner(m, c, i)?
+    if left_unread(m, c, owner) {
+        return None
+    }
+    let base: u64 = int.widen(c.local_base[owner])
+    let end = function_local_end(c, owner)
+    if base > end || end > list.len(c.local_ty) || end > list.len(c.local_mut) {
+        return None
+    }
+    let lit = view c.lifted[i - nf]
+    let nodes = written_nodes(m, lit.body)
+    let mut buf: Bytes = list.with_capacity(160 + list.len(nodes.exprs) * 20)
+    put_u8(mut buf, 0x93)
+    put_digest(mut buf, idx.fn_ids[i])
+    put_digest(mut buf, fn_sig_digest(m, c, mut idx, i))
+    if idx.numbered {
+        put_u64(mut buf, task_number(m, c, i))
+    }
+    put_u32(mut buf, local_offset(lit.first, base, end)?)
+    put_u64(mut buf, list.len(lit.captures))
+    for cap in lit.captures {
+        put_u32(mut buf, local_offset(cap, base, end)?)
+        put_type_key(mut buf, m, c, mut idx, c.local_ty[int.widen(cap)])
+    }
+    put_u64(mut buf, list.len(lit.writes))
+    for w in lit.writes {
+        put_u32(mut buf, local_offset(w, base, end)?)
+    }
+    put_own_nodes(mut buf, m, c, mut idx, nodes, base, end, true)?
+    let span = source.syntax.expr_span(m, lit.body)
+    put_piece(mut buf, m.source, int.widen(span.start), source.lex.end(span))
+    Some(digest_bytes(buf))
+}
+
+/// Canonical identifier of constant `k` (`owners[unit] + name`).
+pub fn const_canonical_id(
+    m: source.syntax.Module,
+    mut idx: LoweringIndex,
+    k: u64,
+) -> Option[Digest] {
+    if k >= list.len(m.constants) || list.is_empty(idx.owners) {
+        return None
+    }
+    if list.is_empty(idx.const_ids) {
+        ir.fill(mut idx.const_ids, list.len(m.constants), None)
+    }
+    if let Some(d) = idx.const_ids[k] {
+        return Some(d)
+    }
+    let d_row = view m.constants[k]
+    let mut buf: Bytes = [0x94]
+    put_qualified_name(mut buf, m, idx.owners, d_row.unit, d_row.name)
+    let out = digest_bytes(buf)
+    idx.const_ids[k] = Some(out)
+    Some(out)
+}
+
+/// Canonical value digest for constant `k` (`CONSTANT_VALUE` outside fact).
+pub fn const_value_key(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    k: u64,
+) -> Option[Digest] {
+    if k >= list.len(c.const_words) || k >= list.len(m.constants) {
+        return None
+    }
+    let mut buf: Bytes = [0x95]
+    let raw_k: u32 = ir.narrow(k)
+    if let Some(cursor) = ir.map_get(c.const_static, raw_k) {
+        put_u8(mut buf, 1)
+        put_static_cursor(mut buf, c, mut idx, cursor)
+    } else {
+        put_u8(mut buf, 0)
+    }
+    let words = view c.const_words[k]
+    let x = m.constants[k].value
+    if list.is_empty(words) {
+        put_u8(mut buf, 0)
+    } else {
+        put_u8(mut buf, 1)
+        let mut typed = false
+        if x.index != source.syntax.NO_BODY {
+            let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+            if types.stored_leaves(
+                m,
+                c.tys,
+                c.field_ty,
+                c.types[int.widen(x.index)],
+                words,
+                mut leaves,
+            )
+                != None {
+                typed = true
+                let mut fixed = ir.dup(words)
+                for leaf in leaves {
+                    fixed[leaf.leaf] = 0
+                    put_static_cursor(mut buf, c, mut idx, words[leaf.leaf])
+                }
+                put_u64(mut buf, list.len(fixed))
+                for w in fixed {
+                    put_u64(mut buf, w)
+                }
+            }
+        }
+        if !typed {
+            put_u64(mut buf, list.len(words))
+            for w in words {
+                put_u64(mut buf, w)
+                put_static_cursor(mut buf, c, mut idx, w)
+            }
+        }
+    }
+    if x.index != source.syntax.NO_BODY {
+        let xa: u64 = int.widen(x.index)
+        put_bool(mut buf, c.constant[xa])
+        if is_static_checked(m, c, x.index) {
+            put_static_cursor(mut buf, c, mut idx, c.bits[xa])
+        } else {
+            put_u64(mut buf, c.bits[xa])
+        }
+        if list.is_empty(words) {
+            let nodes = written_nodes(m, x)
+            put_own_nodes(mut buf, m, c, mut idx, nodes, 0, 0, false)?
+            let span = source.syntax.expr_span(m, x)
+            put_piece(mut buf, m.source, int.widen(span.start), source.lex.end(span))
+        }
+    }
+    Some(digest_bytes(buf))
+}
+
+/// Canonical digest of the dispatch targets for callable type `ft` (`TARGETS` outside fact).
+pub fn targets_key(
+    m: source.syntax.Module,
+    c: Checked,
+    idx: LoweringIndex,
+    ft: u32,
+    literals: bool,
+    whole: bool,
+) -> Digest {
+    let ids = callable_ids(m, c, ft, literals, whole)
+    let nf = list.len(m.functions)
+    let mut buf: Bytes = [0x96]
+    put_bool(mut buf, adjacent(c, ids))
+    put_u64(mut buf, list.len(ids))
+    for id in ids {
+        put_bool(mut buf, id >= nf)
+        if id < list.len(idx.fn_ids) {
+            put_digest(mut buf, idx.fn_ids[id])
+        } else {
+            put_u64(mut buf, id)
+        }
+    }
+    digest_bytes(buf)
+}
+
+/// Fast resolution of a `CallableOf` type ID by digest, checking `hint` in O(1) before scanning
+/// only `CallableOf` rows of `c.tys`.
+pub fn resolve_callable_type(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    hint: u32,
+    digest: Digest,
+) -> Option[u32] {
+    let hi: u64 = int.widen(hint)
+    if hi < list.len(c.tys) {
+        if let types.CallableOf(..) = c.tys[hi] {
+            if lowering_type_digest(m, c, mut idx, hint) == digest {
+                return Some(hint)
+            }
+        }
+    }
+    let mut found: Option[u32] = None
+    for i in types.FIRST_COMPOSITE .. list.len(c.tys) {
+        if let types.CallableOf(..) = c.tys[i] {
+            let t: u32 = ir.narrow(i)
+            if lowering_type_digest(m, c, mut idx, t) == digest {
+                if option.is_some(found) {
+                    return None
+                }
+                found = Some(t)
+            }
+        }
+    }
+    found
+}
+
+/// Canonical digest of all erased payload types registered for held type `held` (`HELD_PAYLOADS`).
+pub fn held_payloads_key(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    held_takes: List[(u32, u32)],
+    held: u32,
+) -> Digest {
+    let mut buf: Bytes = [0x97]
+    put_u32(mut buf, held)
+    for (h, inner) in held_takes {
+        if h == held {
+            put_type_key(mut buf, m, c, mut idx, inner)
+        }
+    }
+    digest_bytes(buf)
+}
+
+/// Canonical digest of all `Arc[T]` payload types in the module (affects `Latest[T]` lowering).
+pub fn arc_payloads_key(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex) -> Digest {
+    let mut items: List[Digest] = ir.empty_list()
+    for i in 0u64 .. list.len(idx.arc_payloads) {
+        if idx.arc_payloads[i] {
+            ir.push(mut items, lowering_type_digest(m, c, mut idx, ir.narrow(i)))
+        }
+    }
+    if list.is_empty(items) {
+        return [0x98, 0, 0, 0, 0, 0, 0, 0]
+    }
+    list.sort(mut items, parse_digest_cmp)
+    let mut buf: Bytes = [0x98]
+    for d in items {
+        put_digest(mut buf, d)
+    }
+    digest_bytes(buf)
+}
+
+/// Canonical digest of all `(held, inner)` entries in `idx.held_takes` and scalar `const_words`.
+/// When `c.around.all` and this digest both match the previous build, no `SIGNATURE(f)` for
+/// `f < len(m.functions)` can change unless `idx.in_called[f]` changed.
+pub fn signature_env_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex) -> Digest {
+    let mut buf: Bytes = [0x9a]
+    let n_held = list.len(idx.held_takes)
+    put_u64(mut buf, n_held)
+    for k in 0u64 .. n_held {
+        let (h, inner) = idx.held_takes[k]
+        put_u32(mut buf, h)
+        put_type_key(mut buf, m, c, mut idx, inner)
+    }
+    put_u64(mut buf, list.len(c.const_words))
+    for k in 0u64 .. list.len(c.const_words) {
+        let words = view c.const_words[k]
+        put_u64(mut buf, list.len(words))
+        if list.len(words) == 1 {
+            put_u64(mut buf, words[0])
+        }
+    }
+    digest_bytes(buf)
+}
+
+// Structural type key for a declaration field, deliberately excluding whole-program sets
+// (`held_takes`, `closure_ids`, `arc_payloads`) which are validated per-body or via `same_arc`.
+fn put_decl_field_ty(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    owners: List[String],
+    t: u32,
+    depth: u64,
+) {
+    let i: u64 = int.widen(t)
+    if i < types.FIRST_COMPOSITE || depth > 24 {
+        put_u8(mut buf, 0)
+        put_u32(mut buf, t)
+        return
+    }
+    let row = c.tys[i]
+    put_u8(mut buf, 1)
+    put_u32(mut buf, types.row_tag(row))
+    match row {
+        types.Fixed | types.RegionParam | types.FrozenBuffer => {}
+        types.Formal(index: fi, ..) => put_u32(mut buf, fi),
+        types.RecordOf(r) => {
+            let rec = view m.records[int.widen(r)]
+            put_qualified_name(mut buf, m, owners, rec.unit, rec.name)
+            if let Some(args) = map.get(c.record_args, r) {
+                put_u64(mut buf, list.len(args))
+                for a in args {
+                    put_decl_field_ty(mut buf, m, c, owners, a, depth + 1)
+                }
+            } else {
+                put_u64(mut buf, 0)
+            }
+        }
+        types.SumOf(s) => {
+            let sum = view m.sums[int.widen(s)]
+            put_qualified_name(mut buf, m, owners, sum.unit, sum.name)
+            if let Some(args) = map.get(c.sum_args, s) {
+                put_u64(mut buf, list.len(args))
+                for a in args {
+                    put_decl_field_ty(mut buf, m, c, owners, a, depth + 1)
+                }
+            } else {
+                put_u64(mut buf, 0)
+            }
+        }
+        types.Stream(role: k, item: it, region: reg) => {
+            put_u8(mut buf, k)
+            put_decl_field_ty(mut buf, m, c, owners, it, depth + 1)
+            hash_optional_tok(mut buf, m, reg)
+        }
+        types.CompactRef(name: n, indexed: ix, region: reg) => {
+            put_bool(mut buf, ix)
+            hash_optional_tok(mut buf, m, reg)
+            if n == source.syntax.NO_TOKEN {
+                put_u8(mut buf, 0)
+            } else {
+                put_u8(mut buf, 1)
+                put_tok(mut buf, m, n)
+                if ix {
+                    put_u64(mut buf, result.unwrap_or(indexed_width(m, n), 0))
+                }
+            }
+        }
+        types.Applied(base: a, args: b)
+            | types.MapOf(k: a, v: b)
+            | types.ResultOf(ok: a, err: b)
+            | types.TupleOf(head: a, rest: b) => {
+            put_decl_field_ty(mut buf, m, c, owners, a, depth + 1)
+            put_decl_field_ty(mut buf, m, c, owners, b, depth + 1)
+        }
+        types.CallableOf(
+            scope: sc,
+            params: a,
+            muts: ms,
+            takes: ts,
+            result: b,
+            waits: w,
+            noalloc: na,
+        ) => {
+            put_u8(mut buf, sc)
+            put_u64(mut buf, ms)
+            put_u64(mut buf, ts)
+            put_bool(mut buf, w)
+            put_bool(mut buf, na)
+            put_decl_field_ty(mut buf, m, c, owners, a, depth + 1)
+            put_decl_field_ty(mut buf, m, c, owners, b, depth + 1)
+        }
+        types.SimdOf(lane: e, count: n) | types.InlineOf(element: e, count: n) => {
+            put_u64(mut buf, n)
+            put_decl_field_ty(mut buf, m, c, owners, e, depth + 1)
+        }
+        types.OptionViewOf(payload: e, tuple_views: tv) => {
+            put_bool(mut buf, tv)
+            put_decl_field_ty(mut buf, m, c, owners, e, depth + 1)
+        }
+        types.SecretOf(e)
+            | types.ServedOf(e)
+            | types.CallOf(e)
+            | types.StaticFnOf(e)
+            | types.CodeOf(e)
+            | types.ViewParamOf(e)
+            | types.SenderOf(e)
+            | types.ReceiverOf(e)
+            | types.SharedOf(e)
+            | types.CellOf(e)
+            | types.BoxOf(e)
+            | types.ArcOf(e)
+            | types.RcOf(e)
+            | types.ClientOf(e)
+            | types.InboxOf(e)
+            | types.TaskOf(e)
+            | types.TaskSetOf(e)
+            | types.PublisherOf(e)
+            | types.ReaderOf(e)
+            | types.ListOf(e)
+            | types.ColumnsOf(e)
+            | types.OptionOf(e)
+            | types.LatestOf(e) => {
+            put_decl_field_ty(mut buf, m, c, owners, e, depth + 1)
+        }
+    }
+}
+
+fn collect_type_decls(
+    m: source.syntax.Module,
+    c: Checked,
+    owners: List[String],
+) -> Map[Digest, Digest] {
+    let mut out: Map[Digest, Digest] = map.new()
+    for r in 0u64 .. list.len(m.records) {
+        let rr: u32 = ir.narrow(r)
+        if map.contains(c.record_args, rr) {
+            continue
+        }
+        let rec = view m.records[r]
+        let mut id_buf: Bytes = [0x99, 1]
+        put_qualified_name(mut id_buf, m, owners, rec.unit, rec.name)
+        let id = digest_bytes(id_buf)
+        let mut buf: Bytes = [0x9b, 1]
+        put_bool(mut buf, rec.is_resource)
+        hash_optional_tok(mut buf, m, rec.grant_bytes)
+        match map.get(c.resource_grants, rr) {
+            Some(g) => {
+                put_u8(mut buf, 1)
+                put_u64(mut buf, g)
+            }
+            None => put_u8(mut buf, 0),
+        }
+        put_bool(mut buf, rec.sealed)
+        put_bool(mut buf, rec.is_scoped)
+        put_bool(mut buf, rec.key)
+        put_bool(mut buf, rec.plain != source.syntax.NO_TOKEN)
+        hash_optional_tok(mut buf, m, rec.compact)
+        if rec.compact != source.syntax.NO_TOKEN {
+            put_u64(mut buf, result.unwrap_or(indexed_width(m, rec.name), 0))
+        }
+        match rec.finalizer {
+            Some(fin) => {
+                put_u8(mut buf, 1)
+                put_bool(mut buf, fin.noalloc)
+                let has_self = r < list.len(c.finalizer_self) && c.finalizer_self[r] != NONE
+                put_bool(mut buf, has_self)
+            }
+            None => put_u8(mut buf, 0),
+        }
+        put_u32(mut buf, rec.generics.len)
+        put_u32(mut buf, rec.fields.len)
+        let concrete = rec.generics.len == 0
+        for k in low(rec.fields) .. low(rec.fields) + int.widen(rec.fields.len) {
+            let fld = view m.fields[k]
+            hash_optional_tok(mut buf, m, fld.name)
+            put_bool(mut buf, mentions_view(m, fld.ty))
+            hash_type_expr(mut buf, m, fld.ty)
+            if concrete && k < list.len(c.field_ty) {
+                put_decl_field_ty(mut buf, m, c, owners, c.field_ty[k], 0)
+            }
+        }
+        ir.map_insert(mut out, id, digest_bytes(buf))
+    }
+    for s in 0u64 .. list.len(m.sums) {
+        let ss: u32 = ir.narrow(s)
+        if map.contains(c.sum_args, ss) {
+            continue
+        }
+        let sum = view m.sums[s]
+        let mut id_buf: Bytes = [0x99, 2]
+        put_qualified_name(mut id_buf, m, owners, sum.unit, sum.name)
+        let id = digest_bytes(id_buf)
+        let mut buf: Bytes = [0x9b, 2]
+        put_bool(mut buf, sum.sealed)
+        put_bool(mut buf, sum.is_scoped)
+        put_bool(mut buf, sum.key)
+        put_bool(mut buf, sum.plain != source.syntax.NO_TOKEN)
+        hash_optional_tok(mut buf, m, sum.compact)
+        if sum.compact != source.syntax.NO_TOKEN {
+            put_u64(mut buf, result.unwrap_or(indexed_width(m, sum.name), 0))
+        }
+        put_u32(mut buf, sum.generics.len)
+        put_u32(mut buf, sum.variants.len)
+        let concrete = sum.generics.len == 0
+        for v in low(sum.variants) .. low(sum.variants) + int.widen(sum.variants.len) {
+            let var = view m.variants[v]
+            put_tok(mut buf, m, var.name)
+            put_bool(mut buf, var.removed != source.syntax.NO_TOKEN)
+            put_u32(mut buf, var.fields.len)
+            for k in low(var.fields) .. low(var.fields) + int.widen(var.fields.len) {
+                let fld = view m.fields[k]
+                hash_optional_tok(mut buf, m, fld.name)
+                put_bool(mut buf, mentions_view(m, fld.ty))
+                hash_type_expr(mut buf, m, fld.ty)
+                if concrete && k < list.len(c.field_ty) {
+                    put_decl_field_ty(mut buf, m, c, owners, c.field_ty[k], 0)
+                }
+            }
+        }
+        ir.map_insert(mut out, id, digest_bytes(buf))
+    }
+    for a in 0u64 .. list.len(m.aliases) {
+        let al = view m.aliases[a]
+        let mut id_buf: Bytes = [0x99, 3]
+        put_qualified_name(mut id_buf, m, owners, al.unit, al.name)
+        let id = digest_bytes(id_buf)
+        let mut buf: Bytes = [0x9b, 3]
+        put_u32(mut buf, al.generics.len)
+        put_bool(mut buf, mentions_view(m, al.ty))
+        hash_type_expr(mut buf, m, al.ty)
+        ir.map_insert(mut out, id, digest_bytes(buf))
+    }
+    take out
+}
+
+/// Canonical `(decl_id, layout_digest)` table for every declared record, sum, and alias in `m`.
+/// Independent of which function bodies were left unread on a resumed check.
+pub fn type_decls_table(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+) -> List[(Digest, Digest)] {
+    let seen = collect_type_decls(m, c, idx.owners)
+    let mut out: List[(Digest, Digest)] = list.with_capacity(map.len(seen))
+    for (id, layout) in seen {
+        ir.push(mut out, (id, layout))
+    }
+    take out
+}
+
+/// Whether every `(decl_id, layout_digest)` in `saved` still has the identical declaration in `m, c`.
+pub fn type_decls_compatible(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    saved: List[(Digest, Digest)],
+) -> bool {
+    let current = collect_type_decls(m, c, idx.owners)
+    for (id, expected) in saved {
+        match ir.map_get(current, id) {
+            Some(actual) => if actual != expected {
+                return false
+            },
+            None => return false,
+        }
+    }
+    true
 }

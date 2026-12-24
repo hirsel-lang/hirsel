@@ -46,7 +46,9 @@ const ALL_OUTSIDE_KINDS_SOURCE: String =
     #|    Wide(a: 9, b: s, c: s + 1)
     #|}
     #|
-    #|fn pick_wide(w: View[Wide]) -> View[Wide] in w { w }
+    #|fn pick_wide(w: View[Wide]) -> View[Wide] in w {
+    #|    return w
+    #|}
     #|
     #|fn lend_list(xs: View[List[i64]]) -> Result[View[List[i64]], i64] in xs { Ok(xs) }
     #|
@@ -119,5 +121,453 @@ fn leaving_out_each_fact_kind_turns_the_wall_red() {
         if !caught {
             fail("leaving out \(name) (\(kind)) did not turn the wall red")
         }
+    }
+}
+
+type ReuseOutcome {
+    link: layout.Link,
+    lowered: u64,
+    replayed: u64,
+    reused_by_name: Map[String, bool],
+    checkpoint: check.Checkpoint,
+    members: native.Members,
+    lowering: native.Lowering,
+}
+
+fn reuse_build(
+    text: String,
+    omit_frames: bool,
+    take saved_check: check.Checkpoint,
+    take members: native.Members,
+    take lowering: native.Lowering,
+) -> ReuseOutcome {
+    let mut m = read_single(text)
+    let entry = resumed_entry(m, 16777216)
+    let mut input = check.checkpoint_input(m, Some(clone(entry)))
+    input.build = Some([
+        if omit_frames {
+            1u32
+        } else {
+            2u32
+        }; 8
+    ])
+    let mut prior_check = take saved_check
+    let mut next_check = check.no_checkpoint()
+    let mut count = 0u64
+    let mut stats = compile_stats.check_stats(false)
+    let mut c = match check.check_checkpoint_observed(
+        mut prior_check,
+        mut next_check,
+        take input,
+        mut m,
+        Some(entry),
+        false,
+        mut count,
+        mut stats,
+    ) {
+        Ok(take checked) => take checked,
+        Error(why) => fail("reuse_build check failed: \(why[0].message)"),
+    }
+    let mut code = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        take members,
+    )
+    code.omit_frames = omit_frames
+    native.resume_lowering(mut code, c, take lowering)
+    if let Error(why) = native.standalone_link(mut code, m, c, entry_grants(c)) {
+        fail("reuse_build link failed: \(why)")
+    }
+    let link = clone(option.unwrap(native.checked_link(code)))
+    let lowered = code.inputs.lowered
+    let replayed = code.inputs.replayed
+    let mut reused_by_name: Map[String, bool] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        let id: u32 = ir.narrow(i)
+        if let Some(slot) = map.get(code.inputs.index, id) {
+            let name = check.token_text(m, m.functions[i].name)
+            map.insert(mut reused_by_name, take name, native.input_reused(code.inputs.rows[slot]))
+        }
+    }
+    let next_members = native.checkpoint(code)
+    let next_lowering = native.take_lowering(mut code)
+    ReuseOutcome(
+        link: take link,
+        lowered,
+        replayed,
+        reused_by_name: take reused_by_name,
+        checkpoint: take next_check,
+        members: take next_members,
+        lowering: take next_lowering,
+    )
+}
+
+fn reuse_clean_link(text: String, omit_frames: bool) -> layout.Link {
+    let mut m = read_single(text)
+    let entry = resumed_entry(m, 16777216)
+    let mut input = check.checkpoint_input(m, Some(clone(entry)))
+    input.build = Some([
+        if omit_frames {
+            1u32
+        } else {
+            2u32
+        }; 8
+    ])
+    let mut prior_check = check.no_checkpoint()
+    let mut next_check = check.no_checkpoint()
+    let mut count = 0u64
+    let mut stats = compile_stats.check_stats(false)
+    let mut c = match check.check_checkpoint_observed(
+        mut prior_check,
+        mut next_check,
+        take input,
+        mut m,
+        Some(entry),
+        false,
+        mut count,
+        mut stats,
+    ) {
+        Ok(take checked) => take checked,
+        Error(why) => fail("reuse_clean_link check failed: \(why[0].message)"),
+    }
+    let mut code = native.one_shot()
+    code.omit_frames = omit_frames
+    if let Error(why) = native.standalone_link(mut code, m, c, entry_grants(c)) {
+        fail("reuse_clean_link link failed: \(why)")
+    }
+    clone(option.unwrap(native.checked_link(code)))
+}
+
+fn assert_reused_state(label: String, reused: Map[String, bool], name: String, expected: bool) {
+    let Some(actual) = map.get(reused, name) else {
+        fail("\(label): expected \(name) to be reachable")
+    }
+    if actual != expected {
+        fail("\(label): \(name) reused=\(actual), expected \(expected)")
+    }
+}
+
+const SELECTIVE_REUSE_PROGRAM: String =
+    #|type Wide { a: i64, b: i64, c: i64 }
+    #|
+    #|const MAGIC_WIDE: Wide = Wide(a: 11, b: 22, c: 33)
+    #|
+    #|fn apart(x: i64) -> i64 {
+    #|    return x * 3 + 7
+    #|}
+    #|
+    #|fn sig_callee(x: i64) -> i64 {
+    #|    return x + 1
+    #|}
+    #|
+    #|fn sig_caller(x: i64) -> i64 {
+    #|    return sig_callee(x) + 2
+    #|}
+    #|
+    #|fn small(x: i64) -> i64 { x + 2 }
+    #|
+    #|fn make_wide(x: i64) -> Wide {
+    #|    let s = x + small(x)
+    #|    return Wide(a: 9, b: s, c: s + 1)
+    #|}
+    #|
+    #|fn use_wide(x: i64) -> i64 {
+    #|    let w = make_wide(x)
+    #|    return w.a + w.b
+    #|}
+    #|
+    #|fn use_const(x: i64) -> i64 {
+    #|    return x + MAGIC_WIDE.a + MAGIC_WIDE.c
+    #|}
+    #|
+    #|fn pick_wide(w: View[Wide]) -> View[Wide] in w {
+    #|    return w
+    #|}
+    #|
+    #|fn pick_caller(x: i64) -> i64 {
+    #|    let w = Wide(a: x, b: x + 1, c: x + 2)
+    #|    let p = pick_wide(view w)
+    #|    return p.a + p.b
+    #|}
+    #|
+    #|fn fact(n: i64) -> i64 {
+    #|    if n <= 1 { 1 } else { n * fact(n - 1) }
+    #|}
+    #|
+    #|fn fact_caller(n: i64) -> i64 {
+    #|    return fact(n) + 1
+    #|}
+    #|
+    #|fn inc1(x: i64) -> i64 { return x + 1 }
+    #|fn inc2(x: i64) -> i64 { return x + 2 }
+    #|
+    #|fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    #|    return f(x) + 1
+    #|}
+    #|
+    #|fn hold_one(n: i64) -> i64 {
+    #|    let h: Held = code.hold([n, n + 1])
+    #|    let _ = h
+    #|    return n
+    #|}
+    #|
+    #|fn hold_extra(n: i64) -> i64 {
+    #|    return n + 1
+    #|}
+    #|
+    #|fn leaf_callee(x: i64) -> i64 {
+    #|    return x + 1
+    #|}
+    #|
+    #|fn leaf_caller(x: i64) -> i64 {
+    #|    return leaf_callee(x) + 2
+    #|}
+    #|
+    #|fn named_target(xs: View[List[i64]]) -> i64 {
+    #|    return xs[0]
+    #|}
+    #|
+    #|fn named_other(xs: View[List[i64]]) -> i64 {
+    #|    return xs[1]
+    #|}
+    #|
+    #|fn apply_list(f: fn(View[List[i64]]) -> i64, xs: View[List[i64]]) -> i64 {
+    #|    return f(xs)
+    #|}
+    #|
+    #|fn named_caller(x: i64) -> i64 {
+    #|    let xs: List[i64] = [x, x + 1]
+    #|    return named_target(view xs) + apply_list(named_other, view xs)
+    #|}
+    #|
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let mut total = apart(1)
+    #|    total = total + sig_caller(2)
+    #|    total = total + use_wide(3)
+    #|    total = total + use_const(4)
+    #|    total = total + pick_caller(5)
+    #|    total = total + fact_caller(4)
+    #|    total = total + apply(inc1, 3) + apply(inc2, 4)
+    #|    total = total + hold_one(5) + hold_extra(6)
+    #|    total = total + leaf_caller(7)
+    #|    total = total + named_caller(8)
+    #|    Error(Exit(status: if total == 0 { 1u8 } else { 2u8 }))
+    #|}
+    #|
+
+@test
+fn single_body_edit_replays_unchanged_bodies_in_release_and_dev() {
+    for omit_frames in [true, false] {
+        let mode = if omit_frames {
+            "release"
+        } else {
+            "dev"
+        }
+        let base = reuse_build(
+            SELECTIVE_REUSE_PROGRAM,
+            omit_frames,
+            check.no_checkpoint(),
+            native.empty_members(),
+            native.no_lowering(),
+        )
+        let edited = swap(SELECTIVE_REUSE_PROGRAM, "x * 3 + 7", "x * 3 + 9")
+        let next = reuse_build(
+            edited,
+            omit_frames,
+            clone(base.checkpoint),
+            clone(base.members),
+            clone(base.lowering),
+        )
+        let clean = reuse_clean_link(edited, omit_frames)
+        inc_assert_parity(next.link, clean)
+        if next.lowered != 1 {
+            fail("\(mode) 1-body edit: lowered=\(next.lowered), expected 1")
+        }
+        assert_reused_state(mode, next.reused_by_name, "apart", false)
+        for (name, reused) in next.reused_by_name {
+            if name != "apart" && !reused {
+                fail("\(mode) 1-body edit: unchanged function \(name) did not replay")
+            }
+        }
+    }
+}
+
+@test
+fn each_outside_fact_kind_selectively_relowers_dependents_with_identical_image() {
+    let base = reuse_build(
+        SELECTIVE_REUSE_PROGRAM,
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    let cases: List[
+        (String, String, String, List[String], List[String]),
+    ] = [
+        (
+            "SIGNATURE",
+            "fn sig_callee(x: i64) -> i64 {",
+            "fn sig_callee(x: i64) -> i64 noalloc {",
+            ["sig_callee", "sig_caller"],
+            [
+                "apart",
+                "use_const",
+                "pick_caller",
+                "fact_caller",
+                "apply",
+                "hold_one",
+                "leaf_caller",
+            ],
+        ),
+        (
+            "EMBEDDED",
+            "fn small(x: i64) -> i64 { x + 2 }",
+            "fn small(x: i64) -> i64 { x + 5 }",
+            ["make_wide"],
+            ["apart", "sig_caller", "use_const", "pick_caller", "fact_caller", "apply", "hold_one"],
+        ),
+        (
+            "CONVENTION",
+            "fn pick_wide(w: View[Wide]) -> View[Wide] in w {\n    return w\n}",
+            "fn pick_wide(w: View[Wide]) -> View[Wide] in w {\n    if w.a > 0 { return w }; return view MAGIC_WIDE\n}",
+            ["pick_wide", "pick_caller"],
+            ["apart", "sig_caller", "use_const", "fact_caller", "apply", "hold_one", "leaf_caller"],
+        ),
+        (
+            "RESULT_WORDS",
+            "return Wide(a: 9, b: s, c: s + 1)",
+            "return Wide(a: 10, b: s, c: s + 1)",
+            ["make_wide", "use_wide"],
+            ["apart", "sig_caller", "use_const", "pick_caller", "fact_caller", "apply", "hold_one"],
+        ),
+        (
+            "RECURSION",
+            "if n <= 1 { 1 } else { n * fact(n - 1) }",
+            "return n + 1",
+            ["fact", "fact_caller"],
+            ["apart", "sig_caller", "use_const", "pick_caller", "apply", "hold_one", "leaf_caller"],
+        ),
+        (
+            "CONSTANT_VALUE",
+            "const MAGIC_WIDE: Wide = Wide(a: 11, b: 22, c: 33)",
+            "const MAGIC_WIDE: Wide = Wide(a: 11, b: 22, c: 44)",
+            ["use_const"],
+            ["apart", "sig_caller", "use_wide", "pick_caller", "fact_caller", "apply", "hold_one"],
+        ),
+        (
+            "TARGETS",
+            "total = total + apply(inc1, 3) + apply(inc2, 4)",
+            "total = total + apply(inc1, 3) + apply(inc2, 4) + apply(apart, 2)",
+            ["main", "apply"],
+            ["sig_caller", "use_wide", "use_const", "pick_caller", "fact_caller", "hold_one"],
+        ),
+        (
+            "HELD_PAYLOADS",
+            "fn hold_extra(n: i64) -> i64 {\n    return n + 1\n}",
+            "fn hold_extra(n: i64) -> i64 {\n    let h: Held = code.hold((n, n + 1)); let _ = h; return n + 1\n}",
+            ["hold_extra", "hold_one"],
+            ["apart", "sig_caller", "use_wide", "use_const", "pick_caller", "fact_caller", "apply"],
+        ),
+        (
+            "LEAF",
+            "fn leaf_callee(x: i64) -> i64 {\n    return x + 1\n}",
+            "fn leaf_callee(x: i64) -> i64 {\n    x + 1\n}",
+            ["leaf_caller"],
+            ["apart", "sig_caller", "use_const", "pick_caller", "fact_caller", "apply", "hold_one"],
+        ),
+        (
+            "NAMED_VALUE",
+            "return named_target(view xs) + apply_list(named_other, view xs)",
+            "return named_target(view xs) + apply_list(named_other, view xs) + apply_list(named_target, view xs)",
+            ["named_caller", "named_target", "apply_list"],
+            [
+                "apart",
+                "sig_caller",
+                "use_wide",
+                "use_const",
+                "pick_caller",
+                "fact_caller",
+                "hold_one",
+            ],
+        ),
+    ]
+    for (label, before, after, must_relower, must_replay) in cases {
+        let edited = swap(SELECTIVE_REUSE_PROGRAM, before, after)
+        let next = reuse_build(
+            edited,
+            true,
+            clone(base.checkpoint),
+            clone(base.members),
+            clone(base.lowering),
+        )
+        let clean = reuse_clean_link(edited, true)
+        if next.link.image != clean.image {
+            fail(
+                "\(label): warm image differs from clean (replayed=\(next.replayed), lowered=\(next.lowered))",
+            )
+        }
+        inc_assert_parity(next.link, clean)
+        for name in must_relower {
+            assert_reused_state(label, next.reused_by_name, name, false)
+        }
+        for name in must_replay {
+            assert_reused_state(label, next.reused_by_name, name, true)
+        }
+    }
+}
+
+@test
+fn adding_an_unused_function_replays_all_existing_bodies_with_identical_image() {
+    for omit_frames in [true, false] {
+        let mode = if omit_frames {
+            "release"
+        } else {
+            "dev"
+        }
+        let base = reuse_build(
+            SELECTIVE_REUSE_PROGRAM,
+            omit_frames,
+            check.no_checkpoint(),
+            native.empty_members(),
+            native.no_lowering(),
+        )
+        let edited = "\(SELECTIVE_REUSE_PROGRAM)\nfn unused_extra(x: i64) -> i64 { return x * 9 + 1 }\n"
+        let next = reuse_build(
+            edited,
+            omit_frames,
+            clone(base.checkpoint),
+            clone(base.members),
+            clone(base.lowering),
+        )
+        let clean = reuse_clean_link(edited, omit_frames)
+        inc_assert_parity(next.link, clean)
+        if next.lowered != 0 {
+            fail("\(mode) add unused fn: lowered=\(next.lowered), expected 0")
+        }
+        for (name, reused) in next.reused_by_name {
+            if !reused {
+                fail("\(mode) add unused fn: \(name) did not replay")
+            }
+        }
+        // Also verify a line-shifting edit in a single body preserves exact image parity
+        // (functions below with trap sites re-lower cleanly; functions above replay).
+        let shifted = swap(
+            SELECTIVE_REUSE_PROGRAM,
+            "fn pick_wide(w: View[Wide]) -> View[Wide] in w {\n    return w\n}",
+            "fn pick_wide(w: View[Wide]) -> View[Wide] in w {\n    if w.a > 0 { return w }\n    return view MAGIC_WIDE\n}",
+        )
+        let after_shift = reuse_build(
+            shifted,
+            omit_frames,
+            clone(base.checkpoint),
+            clone(base.members),
+            clone(base.lowering),
+        )
+        let clean_shift = reuse_clean_link(shifted, omit_frames)
+        inc_assert_parity(after_shift.link, clean_shift)
+        assert_reused_state("\(mode) line shift", after_shift.reused_by_name, "apart", true)
+        assert_reused_state("\(mode) line shift", after_shift.reused_by_name, "sig_caller", true)
+        assert_reused_state("\(mode) line shift", after_shift.reused_by_name, "pick_wide", false)
+        assert_reused_state("\(mode) line shift", after_shift.reused_by_name, "pick_caller", false)
     }
 }

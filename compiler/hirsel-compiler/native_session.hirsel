@@ -44,6 +44,7 @@ pub opaque type Input {
     core: lower.Core,
     discovery: Option[(Discovery, Bytes)],
     reused: bool,
+    replayed: bool,
     known: List[(u32, u64)]
 }
 
@@ -53,6 +54,7 @@ pub fn input(take name: Definition, take core: lower.Core) -> Input {
         core: take core,
         discovery: None,
         reused: false,
+        replayed: false,
         known: ir.empty_list(),
     )
 }
@@ -67,6 +69,10 @@ pub fn input_definition(row: Input) -> View[Definition] in row {
 
 pub fn input_reused(row: Input) -> bool {
     row.reused
+}
+
+pub fn input_replayed(row: Input) -> bool {
+    row.replayed
 }
 
 pub fn input_known(row: Input) -> View[List[(u32, u64)]] in row {
@@ -143,6 +149,8 @@ pub type Inputs {
     release_replay: bool,
     prior: Option[(MemberKey, Members)],
     slots: Map[u32, (Digest, List[u32])],
+    facts: SavedFacts,
+    fn_proofs: List[Option[SavedDiscovery]],
     proofs: Map[LoweringKey, SavedDiscovery],
     // What each static record was and where it was placed, for a session that shares members.
     literals: List[(Digest, u32)],
@@ -183,12 +191,13 @@ type Batch {
     ranks: List[u32],
     next: Inputs,
     shared: List[(u64, u64)],
+    kept_proofs: List[(u64, u64)],
+    carried_kept: List[(u64, u64, Digest)],
+    carried_remapped: List[(u64, SavedDiscovery)],
     marks: Marks,
     spans: Spans,
     helper_slots: Map[(u8, u32), u64],
-    helper_synced: u64,
-    // Functions the image does not hold whose saved proof this source outdates.
-    outdated: List[Digest]
+    helper_synced: u64
 }
 
 // Monotonic instants (`clock_ns`) at which a walk finished lowering and encoding its bodies. A
@@ -421,6 +430,8 @@ fn inputs(object: bool) -> Inputs {
         release_replay: false,
         prior: None,
         slots: map.new(),
+        facts: no_saved_facts(),
+        fn_proofs: ir.empty_list(),
         proofs: map.new(),
         literals: ir.empty_list(),
         ranks: ir.empty_list(),
@@ -803,6 +814,8 @@ fn split_pages(mut pages: List[Bytes], data: Bytes, limit: u64) -> bool {
 pub fn release_program(mut s: Session) {
     s.link = None
     s.inputs.slots = map.new()
+    s.inputs.facts = no_saved_facts()
+    s.inputs.fn_proofs = ir.empty_list()
     s.inputs.proofs = map.new()
     s.inputs.left = ir.empty_list()
     s.inputs.kept = ir.empty_list()
@@ -1019,7 +1032,7 @@ fn save_refs(
             let fid = check.fn_canonical_id(lidx, raw)?
             put_ref(mut out, REF_SOURCE, 0, fid)
         } else if id >= LITERAL_SLOT {
-            put_ref(mut out, REF_LITERAL, 0, check.literal_id(lidx, id ^ LITERAL_SLOT)?)
+            put_ref(mut out, REF_LITERAL, 0, check.literal_id(c, mut lidx, id ^ LITERAL_SLOT)?)
         } else if int.widen(id) < n {
             let fid = check.fn_canonical_id(lidx, int.widen(id))?
             put_ref(mut out, REF_FN, 0, fid)
@@ -1061,18 +1074,18 @@ fn resolve_saved_refs(
         let named = digest_at(refs, at + 2)
         let kind = refs[at]
         let id = if kind == REF_FN {
-            check.resolve_fn_id(lidx, named)?
+            check.resolve_fn_id(mut lidx, named)?
         } else if kind == REF_HELPER {
             let ty = check.resolve_type_id(m, c, mut lidx, named)?
             ir.narrow(n + intern_batch_helper(mut p, mut batch, action, ty))
         } else if kind == REF_FN_HELPER {
-            let target = check.resolve_fn_id(lidx, named)?
+            let target = check.resolve_fn_id(mut lidx, named)?
             ir.narrow(n + intern_batch_helper(mut p, mut batch, action, target))
         } else if kind == REF_SOURCE {
-            let row: u64 = int.widen(check.resolve_fn_id(lidx, named)?)
+            let row: u64 = int.widen(check.resolve_fn_id(mut lidx, named)?)
             ir.narrow(check.task_number(m, c, row) + 1) | SOURCE_SLOT
         } else if kind == REF_LITERAL {
-            check.resolve_literal(lidx, named)? | LITERAL_SLOT
+            check.resolve_literal(c, mut lidx, named)? | LITERAL_SLOT
         } else {
             return None
         }
@@ -1168,6 +1181,7 @@ fn reachable_member(
                                 core: lower.without_body(s.inputs.rows[old].core),
                                 discovery: Some((ir.dup(proof), ir.dup(saved_edges))),
                                 reused: true,
+                                replayed: true,
                                 // The numbers of this build. A helper leaves no word out.
                                 known: if i < n {
                                     ir.dup(p.known[i])
@@ -1331,24 +1345,26 @@ fn publish(
     let Batch(
         next: take next,
         shared: take shared,
+        kept_proofs: take kept_proofs,
+        carried_kept: take carried_kept,
+        carried_remapped: take carried_remapped,
         marks: marks,
         spans: timed,
-        outdated: take outdated,
         ..,
     ) = take batch
     let mut spans = timed
     let mut at = clock_ns()
     let work = update_link(mut s, next, take members)?
     lap(mut at, mut spans.layout)
-    for id in outdated {
-        let _ = ir.map_remove(mut s.inputs.proofs, FnKey(id))
-    }
     let mut ready = take next
     // Move hits only once linking has succeeded. Until then the old link and
     // its ordered inputs must still be usable after a refusal.
     for pair in shared {
         let (slot, old) = pair
         ready.rows[slot].core.body = replace(mut s.inputs.rows[old].core.body, ir.empty())
+    }
+    for (new_i, old_i) in kept_proofs {
+        ready.fn_proofs[new_i] = replace(mut s.inputs.fn_proofs[old_i], None)
     }
     ready.reused += list.len(shared)
     let mut wanted: List[(u32, Digest)] = []
@@ -1378,7 +1394,14 @@ fn publish(
             ready.guard = s.inputs.guard
             // Proofs of another program that this one has no use for stay with that program.
             if !s.inputs.lent {
-                carry_proofs(mut ready, mut s.inputs, members, mut wanted)
+                carry_proofs(
+                    mut ready,
+                    mut s.inputs,
+                    members,
+                    mut wanted,
+                    take carried_kept,
+                    take carried_remapped,
+                )
             }
         }
     }
@@ -1393,19 +1416,52 @@ fn publish(
 }
 
 // Keep what the last image under this base proved about functions that this one did not reach,
-// as much as fits, when their code is still there. The next build takes a proof on trust when its
-// function has not changed since this one, so `outdated_proofs` have to be gone.
+// as much as fits, when their code is still there.
 fn carry_proofs(
     mut ready: Inputs,
     mut last: Inputs,
     members: Members,
     mut wanted: List[(u32, Digest)],
+    take carried_kept: List[(u64, u64, Digest)],
+    take carried_remapped: List[(u64, SavedDiscovery)],
 ) {
     let mut held: Map[Digest, bool] = map.new()
     for (_, digest) in wanted {
         ir.map_insert(mut held, digest, true)
     }
     let mut size = 0u64
+    for (new_i, old_i, fp) in carried_kept {
+        if new_i >= list.len(ready.fn_proofs) || option.is_some(view ready.fn_proofs[new_i]) {
+            continue
+        }
+        if !map.contains(held, fp) {
+            let more = saved_size(members, fp)
+            if more == 0 || size + more > CARRIED_BYTES {
+                continue
+            }
+            size += more
+            ir.map_insert(mut held, fp, true)
+            ir.push(mut wanted, (int.U32_MAX, fp))
+        }
+        ready.fn_proofs[new_i] = replace(mut last.fn_proofs[old_i], None)
+    }
+    for take entry in take carried_remapped {
+        let (slot, take saved) = take entry
+        if slot >= list.len(ready.fn_proofs) || option.is_some(view ready.fn_proofs[slot]) {
+            continue
+        }
+        let fp = saved.fingerprint
+        if !map.contains(held, fp) {
+            let more = saved_size(members, fp)
+            if more == 0 || size + more > CARRIED_BYTES {
+                continue
+            }
+            size += more
+            ir.map_insert(mut held, fp, true)
+            ir.push(mut wanted, (int.U32_MAX, fp))
+        }
+        ready.fn_proofs[slot] = Some(take saved)
+    }
     for (key, saved) in last.proofs {
         if map.contains(ready.proofs, key) {
             continue
@@ -1786,10 +1842,21 @@ pub fn scoped_executable(
 }
 
 type SavedDiscovery: codec {
-    proof: Discovery,
+    base: Digest,
+    own_mode: u8,
+    own_key: Digest,
+    outside: List[u64],
+    outside_flags: u8,
+    pool_digest: Option[Digest],
+    queries: List[u32],
+    site: Option[String],
     edges: Bytes,
+    raw_edges: List[u32],
+    fn_only_edges: bool,
     fingerprint: Digest,
     callees: Bytes,
+    raw_callees: List[u32],
+    fn_only_callees: bool,
     indexed: bool,
     own_raw: u32,
 }
@@ -1798,6 +1865,8 @@ pub opaque type Lowering: codec {
     names: List[Digest],
     saved_image: Option[SavedImage],
     probes: lower.Probes,
+    facts: SavedFacts,
+    fn_proofs: List[Option[SavedDiscovery]],
     proofs: Map[LoweringKey, SavedDiscovery],
 }
 
@@ -1806,6 +1875,8 @@ pub opaque type ProgramProofs: codec {
     base: Digest,
     guard: Digest,
     probes: lower.Probes,
+    facts: SavedFacts,
+    fn_proofs: List[Option[SavedDiscovery]],
     proofs: Map[LoweringKey, SavedDiscovery],
 }
 
@@ -1815,38 +1886,43 @@ pub const SAVED_BASES: u64 = 32
 pub const UNUSED_SAVES: u64 = 128
 
 pub fn deferred_bodies(saved: Lowering) -> List[bool] {
-    let mut out: List[bool] = []
-    ir.fill(mut out, list.len(saved.names), false)
-    for (key, row) in saved.proofs {
-        if let FnKey(_) = key {
-            let i: u64 = int.widen(row.own_raw)
-            if i < list.len(saved.names) {
-                out[i] = true
-            }
-        }
+    let n = list.len(saved.names)
+    let mut out: List[bool] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        ir.push(mut out, i < list.len(saved.fn_proofs) && option.is_some(view saved.fn_proofs[i]))
     }
     take out
 }
 
 pub fn missing_bodies(saved: Lowering, members: Members, omit_frames: bool) -> List[bool] {
+    let n = list.len(saved.names)
     let mut out: List[bool] = []
-    for (key, row) in saved.proofs {
-        if let FnKey(_) = key {
-            let i: u64 = int.widen(row.own_raw)
-            if i < list.len(saved.names)
-                && saved_key(members.index, row.fingerprint, omit_frames) == None {
-                if list.is_empty(out) {
-                    ir.fill(mut out, list.len(saved.names), false)
-                }
-                out[i] = true
+    for i in 0u64 .. n {
+        if i >= list.len(saved.fn_proofs) {
+            break
+        }
+        let Some(row) = view saved.fn_proofs[i] else {
+            continue
+        }
+        if saved_key(members.index, row.fingerprint, omit_frames) == None {
+            if list.is_empty(out) {
+                ir.fill(mut out, n, false)
             }
+            out[i] = true
         }
     }
     take out
 }
 
 pub fn no_lowering() -> Lowering {
-    Lowering(names: [], saved_image: None, probes: lower.probes(), proofs: map.new())
+    Lowering(
+        names: [],
+        saved_image: None,
+        probes: lower.probes(),
+        facts: no_saved_facts(),
+        fn_proofs: ir.empty_list(),
+        proofs: map.new(),
+    )
 }
 
 fn resumes(s: Session, c: check.Checked) -> bool {
@@ -1854,6 +1930,19 @@ fn resumes(s: Session, c: check.Checked) -> bool {
         && option.is_some(view s.inputs.prior)
         && !check.configured_launch(c)
         && check.lowering_eligible(c)
+}
+
+fn count_saved_proofs(
+    fn_proofs: List[Option[SavedDiscovery]],
+    helpers: Map[LoweringKey, SavedDiscovery],
+) -> u64 {
+    let mut n = map.len(helpers)
+    for row in view fn_proofs {
+        if option.is_some(row) {
+            n += 1
+        }
+    }
+    n
 }
 
 /// Start a test image from what the last image of its program left, or on its `first` build from
@@ -1885,20 +1974,29 @@ fn resume_base(mut s: Session, base: Option[Digest]) {
         return
     }
     let mut chosen: Option[ProgramProofs] = None
+    let mut best = 0u64
     for take saved in replace(mut s.inputs.left, ir.empty_list()) {
         if saved.base != wanted || saved.guard != s.inputs.guard {
             continue
         }
-        let held = match view chosen {
-            Some(other) => map.len(other.proofs),
-            None => 0,
-        }
-        if option.is_none(view chosen) || map.len(saved.proofs) > held {
+        let count = count_saved_proofs(saved.fn_proofs, saved.proofs)
+        if option.is_none(view chosen) || count > best {
+            best = count
             chosen = Some(take saved)
         }
     }
-    if let Some(ProgramProofs(probes: take probes, proofs: take proofs, ..)) = take chosen {
+    if let Some(
+        ProgramProofs(
+            probes: take probes,
+            facts: take facts,
+            fn_proofs: take fn_proofs,
+            proofs: take proofs,
+            ..,
+        ),
+    ) = take chosen {
         s.inputs.probes = take probes
+        s.inputs.facts = take facts
+        s.inputs.fn_proofs = take fn_proofs
         s.inputs.proofs = take proofs
         s.inputs.lent = s.inputs.first
     }
@@ -1912,6 +2010,8 @@ pub fn take_program_proofs(mut s: Session) -> Option[ProgramProofs] {
         base: s.inputs.base?,
         guard: s.inputs.guard,
         probes: replace(mut s.inputs.probes, lower.probes()),
+        facts: replace(mut s.inputs.facts, no_saved_facts()),
+        fn_proofs: replace(mut s.inputs.fn_proofs, ir.empty_list()),
         proofs: replace(mut s.inputs.proofs, map.new()),
     ))
 }
@@ -1930,11 +2030,20 @@ pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {
 }
 
 pkg fn install_lowering(mut s: Session, use_image: bool, take saved: Lowering) {
-    let Lowering(saved_image: take last, probes: take probes, proofs: take proofs, ..) = take saved
+    let Lowering(
+        saved_image: take last,
+        probes: take probes,
+        facts: take facts,
+        fn_proofs: take fn_proofs,
+        proofs: take proofs,
+        ..,
+    ) = take saved
     if use_image && !s.omit_frames {
         s.saved_image = take last
     }
     s.inputs.probes = take probes
+    s.inputs.facts = take facts
+    s.inputs.fn_proofs = take fn_proofs
     s.inputs.proofs = take proofs
     s.inputs.release_replay = true
 }
@@ -1947,6 +2056,8 @@ pub fn take_lowering(mut s: Session) -> Lowering {
         names: ir.dup(s.names),
         saved_image: replace(mut s.saved_image, None),
         probes: replace(mut s.inputs.probes, lower.probes()),
+        facts: replace(mut s.inputs.facts, no_saved_facts()),
+        fn_proofs: replace(mut s.inputs.fn_proofs, ir.empty_list()),
         proofs: replace(mut s.inputs.proofs, map.new()),
     )
 }
@@ -2042,54 +2153,11 @@ fn literal_key(
     )
 }
 
-fn release_key(
-    m: source.syntax.Module,
-    c: check.Checked,
-    i: u64,
-    p: lower.Program,
-    base: Option[Digest],
-    proofs: Map[LoweringKey, SavedDiscovery],
-    mut lidx: check.LoweringIndex,
-) -> Option[Digest] {
-    let _ = base?
-    if check.body_settled(lidx, i) {
-        if let Some(saved) = map.get(proofs, FnKey(check.fn_canonical_id(lidx, i)?)) {
-            return Some(saved.proof.body)
-        }
-    }
-    if let Some(owner) = check.literal_owner(m, c, i) {
-        let body = release_key(m, c, owner, p, base, proofs, mut lidx)?
-        return Some(literal_key(m, c, p, mut lidx, i, body))
-    }
-    member_body_key(m, c, p, mut lidx, i)
-}
-
-// Whether member `id` has a saved proof matching the current lowering base.
-fn proof_holds(
-    s: Session,
-    m: source.syntax.Module,
-    c: check.Checked,
-    p: lower.Program,
-    mut lidx: check.LoweringIndex,
-    id: u32,
-    base: Option[Digest],
-) -> bool {
-    let Some(current_base) = base else {
-        return false
-    }
-    let Some(lk) = member_lowering_id(m, c, p, mut lidx, int.widen(id)) else {
-        return false
-    }
-    let Some(saved) = map.get(s.inputs.proofs, lk) else {
-        return false
-    }
-    saved.proof.base == current_base && (!saved.indexed || saved.own_raw == id)
-}
-
 // The queued members lacking a valid proof header when row `from` cannot replay, without those
 // the walk compiles itself.
 fn unproven_rows(
     s: Session,
+    cache: FactCache,
     m: source.syntax.Module,
     c: check.Checked,
     p: lower.Program,
@@ -2100,203 +2168,19 @@ fn unproven_rows(
     own: Map[u32, bool],
 ) -> List[u32] {
     let mut out: List[u32] = ir.empty_list()
-    if proof_holds(s, m, c, p, mut lidx, pending[from], base) {
+    if fn_proof_header_holds(s, cache, m, c, p, mut lidx, pending[from], base) {
         return take out
     }
     for k in from .. list.len(pending) {
         let f = pending[k]
-        if !map.contains(own, f) && !proof_holds(s, m, c, p, mut lidx, f, base) {
+        if !map.contains(own, f) && !fn_proof_header_holds(s, cache, m, c, p, mut lidx, f, base) {
             ir.push(mut out, f)
         }
     }
     take out
 }
 
-// Whether member `id` has a saved proof of its current body.
-fn replays(
-    s: Session,
-    m: source.syntax.Module,
-    c: check.Checked,
-    p: lower.Program,
-    mut lidx: check.LoweringIndex,
-    id: u32,
-    base: Option[Digest],
-) -> bool {
-    if !proof_holds(s, m, c, p, mut lidx, id, base) {
-        return false
-    }
-    let i: u64 = int.widen(id)
-    let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
-        return false
-    }
-    let Some(saved) = map.get(s.inputs.proofs, lk) else {
-        return false
-    }
-    release_key(m, c, i, p, base, s.inputs.proofs, mut lidx) == Some(saved.proof.body)
-}
-
-// The functions this image does not hold whose saved proof no longer fits the source. A test the
-// selection left out of the module is not among them: when it returns, no saved row has its name,
-// and that build checks its proof.
-fn outdated_proofs(
-    s: Session,
-    held: Map[LoweringKey, SavedDiscovery],
-    m: source.syntax.Module,
-    c: check.Checked,
-    p: lower.Program,
-    base: Option[Digest],
-    mut lidx: check.LoweringIndex,
-    mut marks: check.TypeMarks,
-) -> List[Digest] {
-    let mut out: List[Digest] = ir.empty_list()
-    if !s.inputs.carry || map.is_empty(s.inputs.proofs) {
-        return take out
-    }
-    for i in 0u64 .. list.len(m.functions) {
-        let Some(id) = check.fn_canonical_id(lidx, i) else {
-            continue
-        }
-        if map.contains(held, FnKey(id)) {
-            continue
-        }
-        let Some(saved) = map.get(s.inputs.proofs, FnKey(id)) else {
-            continue
-        }
-        let proof = view saved.proof
-        let mut fits = release_key(m, c, i, p, base, s.inputs.proofs, mut lidx) == Some(proof.body)
-        if let Some(site) = view proof.site && fits && !check.body_placed(lidx, i) {
-            fits = match check.release_site(m, c, i, mut marks) {
-                Some(now) => now == site,
-                None => false,
-            }
-        }
-        if !fits {
-            ir.push(mut out, id)
-        }
-    }
-    take out
-}
-
-fn replay_discovery(
-    s: Session,
-    mut batch: Batch,
-    m: source.syntax.Module,
-    c: check.Checked,
-    id: u32,
-    mut p: lower.Program,
-    base: Option[Digest],
-    key: Option[Digest],
-    mut lidx: check.LoweringIndex,
-    mut marks: check.TypeMarks,
-) -> Option[(member.Member, List[u32])] {
-    let current_base = base?
-    let body = key?
-    let i: u64 = int.widen(id)
-    let lk = member_lowering_id(m, c, p, mut lidx, i)?
-    let Some(saved) = map.get(s.inputs.proofs, lk) else {
-        return None
-    }
-    let proof = view saved.proof
-    if proof.base != current_base || proof.body != body {
-        return None
-    }
-    if saved.indexed && saved.own_raw != id {
-        return None
-    }
-    if let Some(site) = view proof.site && !check.body_placed(lidx, i) {
-        if check.release_site(m, c, i, mut marks)? != site {
-            return None
-        }
-    }
-    let h_start = list.len(p.helpers)
-    let Some(take edges) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
-        forget_helpers(mut p, mut batch, h_start)
-        return None
-    }
-    if proof.planned != planned(p, id, edges)
-        || lower.bounds_current(p, edges, proof.queries) != premises.Match {
-        forget_helpers(mut p, mut batch, h_start)
-        return None
-    }
-    let Some(
-        take callees,
-    ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
-        forget_helpers(mut p, mut batch, h_start)
-        return None
-    }
-    let Some(take item) = stored_member(mut batch, id, saved.fingerprint, callees) else {
-        forget_helpers(mut p, mut batch, h_start)
-        return None
-    }
-    ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, take callees))
-    ir.map_insert(mut batch.next.proofs, lk, ir.dup(saved))
-    batch.next.replayed += 1
-    let n = list.len(c.signatures)
-    push_bare(mut batch, m, n, p, id)
-    Some((take item, take edges))
-}
-
 fn pending_fingerprint(batch: Batch, id: u32) -> Option[(Digest, List[u32])] {
     let (key, callees) = view map.get(batch.next.slots, id)?
     Some((key, ir.dup(callees)))
-}
-
-fn save_discovery(
-    mut batch: Batch,
-    m: source.syntax.Module,
-    c: check.Checked,
-    id: u32,
-    p: lower.Program,
-    base: Option[Digest],
-    key: Option[Digest],
-    has_sites: bool,
-    indexed: bool,
-    edges: List[u32],
-    queries: List[u32],
-    mut lidx: check.LoweringIndex,
-    mut marks: check.TypeMarks,
-) {
-    let Some(current_base) = base else {
-        return
-    }
-    let Some(digest) = key else {
-        return
-    }
-    let i: u64 = int.widen(id)
-    let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
-        return
-    }
-    let Some((fingerprint, take callees)) = pending_fingerprint(batch, id) else {
-        return
-    }
-    let Some(take saved_edges) = save_refs(m, c, p, mut lidx, edges) else {
-        return
-    }
-    let Some(take saved_callees) = save_refs(m, c, p, mut lidx, callees) else {
-        return
-    }
-    let site = if !has_sites {
-        None
-    } else {
-        let Some(take at) = check.release_site(m, c, i, mut marks) else {
-            return
-        }
-        Some(take at)
-    }
-    let proof = Discovery(
-        base: current_base,
-        planned: planned(p, id, edges),
-        queries: ir.dup(queries),
-        body: digest,
-        site: take site,
-    )
-    let saved = SavedDiscovery(
-        proof: take proof,
-        edges: take saved_edges,
-        fingerprint: fingerprint,
-        callees: take saved_callees,
-        indexed: indexed,
-        own_raw: id,
-    )
-    ir.map_insert(mut batch.next.proofs, lk, take saved)
 }

@@ -376,6 +376,7 @@ pkg fn worker_lower_program(p: lower.Program, shared: bool) -> lower.Program {
         lines: take lines,
         known: worker_list(p.known, shared),
         outside: ir.empty_list(),
+        outside_flags: 0u8,
         named: ir.empty_list(),
         leaves: ir.empty_list(),
         single: worker_list(p.single, shared),
@@ -390,8 +391,18 @@ pkg fn worker_lower_program(p: lower.Program, shared: bool) -> lower.Program {
         // Captures and lifted bodies can bind the same checked local.
         positions: ir.dup(p.positions),
         captured: worker_list(p.captured, shared),
-        mentions: worker_list(p.mentions, shared),
-        assigned: worker_list(p.assigned, shared),
+        all_locals: p.all_locals,
+        body_locals: ir.empty_list(),
+        mentions: if p.all_locals {
+            worker_list(p.mentions, shared)
+        } else {
+            ir.empty_list()
+        },
+        assigned: if p.all_locals {
+            worker_list(p.assigned, shared)
+        } else {
+            ir.empty_list()
+        },
         held_takes: worker_list(p.held_takes, shared),
         data_decoder: p.data_decoder,
         protected_functions: worker_list(p.protected_functions, shared),
@@ -505,6 +516,7 @@ fn compile_wave_fused(
     if njobs < PAR_WAVE_MIN_JOBS || workers <= 1 {
         return Ok(false)
     }
+    lower.prepare_all_locals(m, c, mut p)
     let h_base = n + list.len(p.helpers)
     let Some(take bufs) = par_map(
         workers,
@@ -695,6 +707,7 @@ fn compile_waves(
     launcher: bool,
     mut members: List[member.Member],
     mut batch: Batch,
+    mut cache: FactCache,
     track_batch: bool,
 ) -> Result[(), String] {
     let n = list.len(c.signatures)
@@ -762,23 +775,31 @@ fn compile_waves(
                 }
             }
             let selected = map.contains(own, id)
-            let key = if selected {
-                None
-            } else {
-                release_key(m, c, i, p, base, s.inputs.proofs, mut lidx)
-            }
-            if let Some(
-                (take hit, take edges),
-            ) = replay_discovery(s, mut batch, m, c, id, mut p, base, key, mut lidx, mut marks) {
-                while list.len(seen) < n + list.len(p.helpers) {
-                    ir.push(mut seen, false)
+            if !selected {
+                if let Some(
+                    (take hit, take edges),
+                ) = replay_member_discovery(
+                    s,
+                    mut batch,
+                    mut cache,
+                    m,
+                    c,
+                    id,
+                    mut p,
+                    base,
+                    mut lidx,
+                    mut marks,
+                ) {
+                    while list.len(seen) < n + list.len(p.helpers) {
+                        ir.push(mut seen, false)
+                    }
+                    for f in edges {
+                        enqueue(mut seen, mut pending, f)?
+                    }
+                    ir.push(mut members, take hit)
+                    lap(mut at, mut batch.spans.discover)
+                    continue
                 }
-                for f in edges {
-                    enqueue(mut seen, mut pending, f)?
-                }
-                ir.push(mut members, take hit)
-                lap(mut at, mut batch.spans.discover)
-                continue
             }
             lap(mut at, mut batch.spans.discover)
             begin_work(m, c, i)
@@ -827,21 +848,25 @@ fn compile_waves(
             for f in core.functions {
                 enqueue(mut seen, mut pending, f)?
             }
-            save_discovery(
-                mut batch,
-                m,
-                c,
-                id,
-                p,
-                base,
-                key,
-                !list.is_empty(core.body.sites),
-                core.indexed,
-                core.functions,
-                core.queries,
-                mut lidx,
-                mut marks,
-            )
+            if !selected {
+                save_member_discovery(
+                    mut batch,
+                    mut cache,
+                    m,
+                    c,
+                    id,
+                    mut p,
+                    base,
+                    !list.is_empty(core.body.sites),
+                    core.indexed,
+                    core.functions,
+                    core.queries,
+                    core.outside,
+                    core.outside_flags,
+                    mut lidx,
+                    mut marks,
+                )
+            }
             lap(mut at, mut batch.spans.facts)
             ir.push(mut members, take item)
         }
@@ -866,6 +891,7 @@ fn compile_waves(
         allow_hooks,
         launcher,
         mut batch,
+        mut cache,
         track_batch,
     )?
     mark_lowered(mut batch.marks)
@@ -932,9 +958,10 @@ type ColdMember {
     callees: List[u32],
     edges: List[u32],
     queries: List[u32],
+    outside: List[u64],
+    outside_flags: u8,
     has_sites: bool,
     indexed: bool,
-    key: Option[Digest],
     additions: List[(u8, u32)],
 }
 
@@ -945,6 +972,8 @@ type DeferredBody {
     additions: List[(u8, u32)],
     edges: List[u32],
     queries: List[u32],
+    outside: List[u64],
+    outside_flags: u8,
     indexed: bool,
 }
 
@@ -1007,6 +1036,8 @@ fn cold_body(
         }
         let mut core = lower.closed_core(wp.addressing, take restored, [], row.indexed)
         core.queries = ir.dup(row.queries)
+        core.outside = ir.dup(row.outside)
+        core.outside_flags = row.outside_flags
         take core
     } else {
         let Ok(take value) = lower.core(m, c, id, mut wp) else {
@@ -1040,6 +1071,11 @@ fn cold_body(
         wr32(mut buf, list.len(core.queries))
         for q in core.queries {
             ir.put_word_le(mut buf, q)
+        }
+        ir.put_byte(mut buf, core.outside_flags)
+        wr32(mut buf, list.len(core.outside))
+        for fact in core.outside {
+            ir.put_word_le(mut buf, fact)
         }
         let encoded = match fingerprint {
             ByEncoding(encode, _) => (code.callable(encode))(core.body, target_tag(target)),
@@ -1090,17 +1126,6 @@ fn cold_body(
             0u8
         },
     )
-    let key = if option.is_some(base) {
-        member_body_key(m, c, wp, mut wlidx, i)
-    } else {
-        None
-    }
-    if let Some(key) = key {
-        ir.put_byte(mut buf, 1u8)
-        append_digest(mut buf, key)
-    } else {
-        ir.put_byte(mut buf, 0u8)
-    }
     append_digest(mut buf, digest)
     ir.put_byte(
         mut buf,
@@ -1130,9 +1155,15 @@ fn cold_body(
     for q in core.queries {
         ir.put_word_le(mut buf, q)
     }
+    ir.put_byte(mut buf, core.outside_flags)
+    wr32(mut buf, list.len(core.outside))
+    for fact in core.outside {
+        ir.put_word_le(mut buf, fact)
+    }
     if let Some(take item) = take compiled {
         encode_member(mut buf, item)
     }
+    let _ = base
     lap(mut at, mut spans.facts)
 }
 
@@ -1416,6 +1447,8 @@ fn cold_dispatch(
                 let edges = read_edges(buf, mut pos, mut ok)
                 let indexed = rd8(buf, mut pos, mut ok) != 0
                 let queries = read_edges(buf, mut pos, mut ok)
+                let outside_flags = rd8(buf, mut pos, mut ok)
+                let outside = read_u64s(buf, mut pos, mut ok)
                 let size = rd64(buf, mut pos, mut ok)
                 if !ok || size > list.len(buf) - pos {
                     return false
@@ -1430,6 +1463,8 @@ fn cold_dispatch(
                         additions: take helpers,
                         edges: take edges,
                         queries: take queries,
+                        outside: take outside,
+                        outside_flags: outside_flags,
                         indexed: indexed,
                     ),
                 )
@@ -1437,17 +1472,14 @@ fn cold_dispatch(
                 continue
             }
             let hit = rd8(buf, mut pos, mut ok)
-            let key = if rd8(buf, mut pos, mut ok) == 1 {
-                Some(read_digest(buf, mut pos, mut ok))
-            } else {
-                None
-            }
             let digest = read_digest(buf, mut pos, mut ok)
             let sites = rd8(buf, mut pos, mut ok)
             let indexed = rd8(buf, mut pos, mut ok)
             let edges = read_edges(buf, mut pos, mut ok)
             let callees = read_edges(buf, mut pos, mut ok)
             let queries = read_edges(buf, mut pos, mut ok)
+            let outside_flags = rd8(buf, mut pos, mut ok)
+            let outside = read_u64s(buf, mut pos, mut ok)
             if !ok || sites > 1 || indexed > 1 || hit > 1 {
                 return false
             }
@@ -1477,15 +1509,29 @@ fn cold_dispatch(
                     callees: take callees,
                     edges: take edges,
                     queries: take queries,
+                    outside: take outside,
+                    outside_flags: outside_flags,
                     has_sites: sites != 0,
                     indexed: indexed != 0,
-                    key,
                     additions: take additions,
                 )),
             )
         }
     }
     true
+}
+
+fn read_u64s(buf: Bytes, mut pos: u64, mut ok: bool) -> List[u64] {
+    let n = rd32(buf, mut pos, mut ok)
+    if !ok || n > (list.len(buf) - pos) / 8 {
+        ok = false
+        return []
+    }
+    let mut out: List[u64] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut out, rd64(buf, mut pos, mut ok))
+    }
+    take out
 }
 
 fn read_edges(buf: Bytes, mut pos: u64, mut ok: bool) -> List[u32] {
@@ -1514,6 +1560,8 @@ fn read_digest(buf: Bytes, mut pos: u64, mut ok: bool) -> Digest {
 // delayed bodies together once those numbers are final across waves.
 fn cold_members(
     s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
     m: source.syntax.Module,
     c: check.Checked,
     mut p: lower.Program,
@@ -1525,8 +1573,9 @@ fn cold_members(
     fingerprint: MemberKey,
     base: Option[Digest],
     mut lidx: check.LoweringIndex,
-    prior_index: Map[Digest, MemberRef],
 ) -> ColdRows {
+    lower.prepare_all_locals(m, c, mut p)
+    check.prepare_worker_literals(c, mut lidx)
     let n = list.len(c.signatures)
     let mut queue = ir.dup(jobs)
     let mut ready = empty_cold_rows()
@@ -1535,9 +1584,14 @@ fn cold_members(
     let mut weights: List[u64] = []
     let mut remaps: List[List[u32]] = []
     let mut next = 0u64
+    let empty_idx: Map[Digest, MemberRef] = map.new()
     while list.len(queue) - next >= PARALLEL_MIN_JOBS {
         let end = list.len(queue)
         let h_base = n + list.len(p.helpers)
+        let p_index = match view batch.next.prior {
+            Some((_, prior)) => prior.index,
+            None => view empty_idx,
+        }
         if !cold_dispatch(
             m,
             c,
@@ -1549,7 +1603,7 @@ fn cold_members(
             fingerprint,
             base,
             lidx,
-            prior_index,
+            p_index,
             mut discovered,
             [],
             [],
@@ -1565,7 +1619,17 @@ fn cold_members(
                     return empty_cold_rows()
                 }
                 for edge in item.edges {
-                    if replays(s, m, c, p, mut lidx, edge, base) {
+                    if fn_replay_checks_out(
+                        s,
+                        mut batch,
+                        mut cache,
+                        m,
+                        c,
+                        mut p,
+                        mut lidx,
+                        edge,
+                        base,
+                    ) {
                         continue
                     }
                     if let Error(_) = enqueue(mut reached, mut queue, edge) {
@@ -1583,7 +1647,17 @@ fn cold_members(
                 }
                 for own in row.edges {
                     let edge = remap_wave_fn(own, h_base, remap)
-                    if replays(s, m, c, p, mut lidx, edge, base) {
+                    if fn_replay_checks_out(
+                        s,
+                        mut batch,
+                        mut cache,
+                        m,
+                        c,
+                        mut p,
+                        mut lidx,
+                        edge,
+                        base,
+                    ) {
                         continue
                     }
                     if let Error(_) = enqueue(mut reached, mut queue, edge) {
@@ -1617,6 +1691,10 @@ fn cold_members(
     if list.is_empty(deferred) {
         return take ready
     }
+    let p_index2 = match view batch.next.prior {
+        Some((_, prior)) => prior.index,
+        None => view empty_idx,
+    }
     if !cold_dispatch(
         m,
         c,
@@ -1628,7 +1706,7 @@ fn cold_members(
         fingerprint,
         base,
         lidx,
-        prior_index,
+        p_index2,
         mut discovered,
         weights,
         remaps,
@@ -1652,6 +1730,7 @@ fn lower_slots(
     allow_hooks: bool,
     launcher: bool,
     mut batch: Batch,
+    mut cache: FactCache,
     track_batch: bool,
 ) -> Result[(List[MemberSlot], Option[String]), String] {
     let n = list.len(c.signatures)
@@ -1694,17 +1773,21 @@ fn lower_slots(
         } else {
             take_cold(mut ready, id, n, mut p, batch.target)
         }
-        let key = if let Some(row) = view prepared {
-            row.key
-        } else if selected {
-            None
-        } else {
-            release_key(m, c, i, p, base, s.inputs.proofs, mut lidx)
-        }
         if option.is_none(view prepared) && !selected {
             if let Some(
                 (take hit, take edges),
-            ) = replay_discovery(s, mut batch, m, c, id, mut p, base, key, mut lidx, mut marks) {
+            ) = replay_member_discovery(
+                s,
+                mut batch,
+                mut cache,
+                m,
+                c,
+                id,
+                mut p,
+                base,
+                mut lidx,
+                mut marks,
+            ) {
                 while list.len(seen) < n + list.len(p.helpers) {
                     ir.push(mut seen, false)
                 }
@@ -1720,32 +1803,41 @@ fn lower_slots(
                 fp,
             ) = cold && ready.consumed == list.len(ready.rows)
                 && list.len(pending) - (next - 1) >= PAR_WAVE_MIN_JOBS {
-                let mut unproven = unproven_rows(s, m, c, p, mut lidx, pending, next - 1, base, own)
+                let mut unproven = unproven_rows(
+                    s,
+                    cache,
+                    m,
+                    c,
+                    p,
+                    mut lidx,
+                    pending,
+                    next - 1,
+                    base,
+                    own,
+                )
                 if list.len(unproven) >= PAR_WAVE_MIN_JOBS {
                     let p_start = list.len(p.helpers)
-                    let empty_idx: Map[Digest, MemberRef] = map.new()
-                    let p_index = match view batch.next.prior {
-                        Some((_, prior)) => prior.index,
-                        None => view empty_idx,
-                    }
                     let mut reached = ir.dup(seen)
                     for (f, _) in own {
                         reached[int.widen(f)] = true
                     }
+                    let target = batch.target
+                    let omit_frames = batch.omit_frames
                     ready = cold_members(
                         s,
+                        mut batch,
+                        mut cache,
                         m,
                         c,
                         mut p,
                         unproven,
                         mut reached,
-                        batch.target,
-                        batch.omit_frames,
+                        target,
+                        omit_frames,
                         allow_hooks,
                         fp,
                         base,
                         mut lidx,
-                        p_index,
                     )
                     ir.truncate(mut p.helpers, p_start)
                     batch.spans.lower += ready.spans.lower
@@ -1768,9 +1860,10 @@ fn lower_slots(
                 callees: take callees,
                 edges: take edges,
                 queries: take queries,
+                outside: take outside,
+                outside_flags: outside_flags,
                 has_sites: sites,
                 indexed: indexed,
-                key: ckey,
                 ..,
             ),
         ) = take prepared {
@@ -1790,18 +1883,20 @@ fn lower_slots(
                     push_bare(mut batch, m, n, p, id)
                 }
                 ir.map_insert(mut batch.next.slots, id, (digest, take callees))
-                save_discovery(
+                save_member_discovery(
                     mut batch,
+                    mut cache,
                     m,
                     c,
                     id,
-                    p,
+                    mut p,
                     base,
-                    ckey,
                     sites,
                     indexed,
                     edges,
                     queries,
+                    outside,
+                    outside_flags,
                     mut lidx,
                     mut marks,
                 )
@@ -1843,21 +1938,25 @@ fn lower_slots(
         } else {
             cached_member(mut batch, m, c, id, core.body, core.queries)
         }
-        save_discovery(
-            mut batch,
-            m,
-            c,
-            id,
-            p,
-            base,
-            key,
-            !list.is_empty(core.body.sites),
-            core.indexed,
-            core.functions,
-            core.queries,
-            mut lidx,
-            mut marks,
-        )
+        if !selected {
+            save_member_discovery(
+                mut batch,
+                mut cache,
+                m,
+                c,
+                id,
+                mut p,
+                base,
+                !list.is_empty(core.body.sites),
+                core.indexed,
+                core.functions,
+                core.queries,
+                core.outside,
+                core.outside_flags,
+                mut lidx,
+                mut marks,
+            )
+        }
         lap(mut at, mut batch.spans.facts)
         if let Some(take item) = take cached {
             ir.push(mut slots, ReadyMember(take item))
@@ -1903,11 +2002,13 @@ pub fn release_request(
         ranks: ir.empty_list(),
         next: inputs(true),
         shared: ir.empty_list(),
+        kept_proofs: ir.empty_list(),
+        carried_kept: ir.empty_list(),
+        carried_remapped: ir.empty_list(),
         marks: unmarked(),
         spans: no_spans(),
         helper_slots: map.new(),
         helper_synced: 0,
-        outdated: ir.empty_list(),
     )
     let mut marks = check.type_marks(c)
     let start = lower.plan_program(
@@ -1931,6 +2032,7 @@ pub fn release_request(
     enqueue(mut seen, mut pending, entry)?
     lower.prepare_bounds(m, c, mut p)?
     let hooks = !p.tasks && has_compiler_units(m)
+    let mut cache = empty_fact_cache()
     let (
         slots,
         fault,
@@ -1947,6 +2049,7 @@ pub fn release_request(
         hooks,
         false,
         mut batch,
+        mut cache,
         true,
     )?
     if let Some(take why) = take fault {
