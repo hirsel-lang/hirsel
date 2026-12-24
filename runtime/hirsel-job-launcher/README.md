@@ -88,7 +88,8 @@ descriptors with SCM_RIGHTS. Use a new pair of channels for every ID.
    The three descriptors in order are the sealed request, sealed result
    and shared lease. Both data offsets start at zero. Verify the pair,
    role and action before signing. Test failures are carried in the
-   checked result. Missing evidence cannot imply a pass.
+   checked result. Missing evidence cannot imply a pass. A test job that hit
+   a cgroup limit is never published, even with a zero exit.
 5. The publisher keeps its lease copy through publication and drain, even
    if its peer disappears. Close the copy without explicitly unlocking it.
    Reply with byte 5 and no descriptors only after verified completion.
@@ -105,7 +106,8 @@ other exit status give 75, so 75 never says why a job failed.
 The persistent record named ID starts with three little-endian u64 words
 for role, deadline and limit. Each synced ASCII `1` appended records a
 checkpoint, first child drain and then publisher confirmation. After drain
-a failed job with measured cgroup exhaustion instead appends a one-byte
+a failed job, or any test job, with measured cgroup exhaustion instead appends
+a one-byte
 resource tag (1 for an OOM kill, 2 for PID exhaustion) followed by the
 six-byte little-endian peak. This record never authorizes publication.
 Fence old
@@ -153,8 +155,8 @@ the target loader, libc, libpthread and libdl at their Debian multiarch paths an
 /proc, /dev and /cgroup2 directories. Use root ownership and 0755
 directories. Expect `job guest passed` and poweroff. This exercises all
 three roles, pin refusal, failure with output, worker loss, both cordon
-races, timeout, publisher reply loss, test directories and a request for the
-other role.
+races, timeout, publisher reply loss, test directories, a request for the
+other role and a test job below and above its task limit.
 
 The same image also runs on a cgroup v2 host as PID 1 of a new PID and mount
 namespace. Lay the tree out on a private tmpfs, enter it with chroot and start
