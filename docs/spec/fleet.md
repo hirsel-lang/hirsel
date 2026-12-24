@@ -2491,6 +2491,11 @@ is asked at once. A helper that starts on a node that stayed connected can wait 
 current delay. Each pass asks a bounded number of entries and the next pass continues
 after them, so a removal that cannot clear does not hold back the others.
 
+After a request that the controller's own catalog leaves unanswered, the controller sends
+that catalog no further clearance or non-use request for at least as long as it waited,
+in this pass or a later one. The wait grows as above and ends early once the catalog
+answers any of the controller's stream requests again.
+
 The requests resume after a controller restart with no new command, but not at once: a
 restarted controller has no Fleet time until its clock passes the `reserved_ms` its
 predecessor saved ("Fleet time"), so a removal already past E waits up to

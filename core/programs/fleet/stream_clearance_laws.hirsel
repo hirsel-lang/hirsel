@@ -12,6 +12,7 @@ type HolderInput: send =
     | Operated(Bytes, Sender[Option[platform.operator.Answer]])
     | Reach(bool)
     | LoseReceipts
+    | Hang
     | HelperDied
     | Restart(Sender[Bytes])
     | Stop
@@ -110,6 +111,8 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
     result.unwrap(channel.send(ready, result.unwrap(platform.catalog_public_key(h.catalog))))
     let mut reached = true
     let mut losing = false
+    let mut hanging = false
+    let mut held: List[Sender[Option[platform.operator.Answer]]] = list.new()
     while let Ok(take input) = channel.receive(inputs) {
         match take input {
             Turn(take turn) => {
@@ -131,6 +134,10 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
                 let _ = channel.send(reply, take answer)
             },
             Operated(body, take reply) => {
+                if hanging {
+                    list.push(mut held, take reply)
+                    continue
+                }
                 let clearing = asks_to_clear(body)
                 let mut answer = if reached {
                     holder_answer(mut h, clock, Asked(1, Uid(0), body))
@@ -145,6 +152,11 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
             Reach(up) => {
                 reached = up
                 losing = false
+                hanging = false
+                held = list.new()
+            },
+            Hang => {
+                hanging = true
             },
             LoseReceipts => {
                 losing = true
@@ -839,6 +851,13 @@ fn clearing_step(mut law: ClearingLaw) waits {
     let (clock, random) = (law.cl.clock, law.cl.random)
     move_step(mut law.cl, clock, random)
     relay_clear_orders(mut law.cl, mut law.frames, law.holder)
+    note_events(mut law)
+    if option.is_some(finish_designation(law.cl)) {
+        check_clearance(law.cl, law.removal, law.holder.public)
+    }
+}
+
+fn note_events(mut law: ClearingLaw) waits {
     while let Ok(take event) = channel.try_receive(law.holder.events) {
         match take event {
             Unreached => {
@@ -854,9 +873,6 @@ fn clearing_step(mut law: ClearingLaw) waits {
                 law.seen.cuts += 1
             },
         }
-    }
-    if option.is_some(finish_designation(law.cl)) {
-        check_clearance(law.cl, law.removal, law.holder.public)
     }
 }
 
@@ -1086,6 +1102,128 @@ fn fleet_removal_asks_a_stuck_holder_less_and_less(
     }
     check_outstanding(mut law)
     let ClearingLaw(cl: take cl, holder: take holder, ..) = take law
+    stop_holder(take holder)
+    move_done(take cl)
+}
+
+/// Gives Place 2 four more streams on its holder, and Place 7 a due removal held by node 3.
+fn add_waiting_streams(mut law: ClearingLaw) waits {
+    let mut waiting: List[platform.operator.StreamEntry] = list.new()
+    for lo in 1u64 .. 5 {
+        let mut entry = clone(law.removal.clearing.entry)
+        entry.stream_lo = lo
+        list.push(mut waiting, take entry)
+    }
+    let mut other = clone(law.removal.clearing.entry)
+    other.place = 7
+    other.node = 3
+    other.incarnation = 7
+    list.push(mut waiting, take other)
+    let ran = result
+        .unwrap(store.run(
+        mut law.cl.db,
+        None,
+        (
+            store.copy_env(law.cl.control.tables.removals),
+            store.copy_env(law.cl.control.tables.detached),
+            store.copy_env(law.cl.deliveries.tables.streams),
+            take waiting,
+        ),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            let removal = clone(option.unwrap(store.fetch(tx, e.0, 2u64)?))
+            store.put(mut tx, e.0, 7u64, removal)?
+            let detached = clone(option.unwrap(store.fetch(tx, e.1, 2u64)?))
+            store.put(mut tx, e.1, 7u64, detached)?
+            for entry in e.3 {
+                store.put(mut tx, e.2, clone(entry), 1u64)?
+            }
+            Ok(())
+        },
+    ))
+    let Committed(done) = ran else {
+        fail("fixture: the waiting streams did not commit")
+    }
+    result.unwrap(store.durable(mut law.cl.db, done.ticket))
+    map.insert(mut law.cl.control.erases, 2, law.removal.generation)
+    map.insert(mut law.cl.control.erases, 7, law.removal.generation)
+}
+
+fn removal_pass(mut law: ClearingLaw) waits {
+    let (clock, now) = (law.cl.clock, law.cl.fleet_ms)
+    result
+        .unwrap(live.erase_pump_at(
+        mut law.cl.control,
+        law.cl.deliveries,
+        mut law.cl.db,
+        mut law.cl.root.hub,
+        clock,
+        now,
+    ))
+}
+
+fn need_pass(mut law: ClearingLaw) waits {
+    let clock = law.cl.clock
+    law.cl.deliveries.stream_asked_ns = 0
+    result
+        .unwrap(live.stream_pump(
+        mut law.cl.deliveries,
+        law.cl.control,
+        mut law.cl.db,
+        law.cl.root.hub,
+        clock,
+    ))
+}
+
+/// The controller's own catalog accepts requests and answers none. Each one costs 5 s.
+@test
+fn fleet_removal_goes_on_beside_its_own_silent_catalog(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = clearing_law(network, clock, random, tasks, CLEAR_CONTROLLER)
+    add_waiting_streams(mut law)
+    result.unwrap(channel.send(law.holder.inputs, Hang))
+    law.cl.control.erases_sent_ns = 0
+    let began = host.mono_ns(clock)
+    removal_pass(mut law)
+    if host.mono_ns(clock) - began > 9000000000 {
+        fail("one pass waited for the silent catalog more than once")
+    }
+    let next = host.mono_ns(clock)
+    removal_pass(mut law)
+    if host.mono_ns(clock) - next > 2500000000 {
+        fail("the next pass waited for the silent catalog again at once")
+    }
+    let sent = host.mono_ns(clock)
+    let mut asked = false
+    while !asked {
+        move_step(mut law.cl, clock, random)
+        for event in law.cl.c.incoming {
+            if let Message(node: from, incarnation: inc, data: wire, ..) = event {
+                if let Some(
+                    StreamClearOrder(clearing, _),
+                ) = live.stream_frame(mut law.frames, from, inc, wire) {
+                    asked = asked || clearing.entry.place == 7
+                }
+            }
+        }
+        check_time(clock, sent, "the other removal's holder was never asked")
+    }
+    need_pass(mut law)
+    result.unwrap(channel.send(law.holder.inputs, Reach(true)))
+    need_pass(mut law)
+    law.cl.control.erases_sent_ns = 0
+    removal_pass(mut law)
+    note_events(mut law)
+    if law.seen.queued == 0 {
+        fail("the catalog that answers again was left to wait out its earlier delay")
+    }
+    let ClearingLaw(cl: take cl, holder: take holder, socket: take socket, ..) = take law
+    if let Some(take serving) = socket {
+        let _ = task.cancel_join(take serving)
+    }
     stop_holder(take holder)
     move_done(take cl)
 }

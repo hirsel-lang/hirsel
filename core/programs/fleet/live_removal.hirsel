@@ -384,6 +384,12 @@ pub fn stream_pump(
         At(clock, std.clock.deadline_after_ms(now, HEAD_OP_MS)),
     )
     d.stream_cursor = 0
+    if option.is_none(asked) {
+        d.catalog_silent = true
+    } else if d.catalog_silent {
+        d.catalog_silent = false
+        d.catalog_returns += 1
+    }
     let Some(StreamNeedAnswer(got, cursor)) = take asked else {
         return Ok(())
     }
@@ -697,10 +703,61 @@ const CLEAR_WAIT_MAX_NS: u64 = 30000000000
 
 const CLEAR_ASKS_PER_PASS: u64 = 16
 
-/// A new connection to the holder starts its wait over. Never stored, so a restarted
-/// controller asks every holder at once.
+/// An unanswered request holds the whole control loop, so the controller's own catalog
+/// is then left alone for at least as long, unless it answers other requests again.
+type CatalogHold {
+    returns: u64,
+    wait_ns: u64,
+    due_ns: u64
+}
+
+fn own_catalog_due(c: Control, d: Deliveries, now_ns: u64) -> bool {
+    match c.own_catalog {
+        Some(held) => held.returns != d.catalog_returns || now_ns >= held.due_ns,
+        None => true,
+    }
+}
+
+fn ask_own_catalog(
+    mut c: Control,
+    d: Deliveries,
+    clock: Clock,
+    ask: platform.operator.Ask,
+) -> Option[platform.operator.Answer] waits {
+    let net = d.local_catalog_net?
+    let asked = host.mono_ns(clock)
+    if !own_catalog_due(c, d, asked) {
+        return None
+    }
+    let answer = platform.operator.exchange(
+        net,
+        "fleet",
+        "operator.sock",
+        ask,
+        REGISTRATION_FRAME,
+        At(clock, std.clock.deadline_after_ms(asked, HEAD_OP_MS)),
+    )
+    if option.is_some(answer) {
+        c.own_catalog = None
+        return take answer
+    }
+    let now = host.mono_ns(clock)
+    let mut wait_ns = std.order.max(ASSIGN_RESEND_NS, now - asked)
+    if let Some(held) = c.own_catalog {
+        if held.returns == d.catalog_returns {
+            wait_ns = std.order.max(wait_ns, held.wait_ns * 2)
+        }
+    }
+    wait_ns = std.order.min(wait_ns, CLEAR_WAIT_MAX_NS)
+    c.own_catalog = Some(CatalogHold(returns: d.catalog_returns, wait_ns, due_ns: now + wait_ns))
+    None
+}
+
+/// A new connection to the holder, or its own catalog's return, starts its wait over.
+/// Never stored, so a restarted controller asks every holder at once.
 type ClearAsk {
     link: Option[quic.ConnectionHandle],
+    returns: u64,
     wait_ns: u64,
     due_ns: u64
 }
@@ -806,13 +863,22 @@ fn request_clearance(
         after = Some(clone(entry))
         let node = entry.node
         let local = node == host_links.local_node(hub)
-        if !local && !host_links.connected(hub, node) {
+        if local {
+            if option.is_none(d.local_catalog_net) || !own_catalog_due(c, d, host.mono_ns(clock)) {
+                continue
+            }
+        } else if !host_links.connected(hub, node) {
             continue
         }
         let link = host_links.connection(hub, node)
+        let returns = if local {
+            d.catalog_returns
+        } else {
+            0
+        }
         let mut wait_ns = ASSIGN_RESEND_NS
         if let Some(asked) = map.get(c.clear_asks, entry) {
-            if asked.link == link {
+            if asked.link == link && asked.returns == returns {
                 if host.mono_ns(clock) < asked.due_ns {
                     continue
                 }
@@ -831,32 +897,28 @@ fn request_clearance(
         c.clear_turn = Some(clone(entry))
         if !local {
             send_stream(mut hub, node, StreamClearOrder(take clearing, take sig))
-        } else if let Some(net) = d.local_catalog_net {
-            if let Some(
-                StreamClearAnswer(Some(take receipt)),
-            ) = platform.operator.exchange(
-                net,
-                "fleet",
-                "operator.sock",
-                StreamClearAsk(take clearing, take sig),
-                REGISTRATION_FRAME,
-                At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
-            ) {
+        } else {
+            let Some(
+                take answer,
+            ) = ask_own_catalog(mut c, d, clock, StreamClearAsk(take clearing, take sig)) else {
+                continue
+            }
+            if let StreamClearAnswer(Some(take receipt)) = answer {
                 let _ = record_clearance(mut db, c.tables, d, node, receipt)?
             }
         }
         map.insert(
             mut c.clear_asks,
             take entry,
-            ClearAsk(link, wait_ns, due_ns: host.mono_ns(clock) + wait_ns),
+            ClearAsk(link, returns, wait_ns, due_ns: host.mono_ns(clock) + wait_ns),
         )
     }
     Ok(room)
 }
 
 fn request_nonuse(
+    mut c: Control,
     d: Deliveries,
-    control: ControlTables,
     mut db: store.Db,
     mut hub: host_links.HostLinks,
     clock: Clock,
@@ -865,7 +927,7 @@ fn request_nonuse(
 ) -> Result[(), MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
-    if let Some(row) = store.get(reader, snap, control.places, place) ?=> |_| Storage {
+    if let Some(row) = store.get(reader, snap, c.tables.places, place) ?=> |_| Storage {
         if row.head_store != None {
             return Ok(())
         }
@@ -878,7 +940,11 @@ fn request_nonuse(
         }
         let node = entry.node
         let local = node == host_links.local_node(hub)
-        if !local && !host_links.connected(hub, node) {
+        if local {
+            if option.is_none(d.local_catalog_net) || !own_catalog_due(c, d, host.mono_ns(clock)) {
+                continue
+            }
+        } else if !host_links.connected(hub, node) {
             continue
         }
         let Some(
@@ -898,19 +964,10 @@ fn request_nonuse(
             return Error(Storage)
         }
         if local {
-            if let Some(net) = d.local_catalog_net {
-                if let Some(
-                    StreamNonUseAnswer(take proof),
-                ) = platform.operator.exchange(
-                    net,
-                    "fleet",
-                    "operator.sock",
-                    StreamNonUseAsk(clone(coverage), take sig),
-                    REGISTRATION_FRAME,
-                    At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
-                ) {
-                    let _ = record_nonuse(mut db, control, d, node, coverage, proof)?
-                }
+            if let Some(
+                StreamNonUseAnswer(take proof),
+            ) = ask_own_catalog(mut c, d, clock, StreamNonUseAsk(clone(coverage), take sig)) {
+                let _ = record_nonuse(mut db, c.tables, d, node, coverage, proof)?
             }
         } else {
             send_stream(mut hub, node, StreamNonUseOrder(take coverage, take sig))
@@ -2022,11 +2079,22 @@ pub fn erase_pump_at(
     clock: Clock,
     now_ms: Option[u64],
 ) -> Result[(), MoveError] waits {
-    let now = host.mono_ns(clock)
-    if !erase_pump_needed(c, now) {
+    if !erase_pump_needed(c, host.mono_ns(clock)) {
         return Ok(())
     }
-    c.erases_sent_ns = now
+    let passed = erase_pass(mut c, d, mut db, mut hub, clock, now_ms)
+    c.erases_sent_ns = host.mono_ns(clock)
+    passed
+}
+
+fn erase_pass(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    now_ms: Option[u64],
+) -> Result[(), MoveError] waits {
     let mut pending: List[u64] = list.new()
     for (place, _) in c.erases {
         list.push(mut pending, place)
@@ -2038,7 +2106,7 @@ pub fn erase_pump_at(
             continue
         }
         send_floors(d, db, mut hub, place, removal.generation)?
-        request_nonuse(d, c.tables, mut db, mut hub, clock, place, removal.generation)?
+        request_nonuse(mut c, d, mut db, mut hub, clock, place, removal.generation)?
         let work = match removal.phase {
             ReadyToErase => record_erase_order(mut c, d, mut db, hub, place, removal, now_ms)?,
             Erasing
