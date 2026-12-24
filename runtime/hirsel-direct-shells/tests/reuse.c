@@ -75,29 +75,57 @@ static uint8_t parked(Context *ctx, void *result, void *input) {
     return 0;
 }
 
+// Inlined, its frame would move the probe's buffer away from the stack's top.
+static __attribute__((noinline)) Word deep_call(Word *args) {
+    volatile unsigned char frame[1 << 20];
+    for (size_t i = 0; i < sizeof frame; i += 4096) frame[i] = (unsigned char)args[0];
+    return args[0] + frame[0];
+}
+
+// A library's handler may run on the stack it interrupts.
+static void deep_signal(int number) {
+    (void)number;
+    Word args[] = {21};
+    assert(deep_call(args) == 42);
+}
+
+// What the first visit does before it ends.
+enum { Dense, Sparse, Foreign, Signal, Cancelled, Visits };
+static Word visited;
+
 // Use one frame layout for every visit to the recycled stack.
 static __attribute__((noinline)) uint8_t probe_stack(Context *ctx, void *result, void *input) {
-    (void)ctx;
     static size_t clear;
     const Word fill = 0x5a5a5a5a5a5a5a5a;
     Word prev = *(Word *)input;
     volatile Word buf[12288];
     // The runtime supplies the initial bytes on both warm and cold pages.
     __asm__ volatile("" : "=m"(buf));
-    if (prev < 2) {
+    if (prev < Visits) {
         // The runtime may call helpers on a task's stack before the body, as
         // the profile shell does, so their frames can end inside the buffer.
         for (clear = 0; clear < 12288 && !buf[clear]; ++clear) {}
         assert(clear >= 12288 - 512);
         // Not every frame tests the stack limit or writes all the pages it
         // spans, so the second visit leaves one byte and no other trace.
-        if (prev) *(volatile unsigned char *)buf = 0x5a;
-        else for (size_t i = 0; i < 12288; ++i) buf[i] = fill;
-        *(Word *)result = (Word)&buf[0];
+        if (prev == Dense) for (size_t i = 0; i < 12288; ++i) buf[i] = fill;
+        else *(volatile unsigned char *)buf = 0x5a;
+        *(Word *)result = visited = (Word)&buf[0];
+        if (prev == Foreign) {
+            Word descriptor[6] = {(Word)deep_call}, args[] = {21}, answer = 0;
+            assert(!hirsel_core_foreign_call(ctx, descriptor, args, &answer, 0) && answer == 42);
+        }
+        if (prev == Signal) assert(!raise(SIGUSR2));
+        if (prev == Cancelled) {
+            deep_signal(0);
+            while (!hirsel_core_poll_cancel(ctx, 0)) hirsel_core_direct_yield(ctx);
+            return 1;
+        }
         return 0;
     }
     assert((Word)&buf[0] == prev);
     for (size_t i = 0; i < 12288; ++i) assert(i < clear ? !buf[i] : buf[i] != fill);
+    for (Word at = prev - 8; at > prev - (2UL << 20); at -= 8) assert(!*(volatile Word *)at);
     *(Word *)result = 1;
     return 0;
 }
@@ -114,11 +142,23 @@ static uint8_t exhaust(Context *ctx, void *result, void *input) {
 }
 
 static void stack_isolation(Context *ctx) {
-    for (Word sparse = 0; sparse < 2; ++sparse) {
-        Word addr = join(ctx, spawn(ctx, probe_stack, sparse));
-        assert(addr > 1);
-        assert(join(ctx, spawn(ctx, probe_stack, addr)) == 1);
+    struct sigaction inplace = {.sa_handler = deep_signal}, prior;
+    assert(!sigaction(SIGUSR2, &inplace, &prior));
+    for (Word first = 0; first < Visits; ++first) {
+        HirselCoreTask *task = spawn(ctx, probe_stack, first);
+        if (first == Cancelled) {
+            for (unsigned i = 0; i < 4; ++i) hirsel_core_direct_yield(ctx);
+            hirsel_core_cancel(ctx, task);
+            Word out;
+            HirselCoreJoin j = hirsel_core_join(ctx, task, &out, 0);
+            assert(j.kind || j.status);
+            if (j.causes) hirsel_core_causes_drop(j.causes);
+        } else {
+            assert(join(ctx, task) == visited);
+        }
+        assert(join(ctx, spawn(ctx, probe_stack, visited)) == 1);
     }
+    assert(!sigaction(SIGUSR2, &prior, NULL));
     assert(join(ctx, spawn(ctx, exhaust, 1)) == 2);
 }
 
@@ -229,12 +269,6 @@ static void live_stacks(Context *ctx) {
         tasks[i] = s.task;
     }
     for (Word i = 0; i < Live; ++i) assert(join(ctx, tasks[i]) == i + 1);
-}
-
-static Word deep_call(Word *args) {
-    volatile unsigned char frame[1 << 20];
-    for (size_t i = 0; i < sizeof frame; i += 4096) frame[i] = (unsigned char)args[0];
-    return args[0] + frame[0];
 }
 
 static uint8_t request(Context *ctx, void *result, void *input) {
