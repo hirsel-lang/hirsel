@@ -134,6 +134,7 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut c = XfCpu(regs: clone(regs), xmm: take xmm, zf: false, pf: false, cf: false, sf: false)
     let mut pc = 0u64
     let mut steps = 0u64
+    let mut overflow = false
     while pc < list.len(code) {
         steps += 1
         if steps > 64 {
@@ -195,6 +196,15 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                         fp_bits32(f)
                     }
                     c.xmm[reg] = xf_lane(d, old, v)
+                } else if op == 0x2C && w && d {
+                    let converted: Result[
+                        i64,
+                        FloatError,
+                    ] = float.to_int(float.from_bits64(c.xmm[rm]))
+                    c.regs[reg] = match converted {
+                        Ok(v) => bits_of(v),
+                        Error(_) => MIN,
+                    }
                 } else if op == 0x5A {
                     c.xmm[reg] = xf_lane(!d, old, fp_convert(!d, xf_low(d, c.xmm[rm])))
                 } else if op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E {
@@ -227,6 +237,9 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 c.regs[rm] = v >> 1
                 xf_flags(mut c, w, v >> 1)
                 c.cf = v & 1 == 1
+            } else if b == 0x83 && reg & 7 == 7 && w && xf_byte(code, pc) == 1 {
+                pc += 1
+                overflow = c.regs[rm] == MIN
             } else if b == 0x83 && reg & 7 == 1 && w {
                 let imm = xf_byte(code, pc)
                 pc += 1
@@ -257,7 +270,9 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 true
             } else {
                 let cc = b & 0xF
-                let t = if cc / 2 == 1 {
+                let t = if cc / 2 == 0 {
+                    overflow
+                } else if cc / 2 == 1 {
                     c.cf
                 } else if cc / 2 == 2 {
                     c.zf
@@ -968,4 +983,238 @@ fn banked(homes: List[machine.Loc], first: u8) -> bool {
         }
     }
     false
+}
+
+fn fp_no_helpers(b: ir.Body) -> (machine.Plan, layout.Link) {
+    let (take p, _) = native_test_plan(b)
+    let arm = arm_plan_of(b)
+    assert(direct_check.arm_plan(b, arm) == Ok(()))
+    let code = result.unwrap(direct_aarch64.encode(arm, 0, 0))
+    let x86 = encoded(p, 0, 0)
+    for m in [take x86, clone(code)] {
+        for r in m.refs {
+            if let member.Runtime(_) = r.target {
+                fail("selected a runtime call for scalar arithmetic")
+            }
+        }
+        assert(direct_check.references([clone(m)], 0) == Ok(()))
+    }
+    (take p, clean([take code]))
+}
+
+@test
+fn scalar_float_source_is_call_free_and_preserves_observable_bits() {
+    for wide in [false, true] {
+        let (width, least, greatest, take inputs) = if wide {
+            ("64", "min", "max", doubles())
+        } else {
+            ("32", "min_f32", "max_f32", singles())
+        }
+        let exprs: List[
+            String,
+        ] = [
+            "x + y",
+            "x - y",
+            "x * y",
+            "x / y",
+            "float.eq(x, y)",
+            "x < y",
+            "x <= y",
+            "float.sqrt(x)",
+            "-x",
+            "float.abs(x)", "float.\(least)(x, y)", "float.\(greatest)(x, y)",
+        ]
+        for k in 0u64 .. list.len(exprs) {
+            let ret = if k >= 4 && k <= 6 {
+                "bool"
+            } else {
+                "f\(width)"
+            }
+            let src = "fn f(a: u\(width), b: u\(width)) -> \(ret) {\n let x = float.from_bits\(width)(a)\n let y = float.from_bits\(width)(b)\n \(exprs[k])\n}\n"
+            let (p, l) = fp_no_helpers(lowered_first_body(src))
+            for a in inputs {
+                for b in inputs {
+                    let want = if k < 7 {
+                        if wide {
+                            host_binary64(k, a, b)
+                        } else {
+                            host_binary32(k, a, b)
+                        }
+                    } else if k >= 10 {
+                        host_ieee(
+                            wide,
+                            if k == 10 {
+                                least
+                            } else {
+                                greatest
+                            },
+                            a,
+                            b,
+                            0,
+                        )
+                    } else if wide {
+                        let x = float.from_bits64(a)
+                        host_canonical64(
+                            if k == 7 {
+                                float.sqrt(x)
+                            } else if k == 8 {
+                                -x
+                            } else {
+                                float.abs(x)
+                            },
+                        )
+                    } else {
+                        let x = host_single(a)
+                        host_canonical32(
+                            if k == 7 {
+                                float.sqrt(x)
+                            } else if k == 8 {
+                                -x
+                            } else {
+                                float.abs(x)
+                            },
+                        )
+                    }
+                    assert(x86_run(p, [a, b]) == (want, 0), src)
+                    assert(
+                        returned(execute_on(l.image, [], [], l.starts[0], [a, b], 100, 512))[0]
+                            == want,
+                        src,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@test
+fn checked_float_conversions_keep_both_results_and_the_source_precision() {
+    for wide in [true, false] {
+        let name = if wide {
+            "f64_to_int"
+        } else {
+            "f32_to_int"
+        }
+        let text = to_int_text(name)
+        let (p, _) = fp_no_helpers(load(text))
+        let mut bad = clone(p)
+        let mut found = false
+        for i in 0u64 .. list.len(p.blocks) {
+            for j in 0u64 .. list.len(p.blocks[i].ops) {
+                if let machine.Wide(op: op) = p.blocks[i].ops[j] {
+                    assert(
+                        op
+                            == if wide {
+                                machine.F64ToInt
+                            } else {
+                                machine.F32ToInt
+                            },
+                    )
+                    bad.blocks[i].ops[j] = machine.Wide(
+                        op: if wide {
+                            machine.F32ToInt
+                        } else {
+                            machine.F64ToInt
+                        },
+                    )
+                    found = true
+                }
+            }
+        }
+        assert(found && direct_check.native_plan(load(text), bad) != Ok(()))
+        let mut inputs = if wide {
+            doubles()
+        } else {
+            singles()
+        }
+        for f in [
+            -129.0f64,
+            -128.75f64,
+            -1.0f64,
+            -0.75f64,
+            127.999f64,
+            128.0f64,
+            255.99f64,
+            256.0f64,
+            9223372036854775808.0f64,
+            -9223372036854775808.0f64,
+            18446744073709551616.0f64,
+        ] {
+            list.push(
+                mut inputs,
+                if wide {
+                    float.to_bits64(f)
+                } else {
+                    fp_bits32(float.narrow(f))
+                },
+            )
+        }
+        list.push(
+            mut inputs,
+            if wide {
+                0x43EFFFFFFFFFFFFF
+            } else {
+                0x5F7FFFFF
+            },
+        )
+        let arm = fp_link(text)
+        for result in ["v3", "v4"] {
+            let b = load(swap(text, "return v3, v4", "return \(result)"))
+            let plans = x86_selections(b)
+            for x in inputs {
+                for (
+                    lo,
+                    hi,
+                ) in [
+                    (0u64, 0x4070000000000000u64),
+                    (0xC060000000000000u64, 0x4060000000000000u64),
+                    (0xC3E0000000000000u64, 0x43E0000000000000u64),
+                    (0u64, 0x43F0000000000000u64),
+                ] {
+                    let args: List[u64] = [x, lo, hi]
+                    let (value, failed) = fp_run(arm, args)
+                    let want = if result == "v3" {
+                        value
+                    } else {
+                        failed
+                    }
+                    for plan in plans {
+                        assert(
+                            x86_run(plan, args) == (want, 0), "\(name) \(x) \(lo) \(hi) \(result)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn integer_conversions_feed_the_float_bank_without_a_word_copy() {
+    for name in ["f32", "f64"] {
+        let b = load(
+            "graph v1\nvalues 3\nb0(v0):\n  v1 = call rt.\(name)_from_i64 (v0)\n  v2 = call rt.\(name)_mul (v1, v1)\n  return v2\n",
+        )
+        let (p, l) = fp_no_helpers(b)
+        let mut held = false
+        for block in p.blocks {
+            for op in block.ops {
+                if let machine.Float(op: machine.FFromI64, dst: d, ..) = op {
+                    held = d >= 18
+                }
+            }
+        }
+        assert(held)
+        for n in [0u64, 1u64, MIN, MAX, minus(3), 16777217u64, 9007199254740993u64] {
+            let want = if name == "f64" {
+                let x: f64 = float.from_int(signed_of(n))
+                host_canonical64(x * x)
+            } else {
+                let x: f32 = float.from_int(signed_of(n))
+                host_canonical32(x * x)
+            }
+            assert(x86_run(p, [n]) == (want, 0))
+            assert(returned(execute_on(l.image, [], [], l.starts[0], [n], 100, 512))[0] == want)
+        }
+    }
 }

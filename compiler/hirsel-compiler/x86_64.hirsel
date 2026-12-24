@@ -542,6 +542,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.SymbolAddress(_) => 7,
         machine.StepOut(..) => 10,
         machine.TaskGuard(keep: k, ..) => 76 + 18 * int.widen(int.count_ones(k)),
+        machine.Wide(op: machine.F32ToInt | machine.F64ToInt) => 128,
         machine.Wide(..) | machine.Jump(..) => 5,
         machine.BitCount(..) => 24,
         machine.Prefetch(..) => 6,
@@ -660,7 +661,7 @@ fn scalar(mut a: Asm, double: bool, opcode: u8, x: u8, y: u8) -> Result[(), Enco
     byte(mut a, modrm(3, x, y))
 }
 
-fn convert(mut a: Asm, wide: bool, r: u8) -> Result[(), EncodeFault] {
+fn convert(mut a: Asm, wide: bool, x: u8, r: u8) -> Result[(), EncodeFault] {
     start(mut a)
     byte(
         mut a,
@@ -670,10 +671,10 @@ fn convert(mut a: Asm, wide: bool, r: u8) -> Result[(), EncodeFault] {
             0xF3
         },
     )?
-    byte(mut a, rex(true, 0, r))?
+    byte(mut a, rex(true, x, r))?
     byte(mut a, 0x0F)?
     byte(mut a, 0x2A)?
-    byte(mut a, modrm(3, 0, r))
+    byte(mut a, modrm(3, x, r))
 }
 
 // Flags from comparing xmm `x` with xmm `y`, unordered setting ZF, PF and CF.
@@ -715,6 +716,61 @@ fn mov_imm(mut a: Asm, wide: bool, d: u8, bits: u64) -> Result[(), EncodeFault] 
     }
 }
 
+fn truncate_double(mut a: Asm, dst: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, 0xF2)?
+    byte(mut a, rex(true, dst, 0))?
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x2C)?
+    byte(mut a, modrm(3, dst, 0))
+}
+
+// SSE2 truncates to a signed integer. Converting that word back is exact since
+// the source precision bounds its significant bits. On INT_MIN (also the invalid
+// conversion sentinel) the original is already integral, infinite or NaN.
+fn float_to_int(mut a: Asm, wide: bool) -> Result[(), EncodeFault] {
+    xmm_move(mut a, 0x6E, wide, 0, machine.RDX)?
+    if !wide {
+        scalar(mut a, false, 0x5A, 0, 0)?
+    }
+    truncate_double(mut a, machine.RDX)?
+    adjust(mut a, machine.RDX, 7, 1)?
+    let integral = skip(mut a, 0x70)?
+    convert(mut a, true, 0, machine.RDX)?
+    land(mut a, integral)
+    xmm_move(mut a, 0x6E, true, 1, machine.RAX)?
+    ucomis(mut a, true, 0, 1)?
+    let nan = skip(mut a, 0x7A)?
+    let low = skip(mut a, 0x72)?
+    xmm_move(mut a, 0x6E, true, 1, machine.R10)?
+    ucomis(mut a, true, 0, 1)?
+    let high = skip(mut a, 0x73)?
+    reg_op(mut a, 0x89, machine.RDX, machine.RAX)?
+    // Only the upper half of u64 needs a different conversion. Subtracting
+    // 2^63 there is exact, then put the high bit back in the integer.
+    mov_imm(mut a, true, machine.RDX, 0x43E0000000000000)?
+    xmm_move(mut a, 0x6E, true, 1, machine.RDX)?
+    ucomis(mut a, true, 0, 1)?
+    let small = skip(mut a, 0x72)?
+    scalar(mut a, true, 0x5C, 0, 1)?
+    truncate_double(mut a, machine.RAX)?
+    mov_imm(mut a, true, machine.RDX, 0x8000000000000000)?
+    reg_op(mut a, 0x31, machine.RDX, machine.RAX)?
+    land(mut a, small)
+    reg_op(mut a, 0x31, machine.RDX, machine.RDX)?
+    let success = skip(mut a, 0xEB)?
+    land(mut a, low)
+    land(mut a, high)
+    mov_imm(mut a, false, machine.RAX, 1)?
+    let range = skip(mut a, 0xEB)?
+    land(mut a, nan)
+    reg_op(mut a, 0x31, machine.RAX, machine.RAX)?
+    land(mut a, range)
+    mov_imm(mut a, false, machine.RDX, 1)?
+    land(mut a, success)
+    Ok(())
+}
+
 fn xmm_copy(mut a: Asm, dst: u8, src: u8) -> Result[(), EncodeFault] {
     if dst == src {
         return Ok(())
@@ -753,13 +809,16 @@ fn float_insns(
         (left, right)
     }
     if op == machine.FFromI64 {
-        convert(mut a, wide, l)?
+        if d >= 16 {
+            return convert(mut a, wide, d - 16, l)
+        }
+        convert(mut a, wide, 0, l)?
         return xmm_move(mut a, 0x7E, wide, 0, d)
     }
     if op == machine.FFromU64 {
         reg_op(mut a, 0x85, l, l)?
         let big = skip(mut a, 0x78)?
-        convert(mut a, wide, l)?
+        convert(mut a, wide, 0, l)?
         let done = skip(mut a, 0xEB)?
         land(mut a, big)
         if d != l {
@@ -776,7 +835,7 @@ fn float_insns(
         byte(mut a, modrm(3, 1, d))?
         byte(mut a, 1)?
         land(mut a, even)
-        convert(mut a, wide, d)?
+        convert(mut a, wide, 0, d)?
         scalar(mut a, wide, 0x58, 0, 0)?
         land(mut a, done)
         return xmm_move(mut a, 0x7E, wide, 0, d)
@@ -879,6 +938,12 @@ fn float_flags(mut a: Asm, wide: bool, l: u8, r: u8) -> Result[(), EncodeFault] 
         xmm_input(mut a, wide, r, 1)?
     }
     ucomis(mut a, wide, y, x)
+}
+
+pkg fn float_to_int_code(wide: bool) -> Bytes {
+    let mut a = assembler(0, Cached)
+    let _ = float_to_int(mut a, wide)
+    clone(a.bytes)
 }
 
 pkg fn flags_code(wide: bool, l: u8, r: u8) -> Bytes {
@@ -1340,6 +1405,13 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             immediate(mut a, n)?
         }
         machine.Wide(op: w) => {
+            let ext: u8 = match w {
+                machine.UMul => 4,
+                machine.UDiv | machine.UDivWide => 6,
+                machine.SDiv => 7,
+                machine.F32ToInt
+                    | machine.F64ToInt => return float_to_int(mut a, w == machine.F64ToInt),
+            }
             if w == machine.SDiv {
                 start(mut a)
                 byte(mut a, 0x48)?
@@ -1348,11 +1420,6 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             start(mut a)
             byte(mut a, rex(true, 0, machine.R10))?
             byte(mut a, 0xF7)?
-            let ext: u8 = match w {
-                machine.UMul => 4,
-                machine.UDiv | machine.UDivWide => 6,
-                machine.SDiv => 7,
-            }
             byte(mut a, modrm(3, ext, machine.R10))?
         }
         machine.Shift(op: sh, dst: d) => {
