@@ -10,5 +10,6 @@ absolute deadline and applicable stop and authorization guards. See
 [HTTP/1.1 terminal fields](../../../docs/spec/http1-trailers.md).
 
 `date_cache()` creates a per-connection cache. `append_date` writes the Date
-field for a wall-clock timestamp in milliseconds and reuses its bytes for
-subsequent heads in the same second.
+field for the clock's wall time and reuses its bytes until that second ends on
+the monotonic clock, so a step of the wall clock shows within a second. `at` is
+a recent `host.mono_ns` of the same clock.
