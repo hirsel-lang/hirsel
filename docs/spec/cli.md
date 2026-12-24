@@ -548,6 +548,28 @@ read that fails, an unknown ID and a reply that does not match end it at once, a
 without `--wait`. Ctrl-C exits 130, leaves the operation unchanged and prints the
 `op get` command that reads it later.
 
+`hirsel op get @PLAN.json` reads the operation that a [saved plan](#submitting-a-release) names, with
+the same options and the same answer. A file that is not one whole plan exits 2 and names
+the field at fault, and a plan of another host than the context names exits 1. Both are
+refused before any host is asked.
+
+### Inspecting a plan or a request
+
+`hirsel op inspect @PLAN.json [--json]` shows a saved plan. It works offline, needs no
+context and refuses `--context`. It says that the plan was not checked with the host and, for a
+host plan, names the `op get @PLAN.json` command that reads its state there. With `--json`,
+`operation.evidence` is `saved_file`.
+
+`hirsel op inspect host/CATALOG/REQUEST [--context NAME|/ABSOLUTE/FILE] [--json]` shows
+the request as the host holds it: who submitted it, its group and its phase. While it waits for a decision,
+the reply adds what the request would do, under `facts`, and its `plan_digest`. It changes nothing.
+
+If this user has a saved copy of the request, as [`host retire`](#retiring-a-group) keeps, the
+command compares the two. `local_copy` is `same` when they agree and `none` when there is no copy. A copy
+that differs exits 75 and names the field, and a copy that is damaged or not private to
+the user exits 75 and names the record. Neither shows the host's plan or its digest. An unknown ID, another host and
+a missing or unusable answer exit as for `op get`.
+
 `hirsel status --group NAME[@INCARNATION]`, `ps` and `host show` read the same host's
 groups and node ledger ([Workloads](cli-tools.md#workloads)). They change nothing and start
 nothing. A group the host does not have exits 1. A host that does not answer within
@@ -589,10 +611,10 @@ and both leave the record as it is. A retirement that failed, or that the host r
 because the group or the request does not match, loses its record, so the same command
 makes a new request. Two such commands at once share one request.
 
-This version serves `hirsel login STATE --local`, reads a host operation by its ID,
-reads a host's groups and node ledger and retires a group. It refuses the other forms by name with
+This version serves `hirsel login STATE --local`, reads and inspects a host operation by its ID
+or its saved plan, reads a host's groups and node ledger and retires a group. It refuses the other forms by name with
 exit 75: `login --invitation`, `status --context dev`, an absolute `--context` file
-and, for `op get`, `@PLAN.json` and a Store operation. Signing in from another
+and, for `op get` and `op inspect`, a Store operation. Signing in from another
 machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
@@ -748,7 +770,7 @@ When approving a held deployment that reopens a local composition, pass
 `--package-store DIR` to `hirsel op decide` to select its library store again.
 Other decisions do not accept this option.
 
-Both `hirsel op get` and `hirsel op decide` accept `@PLAN.json` in place of a host or Store operation ID. (`op get` [does not yet](#operator-reads).) The file must be a v2 plan reply with exit 0, effect `none`, an operation ID and a plan digest. Invalid input identifies the field in error. `hirsel op inspect @PLAN.json [--json]` reads the saved reply offline. It shows the operation ID, plan kind and digest, and the review facts for that kind, including the destination, parent, release binding and selected version or boundary for recovery.
+Both `hirsel op get` and `hirsel op decide` accept `@PLAN.json` in place of a host or Store operation ID. The file must be a v2 plan reply with exit 0, effect `none`, an operation ID and a plan digest. Invalid input identifies the field in error. `hirsel op inspect @PLAN.json [--json]` reads the saved reply offline. It shows the operation ID, plan kind and digest, and the review facts for that kind, including the destination, parent, release binding and selected version or boundary for recovery.
 
 `hirsel op decide @PLAN.json --approve FILE` writes a new `host_v1.Decision` with the saved digest, an explicit approval and every held trigger path from the saved plan set to `Release` (or `entries: []` when none are held), then submits it. `hirsel op decide OP --approve @PLAN.json` submits the same approval directly without writing a file. The command refuses an existing output file. Every decision made using a saved plan requires that plan to match the held plan. For custom per-entry fates, use `--decision FILE`. Each later stage requires its own review and decision.
 

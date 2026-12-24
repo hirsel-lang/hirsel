@@ -1,6 +1,6 @@
 # Store recovery
 
-**Not available in this version.** `hirsel op inspect`, `hirsel op decide` and `hirsel host adopt` do not work yet, `hirsel op get` reads an operation only by its host ID, and `hirsel store restore` takes neither a Bucket Place (`@PROFILE.json`) nor `--context`. You can restore a local sealed backup into an empty directory, as [below](#drill-a-backup-or-archive), but not bring the restored child into service on a host. Read the notice in each section before you start, and keep the source and its evidence.
+**Not available in this version.** `hirsel op decide` and `hirsel host adopt` do not work yet, `hirsel op get` and `hirsel op inspect` cannot read a Store operation from its store, and `hirsel store restore` takes neither a Bucket Place (`@PROFILE.json`) nor `--context`. You can restore a local sealed backup into an empty directory, as [below](#drill-a-backup-or-archive), but not bring the restored child into service on a host. Read the notice in each section before you start, and keep the source and its evidence.
 
 Quiesce new writes through the serving owner before changing production routing. Keep the source, its raw MANIFEST or head, journal END records, claim and any externally acknowledged positions. Put operation receipts and verifier output on a separate volume. Record the StoreId and the first failed operation, including its file or key and offset when available.
 
@@ -38,7 +38,7 @@ hirsel store restore --from "$SOURCE" --custody "$CUSTODY" --target "version:mai
 hirsel op inspect "@$EVIDENCE/plan.json"
 ```
 
-**`op inspect`, `op decide` and `op get @PLAN.json` do not work in this version.** Read `plan.json` yourself in place of `op inspect`. To carry out a plan you accept, run the same restore again without `--plan`:
+**`op decide` does not work in this version, and `op get` does not read a Store plan.** `op inspect` shows the saved restore plan. To carry out a plan you accept, run the same restore again without `--plan`:
 
 ```sh
 hirsel store restore --from "$SOURCE" --custody "$CUSTODY" --target "version:main,$VERSION" --to "$CHILD" --json > "$EVIDENCE/restore.json"
@@ -104,7 +104,7 @@ Read the old incarnation from the pinned host. After moving clients and taking a
 hirsel host retire --group "$OLD_NAME@$OLD_INCARNATION" --context "$CONTEXT" --plan --json > "$EVIDENCE/retirement.json"
 ```
 
-Under `result`, check the group, the incarnation and, in `facts`, the assembly, the StoreId and `store` against the incarnation you intend to retire. Then run the same command at a terminal without `--plan`, with `--delete-store` if the plan had it. It finds the same request, shows the plan again and retires the group once you type its name and incarnation.
+Show the saved plan with `hirsel op inspect "@$EVIDENCE/retirement.json"`. Check the group, the incarnation, the assembly, the StoreId and `store` against the incarnation you intend to retire. To compare the request on the host with the one you saved, run `hirsel op inspect ID --context "$CONTEXT"` with the operation ID that it shows. Then run the same command at a terminal without `--plan`, with `--delete-store` if the plan had it. It finds the same request, shows the plan again and retires the group once you type its name and incarnation.
 
 ```sh
 hirsel host retire --group "$OLD_NAME@$OLD_INCARNATION" --context "$CONTEXT" --json > "$EVIDENCE/retired.json"
