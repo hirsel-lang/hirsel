@@ -330,6 +330,13 @@ static void *free_one_remote(void *arg) {
     return NULL;
 }
 
+// The largest block kept for reuse after its free. The system places any larger one anew.
+#ifdef NO_EMITTERS
+enum { LARGEST_KEPT = 224 };
+#else
+enum { LARGEST_KEPT = 2097152 };
+#endif
+
 static void verify_extended_bins_and_slabs(void) {
     Context *ctx = hirsel_core_context_new(32UL << 20);
     hirsel_core_task_bind(ctx);
@@ -355,7 +362,7 @@ static void verify_extended_bins_and_slabs(void) {
         hirsel_core_free(first, n);
 
         Allocation b = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
-        assert(b.pointer == first);
+        assert(b.pointer && (n > LARGEST_KEPT || b.pointer == first));
         for (size_t k = 0; k < n; ++k) assert(((unsigned char *)b.pointer)[k] == 0);
         memset(b.pointer, 0x3c, n);
 
@@ -367,7 +374,7 @@ static void verify_extended_bins_and_slabs(void) {
         hirsel_core_refunds_drain(ctx);
 
         Allocation c = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
-        assert(c.pointer == first);
+        assert(c.pointer && (n > LARGEST_KEPT || c.pointer == first));
         for (size_t k = 0; k < n; ++k) assert(((unsigned char *)c.pointer)[k] == 0);
         hirsel_core_free(c.pointer, n);
 
@@ -432,7 +439,7 @@ static void verify_extended_bins_and_slabs(void) {
             for (int j = 0; j < 4; ++j) {
                 if (a.pointer == ptrs[j]) { matched = 1; ptrs[j] = NULL; break; }
             }
-            assert(matched);
+            assert(n > LARGEST_KEPT || matched);
             assert(((unsigned char *)a.pointer)[0] == 0);
             assert(((unsigned char *)a.pointer)[n - 1] == 0);
             reused[i] = a.pointer;
