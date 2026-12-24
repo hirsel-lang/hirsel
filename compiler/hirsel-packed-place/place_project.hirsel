@@ -74,6 +74,7 @@ type Def {
     body: u64,
     function: u64,
     flags: u8,
+    leaf: bool,
 }
 
 // x86 emits symbolic references. Keep the checked code and only the
@@ -110,7 +111,12 @@ fn define(m: admission.publication.Module, i: u64, mut index: Index) -> Result[(
             continue
         }
         let (name, id) = instance(m, f)?
-        add_definition(name, id, Def(body: i, function: f, flags: m.functions[f].flags), mut index)
+        add_definition(
+            name,
+            id,
+            Def(body: i, function: f, flags: m.functions[f].flags, leaf: false),
+            mut index,
+        )
     }
     Ok(())
 }
@@ -225,6 +231,7 @@ fn reach(
     mut picks: Option[hcompiler.native.RecipeCode],
 ) -> Result[List[Reached], String] {
     let mut store = store_code(index)
+    let mut leaves: Map[Hash, Option[Leaf]] = map.new()
     // A body can define several members. Keep a use for each possible
     // native wrapper, which is built only after sorting the members.
     let mut remaining = list.filled(list.len(raw.rows), 0u64)
@@ -269,15 +276,17 @@ fn reach(
                 return Error("missing factory body")
             }
             let g = core_direct.refuse_factory(list.len(b.blocks[0].params.refs), list.len(msg))
-            list.push(mut out, encoded(mut pages, target, a, name, id, d, g, [], [], msg, false)?)
+            list.push(
+                mut out,
+                encoded(mut pages, target, a, name, id, d, g, [], [], msg, false, None)?,
+            )
             continue
         }
-        let core_direct.Unit(
-            graph: take written,
-            drops: generated,
-            recipes: callbacks,
-        ) = core_direct.unit(a.raw, a.module, a.placements, d.function)?
-        let g = passed(name, take written)?
+        let allow = !installed && option.is_none(picks) && d.flags == 0
+        let (
+            core_direct.Unit(graph: g, drops: generated, recipes: callbacks),
+            take prepared,
+        ) = projected_body(a, name, id, d, raw, index, refused, target, allow, mut leaves)?
         // The entire ordered group binds local references, including cycles.
         let mut state = hirsel_mod.framed(b"hirsel.direct.recipes.v1")
         for cb in callbacks {
@@ -319,6 +328,7 @@ fn reach(
                     recipes,
                     cb.descriptor,
                     cb.family != "field",
+                    None,
                 )?,
             )
         }
@@ -349,6 +359,7 @@ fn reach(
                     recipes,
                     [],
                     false,
+                    None,
                 )?,
             )
         }
@@ -389,7 +400,20 @@ fn reach(
             }
             map.insert(mut calls, id, take row)
         }
-        let row = encoded(mut pages, target, a, name, id, d, g, drops, recipes, [], false)?
+        let row = encoded(
+            mut pages,
+            target,
+            a,
+            name,
+            id,
+            d,
+            g,
+            drops,
+            recipes,
+            [],
+            false,
+            take prepared,
+        )?
         offer_reached(mut picks, pages, a, d, g, row)?
         list.push(mut out, take row)
     }
@@ -609,21 +633,11 @@ fn fixed_descriptor(
 }
 
 // `g` after the passes of a source build up to reuse. Its blocks may hold their instructions in
-// any order. Each failure records its own cause, so nothing in it needs a site.
+// any order.
 fn passed(name: String, take g: hcompiler.ir.Body) -> Result[hcompiler.ir.Body, String] {
-    let mut insts: List[hcompiler.ir.Inst] = list.with_capacity(list.len(g.insts))
-    for i in 0u64 .. list.len(g.blocks) {
-        let range = g.blocks[i].insts
-        g.blocks[i].insts.start = int.narrow(list.len(insts))
-        for k in int.widen(range.start) .. hcompiler.ir.end(range) {
-            list.push(mut insts, g.insts[k])
-        }
-    }
-    g.insts = take insts
-    g.origins = list.filled(list.len(g.insts), hcompiler.ir.Origin(site: 0, written: 0))
-    g.raises = list.filled(list.len(g.blocks), 0)
+
     Ok(
-        hcompiler.lower.settled(take g)
+        hcompiler.lower.settle_recipe(take g, false)
             ?=> |take why| {
                 "\(name): \(hcompiler.lower.rewrite_diagnostic(take why))"
             },
@@ -645,8 +659,12 @@ fn encoded(
     recipes: List[Hash],
     descriptor: Bytes,
     callback: bool,
+    take prepared: Option[PackedBody],
 ) -> Result[Reached, String] {
-    let code = packed_body(target, name, g, 0, callback)?
+    let code = match take prepared {
+        Some(take code) => take code,
+        None => packed_body(target, name, g, 0, callback)?,
+    }
     let mut targets: List[Hash] = []
     let n = list.len(a.module.functions)
     for i in 0u64 .. list.len(code.refs) {
@@ -700,7 +718,7 @@ fn compiled(
     id: u32,
     callback: bool,
 ) -> Result[hcompiler.member.Member, String] {
-    let p = clean_plan(name, g, false)?
+    let p = clean_plan(name, g, false, false)?
     encode_x86(name, p, id, callback)
 }
 
@@ -709,6 +727,7 @@ fn clean_plan(
     name: String,
     g: hcompiler.ir.Body,
     arm: bool,
+    merged: bool,
 ) -> Result[hcompiler.machine.Plan, String] {
     let (
         take checked,
@@ -724,6 +743,21 @@ fn clean_plan(
     let mut p = take checked
     if let Some(take why) = hcompiler.direct_error.frame_refusal(p.frame) {
         return Error("\(name): \(why)")
+    }
+    if merged {
+        // Count the entire merged frame before its entry check against the unchecked reserve.
+        let frame = hcompiler.stack_proof.StackBody(
+            frame: p.frame + 16,
+            checked: false,
+            taken: false,
+            calls: [],
+            callback: false,
+            releases: [],
+        )
+        if !hcompiler.lower.entry_check(g)
+            || result.is_err(hcompiler.stack_proof.prove([take frame])) {
+            return Error("\(name): unproved inlined frame")
+        }
     }
     let judged = if arm {
         hcompiler.direct_check.contained_arm_plan(g, p)
@@ -1111,4 +1145,152 @@ fn project_link(
         }
     }
     Ok(take image)
+}
+
+type Leaf {
+    body: hcompiler.ir.Body,
+    first: u64,
+    drops: List[(u32, hcompiler.ir.Body)],
+}
+
+fn projected_body(
+    a: Admitted,
+    name: String,
+    id: Hash,
+    d: Def,
+    raw: Bodies,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    target: u32,
+    allow: bool,
+    mut leaves: Map[Hash, Option[Leaf]],
+) -> Result[(core_direct.Unit, Option[PackedBody]), String] {
+    let mut unit = core_direct.unit(a.raw, a.module, a.placements, d.function)?
+    if allow
+        && !d.leaf
+        && splice_calls(mut unit.graph, a, raw, index, refused, mut leaves, mut unit.drops)? {
+        let written = replace(mut unit.graph, hcompiler.ir.empty())
+        if let Ok(take g) = hcompiler.lower.settle_recipe(take written, true) {
+            if let Ok(take code) = packed_plan(target, name, g, 0, false, true) {
+                unit.graph = take g
+                return Ok((take unit, Some(take code)))
+            }
+        }
+        // An expanded frame or graph may exceed a limit the original caller met.
+        unit = core_direct.unit(a.raw, a.module, a.placements, d.function)?
+    }
+    let written = replace(mut unit.graph, hcompiler.ir.empty())
+    unit.graph = passed(name, take written)?
+    if allow && d.leaf && !map.contains(leaves, id) {
+        let first = list.len(a.module.functions)
+        let graph = if list.is_empty(unit.recipes)
+            && hcompiler.lower.recipe_leaf(unit.graph, first, list.len(unit.drops)) {
+            Some(Leaf(body: clone(unit.graph), first: first, drops: clone(unit.drops)))
+        } else {
+            None
+        }
+        map.insert(mut leaves, id, take graph)
+    }
+    Ok((take unit, None))
+}
+
+fn small_leaf(raw: Bodies, index: Index, d: Def, name: String) -> Result[Option[Leaf], String] {
+    let a = load(raw, [], index, d.body)?
+    let core_direct.Unit(
+        graph: take g,
+        drops,
+        recipes,
+    ) = core_direct.unit(a.raw, a.module, a.placements, d.function)?
+    if !list.is_empty(recipes) {
+        return Ok(None)
+    }
+    let leaf = passed(name, take g)?
+    let first = list.len(a.module.functions)
+    if !hcompiler.lower.recipe_leaf(leaf, first, list.len(drops)) {
+        return Ok(None)
+    }
+    Ok(Some(Leaf(body: take leaf, first: first, drops: take drops)))
+}
+
+fn splice_calls(
+    mut b: hcompiler.ir.Body,
+    a: Admitted,
+    raw: Bodies,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    mut leaves: Map[Hash, Option[Leaf]],
+    mut generated: List[(u32, hcompiler.ir.Body)],
+) -> Result[bool, String] {
+    let size = list.len(b.insts)
+    if size >= 400
+        || b.packed.len != 0
+        || list.is_empty(b.calls)
+        || !hcompiler.lower.entry_check(b) {
+        return Ok(false)
+    }
+    let mut budget = if size < 200 {
+        size
+    } else {
+        400 - size
+    }
+    let mut changed = false
+    let blocks = list.len(b.blocks)
+    for i in 0u64 .. blocks {
+        let r = b.blocks[i].insts
+        let mut block = i
+        for k in int.widen(r.start) .. hcompiler.ir.end(r) {
+            let hcompiler.ir.Call(call: c) = b.insts[k] else {
+                continue
+            }
+            let hcompiler.ir.Direct(j) = b.calls[int.widen(c.id)].callee else {
+                continue
+            }
+            if int.widen(j) >= list.len(a.module.functions) {
+                continue
+            }
+            let Some(
+                id,
+            ) = view a.module.tables.instances[int.widen(a.module.functions[int.widen(j)].instance)]
+                .identity else {
+                continue
+            }
+            let Some(ids) = map.get(index.named, id.definition) else {
+                continue
+            }
+            if list.len(ids) != 1 {
+                continue
+            }
+            let key = ids[0]
+            let Some(d) = map.get(index.defs, key) else {
+                continue
+            }
+            if !d.leaf || map.contains(refused, key) || member(id) != key {
+                continue
+            }
+            if !map.contains(leaves, key) {
+                let found = small_leaf(raw, index, d, id.definition)?
+                map.insert(mut leaves, key, take found)
+            }
+            let Some(Some(leaf)) = map.get(leaves, key) else {
+                continue
+            }
+            let g = view leaf.body
+            let cost = list.len(g.insts) + list.len(g.blocks)
+            if cost > budget {
+                continue
+            }
+            let drops = list.len(a.module.functions) + list.len(generated)
+            if let Some(
+                after,
+            ) = hcompiler.lower.splice_leaf(mut b, block, k, g, leaf.first, drops) {
+                for glue in leaf.drops {
+                    list.push(mut generated, clone(glue))
+                }
+                block = after
+                budget -= cost
+                changed = true
+            }
+        }
+    }
+    Ok(changed)
 }

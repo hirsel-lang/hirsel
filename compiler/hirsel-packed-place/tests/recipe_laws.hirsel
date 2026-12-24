@@ -951,3 +951,105 @@ fn single_niche_tag_decodes_as_a_single_comparison() {
     }
     assert(found_some == 1 && found_tri == 1)
 }
+
+@test
+fn inlined_failure_releases_the_taken_buffer_before_the_callers_cleanup() {
+    let groups = source_normalized(
+        #|fn owned(take b: Bytes, d: u64) -> u64 { list.len(b) / d }
+        #|pub fn outer(take a: Bytes, take b: Bytes, d: u64) -> u64 {
+        #|    owned(take b, d) + list.len(a)
+        #|}
+        #|
+        ,
+        1,
+    )
+    let mut caller = hcompiler.ir.empty()
+    let mut callee = hcompiler.ir.empty()
+    for group in groups {
+        for row in group {
+            if string.ends_with(row.definition, "/owned") {
+                callee = result
+                    .unwrap(hcompiler.lower.settle_recipe(checked_graph(row.body), false))
+            } else if string.ends_with(row.definition, "/outer") {
+                caller = checked_graph(row.body)
+            }
+        }
+    }
+    assert(hcompiler.lower.entry_check(caller))
+    assert(hcompiler.lower.recipe_leaf(callee, 1, 1))
+    caller.sites = ["outer"]
+    callee.sites = ["owned"]
+    for k in 0u64 .. list.len(callee.insts) {
+        if let hcompiler.ir.Tick(stack: None, ..) = callee.insts[k] {
+            callee.origins[k].site = 1
+        }
+    }
+    for i in 0u64 .. list.len(callee.blocks) {
+        if let hcompiler.ir.Raise(..) = callee.blocks[i].term {
+            callee.raises[i] = 1
+        }
+    }
+    let mut at_call = 0u64
+    let mut cleanup = hcompiler.ir.BlockId(id: 0)
+    for k in 0u64 .. hcompiler.ir.end(caller.blocks[0].insts) {
+        let hcompiler.ir.Call(call: c) = caller.insts[k] else {
+            continue
+        }
+        let call = caller.calls[int.widen(c.id)]
+        if call.callee == hcompiler.ir.Direct(1) {
+            at_call = k
+            cleanup = option.unwrap(call.fail)
+        }
+    }
+    assert(cleanup.id != 0)
+    let first = list.len(caller.blocks)
+    let continuation = option
+        .unwrap(hcompiler.lower.splice_leaf(mut caller, 0, at_call, callee, 1, 3))
+    let g = result.unwrap(hcompiler.lower.settle_recipe(take caller, true))
+    let mut paths = 0u64
+    for i in first .. continuation {
+        let r = g.blocks[i].insts
+        for k in int.widen(r.start) .. hcompiler.ir.end(r) {
+            let from = match g.insts[k] {
+                hcompiler.ir.Binary(op: hcompiler.ir.Div, fail: Some(t), ..) => {
+                    let hcompiler.ir.Raise(
+                        cause: hcompiler.ir.Recorded,
+                        cleanup: Some(local),
+                    ) = g.blocks[int.widen(t.id)].term else {
+                        fail("missing division cause")
+                    }
+                    assert(g.raises[int.widen(t.id)] == 2 && g.sites[1] == "owned")
+                    paths |= 1
+                    local
+                },
+                hcompiler.ir.Tick(stack: None, fail: Some(local)) => {
+                    assert(g.origins[k].site == 2)
+                    paths |= 2
+                    local
+                },
+                hcompiler.ir.Tick(stack: Some(_), ..) => fail("duplicate entry check"),
+                _ => continue,
+            }
+            let hcompiler.ir.Branch(yes: drop_edge, ..) = g.blocks[int.widen(from.id)].term else {
+                fail("missing owner guard")
+            }
+            let drop_block = g.blocks[int.widen(g.edges[int.widen(drop_edge.id)].target.id)]
+            let hcompiler.ir.Call(call: c) = g.insts[int.widen(drop_block.insts.start)] else {
+                fail("missing buffer release")
+            }
+            assert(g.calls[int.widen(c.id)].callee == hcompiler.ir.Direct(3))
+            let hcompiler.ir.Jump(done) = drop_block.term else {
+                fail("missing release exit")
+            }
+            let hcompiler.ir.Jump(
+                out,
+            ) = g.blocks[int.widen(g.edges[int.widen(done.id)].target.id)].term else {
+                fail("failure skipped the caller")
+            }
+            assert(g.edges[int.widen(out.id)].target == cleanup)
+        }
+    }
+    assert(paths == 3)
+    let plan = result.unwrap(hcompiler.direct.select_contained(g, core_direct.step_out_row()))
+    assert(hcompiler.direct_check.contained_plan(g, plan) == Ok(()))
+}

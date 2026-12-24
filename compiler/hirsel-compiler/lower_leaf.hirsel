@@ -1,0 +1,406 @@
+type LeafNames {
+    values: List[ir.ValueId],
+    address: u32,
+    block: u32,
+    edge: u32,
+    call: u32,
+    pool: u32,
+    arm: u32,
+    site: u32,
+    fail: ir.BlockId,
+    done: ir.BlockId,
+}
+
+pub fn entry_check(g: ir.Body) -> bool {
+    let entry = g.blocks[0].insts
+    for k in int.widen(entry.start) .. ir.end(entry) {
+        match g.insts[k] {
+            ir.Tick(stack: Some(_), ..) => return true,
+            ir.Call(..) | ir.Drop(..) | ir.Tick(..) => return false,
+            ir.Place(fail: Some(_), ..) | ir.Binary(fail: Some(_), ..) => return false,
+            _ => {},
+        }
+    }
+    false
+}
+
+pub fn recipe_leaf(g: ir.Body, first: u64, drops: u64) -> bool {
+    if g.packed.len != 0
+        || g.task_base != 0
+        || !list.is_empty(g.inlined)
+        || list.len(g.insts) > 40
+        || list.len(g.blocks) > 10
+        || !entry_check(g) {
+        return false
+    }
+    for a in g.addresses {
+        match a.base {
+            ir.SlotBase(_) | ir.ValueBase(_) | ir.BaseAddress(_) => {},
+            _ => return false,
+        }
+    }
+    for c in g.calls {
+        if let ir.Import(..) = c.callee {
+            continue
+        }
+        if let ir.Direct(d) = c.callee && int.widen(d) >= first && int.widen(d) < first + drops {
+            continue
+        }
+        return false
+    }
+    for e in g.edges {
+        if e.target.id == 0 {
+            return false
+        }
+    }
+    let mut found = false
+    for blk in g.blocks {
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            match g.insts[k] {
+                ir.Tick(stack: Some(_), ..) => {
+                    if found {
+                        return false
+                    }
+                    found = true
+                },
+                ir.Literal(..) => return false,
+                _ => {},
+            }
+            if let Some(to) = ir.fail_of(g, g.insts[k]) && to.id == 0 {
+                return false
+            }
+        }
+        if let ir.Raise(cause: cause, cleanup: f) = blk.term {
+            if cause != ir.Recorded || f == Some(ir.BlockId(id: 0)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn leaf_range(r: ir.Range, base: u32) -> ir.Range {
+    ir.Range(start: r.start + base, len: r.len)
+}
+
+fn leaf_site(n: LeafNames, site: u32) -> u32 {
+    if site == 0 {
+        0
+    } else {
+        n.site + site
+    }
+}
+
+fn leaf_value(n: LeafNames, v: ir.ValueId) -> ir.ValueId {
+    n.values[int.widen(v.id)]
+}
+
+fn leaf_address(n: LeafNames, a: ir.AddressId) -> ir.AddressId {
+    ir.AddressId(id: n.address + a.id)
+}
+
+fn leaf_failure(n: LeafNames, target: Option[ir.BlockId]) -> Option[ir.BlockId] {
+    match target {
+        None => None,
+        Some(t) => Some(ir.BlockId(id: n.block + t.id)),
+    }
+}
+
+fn leaf_inst(n: LeafNames, inst: ir.Inst) -> ir.Inst {
+    match inst {
+        ir.Const(result: v, bits: bits) => ir.Const(result: leaf_value(n, v), bits: bits),
+        ir.Binary(
+            op: op,
+            ty: ty,
+            result: v,
+            left: x,
+            right: y,
+            fail: f,
+        ) => ir.Binary(
+            op: op,
+            ty: ty,
+            result: leaf_value(n, v),
+            left: leaf_value(n, x),
+            right: leaf_value(n, y),
+            fail: leaf_failure(n, f),
+        ),
+        ir.Compare(
+            op: op,
+            ty: ty,
+            result: v,
+            left: x,
+            right: y,
+        ) => ir.Compare(
+            op: op,
+            ty: ty,
+            result: leaf_value(n, v),
+            left: leaf_value(n, x),
+            right: leaf_value(n, y),
+        ),
+        ir.Place(
+            address: a,
+            fail: f,
+        ) => ir.Place(address: leaf_address(n, a), fail: leaf_failure(n, f)),
+        ir.Read(
+            result: v,
+            address: a,
+        ) => ir.Read(result: leaf_value(n, v), address: leaf_address(n, a)),
+        ir.Locate(
+            result: v,
+            address: a,
+        ) => ir.Locate(result: leaf_value(n, v), address: leaf_address(n, a)),
+        ir.Store(
+            address: a,
+            value: v,
+        ) => ir.Store(address: leaf_address(n, a), value: leaf_value(n, v)),
+        ir.Drop(
+            address: a,
+            fail: f,
+        ) => ir.Drop(
+            address: leaf_address(n, a),
+            fail: Some(option.unwrap_or(leaf_failure(n, f), n.fail)),
+        ),
+        ir.Tick(
+            stack: s,
+            fail: f,
+        ) => ir.Tick(stack: s, fail: Some(option.unwrap_or(leaf_failure(n, f), n.fail))),
+        ir.Call(call: c) => ir.Call(call: ir.CallId(id: n.call + c.id)),
+        ir.Literal(..) => fail("literal in recipe leaf"),
+    }
+}
+
+fn leaf_edge(n: LeafNames, e: ir.EdgeId) -> ir.EdgeId {
+    ir.EdgeId(id: n.edge + e.id)
+}
+
+fn leaf_jump(mut b: ir.Body, target: ir.BlockId, args: ir.Range) -> ir.Terminator {
+    let id = ir.EdgeId(id: ir.narrow(list.len(b.edges)))
+    ir.push(mut b.edges, ir.Edge(target: target, args: args))
+    ir.Jump(id)
+}
+
+fn leaf_term(mut b: ir.Body, n: LeafNames, term: ir.Terminator) -> ir.Terminator {
+    match term {
+        ir.Jump(e) => ir.Jump(leaf_edge(n, e)),
+        ir.Branch(
+            condition: v,
+            yes: y,
+            no: x,
+        ) => ir.Branch(condition: leaf_value(n, v), yes: leaf_edge(n, y), no: leaf_edge(n, x)),
+        ir.Switch(
+            value: v,
+            arms: r,
+            otherwise: e,
+        ) => ir.Switch(
+            value: leaf_value(n, v),
+            arms: leaf_range(r, n.arm),
+            otherwise: leaf_edge(n, e),
+        ),
+        ir.Return(r) => leaf_jump(mut b, n.done, leaf_range(r, n.pool)),
+        ir.Raise(
+            cause: c,
+            cleanup: f,
+        ) => ir.Raise(cause: c, cleanup: Some(option.unwrap_or(leaf_failure(n, f), n.fail))),
+        ir.Propagate => leaf_jump(mut b, n.fail, ir.Range(start: 0, len: 0)),
+        ir.Unreachable => ir.Unreachable,
+    }
+}
+
+fn leaf_tables(mut b: ir.Body, g: ir.Body, n: LeafNames, first: u64, drops: u64) {
+    let slot: u32 = ir.narrow(pr_slots(b))
+    while list.len(b.slot_words) < int.widen(slot) {
+        ir.push(mut b.slot_words, 1u32)
+    }
+    ir.extend(mut b.slot_words, g.slot_words)
+    let step: u32 = ir.narrow(list.len(b.steps))
+    for a in g.addresses {
+        let base = match a.base {
+            ir.SlotBase(s) => ir.SlotBase(ir.SlotId(id: slot + s.id)),
+            ir.ValueBase(v) => ir.ValueBase(leaf_value(n, v)),
+            ir.BaseAddress(x) => ir.BaseAddress(leaf_address(n, x)),
+            _ => fail("external address in recipe leaf"),
+        }
+        ir.push(mut b.addresses, ir.AddressRow(base: base, steps: leaf_range(a.steps, step)))
+    }
+    for s in g.steps {
+        let part = match s {
+            ir.Index(v) => ir.Index(leaf_value(n, v)),
+            ir.Element(v) => ir.Element(leaf_value(n, v)),
+            ir.Byte(v) => ir.Byte(leaf_value(n, v)),
+            _ => s,
+        }
+        ir.push(mut b.steps, part)
+    }
+    for v in g.pool {
+        ir.push(mut b.pool, leaf_value(n, v))
+    }
+    for e in g.edges {
+        ir.push(
+            mut b.edges,
+            ir.Edge(
+                target: ir.BlockId(id: n.block + e.target.id),
+                args: leaf_range(e.args, n.pool),
+            ),
+        )
+    }
+    for arm in g.arms {
+        ir.push(mut b.arms, ir.Arm(key: arm.key, edge: leaf_edge(n, arm.edge)))
+    }
+    let args: u32 = ir.narrow(list.len(b.args))
+    for arg in g.args {
+        let mapped = match arg {
+            ir.ByAddress(a) => ir.ByAddress(leaf_address(n, a)),
+            ir.ByValue(v) => ir.ByValue(leaf_value(n, v)),
+        }
+        ir.push(mut b.args, mapped)
+    }
+    for c in g.calls {
+        ir.push(
+            mut b.calls,
+            ir.CallRow(
+                callee: match c.callee {
+                    ir.Direct(d) => ir.Direct(ir.narrow(drops + (int.widen(d) - first))),
+                    _ => c.callee,
+                },
+                args: leaf_range(c.args, args),
+                results: leaf_range(c.results, n.pool),
+                fail: leaf_failure(n, c.fail),
+            ),
+        )
+    }
+    for s in g.sites {
+        list.push(mut b.sites, clone(s))
+    }
+}
+
+pub fn splice_leaf(
+    mut b: ir.Body,
+    block: u64,
+    k: u64,
+    g: ir.Body,
+    from: u64,
+    drops: u64,
+) -> Option[u64] {
+    if !entry_check(b) || !entry_check(g) {
+        return None
+    }
+    let ir.Call(call: id) = b.insts[k] else {
+        return None
+    }
+    let call = b.calls[int.widen(id.id)]
+    let ir.Direct(_) = call.callee else {
+        return None
+    }
+    let Some(f) = call.fail else {
+        return None
+    }
+    if call.args.len != g.blocks[0].params.len {
+        return None
+    }
+    for blk in g.blocks {
+        if let ir.Return(r) = blk.term && r.len != call.results.len {
+            return None
+        }
+    }
+    let first = list.len(b.insts)
+    let done = list.len(b.blocks) + list.len(g.blocks)
+    let mut values: List[ir.ValueId] = list.with_capacity(int.widen(g.values))
+    for j in 0u64 .. int.widen(g.values) {
+        ir.push(mut values, ir.ValueId(id: b.values + ir.narrow::[u64, u32](j)))
+    }
+    b.values += g.values
+    if list.is_empty(b.origins) {
+        b.origins = list.filled(first, ir.Origin(site: 0, written: 0))
+    }
+    if list.is_empty(b.raises) {
+        b.raises = list.filled(list.len(b.blocks), 0u32)
+    }
+    for j in 0u64 .. int.widen(call.args.len) {
+        let v = ir.value_name(ir.param(g, 0, j))
+        match b.args[int.widen(call.args.start) + j] {
+            ir.ByValue(x) => {
+                values[v] = x
+            },
+            ir.ByAddress(a) => {
+                ir.push(mut b.insts, ir.Locate(result: values[v], address: a))
+                let origin = b.origins[k]
+                ir.push(mut b.origins, origin)
+            },
+        }
+    }
+    let n = LeafNames(
+        values: take values,
+        address: ir.narrow(list.len(b.addresses)),
+        block: ir.narrow(list.len(b.blocks)),
+        edge: ir.narrow(list.len(b.edges)),
+        call: ir.narrow(list.len(b.calls)),
+        pool: ir.narrow(list.len(b.pool)),
+        arm: ir.narrow(list.len(b.arms)),
+        site: ir.narrow(list.len(b.sites)),
+        fail: f,
+        done: ir.BlockId(id: ir.narrow(done)),
+    )
+    leaf_tables(mut b, g, n, from, drops)
+    let empty = ir.Range(start: 0, len: 0)
+    for i in 0u64 .. list.len(g.blocks) {
+        let mut blk = g.blocks[i]
+        let start = if i == 0 {
+            first
+        } else {
+            list.len(b.insts)
+        }
+        for j in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let ir.Tick(stack: Some(_), ..) = g.insts[j] {
+                continue
+            }
+            ir.push(mut b.insts, leaf_inst(n, g.insts[j]))
+            let o = g.origins[j]
+            ir.push(mut b.origins, ir.Origin(site: leaf_site(n, o.site), written: o.written))
+        }
+        blk.insts = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(b.insts) - start))
+        blk.params = if i == 0 {
+            empty
+        } else {
+            leaf_range(blk.params, n.pool)
+        }
+        blk.term = leaf_term(mut b, n, blk.term)
+        ir.push(mut b.blocks, blk)
+        ir.push(mut b.raises, leaf_site(n, g.raises[i]))
+    }
+    let after = b.blocks[block]
+    let site = b.raises[block]
+    let rest = ir.Range(start: ir.narrow(k + 1), len: ir.narrow(ir.end(after.insts) - k - 1))
+    ir.push(mut b.blocks, ir.Block(params: call.results, insts: rest, term: after.term))
+    ir.push(mut b.raises, site)
+    let jump = leaf_jump(mut b, ir.BlockId(id: n.block), empty)
+    b.blocks[block].term = jump
+    b.blocks[block].insts.len = ir.narrow(k - int.widen(after.insts.start))
+    b.raises[block] = 0
+    Some(done)
+}
+
+pub fn settle_recipe(take g: ir.Body, spliced: bool) -> Result[ir.Body, ir.Invalid] {
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(g.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(g.origins))
+    for i in 0u64 .. list.len(g.blocks) {
+        let r = g.blocks[i].insts
+        g.blocks[i].insts.start = ir.narrow(list.len(insts))
+        ir.extend(mut insts, list.slice(g.insts, int.widen(r.start), ir.end(r)))
+        if !list.is_empty(g.origins) {
+            ir.extend(mut origins, list.slice(g.origins, int.widen(r.start), ir.end(r)))
+        }
+    }
+    g.insts = take insts
+    if list.is_empty(origins) {
+        origins = list.filled(list.len(g.insts), ir.Origin(site: 0, written: 0))
+    }
+    g.origins = take origins
+    if list.is_empty(g.raises) {
+        g.raises = list.filled(list.len(g.blocks), 0u32)
+    }
+    if spliced {
+        let _ = compact_calls(mut g)
+        ir.validate(g, ir.Before)?
+    }
+    settled(take g)
+}
