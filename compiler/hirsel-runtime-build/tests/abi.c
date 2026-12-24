@@ -138,6 +138,9 @@ typedef struct {
 } Plot;
 extern void hirsel_core_plant(Plot *, const Plot *);
 
+extern Pair hirsel_core_divide(word, word);
+extern word hirsel_core_divide_narrow(uint32_t, uint8_t, word);
+
 enum { PAGE = 65536, ROOM = 256 };
 
 // The start of ROOM writable bytes that end where memory does.
@@ -205,8 +208,49 @@ static void moves(void) {
     same((uint8_t *)&got.plot, (uint8_t *)&want, sizeof want);
 }
 
+// Each divisor with the whole parts of (2^64 - 1) / by and 2^63 / by.
+static const struct { word by, most, half; } DIVISORS[] = {
+    {UINT64_C(1), UINT64_C(18446744073709551615), UINT64_C(9223372036854775808)},
+    {UINT64_C(3), UINT64_C(6148914691236517205), UINT64_C(3074457345618258602)},
+    {UINT64_C(7), UINT64_C(2635249153387078802), UINT64_C(1317624576693539401)},
+    {UINT64_C(10), UINT64_C(1844674407370955161), UINT64_C(922337203685477580)},
+    {UINT64_C(1000), UINT64_C(18446744073709551), UINT64_C(9223372036854775)},
+    {UINT64_C(4090), UINT64_C(4510206374990110), UINT64_C(2255103187495055)},
+    {UINT64_C(4096), UINT64_C(4503599627370495), UINT64_C(2251799813685248)},
+    {UINT64_C(1000000), UINT64_C(18446744073709), UINT64_C(9223372036854)},
+    {UINT64_C(1000000000), UINT64_C(18446744073), UINT64_C(9223372036)},
+    {UINT64_C(18446744073709551615), UINT64_C(1), UINT64_C(0)},
+};
+
+static void quotient(word x, word by, word want) {
+    Pair got = hirsel_core_divide(x, by);
+    assert(got.first == want && got.second == x - want * by);
+}
+
+static void quotients(void) {
+    for (word i = 0; i < sizeof DIVISORS / sizeof *DIVISORS; i++) {
+        word by = DIVISORS[i].by, most = DIVISORS[i].most;
+        quotient(UINT64_MAX, by, most);
+        quotient(UINT64_C(1) << 63, by, DIVISORS[i].half);
+        // A multiple of the divisor, and the words on either side of it.
+        word times[] = {1, 2, 3, most / 2, most - 1, most};
+        for (word j = 0; j < sizeof times / sizeof *times; j++) {
+            word n = times[j];
+            if (n == 0 || n > most) continue;
+            quotient(n * by, by, n);
+            quotient(n * by - 1, by, n - 1);
+            if (by > 1 && n * by != UINT64_MAX) quotient(n * by + 1, by, n);
+        }
+        quotient(0, by, 0);
+    }
+    // 4294967295 / 7 = 613566756 and 255 / 10 = 25, with 11 / 11 added.
+    assert(hirsel_core_divide_narrow(UINT32_MAX, 255, 0) ==
+           (11 + 0x55) * UINT64_C(65536) + 613566756 * UINT64_C(256) + 26);
+}
+
 static void matrix(void) {
     moves();
+    quotients();
     GUARDED(Receiver, self);
     GUARDED(Context, ctx);
     self.value = (Receiver){BEFORE, &ctx.value, hirsel_core_reply};

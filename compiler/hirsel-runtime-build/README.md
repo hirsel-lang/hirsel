@@ -119,7 +119,8 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
   The body subset includes local bindings, assignment, blocks, tail results,
   `if`, `while`, short-circuit booleans, comparisons, bitwise operations,
   shifts, wrapping integer addition, subtraction and multiplication, and
-  scalar floating arithmetic.
+  scalar floating arithmetic. An unsigned integer divides only by a nonzero
+  constant, in the same time for every dividend.
 
 ## Storage and layouts
 
