@@ -17,6 +17,11 @@ the same operation, directory identity and exact name bytes as for a one-compone
 Each operation's `Prefix:` clause names effects that survive error or cancellation.
 `file.stat(mut f)` reports the open file's kind, size and modification time
 ([Dir, Metadata](dir.md#metadata)).
+`file.posix_metadata(f)` gives the open file's `PosixMetadata`, with its owner and permission
+bits ([directory rights](dir.md)). It describes that file even after its name was replaced or
+removed. The `Dir` that opened `f` must have held both `host.ReadPosixMetadata` and
+`host.ClassifyExecutable` at the open. Otherwise, and for any file from another source, the
+answer is `Denied`.
 
 `file.read_into` and `host.read` append to the existing prefix and return the count.
 `Ok(0)` means EOF. A full buffer, including one with capacity zero, gives

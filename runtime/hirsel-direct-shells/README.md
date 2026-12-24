@@ -39,7 +39,7 @@ A kind 0 directory slot carries a byte pointer and length. The explicit
 `ReadOnlyDirView` spelling is `\0view:ro:read_link_data,classify_executable:PATH`,
 with one leading NUL byte. The writable `DirView` spelling is
 `\0view:rw:RIGHTS:PATH` and also takes `create_executable` and `create_link`.
-Both take `discover_cwd`, `read_root` and `read_posix_metadata`. Any right may be omitted. The registry sets read-only
+Both take `discover_cwd`, `read_root`, `read_posix_metadata` and `read_effective_uid`. Any right may be omitted. The registry sets read-only
 (256) for `ro`, and `DIR_RIGHT_VIEW_INSPECT` (512) with the selected low bits.
 A plain path holds only `discover_cwd` (16), and a read-only view of it holds
 nothing. `\0ro:PATH` has none of these rights. Create rights in a read-only
@@ -95,14 +95,16 @@ fails with `Other(38)`.
 | 85 | 8 | Dir | Single component and link target | 0 after creating the symlink |
 | 86 | none | Dir | Relative path (nested segments, `.`, or empty) and null data | 0 after opening beneath `Dir` without following symlinks, calling `fsync` / `F_FULLFSYNC`, and closing the temporary descriptor |
 | 87 | 64 and 2 | Dir | Relative path of one or more components and four output words | 0 after filling the words from one `fstatat` of the last component that follows no link there: `uid`, with the mode from bit 32 and the kind from bit 48, then the size and the modification and change times in nanoseconds. The mode is `st_mode & 07777`, and the kind is 0 file, 1 directory, 2 symlink, 3 other |
+| 88 | 64 and 2 | HostFile | Null name and four output words | 0 after filling the words as op 87 does, from one `fstat` of the open file. The rights are those that its directory held at the open |
+| 89 | 128 | Dir | Null name and null data | The effective user ID, from one `geteuid` |
 
-Ops 82 to 85 and 87 require bit 512 and return `Denied` without the selected
+Ops 82 to 85 and 87 to 89 require bit 512 and return `Denied` without the selected
 right. Ops 84 and 85 also refuse a read-only view and return `Exists` for
 a taken name. A short output buffer gives `NoSpace` without modifying the buffer.
 Op 86 (`host.sync_dir_at`) validates the path against escape or traversal,
 rejects symlinks in any component, returns `Result[(), IoError]`, and never
 retains a file descriptor across the call.
-Op 87 writes nothing unless it succeeds. A single component takes one system call. A
+Ops 87 and 88 write nothing unless they succeed. For op 87 a single component takes one system call. A
 nested path also opens and closes its parent, by the rule for `host_stat` 46.
 Child directories and files inherit the opening view without its `read_root`. `host_dir_restrict`
 accepts only a subset of the low rights. An empty subset drops inspection

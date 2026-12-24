@@ -148,8 +148,8 @@ launch transport that cannot carry the view.
 
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
-`ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd`, `ReadRoot` and
-`ReadPosixMetadata`. An unknown or repeated
+`ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd`, `ReadRoot`,
+`ReadPosixMetadata` and `ReadEffectiveUid`. An unknown or repeated
 choice fails checking. A read-only view rejects either create right. No
 command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
 to every view.
@@ -179,6 +179,15 @@ inode last changed. With only one of the two they answer `Denied`, because the p
 also tell whether a file is executable. No other directory grant has `ReadPosixMetadata`. A
 directory opened below the view keeps it, and `dir.restrict` keeps it only when listed. A
 served directory and a directory in a test answer `Denied`.
+
+A file opened from such a view remembers that it held both rights, and `file.posix_metadata`
+then describes that open file, whatever its name says by then. Narrowing the directory
+afterwards doesn't change a file that is already open. Any other file answers `Denied`.
+
+A view with `ReadEffectiveUid` lets `dir.effective_uid` read the process's effective user ID,
+which a program compares with an entry's `uid`. No other directory grant has the right. It
+passes to directories opened below the view, `dir.restrict` keeps it only when listed, and a
+served directory or a directory in a test answers `Denied`.
 
 A `Dir("/")` grant covers the whole filesystem. No program has it by default. The
 build and `hirsel inspect --binary` [mark it](cli.md#embedded-policy). No directory right allows starting a process.

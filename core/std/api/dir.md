@@ -52,6 +52,7 @@ one directory keep separate rights, even across a rename.
 | `dir.root(d)` | `host.ReadRoot` | The absolute path that granted `d`, as written. |
 | `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` and `host.ClassifyExecutable` | A `PosixMetadata` for the entry at a `String` path below `d`. |
 | `dir.posix_metadata_component(d, name)` | The same two | The same for an entry of `d` itself. |
+| `dir.effective_uid(d)` | `host.ReadEffectiveUid` | The process's effective user ID as a `u32`, to compare with an entry's `uid`. |
 | `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 
 Each name is one `Component`. The path of `dir.open_regular_at` is one or more components
@@ -92,7 +93,10 @@ is not the creation time. `mode` holds the permission bits with setuid, setgid a
 no file type. A symbolic link is described itself, also when it points nowhere. A link earlier in the path is followed
 while it stays below `d`, as in `dir.stat`. Without both rights the answer is `Denied`, never a
 mode with bits left out. For now the [simulator](sim/fs.md) answers `Denied` too. `dir.stat` needs no
-right and has none of the owner, mode or change time.
+right and has none of the owner, mode or change time. [`file.posix_metadata`](file.md) gives
+the same record for an open file.
+
+`dir.effective_uid` answers `Denied` without its right, and always in the simulator.
 
 These operations require live execution. Recording and replay refuse them.
 Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin
