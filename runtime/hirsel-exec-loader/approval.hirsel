@@ -1,0 +1,179 @@
+// "exec: "
+const loader_lead: Inline[u64, 1] = [0x203a63657865]
+
+// "none"
+const loader_static: Inline[u64, 1] = [0x656e6f6e]
+
+@private_kernel
+fn loader_ends(text: u64, byte: u64) -> bool noalloc {
+    let n = rt.load32(text)
+    n != 0 && rt.load8(text + 3 + n) == byte
+}
+
+// A recipe's record of its images, in the order of the policy. Each row has a u32 that is 1 when
+// startup reports the image, then the start of its line, its path and the end of its line. The six
+// texts of `APPROVAL_TEXTS` in the compiler's native_process.hirsel follow. The cursor stops at
+// those texts.
+@private_kernel
+fn loader_approvals(r: u64) -> bool noalloc {
+    let count = loader_count(r)
+    let mut ok = count != 0
+    let mut i = 0
+    while ok && i < count && loader_good(r) {
+        let reported = loader_count(r)
+        let lead = loader_text(r)
+        let image = loader_text(r)
+        let tail = loader_text(r)
+        ok = loader_good(r)
+            && reported <= 1
+            && rt.load32(lead) > 6
+            && loader_equal(lead + 4, rt.global(loader_lead), 6)
+            && loader_ends(lead, 32)
+            && (loader_absolute(image) || loader_path(image + 4, rt.load32(image)))
+            && loader_ends(tail, 10) == (reported == 1)
+            && (reported == 1 || rt.load32(tail) == 0)
+        i = i + 1
+    }
+    let texts = rt.load64(r)
+    i = 0
+    while ok && i < 6 {
+        ok = loader_ends(
+            loader_text(r),
+            if i == 0 {
+                32
+            } else {
+                10
+            },
+        )
+        i = i + 1
+    }
+    ok = ok && loader_good(r) && rt.load64(r) == rt.load64(r + 8)
+    rt.store64(r, texts)
+    ok
+}
+
+@private_kernel
+fn loader_fault(stat: u64) -> u64 noalloc {
+    if stat == 0 {
+        1
+    } else if (stat & 0xf000) != 0x8000 {
+        2
+    } else if (stat & 73) == 0 {
+        3
+    } else if (
+        stat
+            & (
+                if stat >> 32 == 0 {
+                    18
+                } else {
+                    146
+                }
+            )
+    )
+        != 0 {
+        4
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn loader_append(line: u64, at: u64, data: u64, n: u64) -> u64 noalloc {
+    if n != 0 {
+        rt.copy(line + at, data, n)
+    }
+    at + n
+}
+
+// Check one image and write its line. `scratch` holds the program's directory, whose length is
+// `dir`, then a path and the line.
+@private_kernel
+fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noalloc {
+    let reported = loader_count(r)
+    let lead = loader_text(r)
+    let image = loader_text(r)
+    let tail = loader_text(r)
+    let path = scratch + 4096
+    let line = scratch + 8192
+    let root = if loader_absolute(image) {
+        0
+    } else {
+        dir
+    }
+    let stat = rt.stack_alloc(16, 8)
+    rt.zero(stat, 16)
+    let name = rt.stack_alloc(16, 8)
+    let mut fd = 0 - 1
+    if (loader_absolute(image) || root != 0)
+        && loader_copy(path, 0, scratch, root)
+        && loader_copy(path, root, image + 4, rt.load32(image)) {
+        fd = loader_open(path, false, root != 0)
+        if rt.sys_errno(fd) == 0 {
+            loader_mode(fd, stat)
+        }
+    }
+    let mut fault = loader_fault(rt.load64(stat))
+    let size = rt.load64(stat + 8)
+    let mut file = 0 - 1
+    if fault == 0 {
+        fault = 5
+        if size != 0 {
+            file = c.hirsel_core_host_mmap(0, size, 1, 2, fd, 0)
+        }
+        if rt.sys_errno(file) == 0 && loader_interpreter(file, size, name) {
+            fault = 0
+        }
+    }
+    if rt.sys_errno(fd) == 0 {
+        loader_close(fd)
+    }
+    let mut at = loader_append(line, 0, lead + 4, rt.load32(lead))
+    at = loader_append(line, at, scratch, root)
+    at = loader_append(line, at, image + 4, rt.load32(image))
+    let mut text = texts
+    let mut i = 0
+    while i < fault {
+        text = text + 4 + rt.load32(text)
+        i = i + 1
+    }
+    at = loader_append(line, at, text + 4, rt.load32(text))
+    if fault == 0 {
+        at = loader_append(line, at, rt.load64(name), rt.load64(name + 8))
+        at = loader_append(line, at, tail + 4, rt.load32(tail))
+    }
+    if rt.sys_errno(file) == 0 {
+        let released = c.hirsel_core_host_munmap(file, size)
+    }
+    let written = (fault == 0 && reported == 0) || loader_write(2, line, at) == 0
+    written && fault == 0
+}
+
+// Check every image of a recipe's Exec grant and write the lines that a native program writes. The
+// result is 0 to start, 1 after a refused image and 2 for an unusable record.
+@private_kernel
+fn loader_approve(record: u64, len: u64) -> u64 noalloc {
+    let r = rt.stack_alloc(bytes[LoaderReader], 8)
+    let mut code = 2
+    if record != 0 && len != 0 && len <= 0x7fffffff {
+        loader_reader(r, record, len)
+        if loader_approvals(r) {
+            let texts = rt.load64(r)
+            let room = len + 16384
+            let scratch = c.hirsel_core_host_mmap(0, room, 3, loader_anon(), 0 - 1, 0)
+            if rt.sys_errno(scratch) == 0 {
+                let dir = loader_parent(scratch, loader_executable(scratch))
+                loader_reader(r, record, len)
+                let mut left = loader_count(r)
+                code = 0
+                while code == 0 && left != 0 {
+                    if !loader_approve_image(r, texts, scratch, dir) {
+                        code = 1
+                    }
+                    left = left - 1
+                }
+                let released = c.hirsel_core_host_munmap(scratch, room)
+            }
+        }
+    }
+    code
+}

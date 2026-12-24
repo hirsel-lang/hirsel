@@ -281,7 +281,7 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
 
 extern const Word hirsel_core_os_exec_ops[3];
 static pid_t descendant;
-static Word binding[8];
+static Word binding[10];
 static unsigned char encoded_binding[1 << 22];
 
 static void load_binding(const char *file, const char *request) {
@@ -844,6 +844,15 @@ int main(void) {
     input[5] &= ~(1UL << 13);
     assert(hirsel_core_os_run(input,0,live) == 103);
     input[5] |= 1UL << 13;
+    // A recipe whose image record is missing, or ends in the middle of a line, does not start.
+    static const unsigned char cut[] = "\1\0\0\0\1\0\0\0\17\0\0\0exec: x: image ";
+    input[5] |= 1UL << 54;
+    assert(hirsel_core_os_run(input,0,live) == 103);
+    binding[8] = (Word)cut;
+    binding[9] = sizeof cut - 1;
+    assert(hirsel_core_os_run(input,0,live) == 103);
+    binding[8] = binding[9] = 0;
+    input[5] &= ~(1UL << 54);
     assert(!hirsel_core_os_run(input,0,live));
     no_children();
 #ifdef __x86_64__

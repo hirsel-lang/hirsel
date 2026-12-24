@@ -1880,6 +1880,15 @@ padding or terminators.
   the private stream, the runtime calls `finish` with that token and five zero
   words to reap the helper. Each Proc owns its own session.
 
+Bit 54 of the grant mask marks a program that was assembled from a recipe. The address and
+length of its image record follow the 64-byte entry. Before the check above, the run calls
+`prepare` with no fields, which checks every image and writes the line of
+[EXEC-1](../../docs/spec/exec.md) for it. An untrusted image ends the run with 103, and so does a
+record that is missing or malformed. The
+[loader](../hirsel-exec-loader/approval.hirsel) gives the record's layout. A native program
+checks its own images and leaves bit 54 clear, so each line appears once. No recipe is linked for
+macOS, where that call accepts no image.
+
 Each spawn starts its own helper from an embedded image. Linux writes the image
 to a sealed memory file and executes that descriptor. If the system refuses to
 create or execute it with ENOSYS, EACCES or EPERM, the loader writes a 0500 file
