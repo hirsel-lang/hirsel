@@ -116,7 +116,8 @@ The job starts in its own cgroup leaf and PID, IPC, network and mount
 namespaces. It receives stdin, stdout, a null stderr and an empty environment.
 Before exec the launcher writes and reads back memory, zero swap, CPU quota
 and task bounds, sets descriptor, file and core limits and mounts a private
-tmpfs with SCRATCH bytes and one inode per 16384 bytes. It binds a read-only native loader,
+tmpfs with SCRATCH bytes and one inode per 16384 bytes. A test may hold 4096
+descriptors and a build 512. It binds a read-only native loader,
 libc, libpthread and libdl. Tests also have a private procfs, /dev/null, /kit and fresh /work.
 
 With TESTS above zero, a test job also has `/tests/0` through `/tests/TESTS-1`.
