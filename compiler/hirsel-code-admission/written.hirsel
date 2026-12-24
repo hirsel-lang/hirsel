@@ -1,16 +1,19 @@
 // Track writes to exact projections. A parent can cover a child and
 // vice versa at a read, but the control-flow meet is on exact paths.
-type Touch {
+type Touched {
     reads: List[u64],
     writes: List[u64],
+}
+
+// What one instruction touches: its first read and write in the lists of the
+// body, which end where those of the next instruction start.
+type Touch {
+    reads: u64,
+    writes: u64,
     reset: Option[u64],
 }
 
-fn empty_touch() -> Touch {
-    Touch(reads: list.new(), writes: list.new(), reset: None)
-}
-
-fn touch_place(p: Places, r: Reference, mut t: Touch, read: bool, write: bool, whole: bool, mut d: Debit) -> Result[(), AdmissionError] {
+fn touch_place(p: Places, r: Reference, mut t: Touched, read: bool, write: bool, whole: bool, mut d: Debit) -> Result[(), AdmissionError] {
     let a = view p.addresses[int.widen(r.id)]
     if let Some(node) = a.deref {
         charge(mut d, 32)?
@@ -28,8 +31,8 @@ fn touch_place(p: Places, r: Reference, mut t: Touch, read: bool, write: bool, w
     Ok(())
 }
 
-fn touches(raw: Bytes, m: Module, b: LocalBody, p: Places, inst: Instruction, mut d: Debit) -> Result[Touch, AdmissionError] {
-    let mut t = empty_touch()
+fn touches(raw: Bytes, m: Module, b: LocalBody, p: Places, inst: Instruction, mut t: Touched, mut d: Debit) -> Result[Option[u64], AdmissionError] {
+    let mut reset: Option[u64] = None
     let op = inst.opcode
     let r = view inst.operands.refs
     match op {
@@ -38,7 +41,7 @@ fn touches(raw: Bytes, m: Module, b: LocalBody, p: Places, inst: Instruction, mu
         13 | 25 | 42 | 54 => touch_place(p, r[0], mut t, false, true, false, mut d)?,
         14 | 15 => {
             charge(mut d, 8)?
-            t.reset = Some(int.widen(r[0].id))
+            reset = Some(int.widen(r[0].id))
         },
         17 => {
             let call = view b.calls[int.widen(r[0].id)]
@@ -79,11 +82,19 @@ fn touches(raw: Bytes, m: Module, b: LocalBody, p: Places, inst: Instruction, mu
         },
         _ => {},
     }
-    Ok(take t)
+    Ok(reset)
+}
+
+// Some paths of one slot, as the bits of one word of a set of paths.
+type PathBits {
+    word: u64,
+    bits: u64,
 }
 
 type Writes {
     by_slot: List[List[u64]],
+    slot_bits: List[List[PathBits]],
+    touched: Touched,
     insts: List[Touch],
     flags: List[Option[u64]],
     constants: Bytes,
@@ -98,15 +109,24 @@ fn write_facts(raw: Bytes, m: Module, b: LocalBody, p: Places, mut d: Debit) -> 
     let count = list.len(b.instructions)
     let words = (list.len(p.paths)+63)/64
     charge(mut d, slots*25 + values*17 + count*72)?
-    let mut w = Writes(by_slot: adjacency(slots), insts: list.with_capacity(count), flags: absent_ids(values),
+    let mut w = Writes(by_slot: adjacency(slots), slot_bits: list.with_capacity(slots), touched: Touched(reads: list.with_capacity(count), writes: list.with_capacity(count)),
+        insts: list.with_capacity(count+1), flags: absent_ids(values),
         constants: filled(values, 0), flag_slots: filled(slots, 0), words: words, guarded: false)
     for i in 0u64 .. slots {
+        list.push(mut w.slot_bits, list.new())
         if storage_type(raw, b.slots[i].place_at)? == Word(0) { w.flag_slots[i] = 1 }
     }
     for i in 0u64 .. list.len(p.paths) {
         let s = p.roots[i]
         row(mut d, list.len(w.by_slot[s]), 8)?
         list.push(mut w.by_slot[s], i)
+        let n = list.len(w.slot_bits[s])
+        let bit = 1u64 << (i%64)
+        if n > 0 && w.slot_bits[s][n-1].word == i/64 { w.slot_bits[s][n-1].bits = w.slot_bits[s][n-1].bits | bit }
+        else {
+            charge(mut d, 16)?
+            list.push(mut w.slot_bits[s], PathBits(word: i/64, bits: bit))
+        }
     }
     for inst in b.instructions {
         let r = view inst.operands.refs
@@ -118,9 +138,12 @@ fn write_facts(raw: Bytes, m: Module, b: LocalBody, p: Places, mut d: Debit) -> 
                 if a.flag && w.flag_slots[s] != 0 { w.flags[int.widen(r[0].id)] = Some(s) }
             }
         }
-        let t = touches(raw, m, b, p, inst, mut d)?
-        list.push(mut w.insts, take t)
+        let reads = list.len(w.touched.reads)
+        let writes = list.len(w.touched.writes)
+        let reset = touches(raw, m, b, p, inst, mut w.touched, mut d)?
+        list.push(mut w.insts, Touch(reads: reads, writes: writes, reset: reset))
     }
+    list.push(mut w.insts, Touch(reads: list.len(w.touched.reads), writes: list.len(w.touched.writes), reset: None))
     for block in b.blocks {
         if block.term.opcode == 1 && option.is_some(w.flags[int.widen(block.term.row.refs[0].id)]) {
             w.guarded = true
@@ -129,11 +152,14 @@ fn write_facts(raw: Bytes, m: Module, b: LocalBody, p: Places, mut d: Debit) -> 
     Ok(take w)
 }
 
-fn apply_writes(w: Writes, t: Touch, mut now: List[u64]) {
-    if let Some(slot) = t.reset {
-        for k in w.by_slot[slot] { now[k/64] = now[k/64] & (0xffffffffffffffffu64 ^ (1u64 << (k%64))) }
+fn apply_writes(w: Writes, i: u64, mut now: List[u64]) {
+    if let Some(slot) = w.insts[i].reset {
+        for part in w.slot_bits[slot] { now[part.word] = now[part.word] & ~part.bits }
     }
-    for k in t.writes { now[k/64] = now[k/64] | (1u64 << (k%64)) }
+    for j in w.insts[i].writes .. w.insts[i+1].writes {
+        let k = w.touched.writes[j]
+        now[k/64] = now[k/64] | (1u64 << (k%64))
+    }
 }
 
 fn meet_bits(mut old: List[u64], incoming: List[u64]) -> bool {
@@ -176,19 +202,19 @@ fn solve_writes(w: Writes, b: LocalBody, guards: List[List[u64]], mut d: Debit) 
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
             if let Some(target) = fail_target(b, b.instructions[i]) { write_edge(mut pass, target, now, mut d)? }
-            apply_writes(w, w.insts[i], mut now)
+            apply_writes(w, i, mut now)
         }
         let term = view block.term
         if term.opcode == 1 {
             let r = view term.row.refs
-            let mut yes = clone(now)
             if let Some(s) = w.flags[int.widen(r[0].id)] {
+                let mut yes = clone(now)
                 for k in 0u64 .. w.words {
                     if list.is_empty(guards) { yes[k] = 0xffffffffffffffffu64 }
                     else { yes[k] = yes[k] | guards[s][k] }
                 }
-            }
-            write_edge(mut pass, successor(b, r[1]), yes, mut d)?
+                write_edge(mut pass, successor(b, r[1]), yes, mut d)?
+            } else { write_edge(mut pass, successor(b, r[1]), now, mut d)? }
             write_edge(mut pass, successor(b, r[2]), now, mut d)?
         } else {
             for r in term.row.refs {
@@ -214,8 +240,8 @@ fn write_guards(w: Writes, b: LocalBody, pass: WritePass, mut d: Debit) -> Resul
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
             let inst = view b.instructions[i]
-            let t = view w.insts[i]
-            for s in t.writes {
+            for j in w.insts[i].writes .. w.insts[i+1].writes {
+                let s = w.touched.writes[j]
                 if s >= n || w.flag_slots[s] == 0 { continue }
                 let value = if inst.opcode == 13 { w.constants[int.widen(inst.operands.refs[1].id)] } else { 0u8 }
                 if value == 1 { continue }
@@ -226,7 +252,7 @@ fn write_guards(w: Writes, b: LocalBody, pass: WritePass, mut d: Debit) -> Resul
                     next[s] = clone(proof)
                 } else { let _ = meet_bits(mut next[s], proof) }
             }
-            apply_writes(w, t, mut now)
+            apply_writes(w, i, mut now)
         }
     }
     for i in 0u64 .. n {
@@ -238,8 +264,9 @@ fn write_guards(w: Writes, b: LocalBody, pass: WritePass, mut d: Debit) -> Resul
     Ok(take next)
 }
 
-fn check_reads(p: Places, w: Writes, now: List[u64], t: Touch, f: u64, bi: u64) -> Result[(), AdmissionError] {
-    for node in t.reads {
+fn check_reads(p: Places, w: Writes, now: List[u64], reads: List[u64], from: u64, to: u64, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    for j in from .. to {
+        let node = reads[j]
         let mut found = false
         for k in w.by_slot[p.roots[node]] {
             if ((now[k/64] >> (k%64)) & 1) != 0 && (place_contains(p, node, k) || place_contains(p, k, node)) {
@@ -277,16 +304,15 @@ fn written(raw: Bytes, m: Module, b: LocalBody, p: Places, f: u64, mut d: Debit)
             let mut now = clone(pass.start[bi])
             let block = view b.blocks[bi]
             for i in block.insts.start .. block.insts.end {
-                let t = view w.insts[i]
-                check_reads(p, w, now, t, f, bi)?
-                apply_writes(w, t, mut now)
+                check_reads(p, w, now, w.touched.reads, w.insts[i].reads, w.insts[i+1].reads, f, bi)?
+                apply_writes(w, i, mut now)
             }
             if block.term.opcode == 5 {
                 for r in block.term.row.refs {
                     if r.kind != AddressRef { continue }
-                    let mut t = empty_touch()
+                    let mut t = Touched(reads: list.new(), writes: list.new())
                     touch_place(p, r, mut t, true, false, false, mut d)?
-                    check_reads(p, w, now, t, f, bi)?
+                    check_reads(p, w, now, t.reads, 0, list.len(t.reads), f, bi)?
                 }
             }
         }
