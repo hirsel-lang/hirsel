@@ -54,6 +54,11 @@ for `drain` whether the exclusive lease was free, and then the machine's holder.
 The broker reads the holder from `/proc/locks` and never takes the lease for it, so an
 attempt at the exclusive lease cannot fail because of a reading. `drain` does take the
 lease for a moment, after it has read the holder, and a reading in that moment is 2.
+One row that shows an exclusive holder is enough for 2. For 0 the broker needs two copies
+of the table without one. Locks on other files cannot disturb this while the table is at
+most 3840 bytes, about 65 locks, because the kernel then gives each copy in one read.
+Copies of a longer table must be equal. The broker tries for two seconds, then answers 3,
+so a long table that never rests can still be unreadable.
 The table hides holders from other PID namespaces, so the broker must run in the host's
 first one. SHIELD must be on a local file system whose device number in `/proc/locks` is
 the one that `statx` gives, as on ext4, XFS and tmpfs. Otherwise the holder is 3.

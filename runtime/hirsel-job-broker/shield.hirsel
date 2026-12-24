@@ -58,10 +58,15 @@ fn lock_name(fd: u64, name: u64) -> bool noalloc {
     ok
 }
 
+// Stores in `whole` whether one read gave the entire table. The kernel locks the
+// table for each read and gives whole records from a buffer of at least 4096
+// bytes. It stops early only before a record that does not fit. The 256 spare
+// bytes hold any lock without waiters, and the next read shows a larger record.
 @private_kernel
-fn read_locks(buf: u64, cap: u64) -> u64 noalloc {
+fn read_locks(buf: u64, cap: u64, whole: u64) -> u64 noalloc {
     let fd = rt.syscall(257, 0 - 100, rt.global(lock_table_path), 0x80000, 0)
     let mut at = 0
+    let mut reads = 0
     let mut more = !bad(fd)
     let mut ok = more
     while more {
@@ -73,11 +78,20 @@ fn read_locks(buf: u64, cap: u64) -> u64 noalloc {
             ok = false
         } else {
             at = at + n
+            reads = reads + 1
         }
     }
     if !bad(fd) {
         close_fd(fd)
     }
+    rt.store64(
+        whole,
+        if reads == 1 && at <= 3840 {
+            1
+        } else {
+            0
+        },
+    )
     if ok {
         at
     } else {
@@ -122,20 +136,76 @@ fn lock_row(from: u64, end: u64, name: u64, n: u64) -> u64 noalloc {
     found
 }
 
-// A changing table can drop a row between two reads, so two equal copies are
-// needed.
+// 2 if a row shows an exclusive holder of `name`, else 1 if one shows the
+// witness, else 0.
 @private_kernel
-fn settled_locks(buf: u64, half: u64) -> u64 noalloc {
-    let mut size = 0 - 1
-    let mut tries = 0
-    while tries < 16 && bad(size) {
-        let n = read_locks(buf, half)
-        if !bad(n) && read_locks(buf + half, half) == n && equal(buf, buf + half, n) {
-            size = n
+fn lock_rows(buf: u64, size: u64, name: u64) -> u64 noalloc {
+    let n = length(name)
+    let mut found = 0
+    let mut from = buf
+    let mut at = buf
+    while at < buf + size {
+        if rt.load8(at) == 10 {
+            let row = lock_row(from, at, name, n)
+            if row > found {
+                found = row
+            }
+            from = at + 1
         }
-        tries = tries + 1
+        at = at + 1
     }
-    size
+    found
+}
+
+// One row proves an exclusive holder. Its absence needs two copies, because a
+// changing table can drop a row between two reads of one copy. Copies that took
+// one read each need not be equal, so other files' locks cannot disturb them.
+// Longer ones must be, and are tried for two of the ten seconds that the Compute
+// worker waits for the answer.
+@private_kernel
+fn settled_state(buf: u64, half: u64, name: u64) -> u64 noalloc {
+    let whole = rt.stack_alloc(16, 8)
+    let pause = rt.stack_alloc(16, 8)
+    rt.store64(pause, 0)
+    rt.store64(pause + 8, 1000000)
+    let until = now_ms() + 2000
+    let mut state = 3
+    let mut more = true
+    while more {
+        let size = read_locks(buf, half, whole)
+        let first = if bad(size) {
+            0
+        } else {
+            lock_rows(buf, size, name)
+        }
+        let again = if bad(size) || first == 2 {
+            0 - 1
+        } else {
+            read_locks(buf + half, half, whole + 8)
+        }
+        let second = if bad(again) {
+            0
+        } else {
+            lock_rows(buf + half, again, name)
+        }
+        if first == 2 || second == 2 {
+            state = 2
+            more = false
+        } else if bad(again) {
+            more = false
+        } else if (rt.load64(whole) == 1 && rt.load64(whole + 8) == 1)
+            || (size == again && equal(buf, buf + half, size)) {
+            if first == 1 && second == 1 {
+                state = 0
+            }
+            more = false
+        } else if now_ms() >= until {
+            more = false
+        } else {
+            let paused = rt.syscall(35, pause, 0)
+        }
+    }
+    state
 }
 
 // Reads who holds the lease without taking it, so no attempt at the lease can
@@ -157,30 +227,7 @@ fn lease_state(lease: u64) -> u64 noalloc {
         && rt.syscall(72, lease, 37, witness) == 0 {
         let buf = rt.syscall(9, 0, half * 2, 3, 34, 0 - 1, 0)
         if !bad(buf) {
-            let size = settled_locks(buf, half)
-            if !bad(size) {
-                let n = length(name)
-                let mut witnessed = false
-                let mut exclusive = false
-                let mut from = buf
-                let mut at = buf
-                while at < buf + size {
-                    if rt.load8(at) == 10 {
-                        let row = lock_row(from, at, name, n)
-                        witnessed = witnessed || row == 1
-                        exclusive = exclusive || row == 2
-                        from = at + 1
-                    }
-                    at = at + 1
-                }
-                state = if exclusive {
-                    2
-                } else if witnessed {
-                    0
-                } else {
-                    3
-                }
-            }
+            state = settled_state(buf, half, name)
             let unmapped = rt.syscall(11, buf, half * 2)
         }
     }
