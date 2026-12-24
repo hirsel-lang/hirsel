@@ -52,7 +52,12 @@ and so is `write_segments` on a `Fixed` upload. A `Segments` body is sent by
 `finish_request(mut connection, body_max)` completes the upload and reads
 the final response head. A fixed-length upload must send exactly its
 declared length. A chunked upload sends one chunk per nonempty write and
-ends with a zero chunk and no fields. For `ChunkedTrailers(plan)`,
+ends with a zero chunk and no fields. When a `write`, `write_segments` or closing
+chunk fails in transport, a server may already have answered: `finish_request` then
+sends nothing more, waits within the connection's deadline and silence bound for the
+final head, and returns the write's error if no complete valid head comes. That
+connection is never reusable, and a close-delimited body on plain TCP ends in
+`PrematureEof` because a reset can look like its end. For `ChunkedTrailers(plan)`,
 `finish_request_trailers(mut connection, fields, body_max)` instead writes the
 validated terminal block, followed by the same final-head read. This mode
 refuses protected head fields and sealed chunks. If a terminal field is invalid
@@ -370,6 +375,17 @@ field for the caller to act on. A `Some(n)` body takes exactly n bytes: a write 
 `Http(InvalidRequest)` and closes the connection. Dropping an `Upload` closes its connection
 and frees its slot at once. The `Upload` holds one pool slot from `upload` until its
 response ends or is dropped. A failed write or finish is `Uncertain(e)`.
+
+A server can refuse a body before reading all of it, by answering and closing. The write
+then fails, and `upload_finish` still returns that answer, with its status, fields and body.
+Call it after a failed `upload_write` to learn the server's reason.
+
+It waits for the answer no longer than the upload's deadline and `silence_ns` allow. If no
+complete valid head comes, it returns the write's own error. A body that breaks off gives an
+error from `fetch_read`, never the end. On plain HTTP that includes every body with neither
+a length nor chunks, whose bytes are still delivered first. The connection is closed
+afterwards and the request is not sent again. The answer may be a success status although
+the body was cut, so treat the upload as incomplete whatever it says.
 
 `upload_continue` asks the server first, with `Expect: 100-continue`
 ([HTTP-18](../../../docs/spec/http.md#http-18-client-fetch-redirects-decoding-and-reuse)). It

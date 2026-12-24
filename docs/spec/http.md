@@ -951,6 +951,19 @@ streamed body is sent once: the response is returned whatever its status, a redi
 included, and the retry rule below applies only until the first request byte leaves. An
 `Upload` owns its lease, so dropping it before `upload_finish` closes the connection.
 
+**An answer to a cut upload.** A server may answer and close before it has read the body
+(RFC 9112 §9.6). When `upload_write` or the closing chunk fails in transport, the client
+sends nothing more, and `upload_finish` reads the final response that arrives within the
+upload's deadline and `silence_ns`, skipping interim heads. Without a complete valid final
+head it returns the write's error, classed as that write classed it. The response's
+framing decides where its body ends: a body cut short is an error, and so is a
+close-delimited one unless the origin's TLS stream ended with `close_notify`, because a
+failed send can consume the socket's reset and leave a cut stream reading as ended. The
+connection never parks, whatever the response's fields say, and the request is never sent
+again. `write`, `write_segments` and `finish_request` on a `Connection` follow the same
+rule. A local refusal such as `InvalidRequest` or `Write(Denied)` is not a failure in
+transport.
+
 **Expect: 100-continue.** `upload_continue` is `upload` whose head carries
 `Expect: 100-continue` (RFC 9110 §10.1.1) for a body of at least one byte; `Some(0)` sends
 no expectation. After the head it waits, within the upload's deadline, for up to

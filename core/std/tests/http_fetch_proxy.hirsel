@@ -856,3 +856,318 @@ fn socks_refusals_and_deadline(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()]
     let _ = task.join(take peer)
     Ok(())
 }
+
+type CutLink: key + send = Plain | Direct | Tunnel
+
+type CutAnswer: key + send = Whole | Nothing | HeadCut | BodyCut | ToClose | Flood
+
+type CutPeer: send {
+    listener: Listener,
+    clock: Clock,
+    link: CutLink,
+    answer: CutAnswer
+}
+
+fn cut_wire(answer: CutAnswer) -> Bytes {
+    match answer {
+        Whole =>
+            b"HTTP/1.1 403 Forbidden\r\nX-Reason: size\r\nContent-Length: 19\r\n\r\nthe pack is refused",
+        Nothing => b"",
+        HeadCut => b"HTTP/1.1 403 Forbidden\r\nX-Reason: si",
+        BodyCut => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 20\r\n\r\nthe pack is refused",
+        ToClose
+            | Flood => b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nthe pack is refused",
+    }
+}
+
+fn cut_accept(
+    mut listener: Listener,
+    link: CutLink,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    until: Until,
+) -> (ReadHalf, WriteHalf) waits {
+    let (take sock, _) = result.unwrap(host.accept(mut listener, until))
+    if link == Plain {
+        return net.split(take sock)
+    }
+    let mut stream = take sock
+    if link == Tunnel {
+        let (take r, take w) = net.split(take stream)
+        let mut rx = take r
+        let mut tx = take w
+        let (wire, h) = read_head(mut rx, until)
+        assert(list.slice(wire, h.method.start, h.method.end) == b"CONNECT")
+        result.unwrap(net.send_all(mut tx, b"HTTP/1.1 200 OK\r\n\r\n", b"", until))
+        let Ok(take joined) = net.join(take rx, take tx) else {
+            fail("net.join failed on CONNECT tunnel")
+        }
+        stream = take joined
+    }
+    let hello = result.unwrap(tls.hello(take stream, until))
+    let (
+        take input,
+        take output,
+        _,
+    ) = result.unwrap(tls.accept(take hello, chain, key, ["http/1.1"], until))
+    (take input, take output)
+}
+
+// Reads only the upload's head, so closing resets the connection under the body. The
+// next request has to be the GET: a second PUT or a reused connection fails here.
+fn serve_cut(take peer: CutPeer) waits {
+    let mut s = take peer
+    let until = At(s.clock, host.mono_ns(s.clock) + 15000000000)
+    let (take chain, take key, _) = proxy_test_cert()
+    {
+        let (take r, take w) = cut_accept(mut s.listener, s.link, chain, key, until)
+        let mut input = take r
+        let mut output = take w
+        let (wire, h) = read_head(mut input, until)
+        assert(list.slice(wire, h.method.start, h.method.end) == b"PUT")
+        let answer = cut_wire(s.answer)
+        if list.len(answer) != 0 {
+            result.unwrap(net.send_all(mut output, answer, b"", until))
+        }
+        if s.answer == Flood {
+            // A send that times out makes the close a reset without close_notify.
+            let piece: Bytes = list.filled(65536, 120u8)
+            let full = At(s.clock, host.mono_ns(s.clock) + 300000000)
+            loop {
+                match host.send_pair(mut output, piece, b"", full) {
+                    Ok(_) => (),
+                    Error(TimedOut) => break,
+                    Error(_) => fail("the client closed first"),
+                }
+            }
+        }
+    }
+    let (take r, take w) = cut_accept(mut s.listener, s.link, chain, key, until)
+    let mut input = take r
+    let mut output = take w
+    let (wire, h) = read_head(mut input, until)
+    assert(list.slice(wire, h.method.start, h.method.end) == b"GET")
+    let after = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter"
+    result.unwrap(net.send_all(mut output, after, b"", until))
+}
+
+// The bytes read and the error that ended them, if one did.
+fn cut_body(
+    take response: std.http_client.Response,
+) -> (Bytes, Option[std.http_client.FetchError]) waits {
+    let mut r = take response
+    let mut first: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        match std.http_client.fetch_read(mut r, mut chunk) {
+            Ok(0) => return (take first, None),
+            Ok(_) => if list.len(first) < 19 {
+                list.append(mut first, chunk)
+            },
+            Error(take e) => return (take first, Some(take e)),
+        }
+    }
+}
+
+fn cut_upload(
+    cl: std.http_client.Client,
+    url: String,
+    length: Option[u64],
+    end: u64,
+) -> (
+    std.http_client.FetchError,
+    Result[std.http_client.Response, std.http_client.FetchError],
+) waits {
+    let mut u = result.unwrap(std.http_client.upload(cl, "PUT", url, [], length, end))
+    let piece: Bytes = list.filled(65536, 7u8)
+    let failed = loop {
+        if let Error(take e) = std.http_client.upload_write(mut u, piece) {
+            break take e
+        }
+    }
+    (take failed, std.http_client.upload_finish(take u))
+}
+
+fn cut_case(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    link: CutLink,
+    answer: CutAnswer,
+    length: Option[u64],
+) waits {
+    let (_, _, take roots) = proxy_test_cert()
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let port: u64 = int.widen(addr.port)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        CutPeer(listener: take site, clock: c, link, answer),
+        serve_cut,
+    )
+    let mut cfg = std.http_client.limits(1073741824)
+    cfg.conns_max = 1
+    let pool = if link == Tunnel {
+        let p = result.unwrap(std.http_client.proxy("http://127.0.0.1:\(port)", ""))
+        result
+            .unwrap(std.http_client.pool_with_proxy(
+            n,
+            c,
+            tasks,
+            Roots(take roots),
+            PublicWeb1,
+            [],
+            Route(take p),
+            cfg,
+        ))
+    } else {
+        result.unwrap(std.http_client.pool(n, c, tasks, Roots(take roots), PublicWeb1, cfg))
+    }
+    let base = match link {
+        Plain => "http://127.0.0.1:\(port)",
+        Direct => "https://127.0.0.1:\(port)",
+        Tunnel => "https://origin.test",
+    }
+    let cl = std.http_client.handle(pool)
+    let end = host.mono_ns(c) + 15000000000
+    let (failed, take finished) = cut_upload(cl, "\(base)/pack", length, end)
+    let Uncertain(Write(_)) = failed else {
+        fail("the upload's write has to fail")
+    }
+    match take finished {
+        Ok(take r) => {
+            assert(answer != Nothing && answer != HeadCut)
+            let reason = std.http_client.status(std.http_client.fetch_head(r))
+            assert(reason == 403)
+            if answer == Whole {
+                let Some(
+                    (name, value),
+                ) = std.http_client.field_at(std.http_client.fetch_head(r), 0) else {
+                    fail("the answer's first field")
+                }
+                assert(name == b"X-Reason" && value == b"size")
+            }
+            let (body, fault) = cut_body(take r)
+            assert(list.slice(body, 0, 19) == b"the pack is refused")
+            // Only TLS proves the end of a body that runs to the close.
+            let complete = answer == Whole || (answer == ToClose && link != Plain)
+            assert(option.is_none(fault) == complete)
+        },
+        Error(e) => {
+            assert(answer == Nothing || answer == HeadCut)
+            let Uncertain(Write(_)) = e else {
+                fail("the write's own error has to come back")
+            }
+        },
+    }
+    let mut out: Bytes = []
+    let status = result.unwrap(std.http_client.get(cl, mut out, "\(base)/after", end))
+    assert(status == 200 && out == b"after")
+    result.unwrap(task.join(take server))
+}
+
+fn cut_cases(n: Net, c: Clock, tasks: Tasks, link: CutLink) waits {
+    for answer in [Whole, Nothing, HeadCut, BodyCut, ToClose, Flood] {
+        cut_case(n, c, tasks, link, answer, Some(1073741824))
+        cut_case(n, c, tasks, link, answer, None)
+    }
+}
+
+@test
+fn fetch_upload_cut_answer_plain(n: Net, c: Clock, tasks: Tasks) waits {
+    cut_cases(n, c, tasks, Plain)
+}
+
+@test
+fn fetch_upload_cut_answer_tls(n: Net, c: Clock, tasks: Tasks) waits {
+    cut_cases(n, c, tasks, Direct)
+}
+
+@test
+fn fetch_upload_cut_answer_tunnel(n: Net, c: Clock, tasks: Tasks) waits {
+    cut_cases(n, c, tasks, Tunnel)
+}
+
+type HeldAnswer: key + send = Late | Silent | Stalled
+
+type HeldPeer: send {
+    listener: Listener,
+    clock: Clock,
+    answer: HeldAnswer,
+    deadline: u64
+}
+
+const HELD_NS: u64 = 1000000000
+
+// Refuses the body but keeps its own direction open. Returns whether the client had
+// closed the connection when the exchange was over.
+fn serve_held(take peer: HeldPeer) -> bool waits {
+    let mut s = take peer
+    let last = s.deadline + 2 * HELD_NS
+    let until = At(s.clock, last)
+    let (take sock, _) = result.unwrap(host.accept(mut s.listener, until))
+    let (take r, take w) = net.split(take sock)
+    let mut output = take w
+    {
+        let mut input = take r
+        let _ = read_head(mut input, until)
+    }
+    host.sleep_until(s.clock, host.mono_ns(s.clock) + HELD_NS)
+    let answer = match s.answer {
+        Late => cut_wire(Whole),
+        Silent => b"",
+        Stalled => cut_wire(HeadCut),
+    }
+    if list.len(answer) != 0 {
+        result.unwrap(net.send_all(mut output, answer, b"", until))
+    }
+    host.sleep_until(s.clock, s.deadline + HELD_NS)
+    match net.send_all(mut output, b"x", b"", until) {
+        Ok(_) => false,
+        Error(_) => true,
+    }
+}
+
+fn held_case(n: Net, c: Clock, tasks: Tasks, answer: HeldAnswer) -> bool waits {
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let end = host.mono_ns(c) + 5 * HELD_NS
+    let server = task.spawn(
+        tasks,
+        bytes 131072,
+        HeldPeer(listener: take site, clock: c, answer, deadline: end),
+        serve_held,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, std.http_client.limits(1024)))
+    let cl = std.http_client.handle(pool)
+    let url = "http://127.0.0.1:\((int.widen(addr.port): u64))/pack"
+    let (failed, take finished) = cut_upload(cl, url, None, end)
+    let Uncertain(Write(_)) = failed else {
+        return false
+    }
+    let answered = match take finished {
+        Ok(take r) => {
+            let (body, fault) = cut_body(take r)
+            answer == Late
+                && body == b"the pack is refused"
+                && option.is_none(fault)
+                && host.mono_ns(c) < end
+        },
+        Error(Uncertain(Write(_))) => answer != Late && host.mono_ns(c) >= end,
+        Error(_) => false,
+    }
+    let closed = result.unwrap(task.join(take server))
+    answered && closed
+}
+
+fn held_cases(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    held_case(n, c, tasks, Late)
+        && held_case(n, c, tasks, Silent)
+        && held_case(n, c, tasks, Stalled)
+}
+
+@test
+fn fetch_upload_cut_answer_bounded(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), held_cases))
+}
