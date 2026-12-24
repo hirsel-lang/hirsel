@@ -19,7 +19,7 @@ build holds every machine frame it emits to that ceiling, task-input buffers inc
 A refused activation drops its owned arguments while its frame is still made, and a
 finalizer entered by that cleanup is the only user code beneath it, so the engine reserve
 holds two frames at the ceiling. A native task stack reserves 16 MiB of virtual
-address space above one guard page, and the whole reservation counts against `RLIMIT_AS` even
+address space above a 64 KiB guard, and the whole reservation counts against `RLIMIT_AS` even
 though only touched pages use memory. An evaluated task's stack has the same reservation and counts
 against the data limit only for the pages it has made writable
 ([FAIL-17](failure.md#fail-17-stack-exhaustion), "The evaluator's task stacks").

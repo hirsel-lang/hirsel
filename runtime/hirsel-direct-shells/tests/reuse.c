@@ -3,11 +3,13 @@
 #include "../../include/hirsel_core_rt_host.h"
 #include "../../include/hirsel_core_rt_direct.h"
 #include <assert.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -118,6 +120,29 @@ static void stack_isolation(Context *ctx) {
         assert(join(ctx, spawn(ctx, probe_stack, addr)) == 1);
     }
     assert(join(ctx, spawn(ctx, exhaust, 1)) == 2);
+}
+
+// Another mapping may lie right below a stack's guard.
+static uint8_t overstep(Context *ctx, void *result, void *input) {
+    (void)ctx;
+    Word low = check_guard() - (16UL << 20);
+    for (Word at = low - 65536; at < low; at += 4096)
+        mmap((void *)at, 4096, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    *(volatile unsigned char *)(low - 24576) = 1;
+    *(Word *)result = *(Word *)input;
+    return 0;
+}
+
+static uint8_t overstep_new(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    (void)cfg; (void)out;
+    join(ctx, spawn(ctx, overstep, 0));
+    return 0;
+}
+
+static uint8_t overstep_cached(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    join(ctx, spawn(ctx, probe_stack, 0));
+    return overstep_new(ctx, cfg, out);
 }
 
 static uint8_t park_deep(Context *ctx, void *result, void *input) {
@@ -788,6 +813,19 @@ int main(int argc, char **argv) {
     assert(!getrlimit(RLIMIT_DATA, &data));
     if (data.rlim_cur > (2UL << 30)) data.rlim_cur = 2UL << 30;
     assert(!setrlimit(RLIMIT_DATA, &data));
+    for (int cached = 0; cached < 2; ++cached) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            struct rlimit core = {0, 0};
+            assert(!setrlimit(RLIMIT_CORE, &core));
+            HirselCoreOsConfig alone = {.root_limit = 1UL << 20};
+            hirsel_core_os_run_with_sources(&alone, NULL, NULL, cached ? overstep_cached : overstep_new);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+    }
     HirselCoreEntryRequirement grants[] = {{.kind = 2}, {.kind = 12}};
     HirselCoreOsConfig input = {.root_limit = 1UL << 20, .grant_mask = 1UL << 2 | 1UL << 12,
                                 .parameters = grants, .parameters_len = 2};
