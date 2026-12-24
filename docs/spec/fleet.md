@@ -867,8 +867,8 @@ can request local founder placement, which also verifies its Catalog attestation
   `host.fleet.listen` set. `STATE/fleet` holds the host's link identity `key.der`
   (PKCS#8 P-256) and `cert.der`, whose SPKI pin the controller enrolled. The endpoint joins
   the roster under the node number and incarnation the host started it with and asks
-  the host on `STATE/fleet-link.sock`. Every 100 ms it reports the host's `max_places`, which it rereads with `NodeAsk` once a
-  second, to the controller as the slots the host offers, with progress 0. The endpoint
+  the host on `STATE/fleet-link.sock`. Every 100 ms it reports the host's `metadata_bytes`, which it rereads with `NodeAsk` once a
+  second, to the controller as the bytes the host offers for Place records, with progress 0. The endpoint
   holds no Fleet key and decides nothing: it passes each order and its signature to the
   host as `AssignAsk` (RUNNER-SPEC §14.12) and returns the host's answer. The host's
   ledger answers `Taken`. A host that is busy or whose Store failed gets no answer sent,
@@ -2596,7 +2596,7 @@ The catalog host starts the link endpoint through the launcher, as it starts `ce
   bucket right.
 - **What it does.** It joins the roster under the node and incarnation it was started with, passes each order to the host as `AssignAsk`,
   `MoveAsk` or `RemoveAsk` and returns the host's answer to an assignment, repeats its
-  last answer to a resent order, and reports the host's `max_places`, which it reads with
+  last answer to a resent order, and reports the host's `metadata_bytes`, which it reads with
   `NodeAsk` once a second, every 100 ms. The host verifies every order.
 - **Registration.** The helper sends the catalog's due rows first: each due want
   (`PlaceNeedAsk`), then each due registration row (`RegistrationDueAsk`), sent back to back as

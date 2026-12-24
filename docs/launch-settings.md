@@ -138,19 +138,11 @@ Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000
 
 Bounds manifest fetches, connections and calls for `hirsel call` and `hirsel mcp`. A timeout after a possible send leaves the remote outcome unknown.
 
-<a id="host-max-places"></a>
-
-## `host.max_places`
-
-Accepts a `u64` in Places from 1 through 18446744073709551615. Defaults to 64 Places.
-
-Limits how many Places can be live. Every start also needs the tenant and host reservations. The serving pack host defaults to a memory limit of 4 GiB plus 32 MiB per Place, capped by host memory when known, rounded down to whole GiB, with a 4 GiB minimum. On Linux, `RLIMIT_DATA` counts private writable mappings, including pages that have never been faulted in. `HIRSEL_MEMORY_LIMIT` overrides the computed limit.
-
 <a id="host-metadata-bytes"></a>
 
 ## `host.metadata_bytes`
 
-Accepts a `u64` in bytes from 4096 through 18446744073709551615. Default: required.
+Accepts a `u64` in bytes from 4096 through 18446744073709551615. Defaults to 32768 bytes for a host the launcher starts and 4096 bytes for a host started with the `catalog` command. A program that opens a Catalog itself must give it.
 
 Funds the host Catalog's Place records at 4096 bytes each, so the Catalog holds the quotient of this value and 4096 Places. Refuses a value below 4096 and a reopen whose value cannot fund the Catalog's existing sessions.
 

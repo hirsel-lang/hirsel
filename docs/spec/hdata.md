@@ -705,34 +705,6 @@ a leased shard polls while its Unit is parked before sleeping. Zero parks
 immediately. Idle unleased shards always sleep. Neither setting grants a
 program authority. See [Dedicated cores](launch.md#dedicated-cores).
 
-## Pack host compiler settings
-
-A pack host reads `host_v1.PackSession`
-([PACK-3](packing.md#pack-3-the-compiler-service)). Its `host.compiler` record
-bounds the designation's workers, and two of its fields bound guest evaluation
-([guest source](packing.md#guest-source)):
-
-| Setting | Type | Meaning |
-|---|---|---|
-| `host.compiler.evaluate_steps` | `u64`, at least 1 | The largest `step_limit` a `compiler.evaluate` request may carry. |
-| `host.compiler.evaluate_bytes` | `u64`, at least 1 | The largest `byte_limit` a `compiler.evaluate` request may carry. It may not exceed `host.compiler.memory_bytes`. |
-
-Both are overridable defaults bound when the host designates a compiler. A request
-whose limit exceeds its setting returns `Refused(Limit(Input))` and starts no
-worker. The host never lowers a request to the setting. `compiler.limits(c)`
-reports both values. Unconfigured, a host allows 50000000 steps and 16777216
-bytes. The settings confer no authority and bound no compiled call, whose limits
-are its caller's `bound` scopes.
-
-A pack host sets them in its session:
-
-```hdata
-host_v1.PackSession(
-    host: PackHost(compiler: Some(ModuleSettings(evaluate_steps: Some(50000000),
-        evaluate_bytes: Some(16777216)))),
-)
-```
-
 ## Other HDATA documents
 
 Other consumers choose their own roots. Workspace lockfiles (`hirsel.lock`) use

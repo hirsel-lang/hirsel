@@ -1509,8 +1509,7 @@ configuration.
 explicit `.hirsel` App file ([APP-2](app.md#app-2-discovery-and-selection)).
 The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`,
 `--libraries`, `--runtime` and `--source-core`, and passes arguments after `--`
-to the place. [`--set host.compiler.retired_code_bytes=BYTES`](../launch-settings.md#host-compiler-retired-code-bytes)
-sets the pack host's retirement budget. When the selection includes a hosted Place
+to the place. When the selection includes a hosted Place
 (`app.host`), dev refuses `--grant` and `--dir` before starting the session. The Place declares
 its grants in `Program.grants`. For an ordinary package with `program: Some(Program(…))`,
 dev uses the usual build rules for
@@ -2339,7 +2338,7 @@ tables of that store:
 - `place_*`: the approved Place classes, and per Place its generation and birth, key, seed
   digest, creator and operation receipts ("Place classes" below);
 
-- `config`: the host's `max_places` and its other bounds.
+- `config`: the host's `host.metadata_bytes` and its other bounds.
 
 The host does routing, quotas, wake scheduling and deploy orchestration. It decides which
 group runs, when it starts and stops, which recipe a deploy installs, and which objects are
@@ -2347,7 +2346,7 @@ still roots. It does not compile, assemble or spawn. It asks the launcher for th
 over the launcher's control socket.
 
 **Bounded workers.** "10,000 listeners" means 10,000 groups that are durably registered and
-wakeable. It does not mean 10,000 processes. At most `max_places` groups are live at once
+wakeable. It does not mean 10,000 processes. At most `host.metadata_bytes / 4096` groups are live at once
 (RUNNER-SPEC §14.2). A group that is not live costs a catalog row, a wake row and one
 listening socket that the launcher holds.
 
@@ -2363,7 +2362,7 @@ address from the host's routing table. The host never proxies bytes.
 
 **Running the host.** The launcher starts the host as its first group. Its granted `Dir`
 is its store. Its arguments are the Unix root label, the path to the launcher's control
-socket, `max_places`, `idle_ms`, and the operator socket's path. The host opens its catalog,
+socket, `host.metadata_bytes`, `host.idle_ms`, and the operator socket's path. The host opens its catalog,
 connects, sends `Hello`, and then runs one loop over one queue. A reader task posts each
 launcher event into the queue in stream order, beside the host's two alarms: one absolute
 wall-time alarm on the earliest due time (RUNNER-SPEC §14.3) or source upload deadline,
@@ -2522,7 +2521,7 @@ A runner host with `builder.hdata` in place of `verdict.hdata` is a build
 runner instead; see [Remote build runner](../remote-build-runner.md).
 
 The launcher reads optional overrides from `/etc/hirsel/host.hdata` (type `host_v1.Host`).
-The [launch settings](../launch-settings.md) specify bounds including `host.max_places`
+The [launch settings](../launch-settings.md) specify bounds including `host.metadata_bytes`
 and `host.idle_ms`. Reopening a catalog refuses a live-group limit below its durable Dirty count.
 The host pages its group catalog by [`host.operator.workload_page`](../launch-settings.md#host-operator-workload-page).
 It retains [`host.operator.event_retention`](../launch-settings.md#host-operator-event-retention) lifecycle events
@@ -2557,12 +2556,11 @@ resolver on descriptor 4.
 Nothing in the host changes its working directory. A missing host image ends the launcher
 with status 74.
 
-**The admission envelope.** The launcher binds the six `admission.*` settings from
-compiled defaults, optional fields of `Host.admission`, or CLI assignments.
-A field set twice refuses startup. `closure_objects` also fixes the outstanding
-object-count reservation. The decoder bounds nesting independently.
-The launcher publishes its effective bounds in `S/admission` before opening the
-operator socket. An attested publisher reads them before uploading a release.
+**The admission envelope.** The host fixes the limits on a release's recipe bytes, closure
+objects, object bytes, decoded bytes, members and edges in its own code
+(`core/programs/platform/platform_main.hirsel`). No setting changes them. The closure object
+limit is also the outstanding object-count reservation. The decoder bounds nesting
+independently. A publisher reads them over the operator socket before uploading a release.
 The envelope governs new admissions. Previously admitted releases keep
 their assembly records and can still start, replay, or be collected after a grant changes.
 
@@ -3949,7 +3947,7 @@ has activation zero until its first start. `places.inspect` answers the same bir
 
 A cold child has no process, Unit, socket or timer and is in no pack host. The number of
 registered children is bounded by the class bound, the tenant quota and catalog storage,
-and not by `max_places`, which bounds live groups (RUNNER-SPEC §14.2). A live child is an
+and not by `host.metadata_bytes`, which bounds live groups (RUNNER-SPEC §14.2). A live child is an
 ordinary group of its executor.
 
 #### `remove`
@@ -4547,16 +4545,11 @@ successor never starts while it is live. A matching Installed or an uncertain
 answer requests the owner's stop. Only its Ended allows the selected generation
 to start, and only then does an uncertain cutover probe.
 
-The serving pack host starts under a memory limit of its own (`HIRSEL_MEMORY_LIMIT`;
-on Linux the launcher also sets it as the pack host's soft `RLIMIT_DATA`, never above
-the hard limit, because a process's guard only lowers the limit it inherits). When the
-operator sets `HIRSEL_MEMORY_LIMIT` for the launcher, the pack host runs under the
-launcher's limit. Otherwise its limit is 4 GiB for its own pools and code plus 32 MiB
-for each of [`host.max_places`](../launch-settings.md#host-max-places), at most the
-host's memory (the smaller of `MemTotal` and the cgroup's `memory.max`), in whole GiB
-and never under 4 GiB. A development pack host keeps 4 GiB. The limit counts private
-writable memory whether or not it is resident, and a Store-backed Place holds about
-16 MiB of it beyond its heap. Every other helper keeps the 4 GiB default.
+The serving pack host sets no memory limit of its own. When `HIRSEL_MEMORY_LIMIT` is set for
+the launcher, on Linux it lowers the soft `RLIMIT_DATA`, which every process the launcher
+starts inherits, and never raises a lower limit already in force. macOS checks the value and
+applies no limit. Unset, the inherited limit applies. The limit counts private writable
+memory whether or not it is resident.
 A template and its launch name the release tree by its 32-byte generation digest.
 An all-zero digest selects no tree. A replacement stages in its head's execution only when it selects the same immutable
 release tree and its launch plan names the grants that execution was opened with, because the grant table is fixed when an
@@ -4565,8 +4558,8 @@ replaces that Place cold: it stops the head and, after the head's end, starts th
 release under the same child. A candidate the head refuses is given up at once, which
 releases its lease.
 Before Runner can commit a packed replacement, the pack host reserves the outgoing image's
-retirement bytes at Stage under
-[`host.compiler.retired_code_bytes`](../launch-settings.md#host-compiler-retired-code-bytes).
+retirement bytes at Stage under the pool's
+[retired-code budget](packing.md#pack-3-the-compiler-service).
 If the reservation fails, the serving head stays active.
 
 **Cold-wake budget.** The packed Cranelift recovery fixture has a 1,000 ms budget for the first

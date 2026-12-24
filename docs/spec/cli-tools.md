@@ -31,8 +31,8 @@ owed; plain `status` prints a row per entry and plain `ps` counts them per group
 `hirsel host show [--context NAME|/FILE] [--json]` reads the selected host's Fleet node
 ledger (RUNNER-SPEC §14.12): its enrolled node ID, pinned Fleet key and bucket
 coordinates, its incarnation,
-`max_places`, the slots running places hold, the slots reserved for incoming moves and the
-free remainder, each reservation, and each group's last assignment. An assignment is
+`metadata_bytes`, the bytes it offers for Place records at 4096 bytes each, how many Places are
+live and how many are reserved for incoming moves, each reservation, and each group's last assignment. An assignment is
 `current` when this
 incarnation took it. On a Fleet-streamed host it also lists `stream_owed`, the
 host stream's owed work as its journal helper last reported it (fleet.md "Owed work"),

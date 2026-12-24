@@ -323,11 +323,11 @@ reports a cap, the queue or the host is never cached:
 |---|---|---|
 | `Rejected(diagnostics)` | the typed module build result reports checker rejection | by request digest |
 | `Unsupported(reason)` | the typed module build result gives the reason the release cannot be a module: it reaches a `foreign` or `exec` row, needs writable or thread-local data, needs an import outside the row table, or asks for policy bits or a target the `Compiler` does not build | by request digest |
-| `Limit(Input)` | the request exceeds `input_bytes` | no |
+| `Limit(Input)` | the request exceeds the byte or package limits of its operation | no |
 | `Limit(Cpu)` | the worker used more than `cpu_seconds` of processor time | no |
 | `Limit(Memory)` | the worker needed more than `memory_bytes` | no |
 | `Limit(Wall)` | the worker ran longer than `wall_ms` | no |
-| `Limit(Output)` | the module exceeds `output_bytes` | no |
+| `Limit(Output)` | the reply exceeds `output_bytes`, or the worker writes more than `diagnostics_bytes` to its diagnostic channel | no |
 | `Busy` | the service's bounded queue is full | no |
 | `ToolRefusal` | the typed module build result reports an explicit tool refusal | no |
 | `Unavailable` | the host cannot prepare or start the worker, or cannot collect its reply due to a host I/O failure | no |
@@ -455,7 +455,7 @@ packages once and holds the result under the returned `Closure`. A `Closure`
 belongs to the designation that made it and carries that designation, so the two
 operations take no separate Compiler grant. Its **closure digest** is the archive's
 content root. The held bytes count against the designation's
-[`host.compiler.output_bytes`](../launch-settings.md#host-compiler-output-bytes);
+[`host.registry.check.output_bytes`](../operator-settings.md#host-registry-check-output-bytes);
 a closure that does not fit returns `Refused(Limit(Output))`. Dropping the `Closure`
 releases the hold. References issued under it stay valid.
 
@@ -514,7 +514,7 @@ count Unicode scalars from one. A span covers `line:column` up to and excluding
 package member path for any other member. The row carries no source text, which
 the caller cuts from the sources it submitted. Rows are in checker order. When the
 encoded rows exceed
-[`host.compiler.diagnostics_bytes`](../launch-settings.md#host-compiler-diagnostics-bytes),
+[`host.registry.check.diagnostics_bytes`](../operator-settings.md#host-registry-check-diagnostics-bytes),
 the report keeps the longest prefix of rows that fits and `dropped` counts the
 rest. A report with rejections always has at least one row or a positive
 `dropped`. Neither guest operation returns `Rejected`.
@@ -566,9 +566,9 @@ run the guest is stopped by a process cap, stops outside its protocol, or report
 count or one above `step_limit`, the caller is charged the whole `step_limit` and gets a
 refusal. A request refused before its guest runs charges nothing.
 
-`step_limit` and `byte_limit` may not exceed the designation's
-[`host.compiler.evaluate_steps` and `host.compiler.evaluate_bytes`](hdata.md#pack-host-compiler-settings).
-A larger request returns `Refused(Limit(Input))`. A worker that a process cap stops
+`step_limit` may not exceed 50,000,000 and `byte_limit` may not exceed 16,777,216.
+`compiler.limits(c)` reports both values. A larger request returns
+`Refused(Limit(Input))`; the host never lowers a request to the limit. A worker that a process cap stops
 during an evaluation returns that cap's refusal, never a canonical stop.
 
 **`compile_module`.** The worker checks the guest as above, links the export's
@@ -679,20 +679,25 @@ retired code and admitted input against the host allowance. The service charges 
 or queued request before creating its job directory. A full queue returns `Busy`.
 The local pack host reads `host_v1.PackSession` and accepts scoped `--set KEY=VALUE` assignments. Its programmatic opener binds the same fields.
 
-- **Processor.** [`host.compiler.cpu_seconds`](../launch-settings.md#host-compiler-cpu-seconds) sets the kernel's per-process CPU limit (`RLIMIT_CPU`). The worker ends at the
-  cap.
-- **Memory.** The worker's startup memory guard holds [`host.compiler.memory_bytes`](../launch-settings.md#host-compiler-memory-bytes)
-  (`HIRSEL_MEMORY_LIMIT`): on Linux the soft `RLIMIT_DATA`, on macOS the allocator's capped
-  arena. If the allocator cannot represent the limit in whole arena blocks, the worker
-  refuses to start and reports the block size. A refused allocation ends the worker with
-  exit status 71.
+- **Processor.** [`host.registry.check.cpu_seconds`](../operator-settings.md#host-registry-check-cpu-seconds)
+  sets the kernel's per-process CPU limit (`RLIMIT_CPU`). The worker ends at the cap.
+- **Memory.** [`host.registry.check.memory_bytes`](../operator-settings.md#host-registry-check-memory-bytes)
+  is the `memory.max` of the worker's own cgroup, which has no swap. It is also the worker's
+  stack limit (`RLIMIT_STACK`) and its `HIRSEL_MEMORY_LIMIT`, which sets the soft `RLIMIT_DATA`.
 - **Threads.** The worker compiles on one thread (`HIRSEL_JOBS=1`) whatever the host's CPU
   count, so a memory cap that holds a request on one host holds it on every host. The host's
   parallelism is its worker seats.
-- **Output.** The kernel's file size limit (`RLIMIT_FSIZE`) is `output_bytes + 1`, and the
-  supervisor refuses a module longer than [`host.compiler.output_bytes`](../launch-settings.md#host-compiler-output-bytes).
-- **Wall.** The supervisor kills the worker's process group at [`host.compiler.wall_ms`](../launch-settings.md#host-compiler-wall-ms).
-- Source paths, contents and encoded export selections count toward [`host.compiler.input_bytes`](../launch-settings.md#host-compiler-input-bytes). The supervisor checks the complete input before allocating a job. [`host.compiler.diagnostics_bytes`](../launch-settings.md#host-compiler-diagnostics-bytes) bounds the diagnostic rows a reply retains. Rows past it are counted in the reply and are never a refusal.
+- **Output.** The worker answers over a pipe and can't write a file (`RLIMIT_FSIZE = 0`). The
+  supervisor refuses a reply longer than [`host.registry.check.output_bytes`](../operator-settings.md#host-registry-check-output-bytes).
+- **Wall.** The supervisor kills the worker [`host.registry.check.wall_ms`](../operator-settings.md#host-registry-check-wall-ms)
+  after its request starts.
+- **Input.** The supervisor bounds a request before it reads the body, and the worker checks each
+  length and count. A check request is limited by [`host.registry.check.total_bytes`](../operator-settings.md#host-registry-check-total-bytes),
+  [`host.registry.check.packages`](../operator-settings.md#host-registry-check-packages)
+  and [`host.registry.check.history_bytes`](../operator-settings.md#host-registry-check-history-bytes).
+  Every other request is limited by [`host.registry.check.raw_bytes`](../operator-settings.md#host-registry-check-raw-bytes).
+- **Diagnostics.** [`host.registry.check.diagnostics_bytes`](../operator-settings.md#host-registry-check-diagnostics-bytes)
+  bounds the diagnostic rows an evaluation reply retains. Rows past it are counted in the reply.
 - **Core dumps** are off in the worker (`RLIMIT_CORE = 0`).
 
 A refusal never ends, stalls or grows the pack host: the host waits on the worker's pipe until
@@ -865,9 +870,8 @@ entry whose `signature` digest equals the digest of `F`.
    current `Code` into the row and drops the old one. An active worker drops unborrowed rows whose slot has moved on
    when it sees the pool's update counter change. Before parking it drops every unborrowed
    row, so retirement can reclaim the image while the worker sleeps.
-5. **Retired code.** An image that no slot names is **retired**. The pool limits retired code with
-   [`host.compiler.retired_code_bytes`](../launch-settings.md#host-compiler-retired-code-bytes).
-   Set it at launcher startup with `--set host.compiler.retired_code_bytes=BYTES`.
+5. **Retired code.** An image that no slot names is **retired**. The pool limits retired code to
+   a fixed budget of 256 MiB.
    The charge is the length of the image's text and data sections, including edit-density
    padding within those sections. Bytes count against the budget from the moment an image
    is retired until its cohort is recycled. An `activate` that would retire an
