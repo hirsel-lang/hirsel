@@ -691,7 +691,9 @@ the refusal names the part, as a read of `r.f` that would move it (a tuple `(a.x
 built from moving fields), and offers its copy `clone(r.f)` or a view of it.
 The value of a block, `if`, `match` arm or `break` leaves the block's own locals behind, so a
 bare part of one of them would move that part and is refused wherever the value goes. A part
-that copies, a whole local, and a part of something that outlives the block are unaffected.
+that copies, a whole local, and a part of something that outlives the block are unaffected,
+except that the subject of a `match` moves what its block ends in (OWN-6): where `r` is an owner
+and `r.f` moves, `match ({ r.f })` is refused, and `match r.f` reads it in place.
 `let T(a, b, ..) = take r` (whole destructure) marks `r` moved, makes each bound field an
 owner of the enclosing scope in pattern order, then drops the omitted fields in
 declaration order ([T3.7](#own-26-the-transition-table)). A resource is destructured only in
