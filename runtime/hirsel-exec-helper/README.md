@@ -2,8 +2,9 @@
 
 Build from the repository root with this checkout's runtime compiler and
 the ARM64 libSystem SDK stub used by the [kit builder](../../tools/self-hosting/build_3target_kits.sh).
-The helper entry is part of each unified runtime archive. The kit builder
-installs it under `runtime/<triple>/<content hash>/hirsel-exec-helper`.
+The Linux helper is linked from its own sources, without a C library. The macOS
+helper is linked from the unified runtime archive. The kit builder installs
+them under `runtime/<triple>/<content hash>/hirsel-exec-helper`.
 
 Build the [native test driver](../hirsel-native-tests/README.md) first.
 Use its relative tool directory for the archives and an absolute CLI path.

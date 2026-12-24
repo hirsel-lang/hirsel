@@ -178,8 +178,9 @@ bash tools/self-hosting/build_3target_kits.sh "$stage" "$root" "$root/inputs"
 
 The [kit builder](../tools/self-hosting/build_3target_kits.sh) links the
 ARM64 CLIs and installs each target's archive as `lib/libhirsel_core_rt.a`.
-It links the [Exec helper](hirsel-exec-helper) from that archive and
-verifies the helper's content-addressed path and the manifest digests.
+It links the macOS [Exec helper](hirsel-exec-helper) from that archive, links
+the Linux ones from their own sources, and verifies each helper's
+content-addressed path and the manifest digests.
 
 To run the Linux consumers, set `HIRSEL` to the development CLI.
 The own-address test needs iproute2 and permission to create private user
