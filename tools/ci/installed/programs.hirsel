@@ -1,0 +1,267 @@
+// What an installed release must do on a real host beyond the smoke in tools/toolchain-dist:
+// build and run a release program, start each other program it ships, start an App's bundled
+// helper with and without `hirsel-confine`, and give a program its secret at the start.
+//
+// The work directory holds `base`, a copy of core/programs/ffi_laws/base. The `env` profile
+// starts what the gate builds or finds.
+
+fn started(h: Host, path: String, words: List[String]) -> Result[tool.command.Text, String] waits {
+    let reply = run(h, "env", path, words)?
+    // env itself exits 126 or 127 when the system cannot start the program.
+    if reply.code == 126 || reply.code == 127 {
+        return Error("\(words[0]) did not start: \(string.trim(reply.err))")
+    }
+    Ok(take reply)
+}
+
+fn system(h: Host, path: String, words: List[String]) -> Result[String, String] waits {
+    tool.command.success(words[0], started(h, path, words)?)
+}
+
+/// Runs the installed compiler, and once more with the approval it asks for.
+fn compile(h: Host, path: String, words: List[String]) -> Result[(), String] waits {
+    let _ = cli(h, path, allowed(h, path, words)?)?
+    Ok(())
+}
+
+fn release_program(h: Host) -> Result[(), String] waits {
+    put(h, "fast/hirsel.hdata", ABSENCE_PACKAGE)?
+    put(h, "fast/main.hirsel", ABSENCE_MAIN)?
+    put(h, "fast/laws.hirsel", ABSENCE_LAW)?
+    compile(h, "fast", ["lock", ".", "--offline"])?
+    compile(h, "fast", ["build", ".", "--release", "--frozen", "-o", "program"])?
+    tool.verdict.equal("release program", system(h, "fast", ["./program"])?, "sum 5050\n")
+}
+
+// Each program gets five seconds for `--help`. A server that ignores it and keeps running has
+// started too. A usage error is an answer, so only a signal or a refused start is a fault.
+fn shipped_programs(h: Host, root: String) -> Result[(), String] waits {
+    let mut find: List[String] = ["find"]
+    for part in ["libexec", "runtime", "toolchain"] {
+        list.push(mut find, "\(root)/\(part)")
+    }
+    for word in ["-type", "f", "-perm", "-100"] {
+        list.push(mut find, clone(word))
+    }
+    let found = system(h, "", find)?
+    tool.verdict.expect(
+        string.contains(found, "\(root)/libexec/hirsel/hirsel-confine\n"),
+        "the installation has no libexec/hirsel/hirsel-confine",
+    )?
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(found, at) {
+        at = next
+        let program = string.from(string.trim(line))
+        let cmd = tool.command.new("env", "work", [clone(program), "--help"])
+        let until = At(h.clock, host.mono_ns(h.clock) + 5000000000)
+        let limits = tool.command.default_limits()
+        let said = match tool.command.capture(h.tasks, h.programs, cmd, limits, until) {
+            Ok(take output) => tool.command.text(program, take output)?,
+            Error(Process(TimedOut)) | Error(Stdout(TimedOut)) | Error(Stderr(TimedOut)) => {
+                stdout.write(h.out, "\(program): still running\n") ?=> |_| "cannot report"
+                continue
+            },
+            Error(_) => return Error("\(program): cannot start env"),
+        }
+        if said.code == 126 || said.code == 127 || said.code >= 256 {
+            return Error("\(program) --help exited \(said.code): \(string.trim(said.err))")
+        }
+        stdout.write(h.out, "\(program): exit \(said.code)\n") ?=> |_| "cannot report"
+    }
+    Ok(())
+}
+
+const CALC_MAIN: String =
+    #|pub fn main(f: Foreign[laws.Base], vars: Env, out: Stdout) -> Result[(), Exit] waits {
+    #|    let boxed = option.is_some(result.unwrap(env.get(vars, "HIRSEL_CONFINED")))
+    #|    let right = float.eq(native.decimal_log(f, 1000.0), 3.0)
+    #|    stdout.write(out, "helper \(right), confined \(boxed)\n") ?=> |_| Exit(status: 74)
+    #|    Ok(())
+    #|}
+
+const TOOL_MAIN: String =
+    #|fn start(e: Exec, out: Stdout, name: String, dir: String, args: List[Bytes]) waits {
+    #|    let launch = Launch(
+    #|        program: clone(name), args: clone(args), env: [], dir: clone(dir), path: "",
+    #|        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    #|    )
+    #|    match exec.spawn(e, launch) {
+    #|        Ok(Spawned(take child, _, Some(take pipe), Some(take errors))) => {
+    #|            let mut proc = take child
+    #|            let mut input = take pipe
+    #|            let mut other = take errors
+    #|            let mut text: Bytes = list.with_capacity(4096)
+    #|            while result.unwrap(host.recv_bounded(mut input, mut text, 4096, Never)) != 0 {}
+    #|            while result.unwrap(host.recv_bounded(mut other, mut text, 4096, Never)) != 0 {}
+    #|            let _ = stdout.write(out, "\(name): \(option.unwrap(string.view_utf8(text)))")
+    #|            let status = match exec.wait(mut proc, Never) {
+    #|                Ok(Exited(code)) => "exit \(code)",
+    #|                _ => "no exit code",
+    #|            }
+    #|            let _ = stdout.write(out, "\(name): \(status)\n")
+    #|        },
+    #|        _ => {
+    #|            let _ = stdout.write(out, "\(name): not started\n")
+    #|        },
+    #|    }
+    #|}
+    #|
+    #|pub fn main(e: Exec, out: Stdout) -> Result[(), Exit] waits {
+    #|    start(e, out, "calc", ".", [])
+    #|    start(e, out, "box", "work", [WORDS])
+    #|    Ok(())
+    #|}
+
+const TOOL_PACKAGE: String =
+    "pkg_v1.Package(name: \"local/tool\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Exec(policy: \"tools.hdata\", profiles: [\"calc\", \"box\"]), Stdout]))))\n"
+
+const CALC_HEAD: String =
+    "pkg_v1.Package(name: \"hirsel.ai/ffi_base\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"laws.hirsel\", \"laws\"), (\"native.hirsel\", \"native\"), (\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Foreign(\"hirsel.ai/ffi_base@1/laws/Base\"), Env([\"HIRSEL_CONFINED\"]), Stdout]))),\n"
+
+const HELPER_APP: String =
+    #|pub fn compose() -> app.App {
+    #|    let tool = app.program("tool", "tool")
+    #|    app.new("tools", [app.entry(tool), app.bundle(tool, "calc", "calc")])
+    #|}
+
+const HELPER_SAID: String =
+    "calc: helper true, confined false\ncalc: exit 0\nbox: helper true, confined true\nbox: exit 0\n"
+
+// A helper with foreign code needs the system's C library, so a wrong loader, library folder or
+// call filter for this architecture shows here. The launcher refuses a kernel without Landlock,
+// and its reason is part of the difference reported.
+fn bundled_helper(h: Host, root: String) -> Result[(), String] waits {
+    let mut fixed: List[String] = ["run", "--memory=1073741824", "--cpu=60", "--files=16"]
+    for name in ["libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2"] {
+        list.push(mut fixed, "--system=\(name)")
+    }
+    let mut form = ""
+    let mut words = ""
+    for word in fixed {
+        string.push(mut form, "Lit(\"\(word)\"), ")
+        string.push(mut words, "clone(b\"\(word)\"), ")
+    }
+    let manifest = text(h, "base/hirsel.hdata")?
+    let Some((_, foreign)) = string.split_once(manifest, "    foreign: ") else {
+        return Error("base/hirsel.hdata has no foreign row")
+    }
+    let Some((before, after)) = string.split_once(TOOL_MAIN, "WORDS") else {
+        return Error("the tool names no words")
+    }
+    let _ = system(h, "", ["mkdir", "helper"])?
+    let _ = system(h, "", ["cp", "-R", "base", "helper/calc"])?
+    put(h, "helper/calc/hirsel.hdata", "\(CALC_HEAD)    foreign: \(foreign)")?
+    put(h, "helper/calc/main.hirsel", CALC_MAIN)?
+    put(h, "helper/tool/hirsel.hdata", TOOL_PACKAGE)?
+    put(h, "helper/tool/main.hirsel", "\(before)\(words)clone(b\"--\")\(after)")?
+    put(h, "helper/app.hirsel", HELPER_APP)?
+    put(h, "helper/hirsel.hdata", "pkg_v1.Workspace(members: [\"calc\", \"tool\"])\n")?
+    // A launch refuses an image that a user other than root can write, as in an installation.
+    let shipped = "\(root)/libexec/hirsel/hirsel-confine"
+    let _ = system(h, "", ["install", "-m", "555", shipped, "helper/hirsel-confine"])?
+    let base = string.trim(system(h, "helper", ["pwd", "-P"])?)
+    put(
+        h,
+        "helper/tools.hdata", "exec_v1.Policy(profiles: [(\"box\", Profile(image: \"\(base)/hirsel-confine\", argv0: \"hirsel-confine\", args: [[\(form)BundledSha256(\"--sha256=\", \"calc\"), Lit(\"--\"), Bundled(\"calc\")]], env: [], dirs: [(\"work\", \"/\")]))])\n",
+    )?
+    compile(h, "helper", ["lock", ".", "--offline"])?
+    compile(h, "helper", ["build", ".", "-o", "out"])?
+    let start: List[String] = ["./tool", "--hirsel-exec=exec.hdata box,calc"]
+    tool.verdict.equal("bundled helper", system(h, "helper/out/tool", start)?, HELPER_SAID)?
+    let _ = system(h, "", ["mv", "helper/out/tool", "moved"])?
+    tool.verdict.equal("moved bundled helper", system(h, "moved", start)?, HELPER_SAID)
+}
+
+const SECRET_PACKAGE: String =
+    "pkg_v1.Package(name: \"local/proof\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], program: Some(Program(grants: Some([Secret(parameter: \"proof\", source: File(\"key\"), policy: \"mac\"), Stdout]))))\n"
+
+// The key, message and code of RFC 4231, test case 2.
+const SECRET_MAIN: String =
+    #|const CODE: String = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    #|
+    #|pub fn main(proof: Secret[Bytes], out: Stdout) -> Result[(), Exit] waits {
+    #|    let code = result.unwrap(std.hex.decode_string(CODE))
+    #|    let message = b"what do ya want for nothing?"
+    #|    let good = result.unwrap_or(secret.verify_hmac_sha256(proof, message, code), false)
+    #|    stdout.write(out, "good \(good)\n") ?=> |_| Exit(status: 74)
+    #|    Ok(())
+    #|}
+
+fn secret_start(h: Host) -> Result[(), String] waits {
+    put(h, "secret/hirsel.hdata", SECRET_PACKAGE)?
+    put(h, "secret/main.hirsel", SECRET_MAIN)?
+    put(h, "secret/right", "Jefe")?
+    put(h, "secret/wrong", "wrong")?
+    compile(h, "secret", ["lock", ".", "--offline"])?
+    compile(h, "secret", ["build", ".", "-o", "program"])?
+    let starts: List[
+        (List[String], u64, String),
+    ] = [
+        (["--hirsel-secret=proof=file:right"], 0, "good true"),
+        (["--hirsel-secret=proof=file:wrong"], 0, "good false"),
+        ([], 103, "Secret proof is not bound"),
+        (["--hirsel-secret=proof=file:absent"], 103, "SecretSource: Secret proof"),
+    ]
+    for (given, code, line) in starts {
+        let mut words: List[String] = ["./program"]
+        for word in given {
+            list.push(mut words, clone(word))
+        }
+        let reply = started(h, "secret", words)?
+        let said = string.trim("\(reply.out)\(reply.err)")
+        if reply.code != code || !string.contains(said, line) {
+            return Error(
+                "\(joined(words)): wanted exit \(code) and `\(line)`, got exit \(reply.code): \(said)",
+            )
+        }
+    }
+    Ok(())
+}
+
+/// `argv` is the absolute path of the installation's toolchain, the directory of its record.
+pub fn programs(
+    argv: Args,
+    root: Dir,
+    tasks: Tasks,
+    programs: Exec,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(toolchain) = args.get(argv, 0) else {
+        stderr.write(err, "expected the toolchain directory\n") ?=> |_| Exit(status: 74)
+        return Error(Exit(status: 2))
+    }
+    let h = Host(
+        root: root,
+        tasks: tasks,
+        programs: programs,
+        clock: clock,
+        out: out,
+        cli: "\(toolchain)/hirsel",
+        production: false,
+        by_path: true,
+    )
+    let rows: List[
+        (String, Result[(), String]),
+    ] = [
+        ("release-program", release_program(h)),
+        ("shipped-programs", shipped_programs(h, toolchain)),
+        ("bundled-helper", bundled_helper(h, toolchain)),
+        ("secret-start", secret_start(h)),
+    ]
+    let mut failed = false
+    for (name, result) in rows {
+        match result {
+            Ok(()) => stdout.write(out, "PASS \(name)\n") ?=> |_| Exit(status: 74),
+            Error(why) => {
+                failed = true
+                stderr.write(err, "FAIL \(name): \(why)\n") ?=> |_| Exit(status: 74)
+            },
+        }
+    }
+    if failed {
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

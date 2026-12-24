@@ -192,7 +192,9 @@ suite and calls `_dist-pipeline.yml` for the Linux build, assembly and smoke.
 Nightly calls the same workflow. Stable Linux builds run
 in the pinned manylinux image on clean GitHub runners. Release validation
 verifies the published archive checksum before the stable reproducibility
-build.
+build. On ARM64 it also runs `tools/ci/installed/programs.hirsel` on the installed
+release: a release build, a start of each shipped program, a bundled helper with
+foreign code with and without `hirsel-confine`, and a start with `--hirsel-secret`.
 
 The signing host cuts a prerelease with
 `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`. SHA must be the head
