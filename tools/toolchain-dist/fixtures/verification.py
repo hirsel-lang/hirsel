@@ -486,7 +486,7 @@ def build(op, args):
     root = Path.cwd()
     images = Path(os.environ['FIXTURE_IMAGES'])
     if op == 'stamp':
-        return api['stamp'](images, root / 'hirsel', args[0], darwin=False)
+        return api['stamp'](images, root / 'hirsel', 'stamp', args[0])
 
     def run(argv, **kwargs):
         if argv[0] == images:
@@ -516,7 +516,9 @@ def build(op, args):
     api.update(subprocess=SimpleNamespace(run=run, check_output=lambda argv, **_: {
                    'rev-parse': 'a' * 40, 'status': (root / 'edits').read_text()}.get(argv[1], '')),
                build=assemble,
-               release_images=lambda _: images, inventory_at=lambda *_: {}, notices=collect,
+               release_images=lambda _: images,
+               check_programs=lambda _, kit, names: trace('programs', kit, len(names) > 0),
+               inventory_at=lambda *_: {}, notices=collect,
                relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None)
     if op == 'floor':
         target = api['HOST_TARGET']
