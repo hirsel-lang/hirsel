@@ -1,5 +1,16 @@
-fn noncanonical() -> AdmissionError {
-    Malformed("noncanonical body")
+fn noncanonical(why: String) -> AdmissionError {
+    Malformed("noncanonical body: \(why)")
+}
+
+fn function_name(m: Module, f: u64) -> String {
+    if let Some(id) = view m.tables.instances[int.widen(m.functions[f].instance)].identity {
+        return clone(id.definition)
+    }
+    "f\(f)"
+}
+
+fn noncanonical_in(m: Module, f: u64, why: String) -> AdmissionError {
+    noncanonical("\(function_name(m, f)): \(why)")
 }
 
 fn vector_lanes(ty: u8) -> u64 {
@@ -22,8 +33,8 @@ fn result_refs(b: LocalBody, i: u64) -> View[List[Reference]] in b {
     list.slice(inst.operands.refs, first, first + inst.results)
 }
 
-fn definitions(b: LocalBody, mut d: Debit) -> Result[(), AdmissionError] {
-    if list.is_empty(b.blocks) { return Error(noncanonical()) }
+fn definitions(m: Module, f: u64, b: LocalBody, mut d: Debit) -> Result[(), AdmissionError] {
+    if list.is_empty(b.blocks) { return Error(noncanonical_in(m, f, "no blocks")) }
     for block in b.blocks {
         if block.term.opcode == 2 {
             let cost = list.len(block.term.arms) * 8
@@ -31,7 +42,7 @@ fn definitions(b: LocalBody, mut d: Debit) -> Result[(), AdmissionError] {
             let mut keys = clone(block.term.arms)
             list.sort_ordered(mut keys)
             for i in 1u64 .. list.len(keys) {
-                if keys[i] == keys[i - 1] { return Error(noncanonical()) }
+                if keys[i] == keys[i - 1] { return Error(noncanonical_in(m, f, "a switch repeats an arm")) }
             }
             d.decoded -= cost
         }
@@ -43,24 +54,24 @@ fn definitions(b: LocalBody, mut d: Debit) -> Result[(), AdmissionError] {
     for block in b.blocks {
         for p in block.params.refs {
             let id: u64 = int.widen(p.id)
-            if defined[id] != 0 { return Error(noncanonical()) }
+            if defined[id] != 0 { return Error(noncanonical_in(m, f, "v\(id) is defined twice")) }
             defined[id] = 1
         }
         for i in block.insts.start .. block.insts.end {
             let inst = view b.instructions[i]
             let results = result_refs(b, i)
             if inst.opcode == 52 && vector_lanes(b.lanes[int.widen(results[0].id)]) != inst.shuffle {
-                return Error(noncanonical())
+                return Error(noncanonical_in(m, f, "a shuffle's lanes differ from its result's"))
             }
             for v in results {
                 let id: u64 = int.widen(v.id)
-                if defined[id] != 0 { return Error(noncanonical()) }
+                if defined[id] != 0 { return Error(noncanonical_in(m, f, "v\(id) is defined twice")) }
                 defined[id] = 1
             }
         }
     }
-    for v in defined {
-        if v == 0 { return Error(noncanonical()) }
+    for id in 0u64 .. n {
+        if defined[id] == 0 { return Error(noncanonical_in(m, f, "v\(id) is never defined")) }
     }
     d.decoded -= n
     Ok(())
@@ -71,11 +82,12 @@ type Numbers {
     order: Growth,
     // One byte per row: whether it has been numbered.
     seen: Bytes,
-    canonical: bool,
+    // The first row numbered out of turn, and the number it should have had.
+    misplaced: Option[(u32, u64)],
 }
 
 fn numbers() -> Numbers {
-    Numbers(by_row: growth(), order: growth(), seen: [], canonical: true)
+    Numbers(by_row: growth(), order: growth(), seen: [], misplaced: None)
 }
 
 fn visit(mut seen: Numbers, id: u32, mut d: Debit) -> Result[bool, AdmissionError] {
@@ -86,7 +98,7 @@ fn visit(mut seen: Numbers, id: u32, mut d: Debit) -> Result[bool, AdmissionErro
         list.fill(mut seen.seen, n, 0u8)
     }
     if seen.seen[idx] != 0 { return Ok(false) }
-    if idx != seen.order.len { seen.canonical = false }
+    if idx != seen.order.len && option.is_none(seen.misplaced) { seen.misplaced = Some((id, seen.order.len)) }
     reserve_rows(mut d, mut seen.order, 1, 8)?
     seen.seen[idx] = 1
     Ok(true)
@@ -97,8 +109,11 @@ fn visited(seen: Numbers, id: u32) -> bool {
     idx < list.len(seen.seen) && seen.seen[idx] != 0
 }
 
-fn ordered_all(seen: Numbers, n: u64) -> bool {
-    seen.canonical && seen.order.len == n
+// Why the `n` rows of one table are not numbered in the order they are reached.
+fn disorder(seen: Numbers, n: u64, rows: String) -> Option[String] {
+    if let Some((id, due)) = seen.misplaced { return Some("\(rows) \(id) is reached where \(due) is due") }
+    if seen.order.len != n { return Some("\(seen.order.len) of \(n) \(rows) rows are reached") }
+    None
 }
 
 fn push_successor(mut pending: List[u32], mut g: Growth, id: u32, mut d: Debit) -> Result[(), AdmissionError] {
@@ -109,7 +124,7 @@ fn push_successor(mut pending: List[u32], mut g: Growth, id: u32, mut d: Debit) 
 
 // Depth-first numbering includes failure successors before the terminator.
 // Push in wire order and reverse just this block's suffix.
-fn block_order(b: LocalBody, mut d: Debit) -> Result[bool, AdmissionError] {
+fn block_order(b: LocalBody, mut d: Debit) -> Result[Option[String], AdmissionError] {
     let mut pending: List[u32] = list.new()
     let mut g = growth()
     let mut blocks = numbers()
@@ -148,14 +163,15 @@ fn block_order(b: LocalBody, mut d: Debit) -> Result[bool, AdmissionError] {
         }
     }
     charge(mut d, blocks.order.len * 8)?
-    Ok(ordered_all(blocks, list.len(b.blocks)) && ordered_all(defs, list.len(b.values)))
+    if let Some(why) = disorder(blocks, list.len(b.blocks), "block") { return Ok(Some(why)) }
+    Ok(disorder(defs, list.len(b.values), "value"))
 }
 
 fn canonical_definitions(m: Module, mut d: Debit) -> Result[(), AdmissionError] {
-    if list.is_empty(m.functions) { return Error(noncanonical()) }
-    if let None = view m.functions[0].body { return Error(noncanonical()) }
-    for f in m.functions {
-        if let Some(b) = view f.body { definitions(b, mut d)? }
+    if list.is_empty(m.functions) { return Error(noncanonical("no functions")) }
+    if let None = view m.functions[0].body { return Error(noncanonical_in(m, 0, "the root has no body")) }
+    for f in 0u64 .. list.len(m.functions) {
+        if let Some(b) = view m.functions[f].body { definitions(m, f, b, mut d)? }
     }
     Ok(())
 }
