@@ -581,7 +581,7 @@ type Link {
 }
 
 /// How one exchange ended: a whole reply, right or wrong, or none on this connection.
-type Ending: key = Whole(bool) | Lost
+type Ending: key = Whole(load_stats.Reply) | Lost
 
 fn dial(l: Lane, until: u64) -> Option[Link] waits {
     let Ok(take s) = host.connect(l.net, std.net.localhost(l.port), At(l.clock, until)) else {
@@ -603,7 +603,13 @@ fn ask_tcp(l: Lane, mut k: Link, i: u64, until: u64) -> Ending waits {
     match std.net.read_exact(mut k.input, mut k.buf, size, At(l.clock, until)) {
         Ok(
             true,
-        ) => Whole(get_le(k.buf, 0u64, 8u64) == i && list.slice(k.buf, 8u64, size) == l.expect),
+        ) => Whole(
+            if get_le(k.buf, 0u64, 8u64) == i && list.slice(k.buf, 8u64, size) == l.expect {
+                load_stats.Matched
+            } else {
+                load_stats.Mismatched
+            },
+        ),
         _ => Lost,
     }
 }
@@ -662,11 +668,10 @@ fn ask_h1(l: Lane, mut k: Link, until: u64, mut server: String) -> Ending waits 
             if string.byte_len(server) == 0u64 {
                 server = option.unwrap_or(field_text(k.buf, h, b"server"), "")
             }
-            return Whole(
-                status == 200u16
-                    && to == list.len(k.buf)
-                    && list.slice(k.buf, from, to) == l.expect,
-            )
+            return Whole(load_stats.judge(
+                status,
+                to == list.len(k.buf) && list.slice(k.buf, from, to) == l.expect,
+            ))
         }
     }
 }
@@ -711,11 +716,11 @@ fn run_lane(take l: Lane) -> (load_stats.Stats, String) waits {
                 load_stats.note_drop(mut st, l.spec, i)
                 link = None
             },
-            Some(Whole(ok)) => if free < deadline {
-                load_stats.note_reply(mut st, l.spec, i, ok, load_stats.since(free, due))
+            Some(Whole(reply)) => if free < deadline {
+                load_stats.note_reply(mut st, l.spec, i, reply, load_stats.since(free, due))
             } else {
                 load_stats.note_drop(mut st, l.spec, i)
-                if ok {
+                if reply == load_stats.Matched {
                     load_stats.note_late_reply(mut st, l.spec, i)
                 }
             },
@@ -862,7 +867,11 @@ fn load_udp(
                     mut st,
                     s,
                     seq,
-                    ok,
+                    if ok {
+                        load_stats.Matched
+                    } else {
+                        load_stats.Mismatched
+                    },
                     load_stats.since(arrived, t0 + load_stats.offset_ns(s, seq)),
                 )
             }
@@ -1095,11 +1104,23 @@ fn load_mux(
 /// A request on its HTTP/2 stream. The k-th stream a client opens is 2k + 1.
 type Asked: send {
     k: u64,
-    status: bool,
+    status: u16,
     got: u64,
     bad: bool,
     dropped: bool,
     over: bool,
+}
+
+fn h2_status(text: Bytes) -> u16 {
+    if text == b"200" {
+        200u16
+    } else if text == b"429" {
+        429u16
+    } else if text == b"503" {
+        503u16
+    } else {
+        0u16
+    }
 }
 
 fn asked_on(asked: List[Asked], stream: u32) -> Option[u64] {
@@ -1195,7 +1216,7 @@ fn load_h2(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
                         mut asked,
                         Asked(
                             k: next,
-                            status: false,
+                            status: 0u16,
                             got: 0u64,
                             bad: false,
                             dropped: false,
@@ -1269,8 +1290,8 @@ fn load_h2(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
                     if let Some(i) = asked_on(asked, stream) {
                         let f = h2.engine.scratch_fields(scratch)
                         asked[i].status = match h2.hpack.find(f, b":status") {
-                            Some(j) => h2.hpack.value(f, j) == b"200",
-                            None => false,
+                            Some(j) => h2_status(h2.hpack.value(f, j)),
+                            None => 0u16,
                         }
                         if end_stream {
                             finished = Some(i)
@@ -1300,7 +1321,7 @@ fn load_h2(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
                 PeerReset(stream, ..) | StreamError(stream, ..) => {
                     finished = asked_on(asked, stream)
                     if let Some(i) = finished {
-                        asked[i].bad = true
+                        asked[i].status = 0u16
                     }
                 },
                 GoAway(..) => return Error("the server closed the connection"),
@@ -1312,12 +1333,15 @@ fn load_h2(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
                 }
                 asked[i].over = true
                 ended += 1u64
-                let ok = asked[i].status && !asked[i].bad && asked[i].got == s.reply
+                let reply = load_stats.judge(
+                    asked[i].status,
+                    !asked[i].bad && asked[i].got == s.reply,
+                )
                 let number = numbered(m, asked[i].k)
                 if !asked[i].dropped {
                     let due = due_at(m, asked[i].k)
-                    load_stats.note_reply(mut st, s, number, ok, load_stats.since(arrived, due))
-                } else if ok {
+                    load_stats.note_reply(mut st, s, number, reply, load_stats.since(arrived, due))
+                } else if reply == load_stats.Matched {
                     load_stats.note_late_reply(mut st, s, number)
                 }
             }
@@ -1507,7 +1531,7 @@ fn load_h3(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
                             absorb(mut t, more)
                         },
                         Error(_) => {
-                            t.bad[seq] = true
+                            t.status[seq] = 0u16
                             t.left[seq] = 0u64
                             t.fin[seq] = true
                             break
@@ -1517,11 +1541,11 @@ fn load_h3(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
                 if !t.fin[seq] || t.left[seq] != 0u64 {
                     continue
                 }
-                let ok = !t.bad[seq] && t.status[seq] == 200u16 && t.got[seq] == s.reply
+                let reply = load_stats.judge(t.status[seq], !t.bad[seq] && t.got[seq] == s.reply)
                 if t.state[seq] == 2u8 {
                     t.state[seq] = 3u8
                     ended += 1u64
-                    if ok {
+                    if reply == load_stats.Matched {
                         load_stats.note_late_reply(mut st, s, numbered(m, seq))
                     }
                 } else if t.state[seq] == 0u8 {
@@ -1531,7 +1555,7 @@ fn load_h3(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
                         mut st,
                         s,
                         numbered(m, seq),
-                        ok,
+                        reply,
                         load_stats.since(arrived, due_at(m, seq)),
                     )
                 }

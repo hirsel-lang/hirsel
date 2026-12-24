@@ -5029,7 +5029,8 @@ exactly one of these for each exchange:
 | The key has a live registration | The registrant serves the exchange |
 | The host has no Place registered under the key (never registered, or removed), the key is malformed, or nothing follows the key (`/place/<key>` with no `/`) | `404` with the body `{"refused":"place_unknown"}` and `Connection: close`. A removed Place never answers `503`, which would invite a retry |
 | The Place is registered, has no live registration, and the host does not wake it | `503` with `Retry-After: 1`, the body `{"refused":"place_stopped"}` and `Connection: close` |
-| The Front stops or refuses the exchange before handing it to the registrant | The same `503` |
+| The Front stops before it hands the exchange to the registrant | The same `503` |
+| The Place is live, and its Front has no room to admit the exchange | `503` with `Retry-After: 1`, the body `{"refused":"place_busy"}` and `Connection: close`. The exchange did not run |
 | The target below `/place/<key>/` is malformed | `400` with no `Retry-After` |
 | The registrant ends, crashes or closes the exchange after the hand-off and before any response byte, including a refusal for its own connection limit | `502` with the body `{"outcome":"in_doubt"}` and `Connection: close`, without `Retry-After`: the exchange may have run. A client retries only under a keyed contract, with the same key ([HTTP outcomes](http.md)) |
 | The registrant ends during an upgraded session | A WebSocket Close frame with code 1012 and the reason `place_stopped`, between two of the registrant's frames, then the connection closes |

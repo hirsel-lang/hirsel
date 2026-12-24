@@ -296,64 +296,88 @@ type ClientWriteSink: send =
     | H2Write(u64, u32, Sender[FrontEvent])
     | H3Write(u32, u64, Sender[H3FrontInbox])
 
-fn send_read_order(sink: ClientReadSink, take order_in: ClientReadOrder) -> Result[(), ()] {
+fn read_parcel(sink: ClientReadSink, take order_in: ClientReadOrder) -> Option[FrontParcel] {
     match sink {
-        DirectRead => Error(()),
+        DirectRead => None,
         H1Read(
             conn,
             serial,
             tx,
-        ) => match channel.try_send(tx, H1Order(conn, serial, take order_in)) {
-            Ok(()) => Ok(()),
-            Error(_) => Error(()),
-        },
+        ) => Some(ToFront(channel.sender(tx), H1Order(conn, serial, take order_in))),
         H2Read(
             conn,
             stream,
             tx,
-        ) => match channel.try_send(tx, H2Cmd(conn, H2ReadOrder(stream, take order_in))) {
-            Ok(()) => Ok(()),
-            Error(_) => Error(()),
-        },
+        ) => Some(ToFront(channel.sender(tx), H2Cmd(conn, H2ReadOrder(stream, take order_in)))),
         H3Read(
             conn,
             stream,
             tx,
-        ) => match channel.try_send(tx, H3ReadOrder(conn, stream, take order_in)) {
-            Ok(()) => Ok(()),
-            Error(_) => Error(()),
-        },
+        ) => Some(ToH3(channel.sender(tx), H3ReadOrder(conn, stream, take order_in))),
     }
 }
 
-fn send_write_order(sink: ClientWriteSink, take order_in: ClientWriteOrder) -> Result[(), ()] {
+fn write_parcel(sink: ClientWriteSink, take order_in: ClientWriteOrder) -> Option[FrontParcel] {
     match sink {
-        DirectWrite => Error(()),
+        DirectWrite => None,
         H1Write(
             conn,
             serial,
             tx,
-        ) => match channel.try_send(tx, H1WriteOrder(conn, serial, take order_in)) {
-            Ok(()) => Ok(()),
-            Error(_) => Error(()),
-        },
+        ) => Some(ToFront(channel.sender(tx), H1WriteOrder(conn, serial, take order_in))),
         H2Write(
             conn,
             stream,
             tx,
-        ) => match channel.try_send(tx, H2Cmd(conn, H2WriteOrder(stream, take order_in))) {
-            Ok(()) => Ok(()),
-            Error(_) => Error(()),
-        },
+        ) => Some(ToFront(channel.sender(tx), H2Cmd(conn, H2WriteOrder(stream, take order_in)))),
         H3Write(
             conn,
             stream,
             tx,
-        ) => match channel.try_send(tx, H3WriteOrder(conn, stream, take order_in)) {
-            Ok(()) => Ok(()),
-            Error(_) => Error(()),
-        },
+        ) => Some(ToH3(channel.sender(tx), H3WriteOrder(conn, stream, take order_in))),
     }
+}
+
+// False when the connection has no leg here or its client's loop is gone.
+fn front_leg_write(
+    mut group: FrontGroup,
+    id: u64,
+    due: FrontDue,
+    take order_in: ClientWriteOrder,
+) -> bool {
+    let made = match map.get(group.connections, id) {
+        Some(client) => match view client.relay {
+            Some(rel) => match rel.leg {
+                Some(leg) => (leg, write_parcel(rel.writes, take order_in)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => return false,
+    }
+    let (leg, take built) = take made
+    let Some(take parcel) = take built else {
+        return false
+    }
+    front_client_order(mut group, leg, due, take parcel)
+}
+
+fn front_leg_read(mut group: FrontGroup, id: u64, take order_in: ClientReadOrder) -> bool {
+    let made = match map.get(group.connections, id) {
+        Some(client) => match view client.relay {
+            Some(rel) => match rel.leg {
+                Some(leg) => (leg, read_parcel(rel.orders, take order_in)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => return false,
+    }
+    let (leg, take built) = take made
+    let Some(take parcel) = take built else {
+        return false
+    }
+    front_client_order(mut group, leg, DueLeg, take parcel)
 }
 
 const NO_WRITER_SLOT: u64 = 18446744073709551615u64
@@ -365,16 +389,7 @@ fn front_conn_write(mut group: FrontGroup, id: u64, take order_in: ClientWriteOr
     if slot != NO_WRITER_SLOT {
         return front_writer_order_slot(mut group, slot, take order_in)
     }
-    match map.get(group.connections, id) {
-        Some(client) => match view client.relay {
-            Some(rel) => match send_write_order(rel.writes, take order_in) {
-                Ok(()) => true,
-                Error(_) => false,
-            },
-            None => false,
-        },
-        None => false,
-    }
+    front_leg_write(mut group, id, DueLeg, take order_in)
 }
 
 type FrontConnectionRelay {
@@ -509,7 +524,7 @@ type FrontGroup {
     legs: Map[LegId, u64],
     routing: Option[FrontRouting],
     h2: Option[Box[H2FrontPool]],
-    draining_work: Map[u64, MuxPeer],
+    draining_work: Map[u64, (LegId, MuxPeer)],
     refusals: List[Option[Task[()]]],
     refusing: u64,
     watermark: u64,
@@ -524,11 +539,15 @@ type FrontGroup {
     outbound: FrontBacklog,
     readiness_deferred: bool,
     room_wanted: Option[Sender[()]],
-    // Control/report messages for peer Front/H3 loops that hit a full inbox; retried on
-    // subsequent ticks without blocking so peer loops cannot mutually deadlock.
-    pending_front_sends: Deque[(Sender[FrontEvent], FrontEvent)],
-    pending_h3_sends: Deque[(Sender[H3FrontInbox], H3FrontInbox)],
-    pending_send_retry_at: u64,
+    // Orders whose inbox was full, in order for each inbox, retried every turn. A leg's
+    // credits bound what it can have here, and a leg that ended keeps its slot until its
+    // last order has left, so admission bounds the whole.
+    lanes: Map[FrontLane, Deque[(FrontDue, FrontParcel)]],
+    lane_round: Deque[FrontLane],
+    lane_ends: u64,
+    lane_answers: u64,
+    lane_retry_at: u64,
+    busy_told: bool,
 }
 
 fn h2_conn_count(group: FrontGroup) -> u64 noalloc {
@@ -552,7 +571,8 @@ fn h2_stream_count(group: FrontGroup) -> u64 noalloc {
 }
 
 fn front_sockets_full(group: FrontGroup) -> bool {
-    map.len(group.connections) - map.len(group.legs) + h2_conn_count(group) >= group.cfg.sockets_max
+    map.len(group.connections) - map.len(group.legs) + h2_conn_count(group) + group.lane_ends
+        >= group.cfg.sockets_max
 }
 
 fn start_front_h2_client(
@@ -643,6 +663,7 @@ fn start_front_h2_client(
         roomy: false,
         headers_moved: false,
         req_flush_pending: false,
+        aborts: list.new(),
         head_deadline: H2_NEVER_NS,
         stop_phase: NotStopping,
         eof: false,
@@ -801,22 +822,25 @@ fn stop_front_client_notify(
         },
         None => (DirectWrite, None),
     }
-    if notify_h2 {
-        match take writes {
-            H1Write(conn, serial, take tx) => {
-                front_deliver_event(mut group, take tx, H1LegClosed(conn, serial))
-            },
-            H2Write(conn, stream, take tx) => {
-                front_deliver_event(
-                    mut group,
+    if let Some(ended) = leg {
+        if notify_h2 {
+            let last = match take writes {
+                H1Write(conn, serial, take tx) => Some(ToFront(take tx, H1LegClosed(conn, serial))),
+                H2Write(
+                    conn,
+                    stream,
                     take tx,
-                    H2Cmd(conn, H2LegClosed(stream, MuxLegLost)),
-                )
-            },
-            H3Write(conn, stream, take tx) => {
-                front_deliver_h3(mut group, take tx, H3LegClosed(conn, stream, MuxLegLost))
-            },
-            DirectWrite => {},
+                ) => Some(ToFront(take tx, H2Cmd(conn, H2LegClosed(stream, MuxLegLost)))),
+                H3Write(
+                    conn,
+                    stream,
+                    take tx,
+                ) => Some(ToH3(take tx, H3LegClosed(conn, stream, MuxLegLost))),
+                DirectWrite => None,
+            }
+            if let Some(take parcel) = take last {
+                let _ = front_client_order(mut group, ended, DueEnd, take parcel)
+            }
         }
     }
     let mut report: Option[FrontIn] = None
@@ -948,17 +972,10 @@ fn front_read_order(
     let Some(id) = front_connection_of(group, session) else {
         return true
     }
-    {
-        let Some(client) = map.get(group.connections, id) else {
-            return false
-        }
-        if let Some(rel) = view client.relay {
-            if let Ok(()) = send_read_order(rel.orders, take order_in) {
-                return true
-            }
-        }
+    if !map.contains(group.connections, id) {
+        return false
     }
-    finish_front_client(mut group, id, out)
+    front_leg_read(mut group, id, take order_in) || finish_front_client(mut group, id, out)
 }
 
 fn front_grant(
@@ -1065,6 +1082,32 @@ fn front_write_frames(
     at == list.len(data)
 }
 
+fn front_guard_verdict(
+    mut group: FrontGroup,
+    session: u64,
+    conn_id: u64,
+    serial: u64,
+    take origin: Sender[FrontEvent],
+    verdict: Option[bool],
+) {
+    let leg = match front_connection_of(group, session) {
+        Some(id) => match map.get(group.connections, id) {
+            Some(client) => match view client.relay {
+                Some(rel) => rel.leg,
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+    let _ = front_client_order(
+        mut group,
+        option.unwrap_or(leg, (0u64, conn_id, serial)),
+        DueLeg,
+        ToFront(take origin, H1GuardVerdict(conn_id, serial, verdict)),
+    )
+}
+
 fn on_place_output(mut group: FrontGroup, take msg: FrontOut, out: Sender[FrontIn]) -> bool waits {
     if prof.enabled() {
         front_reply_receive(mut group, msg)
@@ -1103,11 +1146,7 @@ fn on_place_output(mut group: FrontGroup, take msg: FrontOut, out: Sender[FrontI
             if let Some(
                 (conn_id, serial, take origin),
             ) = map.remove(mut group.relayed_probes, session) {
-                front_deliver_event(
-                    mut group,
-                    take origin,
-                    H1GuardVerdict(conn_id, serial, verdict),
-                )
+                front_guard_verdict(mut group, session, conn_id, serial, take origin, verdict)
                 return true
             }
             if let Some(id) = front_connection_of(group, session) {
@@ -1202,8 +1241,8 @@ fn on_place_output(mut group: FrontGroup, take msg: FrontOut, out: Sender[FrontI
             if map.contains(group.rows, session) {
                 return false
             }
-            if let Some(take work) = map.remove(mut group.draining_work, session) {
-                mux_peer_send_work_done(mut group, take work)
+            if let Some((leg, take work)) = map.remove(mut group.draining_work, session) {
+                mux_peer_send_work_done(mut group, leg, DueEnd, take work)
             }
             let direct = match front_connection_of(group, session) {
                 Some(id) if map.contains(group.h1_readers, id) => Some(id),
@@ -1252,8 +1291,8 @@ fn front_finish_exchange(
     if session == 0u64 || session > group.last_session {
         return false
     }
-    if let Some(take work) = map.remove(mut group.draining_work, session) {
-        mux_peer_send_work_done(mut group, take work)
+    if let Some((leg, take work)) = map.remove(mut group.draining_work, session) {
+        mux_peer_send_work_done(mut group, leg, DueEnd, take work)
     }
     front_place_close(mut group, session, code, out)
 }
@@ -1585,7 +1624,7 @@ fn run_front_group(
             pending = true
         }
         h2_group_pump(mut group, Some(channel.sender(out)))
-        let _ = front_drain_pending_sends(mut group)
+        let _ = front_drain_lanes(mut group)
         if !front_writer_pump(mut group, Some(channel.sender(out))) {
             break
         }
@@ -1668,18 +1707,17 @@ fn run_front_group(
                         )
                         if !send_front_input(mut group, out, GuardProbe(session)) {
                             let _ = map.remove(mut group.relayed_probes, session)
-                            front_deliver_event(
+                            front_guard_verdict(
                                 mut group,
+                                session,
+                                conn_id,
+                                serial,
                                 take origin,
-                                H1GuardVerdict(conn_id, serial, None),
+                                None,
                             )
                         }
                     } else {
-                        front_deliver_event(
-                            mut group,
-                            take origin,
-                            H1GuardVerdict(conn_id, serial, None),
-                        )
+                        front_guard_verdict(mut group, session, conn_id, serial, take origin, None)
                     }
                     true
                 },
@@ -1968,14 +2006,14 @@ fn run_front_group(
         list.push(mut draining_ids, s)
     }
     for s in draining_ids {
-        if let Some(take work) = map.remove(mut group.draining_work, s) {
-            mux_peer_send_work_done(mut group, take work)
+        if let Some((leg, take work)) = map.remove(mut group.draining_work, s) {
+            mux_peer_send_work_done(mut group, leg, DueEnd, take work)
         }
     }
     // Close this inbox before telling other loops that their clients are gone, so two
     // loops that end together cannot wait on each other.
     close_front_inbox(take inbox)
-    front_flush_pending_sends_closing(mut group)
+    front_flush_lanes_closing(mut group)
     release_front_legs(take away)
     let stopped_accepting = place_closed
         && ((parked && !needs_ack) || option.is_some(admission_cut))

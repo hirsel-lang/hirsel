@@ -9,13 +9,6 @@ type RouteLeg: send {
 
 type FrontLegRefusal: send = Full | InvalidTarget
 
-fn front_leg_refusal_status(refusal: FrontLegRefusal) -> u16 noalloc {
-    match refusal {
-        Full => 503u16,
-        InvalidTarget => 400u16,
-    }
-}
-
 pub type RouteRole: codec + send = HolderRoute | RemoteRoute(u64) | ReaderRoute
 
 pub type PlaceCaller: codec + send {
@@ -30,11 +23,14 @@ type HolderEntry = LiveHolder(PlaceHolder, u64, Sender[FrontEvent]) | NoHolder
 
 type PlaceEntry {
     holder: HolderEntry,
+    holder_busy: bool,
     reader: Option[(u64, Sender[FrontEvent])],
+    reader_busy: bool,
 }
 
 type PlaceAnswer: send =
     PlaceLive(Sender[FrontEvent], Option[PlaceCaller])
+    | PlaceBusy
     | PlaceStopped
     | PlaceUnknown
 
@@ -54,6 +50,8 @@ type DirectoryOrder: send =
     RegisterPlace(Bytes, u64, RouteRole, Sender[FrontEvent])
     | AdmitEdge(EdgeQuotaRequest)
     | StopPlace(Bytes, u64, RouteRole)
+    // Its Front holds as many unsent refusals as it may, or has sent them all again.
+    | BusyPlace(Bytes, u64, RouteRole, bool)
     | ResolvePlace(Bytes, Option[u64], Sender[PlaceAnswer])
     | LinkPlace(Bytes, Sender[PlaceLink], Option[(u64, Sender[IngressEvent])])
     | CancelLink(Bytes, u64)
@@ -124,11 +122,39 @@ fn live_place(key: Bytes, entry: PlaceEntry, reader: Option[u64]) -> Option[Plac
         }
     }
     if let Some((_, port)) = entry.reader {
-        return Some(PlaceLive(channel.sender(port), None))
+        return Some(
+            if entry.reader_busy {
+                PlaceBusy
+            } else {
+                PlaceLive(channel.sender(port), None)
+            },
+        )
     }
     match entry.holder {
+        LiveHolder(..) if entry.holder_busy => Some(PlaceBusy),
         LiveHolder(_, _, port) => Some(PlaceLive(channel.sender(port), None)),
         NoHolder => None,
+    }
+}
+
+fn place_registered(entry: PlaceEntry, origin: u64, role: RouteRole) -> bool noalloc {
+    match role {
+        ReaderRoute => match entry.reader {
+            Some((registered, _)) => registered == origin,
+            None => false,
+        },
+        HolderRoute => match entry.holder {
+            LiveHolder(LocalHolder(_), registered, _) => registered == origin,
+            _ => false,
+        },
+        RemoteRoute(expected) => match entry.holder {
+            LiveHolder(
+                RemoteHolder(node),
+                registered,
+                _,
+            ) => registered == origin && expected == node,
+            _ => false,
+        },
     }
 }
 
@@ -311,7 +337,12 @@ fn serve_front_directory(
             RegisterPlace(take key, origin, role, take port) => {
                 let mut entry = match map.remove(mut places, key) {
                     Some(take held) => take held,
-                    None => PlaceEntry(holder: NoHolder, reader: None),
+                    None => PlaceEntry(
+                        holder: NoHolder,
+                        holder_busy: false,
+                        reader: None,
+                        reader_busy: false,
+                    ),
                 }
                 match role {
                     HolderRoute => {
@@ -324,7 +355,26 @@ fn serve_front_directory(
                         entry.reader = Some((origin, take port))
                     },
                 }
+                if role_reads(role) {
+                    entry.reader_busy = false
+                } else {
+                    entry.holder_busy = false
+                }
                 serve_place_waiters(key, entry, mut waiting)
+                map.insert(mut places, take key, take entry)
+            },
+            BusyPlace(take key, origin, role, busy) => {
+                let Some(take held) = map.remove(mut places, key) else {
+                    continue
+                }
+                let mut entry = take held
+                if place_registered(entry, origin, role) {
+                    if role_reads(role) {
+                        entry.reader_busy = busy
+                    } else {
+                        entry.holder_busy = busy
+                    }
+                }
                 map.insert(mut places, take key, take entry)
             },
             StopPlace(take key, origin, role) => {
@@ -332,37 +382,10 @@ fn serve_front_directory(
                     continue
                 }
                 let mut entry = take held
-                if role_reads(role) {
-                    let ours = match entry.reader {
-                        Some((registered, _)) => registered == origin,
-                        None => false,
-                    }
-                    if ours {
+                if place_registered(entry, origin, role) {
+                    if role_reads(role) {
                         entry.reader = None
-                    }
-                } else {
-                    let ours = match entry.holder {
-                        LiveHolder(
-                            LocalHolder(_),
-                            registered,
-                            _,
-                        ) => registered == origin
-                            && match role {
-                                HolderRoute => true,
-                                _ => false,
-                            },
-                        LiveHolder(
-                            RemoteHolder(node),
-                            registered,
-                            _,
-                        ) => registered == origin
-                            && match role {
-                                RemoteRoute(expected) => expected == node,
-                                _ => false,
-                            },
-                        _ => false,
-                    }
-                    if ours {
+                    } else {
                         entry.holder = NoHolder
                     }
                 }
@@ -876,6 +899,22 @@ fn hint_front_reader(routing: Option[FrontRouting], at: store.Position) {
     }
 }
 
+// False when the directory could not take it yet.
+fn tell_front_busy(routing: Option[FrontRouting], busy: bool) -> bool {
+    if let Some(held) = routing {
+        if let Some(key) = held.key {
+            return match channel.try_send(
+                held.orders,
+                BusyPlace(clone(key), held.origin, held.role, busy),
+            ) {
+                Error(Full(_)) => false,
+                _ => true,
+            }
+        }
+    }
+    true
+}
+
 fn stop_front_place(routing: Option[FrontRouting]) waits {
     if let Some(held) = routing {
         if let Some(key) = held.key {
@@ -921,11 +960,16 @@ fn place_target(uri: Bytes) -> FrontTarget {
     PlaceTarget(take key, end)
 }
 
-fn place_refusal(stopped: bool) -> Bytes {
-    if stopped {
-        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"refused\":\"place_stopped\"}"
-    } else {
-        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"refused\":\"place_unknown\"}"
+type PlaceRefusal = RefusedBusy | RefusedStopped | RefusedUnknown
+
+fn place_refusal(why: PlaceRefusal) -> Bytes {
+    match why {
+        RefusedBusy =>
+            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"refused\":\"place_busy\"}",
+        RefusedStopped =>
+            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"refused\":\"place_stopped\"}",
+        RefusedUnknown =>
+            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"refused\":\"place_unknown\"}",
     }
 }
 
@@ -1123,20 +1167,35 @@ fn front_leg_connection(group: FrontGroup, leg: LegId) -> Option[u64] noalloc {
     }
 }
 
+fn front_leg_room(group: FrontGroup) -> bool noalloc {
+    map.len(group.connections) + group.lane_ends < group.cfg.sockets_max
+        && front_announce_room(group)
+        && group.last_connection < FRONT_H1_READ_BIT - 1u64
+        && group.last_session < FRONT_H1_READ_BIT - 1u64
+}
+
+fn front_refuse_leg(
+    mut group: FrontGroup,
+    leg: LegId,
+    writes: ClientWriteSink,
+    take answer: ClientWriteOrder,
+) {
+    if let Some(take parcel) = write_parcel(writes, take answer) {
+        let _ = front_client_order(mut group, leg, DueAnswer, take parcel)
+    }
+}
+
 fn admit_front_leg(mut group: FrontGroup, take leg: RouteLeg, out: Sender[FrontIn]) -> bool waits {
     let RouteLeg(id, opening: take opening, orders: take orders, writes: take writes) = take leg
     if option.is_some(front_leg_connection(group, id)) {
         return false
     }
     let Some(route_key) = leg_route_key(group.index, opening.method, opening.uri) else {
-        let _ = send_write_order(writes, RefuseLeg(InvalidTarget))
+        front_refuse_leg(mut group, id, writes, RefuseLeg(InvalidTarget))
         return true
     }
-    if map.len(group.connections) >= group.cfg.sockets_max
-        || !front_announce_room(group)
-        || group.last_connection >= FRONT_H1_READ_BIT - 1u64
-        || group.last_session >= FRONT_H1_READ_BIT - 1u64 {
-        let _ = send_write_order(writes, RefuseLeg(Full))
+    if !front_leg_room(group) {
+        front_refuse_leg(mut group, id, writes, RefuseLeg(Full))
         return true
     }
     let FrontHead(
@@ -1186,16 +1245,12 @@ fn admit_front_mux_leg(
     out: Sender[FrontIn],
 ) -> bool waits {
     let MuxRouteLeg(id, opening: take opening, peer: take mux_peer) = take leg
-    if map.len(group.connections) >= group.cfg.sockets_max
-        || !front_announce_room(group)
-        || group.last_connection >= FRONT_H1_READ_BIT - 1u64
-        || group.last_session >= FRONT_H1_READ_BIT - 1u64
-        || option.is_some(front_leg_connection(group, id)) {
-        mux_peer_send_refused(mut group, take mux_peer, MuxLegRefused)
+    if !front_leg_room(group) || option.is_some(front_leg_connection(group, id)) {
+        mux_peer_send_refused(mut group, id, take mux_peer, MuxLegBusy)
         return true
     }
     let Some(route_key) = leg_route_key(group.index, opening.method, opening.uri) else {
-        mux_peer_send_refused(mut group, take mux_peer, MuxLegInvalid)
+        mux_peer_send_refused(mut group, id, take mux_peer, MuxLegInvalid)
         return true
     }
     let FrontHead(
@@ -1251,16 +1306,16 @@ fn abort_front_mux_leg(
     out: Sender[FrontIn],
 ) -> bool waits {
     let Some(id) = front_leg_connection(group, leg) else {
-        mux_peer_send_work_done(mut group, take mux_peer)
+        mux_peer_send_work_done(mut group, leg, DueAnswer, take mux_peer)
         return true
     }
     match stop_front_client_notify(mut group, id, false) {
         Some((session, Some(take report))) => {
-            map.insert(mut group.draining_work, session, take mux_peer)
+            map.insert(mut group.draining_work, session, (leg, take mux_peer))
             front_send(mut group, out, take report)
         },
         _ => {
-            mux_peer_send_work_done(mut group, take mux_peer)
+            mux_peer_send_work_done(mut group, leg, DueAnswer, take mux_peer)
             true
         },
     }
@@ -1283,21 +1338,10 @@ fn switch_front_leg(mut group: FrontGroup, session: u64, out: Sender[FrontIn]) -
     let Some(id) = front_connection_of(group, session) else {
         return true
     }
-    {
-        let Some(client) = map.get(group.connections, id) else {
-            return false
-        }
-        let Some(rel) = view client.relay else {
-            return true
-        }
-        if option.is_none(rel.leg) {
-            return true
-        }
-        if let Ok(()) = send_write_order(rel.writes, LegSwitched) {
-            return true
-        }
+    if !front_leg_session(group, session) {
+        return true
     }
-    finish_front_client(mut group, id, out)
+    front_leg_write(mut group, id, DueLeg, LegSwitched) || finish_front_client(mut group, id, out)
 }
 
 fn retire_front_leg(mut group: FrontGroup, id: u64) -> bool {
@@ -1311,8 +1355,8 @@ fn retire_front_leg(mut group: FrontGroup, id: u64) -> bool {
         if option.is_none(rel.leg) {
             return false
         }
-        let _ = send_write_order(rel.writes, LegDone)
     }
+    let _ = front_leg_write(mut group, id, DueEnd, LegDone)
     forget_front_leg(mut group, id)
     true
 }
@@ -1346,13 +1390,13 @@ fn front_finish_leg(
         || map.contains(group.rows, session) {
         return false
     }
-    if let Some(take work) = map.remove(mut group.draining_work, session) {
-        mux_peer_send_work_done(mut group, take work)
+    if let Some((leg, take work)) = map.remove(mut group.draining_work, session) {
+        mux_peer_send_work_done(mut group, leg, DueEnd, take work)
     }
     let Some(id) = front_connection_of(group, session) else {
         return true
     }
-    let sent = {
+    {
         let Some(client) = map.get(group.connections, id) else {
             return false
         }
@@ -1364,10 +1408,10 @@ fn front_finish_leg(
             H3Write(..) => {},
             _ => return false,
         }
-        match front_client_bytes(data, 0u64, list.len(data)) {
-            Some(take reply) => result.is_ok(send_write_order(rel.writes, WriteFinal(take reply))),
-            None => false,
-        }
+    }
+    let sent = match front_client_bytes(data, 0u64, list.len(data)) {
+        Some(take reply) => front_leg_write(mut group, id, DueEnd, WriteFinal(take reply)),
+        None => false,
     }
     if !sent {
         return finish_front_client(mut group, id, out)
@@ -1417,13 +1461,16 @@ fn on_placeless_event(mut group: FrontGroup, take ev: FrontEvent) waits {
             let _ = stop_front_client(mut group, id)
         },
         RelayOpen(take leg) => {
-            let _ = send_write_order(leg.writes, LegStopped)
+            front_refuse_leg(mut group, leg.id, leg.writes, LegStopped)
         },
         MuxLegOpen(take leg) => {
-            let MuxRouteLeg(peer: take peer, ..) = box.unbox(take leg)
-            mux_peer_send_refused(mut group, take peer, MuxLegRefused)
+            let MuxRouteLeg(id, peer: take peer, ..) = box.unbox(take leg)
+            mux_peer_send_refused(mut group, id, take peer, MuxLegStopped)
         },
-        MuxLegAbort(_, take peer) => mux_peer_send_work_done(mut group, take peer),
+        MuxLegAbort(
+            leg,
+            take peer,
+        ) => mux_peer_send_work_done(mut group, leg, DueAnswer, take peer),
         take other => on_front_transport(mut group, take other),
     }
 }

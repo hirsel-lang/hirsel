@@ -2816,7 +2816,7 @@ fn front_h2_unread_uploads_return_connection_credit(tasks: Tasks) -> Result[(), 
                     let _ = channel.send(owner, H2Cmd(conn_id, H2WriteOrder(sid, take order)))
                     let _ = channel.send(owner, H2Cmd(conn_id, H2WriteOrder(sid, LegDone)))
                 } else if ending == 1u64 {
-                    let _ = channel.send(owner, H2Cmd(conn_id, H2LegClosed(sid, MuxLegRefused)))
+                    let _ = channel.send(owner, H2Cmd(conn_id, H2LegClosed(sid, MuxLegStopped)))
                 } else {
                     let order = WriteFrame(round + 1u64, clone(b"not a response\r\n\r\n"))
                     let _ = channel.send(owner, H2Cmd(conn_id, H2WriteOrder(sid, take order)))
@@ -3187,5 +3187,369 @@ fn front_h2_own_target_full_inbox_no_deadlock_or_loss(tasks: Tasks) -> Result[()
     if report.written_sum != report.expected_written {
         return Error("OwnTarget Written receipts lost under full inbox")
     }
+    Ok(())
+}
+
+type FullInboxOrder: send =
+    FullCredit
+    | FullBody(Bytes)
+    | FullEnd(MuxLegEnd)
+    | FullFreed
+    | FullOther
+
+type FullInboxTo: send = FullH2(Receiver[FrontEvent]) | FullH3(Receiver[H3FrontInbox])
+
+fn full_inbox_write(take order: ClientWriteOrder, stream: u64) -> List[(u64, FullInboxOrder)] {
+    match take order {
+        WriteFrame(_, take data) => [(stream, FullBody(take data))],
+        WriteFinal(take data) => [(stream, FullBody(take data)), (stream, FullEnd(MuxLegDone))],
+        LegDone => [(stream, FullEnd(MuxLegDone))],
+        LegAborted => [(stream, FullEnd(MuxLegLost))],
+        _ => [(stream, FullOther)],
+    }
+}
+
+fn full_inbox_next(from: FullInboxTo, until: Until) -> Option[List[(u64, FullInboxOrder)]] waits {
+    match from {
+        FullH2(rx) => {
+            let Ok(H2Cmd(_, take cmd)) = channel.receive_until(rx, until) else {
+                return None
+            }
+            match take cmd {
+                H2ReadOrder(s, ReadCredit(..)) => Some([(int.widen(s), FullCredit)]),
+                H2WriteOrder(s, take order) => Some(full_inbox_write(take order, int.widen(s))),
+                H2LegClosed(s, end) => Some([(int.widen(s), FullEnd(end))]),
+                H2WorkDone(s) => Some([(int.widen(s), FullFreed)]),
+                _ => Some(list.new()),
+            }
+        },
+        FullH3(rx) => {
+            let Ok(take got) = channel.receive_until(rx, until) else {
+                return None
+            }
+            match take got {
+                H3ReadOrder(_, s, ReadCredit(..)) => Some([(s, FullCredit)]),
+                H3WriteOrder(_, s, take order) => Some(full_inbox_write(take order, s)),
+                H3LegClosed(_, s, end) => Some([(s, FullEnd(end))]),
+                H3WorkDone(_, s) => Some([(s, FullFreed)]),
+                _ => Some(list.new()),
+            }
+        },
+    }
+}
+
+fn full_inbox_peer(
+    h3: bool,
+    stream: u64,
+    h2_to: Sender[FrontEvent],
+    h3_to: Sender[H3FrontInbox],
+) -> MuxPeer {
+    if h3 {
+        MuxH3Peer(1u32, stream, channel.sender(h3_to))
+    } else {
+        MuxH2Peer(1u64, int.narrow(stream), channel.sender(h2_to))
+    }
+}
+
+fn full_inbox_open(stream: u64, take peer: MuxPeer, accepted: u64) -> FrontEvent {
+    let leg = MuxRouteLeg(
+        id: (9u64, 1u64, stream),
+        opening: FrontHead(
+            peer: Peer4(2130706433u32, 4000u16),
+            method: clone(b"GET"),
+            uri: clone(b"/full"),
+            route_key: None,
+            accepted,
+            trace: None,
+            caller: None,
+            credential: list.new(),
+            early: clone(b"GET /full HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        ),
+        peer: take peer,
+    )
+    MuxLegOpen(box.new(take leg))
+}
+
+fn full_inbox_sessions(mut input: FrontInput, count: u64) -> Option[List[u64]] waits {
+    let mut sessions: List[u64] = list.new()
+    while list.len(sessions) < count {
+        let Some(take frame) = next_front_frame(mut input, 16384u64) else {
+            return None
+        }
+        if let Some(Open(session: s, ..)) = decode_front_input(frame) {
+            list.push(mut sessions, s)
+        }
+    }
+    Some(take sessions)
+}
+
+// Whether the directory comes to offer the Place as live, or as busy.
+fn full_inbox_offered(asking: Option[FrontRouting], c: Clock, busy: bool) -> bool waits {
+    let end = int.saturating_add(host.mono_ns(c), 5000000000u64)
+    loop {
+        let (_, take answer) = resolve_front_place(asking, clone(b"full"), None, At(c, end))
+        let met = match take answer {
+            PlaceBusy => busy,
+            PlaceLive(..) => !busy,
+            _ => false,
+        }
+        if met {
+            return true
+        }
+        let now = host.mono_ns(c)
+        if now >= end {
+            return false
+        }
+        host.sleep_until(c, int.saturating_add(now, 1000000u64))
+    }
+}
+
+// RFC 9110 §9.2: a request the Place has served gets its reply once and whole. The client's
+// loop takes nothing until every reply is out, and its inbox has room for two orders.
+fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
+    let admitted = 6u64
+    let refused = 70u64
+    let world = h2_sim_world(tasks, 30383u64, false)
+    let (take dir, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let routing = front_routing(dir, 1u64, Some(clone(b"full")), HolderRoute)
+    let asking = front_routing(dir, 2u64, Some(clone(b"asking")), HolderRoute)
+    let (take host_link, take place_link) = local_front_link()
+    let (take place_in, take place_out) = split_front_link(take place_link)
+    let mut input = take place_in
+    let mut output = take place_out
+    let (take control, take commands) = front_group_control(64u64)
+    let group = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        take host_link,
+        take commands,
+        tasks,
+        world.clock,
+        take routing,
+        fn(take link, take inbox, take t, take c, take rt) -> Result[(), NetError] waits {
+            let mut cfg = std.http.defaults()
+            cfg.sockets_max = 6u64
+            run_front_group(
+                RoutedOnly,
+                take link,
+                t,
+                c,
+                take cfg,
+                GroupLimits(
+                    generation: 1u64,
+                    frame: 16384u64,
+                    reader_bytes: 262144u64,
+                    writer_bytes: 131072u64,
+                    scratch: 16384u64,
+                ),
+                Some(take inbox),
+                take rt,
+            )
+        },
+    )
+    let (h2_to, take h2_rx): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(2u64)
+    let (h3_to, take h3_rx): (Sender[H3FrontInbox], Receiver[H3FrontInbox]) = channel.new(2u64)
+    let from = if h3 {
+        FullH3(take h3_rx)
+    } else {
+        FullH2(take h2_rx)
+    }
+    let mut table: List[(String, String)] = list.new()
+    list.push(mut table, ("GET", "/full"))
+    if !write_front_frame(
+        mut output,
+        option.unwrap(encode_front_output(Routes(take table))),
+        16384u64,
+    ) {
+        return Error("the routes were not taken")
+    }
+    if !full_inbox_offered(asking, world.clock, false) {
+        return Error("the Place never came up")
+    }
+    // The Place never says that it let a request go. The second round still finds every slot
+    // free, after complete replies, refusals and requests that their client gave up.
+    let given_up = 1000u64
+    for round in 0 .. 2u64 {
+        let first = round * 128u64 + 1u64
+        let until = At(world.clock, int.saturating_add(host.mono_ns(world.clock), 5000000000u64))
+        let now = host.mono_ns(world.clock)
+        if round == 1u64 {
+            for i in 0 .. admitted {
+                let peer = full_inbox_peer(h3, given_up + i, h2_to, h3_to)
+                let _ = channel.send(control.events, full_inbox_open(given_up + i, take peer, now))
+            }
+            let Some(_) = full_inbox_sessions(mut input, admitted) else {
+                return Error("a request found no room after refusals and complete replies")
+            }
+            for i in 0 .. admitted {
+                let peer = full_inbox_peer(h3, given_up + i, h2_to, h3_to)
+                let leg: LegId = (9u64, 1u64, given_up + i)
+                let _ = channel.send(control.events, MuxLegAbort(leg, take peer))
+            }
+        }
+        for i in 0 .. admitted + refused {
+            let peer = full_inbox_peer(h3, first + i, h2_to, h3_to)
+            let _ = channel.send(control.events, full_inbox_open(first + i, take peer, now))
+        }
+        let Some(take sessions) = full_inbox_sessions(mut input, admitted) else {
+            return Error("a request found no room after its predecessors were given up")
+        }
+        let mut replies: List[FrontOut] = list.new()
+        for i in 0 .. admitted {
+            list.push(mut replies, Credit(sessions[i], 4096u64))
+        }
+        for i in 0 .. admitted {
+            let reply = h2_backpressure_pattern(900u64 + i, round * 128u64 + i)
+            let s = sessions[i]
+            if i % 2u64 == 0u64 {
+                list.push(mut replies, Final(s, take reply))
+            } else {
+                list.push(mut replies, Frames([(s, list.len(reply))], take reply))
+                list.push(mut replies, Reusable(s))
+            }
+        }
+        for reply in replies {
+            if !write_front_frame(mut output, option.unwrap(encode_front_output(reply)), 16384u64) {
+                return Error("the group stopped taking replies")
+            }
+        }
+        // The requests the Front could not admit wait for an answer too, so it takes no more.
+        if !full_inbox_offered(asking, world.clock, true) {
+            return Error("a Front with too many waiting answers was still offered requests")
+        }
+        let mut credited: List[bool] = list.new()
+        let mut bodies: List[Bytes] = list.new()
+        let mut ends: List[Option[MuxLegEnd]] = list.new()
+        for _ in 0 .. admitted + refused {
+            list.push(mut credited, false)
+            list.push(mut bodies, list.new())
+            list.push(mut ends, None)
+        }
+        let mut open = admitted + refused
+        while open != 0u64 {
+            let Some(take orders) = full_inbox_next(from, until) else {
+                return Error(h2_law_why("a request got no complete reply", round, open))
+            }
+            for (stream, order) in orders {
+                if stream >= given_up {
+                    return Error("the Place still had a request that its client gave up")
+                }
+                let i = stream - first
+                if option.is_some(ends[i]) {
+                    return Error(h2_law_why("an order came after its reply's end", round, i))
+                }
+                match order {
+                    FullCredit => {
+                        if list.len(bodies[i]) != 0u64 {
+                            return Error(h2_law_why("a reply passed its credit", round, i))
+                        }
+                        credited[i] = true
+                    },
+                    FullBody(data) => list.append(mut bodies[i], data),
+                    FullEnd(end) => {
+                        ends[i] = Some(end)
+                        open -= 1u64
+                    },
+                    FullFreed => return Error(h2_law_why("a reply was given up", round, i)),
+                    FullOther => {},
+                }
+            }
+        }
+        for i in 0 .. admitted + refused {
+            if i >= admitted {
+                if credited[i] || ends[i] != Some(MuxLegBusy) || list.len(bodies[i]) != 0u64 {
+                    return Error(h2_law_why("a request over the limit was not refused", round, i))
+                }
+            } else if !credited[i]
+                || ends[i] != Some(MuxLegDone)
+                || bodies[i] != h2_backpressure_pattern(900u64 + i, round * 128u64 + i) {
+                return Error(h2_law_why("a request got another reply", round, i))
+            }
+        }
+        if !full_inbox_offered(asking, world.clock, false) {
+            return Error("a Front whose answers have left was still called busy")
+        }
+    }
+    // With its Place gone, the Front gives back every request that the Place still had.
+    let _ = take output
+    let _ = take input
+    let mut freed = 0u64
+    let until = At(world.clock, int.saturating_add(host.mono_ns(world.clock), 5000000000u64))
+    while freed < admitted {
+        let Some(take orders) = full_inbox_next(from, until) else {
+            return Error(h2_law_why("a request outlived its Place", 2u64, freed))
+        }
+        for (_, order) in orders {
+            if let FullFreed = order {
+                freed += 1u64
+            }
+        }
+    }
+    let _ = task.join(take group)
+    let _ = take dir
+    let _ = task.cancel_join(take dir_task)
+    let H2SimWorld(ticker: take ticker, link: take link, ..) = take world
+    let _ = task.cancel_join(take link)
+    let _ = task.cancel_join(take ticker)
+    Ok(())
+}
+
+@test
+fn front_full_h2_inbox_keeps_every_reply(tasks: Tasks) -> Result[(), String] waits {
+    front_full_inbox_case(tasks, false)
+}
+
+@test
+fn front_full_h3_inbox_keeps_every_reply(tasks: Tasks) -> Result[(), String] waits {
+    front_full_inbox_case(tasks, true)
+}
+
+// RFC 9113 §8.7: a reset request is given up, so its Place is told whatever its inbox holds.
+@test
+fn front_h2_reset_reaches_a_place_with_a_full_inbox(tasks: Tasks) -> Result[(), String] waits {
+    let H2LawTarget(
+        world: take world,
+        dir: take dir,
+        dir_task: take dir_task,
+        place: take place,
+        group: take group,
+        control: take control,
+        listener: take listener,
+        target_tx: take target_tx,
+        target_rx: take target_rx,
+        cli_r: take cli_r,
+        cli_w: take cli_w0,
+        until,
+        conn_window: _,
+    ) = h2_law_target(tasks, 30384u64, 1u64)?
+    let mut cli_w = take cli_w0
+    let mut open: Bytes = list.new()
+    let block = h2_backpressure_post_block(b"/place/target/upload", b"localhost", 1000u64)
+    h2_law_headers(mut open, 1u32, false, block)
+    if !h2_law_send(mut cli_w, open) {
+        return Error("could not open the upload")
+    }
+    let Ok(MuxLegOpen(take opened)) = channel.receive_until(target_rx, until) else {
+        return Error("the upload was not routed")
+    }
+    let MuxRouteLeg(id: opened_id, ..) = box.unbox(take opened)
+    let _ = channel.send(target_tx, LinkRoom)
+    if !h2_law_send(mut cli_w, h2_law_raw_frame(0x3u8, 0x0u8, 1u32, [0u8, 0u8, 0u8, 8u8])) {
+        return Error("could not reset the upload")
+    }
+    host.sleep_until(world.clock, int.saturating_add(host.mono_ns(world.clock), 20000000u64))
+    loop {
+        match channel.receive_until(target_rx, until) {
+            Ok(MuxLegAbort(id, _)) => {
+                assert(id == opened_id)
+                break
+            },
+            Ok(_) => {},
+            Error(_) => return Error("the Place was never told of the reset"),
+        }
+    }
+    let _ = take cli_w
+    let _ = take cli_r
+    h2_law_target_stop(take world, take group, take place, take dir, take dir_task)
     Ok(())
 }
