@@ -1618,7 +1618,8 @@ can take the HTTP address of one Place. Dev refuses any other address it asks fo
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
 manifest does not set.
 It also refuses an `app.grants` that leaves out a grant the Place's manifest declares, because
-the build takes every declared grant.
+dev builds a Place with every grant its manifest declares. A foreground program gets only the
+grants the App permits, as under `hirsel run`.
 
 **Addresses.** Dev binds to `127.0.0.1`. The public port defaults to a free one that dev
 chooses, and every other listener to port 0, so sessions from different checkouts can run
