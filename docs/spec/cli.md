@@ -1304,10 +1304,12 @@ Give it with `--proof FILE`, and repeat it for more proofs. The build puts the p
 [its files](cli-tools.md#the-files-of-a-proof), reads what the theorem says and has con-leche check
 all of it, on every build. It fetches none of those files.
 
-The build compiles every function again, proves the selected code again and compares it, and the
+The build compiles the function again, proves the selected code again and compares it, and the
 failure records after it, with the bytes in the finished executable. What the selection file says
-about itself counts for nothing. It neither reads nor writes a cache, so a later build
-without `--selection` gives the compiler's own executable. It fails, with no output, when:
+about itself counts for nothing. The code of the other functions may come from the
+[user cache](#portable-compilation-cache), as in a build without `--selection`. The build changes nothing there
+and keeps no verdict, so it proves everything again each time, and a later build without
+`--selection` gives the compiler's own executable. It fails, with no output, when:
 
 - the function's lowered body, signature, package, target, ABI, processor features or own code
   differ from the ones in the selection
