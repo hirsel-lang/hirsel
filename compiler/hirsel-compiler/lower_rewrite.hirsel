@@ -286,9 +286,18 @@ fn passed_body(
         rw_validate(w, ir.After, mut work, mut at, clock)?
     }
     let joined = rw_replaced(b, take split, whole_vectors, PASS_VECTORS, mut work, clock, mut known)
-    let pruned = rw_replaced(
+    let divided = rw_replaced(
         b,
         take joined,
+        expand_const_div,
+        PASS_VECTORS,
+        mut work,
+        clock,
+        mut known,
+    )
+    let pruned = rw_replaced(
+        b,
+        take divided,
         without_unreached,
         PASS_VECTORS,
         mut work,
@@ -501,6 +510,25 @@ fn rw_propose(inst: ir.Inst, known: Words, k: u64) -> Option[Rewrite] {
                     ir.Min | ir.Max => return None,
                 }
                 return Some(Fold(inst: k, bits: bits))
+            }
+            if op == ir.Sub && l == x {
+                return Some(Fold(inst: k, bits: 0))
+            }
+            if op == ir.BitXor && l == x && f == None {
+                return Some(Fold(inst: k, bits: 0))
+            }
+            if (op == ir.BitAnd && f == None || op == ir.Mul)
+                && (word_known(known, l) == Some(0) || word_known(known, x) == Some(0)) {
+                return Some(Fold(inst: k, bits: 0))
+            }
+            if op == ir.BitOr
+                && f == None
+                && (ty == ir.U64 || ty == ir.I64)
+                && (
+                    word_known(known, l) == Some(18446744073709551615)
+                        || word_known(known, x) == Some(18446744073709551615)
+                ) {
+                return Some(Fold(inst: k, bits: 18446744073709551615))
             }
             let word = op == ir.Add || op == ir.Sub || op == ir.Mul
             if word && ty == ir.I64 && f != None && is_bounded(known, l) && is_bounded(known, x) {
@@ -839,12 +867,14 @@ fn rw_binary(
     let bitwise = op == ir.BitAnd || op == ir.BitOr || op == ir.BitXor
     let div_rem = op == ir.Div || op == ir.Rem
     let shift = op == ir.Shl || op == ir.Shr
-    if (bitwise && checked)
-        || (div_rem && !checked)
-        || (!bitwise && !div_rem && !shift && !checked && ty != ir.I64) {
+    if (bitwise && checked) || (!bitwise && !div_rem && !shift && !checked && ty != ir.I64) {
         return Error(NotSupported)
     }
-    rw_typed(op, ty, checked, l, r)
+    let out = rw_typed(op, ty, checked, l, r)?
+    if div_rem && !checked && out == None {
+        return Error(NotSupported)
+    }
+    Ok(out)
 }
 
 fn rw_compare(op: ir.CompareOp, ty: ir.Int, l: u64, r: u64) -> Result[bool, Unknown] {
@@ -875,6 +905,31 @@ fn rw_judge_fold(b: ir.Body, k: u64, claimed: u64) -> Verdict {
         ir.Binary(op: op, ty: ty, left: l, right: x, fail: f, ..) => {
             let (p, q) = match rw_operand_words(b, t, k, l, x) {
                 Ok(words) => words,
+                Error(NotConstant) => {
+                    if (op == ir.Sub || op == ir.BitXor && f == None) && l == x && claimed == 0 {
+                        return Proved(ExactConstants)
+                    }
+                    if (op == ir.BitAnd && f == None || op == ir.Mul) && claimed == 0 {
+                        let mut s1 = RW_RESOLVE_STEPS
+                        let mut s2 = RW_RESOLVE_STEPS
+                        if rw_resolve(b, t, k, l, mut s1) == Known(0)
+                            || rw_resolve(b, t, k, x, mut s2) == Known(0) {
+                            return Proved(ExactConstants)
+                        }
+                    }
+                    if op == ir.BitOr
+                        && f == None
+                        && (ty == ir.U64 || ty == ir.I64)
+                        && claimed == 18446744073709551615 {
+                        let mut s1 = RW_RESOLVE_STEPS
+                        let mut s2 = RW_RESOLVE_STEPS
+                        if rw_resolve(b, t, k, l, mut s1) == Known(18446744073709551615)
+                            || rw_resolve(b, t, k, x, mut s2) == Known(18446744073709551615) {
+                            return Proved(ExactConstants)
+                        }
+                    }
+                    return Unproved(NotConstant)
+                }
                 Error(why) => return Unproved(why),
             }
             match rw_binary(op, ty, f != None, p, q) {
@@ -957,24 +1012,32 @@ fn rw_span(b: ir.Body, t: u64, at: u64, v: ir.ValueId) -> RwSpan {
             }
             ir.Binary(
                 op: ir.Rem,
-                ty: ir.I64,
+                ty: ty,
                 right: x,
-                fail: Some(_),
+                fail: fail,
                 ..,
-            ) => match rw_resolve(b, t, k, x, mut steps) {
-                Known(0) => Empty,
-                Known(c) => {
-                    let d = rw_as_signed(c)
-                    if d == RW_I64_MIN {
-                        Within(lo: RW_I64_MIN, hi: RW_I64_MAX)
+            ) if ty == ir.I64 && fail != None || !rw_signed(ty) => {
+                match rw_resolve(b, t, k, x, mut steps) {
+                    Known(0) => Empty,
+                    Known(c) => if !rw_signed(ty) {
+                        if c <= 9223372036854775807 {
+                            Within(lo: 0, hi: rw_as_signed(c) - 1)
+                        } else {
+                            Within(lo: RW_I64_MIN, hi: RW_I64_MAX)
+                        }
                     } else {
-                        let a = int.abs(d)
-                        Within(lo: 1 - a, hi: a - 1)
-                    }
+                        let d = rw_as_signed(c)
+                        if d == RW_I64_MIN {
+                            Within(lo: RW_I64_MIN, hi: RW_I64_MAX)
+                        } else {
+                            let a = int.abs(d)
+                            Within(lo: 1 - a, hi: a - 1)
+                        }
+                    },
+                    Cut => Cutoff,
+                    Varies => Within(lo: RW_I64_MIN, hi: RW_I64_MAX),
                 }
-                Cut => Cutoff,
-                Varies => Within(lo: RW_I64_MIN, hi: RW_I64_MAX),
-            },
+            }
             _ => Within(lo: RW_I64_MIN, hi: RW_I64_MAX),
         }
     }

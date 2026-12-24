@@ -8,8 +8,12 @@ const FACT_CLIMB: u64 = 48
 const FACT_DEPTH: u64 = 3
 
 type Facts {
-    // The greatest word each value can be.
+    // The least and greatest word each value can be, as unsigned 64-bit numbers.
+    lo: List[u64],
     top: List[u64],
+    // Known 0-bits and known 1-bits of each 64-bit word. Invariant: (zeros & ones) == 0.
+    zeros: List[u64],
+    ones: List[u64],
     // Whether the operation that defines a value can't wrap.
     exact: List[bool],
     signed: List[bool],
@@ -28,8 +32,14 @@ type Order: plain {
 
 fn no_facts(b: ir.Body) -> Facts {
     let n: u64 = int.widen(b.values)
+    let mut lo: List[u64] = ir.empty_list()
+    ir.fill(mut lo, n, 0)
     let mut top: List[u64] = ir.empty_list()
     ir.fill(mut top, n, 18446744073709551615)
+    let mut zeros: List[u64] = ir.empty_list()
+    ir.fill(mut zeros, n, 0)
+    let mut ones: List[u64] = ir.empty_list()
+    ir.fill(mut ones, n, 0)
     let mut exact: List[bool] = ir.empty_list()
     ir.fill(mut exact, n, false)
     let mut signed: List[bool] = ir.empty_list()
@@ -43,7 +53,16 @@ fn no_facts(b: ir.Body) -> Facts {
             enters[ir.value_name(ir.param(b, t, i))] = (t, i)
         }
     }
-    Facts(top: take top, exact: take exact, signed: take signed, at: take at, enters: take enters)
+    Facts(
+        lo: take lo,
+        top: take top,
+        zeros: take zeros,
+        ones: take ones,
+        exact: take exact,
+        signed: take signed,
+        at: take at,
+        enters: take enters,
+    )
 }
 
 // How many ways into a block a question about its parameter follows.
@@ -198,32 +217,133 @@ fn filled(x: u64) -> u64 {
     18446744073709551615 >> int.widen::[u32, u64](int.leading_zeros(x))
 }
 
+fn refine(mut k: Facts, name: u64, lo_in: u64, hi_in: u64, z_in: u64, o_in: u64) {
+    if (z_in & o_in) != 0 {
+        k.lo[name] = 0
+        k.top[name] = 18446744073709551615
+        k.zeros[name] = 0
+        k.ones[name] = 0
+        return
+    }
+    let lo = more(lo_in, o_in)
+    let hi = fewer(hi_in, ~z_in)
+    if lo > hi {
+        k.lo[name] = 0
+        k.top[name] = 18446744073709551615
+        k.zeros[name] = 0
+        k.ones[name] = 0
+        return
+    }
+    let fixed = ~filled(lo ^ hi)
+    let z = z_in | ((~lo) & fixed)
+    let o = o_in | (lo & fixed)
+    if (z & o) != 0 {
+        k.lo[name] = lo
+        k.top[name] = hi
+        k.zeros[name] = z_in
+        k.ones[name] = o_in
+        return
+    }
+    k.lo[name] = lo
+    k.top[name] = hi
+    k.zeros[name] = z
+    k.ones[name] = o
+}
+
+fn known_add_bits(az: u64, ao: u64, cz: u64, co: u64) -> (u64, u64) {
+    let sum_lo = int.wrapping_add(ao, co)
+    let sum_hi = int.wrapping_add(~az, ~cz)
+    let cin_min = sum_lo ^ ao ^ co
+    let cin_max = sum_hi ^ (~az) ^ (~cz)
+    let uncertain = (cin_min ^ cin_max) | (~(az | ao)) | (~(cz | co))
+    let known = ~uncertain
+    ((~sum_lo) & known, sum_lo & known)
+}
+
+fn known_sub_bits(az: u64, ao: u64, cz: u64, co: u64) -> (u64, u64) {
+    let sum_lo = int.wrapping_add(int.wrapping_add(ao, cz), 1)
+    let sum_hi = int.wrapping_add(int.wrapping_add(~az, ~co), 1)
+    let cin_min = sum_lo ^ ao ^ cz
+    let cin_max = sum_hi ^ (~az) ^ (~co)
+    let uncertain = (cin_min ^ cin_max) | (~(az | ao)) | (~(cz | co))
+    let known = ~uncertain
+    ((~sum_lo) & known, sum_lo & known)
+}
+
+fn known_mul_zeros(az: u64, cz: u64) -> u64 {
+    let am = ~az
+    let cm = ~cz
+    if am == 0 || cm == 0 {
+        return 18446744073709551615
+    }
+    let tz = int.widen::[u32, u64](int.trailing_zeros(am))
+        + int.widen::[u32, u64](int.trailing_zeros(cm))
+    if tz >= 64 {
+        18446744073709551615
+    } else if tz == 0 {
+        0
+    } else {
+        (1u64 << tz) - 1
+    }
+}
+
+fn rem_from_div(b: ir.Body, s: Sums, to: List[u64], k: Facts, x: u64, back: u64) -> Option[u64] {
+    if k.at[back] == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Mul, left: ml, right: mr, fail: None, ..) = b.insts[k.at[back]] else {
+        return None
+    }
+    let a = pr_resolve(to, ir.value_name(ml))
+    let c = pr_resolve(to, ir.value_name(mr))
+    for (q, dv) in [(a, c), (c, a)] {
+        if k.at[q] == PR_NONE {
+            continue
+        }
+        let ir.Binary(op: ir.Div, ty: dty, left: dl, right: dr, ..) = b.insts[k.at[q]] else {
+            continue
+        }
+        let dl_n = pr_resolve(to, ir.value_name(dl))
+        let dr_n = pr_resolve(to, ir.value_name(dr))
+        let nonneg = !rw_signed(dty) || more(k.top[x], k.top[dv]) <= greatest(dty)
+        if dl_n == x && equal_words(s, dr_n, dv) && nonneg {
+            return Some(fewer(k.top[x], more(k.top[dv], 1) - 1))
+        }
+    }
+    None
+}
+
 // Notes what instruction `i`, whose operands are settled, says about its result.
 fn learn(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, i: u64, mut notes: Option[Asker]) {
     match b.insts[i] {
         ir.Const(result: r, bits: bits) => {
-            k.top[ir.value_name(r)] = bits
-            k.at[ir.value_name(r)] = i
+            let name = ir.value_name(r)
+            k.at[name] = i
+            refine(mut k, name, bits, bits, ~bits, bits)
         }
         // Wherever a build puts a literal's header, it lies below the end of the static room,
         // and so does every function's number.
         ir.Literal(result: r, ..) => {
-            k.top[ir.value_name(r)] = check.STATIC + check.STATIC_ROOM - 1
-            k.at[ir.value_name(r)] = i
+            let name = ir.value_name(r)
+            k.at[name] = i
+            refine(mut k, name, 0, check.STATIC + check.STATIC_ROOM - 1, 0, 0)
         }
         ir.Compare(result: r, ..) => {
-            k.top[ir.value_name(r)] = 1
-            k.at[ir.value_name(r)] = i
+            let name = ir.value_name(r)
+            k.at[name] = i
+            refine(mut k, name, 0, 1, ~1u64, 0)
         }
         ir.Read(result: r, address: a) => {
+            let name = ir.value_name(r)
             let row = b.addresses[int.widen(a.id)]
             if row.steps.len > 0 {
                 match b.steps[ir.end(row.steps) - 1] {
                     ir.Byte(_) => {
-                        k.top[ir.value_name(r)] = 255
+                        refine(mut k, name, 0, 255, ~255u64, 0)
                     }
                     ir.Lane(width: w, signed: false, ..) if w < 8 => {
-                        k.top[ir.value_name(r)] = (1u64 << (int.widen::[u8, u64](w) * 8)) - 1
+                        let mask = (1u64 << (int.widen::[u8, u64](w) * 8)) - 1
+                        refine(mut k, name, 0, mask, ~mask, 0)
                     }
                     _ => {}
                 }
@@ -235,34 +355,197 @@ fn learn(b: ir.Body, s: Sums, to: List[u64], mut k: Facts, i: u64, mut notes: Op
             k.at[name] = i
             k.exact[name] = k.exact[name] || f != None
             k.signed[name] = rw_signed(ty)
-            let a = k.top[pr_resolve(to, ir.value_name(l))]
+            let la = pr_resolve(to, ir.value_name(l))
             let y = pr_resolve(to, ir.value_name(x))
+            let a_lo = k.lo[la]
+            let a = k.top[la]
+            let az = k.zeros[la]
+            let ao = k.ones[la]
+            let c_lo = k.lo[y]
             let c = k.top[y]
+            let cz = k.zeros[y]
+            let co = k.ones[y]
             let limit = greatest(ty)
             let plain = !rw_signed(ty) || a <= limit && c <= limit
-            let known = match op {
-                ir.BitAnd => fewer(a, c),
-                ir.BitOr | ir.BitXor => filled(a | c),
-                ir.Add if plain => fewer(added(a, c), midpoint(b, s, to, k, l, x, i, mut notes)),
-                ir.Add => midpoint(b, s, to, k, l, x, i, mut notes),
-                ir.Mul if plain => multiplied(a, c),
-                ir.Sub if f == None && ty == ir.I64 => {
-                    remainder_top(b, s, to, k, pr_resolve(to, ir.value_name(l)), y)
+            let mut lo = 0u64
+            let mut hi = 18446744073709551615u64
+            let mut z = 0u64
+            let mut o = 0u64
+            match op {
+                ir.BitAnd => {
+                    z = az | cz
+                    o = ao & co
+                    lo = o
+                    hi = fewer(a, c)
                 }
-                ir.Sub if k.exact[name] && !rw_signed(ty) => a,
-                ir.Div if plain => a,
-                ir.Rem if plain => fewer(a, more(c, 1) - 1),
-                ir.Shr if plain && s.root[y] == PR_NONE => a >> (s.offset[y] & 63),
-                ir.Shr if plain => a,
-                _ => 18446744073709551615,
+                ir.BitOr => {
+                    z = az & cz
+                    o = ao | co
+                    lo = more(a_lo, c_lo)
+                    hi = filled(a | c)
+                }
+                ir.BitXor => {
+                    z = (az & cz) | (ao & co)
+                    o = (az & co) | (ao & cz)
+                    hi = filled(a | c)
+                }
+                ir.Add => {
+                    let (kz, ko) = known_add_bits(az, ao, cz, co)
+                    z = kz
+                    o = ko
+                    let mid = midpoint(b, s, to, k, l, x, i, mut notes)
+                    if plain {
+                        if let Some(sum) = int.checked_add(a, c) {
+                            lo = a_lo + c_lo
+                            hi = fewer(sum, mid)
+                        } else {
+                            hi = mid
+                        }
+                    } else {
+                        hi = mid
+                    }
+                }
+                ir.Mul => {
+                    z = known_mul_zeros(az, cz)
+                    if plain {
+                        if let Some(prod) = int.checked_mul(a, c) {
+                            lo = a_lo * c_lo
+                            hi = prod
+                        }
+                    }
+                }
+                ir.Sub => {
+                    if f == None {
+                        if let Some(rem_hi) = rem_from_div(b, s, to, k, la, y) {
+                            k.exact[name] = true
+                            k.signed[name] = false
+                            lo = 0
+                            hi = rem_hi
+                            refine(mut k, name, lo, hi, 0, 0)
+                            return
+                        }
+                    }
+                    let (kz, ko) = known_sub_bits(az, ao, cz, co)
+                    z = kz
+                    o = ko
+                    if k.exact[name] && !rw_signed(ty) {
+                        lo = if a_lo > c {
+                            a_lo - c
+                        } else {
+                            0
+                        }
+                        hi = if a >= c_lo {
+                            a - c_lo
+                        } else {
+                            0
+                        }
+                    } else if (ty == ir.I64 || ty == ir.U64) && a_lo >= c {
+                        lo = a_lo - c
+                        hi = a - c_lo
+                    }
+                }
+                ir.Div if plain => {
+                    lo = if c > 0 {
+                        a_lo / c
+                    } else {
+                        0
+                    }
+                    hi = if c_lo > 0 {
+                        a / c_lo
+                    } else {
+                        a
+                    }
+                }
+                ir.Rem if plain => {
+                    if a < c_lo {
+                        lo = a_lo
+                        hi = a
+                        z = az
+                        o = ao
+                    } else {
+                        lo = 0
+                        hi = fewer(a, more(c, 1) - 1)
+                    }
+                }
+                ir.Shr if plain => {
+                    if s.root[y] == PR_NONE {
+                        let sh = s.offset[y] & 63
+                        lo = a_lo >> sh
+                        hi = a >> sh
+                        z = (az >> sh)
+                            | (
+                                if sh == 0 {
+                                    0u64
+                                } else {
+                                    18446744073709551615u64 << (64 - sh)
+                                }
+                            )
+                        o = ao >> sh
+                    } else {
+                        lo = if c < 64 {
+                            a_lo >> c
+                        } else {
+                            0
+                        }
+                        hi = if c_lo < 64 {
+                            a >> c_lo
+                        } else {
+                            a
+                        }
+                    }
+                }
+                ir.Shl if s.root[y] == PR_NONE => {
+                    let sh = s.offset[y] & 63
+                    let raw_z = (az << sh)
+                        | (
+                            if sh == 0 {
+                                0u64
+                            } else {
+                                (1u64 << sh) - 1
+                            }
+                        )
+                    let raw_o = ao << sh
+                    let w = direct_bits(ty)
+                    if w < 64 {
+                        let low_mask = (1u64 << w) - 1
+                        let sign_bit = 1u64 << (w - 1)
+                        let hi_mask = ~low_mask
+                        if !rw_signed(ty) {
+                            z = (raw_z & low_mask) | hi_mask
+                            o = raw_o & low_mask
+                        } else if (raw_z & sign_bit) != 0 {
+                            z = (raw_z & low_mask) | hi_mask
+                            o = raw_o & low_mask
+                        } else if (raw_o & sign_bit) != 0 {
+                            z = raw_z & low_mask
+                            o = (raw_o & low_mask) | hi_mask
+                        } else {
+                            z = raw_z & low_mask
+                            o = raw_o & low_mask
+                        }
+                    } else {
+                        z = raw_z
+                        o = raw_o
+                    }
+                    if (!rw_signed(ty) && (ty == ir.U64 || k.exact[name]) && a <= (limit >> sh))
+                        || (ty == ir.I64 && f == None && a <= (18446744073709551615u64 >> sh)) {
+                        lo = a_lo << sh
+                        hi = a << sh
+                    }
+                }
+                _ => {}
             }
             // Unchecked arithmetic works on whole words.
             let word = op == ir.Add || op == ir.Sub || op == ir.Mul
-            k.top[name] = if rw_signed(ty) || word && !k.exact[name] {
-                known
-            } else {
-                fewer(known, limit)
+            if !rw_signed(ty) && !(word && !k.exact[name]) {
+                hi = fewer(hi, limit)
+            } else if rw_signed(ty)
+                && plain
+                && k.exact[name]
+                && (op == ir.Add || op == ir.Mul || op == ir.Div || op == ir.Rem || op == ir.Shr) {
+                hi = fewer(hi, limit)
             }
+            refine(mut k, name, lo, hi, z, o)
         }
         _ => {}
     }
@@ -276,7 +559,7 @@ fn learn_call(
     mut k: Facts,
     row: ir.CallRow,
     i: u64,
-    mut notes: Option[Asker],
+    mut _notes: Option[Asker],
 ) {
     let ir.Runtime(r) = row.callee else {
         return
@@ -286,16 +569,29 @@ fn learn_call(
         if !leading && !ir.spelled(b, r, "u64_trailing_zeros") {
             return
         }
-        // A bit known to be set ends the count, as the stop bit of a narrow operand does.
-        let set = set_bits(b, s, to, k, call_word(b, to, row, 0))
-        let count = if leading {
-            int.leading_zeros(set)
+        let arg = call_word(b, to, row, 0)
+        let (set, may_be_set) = if arg == PR_NONE {
+            (0u64, 18446744073709551615u64)
         } else {
-            int.trailing_zeros(set)
+            (k.ones[arg], ~k.zeros[arg])
         }
+        let hi: u64 = int.widen(
+            if leading {
+                int.leading_zeros(set)
+            } else {
+                int.trailing_zeros(set)
+            },
+        )
+        let lo: u64 = int.widen(
+            if leading {
+                int.leading_zeros(may_be_set)
+            } else {
+                int.trailing_zeros(may_be_set)
+            },
+        )
         let name = ir.value_name(b.pool[int.widen(row.results.start)])
-        k.top[name] = int.widen(count)
         k.at[name] = i
+        refine(mut k, name, lo, hi, 0, 0)
     } else if row.results.len == 2 && row.args.len == 2 && ir.spelled(b, r, "u64_mul_wide") {
         let x = call_word(b, to, row, 0)
         let y = call_word(b, to, row, 1)
@@ -303,27 +599,10 @@ fn learn_call(
             return
         }
         let (high, _) = int.mul_wide(k.top[x], k.top[y])
+        let (low_hi, _) = int.mul_wide(k.lo[x], k.lo[y])
         let name = ir.value_name(b.pool[int.widen(row.results.start)])
-        k.top[name] = high
         k.at[name] = i
-        if option.is_some(view notes) && s.root[y] == PR_NONE && s.offset[y] > 0 {
-            note_decision(
-                mut notes,
-                place_of(b, i),
-                "direct_check",
-                "missed",
-                "facts",
-                "fact_rem_erased_before_analysis",
-                UnavailableData,
-                evidence_detail("u64_mul_wide_reciprocal_without_rem"),
-                2,
-                0,
-                0,
-                "delay unsigned const div/rem strength reduction past lower_facts",
-                "facts.rem_erased",
-                "range_fact",
-            )
-        }
+        refine(mut k, name, low_hi, high, 0, 0)
     }
 }
 
@@ -332,24 +611,6 @@ fn call_word(b: ir.Body, to: List[u64], row: ir.CallRow, i: u64) -> u64 {
         ir.ByValue(v) => pr_resolve(to, ir.value_name(v)),
         _ => PR_NONE,
     }
-}
-
-// Bits every word `v` can be has set.
-fn set_bits(b: ir.Body, s: Sums, to: List[u64], k: Facts, v: u64) -> u64 {
-    if v == PR_NONE || k.at[v] == PR_NONE {
-        return 0
-    }
-    let ir.Binary(op: ir.BitOr, left: l, right: x, ..) = b.insts[k.at[v]] else {
-        return 0
-    }
-    let mut set = 0u64
-    for side in [l, x] {
-        let y = pr_resolve(to, ir.value_name(side))
-        if s.root[y] == PR_NONE {
-            set = set | s.offset[y]
-        }
-    }
-    set
 }
 
 // The greatest `(x - h) / 2 + h` can be, where `h` is the high word of a product of `x`. As
@@ -499,6 +760,15 @@ fn defined_below(
         if k.top[a] < most || !q.strict && k.top[a] == most {
             return true
         }
+    }
+    if s.root[a] == PR_NONE {
+        let least_val = s.offset[a]
+        if least_val < k.lo[c] || !q.strict && least_val == k.lo[c] {
+            return true
+        }
+    }
+    if k.top[a] < k.lo[c] || !q.strict && k.top[a] == k.lo[c] {
+        return true
     }
     if depth == 0 {
         return false
@@ -695,12 +965,14 @@ fn below(
     if defined_below(b, f, s, to, k, q, FACT_DEPTH) {
         return true
     }
-    if s.root[q.high] == PR_NONE {
-        let cap = most_at(b, f, idom, s, to, k, q.low, t, FACT_DEPTH)
-        let bound = s.offset[q.high]
-        if cap < bound || !q.strict && cap == bound {
-            return true
-        }
+    let cap = most_at(b, f, idom, s, to, k, q.low, t, FACT_DEPTH)
+    let floor = if s.root[q.high] == PR_NONE {
+        s.offset[q.high]
+    } else {
+        lowest_at(b, f, idom, s, to, k, q.high, t, FACT_DEPTH)
+    }
+    if cap < floor || !q.strict && cap == floor {
+        return true
     }
     let sum = exact_parts(b, to, k, q.low)
     let mut edges: List[Order] = ir.empty_list()
@@ -850,6 +1122,124 @@ fn room(b: ir.Body, f: PrFlow, s: Sums, to: List[u64], k: Facts, o: Order, x: u6
     }
 }
 
+// The least word `x` can be in block `t`.
+fn lowest(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    t: u64,
+) -> u64 {
+    lowest_at(b, f, idom, s, to, k, x, t, FACT_DEPTH)
+}
+
+fn lowest_at(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    t: u64,
+    depth: u64,
+) -> u64 {
+    let mut bot = k.lo[x]
+    let mut node = t * 2
+    for _ in 0u64 .. FACT_CLIMB {
+        if starts_tested(f, node) {
+            if let Some((o, _)) = edge_order(b, f, s, to, k, node) && o.high == x {
+                let low = if s.root[o.low] == PR_NONE {
+                    s.offset[o.low]
+                } else if depth > 0 {
+                    lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+                } else {
+                    k.lo[o.low]
+                }
+                bot = more(
+                    bot,
+                    if o.strict {
+                        added(low, 1)
+                    } else {
+                        low
+                    },
+                )
+            }
+        }
+        if node == 0 || idom[node] == PR_NONE {
+            break
+        }
+        node = idom[node]
+    }
+    if depth == 0 {
+        return bot
+    }
+    if k.at[x] == PR_NONE {
+        let ways = passed(b, f, to, k, x)
+        if list.is_empty(ways) {
+            return bot
+        }
+        let mut near = 18446744073709551615u64
+        for (p, arg) in ways {
+            near = fewer(near, lowest_at(b, f, idom, s, to, k, arg, p, depth - 1))
+        }
+        return more(bot, near)
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = b.insts[k.at[x]] else {
+        return bot
+    }
+    let la = pr_resolve(to, ir.value_name(l))
+    let y = pr_resolve(to, ir.value_name(r))
+    let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+    let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+    let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+    let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+    let limit = greatest(ty)
+    let word64 = fail == None && (ty == ir.I64 || ty == ir.U64)
+    let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
+    let derived = match op {
+        ir.BitOr => more(a_lo, c_lo),
+        ir.BitAnd => k.ones[x],
+        ir.Add if (word64 || plain && k.exact[x]) && int.checked_add(a_hi, c_hi) != None => {
+            a_lo + c_lo
+        }
+        ir.Mul if (word64 || plain && k.exact[x]) && int.checked_mul(a_hi, c_hi) != None => {
+            a_lo * c_lo
+        }
+        ir.Sub if (k.exact[x] && !k.signed[x]) || (word64 && a_lo >= c_hi) => {
+            if a_lo > c_hi {
+                a_lo - c_hi
+            } else {
+                0
+            }
+        }
+        ir.Div if plain && c_hi > 0 => a_lo / c_hi,
+        ir.Shr if plain && s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
+            a_lo >> s.offset[y]
+        }
+        ir.Shl if (word64 || plain && k.exact[x])
+            && s.root[y] == PR_NONE
+            && s.offset[y] < direct_bits(ty) => {
+            let sh = s.offset[y]
+            let ceiling = if word64 {
+                18446744073709551615u64
+            } else {
+                limit
+            }
+            if a_hi <= (ceiling >> sh) {
+                a_lo << sh
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+    more(bot, derived)
+}
+
 // The greatest word `x` can be in block `t`.
 fn most(
     b: ir.Body,
@@ -933,9 +1323,22 @@ fn most_at(
         ir.Add if plain && k.exact[x] => fewer(added(a, c), limit),
         ir.Mul if word64 => option.unwrap_or(int.checked_mul(a, c), 18446744073709551615),
         ir.Mul if plain && k.exact[x] => fewer(multiplied(a, c), limit),
-        ir.Sub if k.exact[x] && !k.signed[x] => a,
-        ir.Div if plain && s.root[y] == PR_NONE && s.offset[y] > 0 => a / s.offset[y],
-        ir.Div if plain => a,
+        ir.Sub if k.exact[x] && !k.signed[x] => {
+            let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+            if a >= c_lo {
+                a - c_lo
+            } else {
+                0
+            }
+        }
+        ir.Div if plain => {
+            let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+            if c_lo > 0 {
+                a / c_lo
+            } else {
+                a
+            }
+        }
         ir.Rem if plain => fewer(a, more(c, 1) - 1),
         ir.Shr if plain && s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
             a >> s.offset[y]
@@ -961,6 +1364,92 @@ fn most_at(
     fewer(top, derived)
 }
 
+// Whether dominating single-predecessor branch guards prove `x != target` (signed or unsigned).
+fn guard_proves_ne(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    target: u64,
+    signed_target: bool,
+    t: u64,
+) -> bool {
+    let mut node = t * 2
+    let st = rw_si(target)
+    for _ in 0u64 .. FACT_CLIMB {
+        if starts_tested(f, node) {
+            let d = node / 2
+            if !f.exc[d] && list.len(f.preds[d]) == 1 {
+                if let ir.Branch(condition: cond, yes: y, no: n) = b.blocks[f.preds[d][0]].term {
+                    let ci = k.at[pr_resolve(to, ir.value_name(cond))]
+                    if ci != PR_NONE {
+                        if let ir.Compare(op: op, ty: cty, left: l, right: r, ..) = b.insts[ci] {
+                            let holds = int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id)
+                                == d
+                            let both = holds
+                                && int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) == d
+                            if !both {
+                                let a = pr_resolve(to, ir.value_name(l))
+                                let c = pr_resolve(to, ir.value_name(r))
+                                let eff = if holds {
+                                    op
+                                } else {
+                                    ir.opposite(op)
+                                }
+                                let (op_for_x, rhs_const) = if a == x && s.root[c] == PR_NONE {
+                                    (eff, Some(s.offset[c]))
+                                } else if c == x && s.root[a] == PR_NONE {
+                                    (mirrored(eff), Some(s.offset[a]))
+                                } else {
+                                    (eff, None)
+                                }
+                                if let Some(cv) = rhs_const {
+                                    let ruled_out = match op_for_x {
+                                        ir.Ne => cv == target,
+                                        ir.Eq => cv != target,
+                                        _ if rw_signed(cty) == signed_target => {
+                                            if signed_target {
+                                                let sc = rw_si(cv)
+                                                match op_for_x {
+                                                    ir.Lt => st >= sc,
+                                                    ir.Le => st > sc,
+                                                    ir.Gt => st <= sc,
+                                                    ir.Ge => st < sc,
+                                                    _ => false,
+                                                }
+                                            } else {
+                                                match op_for_x {
+                                                    ir.Lt => target >= cv,
+                                                    ir.Le => target > cv,
+                                                    ir.Gt => target <= cv,
+                                                    ir.Ge => target < cv,
+                                                    _ => false,
+                                                }
+                                            }
+                                        }
+                                        _ => false,
+                                    }
+                                    if ruled_out {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if node == 0 || idom[node] == PR_NONE {
+            break
+        }
+        node = idom[node]
+    }
+    false
+}
+
 // Whether a checked operation in block `t` always succeeds.
 fn never_fails(
     b: ir.Body,
@@ -970,9 +1459,9 @@ fn never_fails(
     to: List[u64],
     k: Facts,
     inst: ir.Inst,
-    i: u64,
+    _i: u64,
     t: u64,
-    mut notes: Option[Asker],
+    mut _notes: Option[Asker],
 ) -> bool {
     let ir.Binary(op: op, ty: ty, left: l, right: x, fail: Some(_), ..) = inst else {
         return false
@@ -980,25 +1469,40 @@ fn never_fails(
     let a = pr_resolve(to, ir.value_name(l))
     let c = pr_resolve(to, ir.value_name(x))
     if op == ir.Div || op == ir.Rem {
-        if option.is_some(view notes) {
-            note_decision(
-                mut notes,
-                place_of(b, i),
-                "direct_check",
-                "missed",
-                "facts",
-                "fact_div_rem_always_refused",
-                SafetyLimit,
-                evidence_detail("div_rem_refused_in_never_fails"),
-                2,
-                0,
-                0,
-                "allow never_fails to prove non-zero divisor safe for div/rem",
-                "facts.div_rem_refused",
-                "divisor",
-            )
+        let is_signed = rw_signed(ty)
+        let right_lo = lowest(b, f, idom, s, to, k, c, t)
+        let right_hi = most(b, f, idom, s, to, k, c, t)
+        let nonzero = right_lo >= 1
+            || k.ones[c] != 0
+            || (s.root[c] == PR_NONE && s.offset[c] != 0)
+            || guard_proves_ne(b, f, idom, s, to, k, c, 0, is_signed, t)
+        if !nonzero {
+            return false
         }
-        return false
+        if !is_signed {
+            if ty == ir.U64 {
+                let left_hi = most(b, f, idom, s, to, k, a, t)
+                if more(left_hi, right_hi) > 9223372036854775807 {
+                    return false
+                }
+            }
+            return true
+        }
+        let neg1 = 18446744073709551615u64
+        let not_neg1 = k.zeros[c] != 0
+            || right_hi < neg1
+            || (s.root[c] == PR_NONE && s.offset[c] != neg1)
+            || guard_proves_ne(b, f, idom, s, to, k, c, neg1, true, t)
+        if not_neg1 {
+            return true
+        }
+        let min_bits = neg1 << (direct_bits(ty) - 1)
+        let left_hi = most(b, f, idom, s, to, k, a, t)
+        return (k.zeros[a] & min_bits) != 0
+            || (k.ones[a] & ~min_bits) != 0
+            || left_hi < min_bits
+            || (s.root[a] == PR_NONE && s.offset[a] != min_bits)
+            || guard_proves_ne(b, f, idom, s, to, k, a, min_bits, true, t)
     }
     let right = most(b, f, idom, s, to, k, c, t)
     if op == ir.Shl || op == ir.Shr {
@@ -1068,6 +1572,14 @@ fn decided(
     }
     let a = pr_resolve(to, ir.value_name(l))
     let c = pr_resolve(to, ir.value_name(x))
+    if op == ir.Eq || op == ir.Ne {
+        if (k.ones[a] & k.zeros[c]) != 0 || (k.zeros[a] & k.ones[c]) != 0 {
+            return Some(op == ir.Ne)
+        }
+        if k.lo[a] == k.top[a] && k.lo[c] == k.top[c] {
+            return Some((k.lo[a] == k.lo[c]) == (op == ir.Eq))
+        }
+    }
     if rw_signed(ty) && more(k.top[a], k.top[c]) > 9223372036854775807 {
         return None
     }

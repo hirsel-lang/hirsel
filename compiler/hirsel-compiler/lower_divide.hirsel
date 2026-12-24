@@ -1,4 +1,5 @@
-// Unsigned division by a nonzero constant, with neither a divide instruction nor a failure.
+// Unsigned division by a nonzero constant, expanded after facts and loop passes so
+// remainder and quotient bounds stay visible to range analysis.
 
 // `x / d` is `(x >> pre) * factor >> (64 + post)`. With `wide`, `factor` lacks the top bit
 // of its 65-bit value and `post` is one less than the shift.
@@ -38,137 +39,695 @@ fn reciprocal(d: u64, bits: u64) -> Reciprocal {
     )
 }
 
-fn shift_down(mut l: Lower, x: ir.ValueId, by: u64) -> ir.ValueId {
+fn div_fresh(mut w: ir.Body) -> ir.ValueId {
+    let v = ir.ValueId(id: w.values)
+    w.values += 1
+    v
+}
+
+fn div_emit(
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    inst: ir.Inst,
+    orig: ir.Origin,
+) {
+    ir.push(mut insts, inst)
+    ir.push(mut origins, orig)
+}
+
+fn div_const(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mut block_consts: Map[u64, ir.ValueId],
+    bits: u64,
+    orig: ir.Origin,
+) -> ir.ValueId {
+    if let Some(existing) = ir.map_get(block_consts, bits) {
+        return existing
+    }
+    let v = div_fresh(mut w)
+    div_emit(mut insts, mut origins, ir.Const(result: v, bits: bits), orig)
+    ir.map_insert(mut block_consts, bits, v)
+    v
+}
+
+fn div_shift(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mut block_consts: Map[u64, ir.ValueId],
+    x: ir.ValueId,
+    by: u64,
+    target: Option[ir.ValueId],
+    orig: ir.Origin,
+) -> ir.ValueId {
     if by == 0 {
-        return x
-    }
-    let n = constant(mut l, by)
-    binary_op(mut l, ir.Shr, types.U64, x, n)
-}
-
-// `x / d`, or `x % d` when `rem`, for `x` of unsigned type `ty`.
-fn divide_by(mut l: Lower, ty: u32, x: ir.ValueId, d: u64, rem: bool) -> ir.ValueId {
-    if d & (d - 1) == 0 {
-        if rem {
-            let mask = constant(mut l, d - 1)
-            return binary_op(mut l, ir.BitAnd, types.U64, x, mask)
+        return match target {
+            Some(r) => {
+                let z = div_const(mut w, mut insts, mut origins, mut block_consts, 0, orig)
+                div_emit(
+                    mut insts,
+                    mut origins,
+                    ir.Binary(op: ir.BitOr, ty: ir.U64, result: r, left: x, right: z, fail: None),
+                    orig,
+                )
+                r
+            }
+            None => x,
         }
-        return shift_down(mut l, x, int.widen(int.trailing_zeros(d)))
     }
-    let by = reciprocal(d, types.width(ty))
-    let start = shift_down(mut l, x, by.pre)
-    let factor = constant(mut l, by.factor)
-    let high = one(mul_wide(mut l, start, factor))
-    let sum = if by.wide {
-        let left = wrapping(mut l, ir.Sub, x, high)
-        let half = shift_down(mut l, left, 1)
-        wrapping(mut l, ir.Add, half, high)
-    } else {
-        high
+    let n = div_const(mut w, mut insts, mut origins, mut block_consts, by, orig)
+    let r = match target {
+        Some(v) => v,
+        None => div_fresh(mut w),
     }
-    let q = shift_down(mut l, sum, by.post)
-    if !rem {
-        return q
-    }
-    let by_d = constant(mut l, d)
-    let back = wrapping(mut l, ir.Mul, q, by_d)
-    wrapping(mut l, ir.Sub, x, back)
+    div_emit(
+        mut insts,
+        mut origins,
+        ir.Binary(op: ir.Shr, ty: ir.U64, result: r, left: x, right: n, fail: None),
+        orig,
+    )
+    r
 }
 
-fn division_part(
+fn div_mul_wide(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mut mul_spell: Option[ir.Range],
+    x: ir.ValueId,
+    y: ir.ValueId,
+    orig: ir.Origin,
+) -> ir.ValueId {
+    let spelling = match mul_spell {
+        Some(r) => r,
+        None => {
+            let s: u32 = ir.narrow(string.byte_len(w.spelling))
+            ir.put_text(mut w.spelling, "u64_mul_wide")
+            let r = ir.Range(start: s, len: 12)
+            mul_spell = Some(r)
+            r
+        }
+    }
+    let arg_start: u32 = ir.narrow(list.len(w.args))
+    ir.push(mut w.args, ir.ByValue(x))
+    ir.push(mut w.args, ir.ByValue(y))
+    let high = div_fresh(mut w)
+    let low = div_fresh(mut w)
+    let res_start: u32 = ir.narrow(list.len(w.pool))
+    ir.push(mut w.pool, high)
+    ir.push(mut w.pool, low)
+    let call_id = ir.CallId(id: ir.narrow(list.len(w.calls)))
+    ir.push(
+        mut w.calls,
+        ir.CallRow(
+            callee: ir.Runtime(spelling),
+            args: ir.Range(start: arg_start, len: 2),
+            results: ir.Range(start: res_start, len: 2),
+            fail: None,
+        ),
+    )
+    div_emit(mut insts, mut origins, ir.Call(call: call_id), orig)
+    high
+}
+
+fn div_mark_non_const(mut non_const: List[bool], v: ir.ValueId) {
+    let n = ir.value_name(v)
+    if n < list.len(non_const) {
+        non_const[n] = true
+    }
+}
+
+fn div_below_63(
     b: ir.Body,
-    to: List[u64],
-    k: Facts,
-    v: u64,
-    want: ir.BinaryOp,
-) -> Option[(u64, u64)] {
-    if k.at[v] == PR_NONE {
-        return None
-    }
-    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: None, ..) = b.insts[k.at[v]] else {
-        return None
-    }
-    if op != want
-        || ty
-            != (
-                if op == ir.Shr {
-                    ir.U64
-                } else {
-                    ir.I64
-                }
-            ) {
-        return None
-    }
-    Some((pr_resolve(to, ir.value_name(l)), pr_resolve(to, ir.value_name(r))))
-}
-
-fn unshift(b: ir.Body, s: Sums, to: List[u64], k: Facts, v: u64, bits: u64) -> Option[u64] {
-    if bits == 0 {
-        return Some(v)
-    }
-    let (a, n) = division_part(b, to, k, v, ir.Shr)?
-    if word_is(s, n, bits) {
-        Some(a)
-    } else {
-        None
-    }
-}
-
-// Prove the quotient in x - q*d against the same reciprocal and corrections as divide_by.
-fn remainder_top(b: ir.Body, s: Sums, to: List[u64], k: Facts, x: u64, back: u64) -> u64 {
-    let none = int.U64_MAX
-    let Some((q, c)) = division_part(b, to, k, back, ir.Mul) else {
-        return none
-    }
-    let d = s.offset[c]
-    if s.root[c] != PR_NONE || d == 0 || d & (d - 1) == 0 {
-        return none
-    }
-    let by = reciprocal(d, 64)
-    if matches_quotient(b, s, to, k, x, q, by)
-        || (by.wide || by.pre != 0)
-            && k.top[x] < (1u64 << 63)
-            && matches_quotient(b, s, to, k, x, q, reciprocal(d, 63)) {
-        return fewer(k.top[x], d - 1)
-    }
-    none
-}
-
-fn matches_quotient(
-    b: ir.Body,
-    s: Sums,
-    to: List[u64],
-    k: Facts,
-    x: u64,
-    q: u64,
-    by: Reciprocal,
+    const_val: List[Option[u64]],
+    non_const: List[bool],
+    def_at: List[u64],
+    v: ir.ValueId,
 ) -> bool {
-    let Some(sum) = unshift(b, s, to, k, q, by.post) else {
+    let n = ir.value_name(v)
+    if n >= list.len(non_const) {
         return false
     }
-    let mut high = sum
-    if by.wide {
-        let Some((half, h)) = division_part(b, to, k, sum, ir.Add) else {
-            return false
+    if !non_const[n] {
+        if let Some(bits) = const_val[n] {
+            return bits < (1u64 << 63)
         }
-        let Some(left) = unshift(b, s, to, k, half, 1) else {
-            return false
-        }
-        if division_part(b, to, k, left, ir.Sub) != Some((x, h)) {
-            return false
-        }
-        high = h
     }
-    let at = k.at[high]
-    if at == PR_NONE || !machine.inline_mul_wide(b, at) {
+    let at = def_at[n]
+    if at == PR_NONE {
         return false
     }
-    let ir.Call(call: call) = b.insts[at] else {
-        return false
+    match b.insts[at] {
+        ir.Compare(..) => true,
+        ir.Read(address: a, ..) => {
+            let row = b.addresses[int.widen(a.id)]
+            if row.steps.len > 0 {
+                match b.steps[ir.end(row.steps) - 1] {
+                    ir.Byte(_) => true,
+                    ir.Lane(width: w, signed: false, ..) if w < 8 => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        ir.Binary(op: ir.BitAnd, left: l, right: r, ..) => {
+            let ln = ir.value_name(l)
+            let rn = ir.value_name(r)
+            (!non_const[ln] && option.unwrap_or(const_val[ln], int.U64_MAX) < (1u64 << 63))
+                || (!non_const[rn] && option.unwrap_or(const_val[rn], int.U64_MAX) < (1u64 << 63))
+        }
+        ir.Binary(op: ir.Shr, ty: ty, right: r, ..) if !rw_signed(ty) => {
+            let rn = ir.value_name(r)
+            !non_const[rn] && option.unwrap_or(const_val[rn], 0) >= 1
+        }
+        ir.Binary(op: ir.Div, ty: ty, right: r, ..) if !rw_signed(ty) => {
+            let rn = ir.value_name(r)
+            !non_const[rn] && option.unwrap_or(const_val[rn], 0) >= 2
+        }
+        ir.Binary(op: ir.Rem, ty: ty, right: r, ..) if !rw_signed(ty) => {
+            let rn = ir.value_name(r)
+            if !non_const[rn] {
+                if let Some(d) = const_val[rn] {
+                    return d > 0 && d <= (1u64 << 63)
+                }
+            }
+            false
+        }
+        _ => false,
     }
-    let row = b.calls[int.widen(call.id)]
-    let start = call_word(b, to, row, 0)
-    ir.value_name(b.pool[int.widen(row.results.start)]) == high
-        && word_is(s, call_word(b, to, row, 1), by.factor)
-        && unshift(b, s, to, k, start, by.pre) == Some(x)
+}
+
+fn div_lca(idom: List[u64], a: u64, b: u64) -> u64 {
+    if a == PR_NONE {
+        return b
+    }
+    if b == PR_NONE {
+        return a
+    }
+    let mut x = a
+    while !pr_dominates(idom, x, b) {
+        if idom[x] == x || idom[x] == PR_NONE {
+            return 0
+        }
+        x = idom[x]
+    }
+    x
+}
+
+fn div_loop_blocks(f: PrFlow, idom: List[u64], n: u64) -> List[bool] {
+    let mut in_loop: List[bool] = ir.empty_list()
+    ir.fill(mut in_loop, n, false)
+    let mut seen: List[u64] = ir.empty_list()
+    ir.fill(mut seen, n, 0)
+    let mut stack: List[u64] = ir.empty_list()
+    for h in 0u64 .. n {
+        if idom[h] == PR_NONE {
+            continue
+        }
+        let stamp = h + 1
+        let mut has_back = false
+        for p in f.preds[h] {
+            if idom[p] != PR_NONE && pr_dominates(idom, h, p) {
+                has_back = true
+                if seen[p] != stamp {
+                    seen[p] = stamp
+                    in_loop[p] = true
+                    ir.push(mut stack, p)
+                }
+            }
+        }
+        if has_back {
+            in_loop[h] = true
+            seen[h] = stamp
+            while let Some(u) = list.pop(mut stack) {
+                if u == h {
+                    continue
+                }
+                for pred in f.preds[u] {
+                    if seen[pred] != stamp && idom[pred] != PR_NONE && pr_dominates(idom, h, pred) {
+                        seen[pred] = stamp
+                        in_loop[pred] = true
+                        ir.push(mut stack, pred)
+                    }
+                }
+            }
+        }
+    }
+    in_loop
+}
+
+fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let mut has_unsigned_div = false
+    for inst in b.insts {
+        if let ir.Binary(
+            op: op,
+            ty: ty,
+            ..,
+        ) = inst && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
+            has_unsigned_div = true
+            break
+        }
+    }
+    if !has_unsigned_div {
+        return None
+    }
+    let nvals: u64 = int.widen(b.values)
+    let mut const_val: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut const_val, nvals, None)
+    let mut non_const: List[bool] = ir.empty_list()
+    ir.fill(mut non_const, nvals, false)
+    let mut def_at: List[u64] = ir.empty_list()
+    ir.fill(mut def_at, nvals, PR_NONE)
+    let mut def_count: List[u64] = ir.empty_list()
+    ir.fill(mut def_count, nvals, 0)
+    for t in 0u64 .. list.len(b.blocks) {
+        for p in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let v = ir.param(b, t, p)
+            div_mark_non_const(mut non_const, v)
+            def_count[ir.value_name(v)] += 2
+        }
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Const(result: r, bits: bits) => {
+                let name = ir.value_name(r)
+                def_count[name] += 1
+                def_at[name] = i
+                match const_val[name] {
+                    None => {
+                        const_val[name] = Some(bits)
+                    }
+                    Some(prev) if prev != bits => {
+                        non_const[name] = true
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                ir.clear(mut uses)
+                ir.clear(mut defs)
+                ir.operands(b, b.insts[i], mut uses, mut defs)
+                for d in defs {
+                    if d < nvals {
+                        non_const[d] = true
+                        def_count[d] += 1
+                        def_at[d] = i
+                    }
+                }
+            }
+        }
+    }
+    for v in 0u64 .. nvals {
+        if def_count[v] != 1 {
+            def_at[v] = PR_NONE
+        }
+    }
+    let mut any = false
+    for inst in b.insts {
+        if let ir.Binary(
+            op: op,
+            ty: ty,
+            right: d_val,
+            ..,
+        ) = inst && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
+            let dn = ir.value_name(d_val)
+            if dn < nvals && !non_const[dn] {
+                if let Some(d) = const_val[dn] && d != 0 {
+                    any = true
+                    break
+                }
+            }
+        }
+    }
+    if !any {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let nblocks = list.len(w.blocks)
+    let mut idom: List[u64] = ir.empty_list()
+    let mut in_loop: List[bool] = ir.empty_list()
+    let mut hoisted_factor: Map[u64, ir.ValueId] = map.new()
+    let mut hoist_at: List[List[(ir.ValueId, u64)]] = ir.empty_list()
+    for _ in 0u64 .. nblocks {
+        ir.push(mut hoist_at, ir.empty_list())
+    }
+    if know_flow(b, mut known) {
+        if let Some(f) = view known.flow {
+            idom = pr_idoms(f, nblocks)
+            in_loop = div_loop_blocks(f, idom, nblocks)
+            let mut factor_lca: Map[u64, u64] = map.new()
+            let mut factor_last_blk: Map[u64, u64] = map.new()
+            let mut factor_multi_blk: Map[u64, bool] = map.new()
+            let mut factor_keys: List[u64] = ir.empty_list()
+            for t in 0u64 .. nblocks {
+                if idom[t] == PR_NONE {
+                    continue
+                }
+                let from: u64 = int.widen(b.blocks[t].insts.start)
+                let end = ir.end(b.blocks[t].insts)
+                for i in from .. end {
+                    if let ir.Binary(
+                        op: op,
+                        ty: ty,
+                        left: x,
+                        right: d_val,
+                        ..,
+                    ) = b.insts[i] && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
+                        let dn = ir.value_name(d_val)
+                        if dn < nvals && !non_const[dn] {
+                            if let Some(d) = const_val[dn] && d > 1 && (d & (d - 1)) != 0 {
+                                let mut by = reciprocal(d, direct_bits(ty))
+                                if ty == ir.U64
+                                    && by.wide
+                                    && div_below_63(b, const_val, non_const, def_at, x) {
+                                    by = reciprocal(d, 63)
+                                }
+                                if by.factor > 4294967295 {
+                                    match ir.map_get(factor_lca, by.factor) {
+                                        None => {
+                                            ir.push(mut factor_keys, by.factor)
+                                            ir.map_insert(mut factor_lca, by.factor, t)
+                                            ir.map_insert(mut factor_last_blk, by.factor, t)
+                                            ir.map_insert(mut factor_multi_blk, by.factor, false)
+                                        }
+                                        Some(prev_lca) => {
+                                            let next_lca = div_lca(idom, prev_lca, t)
+                                            ir.map_insert(mut factor_lca, by.factor, next_lca)
+                                            if ir.map_get(factor_last_blk, by.factor) != Some(t) {
+                                                ir.map_insert(mut factor_multi_blk, by.factor, true)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for bits in factor_keys {
+                let lca = option.unwrap_or(ir.map_get(factor_lca, bits), 0)
+                let mut home = lca
+                while home != 0 && in_loop[home] && idom[home] != PR_NONE && idom[home] != home {
+                    home = idom[home]
+                }
+                let multi = option.unwrap_or(ir.map_get(factor_multi_blk, bits), false)
+                if home != lca || multi {
+                    let v = div_fresh(mut w)
+                    ir.map_insert(mut hoisted_factor, bits, v)
+                    ir.push(mut hoist_at[home], (v, bits))
+                }
+            }
+        }
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts) + 16)
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.origins) + 16)
+    let mut mul_spell: Option[ir.Range] = None
+    for t in 0u64 .. nblocks {
+        let from: u64 = int.widen(w.blocks[t].insts.start)
+        let end = ir.end(w.blocks[t].insts)
+        let start = list.len(insts)
+        let mut block_consts: Map[u64, ir.ValueId] = map.new()
+        let mut block_quots: Map[(u64, u64), ir.ValueId] = map.new()
+        let reachable = !list.is_empty(idom) && idom[t] != PR_NONE
+        for (hv, hbits) in hoist_at[t] {
+            div_emit(
+                mut insts,
+                mut origins,
+                ir.Const(result: hv, bits: hbits),
+                ir.origin(0, false, 0),
+            )
+            ir.map_insert(mut block_consts, hbits, hv)
+        }
+        for i in from .. end {
+            let orig = w.origins[i]
+            match w.insts[i] {
+                ir.Const(result: r, bits: bits) => {
+                    div_emit(mut insts, mut origins, w.insts[i], orig)
+                    let rn = ir.value_name(r)
+                    if rn < nvals && !non_const[rn] && ir.map_get(block_consts, bits) == None {
+                        ir.map_insert(mut block_consts, bits, r)
+                    }
+                }
+                ir.Binary(
+                    op: op,
+                    ty: ty,
+                    result: r,
+                    left: x,
+                    right: d_val,
+                    ..,
+                ) if (op == ir.Div || op == ir.Rem) && !rw_signed(ty) => {
+                    let dn = ir.value_name(d_val)
+                    let divisor = if dn < nvals && !non_const[dn] {
+                        const_val[dn]
+                    } else {
+                        None
+                    }
+                    let Some(d) = divisor else {
+                        div_emit(mut insts, mut origins, w.insts[i], orig)
+                        continue
+                    }
+                    if d == 0 {
+                        div_emit(mut insts, mut origins, w.insts[i], orig)
+                        continue
+                    }
+                    let rem = op == ir.Rem
+                    if d == 1 {
+                        if rem {
+                            div_emit(mut insts, mut origins, ir.Const(result: r, bits: 0), orig)
+                        } else {
+                            let _ = div_shift(
+                                mut w,
+                                mut insts,
+                                mut origins,
+                                mut block_consts,
+                                x,
+                                0,
+                                Some(r),
+                                orig,
+                            )
+                        }
+                        continue
+                    }
+                    if d & (d - 1) == 0 {
+                        if rem {
+                            let mask = div_const(
+                                mut w,
+                                mut insts,
+                                mut origins,
+                                mut block_consts,
+                                d - 1,
+                                orig,
+                            )
+                            div_emit(
+                                mut insts,
+                                mut origins,
+                                ir.Binary(
+                                    op: ir.BitAnd,
+                                    ty: ir.U64,
+                                    result: r,
+                                    left: x,
+                                    right: mask,
+                                    fail: None,
+                                ),
+                                orig,
+                            )
+                        } else {
+                            let _ = div_shift(
+                                mut w,
+                                mut insts,
+                                mut origins,
+                                mut block_consts,
+                                x,
+                                int.widen(int.trailing_zeros(d)),
+                                Some(r),
+                                orig,
+                            )
+                        }
+                        continue
+                    }
+                    let qkey = (ir.value_name(x), d)
+                    if let Some(cached_q) = ir.map_get(block_quots, qkey) {
+                        if !rem {
+                            let _ = div_shift(
+                                mut w,
+                                mut insts,
+                                mut origins,
+                                mut block_consts,
+                                cached_q,
+                                0,
+                                Some(r),
+                                orig,
+                            )
+                        } else {
+                            let back = div_fresh(mut w)
+                            div_emit(
+                                mut insts,
+                                mut origins,
+                                ir.Binary(
+                                    op: ir.Mul,
+                                    ty: ir.I64,
+                                    result: back,
+                                    left: cached_q,
+                                    right: d_val,
+                                    fail: None,
+                                ),
+                                orig,
+                            )
+                            div_emit(
+                                mut insts,
+                                mut origins,
+                                ir.Binary(
+                                    op: ir.Sub,
+                                    ty: ir.I64,
+                                    result: r,
+                                    left: x,
+                                    right: back,
+                                    fail: None,
+                                ),
+                                orig,
+                            )
+                        }
+                        continue
+                    }
+                    let mut by = reciprocal(d, direct_bits(ty))
+                    if ty == ir.U64 && by.wide && div_below_63(b, const_val, non_const, def_at, x) {
+                        by = reciprocal(d, 63)
+                    }
+                    let start_x = div_shift(
+                        mut w,
+                        mut insts,
+                        mut origins,
+                        mut block_consts,
+                        x,
+                        by.pre,
+                        None,
+                        orig,
+                    )
+                    let factor = if reachable {
+                        match ir.map_get(hoisted_factor, by.factor) {
+                            Some(hv) => hv,
+                            None => div_const(
+                                mut w,
+                                mut insts,
+                                mut origins,
+                                mut block_consts,
+                                by.factor,
+                                orig,
+                            ),
+                        }
+                    } else {
+                        div_const(mut w, mut insts, mut origins, mut block_consts, by.factor, orig)
+                    }
+                    let high = div_mul_wide(
+                        mut w,
+                        mut insts,
+                        mut origins,
+                        mut mul_spell,
+                        start_x,
+                        factor,
+                        orig,
+                    )
+                    let sum = if by.wide {
+                        let left = div_fresh(mut w)
+                        div_emit(
+                            mut insts,
+                            mut origins,
+                            ir.Binary(
+                                op: ir.Sub,
+                                ty: ir.I64,
+                                result: left,
+                                left: x,
+                                right: high,
+                                fail: None,
+                            ),
+                            orig,
+                        )
+                        let half = div_shift(
+                            mut w,
+                            mut insts,
+                            mut origins,
+                            mut block_consts,
+                            left,
+                            1,
+                            None,
+                            orig,
+                        )
+                        let added = div_fresh(mut w)
+                        div_emit(
+                            mut insts,
+                            mut origins,
+                            ir.Binary(
+                                op: ir.Add,
+                                ty: ir.I64,
+                                result: added,
+                                left: half,
+                                right: high,
+                                fail: None,
+                            ),
+                            orig,
+                        )
+                        added
+                    } else {
+                        high
+                    }
+                    let q_target = if !rem {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                    let q = div_shift(
+                        mut w,
+                        mut insts,
+                        mut origins,
+                        mut block_consts,
+                        sum,
+                        by.post,
+                        q_target,
+                        orig,
+                    )
+                    ir.map_insert(mut block_quots, qkey, q)
+                    if rem {
+                        let back = div_fresh(mut w)
+                        div_emit(
+                            mut insts,
+                            mut origins,
+                            ir.Binary(
+                                op: ir.Mul,
+                                ty: ir.I64,
+                                result: back,
+                                left: q,
+                                right: d_val,
+                                fail: None,
+                            ),
+                            orig,
+                        )
+                        div_emit(
+                            mut insts,
+                            mut origins,
+                            ir.Binary(
+                                op: ir.Sub,
+                                ty: ir.I64,
+                                result: r,
+                                left: x,
+                                right: back,
+                                fail: None,
+                            ),
+                            orig,
+                        )
+                    }
+                }
+                _ => div_emit(mut insts, mut origins, w.insts[i], orig),
+            }
+        }
+        w.blocks[t]
+            .insts = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(insts) - start))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    Some(take w)
 }

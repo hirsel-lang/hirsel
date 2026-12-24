@@ -2540,3 +2540,216 @@ fn fuse_comparisons_legality_and_zero_dup_untouched_bodies() {
     let ran = rn_run_object(src)
     assert(ran.result == Some([10321008]) && ran.leaked == 0)
 }
+
+fn count_op(b: ir.Body, want: ir.BinaryOp) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Binary(op: op, ..) = inst && op == want {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_checked_div_rem(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Binary(op: op, fail: Some(_), ..) = inst && (op == ir.Div || op == ir.Rem) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_mul_wide(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. list.len(b.insts) {
+        if machine.inline_mul_wide(b, i) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_compares(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Compare(..) = inst {
+            n += 1
+        }
+    }
+    n
+}
+
+@test
+fn delayed_const_div_eliminates_narrow_checks_and_shares_quotients() {
+    let src =
+        #|fn narrow_digit(v: u64) -> u8 { int.narrow(v % 10) }
+        #|fn try_narrow_digit(v: u64) -> Option[u8] { int.try_narrow(v % 10) }
+        #|fn ascii_digit(v: u64) -> u8 { b'0' + int.truncate(v % 10) }
+        #|fn split_quot_rem(v: u64) -> u64 {
+        #|    let r = v % 1000
+        #|    let q = v / 1000
+        #|    int.wrapping_add(q, r)
+        #|}
+        #|
+    let raw = cost_bodies(src)
+    assert(!calls_runtime(raw[0], "narrow"))
+    assert(count_compares(raw[1]) == 0)
+    let done = led_loops(raw)
+    assert(count_op(done[0], ir.Rem) == 0 && count_mul_wide(done[0]) == 1)
+    assert(count_op(done[2], ir.BitAnd) == 0)
+    assert(count_op(done[3], ir.Div) == 0 && count_op(done[3], ir.Rem) == 0)
+    assert(count_mul_wide(done[3]) == 1)
+
+    let ran = rn_run_object(
+        #|fn narrow_digit(v: u64) -> u8 { int.narrow(v % 10) }
+        #|fn try_narrow_digit(v: u64) -> Option[u8] { int.try_narrow(v % 10) }
+        #|fn ascii_digit(v: u64) -> u8 { b'0' + int.truncate(v % 10) }
+        #|fn split_quot_rem(v: u64) -> u64 {
+        #|    let r = v % 1000
+        #|    let q = v / 1000
+        #|    int.wrapping_add(q, r)
+        #|}
+        #|fn main() -> i64 {
+        #|    let a: u64 = int.widen(narrow_digit(int.U64_MAX))
+        #|    let b: u64 = match try_narrow_digit(987654321) {
+        #|        Some(d) => int.widen(d),
+        #|        None => 99,
+        #|    }
+        #|    let c: u64 = int.widen(ascii_digit(123456))
+        #|    let d: u64 = split_quot_rem(int.U64_MAX)
+        #|    let ok = a == 5 && b == 1 && c == 54 && d == (int.U64_MAX / 1000) + (int.U64_MAX % 1000)
+        #|    if ok { 1 } else { 0 }
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([1]) && ran.leaked == 0)
+}
+
+@test
+fn never_fails_proves_safe_div_rem_and_preserves_traps_and_u64_semantics() {
+    let src =
+        #|fn u32_gt0(x: u32, d: u32) -> u32 { if d > 0 { x / d } else { 0 } }
+        #|fn u32_or1(x: u32, d: u32) -> u32 { x / (d | 1) }
+        #|fn i64_gt0(x: i64, d: i64) -> i64 { if d > 0 { x / d } else { 0 } }
+        #|fn i64_ne0_ne_neg1(x: i64, d: i64) -> i64 { if d != 0 && d != -1 { x / d } else { 0 } }
+        #|fn i64_nonneg_ne0(x: i64, d: i64) -> i64 { if x >= 0 && d != 0 { x / d } else { 0 } }
+        #|fn i64_const_div(x: i64) -> i64 { x / 7 }
+        #|fn i64_const_rem(x: i64) -> i64 { x % 7 }
+        #|fn i64_unsafe_neg1(x: i64, d: i64) -> i64 { if d != 0 { x / d } else { 0 } }
+        #|fn u64_wide(x: u64, d: u64) -> u64 { if d > 0 { x / d } else { 0 } }
+        #|
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    for k in 0u64 .. 7 {
+        assert(count_checked_div_rem(done[k]) == 0)
+        let _ = re_compiled(clone(raw[k]))
+    }
+    // `i64_unsafe_neg1` must keep its check for MIN / -1.
+    assert(count_checked_div_rem(done[7]) == 1)
+    let _ = re_compiled(clone(raw[7]))
+    let _ = re_compiled(clone(raw[8]))
+
+    let run = source_link(
+        #|fn main() -> i64 {
+        #|    let ok1 = u32_gt0(4294967295u32, 2u32) == 2147483647u32 && u32_or1(100u32, 4u32) == 20u32
+        #|    let ok2 = i64_gt0(-17, 5) == -3 && i64_ne0_ne_neg1(int.I64_MIN, -2) == 4611686018427387904
+        #|    let ok3 = i64_nonneg_ne0(100, -1) == -100 && i64_const_div(-17) == -2 && i64_const_rem(-17) == -3
+        #|    let ok4 = i64_rem_min_neg1(int.I64_MIN, -1) == 0
+        #|    let ok5 = u64_wide(int.U64_MAX, 2u64) == 9223372036854775807u64
+        #|    if ok1 && ok2 && ok3 && ok4 && ok5 { 1 } else { 0 }
+        #|}
+        #|fn u32_gt0(x: u32, d: u32) -> u32 { if d > 0 { x / d } else { 0 } }
+        #|fn u32_or1(x: u32, d: u32) -> u32 { x / (d | 1) }
+        #|fn i64_gt0(x: i64, d: i64) -> i64 { if d > 0 { x / d } else { 0 } }
+        #|fn i64_ne0_ne_neg1(x: i64, d: i64) -> i64 { if d != 0 && d != -1 { x / d } else { 0 } }
+        #|fn i64_nonneg_ne0(x: i64, d: i64) -> i64 { if x >= 0 && d != 0 { x / d } else { 0 } }
+        #|fn i64_const_div(x: i64) -> i64 { x / 7 }
+        #|fn i64_const_rem(x: i64) -> i64 { x % 7 }
+        #|fn i64_rem_min_neg1(x: i64, d: i64) -> i64 { if d != 0 { x % d } else { 99 } }
+        #|fn u64_wide(x: u64, d: u64) -> u64 { if d > 0 { x / d } else { 0 } }
+        #|
+        ,
+    )
+    assert(fp_value(run, []) == 1)
+
+    // Verify `I64_MIN / -1` still raises Overflow rather than trapping hardware.
+    let trap = source_link(
+        #|fn i64_unsafe_neg1(x: i64, d: i64) -> i64 { if d != 0 { x / d } else { 0 } }
+        #|
+        ,
+    )
+    let out = returned(execute_on(
+        trap.image,
+        [],
+        [],
+        trap.starts[1],
+        [9223372036854775808u64, int.U64_MAX],
+        200,
+        512,
+    ))
+    assert(out[1] == OVER)
+}
+
+@test
+fn interval_known_bits_and_identities_decide_guards_and_fold_zeros() {
+    let src =
+        #|fn or_nonzero(x: u64) -> bool { (x | 1) == 0 }
+        #|fn digit_range(x: u64) -> bool {
+        #|    let c = int.wrapping_add(x % 10, 48)
+        #|    c >= 48 && c < 58
+        #|}
+        #|fn lz_bounds(x: u64) -> bool {
+        #|    let n: u64 = int.widen(int.leading_zeros((x & 255) | 16))
+        #|    n >= 56 && n < 60
+        #|}
+        #|fn identities(x: u64) -> u64 {
+        #|    let a = int.wrapping_sub(x, x)
+        #|    let b = x ^ x
+        #|    let c = x & 0
+        #|    let d = int.wrapping_mul(x, 0)
+        #|    let e = (x ^ 0) | 0
+        #|    int.wrapping_add(int.wrapping_add(a, b), int.wrapping_add(c, int.wrapping_add(d, e)))
+        #|}
+        #|
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    assert(count_compares(done[0]) == 0)
+    assert(count_compares(done[1]) == 0)
+    assert(count_compares(done[2]) == 0)
+    assert(count_op(done[3], ir.Sub) == 0 && count_op(done[3], ir.BitXor) == 0)
+    assert(count_op(done[3], ir.BitAnd) == 0 && count_op(done[3], ir.Mul) == 0)
+    assert(count_op(done[3], ir.BitOr) == 0)
+
+    let ran = rn_run_object(
+        #|fn or_nonzero(x: u64) -> bool { (x | 1) == 0 }
+        #|fn digit_range(x: u64) -> bool {
+        #|    let c = int.wrapping_add(x % 10, 48)
+        #|    c >= 48 && c < 58
+        #|}
+        #|fn lz_bounds(x: u64) -> bool {
+        #|    let n: u64 = int.widen(int.leading_zeros((x & 255) | 16))
+        #|    n >= 56 && n < 60
+        #|}
+        #|fn identities(x: u64) -> u64 {
+        #|    let a = int.wrapping_sub(x, x)
+        #|    let b = x ^ x
+        #|    let c = x & 0
+        #|    let d = int.wrapping_mul(x, 0)
+        #|    let e = (x ^ 0) | 0
+        #|    int.wrapping_add(int.wrapping_add(a, b), int.wrapping_add(c, int.wrapping_add(d, e)))
+        #|}
+        #|fn main() -> i64 {
+        #|    let ok = !or_nonzero(0) && !or_nonzero(42)
+        #|        && digit_range(0) && digit_range(int.U64_MAX)
+        #|        && lz_bounds(0) && lz_bounds(255)
+        #|        && identities(12345) == 12345
+        #|    if ok { 1 } else { 0 }
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([1]) && ran.leaked == 0)
+}
