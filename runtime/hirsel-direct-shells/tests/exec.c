@@ -855,6 +855,16 @@ int main(void) {
     input[5] &= ~(1UL << 54);
     assert(!hirsel_core_os_run(input,0,live));
     no_children();
+    {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            assert(signal(SIGINT, SIG_IGN) != SIG_ERR && signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+            _exit(hirsel_core_os_run(input, 0, launched));
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
 #ifdef __x86_64__
     refuse_call(input,SYS_clone3,ENOSYS,launched);
     unsupported(input,UNAME26,"Exec requires clone with CLONE_PIDFD and close_range (Linux 5.9 or later)\n");

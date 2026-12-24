@@ -434,6 +434,53 @@ static void grant(void) {
     input[8] = 2;
 }
 
+static void ignore_int(void) {
+    assert(signal(SIGINT, SIG_IGN) != SIG_ERR && signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+}
+static void ignore_pipe(void) {
+    assert(signal(SIGINT, SIG_DFL) != SIG_ERR && signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+}
+static void default_signals(void) {
+    assert(signal(SIGINT, SIG_DFL) != SIG_ERR && signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+}
+static void ignore_chld(void) {
+    assert(signal(SIGCHLD, SIG_IGN) != SIG_ERR);
+}
+
+static uint8_t kept_int(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Word pipes[3];
+    prints(ctx, SHELL, "kill -2 $$; echo kept", (Options){0}, "kept\n");
+    Word proc = ok(start(ctx, SHELL, "kill -13 $$; echo kept", (Options){.in = DISCARD, .out = DISCARD}, pipes));
+    assert(wait_for(ctx, proc) == SIGNALLED(SIGPIPE));
+    return 0;
+}
+
+static uint8_t kept_pipe(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Word pipes[3];
+    prints(ctx, SHELL, "kill -13 $$; echo kept", (Options){0}, "kept\n");
+    Word proc = ok(start(ctx, SHELL, "kill -2 $$; echo kept", (Options){.in = DISCARD, .out = DISCARD}, pipes));
+    assert(wait_for(ctx, proc) == SIGNALLED(SIGINT));
+    return 0;
+}
+
+static uint8_t ended_signals(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Word pipes[3];
+    Word proc = ok(start(ctx, SHELL, "kill -2 $$; echo kept", (Options){.in = DISCARD, .out = DISCARD}, pipes));
+    assert(wait_for(ctx, proc) == SIGNALLED(SIGINT));
+    proc = ok(start(ctx, SHELL, "kill -13 $$; echo kept", (Options){.in = DISCARD, .out = DISCARD}, pipes));
+    assert(wait_for(ctx, proc) == SIGNALLED(SIGPIPE));
+    return 0;
+}
+
+static uint8_t reaped_chld(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    prints(ctx, SHELL, "echo ok", (Options){0}, "ok\n");
+    return 0;
+}
+
 static void started(void) {}
 static void launcher(void) { assert(!setenv("HIRSEL_PLACES", "3", 1)); }
 static void managed(void) { assert(!setenv("HIRSEL_HOST_PID", "1", 1)); }
@@ -673,6 +720,10 @@ int main(int argc, char **argv) {
     refused(no_row, "not started: Exec=host has a malformed binding\n");
     refused(no_mask, NULL);
     assert(!*startup(few_files, limited, 0));
+    assert(!*startup(ignore_int, kept_int, 0));
+    assert(!*startup(ignore_pipe, kept_pipe, 0));
+    assert(!*startup(default_signals, ended_signals, 0));
+    assert(!*startup(ignore_chld, reaped_chld, 0));
     assert(!*startup(started, live, 0));
     terminal();
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);

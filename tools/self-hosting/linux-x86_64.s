@@ -506,22 +506,46 @@
     js \failure
 .endm
 
+.macro install_if_not_ignored number, failure
+    mov edi, \number
+    xor esi, esi
+    lea rdx, [rbp-64]
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    js \failure
+    cmp QWORD PTR [rbp-64], 1
+    je 1f
+    mov edi, \number
+    lea rsi, [rbp-32]
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    test rax, rax
+    js \failure
+1:
+.endm
+
 # The last free word before EMPTY_MAP holds the stop latch.
 .equ STOP_LATCH, 0x3fffd0
 .section .text.process_grant,"ax"
     push rbp
     mov rbp, rsp
-    sub rsp, 32
+    sub rsp, 64
     lea rax, [rip+.Lstop]
     mov [rbp-32], rax
     mov QWORD PTR [rbp-24], 0x14000000
     lea rax, [rip+.Lrestore]
     mov [rbp-16], rax
     mov QWORD PTR [rbp-8], 0x4002
-    action 2, .Lstop_error
-    action 15, .Lstop_error
+    install_if_not_ignored 2, .Lstop_error
+    install_if_not_ignored 15, .Lstop_error
     mov edi, 1
     lea rsi, [rbp-8]
+    xor edx, edx
+    mov r10d, 8
     mov eax, 14
     syscall
     test rax, rax
@@ -532,7 +556,7 @@
 .Lstop:
     push rbp
     mov rbp, rsp
-    sub rsp, 32
+    sub rsp, 64
     mov eax, STOP_LATCH
     mov QWORD PTR [rax], 1
     xor eax, eax
@@ -540,8 +564,8 @@
     mov [rbp-24], rax
     mov [rbp-16], rax
     mov [rbp-8], rax
-    action 2, .Lstop_error
-    action 15, .Lstop_error
+    install_if_not_ignored 2, .Lstop_error
+    install_if_not_ignored 15, .Lstop_error
     leave
     ret
 .Lrestore:

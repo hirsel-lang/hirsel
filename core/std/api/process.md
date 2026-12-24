@@ -62,7 +62,8 @@ lifetimes. [Child ownership](../../../docs/spec/exec.md#exec-6-releasing-a-proc-
 `host.stopped(p: Process) waits` returns once the current process has received
 its first SIGTERM or SIGINT. If the signal arrived before the call, the call
 returns with that same stop. The wait observes task cancellation. Pass the
-`Process` capability through `main` to handle a stop.
+`Process` capability through `main` to handle a stop. `SIGINT` or `SIGTERM`
+that was already ignored when the run started remains ignored.
 
 A second SIGTERM or SIGINT terminates the live process immediately. The stop's
 delivery passes [the replay point](../../../docs/spec/capabilities.md#cap-8-the-replay-point).

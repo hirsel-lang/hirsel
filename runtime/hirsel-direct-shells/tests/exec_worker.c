@@ -65,6 +65,9 @@ int main(int argc, char **argv, char **envp) {
     for (int i = 3; i < 32; ++i) assert(fcntl(i, F_GETFD) == -1 && errno == EBADF);
     struct rlimit files;
     assert(!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur == 200);
+    struct sigaction sa;
+    assert(!sigaction(SIGINT, NULL, &sa) && sa.sa_handler == SIG_DFL);
+    assert(!sigaction(SIGPIPE, NULL, &sa) && sa.sa_handler == SIG_DFL);
     if (!strcmp(argv[1], "exit")) return 37;
     if (!strcmp(argv[1], "terminal")) return terminal();
     if (!strcmp(argv[1], "group")) {

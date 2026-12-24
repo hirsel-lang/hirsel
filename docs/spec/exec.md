@@ -65,7 +65,7 @@ bind the run's own code and not its children:
 - it may signal other processes of the same user, including the run. A run granted
   `Process` sees a first SIGTERM or SIGINT through `host.stopped`
   ([CAP-5](capabilities.md#cap-5-provider-operations)), and a second one ends
-  it at once. A run without `Process` takes the host's disposition for these signals, which
+  it at once, unless that signal was already ignored when the run started. A run without `Process` takes the host's disposition for these signals, which
   by default ends it. A run that a signal ends, SIGKILL included, ends as environmental
   termination ([FAIL-15](failure.md#fail-15-run-stops)). A run that ends this way leaves its
   recording ending at its last complete frame ([recording](../recording.md#recording-failures-and-truncated-recordings)).
@@ -1192,9 +1192,12 @@ instead be `Delivery(role)`, a pipe that also takes a secret under
 [SECRET-7](secret.md#secret-7-plaintext-delivery). A launch with a role that no rule of the
 build names, or with `Delivery` for an output, is refused.
 
-**Process state.** The child keeps the user's `umask`. It starts with default signal actions
-and an empty signal mask. On Linux it starts with no new privileges, so a set-user-ID program
-such as `sudo` gains nothing. Its soft open-file limit is the one the run started with.
+**Process state.** The child keeps the user's `umask`. It starts with an empty signal mask
+and default signal actions, except that signals ignored when the run started stay ignored
+(other than `SIGCHLD`, which is reset to default so the parent can reap children); `SIGPIPE`,
+which the runtime ignores for itself, is restored to its start-time disposition. On Linux it
+starts with no new privileges, so a set-user-ID program such as `sudo` gains nothing. Its
+soft open-file limit is the one the run started with.
 
 **Custody.** The child leads its own process group in the caller's session. `Proc` waits,
 signals and releases as in EXEC-5: a signal goes to the group, and a release kills the group

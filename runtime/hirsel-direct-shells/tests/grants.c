@@ -80,10 +80,12 @@ static void add(uint32_t cell, Word amount) {
     delivered++;
 }
 
+static void prior_stop(int sig) { (void)sig; }
+
 static void unchanged(void) {
     struct sigaction action;
-    assert(!sigaction(SIGINT, NULL, &action) && action.sa_handler == SIG_IGN);
-    assert(!sigaction(SIGTERM, NULL, &action) && action.sa_handler == SIG_IGN);
+    assert(!sigaction(SIGINT, NULL, &action) && action.sa_handler == prior_stop);
+    assert(!sigaction(SIGTERM, NULL, &action) && action.sa_handler == prior_stop);
 }
 
 static uint8_t notify(Word ctx, Word *result, Word *input) {
@@ -105,6 +107,27 @@ static Word spawn(Word ctx, Body body, Word arg) {
     Spawn s = hirsel_core_spawn(ctx, 10, 4096, &arg, body, (Layout){word, word}, 1);
     assert(s.task && !s.status);
     return s.task;
+}
+
+static uint8_t ignored_int_entry(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word process = hirsel_core_entry_grant(cfg, 8, 0);
+    assert(process == 9);
+    struct sigaction action;
+    assert(!sigaction(SIGINT, NULL, &action) && action.sa_handler == SIG_IGN);
+    Word pending = spawn(ctx, waiter, process);
+    assert(hirsel_core_direct_yield(ctx));
+    assert(!raise(SIGINT));
+    assert(hirsel_core_direct_yield(ctx));
+    hirsel_core_cancel(ctx, pending);
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, pending, &value, 1);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    assert(!raise(SIGTERM));
+    Outcome wait = hirsel_core_host_io(ctx, 28, process, 0, 0, 2);
+    assert(!wait.status && !wait.error);
+    return 0;
 }
 
 static uint8_t mixed(Word ctx, Word cfg, Word out) {
@@ -662,8 +685,26 @@ int main(void) {
     assert(!hirsel_core_os_run_with_sources(simulated, 0, 0, supplied));
     assert(!hirsel_core_os_run(launch, 0, idle));
     foreign_grants();
-    struct sigaction ignore = {.sa_handler = SIG_IGN};
-    assert(!sigaction(SIGINT, &ignore, NULL) && !sigaction(SIGTERM, &ignore, NULL));
+    {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            struct sigaction ign = {.sa_handler = SIG_IGN};
+            struct sigaction dfl = {.sa_handler = SIG_DFL};
+            assert(!sigaction(SIGINT, &ign, NULL) && !sigaction(SIGTERM, &dfl, NULL));
+            Word p_params[][2] = {{8, 0}, {9, 0}};
+            Word p_input[40] = {1048576, [5] = (1UL << 8) | (1UL << 9), [7] = (Word)p_params, [8] = 2};
+            assert(!hirsel_core_os_run(p_input, 0, ignored_int_entry));
+            struct sigaction after;
+            assert(!sigaction(SIGINT, NULL, &after) && after.sa_handler == SIG_IGN);
+            assert(!sigaction(SIGTERM, NULL, &after) && after.sa_handler == SIG_DFL);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    struct sigaction prior = {.sa_handler = prior_stop};
+    assert(!sigaction(SIGINT, &prior, NULL) && !sigaction(SIGTERM, &prior, NULL));
     static const Word ops[10] = {[3] = (Word)add};
     assert(hirsel_core_observers_install(ops));
     Word params[][2] = {{1,0},{2,0},{3,0},{9,0},{8,0},{19,0},{0,0}};

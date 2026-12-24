@@ -380,7 +380,8 @@ its storage, or reserve more space to continue appending.
 SIGTERM or SIGINT, including a signal received before the call. It is a
 cancellation point at entry and while waiting. Its issue and delivery pass
 the replay point ([CAP-8](#cap-8-the-replay-point)). Native entry installs the
-handlers before entering a program that receives `Process`. A second SIGTERM
+handlers before entering a program that receives `Process`, leaving `SIGINT`
+or `SIGTERM` ignored if it was already ignored when the run started. A second SIGTERM
 or SIGINT takes its default action and ends the process immediately. A launch
 without `Process` leaves the host's signal dispositions untouched, except as PID 1.
 Linux discards a signal with the default action sent to PID 1, so native entry there
