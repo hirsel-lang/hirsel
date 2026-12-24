@@ -1,0 +1,374 @@
+// What the Place saw of one request.
+type H3LawSeen {
+    session: u64,
+    peer: FrontPeer,
+    opens: u64,
+    closed: u64,
+    input: Bytes,
+}
+
+type H3LawBatchPlace {
+    output: FrontOutput,
+    events: Receiver[A4PlaceEvent],
+    seen: Map[u32, H3LawSeen],
+    requests: Map[u64, u32],
+}
+
+fn h3_law_batch_place(
+    take output: FrontOutput,
+    take events: Receiver[A4PlaceEvent],
+) -> H3LawBatchPlace {
+    H3LawBatchPlace(output: take output, events: take events, seen: map.new(), requests: map.new())
+}
+
+fn h3_law_web_routes() -> List[EdgeFeedRow] {
+    [
+        EdgeFeedRow(
+            group: "web",
+            incarnation: 1u64,
+            names: [EdgeFeedName(name: "web.test", challenge: TlsAlpn01)],
+            forward: EdgeFeedHttp("web", edge_default_routes()),
+        ),
+    ]
+}
+
+fn h3_law_same_peer(peer: FrontPeer, addr: Addr) -> bool {
+    match peer {
+        Peer4(ip, port) => std.net.v4_bits(addr.ip) == Some(ip) && port == addr.port,
+        Peer6(hi, lo, port) => std.net.v6_bits(addr.ip) == Some((hi, lo)) && port == addr.port,
+        _ => false,
+    }
+}
+
+fn h3_law_batch_note(mut p: H3LawBatchPlace) waits {
+    while let Ok(take ev) = channel.try_receive(p.events) {
+        let A4FromFront(take msg) = take ev else {
+            continue
+        }
+        match take msg {
+            Open(session: session, peer: peer, uri: uri, ..) => {
+                let id = option.unwrap(drain_stream_of(uri))
+                let opens = match map.get(p.seen, id) {
+                    Some(before) => before.opens + 1u64,
+                    None => 1u64,
+                }
+                map.insert(
+                    mut p.seen,
+                    id,
+                    H3LawSeen(session, peer, opens, closed: 0u64, input: list.new()),
+                )
+                map.insert(mut p.requests, session, id)
+                swap_law_send(mut p.output, Credit(session, 16000u64))
+            },
+            Chunk(spans, data) => {
+                let mut at = 0u64
+                for (session, len) in spans {
+                    let id = option.unwrap(option.copied(map.get(p.requests, session)))
+                    if let Some(take held) = map.remove(mut p.seen, id) {
+                        let mut seen = take held
+                        list.append(mut seen.input, list.slice(data, at, at + len))
+                        map.insert(mut p.seen, id, take seen)
+                    }
+                    at += len
+                }
+            },
+            Closed(session, _) => {
+                let id = option.unwrap(option.copied(map.get(p.requests, session)))
+                if let Some(take held) = map.remove(mut p.seen, id) {
+                    let mut seen = take held
+                    seen.closed += 1u64
+                    map.insert(mut p.seen, id, take seen)
+                }
+                swap_law_send(mut p.output, Close(session, 0u16))
+            },
+            _ => {},
+        }
+    }
+}
+
+fn h3_law_batch_reply(mut p: H3LawBatchPlace, id: u32) waits {
+    let session = option.unwrap(map.get(p.seen, id)).session + 0u64
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    swap_law_send(mut p.output, Frames([(session, list.len(reply))], clone(reply)))
+    swap_law_send(mut p.output, Reusable(session))
+}
+
+fn h3_law_batch_drive(
+    mut c: H3LawClient,
+    clock: Clock,
+    mut p: H3LawBatchPlace,
+    span_ns: u64,
+) -> Result[(), String] waits {
+    let until = host.mono_ns(clock) + span_ns
+    while host.mono_ns(clock) < until {
+        h3_law_drive_step(mut c, clock, 1000000u64)?
+        h3_law_batch_note(mut p)
+    }
+    Ok(())
+}
+
+// Sends what is queued without letting time pass, so that flights sent one after the other
+// arrive together.
+fn h3_law_send_now(mut c: H3LawClient, clock: Clock) -> Result[(), String] waits {
+    h3_law_drive_step(mut c, clock, 0u64)
+}
+
+type H3LawJoining {
+    ep: quic.Endpoint,
+    sock: UdpSocket,
+    handle: quic.ConnectionHandle,
+    local: Addr,
+}
+
+fn h3_law_join(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    port: u16,
+    server: Addr,
+    pin: Inline[u8, 32],
+    streams: u64,
+) -> H3LawJoining waits {
+    let (
+        take sock,
+        local,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(port), h3_law_udp_opts()))
+    let mut ep = h3_law_client_ep(r, streams)
+    let handle = result
+        .unwrap(quic.connect(
+        mut ep,
+        host.mono_ns(clock),
+        server,
+        "web.test",
+        [Cert(pin)],
+        None,
+        h3_law_client_transport(streams),
+    ))
+    H3LawJoining(ep: take ep, sock: take sock, handle, local)
+}
+
+fn h3_law_joined(mut j: H3LawJoining, clock: Clock, wait_ns: u64) -> bool waits {
+    let mut raw: List[quic.Event] = list.new()
+    let _ = quic.drive(mut j.ep, clock, mut j.sock, mut raw, host.mono_ns(clock) + wait_ns)
+    for ev in raw {
+        if let Connected(..) = ev {
+            return true
+        }
+    }
+    false
+}
+
+fn h3_law_start_client(take j: H3LawJoining) -> H3LawClient {
+    let H3LawJoining(ep: take ep0, sock: take sock, handle, ..) = take j
+    let mut ep = take ep0
+    let h = result.unwrap(h3.start(mut ep, handle, true, h3.defaults()))
+    H3LawClient(
+        ep: take ep,
+        sock: take sock,
+        handle,
+        h: take h,
+        raw: list.new(),
+        events: list.new(),
+    )
+}
+
+fn h3_law_get(mut c: H3LawClient, id: u32) -> Result[quic.StreamId, String] {
+    let fields = h3_law_req_fields(b"GET", b"web.test", drain_uri(id), list.new())
+    let sid = h3.request(mut c.h, mut c.ep, fields, true) ?=> |_| "GET refused"
+    Ok(sid)
+}
+
+// The body has no declared length, so only its end tells the Place that it is complete.
+fn h3_law_post(mut c: H3LawClient, id: u32, len: u64, fin: bool) -> Result[quic.StreamId, String] {
+    let fields = h3_law_req_fields(b"POST", b"web.test", drain_uri(id), list.new())
+    let sid = h3.request(mut c.h, mut c.ep, fields, false) ?=> |_| "POST refused"
+    h3_law_more(mut c, sid, len, fin)?
+    Ok(sid)
+}
+
+fn h3_law_more(mut c: H3LawClient, sid: quic.StreamId, len: u64, fin: bool) -> Result[(), String] {
+    let body: Bytes = list.filled(len, b'x')
+    h3.send_data(mut c.h, mut c.ep, sid, quic.payload_whole(shared.new(take body)), fin)
+        ?=> |_| "POST body refused"
+    Ok(())
+}
+
+fn h3_law_abandon(mut c: H3LawClient, sid: quic.StreamId) {
+    let _ = quic.reset(mut c.ep, c.handle, sid, h3.wire.H3_REQUEST_CANCELLED, 0u64)
+    let _ = quic.stop(mut c.ep, c.handle, sid, h3.wire.H3_REQUEST_CANCELLED)
+}
+
+fn h3_law_body_ended(input: Bytes) -> bool {
+    let end = b"0\r\n\r\n"
+    let n = list.len(input)
+    n >= 5u64 && list.slice(input, n - 5u64, n) == end
+}
+
+// The Front handles the events of a whole batch of datagrams at once. Two handshakes that
+// end in one batch keep their own peers, and a request that ends in the batch it came in
+// never reaches the Place as a complete one it was not, nor leaves its stream behind.
+@test
+fn front_h3_one_batch_keeps_requests_apart(r: Random, tasks: Tasks) -> Result[(), String] waits {
+    let streams = 4u64
+    let env = h3_sim_env(tasks, 30220u64, 2000000u64)
+    let clock = env.clock
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let (take edge, _, pins) = h3_law_multi_sni_setup(r, ["web.test"], h3_law_web_routes())
+    let mut limits = edge_h3_limits()
+    limits.connections_max = 4u32
+    limits.unvalidated_max = 4u32
+    limits.max_streams_bidi = streams
+    let H3LawFront(
+        output: take output,
+        events: take events,
+        address,
+        reader: take reader,
+        group: take group,
+        server: take server,
+    ) = h3_law_start_front(tasks, env, directory, take edge, limits, provide.random(30221u64))
+    let mut place = h3_law_batch_place(take output, take events)
+    let deadline = host.mono_ns(clock) + 5000000000u64
+    let pin = option.unwrap(map.get(pins, "web.test"))
+    let mut one = h3_law_join(
+        env.udp_net,
+        clock,
+        provide.random(1u64),
+        4001u16,
+        address,
+        pin,
+        streams,
+    )
+    let mut two = h3_law_join(
+        env.udp_net,
+        clock,
+        provide.random(2u64),
+        4002u16,
+        address,
+        pin,
+        streams,
+    )
+    let (one_addr, two_addr) = (one.local, two.local)
+    let mut one_up = false
+    let mut two_up = false
+    while !one_up || !two_up {
+        if host.mono_ns(clock) >= deadline {
+            return Error("the handshakes did not end")
+        }
+        // Both send before time passes, then both read what came back.
+        for wait_ns in [0u64, 1000000u64] {
+            one_up = h3_law_joined(mut one, clock, wait_ns) || one_up
+            two_up = h3_law_joined(mut two, clock, wait_ns) || two_up
+        }
+        if one_up != two_up {
+            return Error("the handshakes did not end together")
+        }
+    }
+    let mut first = h3_law_start_client(take one)
+    let mut client = h3_law_start_client(take two)
+    let first_id = h3_law_get(mut first, 1u32)?
+    let client_id = h3_law_get(mut client, 2u32)?
+    h3_law_send_now(mut first, clock)?
+    h3_law_send_now(mut client, clock)?
+    h3_law_batch_drive(mut client, clock, mut place, 20000000u64)?
+    for (id, addr) in [(1u32, one_addr), (2u32, two_addr)] {
+        match map.get(place.seen, id) {
+            Some(seen) if h3_law_same_peer(seen.peer, addr) => {},
+            Some(_) => return Error("a request carries another client's address"),
+            None => return Error("a first request did not reach the Place"),
+        }
+        h3_law_batch_reply(mut place, id)
+    }
+    let _ = h3_law_response(mut first, clock, first_id, deadline)?
+    let _ = h3_law_response(mut client, clock, client_id, deadline)?
+
+    // More rounds than the connection has streams, so a stream kept by any of them shows.
+    for round in 0 .. 6u32 {
+        let base = 10u32 + round * 10u32
+        let whole = h3_law_get(mut client, base)?
+        h3_law_send_now(mut client, clock)?
+        h3_law_abandon(mut client, whole)
+        h3_law_send_now(mut client, clock)?
+
+        let cut = h3_law_post(mut client, base + 1u32, 3000u64, false)?
+        h3_law_send_now(mut client, clock)?
+        h3_law_abandon(mut client, cut)
+        h3_law_send_now(mut client, clock)?
+
+        let open = h3_law_post(mut client, base + 2u32, 3000u64, false)?
+        h3_law_batch_drive(mut client, clock, mut place, 20000000u64)?
+        if !map.contains(place.seen, base + 2u32) {
+            return Error("an open upload did not reach the Place")
+        }
+        h3_law_more(mut client, open, 3000u64, false)?
+        h3_law_send_now(mut client, clock)?
+        h3_law_abandon(mut client, open)
+        h3_law_batch_drive(mut client, clock, mut place, 20000000u64)?
+
+        for id in [base, base + 1u32, base + 2u32] {
+            if let Some(seen) = map.get(place.seen, id) {
+                if seen.opens != 1u64 || seen.closed != 1u64 {
+                    return Error(h2_law_why(
+                        "an abandoned request was not closed once",
+                        int.widen(id),
+                        seen.closed,
+                    ))
+                }
+                if id != base && h3_law_body_ended(seen.input) {
+                    return Error("a cut-off body reached the Place as complete")
+                }
+            }
+        }
+    }
+
+    let mut ids: List[quic.StreamId] = list.new()
+    for i in 0 .. 3u32 {
+        list.push(mut ids, h3_law_get(mut client, 100u32 + i)?)
+    }
+    list.push(mut ids, h3_law_post(mut client, 103u32, 3000u64, true)?)
+    h3_law_batch_drive(mut client, clock, mut place, 20000000u64)?
+    for i in 0 .. 4u32 {
+        if !map.contains(place.seen, 100u32 + i) {
+            return Error("an abandoned request kept its stream")
+        }
+    }
+    if !h3_law_body_ended(option.unwrap(map.get(place.seen, 103u32)).input) {
+        return Error("a complete body reached the Place without its end")
+    }
+    for i in 0 .. 4u32 {
+        h3_law_batch_reply(mut place, 100u32 + i)
+    }
+    for id in ids {
+        let (status, _, body) = h3_law_response(mut client, clock, id, deadline)?
+        if status != 200u16 || body != b"ok" {
+            return Error("a complete request got a wrong reply")
+        }
+    }
+
+    let _ = h3_law_get(mut client, 200u32)?
+    h3_law_send_now(mut client, clock)?
+    quic.close(mut client.ep, client.handle, h3.wire.H3_NO_ERROR, b"")
+    h3_law_send_now(mut client, clock)?
+    let last = h3_law_get(mut first, 201u32)?
+    h3_law_batch_drive(mut first, clock, mut place, 20000000u64)?
+    if let Some(seen) = map.get(place.seen, 200u32) {
+        if seen.opens != 1u64 || seen.closed != 1u64 {
+            return Error("a request of a closed connection was not closed once")
+        }
+    }
+    if !map.contains(place.seen, 201u32) {
+        return Error("closing one connection stopped another")
+    }
+    h3_law_batch_reply(mut place, 201u32)
+    let _ = h3_law_response(mut first, clock, last, deadline)?
+
+    let _ = take first
+    let _ = take client
+    let _ = take place
+    let _ = task.cancel_join(take server)
+    let _ = task.cancel_join(take group)
+    let _ = task.cancel_join(take reader)
+    let _ = take directory
+    let _ = task.cancel_join(take dir_task)
+    h3_sim_env_stop(take env)
+    Ok(())
+}

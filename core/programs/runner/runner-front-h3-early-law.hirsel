@@ -1,3 +1,79 @@
+fn h3_law_install_ticket_key(
+    kek: Secret[Bytes],
+    e: Edge,
+    directory: FrontDirectory,
+    clock: Clock,
+    r: Random,
+) -> Result[(), String] waits {
+    let key = secret.ticket_key(r) ?=> |_| "H3 ticket key generation failed"
+    let mut wrapped: Bytes = list.with_capacity(256u64)
+    let _ = secret.wrap(kek, key, mut wrapped) ?=> |_| "H3 ticket key wrap failed"
+    let mut proven = edge_proven()
+    apply_edge_rows(
+        e,
+        directory,
+        mut proven,
+        1u64,
+        EdgeSnapshot(
+            certificates: list.new(),
+            challenges: list.new(),
+            tickets: [
+                EdgeTicket(key_wrap: take wrapped, kek_gen: 1u32, issued_at: host.wall_ms(clock)),
+            ],
+        ),
+        clock,
+        r,
+    )
+    Ok(())
+}
+
+// Takes a session ticket on one connection and opens a second whose first flight may carry
+// early data.
+fn h3_law_resume(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    server_addr: Addr,
+    pin: Inline[u8, 32],
+    max_streams: u64,
+    deadline: u64,
+) -> Result[H3LawClient, String] waits {
+    let mut first = h3_law_connect(n, clock, r, server_addr, "web.test", pin, max_streams, deadline)
+        ?=> |_| "initial H3 handshake failed"
+    let mut ticket = quic.take_session_ticket(mut first.ep, first.handle)
+    while option.is_none(ticket) && host.mono_ns(clock) < deadline {
+        h3_law_drive_step(mut first, clock, 5000000u64)?
+        ticket = quic.take_session_ticket(mut first.ep, first.handle)
+    }
+    let Some(take session) = take ticket else {
+        return Error("Edge did not issue an H3 session ticket")
+    }
+    let sock = host.udp_open(n, false, h3_law_udp_opts()) ?=> |_| "resumed UDP open failed"
+    let mut ep = h3_law_client_ep(r, max_streams)
+    let handle = quic.connect_resuming(
+        mut ep,
+        host.mono_ns(clock),
+        server_addr,
+        "web.test",
+        [Cert(pin)],
+        None,
+        h3_law_client_transport(max_streams),
+        None,
+        take session,
+        true,
+    )
+        ?=> |_| "H3 resumption failed to start"
+    let h = h3.start(mut ep, handle, true, h3.defaults()) ?=> |_| "H3 early streams unavailable"
+    Ok(H3LawClient(
+        ep: take ep,
+        sock: take sock,
+        handle,
+        h: take h,
+        raw: list.new(),
+        events: list.new(),
+    ))
+}
+
 @test
 fn front_h3_edge_accepts_safe_early_data(
     r: Random,
@@ -20,25 +96,7 @@ fn front_h3_edge_accepts_safe_early_data(
         ),
     ]
     let (take e, _, pins) = h3_law_multi_sni_with_kek(kek, ["web.test"], routes)
-    let key = secret.ticket_key(r) ?=> |_| "H3 ticket key generation failed"
-    let mut wrapped: Bytes = list.with_capacity(256u64)
-    let _ = secret.wrap(kek, key, mut wrapped) ?=> |_| "H3 ticket key wrap failed"
-    let mut proven = edge_proven()
-    apply_edge_rows(
-        e,
-        directory,
-        mut proven,
-        1u64,
-        EdgeSnapshot(
-            certificates: list.new(),
-            challenges: list.new(),
-            tickets: [
-                EdgeTicket(key_wrap: take wrapped, kek_gen: 1u32, issued_at: host.wall_ms(clock)),
-            ],
-        ),
-        clock,
-        r,
-    )
+    h3_law_install_ticket_key(kek, e, directory, clock, r)?
     let (
         take socket,
         server_addr,
@@ -65,40 +123,7 @@ fn front_h3_edge_accepts_safe_early_data(
     )
     let deadline = host.mono_ns(clock) + 5000000000u64
     let pin = option.unwrap(map.get(pins, "web.test"))
-    let mut first = h3_law_connect(n, clock, r, server_addr, "web.test", pin, 8u64, deadline)
-        ?=> |_| "initial H3 handshake failed"
-    let mut ticket = quic.take_session_ticket(mut first.ep, first.handle)
-    while option.is_none(ticket) && host.mono_ns(clock) < deadline {
-        h3_law_drive_step(mut first, clock, 5000000u64)?
-        ticket = quic.take_session_ticket(mut first.ep, first.handle)
-    }
-    let Some(take session) = take ticket else {
-        return Error("Edge did not issue an H3 session ticket")
-    }
-    let sock = host.udp_open(n, false, h3_law_udp_opts()) ?=> |_| "resumed UDP open failed"
-    let mut ep = h3_law_client_ep(r, 8u64)
-    let handle = quic.connect_resuming(
-        mut ep,
-        host.mono_ns(clock),
-        server_addr,
-        "web.test",
-        [Cert(pin)],
-        None,
-        h3_law_client_transport(8u64),
-        None,
-        take session,
-        true,
-    )
-        ?=> |_| "H3 resumption failed to start"
-    let h = h3.start(mut ep, handle, true, h3.defaults()) ?=> |_| "H3 early streams unavailable"
-    let mut client = H3LawClient(
-        ep: take ep,
-        sock: take sock,
-        handle,
-        h: take h,
-        raw: list.new(),
-        events: list.new(),
-    )
+    let mut client = h3_law_resume(n, clock, r, server_addr, pin, 8u64, deadline)?
     let get = h3_law_req_fields(b"GET", b"web.test", b"/hello", list.new())
     let get_id = h3.request(mut client.h, mut client.ep, get, true) ?=> |_| "early GET queue failed"
     let head = h3_law_req_fields(b"HEAD", b"web.test", b"/hello", list.new())
@@ -137,7 +162,6 @@ fn front_h3_edge_accepts_safe_early_data(
     }
     let _ = channel.try_send(stop_tx, host.mono_ns(clock) + 200000000u64)
     let _ = task.join(take server)
-    let _ = take first
     let _ = take client
     h3_law_stop_place(take place)
     let _ = take directory
@@ -551,5 +575,86 @@ fn front_h3_field_deadlines_reclaim_and_serve(r: Random, tasks: Tasks) -> Result
     h3_law_stop_place(take place)
     let _ = task.cancel_join(take dir_task)
     h3_sim_env_stop(take env)
+    Ok(())
+}
+
+// Early requests that the network delays until the handshake ends reach the Front in one
+// batch with it. Each request still opens one session at the Place.
+@test
+fn front_h3_delayed_early_requests_run_once(
+    r: Random,
+    tasks: Tasks,
+    kek: Secret[Bytes],
+) -> Result[(), String] waits {
+    for seed in 0 .. 12u64 {
+        // A reordered datagram is 1.5 ms late, which here is one round trip.
+        let env = h3_sim_env_cfg(tasks, 30240u64 + seed, 750000u64, 0u64, 300000u64)
+        let clock = env.clock
+        let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+        let (take edge, _, pins) = h3_law_multi_sni_with_kek(kek, ["web.test"], h3_law_web_routes())
+        h3_law_install_ticket_key(kek, edge, directory, clock, r)?
+        let mut limits = edge_h3_limits()
+        limits.connections_max = 4u32
+        limits.unvalidated_max = 4u32
+        let H3LawFront(
+            output: take output,
+            events: take events,
+            address,
+            reader: take reader,
+            group: take group,
+            server: take server,
+        ) = h3_law_start_front(tasks, env, directory, take edge, limits, r)
+        let mut place = h3_law_batch_place(take output, take events)
+        let deadline = host.mono_ns(clock) + 5000000000u64
+        let pin = option.unwrap(map.get(pins, "web.test"))
+        let mut client = h3_law_resume(env.udp_net, clock, r, address, pin, 8u64, deadline)?
+        let padding: Bytes = list.filled(900u64, b'p')
+        let mut ids: List[quic.StreamId] = list.new()
+        for i in 0 .. 6u64 {
+            let fields = h3_law_req_fields(
+                b"GET",
+                b"web.test",
+                drain_uri(int.narrow(i)),
+                [(clone(b"x-padding"), clone(padding))],
+            )
+            let id = h3.request(mut client.h, mut client.ep, fields, true)
+                ?=> |_| "early GET queue failed"
+            list.push(mut ids, id)
+        }
+        while map.len(place.seen) < 6u64 {
+            if host.mono_ns(clock) >= deadline {
+                return Error(h2_law_why("early requests missing", seed, map.len(place.seen)))
+            }
+            h3_law_batch_drive(mut client, clock, mut place, 1000000u64)?
+        }
+        for i in 0 .. 6u64 {
+            h3_law_batch_reply(mut place, int.narrow(i))
+        }
+        for i in 0 .. 6u64 {
+            let (status, _, body) = h3_law_response(mut client, clock, ids[i], deadline)?
+            if status != 200u16 || body != b"ok" {
+                return Error(h2_law_why("early request got a wrong reply", seed, i))
+            }
+        }
+        h3_law_batch_drive(mut client, clock, mut place, 20000000u64)?
+        for (_, seen) in place.seen {
+            if seen.opens != 1u64 {
+                return Error(h2_law_why("early request did not run once", seed, seen.opens))
+            }
+        }
+        for ev in client.raw {
+            if let EarlyDataRejected(_) = ev {
+                return Error("QUIC rejected the early flight")
+            }
+        }
+        let _ = take client
+        let _ = take place
+        let _ = task.cancel_join(take server)
+        let _ = task.cancel_join(take group)
+        let _ = task.cancel_join(take reader)
+        let _ = take directory
+        let _ = task.cancel_join(take dir_task)
+        h3_sim_env_stop(take env)
+    }
     Ok(())
 }

@@ -1475,9 +1475,26 @@ fn h3_hold_early_event(mut pending: Map[u32, H3EarlyEvents], cid: u32, ev: quic.
     map.insert(mut pending, cid, take held)
 }
 
+// One connection's events in arrival order. `readable` holds the streams that already have
+// a Readable here: one read takes every byte that has arrived, so a second adds nothing.
+type H3ConnEvents {
+    cid: u32,
+    events: List[quic.Event],
+    readable: std.set.Set[(quic.StreamId, bool)],
+}
+
+fn h3_connected_since(raw: List[quic.Event], from: u64) -> bool noalloc {
+    for i in from .. list.len(raw) {
+        if let Connected(..) = raw[i] {
+            return true
+        }
+    }
+    false
+}
+
 fn h3_handle_quic_events(
     mut m: H3FrontMachine,
-    raw: List[quic.Event],
+    take raw: List[quic.Event],
     peer_hint: Option[Addr],
 ) waits {
     let mut declined: std.set.Set[u32] = std.set.new()
@@ -1536,8 +1553,10 @@ fn h3_handle_quic_events(
             h3_insert_conn(mut m, take entry)
         }
     }
-    let mut touched: List[u32] = list.new()
-    for ev in raw {
+    let mut groups: List[H3ConnEvents] = list.new()
+    let mut slots: Map[u32, u64] = map.new()
+    let mut last = 0u64
+    for take ev in raw {
         let handle_opt: Option[quic.ConnectionHandle] = match ev {
             Connected(c: c, ..) => Some(c),
             Opened(c: c, ..) => Some(c),
@@ -1549,9 +1568,21 @@ fn h3_handle_quic_events(
             Closed(c, _) => Some(c),
             _ => None,
         }
-        if let Some(h) = handle_opt {
-            let cid = h3_conn_key(h)
-            if !map.contains(m.conns, cid) {
+        let Some(h) = handle_opt else {
+            continue
+        }
+        let cid = h3_conn_key(h)
+        if last >= list.len(groups) || groups[last].cid != cid {
+            if let Some(at) = option.copied(map.get(slots, cid)) {
+                last = at
+            } else if map.contains(m.conns, cid) {
+                last = list.len(groups)
+                map.insert(mut slots, cid, last)
+                list.push(
+                    mut groups,
+                    H3ConnEvents(cid, events: list.new(), readable: std.set.new()),
+                )
+            } else {
                 if let Closed(..) = ev {
                     let _ = map.remove(mut m.early_events, cid)
                 } else if std.set.contains(declined, cid) {
@@ -1561,19 +1592,16 @@ fn h3_handle_quic_events(
                 }
                 continue
             }
-            let mut seen = false
-            for x in touched {
-                if x == cid {
-                    seen = true
-                    break
-                }
-            }
-            if !seen {
-                list.push(mut touched, cid)
+        }
+        if let Readable(s: s, early_data: early, ..) = ev {
+            if !std.set.insert(mut groups[last].readable, (s, early)) {
+                continue
             }
         }
+        list.push(mut groups[last].events, take ev)
     }
-    for cid in touched {
+    for take group in groups {
+        let H3ConnEvents(cid, events: take events, ..) = take group
         let Some(take held) = map.remove(mut m.conns, cid) else {
             continue
         }
@@ -1583,17 +1611,14 @@ fn h3_handle_quic_events(
             Some(early) => h3_receive_events(mut conn, mut m, early.events, mut h3_events),
             None => true,
         }
-        let ok = early_ok && h3_receive_events(mut conn, mut m, raw, mut h3_events)
+        let ok = early_ok && h3_receive_events(mut conn, mut m, events, mut h3_events)
         if list.len(h3_events) > 0u64 {
             h3_process_events(mut m, mut conn, take h3_events)
         }
-        for ev in raw {
+        for ev in events {
             match ev {
-                Writable(
-                    c,
-                    id,
-                ) if c == conn.handle => h3_pump_stream(mut conn, mut m.ep, h3_stream_key(id)),
-                Readable(c: c, s: id, ..) if c == conn.handle => {
+                Writable(_, id) => h3_pump_stream(mut conn, mut m.ep, h3_stream_key(id)),
+                Readable(s: id, ..) => {
                     let sid = h3_stream_key(id)
                     if let Some(take s_held) = map.remove(mut conn.streams, sid) {
                         let mut s = take s_held
@@ -1616,11 +1641,9 @@ fn h3_handle_quic_events(
             }
         }
         let mut closed = !ok
-        for ev in raw {
-            if let Closed(c, _) = ev {
-                if c == conn.handle {
-                    closed = true
-                }
+        for ev in events {
+            if let Closed(..) = ev {
+                closed = true
             }
         }
         if closed {
@@ -1676,17 +1699,23 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
         H3UdpReceived(take buf0, take pkts, at) => {
             h3_sync_edge(mut m)
             let mut buf = take buf0
+            // One pass over the events of the whole batch. A new connection ends a pass
+            // early: its peer is the sender of the datagram that completed the handshake.
+            let mut raw: List[quic.Event] = list.new()
             for p in pkts {
                 let UdpPacket(peer, at: pkt_at, len, truncated, ecn, ..) = p
                 if truncated {
                     quic.drop_truncated(mut m.ep)
                 } else {
-                    let mut raw: List[quic.Event] = list.new()
+                    let from = list.len(raw)
                     quic.receive_datagram(mut m.ep, mut raw, at, peer, ecn, mut buf, pkt_at, len)
-                    if list.len(raw) > 0u64 {
-                        h3_handle_quic_events(mut m, raw, Some(peer))
+                    if h3_connected_since(raw, from) {
+                        h3_handle_quic_events(mut m, replace(mut raw, list.new()), Some(peer))
                     }
                 }
+            }
+            if list.len(raw) > 0u64 {
+                h3_handle_quic_events(mut m, take raw, None)
             }
             let _ = h3_send_udp_cmd(mut m, H3UdpReuse(take buf, take pkts))
             true
@@ -1908,7 +1937,7 @@ fn h3_on_time(mut m: H3FrontMachine) -> bool waits {
     let mut raw: List[quic.Event] = list.new()
     quic.timeout(mut m.ep, mut raw, now)
     if list.len(raw) > 0u64 {
-        h3_handle_quic_events(mut m, raw, None)
+        h3_handle_quic_events(mut m, take raw, None)
     }
     if !m.stopping {
         return true
