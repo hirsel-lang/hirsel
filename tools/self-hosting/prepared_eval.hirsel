@@ -749,6 +749,7 @@ fn prepare(
     let mut next = clone(state)
     let kept = source_review_core.sub(state, "packages")
     source_review_core.drop_dir(mut next, "packages")
+    source_review_core.drop_dir(mut next, source_review_core.SELECTIONS)
     for path in [source_review_core.STOCK, source_review_core.LOCK, source_review_core.TEST_LOCK] {
         source_review_core.drop_file(mut next, path)
     }
@@ -1020,6 +1021,52 @@ fn with_store(mut words: List[String], store: Option[String]) {
     }
 }
 
+/// Builds the consumer's program with the machine code that the owner chose, and discards it. The
+/// build proves each selection for the functions of this exact source.
+fn implementations(
+    env: Env,
+    work: Dir,
+    store: Option[String],
+    claims: List[String],
+    mut b: source_review_core.Budget,
+) -> Result[List[Json], String] waits {
+    if expired(env, mut b) || !source_review_core.spend(mut b) {
+        return Error("Trial budget exhausted.")
+    }
+    let mut words: List[String] = ["build", "consumer", "--release", "--frozen"]
+    with_store(mut words, store)
+    let mut request = invoke(env.commands, words)?
+    let mut plan = driver_call.resolve_build(
+        work,
+        env.toolchain,
+        env.commands,
+        request,
+        env.target,
+    )?
+    let mut files: List[(String, String)] = []
+    for claim in claims {
+        list.push(mut files, (source_review_core.SELECTIONS, clone(claim)))
+    }
+    plan
+        .assembly = Some(compiler_flags_core.RenewAssembly(
+        compiler: clone(env.compiler),
+        files: take files,
+    ))
+    request.native = Some(take plan)
+    let launcher = prepared_run.launcher(work, env.toolchain)
+    let mut fixtures: List[prepared_run.HeldFixture] = []
+    match driver.serve(work, env.toolchain, launcher, env.commands, request, mut fixtures) {
+        Emitted(emission) => {
+            let driver.Emission(counts: Some(counts), ..) = emission else {
+                return Error("The build of the consumer has no report.")
+            }
+            optimize_cli.review_rows(counts, claims)
+        },
+        Shown(shown) => optimize_cli.review_refusals(claims, render.bare_reason(shown.err)),
+        Handed(_) => optimize_cli.review_refusals(claims, "the consumer has no program to build"),
+    }
+}
+
 fn trial_in(
     env: Env,
     s: Scratch,
@@ -1027,17 +1074,20 @@ fn trial_in(
     source: Tree,
     stock: bool,
     cases: List[String],
+    claims: List[String],
     launch: Launch,
     mut b: source_review_core.Budget,
 ) -> Result[(Tree, Json), String] waits {
     let limit = source_review_core.storage(b)
-    let (take output, take graph) = prepare(env, s, "work", limit, state, source, stock)?
+    let (take prepared, take graph) = prepare(env, s, "work", limit, state, source, stock)?
     let work = host.open_dir(s.root, "work") ?=> |_| "Cannot open the trial directory."
     let store = packages(s, "work", work)
     let mut check_words: List[String] = ["check", ".", "--frozen"]
     with_store(mut check_words, store)
     let check = run(env, work, check_words, launch, mut b)?
+    let mut output = take prepared
     let mut tests: Json = Null
+    let mut code: List[Json] = []
     let mut rows: List[Json] = []
     let mut unavailable: List[Json] = []
     if source_review_core.is_true(source_review_core.get(check, "success")) {
@@ -1046,6 +1096,9 @@ fn trial_in(
         ] = ["test", "consumer", "--frozen", "--all", "--rerun", "--no-cache-write", "--json"]
         with_store(mut words, store)
         tests = run(env, work, words, launch, mut b)?
+        if !list.is_empty(claims) {
+            code = implementations(env, work, store, claims, mut b)?
+        }
         let (take seen, take missed) = if stock && !list.is_empty(cases) {
             // The evaluator reads no archives, so it reads the tree that this archive was packed from.
             let _ = prepare(env, s, "observed", limit, state, source, false)?
@@ -1064,11 +1117,22 @@ fn trial_in(
     if !source_review_core.equal(source_review_files.read_plain(work, limit, output)?, output) {
         return Error("The checked tree changed during execution.")
     }
+    for made in code {
+        if let (
+            Some(path),
+            Some(selection),
+        ) = (
+            source_review_core.str(source_review_core.get(made, "path")),
+            source_review_core.str(source_review_core.get(made, "selection")),
+        ) {
+            source_review_core.put(mut output, path, clone(string.as_bytes(selection)))
+        }
+    }
     let mut passed = source_review_core.verified(tests)
     for row in rows {
         passed = passed && !source_review_core.is_null(row)
     }
-    let row: Json = Obj([
+    let mut row: Json = Obj([
         ("graph", take graph),
         ("passed", Bool(passed)),
         ("check", take check),
@@ -1077,6 +1141,9 @@ fn trial_in(
         ("unavailable_observations", Arr(take unavailable)),
         ("output", Str(source_review_core.root(output))),
     ])
+    if !list.is_empty(code) {
+        source_review_core.set(mut row, "implementations", Arr(take code))
+    }
     Ok((take output, take row))
 }
 
@@ -1086,11 +1153,12 @@ fn trial(
     source: Tree,
     stock: bool,
     cases: List[String],
+    claims: List[String],
     launch: Launch,
     mut b: source_review_core.Budget,
 ) -> Result[(Tree, Json), String] waits {
     let s = scratch()?
-    let answer = trial_in(env, s, state, source, stock, cases, launch, mut b)
+    let answer = trial_in(env, s, state, source, stock, cases, claims, launch, mut b)
     let dropped = drop_scratch(s)
     let value = answer?
     dropped?
@@ -1345,6 +1413,29 @@ fn read_from(held: Held) -> List[String] {
     take out
 }
 
+/// Reads what a trial was given. A directory has source, and a file has machine code.
+fn drafted(
+    o: source_review_core.Options,
+    mut read: List[String],
+) -> Result[Option[source_review_core.Given], String] waits {
+    if let Some(path) = view o.optimize {
+        if let Ok(_) = driver_call.open_readonly_dir(path) {
+            list.push(mut read, clone(path))
+            return Ok(Some(Optimized(read_tree(path, o.limits[3])?)))
+        }
+        let raw = compiler_flags_cli.read_any_file(open_plain(".")?, path, 1048576)?
+        let Ok(take text) = string.from_utf8(take raw) else {
+            return Error("\(path) is not a selection")
+        }
+        return Ok(Some(Coded(optimize_cli.review_claim(path, text)?)))
+    }
+    let Some(path) = view o.draft else {
+        return Ok(None)
+    }
+    list.push(mut read, clone(path))
+    Ok(Some(Edited(read_tree(path, o.limits[3])?)))
+}
+
 fn propose(
     env: Env,
     o: source_review_core.Options,
@@ -1355,18 +1446,7 @@ fn propose(
     let limit = o.limits[3]
     let i = view held.inputs
     let mut read = read_from(held)
-    let named = if option.is_some(o.optimize) {
-        view o.optimize
-    } else {
-        view o.draft
-    }
-    let draft = match named {
-        Some(path) => {
-            list.push(mut read, clone(path))
-            Some(read_tree(path, limit)?)
-        },
-        None => None,
-    }
+    let draft = drafted(o, mut read)?
     destination(o.output, read)?
     let mut left = source_review_core.budget(o)
     let done = source_review_core.propose(
@@ -1375,8 +1455,13 @@ fn propose(
         take report,
         draft,
         mut left,
-        scoped fn(tree: Tree, stock: bool, mut b: source_review_core.Budget) -> Json waits {
-            match trial(env, i.state, tree, stock, i.cases, launch, mut b) {
+        scoped fn(
+            tree: Tree,
+            stock: bool,
+            claims: List[String],
+            mut b: source_review_core.Budget,
+        ) -> Json waits {
+            match trial(env, i.state, tree, stock, i.cases, claims, launch, mut b) {
                 Ok((_, take row)) => take row,
                 Error(take why) => Obj([("passed", Bool(false)), ("unavailable", Str(take why))]),
             }
@@ -1468,6 +1553,7 @@ fn accept(
         draft,
         source_review_core.equal(draft, i.incoming),
         i.cases,
+        source_review_core.selections(kept.code),
         launch,
         mut b,
     )?
@@ -1556,18 +1642,16 @@ fn execute(env: Env, o: source_review_core.Options, launch: Launch) -> Result[Js
             "Supplier comparison incomplete. Restore the exact recorded base before retiring edits.",
         )
     }
-    if !source_review_core.same(
-        source_review_core.get(origin, "generated"),
-        source_review_core.generated(state),
-    ) {
+    if !source_review_core.unchanged(source_review_core.get(origin, "generated"), state) {
         return Error(
-            "Generated bindings, lock or package files changed. Restore the reviewed files before updating.",
+            "Generated bindings, lock, package or selection files changed. Restore the reviewed files before updating.",
         )
     }
-    let current = source_review_core.current(
+    let mut current = source_review_core.current(
         source_review_core.sub(state, "source"),
         source_review_core.recorded(origin)?,
     )
+    current.code = source_review_core.implementations(state, origin)?
     let consumer = source_review_core.sub(state, "consumer")
     if !bound(consumer, base, origin)? {
         return Error(
@@ -1611,7 +1695,7 @@ fn execute(env: Env, o: source_review_core.Options, launch: Launch) -> Result[Js
         && option.is_none(o.incoming)
         && option.is_none(o.draft)
         && option.is_none(o.optimize) {
-        return Error("Name what to try with --incoming DIR, --draft DIR or --optimize DIR.")
+        return Error("Name what to try with --incoming DIR, --draft DIR or --optimize PATH.")
     }
     let supplied = match view o.incoming {
         Some(path) => clone(path),
@@ -1642,6 +1726,9 @@ fn execute(env: Env, o: source_review_core.Options, launch: Launch) -> Result[Js
         let rows = source_review_core.optimizations(i, source_review_core.attach(i, merged))?
         if !list.is_empty(rows) {
             source_review_core.set(mut report, "optimizations", Arr(take rows))
+        }
+        if !list.is_empty(i.current.code) {
+            source_review_core.set(mut report, "implementations", Arr(clone(i.current.code)))
         }
         if option.is_none(o.incoming) {
             let missing = source_review_core.strings(["complete incoming release"])

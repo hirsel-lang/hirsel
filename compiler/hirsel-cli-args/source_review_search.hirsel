@@ -41,10 +41,24 @@ pub fn local_stock(i: Inputs) -> bool {
     has(i.state, STOCK) && equal(i.current.shipped, i.base)
 }
 
+/// What someone gave a trial to propose.
+pub type Given =
+// Edited source.
+    Edited(Tree)
+    // A copy of the source in which only function bodies differ.
+    | Optimized(Tree)
+    // Machine code for one function, with its `path` and `selection`. The source stays.
+    | Coded(Json)
+
+/// Runs the checks of one exact source, whose build also judges the given selections.
+pub type Trial = scoped fn(Tree, bool, List[String], mut Budget) -> Json waits
+
 type Search {
     trials: List[Json],
     seen: List[(String, bool)],
     choices: List[(Variant, u64)],
+    claims: List[String],
+    proposed: Option[Json],
 }
 
 fn attempt(
@@ -53,7 +67,7 @@ fn attempt(
     role: String,
     tree: Tree,
     stock: bool,
-    trial: scoped fn(Tree, bool, mut Budget) -> Json waits,
+    trial: Trial,
     expired: scoped fn(mut Budget) -> bool waits,
 ) -> Option[u64] waits {
     let id = root(tree)
@@ -69,7 +83,7 @@ fn attempt(
         b.exhausted = true
         return None
     }
-    let mut row = trial(tree, stock, mut b)
+    let mut row = trial(tree, stock, s.claims, mut b)
     set(mut row, "roles", strings([clone(role)]))
     set(mut row, "source", Str(clone(id)))
     list.push(mut s.trials, take row)
@@ -92,7 +106,7 @@ fn offer(
     i: Inputs,
     role: String,
     v: Variant,
-    trial: scoped fn(Tree, bool, mut Budget) -> Json waits,
+    trial: Trial,
     expired: scoped fn(mut Budget) -> bool waits,
 ) -> Option[u64] waits {
     let stock = equal(v.shipped, i.incoming)
@@ -100,7 +114,8 @@ fn offer(
     match eligible(i.base, i.current.plain, i.incoming, v.plain) {
         Error(take why) => set(mut s.trials[index], "ineligible", Str(take why)),
         Ok(_) => if is_true(get(s.trials[index], "passed")) && !chosen_at(s, index) {
-            list.push(mut s.choices, (clone(v), index))
+            let whole = coded(i, v, s.trials[index], s.proposed)
+            list.push(mut s.choices, (take whole, index))
         },
     }
     Some(index)
@@ -137,6 +152,23 @@ pub fn classify(previous: Json, local: Json, incoming: Json) -> String {
 pub type Proposal {
     report: Json,
     tree: Tree,
+}
+
+// Why the build of trial `index` refused the proposed machine code.
+fn refused_code(s: Search, index: u64) -> Option[String] {
+    let Some(row) = view s.proposed else {
+        return None
+    }
+    for judged in items(get(s.trials[index], "implementations")) {
+        if same(get(judged, "path"), get(row, "path")) {
+            return if is_established(judged) {
+                None
+            } else {
+                str(get(judged, "reason"))
+            }
+        }
+    }
+    Some("No build judged the proposed machine code.")
 }
 
 fn satisfies(s: Search, index: u64, desired: List[(u64, Json)]) -> bool {
@@ -200,9 +232,9 @@ pub fn propose(
     i: Inputs,
     o: Options,
     take report: Json,
-    given: Option[Tree],
+    given: Option[Given],
     mut b: Budget,
-    trial: scoped fn(Tree, bool, mut Budget) -> Json waits,
+    trial: Trial,
     expired: scoped fn(mut Budget) -> bool waits,
     repair: scoped fn(Tree, mut Budget) -> Result[Tree, String] waits,
 ) -> Result[Proposal, String] waits {
@@ -211,18 +243,40 @@ pub fn propose(
     let whole = attach(i, merged)
     // A copy that is not proved ends here, before anything runs.
     let mut chosen = match given {
-        Some(tree) => if option.is_some(o.optimize) {
-            optimized(i, tree)?
-        } else {
-            settle(i, tree, merged)
-        },
+        Some(Edited(tree)) => settle(i, tree, merged),
+        Some(Optimized(tree)) => optimized(i, tree)?,
+        Some(Coded(_)) => unedited(i),
         None => clone(whole),
     }
-    let mut s = Search(trials: [], seen: [], choices: [])
+    let proposed = match given {
+        Some(Coded(row)) => Some(clone(row)),
+        _ => None,
+    }
+    let mut s = Search(
+        trials: [],
+        seen: [],
+        choices: [],
+        claims: claimed(i, proposed),
+        proposed: clone(proposed),
+    )
+    let mut local: Option[u64] = None
+    if option.is_some(proposed) {
+        // Refused code ends here too, before the other candidates run.
+        local = attempt(mut s, mut b, "local", i.current.shipped, local_stock(i), trial, expired)
+        if let Some(index) = local {
+            if !is_null(get(s.trials[index], "implementations")) {
+                if let Some(why) = refused_code(s, index) {
+                    return Error(clone(why))
+                }
+            }
+        }
+    }
     let untouched = settle(i, i.incoming, i.incoming)
     let stock = offer(mut s, mut b, i, "incoming", untouched, trial, expired)
     let previous = attempt(mut s, mut b, "previous", i.base, true, trial, expired)
-    let local = attempt(mut s, mut b, "local", i.current.shipped, local_stock(i), trial, expired)
+    if option.is_none(local) {
+        local = attempt(mut s, mut b, "local", i.current.shipped, local_stock(i), trial, expired)
+    }
     let carried = offer(mut s, mut b, i, "carry", whole, trial, expired)
     let fixed = option.is_some(given) || o.repair
     let mut selected: Option[u64] = None
@@ -302,10 +356,24 @@ pub fn propose(
         )
     }
     let mut pick: Option[u64] = None
+    let shown = if fixed {
+        selected
+    } else {
+        carried
+    }
+    let judged = match shown {
+        Some(index) => clone(s.trials[index]),
+        None => Null,
+    }
+    chosen = coded(i, chosen, judged, proposed)
     if fixed {
         if let Some(index) = selected {
             let mut agrees = true
-            if option.is_some(o.optimize) {
+            let steady = match given {
+                Some(Optimized(_)) | Some(Coded(_)) => true,
+                _ => false,
+            }
+            if steady {
                 for n in 0u64 .. list.len(i.cases) {
                     agrees = agrees && same(observed(s, local, n), observed(s, selected, n))
                 }
@@ -313,6 +381,8 @@ pub fn propose(
             if !agrees {
                 let why = "The optimized source answers a fixed expression differently."
                 set(mut s.trials[index], "ineligible", Str(why))
+            } else if let Some(why) = refused_code(s, index) {
+                set(mut s.trials[index], "ineligible", Str(clone(why)))
             } else if chosen_at(s, index) {
                 pick = Some(index)
             }
@@ -348,6 +418,9 @@ pub fn propose(
     let kept_bodies = optimizations(i, chosen)?
     if !list.is_empty(kept_bodies) {
         set(mut out, "optimizations", Arr(take kept_bodies))
+    }
+    if !list.is_empty(chosen.code) {
+        set(mut out, "implementations", Arr(clone(chosen.code)))
     }
     set(mut out, "example", take example)
     set(mut out, "observations", Arr(take examples))
@@ -510,6 +583,7 @@ pub fn confirm(review: Json, draft: Tree, again: Json) -> Result[(), String] {
             for key in ["output", "observations", "graph"] {
                 held = held && same(get(old, key), get(again, key))
             }
+            held = held && same(Arr(established(old)), Arr(established(again)))
             if held {
                 return Ok(())
             }

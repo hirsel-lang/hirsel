@@ -19,6 +19,9 @@ pub type Variant {
     rows: List[Optimization],
     // Recorded optimizations that this source gives up, each with its cause.
     lost: List[(String, Json)],
+    // Machine code for functions of the consumer's program, with what became of each. A row that
+    // is kept has a `selection`, which is a claim until a trial's build has judged it.
+    code: List[Json],
 }
 
 /// The comparison as data for a report, with the digests of the two whole files. Words are decimal
@@ -156,7 +159,13 @@ fn lose(mut v: Variant, r: Optimization, disposition: String, why: String) {
 /// Splits an owner's source into its reference and its optimized bodies. A body that someone
 /// edited, or that a changed constant made wrong, is ordinary source and its record is lost.
 pub fn current(shipped: Tree, rows: List[Optimization]) -> Variant {
-    let mut v = Variant(plain: clone(shipped), shipped: clone(shipped), rows: [], lost: [])
+    let mut v = Variant(
+        plain: clone(shipped),
+        shipped: clone(shipped),
+        rows: [],
+        lost: [],
+        code: [],
+    )
     for r in rows {
         match body_in(shipped, r) {
             Error(why) => lose(mut v, r, "stale", why),
@@ -177,7 +186,26 @@ pub fn current(shipped: Tree, rows: List[Optimization]) -> Variant {
 }
 
 fn start(i: Inputs, plain: Tree, shipped: Tree) -> Variant {
-    Variant(plain: clone(plain), shipped: clone(shipped), rows: [], lost: clone(i.current.lost))
+    let mut code: List[Json] = []
+    for row in i.current.code {
+        if !is_kept(row) {
+            list.push(mut code, clone(row))
+        }
+    }
+    Variant(
+        plain: clone(plain),
+        shipped: clone(shipped),
+        rows: [],
+        lost: clone(i.current.lost),
+        code: take code,
+    )
+}
+
+/// The owner's source as it is.
+pub fn unedited(i: Inputs) -> Variant {
+    let mut v = start(i, i.current.plain, i.current.shipped)
+    v.rows = clone(i.current.rows)
+    take v
 }
 
 /// Puts the owner's optimized bodies onto merged source. Each must match the merged behavior.
@@ -335,13 +363,22 @@ pub fn account(i: Inputs, v: Variant) -> (List[Json], List[String]) {
     for (name, _) in v.lost {
         list.push(mut removals, clone(name))
     }
+    for row in v.code {
+        if !is_kept(row) {
+            list.push(mut removals, option.unwrap_or(str(get(row, "path")), SELECTIONS))
+        }
+    }
     (take rows, take removals)
 }
 
-fn kept(rows: List[Json]) -> List[Json] {
+fn is_kept(row: Json) -> bool {
+    list.contains([KEPT, NEW], option.unwrap_or(str(get(row, "disposition")), ""))
+}
+
+pub fn kept(rows: List[Json]) -> List[Json] {
     let mut out: List[Json] = []
     for row in rows {
-        if list.contains([KEPT, NEW], option.unwrap_or(str(get(row, "disposition")), "")) {
+        if is_kept(row) {
             list.push(mut out, clone(row))
         }
     }
@@ -371,5 +408,164 @@ pub fn reopen(i: Inputs, review: Json, draft: Tree) -> Result[Variant, String] {
             lose(mut v, r, "removed", "The reviewed source does not keep it.")
         }
     }
+    let code = kept(items(get(review, "implementations")))
+    for row in code {
+        list.push(mut v.code, clone(row))
+    }
+    for old in kept(i.current.code) {
+        if option.is_none(coded_at(code, get(old, "path"))) {
+            list.push(mut v.code, uncoded(old, "removed", "The review does not keep it."))
+        }
+    }
     Ok(take v)
+}
+
+// Machine code. The source is the behavior, so code for a function never changes what a merge or
+// a comparison sees. Only the trial's own build can say that code still does what the function in
+// that candidate does.
+
+/// The machine code that an owner directory has, and what its record names that is gone.
+pub fn implementations(tree: Tree, origin: Json) -> Result[List[Json], String] {
+    let mut out: List[Json] = []
+    let Obj(rows) = get(origin, "generated") else {
+        return Ok(take out)
+    }
+    for (path, _) in rows {
+        if !string.starts_with(path, "\(SELECTIONS)/") {
+            continue
+        }
+        let mut row: Json = Obj([("path", Str(clone(path))), ("disposition", Str(KEPT))])
+        if has(tree, path) {
+            let Ok(take claim) = string.from_utf8(data_of(tree, path)?) else {
+                return Error("Restore the reviewed file \(std.json.quote(path)).")
+            }
+            set(mut row, "selection", Str(take claim))
+            set(mut row, "reason", Str("A trial judges it for the new source."))
+        } else {
+            row = uncoded(row, "withdrawn", "The owner directory no longer has it.")
+        }
+        list.push(mut out, take row)
+    }
+    Ok(take out)
+}
+
+fn uncoded(row: Json, disposition: String, why: String) -> Json {
+    let mut out: Json = Obj([
+        ("path", get(row, "path")),
+        ("disposition", Str(clone(disposition))),
+        ("reason", Str(clone(why))),
+    ])
+    let function = get(row, "function")
+    if !is_null(function) {
+        set(mut out, "function", take function)
+    }
+    take out
+}
+
+fn coded_at(rows: List[Json], path: Json) -> Option[Json] {
+    for row in rows {
+        if same(get(row, "path"), path) {
+            return Some(clone(row))
+        }
+    }
+    None
+}
+
+/// The selections that every trial judges: the owner's, and a proposed one, which takes the place
+/// of the one for the same function.
+pub fn claimed(i: Inputs, proposed: Option[Json]) -> List[String] {
+    let mut rows = kept(i.current.code)
+    if let Some(row) = proposed {
+        let mut others: List[Json] = []
+        for old in rows {
+            if !same(get(old, "path"), get(row, "path")) {
+                list.push(mut others, clone(old))
+            }
+        }
+        list.push(mut others, clone(row))
+        rows = take others
+    }
+    selections(rows)
+}
+
+pub fn selections(rows: List[Json]) -> List[String] {
+    let mut out: List[String] = []
+    for row in rows {
+        if let Some(take claim) = str(get(row, "selection")) {
+            list.push(mut out, take claim)
+        }
+    }
+    take out
+}
+
+pub fn is_established(row: Json) -> bool {
+    same(get(row, "verification"), Str("established"))
+}
+
+/// The machine code that a trial's build admitted.
+pub fn established(trial: Json) -> List[Json] {
+    let mut out: List[Json] = []
+    for row in items(get(trial, "implementations")) {
+        if is_established(row) {
+            list.push(mut out, clone(row))
+        }
+    }
+    take out
+}
+
+/// Gives a candidate the machine code that its trial admitted, and accounts for the rest.
+pub fn coded(i: Inputs, v: Variant, trial: Json, proposed: Option[Json]) -> Variant {
+    let mut out = clone(v)
+    let judged = items(get(trial, "implementations"))
+    for row in judged {
+        let path = get(row, "path")
+        let old = coded_at(kept(i.current.code), path)
+        let new = match proposed {
+            Some(p) => same(get(p, "path"), path),
+            None => false,
+        }
+        if !is_established(row) {
+            let why = option.unwrap_or(str(get(row, "reason")), "The build refused it.")
+            list.push(mut out.code, uncoded(row, "stale", why))
+            continue
+        }
+        let held = match old {
+            Some(was) => same(get(was, "selection"), get(row, "selection")),
+            None => false,
+        }
+        let why = if new && option.is_some(old) {
+            "The code is proved for this function. It takes the place of the code you have now."
+        } else if new {
+            "The code is proved for this function."
+        } else if held {
+            "The code is proved again for this function."
+        } else {
+            "The function or the compiler changed, and the code is proved again for it."
+        }
+        let mut shown = clone(row)
+        set(
+            mut shown,
+            "disposition",
+            Str(
+                if new {
+                    NEW
+                } else {
+                    KEPT
+                },
+            ),
+        )
+        set(mut shown, "reason", Str(why))
+        list.push(mut out.code, take shown)
+    }
+    for old in kept(i.current.code) {
+        let path = get(old, "path")
+        let replaced = match proposed {
+            Some(p) => same(get(p, "path"), path),
+            None => false,
+        }
+        if !replaced && option.is_none(coded_at(judged, path)) {
+            list.push(mut out.code, uncoded(old, "unproved", "No build of this source judged it."))
+        }
+    }
+    take out
 }

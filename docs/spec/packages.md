@@ -2073,6 +2073,16 @@ shipped body is ordinary source with its own revision
 ([PROG-9](programs.md#prog-9-code-descriptors)). The compiler never takes the comparison as
 leave to replace one body with another (R28).
 
+An owner can also keep machine code for a function of the program in `consumer/`. `selections/`
+then has one [selection](cli.md#selected-assembly) for each function, and `.hirsel-origin.json` has
+the digest of each file. The source stays the behavior, so a selection never takes part in a
+merge or in the choice between answers. Each trial builds the program from its candidate and proves
+every selection for the function that the candidate has. Record the selection for that function
+when the proof holds. When it is refused or can't be decided, or when no build ran, leave it out
+and give its cause, with the same explicit approval as a retired edit. A comparison of two source
+bodies is never evidence for machine code, and a selection is never evidence for source. An
+acceptance proves its selections again. A build uses one only when `--selection` names it.
+
 Use the same concrete observations on each version. The local preservation
 policy proposes the changed answer when only one side changed. If both sides
 changed differently and multiple passing answers remain, present a choice.

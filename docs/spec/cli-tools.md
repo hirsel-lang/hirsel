@@ -1413,6 +1413,7 @@ its output before you repeat it.
 | `--review REVIEW` | Prints the saved proposal after checking that its source is unchanged. |
 | `--try --draft DIR -o REVIEW` | Adds a source directory that you, a colleague or an agent edited to the trial, with or without `--incoming`. `--repair` also applies safe `hirsel fix` edits to a copy. A repair that would change a manifest or grant is refused. |
 | `--try --optimize DIR -o REVIEW` | Tries a copy of `source/` in which only function bodies differ. Refuses it unless each body returns the same value as yours for every input. |
+| `--try --optimize SELECTION -o REVIEW` | Tries your source with the machine code in a file from [`hirsel optimize select`](#optimize-commands). Refuses it unless the compiler proves that code for the function in your source. |
 | `--accept DIGEST --draft REVIEW/source` | Checks that every input is unchanged, reruns the final checks and comparisons, and writes that reviewed tree. If the trial had `--incoming DIR`, name the same release. |
 | `--review REVIEW --discard DIGEST` | Removes a proposal nobody has changed. |
 
@@ -1453,7 +1454,10 @@ identify the inputs. `local_changes`, `supplier_changes`, `changes`, `proposed_d
 `unresolved` and `removals` describe the review. Each row of `optimizations` has the function, both
 bodies and a `disposition`. A `proposed` or `carried` body is in the candidate, with its
 `evidence`. One that is `stale`, `edited`, `absorbed` or `withdrawn` is not kept as an
-optimization, and its `reason` says why. Each row of `trials` has its roles, graph,
+optimization, and its `reason` says why. `implementations` has the same for machine code: a
+`proposed` or `carried` row has the `selection`, the instructions `before` and `after`, and the
+`evidence` of the proof, and one that is `stale`, `unproved`, `withdrawn` or `removed` is not kept.
+Each row of `trials` has its roles, graph,
 checks and observations, or the reason it did not run. `proposed_trial` is the zero-based row
 that `candidate` came from. `location`, `digest`, `example` and `next` let another person or
 agent continue from the saved review.
@@ -1498,7 +1502,47 @@ A comparison proves which value the function returns. The new body is a new
 [revision](programs.md#prog-9-code-descriptors) like any edit, and code after it can report
 other lines. Nothing here measures speed.
 
-Library and compiler authors can run the same comparison on any two source files, for example in
+#### Keeping machine code across updates
+
+An owner directory can also hold machine code for functions of your program, for your own version
+of them. The program is the package in `consumer/`, so it needs a `main`. Write the code
+[from a draft](#optimize-commands), then propose the selection. `--optimize` takes a directory as
+source and a file as a selection.
+
+```sh
+hirsel optimize extract consumer render.low --release -o ../low-draft
+$EDITOR ../low-draft/function.s
+hirsel optimize select ../low-draft -o ../low.selection
+hirsel update --try --optimize ../low.selection -o ../low-review
+hirsel update --draft ../low-review/source --accept DIGEST -o ../tuned
+```
+
+The review shows the instructions before and after and what the proof assumes. Its source is your
+source, unchanged. Acceptance proves the code again and puts the selection in `selections/`,
+at a path made of the package and the function. A function has one selection there, so a new
+proposal for it takes the place of the old one. An update never activates it in a build. Name it
+in each build that should use it:
+
+```sh
+cd ../tuned
+hirsel build consumer --release --selection selections/example.test/render@1/render.low -o ../app
+```
+
+At the next release, every trial also builds your program and proves each selection for the
+function in that candidate. That includes a change in something the function uses. If the code
+still does all that the function does, the review carries it, with a selection made again
+for the new function. If not, or if the compiler can't decide, the review lists its path as a
+removal with the reason, and acceptance needs `--approve-removals`. The merged source is what
+counts, so the review never keeps an old behavior to keep the code. To give up a selection, delete
+its file. The next acceptance asks you to approve that. Any other edit under `selections/` is
+refused.
+
+The tests in `consumer/` and `cases.json` run the code that the compiler makes. The proof is what
+covers the selected code.
+
+#### Comparing two source files
+
+Library and compiler authors can compare the value that a function returns in any two source files, for example in
 CI. It reads the two files, needs no package and writes nothing.
 
 ```sh

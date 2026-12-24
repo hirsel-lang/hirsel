@@ -4,15 +4,20 @@
 pub type AssemblyRequest: key =
 // `module.name`, with `@` and the start of an instance's digest when there are several.
     ExtractFunction(String)
+    // Every selection has to be for the function as it is.
     | ApplySelections(List[assembly.Selection])
+    // Each is judged for the function as it is now. One that is refused leaves the function alone.
+    | RenewSelections(List[assembly.Selection])
 
 // A function whose code a selection replaced, as the published link has it.
 pub type AppliedCode: key {
-    contract: assembly.Contract,
-    selected: String,
+    // As it was given, or made again for the function of this link.
+    selection: assembly.Selection,
     ground: assembly.Ground,
     // The functions that embed a copy of the source, which stays the compiler's own.
     embedded: List[String],
+    original: Bytes,
+    code: Bytes,
     // Its offset in the linked image, or in the executable once `evidence.place_assembly` has
     // found it there.
     start: u64,
@@ -21,7 +26,10 @@ pub type AppliedCode: key {
     records: u64
 }
 
-pub type AssemblyOutcome: key = Extracted(assembly.Baseline) | Applied(List[AppliedCode])
+// `Applied` also has each selection that was refused, by its place in the request, and why.
+pub type AssemblyOutcome: key =
+    Extracted(assembly.Baseline)
+    | Applied(rows: List[AppliedCode], refused: List[(u64, String)])
 
 type Assembly {
     request: AssemblyRequest,
@@ -512,40 +520,95 @@ fn serve_request(
         }
         ApplySelections(selections) => {
             let mut rows: List[AppliedCode] = []
-            let mut admitted: List[(u32, Bytes)] = []
             for one in selections {
                 apply_selection(
                     s,
                     m,
                     c,
                     work.encode,
+                    mut work.admitted,
                     mut batch,
                     mut members,
                     one,
+                    false,
                     mut rows,
-                    mut admitted,
                 )?
             }
             if list.is_empty(rows) {
                 return Error("no selection was given")
             }
-            work.admitted = take admitted
-            work.outcome = Some(Applied(take rows))
+            work.outcome = Some(Applied(rows: take rows, refused: []))
+        }
+        RenewSelections(selections) => {
+            let mut rows: List[AppliedCode] = []
+            let mut refused: List[(u64, String)] = []
+            for i in 0u64 .. list.len(selections) {
+                if let Error(
+                    why,
+                ) = apply_selection(
+                    s,
+                    m,
+                    c,
+                    work.encode,
+                    mut work.admitted,
+                    mut batch,
+                    mut members,
+                    selections[i],
+                    true,
+                    mut rows,
+                ) {
+                    ir.push(mut refused, (i, clone(why)))
+                }
+            }
+            work.outcome = Some(Applied(rows: take rows, refused: take refused))
         }
     }
     Ok(())
 }
 
+// Which of a function's instances a selection is for. Several are told apart by what the
+// selection says of the body, and one with another body by its signature.
+fn chosen_instances(
+    found: List[(u32, assembly.Baseline)],
+    held: assembly.Contract,
+    renew: bool,
+) -> List[u64] {
+    let mut same: List[u64] = []
+    let mut alike: List[u64] = []
+    let mut bodies: List[String] = []
+    for i in 0u64 .. list.len(found) {
+        let now = view found[i].1.contract
+        if now.signature == held.signature {
+            if now.instance == held.instance {
+                ir.push(mut same, i)
+            }
+            ir.push(mut alike, i)
+            if !list.contains(bodies, now.instance) {
+                ir.push(mut bodies, clone(now.instance))
+            }
+        }
+    }
+    if list.len(found) == 1 {
+        [0]
+    } else if list.is_empty(same) && renew && list.len(bodies) == 1 {
+        take alike
+    } else {
+        take same
+    }
+}
+
+// Judges one selection for each instance it is for, and only then puts its code in their place.
 fn apply_selection(
     s: Session,
     m: source.syntax.Module,
     c: check.Checked,
     encode: BodyEncoder,
+    mut admitted: List[(u32, Bytes)],
     mut batch: Batch,
     mut members: List[member.Member],
     one: assembly.Selection,
+    renew: bool,
     mut rows: List[AppliedCode],
-    mut admitted: List[(u32, Bytes)],
 ) -> Result[(), String] {
     let held = view one.contract
     let refused = fn(held: assembly.Contract, why: String) -> String {
@@ -553,22 +616,13 @@ fn apply_selection(
     }
     let found = instances(s, m, c, encode, batch, members, Some(clone(held.package)), held.function)
         ?=> |why| refused(held, why)
-    // Several instances are told apart by what the selection says of the body.
-    let mut chosen: List[u64] = []
-    for i in 0u64 .. list.len(found) {
-        if list.len(found) == 1
-            || found[i].1.contract.instance == held.instance
-                && found[i].1.contract.signature == held.signature {
-            ir.push(mut chosen, i)
-        }
-    }
+    let chosen = chosen_instances(found, held, renew)
     if list.is_empty(chosen) {
         return Error(refused(
             held, "no instance of it still has the lowered body `\(held.instance)`",
         ))
     }
-    let i: u64 = int.widen(found[chosen[0]].0)
-    let embedded = embedding(m, c, batch, members, i)
+    let mut judged: List[(u32, assembly.Selection, member.Member, assembly.Ground)] = []
     for k in chosen {
         let (id, now) = view found[k]
         for (other, _) in admitted {
@@ -577,10 +631,23 @@ fn apply_selection(
             }
         }
         let slot = option.unwrap(row_of(batch, id))
-        let (take made, take ground) = match assembly.apply(one, now, members[slot + 1]) {
-            Ok(take pair) => pair,
+        let (
+            take again,
+            take made,
+            take ground,
+        ) = match assembly.apply(one, now, members[slot + 1], renew) {
+            Ok(take row) => row,
             Error(f) => return Error(refused(held, assembly.fault_text(f))),
         }
+        if !list.is_empty(judged) && judged[0].1 != again {
+            return Error(refused(held, "its instances are not compiled alike"))
+        }
+        ir.push(mut judged, (id, take again, take made, take ground))
+    }
+    let i: u64 = int.widen(judged[0].0)
+    let embedded = embedding(m, c, batch, members, i)
+    for take (id, selection, made, ground) in judged {
+        let slot = option.unwrap(row_of(batch, id))
         let checked = replace(mut batch.next.checked, [])
         for f in checked {
             if f != id {
@@ -596,10 +663,11 @@ fn apply_selection(
         ir.push(
             mut rows,
             AppliedCode(
-                contract: clone(now.contract),
-                selected: clone(one.selected),
+                selection: take selection,
                 ground: take ground,
                 embedded: clone(embedded),
+                original: assembly.code_bytes(members[slot + 1]),
+                code: assembly.code_bytes(made),
                 start: 0,
                 len: 0,
                 records: 0,
@@ -641,7 +709,7 @@ fn confirm_code(s: Session, mut work: Assembly) -> Result[(), String] {
         if have != want {
             return Error("the image does not hold the code selected for function \(id)")
         }
-        if let Some(Applied(mut rows)) = work.outcome {
+        if let Some(Applied(rows: mut rows, ..)) = work.outcome {
             rows[k].start = start
             rows[k].len = x.sections[0].len
             rows[k].records = list.len(want) - x.sections[0].len
