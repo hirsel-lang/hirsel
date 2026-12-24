@@ -303,7 +303,7 @@ fn transfer_places(dg: DropGuards, now: Flow, mut next: Flow, edge: u64, flag: O
                 }
                 if dropped { value = value | 12 }
                 if may_drop(dg, now, q) { for p in dg.pairs[q] { if (now.guards[p] & UNDECIDED) != 0 { value = value | UNDECIDED } } }
-                derived = derived | (now.derived[q] & (BORROWED | VIEWED))
+                derived = derived | (now.derived[q] & (BORROWED | VIEWED | REGIONAL | FIXED))
                 if !list.is_empty(now.given) { next.given[t] = join_given(next.given[t], now.given[q]) }
                 spend(mut spent, list.len(links))?
                 for link in links {
@@ -446,11 +446,16 @@ const BORROWED: u8 = 1
 const VIEWED: u8 = 2
 // A part of a case that is not set.
 const EMPTIED: u8 = 8
+// The same for storage that goes back with its region. Its owner may move
+// it on, and it stays borrowed wherever it goes.
+const REGIONAL: u8 = 16
+// A list whose elements are not written: a literal's, or another holder's.
+const FIXED: u8 = 32
 
 // What is known of a whole value holds for a part of it.
 fn hand_down(dg: DropGuards, mut now: Flow, from: u64, to: u64) {
     if from == to { return }
-    now.derived[to] = now.derived[to] | (now.derived[from] & (EMPTIED-1))
+    now.derived[to] = now.derived[to] | (now.derived[from] & (EMPTIED ^ 255))
     if !list.is_empty(now.given) { now.given[to] = join_given(now.given[to], now.given[from]) }
     if !may_drop(dg, now, from) { return }
     for p in dg.pairs[to] {
@@ -467,17 +472,21 @@ fn hand_down(dg: DropGuards, mut now: Flow, from: u64, to: u64) {
 
 fn derive_place(dg: DropGuards, mut now: Flow, to: u64, from: u64) {
     let n = view dg.names
-    let mut derived = viewed(n, from)
-    let mut mark = VIEWED
+    let mut mark = if viewed(n, from) { VIEWED | FIXED } else { 0u8 }
     for q in n.hits[from] {
-        if !still_borrowed(dg, now, q) { continue }
-        derived = true
-        mark = mark | (now.derived[q] & BORROWED)
+        mark = mark | (now.derived[q] & FIXED)
+        if still_borrowed(dg, now, q) { mark = mark | VIEWED | (now.derived[q] & (BORROWED | REGIONAL)) }
     }
-    if !derived { return }
+    if mark != 0 { let _ = mark_derived(dg, mut now, to, mark) }
+}
+
+fn mark_derived(dg: DropGuards, mut now: Flow, to: u64, mark: u8) -> bool {
+    let n = view dg.names
+    let mut known = false
     for q in 0u64 .. list.len(n.tracked) {
         let node = n.tracked[q]
         if !has_node(n.hits[to], q) && !has_node(n.words.names[to], node) { continue }
+        known = true
         for index in [to, n.bank+to] {
             for x in n.words.names[index] {
                 if n.words.paths[x].tag == 8 || !word_under(n.words, x, node) { continue }
@@ -486,10 +495,18 @@ fn derive_place(dg: DropGuards, mut now: Flow, to: u64, from: u64) {
             }
         }
     }
+    known
 }
 
 fn derive_mark(dg: DropGuards, mut now: Flow, q: u64, mark: u8) {
-    now.derived[q] = now.derived[q] | if (mark & BORROWED) != 0 || !in_view(dg, now, q) { BORROWED } else { VIEWED }
+    now.derived[q] = now.derived[q] | (mark & FIXED)
+    if (mark & (BORROWED | VIEWED)) == 0 { return }
+    now.derived[q] = now.derived[q] | if (mark & BORROWED) != 0 || !in_view(dg, now, q) { BORROWED | (mark & REGIONAL) } else { VIEWED }
+}
+
+fn reads_fixed(dg: DropGuards, now: Flow, id: u64) -> bool {
+    for q in dg.names.hits[id] { if (now.derived[q] & FIXED) != 0 { return true } }
+    false
 }
 
 // Whether a viewed place may hold this place's value.
@@ -545,15 +562,15 @@ fn check_pointer_read(dg: DropGuards, now: Flow, id: u64, a: u32, f: u64, bi: u6
         if taking { return Error(invalid_block(f, bi, "a\(a): drops \(name) where it may be dropped already")) }
         return Error(invalid_block(f, bi, "a\(a): \(name) is used where it may be dropped"))
     }
-    if taking { return check_owned(dg, now, id, a, f, bi) }
+    if taking { return check_owned(dg, now, id, a, f, bi, false) }
     Ok(())
 }
 
-fn check_owned(dg: DropGuards, now: Flow, id: u64, a: u32, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn check_owned(dg: DropGuards, now: Flow, id: u64, a: u32, f: u64, bi: u64, moving: bool) -> Result[(), AdmissionError] {
     let n = view dg.names
     if viewed(n, id) { return Error(invalid_block(f, bi, "a\(a): drops a view parameter's place")) }
     for q in n.hits[id] {
-        if still_borrowed(dg, now, q) {
+        if still_borrowed(dg, now, q) && !(moving && (now.derived[q] & REGIONAL) != 0) {
             let name = show_drop(n.words, n.tracked[q])
             return Error(invalid_block(f, bi, "a\(a): drops a view-derived place \(name)"))
         }
@@ -563,7 +580,7 @@ fn check_owned(dg: DropGuards, now: Flow, id: u64, a: u32, f: u64, bi: u64) -> R
 
 fn check_drop_hits(dg: DropGuards, now: Flow, id: u64, a: u32, f: u64, bi: u64, dropping: bool) -> Result[(), AdmissionError] {
     let n = view dg.names
-    if dropping { check_owned(dg, now, id, a, f, bi)? }
+    if dropping { check_owned(dg, now, id, a, f, bi, false)? }
     for q in n.hits[id] {
         if !may_drop(dg, now, q) { continue }
         let name = show_drop(n.words, n.tracked[q])
