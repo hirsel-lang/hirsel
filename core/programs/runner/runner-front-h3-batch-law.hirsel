@@ -372,3 +372,381 @@ fn front_h3_one_batch_keeps_requests_apart(r: Random, tasks: Tasks) -> Result[()
     h3_sim_env_stop(take env)
     Ok(())
 }
+
+const H3_LAW_HELD_SESSION: u64 = 7u64
+
+// The Front of `h3_law_start_front` beside a second Place, `held`, whose inbox of one event
+// the law keeps full for as long as it likes. The clients reach both over one name.
+type H3LawHeld {
+    env: H3SimEnv,
+    directory: FrontDirectory,
+    dir_task: Task[()],
+    place: H3LawBatchPlace,
+    reader: Task[()],
+    group: Task[Result[(), NetError]],
+    server: Task[()],
+    held_tx: Sender[FrontEvent],
+    held_rx: Receiver[FrontEvent],
+    one: H3LawClient,
+    two: H3LawClient,
+}
+
+// An upload that `held` has taken: the Front's inbox for its orders, and its key there.
+type H3LawUpload {
+    leg: LegId,
+    orders: Sender[H3FrontInbox],
+    conn: u32,
+    stream: u64,
+}
+
+fn h3_law_held(tasks: Tasks, r: Random, seed: u64) -> Result[H3LawHeld, String] waits {
+    let env = h3_sim_env(tasks, seed, 1000000u64)
+    let clock = env.clock
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let (held_tx, take held_rx): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(1u64)
+    register_front_place(
+        front_routing(directory, 2u64, Some(clone(b"held")), HolderRoute),
+        channel.sender(held_tx),
+    )
+    let (take edge, _, pins) = h3_law_multi_sni_setup(r, ["web.test"], h3_law_web_routes())
+    let mut limits = edge_h3_limits()
+    limits.connections_max = 4u32
+    limits.unvalidated_max = 4u32
+    limits.max_streams_bidi = 4u64
+    limits.initial_max_stream_data = 65536u64
+    limits.initial_max_data = 262144u64
+    let H3LawFront(
+        output: take output,
+        events: take events,
+        address,
+        reader: take reader,
+        group: take group,
+        server: take server,
+    ) = h3_law_start_front(tasks, env, directory, take edge, limits, provide.random(seed + 1u64))
+    let deadline = host.mono_ns(clock) + 5000000000u64
+    let pin = option.unwrap(map.get(pins, "web.test"))
+    let Ok(
+        take one,
+    ) = h3_law_connect(
+        env.udp_net,
+        clock,
+        provide.random(seed + 2u64),
+        address,
+        "web.test",
+        pin,
+        4u64,
+        deadline,
+    ) else {
+        return Error("the first client did not connect")
+    }
+    let Ok(
+        take two,
+    ) = h3_law_connect(
+        env.udp_net,
+        clock,
+        provide.random(seed + 3u64),
+        address,
+        "web.test",
+        pin,
+        4u64,
+        deadline,
+    ) else {
+        return Error("the second client did not connect")
+    }
+    Ok(H3LawHeld(
+        env: take env,
+        directory: take directory,
+        dir_task: take dir_task,
+        place: h3_law_batch_place(take output, take events),
+        reader: take reader,
+        group: take group,
+        server: take server,
+        held_tx: take held_tx,
+        held_rx: take held_rx,
+        one: take one,
+        two: take two,
+    ))
+}
+
+fn h3_law_held_stop(take t: H3LawHeld) waits {
+    let H3LawHeld(
+        env: take env,
+        directory: take directory,
+        dir_task: take dir_task,
+        reader: take reader,
+        group: take group,
+        server: take server,
+        held_rx: take held_rx,
+        ..,
+    ) = take t
+    drop(take held_rx)
+    let _ = task.cancel_join(take server)
+    let _ = task.cancel_join(take group)
+    let _ = task.cancel_join(take reader)
+    drop(take directory)
+    let _ = task.cancel_join(take dir_task)
+    h3_sim_env_stop(take env)
+}
+
+fn h3_law_held_next(
+    mut c: H3LawClient,
+    clock: Clock,
+    held: Receiver[FrontEvent],
+) -> Result[FrontEvent, String] waits {
+    let until = host.mono_ns(clock) + 2000000000u64
+    while host.mono_ns(clock) < until {
+        if let Ok(take ev) = channel.try_receive(held) {
+            return Ok(take ev)
+        }
+        h3_law_drive_step(mut c, clock, 1000000u64)?
+    }
+    Error("nothing more reached the full Place")
+}
+
+// Opens an upload to `held`, fills its inbox and only then grants the credit, so that the
+// first part of the upload finds no room.
+fn h3_law_held_upload(
+    mut c: H3LawClient,
+    clock: Clock,
+    held_tx: Sender[FrontEvent],
+    held_rx: Receiver[FrontEvent],
+) -> Result[(quic.StreamId, H3LawUpload), String] waits {
+    let fields = h3_law_req_fields(b"POST", b"web.test", b"/place/held/upload", list.new())
+    let sid = h3.request(mut c.h, mut c.ep, fields, false) ?=> |_| "the upload was refused"
+    let MuxLegOpen(take opened) = h3_law_held_next(mut c, clock, held_rx)? else {
+        return Error("the upload did not open at its Place")
+    }
+    let MuxRouteLeg(id: leg, peer: take peer, ..) = box.unbox(take opened)
+    let MuxH3Peer(conn, stream, take orders) = take peer else {
+        return Error("the upload came from another protocol")
+    }
+    assert(result.is_ok(channel.try_send(held_tx, LinkRoom)))
+    let grant: ClientReadOrder = ReadCredit(H3_LAW_HELD_SESSION, 16777216u64)
+    assert(result.is_ok(channel.try_send(orders, H3ReadOrder(conn, stream, take grant))))
+    Ok((sid, H3LawUpload(leg, orders: take orders, conn, stream)))
+}
+
+// Hands the connection as much of the body from `at` on as it takes now.
+fn h3_law_push(
+    mut c: H3LawClient,
+    sid: quic.StreamId,
+    body: Bytes,
+    mut at: u64,
+) -> Result[(), String] {
+    while at < list.len(body) {
+        let end = order.min(at + 16384u64, list.len(body))
+        let part: Bytes = clone(list.slice(body, at, end))
+        let payload = quic.payload_whole(shared.new(take part))
+        match h3.send_data(mut c.h, mut c.ep, sid, take payload, end == list.len(body)) {
+            Ok(()) => {
+                at = end
+            },
+            Error(State) => return Ok(()),
+            Error(_) => return Error("the client could not send its body"),
+        }
+    }
+    Ok(())
+}
+
+fn h3_law_served(
+    mut c: H3LawClient,
+    clock: Clock,
+    mut place: H3LawBatchPlace,
+    id: u32,
+) -> Result[(), String] waits {
+    let until = host.mono_ns(clock) + 500000000u64
+    let sid = h3_law_get(mut c, id)?
+    while !map.contains(place.seen, id) {
+        if host.mono_ns(clock) >= until {
+            return Error("a full Place stopped a request to another Place")
+        }
+        h3_law_drive_step(mut c, clock, 1000000u64)?
+        h3_law_batch_note(mut place)
+    }
+    h3_law_batch_reply(mut place, id)
+    let (status, _, body) = h3_law_response(mut c, clock, sid, until)?
+    if status != 200u16 || body != b"ok" {
+        return Error("another Place's reply was damaged")
+    }
+    Ok(())
+}
+
+// The body in these HTTP/1.1 chunks once the last one is there, or None before. The Place
+// got the request's head with the opening.
+fn h3_law_unchunked(raw: Bytes) -> Option[Bytes] {
+    let mut at = 0u64
+    let mut body: Bytes = list.new()
+    loop {
+        let mut size = 0u64
+        while at < list.len(raw) && raw[at] != b'\r' {
+            size = size * 16u64 + int.widen(std.hex.digit(raw[at]))
+            at += 1u64
+        }
+        at += 2u64
+        if at + size + 2u64 > list.len(raw) {
+            return None
+        }
+        if size == 0u64 {
+            return if at + 2u64 == list.len(raw) {
+                Some(take body)
+            } else {
+                None
+            }
+        }
+        list.append(mut body, list.slice(raw, at, at + size))
+        at += size + 2u64
+    }
+}
+
+// The HTTP/3 loop serves every connection. While one Place's inbox is full, the uploads,
+// openings and write reports for that Place wait or are refused, and everything else goes
+// on. The upload is not read ahead, and it arrives whole, in order and with its end last.
+@test
+fn front_h3_full_place_inbox_stops_only_its_own_requests(
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut t = h3_law_held(tasks, r, 30240u64)?
+    let clock = t.env.clock
+    let (sid, upload) = h3_law_held_upload(mut t.one, clock, t.held_tx, t.held_rx)?
+    let body = h2_backpressure_pattern(2097152u64, 3u64)
+    let mut sent = 0u64
+    for _ in 0 .. 100u64 {
+        h3_law_push(mut t.one, sid, body, mut sent)?
+        h3_law_drive_step(mut t.one, clock, 1000000u64)?
+    }
+    if sent == list.len(body) {
+        return Error("the Front read a whole upload that its Place had no room for")
+    }
+    h3_law_served(mut t.one, clock, mut t.place, 1u32)?
+    h3_law_served(mut t.two, clock, mut t.place, 2u32)?
+
+    let fields = h3_law_req_fields(b"GET", b"web.test", b"/place/held/next", list.new())
+    let next = h3.request(mut t.two.h, mut t.two.ep, fields, true) ?=> |_| "GET refused"
+    let (busy, _, _) = h3_law_response(mut t.two, clock, next, host.mono_ns(clock) + 500000000u64)?
+    if busy != 503u16 {
+        return Error("a request to the full Place got \((int.widen(busy) : u64))")
+    }
+
+    let mut got: Bytes = list.new()
+    let arrived = loop {
+        h3_law_push(mut t.one, sid, body, mut sent)?
+        match h3_law_held_next(mut t.one, clock, t.held_rx)? {
+            LinkRoom => {},
+            ReadPart(session, take part) if session == H3_LAW_HELD_SESSION => {
+                list.append(mut got, part)
+                if list.ends_with(part, b"0\r\n\r\n") {
+                    if let Some(take whole) = h3_law_unchunked(got) {
+                        break take whole
+                    }
+                }
+            },
+            _ => return Error("the full Place got something else than the upload"),
+        }
+    }
+    if arrived != body {
+        return Error("the upload did not arrive as it was sent")
+    }
+
+    assert(result.is_ok(channel.try_send(t.held_tx, LinkRoom)))
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhe"
+    let first: ClientWriteOrder = WriteFrame(H3_LAW_HELD_SESSION, clone(head))
+    let _ = channel.try_send(upload.orders, H3WriteOrder(upload.conn, upload.stream, take first))
+    h3_law_served(mut t.two, clock, mut t.place, 3u32)?
+    let LinkRoom = h3_law_held_next(mut t.one, clock, t.held_rx)? else {
+        return Error("the filler left the inbox early")
+    }
+    let ToPlace(take report) = h3_law_held_next(mut t.one, clock, t.held_rx)? else {
+        return Error("the reply was not reported as written")
+    }
+    let Written(session, count) = box.unbox(take report) else {
+        return Error("the reply was reported as something else")
+    }
+    if session != H3_LAW_HELD_SESSION || count != list.len(head) {
+        return Error("the reply was reported wrongly")
+    }
+    let last: ClientWriteOrder = WriteFinal(clone(b"ld"))
+    let _ = channel.try_send(upload.orders, H3WriteOrder(upload.conn, upload.stream, take last))
+    let (
+        status,
+        _,
+        reply,
+    ) = h3_law_response(mut t.one, clock, sid, host.mono_ns(clock) + 500000000u64)?
+    if status != 200u16 || reply != b"held" {
+        return Error("the uploader got a wrong reply")
+    }
+    h3_law_held_stop(take t)
+    Ok(())
+}
+
+type H3LawEnding: key = ClientResets | ClientCloses | PlaceCloses | PlaceReplies
+
+// A waiting upload that ends, from either side, leaves nothing of its body behind. The Place
+// learns of a client that left, and of nothing where it ended the exchange itself.
+@test
+fn front_h3_waiting_upload_ends_without_its_part(
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut t = h3_law_held(tasks, r, 30250u64)?
+    let clock = t.env.clock
+    let mut round = 0u32
+    for ending in [ClientResets, PlaceCloses, PlaceReplies, ClientCloses] {
+        round += 1u32
+        let (sid, upload) = h3_law_held_upload(mut t.one, clock, t.held_tx, t.held_rx)?
+        h3_law_more(mut t.one, sid, 20000u64, false)?
+        for _ in 0 .. 20u64 {
+            h3_law_drive_step(mut t.one, clock, 1000000u64)?
+        }
+        let until = host.mono_ns(clock) + 500000000u64
+        match ending {
+            ClientResets => h3_law_abandon(mut t.one, sid),
+            ClientCloses => quic.close(mut t.one.ep, t.one.handle, h3.wire.H3_NO_ERROR, b""),
+            PlaceCloses => {
+                let _ = channel.try_send(
+                    upload.orders,
+                    H3LegClosed(upload.conn, upload.stream, MuxLegStopped),
+                )
+                let (status, _, _) = h3_law_response(mut t.one, clock, sid, until)?
+                assert(status == 503u16)
+            },
+            PlaceReplies => {
+                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                let whole: ClientWriteOrder = WriteFinal(clone(reply))
+                let _ = channel.try_send(
+                    upload.orders,
+                    H3WriteOrder(upload.conn, upload.stream, take whole),
+                )
+                let (status, _, _) = h3_law_response(mut t.one, clock, sid, until)?
+                assert(status == 200u16)
+            },
+        }
+        for _ in 0 .. 20u64 {
+            h3_law_drive_step(mut t.one, clock, 1000000u64)?
+        }
+        h3_law_served(mut t.two, clock, mut t.place, round)?
+
+        let LinkRoom = h3_law_held_next(mut t.two, clock, t.held_rx)? else {
+            return Error("the filler left the inbox early")
+        }
+        match ending {
+            PlaceCloses => {},
+            PlaceReplies => {},
+            _ => {
+                let MuxLegAbort(leg, _) = h3_law_held_next(mut t.two, clock, t.held_rx)? else {
+                    return Error("a client that left had something before its notice")
+                }
+                assert(leg == upload.leg)
+                let _ = channel.try_send(upload.orders, H3WorkDone(upload.conn, upload.stream))
+            },
+        }
+        for _ in 0 .. 20u64 {
+            h3_law_drive_step(mut t.two, clock, 1000000u64)?
+        }
+        if result.is_ok(channel.try_receive(t.held_rx)) {
+            return Error("an ended upload still sent something to its Place")
+        }
+    }
+    h3_law_held_stop(take t)
+    Ok(())
+}

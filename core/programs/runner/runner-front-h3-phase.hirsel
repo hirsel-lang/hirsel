@@ -74,16 +74,111 @@ fn h3_place_done(state: H3StreamState) -> bool noalloc {
     }
 }
 
-fn h3_notify_written(state: H3StreamState, session: u64, count: u64) waits {
+fn h3_send_part(mut lanes: FrontLanes, leg: H3PlaceLeg, session: u64, take part: Bytes) {
+    let parcel = ToFront(channel.sender(leg.port), ReadPart(session, take part))
+    let _ = lanes_deliver(mut lanes, PlaceLane(leg.id), DueLeg, take parcel)
+}
+
+fn h3_send_written(
+    mut lanes: FrontLanes,
+    leg: LegId,
+    port: Sender[FrontEvent],
+    session: u64,
+    count: u64,
+) {
+    let parcel = ToFront(channel.sender(port), ToPlace(box.new(Written(session, count))))
+    let _ = lanes_deliver(mut lanes, PlaceLane(leg), DueLeg, take parcel)
+}
+
+fn h3_notify_written(mut lanes: FrontLanes, state: H3StreamState, session: u64, count: u64) {
     match state {
-        H3StreamActive(leg, _) => {
-            let _ = channel.send(leg.port, ToPlace(box.new(Written(session, count))))
-        },
-        H3StreamDraining(_, port) => {
-            let _ = channel.send(port, ToPlace(box.new(Written(session, count))))
-        },
+        H3StreamActive(leg, _) => h3_send_written(mut lanes, leg.id, leg.port, session, count),
+        H3StreamDraining(id, port) => h3_send_written(mut lanes, id, port, session, count),
         _ => {},
     }
+}
+
+// Nothing more is read of an upload while something of its leg waits, so its part keeps its
+// place and QUIC gives the client no more credit. `h3_drain_lanes` resumes it.
+fn h3_upload_waits(mut conn: H3Conn, lanes: FrontLanes, leg: LegId, id: quic.StreamId) -> bool {
+    if !lanes_leg_waits(lanes, leg) {
+        return false
+    }
+    map.insert(mut conn.paused, leg.2, h3_stream_key(id))
+    true
+}
+
+fn h3_drop_upload(mut conn: H3Conn, mut lanes: FrontLanes, leg: LegId) {
+    let _ = map.remove(mut conn.paused, leg.2)
+    lanes_drop_parts(mut lanes, leg)
+}
+
+fn h3_abort_leg(
+    mut m: H3FrontMachine,
+    mut conn: H3Conn,
+    sid: u64,
+    leg: LegId,
+    take port: Sender[FrontEvent],
+) {
+    h3_drop_upload(mut conn, mut m.lanes, leg)
+    let abort = MuxLegAbort(leg, MuxH3Peer(conn.id, sid, channel.sender(m.inbox)))
+    if !lanes_deliver(mut m.lanes, PlaceLane(leg), DueLeg, ToFront(take port, take abort)) {
+        h3_retire_stream(mut conn, mut m.ep, sid)
+    } else if lanes_leg_waits(m.lanes, leg) {
+        map.insert(mut conn.paused, leg.2, sid)
+    }
+}
+
+fn h3_leg_gone(mut lanes: FrontLanes, take port: Sender[FrontEvent], leg: LegId) {
+    lanes_drop_parts(mut lanes, leg)
+    let _ = lanes_deliver(mut lanes, PlaceLane(leg), DueEnd, ToFront(take port, RelayGone(leg)))
+}
+
+fn h3_drain_lanes(mut m: H3FrontMachine) waits {
+    if host.mono_ns(m.clock) < m.lanes.retry_at {
+        return
+    }
+    let mut emptied: List[LaneEmptied] = list.new()
+    lanes_drain(mut m.lanes, mut emptied)
+    for LaneEmptied(leg, closed) in emptied {
+        let cid: u32 = int.narrow(leg.1)
+        let Some(take held) = map.remove(mut m.conns, cid) else {
+            continue
+        }
+        let mut conn = take held
+        if let Some(sid) = map.remove(mut conn.paused, leg.2) {
+            let aborted = match map.get(conn.streams, sid) {
+                Some(s) => h3_stream_aborted(s.state),
+                None => false,
+            }
+            if aborted && closed {
+                // The Place closed without reading the abort, so no `H3WorkDone` follows.
+                h3_retire_stream(mut conn, mut m.ep, sid)
+            } else if !aborted {
+                let more = h3_flush_stream(mut m, mut conn, sid)
+                h3_process_events(mut m, mut conn, take more)
+            }
+            h3_sync_blocked(mut m, mut conn)
+        }
+        map.insert(mut m.conns, cid, take conn)
+    }
+}
+
+// Sends what the Place has granted and returns the events that reading it brought.
+fn h3_flush_stream(mut m: H3FrontMachine, mut conn: H3Conn, sid: u64) -> List[h3.Event] {
+    let mut more: List[h3.Event] = list.new()
+    let Some(take held) = map.remove(mut conn.streams, sid) else {
+        return take more
+    }
+    let mut s = take held
+    let id = s.id
+    let ok = h3_flush_req_bytes(mut conn, mut m.ep, mut m.lanes, mut s, mut more)
+    map.insert(mut conn.streams, sid, take s)
+    if ok {
+        return take more
+    }
+    h3_refuse_body(mut m, mut conn, id, 413u16)
+    list.new()
 }
 
 fn h3_request_can_read(state: H3StreamState) -> bool noalloc {
@@ -115,22 +210,17 @@ fn h3_on_request_body(
     id: quic.StreamId,
     ended: bool,
     mut queue: List[h3.Event],
-) waits {
+) {
     let sid = h3_stream_key(id)
-    let Some(take held) = map.remove(mut conn.streams, sid) else {
-        return
-    }
-    let mut s = take held
-    h3_note_request(mut s.state, ended)
-    let mut more: List[h3.Event] = list.new()
-    let ok = h3_flush_req_bytes(mut conn, mut m.ep, mut s, mut more)
-    map.insert(mut conn.streams, sid, take s)
-    if !ok {
-        h3_refuse_body(mut m, mut conn, id, 413u16)
-    } else {
-        for event in more {
-            list.push(mut queue, clone(event))
-        }
+    let _ = map.update(
+        mut conn.streams,
+        sid,
+        scoped fn(mut s: Box[H3Stream]) {
+            h3_note_request(mut s.state, ended)
+        },
+    )
+    for take event in h3_flush_stream(mut m, mut conn, sid) {
+        list.push(mut queue, take event)
     }
 }
 
@@ -146,7 +236,7 @@ fn h3_finish_lookup(
     sid: u64,
     origin: u64,
     take answer: PlaceAnswer,
-) -> bool waits {
+) -> bool {
     let Some(take held) = map.remove(mut conn.streams, sid) else {
         return false
     }
@@ -177,10 +267,10 @@ fn h3_finish_lookup(
                 opening: take opening,
                 peer: MuxH3Peer(conn.id, sid, channel.sender(inbox)),
             )
-            if let Error(_) = channel.send(port, MuxLegOpen(box.new(take leg))) {
-                h3_queue_leg_answer(mut conn, mut ep, sid, MuxLegStopped)
-            } else {
-                false
+            match channel.try_send(port, MuxLegOpen(box.new(take leg))) {
+                Ok(()) => false,
+                Error(Full(_)) => h3_queue_leg_answer(mut conn, mut ep, sid, MuxLegBusy),
+                Error(Closed(_)) => h3_queue_leg_answer(mut conn, mut ep, sid, MuxLegStopped),
             }
         },
         PlaceBusy => {

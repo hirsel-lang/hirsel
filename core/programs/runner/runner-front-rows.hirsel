@@ -1356,7 +1356,7 @@ fn front_release_staged(mut group: FrontGroup, out: Sender[FrontIn]) -> bool wai
             Some(StagedClose(_, _)) => true,
             None => false,
         }
-        if !ready || front_lanes_full(group) {
+        if !ready || lanes_full(group.lanes) {
             break
         }
         match deque.pop_front(mut group.staged) {
@@ -1463,13 +1463,8 @@ fn new_front_group(
         outbound: take outbound,
         readiness_deferred: false,
         room_wanted: None,
-        lanes: map.new(),
-        lane_round: deque.new(),
-        lane_orders: 0u64,
-        lane_ends: 0u64,
-        lane_answers: 0u64,
+        lanes: front_lanes(clock),
         link_ack: None,
-        lane_retry_at: H2_NEVER_NS,
         busy_told: false,
     ))
 }
@@ -1690,6 +1685,29 @@ type FrontDue: key = DueLeg | DueEnd | DueAnswer
 
 type FrontSent = SentNow | SentClosed | SentFull(FrontParcel)
 
+// What waits for full inboxes of other loops. `round` names each lane of `queues` once.
+type FrontLanes {
+    queues: Map[FrontLane, Deque[(FrontDue, FrontParcel)]],
+    round: Deque[FrontLane],
+    orders: u64,
+    ends: u64,
+    answers: u64,
+    retry_at: u64,
+    clock: Clock,
+}
+
+fn front_lanes(clock: Clock) -> FrontLanes {
+    FrontLanes(
+        queues: map.new(),
+        round: deque.new(),
+        orders: 0u64,
+        ends: 0u64,
+        answers: 0u64,
+        retry_at: H2_NEVER_NS,
+        clock,
+    )
+}
+
 // Answers without a slot may wait up to here before the directory sends no more legs.
 const FRONT_ANSWERS_MAX: u64 = 64u64
 
@@ -1723,16 +1741,16 @@ fn front_send_parcel(take parcel: FrontParcel) -> FrontSent {
 }
 
 // Sends now, or behind whatever already waits for the same inbox. False once the inbox is
-// closed. The group never waits on another loop's inbox: that loop may be waiting on this
+// closed. A loop never waits on another loop's inbox: that loop may be waiting on this
 // one's.
-fn front_deliver(
-    mut group: FrontGroup,
+fn lanes_deliver(
+    mut lanes: FrontLanes,
     lane: FrontLane,
     due: FrontDue,
     take parcel: FrontParcel,
 ) -> bool {
     let mut held = take parcel
-    if map.len(group.lanes) == 0u64 || !map.contains(group.lanes, lane) {
+    if map.len(lanes.queues) == 0u64 || !map.contains(lanes.queues, lane) {
         match front_send_parcel(take held) {
             SentNow => return true,
             SentClosed => return false,
@@ -1741,32 +1759,141 @@ fn front_deliver(
             },
         }
     }
-    front_park(mut group, lane, due, take held)
+    lanes_park(mut lanes, lane, due, take held)
     true
 }
 
-fn front_park(mut group: FrontGroup, lane: FrontLane, due: FrontDue, take parcel: FrontParcel) {
-    if !map.contains(group.lanes, lane) {
-        deque.push_back(mut group.lane_round, lane)
-        map.insert(mut group.lanes, lane, deque.new())
+fn lanes_park(mut lanes: FrontLanes, lane: FrontLane, due: FrontDue, take parcel: FrontParcel) {
+    if !map.contains(lanes.queues, lane) {
+        deque.push_back(mut lanes.round, lane)
+        map.insert(mut lanes.queues, lane, deque.new())
     }
-    let mut queue = option.unwrap(map.remove(mut group.lanes, lane))
+    let mut queue = option.unwrap(map.remove(mut lanes.queues, lane))
     deque.push_back(mut queue, (due, take parcel))
-    map.insert(mut group.lanes, lane, take queue)
+    map.insert(mut lanes.queues, lane, take queue)
     match due {
         DueLeg => {
-            group.lane_orders += 1u64
+            lanes.orders += 1u64
         },
         DueEnd => {
-            group.lane_ends += 1u64
+            lanes.ends += 1u64
         },
         DueAnswer => {
-            group.lane_answers += 1u64
+            lanes.answers += 1u64
         },
     }
-    if group.lane_retry_at == H2_NEVER_NS {
-        group.lane_retry_at = int.saturating_add(host.mono_ns(group.clock), H2_RETRY_BACKOFF_NS)
+    if lanes.retry_at == H2_NEVER_NS {
+        lanes.retry_at = int.saturating_add(host.mono_ns(lanes.clock), H2_RETRY_BACKOFF_NS)
     }
+}
+
+fn lanes_leg_waits(lanes: FrontLanes, leg: LegId) -> bool {
+    map.len(lanes.queues) != 0u64 && map.contains(lanes.queues, PlaceLane(leg))
+}
+
+fn lanes_settled(mut lanes: FrontLanes, due: FrontDue) noalloc {
+    match due {
+        DueLeg => {
+            lanes.orders -= 1u64
+        },
+        DueEnd => {
+            lanes.ends -= 1u64
+        },
+        DueAnswer => {
+            lanes.answers -= 1u64
+        },
+    }
+}
+
+fn lanes_full(lanes: FrontLanes) -> bool noalloc {
+    lanes.orders >= FRONT_WAITING_MAX
+}
+
+// Frees the parts of an upload that has ended. What else waits for the leg stays in order.
+fn lanes_drop_parts(mut lanes: FrontLanes, leg: LegId) {
+    if !lanes_leg_waits(lanes, leg) {
+        return
+    }
+    let mut queue = option.unwrap(map.remove(mut lanes.queues, PlaceLane(leg)))
+    let mut kept: Deque[(FrontDue, FrontParcel)] = deque.new()
+    while let Some(take entry) = deque.pop_front(mut queue) {
+        if let ToFront(_, ReadPart(..)) = entry.1 {
+            lanes_settled(mut lanes, entry.0)
+            continue
+        }
+        deque.push_back(mut kept, take entry)
+    }
+    map.insert(mut lanes.queues, PlaceLane(leg), take kept)
+}
+
+// A leg whose lane has emptied, and whether its inbox was closed by then.
+type LaneEmptied {
+    leg: LegId,
+    closed: bool,
+}
+
+// Sends from each lane what its inbox takes.
+fn lanes_drain(mut lanes: FrontLanes, mut emptied: List[LaneEmptied]) {
+    for _ in 0 .. deque.len(lanes.round) {
+        let Some(lane) = deque.pop_front(mut lanes.round) else {
+            break
+        }
+        let mut queue = option.unwrap(map.remove(mut lanes.queues, lane))
+        let mut closed = false
+        while let Some((due, take parcel)) = deque.pop_front(mut queue) {
+            match front_send_parcel(take parcel) {
+                SentNow => {},
+                SentClosed => {
+                    closed = true
+                },
+                SentFull(take back) => {
+                    deque.push_front(mut queue, (due, take back))
+                    break
+                },
+            }
+            lanes_settled(mut lanes, due)
+        }
+        if deque.len(queue) != 0u64 {
+            map.insert(mut lanes.queues, lane, take queue)
+            deque.push_back(mut lanes.round, lane)
+        } else if let PlaceLane(leg) = lane {
+            list.push(mut emptied, LaneEmptied(leg, closed))
+        }
+    }
+    lanes.retry_at = if deque.len(lanes.round) == 0u64 {
+        H2_NEVER_NS
+    } else {
+        int.saturating_add(host.mono_ns(lanes.clock), H2_RETRY_BACKOFF_NS)
+    }
+}
+
+// Called only after this loop's own inbox is closed, so waiting on peer inboxes cannot
+// deadlock two closing loops.
+fn lanes_flush_closing(mut lanes: FrontLanes) waits {
+    while let Some(lane) = deque.pop_front(mut lanes.round) {
+        let mut queue = option.unwrap(map.remove(mut lanes.queues, lane))
+        while let Some((due, take parcel)) = deque.pop_front(mut queue) {
+            match take parcel {
+                ToFront(take target, take ev) => {
+                    let _ = channel.send(target, take ev)
+                },
+                ToH3(take target, take ev) => {
+                    let _ = channel.send(target, take ev)
+                },
+            }
+            lanes_settled(mut lanes, due)
+        }
+    }
+    lanes.retry_at = H2_NEVER_NS
+}
+
+fn front_deliver(
+    mut group: FrontGroup,
+    lane: FrontLane,
+    due: FrontDue,
+    take parcel: FrontParcel,
+) -> bool {
+    lanes_deliver(mut group.lanes, lane, due, take parcel)
 }
 
 fn front_client_order(
@@ -1784,30 +1911,12 @@ fn front_leg_gone(mut group: FrontGroup, leg: LegId, take port: Sender[FrontEven
 }
 
 fn front_leg_waits(group: FrontGroup, leg: LegId) -> bool {
-    map.len(group.lanes) != 0u64 && map.contains(group.lanes, PlaceLane(leg))
-}
-
-fn front_parcel_settled(mut group: FrontGroup, due: FrontDue) noalloc {
-    match due {
-        DueLeg => {
-            group.lane_orders -= 1u64
-        },
-        DueEnd => {
-            group.lane_ends -= 1u64
-        },
-        DueAnswer => {
-            group.lane_answers -= 1u64
-        },
-    }
-}
-
-fn front_lanes_full(group: FrontGroup) -> bool noalloc {
-    group.lane_orders >= FRONT_WAITING_MAX
+    lanes_leg_waits(group.lanes, leg)
 }
 
 // The Place's output goes on once there is room for its orders.
 fn front_release_link(mut group: FrontGroup) {
-    if front_lanes_full(group) {
+    if lanes_full(group.lanes) {
         return
     }
     if let Some(take ack) = replace(mut group.link_ack, None) {
@@ -1817,76 +1926,38 @@ fn front_release_link(mut group: FrontGroup) {
 }
 
 fn front_drain_due_lanes(mut group: FrontGroup, out: Sender[FrontIn]) -> u64 waits {
-    if group.lane_retry_at == H2_NEVER_NS {
+    if group.lanes.retry_at == H2_NEVER_NS {
         return H2_NEVER_NS
     }
     front_drain_lanes(mut group, Some(channel.sender(out)))
 }
 
 fn front_drain_lanes(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 waits {
-    if deque.len(group.lane_round) == 0u64 && !group.busy_told {
+    if deque.len(group.lanes.round) == 0u64 && !group.busy_told {
         return H2_NEVER_NS
     }
-    let mut emptied: List[LegId] = list.new()
-    let was_full = front_lanes_full(group)
-    for _ in 0 .. deque.len(group.lane_round) {
-        let Some(lane) = deque.pop_front(mut group.lane_round) else {
-            break
-        }
-        let mut queue = option.unwrap(map.remove(mut group.lanes, lane))
-        while let Some((due, take parcel)) = deque.pop_front(mut queue) {
-            if let SentFull(take back) = front_send_parcel(take parcel) {
-                deque.push_front(mut queue, (due, take back))
-                break
-            }
-            front_parcel_settled(mut group, due)
-        }
-        if deque.len(queue) != 0u64 {
-            map.insert(mut group.lanes, lane, take queue)
-            deque.push_back(mut group.lane_round, lane)
-        } else if let PlaceLane(leg) = lane {
-            list.push(mut emptied, leg)
-        }
-    }
-    for leg in emptied {
+    let mut emptied: List[LaneEmptied] = list.new()
+    let was_full = lanes_full(group.lanes)
+    lanes_drain(mut group.lanes, mut emptied)
+    for LaneEmptied(leg, ..) in emptied {
         let _ = h1_resume_leg(mut group, leg, out)
     }
-    if was_full && !front_lanes_full(group) {
+    if was_full && !lanes_full(group.lanes) {
         front_release_link(mut group)
         // wake-only: units staged behind the full lanes are due, and a full inbox wakes too
         let _ = channel.try_send(group.events, SharedReady)
     }
-    let busy = group.lane_answers >= FRONT_ANSWERS_MAX
-        || (group.busy_told && group.lane_answers != 0u64)
+    let busy = group.lanes.answers >= FRONT_ANSWERS_MAX
+        || (group.busy_told && group.lanes.answers != 0u64)
     if busy != group.busy_told && tell_front_busy(group.routing, busy) {
         group.busy_told = busy
     }
-    group.lane_retry_at = if deque.len(group.lane_round) == 0u64 && busy == group.busy_told {
+    group.lanes.retry_at = if deque.len(group.lanes.round) == 0u64 && busy == group.busy_told {
         H2_NEVER_NS
     } else {
         int.saturating_add(host.mono_ns(group.clock), H2_RETRY_BACKOFF_NS)
     }
-    group.lane_retry_at
-}
-
-// Called only after this group's own inbox is closed, so waiting on peer inboxes cannot
-// deadlock two closing groups.
-fn front_flush_lanes_closing(mut group: FrontGroup) waits {
-    while let Some(lane) = deque.pop_front(mut group.lane_round) {
-        let mut queue = option.unwrap(map.remove(mut group.lanes, lane))
-        while let Some((due, take parcel)) = deque.pop_front(mut queue) {
-            match take parcel {
-                ToFront(take target, take ev) => {
-                    let _ = channel.send(target, take ev)
-                },
-                ToH3(take target, take ev) => {
-                    let _ = channel.send(target, take ev)
-                },
-            }
-            front_parcel_settled(mut group, due)
-        }
-    }
-    group.lane_retry_at = H2_NEVER_NS
+    group.lanes.retry_at
 }
 
 // Observe only mappings sent in QueueReady. The handle can change on a new claim.
