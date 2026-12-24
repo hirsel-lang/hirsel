@@ -4409,11 +4409,18 @@
 .section .text.status_hook,"ax"
     mov r9, rdi
     mov edi, -100
-    lea rsi, [rip + .Lstatus_path]
+    sub rsp, 24
+    mov rax, 0x65732f636f72702f       # "/proc/self/status"
+    mov [rsp], rax
+    mov rax, 0x75746174732f666c
+    mov [rsp + 8], rax
+    mov QWORD PTR [rsp + 16], 0x73
+    mov rsi, rsp
     mov edx, 0x80000
     xor r10d, r10d
     mov eax, 257
     syscall
+    add rsp, 24
     test rax, rax
     js .Lstatus_none
     mov rdi, rax
@@ -4431,8 +4438,6 @@
     xor eax, eax
 .Lstatus_done:
     finish
-.Lstatus_path:
-    .asciz "/proc/self/status"
 
 # Per-thread instructions:u, with enabled and running time as in the launcher trace.
 # A descriptor and a reading are both biased by one so zero means unavailable.
@@ -4440,10 +4445,10 @@
     test rdi, rdi
     jnz .Lthread_existing
     sub rsp, 96
-    mov rdi, rsp
-    mov ecx, 12
     xor eax, eax
-    rep stosq
+    .irp offset, 0, 16, 24, 48, 56, 64, 72, 80, 88
+    mov [rsp + \offset], rax
+    .endr
     mov DWORD PTR [rsp + 4], 96
     mov QWORD PTR [rsp + 8], 1
     mov QWORD PTR [rsp + 32], 3
