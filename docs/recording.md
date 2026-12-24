@@ -30,19 +30,25 @@ the linked operations before starting the program. Secret bindings and other
 grants are refused before opening their sources or touching a recording.
 
 - Local tasks support clock reads, virtual clock creation, `host.sleep_until`,
-  `host.sleep_until_wall`, spawn, cancellation, join and try-join, channels,
+  `host.wait_until`, `host.sleep_until_wall`, spawn, cancellation, join and try-join, channels,
   `Arc` and `Latest`. Each turn identifies the scheduled task and whether
-  the previous slice ended. A replayed sleep waits for its recorded delivery.
+  the previous slice ended. A replayed sleep or wait takes its recorded delivery and does not
+  wait on the host's clock. `host.wait_until` records the operation of `host.sleep_until`,
+  and its delivery says whether the deadline or `Aborted` ended it. On a provided clock,
+  neither records anything, because a replay computes the same answer.
 - `channel.receive_until` with a deadline on the host's clock records the clock readings that
   decided it and whether an item, the deadline or the end of the last sender came first.
   With a deadline on a provided clock, or with an item already waiting, it records nothing,
   because a replay computes the same answer.
 - A program can drive a provided clock with `clock.advance_to` and `clock.idle_armed`.
-  With helper units, `clock.idle_armed`, `channel.receive_until` and
+  With helper units, `clock.idle_armed`, `channel.receive_until`, `host.wait_until` and
   `host.sleep_until_wall` are refused.
 - A program without helper units can make a `Shared` with `shared.new`, share it and drop
   it. This records nothing, because a replay does the same. With helper units, `shared.new`
   is refused.
+- A recorded test may open a Store in memory. The check of a `Db` when a test closes or drops
+  it runs again in the replay, on the state that the replay rebuilt. It reads only the
+  program's own memory and records nothing. With helper units, it is refused.
 - An entry may take `Tasks` alone, without `Clock`.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that
@@ -695,17 +701,19 @@ replay reproduces the recorded output byte for byte and leaves the edited file a
 prints the sum of the lengths of the files in `inputs`:
 
 ```hirsel
-const FAILED: Exit = Exit(status: 1u8)
+fn failed() -> Exit {
+    Exit(status: 1u8)
+}
 
 pub fn main(out: Stdout, inputs: Dir) -> Result[(), Exit] waits {
     let mut walk = std.dir.walk(inputs, None)
     let mut size = 0u64
-    while let Some(entry) = std.dir.next(mut walk) ?=> |_| FAILED {
+    while let Some(entry) = std.dir.next(mut walk) ?=> |_| failed() {
         if let File = entry.kind {
-            size += (host.stat(inputs, entry.name) ?=> |_| FAILED).size
+            size += (host.stat(inputs, entry.name) ?=> |_| failed()).size
         }
     }
-    Ok(stdout.write(out, "\(size)\n") ?=> |_| FAILED)
+    Ok(stdout.write(out, "\(size)\n") ?=> |_| failed())
 }
 ```
 

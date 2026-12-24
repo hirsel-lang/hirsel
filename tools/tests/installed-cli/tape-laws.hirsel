@@ -532,6 +532,8 @@ const GIVEN: String =
     #|    result.is_err(channel.receive_until(rx, At(c, 50)))
     #|}
     #|
+    #|fn reached(c: Clock, at: u64) -> bool waits { result.is_ok(host.wait_until(c, at)) }
+    #|
     #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
     #|    let (c, take first) = provide.clock(0, 0)
     #|    let mut hand = take first
@@ -541,6 +543,14 @@ const GIVEN: String =
     #|    clock.advance_to(mut hand, 50)
     #|    assert(result.unwrap(task.join(take child)))
     #|    assert(host.mono_ns(c) == 50)
+    #|    let near = task.spawn(t, bytes 4096, c, 80u64, reached)
+    #|    let mut far = task.spawn(t, bytes 4096, c, 1000u64, reached)
+    #|    assert(clock.idle_armed(mut hand) == Some(80))
+    #|    clock.advance_to(mut hand, 80)
+    #|    assert(result.unwrap(task.join(take near)))
+    #|    task.cancel(mut far)
+    #|    assert(!result.unwrap(task.join(take far)))
+    #|    assert(host.mono_ns(c) == 80)
     #|    let tenth: f64 = 0.1
     #|    assert("\(tenth + 0.2)" == "0.30000000000000004")
     #|    let first = shared.new(41u64)
@@ -797,6 +807,7 @@ fn a_recording_refuses_each_use_of_a_key_and_records_the_same_program_without_it
             "task_host_sleep_until_wall",
             "    host.sleep_until_wall(c, host.wall_ms(c))",
         ),
+        ("unit_wait", "task_host_wait_until", "    let _ = host.wait_until(c, 0)"),
         ("unit_shared", "task_shared_new", "    drop(shared.new(1u64))"),
         (
             "unit_armed",
@@ -1113,48 +1124,100 @@ fn varint_answer(number: u64) -> Bytes {
     take out
 }
 
-// The root's `SLEEP_UNTIL_WALL` on its first grant, up to the eight bytes of its deadline.
-fn wall_sleep() -> Bytes {
-    [0x11, 0, 77, 1, 8]
+// The largest number whose answer is as long as that of `number`.
+fn longest(number: u64) -> u64 {
+    let mut limit = 128u64
+    while limit <= number {
+        limit = limit << 7
+    }
+    limit - 1
 }
 
-fn wall_sleep_until(at: u64) -> Bytes {
-    let mut out = wall_sleep()
+// The root's issue of `op` on its first grant, up to the eight bytes of its deadline.
+fn wait_issue(op: u8) -> Bytes {
+    [0x11, 0, op, 1, 8]
+}
+
+fn wait_issue_until(op: u8, at: u64) -> Bytes {
+    let mut out = wait_issue(op)
     list.put_word_le(mut out, at)
     take out
 }
 
-// A replay that waited for the later tape's deadline would wait for thirty years.
+const CANCELLED_WAIT: String =
+    #|fn reached(c: Clock) -> bool waits {
+    #|    result.is_ok(host.wait_until(c, host.mono_ns(c) + 60000000000))
+    #|}
+    #|
+    #|pub fn main(c: Clock, t: Tasks) -> Result[(), Exit] waits {
+    #|    let mut child = task.spawn(t, bytes 4096, c, reached)
+    #|    host.sleep_until(c, host.mono_ns(c) + 5000000)
+    #|    task.cancel(mut child)
+    #|    assert(!result.unwrap(task.join(take child)))
+    #|    Ok(())
+    #|}
+    #|
+
+// The later tape's deadline is the last one that its bytes can hold, days or years away.
 @test
-fn a_replayed_wall_sleep_does_not_wait_and_must_have_the_recorded_deadline(
+fn a_replayed_sleep_or_wait_does_not_wait_and_must_have_the_recorded_deadline(
     root: Dir,
     x: Exec,
 ) waits {
-    let s = cli.site(root, x, "wall")
-    put_program(
-        s,
-        "wall",
-        "pub fn main(c: Clock, t: Tasks) -> Result[(), Exit] waits {\n    host.sleep_until_wall(c, host.wall_ms(c) + 20)\n    Ok(())\n}\n",
-    )
-    let _ = ran(s, "run wall --grant Clock --grant Tasks --record wall.tape", 0)
-    let tape = cli.get_bytes(s, "wall.tape")
-    let hit = option.unwrap(std.list.find_bytes(tape, 0, wall_sleep()))
-    let at: u64 = list.word_le(tape, hit + list.len(wall_sleep()))
-    let years: u64 = 1000000000000
-    let read = forged(tape, varint_answer(at - 20), varint_answer(at - 20 + years))
-    cli.put_bytes(s, "read.tape", read)
-    cli.put_bytes(s, "later.tape", forged(read, wall_sleep_until(at), wall_sleep_until(at + years)))
+    let s = cli.site(root, x, "waits")
     for (
-        tape,
-        status,
-        verdict,
+        name,
+        op,
+        ahead,
+        body,
     ) in [
-        ("wall.tape", 0u8, "\"Sealed\""),
-        ("later.tape", 0u8, "\"Sealed\""),
-        ("read.tape", 1u8, "\"Diverged(Arg)\""),
+        ("wall", 77u8, 20u64, "host.sleep_until_wall(c, host.wall_ms(c) + 20)"),
+        (
+            "wait",
+            15u8,
+            20000000u64,
+            "assert(result.is_ok(host.wait_until(c, host.mono_ns(c) + 20000000)))",
+        ),
     ] {
-        cli.contains(tape, ran(s, "tape replay \(tape) --json", status).out, verdict)
+        put_program(
+            s,
+            name, "pub fn main(c: Clock, t: Tasks) -> Result[(), Exit] waits {\n    \(body)\n    Ok(())\n}\n",
+        )
+        let _ = ran(s, "run \(name) --grant Clock --grant Tasks --record \(name).tape", 0)
+        let tape = cli.get_bytes(s, "\(name).tape")
+        let hit = option.unwrap(std.list.find_bytes(tape, 0, wait_issue(op)))
+        let at: u64 = list.word_le(tape, hit + list.len(wait_issue(op)))
+        let last = longest(at - ahead)
+        let read = forged(tape, varint_answer(at - ahead), varint_answer(last))
+        cli.put_bytes(s, "\(name)-read.tape", read)
+        cli.put_bytes(
+            s, "\(name)-later.tape",
+            forged(read, wait_issue_until(op, at), wait_issue_until(op, last + ahead)),
+        )
+        for (
+            tape,
+            status,
+            verdict,
+        ) in [
+            ("\(name).tape", 0u8, "\"Sealed\""),
+            ("\(name)-later.tape", 0u8, "\"Sealed\""),
+            ("\(name)-read.tape", 1u8, "\"Diverged(Arg)\""),
+        ] {
+            cli.contains(tape, ran(s, "tape replay \(tape) --json", status).out, verdict)
+        }
     }
+
+    // The child's wait ends with error tag 7, `Aborted`, and not at its deadline.
+    put_program(s, "cancelled", CANCELLED_WAIT)
+    let _ = ran(s, "run cancelled --grant Clock --grant Tasks --record cancelled.tape", 0)
+    cli.contains("cancelled", ran(s, "tape replay cancelled.tape --json", 0).out, "\"Sealed\"")
+    let other = forged(
+        cli.get_bytes(s, "cancelled.tape"),
+        [82, 0, 1, 1, 0, 7, 0],
+        [82, 0, 1, 1, 0, 6, 0],
+    )
+    cli.put_bytes(s, "other.tape", other)
+    cli.contains("other", ran(s, "tape replay other.tape --json", 1).out, "\"Diverged(Outcome)\"")
 }
 
 @test
@@ -1340,6 +1403,35 @@ const ROWS: String =
     #|}
     #|
 
+const MEMORY_STORE: String =
+    #|fn committed(out: Stdout) -> Result[(), store.Error] waits {
+    #|    let r = provide.random(1)
+    #|    let (c, take _hand) = provide.clock(1000000, 1000000)
+    #|    let options = store.writer_opening(Memory, 67108864, store.default_settings())
+    #|    let mut db = store.memory(c, r, options)?
+    #|    let mut d = store.declare(db, Migrate)?
+    #|    let td = store.declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    #|    let rows = store.finish(mut d, take td)?
+    #|    let _ = store.seal(mut db, take d)?
+    #|    let saved = store.run(mut db, None, store.copy_env(rows), fn(mut tx, t) -> Result[(), store.Error] {
+    #|        store.put(mut tx, t, 1, 7)
+    #|    })?
+    #|    let Committed(_) = take saved else { fail("uncommitted") }
+    #|    let read = store.get(store.reader(db)?, store.snapshot(db), rows, 1)?
+    #|    result.unwrap(stdout.write_line(out, "\(option.unwrap(read))"))
+    #|    Ok(())
+    #|}
+    #|fn same(n: u64) -> u64 { n }
+    #|@test
+    #|fn drops(t: Tasks, out: Stdout) -> Result[(), store.Error] waits { committed(out) }
+    #|@test
+    #|fn helped(t: Tasks, out: Stdout) -> Result[(), store.Error] waits {
+    #|    let unit = result.unwrap(task.spawn_unit(t, bytes 4096, 1u64, same))
+    #|    assert(result.unwrap(task.join(take unit)) == 1)
+    #|    committed(out)
+    #|}
+    #|
+
 @test
 fn one_recorded_test_exports_its_rows_whatever_its_package_grants(root: Dir, x: Exec) waits {
     let s = cli.site(root, x, "rows")
@@ -1378,6 +1470,23 @@ fn one_recorded_test_exports_its_rows_whatever_its_package_grants(root: Dir, x: 
             cli.absent(s, "no.tape")
         }
     }
+    // A replay runs the check of a `Db` again. With helper units, the check is refused.
+    cli.put(s, "db/main.hirsel", "pub fn one() -> u64 { 1 }\n")
+    cli.put(s, "db/laws.hirsel", MEMORY_STORE)
+    cli.put(
+        s,
+        "db/hirsel.hdata",
+        "pkg_v1.Package(name: \"local/db\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: [])), (\"store\", Toolchain(package: \"store\", major: 1, authority: []))], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], grants: [Tasks, Stdout], runs: [])))\n",
+    )
+    let _ = ran(s, "lock db", 0)
+    let held = "test db --all --grant Tasks --grant Stdout --exact local/db@1/laws"
+    let _ = ran(s, "\(held)/drops --record db.tape", 0)
+    let _ = ran(s, "tape replay db.tape --outputs db-out", 0)
+    cli.same("db", cli.get(s, "db-out/stdout"), "7\n")
+    let _ = ran(s, "\(held)/helped", 0)
+    let helped = ran(s, "\(held)/helped --record no.tape", 1)
+    cli.contains("helped", helped.out, "unqualified recording operation: task_check_begin")
+    cli.absent(s, "no.tape")
     let several = ran(
         s,
         "test app --all --filter prints --filter fails --grant Clock --grant Tasks --grant Stdout --record no.tape",
