@@ -1,8 +1,9 @@
 /// A successful revision: what the next one compares, and a proof of each body it kept.
 pub type Checkpoint: codec {
     context: Digest,
-    // Always zeros. It keeps its place in the saved record.
-    surface_context: Digest,
+    files: List[Digest],
+    signatures: Digest,
+    code_names: List[Digest],
     // The entry, packages and modules, then the text of each file outside the bodies below.
     frame: Digest,
     texts: List[Digest],
@@ -29,7 +30,9 @@ pub type Checkpoint: codec {
 pub fn no_checkpoint() -> Checkpoint {
     Checkpoint(
         context: [0; 8],
-        surface_context: [0; 8],
+        files: [],
+        signatures: [0; 8],
+        code_names: [],
         frame: [0; 8],
         texts: [],
         environments: [],
@@ -319,6 +322,8 @@ fn checkpoint_input_with_basis(
     m: source.syntax.Module,
     selected: Option[MemberEntry],
     keep_basis: bool,
+    build: Option[Digest],
+    prior: Checkpoint,
 ) -> (Checkpoint, Option[SharedBasis]) {
     let mut next = no_checkpoint()
     if list.len(m.functions) > CHECKPOINT_BYTES / 64 {
@@ -371,7 +376,12 @@ fn checkpoint_input_with_basis(
         ir.push(mut next.bodies, [0u32; 8])
     }
     checkpoint_texts(m, spans, mut buf, mut next.texts)
-    checkpoint_hashes(m.source, spans, mut next.bodies)
+    next.build = build
+    if build != None && !list.is_empty(next.texts) {
+        build_hashes(m, spans, prior, mut next)
+    } else {
+        checkpoint_hashes(m.source, spans, mut next.bodies)
+    }
     // An added function moves the entry's row without changing the entry.
     let mut frame = ir.dup(header)
     let mut program = NONE
@@ -411,7 +421,16 @@ fn checkpoint_input_with_basis(
 }
 
 pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) -> Checkpoint {
-    let (take next, _) = checkpoint_input_with_basis(m, selected, false)
+    build_input(m, selected, None, no_checkpoint())
+}
+
+pub fn build_input(
+    m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    build: Option[Digest],
+    prior: Checkpoint,
+) -> Checkpoint {
+    let (take next, _) = checkpoint_input_with_basis(m, selected, false, build, prior)
     take next
 }
 
@@ -420,7 +439,10 @@ pub fn checkpoint_shared_input(
     selected: MemberEntry,
     mut held: SharedCheck,
 ) -> Checkpoint {
-    let (take next, take basis) = checkpoint_input_with_basis(m, Some(ir.dup(selected)), true)
+    let (
+        take next,
+        take basis,
+    ) = checkpoint_input_with_basis(m, Some(ir.dup(selected)), true, None, no_checkpoint())
     held.basis = take basis
     take next
 }
@@ -471,6 +493,44 @@ fn put_basis_entry_identity(basis: SharedBasis, mut buf: Bytes, row: u32) {
         put_u8(mut buf, 1)
         put_u64(mut buf, id - fn_base)
     }
+}
+
+fn build_hashes(
+    m: source.syntax.Module,
+    spans: List[(u64, u64, u64)],
+    prior: Checkpoint,
+    mut next: Checkpoint,
+) {
+    let mut changed: List[(u64, u64, u64)] = []
+    let mut cursor = 0u64
+    for u in 0u64 .. list.len(m.units) {
+        let start = m.units[u].start
+        let end = start + m.units[u].len
+        let first = cursor
+        let mut layout: Bytes = []
+        put_digest(mut layout, digest_bytes(ir.slice_list(m.source, start, end)))
+        while cursor < list.len(spans) && spans[cursor].1 < end {
+            let (i, lo, hi) = spans[cursor]
+            put_u64(mut layout, i)
+            put_u64(mut layout, lo - start)
+            put_u64(mut layout, hi - lo)
+            cursor += 1
+        }
+        let key = digest_bytes(layout)
+        ir.push(mut next.files, key)
+        if u < list.len(prior.files)
+            && prior.files[u] == key
+            && cursor > first
+            && spans[cursor - 1].0 < list.len(prior.bodies) {
+            for j in first .. cursor {
+                let i = spans[j].0
+                next.bodies[i] = prior.bodies[i]
+            }
+        } else {
+            ir.extend(mut changed, ir.slice_list(spans, first, cursor))
+        }
+    }
+    checkpoint_hashes(m.source, changed, mut next.bodies)
 }
 
 // The digest of each file without the bodies in `spans`. What lies in no file goes to `rest`.
@@ -587,7 +647,46 @@ pub fn check_checkpoint_handed(
 ) -> Result[Checked, List[Refusal]] {
     let mut s = session()
     check_checkpoint_in(
-        mut s, mut prior, mut made, take next, mut m, selected, all, hands, mut headers, mut rechecked, mut stats,
+        mut s,
+        mut prior,
+        mut made,
+        take next,
+        mut m,
+        selected,
+        all,
+        hands,
+        mut headers,
+        mut rechecked,
+        mut stats,
+        [],
+    )
+}
+
+pub fn check_build(
+    mut prior: Checkpoint,
+    mut made: Checkpoint,
+    take next: Checkpoint,
+    mut m: source.syntax.Module,
+    entry: MemberEntry,
+    take deferred: List[bool],
+    mut rechecked: u64,
+    mut stats: compile_stats.CheckStats,
+) -> Result[Checked, List[Refusal]] {
+    let mut s = session()
+    let mut none = no_handover()
+    check_checkpoint_in(
+        mut s,
+        mut prior,
+        mut made,
+        take next,
+        mut m,
+        Some(ir.dup(entry)),
+        false,
+        false,
+        mut none,
+        mut rechecked,
+        mut stats,
+        take deferred,
     )
 }
 
@@ -603,6 +702,7 @@ fn check_checkpoint_in(
     mut headers: Handover,
     mut rechecked: u64,
     mut stats: compile_stats.CheckStats,
+    take deferred: List[bool],
 ) -> Result[Checked, List[Refusal]] {
     s.stats = replace(mut stats, compile_stats.no_check_stats())
     // Checking adds text to `m`.
@@ -620,7 +720,8 @@ fn check_checkpoint_in(
     }
     compile_stats.lap(mut s.stats, compile_stats.KEYS, 0)
     s.recording = begin_recording(take next, replace(mut prior, no_checkpoint()))
-    s.recording.lazy = all
+    s.recording.lazy = all || !list.is_empty(deferred)
+    s.recording.deferred = take deferred
     s.recording.hands = hands && all
     s.recording.whole = !all && s.recording.next.build != None
     s.recording.handover = replace(mut headers, no_handover())
@@ -649,6 +750,9 @@ fn check_checkpoint_in(
         },
     }
     if !s.recording.enabled {
+        if !all && !read_deferred(m, mut checked, prior, []) {
+            fail(LEFT_OUT)
+        }
         return Ok(take checked)
     }
     if s.recording.handed.made && !list.is_empty(s.recording.next.facts) {
@@ -658,7 +762,26 @@ fn check_checkpoint_in(
     if hands { headers = replace(mut s.recording.handed, no_handover()) }
     if !all {
         checked.proofs = replace(mut s.recording.said, ir.empty_list())
-        name_code(m, mut checked, made, take around)
+        if made.build != None {
+            let mut signatures: Bytes = []
+            for i in 0u64 .. list.len(made.fn_units) {
+                put_signature(mut signatures, checked.signatures[i])
+            }
+            made.signatures = digest_bytes(signatures)
+            if s.recording.resumed
+                && !functions_added(s.recording.moved)
+                && prior.signatures == made.signatures
+                && list.len(prior.code_names) == list.len(made.fn_units) {
+                checked.names = replace(mut prior.code_names, [])
+                checked.texts = ir.dup(made.bodies)
+                checked.around = take around
+            } else {
+                name_code(m, mut checked, made, take around)
+            }
+            made.code_names = ir.dup(checked.names)
+        } else {
+            name_code(m, mut checked, made, take around)
+        }
         compile_stats.lap(mut checked.stats, compile_stats.KEYS, list.len(checked.names))
     }
     Ok(take checked)

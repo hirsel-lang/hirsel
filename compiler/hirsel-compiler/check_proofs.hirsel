@@ -16,7 +16,7 @@ pub type ProofRow: codec {
     digest: Digest,
     // What stands for the proof of a body that does nothing a later pass looks for except call:
     // its function, its number of locals, the bytes and the number of its literals, whether it
-    // uses a type that no revision can hold, and then each function it calls. Empty for any other.
+    // uses a type that no revision can hold (bit 0) or has only local columns (bit 1), then its calls.
     quiet: List[u32]
 }
 
@@ -24,6 +24,7 @@ type Recording {
     enabled: bool,
     // Whether unchanged bodies may stay unread, and whether that did not suffice.
     lazy: bool,
+    deferred: List[bool],
     again: bool,
     // Whether the copies of `previous` were made at once. Then no declaration changed, and each
     // function is where `moved` says.
@@ -76,6 +77,7 @@ fn no_recording() -> Recording {
     Recording(
         enabled: false,
         lazy: false,
+        deferred: [],
         again: false,
         resumed: false,
         moved: no_move(),
@@ -698,7 +700,20 @@ fn inspect_recorded(
         let packed = pack_proof(body)
         put_u32(mut out, ir.narrow(i))
         put_digest(mut out, key)
-        put_bool(mut out, !list.is_empty(body.visits))
+        let flags = if !list.is_empty(body.visits) {
+            1u8
+        } else if list.is_empty(body.type_pool)
+            && list.is_empty(body.lifted)
+            && list.is_empty(body.called)
+            && list.is_empty(body.statics)
+            && list.is_empty(body.generic_reqs)
+            && body.prelude_resource_off == None
+            && !body.program_box {
+            2u8
+        } else {
+            0u8
+        }
+        put_u8(mut out, flags)
         put_u64(mut out, list.len(packed))
         put_u32(mut out, ir.narrow(list.len(body.local_ty)))
         put_u64(mut out, list.len(body.statics))
@@ -958,10 +973,15 @@ fn finish_proofs(
                 continue
             }
             let mut row = ir.dup(r.previous.proofs[int.widen(r.rows[i])])
-            let numbered = if i < list.len(r.unchanged) && r.unchanged[i] { quiet_now(r, row.quiet) } else { None }
-            if let Some(take quiet) = take numbered {
-                row.quiet = take quiet
-            } else if list.len(row.quiet) >= UNREAD_CALLS {
+            let same = i < list.len(r.unchanged) && r.unchanged[i]
+            let mut retained = same && r.resumed && !functions_added(r.moved)
+            if same && !retained {
+                if let Some(take quiet) = quiet_now(r, row.quiet) {
+                    row.quiet = take quiet
+                    retained = true
+                }
+            }
+            if !retained && list.len(row.quiet) >= UNREAD_CALLS {
                 card_clear(mut nodes)
                 walk_expr_nodes(m, mut nodes, m.functions[i].body)
                 let numbers = (row.quiet[1], int.widen::[u32, u64](row.quiet[2]), int.widen::[u32, u64](row.quiet[3]))
@@ -1024,7 +1044,7 @@ fn digest_proofs(made: Checkpoint, mut stats: compile_stats.CheckStats) {
         put_bool(mut all, row.asks)
         put_marks(mut all, row.views)
         put_marks(mut all, row.lent)
-        put_digest(mut all, digest_bytes(ir.slice_list(made.blob, row.start, row.start + row.len)))
+        put_digest(mut all, row.digest)
         compile_stats.handled(mut stats.sections, 1, row.len)
     }
     stats.proof_digest = Some(digest_bytes(all))
@@ -1068,7 +1088,8 @@ fn fresh_row(
 ) -> ProofRow {
     let mut ok = true
     let key = rd_digest(data, mut pos, mut ok)
-    let asks = par_rd_bool(data, mut pos, mut ok)
+    let flags = par_rd_u8(data, mut pos, mut ok)
+    let asks = flags & 1 != 0
     let n = par_rd_u64(data, mut pos, mut ok)
     let locals = par_rd_u32(data, mut pos, mut ok)
     let encoded = par_rd_u64(data, mut pos, mut ok)
@@ -1081,6 +1102,13 @@ fn fresh_row(
     let views = marked_views(m, c, nodes)
     let lent = lent_locals(c, int.widen(local_base[i]), locals)
     let digest = said_digest(mut blob, at, views, lent)
+    let mut quiet: List[u32] = []
+    if !asks {
+        quiet = note_calls(m, c, i, nodes, local_base, mut h, (locals, encoded, count))
+        if flags & 2 != 0 && !list.is_empty(quiet) {
+            quiet[4] |= LOCAL_COLUMNS
+        }
+    }
     ProofRow(
         name: ir.dup(idx.fn_names[i]),
         key: key,
@@ -1090,11 +1118,7 @@ fn fresh_row(
         start: held + at,
         len: n,
         digest: digest,
-        quiet: if asks {
-            ir.empty_list()
-        } else {
-            note_calls(m, c, i, nodes, local_base, mut h, (locals, encoded, count))
-        },
+        quiet: take quiet,
     )
 }
 
