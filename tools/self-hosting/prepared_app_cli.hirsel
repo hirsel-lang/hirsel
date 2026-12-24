@@ -406,13 +406,43 @@ fn write_regular_rel(d: Dir, rel_path: String, data: Bytes) -> Result[(), String
 fn recorded_read_only(d: Dir, rel_path: String) -> Result[(), String] waits {
     let parent = app_parent_dir(clone(rel_path))
     let leaf = app_strip_rel_prefix(rel_path, parent)
-    let Ok(inside) = std.dir.create_dir_all(d, take parent) else {
+    let Ok(inside) = std.dir.create_dir_all(d, parent) else {
         return Error("cannot open the directory of \(rel_path)")
     }
     if prepared_run.read_only(inside, leaf) {
         Ok(())
     } else {
         Error("cannot make \(rel_path) read-only")
+    }
+}
+
+type OutputKind = Plain | Recorded | Helper | Program
+
+type OutputFile {
+    member: String,
+    path: String,
+    data: Bytes,
+    kind: OutputKind,
+}
+
+fn write_output(
+    d: Dir,
+    file: OutputFile,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    match file.kind {
+        Plain | Recorded => write_regular_rel(d, file.path, file.data)?,
+        Helper | Program => {
+            let parent = app_parent_dir(file.path)
+            if let Error(_) = std.dir.create_dir_all(d, clone(parent)) {
+                return Error("cannot create directory \(parent)")
+            }
+            save_exe(clone(file.path), clone(file.data))?
+        },
+    }
+    match file.kind {
+        Recorded | Helper => recorded_read_only(d, file.path),
+        Plain | Program => Ok(()),
     }
 }
 
@@ -501,19 +531,6 @@ fn serve_app_build(
             ),
         )
     }
-    prepared_run.owner_writes(d)
-    if let Error(_) = std.dir.create_dir_all(d, clone(out_rel)) {
-        return render_app_diag(
-            "build",
-            json,
-            app_diag(
-                "APP-BUNDLE", "cannot create output directory \(out_rel)",
-                clone(plan.checked.key),
-                "",
-                None,
-            ),
-        )
-    }
 
     let mut build_cmd_idx = request.command
     for ci in 0u64 .. list.len(commands) {
@@ -528,6 +545,8 @@ fn serve_app_build(
     let mut notices = ""
     let mut manifests_json = "["
     let mut first_manifest = true
+    // Nothing is written before every member is built, so a refused build leaves no part of one.
+    let mut pending: List[OutputFile] = []
 
     for key in plan.checked.selected {
         let mut role_kind: Option[u8] = None
@@ -634,19 +653,6 @@ fn serve_app_build(
         } else {
             app_join_rel(top_rel, install.inner)
         }
-        if let Error(_) = std.dir.create_dir_all(d, clone(root_rel)) {
-            return render_app_diag(
-                "build",
-                json,
-                app_diag(
-                    "APP-BUNDLE", "cannot create bundle root \(root_rel)",
-                    clone(key),
-                    "",
-                    None,
-                ),
-            )
-        }
-
         let mut recorded_files: List[(String, String)] = list.new()
         let mut inventory: List[(String, String)] = list.new()
 
@@ -703,19 +709,10 @@ fn serve_app_build(
             }
             string.push(mut notices, app_unbound_notice("\(key) helper \(hprof)", himg))
             let hfull = app_join_rel(root_rel, hdest)
-            let hparent = app_parent_dir(clone(hfull))
-            let _ = std.dir.create_dir_all(d, hparent)
-            let saved = match save_exe(clone(hfull), clone(himg)) {
-                Ok(()) => recorded_read_only(d, hfull),
-                Error(take why) => Error(take why),
-            }
-            if let Error(why) = saved {
-                return render_app_diag(
-                    "build",
-                    json,
-                    app_diag("APP-BUNDLE", why, clone(key), clone(hprof), None),
-                )
-            }
+            list.push(
+                mut pending,
+                OutputFile(member: clone(key), path: take hfull, data: take himg, kind: Helper),
+            )
             let inv_rel = if string.is_empty(install.inner) {
                 clone(hdest)
             } else {
@@ -761,18 +758,11 @@ fn serve_app_build(
             }
             let adest = "\(adir)/\(rel)"
             let afull = app_join_rel(root_rel, adest)
-            let saved = match write_regular_rel(d, afull, clone(raw)) {
-                Ok(()) => recorded_read_only(d, afull),
-                Error(take why) => Error(take why),
-            }
-            if let Error(why) = saved {
-                return render_app_diag(
-                    "build",
-                    json,
-                    app_diag("APP-BUNDLE", why, clone(key), clone(slot), None),
-                )
-            }
             let asha = std.digest.sha256_hex(raw)
+            list.push(
+                mut pending,
+                OutputFile(member: clone(key), path: take afull, data: take raw, kind: Recorded),
+            )
             list.push(mut recorded_files, (clone(adest), clone(asha)))
             let inv_rel = if string.is_empty(install.inner) {
                 clone(adest)
@@ -810,14 +800,16 @@ fn serve_app_build(
             }
         }
         let policy_full = app_join_rel(root_rel, "exec.hdata")
-        if let Error(why) = write_regular_rel(d, policy_full, clone(policy_bytes)) {
-            return render_app_diag(
-                "build",
-                json,
-                app_diag("APP-BUNDLE", why, clone(key), "exec.hdata", None),
-            )
-        }
         let policy_sha = std.digest.sha256_hex(policy_bytes)
+        list.push(
+            mut pending,
+            OutputFile(
+                member: clone(key),
+                path: take policy_full,
+                data: take policy_bytes,
+                kind: Plain,
+            ),
+        )
         let pol_inv_rel = if string.is_empty(install.inner) {
             "exec.hdata"
         } else {
@@ -872,10 +864,11 @@ fn serve_app_build(
         }
         string.push(mut notices, app_unbound_notice(key, mimg))
         let exe_full = app_join_rel(root_rel, key)
-        if let Error(why) = save_exe(clone(exe_full), clone(mimg)) {
-            return render_app_diag("build", json, app_diag("APP-BUNDLE", why, clone(key), "", None))
-        }
         let exe_sha = std.digest.sha256_hex(mimg)
+        list.push(
+            mut pending,
+            OutputFile(member: clone(key), path: take exe_full, data: take mimg, kind: Program),
+        )
         let exe_inv_rel = if string.is_empty(install.inner) {
             clone(key)
         } else {
@@ -960,17 +953,17 @@ fn serve_app_build(
         } else {
             "Tree"
         }
-        let manifest_json = "{\"app\":\(std.json.quote(plan.checked.key)),\"key\":\(std.json.quote(key)),\"role\":\(std.json.quote(role_name)),\"target\":\(std.json.quote(target)),\"layout\":\(std.json.quote(layout_str)),\"root\":\(std.json.quote(install.inner)),\"image\":\(std.json.quote(key)),\"launcher\":null,\"policy\":\"exec.hdata\",\"exec\":null,\"assets\":\(assets_json),\"inputs\":\(inputs_json),\"inventory\":\(inv_json),\"input_digest\":\(std.json.quote(input_digest)),\"artifact_digest\":\(std.json.quote(artifact_digest))}"
+        let manifest_json = "{\"app\":\(std.json.quote(plan.checked.key)),\"key\":\(std.json.quote(key)),\"role\":\(std.json.quote(role_name)),\"target\":\(std.json.quote(target)),\"layout\":\(std.json.quote(layout_str)),\"root\":\(std.json.quote(install.inner)),\"image\":\(std.json.quote(key)),\"launcher\":null,\"policy\":\"exec.hdata\",\"assets\":\(assets_json),\"inputs\":\(inputs_json),\"inventory\":\(inv_json),\"input_digest\":\(std.json.quote(input_digest)),\"artifact_digest\":\(std.json.quote(artifact_digest))}"
         let manifest_full = app_join_rel(root_rel, "bundle.json")
-        if let Error(
-            why,
-        ) = write_regular_rel(d, manifest_full, string.into_bytes("\(manifest_json)\n")) {
-            return render_app_diag(
-                "build",
-                json,
-                app_diag("APP-BUNDLE", why, clone(key), "bundle.json", None),
-            )
-        }
+        list.push(
+            mut pending,
+            OutputFile(
+                member: clone(key),
+                path: take manifest_full,
+                data: string.into_bytes("\(manifest_json)\n"),
+                kind: Plain,
+            ),
+        )
 
         if !first_manifest {
             string.push(mut manifests_json, ",")
@@ -990,6 +983,16 @@ fn serve_app_build(
     }
 
     string.push(mut manifests_json, "]")
+    prepared_run.owner_writes(d)
+    for file in pending {
+        if let Error(why) = write_output(d, file, save_exe) {
+            return render_app_diag(
+                "build",
+                json,
+                app_diag("APP-BUNDLE", why, clone(file.member), clone(file.path), None),
+            )
+        }
+    }
     if json {
         let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":\(manifests_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
         return render.Output(status: 0u8, out: take out, err: take notices)
