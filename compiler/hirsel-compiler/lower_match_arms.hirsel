@@ -270,6 +270,179 @@ fn wild(m: source.syntax.Module, p: source.syntax.PatId) -> bool {
     }
 }
 
+// Whether arm `a` takes nothing from an owned subject and gives a view of a part that it
+// binds. The subject then lives as long as the match's value (LANG-15).
+fn gives_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    a: source.syntax.Arm,
+) -> bool {
+    if !needs_drop(m, c, mut l, type_at(c, a.body))
+        || pattern_takes_bind(m, c, a.pattern)
+        || pattern_lends_mut(m, c, a.pattern)
+        || opens_resource(m, c, a.pattern) {
+        return false
+    }
+    let mut locals: List[u32] = ir.empty_list()
+    patterns.bound(m, c, a.pattern, mut locals)
+    names_part(m, c, locals, a.body) && only_views(m, c, l, locals, a.body)
+}
+
+// Whether `body` only reads the `locals`: each time it names one, it reads a field or an element,
+// lends the whole to a function, or gives it as its value. Any other use may move it.
+fn only_views(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    locals: List[u32],
+    body: source.syntax.ExprId,
+) -> bool {
+    for id in locals {
+        if l.program.captured[int.widen(id)] {
+            return false
+        }
+    }
+    let mut named = 0u64
+    let mut read = whole_ends(m, c, locals, body)
+    for i in check.expressions(m, body) {
+        let x = source.syntax.ExprId(index: i)
+        if names_one(m, c, locals, x) {
+            named += 1
+        }
+        match source.syntax.expr(m, x) {
+            Field(base: b, ..) | Index(base: b, ..) => if names_one(m, c, locals, b) {
+                read += 1
+            },
+            Call(args: args, ..) if c.kind[int.widen(i)] == check.FUNCTION => {
+                for k in check.low(args) .. check.high(args) {
+                    if names_one(m, c, locals, m.args[k].value) {
+                        read += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    named == read
+}
+
+fn names_one(
+    m: source.syntax.Module,
+    c: check.Checked,
+    locals: List[u32],
+    e: source.syntax.ExprId,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Name(..) => c.kind[at] == check.LOCAL && list.contains(locals, c.target[at]),
+        _ => false,
+    }
+}
+
+// How many of the values that `e` ends with are one of `locals` whole.
+fn whole_ends(
+    m: source.syntax.Module,
+    c: check.Checked,
+    locals: List[u32],
+    e: source.syntax.ExprId,
+) -> u64 {
+    match source.syntax.expr(m, e) {
+        Name(..) => if names_one(m, c, locals, e) {
+            1
+        } else {
+            0
+        },
+        Ascribe(value: v, ..) => whole_ends(m, c, locals, v),
+        If(yes: y, no: Some(n), ..) => whole_ends(m, c, locals, y) + whole_ends(m, c, locals, n),
+        Match(arms: arms, ..) => {
+            let mut n = 0u64
+            for i in check.low(arms) .. check.high(arms) {
+                n += whole_ends(m, c, locals, m.arms[i].body)
+            }
+            n
+        }
+        Block(..) | Loop(..) => {
+            let mut n = 0u64
+            for x in check.block_ends(m, e) {
+                n += whole_ends(m, c, locals, x)
+            }
+            n
+        }
+        _ => 0,
+    }
+}
+
+fn opens_resource(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Ctor(fields: fs, ..)
+            | source.syntax.TuplePattern(items: fs, ..)
+            | source.syntax.Alt(items: fs) => {
+            if resource_of(m, c, c.pat_ty[int.widen(p.index)]) != None {
+                return true
+            }
+            for f in check.low(fs) .. check.high(fs) {
+                if opens_resource(m, c, m.pat_fields[f].pattern) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// Whether a value that `e` ends with names a place in one of `locals`.
+fn names_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    locals: List[u32],
+    e: source.syntax.ExprId,
+) -> bool {
+    match source.syntax.expr(m, e) {
+        Name(..) | Field(..) | Index(..) => match borrow_root(m, c, e) {
+            Some(r) => list.contains(locals, ir.narrow(r)),
+            None => false,
+        },
+        Ascribe(value: v, ..) => names_part(m, c, locals, v),
+        If(yes: y, no: Some(n), ..) => names_part(m, c, locals, y) || names_part(m, c, locals, n),
+        Match(arms: arms, ..) => {
+            for i in check.low(arms) .. check.high(arms) {
+                if names_part(m, c, locals, m.arms[i].body) {
+                    return true
+                }
+            }
+            false
+        }
+        Block(..) | Loop(..) => {
+            for x in check.block_ends(m, e) {
+                if names_part(m, c, locals, x) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// Records whether what `p` binds stays with a subject that a temporary holds. An arm can be
+// lowered more than once, so every binding sets it.
+fn mark_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: source.syntax.PatId,
+    part: bool,
+) {
+    let mut locals: List[u32] = ir.empty_list()
+    patterns.bound(m, c, p, mut locals)
+    for id in locals {
+        let row = bind_local(mut l, int.widen(id))
+        l.locals[row].part = part
+    }
+}
+
 // Whether an arm names a part that it must release, so that the subject cannot stay lent. The
 // payload that an arm reads through a holder of type `st` stays lent (OWN-15).
 fn arms_bind_owner(
