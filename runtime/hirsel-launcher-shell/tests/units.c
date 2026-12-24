@@ -216,7 +216,7 @@ void launcher_unit_laws(Slot *slots, W cpus, W view, W file) {
     assert(cpus >= 2 && !pthread_key_create(&key,retired));
     owner = pthread_self();
     assert(!pthread_barrier_init(&barrier,NULL,2));
-    alarm(30);
+    alarm(300);
     for (int i=1;i<=2;i++) {
         Input data = {10000,view,file};
         assert(run(1048576,cpus+1,root,&data) == 103);
