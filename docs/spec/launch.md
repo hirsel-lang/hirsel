@@ -1693,7 +1693,7 @@ Program arguments after `--` require one selected Place and follow its member ar
 Among them, an argument that is exactly `{listen}` becomes the Place's own public address
 and one that is exactly `{origin}` becomes `http://` followed by it. In an App session with a
 foreground program, they go to that program instead and need no selected Place. As `hirsel deploy`
-does, dev adds `--origin` and the Place's own public origin after a Place's arguments, which
+does, dev adds `--origin`<!-- doc-ref: external --> and the Place's own public origin after a Place's arguments, which
 admits the page dev serves. A member runs in its
 package directory, wherever `hirsel dev` was started, unless
 [`app.workdir`](app.md#app-1-one-value-in-ordinary-hirsel) names another directory relative
