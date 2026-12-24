@@ -44,7 +44,7 @@ RootId == NSlots + 1
 Ids == 1..((NSlots + 1) * (MaxSnaps + 2))
 
 VARIABLES
-    pages,    \* page id -> [stamp, leaf, val, kids]; stamp 0 is a free id
+    pages,    \* page id -> [stamp, leaf, cold, val, kids]; stamp 0 is a free id
     head,     \* the head's root page (0 while closed)
     snaps,    \* held Snapshots: [root, ver], sealed for version ver
     cut,      \* the cut in flight: its root share and watermark (root 0: none)
@@ -60,15 +60,19 @@ VARIABLES
     log,      \* the journal: log[k] is the slot operation k writes
     low,      \* operations 1..low are retired from the journal
     plan,     \* the cut's plan so far: stamp -> record (volatile)
+    hyd,      \* WorkHydrate loaded stamps (volatile)
+    dirSynced,\* WorkRetire sync_pack_directory barrier passed for this cut (volatile)
+    pubSynced,\* whether the last CutInstall followed the WorkRetire dir-sync barrier
     crashes
 
 vars == <<pages, head, snaps, cut, bind, pend, owed, due, up, next, recs, cutRoot, cutAt,
-          log, low, plan, crashes>>
+          log, low, plan, hyd, dirSynced, pubSynced, crashes>>
 
 NoKids == [i \in Slots |-> 0]
-Free == [stamp |-> 0, leaf |-> TRUE, val |-> 0, kids |-> NoKids]
-Leaf(s, v) == [stamp |-> s, leaf |-> TRUE, val |-> v, kids |-> NoKids]
-Root(s, k) == [stamp |-> s, leaf |-> FALSE, val |-> 0, kids |-> k]
+Free == [stamp |-> 0, leaf |-> TRUE, cold |-> FALSE, val |-> 0, kids |-> NoKids]
+Leaf(s, v) == [stamp |-> s, leaf |-> TRUE, cold |-> FALSE, val |-> v, kids |-> NoKids]
+ColdLeaf(s, v) == [stamp |-> s, leaf |-> TRUE, cold |-> TRUE, val |-> v, kids |-> NoKids]
+Root(s, k) == [stamp |-> s, leaf |-> FALSE, cold |-> FALSE, val |-> 0, kids |-> k]
 NoCut == [root |-> 0, at |-> 0, stamp |-> 0]
 NoBind == [page |-> 0, stamp |-> 0]
 NoPlan == [s \in {} |-> 0]
@@ -106,7 +110,8 @@ Init ==
     /\ pend = 0 /\ owed = 0 /\ due = 0 /\ up = TRUE /\ next = RootId + 1
     /\ recs = [s \in 1..RootId |-> IF s \in Slots THEN [leaf |-> TRUE, val |-> 0, kids |-> NoKids]
                                    ELSE [leaf |-> FALSE, val |-> 0, kids |-> [i \in Slots |-> i]]]
-    /\ cutRoot = RootId /\ cutAt = 0 /\ log = <<>> /\ low = 0 /\ plan = NoPlan /\ crashes = 0
+    /\ cutRoot = RootId /\ cutAt = 0 /\ log = <<>> /\ low = 0 /\ plan = NoPlan
+    /\ hyd = {} /\ dirSynced = FALSE /\ pubSynced = TRUE /\ crashes = 0
 
 \* The commit frame reaches the journal before the apply. Above the high-water
 \* mark the commit waits for `tend` (TEND-6).
@@ -114,7 +119,7 @@ Stage(i) ==
     /\ up /\ pend = 0 /\ owed = 0 /\ Len(log) < MaxOps /\ ~Over
     /\ log' = Append(log, i) /\ pend' = Len(log) + 1
     /\ UNCHANGED <<pages, head, snaps, cut, bind, owed, due, up, next, recs, cutRoot, cutAt,
-                   low, plan, crashes>>
+                   low, plan, hyd, dirSynced, pubSynced, crashes>>
 
 \* The leaf the writer edits for slot i.
 \* Mutant stale_binding_unchecked: a binding is used without its stamp check.
@@ -150,14 +155,15 @@ InPlaceEdit ==
           /\ owed' = IF late THEN i ELSE 0
     /\ due' = IF due = 0 THEN pend ELSE due
     /\ pend' = 0
-    /\ UNCHANGED <<head, snaps, cut, up, recs, cutRoot, cutAt, log, low, plan, crashes>>
+    /\ UNCHANGED <<head, snaps, cut, up, recs, cutRoot, cutAt, log, low, plan, hyd, dirSynced,
+                   pubSynced, crashes>>
 
 InPlaceRestamp ==
     /\ up /\ owed # 0
     /\ pages' = [pages EXCEPT ![pages[head].kids[owed]].stamp = next, ![head].stamp = next + 1]
     /\ next' = next + 2 /\ owed' = 0
     /\ UNCHANGED <<head, snaps, cut, bind, pend, due, up, recs, cutRoot, cutAt, log, low, plan,
-                   crashes>>
+                   hyd, dirSynced, pubSynced, crashes>>
 
 ApplyInPlace == InPlaceEdit \/ InPlaceRestamp
 
@@ -187,7 +193,8 @@ ApplyCopy ==
                   /\ next' = IF keep THEN next + 1 ELSE next + 2
     /\ due' = IF due = 0 THEN pend ELSE due
     /\ pend' = 0
-    /\ UNCHANGED <<snaps, cut, bind, owed, up, recs, cutRoot, cutAt, log, low, plan, crashes>>
+    /\ UNCHANGED <<snaps, cut, bind, owed, up, recs, cutRoot, cutAt, log, low, plan, hyd,
+                   dirSynced, pubSynced, crashes>>
 
 \* The seal decision for version `due`: share the head's root, or decline.
 Seal ==
@@ -197,14 +204,14 @@ Seal ==
        \/ snaps' = snaps
     /\ due' = 0
     /\ UNCHANGED <<pages, head, cut, bind, pend, owed, up, next, recs, cutRoot, cutAt, log, low,
-                   plan, crashes>>
+                   plan, hyd, dirSynced, pubSynced, crashes>>
 
 DropSnapshot(s) ==
     /\ up /\ s \in snaps
     /\ snaps' = snaps \ {s}
     /\ pages' = Norm(pages, Roots(head, snaps', cut))
     /\ UNCHANGED <<head, cut, bind, pend, owed, due, up, next, recs, cutRoot, cutAt, log, low,
-                   plan, crashes>>
+                   plan, hyd, dirSynced, pubSynced, crashes>>
 
 \* Mutant backpressure_blocks_tend: `tend` defers to a commit waiting on the
 \* high-water mark, so neither runs.
@@ -215,8 +222,35 @@ TendGate == Mutant # "backpressure_blocks_tend" \/ ~Over
 CutBegin ==
     /\ up /\ TendGate /\ cut.root = 0 /\ Applied > cutAt
     /\ cut' = [root |-> head, at |-> Applied, stamp |-> pages[head].stamp]
+    /\ hyd' = {} /\ dirSynced' = FALSE
     /\ UNCHANGED <<pages, head, snaps, bind, pend, owed, due, up, next, recs, cutRoot, cutAt, log,
-                   low, plan, crashes>>
+                   low, plan, pubSynced, crashes>>
+
+\* Lazy cold leaves reachable from any holder (cut, head, or held Snapshots).
+ColdLeaves == {p \in Reach(pages, Roots(head, snaps, cut)) : pages[p].leaf /\ pages[p].cold}
+
+\* Stepped WorkHydrate: materialize one lazy cold leaf's stamp into the volatile
+\* hydration map while commits, copies, and seals continue concurrently.
+HydrateStep ==
+    /\ up /\ TendGate /\ cut.root # 0
+    /\ \E p \in ColdLeaves :
+         /\ pages[p].stamp \notin hyd
+         /\ hyd' = hyd \cup {pages[p].stamp}
+    /\ UNCHANGED <<pages, head, snaps, cut, bind, pend, owed, due, up, next, recs, cutRoot, cutAt,
+                   log, low, plan, dirSynced, pubSynced, crashes>>
+
+\* Final WorkHydrate quantum: attach hydrated leaves to cut.root (`hydrate_pinned`)
+\* and to head/snaps (`hydrate_live_holders`) separately, leaving hot post-Pin
+\* edits on `head` untouched.
+HydrateSwap ==
+    /\ up /\ TendGate /\ cut.root # 0 /\ ColdLeaves # {}
+    /\ \A p \in ColdLeaves : pages[p].stamp \in hyd
+    /\ pages' = [p \in Ids |->
+                   IF p \in ColdLeaves THEN Leaf(pages[p].stamp, recs[pages[p].stamp].val)
+                   ELSE pages[p]]
+    /\ hyd' = {}
+    /\ UNCHANGED <<head, snaps, cut, bind, pend, owed, due, up, next, recs, cutRoot, cutAt, log,
+                   low, plan, dirSynced, pubSynced, crashes>>
 
 RecOf(p) == [leaf |-> pages[p].leaf, val |-> pages[p].val,
              kids |-> [i \in Slots |-> IF pages[p].leaf THEN 0 ELSE pages[pages[p].kids[i]].stamp]]
@@ -234,21 +268,34 @@ Todo ==
 
 \* One plan quantum: one page of the pinned tree, while commits continue.
 PlanStep ==
-    /\ up /\ TendGate /\ cut.root # 0
+    /\ up /\ TendGate /\ cut.root # 0 /\ ColdLeaves = {}
     /\ \E p \in Todo : plan' = plan @@ (pages[p].stamp :> RecOf(p))
     /\ UNCHANGED <<pages, head, snaps, cut, bind, pend, owed, due, up, next, recs, cutRoot, cutAt,
-                   log, low, crashes>>
+                   log, low, hyd, dirSynced, pubSynced, crashes>>
+
+\* WorkRetire: sync_pack_directory barrier after pack emission and before
+\* WorkPublish flips MANIFEST.
+RetireBarrier ==
+    /\ up /\ TendGate /\ cut.root # 0 /\ ColdLeaves = {} /\ Todo = {} /\ ~dirSynced
+    /\ dirSynced' = TRUE
+    /\ UNCHANGED <<pages, head, snaps, cut, bind, pend, owed, due, up, next, recs, cutRoot, cutAt,
+                   log, low, plan, hyd, pubSynced, crashes>>
 
 \* The publish: the plan joins the record map and the watermark moves, in one
 \* step (the MANIFEST rename).
+\* Mutant publish_before_dir_sync: flips MANIFEST before WorkRetire's sync_pack_directory.
+\* Mutant install_clobbers_live_head: replaces live head with the stale Pin root.
 CutInstall ==
-    /\ up /\ TendGate /\ cut.root # 0 /\ Todo = {}
+    /\ up /\ TendGate /\ cut.root # 0 /\ ColdLeaves = {} /\ Todo = {}
+    /\ Mutant = "publish_before_dir_sync" \/ dirSynced
     /\ recs' = [s \in DOMAIN recs \cup DOMAIN plan |->
                    IF s \in DOMAIN recs THEN recs[s] ELSE plan[s]]
     /\ cutRoot' = pages[PlanRoot].stamp
     /\ cutAt' = cut.at /\ cut' = NoCut /\ plan' = NoPlan
-    /\ pages' = Norm(pages, Roots(head, snaps, NoCut))
-    /\ UNCHANGED <<head, snaps, bind, pend, owed, due, up, next, log, low, crashes>>
+    /\ hyd' = {} /\ dirSynced' = FALSE /\ pubSynced' = dirSynced
+    /\ head' = IF Mutant = "install_clobbers_live_head" THEN cut.root ELSE head
+    /\ pages' = Norm(pages, Roots(head', snaps, NoCut))
+    /\ UNCHANGED <<snaps, bind, pend, owed, due, up, next, log, low, crashes>>
 
 \* The journal below the installed cut's watermark retires.
 \* Mutant journal_retires_at_pin: it retires up to the pinned watermark of the
@@ -258,36 +305,40 @@ RetireSegment ==
     IN /\ up /\ low < to
        /\ low' = to
        /\ UNCHANGED <<pages, head, snaps, cut, bind, pend, owed, due, up, next, recs, cutRoot,
-                      cutAt, log, plan, crashes>>
+                      cutAt, log, plan, hyd, dirSynced, pubSynced, crashes>>
 
-Tend == CutBegin \/ PlanStep \/ CutInstall
+Tend == CutBegin \/ HydrateStep \/ HydrateSwap \/ PlanStep \/ RetireBarrier \/ CutInstall
 
 \* A crash keeps the record map, the installed cut and the journal, and drops
-\* the cut's pin and plan.
+\* the cut's pin, plan, hydration cursor, and dir-sync state.
 Crash ==
     /\ up /\ crashes < MaxCrash
     /\ pages' = [p \in Ids |-> Free] /\ head' = 0 /\ snaps' = {} /\ cut' = NoCut
     /\ bind' = [i \in Slots |-> NoBind] /\ pend' = 0 /\ owed' = 0 /\ due' = 0 /\ up' = FALSE
-    /\ plan' = NoPlan
+    /\ plan' = NoPlan /\ hyd' = {} /\ dirSynced' = FALSE
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<next, recs, cutRoot, cutAt, log, low>>
+    /\ UNCHANGED <<next, recs, cutRoot, cutAt, log, low, pubSynced>>
 
-\* Recovery loads the installed cut and replays the journal above its
-\* watermark. A replayed leaf and the root take fresh stamps.
+\* Recovery loads the installed cut lazily (unmodified leaves are cold) and
+\* replays the journal above its watermark. Replayed leaves and a modified root
+\* take fresh stamps and are hot.
 Recover ==
     /\ ~up
     /\ LET touched == {i \in Slots : Writes(i, cutAt + 1, Len(log)) # {}}
            stamp(i) == IF i \in touched THEN next + Cardinality({j \in touched : j < i})
                        ELSE recs[cutRoot].kids[i]
        IN /\ pages' = [p \in Ids |->
-                         IF p \in Slots THEN Leaf(stamp(p), Durable[p])
+                         IF p \in Slots
+                         THEN IF p \in touched THEN Leaf(stamp(p), Durable[p])
+                              ELSE ColdLeaf(stamp(p), Durable[p])
                          ELSE IF p = RootId
                               THEN Root(IF touched = {} THEN cutRoot ELSE next + Cardinality(touched),
                                         [i \in Slots |-> i])
                               ELSE Free]
           /\ next' = IF touched = {} THEN next ELSE next + Cardinality(touched) + 1
     /\ head' = RootId /\ up' = TRUE /\ due' = Len(log)
-    /\ UNCHANGED <<snaps, cut, bind, pend, owed, recs, cutRoot, cutAt, log, low, plan, crashes>>
+    /\ UNCHANGED <<snaps, cut, bind, pend, owed, recs, cutRoot, cutAt, log, low, plan, hyd,
+                   dirSynced, pubSynced, crashes>>
 
 Next ==
     \/ \E i \in Slots : Stage(i)
@@ -322,8 +373,16 @@ StampFunctional ==
 CutSnapshotStable ==
     cut.root = 0 \/ (pages[cut.root].stamp = cut.stamp /\ Deep(cut.root).vals = State(cut.at))
 
-\* The installed cut and the retained journal recover every journaled operation.
-CutComplete == low <= cutAt /\ Durable = State(Len(log))
+\* Live head always reflects every applied commit: neither CutInstall nor
+\* HydrateSwap ever overwrites a live collection root modified since Pin.
+HeadExact == up => Deep(head).vals = State(Applied)
+
+\* WorkRetire's sync_pack_directory barrier precedes every WorkPublish MANIFEST flip.
+PublishAfterDirSync == pubSynced
+
+\* The installed cut and the retained journal recover every journaled operation,
+\* live head stays exact across CutInstall/HydrateSwap, and publish follows dir sync.
+CutComplete == low <= cutAt /\ Durable = State(Len(log)) /\ HeadExact /\ PublishAfterDirSync
 
 \* TEND-5 (§4.4 invariant 1): a commit made between plan quanta is in the
 \* planned cut only if it is in the pinned base. Every planned record is the
@@ -341,7 +400,7 @@ PlanPinned ==
 \* the installed cut and that journal.
 PlanCrashRecovers ==
     /\ low <= cutAt
-    /\ ~up => (cut = NoCut /\ plan = NoPlan /\ Durable = State(Len(log)))
+    /\ ~up => (cut = NoCut /\ plan = NoPlan /\ hyd = {} /\ ~dirSynced /\ Durable = State(Len(log)))
 
 \* §4.4 invariant 5: backpressure never blocks the `tend` that relieves it.
 TendRelieves == (up /\ Over) => ENABLED Tend

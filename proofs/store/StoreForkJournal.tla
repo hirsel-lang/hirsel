@@ -21,24 +21,32 @@
  *                               before the journal has synced through it
  *   "reopen_next_from_manifest" reopen takes the next branch id from the MANIFEST
  *                               alone, so an id a replayed frame holds is reused
+ *   "fork_during_stepped_cut"   fork_live runs without finishing an in-flight
+ *                               stepped cut, so CutInstall discards its
+ *                               LineageFork row and the next cut publishes a
+ *                               branch missing from manifest.lineage
  *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Names, MaxId, MaxCrash, Mutant, Track
 
-ASSUME Mutant \in {"none", "ack_before_sync", "reopen_next_from_manifest"}
+ASSUME Mutant \in {"none", "ack_before_sync", "reopen_next_from_manifest",
+                   "fork_during_stepped_cut"}
 
 Ids == 1..MaxId
 Child(n, i) == [name |-> n, id |-> i]
 NoCall == [on |-> FALSE, name |-> "", id |-> 0, phase |-> "none", idx |-> 0]
+NoCut == [on |-> FALSE, heads |-> {}, next |-> 0, jlen |-> 0]
 
 VARIABLES
     journal,    \* the journal file's fork frames past the published MANIFEST, in order
     synced,     \* frames 1..synced are synced (durable); later ones may be lost
-    manifest,   \* the published MANIFEST: its heads and next branch id (durable)
+    manifest,   \* the published MANIFEST: its heads, next branch id, and lineage rows
     heads,      \* writer memory: installed child heads
     next,       \* writer memory: the next branch id
     call,       \* writer memory: the fork call in progress
+    cut,        \* writer memory: the stepped cut in flight (CutBegin .. CutInstall)
+    forked,     \* writer memory: packs.live.pending_forked LineageFork rows not yet in MANIFEST
     open,       \* the store is open (FALSE between a crash and its reopen)
     acked,      \* caller knowledge: children whose fork returned success and that
                 \* no acknowledged delete_branch removed (survives crashes)
@@ -47,7 +55,7 @@ VARIABLES
     ev,         \* Track only: what the last step did, for the witnesses
     crashes
 
-vars == <<journal, synced, manifest, heads, next, call, open, acked, lost, ev, crashes>>
+vars == <<journal, synced, manifest, heads, next, call, cut, forked, open, acked, lost, ev, crashes>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 Prefix(s, k) == SubSeq(s, 1, k)
@@ -61,10 +69,12 @@ DurableHeads == manifest.heads \cup Range(Prefix(journal, synced))
 Init ==
     /\ journal = <<>>
     /\ synced = 0
-    /\ manifest = [heads |-> {}, next |-> 1]
+    /\ manifest = [heads |-> {}, next |-> 1, lineage |-> {}]
     /\ heads = {}
     /\ next = 1
     /\ call = NoCall
+    /\ cut = NoCut
+    /\ forked = {}
     /\ open = TRUE
     /\ acked = {}
     /\ lost = {}
@@ -75,28 +85,31 @@ Tag(t) == IF Track THEN {t} ELSE {}
 
 -----------------------------------------------------------------------------
 \* The fork call. A name already a head is refused (Exists) with no effect.
+\* Guard (store-fork.hirsel): fork_live finishes any in-flight
+\* stepped cut before recording the fork (`~cut.on`).
 
 Prepare(n) ==
     /\ open /\ ~call.on
+    /\ Mutant = "fork_during_stepped_cut" \/ ~cut.on
     /\ n \notin Names_(heads)
     /\ next \in Ids
     /\ call' = [on |-> TRUE, name |-> n, id |-> next, phase |-> "prepared", idx |-> 0]
     /\ ev' = {}
-    /\ UNCHANGED <<journal, synced, manifest, heads, next, open, acked, lost, crashes>>
+    /\ UNCHANGED <<journal, synced, manifest, heads, next, cut, forked, open, acked, lost, crashes>>
 
 Send ==
     /\ open /\ call.on /\ call.phase = "prepared"
     /\ journal' = Append(journal, Child(call.name, call.id))
     /\ call' = [call EXCEPT !.phase = "sent", !.idx = Len(journal) + 1]
     /\ ev' = {}
-    /\ UNCHANGED <<synced, manifest, heads, next, open, acked, lost, crashes>>
+    /\ UNCHANGED <<synced, manifest, heads, next, cut, forked, open, acked, lost, crashes>>
 
 \* The journal worker syncs everything written so far.
 Sync ==
     /\ open /\ synced < Len(journal)
     /\ synced' = Len(journal)
     /\ ev' = {}
-    /\ UNCHANGED <<journal, manifest, heads, next, call, open, acked, lost, crashes>>
+    /\ UNCHANGED <<journal, manifest, heads, next, call, cut, forked, open, acked, lost, crashes>>
 
 \* `durable(fork_ticket)` returns: the journal has synced through the frame.
 Durable ==
@@ -104,15 +117,16 @@ Durable ==
     /\ Mutant = "ack_before_sync" \/ synced >= call.idx
     /\ call' = [call EXCEPT !.phase = "synced"]
     /\ ev' = {}
-    /\ UNCHANGED <<journal, synced, manifest, heads, next, open, acked, lost, crashes>>
+    /\ UNCHANGED <<journal, synced, manifest, heads, next, cut, forked, open, acked, lost, crashes>>
 
 Install ==
     /\ open /\ call.on /\ call.phase = "synced"
     /\ heads' = heads \cup {Child(call.name, call.id)}
+    /\ forked' = forked \cup {Child(call.name, call.id)}
     /\ next' = call.id + 1
     /\ call' = [call EXCEPT !.phase = "installed"]
     /\ ev' = {}
-    /\ UNCHANGED <<journal, synced, manifest, open, acked, lost, crashes>>
+    /\ UNCHANGED <<journal, synced, manifest, cut, open, acked, lost, crashes>>
 
 Return ==
     /\ open /\ call.on /\ call.phase = "installed"
@@ -120,26 +134,47 @@ Return ==
     /\ lost' = {h \in lost : h.name # call.name}
     /\ call' = NoCall
     /\ ev' = {}
-    /\ UNCHANGED <<journal, synced, manifest, heads, next, open, crashes>>
+    /\ UNCHANGED <<journal, synced, manifest, heads, next, cut, forked, open, crashes>>
 
 -----------------------------------------------------------------------------
-\* Cuts. A cut runs between writer calls and publishes the installed heads;
-\* the MANIFEST rename retires the journal it covers.
+\* Cuts. An atomic cut (Checkpoint / Delete) publishes the installed heads and
+\* retires the journal. A stepped cut (CutBegin .. CutInstall) pins the heads
+\* and journal length at Pin, and at Install publishes only the pinned heads,
+\* prunes lineage to them, and resets packs.live.pending_forked (`install_pack_cut_with_live`).
 
 Publish(hs) ==
-    /\ manifest' = [heads |-> hs, next |-> next]
+    /\ manifest' = [heads |-> hs, next |-> next,
+                    lineage |-> (manifest.lineage \cap hs) \cup (hs \cap forked)]
+    /\ forked' = {}
     /\ journal' = <<>>
     /\ synced' = 0
 
 Checkpoint ==
-    /\ open /\ ~call.on
+    /\ open /\ ~call.on /\ ~cut.on
     /\ Publish(heads)
     /\ ev' = IF \E h \in heads : h \notin manifest.heads THEN Tag("publishFork") ELSE {}
+    /\ UNCHANGED <<heads, next, call, cut, open, acked, lost, crashes>>
+
+CutBegin ==
+    /\ open /\ ~call.on /\ ~cut.on
+    /\ cut' = [on |-> TRUE, heads |-> heads, next |-> next, jlen |-> Len(journal)]
+    /\ ev' = {}
+    /\ UNCHANGED <<journal, synced, manifest, heads, next, call, forked, open, acked, lost, crashes>>
+
+CutInstall ==
+    /\ open /\ ~call.on /\ cut.on
+    /\ manifest' = [heads |-> cut.heads, next |-> cut.next,
+                    lineage |-> (manifest.lineage \cap cut.heads) \cup (cut.heads \cap forked)]
+    /\ journal' = SubSeq(journal, cut.jlen + 1, Len(journal))
+    /\ synced' = IF synced > cut.jlen THEN synced - cut.jlen ELSE 0
+    /\ forked' = {}
+    /\ cut' = NoCut
+    /\ ev' = IF \E h \in cut.heads : h \notin manifest.heads THEN Tag("publishFork") ELSE {}
     /\ UNCHANGED <<heads, next, call, open, acked, lost, crashes>>
 
 \* `delete_branch` of child n: its own cut, acknowledged when it publishes.
 Delete(n) ==
-    /\ open /\ ~call.on
+    /\ open /\ ~call.on /\ ~cut.on
     /\ n \in Names_(heads)
     /\ LET gone == {h \in heads : h.name = n}
        IN /\ heads' = heads \ gone
@@ -147,7 +182,7 @@ Delete(n) ==
           /\ acked' = acked \ gone
           /\ lost' = lost \ gone
           /\ ev' = Tag("delete")
-    /\ UNCHANGED <<next, call, open, crashes>>
+    /\ UNCHANGED <<next, call, cut, open, crashes>>
 
 -----------------------------------------------------------------------------
 \* Crash: writer memory is gone. Frames past the last sync survive as some
@@ -164,6 +199,8 @@ Crash(k) ==
     /\ open' = FALSE
     /\ heads' = {}
     /\ call' = NoCall
+    /\ cut' = NoCut
+    /\ forked' = {}
     /\ crashes' = crashes + 1
     /\ ev' = {}
     /\ UNCHANGED <<manifest, next, acked>>
@@ -175,17 +212,18 @@ Reopen ==
     /\ LET replayed == Range(journal)
            recovered == manifest.heads \cup replayed
        IN /\ heads' = recovered
+          /\ forked' = replayed
           /\ next' = IF Mutant = "reopen_next_from_manifest" THEN manifest.next
                      ELSE Max({manifest.next} \cup {h.id + 1 : h \in replayed})
           /\ ev' = (IF \E h \in lost : h \in recovered THEN Tag("lostRecovered") ELSE {})
                    \cup (IF \E h \in replayed : h \in acked THEN Tag("journalRecovered") ELSE {})
     /\ open' = TRUE
-    /\ UNCHANGED <<journal, synced, manifest, call, acked, lost, crashes>>
+    /\ UNCHANGED <<journal, synced, manifest, call, cut, acked, lost, crashes>>
 
 Next ==
     \/ \E n \in Names : Prepare(n) \/ Delete(n)
     \/ Send \/ Sync \/ Durable \/ Install \/ Return
-    \/ Checkpoint
+    \/ Checkpoint \/ CutBegin \/ CutInstall
     \/ \E k \in 0..Len(journal) : Crash(k)
     \/ Reopen
 
@@ -194,12 +232,17 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* Safety.
 
+\* Every child head published in MANIFEST has a matching LineageFork row
+\* (`validate_lineage_forks`).
+LineageComplete == manifest.heads \subseteq manifest.lineage
+
 \* A fork that returned success survives every crash: the open store has it.
 AckedSurvives == open => acked \subseteq heads
 
 \* Success is never reported for a frame that is not durable: every acknowledged
-\* child is in the MANIFEST or in the journal's synced prefix.
-AckedDurable == acked \subseteq DurableHeads
+\* child is in the MANIFEST or in the journal's synced prefix, and MANIFEST
+\* lineage covers every published child head.
+AckedDurable == acked \subseteq DurableHeads /\ LineageComplete
 
 \* No two heads share a name or a branch id, and the next id is fresh, also
 \* against the frames a reopen would replay.
