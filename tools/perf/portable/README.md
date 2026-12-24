@@ -1,5 +1,7 @@
 # Portable benchmarks
 
+For same-host Hirsel, rustc, Clang and GCC runs, see [checked compiler comparisons](compare/README.md).
+
 One archive measures one Hirsel commit on another machine. It carries the
 commit's toolchain, its verified benchmark kits, the runner and the workloads.
 The other machine needs no checkout, service, network or fixed directory.

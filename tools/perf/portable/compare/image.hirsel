@@ -1,0 +1,239 @@
+fn number(s: String, base: u32) -> Result[u64, String] {
+    Ok(int.parse_uint(string.trim(s), base) ?=> |_| "invalid number: \(s)")
+}
+
+fn hirsel_range(text: String, name: String) -> Result[(u64, u64), String] {
+    let suffix = match name {
+        "radix" => "restore_u64",
+        "lines" => "line_starts",
+        "count" => "count_below",
+        _ => "sum",
+    }
+    let mut at = 0u64
+    let mut found = false
+    let mut start = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if string.contains(line, "(DW_TAG_") {
+            found = false
+            start = 0
+        }
+        if string.contains(line, "DW_AT_name") && string.ends_with(line, "/main/\(suffix)") {
+            found = true
+        }
+        if found && string.contains(line, "DW_AT_low_pc") {
+            if let Some((_, pc)) = string.split_once(line, ": 0x") {
+                start = number(pc, 16)?
+            }
+        }
+        if found && start > 0 && string.contains(line, "DW_AT_high_pc") {
+            if let Some((_, size)) = string.split_once(line, ": ") {
+                if let Some(hex) = string.strip_prefix(size, "0x") {
+                    return Ok((start, number(hex, 16)?))
+                }
+                return Ok((start, number(size, 10)?))
+            }
+        }
+    }
+    Error("no concrete DWARF range for \(suffix)")
+}
+
+fn peer_range(text: String) -> Result[(u64, u64), String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(pair) = string.strip_suffix(line, " T hot") {
+            if let Some((pc, size)) = string.split_once(pair, " ") {
+                return Ok((number(pc, 16)?, number(size, 16)?))
+            }
+        }
+    }
+    Error("missing peer hot symbol")
+}
+
+fn hirsel_image(
+    h: Host,
+    dir: String,
+    exe: String,
+    name: String,
+    image: Bytes,
+) -> Result[(u64, u64), String] waits {
+    runners.remarks.check_uninstrumented_image(image)?
+    let Some(id) = runners.census.build_id(image)? else {
+        return Error("missing Hirsel build id")
+    }
+    let debug = raw(
+        h
+            .root, "\(dir)/.build-id/\(string.slice(id, 0, 2))/\(string.slice(id, 2, string.byte_len(id))).debug",
+    )?
+    let Some(payload) = host.elf.section(debug, ".debug_hirsel_remarks")? else {
+        return Error("missing detached remarks")
+    }
+    std.file.write(h.root, "\(exe).remarks.json", payload) ?=> |_| "cannot write remarks"
+    let census = runners.remarks.census_from_elf(debug, true, Some(clone(image)))?
+    write_text(h.root, "\(exe).census.json", runners.remarks.census_json(census))?
+    hirsel_range(command(h, "\(exe).dwarf", "readelf", ["--debug-dump=info", clone(exe)])?, name)
+}
+
+fn build(
+    h: Host,
+    kit: String,
+    dir: String,
+    name: String,
+    engine: String,
+) -> Result[(), String] waits {
+    let base = "\(dir)/\(name)"
+    let exe = "\(base)-\(engine)"
+    let log = "\(exe).build"
+    let _ = match engine {
+        "hirsel" => {
+            let path = match name {
+                "radix" => "inputs/bench",
+                "lines" => "tools/perf/portable/compare/lines",
+                _ => "tools/perf/portable/workloads/vector/reduce",
+            }
+            let mut args: List[
+                String,
+            ] = ["build", path, "--release", "--report-frames", "--json", "-o", clone(exe)]
+            if name == "sum" || name == "count" {
+                for arg in ["--grant", "Clock", "--grant", "Stdout"] {
+                    list.push(mut args, clone(arg))
+                }
+            }
+            command(h, log, kit, args)?
+        },
+        "rustc" => command(
+            h,
+            log,
+            engine,
+            [
+                "--edition=2021",
+                "-Copt-level=3",
+                "-Ctarget-cpu=x86-64",
+                "-Coverflow-checks=yes",
+                "-Cllvm-args=-pass-remarks=loop-vectorize",
+                "-Cllvm-args=-pass-remarks-missed=loop-vectorize",
+                "-Cdebuginfo=line-tables-only", "\(base).rs",
+                "-o",
+                clone(exe),
+            ],
+        )?,
+        _ => {
+            let mut args: List[
+                String,
+            ] = ["-O3", "-march=x86-64", "-g1", "\(base).c", "-o", clone(exe)]
+            if engine == "gcc" {
+                for arg in ["-fno-ipa-cp", "-fopt-info-vec-all"] {
+                    list.push(mut args, clone(arg))
+                }
+            } else {
+                for arg in [
+                    "-Rpass=loop-vectorize",
+                    "-Rpass-missed=loop-vectorize",
+                    "-Rpass-analysis=loop-vectorize",
+                ] {
+                    list.push(mut args, clone(arg))
+                }
+            }
+            command(h, log, engine, args)?
+        },
+    }
+    let image = raw(h.root, exe)?
+    let (start, size) = if engine == "hirsel" {
+        hirsel_image(h, dir, exe, name, image)?
+    } else {
+        peer_range(command(h, "\(exe).symbols", "nm", ["-S", clone(exe)])?)?
+    }
+    let asm = command(
+        h, "\(exe).asm",
+        "objdump",
+        [
+            "-d",
+            "--no-show-raw-insn",
+            "-Mintel", "--start-address=\(start)", "--stop-address=\(start+size)",
+            clone(exe),
+        ],
+    )?
+    if size == 0 || !string.contains(asm, "Disassembly") {
+        return Error("empty hot loop for \(exe)")
+    }
+    write_text(
+        h
+            .root, "\(exe).size.tsv", "binary_bytes\thot_start\thot_bytes\tsha256\n\(list.len(image))\t\(start)\t\(size)\t\(std.sha256.hex(image))\n",
+    )?
+    Ok(())
+}
+
+fn sample(
+    h: Host,
+    exe: String,
+    name: String,
+    engine: String,
+    cpu: String,
+) -> Result[u64, String] waits {
+    let path = "\(exe).perf.data"
+    let mut argv: List[
+        String,
+    ] = [
+        "-c",
+        clone(cpu),
+        "perf",
+        "record",
+        "-c",
+        "200003",
+        "-e",
+        "cpu_core/instructions/upp",
+        "-o",
+        clone(path),
+        "--",
+    ]
+    for arg in arguments(exe, name, engine) {
+        list.push(mut argv, clone(arg))
+    }
+    let out = command(h, "\(exe).record", "taskset", argv)?
+    let _ = kernel(name, out)?
+    let samples = command(
+        h, "\(exe).samples",
+        "perf",
+        ["script", "-i", path, "-F", "event,period,ip,dsoff"],
+    )?
+    let segments = runners.census.segments(raw(h.root, exe)?)?
+    let (start, size) = if engine == "hirsel" {
+        hirsel_range(read_text(h.root, "\(exe).dwarf.out")?, name)?
+    } else {
+        peer_range(read_text(h.root, "\(exe).symbols.out")?)?
+    }
+    let mut hist: Map[u64, u64] = map.new()
+    let mut total = 0u64
+    let mut hits = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(samples, at) {
+        at = next
+        let s = runners.census.sample(line)?
+        total += 1
+        if !string.ends_with(s.dso, exe) {
+            continue
+        }
+        let Some(off) = s.offset else {
+            continue
+        }
+        let Some(pc) = runners.census.vaddr_of(segments, off) else {
+            continue
+        }
+        if pc >= start && pc - start < size {
+            hits += 1
+            let count = match map.get(hist, pc) {
+                Some(n) => n + 1u64,
+                None => 1u64
+            }
+            map.insert(mut hist, pc, count)
+        }
+    }
+    let mut tsv = "pc_hex\thot_samples\tfunction_samples\tprocess_samples\n"
+    for (pc, count) in hist {
+        string.push_uint(mut tsv, pc, 16u32, 1, '0')
+        string.push(mut tsv, "\t\(count)\t\(hits)\t\(total)\n")
+    }
+    write_text(h.root, "\(exe).hot.tsv", tsv)?
+    Ok(hits)
+}

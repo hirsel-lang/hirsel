@@ -1,0 +1,161 @@
+fn events() -> List[String] {
+    [
+        "cpu_core/instructions/u",
+        "cpu_core/cycles/u",
+        "cpu_core/branches/u",
+        "cpu_core/branch-misses/u",
+        "cpu_core/cache-misses/u",
+        "duration_time",
+        "task-clock",
+    ]
+}
+
+fn decimal_ns(ms: String) -> Result[u64, String] {
+    let Some((whole, part)) = string.split_once(ms, ".") else {
+        return Error("missing milliseconds: \(ms)")
+    }
+    let digits = string.byte_len(part)
+    if digits == 0 || digits > 6 {
+        return Error("bad millisecond precision: \(ms)")
+    }
+    let mut frac = number(part, 10)?
+    for _ in digits .. 6 {
+        frac *= 10
+    }
+    Ok(number(whole, 10)? * 1000000 + frac)
+}
+
+fn stat(text: String) -> Result[List[u64], String] {
+    let mut at = 0u64
+    let mut normalized = string.new()
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let mut f = host.counters.fields(line)
+        if list.len(f) == 7 && f[2] == "task-clock" {
+            if f[1] != "msec" {
+                return Error("unknown task-clock unit")
+            }
+            f[0] = "\(decimal_ns(f[0])?)"
+            std.string.join(mut normalized, f, ";")
+        } else {
+            string.push(mut normalized, line)
+        }
+        string.push(mut normalized, "\n")
+    }
+    let counts = host.counters.parse_counts(normalized, events())
+        ?=> |e| host.counters.count_error_text(e)
+    let mut values: List[u64] = list.new()
+    for c in counts {
+        list.push(mut values, c.value)
+    }
+    Ok(take values)
+}
+
+type Answer: codec {
+    answer: u64,
+    kernel_ns: u64
+}
+
+fn kernel(name: String, text: String) -> Result[List[u64], String] {
+    if name == "radix" {
+        let mut at = 0u64
+        let mut times: List[u64] = list.new()
+        while let Some((line, next)) = string.next_line(text, at) {
+            at = next
+            let ns = decimal_ns(line)?
+            if ns == 0 {
+                return Error("zero restore")
+            }
+            list.push(mut times, ns)
+        }
+        if list.len(times) != 109 {
+            return Error("expected warmup plus 108 restores")
+        }
+        return Ok(clone(list.slice(times, 1, 109)))
+    }
+    let format: std.json.Format[Answer] = std.json.interop(RejectUnknown) ?=> |_| "answer format"
+    let got = std.json.from_string(format, text, 4096) ?=> |_| "invalid \(name) output: \(text)"
+    let expected = match name {
+        "sum" => 776467732u64,
+        "count" => 19900u64,
+        "lines" => 28695587000u64,
+        _ => return Error("unknown consumer"),
+    }
+    if got.answer != expected || got.kernel_ns == 0 {
+        return Error("wrong \(name) answer or clock: \(text)")
+    }
+    Ok([got.kernel_ns])
+}
+
+fn arguments(exe: String, name: String, engine: String) -> List[String] {
+    if engine != "hirsel" || name == "lines" {
+        return [clone(exe)]
+    }
+    if name == "radix" {
+        return [clone(exe), "--width", "64", "--input", "inputs/dog.gray"]
+    }
+    [clone(exe), clone(name)]
+}
+
+fn preflight(
+    h: Host,
+    exe: String,
+    name: String,
+    engine: String,
+    cpu: String,
+) -> Result[(), String] waits {
+    let mut argv: List[String] = ["-c", clone(cpu)]
+    for arg in arguments(exe, name, engine) {
+        list.push(mut argv, clone(arg))
+    }
+    if name == "radix" {
+        list.push(mut argv, "--check")
+    }
+    let out = command(h, "\(exe).check", "taskset", argv)?
+    if name == "radix" {
+        if out != "ok\n" {
+            return Error("failed stability check: \(exe)")
+        }
+    } else {
+        let _ = kernel(name, out)?
+    }
+    Ok(())
+}
+
+fn measure(
+    h: Host,
+    dir: String,
+    name: String,
+    cpu: String,
+) -> Result[List[board.comparison.Run], String] waits {
+    let mut ev = string.new()
+    std.string.join(mut ev, events(), ",")
+    let engines = ["hirsel", "rustc", "clang", "gcc"]
+    let mut runs: List[board.comparison.Run] = list.new()
+    for round in 0u64 .. 4 {
+        for slot in 0u64 .. 4 {
+            let engine = engines[(round + slot) % 4]
+            let exe = "\(dir)/\(name)-\(engine)"
+            let log = "\(exe).round\(round)"
+            let mut argv: List[
+                String,
+            ] = ["-c", clone(cpu), "perf", "stat", "--no-big-num", "-x", ";", "-e", clone(ev), "--"]
+            for arg in arguments(exe, name, engine) {
+                list.push(mut argv, clone(arg))
+            }
+            let out = command(h, log, "taskset", argv)?
+            let v = stat(read_text(h.root, "\(log).err")?) ?=> |e| "\(log): \(e)"
+            list.push(
+                mut runs,
+                board.comparison.Run(
+                    engine: clone(engine),
+                    round: round,
+                    slot: slot,
+                    counts: take v,
+                    ns: kernel(name, out)?,
+                ),
+            )
+        }
+    }
+    Ok(take runs)
+}

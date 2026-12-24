@@ -1,0 +1,320 @@
+const KEPT: u64 = 16777216
+
+type Host {
+    root: Dir,
+    out: Stdout,
+    clock: Clock,
+    tasks: Tasks,
+    exec: HostExec
+}
+
+type Ran {
+    termination: Termination,
+    stdout: Bytes,
+    stderr: Bytes
+}
+
+fn read_text(root: Dir, path: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    std.file.read_string(root, mut text, path) ?=> |_| "cannot read \(path)"
+    Ok(take text)
+}
+
+fn write_text(root: Dir, path: String, text: String) -> Result[(), String] waits {
+    std.file.write(root, path, string.as_bytes(text)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn drain(take pipe: ReadHalf, until: Until) -> Result[Bytes, NetError] waits {
+    let mut from = take pipe
+    let mut data: Bytes = list.new()
+    loop {
+        list.reserve(mut data, 65536)
+        if core.host.recv_bounded(mut from, mut data, 65536, until)? == 0 {
+            return Ok(take data)
+        }
+    }
+}
+
+fn run_cmd(
+    h: Host,
+    program: String,
+    argv: List[String],
+    seconds: u64,
+) -> Result[Ran, String] waits {
+    let until: Until = At(h.clock, core.host.mono_ns(h.clock) + seconds * 1000000000)
+    let mut words: List[Bytes] = list.new()
+    for arg in argv {
+        list.push(mut words, string.into_bytes(clone(arg)))
+    }
+    let command = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [("LC_ALL", string.into_bytes("C"))],
+        remove: list.new(),
+        cwd: "",
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let spawned = if std.string.contains(program, "/") {
+        exec.host_path(h.exec, program, command)
+    } else {
+        exec.host_search(h.exec, program, command)
+    }
+        ?=> |_| "cannot start \(program)"
+    let Spawned(take child, _, take out, take err) = take spawned
+    let mut child = take child
+    let (Some(take out), Some(take err)) = (take out, take err) else {
+        return Error("\(program) has no output pipes")
+    }
+    let errors = task.spawn(h.tasks, bytes KEPT, take err, until, drain)
+    let stdout = drain(take out, until) ?=> |_| "\(program) did not finish in \(seconds) s"
+    let stderr = match task.join(take errors) {
+        Ok(Ok(take data)) => take data,
+        _ => return Error("\(program) did not finish in \(seconds) s"),
+    }
+    let termination = exec.wait(mut child, until)
+        ?=> |_| "\(program) did not finish in \(seconds) s"
+    Ok(Ran(termination: termination, stdout: take stdout, stderr: take stderr))
+}
+
+fn succeeded(r: Ran) -> bool {
+    match r.termination {
+        Exited(0) => true,
+        _ => false,
+    }
+}
+
+fn raw(root: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut b: Bytes = list.new()
+    std.file.read(root, mut b, path) ?=> |_| "cannot read \(path)"
+    Ok(take b)
+}
+
+fn command(
+    h: Host,
+    log: String,
+    program: String,
+    argv: List[String],
+) -> Result[String, String] waits {
+    let mut words: List[String] = [clone(program)]
+    for arg in argv {
+        list.push(mut words, clone(arg))
+    }
+    write_text(h.root, "\(log).argv.json", ledger.segment.line(words))?
+    let r = run_cmd(h, program, argv, 180)?
+    let text = string.lossy_utf8(r.stdout)
+    let err = string.lossy_utf8(r.stderr)
+    write_text(h.root, "\(log).out", text)?
+    write_text(h.root, "\(log).err", err)?
+    if !succeeded(r) {
+        return Error("\(log): \(program) failed\n\(err)\n\(text)")
+    }
+    Ok(take text)
+}
+
+fn check_inputs(h: Host) -> Result[(), String] waits {
+    for (
+        file,
+        digest,
+    ) in [
+        ("dog.gray", "1d7492772971ea9a61ac49f22689b8b636b9d29e57e3bbaf2a7593c1ea8574c1"),
+        ("bench/main.hirsel", "00bb001f67437d400dab35c4c13fc21e36da58ca7521541729dd1390df52d48a"),
+        ("bench/hirsel.hdata", "ee79d9aaa2bcf5efa836c44c80a80eb50db09590c4f0908ea517a5b106662c87"),
+        ("radix.rs", "fdbc26e3a1bf4c7a9a90c931d1a2b5a1f0e268043e6782fd3ab3175ed9aba63f"),
+        ("merge.hirsel", "5552c8a0558fa3da07af4537141029e7298444c8a04f4c6753e7e2383757193f"),
+    ] {
+        if std.sha256.hex(raw(h.root, "inputs/\(file)")?) != digest {
+            return Error("wrong input: \(file)")
+        }
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    out: Stdout,
+    clock: Clock,
+    tasks: Tasks,
+    exec: HostExec,
+) -> Result[(), String] waits {
+    let h = Host(root: root, out: out, clock: clock, tasks: tasks, exec: exec)
+    let (Some(kit), Some(cpu)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error("usage: compare KIT/hirsel P_CORE")
+    }
+    check_inputs(h)?
+    let dir = "comparisons/\(core.host.wall_ms(clock))"
+    let store = std.dir.create_dir_all(root, "comparisons") ?=> |_| "cannot create comparisons"
+    std.dir.create_dir(root, dir) ?=> |_| "cannot create \(dir)"
+    stdout.write(out, "\(dir)\n") ?=> |_| "stdout"
+    write_text(
+        root, "\(dir)/replay.argv.json",
+        ledger.segment.line(["./compare", clone(kit), clone(cpu)]),
+    )?
+    let version = command(h, "\(dir)/hirsel.version", kit, ["--version"])?
+    let mut conditions = command(h, "\(dir)/pin", "taskset", ["-c", clone(cpu), "uname", "-a"])?
+    let cores = command(h, "\(dir)/cores", "head", ["-n", "1", "/sys/devices/cpu_core/cpus"])?
+    let Some(allowed) = host.machine.parse_cpulist(cores) else {
+        return Error("need Linux hybrid P-core list")
+    }
+    if !list.contains(allowed, number(cpu, 10)?) {
+        return Error("CPU \(cpu) outside \(cores)")
+    }
+    string.push(mut conditions, "P-core \(cpu)\n")
+    string.push(mut conditions, command(h, "\(dir)/cpu", "head", ["-n", "7", "/proc/cpuinfo"])?)
+    string.push(
+        mut conditions,
+        command(
+            h, "\(dir)/governor",
+            "head",
+            ["-n", "1", "/sys/devices/system/cpu/cpu\(cpu)/cpufreq/scaling_governor"],
+        )?,
+    )
+    for tool in ["rustc", "clang", "gcc", "perf", "objdump"] {
+        let flags: List[String] = if tool == "rustc" {
+            ["-Vv"]
+        } else {
+            ["--version"]
+        }
+        string.push(mut conditions, command(h, "\(dir)/\(tool).version", tool, flags)?)
+    }
+    for file in [
+        "portable/compare/controls.hirsel",
+        "portable/compare/measure.hirsel",
+        "portable/compare/image.hirsel",
+        "portable/compare/main.hirsel",
+        "portable/compare/lines/main.hirsel",
+        "portable/workloads/vector/reduce/main.hirsel",
+        "board/comparison.hirsel",
+    ] {
+        string.push(mut conditions, "\(file) \(std.sha256.hex(raw(root, "tools/perf/\(file)")?))\n")
+    }
+    string.push(
+        mut conditions,
+        #|Hirsel direct --release checked bounds and arithmetic, x86_64 Linux default target.
+        #|Rust x86-64 checked slices and overflow. C x86-64 explicit scatter bounds, unsigned modular arithmetic, other indices bounded by construction, no general traps.
+        #|All use distinct buffers. Rust borrows, Hirsel owns lists, C uses restrict for radix. All numeric reductions explicitly wrap u32. Physical stride is visible in disassembly.
+        #|Radix u64 input and Rust source pinned to Kujo 976109f8af9473fe140744d2eeb277f3be167587, bench 7d2380ceb8ef22a737a5ae500be3e0d14d0e4382. All 109 restores verify full equality. Only Hirsel includes input SHA in process.
+        #|lines uses merge.hirsel at 578f3bbbd73. Allocation growth and library costs differ. Process includes checks and setup. Kernel includes line indexing and allocation only.
+        #|Four rotating rounds, no filtering. Median, min, nearest rank p95, max. Radix kernel excludes one warmup per process. Other kernels time one batch after separate preflight.
+        #|Precise retired instruction samples from separate processes, period 200003. Sample hits support executed ranges only. All counters in board.tsv are measured whole processes. No projections.
+        ,
+    )
+    string.push(mut conditions, "\n")
+    for path in [
+        "inputs/dog.gray",
+        "inputs/merge.hirsel",
+        "inputs/radix.rs",
+        "inputs/bench/main.hirsel",
+    ] {
+        string.push(mut conditions, "\(path) \(std.sha256.hex(raw(root, path)?))\n")
+    }
+    let key = std.sha256.hex(string.as_bytes(conditions))
+    write_text(root, "\(dir)/conditions.txt", "\(conditions)\n\(version)")?
+    let source = read_text(root, "inputs/radix.rs")?
+    let names: List[String] = ["radix", "sum", "count", "lines"]
+    let engines = ["hirsel", "rustc", "clang", "gcc"]
+    let mut observations: List[List[board.comparison.Run]] = list.new()
+    let mut supported: List[bool] = list.new()
+    for name in names {
+        write_text(root, "\(dir)/\(name).rs", controls.rust(name, source)?)?
+        write_text(root, "\(dir)/\(name).c", controls.c(name))?
+        for engine in engines {
+            build(h, kit, dir, name, engine)?
+            preflight(h, "\(dir)/\(name)-\(engine)", name, engine, cpu)?
+        }
+        stdout.write(out, "measuring \(name)\n") ?=> |_| "stdout"
+        list.push(mut observations, measure(h, dir, name, cpu)?)
+        let mut hot = true
+        for engine in engines {
+            let hits = sample(h, "\(dir)/\(name)-\(engine)", name, engine, cpu)?
+            if (engine == "hirsel" || engine == "rustc") && hits == 0 {
+                hot = false
+            }
+        }
+        list.push(mut supported, hot)
+    }
+    let held = ledger.index.lock(store) ?=> |e| ledger.index.error_text(e)
+    let mut index = ledger.index.open(held, store) ?=> |e| ledger.index.error_text(e)
+    let target = "compiler-comparison"
+    let mut previous: List[List[String]] = list.new()
+    let mut parent = string.new()
+    let mut sequence = 1u64
+    if let Some(
+        old,
+    ) = map.get(index.state.artifacts, ledger.fold.join([clone(key), clone(target)])) {
+        parent = clone(old.artifact)
+        let old_segment = ledger.segment.load(store, parent) ?=> |e| ledger.segment.error_text(e)
+        sequence = old_segment.sequence + 1
+        previous = clone(old_segment.records)
+    }
+    let mut rows: List[List[String]] = [["comparison", clone(dir), clone(key), clone(version)]]
+    let mut misses: List[board.comparison.Miss] = list.new()
+    for i in 0u64 .. list.len(names) {
+        let name = names[i]
+        let excess = board.comparison.summarize(name, observations[i], previous, mut rows)?
+        for run in observations[i] {
+            let log = "\(dir)/\(name)-\(run.engine).round\(run.round)"
+            list.push(
+                mut rows,
+                [
+                    "checked",
+                    clone(name),
+                    clone(run.engine), "\(run.round)", "\(run.slot)",
+                    clone(log),
+                    std.sha256.hex(raw(root, "\(log).out")?),
+                    std.sha256.hex(raw(root, "\(log).err")?),
+                    std.sha256.hex(raw(root, "\(log).argv.json")?),
+                ],
+            )
+        }
+        let hirsel = read_text(root, "\(dir)/\(name)-hirsel.asm.out")?
+        let rust = read_text(root, "\(dir)/\(name)-rustc.asm.out")?
+        if supported[i] && excess > 0 {
+            if let Some(
+                (family, reason),
+            ) = board.comparison.identified(
+                name,
+                hirsel,
+                rust,
+                read_text(root, "\(dir)/\(name)-hirsel.hot.tsv")?,
+            ) {
+                list.push(
+                    mut misses,
+                    board.comparison.Miss(
+                        family: clone(family),
+                        consumer: clone(name),
+                        excess: excess,
+                        reason: clone(reason),
+                    ),
+                )
+            }
+        }
+    }
+    let ranked = board.comparison.rank(take misses)
+    let mut table =
+        "basis\tconsumer\tengine\tmetric\tmedian_per_million\tvs_rustc\tchange\tmedian\tmin\tp95\tmax\tn\tunits\tscope\n"
+    for row in rows {
+        if row[0] == "measured" {
+            std.string.join(mut table, row, "\t")
+            string.push(mut table, "\n")
+        }
+    }
+    list.push(mut rows, ["misses", clone(ranked)])
+    let segment = ledger.segment.store(
+        store,
+        ledger.segment.Segment(sequence: sequence, predecessor: parent, records: clone(rows)),
+        false,
+    )
+        ?=> |e| ledger.segment.error_text(e)
+    write_text(root, "\(dir)/board.tsv", table)?
+    write_text(root, "\(dir)/misses.tsv", ranked)?
+    write_text(root, "\(dir)/PERF.md", board.comparison.page(rows, ranked, segment))?
+    ledger.index.commit(held, mut index, [["artifact", key, target, clone(segment)]])
+        ?=> |e| ledger.index.error_text(e)
+    stdout.write(out, "\(dir)/PERF.md \(segment)\n") ?=> |_| "stdout"
+    Ok(())
+}

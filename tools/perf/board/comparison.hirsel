@@ -1,0 +1,270 @@
+pub type Run {
+    engine: String,
+    round: u64,
+    slot: u64,
+    counts: List[u64],
+    ns: List[u64]
+}
+
+pub fn units(name: String) -> u64 {
+    match name {
+        "radix" => 109000000,
+        "lines" => 42219000,
+        _ => 200000600,
+    }
+}
+
+fn delta(a: u64, b: u64) -> String {
+    if a >= b {
+        "+\(a - b)"
+    } else {
+        "-\(b - a)"
+    }
+}
+
+fn prior(
+    previous: List[List[String]],
+    name: String,
+    engine: String,
+    metric: String,
+    value: u64,
+) -> String {
+    for row in previous {
+        if list.len(row) >= 5
+            && row[0] == "measured"
+            && row[1] == name
+            && row[2] == engine
+            && row[3] == metric {
+            if let Ok(n) = int.parse_uint(row[4], 10) {
+                return delta(value, n)
+            }
+        }
+    }
+    "NA"
+}
+
+pub type Miss: key {
+    family: String,
+    consumer: String,
+    excess: u64,
+    reason: String
+}
+
+pub fn identified(
+    name: String,
+    hirsel: String,
+    rust: String,
+    samples: String,
+) -> Option[(String, String)] {
+    if (name == "sum" || name == "count")
+        && string.contains(hirsel, "*8]")
+        && !string.contains(hirsel, "xmm")
+        && !string.contains(hirsel, "ymm")
+        && string.contains(rust, "paddd")
+        && string.contains(rust, "*4") {
+        return Some(("packed-reduction", "scalar 8-byte stride vs packed u32 paddd"))
+    }
+    if name != "radix"
+        || !string.contains(rust, "imul   rax,rcx,0x3e8")
+        || !string.contains(rust, "mov    rax,rcx")
+        || !string.contains(rust, "sub    rcx,rax") {
+        return None
+    }
+    let mut at = 0u64
+    let mut dividend = string.new()
+    let mut multipliers = 0u64
+    let mut repeated = false
+    let mut sampled = false
+    while let Some((line, next)) = string.next_line(hirsel, at) {
+        at = next
+        let Some((address, op)) = string.split_once(line, ":\t") else {
+            continue
+        }
+        if string.starts_with(op, "j") {
+            multipliers = 0
+            dividend = string.new()
+            repeated = false
+            sampled = false
+        } else if string.contains(op, "0x83126e978d4fdf3c") {
+            multipliers += 1
+        } else if let Some(reg) = string.strip_prefix(op, "mov    rax,") {
+            if multipliers == 1 {
+                dividend = string.from(reg)
+            }
+            if multipliers == 2 && reg == dividend {
+                repeated = true
+            }
+        } else if multipliers > 0 && string.contains(samples, "\n\(string.trim(address))\t") {
+            sampled = true
+        }
+        if multipliers == 3 && repeated && sampled {
+            return Some((
+                "radix-quotient",
+                "sampled histogram reloads the same dividend twice for /1000 while rustc reuses its quotient",
+            ))
+        }
+    }
+    None
+}
+
+pub fn summarize(
+    name: String,
+    runs: List[Run],
+    previous: List[List[String]],
+    mut rows: List[List[String]],
+) -> Result[u64, String] {
+    let labels = [
+        "instructions",
+        "cycles",
+        "branches",
+        "branch_misses",
+        "cache_misses",
+        "wall_ns",
+        "cpu_ns",
+        "kernel_ns",
+    ]
+    let mut excess = 0u64
+    for i in 0u64 .. 8 {
+        let mut base = 0u64
+        for engine in ["rustc", "hirsel", "clang", "gcc"] {
+            let mut values: List[u64] = list.new()
+            let mut rounds = 0u64
+            let mut slots: List[u64] = list.new()
+            for r in runs {
+                if r.engine != engine {
+                    continue
+                }
+                if r.round != rounds
+                    || r.slot >= 4
+                    || list.contains(slots, r.slot)
+                    || list.len(r.counts) != 7
+                    || list.len(r.ns)
+                        != (
+                            if name == "radix" {
+                                108u64
+                            } else {
+                                1u64
+                            }
+                        ) {
+                    return Error("incomplete or duplicated \(engine) round")
+                }
+                list.push(mut slots, r.slot)
+                rounds += 1
+                if i == 7 {
+                    for ns in r.ns {
+                        list.push(mut values, ns)
+                    }
+                } else {
+                    list.push(mut values, r.counts[i])
+                }
+            }
+            if rounds != 4 {
+                return Error("need four \(engine) rounds")
+            }
+            list.sort_ordered(mut values)
+            let n = list.len(values)
+            let median = (values[n / 2] + values[(n - 1) / 2]) / 2
+            let denominator = if i == 7 && name == "radix" {
+                1000000u64
+            } else {
+                units(name)
+            }
+            let value = median * 1000000 / denominator
+            if engine == "rustc" {
+                base = value
+            }
+            if i == 0 && engine == "hirsel" && value > base {
+                excess = value - base
+            }
+            let label = labels[i]
+            list.push(
+                mut rows,
+                [
+                    "measured",
+                    clone(name),
+                    clone(engine),
+                    clone(label), "\(value)",
+                    delta(value, base),
+                    prior(
+                        previous,
+                        name,
+                        engine,
+                        label,
+                        value,
+                    ), "\(median)", "\(values[0])", "\(model.stats.rank_ceil_percent(values, 95))", "\(values[n-1])", "\(n)", "\(denominator)",
+                    if i == 7 {
+                        "kernel"
+                    } else {
+                        "process"
+                    },
+                ],
+            )
+        }
+    }
+    Ok(excess)
+}
+
+pub fn rank(take misses: List[Miss]) -> String {
+    let mut sorted = take misses
+    list.sort(
+        mut sorted,
+        fn(a: Miss, b: Miss) -> Order {
+            if a.excess > b.excess {
+                Less
+            } else if a.excess < b.excess {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    let mut out =
+        "family\tconsumer\tdistinct_consumers\tprocess_excess_instructions_per_million_vs_rustc\tevidence\n"
+    let mut seen: List[String] = list.new()
+    for m in sorted {
+        if list.contains(seen, m.consumer) {
+            continue
+        }
+        list.push(mut seen, clone(m.consumer))
+        let mut consumers: List[String] = list.new()
+        for other in sorted {
+            if other.family == m.family && !list.contains(consumers, other.consumer) {
+                list.push(mut consumers, clone(other.consumer))
+            }
+        }
+        string.push(
+            mut out, "\(m.family)\t\(m.consumer)\t\(list.len(consumers))\t\(m.excess)\t\(m.reason)\n",
+        )
+    }
+    take out
+}
+
+pub fn page(rows: List[List[String]], ranked: String, segment: String) -> String {
+    let mut out = "# Checked compiler comparisons\n\n[Ledger](../\(segment)) · [Measurements and spread](board.tsv) · [Ranked misses](misses.tsv) · [Conditions](conditions.txt)\n\n"
+    string.push(
+        mut out,
+        "Medians per million input elements. Process instructions include setup and checking. Kernel wall time excludes both. Deltas use the preceding compatible run.\n\n",
+    )
+    string.push(
+        mut out,
+        "| Consumer | Engine | Scope | Metric | Median | vs rustc | Change | Evidence |\n|---|---|---|---|---:|---:|---:|---|\n",
+    )
+    for row in rows {
+        if row[0] != "measured" || (row[3] != "instructions" && row[3] != "kernel_ns") {
+            continue
+        }
+        let base = "\(row[1])-\(row[2])"
+        let remarks = if row[2] == "hirsel" {
+            "remarks.json"
+        } else {
+            "build.err"
+        }
+        string.push(
+            mut out, "| \(row[1]) | \(row[2]) | \(row[13]) | \(row[3]) | \(row[4]) | \(row[5]) | \(row[6]) | [asm](\(base).asm.out) [remarks](\(base).\(remarks)) [size](\(base).size.tsv) [samples](\(base).hot.tsv) |\n",
+        )
+    }
+    string.push(
+        mut out, "\n## Observed misses\n\nRank uses the process gap as context. It attributes no instruction savings to a transformation. No projected results.\n\n```tsv\n\(ranked)```\n",
+    )
+    take out
+}
