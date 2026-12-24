@@ -928,7 +928,10 @@ reporting an unqualified `Sealed`.
 
 These capture and replay outcomes apply on recording-capable runtimes. The
 [standalone recording entry](../recording.md#recording-builds) instead refuses every
-program with foreign code before it runs.
+`build` and `run` of a program with foreign code before it runs. It records and replays a test
+that reaches only contained modules ([FFI-14](#ffi-14-determinism-traps-and-replay)),
+and refuses one whose root or helper units can reach a native module:
+`recording refuses foreign code: the test reaches PACKAGE@MAJOR/MODULE`.
 
 | command | outcome |
 |---|---|

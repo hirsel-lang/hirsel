@@ -128,11 +128,12 @@ and `tgrow`.
 
 | where | laws |
 |---|---|
-| Tests of `ffi_laws/contained` | FW5, FW6, FW7 without the repeated runs, FW10, FW11, FW12 for `k` from 1 to 9, FW13 to FW16, FW21 to FW26, FW31, FW32. FW22 uses fixed bounds on each side of the trap charge, with no bisection. |
+| Tests of `ffi_laws/contained` | FW5, FW6, FW7 without the repeated runs, FW10, FW11, FW12 for `k` from 1 to 9, FW13 to FW17, FW21 to FW27, FW31, FW32. FW17 and FW27 are the package's tests under `--replay`. FW22 uses fixed bounds on each side of the trap charge, with no bisection. |
 | The [`programs`](../../../runtime/hirsel-native-tests/README.md) mode of the native runtime tests | FW28, and FW30 for `RLIMIT_AS`. The [call probe](../../../runtime/hirsel-direct-shells/tests/contained.c) checks a refused grow under `RLIMIT_DATA`. |
 | `hirsel-code-admission` tests, which read this package's `box.wasm` | The wrong pin of FW1, the `memory64` and `externref` refusals of FW2, and a header of another type for FW4. |
 | Waiting for `imports` | The `clock` result of FW3, FW12 for `k` = 10, and the compute, matrix and digest laws of this package. |
-| No harness | FW8, FW9, FW17 to FW20, FW27, FW29, and the refusals of FW1 to FW4 not named above. `hirsel test --replay` refuses a `Foreign` grant, so FW17 and FW27 cannot run. |
+| The installed `tape-laws` | The refusal of FW17, and a tape made with another module. |
+| No harness | FW8, FW9, FW18 to FW20, FW29, and the refusals of FW1 to FW4 not named above. |
 
 ## Compute call ABI
 

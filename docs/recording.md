@@ -113,10 +113,12 @@ the manifest. An explicit value fails package checking.
 | `--set build.recording=yes` | 2 | `build.recording requires true or false` |
 | `run --record PATH` with an unsupported explicit grant | 75 | `recording refuses an unsupported grant` |
 | `run --record PATH` when the program links an operation this entry cannot record, such as any use of a `Secret` | 70 | `unqualified recording operation: NAME` |
+| `run --record PATH` when the program has a foreign module, contained or native | 1 | `recording refuses foreign code: the program has PACKAGE@MAJOR/MODULE`, with every such module |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
 | `test --record PATH` with more than one selected test | 2 | `--record requires one selected test` |
 | `test --record PATH` with an unsupported explicit grant | 2 | `recording refuses an unsupported grant` |
 | `test --record PATH` or `test --replay` when a selected test takes an unsupported grant | 1 | `recording refuses an unsupported grant` in that test's row |
+| `test --record PATH` or `test --replay` when a selected test can reach a native foreign module | 1 | `recording refuses foreign code: the test reaches PACKAGE@MAJOR/MODULE` in that test's row |
 | `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
 | `test --all --tape FILE` | 2 | `--tape requires --replay` |
 | `test --all --debug` | 2 | `--debug requires bounded failure tapes for determined tests; the standalone entry supports only scoped recording` |
@@ -134,8 +136,8 @@ It retains the test's image as `hirsel run --record` does, so `hirsel tape repla
 replays it.
 
 Both commands check the grants that the selected test takes, including any its fixture
-adds. A test that takes `Clock`, `Tasks` or `Stdout` can be recorded in a package whose
-other tests take a `Dir` or a `Secret`. A selected test with any other grant is refused
+adds. A test that takes `Clock`, `Tasks`, `Stdout` or the `Foreign` grant of a contained
+module can be recorded in a package whose other tests take a `Dir` or a `Secret`. A selected test with any other grant is refused
 before its sources open, the test starts or a tape is created.
 
 Use `--replay --tape FILE` with one selected test and no grants to check
@@ -191,6 +193,9 @@ A program whose only foreign calls are to contained WebAssembly modules has a re
 and re-executes those modules during replay
 ([FFI-14](spec/foreign.md#ffi-14-determinism-traps-and-replay)), though a contained `@test`
 taking a `Foreign` grant still cannot reuse a passing verdict across runs.
+The standalone recording entry supports less. It refuses a test whose helper units can reach
+native code, so it writes no `OPAQUE` block, and it records contained calls only in a test:
+`build` and `run` refuse every program with foreign code.
 
 A recording executable started with the environment variable `HIRSEL_RECORD=PATH` records
 into PATH. The runtime reads the variable and removes it from the environment before the run
@@ -1050,7 +1055,7 @@ Each is refused with a named reason before anything runs.
 | Assigning to a binding or a place | A changed value would leave the tape. |
 | Attaching to a process | There is no attach. |
 | `--candidate IMAGE` | The debugger replays CoreIR. The message names `hirsel tape replay --candidate`. |
-| A program that reached foreign code | Such a program is never recorded ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)). |
+| A program that reached native foreign code | Such a program is never recorded ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)). |
 | An expression that issues a provider operation | Reported as needing the world. Nothing is issued. |
 
 ### Where a tape comes from
@@ -1922,7 +1927,9 @@ prefix through the launch arguments to find and verify the pin.
   read-only.
 - The `GRANT` frame of an `Args` grant holds the argument vector as `bytes`. Every other
   kind's frame holds nothing after its kind, and a kind no tape grants (`Foreign`,
-  `Compiler`, `Loader`, `Telemetry`, `TelemetrySource`) is `Corrupt`.
+  `Compiler`, `Loader`, `Telemetry`, `TelemetrySource`) is `Corrupt`. A test that takes
+  `Foreign` for a contained module records no frame for it: replay runs the guest again, and
+  the module's pin is part of the build that the tape names.
 - No tape grants `Places` or `places.Ref`. An execution that holds either is refused at
   startup when it asks to record, and a tape that names one is `Corrupt`. A `Seed` never
   crosses a unit, so a unit snapshot that carries one is `Corrupt`.

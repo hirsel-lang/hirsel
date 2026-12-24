@@ -80,4 +80,4 @@ The `contained` package binds a WebAssembly module with no imports, built from t
 number in the [contained laws](../wasm_laws/VERIFICATION.md), and
 `simd_lanes_compare` takes them from the WebAssembly specification's lane
 comparisons. Rebuild the module with the fixture's `build.sh`. Run the tests with
-`hirsel test ffi_laws/contained --all --grant Tasks --grant Foreign=hirsel.ai/ffi_contained@1/laws/Box`.
+`hirsel test ffi_laws/contained --all --grant Tasks --grant Stdout --grant Foreign=hirsel.ai/ffi_contained@1/laws/Box`.

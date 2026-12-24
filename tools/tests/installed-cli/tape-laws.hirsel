@@ -1496,6 +1496,113 @@ fn one_recorded_test_exports_its_rows_whatever_its_package_grants(root: Dir, x: 
     cli.absent(s, "no.tape")
 }
 
+const BOXES: String =
+    #|fn guest_seven(f: Foreign[box.Box]) -> u64 { result.unwrap_or(guest.seven(f), 0) }
+    #|fn apply(f: Foreign[box.Lib], call: fn(Foreign[box.Lib]) -> u64) -> u64 { call(f) }
+    #|@test
+    #|fn contained(f: Foreign[box.Box]) { assert(guest_seven(f) > 0) }
+    #|@test
+    #|fn native(f: Foreign[box.Lib]) { assert(host.seven(f) == 7) }
+    #|@test
+    #|fn both(f: Foreign[box.Box], g: Foreign[box.Lib]) { assert(guest_seven(f) == host.seven(g)) }
+    #|@test
+    #|fn value(f: Foreign[box.Lib]) { assert(apply(f, fn(g: Foreign[box.Lib]) { host.seven(g) }) == 7) }
+    #|fn native_unit(take f: Foreign[box.Lib]) -> u64 { host.seven(f) }
+    #|@test
+    #|fn native_helper(f: Foreign[box.Lib], t: Tasks) waits {
+    #|    let a = result.unwrap(task.spawn_unit(t, bytes 4096, f, native_unit))
+    #|    assert(result.unwrap(task.join(take a)) == 7)
+    #|}
+    #|
+
+// `host` and `guest` each answer 7: one from a native archive, one from a module whose constant
+// is `constant`.
+fn put_boxes(s: cli.Site, constant: u8) waits {
+    let native = package_files.seven_archive("stack")
+    let mut wasm =
+        b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7e\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x15\x02\x08gx_seven\x00\x00\x06memory\x02\x00\x0a\x06\x01\x04\x00\x42\x07\x0b"
+    let at = list.len(wasm) - 2
+    wasm[at] = constant
+    cli.put_bytes(s, "app/libbox.a", native)
+    cli.put_bytes(s, "app/box.wasm", wasm)
+    let host = "(\"host\", Native(symbols: \"fx_\", archives: [ArchiveFile(target: \"x86_64-unknown-linux-gnu\", file: \"libbox.a\", sha256: \"\(std.sha256.hex(native))\")]))"
+    let guest = "(\"guest\", Wasm(symbols: \"gx_\", file: \"box.wasm\", sha256: \"\(std.sha256.hex(wasm))\"))"
+    cli.put(
+        s,
+        "app/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"box.hirsel\", \"box\"), (\"host.hirsel\", \"host\"), (\"guest.hirsel\", \"guest\"), (\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(module: Some(\"main\"), grants: Some([Stdout, Foreign(\"local/app@1/box/Box\")]))), tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], grants: [Foreign(\"local/app@1/box/Box\"), Foreign(\"local/app@1/box/Lib\"), Tasks], runs: [])), foreign: Some([\(host), \(guest)]))\n",
+    )
+}
+
+// A replay runs a contained call again, and nothing can run a native one again.
+@test
+fn a_test_replays_its_contained_calls_and_is_refused_for_a_native_one(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "foreign-replay")
+    cli.put(s, "app/box.hirsel", "pub opaque type Box {}\npub opaque type Lib {}\n")
+    cli.put(s, "app/host.hirsel", "pub fn seven(f: Foreign[box.Lib]) -> u64\n")
+    cli.put(
+        s,
+        "app/guest.hirsel",
+        "pub fn seven(f: Foreign[box.Box]) -> Result[u64, foreign.GuestStop]\n",
+    )
+    cli.put(
+        s,
+        "app/main.hirsel",
+        "pub fn main(f: Foreign[box.Box], out: Stdout) -> Result[(), Exit] waits { result.unwrap(stdout.write(out, \"\\(result.unwrap_or(guest.seven(f), 0))\")); Ok(()) }\n",
+    )
+    cli.put(s, "app/laws.hirsel", BOXES)
+    put_boxes(s, 7)
+    let _ = ran(s, "lock app", 0)
+    let box = "--grant Foreign=local/app@1/box/Box"
+    let one = "test app --all --grant Tasks \(box) --grant Foreign=local/app@1/box/Lib --exact local/app@1/laws"
+    cli.contains("contained", ran(s, "\(one)/contained --replay", 0).out, "replay: Sealed")
+    for name in ["native", "both", "value", "native_helper"] {
+        // The test itself passes, so only the recording refuses it.
+        let _ = ran(s, "\(one)/\(name)", 0)
+        for line in ["--replay", "--record no.tape"] {
+            let refusal = ran(s, "\(one)/\(name) \(line)", 1)
+            cli.contains(
+                name,
+                refusal.out,
+                "recording refuses foreign code: the test reaches local/app@1/host",
+            )
+            cli.absent(s, "no.tape")
+        }
+    }
+
+    // No program with a foreign module can be recorded, so only a test has a tape of its calls.
+    for grants in ["--grant Stdout", "--grant Stdout \(box)"] {
+        let line = "run app \(grants) --record no.tape"
+        refused(s, line, 1, "recording refuses foreign code: the program has ")
+        refused(s, line, 1, "local/app@1/guest")
+        cli.absent(s, "no.tape")
+    }
+
+    // Only the build that made a tape of contained calls replays it. The changed test and the
+    // changed module both still pass when they run live.
+    let _ = ran(s, "\(one)/contained --record old.tape", 0)
+    let replay = "test app --all --exact local/app@1/laws/contained --replay --tape old.tape"
+    let candidate = "tape replay old.tape --candidate app"
+    let foreign_modules =
+        "recording refuses foreign code: the program has local/app@1/host, local/app@1/guest"
+    cli.contains("same build", ran(s, replay, 0).out, "replay: Sealed")
+    let test = "contained(f: Foreign[box.Box]) { assert(guest_seven(f) > 0) }"
+    for changed in [
+        "contained(f: Foreign[box.Box]) { assert(guest_seven(f) > 1) }",
+        "contained(t: Tasks) { let _ = t }",
+    ] {
+        cli.put(s, "app/laws.hirsel", cli.replace_all(BOXES, test, changed))
+        let _ = ran(s, "\(one)/contained", 0)
+        refused(s, replay, 2, "ReleaseMismatch")
+        refused(s, candidate, 2, foreign_modules)
+    }
+    cli.put(s, "app/laws.hirsel", BOXES)
+    put_boxes(s, 8)
+    let _ = ran(s, "lock app", 0)
+    let _ = ran(s, "\(one)/contained", 0)
+    refused(s, replay, 2, "ReleaseMismatch")
+    refused(s, candidate, 2, foreign_modules)
+}
+
 const COUNTS: String =
     #|pub fn main(c: Clock, t: Tasks, out: Stdout) -> Result[(), Exit] waits {
     #|    host.sleep_until(c, host.mono_ns(c))
