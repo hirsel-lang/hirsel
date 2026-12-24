@@ -126,7 +126,7 @@ fn attempt_once(
         return Error("issue failed")
     }
     assert(id == d.attempt)
-    match submit(s, generation, d, rules, source) {
+    match submit(s, generation, d, rules, source, None) {
         Ok((data, _)) => Ok(data),
         Error(Unavailable(why)) => Error("unavailable: \(why)"),
         Error(Invalid(why)) => Error("invalid: \(why)"),
@@ -699,4 +699,175 @@ fn snapshot_determines_parallelism_and_authority() {
         fail("accepted insufficient tasks")
     }
     assert(reason == "tasks must be at least 8 for this test plan")
+}
+
+fn drain_wait_stderr(take port: Served[StreamOp]) -> List[String] waits {
+    let mut served = take port
+    let mut lines: List[String] = []
+    while let Some(take call) = provide.next(mut served) {
+        let Write(len) = provide.stream_op(call)
+        let mut buf: Bytes = list.with_capacity(len)
+        provide.payload(call, 0, mut buf)
+        if let Some(text) = string.view_utf8(buf) {
+            list.push(mut lines, clone(text))
+        }
+        let _ = provide.reply(mut served, take call, provide.stream_reply(Done))
+    }
+    take lines
+}
+
+fn run_wait_case(
+    site: Coordinator,
+    d: Descriptor,
+    rules: Policy,
+    pin: compute.session.Pin,
+    source: Bytes,
+    wait_report_ms: u64,
+    polls: List[(u64, String)],
+) -> Result[List[String], String] waits {
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    let token = secret.seal(b"test-bearer", "tls_send(edge.test)") ?=> |_| "cannot bind token"
+    let peer = Endpoint(
+        source_audience: None,
+        address,
+        authority: "edge.test:\(address.port)",
+        name: "edge.test",
+        trust: Roots(clone(site.roots)),
+        token: take token,
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 10000)
+    let (take err, take port) = provide.stderr(bytes 4096, None)
+    let collector = task.spawn(site.tasks, bytes 4194304, take port, drain_wait_stderr)
+    let client_task = task.spawn(
+        site.tasks,
+        bytes 16777216,
+        Session(net: site.n, clock: site.clock, peer: take peer, limit: 1048576, deadline),
+        clone(pin.generation),
+        clone(d),
+        rules,
+        clone(source),
+        take err,
+        wait_report_ms,
+        fn(
+            take s: Session,
+            take generation: String,
+            take d: Descriptor,
+            take rules: Policy,
+            take source: Bytes,
+            take e: Stderr,
+            wait_ms: u64,
+        ) -> Result[Bytes, String] waits {
+            match submit_with_wait(s, generation, d, rules, source, Some(e), wait_ms) {
+                Ok((data, _)) => Ok(data),
+                Error(Unavailable(why)) => Error(why),
+                Error(Invalid(why)) => Error(why),
+                Error(ResourceExceeded(field, _, _)) => Error(field),
+            }
+        },
+    )
+    let answer_one = scoped fn(
+        status: u16,
+        headers: List[(String, String)],
+        body: Bytes,
+    ) -> Result[(), String] waits {
+        let (
+            take socket,
+            _,
+        ) = host.accept(mut listener, At(site.clock, deadline)) ?=> |_| "accept failed"
+        wire.serve_one(
+            take socket,
+            site.tls,
+            site.access,
+            1048576,
+            site.clock,
+            scoped fn(_req: wire.Request, _length: u64) -> Result[(), u16] {
+                Ok(())
+            },
+            scoped fn(_req: wire.Request) -> Result[wire.Reply, u16] waits {
+                Ok(wire.Reply(status, headers: clone(headers), body: clone(body)))
+            },
+        )
+    }
+    // 1. Declare -> Queued
+    answer_one(200, [], stream([Queued]))?
+    // 2. Status polls -> Queued with wait reason header
+    for (delay_ms, why) in polls {
+        if delay_ms > 0 {
+            std.clock.sleep_ns(site.clock, delay_ms * 1000000)
+        }
+        let headers: List[(String, String)] = if string.is_empty(why) {
+            []
+        } else {
+            [(WAIT_REASON_FIELD, clone(why))]
+        }
+        answer_one(200, headers, stream([Queued]))?
+    }
+    // 3. Final Status -> Placed
+    answer_one(200, [], stream([Placed(clone(pin))]))?
+    // 4. PUT /v1/compute/run -> Terminal
+    let done = result.unwrap(receipt(d, b"ok"))
+    answer_one(200, [], stream([Terminal(take done)]))?
+    // 5. POST /v1/compute/received -> 200
+    answer_one(200, [], [])?
+    let outcome = task.join(take client_task) ?=> |_| "client stopped"
+    assert(outcome == Ok(b"ok"))
+    Ok(task.join(take collector) ?=> |_| "collector stopped")
+}
+
+@test
+fn waiting_client_emits_reason_once_after_threshold_and_stays_quiet_when_prompt(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), String] waits {
+    assert(WAIT_REPORT_MS == 5000)
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let site = Coordinator(
+        n,
+        clock,
+        tasks,
+        roots: take roots,
+        tls: option.unwrap(std.https.server([take cert])),
+        access: wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?,
+    )
+    let b = binding_for("ci")
+    let source = b"source"
+    let attempt = "0123456789abcdef0123456789abcdef"
+    let (
+        d,
+        rules,
+    ) = result.unwrap(declaration(b, attempt, Test, effects([], false, false), [], source, 64))
+    let pin = compute.session.Pin(worker: "node-0", run: "7", generation: clone(b.generation))
+    let r1 = "worker node-0 refused coordinator epoch 1 (expects >= 5); restart worker node-0"
+    let r2 = "worker node-0 is unreachable"
+
+    // Prompt start (under threshold): emits nothing.
+    let quiet = run_wait_case(site, d, rules, pin, source, 5000, [(0, clone(r1))])?
+    assert(list.is_empty(quiet))
+
+    // Waits past threshold: emits r1 once across repeated polls, then updates once when r2 arrives.
+    let lines = run_wait_case(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        80,
+        [(10, clone(r1)), (90, clone(r1)), (20, clone(r1)), (20, clone(r2)), (20, clone(r2))],
+    )?
+    assert(list.len(lines) == 2)
+    assert(lines[0] == "compute: waiting — \(r1)\n")
+    assert(lines[1] == "compute: waiting — \(r2)\n")
+    Ok(())
 }

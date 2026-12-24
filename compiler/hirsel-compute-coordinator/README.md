@@ -91,7 +91,15 @@ because no coordinator can collect them.
 
 Run one coordinator per identity directory. Before accepting requests it
 advances and syncs `attempt-epoch` there. If that file is lost, the epoch starts again at 1
-and the workers refuse the coordinator until they are restarted. An authenticated client obtains
+and the workers refuse the coordinator until they are restarted. When a worker refuses an
+older coordinator epoch on `GET /v1/compute/pin`, it answers HTTP `409` with the
+`hirsel-worker-epoch` header naming its seen epoch. The coordinator distinguishes older
+epochs, generation mismatches, probe refusals and unreachable workers, logs each worker's
+cause to stderr once per state change (and once when the worker becomes ready again), and
+exposes the current waiting reason on `Queued` `Status` replies via the `hirsel-wait-reason`
+header. After a queued job has waited ~5 seconds without starting, `hirsel-remote-client`
+writes one concise `compute: waiting — <reason>` line to stderr and updates it only when
+the reason changes. An authenticated client obtains
 an attempt ID for its role with `POST /v1/compute/attempt` and a 16-byte nonce.
 The issue expires if unused. The caller cannot declare a retired ID again.
 

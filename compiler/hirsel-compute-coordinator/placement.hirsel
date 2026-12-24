@@ -8,6 +8,7 @@ type Worker: send {
 // What placement needs of the service: no listener, identity or client token.
 type Placer: send {
     clock: Clock,
+    err: Stderr,
     approved: remote.client.Approved,
     workers: List[Worker],
     up: Sender[Cmd],
@@ -88,20 +89,111 @@ fn tell(
     result.ok(remote.link.decode(messages(), answer))
 }
 
+type ProbeCause: key + send =
+    Unreachable
+    | Refused(u16)
+    | OlderEpoch(u64, u64)
+    | WrongGeneration(String, String)
+    | InvalidAdvertisement
+
+type ProbeOutcome: send = ProbeReady(remote.link.Advertisement) | ProbeFailed(ProbeCause)
+
+fn short_gen(value: String) -> String {
+    let raw = string.as_bytes(value)
+    if list.len(raw) > 12 {
+        if let Some(prefix) = string.view_utf8(list.slice(raw, 0, 12)) {
+            return clone(prefix)
+        }
+    }
+    clone(value)
+}
+
+fn probe_log(name: String, cause: ProbeCause) -> String {
+    match cause {
+        OlderEpoch(
+            mine,
+            seen,
+        ) => "worker \(name) refused coordinator epoch \(mine) (worker expects >= \(seen)); confirm no other coordinator is running, then restart worker \(name)",
+        WrongGeneration(
+            want,
+            got,
+        ) => "worker \(name) serves generation \(short_gen(got)) (coordinator expects \(short_gen(want)))",
+        Unreachable => "worker \(name) is unreachable",
+        Refused(status) => "worker \(name) refused probe (HTTP \(status))",
+        InvalidAdvertisement => "worker \(name) returned an invalid advertisement",
+    }
+}
+
+fn probe_wait_reason(name: String, cause: ProbeCause) -> String {
+    match cause {
+        OlderEpoch(
+            mine,
+            seen,
+        ) => "worker \(name) refused coordinator epoch \(mine) (expects >= \(seen)); restart worker \(name)",
+        WrongGeneration(
+            want,
+            got,
+        ) => "worker \(name) serves generation \(short_gen(got)) (expects \(short_gen(want)))",
+        Unreachable => "worker \(name) is unreachable",
+        Refused(status) => "worker \(name) refused probe (HTTP \(status))",
+        InvalidAdvertisement => "worker \(name) returned an invalid advertisement",
+    }
+}
+
+fn probe_priority(cause: ProbeCause) -> u64 {
+    match cause {
+        OlderEpoch(..) => 3,
+        WrongGeneration(..) => 2,
+        Refused(_) | InvalidAdvertisement => 1,
+        Unreachable => 0,
+    }
+}
+
 // A worker is used only while it names itself and the approved generation.
-fn ready(w: Worker, generation: String) -> Option[remote.link.Advertisement] waits {
+fn probe(w: Worker, generation: String) -> ProbeOutcome waits {
+    let s = view w.session
+    let until = std.clock.deadline_after_ms(host.mono_ns(s.clock), PIN_MS)
+    let Ok(
+        reply,
+    ) = remote.client.exchange(
+        s.net,
+        s.clock,
+        s.peer,
+        "GET",
+        remote.link.PIN_ROUTE,
+        [(remote.link.EPOCH_FIELD, "\(w.epoch)")],
+        [],
+        LINK_LIMIT,
+        until,
+    ) else {
+        return ProbeFailed(Unreachable)
+    }
+    if reply.status == 409 {
+        if let Some(raw) = map.get(reply.fields, remote.link.WORKER_EPOCH_FIELD) {
+            if let Ok(seen) = int.parse::[u64](raw) && seen > w.epoch {
+                return ProbeFailed(OlderEpoch(w.epoch, seen))
+            }
+        }
+        return ProbeFailed(Refused(409))
+    }
+    if reply.status != 200 {
+        return ProbeFailed(Refused(reply.status))
+    }
     let codec: std.codec.Codec[remote.link.Advertisement] = std.codec.of()
-    let body = call(w, "GET", remote.link.PIN_ROUTE, [], [], PIN_MS)?
-    let ad = result.ok(remote.link.decode(codec, body))?
+    let Ok(take ad) = remote.link.decode(codec, reply.body) else {
+        return ProbeFailed(InvalidAdvertisement)
+    }
     if ad.revision != compute.session.POLICY
         || ad.sequence == 0
         || ad.valid_ns == 0
         || ad.ready.host != remote.link.host_id(w.name)
-        || ad.ready.pin.worker != w.name
-        || ad.ready.pin.generation != generation {
-        return None
+        || ad.ready.pin.worker != w.name {
+        return ProbeFailed(InvalidAdvertisement)
     }
-    Some(take ad)
+    if ad.ready.pin.generation != generation {
+        return ProbeFailed(WrongGeneration(clone(generation), clone(ad.ready.pin.generation)))
+    }
+    ProbeReady(take ad)
 }
 
 // None means this worker did not take the attempt and holds no source for it.
@@ -165,9 +257,11 @@ type Sample {
 }
 
 type Seat {
+    name: String,
     asked: Option[u64],
     probing: bool,
     sample: Option[Sample],
+    cause: Option[ProbeCause],
     // A desk refuses a credit older than the last it saw from the same worker, so
     // a worker is sent one attempt at a time and the rest wait here in order.
     line: Deque[Trip],
@@ -196,20 +290,20 @@ type Trip: send {
     tried: List[u64],
 }
 
-type News: send =
-    Sampled(u64, Option[remote.link.Advertisement])
-    | Landed(Trip, Option[compute.session.Event])
+type News: send = Sampled(u64, ProbeOutcome) | Landed(Trip, Option[compute.session.Event])
 
-fn board(workers: u64) -> Board {
+fn board(names: List[String]) -> Board {
     let none = fleet_resources.vector.zero()
     let mut seats: List[Seat] = []
-    for _ in 0u64 .. workers {
+    for name in names {
         list.push(
             mut seats,
             Seat(
+                name: clone(name),
                 asked: None,
                 probing: false,
                 sample: None,
+                cause: None,
                 line: deque.new(),
                 busy: false,
                 placing: none,
@@ -218,6 +312,18 @@ fn board(workers: u64) -> Board {
         )
     }
     Board(seats: take seats, seen: map.new(), placing: map.new())
+}
+
+fn record_probe_cause(mut b: Board, i: u64, next: Option[ProbeCause]) -> Option[String] {
+    if next == b.seats[i].cause {
+        return None
+    }
+    let line = match view next {
+        Some(cause) => "\(probe_log(b.seats[i].name, cause))\n",
+        None => "worker \(b.seats[i].name) is ready again\n",
+    }
+    b.seats[i].cause = clone(next)
+    Some(take line)
 }
 
 fn ask(mut seat: Seat, now: u64) {
@@ -278,14 +384,30 @@ fn live(seat: Seat, now: u64) -> bool {
 fn choose(b: Board, cost: fleet_resources.vector.Vector, tried: List[u64], now: u64) -> Choice {
     let mut impossible = !list.is_empty(b.seats)
     let mut limiting = "telemetry"
+    let mut probe_reason = ""
+    let mut probe_rank = 0u64
     let mut best: Option[(u64, u64, u64)] = None
     for i in 0u64 .. list.len(b.seats) {
         let Some(sample) = view b.seats[i].sample else {
             impossible = false
+            if let Some(cause) = view b.seats[i].cause {
+                let rank = probe_priority(cause)
+                if string.is_empty(probe_reason) || rank > probe_rank {
+                    probe_reason = probe_wait_reason(b.seats[i].name, cause)
+                    probe_rank = rank
+                }
+            }
             continue
         }
         if now >= sample.until {
             impossible = false
+            if let Some(cause) = view b.seats[i].cause {
+                let rank = probe_priority(cause)
+                if string.is_empty(probe_reason) || rank > probe_rank {
+                    probe_reason = probe_wait_reason(b.seats[i].name, cause)
+                    probe_rank = rank
+                }
+            }
             continue
         }
         if fleet_resources.vector.debit(sample.funded, cost) == None {
@@ -321,6 +443,8 @@ fn choose(b: Board, cost: fleet_resources.vector.Vector, tried: List[u64], now: 
     }
     if !list.is_empty(tried) {
         limiting = "reservation"
+    } else if limiting == "telemetry" && !string.is_empty(probe_reason) {
+        limiting = take probe_reason
     }
     Hold(take limiting)
 }
@@ -372,7 +496,7 @@ fn probe_one(s: Placer, tasks: Tasks, mut b: Board, mut jobs: TaskSet[News], i: 
         i,
         clone(s.approved.generation),
         fn(take l: Link, i: u64, take generation: String) -> News waits {
-            Sampled(i, ready(l.worker, generation))
+            Sampled(i, probe(l.worker, generation))
         },
     )
     hire(mut jobs, take h)
@@ -464,9 +588,23 @@ fn settle_one(
         Empty | TimedOut => return Ok(false),
     }
     match take news {
-        Sampled(i, answer) => {
-            if let (Some(ad), Some(asked)) = (view answer, b.seats[i].asked) {
-                channel.send(s.up, Seen(ad.ready.host, ad.ready.run, asked)) ?=> |_| "queue stopped"
+        Sampled(i, take outcome) => {
+            let next_cause = match view outcome {
+                ProbeReady(_) => None,
+                ProbeFailed(cause) => Some(clone(cause)),
+            }
+            if let Some(line) = record_probe_cause(mut b, i, next_cause) {
+                let _ = stderr.write(s.err, line)
+            }
+            let answer = match take outcome {
+                ProbeReady(take ad) => {
+                    if let Some(asked) = b.seats[i].asked {
+                        channel.send(s.up, Seen(ad.ready.host, ad.ready.run, asked))
+                            ?=> |_| "queue stopped"
+                    }
+                    Some(take ad)
+                },
+                ProbeFailed(_) => None,
             }
             sampled(mut b, i, answer)
         },
@@ -538,7 +676,11 @@ fn next_waiting(
 // many requests wait. Probes and placements run as jobs, so a slow worker holds
 // up only what was sent to it.
 fn schedule(take s: Placer, tasks: Tasks) -> Result[(), String] waits {
-    let mut b = board(list.len(s.workers))
+    let mut names: List[String] = []
+    for w in s.workers {
+        list.push(mut names, clone(w.name))
+    }
+    let mut b = board(names)
     let mut jobs: TaskSet[News] = task.set(JOBS) ?=> |_| "placement jobs exceed the memory limit"
     loop {
         let mut after = 0u64

@@ -858,3 +858,78 @@ fn a_replaced_coordinator_adds_nothing_to_the_older_attempts(
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
+
+fn stale_epoch_responder(take rx: Receiver[Cmd], seen: u64) waits {
+    let mut current = seen
+    while let Ok(take cmd) = channel.receive(rx) {
+        if let Advertise(epoch, reply) = take cmd {
+            let answer: AdvertiseReply = if epoch < current {
+                StaleEpoch(current)
+            } else {
+                current = epoch
+                Unavailable
+            }
+            let _ = channel.send(reply, take answer)
+        }
+    }
+}
+
+@test
+fn older_epoch_pin_probe_returns_409_with_worker_epoch(
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (up, rx): (Sender[Cmd], Receiver[Cmd]) = channel.new(4)
+    let responder = task.spawn(tasks, bytes 4194304, take rx, 5u64, stale_epoch_responder)
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9051),
+        "worker law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let cert = result
+        .unwrap(std.https.issue(mut ca, provide.random(9052), "worker.test", [Dns("worker.test")]))
+    let (take err, take sink) = provide.stderr(bytes 1024, None)
+    drop(take sink)
+    let (take exec_cap, take exec_sink) = provide.exec(bytes 1024)
+    drop(take exec_sink)
+    let site = Site(
+        clock,
+        err: take err,
+        tls: option.unwrap(std.https.server([take cert])),
+        access: remote.wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?,
+        ready: remote.link.Ready(
+            host: 3,
+            run: 7,
+            pin: compute.session.Pin(worker: "alpha", run: "7", generation: std.sha256.hex(b"g")),
+        ),
+        feed: parent,
+        broker: Broker(e: take exec_cap, clock, socket: ""),
+        up: channel.sender(up),
+    )
+    let mut fields: Map[String, String] = map.new()
+    map.insert(mut fields, clone(remote.link.EPOCH_FIELD), "1")
+    let req = remote.wire.Request(
+        method: "GET",
+        path: clone(remote.link.PIN_ROUTE),
+        fields: take fields,
+        body: [],
+    )
+    let Ok(reply) = dispatch(site, req) else {
+        return Error("expected 409 reply for older coordinator epoch")
+    }
+    assert(reply.status == 409)
+    let mut found = false
+    for (k, v) in reply.headers {
+        if k == remote.link.WORKER_EPOCH_FIELD && v == "5" {
+            found = true
+        }
+    }
+    assert(found)
+    drop(take site)
+    drop(take up)
+    let _ = task.join(take responder)
+    Ok(())
+}

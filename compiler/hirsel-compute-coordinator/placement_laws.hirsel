@@ -242,7 +242,15 @@ fn scenario(
         }
     }
     let started = host.mono_ns(clock)
-    let site = Placer(clock, approved: clone(a), workers: take workers, up: channel.sender(up))
+    let (take err, take sink) = provide.stderr(bytes 4096, None)
+    drop(take sink)
+    let site = Placer(
+        clock,
+        err: take err,
+        approved: clone(a),
+        workers: take workers,
+        up: channel.sender(up),
+    )
     let scheduler = task.spawn(tasks, bytes SCHEDULER_BYTES, take site, tasks, schedule)
     let until = std.clock.deadline_after_ms(started, limit_ms)
     let mut pins: List[String] = []
@@ -251,9 +259,12 @@ fn scenario(
         pins = []
         let mut placed = 0u64
         for id in ids {
-            let event = asked(
+            let (
+                event,
+                _,
+            ) = asked(
                 up,
-                scoped fn(take reply: Sender[compute.session.Event]) -> Cmd {
+                scoped fn(take reply: Sender[(compute.session.Event, String)]) -> Cmd {
                     Status(Test, Status("ci", "owner", clone(id)), take reply)
                 },
             )?
@@ -412,7 +423,7 @@ fn a_sample_counts_once_until_it_expires_less_what_was_sent_since(_c: Clock) -> 
     let (d, rules) = declared(a, 1, std.hex.encode(list.filled(16, 0u8)))
     let cost = result.unwrap(compute.session.price(d)).reservation
     let trip = Trip(seat: 0, d: take d, rules, cost, tried: [])
-    let mut b = board(1)
+    let mut b = board(["node"])
     assert(patience(b, 0) == None)
     ask(mut b.seats[0], 100)
     assert(patience(b, 100 + REFRESH_NS - 1) == Some(100 + REFRESH_NS))
@@ -465,5 +476,312 @@ fn a_sample_counts_once_until_it_expires_less_what_was_sent_since(_c: Clock) -> 
         fail("placed a request without its CPU")
     }
     assert(named == "cpu")
+    Ok(())
+}
+
+fn drain_stderr(take port: Served[StreamOp]) -> List[String] waits {
+    let mut served = take port
+    let mut lines: List[String] = []
+    while let Some(take call) = provide.next(mut served) {
+        let Write(len) = provide.stream_op(call)
+        let mut buf: Bytes = list.with_capacity(len)
+        provide.payload(call, 0, mut buf)
+        if let Some(text) = string.view_utf8(buf) {
+            list.push(mut lines, clone(text))
+        }
+        let _ = provide.reply(mut served, take call, provide.stream_reply(Done))
+    }
+    take lines
+}
+
+type ProbeFake: send {
+    listener: Listener,
+    clock: Clock,
+    tls: std.https.Server,
+    access: remote.wire.Access,
+    ready: remote.link.Ready,
+    cost: fleet_resources.vector.Vector,
+    stale_until: u64,
+    worker_epoch: u64,
+    quit: Receiver[()],
+}
+
+fn serve_probe_fake(take f: ProbeFake) -> u64 waits {
+    let mut f = take f
+    let mut probes = 0u64
+    let mut seq = 0u64
+    while let Error(Empty) = channel.try_receive(f.quit) {
+        let soon = std.clock.deadline_after_ms(host.mono_ns(f.clock), 20)
+        let Ok((take socket, _)) = host.accept(mut f.listener, At(f.clock, soon)) else {
+            continue
+        }
+        let _ = remote.wire.serve_one(
+            take socket,
+            f.tls,
+            f.access,
+            1048576,
+            f.clock,
+            scoped fn(_req: remote.wire.Request, _n: u64) -> Result[(), u16] {
+                Ok(())
+            },
+            scoped fn(req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+                if req.path == remote.link.PIN_ROUTE {
+                    probes += 1
+                    if probes <= f.stale_until {
+                        return Ok(remote.wire.Reply(
+                            status: 409,
+                            headers: [
+                                ("Content-Type", "text/plain; charset=utf-8"),
+                                (remote.link.WORKER_EPOCH_FIELD, "\(f.worker_epoch)"),
+                            ],
+                            body: clone(string.as_bytes(
+                                "coordinator epoch is older than worker epoch",
+                            )),
+                        ))
+                    }
+                    seq += 1
+                    let ad: std.codec.Codec[remote.link.Advertisement] = std.codec.of()
+                    return remote.link.framed(
+                        ad,
+                        remote.link.Advertisement(
+                            ready: clone(f.ready),
+                            revision: compute.session.POLICY,
+                            sequence: seq,
+                            valid_ns: 5000000000,
+                            cordoned: false,
+                            holder: Some(""),
+                            pressed: false,
+                            funded: option.unwrap(fleet_resources.vector.multiply(f.cost, 4)),
+                            available: option.unwrap(fleet_resources.vector.multiply(f.cost, 4)),
+                            older: 0,
+                        ),
+                    )
+                }
+                let message = remote.link.decode(messages(), req.body) ?=> |_| 400u16
+                let answer: compute.service.Message = match take message {
+                    Seek(_) => {
+                        let credit = compute.protocol.Credit(
+                            host: f.ready.host,
+                            run: f.ready.run,
+                            serial: 1,
+                            owner_epoch: 1,
+                            desk_session: SESSION,
+                        )
+                        Offered(compute.protocol.Offer(credit, class_id: 1, principals: [1]))
+                    },
+                    Reserve(
+                        _,
+                        credit,
+                    ) => Confirm(compute.protocol.Checkout(credit, principal: 1, generation: 1)),
+                    Return(_) => return Ok(remote.wire.reply(204)),
+                    _ => return Error(400),
+                }
+                remote.link.framed(messages(), answer)
+            },
+        )
+    }
+    probes
+}
+
+@test
+fn probe_distinguishes_older_epoch_generation_mismatch_and_unreachable_and_logs_once(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let tls = option.unwrap(std.https.server([take cert]))
+    let access = remote.wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?
+    let a = approved_fixture()
+    let (sample, _) = declared(a, 1, std.hex.encode(list.filled(16, 0u8)))
+    let cost = result.unwrap(compute.session.price(sample)).reservation
+
+    let make_worker = scoped fn(name: String, address: Addr, epoch: u64) -> Result[Worker, String] {
+        let token = secret.seal(b"test-bearer", "tls_send(edge.test)") ?=> |_| "cannot bind token"
+        let peer = remote.client.Endpoint(
+            source_audience: None,
+            address,
+            authority: "edge.test:\(address.port)",
+            name: "edge.test",
+            trust: Roots(clone(roots)),
+            token: take token,
+        )
+        Ok(Worker(
+            name: clone(name),
+            session: remote.client.Session(
+                net: n,
+                clock,
+                peer: take peer,
+                limit: 1048576,
+                deadline: int.U64_MAX,
+            ),
+            epoch,
+        ))
+    }
+
+    // 1. Unreachable worker (closed listener port).
+    let (take closed_l, closed_addr) = host.listen(n, std.net.localhost(0), 1) ?=> |_| "listen"
+    drop(take closed_l)
+    let dead_w = make_worker("node-dead", closed_addr, 1)?
+    let ProbeFailed(Unreachable) = probe(dead_w, a.generation) else {
+        return Error("expected Unreachable for closed worker")
+    }
+
+    // 2. Generation mismatch worker.
+    let (take gen_l, gen_addr) = host.listen(n, std.net.localhost(0), 4) ?=> |_| "listen"
+    let (gen_q, gen_stop): (Sender[()], Receiver[()]) = channel.new(1)
+    let other_gen = std.sha256.hex(b"other-generation")
+    let gen_task = task.spawn(
+        tasks,
+        bytes 16777216,
+        ProbeFake(
+            listener: take gen_l,
+            clock,
+            tls: std.https.share(tls),
+            access: clone(access),
+            ready: remote.link.Ready(
+                host: remote.link.host_id("node-gen"),
+                run: 7,
+                pin: compute.session.Pin(
+                    worker: "node-gen",
+                    run: "7",
+                    generation: clone(other_gen),
+                ),
+            ),
+            cost,
+            stale_until: 0,
+            worker_epoch: 0,
+            quit: take gen_stop,
+        ),
+        serve_probe_fake,
+    )
+    let gen_w = make_worker("node-gen", gen_addr, 1)?
+    let ProbeFailed(WrongGeneration(want, got)) = probe(gen_w, a.generation) else {
+        return Error("expected WrongGeneration")
+    }
+    assert(want == a.generation && got == other_gen)
+    drop(take gen_q)
+    let _ = task.join(take gen_task)
+
+    // 3. Older-epoch refusal across multiple probes, then recovery.
+    let (take stale_l, stale_addr) = host.listen(n, std.net.localhost(0), 8) ?=> |_| "listen"
+    let (stale_q, stale_stop): (Sender[()], Receiver[()]) = channel.new(1)
+    let stale_task = task.spawn(
+        tasks,
+        bytes 16777216,
+        ProbeFake(
+            listener: take stale_l,
+            clock,
+            tls: std.https.share(tls),
+            access: clone(access),
+            ready: remote.link.Ready(
+                host: remote.link.host_id("node-0"),
+                run: 7,
+                pin: compute.session.Pin(
+                    worker: "node-0",
+                    run: "7",
+                    generation: clone(a.generation),
+                ),
+            ),
+            cost,
+            stale_until: 3,
+            worker_epoch: 5,
+            quit: take stale_stop,
+        ),
+        serve_probe_fake,
+    )
+    let stale_w = make_worker("node-0", stale_addr, 1)?
+    let ProbeFailed(OlderEpoch(1, 5)) = probe(stale_w, a.generation) else {
+        return Error("expected OlderEpoch(1, 5)")
+    }
+
+    // Run real owner + scheduler: worker refuses 2 more probes, then recovers on probe 4.
+    let (up, commands): (Sender[Cmd], Receiver[Cmd]) = channel.new(64)
+    let no_attempts: List[Attempt] = []
+    let desk = task.spawn(
+        tasks,
+        bytes 268435456,
+        clone(a),
+        clock,
+        take commands,
+        take no_attempts,
+        1u64,
+        own,
+    )
+    let nonce = list.filled(16, 1u8)
+    let raw = asked(
+        up,
+        scoped fn(take reply: Sender[Option[Bytes]]) -> Cmd {
+            Issue(Test, clone(nonce), take reply)
+        },
+    )?
+    let (d, _) = declared(a, 1, std.hex.encode(option.unwrap(raw)))
+    let Queued = asked(
+        up,
+        scoped fn(take reply: Sender[compute.session.Event]) -> Cmd {
+            Enqueue(Test, clone(d), take reply)
+        },
+    )? else {
+        return Error("attempt not queued")
+    }
+    let (take err, take port) = provide.stderr(bytes 8192, None)
+    let log_task = task.spawn(tasks, bytes 4194304, take port, drain_stderr)
+    let site = Placer(
+        clock,
+        err: take err,
+        approved: clone(a),
+        workers: [duplicate(stale_w)],
+        up: channel.sender(up),
+    )
+    let scheduler = task.spawn(tasks, bytes SCHEDULER_BYTES, take site, tasks, schedule)
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 4000)
+    let mut saw_reason = ""
+    let mut placed = false
+    while host.mono_ns(clock) < until {
+        let (
+            event,
+            why,
+        ) = asked(
+            up,
+            scoped fn(take reply: Sender[(compute.session.Event, String)]) -> Cmd {
+                Status(Test, Status("ci", "owner", clone(d.attempt)), take reply)
+            },
+        )?
+        if let Queued = event && string.contains(why, "refused coordinator epoch 1") {
+            saw_reason = clone(why)
+        }
+        if let Placed(_) = event {
+            placed = true
+            break
+        }
+        std.clock.sleep_ns(clock, 20000000)
+    }
+    let _ = std.task.cancel_join(take scheduler)
+    let _ = std.task.cancel_join(take desk)
+    drop(take stale_q)
+    let total_probes = task.join(take stale_task) ?=> |_| "worker stopped"
+    let logged = task.join(take log_task) ?=> |_| "stderr collector stopped"
+    assert(placed)
+    assert(total_probes >= 4)
+    assert(
+        saw_reason
+            == "worker node-0 refused coordinator epoch 1 (expects >= 5); restart worker node-0",
+    )
+    assert(list.len(logged) == 2)
+    assert(
+        logged[0]
+            == "worker node-0 refused coordinator epoch 1 (worker expects >= 5); confirm no other coordinator is running, then restart worker node-0\n",
+    )
+    assert(logged[1] == "worker node-0 is ready again\n")
     Ok(())
 }
