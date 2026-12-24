@@ -30,21 +30,25 @@ type WasmOwnedBucket {
     ordinals: List[u64],
 }
 
+type WasmHandleState: plain =
+    HandleDead
+    | HandleLive
+    | HandleInFlight
+    | HandleReleasing
+    | HandleOrphaned
+
 type WasmHandleEntry: plain {
     pointer: u64,
     kind: u64,
     inst_id: u64,
     inst_gen: u64,
-    alive: bool,
-    orphaned: bool,
-    in_flight: bool,
+    state: WasmHandleState,
 }
 
 type WasmHandles {
     entries: List[WasmHandleEntry],
     pointers: List[WasmPtrEntry],
     owned: List[WasmOwnedBucket],
-    next_ordinal: u64,
 }
 
 type WasmImportRow {
@@ -199,7 +203,7 @@ fn wasm_loans_copy_back(memory: Bytes, area: u64, mut loans: List[WasmLoanBuf]) 
 }
 
 fn wasm_handles_new() -> WasmHandles {
-    WasmHandles(entries: list.new(), pointers: list.new(), owned: list.new(), next_ordinal: 1)
+    WasmHandles(entries: list.new(), pointers: list.new(), owned: list.new())
 }
 
 fn wasm_ptr_find(ps: List[WasmPtrEntry], id: u64, generation: u64, pointer: u64) -> (bool, u64) {
@@ -250,31 +254,49 @@ fn wasm_owned_take(mut owned: List[WasmOwnedBucket], instance: WasmInstanceKey) 
     list.pop(mut owned)
 }
 
+fn wasm_owned_remove(mut owned: List[WasmOwnedBucket], instance: WasmInstanceKey, ord: u64) {
+    let Some(bi) = wasm_owned_find(owned, instance) else { return }
+    let n = list.len(owned[bi].ordinals)
+    for i in 0u64 .. n {
+        if owned[bi].ordinals[i] == ord {
+            let last = n-1
+            if i != last { list.swap(mut owned[bi].ordinals, i, last) }
+            let _ = list.pop(mut owned[bi].ordinals)
+            if list.is_empty(owned[bi].ordinals) {
+                let last_b = list.len(owned)-1
+                if bi != last_b { list.swap(mut owned, bi, last_b) }
+                let _ = list.pop(mut owned)
+            }
+            return
+        }
+    }
+}
+
 fn wasm_handle_prepare(mut h: WasmHandles, ordinals: List[u64], kinds: List[u64],
                        instance: WasmInstanceKey, release: bool) -> Result[List[u64], String] {
     if list.len(ordinals) != list.len(kinds) { return Error("foreign handle argument mismatch") }
     let mut resolved: List[u64] = list.new()
     for i in 0u64 .. list.len(ordinals) {
         let ord = ordinals[i]
-        if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive {
+        if ord == 0 || ord > list.len(h.entries) {
             return Error("foreign handle released")
         }
         let entry = h.entries[ord-1]
-        if entry.orphaned {
-            if release {
-                h.entries[ord-1].alive = false
-                h.entries[ord-1].orphaned = false
-                h.entries[ord-1].in_flight = false
-            }
-            return Error("foreign instance discarded")
+        match entry.state {
+            HandleDead => return Error("foreign handle released"),
+            HandleOrphaned => {
+                if release { h.entries[ord-1].state = HandleDead }
+                return Error("foreign instance discarded")
+            },
+            HandleInFlight | HandleReleasing => return Error("foreign handle in use"),
+            HandleLive => (),
         }
-        if entry.in_flight { return Error("foreign handle in use") }
         if entry.kind != kinds[i] { return Error("foreign handle wrong kind") }
         if entry.inst_id != instance.id || entry.inst_gen != instance.generation { return Error("foreign instance discarded") }
         list.push(mut resolved, entry.pointer)
     }
     for i in 0u64 .. list.len(ordinals) {
-        h.entries[ordinals[i]-1].in_flight = true
+        h.entries[ordinals[i]-1].state = HandleInFlight
     }
     Ok(take resolved)
 }
@@ -282,8 +304,10 @@ fn wasm_handle_prepare(mut h: WasmHandles, ordinals: List[u64], kinds: List[u64]
 fn wasm_handle_rollback(mut h: WasmHandles, ordinals: List[u64]) {
     for i in 0u64 .. list.len(ordinals) {
         let ord = ordinals[i]
-        if ord != 0 && ord <= list.len(h.entries) && h.entries[ord-1].alive {
-            h.entries[ord-1].in_flight = false
+        if ord != 0 && ord <= list.len(h.entries) {
+            if let HandleInFlight = h.entries[ord-1].state {
+                h.entries[ord-1].state = HandleLive
+            }
         }
     }
 }
@@ -291,32 +315,39 @@ fn wasm_handle_rollback(mut h: WasmHandles, ordinals: List[u64]) {
 fn wasm_handle_issue(mut h: WasmHandles, ordinals: List[u64], instance: WasmInstanceKey, release: bool) {
     if release && !list.is_empty(ordinals) {
         let ord = ordinals[0]
-        if ord != 0 && ord <= list.len(h.entries) && h.entries[ord-1].alive {
-            let ptr = h.entries[ord-1].pointer
-            wasm_ptr_remove(mut h.pointers, instance, ptr)
+        if ord != 0 && ord <= list.len(h.entries) {
+            if let HandleInFlight = h.entries[ord-1].state {
+                let ptr = h.entries[ord-1].pointer
+                wasm_ptr_remove(mut h.pointers, instance, ptr)
+                h.entries[ord-1].state = HandleReleasing
+            }
         }
     }
 }
 
 fn wasm_handle_deliver(mut h: WasmHandles, ordinals: List[u64], instance: WasmInstanceKey,
-                       release: bool, new_kind: Option[u64], bits: u64) -> Result[u64, String] {
-    if release && !list.is_empty(ordinals) {
-        let ord = ordinals[0]
+                       new_kind: Option[u64], bits: u64) -> Result[u64, String] {
+    for i in 0u64 .. list.len(ordinals) {
+        let ord = ordinals[i]
         if ord != 0 && ord <= list.len(h.entries) {
-            h.entries[ord-1].alive = false
-            h.entries[ord-1].orphaned = false
-            h.entries[ord-1].in_flight = false
+            match h.entries[ord-1].state {
+                HandleReleasing => {
+                    h.entries[ord-1].state = HandleDead
+                    wasm_owned_remove(mut h.owned, instance, ord)
+                },
+                HandleInFlight => {
+                    h.entries[ord-1].state = HandleLive
+                },
+                HandleDead | HandleLive | HandleOrphaned => (),
+            }
         }
-    } else {
-        wasm_handle_rollback(mut h, ordinals)
     }
     let Some(kind) = new_kind else { return Ok(bits) }
     if bits == 0 { return Ok(0) }
     let (exists, ins) = wasm_ptr_find(h.pointers, instance.id, instance.generation, bits)
     if exists { return Error("foreign pointer already held") }
-    let ord = h.next_ordinal
-    h.next_ordinal += 1
-    list.push(mut h.entries, WasmHandleEntry(pointer: bits, kind: kind, inst_id: instance.id, inst_gen: instance.generation, alive: true, orphaned: false, in_flight: false))
+    let ord = list.len(h.entries)+1
+    list.push(mut h.entries, WasmHandleEntry(pointer: bits, kind: kind, inst_id: instance.id, inst_gen: instance.generation, state: HandleLive))
     wasm_ptr_insert(mut h.pointers, ins, WasmPtrEntry(id: instance.id, generation: instance.generation, pointer: bits, ordinal: ord))
     if let Some(bi) = wasm_owned_find(h.owned, instance) {
         list.push(mut h.owned[bi].ordinals, ord)
@@ -331,11 +362,18 @@ fn wasm_handle_orphan(mut h: WasmHandles, instance: WasmInstanceKey) {
     let Some(take bucket) = wasm_owned_take(mut h.owned, instance) else { return }
     for i in 0u64 .. list.len(bucket.ordinals) {
         let ord = bucket.ordinals[i]
-        if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive { continue }
-        let ptr = h.entries[ord-1].pointer
-        wasm_ptr_remove(mut h.pointers, instance, ptr)
-        h.entries[ord-1].orphaned = true
-        h.entries[ord-1].in_flight = false
+        if ord == 0 || ord > list.len(h.entries) { continue }
+        match h.entries[ord-1].state {
+            HandleLive | HandleInFlight => {
+                let ptr = h.entries[ord-1].pointer
+                wasm_ptr_remove(mut h.pointers, instance, ptr)
+                h.entries[ord-1].state = HandleOrphaned
+            },
+            HandleReleasing => {
+                h.entries[ord-1].state = HandleOrphaned
+            },
+            HandleDead | HandleOrphaned => (),
+        }
     }
 }
 
@@ -343,23 +381,30 @@ fn wasm_handle_consume_instance(mut h: WasmHandles, instance: WasmInstanceKey) {
     let Some(take bucket) = wasm_owned_take(mut h.owned, instance) else { return }
     for i in 0u64 .. list.len(bucket.ordinals) {
         let ord = bucket.ordinals[i]
-        if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive { continue }
-        let ptr = h.entries[ord-1].pointer
-        h.entries[ord-1].alive = false
-        h.entries[ord-1].orphaned = false
-        h.entries[ord-1].in_flight = false
-        wasm_ptr_remove(mut h.pointers, instance, ptr)
+        if ord == 0 || ord > list.len(h.entries) { continue }
+        match h.entries[ord-1].state {
+            HandleLive | HandleInFlight => {
+                let ptr = h.entries[ord-1].pointer
+                h.entries[ord-1].state = HandleDead
+                wasm_ptr_remove(mut h.pointers, instance, ptr)
+            },
+            HandleReleasing | HandleOrphaned => {
+                h.entries[ord-1].state = HandleDead
+            },
+            HandleDead => (),
+        }
     }
 }
 
 fn wasm_handle_consume_orphan(mut h: WasmHandles, ord: u64) -> bool {
-    if ord == 0 || ord > list.len(h.entries) || !h.entries[ord-1].alive || !h.entries[ord-1].orphaned {
-        return false
+    if ord == 0 || ord > list.len(h.entries) { return false }
+    match h.entries[ord-1].state {
+        HandleOrphaned => {
+            h.entries[ord-1].state = HandleDead
+            true
+        },
+        HandleDead | HandleLive | HandleInFlight | HandleReleasing => false,
     }
-    h.entries[ord-1].alive = false
-    h.entries[ord-1].orphaned = false
-    h.entries[ord-1].in_flight = false
-    true
 }
 
 fn wasm_bind_imports(m: WasmModule, rows: List[WasmImportRow]) -> Result[(), String] {

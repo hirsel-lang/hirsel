@@ -538,8 +538,8 @@ fn boundary_handles(raw: Bytes, m: WasmModule) -> Result[(), String] {
     if p1_raw == 0 || p1_raw != p2_raw {
         return Error("FW25 pool addresses differ")
     }
-    let p1 = wasm_handle_deliver(mut h, list.new(), k1, false, Some(1), p1_raw)?
-    let p2 = wasm_handle_deliver(mut h, list.new(), k2, false, Some(1), p2_raw)?
+    let p1 = wasm_handle_deliver(mut h, list.new(), k1, Some(1), p1_raw)?
+    let p2 = wasm_handle_deliver(mut h, list.new(), k2, Some(1), p2_raw)?
     // FW14: independent counters.
     let Ok(
         c2,
@@ -583,7 +583,7 @@ fn boundary_handles(raw: Bytes, m: WasmModule) -> Result[(), String] {
     ) else {
         return Error("fill_cell 0")
     }
-    match wasm_handle_deliver(mut h, list.new(), k1, false, Some(1), dup_raw) {
+    match wasm_handle_deliver(mut h, list.new(), k1, Some(1), dup_raw) {
         Error(why) => if why != "foreign pointer already held" {
             return Error("FW32 wrong error \(why)")
         },
@@ -607,7 +607,7 @@ fn boundary_handles(raw: Bytes, m: WasmModule) -> Result[(), String] {
     ) else {
         return Error("fill_cell 1")
     }
-    let q = wasm_handle_deliver(mut h, list.new(), k1, false, Some(1), q_raw)?
+    let q = wasm_handle_deliver(mut h, list.new(), k1, Some(1), q_raw)?
     wasm_loans_copy_back(w1.memory, a32, mut b32)
     if b32[0].data != b"\xab\xab\xab\xab" {
         return Error("FW32 did not copy back on success")
@@ -619,7 +619,7 @@ fn boundary_handles(raw: Bytes, m: WasmModule) -> Result[(), String] {
     ) = boundary_exec(mut w1, m, rows, mut slot, "hwl_free", res_q, 1000000, mut dummy) else {
         return Error("free q")
     }
-    let _ = wasm_handle_deliver(mut h, [q], k1, true, None, fr)?
+    let _ = wasm_handle_deliver(mut h, [q], k1, None, fr)?
     // FW13, FW24, FW26: discard k1, orphan p1; make p3 in fresh k3 at same address.
     wasm_handle_orphan(mut h, k1)
     if let Error(_) = wasm_reset(mut w1, raw, m, mut d) {
@@ -630,7 +630,7 @@ fn boundary_handles(raw: Bytes, m: WasmModule) -> Result[(), String] {
     ) = boundary_exec(mut w1, m, rows, mut slot, "hwl_make", list.new(), 1000000, mut dummy) else {
         return Error("make 3")
     }
-    let _ = wasm_handle_deliver(mut h, list.new(), k3, false, Some(1), p3_raw)?
+    let _ = wasm_handle_deliver(mut h, list.new(), k3, Some(1), p3_raw)?
     match wasm_handle_prepare(mut h, [p1], [1], k3, true) {
         Error(why) => if why != "foreign instance discarded" {
             return Error("FW13 first \(why)")
@@ -657,6 +657,78 @@ fn boundary_handles(raw: Bytes, m: WasmModule) -> Result[(), String] {
         return Error("FW15 consume orphan")
     }
     wasm_handle_consume_instance(mut h, k3)
+    if !list.is_empty(h.pointers) || !list.is_empty(h.owned) {
+        return Error("handles pointers/owned leaked after consume")
+    }
+    Ok(())
+}
+
+@test
+fn wasm_handle_state_transitions() -> Result[(), String] {
+    let mut h = wasm_handles_new()
+    let k1 = WasmInstanceKey(id: 10, generation: 1)
+    let k2 = WasmInstanceKey(id: 20, generation: 1)
+    let a = wasm_handle_deliver(mut h, list.new(), k1, Some(1), 0x1000)?
+    let b = wasm_handle_deliver(mut h, list.new(), k1, Some(2), 0x2000)?
+    let c = wasm_handle_deliver(mut h, list.new(), k2, Some(1), 0x1000)?
+    if a != 1 || b != 2 || c != 3 {
+        return Error("derived ordinal mismatch")
+    }
+    if list.len(h.pointers) != 3 || list.len(h.owned) != 2 {
+        return Error("initial pointers/owned count")
+    }
+    // Prepare releasing `a` alongside borrowed `b`: issue transitions only `a` to HandleReleasing.
+    let ptrs = wasm_handle_prepare(mut h, [a, b], [1, 2], k1, true)?
+    if ptrs != [0x1000, 0x2000] {
+        return Error("prepare resolved pointers")
+    }
+    wasm_handle_issue(mut h, [a, b], k1, true)
+    // Pointer for `a` is already removed from h.pointers; rollback must not revive HandleReleasing.
+    let (a_found, _) = wasm_ptr_find(h.pointers, k1.id, k1.generation, 0x1000)
+    if a_found {
+        return Error("releasing pointer still in h.pointers")
+    }
+    wasm_handle_rollback(mut h, [a])
+    match wasm_handle_prepare(mut h, [a], [1], k1, false) {
+        Error(why) => if why != "foreign handle in use" {
+            return Error("rollback revived releasing handle: \(why)")
+        },
+        Ok(_) => return Error("rollback revived releasing handle"),
+    }
+    // Deliver derives release directly from HandleReleasing: `a` dies & leaves h.owned, `b` returns to HandleLive.
+    let _ = wasm_handle_deliver(mut h, [a, b], k1, None, 0)?
+    match wasm_handle_prepare(mut h, [a], [1], k1, false) {
+        Error(why) => if why != "foreign handle released" {
+            return Error("delivered releasing handle wrong error: \(why)")
+        },
+        Ok(_) => return Error("delivered releasing handle still live"),
+    }
+    let Some(bi) = wasm_owned_find(h.owned, k1) else {
+        return Error("k1 owned bucket vanished while b live")
+    }
+    if h.owned[bi].ordinals != [b] {
+        return Error("dead ordinal left in h.owned")
+    }
+    // Releasing `b` empties k1's owned bucket completely.
+    let _ = wasm_handle_prepare(mut h, [b], [2], k1, true)?
+    wasm_handle_issue(mut h, [b], k1, true)
+    let _ = wasm_handle_deliver(mut h, [b], k1, None, 0)?
+    if option.is_some(wasm_owned_find(h.owned, k1)) {
+        return Error("empty k1 owned bucket retained")
+    }
+    // Orphaning while HandleReleasing transitions cleanly to HandleOrphaned and leaves h.pointers/h.owned clean.
+    let _ = wasm_handle_prepare(mut h, [c], [1], k2, true)?
+    wasm_handle_issue(mut h, [c], k2, true)
+    if wasm_handle_consume_orphan(mut h, c) {
+        return Error("consume_orphan accepted HandleReleasing")
+    }
+    wasm_handle_orphan(mut h, k2)
+    if !list.is_empty(h.pointers) || !list.is_empty(h.owned) {
+        return Error("pointers/owned not empty after orphan")
+    }
+    if !wasm_handle_consume_orphan(mut h, c) || wasm_handle_consume_orphan(mut h, c) {
+        return Error("consume_orphan on orphaned releasing handle")
+    }
     Ok(())
 }
 
