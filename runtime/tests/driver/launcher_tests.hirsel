@@ -2591,18 +2591,79 @@ fn launcher_worker(b: Build, cli: String) -> Result[(), String] waits {
         #|    min_hirsel: "0.6.0",
         #|    charge: ChargeV1,
         #|    sources: [("main.hirsel", "main")],
-        #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        #|    dependencies: [
+        #|        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        #|        (
+        #|            "hcompiler",
+        #|            Path(
+        #|                package: "local/hirsel_compiler",
+        #|                major: 0,
+        #|                path: "../hirsel-compiler",
+        #|                authority: [],
+        #|            ),
+        #|        ),
+        #|    ],
         #|    program: Some(Program(module: Some("main"))),
         #|)
+    let peer =
+        #|pkg_v1.Package(
+        #|    name: "local/hirsel_compiler",
+        #|    version: "0.1.0",
+        #|    min_hirsel: "0.6.0",
+        #|    charge: ChargeV1,
+        #|    sources: [("ir.hirsel", "ir"), ("native.hirsel", "native")],
+        #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        #|)
+    let lists =
+        #|pub fn dup[T: inert](x: T) -> T { clone(x) }
+        #|pub fn empty_list[T]() -> List[T] { [] }
+        #|pub fn push[T](mut xs: List[T], take x: T) { list.push(mut xs, take x) }
+    // What a failed job allocates is gone once the workers are joined. Its long text comes from
+    // the job's own memory.
     let probe =
+        #|fn job(w: u64) -> Bytes {
+        #|    let mut text = "job \(w)"
+        #|    for i in 0u64 .. 4000 { string.push(mut text, " \(i)") }
+        #|    fail(text)
+        #|}
+        #|fn refused() -> bool { option.is_none(hcompiler.native.par_map(2, job)) }
+        #|fn recorded(work: fn() -> u64) -> String {
+        #|    let Ok(Error(take causes)) = isolate(work) else { return "no failure\n" }
+        #|    let mut text = "recorded"
+        #|    for cause in causes {
+        #|        let Fail(why) = view cause.kind else { return "another failure\n" }
+        #|        string.push(mut text, ", \(why)")
+        #|    }
+        #|    string.push(mut text, "\n")
+        #|    text
+        #|}
+        #|fn failed_jobs(out: Stdout) -> Result[(), Exit] waits {
+        #|    let after = recorded(fn() -> u64 {
+        #|        if refused() { fail("first cause") }
+        #|        0
+        #|    })
+        #|    let again = recorded(fn() -> u64 {
+        #|        let handled = recorded(fn() -> u64 { fail("handled cause") })
+        #|        if refused() && handled == "recorded, handled cause\n" { fail("second cause") }
+        #|        0
+        #|    })
+        #|    stdout.write(out, "\(after)\(again)") ?=> |_| Exit(status: 74)
+        #|    if refused() { fail("last cause") }
+        #|    Ok(())
+        #|}
         #|pub fn main(input: Stdin, out: Stdout, err: Stderr, toolchain: Dir) -> Result[(), Exit] waits {
-        #|    let _ = input
         #|    let _ = err
         #|    let _ = toolchain
         #|    let mut path: Bytes = [0u8; 4096]
         #|    let Error(Denied) = worker_startup_image(mut path) else { return Error(Exit(status: 44)) }
         #|    if let Some((width, addr)) = units_runtime() && width == 2 && addr != 0 {
         #|        stdout.write(out, "two units\n") ?=> |_| Exit(status: 74)
+        #|        let mut asked: Bytes = list.with_capacity(8)
+        #|        let n = stdin.read(input, mut asked, Never) ?=> |_| Exit(status: 74)
+        #|        if n > 0 {
+        #|            let _ = hcompiler.native.par_init(width, addr)
+        #|            return failed_jobs(out)
+        #|        }
         #|    } else {
         #|        return Error(Exit(status: 45))
         #|    }
@@ -2612,9 +2673,18 @@ fn launcher_worker(b: Build, cli: String) -> Result[(), String] waits {
     let Some((_, body)) = string.split_once(source, "\nfn worker_startup_image(") else {
         return Error("missing build worker discovery")
     }
+    let native = "compiler/hirsel-compiler"
+    let threads = text(h, b.runtime, ["cat", "../\(native)/native_par.hirsel"])?
+    let Some((hooks, _)) = string.split_once(threads, "\npub fn clock_ns(") else {
+        return Error("missing worker dispatch")
+    }
     run(h, ".", ["mkdir", "-p", clone(out)])?
     let work = text(h, out, ["mktemp", "-d", "\(out)/worker.XXXXXX"])?
-    run(h, work, ["mkdir", "-p", clone(pkg)])?
+    run(h, work, ["mkdir", "-p", clone(pkg), clone(native)])?
+    save(h, "\(work)/hirsel.hdata", "pkg_v1.Workspace(members: [\"\(pkg)\", \"\(native)\"])\n")?
+    save(h, "\(work)/\(native)/hirsel.hdata", "\(peer)\n")?
+    save(h, "\(work)/\(native)/ir.hirsel", "\(lists)\n")?
+    save(h, "\(work)/\(native)/native.hirsel", "\(hooks)\n")?
     save(h, "\(work)/\(pkg)/hirsel.hdata", "\(manifest)\n")?
     save(h, "\(work)/\(pkg)/main.hirsel", "fn worker_startup_image(\(body)\n\(probe)\n")?
     run(h, work, [clone(cli), "lock", pkg])?
@@ -2626,6 +2696,16 @@ fn launcher_worker(b: Build, cli: String) -> Result[(), String] waits {
     let mut direct: List[String] = ["env", "-i", "./worker"]
     extend(mut direct, args)
     verify(capture(h, work, direct, b"")? == b"two units\n", "expected two units without env")?
+    let failed = invoke(h, work, direct, b"jobs")?
+    let said = string.lossy_utf8(failed.diagnostics)
+    verify(
+        failed.data == b"two units\nrecorded, first cause\nrecorded, second cause\n"
+            && string.contains(said, "last cause")
+            && !string.contains(
+                said,
+                "job ",
+            ), "a failed job changed its caller's failures: \(failed.code) \(said)",
+    )?
     let mut serial: List[String] = ["env", "-i", "HIRSEL_MAX_JOBS=1", "./worker"]
     extend(mut serial, args)
     let reply = invoke(h, work, serial, b"")?
