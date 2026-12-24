@@ -537,11 +537,14 @@ fn lent_from_step(
         Field(base: b, ..)
             | Index(base: b, ..)
             | Try(value: b, ..)
+            | TryMap(value: b, ..)
             | Ascribe(value: b, ..) => Some(b),
         Moved(mode: md, operand: b, ..) if md == source.syntax.VIEW => Some(b),
         Call(args: args, ..) => {
             let kind = c.kind[int.widen(e.index)]
-            let i = if kind == check.LIST_SLICE || kind == check.STRING_SLICE {
+            let i = if kind == check.LIST_SLICE
+                || kind == check.STRING_SLICE
+                || kind == check.SAME_WORDS {
                 0
             } else {
                 lent_argument(m, c, e)?
@@ -572,7 +575,9 @@ fn held_legs(
             l.cur = Some(g.block)
             let mark = list.len(l.scope)
             hold_made(m, c, mut l, g.values, t, g.made)
-            kept = detach_temps(m, c, mut l, mark)
+            for h in detach_temps(m, c, mut l, mark) {
+                ir.push(mut kept, ir.dup(h))
+            }
         }
         ir.push(
             mut out,
@@ -774,6 +779,40 @@ fn name_hold(mut l: Lower, e: source.syntax.ExprId, slot: u32) {
     }
 }
 
+// Whether a value of type `t` that leaves a scope at `level` may view a temporary of that scope.
+// An owned value can hold a view as well.
+fn views_held(m: source.syntax.Module, c: check.Checked, l: Lower, t: u32, level: u8) -> bool {
+    level != ANCHORED && (!l.owned || borrows_temp(m, c.tys, t))
+}
+
+// `rooted_view`, for a value of type `t`. Where a place holds a value, what that value views can still
+// lie in a temporary.
+fn rooted(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    t: u32,
+) -> bool {
+    !borrows_temp(m, c.tys, t) && rooted_view(m, c, l, e)
+}
+
+// The position above the temporaries that the value of `e` takes along from the scope above `mark`.
+fn carried_from(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    t: u32,
+    mark: u64,
+    level: u8,
+) -> u64 {
+    if !views_held(m, c, l, t, level) {
+        return mark
+    }
+    carry_temps(m, c, mut l, e, mark)
+}
+
 // Whether the value of borrowed `e` may view the temporary `h`. True unless every place that
 // the value can come from is known to be another one.
 fn may_view(
@@ -828,8 +867,11 @@ fn views_made(
                     mut names,
                 )
             }
-            if b.held != NO_MARK || b.lender == CALLER {
+            if b.lender == CALLER {
                 return false
+            }
+            if b.held != NO_MARK {
+                return borrows_temp(m, c.tys, c.types[at])
             }
             b.lender == check.NONE
                 || views_made(
@@ -871,6 +913,14 @@ fn views_made(
             }
             false
         }
+        Call(args: r, ..) | Tuple(items: r, ..) if builds(m, c, e) => {
+            for i in check.low(r) .. check.high(r) {
+                if views_made(m, c, l, m.args[i].value, made, error, mut names) {
+                    return true
+                }
+            }
+            false
+        }
         Call(args: args, ..) => match lent_argument(m, c, e) {
             Some(
                 i,
@@ -879,6 +929,16 @@ fn views_made(
             None => true,
         },
         _ => true,
+    }
+}
+
+// Whether `e` only puts its operands together.
+fn builds(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
+    let kind = c.kind[int.widen(e.index)]
+    match source.syntax.expr(m, e) {
+        Tuple(..) => true,
+        Call(..) => kind == check.RECORD || kind == check.CORE_RECORD || kind == check.VARIANT,
+        _ => false,
     }
 }
 
@@ -949,4 +1009,111 @@ fn binds_owner(
         }
     }
     false
+}
+
+// Binds `local` to the value of `v`, whose scope starts at `mark`.
+fn bind_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    v: source.syntax.ExprId,
+    local: u64,
+    addressable: bool,
+    mutable: bool,
+    mark: u64,
+) -> Result[(), String] {
+    let t = c.local_ty[local]
+    // A binding of a view reads its owner, which still drops the value.
+    let read = if c.local_view[local] {
+        PASS
+    } else {
+        MOVE
+    }
+    let Some(x) = value_at(m, c, mut l, v, read)? else {
+        close_to(m, c, mut l, mark)
+        return Ok(())
+    }
+    let level = if !l.owned && list.len(l.scope) > mark && borrows_place(m, c, v) {
+        ANCHORED
+    } else {
+        MOVE
+    }
+    let rooted = rooted_view(m, c, l, v)
+    let kept = leave_scope(m, c, mut l, v, t, x, mark, level)?
+    let owned = l.owned && needs_drop(m, c, mut l, t)
+    // A reader or borrowed option may still refer to a temporary argument of its initializer.
+    if !borrows_temp(m, c.tys, t) {
+        let floor = carried_from(m, c, mut l, v, t, mark, level)
+        close_result(m, c, mut l, floor, t, kept)
+    }
+    if l.cur == None {
+        return Ok(())
+    }
+    if owned || addressable {
+        settle(mut l, local, kept)
+        if owned {
+            hold_owner(mut l, local)
+        } else if !mutable {
+            let depth = repeats(l)
+            l.locals[l.program.positions[local]].kept = depth
+        }
+    } else {
+        bind_words(mut l, local, take kept)
+        l.locals[l.program.positions[local]].borrowed = !types.plain(m, c.tys, c.field_ty, t)
+        l.locals[l.program.positions[local]].rooted = rooted
+    }
+    if !owned {
+        lend(c, mut l, local, v)
+    }
+    Ok(())
+}
+
+fn whole_leg(block: u32, take values: List[ir.ValueId]) -> Leg {
+    Leg(
+        block: block,
+        values: values,
+        owned: true,
+        fixed: false,
+        made: check.NONE,
+        kept: ir.empty_list(),
+    )
+}
+
+// `from` with its value wrapped.
+fn wrapped_leg(block: u32, take values: List[ir.ValueId], from: Leg) -> Leg {
+    Leg(
+        block: block,
+        values: values,
+        owned: from.owned,
+        fixed: false,
+        made: check.NONE,
+        kept: ir.dup(from.kept),
+    )
+}
+
+// The value that `e` views a part of, through any operations that lend it.
+fn lender(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[source.syntax.ExprId] {
+    let at: u64 = int.widen(e.index)
+    let x = match source.syntax.expr(m, e) {
+        Try(value: v, ..) | TryMap(value: v, ..) => v,
+        Call(args: r, ..) if check.borrows_first(c.kind[at]) => m.args[check.low(r)].value,
+        Call(args: r, ..) if c.kind[at] == check.FUNCTION => {
+            let Ok(Some(i)) = check.view_parameter(m, m.functions[int.widen(c.target[at])]) else {
+                return None
+            }
+            if i >= int.widen(r.len) {
+                return None
+            }
+            m.args[check.low(r) + i].value
+        }
+        _ => return None,
+    }
+    if let Some(y) = lender(m, c, x) {
+        return Some(y)
+    }
+    Some(x)
 }
