@@ -455,6 +455,9 @@ functions.
     made. A finalizer borrows its receiver, so a finalizer refused at its own entry holds
     nothing to drop and enters no further user code. At most two frames of user code
     therefore lie past the allowance at once, and the engine reserve holds both.
+  - A program with tasks and a recipe make no check in a small leaf, which runs in the engine
+    reserve instead. A small leaf has at most 16 parameters and 64 expressions, takes and returns
+    only integers and `Bool`, and holds no call and no loop.
   - A refused finalizer is a finalizer failure (FAIL-12). Its resource's fields are still
     cleaned mechanically, the cause goes into the resource's cell (FAIL-10), and cleanup
     continues.

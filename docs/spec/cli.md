@@ -1359,7 +1359,8 @@ Code for one plan is refused with the other, and so is code from a source build.
 both plans. These are refused too:
 
 - a function whose code refers to the runtime or to data. With the `contained` plan that is every
-  function outside `core`, because each one checks the stack through the runtime
+  function outside `core` that checks the stack
+  ([FAIL-17](failure.md#fail-17-stack-exhaustion)), because the check refers to the runtime
 - other code for a function of `core` or `std`, which may have to run in constant time. It takes
   only other encodings of the same instructions
 - `--proof`, because a recipe has no checked definition that a proof could be about
