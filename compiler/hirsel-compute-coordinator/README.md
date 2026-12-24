@@ -71,14 +71,14 @@ It is bound to the selection in `rollout/active.json`, read before and after the
 | `waiting` | Attempts not yet assigned. |
 | `crossed` | Real declarations refused because the bearer had the other role, both ways within 15 seconds. |
 | `depot_unauthorized`, `depot_missing`, `depot_sha256` | Always `null`. The coordinator has no Depot access. |
-| `holder` | Always `null`. Only the owner of the shield can name its holder or say there is none. |
+| `holder` | One `{worker, state}` per entry of `workers`, in the same order. `state` is what that machine's broker read: `cordon`, `exclusive` or empty for free. Running jobs count as free. A client's record is always `null` here. |
 
 A `null` field was not observed and never means zero. `running` is `null` for the first
 35 minutes after a restart, because earlier attempts may still be on a worker. `transport`
 is `simulated` when the coordinator or any worker has a loopback address.
 
-A round writes nothing if a worker is silent, cordoned or on another generation, or if the
-selection changes, is fenced or names another policy or generation. The last record then
+A round writes nothing if a worker is silent, on another generation or cannot read who holds
+its machine, or if the selection changes, is fenced or names another policy or generation. The last record then
 goes stale. The reason goes to stderr once.
 
 ## Attempts

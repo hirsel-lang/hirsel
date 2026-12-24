@@ -126,6 +126,8 @@ keeps the other generation's row, with its own time, while that row is wanted an
   this activation, was for the other role. Only the launcher's status 76 with a drained record
   counts. A failed launch, a timeout, a malformed request or any other status shows nothing.
   The test role's refusal of a build request is a separate fact, which this row does not claim.
+* `holder` is what the broker read: `cordon`, `exclusive` or empty for free. If the broker
+  could not read it, no row is written.
 * `drained` means the exclusive lease was free with nothing in flight. Only the candidate's
   own worker asks, and only while the selection it replaces is fenced. If the fence lifts
   before the row is written, the row is dropped.

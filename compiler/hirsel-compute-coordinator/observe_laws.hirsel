@@ -62,7 +62,8 @@ type Post {
     up: Sender[Cmd],
 }
 
-type Reply: key = Answers(String, bool) | Silent | Elsewhere
+// The worker's run and what its broker read, or None if it could not.
+type Reply: key = Answers(String, Option[String]) | Silent | Elsewhere
 
 fn write_text(d: Dir, name: String, text: String) waits {
     result.unwrap(std.file.replace(d, name, string.as_bytes(text)))
@@ -76,6 +77,14 @@ fn select(d: Dir, epoch: u64) waits {
         rollout,
         "active.json", "{\"epoch\":\"\(epoch)\",\"generation\":\"\(generation)\",\"previous\":\"\",\"policy\":\"\(policy)\",\"fenced\":false}",
     )
+}
+
+fn holders(s: remote.observation.Session) -> List[(String, String)] {
+    let mut out: List[(String, String)] = []
+    for row in option.unwrap(clone(s.holder)) {
+        list.push(mut out, (clone(row.worker), clone(row.state)))
+    }
+    take out
 }
 
 fn record(d: Dir) -> Bytes waits {
@@ -153,10 +162,10 @@ fn observed(
         if i + 1 == list.len(replies) {
             change()
         }
-        let (run, cordoned, serves) = match view replies[i] {
+        let (run, holder, serves) = match view replies[i] {
             Silent => continue,
-            Answers(run, cordoned) => (clone(run), cordoned, clone(generation)),
-            Elsewhere => ("7", false, std.sha256.hex(b"next")),
+            Answers(run, holder) => (clone(run), clone(holder), clone(generation)),
+            Elsewhere => ("7", Some(""), std.sha256.hex(b"next")),
         }
         let _ = remote.wire.serve_one(
             take socket,
@@ -185,7 +194,8 @@ fn observed(
                         revision: compute.session.POLICY,
                         sequence: 1,
                         valid_ns: 5000000000,
-                        cordoned,
+                        cordoned: holder == Some("cordon"),
+                        holder: clone(holder),
                         pressed: false,
                         funded: fleet_resources.vector.zero(),
                         available: fleet_resources.vector.zero(),
@@ -243,26 +253,42 @@ fn a_coordinator_reports_every_worker_or_nothing(
         up: channel.sender(up),
     )
     let still = scoped fn() waits {}
-    let first = observed(p, [Answers("41", false), Answers("42", false)], 0, still)??
+    let first = observed(p, [Answers("41", Some("")), Answers("42", Some(""))], 0, still)??
     assert(first.transport == "simulated" && first.role == "coordinator-dev" && first.epoch == 4)
     assert(first.running == Some(0) && first.waiting == Some(0))
-    // Workers that are not cordoned do not say that nobody holds the shield.
-    assert(option.is_none(first.holder))
+    assert(holders(first) == [("node-0", ""), ("node-1", "")])
     // No bearer has crossed roles yet, and the Depot is out of reach.
     assert(option.is_none(first.crossed) && option.is_none(first.depot_sha256))
     assert(option.is_none(first.depot_unauthorized) && option.is_none(first.depot_missing))
     let pins = option.unwrap(clone(first.workers))
     assert(list.len(pins) == 2 && pins[0].run == "41" && pins[1].run == "42")
+
+    // Each round reports what each broker reads now, under that worker's name.
+    for (
+        one,
+        two,
+    ) in [("exclusive", ""), ("", "cordon"), ("cordon", "exclusive"), ("", "exclusive"), ("", "")] {
+        let replies: List[
+            Reply,
+        ] = [Answers("41", Some(clone(one))), Answers("42", Some(clone(two)))]
+        let seen = observed(p, replies, 0, still)??
+        assert(holders(seen) == [("node-0", clone(one)), ("node-1", clone(two))])
+    }
     let committed = record(d)
+    let unread = observed(p, [Answers("41", Some("")), Answers("42", None)], 0, still)?
+    let Error("worker node-1 cannot read who holds its machine") = unread else {
+        return Error("a holder nobody could read was reported")
+    }
+    assert(record(d) == committed)
 
     // A refused round leaves the last record to age out.
-    for refused in [Answers("42", true), Answers("042", false), Silent, Elsewhere] {
-        assert(result.is_err(observed(p, [Answers("41", false), clone(refused)], 0, still)?))
+    for refused in [Answers("42", Some("held")), Answers("042", Some("")), Silent, Elsewhere] {
+        assert(result.is_err(observed(p, [Answers("41", Some("")), clone(refused)], 0, still)?))
         assert(record(d) == committed)
     }
     let switched = observed(
         p,
-        [Answers("41", false), Answers("42", false)],
+        [Answers("41", Some("")), Answers("42", Some(""))],
         0,
         scoped fn() waits {
             select(d, 5)
@@ -285,11 +311,11 @@ fn a_coordinator_reports_every_worker_or_nothing(
             return Error("a crossed role was not refused")
         }
     }
-    let crossed = observed(p, [Answers("41", false)], 1, still)??
+    let crossed = observed(p, [Answers("41", Some(""))], 1, still)??
     assert(list.len(option.unwrap(clone(crossed.crossed))) == 2)
     assert(crossed.at_ms <= option.unwrap(clone(crossed.sampled_ms)))
     // Under a selection first seen after them, the same refusals are not current.
-    assert(option.is_none(observed(p, [Answers("41", false)], 0, still)??.crossed))
+    assert(option.is_none(observed(p, [Answers("41", Some(""))], 0, still)??.crossed))
     let _ = std.task.cancel_join(take desk)
     std.dir.remove_all(root, name) ?=> |_| "cannot clean up"
     Ok(())

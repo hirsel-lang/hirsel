@@ -40,9 +40,23 @@ job-broker publish SOCKET build|test OUTBOX|- -- PUBLISHER ARG...
 
 An attempt or `record` answer is tag 6, the launcher's exit status, the record size and the
 record. A worker may trust a status of 0 only when the record also carries both of the
-launcher's checkpoints. `status` and `drain` answer tag 7, whether `box.cordon` exists and,
-for `drain`, whether the exclusive lease was free. Ask for `drain` only with nothing in
-flight.
+launcher's checkpoints. `status` and `drain` answer tag 7, whether `box.cordon` exists,
+for `drain` whether the exclusive lease was free, and then the machine's holder. Ask for
+`drain` only with nothing in flight.
+
+| Holder | Meaning |
+| --- | --- |
+| 0 | Free. Running jobs share `compute.lease` and count as free. |
+| 1 | `box.cordon` exists, whether or not someone also holds the lease exclusively. |
+| 2 | Someone holds `compute.lease` exclusively. |
+| 3 | The state could not be read. It is not free. |
+
+The broker reads the holder from `/proc/locks` and never takes the lease for it, so an
+attempt at the exclusive lease cannot fail because of a reading. `drain` does take the
+lease for a moment, after it has read the holder, and a reading in that moment is 2.
+The table hides holders from other PID namespaces, so the broker must run in the host's
+first one. SHIELD must be on a local file system whose device number in `/proc/locks` is
+the one that `statx` gives, as on ext4, XFS and tmpfs. Otherwise the holder is 3.
 
 `probe-build` and `probe-test` run the build or test role exactly as `build` and `test` do.
 Use them to ask whether that role refuses a request meant for the other one. The launcher
@@ -75,4 +89,18 @@ shared=(runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linu
     runtime/hirsel-job-broker/*.hirsel >"$out/broker.o"
 cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_launcher "$out/launcher.o" -o "$out/job-launcher"
 cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_broker "$out/broker.o" -o "$out/job-broker"
+```
+
+The holder laws need no privilege. The second run is in another PID namespace, so the
+host must let users create one. A container has its own and serves as well.
+
+```bash
+"$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 "${shared[@]}" \
+    runtime/hirsel-job-launcher/tests/laws.hirsel runtime/hirsel-job-broker/*.hirsel \
+    runtime/hirsel-job-broker/tests/laws.hirsel >"$out/broker-laws.o"
+cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_broker_tests "$out/broker-laws.o" \
+    -o "$out/broker-laws"
+mkdir "$out/seen" "$out/hidden"
+(cd "$out/seen" && ../broker-laws)
+(cd "$out/hidden" && unshare --user --pid --fork --mount-proc ../broker-laws hidden)
 ```

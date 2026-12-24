@@ -108,6 +108,14 @@ safety, only 4 GiB is available.
   A drained failure with a measured memory or PID exhaustion event returns
   `ResourceExceeded(field, limit, peak)`. The client cannot enlarge and
   resubmit the job. A missing drain proof leaves custody unresolved.
+- **Machine holder.** The job broker reports who keeps its machine from others:
+  `cordon` while the cordon exists, else `exclusive` while someone holds the custody
+  lease exclusively, else nothing. Jobs that share the lease leave the machine free.
+  Reading the holder never takes the lease, so it cannot make another attempt at the
+  lease fail. The worker passes the value on unchanged, and the coordinator records it
+  under that worker's name. If any broker cannot read it, the coordinator's observation
+  fails and names the worker. It is never recorded as free. A client cannot see a
+  holder, so its record states none, and a reader takes it from the coordinator's record.
 - **Test directories.** The worker may ask the launcher for one private tmpfs
   per test that a test job runs at once, passing their count, bytes and inodes
   as launch arguments. The request cannot set them. Zero of each means no
