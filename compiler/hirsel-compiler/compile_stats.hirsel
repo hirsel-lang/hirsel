@@ -77,7 +77,13 @@ pub const STARTED_OVER: u64 = 11
 
 const REASONS: u64 = 12
 
-const WORDS: u64 = 15
+const DECODE_INSTRUCTIONS: u64 = 15
+
+const DECODE_SAMPLES: u64 = 16
+
+const DECODE_MISSING: u64 = 17
+
+const WORDS: u64 = 18
 
 // What a check did with a body: replayed its proof, or checked it for the reason `why - CHECKED`.
 const REPLAYED: u8 = 1
@@ -138,8 +144,13 @@ pub type Sections: key {
     byte_count: u64,
     count: u64,
     done: List[Section],
-    // The CPU time the process had used at each instant a stage began or ended.
-    clocks: List[(u64, u64)],
+    clocks: List[(u64, Sample)],
+}
+
+pub type Sample: plain + key {
+    cpu: u64,
+    rss: u64,
+    peak: u64,
 }
 
 pub type CheckStats: key {
@@ -182,6 +193,9 @@ pub type StageRow: key {
     // Of every thread of the process, during the laps.
     cpu_ns: Option[u64],
     instructions: Option[u64],
+    rss_bytes: Option[u64],
+    rss_delta_bytes: Option[u64],
+    peak_rss_bytes: Option[u64],
     // Two's complement.
     heap: Option[u64],
     byte_count: Option[u64],
@@ -216,8 +230,12 @@ pub fn sections(on: bool) -> Sections {
 
 /// Keeps the CPU time the process had used at `at`. 0 is a clock that was not read.
 pub fn clocked(mut s: Sections, at: u64, cpu: u64) {
-    if s.enabled && at != 0 && cpu != 0 {
-        ir.push(mut s.clocks, (at, cpu))
+    sampled(mut s, at, cpu, (0, 0))
+}
+
+pub fn sampled(mut s: Sections, at: u64, cpu: u64, rss: (u64, u64)) {
+    if s.enabled && at != 0 {
+        ir.push(mut s.clocks, (at, Sample(cpu: cpu, rss: rss.0, peak: rss.1)))
     }
 }
 
@@ -226,7 +244,7 @@ pub fn clocked(mut s: Sections, at: u64, cpu: u64) {
 pub fn instant(mut s: Sections) -> u64 {
     let now = native.boundary()
     if s.enabled {
-        clocked(mut s, now, native.process_cpu_ns())
+        sampled(mut s, now, native.process_cpu_ns(), native.resident())
     }
     now
 }
@@ -235,7 +253,7 @@ pub fn instant(mut s: Sections) -> u64 {
 pub fn sections_from(on: bool, started: u64) -> Sections {
     let mut s = sections(on)
     if on {
-        clocked(mut s, started, native.process_cpu_ns())
+        sampled(mut s, started, native.process_cpu_ns(), native.resident())
     }
     take s
 }
@@ -245,23 +263,64 @@ pub fn cpu_between(s: Sections, from: u64, to: u64) -> Option[u64] {
     cpu_during(clock_map(s), [(from, to)])
 }
 
-fn clock_map(s: Sections) -> Map[u64, u64] {
-    let mut at: Map[u64, u64] = map.new()
+fn clock_map(s: Sections) -> Map[u64, Sample] {
+    let mut at: Map[u64, Sample] = map.new()
     for (instant, cpu) in s.clocks {
         ir.map_insert(mut at, instant, cpu)
     }
     take at
 }
 
-fn cpu_during(clocks: Map[u64, u64], laps: List[(u64, u64)]) -> Option[u64] {
+fn cpu_during(clocks: Map[u64, Sample], laps: List[(u64, u64)]) -> Option[u64] {
     if list.is_empty(laps) {
         return None
     }
     let mut sum = 0u64
     for (from, to) in laps {
-        sum += int.saturating_sub(ir.map_get(clocks, to)?, ir.map_get(clocks, from)?)
+        let first = ir.map_get(clocks, from)?
+        let last = ir.map_get(clocks, to)?
+        if first.cpu == 0 || last.cpu == 0 {
+            return None
+        }
+        sum += int.saturating_sub(last.cpu, first.cpu)
     }
     Some(sum)
+}
+
+fn measured(n: u64) -> Option[u64] {
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+fn measure_laps(mut r: StageRow, clocks: Map[u64, Sample]) {
+    r.cpu_ns = cpu_during(clocks, r.laps)
+    let mut delta = Some(0u64)
+    for (from, to) in r.laps {
+        let start = ir.map_get(clocks, from)
+        let end = ir.map_get(clocks, to)
+        if let Some(last) = end {
+            r.rss_bytes = measured(last.rss)
+            r.peak_rss_bytes = measured(last.peak)
+        } else {
+            r.rss_bytes = None
+            r.peak_rss_bytes = None
+        }
+        delta = match (delta, start, end) {
+            (
+                Some(d),
+                Some(a),
+                Some(b),
+            ) if a.rss != 0
+                && b.rss != 0 => Some(int.wrapping_add(d, int.wrapping_sub(b.rss, a.rss))),
+            _ => None,
+        }
+    }
+    if !list.is_empty(r.laps) {
+        r.rss_delta_bytes = delta
+    }
 }
 
 /// Opens a section in place of any still open. It must end within the lap and the phase it
@@ -402,6 +461,21 @@ pub fn stage_ns(s: CheckStats, stage: u64) -> Option[u64] {
 pub fn start(mut s: CheckStats) {
     if s.enabled {
         s.at = native.clock_ns()
+    }
+}
+
+pub fn decoded(mut s: CheckStats, before: Option[u64], after: Option[u64], count: u64, size: u64) {
+    if s.enabled {
+        spent(mut s, BODY_DECODE, count, size)
+        match (before, after) {
+            (Some(a), Some(b)) if b >= a => {
+                s.words[DECODE_INSTRUCTIONS] += b - a
+                s.words[DECODE_SAMPLES] += 1
+            },
+            _ => {
+                s.words[DECODE_MISSING] += 1
+            },
+        }
     }
 }
 
@@ -748,6 +822,9 @@ fn row(name: String, within: Option[String]) -> StageRow {
         queue_ns: None,
         cpu_ns: None,
         instructions: None,
+        rss_bytes: None,
+        rss_delta_bytes: None,
+        peak_rss_bytes: None,
         heap: None,
         byte_count: None,
         count: None,
@@ -819,6 +896,59 @@ fn close_parts(mut out: List[StageRow], place: u64) {
     }
 }
 
+fn combined(first: Option[u64], second: Option[u64]) -> Option[u64] {
+    Some(int.wrapping_add(first?, second?))
+}
+
+/// The executable is written after the compile report is assembled. This final lap of
+/// save belongs entirely to image_write, including on an artifact hit.
+pub fn image_written(
+    mut rows: List[StageRow],
+    s: Sections,
+    end: u64,
+    size: u64,
+    instructions: Option[u64],
+    heap: Option[u64],
+) {
+    if !s.enabled || s.at == 0 || end < s.at {
+        return
+    }
+    let mut image = row("image_write", Some("save"))
+    image.laps = [(s.at, end)]
+    image.elapsed_ns = Some(end - s.at)
+    image.self_ns = image.elapsed_ns
+    image.count = Some(1)
+    image.byte_count = Some(size)
+    image.instructions = instructions
+    image.heap = heap
+    measure_laps(mut image, clock_map(s))
+    for k in 0u64 .. list.len(rows) {
+        if rows[k].name != "save" || rows[k].within != None {
+            continue
+        }
+        let mut save = ir.dup(rows[k])
+        ir.push(mut save.laps, (s.at, end))
+        save.elapsed_ns = combined(save.elapsed_ns, image.elapsed_ns)
+        save.cpu_ns = combined(save.cpu_ns, image.cpu_ns)
+        save.instructions = combined(save.instructions, instructions)
+        save.heap = combined(save.heap, heap)
+        save.rss_bytes = image.rss_bytes
+        save.peak_rss_bytes = image.peak_rss_bytes
+        save.rss_delta_bytes = combined(save.rss_delta_bytes, image.rss_delta_bytes)
+        rows[k] = take save
+        list.insert(mut rows, k + 1, take image)
+        return
+    }
+    let mut save = ir.dup(image)
+    save.name = "save"
+    save.within = None
+    save.count = None
+    save.byte_count = None
+    save.self_ns = Some(0)
+    ir.push(mut rows, take save)
+    ir.push(mut rows, take image)
+}
+
 /// Ends the rows of a command, or of one program of it, that took `elapsed_ns` and `cpu_ns`.
 pub fn close_rows(mut out: List[StageRow], elapsed_ns: u64, cpu_ns: Option[u64]) {
     let mut whole = row("", None)
@@ -851,7 +981,7 @@ fn lap_row(name: String, laps: List[(u64, u64)], s: Sections) -> StageRow {
     }
     r.elapsed_ns = Some(elapsed)
     r.laps = ir.dup(laps)
-    r.cpu_ns = cpu_during(clock_map(s), laps)
+    measure_laps(mut r, clock_map(s))
     take r
 }
 
@@ -916,7 +1046,7 @@ fn section_rows(
     except: List[(u64, u64)],
     within: Option[String],
     s: Sections,
-    clocks: Map[u64, u64],
+    clocks: Map[u64, Sample],
 ) -> u64 {
     let first = list.len(out)
     let mut held = 0u64
@@ -940,7 +1070,7 @@ fn section_rows(
         ir.push(mut out[k].laps, (x.from, x.to))
     }
     for k in first .. list.len(out) {
-        out[k].cpu_ns = cpu_during(clocks, out[k].laps)
+        measure_laps(mut out[k], clocks)
     }
     held
 }
@@ -952,7 +1082,7 @@ fn check_rows(
     spans: List[(u64, u64)],
     within: Option[String],
     s: CheckStats,
-    clocks: Map[u64, u64],
+    clocks: Map[u64, Sample],
 ) -> u64 {
     let mut held = 0u64
     for stage in 0u64 .. list.len(s.counts) {
@@ -978,7 +1108,7 @@ fn check_rows(
         }
         held += elapsed
         r.elapsed_ns = Some(elapsed)
-        r.cpu_ns = cpu_during(clocks, r.laps)
+        measure_laps(mut r, clocks)
         let whole = elapsed == total
         if whole {
             r.count = Some(s.counts[stage])
@@ -1011,6 +1141,9 @@ fn check_rows(
             let mut b = row(body_name(kind), Some("bodies"))
             b.worker_work_ns = Some(s.words[3 * kind])
             b.count = Some(s.words[3 * kind + 1])
+            if kind == BODY_DECODE && s.words[DECODE_SAMPLES] > 0 && s.words[DECODE_MISSING] == 0 {
+                b.instructions = Some(s.words[DECODE_INSTRUCTIONS])
+            }
             if kind == BODY_DECODE || kind == BODY_CAPTURE {
                 b.byte_count = Some(s.words[3 * kind + 2])
             }
@@ -1063,7 +1196,7 @@ pub fn stage_rows(
     for r in tops {
         let place = list.len(out)
         ir.push(mut out, ir.dup(r))
-        out[place].cpu_ns = cpu_during(clocks, r.laps)
+        measure_laps(mut out[place], clocks)
         let held = check_rows(mut out, r.laps, Some(ir.dup(r.name)), s, clocks)
         out[place].self_ns = Some(option.unwrap_or(r.elapsed_ns, 0u64) - held)
         close_parts(mut out, place)
@@ -1116,7 +1249,10 @@ fn bytes_read(r: StageRow) -> Option[u64] {
 
 // The same for a stage that writes them to storage.
 fn bytes_written(r: StageRow) -> Option[u64] {
-    if r.name == "parse_write" || r.name == "object_write" || r.name == "history_write" {
+    if r.name == "parse_write"
+        || r.name == "object_write"
+        || r.name == "history_write"
+        || r.name == "image_write" {
         r.byte_count
     } else {
         None
@@ -1194,6 +1330,10 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
             Some(name) => quoted(name),
             None => "null",
         }
+        let delta = match r.rss_delta_bytes {
+            Some(n) => signed(n),
+            None => "null",
+        }
         let heap = match r.heap {
             Some(n) => signed(n),
             None => "null",
@@ -1206,6 +1346,9 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         string.push(mut out, ",\"cpu_ns\":\(number(r.cpu_ns))")
         string.push(mut out, ",\"instructions_u\":\(number(r.instructions))")
         string.push(mut out, ",\"heap_bytes\":\(heap)")
+        string.push(mut out, ",\"rss_bytes\":\(number(r.rss_bytes))")
+        string.push(mut out, ",\"rss_delta_bytes\":\(delta)")
+        string.push(mut out, ",\"peak_rss_bytes\":\(number(r.peak_rss_bytes))")
         string.push(mut out, ",\"bytes\":\(number(r.byte_count))")
         string.push(mut out, ",\"bytes_read\":\(number(bytes_read(r)))")
         string.push(mut out, ",\"bytes_written\":\(number(bytes_written(r)))")
@@ -1296,6 +1439,15 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         }
         if let Some(n) = r.instructions {
             string.push(mut out, " instructions_u=\(n)")
+        }
+        if let Some(n) = r.rss_bytes {
+            string.push(mut out, " rss_bytes=\(n)")
+        }
+        if let Some(n) = r.rss_delta_bytes {
+            string.push(mut out, " rss_delta_bytes=\(signed(n))")
+        }
+        if let Some(n) = r.peak_rss_bytes {
+            string.push(mut out, " peak_rss_bytes=\(n)")
         }
         if let Some(n) = r.heap {
             string.push(mut out, " heap_bytes=\(signed(n))")

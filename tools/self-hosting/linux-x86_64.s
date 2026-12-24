@@ -4406,6 +4406,90 @@
     xor eax, eax
     finish
 
+.section .text.status_hook,"ax"
+    mov r9, rdi
+    mov edi, -100
+    lea rsi, [rip + .Lstatus_path]
+    mov edx, 0x80000
+    xor r10d, r10d
+    mov eax, 257
+    syscall
+    test rax, rax
+    js .Lstatus_none
+    mov rdi, rax
+    mov rsi, [r9]
+    mov rdx, [r9 + 8]
+    xor eax, eax
+    syscall
+    mov r9, rax
+    mov eax, 3
+    syscall
+    mov rax, r9
+    test rax, rax
+    jns .Lstatus_done
+.Lstatus_none:
+    xor eax, eax
+.Lstatus_done:
+    finish
+.Lstatus_path:
+    .asciz "/proc/self/status"
+
+# Per-thread instructions:u, with enabled and running time as in the launcher trace.
+# A descriptor and a reading are both biased by one so zero means unavailable.
+.section .text.thread_hook,"ax"
+    test rdi, rdi
+    jnz .Lthread_existing
+    sub rsp, 96
+    mov rdi, rsp
+    mov ecx, 12
+    xor eax, eax
+    rep stosq
+    mov DWORD PTR [rsp + 4], 96
+    mov QWORD PTR [rsp + 8], 1
+    mov QWORD PTR [rsp + 32], 3
+    mov QWORD PTR [rsp + 40], 0x60
+    mov rdi, rsp
+    xor esi, esi
+    mov rdx, -1
+    mov r10, -1
+    mov r8d, 8
+    mov eax, 298
+    syscall
+    add rsp, 96
+    test rax, rax
+    js .Lthread_none
+    inc rax
+    finish
+.Lthread_existing:
+    cmp edi, 1
+    lea rdi, [rsi - 1]
+    jne .Lthread_close
+    sub rsp, 24
+    mov rsi, rsp
+    mov edx, 24
+    xor eax, eax
+    syscall
+    cmp rax, 24
+    jne .Lthread_failed
+    mov rax, [rsp + 16]
+    test rax, rax
+    jz .Lthread_failed
+    cmp rax, [rsp + 8]
+    jne .Lthread_failed
+    mov rax, [rsp]
+    inc rax
+    add rsp, 24
+    finish
+.Lthread_failed:
+    add rsp, 24
+    jmp .Lthread_none
+.Lthread_close:
+    mov eax, 3
+    syscall
+.Lthread_none:
+    xor eax, eax
+    finish
+
 .section .text.parallel_dispatch,"ax"
     mov ecx, 0x3ff000
     mov r8, [rcx + 2328]
