@@ -100,9 +100,8 @@ record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 `peak_snapshot`, `peak_callsite`, `mem_alloc_agg` and `budget_scope_summary`
 (11), `task`, `task_slice`, `causal_edge`, `host_stack_interval` and `io_op`
 (12), and `stage_interval`, `entity_link`, `unit_state_slice`, `unit_time`,
-`runtime_counter`, `runtime_gap`, `runtime_loss_footer`, `producer_event` and
-`incident` (13), and the machine code of sampled functions (14).
-No `incident` row is written today, and the timeline leaves out any that a file holds.
+`runtime_counter`, `runtime_gap`, `runtime_loss_footer` and `producer_event`
+(13), and the machine code of sampled functions (14).
 `host_stack_interval` records when a task ran host code, so a
 host-stack sample in `cpu_sample` names the task and source site that called it.
 `io_op` records each I/O operation, its callback time and its wait time.
