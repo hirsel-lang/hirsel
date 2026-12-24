@@ -498,12 +498,17 @@ classification applies to source reads and PACK-3 module compilation.
 The registry constructs `history` **only** from release leaves whose inclusion it verified at
 a trusted checkpoint of the registry routed for the child's scope. The uploader may supply
 proofs and bytes but cannot assert a verified history row. Supply a row for every distinct floor
-target in the closure; supplied rows for exact children must match their decoded headers too. The worker computes every root and decodes every C with the driver's
-canonical decoder. Verify the exact tested closure under
-[CAC-2](launch.md#content-addressed-publications), then perform the library front-end check
-with the installed toolchain. The worker's decoder applies the minimum check of packages MIN-4
-with the installed toolchain's version to the head and to every closure entry. An unsatisfied
-minimum is `Minimum(required, running)`: the package's minimum and the registry's version. For **each** floor compare the child's decoded identity,
+target in the closure; supplied rows for exact children must match their decoded headers too. The
+one [CAC-2](launch.md#content-addressed-publications) verifier computes every root, decodes
+every C and decides whether the entries are exactly the head's tested closure. Its limits
+apply beside the operator's, so an operator limit above them admits nothing more. It decodes the
+head first and then the other entries in the request's order, and the first entry it cannot
+read is the refusal, before anything about the closure. Decoding applies the minimum check of
+packages MIN-4 with the installed toolchain's version to the head and to every closure entry. An
+unsatisfied minimum is `Minimum(required, running)`: the package's minimum and the registry's
+version. The history and floor rules follow, then the library front-end check with the
+installed toolchain. That check binds each package identity once, so two tested pins of one
+package are refused here even on branches that do not meet. For **each** floor compare the child's decoded identity,
 version and root against both the binding and its verified history tuple. A self-declared
 SemVer, a label, or a valid proof from another scope's registry cannot establish a floor.
 Exact pins require the matching child's C; toolchain bindings come from the installed
@@ -1119,8 +1124,8 @@ For `invalid`, the message names the field or invariant that failed. For an
 unpublished dependency it names the package identity, expected root and registry
 origin when the release hint or frame identifies the package. A root mismatch
 reports the expected and published or computed roots. For `check-failed`, the
-message identifies missing closure input, missing floor history or a floor
-version mismatch when the compiler supplies that detail. Diagnostic values come
+message identifies unreadable package content by its root, missing closure input,
+missing floor history or a floor version mismatch when the compiler supplies that detail. Diagnostic values come
 from validated public package metadata. Proofs, credentials and raw worker
 diagnostics stay private. Clients display the message and use the code for
 programmatic handling.
