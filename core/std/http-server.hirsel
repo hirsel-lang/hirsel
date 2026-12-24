@@ -1168,7 +1168,7 @@ type ConnPool: send {
     start: Option[HandlerStart],
 }
 
-// The worker's channel ends. It leaves them in the job when the handler used neither.
+// The worker's channel ends. It leaves them in the job when both channels are empty.
 type WorkerEnds: send {
     requests: Sender[Demand],
     replies: Receiver[Pull]
@@ -1181,15 +1181,88 @@ type ChildDone[S: send, E: send]: send {
     answer: Result[Answer, HandlerError]
 }
 
+type HandlerWork[S: send, E: send]: send {
+    head: Box[HeadBox],
+    job: Box[Job[S]],
+    state: E,
+    allowance: u64
+}
+
+type HandlerWorker[S: send, E: send] {
+    child: Task[Option[ChildDone[S, E]]],
+    submit: Sender[HandlerWork[S, E]],
+    completed: Receiver[ChildDone[S, E]]
+}
+
+type HandlerQueue[S: send, E: send]: send {
+    jobs: Receiver[HandlerWork[S, E]],
+    results: Sender[ChildDone[S, E]]
+}
+
 fn handle_in_child[S: send, E: send](
-    take head: Box[HeadBox],
-    take job: Box[Job[S]],
-    take state: E,
+    take first: HandlerWork[S, E],
     invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
-) -> ChildDone[S, E] waits {
-    let mut held = take job
-    let answer = invoke(mut held, head, state)
-    ChildDone(head: take head, job: take held, state: take state, answer)
+    take queue: Option[HandlerQueue[S, E]],
+) -> Option[ChildDone[S, E]] waits {
+    let mut work = take first
+    loop {
+        let HandlerWork(head: take head, job: take job, state: take state, allowance) = take work
+        let mut held = take job
+        let answer = if option.is_some(queue) {
+            result.unwrap(
+                bound bytes allowance {
+                    invoke(mut held, head, state)
+                },
+            )
+        } else {
+            invoke(mut held, head, state)
+        }
+        let done = ChildDone(head: take head, job: take held, state: take state, answer)
+        let Some(q) = view queue else {
+            return Some(take done)
+        }
+        if option.is_none(done.job.ends) {
+            return Some(take done)
+        }
+        if let Error(short) = task.give_back(bytes 18446744073709551615) {
+            result.unwrap(task.give_back(bytes short.available))
+        }
+        if let Error(_) = channel.send(q.results, take done) {
+            return None
+        }
+        work = match channel.receive(q.jobs) {
+            Ok(take next) => take next,
+            Error(_) => return None,
+        }
+    }
+}
+
+fn dispatch_handler[S: send, E: send](
+    tasks: Tasks,
+    take work: HandlerWork[S, E],
+    invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
+    take idle: Option[HandlerWorker[S, E]],
+) -> Result[HandlerWorker[S, E], Capacity] waits {
+    let allowance = work.allowance
+    if let Some(take kept) = take idle {
+        let mut active = take kept
+        task.widen(mut active.child, bytes allowance)?
+        result.unwrap(channel.send(active.submit, take work))
+        return Ok(take active)
+    }
+    let (submit, jobs): (Sender[HandlerWork[S, E]], Receiver[HandlerWork[S, E]]) = channel.new(1)
+    let (results, completed): (Sender[ChildDone[S, E]], Receiver[ChildDone[S, E]]) = channel.new(1)
+    let queue = HandlerQueue(jobs: take jobs, results: take results)
+    let child = task.try_spawn(
+        tasks,
+        bytes allowance,
+        take work,
+        invoke,
+        Some(take queue),
+        handle_in_child,
+    )
+        ?=> |(cap, _)| cap
+    Ok(HandlerWorker(child: take child, submit: take submit, completed: take completed))
 }
 
 fn fit_reply[S: send](
@@ -1364,6 +1437,10 @@ fn run_handler[S: send](
                 ContentLength(n) => Some(n),
                 Empty => Some(0u64),
                 _ => None
+            },
+            buffered: match req.inline_body {
+                Some(data) if job.cfg.body_ms != 0 => list.len(data),
+                _ => 0u64,
             },
             body_max: job.body_max,
             read_control: view job.control,
@@ -1756,6 +1833,7 @@ fn handle[S: send, E: send, P: shareable + send](
     take wire_body: Box[WireBody],
     mut trace: Option[RequestTrace],
     mut pool: ConnPool,
+    mut worker: Option[HandlerWorker[S, E]],
     turn: u64,
     meta: http_connection_fields.RequestHead,
     frame: Framing,
@@ -1775,6 +1853,11 @@ fn handle[S: send, E: send, P: shareable + send](
     mut moved: Option[SocketMove],
 ) -> (Step, Box[WireBody]) waits {
     let mut b = take wire_body
+    if option.is_some(worker) {
+        if let Error(_) = (bound bytes cfg.handler_bytes {}) {
+            worker = None
+        }
+    }
     let mut normalized: List[String] = match replace(mut pool.segments, None) {
         Some(take kept) => take kept,
         None => list.new(),
@@ -2099,41 +2182,40 @@ fn handle[S: send, E: send, P: shareable + send](
     ))
     let worker_head = option.unwrap(replace(mut pool.head, None))
     let worker_state = option.unwrap(replace(mut state, None))
+    let work = HandlerWork(
+        head: take worker_head,
+        job: take job,
+        state: take worker_state,
+        allowance: bytes_left,
+    )
+    let mut reuse: Option[(Sender[HandlerWork[S, E]], Receiver[ChildDone[S, E]])] = None
     let started = if let Some(n) = entry.route.steps {
+        worker = None
         match (
             bound steps n {
-                task.try_spawn(
-                    tasks,
-                    bytes bytes_left,
-                    take worker_head,
-                    take job,
-                    take worker_state,
-                    invoke,
-                    handle_in_child,
-                )
+                task.try_spawn(tasks, bytes bytes_left, take work, invoke, None, handle_in_child)
             }
         ) {
-            Ok(take child) => take child,
+            Ok(Ok(take child)) => Ok(take child),
+            Ok(Error((cap, _))) => Error(cap),
             Error(_) => {
-                note = Some(Selected(arc.share(entry.name), entry.route.steps, StepAdmission(n)));
+                note = Some(Selected(arc.share(entry.name), entry.route.steps, StepAdmission(n)))
                 return (reject(mut b, 500), take b)
             },
         }
     } else {
-        task.try_spawn(
-            tasks,
-            bytes bytes_left,
-            take worker_head,
-            take job,
-            take worker_state,
-            invoke,
-            handle_in_child,
-        )
+        match dispatch_handler(tasks, take work, invoke, replace(mut worker, None)) {
+            Ok(HandlerWorker(child: take child, submit: take tx, completed: take rx)) => {
+                reuse = Some((take tx, take rx))
+                Ok(take child)
+            },
+            Error(cap) => Error(cap),
+        }
     }
     let mut child = match take started {
         Ok(take child) => take child,
-        Error((cap, _)) => {
-            note = Some(Selected(arc.share(entry.name), entry.route.steps, WorkerAdmission(cap)));
+        Error(cap) => {
+            note = Some(Selected(arc.share(entry.name), entry.route.steps, WorkerAdmission(cap)))
             return (reject(mut b, 500), take b)
         },
     }
@@ -2190,7 +2272,7 @@ fn handle[S: send, E: send, P: shareable + send](
                 handler_done = true
                 break
             },
-            LendBody(take boxed) => {
+            LendBody(take boxed, consumed) => {
                 let BodyLoan(
                     source: take loan,
                     deliver: take to,
@@ -2203,6 +2285,10 @@ fn handle[S: send, E: send, P: shareable + send](
                     // try_send-drop-ok: requester-owned reply; failure means it gave up
                     let _ = channel.try_send(to, Error(e))
                     continue
+                }
+                if consumed != 0 {
+                    b.input_at += consumed
+                    advance_body_payload(mut b.decoder, consumed)
                 }
                 let loan_clock = b.clock
                 let loan_stop = share_signal(b.stop)
@@ -2284,7 +2370,36 @@ fn handle[S: send, E: send, P: shareable + send](
             _ => break,
         }
     }
-    let joined = task.join(take child)
+    let joined = if let Some((take tx, take rx)) = take reuse {
+        if handler_done {
+            match channel.receive(rx) {
+                Ok(take done) => {
+                    worker = Some(HandlerWorker(
+                        child: take child,
+                        submit: take tx,
+                        completed: take rx,
+                    ))
+                    Ok(take done)
+                },
+                Error(_) => match task.join(take child) {
+                    Error(take e) => Error(take e),
+                    Ok(_) => fail("missing handler result"),
+                },
+            }
+        } else {
+            drop(take tx)
+            match task.join(take child) {
+                Ok(Some(take done)) => Ok(take done),
+                Ok(None) => Ok(result.unwrap(channel.receive(rx))),
+                Error(take e) => Error(take e),
+            }
+        }
+    } else {
+        match task.join(take child) {
+            Ok(take done) => Ok(option.unwrap(take done)),
+            Error(take e) => Error(take e),
+        }
+    }
     if timed_out {
         if let Ok(
             ChildDone(head: take returned_head, job: take done, state: take back, ..),
