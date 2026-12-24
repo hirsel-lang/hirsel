@@ -358,7 +358,7 @@ A commit over the cap returns `Refused(Cache(Capacity { requested, available }))
 
 ## `store.dirty_bytes`
 
-Store binds this `u64` at open. Tiered disk writers. Defaults to the funded writer parameter q. The resident share must cover cache, cut pins, dirty bytes, pager bytes and the 64 MiB Memory floor.
+Store binds this `u64` at open. Tiered disk writers. The most memory that changed Tiered pages and blobs may hold until they are written to packs. A commit that reaches it writes them out before it returns, so one commit can pass it by its own pages, and a larger value means fewer of these writes. Defaults to the funded writer parameter q. The resident share must cover cache, cut pins, dirty bytes, pager bytes and the 64 MiB Memory floor.
 
 <a id="store-pager-task-bytes"></a>
 
