@@ -47,6 +47,15 @@ Root-owned 0755 system tools remain usable. Relative images open beneath
 the transferred cwd. Linux executes the opened descriptor with execveat
 and CLOEXEC. Darwin checks the opened file, then spawns it in place by path.
 
+A frame with an image SHA-256 starts only that file. Linux takes a read lease on the
+opened file, hashes it, checks that the lease still holds and executes the same
+descriptor. The lease ends when the child has started, and its break signal is SIGURG,
+which is ignored by default. A file open for writing gives errno 26, and other bytes
+give 74. A file of another owner, or on a file system without leases, is hashed
+without one. Darwin starts the image suspended, then hashes the opened file and
+compares the child's code hash with the frame's. A mismatch kills the child before
+it runs and gives errno 94. A frame of zeros in both fields starts any image.
+
 Frames use a little-endian u32 body size followed by a byte tag and fields.
 Integers below are little-endian. A string has a u32 byte count. Each vector
 has a u64 element count. A received descriptor batch belongs to byte zero of
@@ -54,7 +63,7 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 
 | Tag | Body after tag | Rights |
 | --- | --- | --- |
-| 01 | u64 id, u8 mode, two u64 I/O words, image string, argv and envp string vectors | one cwd |
+| 01 | u64 id, u8 mode, two u64 I/O words, 32-byte image SHA-256, 20-byte code hash, image string, argv and envp string vectors | one cwd |
 | 02 | u64 id, u8 signal (0 INT, 1 TERM, 2 KILL) | none |
 | 03 | u64 id to release | none |
 | 04 | u64 id to join after an exit or wait failure | none |
@@ -66,10 +75,11 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 Stream words are three booleans. Terminal mode 2 uses u16 columns and
 rows and returns one master in bit zero.
 
-The READY identity is `0.1.0-574da1e968200b95`. The [Exec test](../hirsel-native-tests/exec.hirsel)
+The READY identity is `0.1.0-e063e2773168f889`. The [Exec test](../hirsel-native-tests/exec.hirsel)
 passes these 22 bytes to the [client](tests/client.hirsel) for comparison
 with the helper's first frame. Change the protocol identity, helper and
-[supervisor](../tests/fullstack/supervise.hirsel) together.
+[supervisor](../tests/fullstack/supervise.hirsel) together, with the
+[pack host](../../tools/pack-host/host/helper.hirsel), which also sends these frames.
 
 The session reserves 8 MiB per incoming frame including its prefix and
 16 MiB for pointer vectors. Malformed or oversized frames end the session.

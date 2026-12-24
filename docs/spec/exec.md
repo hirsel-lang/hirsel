@@ -213,7 +213,9 @@ follows the domain string. Each form token starts with a byte
 a prefix followed by its SHA-256). A literal carries a length and bytes, token 3 carries the
 helper's destination, and token 4 carries the prefix and then the destination. After the
 directories of each selected profile comes one byte: 0, 1 for a profile that allows a
-terminal, or 2 for a bundled helper, whose fixed keys are the reserved name prefixes. The
+terminal, or 2 for a bundled helper, whose fixed keys are the reserved name prefixes. On
+macOS the bytes that a program carries, but not the digest, end in the bundled images and
+their code hashes: a count, then each image path in bytewise order with 20 bytes. The
 approval line of a profile that allows a terminal ends in `, terminal`.
 
 A runtime refuses a record with any other domain string, so the child does not start. The
@@ -285,8 +287,10 @@ the same digest as before. The approval line names the resolved image path.
 
 An install record can also name helper programs under `bundled`, each with its image, the
 environment names that the helper's manifest declares and `any_env` for a manifest that
-declares `Env` without a name. A grant selects a helper by that name. The runtime applies
-these rules at every start, and `exec.spawn` returns `Denied` when one of them refuses it:
+declares `Env` without a name. On macOS each also has `code`, the 40 lowercase hex digits of
+the image's code directory hash. The build requires it there and refuses it elsewhere. A grant
+selects a helper by that name. The runtime applies these rules at every start, and `exec.spawn`
+returns `Denied` when one of them refuses it:
 
 - No argument, at any position, is a program option: none starts with "--hirsel-".
 - Each variable is one that the helper declares, is given once, and does not start with
@@ -294,6 +298,38 @@ these rules at every start, and `exec.spawn` returns `Denied` when one of them r
   helper receives nothing else, so it never inherits a variable.
 - `dir` is `"."` and `path` is empty. The helper starts in the working directory of the
   program that starts it.
+
+Every start of a bundled helper runs the recorded bytes or nothing. The program keeps running
+when a helper is refused, and `exec.spawn` returns one of these errors, none of which means
+that the file is missing:
+
+| Error | Meaning |
+|---|---|
+| `Other(74)` on Linux, `Other(94)` on macOS | The helper does not match its record. |
+| `Other(26)`, Linux only | Something has the helper open for writing. |
+
+- On Linux the runtime hashes the opened file under a read lease and executes that same open
+  file. A process that opens the helper for writing meanwhile waits until the start is over, or
+  the start is refused.
+- On macOS the helper is created suspended. It runs only if the file then has the recorded
+  SHA-256 and the process has the recorded code hash, and is killed otherwise.
+- A start checks the helper, and on macOS also the recorded files that are not helpers, because
+  its libraries are opened by path. The program's own start checks every recorded file.
+- A Linux helper that Hirsel builds loads no shared library from the installation. It names only
+  host libraries, without a search path, and its foreign code cannot
+  [load one by name](foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking).
+
+What this does not cover:
+
+- On Linux a file owned by a user other than the program's, or on a file system without leases,
+  is hashed without a lease. A process that may write that file can change it between the hash and
+  the start.
+- The lease on an overlay file system does not see a writer that has the file of a lower layer
+  open.
+- A network file system that supports leases but does not give one, such as NFSv4 without a
+  delegation or SMB without an oplock, refuses the start with `Other(26)`.
+- On macOS a file changed after the check is stopped by the kernel, which kills the helper at the
+  first changed page.
 
 A host profile in the same policy can start a helper through a launcher. In its `args`,
 `Bundled("name")` stands for the helper's absolute path and `BundledSha256("prefix", "name")`
@@ -654,7 +690,9 @@ Laws:
   executable, and a tool that resolves `$ORIGIN` (Linux) or `@executable_path` (macOS);
 - a profile path that is a symlink, a directory, a file without an execute bit or a file
   that someone other than a root owner may write refuses the launch, and the same change
-  after launch makes later spawns refuse with `Other(errno)`.
+  after launch makes later spawns refuse with `Other(errno)`;
+- a bundled helper whose file differs from its record, or is open for writing on Linux, does not
+  start, and the helper process survives a writer that arrives while it hashes.
 
 ## Owning a child
 
