@@ -298,7 +298,8 @@ An `.eh_frame` section that does not split into rows is refused: `FFI-3: archive
 member N has an .eh_frame section that does not split into rows, which the native layout cannot
 place`. A member without one is accepted. The section is not loaded, so a stripped program has
 no such rows, and `backtrace` or an exception inside the process does not see them: no unwind
-crosses from archive code into the program.
+crosses from archive code into the program. `.symtab` names each call stub `hirsel_foreign_call.S`,
+where S is the C symbol that it calls.
 
 The member, symbol, feature, prefix and ABI rows of the table are written for an ELF target
 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`). The other rows, and the import
