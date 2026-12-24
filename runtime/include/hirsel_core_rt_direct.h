@@ -44,7 +44,7 @@ uint8_t hirsel_core_inbox_drop(HirselCoreContext *, HirselCoreChannel *);
 bool hirsel_core_direct_yield(HirselCoreContext *);
 /* Foreign calls. resolve returns null when the library or symbol is missing.
    cleanup releases the live foreign handles the path table finds in value. */
-void *hirsel_core_foreign_resolve(HirselCoreContext *, const void *library, const void *name, const void *version);
+void hirsel_core_foreign_resolve(void *base, const void *rows, uint64_t count);
 uint8_t hirsel_core_foreign_call(HirselCoreContext *, const void *call, void *args, void *out, uint64_t site);
 void hirsel_core_foreign_cleanup(HirselCoreContext *, void *value, const void *paths, uint64_t words);
 /* Typed decode: the limits in order, then the output slot. Returns the status. */

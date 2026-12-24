@@ -39,7 +39,6 @@ extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_os_run_with_sources(Word *, Word, Word, Entry);
 extern uint8_t hirsel_core_os_run_without_digest(Word *, Word, Word, Entry);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
-extern void *hirsel_core_foreign_resolve(Word, const char *, const char *, const char *);
 extern Word hirsel_core_causes_take(Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
@@ -183,7 +182,6 @@ static uint8_t foreign_entry(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_entry_grant(cfg, 9, 0) == 10);
     assert(hirsel_core_entry_grant(cfg, 12, 0) == 13);
     assert(!hirsel_core_entry_grant(cfg, 12, 1));
-    assert(hirsel_core_foreign_resolve(ctx, NULL, "strlen", NULL));
     Word call[6] = {(Word)add_one}, args[2] = {41}, result = 0;
     assert(!hirsel_core_foreign_call(ctx, call, args, &result, 7) && result == 42);
     call[4] = 1UL << 8; // waiting call
@@ -195,7 +193,6 @@ static uint8_t foreign_entry(Word ctx, Word cfg, Word out) {
 static uint8_t tasks_only(Word ctx, Word cfg, Word out) {
     (void)out;
     assert(!hirsel_core_entry_grant(cfg, 12, 0));
-    assert(!hirsel_core_foreign_resolve(ctx, NULL, "strlen", NULL));
     Word call[6] = {(Word)add_one}, args[2] = {41}, result = 99;
     assert(hirsel_core_foreign_call(ctx, call, args, &result, 9) == 1 && result == 99);
     Word cause = hirsel_core_causes_take(ctx);

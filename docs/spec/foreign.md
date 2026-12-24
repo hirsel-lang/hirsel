@@ -437,6 +437,9 @@ and the image records the library by its install name or soname. The host's load
 each linked library when the process starts. A host that lacks the library, or whose copy
 lacks an imported symbol, refuses to start the process, with the loader's own message, and
 an image that links a library loads it whether or not the run holds the grant.
+On Linux the image finds the imported symbols itself, before any code of the program runs, so
+the message for a missing symbol is Hirsel's: `not started: libxkbcommon.so.0 has no symbol
+xkb_context_new`, with exit status 103.
 A linked system library is a direct load in FFI-2's closure audit, so a Linux Place subject
 to P3 admits no archive whose row declares one.
 
