@@ -16,7 +16,7 @@ printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel
 "$h" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" \
   evidence race explore shell repro reduction starvation laws \
-  coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind entry timeouts doc
+  coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind fixture entry timeouts doc
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice.
@@ -39,6 +39,7 @@ Nightly runs these:
 | `coverage_targets` | `--coverage-targets` narrows the uncovered list to the given lines. |
 | `corpus` | A saved failure is replayed before a fresh search, a changed failure is told apart, and a stale case is retired. |
 | `rebind` | `--rebind-dir` moves one directory grant for one exact test or for a program run, keeps its rights and the other bindings, reuses no cached run and prints a receipt. |
+| `fixture` | `--fixture` binds only the parameter it names, read-only, wherever that parameter stands. Every other `Dir` keeps its own grant and still needs its approval. |
 | `entry` | `--entry DEF -o FILE` builds one entry's binary from a package that lists refused sources, and refuses an entry that does not exist. |
 | `timeouts` | Command and compile limits stop with status 71 and name the limit. A running test spends no compile budget, a flag replaces the manifest's budget, a bad limit is refused, and a budget that runs out inside a large function names it. |
 | `doc` | `--doc` runs each Hirsel fence of the production modules and no ordinary test, reaches the package through its public API, and names a failure at its source line. |

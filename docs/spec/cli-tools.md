@@ -927,9 +927,12 @@ strings. `hirsel test` exits 0 when every selected test and every case passes,
 refusal case.
 
 A local `hirsel test --all --fixture NAME=DIR` makes an existing directory available
-to a test's `Dir` parameter named `NAME`, with read-only authority. A manifest's
-`ReadOnlyDir("NAME")` or `InstalledDir("NAME")` can also refer to the binding. A relative `DIR` resolves
-from the invoking directory. A workspace test passes explicit `--grant Exec=…`
+to a test's `Dir` parameter named `NAME`, with read-only authority. The test's other
+`Dir` parameters, and those of other tests, take the manifest's directory grants in
+order and still need their approval, such as `--grant Fs`. Tests that need separate
+launches each receive the fixture they name. A manifest's
+`ReadOnlyDir("NAME")` or `InstalledDir("NAME")` can also refer to the binding, and then
+fills no other parameter. A relative `DIR` resolves from the invoking directory. A workspace test passes explicit `--grant Exec=…`
 and `--grant Foreign=…` options to each selected member. A `Foreign[I]` parameter
 needs a test binding for its exact interface. A manifest's `Foreign("DEFINITION")`
 grant supplies that binding. An external native interface also requires explicit host
