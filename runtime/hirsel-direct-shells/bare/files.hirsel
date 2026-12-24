@@ -16,9 +16,12 @@ const cwd_right: Inline[u64, 2] = [0x7265766f63736964, 0x6477635f]
 // read_root
 const root_right: Inline[u64, 2] = [0x6f6f725f64616572, 0x74]
 
+// read_posix_metadata
+const posix_right: Inline[u64, 3] = [0x736f705f64616572, 0x646174656d5f7869, 0x617461]
+
 // The low byte of a record's rights holds the public DirRight bits:
 // read_link_data, classify_executable, create_executable, create_link,
-// discover_cwd and read_root. The bits above it are local to the descriptor registry.
+// discover_cwd, read_root and read_posix_metadata. The bits above it are local to the descriptor registry.
 // Restricting to the empty set drops every public right but never read_only.
 @private_kernel
 fn discover_cwd() -> u64 noalloc {
@@ -28,6 +31,11 @@ fn discover_cwd() -> u64 noalloc {
 @private_kernel
 fn read_root() -> u64 noalloc {
     32
+}
+
+@private_kernel
+fn read_posix() -> u64 noalloc {
+    64
 }
 
 @private_kernel
@@ -171,6 +179,8 @@ fn file_right(p: u64, n: u64) -> u64 noalloc {
         discover_cwd()
     } else if matches_text(p, n, rt.global(root_right), 9) {
         read_root()
+    } else if matches_text(p, n, rt.global(posix_right), 19) {
+        read_posix()
     } else {
         0
     }
@@ -205,7 +215,7 @@ fn dir_bits(dir: u64, id: u64) -> u64 noalloc {
     let bits = rt.load64(dir + 8)
     if (id & 0x4000000000000000) != 0 {
         let kept = if (bits & view_inspect()) != 0 {
-            view_inspect() | discover_cwd() | read_root() | 3
+            view_inspect() | discover_cwd() | read_root() | read_posix() | 3
         } else {
             0
         }
@@ -253,7 +263,7 @@ pub fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, subset: u8, site: u64) -
     let bits = rt.u64(subset)
     if p == 0 {
         c.hirsel_core_served_restrict(ctx, id, bits, site)
-    } else if bits >= 64 || (dir_bits(p, id) & bits) != bits {
+    } else if bits >= 128 || (dir_bits(p, id) & bits) != bits {
         result(0, 2, 0)
     } else {
         let selected = if bits == 0 {
@@ -534,6 +544,14 @@ pub fn hirsel_core_host_dir_entry(
                 dir_request(ctx, op, id, name, 0, 0u8, site)
             }
         }
+    } else if op == 87u8 {
+        if data != 0 && nested_name(name) {
+            if dir == 0 {
+                answer = dir_request(ctx, op, id, name, data, 0u8, site)
+            } else if can_inspect(dir_bits(dir, id), read_posix() | 2) {
+                answer = posix_metadata(ctx, rt.load64(dir), name, data, site)
+            }
+        }
     } else if dir == 0 && component_name(name, 0) {
         if (op == 84u8 && data == 0)
             || (op == 83u8 && data != 0)
@@ -758,10 +776,60 @@ pub fn hirsel_core_host_stat(
 }
 
 @private_kernel
-fn local_stat(ctx: u64, op: u8, record: u64, name: u64, site: u64) -> StatOutcome noalloc {
-    let buf = rt.stack_alloc(160, 8)
+fn stat_kind(buf: u64) -> u8 noalloc {
+    let kind = stat_mode(buf) & 0xf000
+    if kind == 0x8000 {
+        0u8
+    } else if kind == 0x4000 {
+        1u8
+    } else if kind == 0xa000 {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+// Describes a nested name beneath base itself, never what a link there names. A single
+// component takes one system call.
+@private_kernel
+fn named_info(ctx: u64, op: u64, base: u64, name: u64, buf: u64, site: u64) -> u64 noalloc {
     let path = rt.stack_alloc(4096, 8)
     let leaf = rt.stack_alloc(8, 8)
+    if c.hirsel_core_test_io_probe(ctx, op, site) {
+        0 - 5
+    } else {
+        let parent = pin_parent(base, name, path, leaf, false)
+        if rt.sys_errno(parent) != 0 {
+            parent
+        } else {
+            let found = leaf_info(parent, rt.load64(leaf), buf)
+            unpin(base, parent)
+            found
+        }
+    }
+}
+
+// Fills four words at out: the owner with the mode at bit 32 and the kind at bit 48, then the
+// size and the modification and change times.
+@private_kernel
+fn posix_metadata(ctx: u64, base: u64, name: u64, out: u64, site: u64) -> Outcome noalloc {
+    let buf = rt.stack_alloc(160, 8)
+    let rc = named_info(ctx, 87, base, name, buf, site)
+    if rc != 0 {
+        directory_error(rc)
+    } else {
+        let mode = stat_mode(buf) & 0xfff
+        rt.store64(out, stat_owner(buf) | (mode << 32) | (rt.u64(stat_kind(buf)) << 48))
+        rt.store64(out + 8, stat_size(buf))
+        rt.store64(out + 16, stat_modified(buf))
+        rt.store64(out + 24, stat_changed(buf))
+        result(0, 0, 0)
+    }
+}
+
+@private_kernel
+fn local_stat(ctx: u64, op: u8, record: u64, name: u64, site: u64) -> StatOutcome noalloc {
+    let buf = rt.stack_alloc(160, 8)
     let mut rc = 0 - 13
     let mut inode = 0
     let mut answer = result(0, 2, 0)
@@ -772,37 +840,16 @@ fn local_stat(ctx: u64, op: u8, record: u64, name: u64, site: u64) -> StatOutcom
             c.hirsel_core_host_fstat(rt.load64(record), buf)
         }
     } else if op == 46u8 && record != 0 && nested_name(name) {
-        rc = if c.hirsel_core_test_io_probe(ctx, 46, site) {
-            0 - 5
-        } else {
-            let base = rt.load64(record)
-            let parent = pin_parent(base, name, path, leaf, false)
-            if rt.sys_errno(parent) != 0 {
-                parent
-            } else {
-                let found = leaf_info(parent, rt.load64(leaf), buf)
-                unpin(base, parent)
-                found
-            }
-        }
+        rc = named_info(ctx, 46, rt.load64(record), name, buf, site)
     }
     if rc == 0 {
-        let kind = stat_mode(buf) & 0xf000
         inode = rt.load64(buf + 8)
         answer = Outcome(
             value: stat_size(buf),
             error: 0,
             written: stat_modified(buf),
             status: 0u8,
-            kind: if kind == 0x8000 {
-                0u8
-            } else if kind == 0x4000 {
-                1u8
-            } else if kind == 0xa000 {
-                2u8
-            } else {
-                3u8
-            },
+            kind: stat_kind(buf),
         )
     } else {
         answer = directory_error(rc)
