@@ -85,9 +85,16 @@ cp -R "$d/known" "$d/stored" "$d/spin" "$d/alloc" "$d/copy" "$work/"
 cp "$d/residue/kernel.hirsel" "$work/"
 cp "$d/residue/inputs.json" "$work/residue.json"
 cp -R core/vendor "$work/vendor"
+# The build of a program that reads outside its folder names the digest to approve.
+approved() {
+  said=$("$@" 2>&1) && return
+  printf '%s\n' "$said" >&2
+  digest=$(printf '%s\n' "$said" | sed -n 's/.*--approve \(sha256:[0-9a-f]*\).*/\1/p')
+  [ -n "$digest" ] && "$@" --approve "$digest"
+}
 (
   cd "$work"
-  "$h" build known --frozen --release --prof-markers -o known.bin
+  approved "$h" build known --frozen --release --prof-markers -o known.bin
   "$h" build stored --frozen --release --report-frames --package-store vendor -o stored.bin
   id=$(readelf -n known.bin | awk '/Build ID/ { print $3 }')
   cp ".build-id/${id:0:2}/${id:2}.debug" known.debug
@@ -241,9 +248,16 @@ if [ -n "${LINUX:-}" ]; then
   # The cases write these again, and an export never replaces a file.
   rm -f "$work"/linux/*.{folded,pprof,html}
 fi
+# The build of a program that reads outside its folder names the digest to approve.
+approved() {
+  said=$("$@" 2>&1) && return
+  printf '%s\n' "$said" >&2
+  digest=$(printf '%s\n' "$said" | sed -n 's/.*--approve \(sha256:[0-9a-f]*\).*/\1/p')
+  [ -n "$digest" ] && "$@" --approve "$digest"
+}
 (
   cd "$work"
-  "$h" build known --frozen --release -o known.bin
+  approved "$h" build known --frozen --release -o known.bin
   cp known.bin.dSYM/Contents/Resources/DWARF/known.bin known.sym
   # macOS samples a program only when it is signed for that.
   echo '<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>' > allow.plist
