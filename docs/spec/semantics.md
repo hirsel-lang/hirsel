@@ -925,9 +925,8 @@ other `T` or `n` is refused at the type.
 **Positions.** A vector type is admitted wherever a plain type is: as the type of a local, a
 parameter, a result or an expression; as a field of a record or of a variant, a tuple
 component and an `Inline` element; as a type argument of a built-in type, a declared type or
-a function; in a callable type; as a capture; and as the type of a constant, which is a
-computed one, since only a call makes a vector
-([LANG-20](language.md#lang-20-constants)). A type that holds a vector gets its kind,
+a function; in a callable type; and as a capture. [LANG-20](language.md#lang-20-constants)
+says where a constant may hold one. A type that holds a vector gets its kind,
 bounds, size and charges by the ordinary rules
 ([OWN-2](ownership.md#own-2-type-summaries), OWN-4,
 [MEM-24](budgets.md#mem-24-logical-charges)), from a plain member of that size with those
