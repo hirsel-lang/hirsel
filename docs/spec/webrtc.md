@@ -22,7 +22,7 @@ and `flexfec-03` wire profiles, including the libwebrtc extensions and 3GPP vide
 [TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement) owns key and counter lifetimes.
 [NET-15 through NET-17](net.md#udp) own UDP authority and batch commitment.
 
-The package is `hirsel.ai/webrtc_sfu@1`, published from the
+The package is `hirsel.ai/webrtc_sfu@2`, published from the
 [realtime repository](https://github.com/hirsel-lang/realtime/tree/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webrtc_sfu).
 A service binds it, and binds `hirsel.ai/turn@1` when it names TURN types. The service entry point is
 `signal.serve_pool`.

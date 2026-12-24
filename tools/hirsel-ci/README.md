@@ -361,7 +361,7 @@ hirsel_ci lint
   Also supply `place_sdk/` from `hirsel sdk hirsel HOLDER -o place_sdk` on the
   built fleet holder. The SDK package takes its name from that directory.
   Supply the package store below. Extract the authenticated public Iroh tree
-  to `iroh@a07e9256e21a7ffc90fc8141861bbdf53acb2137/` there. The native client,
+  to `iroh@907b2a1f0ce7dc9938ba3a381f7bb99e74925815/` there. The native client,
   witness and transport fixtures share that revision and resolve QUIC and
   multipath from its `vendor/`.
 * Run from an ordinary clone or an approved [linked worktree](#linked-worktrees).

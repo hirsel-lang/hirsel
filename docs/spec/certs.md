@@ -401,7 +401,7 @@ A DNS request's `Unsent` is `DnsError.Unreached`, and its `Doubt` is
 ### CERT-9: The host starts `certs@1`
 
 `certs@1` is part of the platform installation. Its serving child is a dedicated
-Execution of the installed `certs_host` helper, which links `hirsel.ai/certs@1` at a
+Execution of the installed `certs_host` helper, which links `hirsel.ai/certs@2` at a
 vendored root. The catalog host starts, stops and restarts it through the launcher as
 it does any group's serving child.
 

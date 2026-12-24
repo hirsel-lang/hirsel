@@ -1166,7 +1166,7 @@ post-send stall.
 
 ## FLT-6: Code trust, revocation clearance, transport and bucket boundaries
 
-- **Transport.** Pinned [QUIC](quic.md) (`quic@1`) using SPKI netmap pins directly (no fleet
+- **Transport.** Pinned [QUIC](quic.md) (`quic@3`) using SPKI netmap pins directly (no fleet
   CA). Every peer-authenticated request verifies the connection's authenticated pin via
   `quic.peer_pin` and binds it to the claimed peer **node identity** (`NodeId`) against the
   current enrolled roster/netmap pin set — never accepting an unverified peer-declared `NodeId`

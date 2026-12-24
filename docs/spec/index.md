@@ -146,12 +146,12 @@ The [RTP and RTCP specification](rtp.md) defines the sans-IO `rtp` package: head
 extensions, RTCP, retransmission, congestion control, pacing and stream rewriting (built; `rtp@1`).
 The [HTTP specification](http.md) defines std `http` and the Runner's HTTP bindings,
 including keyed operations.
-The [WebRTC specification](webrtc.md) defines the `webrtc_sfu` package (`webrtc_sfu@1`, RTC-1 to RTC-9 built; RTC-10 `PoolLimits` and `signal.serve_pool` declared in `webrtc_sfu` source, end-to-end rollout separate):
+The [WebRTC specification](webrtc.md) defines the `webrtc_sfu` package (`webrtc_sfu@2`, RTC-1 to RTC-9 built; RTC-10 `PoolLimits` and `signal.serve_pool` declared in `webrtc_sfu` source, end-to-end rollout separate):
 JSEP SDP, the sans-IO PeerSession, the room router with dynacast, active speakers,
 the revocation fence, `media_record`, and one service serving many rooms from one unit pool.
-The [QUIC specification](quic.md) defines the sans-IO QUIC v1 endpoint written in Hirsel: RFC 9000, 9001, 9002 and 9221, a QUIC-only TLS 1.3 handshake with pinned peers, and NET-16 steered connection IDs (built; `quic@1`).
+The [QUIC specification](quic.md) defines the sans-IO QUIC v1 endpoint written in Hirsel: RFC 9000, 9001, 9002 and 9221, a QUIC-only TLS 1.3 handshake with pinned peers, and NET-16 steered connection IDs (built; `quic@3`).
 The [WebTransport specification](webtransport.md) defines WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17) with static-only QPACK and browser certificate hashes.
-The [MoQ specification](moq.md) defines the Media over QUIC endpoint and relay on draft-ietf-moq-transport-23 (built; `moq@1`).
+The [MoQ specification](moq.md) defines the Media over QUIC endpoint and relay on draft-ietf-moq-transport-23 (built; `moq@2`).
 The [SFU cascade specification](sfu_cascade.md) defines rooms that span SFU nodes over QUIC links, with a cross-node revocation fence that fails closed under partition (specified, not built; its room directory is a contract with an in-memory fake, and the Store adapter comes later).
 The [Fleet specification](fleet.md) defines single-binary multi-machine orchestration over `objects@1`: the three workload archetypes, `ClaimAuth` + `ORIGIN` move fencing, controller takeover and scoped barriers, dedicated `Directory[K]` Places, proof-ready kernel rules K1–K13, and verification tiers T0–T3.
 The [Certs specification](certs.md) defines `certs@1`, the durable Place that issues and renews the ingress's certificates over ACME: its tables, commit-before-send fencing under the `objects@1` claim, the renewal budget, the three challenges, proof before install and keys at rest under the edge KEK (`core/hosts/certs/certs_host.hirsel` implements the host in-tree; edge rollout separate).
