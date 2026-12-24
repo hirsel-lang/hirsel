@@ -1669,9 +1669,11 @@ registration, and returns a handle. The Execution records the table's type besid
 its bytes. A Runner call passes the handle, a row ordinal, at most two operands and
 the dispatcher that Runner's program declares for the operation. The Execution finds
 the handle among its own tables only, compares the recorded type with the one the
-dispatcher takes, and counts the call. The dispatcher then checks the row, its
-operation and, for a Query, its declaration digest before it touches a capture. Any
-mismatch refuses `NoEntry`. The handle differs from every lease and from every handle the
+dispatcher takes, and counts the call. A handle it does not hold or a table of another
+type refuses `NoEntry`. The Execution checks nothing about the row. The dispatcher is
+code of the calling Program. Runner's dispatcher selects the row by its ordinal,
+compares its operation and, for a Query, its declaration digest, and refuses `NoEntry`
+on a mismatch before it touches a capture. The handle differs from every lease and from every handle the
 Execution issued before, so a call that names a released handle refuses `NoEntry`.
 A refused registration is not adopted. `release_bindings` retires the handle, and new
 calls refuse. The Execution runs the table's cleanup once, after the last call that
