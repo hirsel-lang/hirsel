@@ -704,7 +704,11 @@ The value of a block, `if`, `match` arm or `break` leaves the block's own locals
 bare part of one of them would move that part and is refused wherever the value goes. A part
 that copies, a whole local, and a part of something that outlives the block are unaffected,
 except that the subject of a `match` moves what its block ends in (OWN-6): where `r` is an owner
-and `r.f` moves, `match ({ r.f })` is refused, and `match r.f` reads it in place.
+and `r.f` moves, `match ({ r.f })` is refused, and `match r.f` reads it in place. A tested
+temporary that the value reaches lives as long as the value
+([LANG-6](language.md#lang-6-evaluation-order)), so what only reads the value reads a bare part
+of that temporary in place. A name that its arm takes on any path is the arm's own on every path,
+so a bare part of it is refused.
 `let T(a, b, ..) = take r` (whole destructure) marks `r` moved, makes each bound field an
 owner of the enclosing scope in pattern order, then drops the omitted fields in
 declaration order ([T3.7](#own-26-the-transition-table)). A resource is destructured only in
