@@ -197,6 +197,43 @@ static void blocked_writer(Word ctx, Word set, Channel ch) {
     close(other);
 }
 
+// The owner drains the set but leaves its note in the channel. The next note then has
+// no room. The unit must still sleep, or it never hears that a connect has finished,
+// and the note must follow once the owner has read the first one.
+static void unread_note(Word ctx, Word set, Channel ch) {
+    Outcome halves, late;
+    int fd, spare;
+    int other = peer(ctx, &halves, &fd);
+    hirsel_core_socket_drop(ctx, halves.written);
+    GOOD(1, halves.value, 51);
+    char data[8];
+    Buffer buf = {data, 0, sizeof data};
+    struct pollfd reader = {fd, POLLIN, 0};
+    for (int i = 0; i < 2; ++i) {
+        assert(write(other, i ? "b" : "a", 1) == 1 && poll(&reader, 1, 2000) == 1);
+        assert(EMPTY(20).error == 6);
+        turn(ctx);
+        if (i == 0) {
+            pair(IO(6, (Word)&buf), 51, 1);
+            assert(IO(6, (Word)&buf).error == 6);
+        }
+    }
+    alarm(10);
+    int second = peer(ctx, &late, &spare);
+    Word note = 0;
+    assert(!hirsel_core_try_receive(ch.receiver, &note) && note == 77);
+    note = 0;
+    assert(hirsel_core_receive(ctx, ch.receiver, &note, 0).kind == 1 && note == 77);
+    alarm(0);
+    pair(IO(6, (Word)&buf), 51, 1);
+    assert(buf.len == 2 && !memcmp(data, "ab", 2) && IO(6, (Word)&buf).error == 6);
+    GOOD(4, 51);
+    hirsel_core_socket_drop(ctx, late.value);
+    hirsel_core_socket_drop(ctx, late.written);
+    close(other);
+    close(second);
+}
+
 static void live(Word ctx, Word set) {
     Outcome a, b;
     int fd, other;
@@ -470,6 +507,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     unread_socket(ctx);
     blocked_writer(ctx, set, ch);
     connections(ctx, set, ch);
+    unread_note(ctx, set, ch);
     live(ctx, set);
     unwatchable(ctx, set);
     stamped(ctx, set);
