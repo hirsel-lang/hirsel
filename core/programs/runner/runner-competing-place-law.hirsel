@@ -945,7 +945,19 @@ fn cp_store_id(p: CpRunning) -> (u64, u64) {
     latest.read(p.status).store_id
 }
 
+/// Rung by every client of one generator when a reply is queued for it.
+type CpBell {
+    ring: Sender[u64],
+    heard: Receiver[u64],
+}
+
+fn cp_bell() -> CpBell {
+    let (ring, heard): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    CpBell(ring: take ring, heard: take heard)
+}
+
 fn cp_client(
+    bell: CpBell,
     tasks: Tasks,
     net: Net,
     clock: Clock,
@@ -956,22 +968,24 @@ fn cp_client(
 ) -> Result[client.Client, String] waits {
     let wanted = client.entry_keys(cp_place) ?=> |_| "no entry keys"
     let source: runner.credential.Credential = runner.credential.fixed(fixture.token(token))
-    Ok(
-        client.open(
-            tasks,
-            client.worker_cost(SocketWithProvider),
-            Tcp(net, address, b"127.0.0.1", "/hirsel"),
-            lanes,
-            clock,
-            random,
-            wanted,
-            std.wsock.defaults(std.http_origin.native_origin()),
-            take source,
-            None,
-            5000u64,
-        )
-            ?=> |_| "the client did not connect",
+    let mut c = client.open(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        lanes,
+        clock,
+        random,
+        wanted,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        take source,
+        None,
+        5000u64,
     )
+        ?=> |_| "the client did not connect"
+    if !client.notify(mut c, bell.ring, 1u64) {
+        return Error("the client already wakes another waiter")
+    }
+    Ok(take c)
 }
 
 fn cp_call[A: codec, R: codec](
@@ -1213,14 +1227,15 @@ fn cp_pump(
     clock: Clock,
     total: u64,
 ) -> Result[(), String] waits {
+    side.tally.oldest_ns = order.max(side.tally.oldest_ns, cp_oldest(side, host.mono_ns(clock)))
     while let Some(take done) = client.finished(mut c) {
         cp_land(load, mut side, mut j, take done, host.mono_ns(clock), total)?
     }
-    side.tally.oldest_ns = order.max(side.tally.oldest_ns, cp_oldest(side, host.mono_ns(clock)))
     Ok(())
 }
 
 fn cp_drive(
+    bell: CpBell,
     load: CpLoad,
     clock: Clock,
     mut ca: client.Client,
@@ -1258,7 +1273,7 @@ fn cp_drive(
             if now >= due {
                 break
             }
-            host.sleep_until(clock, order.min(due, now + 200000u64))
+            let _ = channel.receive_until(bell.heard, At(clock, due))
         }
         let late = int.saturating_sub(host.mono_ns(clock), due)
         if take_a {
@@ -1293,19 +1308,25 @@ fn cp_drive(
         tag += 1u64
     }
     let until = host.mono_ns(clock) + CP_SETTLE_MS * 1000000u64
-    while !list.is_empty(side_a.flights) || !list.is_empty(side_b.flights) {
+    loop {
         cp_pump(load, mut ca, mut side_a, mut j, clock, total)?
         if let Some(mut cl) = cb {
             cp_pump(load, mut cl, mut side_b, mut j, clock, total)?
+        }
+        if list.is_empty(side_a.flights) && list.is_empty(side_b.flights) {
+            return Ok(())
         }
         if host.mono_ns(clock) > until {
             return Error(
                 "in-flight work did not drain: A \(list.len(side_a.flights)), B \(list.len(side_b.flights))",
             )
         }
-        host.sleep_until(clock, host.mono_ns(clock) + 1000000u64)
+        let mut wake = option.unwrap_or(client.due(ca), until)
+        if let Some(cl) = cb {
+            wake = order.min(wake, option.unwrap_or(client.due(cl), until))
+        }
+        let _ = channel.receive_until(bell.heard, At(clock, order.min(wake, until)))
     }
-    Ok(())
 }
 
 // Reads the cut page by page over the keyspace and every journalled id; the caller has
@@ -1390,11 +1411,12 @@ fn cp_faults(
     let mut name_b = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir_b = host.mkdtemp(parent, mut name_b) ?=> |_| "no directory for Place B"
     let token = ingress_fixture.credential(random)
+    let bell = cp_bell()
     let mut j = cp_journal()
     let mut next = 1u64
     let a = cp_start(tasks, cp_settings(dir_a, sizes, None, clock, random, tasks, net, trace_sink))?
     let born = cp_store_id(a)
-    let mut ca = cp_client(tasks, net, clock, random, a.address, clone(token), 4u32)?
+    let mut ca = cp_client(bell, tasks, net, clock, random, a.address, clone(token), 4u32)?
     if cp_call(mut ca, client.transact_entry(cp_seed), clone(seed))? != seed.keys {
         return Error("the seed did not write every key")
     }
@@ -1404,6 +1426,7 @@ fn cp_faults(
     let first = cp_place_a(1u64, next, 120u64, seed)
     next += 120u64
     cp_drive(
+        bell,
         load,
         clock,
         mut ca,
@@ -1417,13 +1440,14 @@ fn cp_faults(
     )?
     cp_served_all(alone)?
     let b = cp_start(tasks, cp_settings(dir_b, sizes, None, clock, random, tasks, net, trace_sink))?
-    let mut cb = Some(cp_client(tasks, net, clock, random, b.address, clone(token), 4u32)?)
+    let mut cb = Some(cp_client(bell, tasks, net, clock, random, b.address, clone(token), 4u32)?)
     let mut side_a = cp_side(seed.keys, 4u64)
     let mut side_b = cp_side(seed.keys, 4u64)
     let shared = cp_place_a(2u64, next, 120u64, seed)
     next += 120u64
     let competing = cp_place_b(2u64, cp_volume(shared), seed.body, 4096u64, 2u64)
     cp_drive(
+        bell,
         load,
         clock,
         mut ca,
@@ -1445,6 +1469,7 @@ fn cp_faults(
     let during = cp_place_a(3u64, next, 120u64, seed)
     next += 120u64
     cp_drive(
+        bell,
         load,
         clock,
         mut ca,
@@ -1461,6 +1486,7 @@ fn cp_faults(
     client.close(take ca)
     let relay = fixture.relay(tasks, net, a.address, clock, random) ?=> |_| "no relay"
     let mut cr = cp_client(
+        bell,
         tasks,
         net,
         clock,
@@ -1489,7 +1515,7 @@ fn cp_faults(
     if cp_store_id(again) != born {
         return Error("the reopened Place serves another store")
     }
-    let mut cc = cp_client(tasks, net, clock, random, again.address, clone(token), 4u32)?
+    let mut cc = cp_client(bell, tasks, net, clock, random, again.address, clone(token), 4u32)?
     let Some(kept) = cp_call(mut cc, client.transact_entry(cp_lookup), lost.id)? else {
         return Error("the write whose reply was dropped did not commit")
     }
@@ -1504,11 +1530,12 @@ fn cp_faults(
         tasks,
         cp_settings(dir_a, sizes, Some(CP_IDLE_MS), clock, random, tasks, net, trace_sink),
     )?
-    let mut ci = cp_client(tasks, net, clock, random, idle.address, clone(token), 4u32)?
+    let mut ci = cp_client(bell, tasks, net, clock, random, idle.address, clone(token), 4u32)?
     let mut quiet = cp_side(seed.keys, 4u64)
     let before = cp_place_a(4u64, next, 60u64, seed)
     next += 60u64
     cp_drive(
+        bell,
         load,
         clock,
         mut ci,
@@ -1545,10 +1572,11 @@ fn cp_faults(
     if cp_store_id(relocated) != born {
         return Error("the relocated writer serves another store")
     }
-    let mut cm = cp_client(tasks, net, clock, random, relocated.address, clone(token), 4u32)?
+    let mut cm = cp_client(bell, tasks, net, clock, random, relocated.address, clone(token), 4u32)?
     let mut after = cp_side(seed.keys, 4u64)
     let last = cp_place_a(5u64, next, 120u64, seed)
     cp_drive(
+        bell,
         load,
         clock,
         mut cm,
@@ -2249,13 +2277,14 @@ fn cp_generate(take g: CpGenerator) -> Result[String, String] waits {
     let total = seed.keys * seed.units
     let load = CpLoad(slo_ms: b.slo_ms, miss_ms: b.miss_ms, gap_us: b.gap_us)
     let lanes: u32 = int.narrow(b.lanes)
+    let bell = cp_bell()
     let mut j = cp_journal()
     let mut none: Option[client.Client] = None
     let stream_a = cp_mix(cp_place_a(b.seed, 1u64, b.arrivals, seed), b.sums, b.keys)
     let stream_b = cp_place_b(b.seed, cp_volume(stream_a), b.body, b.large, b.spin)
     let mut cb: Option[client.Client] = None
     if let Some(address) = at_b {
-        cb = Some(cp_client(tasks, net, clock, random, address, clone(token), lanes)?)
+        cb = Some(cp_client(bell, tasks, net, clock, random, address, clone(token), lanes)?)
     }
     let mut side_b = cp_side(seed.keys, b.lanes)
     let Some(address) = at_a else {
@@ -2265,6 +2294,7 @@ fn cp_generate(take g: CpGenerator) -> Result[String, String] waits {
         let mut empty = cp_side(seed.keys, 1u64)
         let start = host.mono_ns(clock)
         cp_drive(
+            bell,
             load,
             clock,
             mut only,
@@ -2280,11 +2310,12 @@ fn cp_generate(take g: CpGenerator) -> Result[String, String] waits {
         client.close(take only)
         return Ok("CHECK ok accounted=\(cp_accounted(side_b.tally))")
     }
-    let mut ca = cp_client(tasks, net, clock, random, address, take token, lanes)?
+    let mut ca = cp_client(bell, tasks, net, clock, random, address, take token, lanes)?
     let _ = cp_call(mut ca, client.transact_entry(cp_seed), clone(seed))?
     let mut side_a = cp_side(seed.keys, b.lanes)
     let start = host.mono_ns(clock)
     cp_drive(
+        bell,
         load,
         clock,
         mut ca,
@@ -2320,6 +2351,7 @@ fn cp_generate(take g: CpGenerator) -> Result[String, String] waits {
         let more = cp_place_a(b.seed + 1u64, b.arrivals + 1u64, b.arrivals, seed)
         let begun = host.mono_ns(clock)
         cp_drive(
+            bell,
             load,
             clock,
             mut ca,
