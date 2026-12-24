@@ -3008,6 +3008,8 @@
     ldr w0, [x0]
     cmp w0, #2                       // ENOENT -> skip vanished entry
     b.eq .Len_loop
+    cmp w0, #9                       // EBADF -> a closed descriptor in /dev/fd
+    b.eq .Len_loop
     normalize_errno
     neg x0, x0
     b .Len_failed
