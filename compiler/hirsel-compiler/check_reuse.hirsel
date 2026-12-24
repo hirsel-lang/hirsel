@@ -1094,11 +1094,18 @@ fn commit_session(
     inspect: bool,
     promoted: List[(String, u64, Digest)],
     visits: List[List[List[(u32, u32)]]],
+    withheld: Map[String, bool],
 ) {
+    let renewed = s.lookup_context != Some(bindings)
+    let mut left = 0u64
     let mut captured_map: Map[String, u64] = map.new()
     let mut built: List[Option[CachedBody]] = ir.empty_list()
     let declared: List[u64] = if list.is_empty(captures) { ir.empty_list() } else { declaration_order(m) }
     for i in 0u64 .. list.len(captures) {
+        if ir.map_contains(withheld, captures[i].key.name) {
+            left += 1
+            continue
+        }
         let at = captures[i].fn_index
         let asked: List[List[(u32, u32)]] = if at < list.len(visits) { ir.dup(visits[at]) } else { ir.empty_list() }
         if let Some(take entry) = capture_body(m, c, mut idx, captures[i], declared, asked) {
@@ -1108,14 +1115,17 @@ fn commit_session(
     }
     // A body that could not be captured may leave an older entry in its
     // slot. Such a session has no common proof for the next round.
-    s.lookup_context = if list.len(built) == list.len(captures) { Some(bindings) } else { None }
+    s.lookup_context = if list.len(built) + left == list.len(captures) { Some(bindings) } else { None }
     for i in 0u64 .. list.len(refreshed) {
-        s.entries[refreshed[i].0].key.lookup_hash = refreshed[i].1
+        let slot = refreshed[i].0
+        if ir.map_contains(withheld, s.entries[slot].key.name) { continue }
+        s.entries[slot].key.lookup_hash = refreshed[i].1
     }
     if same_body_set(s, live_names) {
         if inspect {
             for p in promoted {
                 let (name, hi, lhash) = p
+                if ir.map_contains(withheld, name) { continue }
                 if hi < list.len(s.history) {
                     s.history[hi].key.lookup_hash = lhash
                     if let Some(slot) = name_index(s.index, name) {
@@ -1132,12 +1142,15 @@ fn commit_session(
                 if inspect { remember_history(mut s, take prev) }
             }
         }
+        if renewed { forget_lookups(mut s, withheld) }
         s.revision += 1
         return
     }
     let mut promoted_map: Map[String, (u64, Digest)] = map.new()
     if inspect {
-        for p in promoted { ir.map_insert(mut promoted_map, ir.dup(p.0), (p.1, p.2)) }
+        for p in promoted {
+            if !ir.map_contains(withheld, p.0) { ir.map_insert(mut promoted_map, ir.dup(p.0), (p.1, p.2)) }
+        }
     }
     let mut old_raw = replace(mut s.entries, ir.empty_list())
     let old_index = replace(mut s.index, map.new())
@@ -1183,7 +1196,45 @@ fn commit_session(
     }
     s.entries = take kept
     s.index = take next_index
+    if renewed { forget_lookups(mut s, withheld) }
     s.revision += 1
+}
+
+// The names of a body kept from an earlier search space resolve again before it is reused.
+fn forget_lookups(mut s: Session, withheld: Map[String, bool]) {
+    for i in 0u64 .. list.len(s.history) { s.history[i].key.lookup_hash = [0; 8] }
+    for i in 0u64 .. list.len(s.entries) {
+        if ir.map_contains(withheld, s.entries[i].key.name) { s.entries[i].key.lookup_hash = [0; 8] }
+    }
+}
+
+// Add to `withheld` each body with a refusal of its own, and each whose answer depends on one: it
+// reads a refused constant, or is a copy of a refused generic body.
+fn withhold_refused(
+    m: source.syntax.Module, c: Ctx, idx: RevIndex, bodies: List[Option[BodyNodes]], captures: List[PendingCapture],
+    mut withheld: Map[String, bool],
+) {
+    let rows = view c.inspection.refusals
+    for row in rows {
+        if let FunctionItem(i) = row.0 && i < list.len(idx.fn_names) {
+            ir.map_insert(mut withheld, ir.dup(idx.fn_names[i]), true)
+        }
+    }
+    let unbounded = unbounded_bodies(m, rows)
+    for i in 0u64 .. list.len(bodies) {
+        let refused = if let Some(nodes) = view bodies[i] {
+            reads_refused(c.kind, c.target, c.const_state, nodes)
+        } else { false }
+        let copied = if let Some(t) = copied_from(c.generic.instances, i) {
+            ir.map_get(unbounded, t) != None
+        } else { false }
+        if refused || copied { ir.map_insert(mut withheld, ir.dup(idx.fn_names[i]), true) }
+    }
+    for cap in captures {
+        if reads_refused(c.kind, c.target, c.const_state, cap.nodes) {
+            ir.map_insert(mut withheld, ir.dup(cap.key.name), true)
+        }
+    }
 }
 
 // A previously absent name can start resolving. Bind the whole search
@@ -1523,6 +1574,7 @@ fn round_with_session(
     let mut body_diags: List[BodyDiagnosis] = ir.empty_list()
     let mut live_names: List[String] = ir.empty_list()
     let mut captures: List[PendingCapture] = ir.empty_list()
+    let mut withheld: Map[String, bool] = map.new()
     let mut checked_count = 0u64;
     let mut reused_count = 0u64;
     let mut par_done = false;
@@ -1660,6 +1712,7 @@ fn round_with_session(
         let statics_start = list.len(c.literals.uses)
         let inst_start = list.len(c.generic.function_uses)
         c.tracing = true
+        c.inspection.read_body = false
         let outcome = inspect_alone(m, mut c, i, entry)
         c.tracing = false
         compile_stats.spent(mut s.stats, compile_stats.BODY_CHECK, 1, 0)
@@ -1667,6 +1720,7 @@ fn round_with_session(
         end_visit(mut c, mut work, i)
         mark_revisited(mut work, i)
         settled[i] = !c.generic.pending
+        if !good || c.inspection.read_body { ir.map_insert(mut withheld, ir.dup(key.name), true) }
         if !good {
             skip_moves[i] = true
             continue
@@ -1756,7 +1810,7 @@ fn round_with_session(
                 if !one_shot {
                     // A session that has accepted nothing yet has no body to lose.
                     if let Some(b) = bindings && (purpose != InspectAside || s.revision == 0) {
-                        commit_session(mut s, m, c, mut rev_idx, live_names, captures, b, refreshed, inspect, promoted, work.visits)
+                        commit_session(mut s, m, c, mut rev_idx, live_names, captures, b, refreshed, inspect, promoted, work.visits, withheld)
                     }
                 } else if selected == None {
                     let mut walk = no_walk()
@@ -1766,6 +1820,11 @@ fn round_with_session(
                 compile_stats.lap(
                     mut s.stats, compile_stats.PROOF_WRITE, if one_shot && !recorded { 0 } else { checked_count },
                 )
+            } else if !requested(c) && purpose == InspectAll && !s.recording.again {
+                if let Some(b) = bindings {
+                    withhold_refused(m, c, rev_idx, bodies, captures, mut withheld)
+                    commit_session(mut s, m, c, mut rev_idx, live_names, captures, b, refreshed, inspect, promoted, work.visits, withheld)
+                }
             }
         } else if selected != None && !inspect {
             return Error(ir.dup(c.inspection.refusals[0u64].1))
