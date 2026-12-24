@@ -207,14 +207,15 @@ builds.
 |---|---|
 | `hirsel optimize extract PACKAGE MODULE.FUNCTION[@INSTANCE] --release -o DRAFT [--json]` | Compiles the program as `hirsel build --release` does, and writes the function's code to the new directory `DRAFT`. It takes the build's `--entry`, `--grant`, `--dir`, `--package-store`, `--locked`, `--offline` and `--frozen`. It reads and writes no cache. |
 | `hirsel optimize inspect DRAFT [--json]` | Shows which function the draft is of, and whether its edited code can be used. It writes nothing. |
-| `hirsel optimize select DRAFT -o SELECTION [--json]` | Writes the edited code to `SELECTION`, for [`hirsel build --selection`](cli.md#selected-assembly). An unchanged draft and code that can't be used exit 1 and write no file. |
+| `hirsel optimize select DRAFT [--proof FILE] -o SELECTION [--json]` | Writes the edited code to `SELECTION`, for [`hirsel build --selection`](cli.md#selected-assembly). An unchanged draft and code that can't be used exit 1 and write no file. |
 
 `extract` needs a function with code of its own. It refuses one that the program doesn't use and
 one that is only embedded in its callers, and says which it is.
 When a generic function has several instances, it lists them: add `@` and the start of the
 instance's digest to choose one.
 
-A draft has two files. `baseline` holds the compiler's code, the lowered body, and what they
+A draft has two files, and `evidence.json` for a function that [a proof](#code-with-a-lean-proof)
+could be about. `baseline` holds the compiler's code, the lowered body, and what they
 depend on. Leave it as it is. `function.s` is the same code as text, with labels in place of
 branch distances and the source place of each part, and is yours to edit. An unchanged
 `function.s` gives back the compiler's code byte for byte.
@@ -248,7 +249,7 @@ New code has these limits:
   plus the cause: 1 for overflow, 8 for division by zero. `lea rdx, [rel .D1]` gives the address of
   the record at `.D1`.
 
-A proof from another tool is not accepted.
+Code that the compiler can't decide may still be used with a proof from Lean.
 
 ```console
 $ hirsel optimize extract app bits.is_power_of_two --release -o draft
@@ -258,6 +259,33 @@ bits.is_power_of_two: 34 bytes to 19 (x86-64 translation validation v1: every ar
 $ hirsel optimize select draft -o power.selection
 $ hirsel build app --release --selection power.selection -o app.bin
 ```
+
+#### Code with a Lean proof
+
+`--proof FILE` uses the edited code because of a theorem, and not the compiler's own check. The
+theorem has to say that exactly these bytes may stand for this function as it is compiled now:
+
+```lean
+theorem mine : HirselMachine.Admits EvidenceData.bundle "bits.is_power_of_two" 1 "bool" [72, 141, …]
+```
+
+`EvidenceData.bundle` is what Lean reads from the draft's `evidence.json`. `FILE` is the Lean export
+of the whole proof, compressed with Zstandard.
+[Machine code that may replace a checked definition](../../proofs/machine/README.md) defines
+`Admits` and shows how to write and export a proof. One is about a function that takes up to six
+`u64`s, returns one number or `Bool` in a register, never fails and calls nothing. The code has the
+limits above, apart from the amount of work, and the definition includes the function's place in
+its file.
+
+```console
+$ hirsel optimize select draft --proof power.proof -o power.selection
+$ hirsel build app --release --selection power.selection --proof power.proof -o app.bin
+```
+
+This needs con-leche, the proof checker, in the toolchain.
+[Offline Recheck](../checked-ir-verification.md#offline-recheck-hirsel-verify---recheck) shows how
+to stage one with it. `hirsel update` takes no proof. It refuses such a selection, and lists one
+that is already in `selections/` as a removal.
 
 Library authors and compiler developers use the same operations from
 `local/hirsel_compiler`: `native.request_assembly` and `native.assembly_outcome` extract or

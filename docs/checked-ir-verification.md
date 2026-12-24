@@ -324,8 +324,8 @@ What remains in the trusted computing base:
   and runs `CheckedIR.Decode.decodeEvidence` during elaboration.
 - The Lean 4.35 kernel and `lake` build driver.
 
-[Selected assembly](spec/cli.md#selected-assembly) has a trusted base of its own, and uses
-nothing above. The compiler proves the selected bytes equal to the lowered body itself, for
+[Selected assembly](spec/cli.md#selected-assembly) has a trusted base of its own. Without
+`--proof` it uses nothing above. The compiler proves the selected bytes equal to the lowered body itself, for
 every input. That proof trusts:
 
 - `equivalence`, `bdd` and `x86_model`, which hold the meaning of the lowered body, the decision
@@ -335,8 +335,19 @@ every input. That proof trusts:
 - the rest of the link. The build compares the function's code and its failure records with the
   finished executable, and nothing else
 
-A theorem about machine code from another prover is not accepted. That would need its statement
-to be the same whole claim about the same bytes, body and ABI, checked again during the build.
+With `--proof`, a Lean theorem takes the place of `equivalence`, `bdd` and `x86_model`. The build
+reads its statement, which has to be `HirselMachine.Admits` of the function's own evidence and of
+the selected bytes, and has the pinned con-leche check the whole proof. It pins the export of the
+module that defines `Admits`, so a proof can't give that name, or any other in the statement,
+a meaning of its own. That theorem trusts:
+
+- the Lean definitions of the lowered body's meaning and of the calling convention, and
+  [Rattle](https://github.com/anthropics/rattle)'s model of x86-64. See
+  [Machine code that may replace a checked definition](../proofs/machine/README.md).
+- `leanexport`, con-leche and `prepared_recheck.hirsel`, which reads the evidence and the code back
+  out of the statement
+- the compiler, for evidence that says what the lowered body is
+- the last three items of the list above
 
 ## Workspace Packages
 

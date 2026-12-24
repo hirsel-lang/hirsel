@@ -1,6 +1,7 @@
-// One function's machine code as editable text, and the two ways an edited one can be used. Either
-// each edit is an `Operation`, and `rebuild` makes the new bytes from the compiler's own member,
-// or the code is new and `equivalence` decides whether it does everything the function has to.
+// One function's machine code as editable text, and the three ways an edited one can be used. Each
+// edit is an `Operation`, and `rebuild` makes the new bytes from the compiler's own member. Or the
+// code is new, and `equivalence` decides whether it does everything the function has to. Or a
+// theorem says so of exactly this code and this function.
 
 // Another encoding of one instruction with the same operands, flags and transfer.
 pub type Operation: plain + key + codec =
@@ -21,6 +22,19 @@ pub type Implementation: key + codec =
     Reencoded(List[Choice])
     // Code from outside, which is only ever used once the checker has decided for it.
     | Written(Bytes)
+    // Code from outside with the SHA-256 of the file that proves a theorem about it.
+    | Proved(code: Bytes, proof: String)
+
+// What a proof was found to show: `code` may stand for the function `function` that `definition`
+// is. The caller has read this out of the statement and had the proof checked.
+pub type Theorem: key {
+    // The SHA-256 of the proof's file.
+    proof: String,
+    function: String,
+    // As `evidence.definition_text` has it.
+    definition: String,
+    code: Bytes
+}
 
 // What a function has to be for a selection to be about it.
 pub type Contract: key + codec {
@@ -48,6 +62,8 @@ pub type Baseline: key + codec {
     // The function's arguments, when each is one word that is a number or a Bool, and so is the
     // result.
     scalars: Option[List[equivalence.Scalar]],
+    // What a theorem has to be about: `evidence.definition_text` of a function that calls nothing.
+    definition: Option[String],
     // Where the code from each row of the member's source rows was written.
     places: List[String]
 }
@@ -1138,7 +1154,8 @@ pub fn propose(
     Ok(Written(take code))
 }
 
-// The compiler's member `stock` with `code`, which `equivalence` decided for, in place of its own.
+// The compiler's member `stock` with `code`, which `equivalence` decided for or a theorem is
+// about, in place of its own.
 fn written(stock: member.Member, code: Bytes) -> Result[member.Member, Fault] {
     let mut out = clone(stock)
     let was = stock.sections[0].len
@@ -1165,7 +1182,7 @@ fn written(stock: member.Member, code: Bytes) -> Result[member.Member, Fault] {
             ir.push(mut out.exec.returns, x.at)
         }
     }
-    // The checker lets code use no memory, so it has no frame.
+    // Neither the checker nor a theorem lets code use memory, so it has no frame.
     out.exec.frame = 0
     out.exec.status = 0
     out.exec.leaf = true
@@ -1177,17 +1194,52 @@ fn written(stock: member.Member, code: Bytes) -> Result[member.Member, Fault] {
 }
 
 // Why an implementation may stand for the compiler's own.
-pub type Ground: key = Encoding(List[Choice]) | Checked(equivalence.Evidence)
+pub type Ground: key =
+    Encoding(List[Choice])
+    | Checked(equivalence.Evidence)
+    // The SHA-256 of the file that proves it.
+    | ByTheorem(proof: String)
 
 // The compiler's member `stock` as an implementation has it.
 pub fn made(stock: member.Member, i: Implementation) -> Result[member.Member, Fault] {
     match i {
         Reencoded(choices) => rebuild(stock, choices),
         Written(code) => written(stock, code),
+        Proved(code: code, ..) => written(stock, code),
     }
 }
 
-fn ground(b: Baseline, i: Implementation) -> Result[Ground, Fault] {
+// Whether one of `theorems` is about exactly this code and this function.
+fn deduced(b: Baseline, code: Bytes, proof: String, theorems: List[Theorem]) -> Result[(), String] {
+    let mut found: Option[Theorem] = None
+    for t in theorems {
+        if t.proof == proof {
+            found = Some(clone(t))
+        }
+    }
+    let Some(t) = found else {
+        return Error("its proof was not given. That is the file with SHA-256 \(proof)")
+    }
+    if t.function != b.contract.function {
+        return Error("the proof is about `\(t.function)`")
+    }
+    if t.code != code {
+        return Error("the proof is about other code, \(t.code:x)")
+    }
+    match b.definition {
+        None => Error("the function calls others, which the proof says nothing about"),
+        Some(
+            now,
+        ) if now
+            != t
+                .definition => Error(
+            "the proof is about another definition of `\(t.function)`, or one from another place in its file",
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn ground(b: Baseline, i: Implementation, theorems: List[Theorem]) -> Result[Ground, Fault] {
     match i {
         Reencoded(choices) => {
             if list.is_empty(choices) {
@@ -1213,6 +1265,14 @@ fn ground(b: Baseline, i: Implementation) -> Result[Ground, Fault] {
                 }
             }
         }
+        Proved(code: code, proof: proof) => {
+            if let Error(why) = replaceable(b) {
+                return Error(Refused(why: "this function's code can't be replaced: \(why)"))
+            }
+            deduced(b, code, proof, theorems)
+                ?=> |why| Refused(why: "the new code is refused, because \(why)")
+            Ok(ByTheorem(proof: clone(proof)))
+        }
     }
 }
 
@@ -1221,8 +1281,9 @@ pub fn select(
     b: Baseline,
     take implementation: Implementation,
     compiler: String,
+    theorems: List[Theorem],
 ) -> Result[(Selection, Ground), Fault] {
-    let why = ground(b, implementation)?
+    let why = ground(b, implementation, theorems)?
     let selected = fragment_id(made(b.member, implementation)?)
     let out = Selection(
         contract: clone(b.contract),
@@ -1239,23 +1300,25 @@ pub fn select(
 //
 // With `renew`, the code may also be judged for a function that has changed. The answer is then a
 // new selection, for the function as it is now. Choices say nothing about other compiled code.
+// `theorems` are the ones that hold, for the selections that rest on one.
 pub fn apply(
     s: Selection,
     now: Baseline,
     placed: member.Member,
     renew: bool,
+    theorems: List[Theorem],
 ) -> Result[(Selection, member.Member, Ground), Fault] {
     let held = same_contract(s.contract, now.contract)
     if let Error(stale) = held {
         let whole = match s.implementation {
-            Written(_) => true,
+            Written(_) | Proved(..) => true,
             Reencoded(_) => s.contract.stock == now.contract.stock,
         }
         if !renew || !whole {
             return Error(clone(stale))
         }
     }
-    let (take again, take why) = select(now, clone(s.implementation), s.compiler)?
+    let (take again, take why) = select(now, clone(s.implementation), s.compiler, theorems)?
     if result.is_ok(held) && again.selected != s.selected {
         return Error(Stale(
             what: "selected code",
@@ -1299,6 +1362,9 @@ pub fn render_selection(s: Selection) -> String {
             ir.put_text(mut out, "choice \(operation_name(c.operation)) \(c.at)\n")
         },
         Written(code) => ir.put_text(mut out, "code \(code:x)\n"),
+        Proved(code: code, proof: proof) => {
+            ir.put_text(mut out, "code \(code:x)\nproof \(proof)\n")
+        }
     }
     ir.put_text3(mut out, "selected ", s.selected, "\n")
     take out
@@ -1360,8 +1426,16 @@ pub fn parse_selection(text: String) -> Result[Selection, Fault] {
     let mut references: List[String] = []
     let mut choices: List[Choice] = []
     let mut code: Option[Bytes] = None
+    let mut proof: Option[String] = None
     for i in 0u64 .. list.len(rows) {
         let (key, value) = view rows[i]
+        if key == "proof" {
+            let digest = hex_bytes(value)
+            if digest == None || list.len(option.unwrap(digest)) != 32 {
+                return Error(malformed(i + 2, "a proof is named by its file's SHA-256"))
+            }
+            proof = Some(clone(value))
+        }
         if key == "reference" {
             ir.push(mut references, clone(value))
         }
@@ -1398,9 +1472,10 @@ pub fn parse_selection(text: String) -> Result[Selection, Fault] {
             stock: field_of(rows, "stock"),
         ),
         compiler: field_of(rows, "compiler"),
-        implementation: match take code {
-            Some(take raw) => Written(take raw),
-            None => Reencoded(take choices),
+        implementation: match (take code, take proof) {
+            (Some(take raw), Some(take proof)) => Proved(code: take raw, proof: take proof),
+            (Some(take raw), None) => Written(take raw),
+            _ => Reencoded(take choices),
         },
         selected: field_of(rows, "selected"),
     )

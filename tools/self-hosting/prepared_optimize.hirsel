@@ -1,11 +1,15 @@
 // `hirsel optimize`: one compiled function's machine code as a draft to edit, and the selection
 // of the edited code that `hirsel build --release --selection` then uses.
 
+const CHECKER_JOBS: u64 = 4
+
 const BASELINE: String = "baseline"
 
 const SOURCE: String = "function.s"
 
 const MAGIC: String = "HIRSELAS1\n"
+
+const EVIDENCE: String = "evidence.json"
 
 const DRAFT_LIMIT: u64 = 67108864
 
@@ -213,22 +217,29 @@ fn extract(
     let driver.Emission(counts: Some(counts), ..) = emission else {
         return refused(command, "execute", json, "the build has no report")
     }
-    let Some(Extracted(found)) = view counts.assembly else {
+    let Some(Extracted(baseline: found, evidence: evidence)) = view counts.assembly else {
         return refused(command, "execute", json, "the build did not extract the function")
     }
     let mut baseline = clone(found)
     baseline.compiler = prepared_run.compiler_hex(launcher)
-    match write_draft(d, out, baseline) {
-        Ok(
-            id,
-        ) => answered(
-            command,
-            "execute",
-            "Extracted",
-            json, "{\"draft\":\(std.json.quote(out)),\"baseline\":\"\(id)\",\(contract_json(baseline))}", "\(baseline.contract.function): \(list.len(assembly.code_bytes(baseline.member))) bytes in \(out)/\(SOURCE)\n",
-        ),
-        Error(why) => refused(command, "execute", json, why),
+    let id = match write_draft(d, out, baseline) {
+        Ok(take id) => take id,
+        Error(why) => return refused(command, "execute", json, why),
     }
+    let mut proof_input = "null"
+    if let Some(text) = evidence {
+        let path = "\(out)/\(EVIDENCE)"
+        if let Error(why) = write_file(d, path, string.as_bytes(text)) {
+            return refused(command, "execute", json, why)
+        }
+        proof_input = std.json.quote(path)
+    }
+    answered(
+        command,
+        "execute",
+        "Extracted",
+        json, "{\"draft\":\(std.json.quote(out)),\"baseline\":\"\(id)\",\"evidence\":\(proof_input),\(contract_json(baseline))}", "\(baseline.contract.function): \(list.len(assembly.code_bytes(baseline.member))) bytes in \(out)/\(SOURCE)\n",
+    )
 }
 
 // Writes `path`, inside the working directory or not, with the directories it needs.
@@ -277,6 +288,74 @@ fn write_draft(d: Dir, out: String, b: assembly.Baseline) -> Result[String, Stri
     Ok(take id)
 }
 
+// Reads the file of a proof about machine code, and has con-leche check all of it.
+fn proved_code(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    path: String,
+) -> Result[compiler_flags_core.ProvedCode, String] waits {
+    let raw = compiler_flags_cli.read_any_file(d, path, recheck.MAX_PROOF_FILE_BYTES)?
+    checked_proof(d, launcher, path, raw)
+}
+
+fn checked_proof(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    path: String,
+    raw: Bytes,
+) -> Result[compiler_flags_core.ProvedCode, String] waits {
+    let registry = recheck.installed_registry()?
+    let export = recheck.unpack_proof(raw, recheck.ADMISSION) ?=> |why| "\(path): \(why)"
+    let stated = recheck.admitted(export, recheck.ADMISSION.bytes, registry.axioms)
+        ?=> |why| "\(path): \(why)"
+    let checker = result.unwrap(std.hex.decode_string(registry.checker))
+    recheck.run_checker(d, launcher, checker, ".", export, CHECKER_JOBS)
+        ?=> |f| "\(path): \(f.reason)"
+    Ok(compiler_flags_core.ProvedCode(
+        path: clone(path),
+        sha256: assembly.digest(raw),
+        function: clone(stated.function),
+        definition: clone(stated.definition),
+        code: clone(stated.code),
+    ))
+}
+
+/// Leaves in `plan` what each file of `--proof` was found to prove. Each has to be one that a
+/// selection of `plan` rests on.
+pub fn check_proofs(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    mut plan: compiler_flags_core.NativePlan,
+) -> Result[(), String] waits {
+    let Some(SelectAssembly(files: files, proofs: proofs)) = view plan.assembly else {
+        return Ok(())
+    }
+    let mut wanted: List[String] = []
+    for s in driver_call.parsed_selections(files)? {
+        if let Proved(proof: proof, ..) = view s.implementation {
+            list.push(mut wanted, clone(proof))
+        }
+    }
+    let mut given: List[(String, Bytes)] = []
+    for p in proofs {
+        let raw = compiler_flags_cli.read_any_file(d, p.path, recheck.MAX_PROOF_FILE_BYTES)?
+        if !list.contains(wanted, assembly.digest(raw)) {
+            return Error("no selection rests on the proof in \(p.path)")
+        }
+        list.push(mut given, (clone(p.path), take raw))
+    }
+    let mut checked: List[compiler_flags_core.ProvedCode] = []
+    for (path, raw) in given {
+        list.push(mut checked, checked_proof(d, launcher, path, raw)?)
+    }
+    plan
+        .assembly = Some(compiler_flags_core.SelectAssembly(
+        files: clone(files),
+        proofs: take checked,
+    ))
+    Ok(())
+}
+
 type Judged {
     kind: String,
     size: u64,
@@ -284,7 +363,11 @@ type Judged {
     ground: Option[assembly.Ground]
 }
 
-fn judged(draft: Draft, compiler: String) -> Result[Judged, String] {
+fn judged(
+    draft: Draft,
+    compiler: String,
+    proved: Option[compiler_flags_core.ProvedCode],
+) -> Result[Judged, String] {
     let asked = assembly.propose(draft.baseline, draft.lines, draft.id, draft.edited)
         ?=> |f| assembly.fault_text(f)
     if asked == assembly.Reencoded([]) {
@@ -295,20 +378,22 @@ fn judged(draft: Draft, compiler: String) -> Result[Judged, String] {
             ground: None,
         ))
     }
-    let size = match asked {
-        Written(code) => list.len(code),
-        Reencoded(choices) => {
-            let m = assembly.rebuild(draft.baseline.member, choices) ?=> |f| assembly.fault_text(f)
-            list.len(assembly.code_bytes(m))
-        },
+    let made = assembly.made(draft.baseline.member, asked) ?=> |f| assembly.fault_text(f)
+    let code = clone(assembly.code_bytes(made))
+    let mut theorems: List[assembly.Theorem] = []
+    let mut wanted = take asked
+    if let Some(p) = view proved {
+        wanted = assembly.Proved(code: clone(code), proof: clone(p.sha256))
+        list.push(mut theorems, driver_call.theorem_of(p))
     }
     let (
         take selection,
         take ground,
-    ) = assembly.select(draft.baseline, clone(asked), compiler) ?=> |f| assembly.fault_text(f)
+    ) = assembly.select(draft.baseline, take wanted, compiler, theorems)
+        ?=> |f| assembly.fault_text(f)
     Ok(Judged(
         kind: "established",
-        size: size,
+        size: list.len(code),
         selection: Some(take selection),
         ground: Some(take ground),
     ))
@@ -346,7 +431,7 @@ fn inspect(d: Dir, commands: List[table.Command], request: parse.Request) -> ren
         Ok(take draft) => take draft,
         Error(why) => return refused(command, "read", json, why),
     }
-    match judged(draft, draft.baseline.compiler) {
+    match judged(draft, draft.baseline.compiler, None) {
         Ok(
             j,
         ) => answered(
@@ -378,7 +463,16 @@ fn select(
         Ok(take draft) => take draft,
         Error(why) => return refused(command, "execute", json, why),
     }
-    let j = match judged(draft, prepared_run.compiler_hex(launcher)) {
+    let mut proved: Option[compiler_flags_core.ProvedCode] = None
+    if let Some(proof) = option_of(commands, request, "--proof") {
+        match proved_code(d, launcher, proof) {
+            Ok(take found) => {
+                proved = Some(take found)
+            },
+            Error(why) => return refused(command, "execute", json, why),
+        }
+    }
+    let j = match judged(draft, prepared_run.compiler_hex(launcher), proved) {
         Ok(take j) => take j,
         Error(why) => return refused(command, "execute", json, "\(path)/\(SOURCE): \(why)"),
     }

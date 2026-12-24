@@ -250,8 +250,10 @@ of SEM-8, and no program reads one. One build request takes a verdict, after ord
 acceptance and outside the language: `hirsel build --selection` puts machine code the user
 supplies in place of a function's own
 ([selected assembly](cli.md#selected-assembly)). Any code may be supplied. It is used only if a
-checker in the installed compiler, run again in that build on the exact bytes, proves the whole
-claim: for every input the code gives the same result or the same failure as the lowered body,
+checker in the installed toolchain, run again in that build on the exact bytes, establishes the
+whole claim. The checker is the compiler's own, or a proof checker that accepts a theorem the user
+supplies. The build then reads the statement, and the toolchain pins what its terms mean. The claim
+is that for every input the code gives the same result or the same failure as the lowered body,
 under the same ABI and with no other effect. Every such checker owes that same claim, and a
 partial proof, a sample, a recorded verdict or an unchecked certificate admits nothing. The
 verdict allows or refuses that code. It chooses none, and changes no acceptance,

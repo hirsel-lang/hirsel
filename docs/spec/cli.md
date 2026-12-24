@@ -1154,6 +1154,10 @@ A build writes no [debug bundle](../debug-bundle.md); `hirsel debug bundle` does
 makes for that function. Repeat `--selection` for more functions. Nothing else activates a
 selection: no manifest, dependency, directory or environment variable does.
 
+A selection made [from a Lean proof](cli-tools.md#code-with-a-lean-proof) also needs that proof.
+Give it with `--proof FILE`, and repeat it for more proofs. The build reads what the theorem says
+and has con-leche check all of it, on every build.
+
 The build compiles every function again, proves the selected code again and compares it, and the
 failure records after it, with the bytes in the finished executable. What the selection file says
 about itself counts for nothing. It neither reads nor writes a cache, so a later build
@@ -1165,6 +1169,8 @@ without `--selection` gives the compiler's own executable. It fails, with no out
   callers
 - the check finds an input for which the code does something else, or can't decide
 - two selections replace the same function
+- a proof is missing, belongs to no selection, is not accepted by con-leche, or is about other
+  code or another definition
 
 `--selection` needs a `--release` build of a package for x86-64 Linux. It goes with none of
 `--recipe`, `--emit`, `--remote`, `--workspace`, `--member`, `--product`, `--image`,
@@ -1180,7 +1186,8 @@ With `--json`, `native.assembly` has a row for each replaced function:
 | `original`, `selected` | The digests of the compiler's code and of the selected code. |
 | `file_offset`, `bytes` | Where the executable has the code, and its length. |
 | `verification` | `established`. Any other verdict fails the build. |
-| `derivation`, `method`, `scope`, `assumptions` | How the code was established: `translation-validation` compares it with the lowered body, and `stock-reencoding` rebuilds the compiler's own code with other encodings of the same instructions, listed in `choices`. |
+| `derivation`, `method`, `scope`, `assumptions` | How the code was established: `translation-validation` compares it with the lowered body, `theorem` had a proof checked, and `stock-reencoding` rebuilds the compiler's own code with other encodings of the same instructions, listed in `choices`. |
+| `proof` | For a `theorem`, the SHA-256 of the proof's file. |
 | `unchanged_inline_copies` | The functions that embed a copy of this one, which stays as the compiler makes it. |
 | `performance` | `unmeasured`. A shorter function is not always a faster one. |
 

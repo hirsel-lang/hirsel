@@ -47,14 +47,46 @@ no frame and no writable memory. Other definitions need a wider `Entry` and `Ret
   Rattle's machine with several processors.
 - The checked IR in the evidence is the one the compiler lowered. See
   [checked-ir-verification.md](../../docs/checked-ir-verification.md).
-- The linker and loader put these bytes, unchanged and executable, where callers call. Nothing here
-  reads an image, installs code, or covers the size, relocation, unwind or safepoint records that an
-  image holds for a definition.
+- The linker and loader put these bytes, unchanged and executable, where callers call. No theorem
+  covers that, nor the size, relocation, unwind or safepoint records that an image holds for a
+  definition. A build with `--proof` makes the records for code with no frame and compares the
+  bytes in the finished executable.
 - `argumentRegs`, `scratchRegs` and `Returned` restate Hirsel's internal calling convention. No
   theorem ties them to the code generator.
 - A recheck trusts the checker, `leanexport`, and the reader of the statement.
 
 Timing is not covered.
+
+## Using a proof in a build
+
+[`Admission.lean`](HirselMachine/Admission.lean) is the statement that a build accepts:
+`Admits bundle selector arity result code`. [`Admitted.lean`](HirselMachine/Admitted.lean) proves it
+for the replacement above. For code of your own, start from the function's draft:
+
+```bash
+hirsel optimize extract app member.is_power_of_two --release -o draft
+cp draft/evidence.json proofs/checked-ir/CheckedIR/evidence.json
+```
+
+Write `EvidenceData.lean` as below, with the digests in that file. Edit `draft/function.s`, and
+prove `Admits` for its bytes. Then export the theorem. The first five names are the statement's
+own, which every proof starts with:
+
+```bash
+lake build HirselMachine.Admitted
+lake env leanexport HirselMachine.Admitted -- HirselMachine.Admits propext Classical.choice \
+  Quot.sound Lean.opaqueId HirselMachine.admitted > proof.ndjson
+zstd -19 proof.ndjson -o power.proof
+hirsel optimize select draft --proof power.proof -o power.selection
+hirsel build app --release --selection power.selection --proof power.proof -o app.bin
+```
+
+The build refuses a proof whose first bytes are not the pinned export of `HirselMachine.Admission`.
+`ADMISSION` in
+[`prepared_recheck_machine.hirsel`](../../tools/self-hosting/prepared_recheck_machine.hirsel) has its
+length and SHA-256. A change here, in `proofs/checked-ir` or in Rattle that alters what `Admits`
+means also changes that export. Make the new one with the same command, for
+`HirselMachine.Admission` and without the last name, and read the statement again before you pin it.
 
 ## Checking it
 
