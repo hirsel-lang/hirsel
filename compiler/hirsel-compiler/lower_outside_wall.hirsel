@@ -1,0 +1,489 @@
+// Lowering has to list every fact it reads outside the body's own row. Each body is lowered again
+// with all the facts it did not list made wrong, in two opposite ways, and has to come out the
+// same. A row number or a place that is made wrong lies outside its table, so reading there stops.
+
+const NOWHERE: u32 = 4294967294
+
+const WALL_CHUNK: u64 = 4096
+
+// The facts as the check and the plan left them. Lists held here are swapped in O(1) with the
+// live tables during poisoning so `set_fact` does not clone them.
+type RealRows {
+    functions: List[source.syntax.Function],
+    signatures: List[check.Signature],
+    bases: List[u32],
+    constants: List[source.syntax.Constant],
+    words: List[List[u64]],
+    const_static: Map[u32, u64],
+    captures: List[List[u32]],
+    lifted_tys: List[u32],
+    lifted_bodies: List[source.syntax.ExprId],
+    called: List[(u32, u32)],
+    headers: List[u64],
+    pointers: List[bool],
+    loans: List[List[(u64, u64)]],
+    known: List[List[(u32, u64)]],
+    read: List[u64],
+    recursive: List[bool],
+    named: List[bool],
+    leaves: List[u8],
+    callables: Map[u64, List[u64]],
+    held: List[(u32, u32)]
+}
+
+fn real_rows(m: source.syntax.Module, c: check.Checked, mut p: Program) -> RealRows {
+    let n = list.len(c.signatures)
+    let mut signatures: List[check.Signature] = []
+    for f in 0u64 .. n {
+        let _ = named_as_value(c, mut p, f)
+        let _ = leaf_facts(m, c, mut p, f)
+        list.push(mut signatures, check.Signature(params: [], modes: [], result: types.NEVER))
+    }
+    let mut captures: List[List[u32]] = []
+    let mut lifted_tys: List[u32] = []
+    let mut lifted_bodies: List[source.syntax.ExprId] = []
+    for literal in view c.lifted {
+        list.push(mut captures, [])
+        list.push(mut lifted_tys, literal.ty)
+        list.push(mut lifted_bodies, literal.body)
+    }
+    let mut words: List[List[u64]] = []
+    for _ in 0u64 .. list.len(c.const_words) {
+        list.push(mut words, [])
+    }
+    let mut loans: List[List[(u64, u64)]] = []
+    for _ in 0u64 .. list.len(p.inline_loans) {
+        list.push(mut loans, [])
+    }
+    let mut known: List[List[(u32, u64)]] = []
+    for _ in 0u64 .. list.len(p.known) {
+        list.push(mut known, [])
+    }
+    RealRows(
+        functions: clone(m.functions),
+        signatures: take signatures,
+        bases: clone(c.local_base),
+        constants: clone(m.constants),
+        words: take words,
+        const_static: clone(c.const_static),
+        captures: take captures,
+        lifted_tys: take lifted_tys,
+        lifted_bodies: take lifted_bodies,
+        called: clone(c.called),
+        headers: clone(p.header_counts),
+        pointers: clone(p.view_ptrs),
+        loans: take loans,
+        known: take known,
+        read: clone(p.read),
+        recursive: clone(p.recursive),
+        named: clone(p.named),
+        leaves: clone(p.leaves),
+        callables: clone(p.callables),
+        held: clone(p.held_takes),
+    )
+}
+
+// Gives one fact its real value, or with `shown` false the wrong one.
+// Every caller must strictly alternate `shown == false` and `shown == true` on each fact so
+// swapped lists (`signatures`, `captures`, `inline_loans`, `known`, `const_words`) move in O(1).
+fn set_fact(
+    mut m: source.syntax.Module,
+    mut c: check.Checked,
+    mut p: Program,
+    mut real: RealRows,
+    fact: u64,
+    shown: bool,
+    high: bool,
+) {
+    let kind: u8 = int.narrow(fact >> 32)
+    let id = fact & 4294967295
+    let nf = list.len(m.functions)
+    if kind == SIGNATURE {
+        if shown {
+            c.signatures[
+                id
+            ] = replace(
+                mut real.signatures[id],
+                check.Signature(params: [], modes: [], result: types.NEVER),
+            )
+        } else {
+            let wrong = if high {
+                check.Signature(params: [NOWHERE], modes: [255], result: NOWHERE)
+            } else {
+                check.Signature(params: [], modes: [], result: types.NEVER)
+            }
+            real.signatures[id] = replace(mut c.signatures[id], take wrong)
+        }
+        if id >= nf {
+            if shown {
+                c.lifted[id - nf].captures = replace(mut real.captures[id - nf], [])
+            } else {
+                let wrong: List[u32] = if high {
+                    [NOWHERE]
+                } else {
+                    []
+                }
+                real.captures[id - nf] = replace(mut c.lifted[id - nf].captures, take wrong)
+            }
+            c.lifted[id - nf].ty = if shown {
+                real.lifted_tys[id - nf]
+            } else if high {
+                NOWHERE
+            } else {
+                types.NEVER
+            }
+            return
+        }
+        // Its name and its unit say which function it is.
+        let body = m.functions[id].body
+        let f = real.functions[id]
+        m.functions[id] = f
+        if !shown {
+            let range = source.syntax.Range(
+                start: NOWHERE,
+                len: if high {
+                    1
+                } else {
+                    0
+                },
+            )
+            m.functions[id].generics = range
+            m.functions[id].params = range
+            m.functions[id].result = if high {
+                Some(source.syntax.TypeId(index: NOWHERE, anchor: NOWHERE))
+            } else {
+                None
+            }
+            m.functions[id].visibility = if high {
+                1
+            } else {
+                0
+            }
+            m.functions[id].waits = high
+            m.functions[id].noalloc = high
+            m.functions[id].source_result = high
+            m.functions[id].test = high
+            m.functions[id].codec_value = high
+            m.functions[id].private_kernel = high
+            m.functions[id].secret_fn = high
+        }
+        m.functions[id].body = if check.signature_only(f) {
+            f.body
+        } else {
+            body
+        }
+    } else if kind == EMBEDDED {
+        if id >= nf {
+            c.lifted[id - nf].body = if shown {
+                real.lifted_bodies[id - nf]
+            } else {
+                source.syntax.ExprId(index: NOWHERE)
+            }
+        } else if !check.signature_only(real.functions[id]) {
+            m.functions[id].body = if shown {
+                real.functions[id].body
+            } else {
+                source.syntax.ExprId(index: NOWHERE)
+            }
+        }
+        if id < list.len(c.local_base) && (id >= nf || !check.signature_only(real.functions[id])) {
+            c.local_base[id] = if shown {
+                real.bases[id]
+            } else {
+                NOWHERE
+            }
+        }
+    } else if kind == CONVENTION {
+        if id < list.len(p.header_counts) {
+            p.header_counts[id] = if shown {
+                real.headers[id]
+            } else if high {
+                7
+            } else {
+                0
+            }
+        }
+        if id < list.len(p.view_ptrs) {
+            p.view_ptrs[id] = if shown {
+                real.pointers[id]
+            } else {
+                high
+            }
+        }
+        if id < list.len(p.inline_loans) {
+            if shown {
+                p.inline_loans[id] = replace(mut real.loans[id], [])
+            } else {
+                let wrong: List[(u64, u64)] = if high {
+                    [(1, 1048576)]
+                } else {
+                    []
+                }
+                real.loans[id] = replace(mut p.inline_loans[id], take wrong)
+            }
+        }
+    } else if kind == RESULT_WORDS {
+        if id < list.len(p.known) {
+            if shown {
+                p.known[id] = replace(mut real.known[id], [])
+            } else {
+                let wrong: List[(u32, u64)] = if high {
+                    [(0, 77), (1, 78)]
+                } else {
+                    []
+                }
+                real.known[id] = replace(mut p.known[id], take wrong)
+            }
+        }
+        if id < list.len(p.read) {
+            p.read[id] = if shown {
+                real.read[id]
+            } else if high {
+                18446744073709551615
+            } else {
+                0
+            }
+        }
+    } else if kind == RECURSION {
+        if id < list.len(p.recursive) {
+            p.recursive[id] = if shown {
+                real.recursive[id]
+            } else {
+                high
+            }
+        }
+    } else if kind == NAMED_VALUE {
+        if id < list.len(p.named) {
+            p.named[id] = if shown {
+                real.named[id]
+            } else {
+                high
+            }
+        }
+    } else if kind == LEAF {
+        if id < list.len(p.leaves) {
+            p.leaves[id] = if shown {
+                real.leaves[id]
+            } else if high {
+                15
+            } else {
+                1
+            }
+        }
+    } else if kind == CONSTANT_VALUE {
+        if shown {
+            c.const_words[id] = replace(mut real.words[id], [])
+        } else {
+            let wrong: List[u64] = if high {
+                [77]
+            } else {
+                []
+            }
+            real.words[id] = replace(mut c.const_words[id], take wrong)
+        }
+        let cid: u32 = int.narrow(id)
+        if let Some(cursor) = map.get(real.const_static, cid) {
+            if shown {
+                map.insert(mut c.const_static, cid, cursor)
+            } else if high {
+                map.insert(mut c.const_static, cid, int.widen(NOWHERE))
+            } else {
+                let _ = map.remove(mut c.const_static, cid)
+            }
+        }
+        m.constants[id] = real.constants[id]
+        if !shown {
+            m.constants[id].ty = source.syntax.TypeId(index: NOWHERE, anchor: NOWHERE)
+            m.constants[id].value = source.syntax.ExprId(index: NOWHERE)
+        }
+    } else if kind == TARGETS {
+        if let Some(found) = map.get(real.callables, id) {
+            let wrong: List[u64] = if high {
+                [int.widen(NOWHERE)]
+            } else {
+                []
+            }
+            map.insert(
+                mut p.callables,
+                id,
+                if shown {
+                    clone(found)
+                } else {
+                    take wrong
+                },
+            )
+        }
+    } else if kind == HELD_PAYLOADS {
+        for k in 0u64 .. list.len(real.held) {
+            if int.widen(real.held[k].0) == id {
+                p.held_takes[k] = if shown {
+                    real.held[k]
+                } else if high {
+                    (real.held[k].0, NOWHERE)
+                } else {
+                    (types.NO_TYPE, NOWHERE)
+                }
+            }
+        }
+    }
+}
+
+// Every fact of the program, whichever body reads it, each once.
+fn all_facts(m: source.syntax.Module, c: check.Checked, real: RealRows) -> List[u64] {
+    let mut all: List[u64] = []
+    for f in 0u64 .. list.len(c.signatures) {
+        for kind in [SIGNATURE, EMBEDDED, CONVENTION, RESULT_WORDS, RECURSION, NAMED_VALUE, LEAF] {
+            list.push(mut all, outside_fact(kind, f))
+        }
+    }
+    for k in 0u64 .. list.len(m.constants) {
+        list.push(mut all, outside_fact(CONSTANT_VALUE, k))
+    }
+    for (key, _) in real.callables {
+        list.push(mut all, outside_fact(TARGETS, key))
+    }
+    let mut seen_held: List[u32] = []
+    for (held, _) in real.held {
+        if !list.contains(seen_held, held) {
+            list.push(mut seen_held, held)
+            list.push(mut all, outside_fact(HELD_PAYLOADS, int.widen(held)))
+        }
+    }
+    take all
+}
+
+// Distinct facts of `raw` (excluding `omit`), always including `f`'s own row.
+fn unique_facts(
+    raw: List[u64],
+    f: u64,
+    omit: Option[u8],
+    mut seen: Map[u64, u64],
+    stamp: u64,
+) -> List[u64] {
+    let mut out: List[u64] = []
+    for fact in [outside_fact(SIGNATURE, f), outside_fact(EMBEDDED, f)] {
+        if let Some(prev) = map.get(seen, fact) && prev == stamp {
+            continue
+        }
+        map.insert(mut seen, fact, stamp)
+        list.push(mut out, fact)
+    }
+    for fact in raw {
+        if let Some(skip) = omit && int.narrow::[u64, u8](fact >> 32) == skip {
+            continue
+        }
+        if let Some(prev) = map.get(seen, fact) && prev == stamp {
+            continue
+        }
+        map.insert(mut seen, fact, stamp)
+        list.push(mut out, fact)
+    }
+    take out
+}
+
+type LoweredBody: key {
+    body: Result[ir.Body, String],
+    helpers: List[(u8, u32)]
+}
+
+fn lowered_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    f: u64,
+    whole: bool,
+) -> LoweredBody {
+    list.clear(mut p.helpers)
+    let body = lowered(m, c, f, whole, mut p)
+    LoweredBody(body: take body, helpers: clone(p.helpers))
+}
+
+/// The bodies that come out different, as lines, for the program `m`.
+pub fn unlisted_reads(mut m: source.syntax.Module, mut c: check.Checked) -> String {
+    unlisted_reads_omitting(mut m, mut c, None)
+}
+
+/// Like `unlisted_reads`, but leaves out every recorded fact of kind `omit` when restoring a
+/// body's recorded reads (while keeping the body's own row).
+pub fn unlisted_reads_omitting(
+    mut m: source.syntax.Module,
+    mut c: check.Checked,
+    omit: Option[u8],
+) -> String {
+    let mut p = program(m, c)
+    let mut targets: List[(u64, bool)] = []
+    let nf = list.len(m.functions)
+    let n = list.len(c.signatures)
+    for f in 0u64 .. n {
+        if f < nf && m.functions[f].generics.len != 0 {
+            continue
+        }
+        list.push(mut targets, (f, false))
+        let w = if f < list.len(p.view_ptrs) && p.view_ptrs[f] {
+            0u64
+        } else {
+            result_width(m, c, f)
+        }
+        if w > 2 && (w < LARGE_ARGUMENT || (f < list.len(p.read) && few_read(p.read[f], w))) {
+            list.push(mut targets, (f, true))
+        }
+    }
+    let mut real = real_rows(m, c, mut p)
+    let mut all = all_facts(m, c, real)
+    let mut seen: Map[u64, u64] = map.new()
+    let mut stamp = 0u64
+    let mut wrong = ""
+    let total = list.len(targets)
+    let mut start = 0u64
+    while start < total {
+        let end = if start + WALL_CHUNK < total {
+            start + WALL_CHUNK
+        } else {
+            total
+        }
+        let mut bodies: List[LoweredBody] = []
+        let mut reads: List[List[u64]] = []
+        for at in start .. end {
+            let (f, whole) = targets[at]
+            list.push(mut bodies, lowered_body(m, c, mut p, f, whole))
+            stamp += 1
+            list.push(mut reads, unique_facts(p.outside, f, omit, mut seen, stamp))
+        }
+        for (key, found) in p.callables {
+            if map.get(real.callables, key) == None {
+                map.insert(mut real.callables, key, clone(found))
+                list.push(mut all, outside_fact(TARGETS, key))
+            }
+        }
+        for high in [false, true] {
+            c.called = if high {
+                [(NOWHERE, NOWHERE)]
+            } else {
+                []
+            }
+            for fact in all {
+                set_fact(mut m, mut c, mut p, mut real, fact, false, high)
+            }
+            for k in 0u64 .. list.len(bodies) {
+                let (f, whole) = targets[start + k]
+                for fact in view reads[k] {
+                    set_fact(mut m, mut c, mut p, mut real, fact, true, high)
+                }
+                if lowered_body(m, c, mut p, f, whole) != bodies[k] {
+                    string.push(
+                        mut wrong, "body \(f) \(body_name(m, f)), whole \(whole), high \(high)\n",
+                    )
+                }
+                for fact in view reads[k] {
+                    set_fact(mut m, mut c, mut p, mut real, fact, false, high)
+                }
+            }
+            c.called = clone(real.called)
+            for fact in all {
+                set_fact(mut m, mut c, mut p, mut real, fact, true, high)
+            }
+        }
+        start = end
+    }
+    take wrong
+}

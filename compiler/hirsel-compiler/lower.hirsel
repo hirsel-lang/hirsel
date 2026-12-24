@@ -61,8 +61,9 @@ fn form(
     }
     if c.kind[at] == check.CONSTANT {
         let k: u64 = int.widen(c.target[at])
-        if list.len(c.const_words[k]) > 0 || words(m, c, ty) == 0 {
-            let Some(out) = constant_words(m, c, mut l, ty, c.const_words[k]) else {
+        let known = evaluated(c, mut l.program, k)
+        if list.len(known) > 0 || words(m, c, ty) == 0 {
+            let Some(out) = constant_words(m, c, mut l, ty, known) else {
                 return refuse(m, e, "a constant that does not fill its type")
             }
             if !types.plain(m, c.tys, c.field_ty, ty) {
@@ -70,7 +71,7 @@ fn form(
             }
             return Ok(Some(out))
         }
-        let x = m.constants[k].value
+        let x = initializer(m, mut l.program, k).value
         return tail_value(m, c, mut l, x, level, tail)
     }
     if c.kind[at] == check.VARIANT {
@@ -401,7 +402,7 @@ fn value_form(
             if let Some((local, offset)) = local_field(m, c, e) {
                 return Ok(Some(local_words(mut l, local, offset, words(m, c, ty))))
             }
-            if has_view_ptr_root(m, c, l.program, b) && can_view_ptr_place(m, c, l, e) {
+            if has_view_ptr_root(m, c, mut l.program, b) && can_view_ptr_place(m, c, mut l, e) {
                 if let Some(p) = view_ptr_place(m, c, mut l, e)? {
                     return Ok(Some(place_words(mut l, p, words(m, c, ty))))
                 }
@@ -459,7 +460,7 @@ fn value_form(
             if let Some((rows, row, k)) = column_of(m, c, b) {
                 return column_value(m, c, mut l, rows, row, k, i, ty)
             }
-            if has_view_ptr_root(m, c, l.program, b) && can_view_ptr_place(m, c, l, e) {
+            if has_view_ptr_root(m, c, mut l.program, b) && can_view_ptr_place(m, c, mut l, e) {
                 if let Some(p) = view_ptr_place(m, c, mut l, e)? {
                     return Ok(Some(place_words(mut l, p, words(m, c, ty))))
                 }
@@ -468,15 +469,16 @@ fn value_form(
                 }
             }
             if let Some((el, n)) = types.inline_parts(c.tys, type_at(c, b)) {
-                if let Some(
-                    (local, offset),
-                ) = local_field(
-                    m,
-                    c,
-                    b,
-                ) && has_home(l, local)
-                    && words(m, c, type_at(c, b)) != 0
-                    && inline_address_safe(m, c, l, local, i) {
+                let fixed = local_field(m, c, b)
+                let homed = match fixed {
+                    Some((local, _)) => {
+                        has_home(l, local)
+                            && words(m, c, type_at(c, b)) != 0
+                            && inline_address_safe(m, c, mut l, local, i)
+                    }
+                    None => false,
+                }
+                if let Some((local, offset)) = fixed && homed {
                     let idx = one(sub(m, c, mut l, i)?)
                     if l.cur == None {
                         return Ok(None)
@@ -496,7 +498,7 @@ fn value_form(
                     return Ok(None)
                 }
             }
-            if let Some(table) = static_constant(m, c, b) {
+            if let Some(table) = static_constant(m, c, mut l.program, b) {
                 let index = one(sub(m, c, mut l, i)?)
                 if l.cur == None {
                     return Ok(None)
@@ -508,7 +510,11 @@ fn value_form(
             if base != type_at(c, b)
                 && types.inline_parts(c.tys, base) != None
                 && words(m, c, base) >= SHARED_ARGUMENT {
-                if let Some(root) = borrow_root(m, c, b) && inline_address_safe(m, c, l, root, i) {
+                let safe = match borrow_root(m, c, b) {
+                    Some(root) => inline_address_safe(m, c, mut l, root, i),
+                    None => false,
+                }
+                if safe {
                     if let Some(p) = wide_place(m, c, mut l, e)? {
                         return Ok(Some(place_words(mut l, p, words(m, c, ty))))
                     }
@@ -1073,7 +1079,7 @@ fn call_expr(
         if walk != 0 {
             return codec_walk_call(m, c, mut l, walk, args, ty)
         }
-        if let Some(mode) = private_mode(m, int.widen(target)) {
+        if let Some(mode) = private_mode(m, int.widen(target), mut l.program) {
             return private_call(m, c, mut l, mode, args)
         }
         if check.data_operation(m, int.widen(target), "witness") {
@@ -1088,12 +1094,12 @@ fn call_expr(
             words(m, c, ty)
         }
         let callee: u64 = int.widen(target)
-        if embeds(m, c, l, callee) {
-            named_arity(m, c, callee, args)?
+        if embeds(m, c, mut l, callee) {
+            named_arity(m, c, callee, args, mut l.program)?
             let mut values: List[List[ir.ValueId]] = ir.empty_list()
             let mut places: List[Place] = ir.empty_list()
             let mut indirect: List[bool] = ir.empty_list()
-            let sig = view c.signatures[callee]
+            let sig = signature_of(c, mut l.program, callee)
             if !argument_values(m, c, mut l, args, sig, true, mut values, mut places, mut indirect)?
                 || l.cur == None {
                 return Ok(None)
@@ -1107,7 +1113,7 @@ fn call_expr(
             return Ok(None)
         }
         verifier_call(m, mut l, int.widen(target))
-        if is_view_ptr(l.program, callee) {
+        if is_view_ptr(mut l.program, callee) {
             let got = call(mut l, ir.Direct(target), take passed, 1, true)
             return Ok(Some(view_ptr_words(m, c, mut l, got[0], ty)))
         }
@@ -1449,7 +1455,7 @@ fn call_expr(
         }
         let lent = kind == check.UNWRAP_VIEW
             && c.target[at] == 0
-            && lends_ok(m, c, check.arg(m, args, 0).value)
+            && lends_ok(m, c, check.arg(m, args, 0).value, mut l.program)
         let mut carried: Option[ir.ValueId] = None
         let mut owner: Option[(u32, List[ir.ValueId])] = None
         if first_owned && l.program.tasks && delivers_causes(m, c, first) {
@@ -1863,9 +1869,13 @@ fn statement(
             if let Unset(..) = source.syntax.expr(m, v) {
                 // Words that are zero hold nothing to release, as after a move.
                 let mut empty: List[ir.ValueId] = ir.empty_list()
-                for _ in 0u64 .. words(m, c, t) { ir.push(mut empty, constant(mut l, 0)) }
+                for _ in 0u64 .. words(m, c, t) {
+                    ir.push(mut empty, constant(mut l, 0))
+                }
                 settle(mut l, local, empty)
-                if needs_drop(m, c, mut l, t) { hold_owner(mut l, local) }
+                if needs_drop(m, c, mut l, t) {
+                    hold_owner(mut l, local)
+                }
                 return Ok(())
             }
             if holder_read(c, type_at(c, v), t) {
@@ -1878,7 +1888,12 @@ fn statement(
             if type_at(c, v) == t {
                 if let Some(
                     table,
-                ) = static_constant(m, c, v) && types.plain(m, c.tys, c.field_ty, t) {
+                ) = static_constant(
+                    m,
+                    c,
+                    mut l.program,
+                    v,
+                ) && types.plain(m, c.tys, c.field_ty, t) {
                     let data = static_data(mut l, table)
                     let count = words(m, c, t)
                     if !mutable {

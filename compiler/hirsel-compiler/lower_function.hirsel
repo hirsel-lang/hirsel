@@ -29,6 +29,9 @@ pub type Program {
     helpers: List[(u8, u32)],
     lines: List[check.FileLines],
     known: List[List[(u32, u64)]],
+    // The facts outside its own row that the last body lowered read (`lower_outside`), in the
+    // order it read them. One can come more than once.
+    outside: List[u64],
     function_ids: Map[u32, Inline[u32, 8]],
     // What names each handler table type a Place adopts or runs (`lower_place`).
     table_ids: Map[u32, Inline[u32, 8]],
@@ -50,6 +53,8 @@ pub type Program {
     assigned: List[bool],
     // Each type that a held type is made from, by name (`held_payload_types`).
     held_takes: List[(u32, u32)],
+    data_decoder: Option[u64],
+    protected_functions: List[u32],
     need: List[u8],
     // For each type, whether its release is known to fail or not (`lower_clean`).
     clean: List[u8],
@@ -81,6 +86,9 @@ pub type Program {
     bodies: Bodies,
     bounds: ReturnBounds,
     probe_keys: Map[u64, Inline[u32, 8]],
+    // Whether each function is named as a value, once asked, and what `leaf_facts` found of it.
+    named: List[bool],
+    leaves: List[u8],
     // The dispatch targets of each callable type, keyed with whether literals qualify.
     callables: Map[u64, List[u64]],
     // Function bodies forward under this control and add its remarks here. Only
@@ -95,6 +103,7 @@ fn blank() -> Program {
         helpers: ir.empty_list(),
         lines: ir.empty_list(),
         known: ir.empty_list(),
+        outside: ir.empty_list(),
         function_ids: map.new(),
         table_ids: map.new(),
         read: ir.empty_list(),
@@ -108,6 +117,8 @@ fn blank() -> Program {
         mentions: ir.empty_list(),
         assigned: ir.empty_list(),
         held_takes: ir.empty_list(),
+        data_decoder: None,
+        protected_functions: ir.empty_list(),
         need: ir.empty_list(),
         clean: ir.empty_list(),
         secret: ir.empty_list(),
@@ -134,6 +145,8 @@ fn blank() -> Program {
         bodies: Reached,
         bounds: no_bounds(),
         probe_keys: map.new(),
+        named: ir.empty_list(),
+        leaves: ir.empty_list(),
         callables: map.new(),
         forward: no_forward_control(),
         forward_remarks: ir.empty_list(),
@@ -188,6 +201,7 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
         view_out: check.NONE,
         dispatches: false,
         compared: ir.empty_list(),
+        embedded: ir.empty_list(),
         returned: check.NONE,
         inline_loans: ir.empty_list(),
         loops: ir.empty_list(),
@@ -233,7 +247,7 @@ fn function(
 }
 
 // With `whole`, the body returns every result word itself, as planning reads them.
-fn lowered(
+pkg fn lowered(
     m: source.syntax.Module,
     c: check.Checked,
     index: u64,
@@ -243,13 +257,15 @@ fn lowered(
     if let Error(why) = view p.admission {
         return Error(ir.dup(why))
     }
-    let mut l = fresh(c, c.signatures[index].result, replace(mut p, blank()))
+    ir.clear(mut p.outside)
+    let result = signature_of(c, mut p, index).result
+    let mut l = fresh(c, result, replace(mut p, blank()))
     if c.observe_laws {
         l.law_caller = index
-        l.model_engine = model_engine(m, index)
+        l.model_engine = model_engine(m, index, mut l.program)
     }
     let built = build(m, c, index, whole, mut l)
-    require_reported(m, c, l, index)
+    require_reported(m, c, mut l, index)
     let width = words(m, c, l.result)
     let (take mut body, take mut slots) = drafted(take l, mut p)
     built?
@@ -264,7 +280,7 @@ fn lowered(
     if !list.is_empty(slots.groups) {
         build_in_result(mut body, slots.out, width, slots.groups)
         name_slots(mut body)
-        reuse_slots(m, c, p, mut body, slots.groups, slots.results)
+        reuse_slots(m, c, mut p, mut body, slots.groups, slots.results)
     }
     Ok(take body)
 }
@@ -353,16 +369,22 @@ fn build(
         fail("code calls a function that no test reaches")
     }
     let nf = list.len(m.functions)
-    let sig = view c.signatures[index]
-    let declaration = index < nf && check.signature_only(m.functions[index])
-    let cell_op = declaration && check.bound_cell(m, int.widen(m.functions[index].unit))
-    let kernels = index < nf && check.bound_kernels(m, int.widen(m.functions[index].unit))
+    let sig = signature_of(c, mut l.program, index)
+    let declaration = index < nf && check.signature_only(declared(m, mut l.program, index))
+    let cell_op = declaration
+        && check.bound_cell(m, int.widen(declared(m, mut l.program, index).unit))
+    let kernels = index < nf
+        && check.bound_kernels(m, int.widen(declared(m, mut l.program, index).unit))
     let native_op = cell_op || declaration && kernels
-    let foreign_op = declaration && check.foreign_unit(m, m.functions[index].unit)
-    if declaration && !native_op && !foreign_op && !is_minimum_spawn(m, index) {
+    let foreign_op = declaration && check.foreign_unit(m, declared(m, mut l.program, index).unit)
+    if declaration && !native_op && !foreign_op && !is_minimum_spawn(m, index, mut l.program) {
         return Error("a staged module is outside the native subset")
     }
-    if index < nf && (m.functions[index].generics.len > 0 || is_minimum_spawn(m, index)) {
+    if index < nf
+        && (
+            declared(m, mut l.program, index).generics.len > 0
+                || is_minimum_spawn(m, index, mut l.program)
+        ) {
         // Only instances of a generic template are ever called.
         let entry = block(mut l, 0)
         l.cur = Some(entry)
@@ -377,20 +399,18 @@ fn build(
     l.unwind = l.program.unwind
     l
         .embed = l.program.component_headers == None
-        && (index >= nf || check.embeds_calls(m, m.functions[index]))
-    if view_result(m, c, index) {
+        && (index >= nf || check.embeds_calls(m, declared(m, mut l.program, index)))
+    if view_result(m, c, index, mut l.program) {
         l.returns = ANCHORED
-        l.view_ok = view_ok(m, c, index)
-        if let Some(t) = m.functions[index].result {
+        l.view_ok = view_ok(m, c, index, mut l.program)
+        if let Some(t) = declared(m, mut l.program, index).result {
             if let TupleType(items: slots, ..) = source.syntax.type_expr_of(m, t) {
                 l.result_slots = slots
             }
         }
     }
-    if index < list.len(l.program.known) {
-        l.own = ir.dup(l.program.known[index])
-    }
-    l.view_ptr = !whole && is_view_ptr(l.program, index)
+    l.own = left_words(mut l.program, index)
+    l.view_ptr = !whole && is_view_ptr(mut l.program, index)
     let hidden = !whole && !l.view_ptr && list.len(l.own) == 0 && words(m, c, sig.result) > 2
     let mut fixed: u64 = if hidden {
         1
@@ -405,7 +425,7 @@ fn build(
             value_words += words(m, c, sig.params[k])
         }
     }
-    let headers = l.program.header_counts[index] != 0
+    let headers = header_count(mut l.program, index) != 0
     if headers {
         value_words += 1
     }
@@ -413,7 +433,7 @@ fn build(
     let entry = block(mut l, n)
     let all = params_of(l, entry)
     let (body, base, skip): (source.syntax.ExprId, u64, u64) = if index < nf {
-        (m.functions[index].body, int.widen(c.local_base[index]), 0)
+        (declared(m, mut l.program, index).body, int.widen(c.local_base[index]), 0)
     } else {
         (c.lifted[index - nf].body, int.widen(c.lifted[index - nf].first), 1)
     }
@@ -430,7 +450,7 @@ fn build(
         return foreign_body(m, c, mut l, index, all, regs, next, fixed)
     }
     if let Some(root) = l.program.clock_root {
-        if int.widen(root) == index || (index < nf && m.functions[index].test) {
+        if int.widen(root) == index || (index < nf && declared(m, mut l.program, index).test) {
             enter_clocks(mut l, true)
         }
     }
@@ -520,7 +540,7 @@ fn build(
         }
     }
     if (c.seeded_test || c.observe_laws) && index < nf {
-        let f = view m.functions[index]
+        let f = declared(m, mut l.program, index)
         let u = view m.units[int.widen(f.unit)]
         if u.package == check.STD_PACKAGE
             && ir.module_is(u.module, "prop")
@@ -534,9 +554,7 @@ fn build(
     for row in 0u64 .. list.len(l.locals) {
         l.locals[row].rooted = true
     }
-    if index < list.len(l.program.inline_loans) {
-        l.inline_loans = ir.dup(l.program.inline_loans[index])
-    }
+    l.inline_loans = lent_arrays(mut l.program, index)
     if headers {
         let dest = unit(mut l, all, regs, word)
         l.view_out = dest.id
@@ -547,7 +565,7 @@ fn build(
         close_to(m, c, mut l, 0)
         return Ok(())
     }
-    if kernels && (declaration || m.functions[index].secret_fn) {
+    if kernels && (declaration || declared(m, mut l.program, index).secret_fn) {
         if let Some(r) = kernel_operation(m, c, mut l, index, op_args)? {
             ret(m, c, mut l, r)
             close_to(m, c, mut l, 0)
@@ -558,15 +576,16 @@ fn build(
         unpack(m, c, mut l, index - nf, env)
     }
     if index < nf
-        && m.units[int.widen(m.functions[index].unit)].name == "core.bytebuf"
-        && m.functions[index].unit > check.program_units(m)
-        && check.spelled(m, m.functions[index].name, "hex_chunk") {
+        && m.units[int.widen(declared(m, mut l.program, index).unit)].name == "core.bytebuf"
+        && declared(m, mut l.program, index).unit > check.program_units(m)
+        && check.spelled(m, declared(m, mut l.program, index).name, "hex_chunk") {
         hex_chunk(mut l, all)
         return Ok(())
     }
     let mark = stack_mark(l)
     if l.program.tasks || c.entry != None || l.program.placed {
-        l.program.source_base = task_base(check.task_number(m, c, index))
+        let source_base = task_base(task_number_of(m, c, mut l.program, index))
+        l.program.source_base = source_base
         let span = source.syntax.expr_span(m, body)
         l.program.source_start = span.start
         l.program.source_end = span.start + span.len
@@ -574,7 +593,11 @@ fn build(
     }
     if l.program.tasks {
         // SECRET-2: the shell runs a kernel to completion and charges its steps.
-        let uncharged = kernels && (m.functions[index].private_kernel || m.functions[index].noalloc)
+        let uncharged = kernels
+            && (
+                declared(m, mut l.program, index).private_kernel
+                    || declared(m, mut l.program, index).noalloc
+            )
         let leaf = uncharged
             || l.program.component_headers == None && check.unchecked_leaf(m, c, index)
         if !leaf {
@@ -582,10 +605,10 @@ fn build(
         }
         let mut entry_tick = !leaf
             && c.entry != Some(ir.narrow(index))
-            && (l.program.component_headers != None || !check.free_call(m, c, index))
+            && (l.program.component_headers != None || !takes_no_step(m, c, mut l.program, index))
         let mut covered = uncharged
         if index < nf && !uncharged {
-            let f = view m.functions[index]
+            let f = declared(m, mut l.program, index)
             let steps = check.body_steps(m, f, l.program.verifier_units)
             l.probe = steps.probe
             l.core_body = m.units[int.widen(f.unit)].package == check.CORE_PACKAGE
@@ -613,7 +636,8 @@ fn build(
         }
         ret(m, c, mut l, r)
     }
-    let cleanup = refusal_cleanup(c, mut l, mark, !whole && function_is_checked(l, index))
+    let checked = !whole && function_is_checked(mut l, index)
+    let cleanup = refusal_cleanup(c, mut l, mark, checked)
     close_to(m, c, mut l, 0)
     if let Some(take exit) = ir.pop(mut l.propagations) {
         l.cur = Some(exit.at)
@@ -631,7 +655,7 @@ fn build(
         stack_check(mut l, mark, target, Some(site))
     }
     if l.view_ptr {
-        frame_not_returned(m, c, l) ?=> |why| ir.cat3(body_name(m, index), ": ", why)
+        frame_not_returned(m, c, mut l) ?=> |why| ir.cat3(body_name(m, index), ": ", why)
     }
     Ok(())
 }
@@ -874,10 +898,11 @@ fn foreign_body(
     if !l.program.tasks {
         return Error("FFI-3: a foreign call needs a task-mode native image")
     }
-    let sig = view c.signatures[index]
+    let sig = signature_of(c, mut l.program, index)
     let n = list.len(sig.params)
-    l.program.source_base = task_base(check.task_number(m, c, index))
-    let span = source.lex.span_of(source.syntax.token(m, m.functions[index].name))
+    let source_base = task_base(task_number_of(m, c, mut l.program, index))
+    l.program.source_base = source_base
+    let span = source.lex.span_of(source.syntax.token(m, declared(m, mut l.program, index).name))
     l.program.source_start = span.start
     l.program.source_end = span.start + span.len
     body_start(mut l)
@@ -1280,6 +1305,8 @@ fn root_program(m: source.syntax.Module, c: check.Checked, addressing: Addressin
     p.network_run = check.scoped_root(c)
     p.tasks = p.network_run || check.task_root(c) || addressing == NamedRoom
     p.held_takes = check.held_payload_types(m, c)
+    p.data_decoder = check.data_decoder(m)
+    p.protected_functions = check.protected_functions(m)
     take p
 }
 
@@ -1386,7 +1413,7 @@ pub fn plan_program(
         let mut count = 0u64
         if i >= list.len(m.functions) || m.functions[i].generics.len == 0 {
             let t = c.signatures[i].result
-            let borrowed = view_result(m, c, i)
+            let borrowed = view_result(m, c, i, mut p)
             if borrowed || borrows_temp(m, c.tys, t) {
                 count = list.len(headers_for(m, c, t, borrowed))
             }
@@ -1398,7 +1425,7 @@ pub fn plan_program(
     for i in 0u64 .. n {
         ir.push(
             mut width,
-            if is_view_ptr(p, i) {
+            if is_view_ptr(mut p, i) {
                 0u64
             } else {
                 result_width(m, c, i)
