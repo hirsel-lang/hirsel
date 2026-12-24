@@ -119,6 +119,21 @@ manifests.
 | **FW31** a reused linear-memory slot | a cached slot that keeps the previous instance's bytes, its size or its open pages, or that charges a grow against the previous grant | A task under 4 MiB calls `count(f)`, `grow(f, 16)` and `fill_mem(f, 1114112)`, which reads back `0xAB` at page 1. The next task, under `bound bytes 196640` (its initial 131,104 bytes plus one page), takes that slot and reads `count(f)` = 1, `fill_mem(f, 0)` = 0 and `grow(f, 0)` = 2 pages, then `grow(f, 1)` = 2 and `grow(f, 1)` = −1. |
 | **FW32** one publication after settlement | an exclusive loan copied back before delivery refuses the result, or after cancellation | A task holds `p = make(f)` at pool cell 0 and calls `fill_cell(f, mut b, 0)` with `b` the bytes 1, 2, 3, 4. Delivery finds cell 0 in the pointer index, so the task fails with `Fail("foreign pointer already held")`, and its resource's finalizer sees `b` still 1, 2, 3, 4. A task cancelled while `bound steps 10^15 { fill_spin(f, mut b, 10^12) }` runs joins `Cancelled`, and its finalizer also sees 1, 2, 3, 4. Then `fill_cell(f, mut b, 1)` returns `Some(q)`, `free(f, q)` returns 0, and `b` keeps length 4 with every byte `0xAB`. |
 
+### Where the laws run
+
+This package binds `imports`, which the compiler does not read yet, so none of its programs or
+tests can be built. `build.sh` also builds the same sources without the two imports for the
+[`contained`](../ffi_laws/VERIFICATION.md) package, which has every function above except `clock`
+and `tgrow`.
+
+| where | laws |
+|---|---|
+| Tests of `ffi_laws/contained` | FW5, FW6, FW7 without the repeated runs, FW10, FW11, FW12 for `k` from 1 to 9, FW13 to FW16, FW21 to FW26, FW31, FW32. FW22 uses fixed bounds on each side of the trap charge, with no bisection. |
+| The [`programs`](../../../runtime/hirsel-native-tests/README.md) mode of the native runtime tests | FW28, and FW30 for `RLIMIT_AS`. The [call probe](../../../runtime/hirsel-direct-shells/tests/contained.c) checks a refused grow under `RLIMIT_DATA`. |
+| `hirsel-code-admission` tests, which read this package's `box.wasm` | The wrong pin of FW1, the `memory64` and `externref` refusals of FW2, and a header of another type for FW4. |
+| Waiting for `imports` | The `clock` result of FW3, FW12 for `k` = 10, and the compute, matrix and digest laws of this package. |
+| No harness | FW8, FW9, FW17 to FW20, FW27, FW29, and the refusals of FW1 to FW4 not named above. `hirsel test --replay` refuses a `Foreign` grant, so FW17 and FW27 cannot run. |
+
 ## Compute call ABI
 
 The `abi` selector of the `wasm_compute` example freshly links the compute law

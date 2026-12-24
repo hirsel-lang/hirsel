@@ -1660,8 +1660,10 @@ pinned module for its target (FFI-15).
 
 ### Contained laws
 
-The contained module laws and [Wasm fixture](../../core/programs/wasm_laws/) own these cases.
-[Contained verification](../../core/programs/wasm_laws/VERIFICATION.md) lists the core fixture and refusal oracles.
+[Contained verification](../../core/programs/wasm_laws/VERIFICATION.md) lists these cases, their expected values
+and where each one runs. The [native laws](../../core/programs/ffi_laws/VERIFICATION.md) run the calls against a
+module without imports. The [Wasm fixture](../../core/programs/wasm_laws/) binds WASI imports, so its own programs
+and tests cannot run until the compiler reads `imports`.
 
 ## Fixed limits and accounting constants
 

@@ -79,5 +79,5 @@ The `contained` package binds a WebAssembly module with no imports, built from t
 `Foreign[Box]` grant. Each test takes its expected values from the row of the same
 number in the [contained laws](../wasm_laws/VERIFICATION.md), and
 `simd_lanes_compare` takes them from the WebAssembly specification's lane
-comparisons. Run them with
+comparisons. Rebuild the module with the fixture's `build.sh`. Run the tests with
 `hirsel test ffi_laws/contained --all --grant Tasks --grant Foreign=hirsel.ai/ffi_contained@1/laws/Box`.

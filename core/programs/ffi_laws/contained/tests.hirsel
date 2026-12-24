@@ -5,10 +5,7 @@ fn ok[R](take r: Result[R, foreign.GuestStop]) -> R {
     }
 }
 
-fn failed_with[R](take outcome: Result[Result[R, Causes], Capacity], message: String) -> bool {
-    let Ok(Error(causes)) = take outcome else {
-        return false
-    }
+fn first_fails(causes: Causes, message: String) -> bool {
     for cause in causes {
         return match cause.kind {
             Fail(found) => found == message,
@@ -16,6 +13,13 @@ fn failed_with[R](take outcome: Result[Result[R, Causes], Capacity], message: St
         }
     }
     false
+}
+
+fn failed_with[R](take outcome: Result[Result[R, Causes], Capacity], message: String) -> bool {
+    match take outcome {
+        Ok(Error(causes)) => first_fails(causes, message),
+        _ => false,
+    }
 }
 
 fn zeros(n: u64) -> Bytes {
@@ -45,6 +49,13 @@ resource type ObjBox {
     p: foreign.Ptr[laws.Cell]
 } drop(o) {
     let _ = ok(native.free(o.f, o.p))
+}
+
+resource type FailBox {
+    f: Foreign[laws.Box],
+    p: foreign.Ptr[laws.Cell]
+} drop(o) {
+    fail("x")
 }
 
 resource type Held {
@@ -142,6 +153,99 @@ fn fw10_growth_is_charged(f: Foreign[laws.Box]) -> Result[(), ()] {
     Ok(())
 }
 
+// Two 65,536-byte pages and four 8-byte table elements.
+fn instance_refused(take outcome: Result[Result[u64, Causes], Capacity]) -> bool {
+    let Ok(Error(causes)) = take outcome else {
+        return false
+    }
+    for cause in causes {
+        return match cause.kind {
+            Capacity(refused) => refused.requested == 131104,
+            _ => false,
+        }
+    }
+    false
+}
+
+fn count_within(f: Foreign[laws.Box], limit: u64) -> Result[Result[u64, Causes], Capacity] {
+    isolate(
+        fn() -> u64 {
+            match (
+                bound bytes limit {
+                    ok(native.count(f))
+                }
+            ) {
+                Ok(n) => n,
+                Error(_) => 0,
+            }
+        },
+    )
+}
+
+@test
+fn fw10_an_instance_is_charged(f: Foreign[laws.Box]) -> Result[(), ()] {
+    assert(instance_refused(count_within(f, 131103)))
+    let Ok(Ok(1)) = count_within(f, 131104) else {
+        return Error(())
+    }
+    assert(ok(native.count(f)) == 2)
+    Ok(())
+}
+
+fn grower(take f: Foreign[laws.Box]) -> i32 {
+    ok(native.grow(f, 16))
+}
+
+@test
+fn fw10_an_ended_task_returns_its_charge(
+    f: Foreign[laws.Box],
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let outer = bound bytes 4194304 {
+        let child = task.spawn(tasks, bytes 2097152, f, grower)
+        assert(result.unwrap(task.join(take child)) == 2)
+        let again = bound bytes 4128768 {
+            true
+        }
+        match again {
+            Ok(admitted) => admitted,
+            Error(_) => false,
+        }
+    }
+    let Ok(true) = outer else {
+        return Error(())
+    }
+    Ok(())
+}
+
+fn dirty(take f: Foreign[laws.Box]) -> u32 {
+    assert(ok(native.grow(f, 16)) == 2)
+    ok(native.fill_mem(f, 1114112))
+}
+
+fn clean(take f: Foreign[laws.Box]) -> bool {
+    let seen = bound bytes 196640 {
+        assert(ok(native.count(f)) == 1)
+        assert(ok(native.fill_mem(f, 0)) == 0)
+        assert(ok(native.grow(f, 0)) == 2)
+        assert(ok(native.grow(f, 1)) == 2)
+        ok(native.grow(f, 1)) == -1
+    }
+    match seen {
+        Ok(refused) => refused,
+        Error(_) => false,
+    }
+}
+
+@test
+fn fw31_a_reused_slot_starts_clean(f: Foreign[laws.Box], tasks: Tasks) -> Result[(), ()] waits {
+    let first = task.spawn(tasks, bytes 4194304, f, dirty)
+    assert(result.unwrap(task.join(take first)) == 0xAB)
+    let second = task.spawn(tasks, bytes 1048576, f, clean)
+    assert(result.unwrap(task.join(take second)))
+    Ok(())
+}
+
 @test
 fn fw11_nans_are_canonical(f: Foreign[laws.Box]) -> Result[(), ()] {
     assert(float.to_bits32(ok(native.nan32(f))) == 0x7fc00000)
@@ -190,6 +294,18 @@ fn fw13_a_discarded_instance_keeps_no_handle(f: Foreign[laws.Box]) -> Result[(),
     assert(ok(native.live(f)) == 1)
     assert(ok(native.free(f, q)) == 0)
     assert(ok(native.live(f)) == 0)
+    let dropped = isolate(
+        fn() -> bool {
+            let o = obj_box(f)
+            let Error(Unreachable) = native.trap(f, 1) else {
+                return false
+            }
+            let _ = take o
+            true
+        },
+    )
+    assert(failed_with(take dropped, "foreign instance discarded"))
+    assert(ok(native.count(f)) == 1)
     Ok(())
 }
 
@@ -220,6 +336,18 @@ fn fw15_a_dropped_box_releases_once(f: Foreign[laws.Box]) -> Result[(), ()] {
     assert(ok(native.live(f)) == 1)
     let ObjBox(f: g, p: p) = take two
     assert(ok(native.free(g, p)) == 0)
+    assert(ok(native.live(f)) == 0)
+    let failing = isolate(
+        fn() -> u64 {
+            let Ok(take o) = FailBox(f: f, p: make_cell(f)) else {
+                fail("ffi_contained: no room for a box")
+            }
+            let made = ok(native.live(f))
+            let _ = take o
+            made
+        },
+    )
+    assert(failed_with(take failing, "x"))
     assert(ok(native.live(f)) == 0)
     Ok(())
 }
@@ -274,6 +402,31 @@ fn fw21_straight_code_is_charged(f: Foreign[laws.Box]) -> Result[(), ()] {
     Ok(())
 }
 
+fn two_traps(f: Foreign[laws.Box]) -> u64 {
+    for _ in 0 .. 2u64 {
+        let Error(IntegerDivisionByZero) = native.loop_div(f, 100000) else {
+            fail("ffi_contained: expected a division by zero")
+        }
+    }
+    2
+}
+
+@test
+fn fw22_a_trap_is_charged_its_work(f: Foreign[laws.Box]) -> Result[(), ()] {
+    // The two calls do 100,002 steps of work. Charged from a stale balance, they cost 50,001.
+    let short = bound steps 75000 {
+        two_traps(f)
+    }
+    assert(out_of_steps(short, 75000))
+    let enough = bound steps 101032 {
+        two_traps(f)
+    }
+    let Ok(2) = enough else {
+        return Error(())
+    }
+    Ok(())
+}
+
 @test
 fn fw23_bulk_work_is_charged_first(f: Foreign[laws.Box]) -> Result[(), ()] {
     assert(ok(native.count(f)) == 1)
@@ -296,5 +449,71 @@ fn fw23_bulk_work_is_charged_first(f: Foreign[laws.Box]) -> Result[(), ()] {
 fn simd_lanes_compare(f: Foreign[laws.Box]) -> Result[(), ()] {
     let lanes: Bytes = b"azazazazazazazaz"
     assert(ok(native.simd_mask(f, lanes, 100)) == 0xaaaa)
+    Ok(())
+}
+
+resource type Watched: send {
+    d: Bytes,
+    tx: Sender[bool]
+} drop(o) {
+    // try_send-drop-ok: the only sender reports once into a fresh cap-1 channel held by the caller.
+    let _ = channel.try_send(o.tx, o.d == b"\x01\x02\x03\x04")
+}
+
+fn watched(take tx: Sender[bool]) -> Watched {
+    match Watched(d: b"\x01\x02\x03\x04", tx: take tx) {
+        Ok(take w) => take w,
+        Error(_) => fail("ffi_contained: no room for a loan"),
+    }
+}
+
+fn fill_held(take f: Foreign[laws.Box], take tx: Sender[bool]) -> bool {
+    let _ = make_cell(f)
+    let mut w = watched(take tx)
+    let Ok(_) = native.fill_cell(f, mut w.d, 0) else {
+        return false
+    }
+    true
+}
+
+fn fill_cancelled(
+    take f: Foreign[laws.Box],
+    take tx: Sender[bool],
+    take started: Sender[()],
+) -> u64 waits {
+    let mut w = watched(take tx)
+    result.unwrap(channel.send(started, ()))
+    ok(native.fill_spin(f, mut w.d, 1000000000000))
+}
+
+@test
+fn fw32_an_unsettled_call_writes_no_loan(
+    f: Foreign[laws.Box],
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let refused = task.spawn(tasks, bytes 1048576, f, take tx, fill_held)
+    let Error(Failed(causes)) = task.join(take refused) else {
+        return Error(())
+    }
+    assert(first_fails(causes, "foreign pointer already held"))
+    assert(result.unwrap(channel.receive(rx)))
+    let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let (started, ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut spun = task.spawn(tasks, bytes 1048576, f, take tx, take started, fill_cancelled)
+    result.unwrap(channel.receive(ready))
+    // This call outlasts its turn, so the task enters its own call before the cancel.
+    assert(ok(native.spin(f, 1000000)) == 1000000)
+    task.cancel(mut spun)
+    let Error(Cancelled(_)) = task.join(take spun) else {
+        return Error(())
+    }
+    assert(result.unwrap(channel.receive(rx)))
+    let mut b: Bytes = b"\x01\x02\x03\x04"
+    let Ok(Some(q)) = native.fill_cell(f, mut b, 1) else {
+        return Error(())
+    }
+    assert(b == b"\xab\xab\xab\xab")
+    assert(ok(native.free(f, q)) == 0)
     Ok(())
 }
