@@ -739,12 +739,14 @@ Outcome: success.
   for one that is not valid, or that leaves its `Dir`, and then has no host effect.
   A provider gives a `Dir` this confinement or does not exist; none opens a path any weaker
   way, and there is no fallback that resolves paths itself. On Linux the host's provider
-  needs `openat2` (Linux 5.6 or later) permitted by every sandbox in force, which a version
-  check alone cannot show, so a run granted a host `Dir` probes `openat2` once before
-  `main`. Where it is unavailable or a sandbox denies it, the run does not start
+  needs `openat2` (Linux 5.6 or later) for a nested path and for finding a working directory
+  below a grant. Every sandbox in force must permit it, which a version check alone cannot
+  show. Where the call is refused, an operation that opens a nested path fails, before Linux
+  5.6 with `Other(38)`. A run whose grant names `discover_cwd` tries the call before `main` when it starts below the
+  granted directory. If it is refused, the run does not start
   ([CAP-4](capabilities.md#cap-4-entry-grants)): it runs no program code, has no host
-  effect, and its one line names the cause, `Dir requires openat2 (Linux 5.6 or later,
-  permitted by the sandbox)`. A run granted no `Dir` does not probe.
+  effect, and its one line names the grant and says whether Linux is older than 5.6 or
+  `openat2` is blocked.
   `OpenMode`:
   `ReadDevice` opens an existing file read-only with Linux `O_DIRECT` or Darwin
   `F_NOCACHE`. `read_at` requires the offset, spare length and start of spare storage to be
