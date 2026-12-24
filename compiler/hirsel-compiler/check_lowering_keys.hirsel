@@ -36,13 +36,14 @@ pub opaque type LoweringIndex {
     numbered: bool,
     held_takes: List[(u32, u32)],
     arc_payloads: List[bool],
-    base_acyclic: List[Option[Digest]],
-    base_root: List[Option[Digest]],
+    base_types: List[Option[Digest]],
+    base_cycles: List[u32],
     base_fn_sigs: List[Option[Digest]],
     base_body_state: List[u8],
     base_body_val: List[Digest],
-    acyclic_types: List[Option[Digest]],
-    root_types: List[Option[Digest]],
+    type_digests: List[Option[Digest]],
+    // One more than a type that names the cycle each type is in, or 0 while none is known.
+    cycles: List[u32],
     // Functions are being named, so a type's digest can't name closures yet.
     naming: bool,
     // Such a digest was asked for a type that holds closures.
@@ -52,8 +53,15 @@ pub opaque type LoweringIndex {
     fn_sigs: List[Option[Digest]],
     body_state: List[u8],
     body_val: List[Digest],
+    // The place of each type of an unfinished cycle in the walk, or 0.
     visit: List[u64],
     completed: List[u64],
+    // The type being hashed: its place, its cycle, and the first place that it leads back to.
+    place: u64,
+    cycle: u32,
+    lowest: u64,
+    // How many times a type was hashed.
+    hashed: u64,
     statics_hash: Option[Digest],
     // Each static record by what it holds, and which of those that hold the same it is.
     literal_ids: List[Digest],
@@ -113,16 +121,14 @@ fn put_child_type_key(
     mut idx: LoweringIndex,
     t: u32,
     depth: u64,
-) -> bool {
+) {
     if int.widen(t) < types.FIRST_COMPOSITE && !types.is_held(t) {
         put_u8(mut buf, 0)
         put_u32(mut buf, t)
-        return false
+        return
     }
     put_u8(mut buf, 1)
-    let (d, cyc) = compute_type_digest(m, c, mut idx, t, depth)
-    put_digest(mut buf, d)
-    cyc
+    put_digest(mut buf, compute_type_digest(m, c, mut idx, t, depth))
 }
 
 fn find_lifted_owner(m: source.syntax.Module, c: Checked, k: u64) -> Option[u64] {
@@ -172,57 +178,91 @@ fn find_lifted_owner(m: source.syntax.Module, c: Checked, k: u64) -> Option[u64]
     Some(cand)
 }
 
+const LEADS_NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn known_cycle(idx: LoweringIndex, i: u64) -> u32 {
+    if i < list.len(idx.base_cycles) && idx.base_cycles[i] != 0 {
+        idx.base_cycles[i]
+    } else {
+        idx.cycles[i]
+    }
+}
+
+fn known_type(idx: LoweringIndex, i: u64) -> Option[Digest] {
+    if i < list.len(idx.base_types) {
+        if let Some(d) = idx.base_types[i] {
+            return Some(d)
+        }
+    }
+    idx.type_digests[i]
+}
+
+// A type's digest is the same whichever type led to it. A type of the same cycle that the walk
+// has met is written as its distance from the one that names it, and any other type as its own
+// digest, so types that only lead to a cycle do not walk it again.
 fn compute_type_digest(
     m: source.syntax.Module,
     c: Checked,
     mut idx: LoweringIndex,
     t: u32,
     depth: u64,
-) -> (Digest, bool) {
+) -> Digest {
     let i: u64 = int.widen(t)
     if i < types.FIRST_COMPOSITE && !types.is_held(t) {
-        return ([0x60u32, t, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], false)
+        return [0x60u32, t, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
     }
     if i >= list.len(c.tys) {
-        return ([0x63u32, t, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], false)
+        return [0x63u32, t, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
     }
-    if depth == 0 {
-        if i < list.len(idx.base_root) {
-            if let Some(d) = idx.base_root[i] {
-                return (d, false)
+    let met = idx.visit[i]
+    if met != 0 {
+        idx.lowest = order.min(idx.lowest, met)
+        let mut back: Bytes = [0x67]
+        put_u64(mut back, int.wrapping_sub(met, idx.place))
+        return digest_bytes(back)
+    }
+    let cycle = known_cycle(idx, i)
+    // Within its own cycle a type's digest depends on what the walk has met.
+    if cycle == 0 || cycle != idx.cycle {
+        if let Some(d) = known_type(idx, i) {
+            return d
+        }
+    }
+    let (outer_place, outer_cycle, outer_lowest) = (idx.place, idx.cycle, idx.lowest)
+    let first = list.len(idx.completed)
+    let place = depth + first + 1
+    idx.visit[i] = place
+    idx.place = place
+    idx.cycle = cycle
+    idx.lowest = LEADS_NOWHERE
+    idx.hashed += 1
+    let out = type_node_digest(m, c, mut idx, t, depth)
+    let lowest = idx.lowest
+    if lowest >= place {
+        // Nothing before this type was named, so all of its cycle has been met since.
+        if lowest != LEADS_NOWHERE {
+            for k in first .. list.len(idx.completed) {
+                let j = idx.completed[k]
+                idx.visit[j] = 0
+                if cycle == 0 {
+                    idx.cycles[j] = t + 1
+                }
+            }
+            ir.truncate(mut idx.completed, first)
+            if cycle == 0 {
+                idx.cycles[i] = t + 1
             }
         }
-        if let Some(d) = idx.root_types[i] {
-            return (d, false)
-        }
-    }
-    if i < list.len(idx.base_acyclic) {
-        if let Some(d) = idx.base_acyclic[i] {
-            return (d, false)
-        }
-    }
-    if let Some(d) = idx.acyclic_types[i] {
-        return (d, false)
-    }
-    // Number the active path and completed cyclic nodes in discovery order.
-    // Acyclic subtrees leave no numbers behind, even on a warm cache.
-    if idx.visit[i] != 0 {
-        let mut back: Bytes = [0x66]
-        put_u64(mut back, idx.visit[i])
-        return (digest_bytes(back), true)
-    }
-    idx.visit[i] = depth + list.len(idx.completed) + 1
-    let (out, cyc) = type_node_digest(m, c, mut idx, t, depth)
-    if cyc {
-        ir.push(mut idx.completed, i)
-    } else {
         idx.visit[i] = 0
-        idx.acyclic_types[i] = Some(out)
+        idx.type_digests[i] = Some(out)
+        idx.lowest = outer_lowest
+    } else {
+        ir.push(mut idx.completed, i)
+        idx.lowest = order.min(outer_lowest, lowest)
     }
-    if depth == 0 {
-        idx.root_types[i] = Some(out)
-    }
-    (out, cyc)
+    idx.place = outer_place
+    idx.cycle = outer_cycle
+    out
 }
 
 // What a reader of the compact type named by token `n` takes from its declaration.
@@ -265,13 +305,12 @@ fn type_node_digest(
     mut idx: LoweringIndex,
     t: u32,
     depth: u64,
-) -> (Digest, bool) {
+) -> Digest {
     let i: u64 = int.widen(t)
     if i < types.FIRST_COMPOSITE {
         let mut buf: Bytes = [0x62]
         put_u32(mut buf, t)
         let mut seen: Map[u32, bool] = map.new()
-        let mut cyc = false
         let held_n = list.len(idx.held_takes)
         for k in 0u64 .. held_n {
             let pair = idx.held_takes[k]
@@ -280,13 +319,11 @@ fn type_node_digest(
             }
             ir.map_insert(mut seen, pair.1, true)
             put_u32(mut buf, pair.1)
-            let inner_c = put_child_type_key(mut buf, m, c, mut idx, pair.1, depth + 1)
-            cyc = cyc || inner_c
+            put_child_type_key(mut buf, m, c, mut idx, pair.1, depth + 1)
         }
-        return (digest_bytes(buf), cyc)
+        return digest_bytes(buf)
     }
     let mut buf: Bytes = [0x65]
-    let mut cyc = false
     let row = c.tys[i]
     put_u32(mut buf, types.row_tag(row))
     match row {
@@ -298,8 +335,7 @@ fn type_node_digest(
             if let Some(args) = map.get(c.record_args, r) {
                 put_u64(mut buf, list.len(args))
                 for a in args {
-                    let ac = put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
-                    cyc = cyc || ac
+                    put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
                 }
             } else {
                 put_u64(mut buf, 0)
@@ -334,8 +370,7 @@ fn type_node_digest(
                 hash_optional_tok(mut buf, m, fld.name)
                 put_bool(mut buf, mentions_view(m, fld.ty))
                 hash_type_expr(mut buf, m, fld.ty)
-                let fc = put_child_type_key(mut buf, m, c, mut idx, c.field_ty[k], depth + 1)
-                cyc = cyc || fc
+                put_child_type_key(mut buf, m, c, mut idx, c.field_ty[k], depth + 1)
             }
         }
         types.SumOf(s) => {
@@ -344,8 +379,7 @@ fn type_node_digest(
             if let Some(args) = map.get(c.sum_args, s) {
                 put_u64(mut buf, list.len(args))
                 for a in args {
-                    let ac = put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
-                    cyc = cyc || ac
+                    put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
                 }
             } else {
                 put_u64(mut buf, 0)
@@ -366,15 +400,13 @@ fn type_node_digest(
                     hash_optional_tok(mut buf, m, fld.name)
                     put_bool(mut buf, mentions_view(m, fld.ty))
                     hash_type_expr(mut buf, m, fld.ty)
-                    let fc = put_child_type_key(mut buf, m, c, mut idx, c.field_ty[k], depth + 1)
-                    cyc = cyc || fc
+                    put_child_type_key(mut buf, m, c, mut idx, c.field_ty[k], depth + 1)
                 }
             }
         }
         types.Stream(role: k, item: it, region: reg) => {
             put_u8(mut buf, k)
-            let ic = put_child_type_key(mut buf, m, c, mut idx, it, depth + 1)
-            cyc = cyc || ic
+            put_child_type_key(mut buf, m, c, mut idx, it, depth + 1)
             hash_optional_tok(mut buf, m, reg)
         }
         types.CompactRef(name: n, indexed: ix, region: reg) => {
@@ -396,9 +428,8 @@ fn type_node_digest(
             | types.MapOf(k: a, v: b)
             | types.ResultOf(ok: a, err: b)
             | types.TupleOf(head: a, rest: b) => {
-            let ca = put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
-            let cb = put_child_type_key(mut buf, m, c, mut idx, b, depth + 1)
-            cyc = cyc || ca || cb
+            put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
+            put_child_type_key(mut buf, m, c, mut idx, b, depth + 1)
         }
         types.CallableOf(
             scope: sc,
@@ -414,9 +445,8 @@ fn type_node_digest(
             put_u64(mut buf, ts)
             put_bool(mut buf, w)
             put_bool(mut buf, na)
-            let ca = put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
-            let cb = put_child_type_key(mut buf, m, c, mut idx, b, depth + 1)
-            cyc = cyc || ca || cb
+            put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
+            put_child_type_key(mut buf, m, c, mut idx, b, depth + 1)
             if types.owning_scope(sc) && idx.naming {
                 idx.unnamed = true
             } else if types.owning_scope(sc) {
@@ -431,7 +461,7 @@ fn type_node_digest(
                     put_digest(mut buf, idx.fn_ids[nf + k])
                     put_u64(mut buf, list.len(lit.captures))
                     for local in lit.captures {
-                        let cc = put_child_type_key(
+                        put_child_type_key(
                             mut buf,
                             m,
                             c,
@@ -439,27 +469,23 @@ fn type_node_digest(
                             c.local_ty[int.widen(local)],
                             depth + 1,
                         )
-                        cyc = cyc || cc
                     }
                 }
             }
         }
         types.LatestOf(e) => {
-            let ce = put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
-            cyc = cyc || ce
+            put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
             let has_arc = int.widen(e) < list.len(idx.arc_payloads)
                 && idx.arc_payloads[int.widen(e)]
             put_bool(mut buf, has_arc)
         }
         types.SimdOf(lane: e, count: n) | types.InlineOf(element: e, count: n) => {
             put_u64(mut buf, n)
-            let ce = put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
-            cyc = cyc || ce
+            put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
         }
         types.OptionViewOf(payload: e, tuple_views: tv) => {
             put_bool(mut buf, tv)
-            let ce = put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
-            cyc = cyc || ce
+            put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
         }
         types.SecretOf(e)
             | types.ServedOf(e)
@@ -484,11 +510,10 @@ fn type_node_digest(
             | types.DequeOf(e)
             | types.ColumnsOf(e)
             | types.OptionOf(e) => {
-            let ce = put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
-            cyc = cyc || ce
+            put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
         }
     }
-    (digest_bytes(buf), cyc)
+    digest_bytes(buf)
 }
 
 pub fn lowering_type_digest(
@@ -497,22 +522,19 @@ pub fn lowering_type_digest(
     mut idx: LoweringIndex,
     t: u32,
 ) -> Digest {
-    lowering_type_digest_counted(m, c, mut idx, t).0
+    compute_type_digest(m, c, mut idx, t, 0)
 }
 
+// The same, and how many types it hashed for that.
 pub fn lowering_type_digest_counted(
     m: source.syntax.Module,
     c: Checked,
     mut idx: LoweringIndex,
     t: u32,
 ) -> (Digest, u64) {
-    let d = compute_type_digest(m, c, mut idx, t, 0).0
-    let count = list.len(idx.completed)
-    for i in idx.completed {
-        idx.visit[i] = 0
-    }
-    ir.truncate(mut idx.completed, 0)
-    (d, count)
+    let before = idx.hashed
+    let d = compute_type_digest(m, c, mut idx, t, 0)
+    (d, idx.hashed - before)
 }
 
 pub fn lowering_index(
@@ -534,13 +556,13 @@ pub fn lowering_index(
             numbered: false,
             held_takes: ir.empty_list(),
             arc_payloads: ir.empty_list(),
-            base_acyclic: ir.empty_list(),
-            base_root: ir.empty_list(),
+            base_types: ir.empty_list(),
+            base_cycles: ir.empty_list(),
             base_fn_sigs: ir.empty_list(),
             base_body_state: ir.empty_list(),
             base_body_val: ir.empty_list(),
-            acyclic_types: ir.empty_list(),
-            root_types: ir.empty_list(),
+            type_digests: ir.empty_list(),
+            cycles: ir.empty_list(),
             naming: false,
             unnamed: false,
             type_by_digest: map.new(),
@@ -550,6 +572,10 @@ pub fn lowering_index(
             body_val: ir.empty_list(),
             visit: ir.empty_list(),
             completed: ir.empty_list(),
+            place: 0,
+            cycle: 0,
+            lowest: LEADS_NOWHERE,
+            hashed: 0,
             statics_hash: None,
             literal_ids: ir.empty_list(),
             literal_by_id: map.new(),
@@ -588,10 +614,10 @@ pub fn lowering_index(
             }
         }
     }
-    let mut acyclic_types: List[Option[Digest]] = ir.empty_list()
-    ir.fill(mut acyclic_types, nt, None)
-    let mut root_types: List[Option[Digest]] = ir.empty_list()
-    ir.fill(mut root_types, nt, None)
+    let mut type_digests: List[Option[Digest]] = ir.empty_list()
+    ir.fill(mut type_digests, nt, None)
+    let mut cycles: List[u32] = ir.empty_list()
+    ir.fill(mut cycles, nt, 0u32)
     let mut fn_sigs: List[Option[Digest]] = ir.empty_list()
     ir.fill(mut fn_sigs, n, None)
     let mut body_state: List[u8] = ir.empty_list()
@@ -611,13 +637,13 @@ pub fn lowering_index(
         numbered: scoped_root(c) || task_root(c),
         held_takes: take held_takes,
         arc_payloads: take arc_payloads,
-        base_acyclic: ir.empty_list(),
-        base_root: ir.empty_list(),
+        base_types: ir.empty_list(),
+        base_cycles: ir.empty_list(),
         base_fn_sigs: ir.empty_list(),
         base_body_state: ir.empty_list(),
         base_body_val: ir.empty_list(),
-        acyclic_types: take acyclic_types,
-        root_types: take root_types,
+        type_digests: take type_digests,
+        cycles: take cycles,
         naming: true,
         unnamed: false,
         type_by_digest: map.new(),
@@ -627,6 +653,10 @@ pub fn lowering_index(
         body_val: take body_val,
         visit: take visit,
         completed: ir.empty_list(),
+        place: 0,
+        cycle: 0,
+        lowest: LEADS_NOWHERE,
+        hashed: 0,
         statics_hash: None,
         literal_ids: ir.empty_list(),
         literal_by_id: map.new(),
@@ -699,8 +729,8 @@ pub fn lowering_index(
     idx.naming = false
     if idx.unnamed {
         for t in 0u64 .. nt {
-            idx.acyclic_types[t] = None
-            idx.root_types[t] = None
+            idx.type_digests[t] = None
+            idx.cycles[t] = 0
         }
     }
     take idx
@@ -710,10 +740,10 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
     let nt = list.len(c.tys)
     let n = list.len(c.signatures)
     let nf = list.len(idx.body_state)
-    let mut acyclic_types: List[Option[Digest]] = ir.empty_list()
-    ir.fill(mut acyclic_types, nt, None)
-    let mut root_types: List[Option[Digest]] = ir.empty_list()
-    ir.fill(mut root_types, nt, None)
+    let mut type_digests: List[Option[Digest]] = ir.empty_list()
+    ir.fill(mut type_digests, nt, None)
+    let mut cycles: List[u32] = ir.empty_list()
+    ir.fill(mut cycles, nt, 0u32)
     let mut fn_sigs: List[Option[Digest]] = ir.empty_list()
     ir.fill(mut fn_sigs, n, None)
     let mut body_state: List[u8] = ir.empty_list()
@@ -733,13 +763,13 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         numbered: idx.numbered,
         held_takes: share_list(idx.held_takes, shared),
         arc_payloads: share_list(idx.arc_payloads, shared),
-        base_acyclic: share_list(idx.acyclic_types, shared),
-        base_root: share_list(idx.root_types, shared),
+        base_types: share_list(idx.type_digests, shared),
+        base_cycles: share_list(idx.cycles, shared),
         base_fn_sigs: share_list(idx.fn_sigs, shared),
         base_body_state: share_list(idx.body_state, shared),
         base_body_val: share_list(idx.body_val, shared),
-        acyclic_types: take acyclic_types,
-        root_types: take root_types,
+        type_digests: take type_digests,
+        cycles: take cycles,
         naming: false,
         unnamed: false,
         type_by_digest: map.new(),
@@ -749,6 +779,10 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         body_val: take body_val,
         visit: take visit,
         completed: ir.empty_list(),
+        place: 0,
+        cycle: 0,
+        lowest: LEADS_NOWHERE,
+        hashed: 0,
         statics_hash: idx.statics_hash,
         literal_ids: share_list(idx.literal_ids, shared),
         literal_by_id: map.new(),
