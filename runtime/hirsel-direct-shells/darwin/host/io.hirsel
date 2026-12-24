@@ -14,6 +14,7 @@ extern fn munmap(addr: u64, size: u64) -> i32 noalloc
 extern fn madvise(addr: u64, size: u64, advice: i32) -> i32 noalloc
 extern fn getrusage(who: i32, usage: u64) -> i32 noalloc
 extern fn poll(fds: u64, count: u32, millis: i32) -> i32 noalloc
+extern fn __select(n: i32, read: u64, write: u64, error: u64, timeout: u64) -> i32 noalloc
 extern fn clock_gettime(which: i32, out: u64) -> i32 noalloc
 extern fn kill(pid: i32, sig: i32) -> i32 noalloc
 extern fn getrlimit(which: i32, out: u64) -> i32 noalloc
@@ -115,7 +116,80 @@ pub fn hirsel_core_host_getrusage(who: u64, usage: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_host_poll(fds: u64, count: u64, millis: u64) -> u64 noalloc {
-    status(c.poll(fds, rt.u32(count), rt.i32(millis)))
+    let mut i = 0
+    while i < count && (rt.load64(fds + i * 8) & 0xffffffffffff) != 0x100000000 {
+        i = i + 1
+    }
+    if i < count && named_fifo(0) {
+        select_rows(fds, count, millis)
+    } else {
+        status(c.poll(fds, rt.u32(count), rt.i32(millis)))
+    }
+}
+
+// Neither kqueue nor poll reports that the last writer of a named FIFO has closed it.
+// Only select does. Stdin is the one descriptor a program waits on that it did not
+// create, so only descriptor 0 can be such a FIFO. A pipe has no device number.
+@private_kernel
+fn named_fifo(fd: u64) -> bool noalloc {
+    let st = rt.stack_alloc(144, 8)
+    status(c.fstat(rt.i32(fd), st)) == 0 && (rt.load16(st + 4) & 0xf000) == 0x1000 && rt.load32(st) != 0
+}
+
+// poll's rows through select, which answers only readable and writable.
+@private_kernel
+fn select_rows(fds: u64, count: u64, millis: u64) -> u64 noalloc {
+    let mut top = 0
+    let mut i = 0
+    while i < count {
+        let fd = rt.load32(fds + i * 8)
+        if fd < 0x80000000 && fd >= top { top = fd + 1 }
+        i = i + 1
+    }
+    let size = ((top + 63) >> 6) * 8
+    let small = rt.stack_alloc(256, 8)
+    let large = size > 128
+    let sets = if large { c.mmap(0, 2 * size, 3i32, 4098i32, -1i32, 0i64) } else { small }
+    if sets == 0 - 1 {
+        0 - rt.errno()
+    } else {
+        if !large { rt.zero(sets, 2 * size) }
+        i = 0
+        while i < count {
+            let row = fds + i * 8
+            let fd = rt.load32(row)
+            rt.store16(row + 6, 0)
+            if fd < 0x80000000 {
+                let bit = 1 << (fd & 31)
+                let at = sets + (fd >> 5) * 4
+                if (rt.load16(row + 4) & 1) != 0 { rt.store32(at, rt.load32(at) | bit) }
+                if (rt.load16(row + 4) & 4) != 0 { rt.store32(at + size, rt.load32(at + size) | bit) }
+            }
+            i = i + 1
+        }
+        let seconds = millis / 1000
+        let time = [seconds, (millis - seconds * 1000) * 1000]
+        let mut rc = status(
+            c.__select(rt.i32(top), sets, sets + size, 0, if millis == 0xffffffff { 0 } else { rt.ptr(time) }),
+        )
+        if rt.sys_errno(rc) == 0 {
+            rc = 0
+            i = 0
+            while i < count {
+                let row = fds + i * 8
+                let fd = rt.load32(row)
+                if fd < 0x80000000 {
+                    let at = sets + (fd >> 5) * 4
+                    let seen = ((rt.load32(at) >> (fd & 31)) & 1) | (((rt.load32(at + size) >> (fd & 31)) & 1) << 2)
+                    rt.store16(row + 6, seen)
+                    if seen != 0 { rc = rc + 1 }
+                }
+                i = i + 1
+            }
+        }
+        if large { let freed = c.munmap(sets, 2 * size) }
+        rc
+    }
 }
 
 @private_kernel

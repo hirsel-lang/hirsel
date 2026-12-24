@@ -1756,7 +1756,7 @@
 
 // x20 points to the request; w0 holds the fd; [sp, #0..#23] holds timespec + pollfd.
 // On error, jumps to \error with positive Darwin errno in w24.
-.macro await_fd offset, events, timeout, error
+.macro await_fd offset, events, timeout, error, wait=poll
     str w0, [sp, #16]
     mov w9, #\events
     str w9, [sp, #20]
@@ -1782,7 +1782,7 @@
 .Lpoll\@:
     add x0, sp, #16
     mov x1, #1
-    bl poll
+    bl \wait
     cmp w0, #0
     b.gt .Lpoll_ready\@
     cbz w0, .Lpoll_again\@
@@ -1798,6 +1798,53 @@
 .Lpoll_ready\@:
 .endm
 
+// poll for one row on stdin, called as \name(row, 1, millis). Neither poll nor kqueue
+// reports that the last writer of a named FIFO has closed it. Only select does. A pipe has
+// no device number.
+.macro stdin_poll name
+\name:
+    stp x29, x30, [sp, #-16]!
+    sub sp, sp, #160                // struct stat, then the row and the milliseconds
+    stp x0, x2, [sp, #144]
+    mov w0, #0
+    mov x1, sp
+    bl fstat
+    cbnz w0, .Lrow\@
+    ldrh w9, [sp, #4]
+    and w9, w9, #0xf000
+    cmp w9, #0x1000                 // S_IFIFO
+    b.ne .Lrow\@
+    ldr w9, [sp]
+    cbz w9, .Lrow\@
+    mov x9, #1
+    str x9, [sp]
+    mov x4, #0
+    ldr w2, [sp, #152]
+    tbnz w2, #31, .Lselect\@
+    mov w9, #1000
+    udiv w10, w2, w9
+    msub w11, w10, w9, w2
+    mul w11, w11, w9
+    stp x10, x11, [sp, #16]
+    add x4, sp, #16
+.Lselect\@:
+    mov w0, #1
+    mov x1, sp
+    mov x2, #0
+    mov x3, #0
+    bl __select
+    b .Lpolled\@
+.Lrow\@:
+    ldr x0, [sp, #144]
+    mov x1, #1
+    ldr w2, [sp, #152]
+    bl poll
+.Lpolled\@:
+    add sp, sp, #160
+    ldp x29, x30, [sp], #16
+    ret
+.endm
+
 // stdin_wait(&Until) returns readiness, zero on expiry or negative errno.
 .section .text.stdin_wait,"ax"
     keep 24
@@ -1805,7 +1852,7 @@
     sub sp, sp, #32
     mov x20, x0
     mov w0, #0
-    await_fd 0, 1, .Lstdin_timeout, .Lstdin_error
+    await_fd 0, 1, .Lstdin_timeout, .Lstdin_error, .Lstdin_wait_poll
     b .Lstdin_done
 .Lstdin_error:
     mov w0, w24
@@ -1818,8 +1865,9 @@
     add sp, sp, #32
     ldp x29, x30, [sp], #16
     finish
+    stdin_poll .Lstdin_wait_poll
 
-// poll([{fd: 0, events: POLLIN}], 1, 0).
+// Readiness of stdin without waiting.
 .section .text.stdin_ready,"ax"
     stp x29, x30, [sp, #-32]!
     mov x9, #0x100000000
@@ -1827,7 +1875,7 @@
     add x0, sp, #16
     mov x1, #1
     mov w2, #0
-    bl poll
+    bl .Lstdin_ready_poll
     mov w0, w0
     tbz w0, #31, .Lstdin_polled
     bl __error
@@ -1837,6 +1885,7 @@
 .Lstdin_polled:
     ldp x29, x30, [sp], #32
     finish
+    stdin_poll .Lstdin_ready_poll
 
 .section .text.stdin_terminal,"ax"
     stp x29, x30, [sp, #-16]!

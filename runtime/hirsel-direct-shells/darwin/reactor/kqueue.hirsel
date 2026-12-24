@@ -166,6 +166,20 @@ fn install_filter(r: u64, s: u64) -> u64 noalloc {
     change64(rt.load64(r + 200), rt.load64(s + 16), filter, 17, notes, data, rt.load64(s))
 }
 
+// The queue cannot watch a named FIFO on stdin. Word 264 says that a slot waits for one,
+// and whoever sleeps or takes a turn then looks at it beside the queue. User event 1
+// makes a thread that is already asleep look again.
+@private_kernel
+fn fifo_watch(r: u64) -> bool noalloc { rt.atomic_load64(r + 264, Acquire) != 0 }
+
+@private_kernel
+fn arm_fifo(r: u64) -> u64 noalloc {
+    rt.atomic_store64(r + 264, 1, Release)
+    let rc = change64(rt.load64(r + 200), 1, 0xfff6, 17, 0x01000000, 0, 0)
+    if rc != 0 { rt.atomic_store64(r + 264, 0, Release) }
+    rc
+}
+
 @private_kernel
 pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
     let filter = filter_for(s)
@@ -179,6 +193,8 @@ pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
         }
     } else if other_waiter(r, s) != 0 {
         0
+    } else if filter == 0xffff && ident == 0 && named_fifo(0) {
+        arm_fifo(r)
     } else {
         install_filter(r, s)
     }
@@ -209,7 +225,9 @@ pub fn hirsel_core_reactor_cancel(r: u64, token: u64) -> u64 noalloc {
             let f = filter_for(s)
             if f != 0xfff6 {
                 let other = other_waiter(r, s)
-                if other == 0 {
+                if f == 0xffff && rt.load64(s + 16) == 0 && fifo_watch(r) {
+                    if other == 0 { rt.atomic_store64(r + 264, 0, Release) }
+                } else if other == 0 {
                     rc = change64(rt.load64(r + 200), rt.load64(s + 16), f, 2, 0, 0, 0)
                     if rc == 0 - 2 {
                         rc = 0
@@ -249,19 +267,38 @@ fn deliver64(r: u64, e: u64) noalloc {
         ready(e)
     }
     let owner = hirsel_core_reactor_find(r, rt.load64(e + 24), 0)
-    let mut consumed = false
-    if f == 0xfff6 || (owner != 0 && matching(owner, ident, f)) {
-        let mut s = watch_fd(r, ident, 0)
-        while s != 0 {
-            if matching(s, ident, f) {
-                hirsel_core_reactor_ready(r, s, value)
-                consumed = true
-            }
-            s = watch_fd(r, ident, s)
-        }
+    let again = f == 0xfff6 && rt.load64(e) == 1
+    let mut consumed = again
+    if !again && (f == 0xfff6 || (owner != 0 && matching(owner, ident, f))) {
+        consumed = settle(r, ident, f, value)
     }
     if !consumed && f == 0xfff6 {
         rt.store64(r + 256, 1)
+    }
+}
+
+@private_kernel
+fn settle(r: u64, ident: u64, filter: u64, value: u64) -> bool noalloc {
+    let mut found = false
+    let mut s = watch_fd(r, ident, 0)
+    while s != 0 {
+        if matching(s, ident, filter) {
+            hirsel_core_reactor_ready(r, s, value)
+            found = true
+        }
+        s = watch_fd(r, ident, s)
+    }
+    found
+}
+
+// Waits for the queue too if `block`. A signal then ends the wait early.
+@private_kernel
+fn turn_fifo(r: u64, block: u64) noalloc {
+    let rows = [0x100000000, rt.load64(r + 200) | (1 << 32)]
+    let n = hirsel_core_host_poll(rt.ptr(rows), 1 + block, if block == 0 { 0 } else { 0xffffffff })
+    if rt.sys_errno(n) == 0 && rt.load16(rt.ptr(rows) + 6) != 0 {
+        rt.atomic_store64(r + 264, 0, Release)
+        let found = settle(r, 0, 0xffff, 1)
     }
 }
 
@@ -274,7 +311,10 @@ pub fn hirsel_core_reactor_turn(r: u64, out: u64, limit: u64, block: u64) -> u64
         if n == 0 && rt.load64(r + 192) == 0 {
             let buf = rt.stack_alloc(3072, 8)
             let q = rt.load64(r + 200)
-            let count = status(c.kevent64(rt.i32(q), 0, 0i32, buf, 64i32, rt.u32(1 - block), 0))
+            let fifo = fifo_watch(r)
+            if fifo { turn_fifo(r, block) }
+            let wait = if fifo { 0 } else { block }
+            let count = status(c.kevent64(rt.i32(q), 0, 0i32, buf, 64i32, rt.u32(1 - wait), 0))
             if count <= 64 {
                 let mut i = 0
                 while i < count {
