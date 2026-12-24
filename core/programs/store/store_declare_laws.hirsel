@@ -733,6 +733,114 @@ fn test_unique_conflict_atomic(c: Clock) -> Result[(), Error] waits {
     Ok(())
 }
 
+fn draft_body_sequence(
+    mut db: Db,
+    items: Table[u64, (u64, u64)],
+    last: (u64, u64),
+) -> Result[Outcome[(), Error], Error] waits {
+    run_draft_scoped(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    let _ = delete(mut tx, items, 1)?
+                    put(mut tx, items, 2, (30, 40))
+                },
+            )?
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    let undone = rollback_writes_on_error(
+                        mut tx,
+                        scoped fn(mut nested: Tx) -> Result[(), Error] {
+                            let _ = delete(mut nested, items, 2)?
+                            put(mut nested, items, 3, (50, 60))?
+                            Error(Missing("undo"))
+                        },
+                    )
+                    match take undone {
+                        Error(Missing("undo")) => (),
+                        _ => return Error(Missing("nested error changed")),
+                    }
+                    rollback_writes_on_error(
+                        mut tx,
+                        scoped fn(mut nested: Tx) -> Result[(), Error] {
+                            put(mut nested, items, 6, (90, 100))
+                        },
+                    )
+                },
+            )?
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    if fetch(tx, items, 1)? != None
+                        || fetch(tx, items, 2)? != Some((30, 40))
+                        || fetch(tx, items, 3)? != None
+                        || fetch(tx, items, 6)? != Some((90, 100))
+                        || fetch(tx, items, 7)? != Some((70, 80)) {
+                        return Error(Missing("bodies on one draft disagree"))
+                    }
+                    put(mut tx, items, 4, (10, 20))?
+                    put(mut tx, items, 5, last)
+                },
+            )
+        },
+    )
+}
+
+@test
+fn test_draft_bodies_continue_after_nested_rollback(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let items = conflict_setup(mut db)?
+    let seeded = run(
+        mut db,
+        None,
+        items,
+        fn(mut tx, handle) -> Result[(), Error] {
+            put(mut tx, handle, 1, (10, 20))?
+            put(mut tx, handle, 7, (70, 80))
+        },
+    )?
+    let Committed(_) = take seeded else {
+        return Error(Missing("draft setup did not commit"))
+    }
+    let before = version(snapshot(db))
+    match draft_body_sequence(mut db, items, (30, 60))? {
+        Aborted(Undone(value: Conflict(name), ..)) if name == "z_first" => (),
+        _ => return Error(Missing("taken unique key was not refused")),
+    }
+    if version(snapshot(db)) != before {
+        return Error(Missing("refused draft published"))
+    }
+    let Committed(_) = draft_body_sequence(mut db, items, (50, 60))? else {
+        return Error(Missing("draft did not commit"))
+    }
+    let expected: List[
+        Option[(u64, u64)],
+    ] = [
+        None,
+        Some((30, 40)),
+        None,
+        Some((10, 20)),
+        Some((50, 60)),
+        Some((90, 100)),
+        Some((70, 80)),
+    ]
+    let after = snapshot(db)
+    let r = result.unwrap(reader(db))
+    for i in 0u64 .. 7 {
+        if get(r, after, items, i + 1)? != expected[i] {
+            return Error(Missing("committed rows differ"))
+        }
+    }
+    Ok(())
+}
+
 fn typed_read_keys(k: (u8, u64), value: u64) -> Result[List[(u8, u64)], Capacity] {
     let mut keys: List[(u8, u64)] = list.new()
     list.push(mut keys, (k.0, value % 2))
