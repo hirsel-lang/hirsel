@@ -633,27 +633,54 @@ on success is the output length. Failure uses the existing I/O outcome.
 |---|---|---|
 | `HIRSEL_LOGIN_V01` | 4128-byte buffer, path length at 16, UTF-8 STATE at 24, absolute or relative to cwd | 32 bytes, marker and catalog hi/lo at 16/24. Saves active `local` after authenticating the socket and identifying the catalog. |
 | `HIRSEL_CONTEXT01` | 4128-byte buffer, name length at 16, name at 24, zero padded. Zero length selects active. | `HIRSEL_CATALOG01`, hi/lo at 16/24, absolute state at 32. Holds one checked state descriptor. |
-| `HIRSEL_LOCAL_V01` | 44 bytes to 64 MiB, hi/lo at 16/24, encoded Ask length at 32, one unwrapped `platform.operator.Ask` at 40, padded to reply capacity | One reassembled `platform.operator.Answer` at offset 0. Consumes the preceding lookup. |
 
 Login uses `$XDG_CONFIG_HOME/hirsel/contexts.json` or
-`$HOME/.config/hirsel/contexts.json`. The private tree must be owned and
-0700 beneath trusted system ancestors. Existing files must be owned,
-single-link and 0600. The writer locks the directory, preserves the other
-entries, syncs and verifies a temporary file, renames it and syncs the
-directory. Both login and exchange check the socket inode, 0600 mode,
-ownership and peer UID. Exchange verifies Identify on the same connection
-before it sends PinnedAsk. The inner Ask may use at most 16 MiB minus 24
-bytes. One exchange has a 30-second deadline. Never automatically repeat
-a mutation after a lost reply. This operation handles single requests,
-not connection-bound DataAsk uploads.
+`$HOME/.config/hirsel/contexts.json`. The `hirsel` folder and the host's STATE
+must be the caller's with mode 0700. Every folder above them must belong to the
+caller or to root and must not be writable by group or others. No folder on the
+way may be a link. Existing files must be owned, single-link and 0600. The
+writer locks the directory, preserves the other entries, syncs and verifies a
+temporary file, renames it and syncs the directory. Login checks the socket
+inode, 0600 mode, ownership and peer UID.
 
-Use `DeploymentSaveAsk` for both a new plan and a replacement with
-`previous` set. Query `DeploymentStatusAsk` by revision digest. For a held
-request use `PlanAsk`, `DecideAsk` with that plan's digest, then
-`StatusAsk`. Group status uses `WorkloadAsk`. Installed App permission
-listing uses `AppPermissionsAsk(tenant, instance, member)` and returns
-`AppPermissionsAnswer` without opening a session. The focused launcher
-driver check `--catalog` exercises the slot against a disposable peer.
+### Saved requests
+
+`release_file` operations 34 to 36 keep one file for each request that the
+compiler sends to a host, in `$XDG_STATE_HOME/hirsel/operations` or
+`$HOME/.local/state/hirsel/operations`. That folder follows the rule of the
+contexts folder. A name is 1 to 200 lowercase letters, digits and dashes, and a
+file holds 1 to 65536 bytes. No operation lists the folder, and the compiler
+receives no path or directory handle.
+
+| Operation | Effect | Answer |
+|---|---|---|
+| 34 | Save the data under a new name, synced with its folder. Creates missing folders with mode 0700. | 1 saved, 2 the name is taken |
+| 35 | Read one file | 1 read, 2 absent, 3 a link or not the caller's single-link 0600 file |
+| 36 | Remove one file if it still holds the given data | 1 removed, 2 absent, 3 as for 35, or other data |
+
+Each answers 0 on any other failure, which includes a folder that fails its
+check. A file that fails the check is never changed.
+
+Answers 1 and 2 of a save and answer 1 of a read come after a sync of the
+folder, because an earlier save may have stopped before its own. A save that
+answers 0 can leave a complete record, so read the name before deciding what
+happened. On a Mac each sync of these files and folders is `F_FULLFSYNC`. A
+volume that refuses it can't save these files, and there is no fallback.
+
+These operations add no permission. Operations 25 and 26 already replace and
+delete a file by its absolute path in a private folder of the caller. Operations
+34 to 36 are limited to the fixed folder, to names of the characters above and
+to files that pass the check, and 36 needs the exact contents. The shell does
+not tie a name to a command, so they work on any record whose name is given.
+
+A save writes `.new` in the folder and renames it. No name can spell that file.
+Save and remove hold a lock on the folder and first delete a `.new` that a
+killed save left.
+
+`--records OUT` runs these operations against real files after
+`--fixtures OUT`. `--records SLOT BASE` runs the same cases with a built
+`OUT/TARGET.record-slot`, which is how a Mac runs them. Run it as root to add
+the cases with another user's files.
 
 ### Joined Linux workers
 

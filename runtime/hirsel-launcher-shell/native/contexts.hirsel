@@ -11,16 +11,32 @@ const contexts_file: Inline[u64, 2] = [0x73747865746e6f63, 0x6e6f736a2e]
 
 const context_binding: Inline[u64, 3] = [0, 0, 0]
 
+// The last directory holds private files, so it must be the caller's and 0700. A parent
+// may be the caller's or the system's, as long as nobody else can write it.
 @private_kernel
-fn context_child(base: u64, part: u64, system: bool) -> u64 noalloc {
-    let fd = os_open(base, part, 1, 14)
+fn context_child(base: u64, part: u64, last: bool) -> u64 noalloc {
+    // A parent may be searchable but not readable. The last directory is locked and synced.
+    let fd = os_open(
+        base,
+        part,
+        if last {
+            3
+        } else {
+            1
+        },
+        14,
+    )
     let s = rt.stack_alloc(56, 8)
     if failed(fd) {
         fd
     } else if facts(fd, s) == 0
         && (
             (owned(s) && mode(s) == 0x41c0)
-                || (system && rt.load64(s + 32) == 0 && (mode(s) & 0xf012) == 0x4000)
+                || (
+                    !last
+                        && (owned(s) || rt.load64(s + 32) == 0)
+                        && (mode(s) & 0xf012) == 0x4000
+                )
         ) {
         fd
     } else {
@@ -29,20 +45,51 @@ fn context_child(base: u64, part: u64, system: bool) -> u64 noalloc {
     }
 }
 
-// System directories may precede the private tree. Once it starts, every
-// descendant including the configured directory must be owned and 0700.
 @private_kernel
 fn context_dir(path_name: u64) -> u64 noalloc {
-    context_walk(path_name, false)
+    context_walk(path_name, false, true)
+}
+
+// An earlier run may have made a folder and stopped before it synced the parent. A parent
+// that this caller can't read can't be synced, and is left as it is.
+@private_kernel
+fn context_synced(base: u64) -> bool noalloc {
+    let part = rt.stack_alloc(8, 8)
+    rt.store64(part, 46)
+    let dir = os_open(base, part, 3, 14)
+    if failed(dir) {
+        dir == 0 - 13
+    } else {
+        let ok = vault_sync(dir) == 0
+        close_fd(dir)
+        ok
+    }
+}
+
+// Open one directory below `base`, which this closes.
+@private_kernel
+fn context_step(base: u64, part: u64, create: bool, last: bool) -> u64 noalloc {
+    if failed(base) {
+        base
+    } else {
+        let mut fd = context_child(base, part, last)
+        if fd == 0 - 2 && create && vault_mkdir(base, part) {
+            fd = context_child(base, part, last)
+        } else if create && !failed(fd) && !context_synced(base) {
+            close_fd(fd)
+            fd = 0 - 13
+        }
+        close_fd(base)
+        checked_fd(fd)
+    }
 }
 
 @private_kernel
-fn context_walk(path_name: u64, create_last: bool) -> u64 noalloc {
+fn context_walk(path_name: u64, create_last: bool, private: bool) -> u64 noalloc {
     let part = rt.stack_alloc(256, 8)
     rt.store64(part, 47)
     let mut fd = os_open(0 - 100, part, 1, 6)
     let s = rt.stack_alloc(56, 8)
-    let mut system = true
     let mut at = 1
     let mut done = false
     if !failed(fd)
@@ -66,22 +113,13 @@ fn context_walk(path_name: u64, create_last: bool) -> u64 noalloc {
             rt.store8(part + at - start, rt.load8(path_name + at))
             at = at + 1
         }
-        let old = fd
         rt.store8(part + at - start, 0)
         done = at < 4096 && rt.load8(path_name + at) == 0
-        fd = if (done || (at < 4096 && rt.load8(path_name + at) == 47))
-            && valid_part(part, at - start) {
-            if done && create_last {
-                vault_dir(old, part, true, true)
-            } else {
-                context_child(old, part, system && !done)
-            }
+        if (done || (at < 4096 && rt.load8(path_name + at) == 47)) && valid_part(part, at - start) {
+            fd = context_step(fd, part, done && create_last, done && private)
         } else {
-            0 - 13
-        }
-        close_fd(old)
-        if system && !failed(fd) {
-            system = facts(fd, s) == 0 && rt.load64(s + 32) == 0 && mode(s) != 0x41c0
+            close_fd(fd)
+            fd = 0 - 13
         }
         at = at + 1
     }
@@ -92,26 +130,15 @@ fn context_walk(path_name: u64, create_last: bool) -> u64 noalloc {
 fn context_config(create: bool) -> u64 noalloc {
     let xdg = startup_value(rt.global(config_home), 16)
     let home = xdg == 0 || rt.load8(xdg) == 0
-    let mut base = context_walk(
-        if home {
-            startup_value(rt.global(str_HOME_), 5)
-        } else {
-            xdg
-        },
-        create && !home,
-    )
-    if home && !failed(base) {
-        let parent = base
-        base = vault_dir(parent, rt.global(dot_config), create, true)
-        close_fd(parent)
-    }
-    if failed(base) {
-        0 - 13
+    let mut base = if home {
+        context_walk(startup_value(rt.global(str_HOME_), 5), false, false)
     } else {
-        let dir = vault_dir(base, rt.global(str_hirsel), create, true)
-        close_fd(base)
-        dir
+        context_walk(xdg, create, false)
     }
+    if home {
+        base = context_step(base, rt.global(dot_config), create, false)
+    }
+    context_step(base, rt.global(str_hirsel), create, true)
 }
 
 @private_kernel
@@ -586,6 +613,3 @@ fn context_select(p: u64, n: u64, data: u64) -> u64 noalloc {
 
 // HIRSEL_LOGIN_V01
 const login_request: Inline[u64, 2] = [0x4c5f4c4553524948, 0x3130565f4e49474f]
-
-// HIRSEL_LOCAL_V01
-const local_request: Inline[u64, 2] = [0x4c5f4c4553524948, 0x3130565f4c41434f]

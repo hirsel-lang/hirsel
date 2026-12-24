@@ -563,9 +563,11 @@ machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the
-catalog identity. Only the user the host runs as can sign in. Every directory
-that user owns on the way to STATE and to the saved contexts must have mode 0700,
-and no part of either path may be a symbolic link. Login replaces only the
+catalog identity. Only the user the host runs as can sign in. STATE and
+the `hirsel` configuration folder must belong to that user and have mode 0700. Every
+folder above them must belong to that user or to root and must not be writable by group
+or others, so a home folder with mode 0750 or 0755 works. No part of either path may be
+a symbolic link. Login replaces only the
 `local` context, in one step, and keeps every other saved context. When it
 refuses, it leaves the saved contexts unchanged. Local login works on Linux only. `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
 operator-owned mode-0600 file carrying the issuing Catalog StoreId, founder ML-DSA-65 key, host Ed25519 transport pin, and invitation secret. Transfer it privately over an authenticated

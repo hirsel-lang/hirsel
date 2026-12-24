@@ -1,0 +1,620 @@
+const RECORDS: String = "tree/home/.local/state/hirsel/operations"
+
+const SAVE: u64 = 34
+
+const READ: u64 = 35
+
+const REMOVE: u64 = 36
+
+type Records {
+    host: Host,
+    work: String,
+    exe: String
+}
+
+fn records_slot(b: Build, target: String) -> Result[String, String] waits {
+    let h = view b.host
+    let src = "\(b.runtime)/hirsel-launcher-shell"
+    let prefix = "\(b.out)/host/\(target)"
+    let unit = "\(target).record-slot.o"
+    let exe = "\(b.out)/\(target).record-slot"
+    compile_unit(b, target, get(h, "\(src)/tests/record_slot.hirsel")?, unit)?
+    if target == "darwin-arm64" {
+        let stub = absolute(h, variable(h, "LIBSYSTEM_TBD", ""))?
+        darwin_program(
+            h,
+            b.tool,
+            "_hirsel_core_record_law",
+            stub,
+            [
+                "\(b.work)/\(unit)", "\(prefix).o", "\(prefix).host.o", "\(prefix).hybrid.o", "\(prefix).runtime.a",
+            ],
+            exe,
+        )?
+        run(h, ".", ["chmod", "755", clone(exe)])?
+        return Ok(exe)
+    }
+    run(
+        h,
+        src,
+        [
+            "gcc",
+            "-no-pie",
+            "-pthread",
+            "entry.S",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_record_law", "\(b.work)/\(unit)", "\(prefix).o", "\(prefix).host.o", "\(prefix).hybrid.o", "\(prefix).runtime.a",
+            "-o",
+            clone(exe),
+        ],
+    )?
+    compile_unit(b, target, get(h, "\(src)/tests/fsync_fault.hirsel")?, "fsync-fault.o")?
+    run(
+        h,
+        src,
+        [
+            "gcc",
+            "-no-pie",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_fsync_fault", "\(b.work)/fsync-fault.o",
+            "-o", "\(exe).fsync-fault",
+        ],
+    )?
+    Ok(exe)
+}
+
+fn launcher_records(b: Build) -> Result[(), String] waits {
+    let h = view b.host
+    let _ = records_slot(b, "darwin-arm64")?
+    let exe = records_slot(b, "linux-x86_64")?
+    let uid = text(h, ".", ["id", "-u"])?
+    records_run(h, exe, "/run/user/\(uid)")
+}
+
+// EXE is a built record slot. Every folder above BASE belongs to the caller or to root.
+// Only root can make another user's file, so those cases run when the caller is root.
+fn records_run(h: Host, exe: String, base: String) -> Result[(), String] waits {
+    let work = text(h, ".", ["mktemp", "-d", "\(base)/hirsel-records.XXXXXXXX"])?
+    let r = Records(host: clone(h), work: clone(work), exe: clone(exe))
+    let result = records_cases(r)
+    run(h, ".", ["rm", "-rf", "--", clone(work)])?
+    result
+}
+
+fn records_cases(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    run(h, r.work, ["mkdir", "-m700", "tree", "cwd"])?
+    records_life(r)?
+    records_names(r)?
+    records_files(r)?
+    records_folders(r)?
+    records_homes(r)?
+    records_together(r)?
+    records_cut(r)?
+    if invoke(h, ".", ["test", "-x", "\(r.exe).fsync-fault"], b"")?.code == 0 {
+        records_killed(r)?
+        records_faulted(r)?
+    } else {
+        report(h, "skip: no tracer to kill or fail an fsync")?
+    }
+    let mut done = "record cases passed"
+    if text(h, ".", ["id", "-u"])? == "0" {
+        records_foreign(r)?
+        done = "record cases passed, with another user's files"
+    }
+    report(h, done)
+}
+
+fn record_call(
+    r: Records,
+    wrap: List[String],
+    vars: List[String],
+    op: u64,
+    name: Bytes,
+    data: Bytes,
+) -> Result[Reply, String] waits {
+    let mut cmd = clone(wrap)
+    extend(mut cmd, ["/usr/bin/env", "-i"])
+    extend(mut cmd, vars)
+    extend(mut cmd, [clone(r.exe), "\(op)"])
+    let mut input: Bytes = list.new()
+    list.put_word_le(mut input, list.len(name))
+    list.append(mut input, name)
+    list.append(mut input, data)
+    invoke(r.host, "\(r.work)/cwd", cmd, input)
+}
+
+fn record_home(r: Records) -> List[String] {
+    ["HOME=\(r.work)/tree/home"]
+}
+
+fn record_is(
+    r: Records,
+    label: String,
+    vars: List[String],
+    op: u64,
+    name: Bytes,
+    data: Bytes,
+    answer: u64,
+    output: Bytes,
+) -> Result[(), String] waits {
+    let reply = record_call(r, [], vars, op, name, data)?
+    verify(
+        reply.code == answer + 10
+            && reply.data == output
+            && list.is_empty(
+                reply.diagnostics,
+            ), "\(label): operation \(op) exited \(reply.code), not \(answer + 10), with \(list.len(reply.data)) bytes",
+    )
+}
+
+// Every name, owner, mode, link count, size and content below the test's folders.
+fn record_tree(r: Records) -> Result[String, String] waits {
+    let list = text(r.host, r.work, ["ls", "-lanR", "tree", "cwd"])?
+    let sums = text(
+        r.host,
+        r.work,
+        ["find", "tree", "cwd", "-type", "f", "-exec", "cksum", "{}", "+"],
+    )?
+    Ok("\(list)\n\(sums)")
+}
+
+// A fresh home that holds the record `kept`.
+fn record_fresh(r: Records) -> Result[(), String] waits {
+    run(r.host, r.work, ["rm", "-rf", "tree"])?
+    run(r.host, r.work, ["mkdir", "-m700", "tree", "tree/home"])?
+    record_is(r, "fresh", record_home(r), SAVE, b"kept", kept(), 1, b"")
+}
+
+fn kept() -> Bytes {
+    b"first\0request\n"
+}
+
+// The three operations on `name` change nothing and disclose nothing.
+fn record_refused(
+    r: Records,
+    label: String,
+    vars: List[String],
+    name: Bytes,
+    save: u64,
+    other: u64,
+) -> Result[(), String] waits {
+    let before = record_tree(r)?
+    record_is(r, label, vars, SAVE, name, kept(), save, b"")?
+    record_is(r, label, vars, READ, name, b"", other, b"")?
+    record_is(r, label, vars, REMOVE, name, kept(), other, b"")?
+    verify(record_tree(r)? == before, "\(label) changed a file or folder")
+}
+
+fn record_block(n: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut data, int.truncate(i * 7))
+    }
+    data
+}
+
+fn records_life(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    let vars = record_home(r)
+    run(h, r.work, ["mkdir", "-m700", "tree/home"])?
+    let empty = record_tree(r)?
+    record_is(r, "no folder", vars, READ, b"kept", b"", 2, b"")?
+    record_is(r, "no folder", vars, REMOVE, b"kept", kept(), 2, b"")?
+    verify(record_tree(r)? == empty, "reading or removing created a folder")?
+    record_is(r, "first save", vars, SAVE, b"kept", kept(), 1, b"")?
+    record_is(r, "second save", vars, SAVE, b"kept", b"other", 2, b"")?
+    record_is(r, "after a second save", vars, READ, b"kept", b"", 1, kept())?
+    let full = record_block(65536)
+    record_is(r, "largest save", vars, SAVE, b"full", full, 1, b"")?
+    record_is(r, "largest read", vars, READ, b"full", b"", 1, full)?
+    let loose = text(
+        h,
+        r.work,
+        [
+            "find",
+            "tree",
+            "(",
+            "-type",
+            "d",
+            "!",
+            "-perm",
+            "700",
+            ")",
+            "-o",
+            "(",
+            "-type",
+            "f",
+            "!",
+            "-perm",
+            "600",
+            ")",
+        ],
+    )?
+    verify(string.is_empty(loose), "records are open to others: \(loose)")?
+    let before = record_tree(r)?
+    for data in [b"first\0request!", b"first\0request", b"first\0request\n\n", b""] {
+        record_is(r, "remove with other data", vars, REMOVE, b"kept", data, 3, b"")?
+    }
+    record_is(r, "save past the limit", vars, SAVE, b"large", record_block(65537), 0, b"")?
+    record_is(r, "empty save", vars, SAVE, b"empty", b"", 0, b"")?
+    record_is(r, "absent", vars, READ, b"absent", b"", 2, b"")?
+    record_is(r, "absent", vars, REMOVE, b"absent", kept(), 2, b"")?
+    verify(record_tree(r)? == before, "a refused operation changed the records")?
+    record_is(r, "remove", vars, REMOVE, b"kept", kept(), 1, b"")?
+    record_is(r, "after the remove", vars, READ, b"kept", b"", 2, b"")?
+    record_is(r, "beside the remove", vars, READ, b"full", b"", 1, full)?
+    verify(text(h, r.work, ["ls", "-A", clone(RECORDS)])? == "full", "a remove left a file")
+}
+
+fn records_names(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    record_fresh(r)?
+    let vars = record_home(r)
+    let mut long: Bytes = list.new()
+    for _ in 0u64 .. 200 {
+        list.push(mut long, 97)
+    }
+    record_is(r, "longest name", vars, SAVE, long, kept(), 1, b"")?
+    for name in ["\(RECORDS)/.new", "\(RECORDS)/../outside", "\(RECORDS)/UPPER"] {
+        put(h, "\(r.work)/\(name)", kept())?
+        run(h, r.work, ["chmod", "600", clone(name)])?
+    }
+    list.push(mut long, 97)
+    let absolute_name = "\(r.work)/\(RECORDS)/kept"
+    for name in [
+        b"",
+        b".",
+        b"..",
+        b"./kept",
+        b"../outside",
+        b"../operations/kept",
+        b"kept/",
+        clone(string.as_bytes(absolute_name)),
+        b"kept\0",
+        b"kept\0x",
+        b"\0",
+        b".new",
+        b"UPPER",
+        b"a_b",
+        b"a b",
+        b"\xc3\xa9",
+        long,
+    ] {
+        record_refused(r, "name \(std.hex.encode(name))", vars, name, 0, 0)?
+    }
+    Ok(())
+}
+
+fn records_files(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    let vars = record_home(r)
+    let dir = "\(r.work)/\(RECORDS)"
+    for (
+        label,
+        steps,
+    ) in [
+        ("a link to a record", "mv kept real && ln -s real kept"),
+        ("a dangling link", "rm kept && ln -s nothing kept"),
+        ("a FIFO", "rm kept && mkfifo -m 600 kept"),
+        ("a folder", "rm kept && mkdir -m 700 kept"),
+        ("a hard link", "ln kept again"),
+        ("mode 644", "chmod 644 kept"),
+        ("mode 660", "chmod 660 kept"),
+        ("mode 400", "chmod 400 kept"),
+        ("mode 700", "chmod 700 kept"),
+        ("mode 4600", "chmod 4600 kept"),
+        ("an empty file", "cp /dev/null kept"),
+    ] {
+        record_fresh(r)?
+        run(h, dir, ["sh", "-c", clone(steps)])?
+        record_refused(r, label, vars, b"kept", 2, 3)?
+    }
+    record_fresh(r)?
+    put(h, "\(dir)/kept", record_block(65537))?
+    record_refused(r, "a file past the limit", vars, b"kept", 2, 3)?
+    record_fresh(r)?
+    let outside = "\(r.work)/tree/outside"
+    put(h, outside, b"not a record")?
+    run(h, dir, ["ln", "-s", clone(outside), ".new"])?
+    record_is(r, "a link as the temporary file", vars, SAVE, b"next", kept(), 1, b"")?
+    verify(
+        get(h, outside)? == b"not a record" && record_leftovers(r)? == 0,
+        "a save followed the link in place of its temporary file",
+    )?
+    run(h, dir, ["mkdir", "-m700", ".new"])?
+    let before = record_tree(r)?
+    record_is(r, "a folder as the temporary file", vars, SAVE, b"later", kept(), 0, b"")?
+    verify(record_tree(r)? == before, "a save changed the folder in place of its temporary file")
+}
+
+fn records_folders(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    let vars = record_home(r)
+    let parts: List[
+        String,
+    ] = ["tree/home", "tree/home/.local", "tree/home/.local/state", "tree/home/.local/state/hirsel"]
+    for part in parts {
+        record_fresh(r)?
+        for mode in ["755", "750", "500"] {
+            run(h, r.work, ["chmod", clone(mode), clone(part)])?
+            record_is(r, "\(part) \(mode)", vars, READ, b"kept", b"", 1, kept())?
+        }
+        for mode in ["720", "702", "770", "1777"] {
+            run(h, r.work, ["chmod", clone(mode), clone(part)])?
+            record_refused(r, "\(part) \(mode)", vars, b"kept", 0, 0)?
+            record_refused(r, "\(part) \(mode)", vars, b"new", 0, 0)?
+        }
+    }
+    record_fresh(r)?
+    for mode in ["755", "750", "701", "500", "1700"] {
+        run(h, r.work, ["chmod", clone(mode), clone(RECORDS)])?
+        record_refused(r, "operations \(mode)", vars, b"kept", 0, 0)?
+        record_refused(r, "operations \(mode)", vars, b"new", 0, 0)?
+    }
+    let mut linked: List[String] = clone(parts)
+    list.push(mut linked, clone(RECORDS))
+    for part in linked {
+        record_fresh(r)?
+        run(h, r.work, ["mv", clone(part), "tree/moved"])?
+        run(h, r.work, ["ln", "-s", "\(r.work)/tree/moved", clone(part)])?
+        record_refused(r, "\(part) as a link", vars, b"kept", 0, 0)?
+        record_refused(r, "\(part) as a link", vars, b"new", 0, 0)?
+        run(h, r.work, ["rm", clone(part)])?
+        put(h, "\(r.work)/\(part)", kept())?
+        record_refused(r, "\(part) as a file", vars, b"kept", 0, 0)?
+    }
+    Ok(())
+}
+
+fn records_homes(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    record_fresh(r)?
+    let home = "HOME=\(r.work)/tree/home"
+    for (label, value) in [("relative", "state"), ("dotted", "./state"), ("empty", "")] {
+        let vars: List[String] = [clone(home), "XDG_STATE_HOME=\(value)"]
+        record_is(r, "\(label) XDG_STATE_HOME", vars, READ, b"kept", b"", 1, kept())?
+        record_is(r, "\(label) XDG_STATE_HOME", vars, SAVE, b"new", kept(), 1, b"")?
+        record_is(r, "\(label) XDG_STATE_HOME", vars, REMOVE, b"new", kept(), 1, b"")?
+    }
+    verify(text(h, r.work, ["ls", "-A", "cwd"])? == "", "a relative XDG_STATE_HOME was used")?
+    run(h, r.work, ["mkdir", "-m700", "tree/private", "tree/open", "tree/open/state"])?
+    let good: List[String] = [clone(home), "XDG_STATE_HOME=\(r.work)/tree/private/state"]
+    record_is(r, "absolute XDG_STATE_HOME", good, READ, b"kept", b"", 2, b"")?
+    record_is(r, "absolute XDG_STATE_HOME", good, SAVE, b"new", kept(), 1, b"")?
+    verify(
+        get(h, "\(r.work)/tree/private/state/hirsel/operations/new")? == kept(),
+        "an absolute XDG_STATE_HOME was not used",
+    )?
+    let mut inside = clone(good)
+    inside[1] = "XDG_STATE_HOME=\(r.work)/tree/open/state"
+    record_is(r, "before group writing", inside, SAVE, b"kept", kept(), 1, b"")?
+    run(h, r.work, ["chmod", "770", "tree/open"])?
+    for value in [
+        "\(r.work)/tree/open/state", "\(r.work)/tree/open/fresh", "\(r.work)/tree/open", "\(r.work)/tree/private/../private/state", "\(r.work)/tree/private/state/", "\(r.work)/tree//private/state",
+    ] {
+        let vars: List[String] = [clone(home), "XDG_STATE_HOME=\(value)"]
+        record_refused(r, "XDG_STATE_HOME=\(value)", vars, b"kept", 0, 0)?
+        record_refused(r, "XDG_STATE_HOME=\(value)", vars, b"absent", 0, 0)?
+    }
+    let none: List[String] = []
+    record_refused(r, "no HOME", none, b"kept", 0, 0)
+}
+
+// Saves that run at once each keep their own data, and one of those that share a name wins.
+fn records_together(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    record_fresh(r)?
+    let vars = record_home(r)
+    let mut names: List[String] = []
+    for i in 0u64 .. 16 {
+        let name = if i < 8 {
+            "own-\(i)"
+        } else {
+            "shared"
+        }
+        let mut input: Bytes = list.new()
+        list.put_word_le(mut input, string.byte_len(name))
+        list.append(mut input, string.as_bytes(name))
+        list.append(mut input, record_own(i))
+        put(h, "\(r.work)/save-\(i)", input)?
+        list.push(mut names, take name)
+    }
+    run(
+        h,
+        r.work,
+        [
+            "sh",
+            "-c",
+            "for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do (env -i \"$1\" \"$0\" 34 <save-$i; echo $? >code-$i) & done; wait",
+            clone(r.exe),
+            clone(vars[0]),
+        ],
+    )?
+    let mut won = 0u64
+    for i in 0u64 .. 16 {
+        let code = text(h, r.work, ["cat", "code-\(i)"])?
+        let saved = code == "11"
+        verify(saved || (i >= 8 && code == "12"), "save \(i) of 16 at once exited \(code)")?
+        if saved {
+            won += 1
+            record_is(
+                r,
+                "after 16 saves at once",
+                vars,
+                READ,
+                string.as_bytes(names[i]),
+                b"",
+                1,
+                record_own(i),
+            )?
+        }
+    }
+    verify(won == 9, "\(won) of 16 saves at once were saved, not 9")?
+    verify(record_leftovers(r)? == 0, "saves at once left a temporary file")
+}
+
+fn record_own(i: u64) -> Bytes {
+    let mut data = record_block(65535)
+    list.push(mut data, int.truncate(i))
+    data
+}
+
+// A save that dies leaves no record or a complete one, and the next save works and leaves no
+// temporary file.
+fn record_after_kill(r: Records, name: String, data: Bytes) -> Result[bool, String] waits {
+    let vars = record_home(r)
+    let key = string.as_bytes(name)
+    let found = record_call(r, [], vars, READ, key, b"")?
+    let whole = found.code == 11
+    verify(
+        (whole && found.data == data)
+            || (
+                found.code == 12 && list.is_empty(found.data)
+            ), "a killed save left \(list.len(found.data)) bytes and answer \(found.code)",
+    )?
+    let answer = if whole {
+        2u64
+    } else {
+        1
+    }
+    record_is(r, "save after a kill", vars, SAVE, key, data, answer, b"")?
+    record_is(r, "read after a kill", vars, READ, key, b"", 1, data)?
+    verify(record_leftovers(r)? == 0, "the save after a kill left a temporary file")?
+    Ok(whole)
+}
+
+fn record_leftovers(r: Records) -> Result[u64, String] waits {
+    let names = text(r.host, r.work, ["find", clone(RECORDS), "-name", ".*"])?
+    Ok(list.len(lines(names)))
+}
+
+fn records_cut(r: Records) -> Result[(), String] waits {
+    record_fresh(r)?
+    let vars = record_home(r)
+    let data = record_block(65536)
+    // The file-size limit kills the save with SIGXFSZ in the middle of its write.
+    let limit: List[String] = ["sh", "-c", "ulimit -f 32; exec \"$0\" \"$@\""]
+    for next in [SAVE, REMOVE] {
+        for name in ["cut", "again"] {
+            let cut = record_call(r, limit, vars, SAVE, string.as_bytes(name), data)?
+            verify(cut.code == 153, "a save past the file-size limit exited \(cut.code)")?
+            verify(record_leftovers(r)? == 1, "cut saves left no or several temporary files")?
+        }
+        if next == REMOVE {
+            record_is(r, "remove after a kill", vars, REMOVE, b"absent", data, 2, b"")?
+            verify(record_leftovers(r)? == 0, "a remove left the temporary file of a cut save")?
+        } else {
+            verify(!record_after_kill(r, "cut", data)?, "a cut save left a record")?
+            record_is(r, "remove the record", vars, REMOVE, b"cut", data, 1, b"")?
+        }
+    }
+    Ok(())
+}
+
+// A save syncs the home, `.local`, `state` and `hirsel`, then its file, and after the rename
+// the folder of records.
+const SAVE_PARENTS: u64 = 4
+
+const SAVE_SYNCS: u64 = 6
+
+fn records_killed(r: Records) -> Result[(), String] waits {
+    record_fresh(r)?
+    let data = record_block(65536)
+    for nth in 1u64 .. SAVE_SYNCS + 1 {
+        let name = "sync-\(nth)"
+        let reply = record_fault(r, nth, "kill", SAVE, string.as_bytes(name), data)?
+        verify(reply.code == 159, "a save killed at sync \(nth) exited \(reply.code)")?
+        let left = record_leftovers(r)?
+        let file = nth == SAVE_PARENTS + 1
+        verify((left == 1) == file, "a save killed at sync \(nth) left \(left) temporary files")?
+        let whole = record_after_kill(r, name, data)?
+        verify(
+            whole
+                == (
+                    nth == SAVE_SYNCS
+                ), "a save killed at sync \(nth) left a record too early or none",
+        )?
+    }
+    Ok(())
+}
+
+fn record_fault(
+    r: Records,
+    nth: u64,
+    fault: String,
+    op: u64,
+    name: Bytes,
+    data: Bytes,
+) -> Result[Reply, String] waits {
+    let wrap: List[String] = ["\(r.exe).fsync-fault", "\(nth)", clone(fault)]
+    record_call(r, wrap, record_home(r), op, name, data)
+}
+
+// Fails each sync of each operation in turn, and then one that it never makes. A sync that is
+// missing or whose error is ignored lowers the count.
+fn records_faulted(r: Records) -> Result[(), String] waits {
+    let vars = record_home(r)
+    let other = b"other"
+    for (
+        label,
+        op,
+        name,
+        data,
+        good,
+        syncs,
+    ) in [
+        ("a new save", SAVE, b"new", clone(other), 1u64, SAVE_SYNCS),
+        ("a repeated save", SAVE, b"kept", clone(other), 2u64, SAVE_SYNCS),
+        ("a read", READ, b"kept", b"", 1u64, 1u64),
+        ("a remove", REMOVE, b"kept", kept(), 1u64, 1u64),
+    ] {
+        let fresh = name == b"new"
+        let mut failures = 0u64
+        for nth in 1u64 .. 9 {
+            record_fresh(r)?
+            let reply = record_fault(r, nth, "fail", op, name, data)?
+            if reply.code == 10 {
+                failures += 1
+                verify(list.is_empty(reply.data), "\(label) failed and returned bytes")?
+            } else {
+                verify(
+                    reply.code
+                        == good + 10, "\(label) with sync \(nth) failed exited \(reply.code)",
+                )?
+            }
+            verify(record_leftovers(r)? == 0, "\(label) with a failed sync left a temporary file")?
+            if fresh && reply.code == 10 {
+                let found = record_call(r, [], vars, READ, name, b"")?
+                if nth == SAVE_SYNCS {
+                    verify(
+                        found.code == 11 && found.data == other,
+                        "a save that failed after its rename left other bytes",
+                    )?
+                } else {
+                    verify(
+                        found.code
+                            == 12, "after a save failed at sync \(nth) a read exited \(found.code)",
+                    )?
+                }
+            } else if op != REMOVE {
+                record_is(r, "after \(label)", vars, READ, b"kept", b"", 1, kept())?
+            }
+        }
+        verify(failures == syncs, "\(label) reported \(failures) of its \(syncs) failed syncs")?
+    }
+    Ok(())
+}
+
+fn records_foreign(r: Records) -> Result[(), String] waits {
+    let h = view r.host
+    let vars = record_home(r)
+    record_fresh(r)?
+    run(h, r.work, ["chown", "1", "\(RECORDS)/kept"])?
+    record_refused(r, "another user's file", vars, b"kept", 2, 3)?
+    for part in ["tree/home", "tree/home/.local", "tree/home/.local/state/hirsel", RECORDS] {
+        record_fresh(r)?
+        run(h, r.work, ["chown", "1", clone(part)])?
+        record_refused(r, "another user's \(part)", vars, b"kept", 0, 0)?
+        record_refused(r, "another user's \(part)", vars, b"new", 0, 0)?
+    }
+    Ok(())
+}
