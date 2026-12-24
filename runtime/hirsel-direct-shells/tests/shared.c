@@ -31,6 +31,7 @@ extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, 
 #include <errno.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/net_tstamp.h>
 #include <netinet/tcp.h>
@@ -53,6 +54,7 @@ extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern void hirsel_core_free(Word, Word);
 extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
 
+#define PARKED 221
 #define OTHER(code) (8 | (Word)(code) << 32)
 #define UNSUPPORTED OTHER(0x40000002)
 #define IO(mode, ...) hirsel_core_host_io(ctx, 221, set, (Word[]){__VA_ARGS__}, mode, 0)
@@ -496,6 +498,69 @@ static void served(Word ctx, Word set) {
     assert(!reply(ctx, port, request(ctx, port, 8), 0, 0));
 }
 
+static Outcome parked(Word ctx, Word set, uint8_t mode, Word a, Word b, Word c) {
+    return hirsel_core_host_io(ctx, PARKED, set, (Word[]){a, b, c}, mode, 0);
+}
+
+static Word whole(Word ctx, int *other) {
+    Outcome halves;
+    int fd;
+    *other = peer(ctx, &halves, &fd);
+    return ok(hirsel_core_net_join(ctx, halves.value, halves.written, 0));
+}
+
+// The peer reads what the socket sends, then the end.
+static void usable(Word ctx, Word sock, int other) {
+    Outcome halves = hirsel_core_net_split(ctx, sock, 0);
+    assert(ok(halves) && halves.written);
+    Word set = 0;
+    Channel ch = hirsel_core_channel_new(ctx, 1, word, 0);
+    assert(ch.sender && !ch.status);
+    set = ch.sender;
+    set = ok(IO(0, 5));
+    GOOD(10, halves.written, 1);
+    char data[] = "ok", got[3] = {0};
+    Buffer text = {data, 2, 2}, none = {0};
+    assert(ok(IO(14, 1, (Word)&text, (Word)&none)) == 2);
+    struct pollfd ready = {other, POLLIN, 0};
+    assert(poll(&ready, 1, 2000) == 1 && recv(other, got, 2, 0) == 2 && !strcmp(got, "ok"));
+    hirsel_core_socket_drop(ctx, halves.value);
+    hirsel_core_socket_drop(ctx, set);
+    hirsel_core_sender_drop(ch.sender);
+    assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+    assert(poll(&ready, 1, 2000) == 1 && recv(other, got, 1, 0) == 0);
+    close(other);
+}
+
+static void parking(Word ctx) {
+    Channel ch = hirsel_core_channel_new(ctx, 1, word, 0);
+    assert(ch.sender && !ch.status);
+    Word set = ok(parked(ctx, ch.sender, 25, 9, 1, 0)), ready[2] = {7, 7}, never = UINTPTR_MAX;
+    int early, late;
+    Word first = whole(ctx, &early), second = whole(ctx, &late);
+
+    // Bytes that arrive before the socket is parked raise no new edge.
+    assert(write(early, "x", 1) == 1);
+    struct timespec settle = {0, 20000000};
+    nanosleep(&settle, NULL);
+    assert(ok(parked(ctx, set, 26, first, 41, never)) == first);
+    assert(ok(parked(ctx, set, 27, 0, (Word)ready, 0)) == first);
+    assert(ready[0] == 41 && ready[1] == 0);
+
+    assert(ok(parked(ctx, set, 26, second, 42, never)) == second);
+    Outcome full = parked(ctx, set, 26, first, 43, never);
+    assert(full.error == 14 && full.value == first);
+    usable(ctx, first, early);
+    assert(parked(ctx, set, 27, 0, (Word)ready, 0).error == 6);
+    assert(ok(parked(ctx, set, 27, never, (Word)ready, 0)) == second);
+    assert(ready[0] == 42 && ready[1] == 2);
+    usable(ctx, second, late);
+
+    hirsel_core_socket_drop(ctx, set);
+    hirsel_core_sender_drop(ch.sender);
+    assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
@@ -505,6 +570,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     set = ok(IO(0, 77));
     assert(set && EMPTY(25).error == OTHER(22));
     unread_socket(ctx);
+    parking(ctx);
     blocked_writer(ctx, set, ch);
     connections(ctx, set, ch);
     unread_note(ctx, set, ch);
