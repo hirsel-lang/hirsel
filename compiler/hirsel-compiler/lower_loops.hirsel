@@ -28,6 +28,8 @@ const LOOP_DEPTH: u64 = 6
 // The bytes a loop that moves bytes takes in one turn.
 const LOOP_WIDE: u64 = 16
 
+const HOIST_OPS: u64 = 16
+
 // A loop entered at `head`, by jumps from outside. `blocks` are in the order of the flow.
 type Turning {
     head: u64,
@@ -237,8 +239,6 @@ fn lasting(b: ir.Body, s: Sums, u: Turned, r: ir.ValueId, a: ir.AddressId) -> Op
     Some(at)
 }
 
-// The memory held at the end of block `t`, and the objects reached into and not dropped
-// since, along the one way into it.
 fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> List[u64] {
     let mut way: List[u64] = [t]
     while list.len(way) < HELD_WORDS {
@@ -248,11 +248,15 @@ fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> 
         }
         ir.push(mut way, f.preds[at][0])
     }
+    let mut cache = empty_cache()
+    for x in held {
+        hold_cache(mut cache, s, x, x.value)
+    }
     let mut out: List[u64] = ir.empty_list()
     while let Some(t) = ir.pop(mut way) {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[i]
-            disturb(b, s, inst, mut held)
+            disturb_cache(b, s, inst, mut cache)
             if !still_inst(b, s, inst) {
                 ir.clear(mut out)
             }
@@ -263,12 +267,12 @@ fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> 
                     if at.root < list.len(s.list) && s.bare_handle[at.root] && s.list[v] {
                         ir.push(mut out, v)
                     }
-                    hold(mut held, at, v)
+                    hold_cache(mut cache, s, at, v)
                 },
                 ir.Store(address: a, value: v) => if let Some(at) = held_at(b, s, a) {
                     ir.push(mut out, at.root)
                     if at.width == 8 {
-                        hold(mut held, at, ir.value_name(v))
+                        hold_cache(mut cache, s, at, ir.value_name(v))
                     }
                 },
                 ir.Call(call: c) => {
@@ -287,6 +291,13 @@ fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> 
                 _ => {}
             }
         }
+    }
+    ir.clear(mut held)
+    for x in cache.headers {
+        ir.push(mut held, x)
+    }
+    for x in cache.words {
+        ir.push(mut held, x)
     }
     out
 }
@@ -401,6 +412,12 @@ pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     if reused != None {
         cur = take reused
+        if let Some(w) = view cur {
+            let after = lead_reads(w, mut known)
+            if after != None {
+                cur = take after
+            }
+        }
     }
     let retained = match view cur {
         Some(w) => retain_list_headers(w, mut known),
@@ -450,6 +467,123 @@ pkg fn tested_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     done
 }
 
+fn natural_loop(f: PrFlow, q: Turning) -> bool {
+    if list.is_empty(q.into) || q.inside[0] {
+        return false
+    }
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        for p in f.preds[t] {
+            if !q.inside[p] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn licm_s32_const(bits: u64) -> bool {
+    int.wrapping_add(bits, 1u64 << 31) >> 32 == 0 || bits == 4294967295
+}
+
+fn licm_is_inv(u: Turned, gone: List[bool], hoisted_val: List[bool], v: u64) -> bool {
+    if v >= list.len(u.within) {
+        return true
+    }
+    !u.within[v] || hoisted_val[v] || (u.def[v] != PR_NONE && gone[u.def[v]])
+}
+
+fn licm_const_bits(b: ir.Body, u: Turned, v: u64) -> Option[u64] {
+    if v >= list.len(u.def) || u.def[v] == PR_NONE {
+        return None
+    }
+    match b.insts[u.def[v]] {
+        ir.Const(bits: bits, ..) => Some(bits),
+        _ => None,
+    }
+}
+
+fn licm_inv_or_const(
+    b: ir.Body,
+    u: Turned,
+    gone: List[bool],
+    hoisted_val: List[bool],
+    v: u64,
+) -> bool {
+    licm_is_inv(u, gone, hoisted_val, v) || option.is_some(licm_const_bits(b, u, v))
+}
+
+fn licm_operand(
+    b: ir.Body,
+    u: Turned,
+    gone: List[bool],
+    hoisted_val: List[bool],
+    mut w: ir.Body,
+    mut to: List[u64],
+    mut pre_consts: Map[u64, u64],
+    mut hoisted_insts: List[ir.Inst],
+    mut hoisted_origins: List[ir.Origin],
+    v: ir.ValueId,
+) -> ir.ValueId {
+    let name = ir.value_name(v)
+    if licm_is_inv(u, gone, hoisted_val, name) {
+        return v
+    }
+    let Some(bits) = licm_const_bits(b, u, name) else {
+        return v
+    }
+    if let Some(prev) = ir.map_get(pre_consts, bits) {
+        return value_of(prev)
+    }
+    let fresh = fresh_value(mut w)
+    let id = ir.value_name(fresh)
+    pr_grow(mut to, int.widen(w.values))
+    ir.map_insert(mut pre_consts, bits, id)
+    ir.push(mut hoisted_insts, ir.Const(result: fresh, bits: bits))
+    ir.push(mut hoisted_origins, ir.origin(0, false, 0))
+    fresh
+}
+
+fn licm_small_const(b: ir.Body, u: Turned, s: Sums, v: u64) -> bool {
+    if v < list.len(s.root) && s.root[v] == PR_NONE {
+        return licm_s32_const(s.offset[v])
+    }
+    match licm_const_bits(b, u, v) {
+        Some(bits) => licm_s32_const(bits),
+        None => false,
+    }
+}
+
+fn make_preheader(
+    b: ir.Body,
+    q: Turning,
+    mut w: ir.Body,
+    mut more: List[List[ir.Inst]],
+    mut more_origins: List[List[ir.Origin]],
+) -> u64 {
+    let pre = list.len(w.blocks)
+    let count: u64 = int.widen(b.blocks[q.head].params.len)
+    let mut params: List[ir.ValueId] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        ir.push(mut params, fresh_value(mut w))
+    }
+    let opening = pk_pool(mut w, params)
+    let to_head = fresh_edge(mut w, q.head, params)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: opening, insts: ir.Range(start: 0, len: 0), term: ir.Jump(to_head)),
+    )
+    ir.push(mut w.raises, 0)
+    ir.push(mut more, ir.empty_list())
+    ir.push(mut more_origins, ir.empty_list())
+    for e in q.into {
+        w.edges[e].target = ir.BlockId(id: ir.narrow(pre))
+    }
+    pre
+}
+
 fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut defs: List[u64] = ir.empty_list()
     let _ = word_uses(b, mut defs)
@@ -471,63 +605,70 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(b.insts), false)
     let mut more: List[List[ir.Inst]] = list.with_capacity(list.len(b.blocks))
+    let mut more_origins: List[List[ir.Origin]] = list.with_capacity(list.len(b.blocks))
     for _ in b.blocks {
         ir.push(mut more, ir.empty_list())
+        ir.push(mut more_origins, ir.empty_list())
+    }
+    let pure_names = pr_pure_names()
+    let mut branch_cond: List[bool] = ir.empty_list()
+    ir.fill(mut branch_cond, b_values, false)
+    for blk in b.blocks {
+        if let ir.Branch(condition: c, ..) = blk.term {
+            branch_cond[ir.value_name(c)] = true
+        }
+    }
+    let mut addr_base: List[bool] = ir.empty_list()
+    ir.fill(mut addr_base, b_values, false)
+    for row in b.addresses {
+        if let ir.ValueBase(v) = row.base {
+            addr_base[ir.value_name(v)] = true
+        }
     }
     let mut any = false
     for q in turning_loops(b, f, s, false, false) {
-        if list.len(q.into) != 1 {
-            if option.is_some(view known.notes) {
-                let place = if b.blocks[q.head].insts.len > 0 {
-                    place_of(b, int.widen(b.blocks[q.head].insts.start))
-                } else {
-                    0
-                }
-                note_decision(
-                    mut known.notes,
-                    place,
-                    "direct_licm",
-                    "missed",
-                    "loops",
-                    "loop_multi_entry",
-                    Unsupported,
-                    evidence_cap("entries", list.len(q.into), 1),
-                    2,
-                    0,
-                    0,
-                    "synthesize single loop preheader before hoisting invariants",
-                    "loops.licm_multi_entry",
-                    "lead_reads",
-                )
-            }
+        if !natural_loop(f, q) {
             continue
         }
-        let p = f.src[q.into[0]]
-        let ir.Jump(_) = b.blocks[p].term else {
-            if option.is_some(view known.notes) {
-                let place = if b.blocks[q.head].insts.len > 0 {
-                    place_of(b, int.widen(b.blocks[q.head].insts.start))
-                } else {
-                    0
-                }
-                note_decision(
-                    mut known.notes,
-                    place,
-                    "direct_licm",
-                    "missed",
-                    "loops",
-                    "loop_preheader_not_jump",
-                    Unsupported,
-                    evidence_detail("preheader_not_jump"),
-                    2,
-                    0,
-                    0,
-                    "insert dedicated loop preheader block for invariant hoisting",
-                    "loops.licm_preheader",
-                    "lead_reads",
-                )
+        let mut pre = PR_NONE
+        if list.len(q.into) == 1 {
+            let p = f.src[q.into[0]]
+            if let ir.Jump(_) = b.blocks[p].term {
+                pre = p
             }
-            continue
+        }
+        if pre == PR_NONE {
+            let pcount = b.blocks[q.head].params.len
+            let mut can_pre = b.packed.len == 0 || pcount == 0
+            for e in q.into {
+                can_pre = can_pre && b.edges[e].args.len == pcount
+            }
+            if !can_pre {
+                if option.is_some(view known.notes) {
+                    let place = if b.blocks[q.head].insts.len > 0 {
+                        place_of(b, int.widen(b.blocks[q.head].insts.start))
+                    } else {
+                        0
+                    }
+                    note_decision(
+                        mut known.notes,
+                        place,
+                        "direct_licm",
+                        "missed",
+                        "loops",
+                        "loop_preheader_partial_edge",
+                        Unsupported,
+                        evidence_cap("entries", list.len(q.into), 1),
+                        2,
+                        0,
+                        0,
+                        "pass full block arguments on loop entry edges to synthesize a preheader",
+                        "loops.licm_preheader",
+                        "lead_reads",
+                    )
+                }
+                continue
+            }
         }
         let mut loop_still = true
         let mut reserve_only = true
@@ -556,15 +697,36 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
         let u = turned(b, s, q)
         let mut held: List[HeldWord] = ir.empty_list()
-        let mut known = reached(b, f, s, p, mut held)
-        for v in 0u64 .. list.len(s.given_ptr) {
-            if s.given_ptr[v] {
-                ir.push(mut known, v)
+        let mut known_roots: List[u64] = ir.empty_list()
+        let mut first_entry = true
+        for e in q.into {
+            let p_e = f.src[e]
+            let mut h_e: List[HeldWord] = ir.empty_list()
+            let k_e = reached(b, f, s, p_e, mut h_e)
+            if first_entry {
+                known_roots = take k_e
+                held = take h_e
+                first_entry = false
+            } else {
+                let mut kept_k = 0u64
+                for j in 0u64 .. list.len(known_roots) {
+                    if listed_in(k_e, known_roots[j]) {
+                        known_roots[kept_k] = known_roots[j]
+                        kept_k += 1
+                    }
+                }
+                ir.truncate(mut known_roots, kept_k)
+                intersect_held_list(mut held, h_e)
             }
         }
-        for j in 0u64 .. list.len(known) {
-            if known[j] < b_values {
-                known[j] = pr_resolve(to, known[j])
+        for v in 0u64 .. list.len(s.given_ptr) {
+            if s.given_ptr[v] {
+                ir.push(mut known_roots, v)
+            }
+        }
+        for j in 0u64 .. list.len(known_roots) {
+            if known_roots[j] < b_values {
+                known_roots[j] = pr_resolve(to, known_roots[j])
             }
         }
         for j in 0u64 .. list.len(held) {
@@ -576,68 +738,272 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
         let mut led: List[(u64, u64)] = ir.empty_list()
+        let mut hoisted_val: List[bool] = ir.empty_list()
+        ir.fill(mut hoisted_val, b_values, false)
+        let mut pre_consts: Map[u64, u64] = map.new()
+        let mut hoisted_insts: List[ir.Inst] = ir.empty_list()
+        let mut hoisted_origins: List[ir.Origin] = ir.empty_list()
+        let mut hoisted_ops = 0u64
+        let can_hoist_pure = b.task_base == 0 || loop_still
         for t in q.blocks {
             for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
                 if gone[i] {
                     continue
                 }
-                let ir.Read(result: r, address: a) = b.insts[i] else {
-                    continue
-                }
-                let Some(take at) = lasting(b, s, u, r, a) else {
-                    continue
-                }
-                let is_slot = at.root >= SLOT_ROOTS
-                let mut word = at
-                if !is_slot && at.root < list.len(u.within) && u.within[at.root] {
-                    word.root = PR_NONE
-                    for (old, new) in led {
-                        if old == at.root {
-                            word.root = new
-                        }
-                    }
-                    if word.root == PR_NONE {
-                        continue
-                    }
-                } else if !is_slot && at.root < b_values {
-                    word.root = pr_resolve(to, at.root)
-                }
-                if !loop_still {
-                    let mut stays = own_word(s, at) && s.fixed_list[at.root]
-                    if !stays && reserve_only {
-                        stays = !pauses || unshared(s, at)
-                        for x in reserved {
-                            stays = stays && outgrown(s, at, x)
-                        }
-                    }
-                    if !stays {
-                        continue
-                    }
-                }
-                let mut value = word_held(held, word)
-                if value == PR_NONE {
-                    if !listed_in(known, word.root) {
-                        continue
-                    }
-                    if is_slot {
-                        if word.offset != 0 {
+                match b.insts[i] {
+                    ir.Const(result: r, bits: bits) => {
+                        if !can_hoist_pure || licm_s32_const(bits) {
                             continue
                         }
-                        value = fresh_slot_read(mut w, at.root - SLOT_ROOTS, mut more[p])
-                    } else {
-                        value = fresh_read(mut w, word.root, word.offset, mut more[p])
+                        let name = ir.value_name(r)
+                        if let Some(prev) = ir.map_get(pre_consts, bits) {
+                            to[name] = prev
+                            gone[i] = true
+                            hoisted_val[name] = true
+                            any = true
+                        } else {
+                            ir.map_insert(mut pre_consts, bits, name)
+                            ir.push(mut hoisted_insts, b.insts[i])
+                            ir.push(mut hoisted_origins, b.origins[i])
+                            gone[i] = true
+                            hoisted_val[name] = true
+                            any = true
+                        }
                     }
-                    pr_grow(mut to, int.widen(w.values))
-                    word.value = value
-                    ir.push(mut held, word)
+                    ir.Read(result: r, address: a) => {
+                        let Some(take at) = lasting(b, s, u, r, a) else {
+                            continue
+                        }
+                        let is_slot = at.root >= SLOT_ROOTS
+                        let mut word = at
+                        if !is_slot && at.root < list.len(u.within) && u.within[at.root] {
+                            word.root = PR_NONE
+                            for (old, new) in led {
+                                if old == at.root {
+                                    word.root = new
+                                }
+                            }
+                            if word.root == PR_NONE {
+                                continue
+                            }
+                        } else if !is_slot && at.root < b_values {
+                            word.root = pr_resolve(to, at.root)
+                        }
+                        if !loop_still {
+                            let mut stays = own_word(s, at) && s.fixed_list[at.root]
+                            if !stays && reserve_only {
+                                stays = !pauses || unshared(s, at)
+                                for x in reserved {
+                                    stays = stays && outgrown(s, at, x)
+                                }
+                            }
+                            if !stays {
+                                continue
+                            }
+                        }
+                        let mut value = word_held(held, word)
+                        if value == PR_NONE {
+                            if !listed_in(known_roots, word.root) {
+                                continue
+                            }
+                            if is_slot {
+                                if word.offset != 0 {
+                                    continue
+                                }
+                                value = fresh_slot_read(
+                                    mut w,
+                                    at.root - SLOT_ROOTS,
+                                    mut hoisted_insts,
+                                )
+                                ir.push(mut hoisted_origins, ir.origin(0, false, 0))
+                                ir.push(mut hoisted_origins, ir.origin(0, false, 0))
+                            } else {
+                                value = fresh_read(mut w, word.root, word.offset, mut hoisted_insts)
+                                ir.push(mut hoisted_origins, ir.origin(0, false, 0))
+                                ir.push(mut hoisted_origins, ir.origin(0, false, 0))
+                            }
+                            pr_grow(mut to, int.widen(w.values))
+                            word.value = value
+                            ir.push(mut held, word)
+                        }
+                        if at.root < list.len(s.list)
+                            && s.bare_handle[at.root]
+                            && s.list[at.value] {
+                            ir.push(mut known_roots, value)
+                        }
+                        to[at.value] = value
+                        gone[i] = true
+                        hoisted_val[at.value] = true
+                        any = true
+                        ir.push(mut led, (at.value, value))
+                    }
+                    ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+                        if !can_hoist_pure
+                            || hoisted_ops >= HOIST_OPS
+                            || op == ir.Div
+                            || op == ir.Rem {
+                            continue
+                        }
+                        let name = ir.value_name(r)
+                        let lv = ir.value_name(l)
+                        let xv = ir.value_name(x)
+                        if (op == ir.Add || op == ir.Sub)
+                            && addr_base[name]
+                            && (licm_small_const(b, u, s, lv) || licm_small_const(b, u, s, xv)) {
+                            continue
+                        }
+                        if !licm_inv_or_const(b, u, gone, hoisted_val, lv)
+                            || !licm_inv_or_const(b, u, gone, hoisted_val, xv) {
+                            continue
+                        }
+                        let nl = licm_operand(
+                            b,
+                            u,
+                            gone,
+                            hoisted_val,
+                            mut w,
+                            mut to,
+                            mut pre_consts,
+                            mut hoisted_insts,
+                            mut hoisted_origins,
+                            l,
+                        )
+                        let nx = licm_operand(
+                            b,
+                            u,
+                            gone,
+                            hoisted_val,
+                            mut w,
+                            mut to,
+                            mut pre_consts,
+                            mut hoisted_insts,
+                            mut hoisted_origins,
+                            x,
+                        )
+                        ir.push(
+                            mut hoisted_insts,
+                            ir.Binary(op: op, ty: ty, result: r, left: nl, right: nx, fail: None),
+                        )
+                        ir.push(mut hoisted_origins, b.origins[i])
+                        gone[i] = true
+                        hoisted_val[name] = true
+                        hoisted_ops += 1
+                        any = true
+                    }
+                    ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+                        let name = ir.value_name(r)
+                        if !can_hoist_pure || hoisted_ops >= HOIST_OPS || branch_cond[name] {
+                            continue
+                        }
+                        let lv = ir.value_name(l)
+                        let xv = ir.value_name(x)
+                        if !licm_inv_or_const(b, u, gone, hoisted_val, lv)
+                            || !licm_inv_or_const(b, u, gone, hoisted_val, xv) {
+                            continue
+                        }
+                        let nl = licm_operand(
+                            b,
+                            u,
+                            gone,
+                            hoisted_val,
+                            mut w,
+                            mut to,
+                            mut pre_consts,
+                            mut hoisted_insts,
+                            mut hoisted_origins,
+                            l,
+                        )
+                        let nx = licm_operand(
+                            b,
+                            u,
+                            gone,
+                            hoisted_val,
+                            mut w,
+                            mut to,
+                            mut pre_consts,
+                            mut hoisted_insts,
+                            mut hoisted_origins,
+                            x,
+                        )
+                        ir.push(
+                            mut hoisted_insts,
+                            ir.Compare(op: op, ty: ty, result: r, left: nl, right: nx),
+                        )
+                        ir.push(mut hoisted_origins, b.origins[i])
+                        gone[i] = true
+                        hoisted_val[name] = true
+                        hoisted_ops += 1
+                        any = true
+                    }
+                    ir.Call(call: c) => {
+                        if !can_hoist_pure || hoisted_ops >= HOIST_OPS {
+                            continue
+                        }
+                        let row = b.calls[int.widen(c.id)]
+                        if row.fail != None
+                            || pr_pure_call(b, i, row, pure_names) == PR_NONE
+                            || machine.inline_div_wide(b, i) {
+                            continue
+                        }
+                        let mut all_inv = true
+                        for j in int.widen(row.args.start) .. ir.end(row.args) {
+                            match b.args[j] {
+                                ir.ByValue(v) => {
+                                    all_inv = all_inv
+                                        && licm_inv_or_const(
+                                            b,
+                                            u,
+                                            gone,
+                                            hoisted_val,
+                                            ir.value_name(v),
+                                        )
+                                }
+                                _ => {
+                                    all_inv = false
+                                }
+                            }
+                        }
+                        if !all_inv {
+                            continue
+                        }
+                        for j in int.widen(row.args.start) .. ir.end(row.args) {
+                            if let ir.ByValue(v) = b.args[j] {
+                                let nv = licm_operand(
+                                    b,
+                                    u,
+                                    gone,
+                                    hoisted_val,
+                                    mut w,
+                                    mut to,
+                                    mut pre_consts,
+                                    mut hoisted_insts,
+                                    mut hoisted_origins,
+                                    v,
+                                )
+                                w.args[j] = ir.ByValue(nv)
+                            }
+                        }
+                        ir.push(mut hoisted_insts, b.insts[i])
+                        ir.push(mut hoisted_origins, b.origins[i])
+                        gone[i] = true
+                        for j in int.widen(row.results.start) .. ir.end(row.results) {
+                            hoisted_val[ir.value_name(b.pool[j])] = true
+                        }
+                        hoisted_ops += 1
+                        any = true
+                    }
+                    _ => {}
                 }
-                if at.root < list.len(s.list) && s.bare_handle[at.root] && s.list[at.value] {
-                    ir.push(mut known, value)
-                }
-                to[at.value] = value
-                gone[i] = true
-                any = true
-                ir.push(mut led, (at.value, value))
+            }
+        }
+        if !list.is_empty(hoisted_insts) {
+            if pre == PR_NONE {
+                pre = make_preheader(b, q, mut w, mut more, mut more_origins)
+                pr_grow(mut to, int.widen(w.values))
+            }
+            for j in 0u64 .. list.len(hoisted_insts) {
+                ir.push(mut more[pre], hoisted_insts[j])
+                ir.push(mut more_origins[pre], hoisted_origins[j])
             }
         }
     }
@@ -647,16 +1013,18 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
     let mut gone_w: List[bool] = list.with_capacity(list.len(b.insts))
-    for t in 0u64 .. list.len(b.blocks) {
+    for t in 0u64 .. list.len(w.blocks) {
         let start = list.len(insts)
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.push(mut insts, b.insts[i])
-            ir.push(mut origins, b.origins[i])
-            ir.push(mut gone_w, gone[i])
+        if t < list.len(b.blocks) {
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                ir.push(mut insts, b.insts[i])
+                ir.push(mut origins, b.origins[i])
+                ir.push(mut gone_w, gone[i])
+            }
         }
-        for inst in more[t] {
-            ir.push(mut insts, inst)
-            ir.push(mut origins, ir.origin(0, false, 0))
+        for j in 0u64 .. list.len(more[t]) {
+            ir.push(mut insts, more[t][j])
+            ir.push(mut origins, more_origins[t][j])
             ir.push(mut gone_w, false)
         }
         w.blocks[t].insts = pk_range(start, list.len(insts))
