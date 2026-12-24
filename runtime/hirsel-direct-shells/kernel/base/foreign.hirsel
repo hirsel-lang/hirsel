@@ -51,15 +51,123 @@ fn enter_foreign() noalloc {
     stop(102)
 }
 
+// The bin of the C stacks as `take_mapping` and `keep_mapping` leave it, for a call that already
+// knows where it is.
+@private_kernel
+fn take_call_stack(bin: u64) -> u64 noalloc {
+    lock(bin)
+    let count = rt.load64(bin + 8)
+    let mut stack = 0
+    if count != 0 {
+        rt.store64(bin + 8, count - 1)
+        let head = bin + rt.offset_of(PageBin, slots)
+        stack = rt.load64(head)
+        let link = mapping_link(0, 13, stack)
+        rt.store64(head, rt.load64(link))
+        rt.store64(link, 0)
+    }
+    unlock(bin)
+    stack
+}
+
+@private_kernel
+fn keep_call_stack(bin: u64, stack: u64) -> bool noalloc {
+    lock(bin)
+    let count = rt.load64(bin + 8)
+    let kept = count < page_bin_limit(13)
+    if kept {
+        let head = bin + rt.offset_of(PageBin, slots)
+        rt.store64(mapping_link(0, 13, stack), rt.load64(head))
+        rt.store64(head, stack)
+        rt.store64(bin + 8, count + 1)
+    }
+    unlock(bin)
+    kept
+}
+
 // A reused stack keeps the pages and the bytes its last call left, as a
 // thread's own stack does.
 @private_kernel
-fn call_stack(root: u64) -> u64 noalloc {
-    let cached = if root == 0 { 0 } else { take_mapping(root, 13) }
+fn call_stack(bin: u64) -> u64 noalloc {
+    let cached = if bin == 0 { 0 } else { take_call_stack(bin) }
     if cached != 0 { cached } else {
         let stack = pages(call_stack_size())
         if protect(stack, guard_size()) != 0 { stop_memory() }
         stack
+    }
+}
+
+// A caller of a C function: the frame record it is copied from and the two words above that. A
+// function that the compiler emits without a frame record keeps its return address there.
+struct Caller { next: u64, back: u64, above: Inline[u64, 2] }
+
+// The stack that the root runs on, in the bin of the C stacks. Zero in a program that `hirsel prof
+// run` did not start, whose C calls copy no callers. `top` shares a cache line with the count of
+// that bin, which every C call reads.
+struct RootStack { top: u64, head: u64, low: u64 }
+
+const profiler_key: Inline[u64, 3] = [0x505f4c4553524948, 0x455f454c49464f52, 0x53544e4556]
+
+@private_kernel
+fn root_stack(bin: u64) -> u64 noalloc { bin + rt.offset_of(PageBin, scrub) }
+
+@private_kernel
+fn begin_callers(root: u64, low: u64, top: u64) noalloc {
+    if c.getenv(rt.global(profiler_key)) != 0 {
+        let mut s = rt.borrow_mut(RootStack, root_stack(page_bin(root, 13)))
+        s.low = low
+        s.top = top
+    }
+}
+
+@private_kernel
+fn caller_room() -> u64 noalloc { 16 * bytes[Caller] }
+
+// Where a new stack keeps the frame pointer that its first function saves.
+@private_kernel
+fn first_frame() -> u64 noalloc { if rt.arm64() == 1 { 80 } else { 32 } }
+
+// Copies the return addresses above `frame` to `room`, for a profiler that finds a C function on a
+// stack of its own. Only frames that ascend within the recorded stack of the task are read. The
+// first function of a stack has no return address, so its own address ends the copy.
+@private_kernel
+fn copy_callers(root: u64, bin: u64, frame: u64, room: u64) -> u64 noalloc {
+    let ctx = rt.tls_get()
+    let t = rt.load64(ctx + 232)
+    let mut low = 0
+    let mut top = 0
+    let mut first: fn() = enter_root
+    if t != 0 && rt.load64(t + 32) != 0 {
+        first = enter_task
+        top = stack_top(t)
+        low = top - rt.load64(ctx + 368)
+    } else if ctx == root {
+        let s = rt.borrow(RootStack, root_stack(bin))
+        top = s.top
+        low = s.low
+    }
+    let mut fp = frame
+    let mut at = room
+    let mut more = true
+    while more && at < room + caller_room() && fp >= low && fp < top && top - fp >= 16 && (fp & 7) == 0 {
+        let back = rt.load64(fp + 8)
+        let inside = top - fp >= 32
+        rt.store64(at, at + bytes[Caller])
+        rt.store64(at + 8, back)
+        rt.store64(at + 16, if inside { rt.load64(fp + 16) } else { 0 })
+        rt.store64(at + 24, if inside { rt.load64(fp + 24) } else { 0 })
+        low = fp + 16
+        fp = rt.load64(fp)
+        more = back != 0
+        if !more && fp == 0 {
+            let mut start = rt.borrow_mut(Start, at + 8)
+            start.run = first
+        }
+        if more || fp == 0 { at = at + bytes[Caller] }
+    }
+    if at == room { 0 } else {
+        rt.store64(at - bytes[Caller], 0)
+        room
     }
 }
 
@@ -72,14 +180,20 @@ pub fn hirsel_core_foreign_stack(thunk: fn(u64) -> u64, args: u64, tag: u8) -> u
     rt.store64(job + 16, rt.u64(tag))
     rt.store64(job + 40, rt.tls_get())
     let root = bound_root()
-    let stack = call_stack(root)
-    let top = stack + call_stack_size()
-    rt.zero(top - switch_size(), switch_size())
+    let bin = if root == 0 { 0 } else { page_bin(root, 13) }
+    let stack = call_stack(bin)
+    let copies = bin != 0 && rt.load64(root_stack(bin)) != 0
+    let top = stack + call_stack_size() - if copies { caller_room() } else { 0 }
+    let sp = top - switch_size()
+    rt.zero(sp, switch_size())
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_foreign
+    if copies {
+        rt.store64(sp + first_frame(), copy_callers(root, bin, rt.frame_pointer(), top))
+    }
     rt.tls_set(job)
-    rt.switch_stack(job + 32, top - switch_size())
-    if root == 0 || !keep_mapping(root, 13, stack) { unmap(stack, call_stack_size()) }
+    rt.switch_stack(job + 32, sp)
+    if bin == 0 || !keep_call_stack(bin, stack) { unmap(stack, call_stack_size()) }
     rt.load64(job + 24)
 }
 

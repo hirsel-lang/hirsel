@@ -316,9 +316,15 @@ value applies only to the interrupted frame.
 `contradictory` or `unknown`. A host stack
 can contain a Foreign or OS operation whose calling fiber is unreachable.
 A task's own stack ends at the runtime routine that entered the task, with
-the root `fiber` and the status `fiber_root`. The stack of C or guest code ends the same way at
-`enter_foreign` or `enter_guest`. There it does not show the
-[functions that made the call](#top-callers-and-callees).
+the root `fiber` and the status `fiber_root`. The runtime calls a C function on another stack than
+its caller's. In a program that `prof run` or `prof exec` started, it also copies up to 16
+addresses from above the call to that stack, and the sample continues with those callers after
+`enter_foreign`. The start of the caller's stack takes one of the 16, so a stack with more than 15
+other addresses to copy leaves the sample `truncated`, with the 16 shown. A sample still ends at
+`enter_foreign` if it was taken inside that function, or if it recorded too little of the stack to
+hold all the copied addresses. A sample of any other program ends there too, and one of guest code
+always ends at `enter_guest`. All of these end like a task's own stack, but they do not show the
+[functions that made the call](#top-callers-and-callees) and count as incomplete.
 `unwind_status` is `ok`, `fiber_root`, `truncated_stack`, `missing_cfi`,
 `unknown_mapping`, `eval_error` or `not_attempted`. An undefined return address ends the
 walk. On Mach-O, a step out of the main image's `LC_MAIN` entry function to
@@ -1172,9 +1178,10 @@ is an error. A function without samples has no rows.
 - The unwind failed: its `unwind_status` is neither `ok` nor `fiber_root`, or its sample is
   contradictory. Any function may have been running above the place where the unwind stopped.
 - Its callers are elsewhere: it was unwound to its end, and the runtime runs that code on another
-  stack than its caller's. This is so for a C function, whether the runtime calls it on the
-  thread of the task (`enter_foreign`) or on a helper thread (`invoke_foreign`), and for guest
-  code (`enter_guest`). The Hirsel functions that made the call are not on the stack. A helper
+  stack than its caller's. This is so for guest code (`enter_guest`), for a C function that the
+  runtime calls on a helper thread (`invoke_foreign`), and for one on the thread of the task
+  (`enter_foreign`) where the sample does not hold a [copy of its callers](#sampling-and-unwinding). The
+  Hirsel functions that made the call are not on the stack. A helper
   thread's own work, such as waiting for a call, has no caller elsewhere, so its stack is complete.
 
 The time of a function in such a stack may be missing from its inclusive total.
