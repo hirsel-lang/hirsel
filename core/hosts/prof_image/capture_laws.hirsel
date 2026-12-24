@@ -31,8 +31,22 @@ const SYN_LIB_AT: u64 = 0x20000000
 
 const SYN_START: u64 = 1000000
 
+// Three more functions of the main image, which no generated trace runs: one that is all runtime
+// entry, one without a frame record and the runtime function that calls the entry.
+const SYN_ENTRY: u64 = 12
+
+const SYN_FRAMELESS: u64 = 13
+
+const SYN_CALLER: u64 = 14
+
+// An address in no image.
+const SYN_NOWHERE: u64 = 15
+
 // Function 0 starts a task's stack and function 1 a thread's. Even functions are Hirsel's.
 fn syn_name(f: u64) -> String {
+    if f == SYN_CALLER {
+        return clone("run_body")
+    }
     if f == 0 {
         return clone("enter_task")
     }
@@ -51,7 +65,11 @@ fn syn_name(f: u64) -> String {
 }
 
 fn syn_address(f: u64) -> u64 {
-    if f < SYN_IN_MAIN {
+    if f == SYN_NOWHERE {
+        0x30000000
+    } else if f >= SYN_FNS {
+        SYN_MAIN_AT + (SYN_IN_MAIN + f - SYN_FNS) * SYN_FN
+    } else if f < SYN_IN_MAIN {
         SYN_MAIN_AT + f * SYN_FN
     } else {
         SYN_LIB_AT + (f - SYN_IN_MAIN) * SYN_FN
@@ -59,8 +77,15 @@ fn syn_address(f: u64) -> u64 {
 }
 
 fn syn_elf(first: u64, last: u64) -> Bytes {
-    let count = last - first
-    let text = list.filled(count * SYN_FN, 0x90u8)
+    let mut fns: List[u64] = []
+    for f in first .. last {
+        list.push(mut fns, f)
+    }
+    if first == 0 {
+        list.append(mut fns, [SYN_ENTRY, SYN_FRAMELESS, SYN_CALLER])
+    }
+    let count = list.len(fns)
+    let mut text = list.filled(count * SYN_FN, 0x90u8)
     let mut strtab: Bytes = [0u8]
     let mut symtab = list.filled(24, 0u8)
     let mut frames: Bytes = []
@@ -73,11 +98,31 @@ fn syn_elf(first: u64, last: u64) -> Bytes {
         put_le(mut symtab, 1, 2)
         put_le(mut symtab, SYN_TEXT + i * SYN_FN, 8)
         put_le(mut symtab, SYN_FN, 8)
-        push_cstr(mut strtab, syn_name(first + i))
-        let ops: Bytes = if first + i == 1 {
+        push_cstr(mut strtab, syn_name(fns[i]))
+        let ops: Bytes = if fns[i] == 1 {
             [0x07u8, 16]
+        } else if fns[i] == SYN_FRAMELESS {
+            // The caller's frame is above the return address, and rbp still holds the caller's.
+            [0x0cu8, 7, 8, 0x08, 6]
+        } else if fns[i] == SYN_ENTRY {
+            // The same below three saved registers and 16 bytes
+            [0x0cu8, 7, 48, 0x08, 6]
         } else {
             []
+        }
+        if fns[i] == SYN_ENTRY {
+            // The descriptor of an entry; push rbx, r14, r15; sub rsp, 16; two saved registers
+            let opening =
+                b"\x08\x00\x00\x00\x00\x00\x00\x00\x53\x41\x56\x41\x57\x48\x83\xec\x10\x4c\x89\x24\x24\x4c\x89\x6c\x24\x08"
+            // The two registers; add rsp, 16; pop r15, r14, rbx; ret
+            let closing =
+                b"\x4c\x8b\x24\x24\x4c\x8b\x6c\x24\x08\x48\x83\xc4\x10\x41\x5f\x41\x5e\x5b\xc3"
+            for k in 0u64 .. list.len(opening) {
+                text[i * SYN_FN + k] = opening[k]
+            }
+            for k in 0u64 .. list.len(closing) {
+                text[(i + 1) * SYN_FN - list.len(closing) + k] = closing[k]
+            }
         }
         let fde = make_fde(list.len(frames), 0, SYN_TEXT + i * SYN_FN, SYN_FN, ops)
         push_eh_entry(mut frames, fde)
@@ -387,14 +432,19 @@ fn raw_sample(s: SynSample, padding: u64) -> Bytes {
     put_le(mut out, s.ts, 8)
     put_all(mut out, 4, [s.worker, 0])
     put_le(mut out, s.period, 8)
-    let listed = if s.chained {
-        list.len(pcs)
-    } else {
-        1u64
+    let mut listed: List[u64] = [pcs[0]]
+    if s.chained {
+        for k in 1u64 .. list.len(pcs) {
+            // Neither function pushes a frame pointer, so the list has no return address of theirs.
+            let callee = s.stack[list.len(pcs) - k]
+            if callee != SYN_ENTRY && callee != SYN_FRAMELESS {
+                list.push(mut listed, pcs[k])
+            }
+        }
     }
-    put_le(mut out, 1 + listed, 8)
+    put_le(mut out, 1 + list.len(listed), 8)
     put_le(mut out, 0xfffffffffffffe00u64, 8)
-    put_all(mut out, 8, list.slice(pcs, 0, listed))
+    put_all(mut out, 8, listed)
     put_all(mut out, 8, [2u64, sp + 16, sp, pcs[0], 0])
     let mut stack: Bytes = []
     for k in 1u64 .. list.len(pcs) {
@@ -1226,6 +1276,108 @@ fn cpu_figures_of_a_worked_trace(tasks: Tasks) waits {
         let p = result.unwrap(captured(tasks, t, shape))
         assert_same_lines(form, want, cpu_reported(p, t.events))
     }
+}
+
+// The kernel can't list the function that calls a runtime entry, because an entry keeps no frame
+// record. A stack may cross that one gap, but no function without a frame record in the program.
+@test
+fn a_stack_copy_that_ends_below_a_runtime_entry_leaves_one_marked_gap(tasks: Tasks) waits {
+    let gap = hprof_format.MISSING_RUNTIME_FRAME
+    // The stack, how much of it was copied, and the names and status that `prof` may state.
+    let cases: List[(List[u64], u64, String, String)] = [
+        // A task's start.
+        (
+            [0u64, SYN_CALLER, SYN_ENTRY, 5],
+            0u64, "enter_task;\(gap);\(syn_name(SYN_ENTRY));lib_5",
+            "fiber_root",
+        ),
+        // Two entries, as when a task's start and a callback are both beyond the copy.
+        (
+            [0u64, SYN_CALLER, SYN_ENTRY, 3, SYN_CALLER, SYN_ENTRY, 5],
+            0, "enter_task;\(gap);\(syn_name(SYN_ENTRY));lib_3;\(gap);\(syn_name(SYN_ENTRY));lib_5",
+            "fiber_root",
+        ),
+        // A callback. Function 4 of the program called the function without a frame record.
+        (
+            [0u64, 4, SYN_FRAMELESS, 3, SYN_CALLER, SYN_ENTRY, 5],
+            0, "lib_13;lib_3;\(gap);\(syn_name(SYN_ENTRY));lib_5",
+            "truncated_stack",
+        ),
+        // Nothing listed above the entry, and an address in no image.
+        ([SYN_CALLER, SYN_ENTRY, 5], 0, "\(syn_name(SYN_ENTRY));lib_5", "truncated_stack"),
+        (
+            [0u64, SYN_NOWHERE, SYN_CALLER, SYN_ENTRY, 5],
+            0, "\(syn_name(SYN_ENTRY));lib_5",
+            "truncated_stack",
+        ),
+        // A whole copy shows the runtime function.
+        ([0u64, SYN_CALLER, 3], 96, "enter_task;run_body;lib_3", "fiber_root"),
+    ]
+    let mut want: List[String] = []
+    let mut t = empty_syn(0, 1, ["cpu-clock"])
+    for i in 0u64 .. list.len(cases) {
+        let (stack, copied, names, status) = view cases[i]
+        list.push(mut want, "\(names) \(status) \(i + 1)")
+        list.push(
+            mut t.samples,
+            SynSample(
+                ts: SYN_START + 100 + i,
+                worker: 0,
+                event: 0,
+                period: i + 1,
+                stack: clone(stack),
+                leaf: 40,
+                copied: copied,
+                chained: true,
+                task: None,
+            ),
+        )
+    }
+    let p = result.unwrap(captured(tasks, t, shape_of("run")))
+    let mut got: List[String] = []
+    for s in p.cpu_samples {
+        let mut names = clone("")
+        let mut next = Some(s.callsite_id)
+        while let Some(id) = next {
+            let site = option.unwrap(hprof_format.find_callsite(p, id))
+            let frame = option.unwrap(hprof_format.find_frame(p, site.frame_id))
+            let name = match frame.function_id {
+                Some(f) => clone(option.unwrap(hprof_format.find_function(p, f)).name),
+                None => clone("[unknown]"),
+            }
+            names = if names == "" {
+                take name
+            } else {
+                "\(name);\(names)"
+            }
+            next = site.parent_id
+        }
+        list.push(mut got, "\(names) \(s.unwind_status) \(s.period)")
+    }
+    assert_same_lines("gaps", want, got)
+    // `run_body` ran in every stack and is seen in one.
+    let rows = result.unwrap(prof_query.compute_totals(p, "cpu-clock", true, true, "*"))
+    for row in rows {
+        assert(row.is_minimum == (row.key == "run_body"))
+    }
+    let last = clone(t.samples[5])
+    t.samples = [take last]
+    let whole = result.unwrap(captured(tasks, t, shape_of("run")))
+    let rows = result.unwrap(prof_query.compute_totals(whole, "cpu-clock", true, true, "*"))
+    assert(std.list.any(
+        rows,
+        scoped fn(r: prof_query.TotalRow) -> bool {
+            r.key == "run_body"
+        },
+    ))
+    assert(
+        !std.list.any(
+            rows,
+            scoped fn(r: prof_query.TotalRow) -> bool {
+                r.is_minimum
+            },
+        ),
+    )
 }
 
 @test

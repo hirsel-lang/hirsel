@@ -342,11 +342,31 @@ As DWARF restores each frame pointer from the stack copy, the importer checks
 its saved pointer and return address against the frame record and the perf
 callchain. If the stack copy ends, the importer can follow the remaining
 return addresses where CFI places both saved words in the frame record.
-On AArch64 the unwind tables describe the function around the code that starts a task, not that
-code itself. The importer finds that code in an ELF image by the instructions the compiler opens and
-closes it with and by what stands before it, and steps it by its fixed frame. It needs no symbols or
-debug information for that.
 Reaching the end of the callchain before a CFI root leaves the stack truncated.
+
+The runtime calls a program through runtime entries, short pieces of code that stand inside the
+function they lead to. One starts the program and each task, and one leads to each callback that a
+program hands the runtime. The importer finds them in an ELF image by the instructions the compiler
+opens and closes them with and by what stands before them. It needs no symbols or debug information
+for that. On AArch64 the unwind tables describe the function around an entry and not the entry, so
+the importer steps it by its fixed frame.
+
+An entry keeps no frame record. If the stack copy ends below one, the callchain lacks the runtime
+function that called it, such as `run_body` or `binding_invoke`, and goes on with that function's
+caller. The stack then has a frame named `[missing runtime frame]` in that place. It stands for one
+runtime function that the capture can't name, never for a function of the program. The frames above
+it are held to the same rules as before it, and only a stack that reaches its normal end is
+complete. A stack can have several gaps, one for each entry. If the callchain ends at the entry or
+goes on in no known image, the stack is truncated there, without a gap.
+
+Two kinds of stack stay truncated if the copy ends too early:
+
+- A callback stack that goes on through a runtime function without a frame record, such as
+  `task_bindings_io`. The callchain also lacks that function's caller, which can be the program's.
+- A stack of the program's own start if the function missing from the callchain is `enter_root`, the
+  last one. Nothing is listed after it.
+
+A larger `host.prof.stack_bytes` completes both.
 
 Each `cpu_sample` row has a `class` and the `evidence` that decided it. The
 processor mode perf recorded decides first (`perf_mode`). Without a recorded mode,
@@ -1127,6 +1147,13 @@ and `prof callees` follow sampled stacks up to the depth selected with
 `--depth`, which defaults to 5. A selector that names no function in the capture
 is an error. A function without samples has no rows.
 
+If the capture has a stack with a `[missing runtime frame]`, the time of that stack is missing from
+the inclusive total of the function that the gap stands for. `inclusive_total_is_minimum` in
+`prof top` and in the hotspots of `prof summary` is then true for each runtime function that can
+stand in a gap, and `total_is_minimum` in `prof callers` and `prof callees` is true where such a
+function is the caller. Both are false for every other function, whose totals are whole as far as
+its stacks are. Self totals are never affected.
+
 ### Diff
 
 `prof diff` uses the same cost and grouping defaults as `prof top`. The two
@@ -1153,7 +1180,8 @@ every event, including `instructions`. The result includes
 `head_quality` alongside the outer `quality` for the base capture.
 `comparison_warnings` names differences in capture mode, command line,
 sampling frequency, duration, enabled collections and memory mode. It includes `capture_quality`
-if either verdict differs from `healthy`. An empty list cannot establish
+if either verdict differs from `healthy`, and `inclusive_minimums` if inclusive costs are compared
+and either capture has a [missing runtime frame](#top-callers-and-callees). An empty list cannot establish
 that the workload or the environment matched.
 
 Both captures must pass the [coverage](#coverage) rules that `prof top` applies to one. If
