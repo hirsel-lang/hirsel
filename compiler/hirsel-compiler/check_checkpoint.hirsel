@@ -209,6 +209,7 @@ fn checkpoint_input_with_basis(
     keep_basis: bool,
     build: Option[Digest],
     prior: Checkpoint,
+    scanned: List[(u64, u64, Digest)],
 ) -> (Checkpoint, Option[SharedBasis]) {
     let mut next = no_checkpoint()
     if list.len(m.functions) > CHECKPOINT_BYTES / 64 {
@@ -227,19 +228,25 @@ fn checkpoint_input_with_basis(
     put_u64(mut buf, list.len(m.functions))
     let mut cursor = 0u64
     let mut spans: List[(u64, u64, u64)] = []
-    let mut name_counts: Map[(u32, String), u32] = map.new()
-    for i in 0u64 .. list.len(m.functions) {
-        let f = m.functions[i]
-        let fname = token_text(m, f.name)
-        let nk = (f.unit, ir.dup(fname))
-        let ord = match ir.map_get(name_counts, nk) {
-            Some(c) => c,
-            None => 0u32,
-        }
-        ir.map_insert(mut name_counts, take nk, ord + 1)
+    let n = list.len(m.functions)
+    next.bodies = list.with_capacity(n)
+    next.fn_names = list.with_capacity(n)
+    next.fn_units = list.with_capacity(n)
+    let mut same = list.len(prior.fn_names) == n
+        && list.len(prior.fn_ordinals) == n
+        && list.len(prior.fn_units) == n
+    for i in 0u64 .. n {
+        let f = view m.functions[i]
+        same = same && f.unit == prior.fn_units[i] && spelled(m, f.name, prior.fn_names[i])
         ir.push(mut next.fn_units, f.unit)
-        ir.push(mut next.fn_names, take fname)
-        ir.push(mut next.fn_ordinals, ord)
+        ir.push(
+            mut next.fn_names,
+            if same {
+                ir.dup(prior.fn_names[i])
+            } else {
+                token_text(m, f.name)
+            },
+        )
         if !signature_only(f) && f.generics.len == 0 && !f.codec_value {
             let span = source.syntax.expr_span(m, f.body)
             let u = source_file(m, span.start)
@@ -260,11 +267,23 @@ fn checkpoint_input_with_basis(
         }
         ir.push(mut next.bodies, [0u32; 8])
     }
-    checkpoint_texts(m, spans, mut buf, mut next.texts)
-    next.build = build
-    if build != None && !list.is_empty(next.texts) {
-        build_hashes(m, spans, prior, mut next)
+    if same {
+        next.fn_ordinals = ir.dup(prior.fn_ordinals)
     } else {
+        let mut counts: Map[(u32, String), u32] = map.new()
+        next.fn_ordinals = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let nk = (next.fn_units[i], ir.dup(next.fn_names[i]))
+            let ord = option.unwrap_or(ir.map_get(counts, nk), 0u32)
+            ir.map_insert(mut counts, take nk, ord + 1)
+            ir.push(mut next.fn_ordinals, ord)
+        }
+    }
+    next.build = build
+    if build != None {
+        build_hashes(m, spans, prior, scanned, mut buf, mut next)
+    } else {
+        checkpoint_texts(m, spans, mut buf, mut next.texts)
         checkpoint_hashes(m.source, spans, mut next.bodies)
     }
     // An added function moves the entry's row without changing the entry.
@@ -315,7 +334,18 @@ pub fn build_input(
     build: Option[Digest],
     prior: Checkpoint,
 ) -> Checkpoint {
-    let (take next, _) = checkpoint_input_with_basis(m, selected, false, build, prior)
+    scanned_build_input(m, selected, build, prior, UnitHashes(rows: []))
+}
+
+/// For the module just parsed by the read which produced `scanned`.
+pub fn scanned_build_input(
+    m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    build: Option[Digest],
+    prior: Checkpoint,
+    scanned: UnitHashes,
+) -> Checkpoint {
+    let (take next, _) = checkpoint_input_with_basis(m, selected, false, build, prior, scanned.rows)
     take next
 }
 
@@ -327,7 +357,7 @@ pub fn checkpoint_shared_input(
     let (
         take next,
         take basis,
-    ) = checkpoint_input_with_basis(m, Some(ir.dup(selected)), true, None, no_checkpoint())
+    ) = checkpoint_input_with_basis(m, Some(ir.dup(selected)), true, None, no_checkpoint(), [])
     held.basis = take basis
     take next
 }
@@ -389,16 +419,34 @@ fn build_hashes(
     m: source.syntax.Module,
     spans: List[(u64, u64, u64)],
     prior: Checkpoint,
+    scanned: List[(u64, u64, Digest)],
+    mut rest: Bytes,
     mut next: Checkpoint,
 ) {
     let mut changed: List[(u64, u64, u64)] = []
     let mut cursor = 0u64
+    let mut end = 0u64
+    let prefix = list.len(rest)
     for u in 0u64 .. list.len(m.units) {
         let start = m.units[u].start
-        let end = start + m.units[u].len
+        if start < end {
+            next.files = []
+            next.texts = []
+            list.truncate(mut rest, prefix)
+            checkpoint_texts(m, spans, mut rest, mut next.texts)
+            checkpoint_hashes(m.source, spans, mut next.bodies)
+            return
+        }
+        put_piece(mut rest, m.source, end, start)
+        end = start + m.units[u].len
         let first = cursor
         let mut layout: Bytes = []
-        put_digest(mut layout, digest_bytes(ir.slice_list(m.source, start, end)))
+        let hash = if u < list.len(scanned) && scanned[u].0 == start && scanned[u].1 == end {
+            scanned[u].2
+        } else {
+            digest_bytes(ir.slice_list(m.source, start, end))
+        }
+        put_digest(mut layout, hash)
         while cursor < list.len(spans) && spans[cursor].1 < end {
             let (i, lo, hi) = spans[cursor]
             put_u64(mut layout, i)
@@ -408,18 +456,32 @@ fn build_hashes(
         }
         let key = digest_bytes(layout)
         ir.push(mut next.files, key)
+        let mut outline: Digest = [0; 8]
         if u < list.len(prior.files)
+            && u < list.len(prior.texts)
             && prior.files[u] == key
-            && cursor > first
-            && spans[cursor - 1].0 < list.len(prior.bodies) {
+            && (cursor == first || spans[cursor - 1].0 < list.len(prior.bodies)) {
+            outline = prior.texts[u]
             for j in first .. cursor {
                 let i = spans[j].0
                 next.bodies[i] = prior.bodies[i]
             }
         } else {
+            let mut text: Bytes = []
+            let mut at = start
+            for j in first .. cursor {
+                let (_, lo, hi) = spans[j]
+                put_piece(mut text, m.source, at, lo)
+                at = hi
+            }
+            put_piece(mut text, m.source, at, end)
+            outline = digest_bytes(text)
             ir.extend(mut changed, ir.slice_list(spans, first, cursor))
         }
+        put_digest(mut rest, outline)
+        ir.push(mut next.texts, outline)
     }
+    put_piece(mut rest, m.source, end, list.len(m.source))
     checkpoint_hashes(m.source, changed, mut next.bodies)
 }
 
@@ -595,7 +657,13 @@ fn check_checkpoint_in(
     take deferred: List[bool],
 ) -> Result[Checked, List[Refusal]] {
     s.stats = replace(mut stats, compile_stats.no_check_stats())
-    // Checking adds text to `m`.
+    // Checking adds text to `m`. The context binds every initializer as well
+    // as all the text which remains when initializers are removed.
+    let keys = if !all && next.build != None && outline_differs(next, prior) == None {
+        option.unwrap_or(facts_part(prior.facts, BUILD_KEYS_PART), [])
+    } else {
+        []
+    }
     let around = if all {
         no_around()
     } else if s.shares {
@@ -605,6 +673,17 @@ fn check_checkpoint_in(
             s.held.basis = Some(take basis)
         }
         take built
+    } else if list.len(keys) >= 64 {
+        let mut pos = 0u64
+        let mut ok = true
+        let all_key = rd_digest(keys, mut pos, mut ok)
+        let outline = rd_digest(keys, mut pos, mut ok)
+        Around(
+            layout: ir.dup(next.files),
+            all: all_key,
+            outline: outline,
+            files: ir.dup(next.texts),
+        )
     } else {
         text_around(m, next)
     }
@@ -660,11 +739,22 @@ fn check_checkpoint_in(
     if !all {
         checked.proofs = replace(mut s.recording.said, ir.empty_list())
         if made.build != None {
-            let mut signatures: Bytes = []
-            for i in 0u64 .. list.len(made.fn_units) {
-                put_signature(mut signatures, checked.signatures[i])
+            let mut packed: Bytes = []
+            put_digest(mut packed, around.all)
+            put_digest(mut packed, around.outline)
+            signature_runs(mut packed, checked.signatures, list.len(made.fn_units))
+            made
+                .signatures = if list.len(keys) >= 96
+                && list.len(packed) + 32 == list.len(keys)
+                && ir.slice_list(keys, 0, list.len(packed)) == packed {
+                let mut pos = list.len(packed)
+                let mut ok = true
+                rd_digest(keys, mut pos, mut ok)
+            } else {
+                digest_bytes(ir.slice_list(packed, 64, list.len(packed)))
             }
-            made.signatures = digest_bytes(signatures)
+            put_digest(mut packed, made.signatures)
+            ir.extend(mut made.facts, join_facts([(BUILD_KEYS_PART, take packed)]))
             if s.recording.resumed
                 && !functions_added(s.recording.moved)
                 && prior.signatures == made.signatures
@@ -815,6 +905,30 @@ fn stable_names(m: source.syntax.Module, c: Checked, cp: Checkpoint) -> List[Dig
         ir.push(mut names, digest_bytes(buf))
     }
     take names
+}
+
+const BUILD_KEYS_PART: u64 = 5
+
+// The type numbers of parameters and results can shift even on a replay.
+// Compare them exactly, storing adjacent equal signatures only once.
+fn signature_runs(mut buf: Bytes, signatures: List[Signature], count: u64) {
+    let mut at = 0u64
+    while at < count {
+        let first = at
+        let sig = view signatures[at]
+        at += 1
+        while at < count
+            && signatures[at].result == sig.result
+            && signatures[at].params == sig.params
+            && signatures[at].modes == sig.modes {
+            at += 1
+        }
+        put_var(mut buf, at - first)
+        put_rows(mut buf, sig.params)
+        put_var(mut buf, list.len(sig.modes))
+        ir.extend(mut buf, sig.modes)
+        put_u32(mut buf, sig.result)
+    }
 }
 
 fn put_signature(mut buf: Bytes, s: Signature) {

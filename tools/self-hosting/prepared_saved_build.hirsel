@@ -892,10 +892,11 @@ fn join_programs(
     objects: Objects,
     mut row: Revision,
     take others: List[TestProgram],
+    known: Map[Inline[u8, 32], bool],
 ) waits {
     let mut members: List[Blob] = []
     for blob in row.members {
-        if is_kept(dir, objects, blob) {
+        if map.contains(known, blob.0) || is_kept(dir, objects, blob) {
             list.push(mut members, blob)
         }
     }
@@ -907,7 +908,7 @@ fn join_programs(
             let mut held: Map[Inline[u8, 32], bool] = map.new()
             let mut pages: List[CodePage] = []
             for page in mine.pages {
-                if is_kept(dir, objects, page.0) {
+                if map.contains(known, page.0.0) || is_kept(dir, objects, page.0) {
                     map.insert(mut held, page.0.0, true)
                     // A new page has the last number until it is saved.
                     list.push(mut pages, (page.0, std.order.min(page.1, mine.save)))
@@ -988,7 +989,7 @@ fn old_checks(mut rows: List[Revision]) -> List[Revision] {
 fn commit_revision(
     store: self_host.BuildCache,
     take row: Revision,
-    objects: Objects,
+    take pending: Objects,
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
@@ -1015,7 +1016,14 @@ fn commit_revision(
     }
     let mut total = 0u64
     let mut others: List[TestProgram] = []
-    for other in candidates {
+    let mut known: Map[Inline[u8, 32], bool] = map.new()
+    let mut objects = take pending
+    for other in view candidates {
+        if other.identity == row.identity {
+            for member in other.members {
+                map.insert(mut known, member.0, true)
+            }
+        }
         if same_revision(row, other) {
             if let TestPrograms(found) = view other.pages {
                 others = clone(found)
@@ -1024,7 +1032,7 @@ fn commit_revision(
         }
     }
     let mut row = take row
-    join_programs(dir, objects, mut row, take others)
+    join_programs(dir, objects, mut row, take others, known)
     list.insert(mut candidates, 0, take row)
     let mut dropped = old_checks(mut candidates)
     let mut full = false
@@ -1051,30 +1059,35 @@ fn commit_revision(
             list.push(mut dropped, take entry)
         }
     }
-    live = map.new()
-    let _ = charge_parses(mut live, parses)
+    if full {
+        // Only a rejected candidate charged files that the index does not keep.
+        live = map.new()
+        let _ = charge_parses(mut live, parses)
+        for entry in view rows {
+            let _ = charge_revision(mut live, entry)
+        }
+    }
     if list.is_empty(rows) {
         match std.file.remove(dir, INDEX_NAME) {
             Ok(()) | Error(NotFound) => {},
             Error(_) => return Error("cannot remove native index"),
         }
     } else {
-        for entry in rows {
-            let _ = charge_revision(mut live, entry)
-        }
         compile_stats.leave(mut timed, "history_write")
         compile_stats.enter(mut timed)
         let mut missing: List[Blob] = []
+        let mut skip: List[Inline[u8, 32]] = []
         for (hash, data) in objects {
             let name = blob_name(hash)
-            if !map.contains(live, name) {
-                continue
-            }
-            if object_exists(dir, clone(name)) {
+            if !map.contains(live, name) || object_exists(dir, clone(name)) {
+                list.push(mut skip, hash)
                 continue
             }
             list.push(mut missing, (hash, list.len(data)))
             compile_stats.handled(mut timed, 1, list.len(data))
+        }
+        for hash in skip {
+            let _ = map.remove(mut objects, hash)
         }
         let master = view store.master
         let scope = history_scope()
@@ -1106,12 +1119,13 @@ fn commit_revision(
             for i in start .. at {
                 let hash = missing[i].0
                 let name = blob_name(hash)
+                let Some(take data) = map.remove(mut objects, hash) else {
+                    return Error("missing native object")
+                }
                 if let Some(rows) = view sealed && !list.is_empty(rows[i - start]) {
+                    drop(take data)
                     publish_object(dir, clone(name), rows[i - start])?
                 } else {
-                    let Some(data) = map.get(objects, hash) else {
-                        return Error("missing native object")
-                    }
                     write_record(store, dir, name, cache_auth.inline32_to_bytes(hash), data)?
                 }
             }
@@ -1154,18 +1168,48 @@ fn empty_pages() -> CheckpointPages {
 
 pub opaque type HeldCheck {
     pages: CheckpointPages,
-    prior: check.Checkpoint,
+    bodies: BodyHashes,
+    files: BodyHashes,
+    matching: List[bool],
+    same: bool,
+    same_facts: bool,
     deferred: List[bool],
 }
 
 pub fn no_held_check() -> HeldCheck {
-    HeldCheck(pages: empty_pages(), prior: check.no_checkpoint(), deferred: [])
+    HeldCheck(
+        pages: empty_pages(),
+        bodies: [],
+        files: [],
+        matching: [],
+        same: false,
+        same_facts: false,
+        deferred: [],
+    )
 }
 
-pub fn retain_check(mut held: HeldCheck, take prior: check.Checkpoint) {
-    if !list.is_empty(held.pages.checked) && list.is_empty(prior.blob) {
-        held.prior = take prior
+// Compare before lowering so the old proof rows and headers can be released.
+pub fn retain_check(mut held: HeldCheck, take prior: check.Checkpoint, made: check.Checkpoint) {
+    if list.is_empty(held.pages.checked)
+        || !list.is_empty(prior.blob)
+        || list.is_empty(prior.proofs) {
+        return
     }
+    held.same = same_basis(prior, made)
+    held.same_facts = prior.facts == made.facts
+    let mut at = 0u64
+    while at < list.len(made.proofs) {
+        let end = order.min(at + ROW_COUNT, list.len(made.proofs))
+        list.push(
+            mut held.matching,
+            order.min(at + ROW_COUNT, list.len(prior.proofs)) == end
+                && check.same_proof_page(prior.proofs, made.proofs, at, end),
+        )
+        at = end
+    }
+    let check.Checkpoint(bodies: take bodies, files: take files, ..) = take prior
+    held.bodies = take bodies
+    held.files = take files
 }
 
 pub fn save_revision(
@@ -1292,6 +1336,7 @@ fn save_using(
             SessionPages(add_pages(mut objects, data, []))
         },
     }
+    drop(take held)
     for page in code {
         list.push(mut row.members, page.0)
     }
@@ -1302,7 +1347,7 @@ fn save_using(
     compile_stats.enter(mut timed)
     let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
     compile_stats.leave(mut timed, "history_lock")
-    let result = commit_revision(store, take row, objects, mut notes, mut timed)
+    let result = commit_revision(store, take row, take objects, mut notes, mut timed)
     self_host.release_lock(take lock)
     take result
 }
@@ -1947,7 +1992,11 @@ pub fn ready_proofs(
         && (list.is_empty(held.pages.cold) || !list.is_empty(native.deferred_bodies(lowering))) {
         return true
     }
-    let ok = read_names(store, held.pages.names, mut cp, mut timed)
+    let ok = (
+        held.pages.expanded != LOCAL_PAGES
+            || read_row_pages(store, held.pages, mut cp, false, mut timed)
+    )
+        && read_names(store, held.pages.names, mut cp, mut timed)
         && read_cold(store, held.pages.cold, mut cp, [], mut timed)
     held = no_held_check()
     ok
@@ -1955,7 +2004,7 @@ pub fn ready_proofs(
 
 pub fn restore_columns(
     storage: Option[self_host.BuildCache],
-    held: HeldCheck,
+    mut held: HeldCheck,
     mut cp: check.Checkpoint,
     wanted: List[bool],
     mut timed: compile_stats.Sections,
@@ -1966,6 +2015,8 @@ pub fn restore_columns(
     let Some(store) = view storage else {
         return false
     }
+    // Loading columns changes page-relative offsets.
+    held.matching = []
     read_cold(store, held.pages.cold, mut cp, wanted, mut timed)
 }
 
@@ -1984,7 +2035,7 @@ fn prepare_save(
     lowering: native.Lowering,
     mut timed: compile_stats.Sections,
 ) -> bool waits {
-    if !list.is_empty(reuse.prior.proofs) {
+    if !list.is_empty(reuse.matching) {
         let mut live = 0u64
         for row in view cp.proofs {
             live += row.len

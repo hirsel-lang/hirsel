@@ -1854,6 +1854,77 @@ fn read_names(
     true
 }
 
+// A compressed check holds its expanded size. A paged release is uncompressed
+// and uses a value outside that range to mark pairs of row and name pages.
+// Equal references mean a single, ordinary page.
+const LOCAL_PAGES: u64 = int.U64_MAX
+
+fn read_row_pages(
+    store: self_host.BuildCache,
+    row: CheckpointPages,
+    mut cp: check.Checkpoint,
+    sparse: bool,
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    let paired = row.expanded == LOCAL_PAGES
+    if paired && (list.len(row.rows) % 2 != 0 || cp.build == None || list.is_empty(row.cold)) {
+        return false
+    }
+    let codec: std.codec.Codec[List[check.ProofRow]] = std.codec.of()
+    cp.proofs = list.with_capacity(list.len(cp.bodies))
+    let mut at = 0u64
+    while at < list.len(row.rows) {
+        let page = row.rows[at]
+        let Some(take raw) = read_object(store, page) else {
+            return false
+        }
+        compile_stats.handled(mut timed, 1, list.len(raw))
+        let first = list.len(cp.proofs)
+        if paired && page != row.rows[at + 1] {
+            if !check.read_local_page(raw, ROW_COUNT, mut cp.proofs) {
+                return false
+            }
+            if !sparse {
+                let Some(take data) = read_object(store, row.rows[at + 1]) else {
+                    return false
+                }
+                compile_stats.handled(mut timed, 1, list.len(data))
+                let names: std.codec.Codec[List[String]] = std.codec.of()
+                let Ok(take group) = std.codec.decode(names, data) else {
+                    return false
+                }
+                if list.len(group) != list.len(cp.proofs) - first {
+                    return false
+                }
+                let mut i = first
+                for take name in group {
+                    cp.proofs[i].name = take name
+                    i += 1
+                }
+            }
+        } else {
+            let Ok(take group) = std.codec.decode(codec, raw) else {
+                return false
+            }
+            if list.len(group) > ROW_COUNT {
+                return false
+            }
+            for take proof in group {
+                list.push(mut cp.proofs, take proof)
+            }
+        }
+        at += if paired {
+            2
+        } else {
+            1
+        }
+        if at < list.len(row.rows) && list.len(cp.proofs) != first + ROW_COUNT {
+            return false
+        }
+    }
+    true
+}
+
 fn load_checkpoint(
     store: self_host.BuildCache,
     row: CheckpointPages,
@@ -1872,23 +1943,12 @@ fn load_checkpoint(
     cp.files = read_keys(store, row.files, mut timed)?
     cp.facts = read_pages(store, row.facts)?
     compile_stats.handled(mut timed, list.len(row.facts), list.len(cp.facts))
-    let codec: std.codec.Codec[List[check.ProofRow]] = std.codec.of()
-    for page in row.rows {
-        let raw = read_object(store, page)?
-        compile_stats.handled(mut timed, 1, list.len(raw))
-        let Ok(take group) = std.codec.decode(codec, raw) else {
-            return None
-        }
-        if list.len(group) > ROW_COUNT {
-            return None
-        }
-        for take proof in group {
-            list.push(mut cp.proofs, take proof)
-        }
+    if !read_row_pages(store, row, mut cp, sparse, mut timed) {
+        return None
     }
     let proofs = read_pages(store, row.proofs)?
     compile_stats.handled(mut timed, list.len(row.proofs), list.len(proofs))
-    if row.expanded != 0 {
+    if row.expanded != 0 && row.expanded != LOCAL_PAGES {
         if row.expanded > check.CHECKPOINT_BYTES || !list.is_empty(row.cold) {
             return None
         }
@@ -2054,6 +2114,13 @@ pub fn note_unsaved_check(mut notes: String, size: u64) {
     }
 }
 
+fn store_chunks(mut objects: Objects, take data: Bytes) -> List[Blob] {
+    if !list.is_empty(data) && list.len(data) <= CHUNK_BYTES {
+        return [add_object(mut objects, take data)]
+    }
+    add_chunks(mut objects, data, 0)
+}
+
 fn add_chunks(mut objects: Objects, data: Bytes, start: u64) -> List[Blob] {
     let mut at = start
     let mut pages: List[Blob] = []
@@ -2098,27 +2165,66 @@ fn add_rows(
     mut objects: Objects,
     rows: List[check.ProofRow],
     held: HeldCheck,
+    paired: bool,
 ) -> Option[List[Blob]] {
     let codec: std.codec.Codec[List[check.ProofRow]] = std.codec.of()
     let mut pages: List[Blob] = []
     let mut at = 0u64
     while at < list.len(rows) {
         let end = order.min(at + ROW_COUNT, list.len(rows))
-        let page = at / ROW_COUNT
-        if page < list.len(held.pages.rows)
-            && order.min(at + ROW_COUNT, list.len(held.prior.proofs)) == end
-            && check.same_proof_page(held.prior.proofs, rows, at, end) {
+        let page = list.len(pages)
+        if paired == (held.pages.expanded == LOCAL_PAGES)
+            && page < list.len(held.pages.rows)
+            && at / ROW_COUNT < list.len(held.matching)
+            && held.matching[at / ROW_COUNT] {
             list.push(mut pages, held.pages.rows[page])
+            if paired {
+                list.push(mut pages, held.pages.rows[page + 1])
+            }
         } else {
+            let group = list.slice(rows, at, end)
+            if paired {
+                if let Some(take local) = check.local_page(group) {
+                    let mut names: List[String] = []
+                    for row in view group {
+                        list.push(mut names, clone(row.name))
+                    }
+                    let strings: std.codec.Codec[List[String]] = std.codec.of()
+                    let mut data: Bytes = []
+                    if let Error(_) = std.codec.encode(strings, mut data, names) {
+                        return None
+                    }
+                    list.push(mut pages, add_object(mut objects, take local))
+                    list.push(mut pages, add_object(mut objects, take data))
+                    at = end
+                    continue
+                }
+            }
             let mut raw: Bytes = []
-            if let Error(_) = std.codec.encode(codec, mut raw, list.slice(rows, at, end)) {
+            if let Error(_) = std.codec.encode(codec, mut raw, group) {
                 return None
             }
-            list.push(mut pages, add_object(mut objects, take raw))
+            let ref = add_object(mut objects, take raw)
+            list.push(mut pages, ref)
+            if paired {
+                list.push(mut pages, ref)
+            }
         }
         at = end
     }
     Some(take pages)
+}
+
+fn row_bytes(pages: CheckpointPages) -> u64 {
+    let mut size = bytes_held(pages.rows)
+    if pages.expanded == LOCAL_PAGES {
+        for i in 0u64 .. list.len(pages.rows) / 2 {
+            if pages.rows[i * 2] == pages.rows[i * 2 + 1] {
+                size -= pages.rows[i * 2].1
+            }
+        }
+    }
+    size
 }
 
 fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
@@ -2162,26 +2268,30 @@ fn add_proofs(
     }
     let Some(
         take keys,
-    ) = add_keys(mut objects, cp.bodies, held.prior.bodies, held.pages.bodies) else {
+    ) = add_keys(mut objects, cp.bodies, held.bodies, held.pages.bodies) else {
         return NoPages
     }
     pages.bodies = take keys
     let Some(
         take files,
-    ) = add_keys(mut objects, cp.files, held.prior.files, held.pages.files) else {
+    ) = add_keys(mut objects, cp.files, held.files, held.pages.files) else {
         return NoPages
     }
     pages.files = take files
-    let Some(take rows) = add_rows(mut objects, cp.proofs, held) else {
+    let paired = cp.build != None && !list.is_empty(pages.cold)
+    if paired {
+        pages.expanded = LOCAL_PAGES
+    }
+    let Some(take rows) = add_rows(mut objects, cp.proofs, held, paired) else {
         return NoPages
     }
     pages.rows = take rows
-    pages.facts = if cp.facts == held.prior.facts {
+    pages.facts = if held.same_facts {
         clone(held.pages.facts)
     } else {
-        add_chunks(mut objects, cp.facts, 0)
+        store_chunks(mut objects, replace(mut cp.facts, []))
     }
-    let same = same_basis(held.prior, cp)
+    let same = held.same
     if cp.build != None {
         if list.is_empty(cp.names.rows) {
             pages.names = clone(held.pages.names)
@@ -2191,7 +2301,7 @@ fn add_proofs(
             if let Error(_) = std.codec.encode(codec, mut raw, cp.names) {
                 return NoPages
             }
-            pages.names = add_chunks(mut objects, raw, 0)
+            pages.names = store_chunks(mut objects, take raw)
             let check.Checkpoint(names: take none, ..) = check.no_checkpoint()
             cp.names = take none
         }
@@ -2209,20 +2319,27 @@ fn add_proofs(
         if let Error(_) = std.codec.encode(checker, mut data, cp) {
             return NoPages
         }
-        pages.checked = add_chunks(mut objects, data, 0)
+        pages.checked = store_chunks(mut objects, take data)
     }
-    if cp.build == None && list.len(proofs) >= 33554432 {
+    let size_proofs = list.len(proofs)
+    let compress = cp.build == None && size_proofs >= 33554432
+    drop(take cp)
+    if compress {
         let mut packed: Bytes = []
         std.zstd.encode(mut packed, proofs, option.unwrap(std.zstd.checked_level(1u8)))
         pages.expanded = list.len(proofs)
-        pages.proofs = add_chunks(mut objects, packed, 0)
+        pages.proofs = store_chunks(mut objects, take packed)
     } else {
         pages.proofs = clone(held.pages.proofs)
         let at = bytes_held(pages.proofs)
         if at > list.len(proofs) {
             return NoPages
         }
-        list.append(mut pages.proofs, add_chunks(mut objects, proofs, at))
+        if at == 0 {
+            pages.proofs = store_chunks(mut objects, take proofs)
+        } else {
+            list.append(mut pages.proofs, add_chunks(mut objects, proofs, at))
+        }
     }
     pages.alone = add_chunks(mut objects, alone, 0)
     let lowering: std.codec.Codec[native.Lowering] = std.codec.of()
@@ -2235,10 +2352,10 @@ fn add_proofs(
         + bytes_held(pages.files)
         + bytes_held(pages.checked)
         + bytes_held(pages.names)
-        + bytes_held(pages.rows)
+        + row_bytes(pages)
         + bytes_held(pages.facts)
         + bytes_held(pages.cold)
-        + list.len(proofs)
+        + size_proofs
         + list.len(alone)
         + list.len(data)
     if size > check.CHECKPOINT_BYTES {
