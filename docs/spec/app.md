@@ -269,7 +269,7 @@ Invocation-specific overrides use typed settings scoped to selected keys and inp
 - a launcher profile that starts a slot the App does not ship;
 - a program whose `Exec` the App leaves out, or that declares `HostExec` or `InstalledExec`.
 
-`hirsel run` and `hirsel dev` refuse a program that ships helpers for now.
+`hirsel run` and `hirsel dev` build the helpers in the same way and start the program with them from [a directory of the run's own](exec.md#bundled-helpers). `hirsel test` does not read `app.hirsel`, so a tested program gets no helper.
 
 #### Behind a launcher
 

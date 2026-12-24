@@ -308,6 +308,7 @@ that the file is missing:
 |---|---|
 | `Other(74)` on Linux, `Other(94)` on macOS | The helper does not match its record. |
 | `Other(26)`, Linux only | Something has the helper open for writing. |
+| `Other(13)` | The helper's file is writable, is not executable or is not a regular file. This is checked before the file is hashed. |
 
 - On Linux the runtime hashes the opened file under a read lease and executes that same open
   file. A process that opens the helper for writing meanwhile waits until the start is over, or
@@ -363,6 +364,21 @@ each open directory with the installation, so a symbolic link to one is found:
 - A read-only directory is not checked.
 
 On macOS a program that starts a bundled helper needs `Tasks` or a scoped grant.
+
+**Under `hirsel run` and `hirsel dev`.** A run puts the helpers and `exec.hdata` in a new directory
+that only the user can open, and the program's image names that directory. The rules above
+apply to it as to a built installation. It lies beneath the user's runtime directory, or beneath
+`/tmp/hirsel-UID` when programs cannot run from there. When neither works, the command
+says why and starts nothing.
+
+- The directory stays for as long as the program lives, also when `hirsel` is killed first, which
+  on macOS leaves the program running. The command removes it at the end. The next App with helpers
+  that starts removes one that a killed command left behind.
+- A program or helper that may write there does not start, and the refusal names the directory
+  to narrow.
+- A second run of an unchanged App builds nothing and asks nothing.
+- `hirsel build` never writes the path of such a directory. `hirsel test` does not read
+  `app.hirsel`, so a tested program gets no helper.
 
 #### Installed policies
 
