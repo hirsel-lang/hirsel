@@ -286,6 +286,121 @@ fn store_word(
     list.push(mut b.insts, hcompiler.ir.Store(address: a, value: v))
 }
 
+// The longest copy or clear written as loads and stores.
+const BLOCK_MAX: u64 = 64
+
+// The value of `v` when one of the last few rows makes it as a constant.
+fn recent_constant(b: hcompiler.ir.Body, v: hcompiler.ir.ValueId) -> Option[u64] {
+    let end = list.len(b.insts)
+    let mut at = end
+    while at > 0 && end - at < 12 {
+        at -= 1
+        if let hcompiler.ir.Const(result: r, bits: bits) = b.insts[at] {
+            if r == v {
+                return Some(bits)
+            }
+        }
+    }
+    None
+}
+
+// The width of the next access with `left` bytes to go. Widths only fall, so every offset is a
+// multiple of its width.
+fn block_width(left: u64) -> u8 {
+    if left >= 8 {
+        8
+    } else if left >= 4 {
+        4
+    } else if left >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+// Copies `size` bytes. The ranges are the same or disjoint when `apart`, else they may overlap in
+// part, so every load comes before the first store.
+fn copy_block(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    to: hcompiler.ir.ValueId,
+    from: hcompiler.ir.ValueId,
+    size: u64,
+    apart: bool,
+) {
+    if size > BLOCK_MAX {
+        let n = constant(mut b, mut out, size)
+        import_call(mut b, out.rows.memmove, false, false, [to, from, n], [])
+        return
+    }
+    let mut held: List[(u32, u8, hcompiler.ir.ValueId)] = []
+    let mut done = 0u64
+    while done < size {
+        let offset = count(done)
+        let width = block_width(size - done)
+        let v = fresh(mut out)
+        let a = memory_at(mut b, from, offset, width)
+        list.push(mut b.insts, hcompiler.ir.Read(result: v, address: a))
+        if apart {
+            let target = memory_at(mut b, to, offset, width)
+            list.push(mut b.insts, hcompiler.ir.Store(address: target, value: v))
+        } else {
+            list.push(mut held, (offset, width, v))
+        }
+        done += int.widen(width)
+    }
+    for (offset, width, v) in held {
+        let a = memory_at(mut b, to, offset, width)
+        list.push(mut b.insts, hcompiler.ir.Store(address: a, value: v))
+    }
+}
+
+fn clear_block(mut b: hcompiler.ir.Body, mut out: Out, p: hcompiler.ir.ValueId, size: u64) {
+    if size > BLOCK_MAX {
+        let n = constant(mut b, mut out, size)
+        import_call(mut b, out.rows.zero, false, false, [p, n], [])
+        return
+    }
+    let zero = constant(mut b, mut out, 0)
+    let mut done = 0u64
+    while done < size {
+        let offset = count(done)
+        let width = block_width(size - done)
+        let a = memory_at(mut b, p, offset, width)
+        list.push(mut b.insts, hcompiler.ir.Store(address: a, value: zero))
+        done += int.widen(width)
+    }
+}
+
+// Clears a new allocation of `n` bytes at `p`, except the first `kept` ones.
+fn clear_new(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    p: hcompiler.ir.ValueId,
+    n: hcompiler.ir.ValueId,
+    kept: Option[hcompiler.ir.ValueId],
+) {
+    let whole = recent_constant(b, n)
+    let Some(offset) = kept else {
+        match whole {
+            Some(size) => clear_block(mut b, mut out, p, size),
+            None => import_call(mut b, out.rows.zero, false, false, [p, n], []),
+        }
+        return
+    }
+    let first = recent_constant(b, offset)
+    let after = wrapping(mut b, mut out, hcompiler.ir.Add, p, offset)
+    match (whole, first) {
+        (Some(size), Some(start)) if start <= size => {
+            clear_block(mut b, mut out, after, size - start)
+        },
+        _ => {
+            let rest = wrapping(mut b, mut out, hcompiler.ir.Sub, n, offset)
+            import_call(mut b, out.rows.zero, false, false, [after, rest], [])
+        },
+    }
+}
+
 fn temporary(
     mut b: hcompiler.ir.Body,
     slots: u64,
@@ -359,10 +474,9 @@ fn closed(
         }
         let slot = temporary(mut b, list.len(lb.slots), size)?
         let tmp = slot_ptr(mut b, mut out, slot)
-        let n = constant(mut b, mut out, size)
-        import_call(mut b, out.rows.memmove, false, false, [tmp, p, n], [])
-        import_call(mut b, out.rows.memmove, false, false, [p, q, n], [])
-        import_call(mut b, out.rows.memmove, false, false, [q, tmp, n], [])
+        copy_block(mut b, mut out, tmp, p, size, true)
+        copy_block(mut b, mut out, p, q, size, true)
+        copy_block(mut b, mut out, q, tmp, size, true)
         return Ok(())
     }
     let Carrier(ft) = carrier_kind(raw, shapes, lb, refs[0]) else {
@@ -424,7 +538,7 @@ fn closed(
         } else {
             (field, slot)
         }
-        import_call(mut b, out.rows.memmove, false, false, [to, from, n], [])
+        copy_block(mut b, mut out, to, from, size, true)
     }
     if push {
         let next = wrapping(mut b, mut out, hcompiler.ir.Add, len, one)
