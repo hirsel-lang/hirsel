@@ -1,0 +1,555 @@
+// Task sets and timed joins. Every wait reports one byte: 0 to 2 are the ends of a
+// join, 3 is nothing ready, 4 an empty set, 5 an expired wait and 6 a run whose
+// recording cannot carry the call. A set handle names nothing of its own; the
+// result row rides each operation's row, as a task's does.
+const TASK_SET_TOKEN: u32 = 0xffffffee
+
+const TASK_SET_NEW: u8 = 203
+
+const TASK_SET_ADD: u8 = 204
+
+const TASK_SET_REMOVE: u8 = 205
+
+const TASK_SET_CANCEL: u8 = 206
+
+const TASK_SET_NEXT: u8 = 207
+
+const TASK_SET_TRY_NEXT: u8 = 208
+
+const TASK_JOIN_UNTIL: u8 = 209
+
+fn task_set(c: check.Checked, t: u32) -> bool {
+    if let types.TaskSetOf(_) = c.tys[int.widen(t)] {
+        return true
+    }
+    false
+}
+
+fn task_set_op(name: String) -> Option[u8] {
+    match name {
+        "set" => Some(TASK_SET_NEW),
+        "add" => Some(TASK_SET_ADD),
+        "remove" => Some(TASK_SET_REMOVE),
+        "cancel_all" => Some(TASK_SET_CANCEL),
+        "next" => Some(TASK_SET_NEXT),
+        "try_next" => Some(TASK_SET_TRY_NEXT),
+        "join_until" => Some(TASK_JOIN_UNTIL),
+        _ => None,
+    }
+}
+
+// The operations whose call row names the task result's shape.
+fn task_wait_op(op: u8) -> bool {
+    op >= TASK_SET_NEXT && op <= TASK_JOIN_UNTIL
+}
+
+// Whether `t` is a result of these operations that owns a task, a set or an outcome.
+fn task_set_owner(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if task_set(c, t) {
+        return true
+    }
+    match c.tys[int.widen(t)] {
+        types.ResultOf(ok: inner, err: e) => {
+            task_set(c, inner) && e == types.CAPACITY || inner == types.U64 && task_type(c, e)
+        },
+        types.OptionOf(x) => {
+            if task_type(c, x) {
+                return true
+            }
+            if let types.TupleOf(..) = c.tys[int.widen(x)] {
+                let pair = types.items(c.tys, x)
+                return list.len(pair) == 2 && pair[0] == types.U64 && join_type(m, c, pair[1])
+            }
+            false
+        },
+        types.SumOf(s) => {
+            let def = m.sums[int.widen(s)]
+            m.units[int.widen(def.unit)].package == check.CORE_PACKAGE
+                && check.spelled(m, def.name, "TaskCompletion")
+        },
+        _ => false,
+    }
+}
+
+fn task_set_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut row: Bytes,
+    mut p: Plan,
+    code: u8,
+    r: u32,
+) -> Result[(), String] {
+    if code == TASK_SET_NEW {
+        ir.put_bytes(mut row, [1u8, 0, 0, 9, 4, 0, 0, 6, 1])
+        index_v14(mut row, number_row(mut p.pointees, TASK_SET_TOKEN))
+        ir.put_bytes(mut row, [0u8, 0, 9, 0, 0, 9])
+        return Ok(())
+    }
+    let timed = code == TASK_SET_NEXT || code == TASK_JOIN_UNTIL
+    let params = if code == TASK_SET_CANCEL {
+        1u8
+    } else if timed {
+        4u8
+    } else {
+        2u8
+    }
+    ir.put_bytes2(mut row, params, 3)
+    // A row numbers a token when it first names it.
+    if code == TASK_JOIN_UNTIL {
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TASK, r))?)
+    } else {
+        index_v14(mut row, number_row(mut p.pointees, TASK_SET_TOKEN))
+    }
+    ir.put_byte(mut row, 1u8)
+    if code == TASK_SET_ADD {
+        ir.put_byte(mut row, 3u8)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TASK, r))?)
+        ir.put_bytes(mut row, [1u8, 2, 0, 0, 0, 0, 0, 9])
+    } else if code == TASK_SET_REMOVE {
+        ir.put_bytes(mut row, [0u8, 0, 9, 1, 1])
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TASK, r))?)
+    } else if code == TASK_SET_CANCEL {
+        ir.put_byte(mut row, 0u8)
+    } else {
+        ir.put_bytes2(mut row, 1u8, 1)
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, r, false)?)
+        ir.put_byte(mut row, 0u8)
+        if timed {
+            ir.put_bytes(mut row, b"\x00\x00\x59\x00\x00\x09")
+        }
+        let joins = code == TASK_JOIN_UNTIL
+        ir.put_bytes(
+            mut row,
+            [
+                if joins {
+                    2u8
+                } else {
+                    3u8
+                },
+                0,
+                0,
+                6,
+                1,
+            ],
+        )
+        index_v14(mut row, number_row(mut p.pointees, CAUSE_TOKEN))
+        if !joins {
+            ir.put_bytes(mut row, [0u8, 0, 9])
+        }
+    }
+    Ok(())
+}
+
+// Stop when the run's recording cannot carry task completions.
+fn unrecorded_task(mut w: Writer, status: u32) -> Result[(), Issue] {
+    let six = literal(mut w, types.U8, 6)?
+    let unsupported = binary(mut w, source.syntax.EQ, types.U8, status, six)?
+    let stop = block(mut w)
+    let ready = block(mut w)
+    split(mut w, unsupported, stop, ready)
+    start(mut w, stop, 0)
+    end(mut w, 69)
+    byte(mut w, 0)
+    byte(mut w, 0)
+    failure_edge(mut w)
+    start(mut w, ready, 0)
+    Ok(())
+}
+
+fn task_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+    code: u8,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    if code == 4 || code == 6 || code == 7 || code == 8 {
+        channel_call(m, c, ids, mut w, args, t, output, code)
+    } else if task_wait_op(code) {
+        task_wait(m, c, ids, mut w, args, t, output, code)
+    } else if code >= TASK_SET_NEW {
+        task_set_call(m, c, ids, mut w, args, t, output, code)
+    } else if c.kind[i] == check.HANDLE_CALL {
+        task_control(m, c, ids, mut w, args, t, output, code)
+    } else if spawn_op(code) {
+        task_spawn(m, c, ids, mut w, args, t, output, code)
+    } else {
+        task_join(m, c, ids, mut w, args, t, output, code == 130)
+    }
+}
+
+// The runtime token of a task moved out of its local, and that local's key.
+fn taken_task(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    input: source.syntax.ExprId,
+) -> Result[(u32, u32), Issue] {
+    let i: u64 = int.widen(input.index)
+    if c.kind[i] != check.LOCAL || !task_type(c, c.types[i]) {
+        return Error(Expression(input.index))
+    }
+    let ptr = expression(m, c, ids, mut w, input)?
+    let token = handle_token(c, ids, c.types[i])?
+    Ok((token_handle(mut w, ptr, token), c.target[i]))
+}
+
+fn task_set_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    code: u8,
+) -> Result[u32, Issue] {
+    let first = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    let input = if code == TASK_SET_NEW {
+        first
+    } else {
+        token_handle(mut w, first, TASK_SET_TOKEN)
+    }
+    let mut inputs: List[(u8, u32)] = [(0u8, input)]
+    let mut moved = check.NONE
+    if code == TASK_SET_ADD {
+        let (task, key) = taken_task(m, c, ids, mut w, check.arg(m, args, 1).value)?
+        ir.push(mut inputs, (0u8, task))
+        moved = key
+    } else if code == TASK_SET_REMOVE {
+        ir.push(mut inputs, (0u8, expression(m, c, ids, mut w, check.arg(m, args, 1).value)?))
+    }
+    // Add and remove name the member task's result row, so the handle they carry
+    // is an item token like any other task's.
+    let item = if code == TASK_SET_ADD {
+        let types.ResultOf(err: h, ..) = c.tys[int.widen(ty)] else {
+            return Error(Layout(ty))
+        }
+        let Some(member) = handle_item_row(c, ids, h) else {
+            return Error(Layout(h))
+        }
+        member
+    } else if code == TASK_SET_REMOVE {
+        let types.OptionOf(h) = c.tys[int.widen(ty)] else {
+            return Error(Layout(ty))
+        }
+        let Some(member) = handle_item_row(c, ids, h) else {
+            return Error(Layout(h))
+        }
+        member
+    } else {
+        check.NONE
+    }
+    metered_step(mut w)
+    let mut results: List[u32] = ir.empty_list()
+    if code == TASK_SET_NEW {
+        ir.push(mut results, register(mut w, types.U8)?)
+        ir.push(mut results, pointer(mut w, TASK_SET_TOKEN))
+        ir.push(mut results, register(mut w, types.U64)?)
+        ir.push(mut results, register(mut w, types.U64)?)
+    } else if code == TASK_SET_ADD {
+        ir.push(mut results, register(mut w, types.BOOL)?)
+        ir.push(mut results, register(mut w, types.U64)?)
+    } else if code == TASK_SET_REMOVE {
+        let types.OptionOf(held) = c.tys[int.widen(ty)] else {
+            return Error(Layout(ty))
+        }
+        ir.push(mut results, pointer(mut w, handle_token(c, ids, held)?))
+    }
+    task_header(mut w, code, check.NONE, item, check.NONE, inputs)
+    id(mut w, ir.narrow(list.len(results)))
+    for r in results {
+        id(mut w, r)
+    }
+    if code == TASK_SET_NEW {
+        failure_edge(mut w)
+    } else {
+        byte(mut w, 0)
+    }
+    if code == TASK_SET_CANCEL {
+        return Ok(check.NONE)
+    }
+    if code == TASK_SET_NEW {
+        unrecorded_task(mut w, results[0])?
+    }
+    if moved != check.NONE {
+        clear_move_flag(mut w, moved)
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let refused = if code == TASK_SET_NEW {
+        let zero = literal(mut w, types.U8, 0)?
+        binary(mut w, source.syntax.NE, types.U8, results[0], zero)?
+    } else if code == TASK_SET_ADD {
+        results[0]
+    } else {
+        let types.OptionOf(held) = c.tys[int.widen(ty)] else {
+            return Error(Layout(ty))
+        }
+        let null = pointer(mut w, handle_token(c, ids, held)?)
+        op(mut w, 0)
+        id(mut w, null)
+        operand_bits(mut w, 0)
+        binary(mut w, source.syntax.EQ, types.U64, results[0], null)?
+    }
+    let no = block(mut w)
+    let yes = block(mut w)
+    let done = block(mut w)
+    split(mut w, refused, no, yes)
+    start(mut w, no, 0)
+    if code == TASK_SET_NEW {
+        set_case(mut w, dst, 1)
+        let cap = field_place(c, ids, mut w, dst, 1, 0, types.CAPACITY)?
+        task_capacity(c, ids, mut w, cap, results[2], results[3])?
+    } else if code == TASK_SET_ADD {
+        set_case(mut w, dst, 1)
+        let types.ResultOf(err: h, ..) = c.tys[int.widen(ty)] else {
+            return Error(Layout(ty))
+        }
+        store_token(c, ids, mut w, dst, 1, h, handle_token(c, ids, h)?, inputs[1].1)?
+    } else {
+        set_case(mut w, dst, 0)
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, yes, 0)
+    match c.tys[int.widen(ty)] {
+        types.ResultOf(ok: set, ..) if code == TASK_SET_NEW => {
+            set_case(mut w, dst, 0)
+            store_token(c, ids, mut w, dst, 0, set, TASK_SET_TOKEN, results[1])?
+        },
+        types.ResultOf(..) => {
+            set_case(mut w, dst, 0)
+            let at = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
+            write(mut w, at, results[1])
+        },
+        types.OptionOf(h) => {
+            set_case(mut w, dst, 1)
+            store_token(c, ids, mut w, dst, 1, h, handle_token(c, ids, h)?, results[0])?
+        },
+        _ => return Error(Layout(ty)),
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+// Store a runtime token as the handle that arm `arm` of `dst` holds.
+fn store_token(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    arm: u32,
+    ty: u32,
+    token: u32,
+    value: u32,
+) -> Result[(), Issue] {
+    // A task keeps its wrapper inside another value. A set is only its handle there.
+    let at = if task_type(c, ty) {
+        let held = field_place(c, ids, mut w, dst, arm, 0, ty)?
+        pointer_field(mut w, 2, held, 0, token)
+    } else {
+        pointer_case(mut w, dst, arm, token)
+    }
+    write(mut w, at, value)
+    Ok(())
+}
+
+// Take one end from a set, or one task's own end, before a deadline.
+fn task_wait(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    code: u8,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let input = check.arg(m, args, 0).value
+    let join = code == TASK_JOIN_UNTIL
+    let h = c.types[int.widen(input.index)]
+    let (t, handle, moved) = match c.tys[int.widen(h)] {
+        types.TaskOf(x) if join => {
+            let (task, key) = taken_task(m, c, ids, mut w, input)?
+            (x, task, key)
+        },
+        types.TaskSetOf(x) if !join => {
+            let ptr = expression(m, c, ids, mut w, input)?
+            (x, token_handle(mut w, ptr, TASK_SET_TOKEN), check.NONE)
+        },
+        _ => return Error(Layout(h)),
+    }
+    let r = task_argument(m, c, ids, t)?
+    let mut deadline: List[u32] = ir.empty_list()
+    if code != TASK_SET_TRY_NEXT {
+        let until = check.arg(m, args, 1).value
+        let until_ty = c.types[int.widen(until.index)]
+        let Some(when) = declared(c, ids, until_ty) else {
+            return Error(Layout(until_ty))
+        }
+        let at = expression(m, c, ids, mut w, until)?
+        deadline = until_words(c, ids, mut w, at, when.row)?
+    }
+    metered_step(mut w)
+    let size = if let Some(shape) = declared(c, ids, t) {
+        shape.size
+    } else {
+        8u64
+    }
+    let out = declared_slot(mut w, r, size)
+    let status = register(mut w, types.U8)?
+    let causes = pointer(mut w, CAUSE_TOKEN)
+    let number = register(mut w, types.U64)?
+    let mut inputs: List[(u8, u32)] = [(0u8, handle), (1u8, out)]
+    for v in deadline {
+        ir.push(mut inputs, (0u8, v))
+    }
+    task_header(mut w, code, check.NONE, r, check.NONE, inputs)
+    id(
+        mut w,
+        if join {
+            2
+        } else {
+            3
+        },
+    )
+    id(mut w, status)
+    id(mut w, causes)
+    if !join {
+        id(mut w, number)
+    }
+    if code == TASK_SET_TRY_NEXT {
+        byte(mut w, 0)
+    } else {
+        failure_edge(mut w)
+        // The task still belongs to its local when the run stops here.
+        unrecorded_task(mut w, status)?
+    }
+    if join {
+        clear_move_flag(mut w, moved)
+    }
+    let root = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let three = literal(mut w, types.U8, 3)?
+    let missing = binary(mut w, source.syntax.GE, types.U8, status, three)?
+    let absent = block(mut w)
+    let joined = block(mut w)
+    let done = block(mut w)
+    split(mut w, missing, absent, joined)
+    start(mut w, absent, 0)
+    if join {
+        set_case(mut w, root, 1)
+        store_token(c, ids, mut w, root, 1, h, handle_token(c, ids, h)?, handle)?
+    } else if code == TASK_SET_TRY_NEXT {
+        set_case(mut w, root, 0)
+    } else {
+        let four = literal(mut w, types.U8, 4)?
+        let none = binary(mut w, source.syntax.EQ, types.U8, status, four)?
+        let empty = block(mut w)
+        let expired = block(mut w)
+        split(mut w, none, empty, expired)
+        start(mut w, empty, 0)
+        set_case(mut w, root, 1)
+        end(mut w, 64)
+        edge(mut w, done)
+        start(mut w, expired, 0)
+        set_case(mut w, root, 2)
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, joined, 0)
+    let (base, outcome) = match c.tys[int.widen(ty)] {
+        types.ResultOf(ok: out_ty, ..) if join => {
+            set_case(mut w, root, 0)
+            (root, out_ty)
+        },
+        types.OptionOf(pair) => {
+            set_case(mut w, root, 1)
+            let held = types.items(c.tys, pair)
+            (field_place(c, ids, mut w, root, 1, 0, pair)?, held[1])
+        },
+        _ => {
+            set_case(mut w, root, 0)
+            let held = types.payload(m, c.tys, c.field_ty, ty, 0)
+            (root, held[1])
+        },
+    }
+    if !join {
+        let at = field_place(c, ids, mut w, base, 0, 0, types.U64)?
+        write(mut w, at, number)
+    }
+    let dst = field_place(
+        c,
+        ids,
+        mut w,
+        base,
+        0,
+        if join {
+            0
+        } else {
+            1
+        },
+        outcome,
+    )?
+    let types.ResultOf(ok: ok_ty, err: err_ty) = c.tys[int.widen(outcome)] else {
+        return Error(Layout(outcome))
+    }
+    let zero = literal(mut w, types.U8, 0)?
+    let ok = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
+    let success = block(mut w)
+    let failure = block(mut w)
+    split(mut w, ok, success, failure)
+    start(mut w, success, 0)
+    set_case(mut w, dst, 0)
+    if !empty_type(ok_ty) {
+        let target = field_place(c, ids, mut w, dst, 0, 0, ok_ty)?
+        if option.is_some(declared(c, ids, ok_ty)) {
+            transfer(mut w, target, out)
+        } else {
+            let field = task_address(mut w, 2, out, 0, ok_ty)?
+            let got = read(mut w, field, ok_ty)?
+            write(mut w, target, got)
+        }
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, failure, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err_ty)?
+    let one = literal(mut w, types.U8, 1)?
+    let failed = binary(mut w, source.syntax.EQ, types.U8, status, one)?
+    let fail_block = block(mut w)
+    let cancelled = block(mut w)
+    split(mut w, failed, fail_block, cancelled)
+    for (block_target, arm) in [(fail_block, 0u32), (cancelled, 1u32)] {
+        start(mut w, block_target, 0)
+        set_case(mut w, error, arm)
+        let field = pointer_case(mut w, error, arm, CAUSE_TOKEN)
+        write(mut w, field, causes)
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+    Ok(address_of(mut w, root, layout.row))
+}
