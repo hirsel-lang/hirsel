@@ -40,6 +40,13 @@ fn borrow_region(m: source.syntax.Module, c: Ctx, n: u32) -> bool {
 
 // MEM-6: a Region argument denotes the binding in the caller, even when
 // the two parameters have the same spelling. A view has no region token.
+fn has_param_token(m: source.syntax.Module, ps: source.syntax.Range, r: u32) -> bool {
+    for j in low(ps) .. high(ps) {
+        if m.params[j].name == r { return true }
+    }
+    false
+}
+
 fn at_call(
     m: source.syntax.Module, mut c: Ctx, ps: source.syntax.Range, args: source.syntax.Range, ty: u32,
 ) -> Result[u32, Refusal] {
@@ -54,12 +61,24 @@ fn at_call(
             Ok(res_of(mut c, item, err))
         }
         types.CompactRef(name: name, indexed: indexed, region: r) if r != source.syntax.NO_TOKEN => {
+            if !has_param_token(m, ps, r) { return Ok(ty) }
             let root = called_region(m, c, ps, args, r)?
             Ok(intern(mut c, types.CompactRef(name: name, indexed: indexed, region: root)))
         }
-        types.Stream(role: k, item: item, region: r) => {
+        types.Stream(role: k, item: item, region: r) if r != source.syntax.NO_TOKEN => {
+            if !has_param_token(m, ps, r) { return Ok(ty) }
             let root = called_region(m, c, ps, args, r)?
             Ok(intern(mut c, types.Stream(role: k, item: item, region: root)))
+        }
+        types.CallableOf(scope: sc, params: cps, muts: ms, takes: ts, result: res, waits: w, noalloc: na) => {
+            let old = types.items(c.tys, cps)
+            let mut mapped: List[u32] = ir.empty_list()
+            for p in old { ir.push(mut mapped, at_call(m, mut c, ps, args, p)?) }
+            let next_res = at_call(m, mut c, ps, args, res)?
+            let next_ps = tuple_of(mut c, mapped)
+            Ok(intern(mut c, types.CallableOf(
+                scope: sc, params: next_ps, muts: ms, takes: ts, result: next_res, waits: w, noalloc: na,
+            )))
         }
         _ => Ok(ty),
     }
@@ -70,8 +89,15 @@ fn placed(c: Ctx, t: u32) -> bool {
     if int.widen(t) < types.FIRST_COMPOSITE || t == types.NO_TYPE { return false }
     match c.tys[int.widen(t)] {
         types.CompactRef(..) => true,
-        types.Stream(role: k, region: r, ..) => (builder_role(k) || k == types.FIXED_SPAN) && r != source.syntax.NO_TOKEN,
+        types.Stream(role: k, region: r, ..) => (builder_role(k) || k == types.WRITER || k == types.FIXED_SPAN || k == types.SEQ_SPAN) && r != source.syntax.NO_TOKEN,
         types.OptionOf(x) | types.ResultOf(ok: x, ..) => placed(c, x),
+        types.CallableOf(params: ps, result: res, ..) => {
+            if placed(c, res) { return true }
+            for p in types.items(c.tys, ps) {
+                if placed(c, p) { return true }
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -1184,8 +1210,38 @@ fn span_item(
     m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId, element: source.syntax.TypeId,
 ) -> Result[u32, Refusal] {
     let item = resolve_type(m, mut c, unit, element)?
-    if !types.plain(m, c.tys, c.field_ty, item) || types.logical_size(m, c.tys, c.field_ty, item) == None {
+    let sized = types.logical_size(m, c.tys, c.field_ty, item) != None || open_size(m, c, item)
+    if !types.plain(m, c.tys, c.field_ty, item) || !sized {
         return Error(refuse(m, type_token(m, id), "MEM-3", SPAN_ELEMENT))
+    }
+    Ok(item)
+}
+
+fn seq_span_type(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    let n = type_token(m, id)
+    let Some(a) = stream_args(m, unit, id, "SeqSpan") else { return Error(refuse(m, n, "OWN-19", REGION_VALUE)) }
+    if a.len != 1 { return Error(refuse(m, n, "MEM-12", "wrong number of span arguments")) }
+    let item = seq_span_item(m, mut c, unit, id, m.type_args[low(a)])?
+    Ok(intern(mut c, types.Stream(role: types.SEQ_SPAN, item: item, region: source.syntax.NO_TOKEN)))
+}
+
+fn seq_span_item(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId, element: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    let item = if let Some((name, indexed)) = compact_parameter(m, c, unit, element) {
+        intern(mut c, types.CompactRef(name: name, indexed: indexed, region: source.syntax.NO_TOKEN))
+    } else if stream_args(m, unit, element, "FixedSpan") != None {
+        span_type(m, mut c, unit, element)?
+    } else if stream_args(m, unit, element, "SeqSpan") != None {
+        seq_span_type(m, mut c, unit, element)?
+    } else {
+        resolve_type(m, mut c, unit, element)?
+    }
+    let mut seen: List[u32] = ir.empty_list()
+    if !has_bound(m, mut c, item, "packed", mut seen) {
+        return Error(refuse(m, type_token(m, id), "MEM-12", "SeqSpan requires a packed element"))
     }
     Ok(item)
 }
@@ -1256,6 +1312,17 @@ fn builder_signature(
         },
     }
     Ok(Some(builder_type(m, mut c, f.unit, id, b, root)?))
+}
+
+fn param_region(m: source.syntax.Module, unit: u32, params: source.syntax.Range, name: u32) -> Option[u32] {
+    for i in low(params) .. high(params) {
+        let p = m.params[i]
+        if same_name(m, p.name, name) && !spelled(m, p.name, "_")
+            && p.mode == source.syntax.PLAIN && region_name(m, unit, p.ty) {
+            return Some(p.name)
+        }
+    }
+    None
 }
 
 fn region_param(m: source.syntax.Module, f: source.syntax.Function, name: u32) -> Option[u64] {
@@ -1447,11 +1514,21 @@ fn stream_item(
     if id.anchor != source.syntax.NO_TOKEN || type_parameter(m, c, t) != None {
         return Error(refuse(m, t, "MEM-4", "expected a concrete stream item"))
     }
-    let Some((name, element)) = compact_name(m, unit, id) else {
-        return Error(refuse(m, t, "MEM-4", "expected a concrete stream item"))
+    if let Some(a) = stream_args(m, unit, id, "SeqSpan") {
+        if a.len != 1 { return Error(refuse(m, t, "MEM-12", "wrong number of span arguments")) }
+        let el = seq_span_item(m, mut c, unit, id, m.type_args[low(a)])?
+        return Ok(intern(mut c, types.Stream(role: types.SEQ_SPAN, item: el, region: source.syntax.NO_TOKEN)))
     }
-    if compact_text(m, name) { return Ok(types.STRING) }
-    Ok(intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN)))
+    if let Some((name, element)) = compact_name(m, unit, id) {
+        if compact_text(m, name) { return Ok(types.STRING) }
+        return Ok(intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN)))
+    }
+    if let Some(sc) = fixed_type(m, t) {
+        if types.is_integer(sc) || types.is_float(sc) || sc == types.BOOL || sc == types.CHAR {
+            return Ok(sc)
+        }
+    }
+    Error(refuse(m, t, "MEM-4", "expected a concrete stream item"))
 }
 
 fn writer_slot(
@@ -1552,15 +1629,43 @@ fn stream_build(
     let Some(root) = writer_region(m, c, name, true) else { return Error(refuse(m, name, "MEM-6", "expected a region binding")) }
     let _ = plain_arg(m, mut c, args, 1, types.U64)?
     let x = arg(m, args, 2).value
-    let Closure(params: ps, ..) = source.syntax.expr(m, x) else { return Error(refuse(m, n, "MEM-4", "expected a writer literal")) }
-    if ps.len != 1 { return Error(refuse(m, n, "MEM-4", "expected a single writer")) }
-    let p = m.params[low(ps)]
-    let Some((id, _)) = writer_parts(m, c.unit, p.ty) else { return Error(refuse(m, p.name, "MEM-4", "expected a writer")) }
-    let item = stream_item(m, mut c, c.unit, id)?
-    if !streamable_item(m, c, item) {
-        return Error(refuse(m, token_of(m, x), "LANG-12", "type is not streamable"))
+    let item = match source.syntax.expr(m, x) {
+        Closure(params: ps, ..) => {
+            if ps.len != 1 { return Error(refuse(m, n, "MEM-4", "expected a single writer")) }
+            let p = m.params[low(ps)]
+            let Some((id, _)) = writer_parts(m, c.unit, p.ty) else { return Error(refuse(m, p.name, "MEM-4", "expected a writer")) }
+            let item = stream_item(m, mut c, c.unit, id)?
+            if !streamable_item(m, mut c, item) {
+                return Error(refuse(m, token_of(m, x), "LANG-12", "type is not streamable"))
+            }
+            stream_callback(m, mut c, args, 2, item, root)?
+            item
+        }
+        _ => {
+            let a2 = arg(m, args, 2)
+            let xn = token_of(m, x)
+            if a2.mode != source.syntax.PLAIN { return Error(refuse(m, xn, "MEM-4", "expected a scoped writer callback")) }
+            let ft = passed(m, mut c, args, 2, types.NO_TYPE)?
+            let Some((ps, _)) = types.callable_parts(c.tys, ft) else {
+                return Error(refuse(m, n, "MEM-4", "expected a scoped writer callback"))
+            }
+            if list.len(ps) != 1 || !writer_type(c, ps[0]) {
+                return Error(refuse(m, n, "MEM-4", "expected a scoped writer callback"))
+            }
+            let types.Stream(item: item, ..) = c.tys[int.widen(ps[0])] else {
+                return Error(refuse(m, n, "MEM-4", "expected a writer"))
+            }
+            if !streamable_item(m, mut c, item) {
+                return Error(refuse(m, xn, "LANG-12", "type is not streamable"))
+            }
+            let writer = intern(mut c, types.Stream(role: types.WRITER, item: item, region: root))
+            let child = intern(mut c, types.Stream(role: types.CHILD, item: item, region: source.syntax.NO_TOKEN))
+            let res = stream_result(m, mut c, child)?
+            let want_cb = callable(m, mut c, xn, source.syntax.SCOPED, [writer], [source.syntax.TAKE], res, false, c.noalloc)?
+            expect(m, c, x, ft, want_cb)?
+            item
+        }
     }
-    stream_callback(m, mut c, args, 2, item, root)?
     disjoint(m, c, args)?
     c.kind[at] = BUILD_STREAM
     let builder = intern(mut c, types.Stream(role: types.BUILDER, item: item, region: root))
@@ -1675,6 +1780,9 @@ fn stream_finish(
     if item == types.STRING {
         return Ok(intern(mut c, types.CompactRef(name: source.syntax.NO_TOKEN, indexed: false, region: r)))
     }
+    if let types.Stream(role: sk, item: el, ..) = c.tys[int.widen(item)] && sk == types.SEQ_SPAN {
+        return Ok(intern(mut c, types.Stream(role: types.SEQ_SPAN, item: el, region: r)))
+    }
     let types.CompactRef(name: name, indexed: ix, ..) = c.tys[int.widen(item)] else { return Error(refuse(m, n, "OWN-19", REGION_VALUE)) }
     Ok(intern(mut c, types.CompactRef(name: name, indexed: ix, region: r)))
 }
@@ -1696,6 +1804,15 @@ fn stream_write(
         if !close {
             if spelled(m, n, "append") { return Error(refuse(m, n, "MEM-4", "expected a sequence writer")) }
             let _ = plain_arg(m, mut c, args, 1, if spelled(m, n, "scalar") { types.CHAR } else { types.STRING })?
+        }
+    } else if let types.Stream(role: sk, item: el, ..) = c.tys[int.widen(item)] && sk == types.SEQ_SPAN {
+        if !close {
+            if !spelled(m, n, "append") { return Error(refuse(m, n, "MEM-4", "expected a text writer")) }
+            let element = match c.tys[int.widen(el)] {
+                types.CompactRef(name: name, indexed: false, ..) if compact_text(m, name) => types.STRING,
+                _ => el,
+            }
+            stream_callback(m, mut c, args, 1, element, r)?
         }
     } else {
         let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(item)] else {
@@ -1789,12 +1906,12 @@ fn stream_operand(
     Ok(())
 }
 
-fn writer_call(c: Ctx, at: u64) -> bool {
+fn writer_call(m: source.syntax.Module, c: Ctx, at: u64) -> bool {
     if c.kind[at] == STREAM_WRITE { return true }
     if c.kind[at] != FUNCTION { return false }
-    let sig = view c.signatures[int.widen(c.target[at])]
-    let types.ResultOf(..) = c.tys[int.widen(sig.result)] else { return false }
-    for t in sig.params { if writer_type(c, t) { return true } }
+    let f = c.target[at]
+    let types.ResultOf(..) = c.tys[int.widen(c.types[at])] else { return false }
+    for i in 0u64 .. int.widen(m.functions[int.widen(f)].params.len) { if takes_writer(m, c, f, i) { return true } }
     false
 }
 
@@ -1875,11 +1992,19 @@ fn streamable_field(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId
     true
 }
 
-fn streamable_item(m: source.syntax.Module, c: Ctx, item: u32) -> bool {
+fn streamable_item(m: source.syntax.Module, mut c: Ctx, item: u32) -> bool {
     if item == types.STRING { return true }
-    let types.CompactRef(name: name, ..) = c.tys[int.widen(item)] else { return false }
-    let mut seen: List[u32] = ir.empty_list()
-    streamable_name(m, name, mut seen)
+    match c.tys[int.widen(item)] {
+        types.CompactRef(name: name, ..) => {
+            let mut seen: List[u32] = ir.empty_list()
+            streamable_name(m, name, mut seen)
+        }
+        types.Stream(role: sk, item: el, ..) if sk == types.SEQ_SPAN => {
+            let mut seen: List[u32] = ir.empty_list()
+            has_bound(m, mut c, el, "streamable", mut seen)
+        }
+        _ => false,
+    }
 }
 
 fn substituted_result(
@@ -1942,10 +2067,21 @@ fn held_width(
 }
 
 pub fn span_width(m: source.syntax.Module, c: Checked, t: u32) -> Result[u64, String] {
+    if let types.Stream(role: sk, ..) = c.tys[int.widen(t)] && sk == types.SEQ_SPAN {
+        return Ok(8)
+    }
     let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(t)] else {
         return Error("expected an indexed compact span")
     }
     indexed_width(m, name)
+}
+
+pub fn stream_is_seq(c: Checked, item: u32) -> bool {
+    if int.widen(item) < types.FIRST_COMPOSITE { return false }
+    match c.tys[int.widen(item)] {
+        types.Stream(role: sk, ..) => sk == types.SEQ_SPAN,
+        _ => false,
+    }
 }
 
 pub fn compact_scalar_bytes(t: u32) -> u64 {

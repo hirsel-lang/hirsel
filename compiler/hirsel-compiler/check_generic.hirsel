@@ -53,6 +53,8 @@ pub type Instances {
 /// checked, or NONE.
 pub type Generic {
     schema: bool,
+    // While the body of a generic function is checked for all its type arguments at once.
+    open: bool,
     pending: bool,
     instances: Instances,
     function_uses: List[u32],
@@ -62,6 +64,7 @@ pub type Generic {
     types: List[u32],
     bound_at: List[(u32, u32, u32)],
     in_type_argument: bool,
+    region_params: source.syntax.Range,
     functions: u64,
     records: u64,
     sums: u64,
@@ -207,6 +210,7 @@ fn instance_of(
     args: List[u32],
     at: u32,
 ) -> Result[Option[u32], Refusal] {
+    if kind == GENERIC_FUNCTION && c.generic.open { return Ok(Some(template)) }
     if c.collecting {
         read_instance(mut c, kind, template)
     }
@@ -398,7 +402,10 @@ fn enter_item(m: source.syntax.Module, mut c: Ctx, kind: u8, index: u32) {
     } else {
         c.generic.sums
     }
-    if int.widen(index) < own { return }
+    if int.widen(index) < own {
+        if kind == GENERIC_FUNCTION { open_generics(m, mut c, m.functions[int.widen(index)]) }
+        return
+    }
     let Some(i) = instance_row(c.generic.instances, kind, index) else { return }
     let x = c.generic.instances.rows[i]
     c.generic.current = ir.narrow(i)
@@ -413,8 +420,29 @@ fn enter_item(m: source.syntax.Module, mut c: Ctx, kind: u8, index: u32) {
     }
 }
 
+// Bring the type parameters of generic function `f` into scope with nothing known of them but
+// their bounds.
+fn open_generics(m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function) {
+    if f.generics.len == 0 || f.codec_value { return }
+    c.generic.open = true
+    let none = source.syntax.Range(start: 0, len: 0)
+    for i in low(f.generics) .. high(f.generics) {
+        let t = if m.generics[i].is_region { intern(mut c, types.RegionParam) } else { open_argument(m, mut c, i, none) }
+        ir.push(mut c.generic.names, m.generics[i].name)
+        ir.push(mut c.generic.types, t)
+    }
+}
+
+// Whether the body of generic function `f` is checked with its type parameters open. The compiler
+// writes a derived helper only for the types it fits, and each copy of one is checked.
+fn open_body(m: source.syntax.Module, c: Ctx, f: source.syntax.Function) -> bool {
+    f.generics.len > 0 && !f.codec_value && !signature_only(f) && !f.private_kernel
+        && !generated_token(m, c.program_units, f.name)
+}
+
 // Bring no item's type parameters into scope.
 fn leave_items(mut c: Ctx) {
+    c.generic.open = false
     ir.clear(mut c.generic.names)
     ir.clear(mut c.generic.types)
     c.generic.current = NONE
@@ -484,27 +512,31 @@ fn resolve_template_type(
     // Concrete calls and schema conversions retain their own identities.
     let mut args: List[u32] = ir.empty_list()
     for i in low(g) .. high(g) {
-        let p = m.generics[i]
-        let mut key = token_text(m, p.name)
-        if p.is_region { ir.put_text(mut key, "@") }
-        for r in [p.bounds, bounds] {
-            ir.put_text(mut key, ":")
-            for j in low(r) .. high(r) {
-                ir.put_text(mut key, token_text(m, type_token(m, m.type_args[j])))
-                ir.put_text(mut key, "+")
-            }
-        }
-        if let Some(t) = ir.map_get(c.generic.instances.template_formals, key) {
-            if c.tracing { ir.push(mut c.trace, t) }
-            ir.push(mut args, t)
-        } else {
-            let t = intern(mut c, types.Formal(index: ir.narrow(i), bounds: bounds))
-            if c.log.on { ir.push(mut c.log.claims, (ir.dup(key), t)) }
-            ir.map_insert(mut c.generic.instances.template_formals, take key, t)
-            ir.push(mut args, t)
-        }
+        ir.push(mut args, open_argument(m, mut c, i, bounds))
     }
     substituted(m, mut c, g, args, unit, id, false)
+}
+
+// The type that stands for type parameter `i` wherever nothing but its bounds is known.
+fn open_argument(m: source.syntax.Module, mut c: Ctx, i: u64, bounds: source.syntax.Range) -> u32 {
+    let p = m.generics[i]
+    let mut key = token_text(m, p.name)
+    if p.is_region { ir.put_text(mut key, "@") }
+    for r in [p.bounds, bounds] {
+        ir.put_text(mut key, ":")
+        for j in low(r) .. high(r) {
+            ir.put_text(mut key, token_text(m, type_token(m, m.type_args[j])))
+            ir.put_text(mut key, "+")
+        }
+    }
+    if let Some(t) = ir.map_get(c.generic.instances.template_formals, key) {
+        if c.tracing { ir.push(mut c.trace, t) }
+        return t
+    }
+    let t = intern(mut c, types.Formal(index: ir.narrow(i), bounds: bounds))
+    if c.log.on { ir.push(mut c.log.claims, (ir.dup(key), t)) }
+    ir.map_insert(mut c.generic.instances.template_formals, take key, t)
+    t
 }
 
 fn template_arguments(
@@ -769,7 +801,8 @@ fn has_bound_rec(
             types.RecordOf(_) | types.TupleOf(..) => {}
             types.CompactRef(name: name, ..) => return bit == BIT_PACKED || streamable_type(m, name),
             types.Stream(role: k, item: item, ..) => return k == types.LINK && bit == BIT_PACKED
-                || k == types.FIXED_SPAN && fixed_encoding(m, c, item),
+                || k == types.FIXED_SPAN && fixed_encoding(m, c, item)
+                || k == types.SEQ_SPAN && has_bound_rec(m, mut c, item, b, bit, mut seen, mut cycled),
             _ => return false,
         }
     }
@@ -1173,6 +1206,13 @@ fn unify(
                 if r.len == 2 { unify(m, c, g, mut bound, m.type_args[low(r)], e) }
                 return
             }
+            types.Stream(role: k, item: e, ..) => {
+                if k == types.WRITER || k == types.BUILDER || k == types.SPAN_BUILDER {
+                    if r.len >= 1 { unify(m, c, g, mut bound, m.type_args[low(r)], e) }
+                    return
+                }
+                ir.push(mut found, e)
+            }
             types.MapOf(k: o, v: e) | types.ResultOf(ok: o, err: e) => {
                 ir.push(mut found, o)
                 ir.push(mut found, e)
@@ -1307,7 +1347,10 @@ fn call_input(
             if let Some(param) = region_input(m, mut c, f, bound, args, t)? { return Ok(param) }
         }
     }
-    substitute_type(m, mut c, f.generics, bound, f.unit, t, InputType(m.params[low(f.params) + i].mode))
+    let saved_rp = replace(mut c.generic.region_params, f.params)
+    let ty = substitute_type(m, mut c, f.generics, bound, f.unit, t, InputType(m.params[low(f.params) + i].mode))
+    c.generic.region_params = saved_rp
+    at_call(m, mut c, f.params, args, ty?)
 }
 
 fn generic_call(

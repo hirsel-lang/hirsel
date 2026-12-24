@@ -264,6 +264,7 @@ fn context(
         handle_args: ir.empty_list(), function_names: function_names(m, own.0, mut headers),
         generic: Generic(
             schema: false,
+            open: false,
             pending: false,
             instances: take generic,
             function_uses: ir.empty_list(),
@@ -273,6 +274,7 @@ fn context(
             types: ir.empty_list(),
             bound_at: ir.empty_list(),
             in_type_argument: false,
+            region_params: source.syntax.Range(start: 0, len: 0),
             functions: own.0,
             records: own.1,
             sums: own.2,
@@ -525,13 +527,20 @@ fn parameter_slot(m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function
     }
     if let Some((item, root)) = writer_parts(m, f.unit, p.ty) {
         if p.mode != source.syntax.TAKE { return Error(refuse(m, p.name, "MEM-4", "expected a taken writer")) }
-        let Some(root_id) = writer_region(m, c, root, false) else {
-            return Error(refuse(m, root, "LANG-7", "unknown region parameter"))
+        let root_id = match writer_region(m, c, root, false) {
+            Some(root_id) => root_id,
+            None => match region_param(m, f, root) {
+                Some(j) => m.params[j].name,
+                None => return Error(refuse(m, root, "LANG-7", "unknown region parameter")),
+            },
         }
         return Ok((writer_slot(m, mut c, f.unit, item, root_id)?, false))
     }
     if p.mode == source.syntax.PLAIN && stream_args(m, f.unit, p.ty, "FixedSpan") != None {
         return Ok((span_type(m, mut c, f.unit, p.ty)?, false))
+    }
+    if p.mode == source.syntax.PLAIN && stream_args(m, f.unit, p.ty, "SeqSpan") != None {
+        return Ok((seq_span_type(m, mut c, f.unit, p.ty)?, false))
     }
     if let Some(t) = builder_signature(m, mut c, f, p.ty)? { return Ok((t, false)) }
     if let Some(t) = compact { return Ok((t, false)) }
@@ -541,6 +550,13 @@ fn parameter_slot(m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function
 }
 
 fn concrete_header(m: source.syntax.Module, mut c: Ctx, i: u64, mut names: HeaderNames) -> Result[Signature, Refusal] {
+    let saved_rp = replace(mut c.generic.region_params, m.functions[i].params)
+    let got = concrete_header_body(m, mut c, i, mut names)
+    c.generic.region_params = saved_rp
+    got
+}
+
+fn concrete_header_body(m: source.syntax.Module, mut c: Ctx, i: u64, mut names: HeaderNames) -> Result[Signature, Refusal] {
     let f = m.functions[i]
     let mut params: List[u32] = ir.empty_list()
     let mut modes: List[u8] = ir.empty_list()
@@ -731,17 +747,63 @@ pub fn fixture_param(m: source.syntax.Module, c: Checked, name: u32) -> bool {
     }
 }
 
+fn type_has_formal(c: Ctx, t: u32, depth: u64) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE || int.widen(t) >= list.len(c.tys) || depth > 32 {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.Formal(..) => true,
+        types.RecordOf(r) => match instanced(c, GENERIC_RECORD, r) {
+            Some((_, args)) => args_have_formal(c, args, depth + 1),
+            None => false,
+        },
+        types.SumOf(x) => match instanced(c, GENERIC_SUM, x) {
+            Some((_, args)) => args_have_formal(c, args, depth + 1),
+            None => false,
+        },
+        types.SecretOf(e) | types.ServedOf(e) | types.CallOf(e) | types.StaticFnOf(e)
+            | types.CodeOf(e) | types.ViewParamOf(e) | types.SenderOf(e) | types.ReceiverOf(e)
+            | types.SharedOf(e) | types.CellOf(e) | types.BoxOf(e) | types.ArcOf(e) | types.RcOf(e)
+            | types.ClientOf(e) | types.InboxOf(e) | types.TaskOf(e) | types.TaskSetOf(e)
+            | types.LatestOf(e) | types.PublisherOf(e) | types.ReaderOf(e) | types.ListOf(e)
+            | types.ColumnsOf(e) | types.OptionOf(e) | types.OptionViewOf(payload: e, ..)
+            | types.InlineOf(element: e, ..) | types.SimdOf(lane: e, ..) | types.Stream(item: e, ..) => {
+            type_has_formal(c, e, depth + 1)
+        }
+        types.MapOf(k: a, v: b) | types.ResultOf(ok: a, err: b)
+            | types.TupleOf(head: a, rest: b) | types.Applied(base: a, args: b) => {
+            type_has_formal(c, a, depth + 1) || type_has_formal(c, b, depth + 1)
+        }
+        types.CallableOf(params: a, result: b, ..) => {
+            type_has_formal(c, a, depth + 1) || type_has_formal(c, b, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn args_have_formal(c: Ctx, args: List[u32], depth: u64) -> bool {
+    for t in args {
+        if type_has_formal(c, t, depth) { return true }
+    }
+    false
+}
+
 fn finish(take c: Ctx, entry: Option[u32], take local_base: List[u32], selected: Option[MemberEntry], take dispatch: List[(u32, u64)]) -> Checked {
     let mut function_args: Map[u32, List[u32]] = map.new()
     let mut record_args: Map[u32, List[u32]] = map.new()
     let mut sum_args: Map[u32, List[u32]] = map.new()
     for x in c.generic.instances.rows {
+        let args = args_of(c, x)
         if x.kind == GENERIC_FUNCTION {
-            ir.map_insert(mut function_args, x.index, args_of(c, x))
+            ir.map_insert(mut function_args, x.index, take args)
         } else if x.kind == GENERIC_RECORD {
-            ir.map_insert(mut record_args, x.index, args_of(c, x))
+            if !args_have_formal(c, args, 0) {
+                ir.map_insert(mut record_args, x.index, take args)
+            }
         } else if x.kind == GENERIC_SUM {
-            ir.map_insert(mut sum_args, x.index, args_of(c, x))
+            if !args_have_formal(c, args, 0) {
+                ir.map_insert(mut sum_args, x.index, take args)
+            }
         }
     }
     let Ctx(

@@ -191,6 +191,7 @@ pub const DEST: u8 = 3
 pub const LINK: u8 = 4
 pub const SPAN_BUILDER: u8 = 5
 pub const FIXED_SPAN: u8 = 6
+pub const SEQ_SPAN: u8 = 7
 
 /// A type table row. Rows below FIRST_COMPOSITE are the fixed types above. A tuple is a
 /// chain of rows: its first item, then the row of the tuple of the rest, or NO_TYPE. A
@@ -572,6 +573,10 @@ pub fn type_text(m: source.syntax.Module, tys: List[TypeRow], t: u32) -> String 
                     ir.cat3("Link[", item, "]")
                 } else {
                     if k == FIXED_SPAN { return ir.cat3("FixedSpan[", item, "]") }
+                    if k == SEQ_SPAN {
+                        if r == source.syntax.NO_TOKEN { return ir.cat3("SeqSpan[", item, "]") }
+                        return ir.cat4("SeqSpan[", item, "] in ", check.token_text(m, r))
+                    }
                     let name = if k == WRITER { "Writer" } else if k == SPAN_BUILDER { "SpanBuilder" } else { "Builder" }
                     if r == source.syntax.NO_TOKEN { return ir.cat4(name, "[", item, "]") }
                     ir.cat6(name, "[", item, ", in ", check.token_text(m, r), "]")
@@ -717,7 +722,7 @@ pub fn direct_words(m: source.syntax.Module, tys: List[TypeRow], field_ty: List[
             | CellOf(_) | BoxOf(_) | ArcOf(_) | RcOf(_) | SharedOf(_) | FrozenBuffer | ListOf(_) | MapOf(..) | ColumnsOf(_) => 1,
         RegionParam | StaticFnOf(_) => 1,
         CompactRef(..) => 3,
-        Stream(role: k, ..) => if k == BUILDER { 3 } else if k == CHILD || k == SPAN_BUILDER {
+        Stream(role: k, ..) => if k == BUILDER || k == SEQ_SPAN { 3 } else if k == CHILD || k == SPAN_BUILDER {
             2
         } else if k == WRITER || k == DEST || k == FIXED_SPAN { 1 } else { 0 },
         ViewParamOf(e) => direct_words(m, tys, field_ty, e, served, input),
@@ -1147,7 +1152,7 @@ pub fn logical_size(
         SecretOf(_) | ServedOf(_) | CallOf(_) | CodeOf(_) | StaticFnOf(_) => return Some(8),
         CellOf(_) | BoxOf(_) | ArcOf(_) | RcOf(_) | SharedOf(_) | ClientOf(_) | InboxOf(_) | TaskOf(_) | TaskSetOf(_) | LatestOf(_)
             | PublisherOf(_) | ReaderOf(_) => return Some(8),
-        RegionParam | CompactRef(..) | Stream(..) | OptionViewOf(..) => return None,
+        RegionParam | Formal(..) | Applied(..) | CompactRef(..) | Stream(..) | OptionViewOf(..) => return None,
         CallableOf(scope: s, ..) => return Some(if s == source.syntax.PLAIN { 8 } else { 16 }),
         ViewParamOf(e) => return logical_size(m, tys, field_ty, e),
         SimdOf(lane: el, count: len) => return Some(vector_layout(el, len).size),
@@ -1513,6 +1518,109 @@ pub fn fits_callable(tys: List[TypeRow], a: u32, b: u32) -> bool {
         && (!callable_noalloc(tys, b) || callable_noalloc(tys, a))
 }
 
+pub fn has_region_tag(tys: List[TypeRow], t: u32) -> bool {
+    if int.widen(t) < FIRST_COMPOSITE || int.widen(t) >= list.len(tys) {
+        return false
+    }
+    match tys[int.widen(t)] {
+        Stream(region: r, item: i, ..) => r != source.syntax.NO_TOKEN || has_region_tag(tys, i),
+        CompactRef(region: r, ..) => r != source.syntax.NO_TOKEN,
+        TupleOf(head: h, rest: r) => has_region_tag(tys, h) || has_region_tag(tys, r),
+        OptionOf(x) | OptionViewOf(payload: x, ..) | ViewParamOf(x) => has_region_tag(tys, x),
+        ResultOf(ok: o, err: e) => has_region_tag(tys, o) || has_region_tag(tys, e),
+        CallableOf(params: p, result: r, ..) => has_region_tag(tys, p) || has_region_tag(tys, r),
+        _ => false,
+    }
+}
+
+pub fn same_runtime_type(tys: List[TypeRow], a: u32, b: u32) -> bool {
+    if a == b {
+        return true
+    }
+    if int.widen(a) < FIRST_COMPOSITE || int.widen(b) < FIRST_COMPOSITE {
+        return false
+    }
+    match (tys[int.widen(a)], tys[int.widen(b)]) {
+        (Stream(role: k1, item: i1, ..), Stream(role: k2, item: i2, ..)) => {
+            k1 == k2 && same_runtime_type(tys, i1, i2)
+        }
+        (CompactRef(name: n1, indexed: ix1, ..), CompactRef(name: n2, indexed: ix2, ..)) => {
+            n1 == n2 && ix1 == ix2
+        }
+        (TupleOf(head: h1, rest: r1), TupleOf(head: h2, rest: r2)) => {
+            same_runtime_type(tys, h1, h2) && same_runtime_type(tys, r1, r2)
+        }
+        (OptionOf(x1), OptionOf(x2)) => same_runtime_type(tys, x1, x2),
+        (OptionViewOf(payload: p1, tuple_views: tv1), OptionViewOf(payload: p2, tuple_views: tv2)) => {
+            tv1 == tv2 && same_runtime_type(tys, p1, p2)
+        }
+        (ViewParamOf(x1), ViewParamOf(x2)) => same_runtime_type(tys, x1, x2),
+        (ResultOf(ok: o1, err: e1), ResultOf(ok: o2, err: e2)) => {
+            same_runtime_type(tys, o1, o2) && same_runtime_type(tys, e1, e2)
+        }
+        (
+            CallableOf(scope: s1, params: p1, muts: m1, takes: t1, result: r1, waits: w1, noalloc: na1),
+            CallableOf(scope: s2, params: p2, muts: m2, takes: t2, result: r2, waits: w2, noalloc: na2),
+        ) => {
+            s1 == s2 && m1 == m2 && t1 == t2 && w1 == w2 && na1 == na2
+                && same_runtime_type(tys, p1, p2) && same_runtime_type(tys, r1, r2)
+        }
+        _ => false,
+    }
+}
+
+pub fn runtime_shape_hash(tys: List[TypeRow], t: u32) -> u32 {
+    if !has_region_tag(tys, t) {
+        return mix_row_hash(1u32, t)
+    }
+    match tys[int.widen(t)] {
+        Stream(role: k, item: i, ..) => mix_row_hash(mix_row_hash(15u32, int.widen(k)), runtime_shape_hash(tys, i)),
+        CompactRef(name: n, indexed: ix, ..) => {
+            mix_row_hash(mix_row_hash(16u32, n), if ix { 1u32 } else { 0u32 })
+        }
+        TupleOf(head: h, rest: r) => mix_row_hash(mix_row_hash(37u32, runtime_shape_hash(tys, h)), runtime_shape_hash(tys, r)),
+        OptionOf(x) => mix_row_hash(34u32, runtime_shape_hash(tys, x)),
+        OptionViewOf(payload: p, tuple_views: tv) => {
+            mix_row_hash(mix_row_hash(35u32, runtime_shape_hash(tys, p)), if tv { 1u32 } else { 0u32 })
+        }
+        ViewParamOf(x) => mix_row_hash(10u32, runtime_shape_hash(tys, x)),
+        ResultOf(ok: o, err: e) => mix_row_hash(mix_row_hash(36u32, runtime_shape_hash(tys, o)), runtime_shape_hash(tys, e)),
+        CallableOf(scope: s, params: p, muts: m, takes: tk, result: r, waits: w, noalloc: na) => {
+            let flags: u32 = int.widen(s) | (if w { 256u32 } else { 0u32 }) | (if na { 512u32 } else { 0u32 })
+            mix_row_hash(
+                mix_row_hash(
+                    mix_row_hash(
+                        mix_row_hash(mix_row_hash(38u32, flags), runtime_shape_hash(tys, p)),
+                        int.truncate(m ^ (m >> 32)),
+                    ),
+                    int.truncate(tk ^ (tk >> 32)),
+                ),
+                runtime_shape_hash(tys, r),
+            )
+        }
+        _ => mix_row_hash(1u32, t),
+    }
+}
+
+pub fn fits_callable_runtime(tys: List[TypeRow], a: u32, b: u32) -> bool {
+    if a == b {
+        return true
+    }
+    if int.widen(a) < FIRST_COMPOSITE || int.widen(b) < FIRST_COMPOSITE {
+        return false
+    }
+    let CallableOf(scope: sa, params: p, muts: pm, takes: pt, result: r, ..) = tys[int.widen(a)] else {
+        return false
+    }
+    let CallableOf(scope: sb, params: q, muts: qm, takes: qt, result: s, ..) = tys[int.widen(b)] else {
+        return false
+    }
+    admits_scope(sb, sa) && pm == qm && pt == qt
+        && same_runtime_type(tys, p, q) && same_runtime_type(tys, r, s)
+        && (!callable_waits(tys, a) || callable_waits(tys, b))
+        && (!callable_noalloc(tys, b) || callable_noalloc(tys, a))
+}
+
 pub fn reader_result(m: source.syntax.Module, tys: List[TypeRow], t: u32) -> bool {
     let ResultOf(ok: o, ..) = tys[int.widen(t)] else { return false }
     let mut payload = o
@@ -1637,7 +1745,7 @@ pub fn owns(
             | PublisherOf(_) | ReaderOf(_)
             | CellOf(_) | BoxOf(_) | ArcOf(_) | RcOf(_) | SharedOf(_) | ListOf(_) | MapOf(..) | ColumnsOf(_) => true,
         FrozenBuffer => true,
-        Stream(role: k, ..) => k != CHILD && k != FIXED_SPAN,
+        Stream(role: k, ..) => k != CHILD && k != FIXED_SPAN && k != SEQ_SPAN,
         CallableOf(scope: s, ..) => owning_scope(s),
         OptionViewOf(..) => false,
         InlineOf(element: e, ..) => owns(m, tys, field_ty, e, depth + 1),
