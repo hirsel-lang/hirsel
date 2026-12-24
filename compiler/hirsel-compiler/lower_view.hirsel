@@ -1552,6 +1552,122 @@ fn can_lower_view_ptr(
     expr_returns_view_ptr(m, c, l.program, l.result, e, addr, val)
 }
 
+// Whether `e` lies in storage that outlives the body, by the plan's own rule. The storage hangs
+// from a parameter lent for the call or from static data, so no later argument can change it:
+// OWN-7 refuses a write through an immutable name and OWN-9 one to an owner in view.
+fn outlives_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+) -> bool {
+    if !l.view_ptr {
+        return false
+    }
+    let (addr, val) = outliving_locals(l)
+    expr_is_outliving_addr(m, c, l.program, l.result, e, addr, val)
+}
+
+// Whether address `a` lies in the frame, given which values do.
+fn frame_address_of(l: Lower, in_frame: List[bool], a: ir.AddressId) -> bool {
+    let mut at = a
+    loop limit list.len(l.addresses) + 1 {
+        match l.addresses[int.widen(at.id)].base {
+            ir.SlotBase(_) => return true,
+            ir.ValueBase(v) => return in_frame[ir.value_name(v)],
+            ir.BaseAddress(x) => {
+                at = x
+            }
+            _ => return false,
+        }
+    }
+}
+
+// Whether a call returns an address that its caller's frame holds: a view comes from its anchor.
+fn returns_frame_argument(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    in_frame: List[bool],
+    row: ir.CallRow,
+) -> bool {
+    let ir.Direct(target) = row.callee else {
+        return false
+    }
+    let g: u64 = int.widen(target)
+    if !is_view_ptr(l.program, g) {
+        return false
+    }
+    let Some(k) = view_anchor_param(m, g) else {
+        return false
+    }
+    let sig = view c.signatures[g]
+    if !by_address(m, c, sig, k) {
+        return false
+    }
+    let mut unit = 0u64
+    for j in 0u64 .. k {
+        if by_address(m, c, sig, j) {
+            unit += 1
+        }
+    }
+    unit < int.widen(row.args.len)
+        && match l.args[int.widen(row.args.start) + unit] {
+            ir.ByValue(v) => in_frame[ir.value_name(v)],
+            ir.ByAddress(a) => frame_address_of(l, in_frame, a),
+        }
+}
+
+// Refuses a body that returns an address in its own frame, which is gone when a caller reads it.
+fn frame_not_returned(m: source.syntax.Module, c: check.Checked, l: Lower) -> Result[(), String] {
+    let mut in_frame: List[bool] = ir.empty_list()
+    ir.fill(mut in_frame, int.widen(l.values), false)
+    let mut changed = true
+    while changed {
+        changed = false
+        for d in view l.drafts {
+            for inst in d.insts {
+                let (found, held) = match inst {
+                    ir.Locate(result: r, address: a) => (r, frame_address_of(l, in_frame, a)),
+                    ir.Binary(op: op, result: r, left: x, right: y, ..) => {
+                        let held = in_frame[ir.value_name(x)] || in_frame[ir.value_name(y)]
+                        (r, held && (op == ir.Add || op == ir.Sub))
+                    }
+                    ir.Call(call: id) => {
+                        let row = l.calls[int.widen(id.id)]
+                        if row.results.len != 1 {
+                            continue
+                        }
+                        let r = l.pool[int.widen(row.results.start)]
+                        (r, returns_frame_argument(m, c, l, in_frame, row))
+                    }
+                    _ => continue,
+                }
+                if held && !in_frame[ir.value_name(found)] {
+                    in_frame[ir.value_name(found)] = true
+                    changed = true
+                }
+            }
+            if let ir.Return(
+                r,
+            ) = d.term && r.len == 1 && in_frame[ir.value_name(l.pool[int.widen(r.start)])] {
+                return Error("a returned view names its own frame")
+            }
+        }
+        for e in l.edges {
+            let params = l.drafts[int.widen(e.target.id)].params
+            for i in 0u64 .. int.widen(e.args.len) {
+                let to = ir.value_name(l.pool[int.widen(params.start) + i])
+                if in_frame[ir.value_name(l.pool[int.widen(e.args.start) + i])] && !in_frame[to] {
+                    in_frame[to] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn can_lower_outliving_val(
     m: source.syntax.Module,
     c: check.Checked,
