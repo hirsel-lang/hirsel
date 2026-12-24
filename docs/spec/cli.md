@@ -1972,6 +1972,10 @@ The program compiles from the manifest, and starts with the `Exec` policies, tha
 and with `Foreign` from the sources it read. An edit to one of them in between is refused, or has no
 effect until the next review.
 
+The review does not cover the grants of a [bundled helper](app.md#app-5-files-and-private-executables)
+yet. `run` and `build` refuse an App with a helper that has a grant other than those that never
+ask, and name the helper and its grants. `dev` starts no App that bundles a helper.
+
 `hirsel build` lists a relative directory without asking, because whoever starts the built program
 decides what it means. It lists each `Secret` too, and neither opens its source nor puts it in the
 program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run` and `dev` ask for each
