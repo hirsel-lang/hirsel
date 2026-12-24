@@ -352,6 +352,7 @@ fn build_task_waits(
 ) -> Result[prof_export.Table[TaskWait], String] {
     let mut groups: Map[(String, String), WaitGroup] = map.new()
     let ends = open_spans(p)?
+    let missing = hprof_format.later_tasks_missing(p)
     let mut wakes: Map[(u64, u64), u64] = map.new()
     for e in p.causal_edges {
         let key = (e.dst_task_id, e.ts_ns)
@@ -432,10 +433,10 @@ fn build_task_waits(
         }
         let covered = merged(clone(g.seen))
         row.elapsed_ns = covered
-        row.p50_ns = bounded_rank(spans, least, 50)
-        row.p95_ns = bounded_rank(spans, least, 95)
-        row.p99_ns = bounded_rank(spans, least, 99)
-        row.max_ns = bounded_rank(spans, least, 100)
+        row.p50_ns = known_rank(missing, spans, least, 50)
+        row.p95_ns = known_rank(missing, spans, least, 95)
+        row.p99_ns = known_rank(missing, spans, least, 99)
+        row.max_ns = known_rank(missing, spans, least, 100)
         list.push(mut rows, take row)
     }
     std.list.sort_stable(
@@ -461,6 +462,8 @@ pub type UnitsResult {
     breakdown: prof_export.Table[UnitBreakdownRow],
     state_slices: prof_export.Table[UnitSliceGroup],
     losses: prof_export.Table[LossLedgerRow],
+    // Every table then covers only the tasks that were recorded.
+    later_tasks_missing: bool,
 }
 
 pub type UnitSliceGroup {
@@ -670,11 +673,13 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         breakdown: prof_export.capped(take bd, limit),
         state_slices: prof_export.capped(take sg, limit),
         losses: prof_export.capped(derive_loss_ledger(p), limit),
+        later_tasks_missing: hprof_format.later_tasks_missing(p),
     ))
 }
 
 pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
     std.json.begin_object(mut b)
+    std.json.builder_field_bool(mut b, "later_tasks_missing", u.later_tasks_missing)
     std.json.builder_key(mut b, "queue_turns")
     prof_export.write_table(
         mut b,
@@ -857,7 +862,7 @@ pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
         },
     )
     std.json.builder_key(mut b, "losses")
-    write_ledger(mut b, u.losses)
+    write_ledger(mut b, u.losses, u.later_tasks_missing)
     std.json.end_object(mut b)
 }
 
@@ -868,6 +873,8 @@ pub type LossesResult {
     gaps: prof_export.Table[hprof_format.RuntimeGapRow],
     footers: prof_export.Table[hprof_format.LossFooterRow],
     workers: prof_export.Table[WorkerCovRow],
+    // The counts of lost records are then minimums.
+    later_tasks_missing: bool,
 }
 
 pub fn query_losses(p: hprof_format.Hprof, limit: u64) -> Result[LossesResult, String] {
@@ -905,17 +912,30 @@ pub fn query_losses(p: hprof_format.Hprof, limit: u64) -> Result[LossesResult, S
         gaps: prof_export.capped(take gaps, limit),
         footers: prof_export.capped(take footers, limit),
         workers: prof_export.capped(take workers, limit),
+        later_tasks_missing: hprof_format.later_tasks_missing(p),
     ))
 }
 
 pub fn write_losses(mut b: std.json.Builder, l: LossesResult) {
     std.json.begin_object(mut b)
+    let missing = l.later_tasks_missing
+    std.json.builder_field_bool(mut b, "later_tasks_missing", missing)
     std.json.builder_key(mut b, "ledger")
-    write_ledger(mut b, l.ledger)
+    write_ledger(mut b, l.ledger, missing)
     std.json.builder_key(mut b, "gaps")
     prof_export.write_table(
         mut b,
-        ["id", "tid", "cause", "count", "first_ns", "last_ns", "sequence", "category"],
+        [
+            "id",
+            "tid",
+            "cause",
+            "count",
+            "first_ns",
+            "last_ns",
+            "sequence",
+            "category",
+            "count_is_minimum",
+        ],
         l.gaps,
         scoped fn(mut out: std.json.Builder, g: hprof_format.RuntimeGapRow) {
             prof_export.write_count(mut out, g.id)
@@ -926,12 +946,13 @@ pub fn write_losses(mut b: std.json.Builder, l: LossesResult) {
             prof_export.write_count(mut out, g.last_ns)
             write_sequence(mut out, g.sequence)
             std.json.builder_string(mut out, g.category)
+            std.json.builder_bool(mut out, missing && g.cause == "lost")
         },
     )
     std.json.builder_key(mut b, "footers")
     prof_export.write_table(
         mut b,
-        ["stream_id", "ordinal", "tid", "lost", "memory_emitted"],
+        ["stream_id", "ordinal", "tid", "lost", "memory_emitted", "lost_is_minimum"],
         l.footers,
         scoped fn(mut out: std.json.Builder, f: hprof_format.LossFooterRow) {
             prof_export.write_count(mut out, f.stream_id)
@@ -939,6 +960,7 @@ pub fn write_losses(mut b: std.json.Builder, l: LossesResult) {
             prof_export.write_count(mut out, int.widen(f.tid))
             prof_export.write_count(mut out, f.lost)
             prof_export.write_count(mut out, f.memory_emitted)
+            std.json.builder_bool(mut out, missing)
         },
     )
     std.json.builder_key(mut b, "workers")
@@ -963,6 +985,11 @@ pub fn write_losses(mut b: std.json.Builder, l: LossesResult) {
             "omitted",
             "dropped",
             "pooled",
+            "lost_is_minimum",
+            "lost_tasks_is_minimum",
+            "lost_joins_is_minimum",
+            "lost_memory_is_minimum",
+            "dropped_is_minimum",
         ],
         l.workers,
         scoped fn(mut out: std.json.Builder, w: WorkerCovRow) {
@@ -984,6 +1011,9 @@ pub fn write_losses(mut b: std.json.Builder, l: LossesResult) {
             prof_export.write_count(mut out, w.omitted)
             prof_export.write_count(mut out, w.dropped)
             prof_export.write_flag(mut out, w.pooled)
+            for _ in 0u64 .. 5 {
+                std.json.builder_bool(mut out, missing)
+            }
         },
     )
     std.json.end_object(mut b)

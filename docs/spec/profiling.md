@@ -999,8 +999,8 @@ removed, and the code that replaces it has a cost.
 
 **When nothing is ranked.** `coverage` is the part of the elapsed time whose cause is known. The
 rows are empty and `withheld` says why when it is below one half, when no request or sample was
-recorded, when more samples were lost than kept, or when the event itself
-[cannot be ranked](#coverage). `confidence` is about the order, not the size:
+recorded, when more samples were lost than kept, when a recorded run lost any
+task, or when the event itself [cannot be ranked](#coverage). `confidence` is about the order, not the size:
 
 | `confidence` | Meaning |
 |---|---|
@@ -1470,8 +1470,8 @@ when a thread ID recurs. A gap on one sequence cannot pay down another
 sequence's footer.
 
 END gives the registered writer count and the task and memory enable bits.
-The task switch controls join collection too. `runtime_trace_complete` says
-only whether END arrived. Compare `runtime_workers_expected` with
+The task switch controls join collection too. `runtime_trace_complete` is 1 when
+END arrived and no task was lost. Compare `runtime_workers_expected` with
 `runtime_workers_observed` for coverage and `runtime_workers_retired` for
 retirement. Missing END leaves the expected
 count and every lost total unknown. Those totals have no `run_meta` key then, and
@@ -1479,6 +1479,23 @@ JSON quality gives them as null. Without a runtime stream, task, join and memory
 are disabled. `run_meta` and JSON quality expose `cpu_enabled`, `tasks_enabled`,
 `joins_enabled` and `memory_enabled`. CPU refers to the sampling event
 actually selected. An absent key means unknown.
+
+A `--tasks` run records at most 8,192 tasks. A later one adds one to `runtime_tasks_lost`,
+and of what it did only its queue turns are counted as lost. So when that count is not zero:
+
+- Every count of lost records is a minimum. Beside each count, a field named after
+  it with `_is_minimum` is true, or null when the count is unknown. Counts of
+  omitted and evicted records and of lost CPU samples stay exact.
+- `later_tasks_missing` is true in JSON quality, in the timeline and in the results
+  of `summary`, `stages`, `units`, `losses` and `tail`. The text forms say so too.
+  The tables cover only the recorded tasks.
+- What the missing tasks could change is withheld: the ranking of `prof summary`,
+  the percentiles, minimum and maximum of `tail`, `durations`, `request_latency`
+  and `task_waits`, and the `rank` in `limits`.
+
+The recorder counts any lost record that is not a counter as a lost task record, so a
+full buffer is reported the same way. [Rolling evidence](#rolling-evidence) counts each
+lost record, so its counts are exact.
 
 `runtime_events_lost` sums received footer totals. The located counts
 `runtime_tasks_lost`, `runtime_joins_lost`, `runtime_memory_lost` and
@@ -1706,9 +1723,10 @@ The `observation` that opens the result says whether the capture recorded
 marks, links and counters at all. Its `status` is `observed`, `partial` or
 `not_observed`. Records known to be lost are counted in `missing_records`
 before anything is attributed, and make the status `partial` and every total a
-lower bound. `stream_complete` is false when the record stream ends early or
-lacks a worker's footer, and more records than that may then be missing. When
-the status is `not_observed`, `missing_records`, `stream_complete` and every
+lower bound. `stream_complete` is false when the record stream ends early,
+lacks a worker's footer or lost a task. More records than that may then be missing, and
+`missing_records_is_minimum` is true. When the status is `not_observed`,
+`missing_records`, `missing_records_is_minimum`, `stream_complete` and every
 stage, join and counter table are null. An empty table therefore always means an observed
 zero. The text output says the same in words.
 
@@ -1923,7 +1941,8 @@ nanoseconds over the lifetimes of every task whose start was seen. A lifetime
 runs from task creation through its end. A task without an end counts with the
 time it is known to have lived: to the end of the capture, or to its last record
 when records were lost. `at_least` names the percentiles such a task could
-raise. With no known start, the percentiles are null.
+raise. With no known start, the percentiles are null. They are also null when later
+tasks are missing, and `withheld` then says why.
 The result includes measured causal edges, the count of wakes whose source
 does not identify an observed task and any truncation from `--limit`.
 

@@ -287,6 +287,22 @@ fn over_one_percent(part: u64, total: u64) -> bool noalloc {
     part > 1 && part > total / 100
 }
 
+const LOST_COUNTS: u64 = 7
+
+// The count of lost records in place `i`, and whether a program that ran out of room for tasks
+// drops some of these without counting them.
+fn lost_count(i: u64) -> (String, bool) {
+    match i {
+        0 => ("runtime_events_lost", true),
+        1 => ("runtime_events_dropped", true),
+        2 => ("runtime_events_omitted", false),
+        3 => ("runtime_tasks_lost", true),
+        4 => ("runtime_joins_lost", true),
+        5 => ("runtime_memory_lost", true),
+        _ => ("runtime_cpu_lost", false),
+    }
+}
+
 // Whether the program ended before it could write how many records it lost.
 fn runtime_loss_unknown(p: hprof_format.Hprof) -> Result[bool, String] {
     Ok(
@@ -378,6 +394,11 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         if rtc == 0 {
             push_unique_str(mut warnings, "incomplete_runtime_trace")
         }
+    }
+    let missing = hprof_format.later_tasks_missing(p)
+    if missing {
+        push_unique_str(mut warnings, "incomplete_runtime_trace")
+        push_unique_str(mut warnings, "later_tasks_missing")
     }
     if let Some(ru) = hprof_format.meta_u64(p, "runtime_unpaired_events")? {
         if ru != 0 {
@@ -544,19 +565,23 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
             list.push(mut entries, QualityEntry(key: string.from(key), value: QualityMissing))
         }
     }
-    if runtime_loss_unknown(p)? {
-        for key in [
-            "runtime_events_lost",
-            "runtime_events_dropped",
-            "runtime_events_omitted",
-            "runtime_tasks_lost",
-            "runtime_joins_lost",
-            "runtime_memory_lost",
-            "runtime_cpu_lost",
-        ] {
-            list.push(mut entries, QualityEntry(key: string.from(key), value: QualityMissing))
+    let unknown = runtime_loss_unknown(p)?
+    for i in 0u64 .. LOST_COUNTS {
+        let (key, uncounted) = lost_count(i)
+        let counted = option.is_some(hprof_format.meta_get(p, key))
+        if unknown {
+            list.push(mut entries, QualityEntry(key: clone(key), value: QualityMissing))
+        }
+        if unknown || counted {
+            let minimum = if unknown {
+                QualityMissing
+            } else {
+                QualityFlag(missing && uncounted)
+            }
+            list.push(mut entries, QualityEntry(key: "\(key)_is_minimum", value: take minimum))
         }
     }
+    list.push(mut entries, QualityEntry(key: "later_tasks_missing", value: QualityFlag(missing)))
     list.push(
         mut entries,
         QualityEntry(
@@ -581,6 +606,10 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         list.push(
             mut entries,
             QualityEntry(key: "loss_ledger_total", value: QualityCount(ledger_total)),
+        )
+        list.push(
+            mut entries,
+            QualityEntry(key: "loss_ledger_total_is_minimum", value: QualityFlag(missing)),
         )
     }
     let shares: List[
@@ -845,6 +874,10 @@ pub type TailResult {
     p99_ns: Option[u64],
     // The percentiles that a task still open could raise.
     at_least: List[String],
+    // Why no percentile is given.
+    withheld: Option[String],
+    // The counts are then minimums, and the tables cover only the tasks that were recorded.
+    later_tasks_missing: bool,
     causal_edges: prof_export.Table[hprof_format.CausalEdgeRow],
     causal_boundary_wakes: u64,
     io_sites: prof_export.Table[IoSite],
@@ -911,6 +944,11 @@ pub fn query_tail(p: hprof_format.Hprof, limit: u64) -> Result[TailResult, Strin
         }
     }
     std.list.sort_ordered(mut durations)
+    let missing = hprof_format.later_tasks_missing(p)
+    if missing {
+        durations = []
+        youngest_open = None
+    }
     let p50 = nearest_rank(durations, 50)
     let p95 = nearest_rank(durations, 95)
     let p99 = nearest_rank(durations, 99)
@@ -942,6 +980,12 @@ pub fn query_tail(p: hprof_format.Hprof, limit: u64) -> Result[TailResult, Strin
         p95_ns: p95,
         p99_ns: p99,
         at_least: take at_least,
+        withheld: if missing {
+            Some("later tasks are missing, and their lifetimes could change every percentile")
+        } else {
+            None
+        },
+        later_tasks_missing: missing,
         causal_edges: prof_export.capped(take edges, limit),
         causal_boundary_wakes: boundary_wakes,
         io_sites: prof_export.capped(io_sites(p)?, limit),
@@ -953,8 +997,10 @@ pub fn write_tail(mut b: std.json.Builder, t: TailResult) {
     std.json.begin_object(mut b)
     std.json.builder_key(mut b, "completed")
     prof_export.write_count(mut b, t.completed)
+    std.json.builder_field_bool(mut b, "completed_is_minimum", t.later_tasks_missing)
     std.json.builder_key(mut b, "censored")
     prof_export.write_count(mut b, t.censored)
+    std.json.builder_field_bool(mut b, "censored_is_minimum", t.later_tasks_missing)
     std.json.builder_key(mut b, "p50_ns")
     prof_export.write_optional_count(mut b, t.p50_ns)
     std.json.builder_key(mut b, "p95_ns")
@@ -966,6 +1012,8 @@ pub fn write_tail(mut b: std.json.Builder, t: TailResult) {
         std.json.builder_string(mut b, name)
     }
     std.json.end_array(mut b)
+    std.json.builder_field_opt_str(mut b, "withheld", t.withheld)
+    std.json.builder_field_bool(mut b, "later_tasks_missing", t.later_tasks_missing)
     std.json.builder_field_array(mut b, "causal_edges")
     for e in t.causal_edges.rows {
         std.json.begin_object(mut b)
