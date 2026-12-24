@@ -293,11 +293,13 @@ The optional second argument is the native fixture described below.
 
 ## Checked laws
 
-Run `"$runner/host" "$runner/driver" workspace` from the repository root.
-It copies the [runtime workspace](hirsel.hdata) and its locks into a fresh
-temporary directory, runs all members with `--locked --all --laws --rerun`
-and uses a private test cache. The default libraries come from the checkout's
-`core` directory. Set `HIRSEL_LIBRARIES` to select another compatible tree.
+Run the tests of every [runtime workspace](hirsel.hdata) member from the
+repository root:
+
+```sh
+"$HIRSEL" test --workspace runtime --locked --all --grant Tasks --rerun -j 2 --test-timeout 300
+```
+
 The [driver workspace](tests/hirsel.hdata) has its own lock. Its tests
 exercise framing, prepared records, guest input and profiler symbol lookup.
 
