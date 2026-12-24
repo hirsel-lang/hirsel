@@ -1352,7 +1352,7 @@ A recipe is built with one of two plans, which the draft and the selection name:
 
 | Plan | Used for |
 | --- | --- |
-| `standalone` | A program that is linked alone. |
+| `standalone` | A program that is linked alone. Its code never checks the stack, so it calls nothing recursively and its deepest chain of calls takes at most 1 MiB. |
 | `contained` | A program that runs in the runtime's shell, as one with grants does. |
 
 Code for one plan is refused with the other, and so is code from a source build. The message names
