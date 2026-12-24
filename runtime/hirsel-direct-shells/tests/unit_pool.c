@@ -72,7 +72,7 @@ extern Transfer hirsel_core_conn_send(Word, Word, const Word *, Word, bool);
 extern void hirsel_core_client_drop(Word, Word);
 extern uint8_t hirsel_core_inbox_drop(Word, Word);
 extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
-extern void __real_hirsel_core_shared_poll(Word, bool);
+extern Word __real_hirsel_core_shared_poll(Word, Word);
 extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
 extern Word hirsel_core_provider_pin(Word, Word);
 extern void hirsel_core_provider_unpin(Word);
@@ -1035,13 +1035,13 @@ static atomic_int gate, heard;
 
 // Holds one poll, after its unit has cleared the pending word, until another
 // thread has had time to look for work.
-void __wrap_hirsel_core_shared_poll(Word ctx, bool finish) {
+Word __wrap_hirsel_core_shared_poll(Word ctx, Word pass) {
     int armed = ARMED;
     if (atomic_compare_exchange_strong(&gate, &armed, HELD)) {
         while (atomic_load(&gate) == HELD) sched_yield();
         assert(!usleep(20000));
     }
-    __real_hirsel_core_shared_poll(ctx, finish);
+    return __real_hirsel_core_shared_poll(ctx, pass);
 }
 
 static void await_hold(void) {
