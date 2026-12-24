@@ -1705,7 +1705,7 @@ in its text and in `replaced_tasks_is_minimum`. Both are true whenever tasks wer
 and the program stopped before it finished its recording: `runtime_finished` is 0. That is
 so after a crash, a kill or an exit from foreign code, whatever the exit status. A program
 that returns from its root has joined its other threads by then, so its totals are exact.
-How many tasks were replaced is exact in every case.
+The count of replaced tasks is exact in every case.
 
 `later_tasks_missing` is true when a task found every row in use by tasks that had not
 ended. What it did later is not counted. So:
