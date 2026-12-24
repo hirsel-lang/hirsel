@@ -3262,8 +3262,29 @@ fn full_inbox_offered(asking: Option[FrontRouting], c: Clock, busy: bool) -> boo
     }
 }
 
+fn full_inbox_body(i: u64, round: u64) -> Bytes {
+    let size = if i % 3u64 == 1u64 {
+        10000u64
+    } else {
+        900u64 + i
+    }
+    h2_backpressure_pattern(size, round * 128u64 + i)
+}
+
+fn full_inbox_stream(take output: FrontOutput, take replies: List[FrontOut]) -> FrontOutput waits {
+    let mut to = take output
+    for reply in replies {
+        if !write_front_frame(mut to, option.unwrap(encode_front_output(reply)), 16384u64) {
+            break
+        }
+    }
+    take to
+}
+
 // RFC 9110 §9.2: a request the Place has served gets its reply once and whole. The client's
-// loop takes nothing until every reply is out, and its inbox has room for two orders.
+// loop takes nothing until the refusals and small replies are out, and its inbox has room for
+// two orders. The long replies come a byte at a time: all of their orders at once would not
+// fit in the group's memory.
 fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
     let admitted = 6u64
     let refused = 70u64
@@ -3329,7 +3350,6 @@ fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
     let given_up = 1000u64
     for round in 0 .. 2u64 {
         let first = round * 128u64 + 1u64
-        let until = At(world.clock, int.saturating_add(host.mono_ns(world.clock), 5000000000u64))
         let now = host.mono_ns(world.clock)
         if round == 1u64 {
             for i in 0 .. admitted {
@@ -3353,21 +3373,24 @@ fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
             return Error("a request found no room after its predecessors were given up")
         }
         let mut replies: List[FrontOut] = list.new()
+        let mut streamed: List[FrontOut] = list.new()
         for i in 0 .. admitted {
             if i % 3u64 != 2u64 {
                 list.push(mut replies, Credit(sessions[i], 4096u64))
             }
         }
         for i in 0 .. admitted {
-            let reply = h2_backpressure_pattern(900u64 + i, round * 128u64 + i)
+            let reply = full_inbox_body(i, round)
             let s = sessions[i]
             if i % 3u64 == 2u64 {
                 list.push(mut replies, Busy(s))
             } else if i % 3u64 == 0u64 {
                 list.push(mut replies, Final(s, take reply))
             } else {
-                list.push(mut replies, Frames([(s, list.len(reply))], take reply))
-                list.push(mut replies, Reusable(s))
+                for at in 0 .. list.len(reply) {
+                    list.push(mut streamed, Frames([(s, 1u64)], [reply[at]]))
+                }
+                list.push(mut streamed, Reusable(s))
             }
         }
         for reply in replies {
@@ -3379,6 +3402,13 @@ fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
         if !full_inbox_offered(asking, world.clock, true) {
             return Error("a Front with too many waiting answers was still offered requests")
         }
+        let streaming = task.spawn(
+            tasks,
+            bytes 16777216u64,
+            take output,
+            take streamed,
+            full_inbox_stream,
+        )
         let mut credited: List[bool] = list.new()
         let mut bodies: List[Bytes] = list.new()
         let mut ends: List[Option[MuxLegEnd]] = list.new()
@@ -3389,6 +3419,9 @@ fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
         }
         let mut open = admitted + refused
         while open != 0u64 {
+            // Two orders leave in each retry, so the time runs from the last one that came.
+            let last = host.mono_ns(world.clock)
+            let until = At(world.clock, int.saturating_add(last, 5000000000u64))
             let Some(take orders) = full_inbox_next(from, until) else {
                 return Error(h2_law_why("a request got no complete reply", round, open))
             }
@@ -3417,6 +3450,7 @@ fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
                 }
             }
         }
+        output = task.join(take streaming) ?=> |_| "the replies could not be sent"
         for i in 0 .. admitted + refused {
             if i >= admitted || i % 3u64 == 2u64 {
                 if credited[i] || ends[i] != Some(MuxLegBusy) || list.len(bodies[i]) != 0u64 {
@@ -3424,7 +3458,7 @@ fn front_full_inbox_case(tasks: Tasks, h3: bool) -> Result[(), String] waits {
                 }
             } else if !credited[i]
                 || ends[i] != Some(MuxLegDone)
-                || bodies[i] != h2_backpressure_pattern(900u64 + i, round * 128u64 + i) {
+                || bodies[i] != full_inbox_body(i, round) {
                 return Error(h2_law_why("a request got another reply", round, i))
             }
         }

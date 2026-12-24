@@ -209,6 +209,8 @@ type H2Stream {
     // The reply's dynamic coding facts (HTTP-19); the Place's declaration raises its secrecy.
     coding: FrontCoding,
     place_done: bool,
+    // The Place's inbox was full when the client reset this stream.
+    abort_owed: bool,
     own_target: bool,
     inert: bool,
     // The origin the Place's answer named, or 0 before one.
@@ -307,8 +309,8 @@ type H2FrontConn {
     // Headers moved since the last tick.
     headers_moved: bool,
     req_flush_pending: bool,
-    // Aborted streams whose Place could not be told yet.
-    aborts: List[u32],
+    // Some stream still owes its Place an abort.
+    aborts_owed: bool,
     head_deadline: u64,
     stop_phase: H2StopPhase,
     eof: bool,
@@ -804,6 +806,7 @@ fn h2_new_stream(
         req_ended,
         coding: take coding,
         place_done,
+        abort_owed: false,
         own_target: false,
         inert: false,
         leg_origin: 0u64,
@@ -1080,17 +1083,39 @@ fn h2_abort_leg(
         MuxLegAbort(leg, MuxH2Peer(conn.connection_id, sid, channel.sender(group_events))),
     ) {
         Ok(()) => {},
-        Error(Full(_)) => list.push(mut conn.aborts, sid),
+        Error(Full(_)) => {
+            conn.aborts_owed = true
+            let _ = map.update(
+                mut conn.streams,
+                sid,
+                scoped fn(mut s: Box[H2Stream]) {
+                    s.abort_owed = true
+                },
+            )
+        },
         Error(Closed(_)) => h2_retire_stream(mut conn, mut pool, sid),
     }
 }
 
 fn h2_tell_aborts(mut conn: H2FrontConn, mut pool: h2.engine.StreamPool, mut group: FrontGroup) {
-    if list.len(conn.aborts) == 0u64 {
+    if !conn.aborts_owed {
         return
     }
-    let owed = replace(mut conn.aborts, list.new())
+    conn.aborts_owed = false
+    let mut owed: List[u32] = list.new()
+    for (sid, s) in conn.streams {
+        if s.abort_owed {
+            list.push(mut owed, sid)
+        }
+    }
     for sid in owed {
+        let _ = map.update(
+            mut conn.streams,
+            sid,
+            scoped fn(mut s: Box[H2Stream]) {
+                s.abort_owed = false
+            },
+        )
         let found = match map.get(conn.streams, sid) {
             Some(s) => match view s.port {
                 Some(port) => Some((h2_leg_id(conn, s), channel.sender(port))),
@@ -2556,7 +2581,7 @@ fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
             h2_close_conn(mut h2p, mut group, take conn)
             continue
         }
-        if has_out || list.len(conn.aborts) != 0u64 {
+        if has_out || conn.aborts_owed {
             h2_mark_ready(mut h2p, mut conn)
         }
         map.insert(mut h2p.conns, id, take conn)

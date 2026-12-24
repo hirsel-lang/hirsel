@@ -539,13 +539,16 @@ type FrontGroup {
     outbound: FrontBacklog,
     readiness_deferred: bool,
     room_wanted: Option[Sender[()]],
-    // Orders whose inbox was full, in order for each inbox, retried every turn. A leg's
-    // credits bound what it can have here, and a leg that ended keeps its slot until its
-    // last order has left, so admission bounds the whole.
+    // Orders whose inbox was full, in order for each inbox, retried every turn. A leg that
+    // ended keeps its slot until its last order has left. From `FRONT_WAITING_MAX` orders of
+    // open legs on, the link reader gets no `link_ack`, so the Place's output stops; the
+    // group's own inbox never does, because another loop may be waiting on it.
     lanes: Map[FrontLane, Deque[(FrontDue, FrontParcel)]],
     lane_round: Deque[FrontLane],
+    lane_orders: u64,
     lane_ends: u64,
     lane_answers: u64,
+    link_ack: Option[Sender[()]],
     lane_retry_at: u64,
     busy_told: bool,
 }
@@ -663,7 +666,7 @@ fn start_front_h2_client(
         roomy: false,
         headers_moved: false,
         req_flush_pending: false,
-        aborts: list.new(),
+        aborts_owed: false,
         head_deadline: H2_NEVER_NS,
         stop_phase: NotStopping,
         eof: false,
@@ -1445,9 +1448,12 @@ fn front_accept(take job: FrontAcceptJob) waits {
 fn read_place_stream(take source: FrontInput, maximum: u64, take events: Sender[FrontEvent]) waits {
     let mut input = take source
     let mut queued_bytes = 0u64
+    let mut queued_orders = 0u64
     while let Some(take bytes_in) = next_front_frame(mut input, maximum) {
-        // Queued messages stay charged to this reader until the group takes them.
-        if queued_bytes > 0u64 && queued_bytes + list.len(bytes_in) > maximum {
+        // Queued messages stay charged to this reader until the group takes them, and may
+        // not become more orders than the group has room for.
+        if (queued_bytes > 0u64 && queued_bytes + list.len(bytes_in) > maximum)
+            || queued_orders >= FRONT_WAITING_MAX {
             let (ack, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
             if let Error(_) = channel.send(events, PlaceDrained(take ack)) {
                 return
@@ -1456,10 +1462,15 @@ fn read_place_stream(take source: FrontInput, maximum: u64, take events: Sender[
                 return
             }
             queued_bytes = 0u64
+            queued_orders = 0u64
         }
         queued_bytes += list.len(bytes_in)
         let Some(take message) = decode_front_output(bytes_in) else {
             break
+        }
+        queued_orders += match message {
+            Frames(spans, _) => list.len(spans),
+            _ => 1u64,
         }
         if let Error(_) = channel.send(events, PlaceOutput(take message)) {
             return
@@ -1678,6 +1689,9 @@ fn run_front_group(
         }
         h2_group_pump(mut group, Some(channel.sender(out)))
         let _ = front_drain_due_lanes(mut group, out)
+        if deque.len(group.staged) != 0u64 && !front_release_staged(mut group, out) {
+            break
+        }
         if !front_writer_pump(mut group, Some(channel.sender(out))) {
             break
         }
@@ -1992,8 +2006,8 @@ fn run_front_group(
                     true
                 },
                 PlaceDrained(take ack) => {
-                    // try_send-drop-ok: the reader waits on this slot alone
-                    let _ = channel.try_send(ack, ())
+                    group.link_ack = Some(take ack)
+                    front_release_link(mut group)
                     true
                 },
                 PlaceDisconnected => {
