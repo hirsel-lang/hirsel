@@ -2304,3 +2304,286 @@ fn service_commands_saved_plan_is_checked_before_its_host() waits {
         assert(refused.status == 2 && string.contains(refused.out, "\"\(field)\""))
     }
 }
+
+type DecideRun {
+    // What the host says before the question, and what it says when it is read again.
+    shown: String,
+    later: String,
+    reply: (u8, String),
+    reviewed: Option[String],
+    // None fails the case when it asks at all.
+    typed: Option[Option[String]],
+    json: bool,
+}
+
+fn collect(texts: core.Cell[List[String]], text: String) {
+    cell.with(
+        texts,
+        clone(text),
+        fn(mut all: List[String], take one: String) -> () {
+            list.push(mut all, take one)
+        },
+    )
+}
+
+fn collected(texts: core.Cell[List[String]]) -> String {
+    cell.with(
+        texts,
+        (),
+        fn(mut all: List[String], take _: ()) -> String {
+            let mut joined = ""
+            string.join(mut joined, all, "")
+            take joined
+        },
+    )
+}
+
+// Runs `op decide` and returns its end, the texts it showed and the decisions it sent.
+fn decide_fixture(case: DecideRun) -> (render.Output, String, List[String]) waits {
+    let mut argv: List[String] = ["op", "decide", clone(READ_ID)]
+    if case.json {
+        list.push(mut argv, "--json")
+    }
+    let plan = service(take argv)
+    let DecideRequest(op) = plan.operation else {
+        fail("not a decision")
+    }
+    let reads = cell.new(0u64)
+    let said: core.Cell[List[String]] = cell.new([])
+    let sent: core.Cell[List[String]] = cell.new([])
+    let ended = service_commands.decide_operation(
+        plan,
+        op,
+        case.reviewed,
+        scoped fn(context: Option[String]) -> Result[service_commands.LocalCatalog, String] waits {
+            Ok(service_commands.LocalCatalog(state: "/private", hi: 11, lo: 37))
+        },
+        scoped fn(
+            name: String,
+            state: String,
+            args: List[String],
+        ) -> Result[(u8, Bytes, Bytes), String] waits {
+            assert(name == "fleet_ask" && state == "/private")
+            if args == ["inspect", "json", "11", "37", clone(INSPECT_ID)] {
+                cell.set(reads, cell.get(reads) + 1)
+                let text = if cell.get(reads) == 1 {
+                    clone(case.shown)
+                } else {
+                    clone(case.later)
+                }
+                return Ok((0, string.into_bytes(take text), b""))
+            }
+            // The operation is named before anything is sent.
+            assert(string.contains(collected(said), "hirsel: operation \(READ_ID)\n"))
+            let mut words = ""
+            string.join(mut words, args, " ")
+            collect(sent, words)
+            let (status, text) = view case.reply
+            Ok(
+                if status == 0 {
+                    (0, string.into_bytes(clone(text)), b"")
+                } else {
+                    (status, b"", string.into_bytes(clone(text)))
+                },
+            )
+        },
+        scoped fn(
+            name: String,
+            change: service_commands.RequestChange,
+        ) -> service_commands.RequestAnswer waits {
+            let LookRequest = change else {
+                fail("a decision changed a saved request")
+            }
+            RequestMissing
+        },
+        scoped fn(text: String) -> () waits {
+            collect(said, text)
+        },
+        scoped fn(text: String) -> Option[String] waits {
+            collect(said, text)
+            match case.typed {
+                Some(answer) => clone(answer),
+                None => fail("asked about a request that cannot be decided"),
+            }
+        },
+    )
+    (take ended, collected(said), cell.into_inner(take sent))
+}
+
+fn decide_head(name: String) -> String {
+    "{\"request\":\"\(INSPECT_ID)\",\"principal\":{\"uid\":1001},\"group\":\"\(name)\",\"incarnation\":\"3\""
+}
+
+fn decide_held(name: String, digest: String, left: String) -> String {
+    "\(decide_head(name)),\"phase\":\"awaiting a decision\",\"stage\":\"retirement\",\"plan_digest\":\"\(digest)\",\"intent_digest\":\"11\",\"facts\":{\"stage\":\"retirement\",\"assembly\":\"aa\",\"store\":\"keep\",\"store_id\":null,\"left_running\":[\(left)]},\"intent\":\"0b\"}\n"
+}
+
+fn decide_failed(name: String, detail: String) -> String {
+    "\(decide_head(name)),\"phase\":\"failed\",\"class\":\"denied\",\"detail\":\"\(detail)\"}\n"
+}
+
+fn decide_run(
+    shown: String,
+    typed: Option[Option[String]],
+    reply: (u8, String),
+    later: String,
+) -> DecideRun {
+    DecideRun(
+        shown: clone(shown),
+        later: clone(later),
+        reply: clone(reply),
+        reviewed: None,
+        typed: clone(typed),
+        json: true,
+    )
+}
+
+@test
+fn service_commands_decision_sends_the_typed_answer_once() waits {
+    let held = decide_held("old", INSPECT_DIGEST, "")
+    let newer = "3333333333333333333333333333333333333333333333333333333333333333"
+    let changed = decide_held("old", newer, "{\"param\":\"p\",\"count\":2}")
+    let retiring = "\(decide_head("old")),\"phase\":\"retiring\"}\n"
+    let retired = "\(decide_head("old")),\"phase\":\"retired\"}\n"
+    let refused = decide_failed("old", "the operator refused the decision")
+    let approve = Some(Some("old@3"))
+    let refuse = Some(Some("refuse"))
+    let lost = "\"effect\":\"possible\""
+    let none = "\"effect\":\"none\""
+    let field = "in the field \\\"facts.left_running\\\""
+    let cases: List[
+        (DecideRun, u8, List[String], u64),
+    ] = [
+        (decide_run(held, approve, (0, clone(retired)), ""), 0, ["\"effect\":\"retired\""], 1),
+        (decide_run(held, approve, (0, clone(retiring)), ""), 0, ["\"effect\":\"retiring\""], 1),
+        (decide_run(held, approve, (0, clone(refused)), ""), 1, [clone(none), "not retired"], 1),
+        (decide_run(held, refuse, (0, clone(refused)), ""), 0, [clone(none), "\"Completed\""], 1),
+        (
+            decide_run(held, refuse, (0, clone(retired)), ""),
+            1,
+            ["\"conflict\"", "already approved", "its phase is retired"],
+            1,
+        ),
+        (decide_run(held, approve, (69, ""), changed), 75, [clone(none), clone(field)], 1),
+        (decide_run(held, refuse, (65, ""), changed), 75, [clone(none), clone(field)], 1),
+        (decide_run(held, refuse, (65, ""), held), 75, [clone(lost)], 1),
+        (decide_run(held, approve, (74, ""), held), 75, [clone(lost), "\"op\",\"decide\""], 1),
+        (decide_run(held, refuse, (0, "{}\n"), held), 75, [clone(lost)], 1),
+        (decide_run(held, approve, (77, "denied\n"), held), 1, ["\"code\":\"denied\""], 1),
+        (decide_run(held, Some(None), (0, ""), ""), 75, [clone(none), "there is no terminal"], 0),
+        (decide_run(held, Some(Some("old@4")), (0, ""), ""), 75, [clone(none), "neither old@3"], 0),
+        (decide_run(held, Some(Some("")), (0, ""), ""), 75, [clone(none), "\"held\""], 0),
+        // A reply was lost, or somebody else decided: the command again asks and sends nothing.
+        (
+            decide_run(retired, None, (0, ""), ""),
+            1,
+            ["\"conflict\"", "already decided, and its phase is retired. Nothing was sent"],
+            0,
+        ),
+        (
+            decide_run(refused, None, (0, ""), ""),
+            1,
+            ["\"conflict\"", "its phase is failed: the operator refused the decision"],
+            0,
+        ),
+    ]
+    for (case, status, wanted, decisions) in cases {
+        let (got, _, sent) = decide_fixture(case)
+        assert(got.status == status && got.err == "" && result.is_ok(std.json.size(got.out)))
+        for part in wanted {
+            assert(string.contains(got.out, part))
+        }
+        let verb = if case.typed == refuse {
+            "retire-refuse"
+        } else {
+            "retire-approve"
+        }
+        assert(list.len(sent) == decisions)
+        for words in sent {
+            assert(words == "\(verb) json 11 37 \(INSPECT_ID) old 3 keep 0b \(INSPECT_DIGEST)")
+        }
+    }
+}
+
+@test
+fn service_commands_decision_is_of_the_reviewed_retirement() waits {
+    let held = decide_held("old", INSPECT_DIGEST, "")
+    let mut run = decide_run(held, Some(Some("old@3")), (0, "{}"), held)
+    run.reviewed = Some(clone(held))
+    let (_, _, same) = decide_fixture(run)
+    assert(list.len(same) == 1)
+    run.typed = None
+    for (
+        old,
+        new,
+        field,
+    ) in [
+        ("\"store\":\"keep\"", "\"store\":\"delete\"", "facts.store"),
+        ("\"left_running\":[]", "\"left_running\":[1]", "facts.left_running"),
+        ("\"intent\":\"0b\"", "\"intent\":\"0c\"", "intent"),
+        ("\"plan_digest\":\"2", "\"plan_digest\":\"3", "plan_digest"),
+    ] {
+        let (head, tail) = option.unwrap(string.split_once(held, old))
+        run.reviewed = Some("\(head)\(new)\(tail)")
+        let (got, _, sent) = decide_fixture(run)
+        assert(got.status == 75 && list.is_empty(sent))
+        assert(
+            string.contains(got.out, "\"effect\":\"none\"")
+                && string.contains(got.out, "in the field \\\"\(field)\\\""),
+        )
+    }
+    let facts = "\"stage\":\"creation\",\"plan_digest\":\"\(INSPECT_DIGEST)\",\"facts\":{\"stage\":\"creation\",\"grants\":{\"added\":[],\"dropped\":[]},\"approvals\":null,\"migration\":null,\"classes\":[],\"triggers\":{\"matched\":0,\"held\":0,\"unmatched\":0}}}\n"
+    let deployment = "\(decide_head("old")),\"phase\":\"awaiting a decision\",\(facts)"
+    let (got, _, sent) = decide_fixture(decide_run(deployment, None, (0, ""), ""))
+    assert(got.status == 75 && list.is_empty(sent))
+    assert(string.contains(got.out, "cannot decide deployments"))
+
+    let plan = service(["op", "decide", "@plan.json", "--json"])
+    let DecideSaved(saved) = plan.operation else {
+        fail("not a saved decision")
+    }
+    let release = "{\"domain\":\"hirsel.host.deploy.plan.v2\",\"plan_digest\":\"\(INSPECT_DIGEST)\"}"
+    for (
+        command,
+        facts,
+        retires,
+    ) in [
+        ("host retire", string.from(string.trim(held)), true),
+        ("deploy", clone(release), false),
+    ] {
+        let text = "{\"v\":2,\"command\":\"\(command)\",\"contract\":\"plan\",\"exit\":0,\"operation\":{\"authority\":\"000000000000000b0000000000000025\",\"request_id\":\"\(INSPECT_ID)\",\"id\":\"\(READ_ID)\"},\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"result\":\(facts)}\n"
+        match service_commands.saved_decision(
+            plan,
+            saved,
+            scoped fn(path: String) -> Result[Bytes, String] waits {
+                Ok(string.into_bytes(clone(text)))
+            },
+        ) {
+            Ok((op, _)) => assert(retires && op.request == INSPECT_ID),
+            Error(
+                refused,
+            ) => assert(
+                !retires
+                    && refused.status == 75
+                    && string.contains(refused.out, "cannot decide deployments"),
+            ),
+        }
+    }
+}
+
+@test
+fn service_commands_decision_shows_host_text_safely() waits {
+    let name = "old\\u001b[2J\\u009b1m"
+    let held = decide_held(name, INSPECT_DIGEST, "{\"param\":\"\(name)\",\"count\":2}")
+    let ended = decide_failed(name, name)
+    for shown in [clone(held), clone(ended)] {
+        let mut run = decide_run(shown, Some(Some("refuse")), (0, clone(ended)), "")
+        run.json = false
+        let (got, said, sent) = decide_fixture(run)
+        assert(list.len(sent) == 1 || shown == ended)
+        for ch in table.scalars("\(got.out)\(got.err)\(said)") {
+            let n = char.to_u32(ch)
+            assert(n == 10 || (n >= 32 && (n < 127 || n > 159)))
+        }
+    }
+}
