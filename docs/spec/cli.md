@@ -611,11 +611,36 @@ and both leave the record as it is. A retirement that failed, or that the host r
 because the group or the request does not match, loses its record, so the same command
 makes a new request. Two such commands at once share one request.
 
+### Deciding a held retirement
+
+`hirsel op decide host/CATALOG/REQUEST [--context NAME] [--json]` decides a retirement that waits on
+the host, whoever asked for it. `hirsel op decide @PLAN.json` decides the one that a saved
+`host retire --plan` reply names, and only while the host's request equals that plan. The command shows what
+`op inspect` shows, then asks at the terminal. NAME@INCARNATION approves the retirement and `refuse`
+refuses it. A refused request ends as failed, and its group keeps serving. The answer counts for
+the plan that was shown: the host decides nothing when another plan waits by then. The operation
+ID goes to standard error before the decision is sent.
+
+| The command ends when | Exit | `outcome.kind` | `effect` | `error.code` |
+|---|---|---|---|---|
+| the group is retired | 0 | `Completed` | `retired` | |
+| the host has taken the approval and the group is still retiring | 0 | `Submitted` | `retiring` | |
+| `refuse` was typed and the request has ended without retiring the group | 0 | `Completed` | `none` | |
+| NAME@INCARNATION was typed and the retirement failed | 1 | `Failed` | `none` | `failed` |
+| the request no longer waited for a decision when it was read, or `refuse` was typed and it was already approved | 1 | `Refused` | `none` | `conflict` |
+| there is no terminal, the answer was neither of the two, or the request differs from the saved plan or the one shown | 75 | `AwaitDecision` | `none` | `held` |
+| no complete answer came back to the decision | 75 | `Blocked` | `possible` | `unavailable` |
+
+A request that changed names the first field that differs. After a lost answer, run the same command
+again: it reads the request first, and one that was decided is never decided again. The host does
+not say whose decision it recorded, so the command names the phase and not the person.
+
 This version serves `hirsel login STATE --local`, reads and inspects a host operation by its ID
-or its saved plan, reads a host's groups and node ledger and retires a group. It refuses the other forms by name with
-exit 75: `login --invitation`, `status --context dev`, an absolute `--context` file
-and, for `op get` and `op inspect`, a Store operation. Signing in from another
-machine comes in a follow-up.
+or its saved plan, reads a host's groups and node ledger, retires a group and decides a held retirement.
+It refuses the other forms by name with exit 75: `login --invitation`, `status --context dev`, an
+absolute `--context` file, a Store operation for `op get`, `op inspect` and `op decide`, and for `op decide`
+also a deployment and the options `--decision`, `--approve`, `--package-store` and `--wait`. Signing in
+from another machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the
@@ -763,6 +788,8 @@ See [App hosted releases](app.md#app-8-hosted-release-and-durable-identity) and 
 The plan of a deploy that adds or changes a class shows its class line, with the child's whole grant set and its executor, and holds for a decision. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, hold for a decision that states the class and its count of registered children.
 
 Before submission the client saves the request identity, original precondition, input digest and local input coordinates in a private file under `$XDG_STATE_HOME/hirsel/operations` (default `~/.local/state/hirsel/operations`). It flushes the qualified operation ID on stderr. Resubmission takes the original bytes and request ID.
+
+**Not available in this version:** the rest of this section on `op decide`. It decides only [a held retirement](#deciding-a-held-retirement), at a terminal.
 
 `hirsel op decide OP [--decision FILE] [--wait[=DURATION]]` reads a `host_v1.Decision`. Use `--decision -` for standard input. Without a decision option the command reads an explicit verdict and any held fates from the controlling terminal. The digest identifies the exact plan returned by the host. For example, a decision with no held entries supplies `verdict: Approve, entries: []` and the plan's `plan_digest`. A refusal has no fates. An approval covers every held path or supplies a single `all: Some(Release)` or `all: Some(Cancel)`.
 

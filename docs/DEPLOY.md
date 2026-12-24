@@ -59,6 +59,8 @@ hirsel op inspect @deploy-plan.json
 hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 ```
 
+This version cannot decide a deployment: the last command exits 75 and changes nothing. `hirsel op decide` decides only [the retirement of a group](spec/cli.md#deciding-a-held-retirement).
+
 If the host holds another stage, inspect the current operation with `hirsel op get host/CATALOG/REQUEST --context "$HIRSEL_CONTEXT" --json`, using the operation ID that `hirsel op inspect @deploy-plan.json` shows. See the [operator CLI](spec/cli.md#operator-reads).
 
 ## Check the live release

@@ -1,6 +1,6 @@
 # Store recovery
 
-**Not available in this version.** `hirsel op decide` and `hirsel host adopt` do not work yet, `hirsel op get` and `hirsel op inspect` cannot read a Store operation from its store, and `hirsel store restore` takes neither a Bucket Place (`@PROFILE.json`) nor `--context`. You can restore a local sealed backup into an empty directory, as [below](#drill-a-backup-or-archive), but not bring the restored child into service on a host. Read the notice in each section before you start, and keep the source and its evidence.
+**Not available in this version.** `hirsel host adopt` does not work yet, `hirsel op decide` decides only the retirement of a group, `hirsel op get` and `hirsel op inspect` cannot read a Store operation from its store, and `hirsel store restore` takes neither a Bucket Place (`@PROFILE.json`) nor `--context`. You can restore a local sealed backup into an empty directory, as [below](#drill-a-backup-or-archive), but not bring the restored child into service on a host. Read the notice in each section before you start, and keep the source and its evidence.
 
 Quiesce new writes through the serving owner before changing production routing. Keep the source, its raw MANIFEST or head, journal END records, claim and any externally acknowledged positions. Put operation receipts and verifier output on a separate volume. Record the StoreId and the first failed operation, including its file or key and offset when available.
 
@@ -38,7 +38,7 @@ hirsel store restore --from "$SOURCE" --custody "$CUSTODY" --target "version:mai
 hirsel op inspect "@$EVIDENCE/plan.json"
 ```
 
-**`op decide` does not work in this version, and `op get` does not read a Store plan.** `op inspect` shows the saved restore plan. To carry out a plan you accept, run the same restore again without `--plan`:
+**`op decide` does not take a Store plan in this version, and `op get` does not read one.** `op inspect` shows the saved restore plan. To carry out a plan you accept, run the same restore again without `--plan`:
 
 ```sh
 hirsel store restore --from "$SOURCE" --custody "$CUSTODY" --target "version:main,$VERSION" --to "$CHILD" --json > "$EVIDENCE/restore.json"
