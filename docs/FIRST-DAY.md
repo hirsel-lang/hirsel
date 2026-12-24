@@ -83,7 +83,7 @@ hirsel test --all --grant Stdout --grant Fs
 From `hello`, add the decimal library and review the resulting authority.
 
 ```sh
-hirsel add hirsel.ai/decimal@1.0.2
+hirsel add hirsel.ai/decimal@1.0.3
 hirsel audit
 hirsel test --all --grant Stdout --grant Fs
 ```

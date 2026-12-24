@@ -4,7 +4,7 @@
 
 ## Browsing and adding packages
 
-You can inspect versions and public interfaces directly in the browser. Open [Decimal 1.0.2](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/1.0.2) or [search the catalog](https://pkg.hirsel.ai/search); Hirsel points at `https://pkg.hirsel.ai` out of the box.
+You can inspect versions and public interfaces directly in the browser. Open [Decimal 1.0.3](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/1.0.3) or [search the catalog](https://pkg.hirsel.ai/search); Hirsel points at `https://pkg.hirsel.ai` out of the box.
 
 Publishers can attach a `README.md` or `USAGE.md` to a version (for example, [the Archive README](https://pkg.hirsel.ai/p/hirsel.ai/archive@1/1.0.2/README.html)). The service authenticates those bytes with the version and labels them as untrusted publisher text.
 
