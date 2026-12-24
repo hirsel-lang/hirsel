@@ -50,6 +50,12 @@ pub type RemarkDetails: key {
     scope: Option[String],
     symbol: Option[String],
     reason: Option[String],
+    pass: Option[String],
+    reason_kind: Option[String],
+    decision_evidence: Option[String],
+    estimated_upside: Option[ResidualCost],
+    next_step: Option[String],
+    decision_id: Option[String],
     target: Option[String],
     features: List[String],
     selected: Option[String],
@@ -539,30 +545,93 @@ fn opt_details_features(doc: std.json.Json) -> Result[List[String], String] {
     }
 }
 
-fn req_cost_u64(doc: std.json.Json, key: String) -> Result[u64, String] {
+fn req_cost_u64(doc: std.json.Json, field: String, key: String) -> Result[u64, String] {
     let Some(v) = std.json.field(doc, key) else {
-        return Error("remark details 'residual_cost' is missing '\(key)'")
+        return Error("remark details '\(field)' is missing '\(key)'")
     }
     let Some(n) = std.json.as_u64(v) else {
-        return Error("remark details 'residual_cost.\(key)' must be a non-negative integer")
+        return Error("remark details '\(field).\(key)' must be a non-negative integer")
     }
     Ok(n)
 }
 
-fn opt_residual_cost(doc: std.json.Json) -> Result[Option[ResidualCost], String] {
-    match std.json.field(doc, "residual_cost") {
+fn opt_residual_cost(doc: std.json.Json, field: String) -> Result[Option[ResidualCost], String] {
+    match std.json.field(doc, field) {
         None => Ok(None),
         Some(v) => match v {
-            Null => Ok(None),
+            Null if field == "residual_cost" => Ok(None),
             Obj(_) => {
-                let insns = req_cost_u64(v, "insns")?
-                let spills = req_cost_u64(v, "spills")?
-                let calls = req_cost_u64(v, "calls")?
+                let insns = req_cost_u64(v, field, "insns")?
+                let spills = req_cost_u64(v, field, "spills")?
+                let calls = req_cost_u64(v, field, "calls")?
                 Ok(Some(ResidualCost(insns: insns, spills: spills, calls: calls)))
             },
-            _ => Error("remark details field 'residual_cost' must be an object"),
+            _ => Error("remark details field '\(field)' must be an object"),
         },
     }
+}
+
+fn decision_pass(doc: std.json.Json, selected: Option[String]) -> Result[Option[String], String] {
+    if selected == Some("forwarding") {
+        if let (
+            Some(body),
+            Some(call),
+            Some(pass),
+        ) = (
+            std.json.field(doc, "body"),
+            std.json.field(doc, "call"),
+            std.json.field(doc, "pass"),
+        ) {
+            if option.is_some(std.json.as_u64(body)) && option.is_some(std.json.as_u64(call)) {
+                if let Some(index) = std.json.as_u64(pass) {
+                    return Ok(Some("\(index)"))
+                }
+            }
+        }
+    }
+    opt_details_str(doc, "pass")
+}
+
+fn decision_evidence(doc: std.json.Json) -> Result[Option[String], String] {
+    let Some(value) = std.json.field(doc, "decision_evidence") else {
+        return Ok(None)
+    }
+    let Obj(_) = value else {
+        return Error("decision_evidence must be an object")
+    }
+    let mut out = ""
+    std.json.push_canonical(mut out, value) ?=> |_| "invalid decision_evidence"
+    Ok(Some(take out))
+}
+
+fn decision_ranges(doc: std.json.Json) -> Result[Option[List[(u64, u64)]], String] {
+    if let Some(value) = std.json.field(doc, "emitted") {
+        if let Arr(ranges) = value {
+            let mut out: List[(u64, u64)] = []
+            for pair in ranges {
+                if list.is_empty(out) && option.is_none(std.json.array_len(pair)) {
+                    return emitted_ranges(doc)
+                }
+                let (
+                    Some(a),
+                    Some(b),
+                ) = (std.json.array_get(pair, 0), std.json.array_get(pair, 1)) else {
+                    return Error("expected an emitted address pair")
+                }
+                let (Some(start), Some(end)) = (std.json.as_u64(a), std.json.as_u64(b)) else {
+                    return Error("expected unsigned emitted addresses")
+                }
+                if std.json.array_len(pair) != Some(2) || start >= end {
+                    return Error("invalid emitted range")
+                }
+                list.push(mut out, (start, end))
+            }
+            if !list.is_empty(out) {
+                return Ok(Some(take out))
+            }
+        }
+    }
+    emitted_ranges(doc)
 }
 
 fn opt_fact(doc: std.json.Json) -> Result[Option[RemarkFact], String] {
@@ -605,11 +674,27 @@ pub fn parse_remark_details(details: String) -> Result[RemarkDetails, String] {
         let target = opt_details_str(doc, "target")?
         let features = opt_details_features(doc)?
         let selected = opt_details_str(doc, "selected")?
-        let residual_cost = opt_residual_cost(doc)?
+        let residual_cost = opt_residual_cost(doc, "residual_cost")?
+        let reason_kind = opt_details_str(doc, "reason_kind")?
+        if option.is_some(std.json.field(doc, "reason_kind")) {
+            match reason_kind {
+                Some("safety_limit")
+                    | Some("profitability")
+                    | Some("unsupported")
+                    | Some("unavailable_data") => {},
+                _ => return Error("unknown remark reason_kind"),
+            }
+        }
         Ok(RemarkDetails(
             scope: scope,
             symbol: symbol,
             reason: reason,
+            pass: decision_pass(doc, selected)?,
+            reason_kind: reason_kind,
+            decision_evidence: decision_evidence(doc)?,
+            estimated_upside: opt_residual_cost(doc, "estimated_upside")?,
+            next_step: opt_details_str(doc, "next_step")?,
+            decision_id: opt_details_str(doc, "decision_id")?,
             target: target,
             features: take features,
             selected: selected,
@@ -617,7 +702,7 @@ pub fn parse_remark_details(details: String) -> Result[RemarkDetails, String] {
             fact: opt_fact(doc)?,
             cost: opt_cost(doc)?,
             inlined_at: inline_path(doc)?,
-            emitted: emitted_ranges(doc)?,
+            emitted: decision_ranges(doc)?,
         ))
     }
 }
@@ -676,6 +761,7 @@ pub fn read_remarks_from_object(raw: Bytes) -> Result[Option[List[SourceRemark]]
     let obj = object.parse(raw)?
     match object.section_uncompressed_bytes(raw, obj, REMARK_SECTION)? {
         Some(sec_bytes) => Ok(Some(parse_remarks_json(sec_bytes)?)),
+        None if obj.format == Elf => Ok(Some([])),
         None => Ok(None),
     }
 }

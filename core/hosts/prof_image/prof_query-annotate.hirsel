@@ -195,6 +195,13 @@ pub type AnnotateAllocation {
     estimated_bytes: f64,
 }
 
+pub type Annotation {
+    rows: List[AnnotateLine],
+    limit: u64,
+    total: u64,
+    misses: Misses,
+}
+
 pub type AnnotateLine {
     file: String,
     line: u32,
@@ -289,7 +296,7 @@ pub fn query_annotate(
     p: hprof_format.Hprof,
     target: String,
     limit: u64,
-) -> Result[prof_export.Table[AnnotateLine], String] {
+) -> Result[Annotation, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
@@ -601,7 +608,24 @@ pub fn query_annotate(
             ),
         )
     }
-    Ok(prof_export.Table(rows: take lines, limit: limit, total: kn))
+    let event = option.unwrap_or(hprof_format.meta_get(p, "primary_event"), "")
+    let all = decisions(p, event, false, map.new())?
+    let mut selected_rows: List[Decision] = []
+    for r in all.rows {
+        let hit = match line_target {
+            Some(ln) => r.file == file_target && r.line == ln,
+            None => match_fns_has(match_fns, r.owner),
+        }
+        if hit {
+            list.push(mut selected_rows, clone(r))
+        }
+    }
+    let misses = rank_decisions(
+        DecisionTable(index: map.new(), rows: take selected_rows),
+        remarks_available(p),
+        limit,
+    )
+    Ok(Annotation(rows: take lines, limit: limit, total: kn, misses: take misses))
 }
 
 fn write_residual_cost(mut doc: std.json.Builder, rc: image.ResidualCost) {
@@ -617,7 +641,7 @@ fn write_residual_cost(mut doc: std.json.Builder, rc: image.ResidualCost) {
 
 pub fn write_annotate(
     mut doc: std.json.Builder,
-    t: prof_export.Table[AnnotateLine],
+    t: Annotation,
     code: Option[CodeView],
 ) -> Result[(), String] {
     std.json.begin_object(mut doc)
@@ -641,6 +665,9 @@ pub fn write_annotate(
         write_cpu(mut doc, k.cpu)
         std.json.builder_field_array(mut doc, "remarks")
         for r in k.remarks {
+            if r.outcome == "missed" && option.is_none(r.llvm) {
+                continue
+            }
             std.json.begin_object(mut doc)
             std.json.builder_field_str(mut doc, "measurement_basis", "static")
             std.json.builder_field_str(mut doc, "scope", r.scope)
@@ -706,7 +733,10 @@ pub fn write_annotate(
         std.json.end_object(mut doc)
     }
     std.json.end_array(mut doc)
-    prof_export.write_table_cap(mut doc, t)
+    std.json.builder_field_u64(mut doc, "limit", t.limit)
+    std.json.builder_field_u64(mut doc, "returned_rows", list.len(t.rows))
+    std.json.builder_field_bool(mut doc, "truncated", t.total > list.len(t.rows))
+    write_misses(mut doc, t.misses, "")
     if let Some(v) = code {
         write_code(mut doc, v)
     }
@@ -967,6 +997,7 @@ pub type DiffEntry {
 }
 
 pub type DiffResult {
+    misses: Option[MissDiff],
     base_quality: QualityReport,
     head_quality: QualityReport,
     event: String,
@@ -1348,6 +1379,7 @@ fn compare(
     )
     list.truncate(mut per_unit, limit)
     Ok(DiffResult(
+        misses: compare_misses(base, head, ev, limit)?,
         base_quality: take bq,
         absolute: take absolute,
         per_unit: take per_unit,
@@ -1376,12 +1408,18 @@ fn diff_match_name(m: DiffMatch) -> String {
 
 pub fn write_diff(mut doc: std.json.Builder, r: DiffResult) -> Result[(), String] {
     std.json.begin_object(mut doc)
-    diff_fields(mut doc, r, "")?
+    diff_fields(mut doc, r, "", "")?
     std.json.end_object(mut doc)
     Ok(())
 }
 
-fn diff_fields(mut doc: std.json.Builder, r: DiffResult, path: String) -> Result[(), String] {
+fn diff_fields(
+    mut doc: std.json.Builder,
+    r: DiffResult,
+    base_path: String,
+    path: String,
+) -> Result[(), String] {
+    write_miss_diff(mut doc, r.misses, base_path, path)
     std.json.builder_key(mut doc, "head_quality")
     write_quality(mut doc, r.head_quality)?
     std.json.builder_field_str(mut doc, "event", r.event)
@@ -1512,6 +1550,7 @@ pub type RemarksDynamicContext {
 }
 
 pub type RemarksResult {
+    misses: Misses,
     static_summary: RemarksStaticSummary,
     dynamic_context: Option[RemarksDynamicContext],
     groups: prof_export.Table[RemarkGroupRow],
@@ -1565,6 +1604,9 @@ fn add_remark_acc(
     }
     summary.total_static_count += count
     add_residual(mut summary.residual_cost, details.residual_cost)
+    if outcome == "missed" {
+        return
+    }
 
     let site = RemarkSiteRef(
         def_path: clone(def_path),
@@ -1792,16 +1834,22 @@ pub fn query_remarks(p: hprof_format.Hprof, limit: u64) -> Result[RemarksResult,
                 static_count: g.static_count,
                 residual_cost: clone(g.residual_cost),
                 sample_sites: clone(g.sample_sites),
-                dynamic: Some(RemarkGroupDynamic(
-                    samples: dyn_samples,
-                    period: dyn_period,
-                    share_pct: prof_export.ratio(dyn_period, context.total_period, 100.0),
-                )),
+                dynamic: if dyn_samples == 0
+                    || hprof_format.meta_get(p, "cpu_enabled") == Some("0") {
+                    None
+                } else {
+                    Some(RemarkGroupDynamic(
+                        samples: dyn_samples,
+                        period: dyn_period,
+                        share_pct: prof_export.ratio(dyn_period, context.total_period, 100.0),
+                    ))
+                },
             ),
         )
     }
     Ok(RemarksResult(
         static_summary: summary,
+        misses: missed(p, context.primary_event, limit)?,
         dynamic_context: Some(take context),
         groups: prof_export.Table(rows: take rows, limit: limit, total: total_groups),
     ))
@@ -1869,6 +1917,7 @@ pub fn query_remarks_static(
     }
     Ok(RemarksResult(
         static_summary: summary,
+        misses: static_misses(remarks, limit)?,
         dynamic_context: None,
         groups: prof_export.Table(rows: take rows, limit: limit, total: total_groups),
     ))
@@ -1892,6 +1941,7 @@ fn write_remarks_context(mut doc: std.json.Builder, context: Option[RemarksDynam
 
 pub fn write_remarks(mut doc: std.json.Builder, r: RemarksResult) {
     std.json.begin_object(mut doc)
+    write_misses(mut doc, r.misses, "")
     std.json.builder_field_str(
         mut doc,
         "measurement_separation",
@@ -1905,7 +1955,11 @@ pub fn write_remarks(mut doc: std.json.Builder, r: RemarksResult) {
     std.json.builder_key(mut doc, "applied_sites")
     prof_export.write_count(mut doc, r.static_summary.applied_sites)
     std.json.builder_key(mut doc, "missed_sites")
-    prof_export.write_count(mut doc, r.static_summary.missed_sites)
+    if r.misses.available {
+        prof_export.write_count(mut doc, r.misses.rows.total)
+    } else {
+        std.json.builder_null(mut doc)
+    }
     std.json.builder_key(mut doc, "other_sites")
     prof_export.write_count(mut doc, r.static_summary.other_sites)
     std.json.builder_key(mut doc, "total_static_count")
@@ -2165,7 +2219,7 @@ fn breakdown(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Brea
         figure(mut waits_by_cause, "\(row.state) \(row.cause) open_ns", Some(real(row.open_ns)))
     }
     let mut costs = figures([])
-    for row in costs_for(p, int.U64_MAX, q)?.rows.rows {
+    for row in costs_for(p, int.U64_MAX, q, false)?.rows.rows {
         if let Some(o) = view row.observed {
             let key = "\(row.file):\(row.line):\(row.col) \(row.kind) \(row.outcome)"
             figure(mut costs, "\(key) executions", number_value(o.executions))
@@ -2292,6 +2346,7 @@ pub fn comparison(
                 )
             }
         }
+        miss_diff_text(mut out, r.misses, base_path, head_path)
         changed_text(mut out, "Stage", a.stages, z.stages, bw, hw)
         changed_text(mut out, "Wait", a.waits, z.waits, bw, hw)
         changed_text(mut out, "I/O", a.io, z.io, bw, hw)
@@ -2332,7 +2387,7 @@ pub fn comparison(
     std.json.builder_key(mut b, "quality")
     write_quality(mut b, bq)?
     std.json.builder_field_object(mut b, "result")
-    diff_fields(mut b, r, head_path)?
+    diff_fields(mut b, r, base_path, head_path)?
     write_command(mut b, command, args)
     for (side, path) in [("base_archive", clone(base_path)), ("head_archive", clone(head_path))] {
         std.json.builder_field_object(mut b, side)
@@ -2382,4 +2437,202 @@ pub fn comparison(
     std.json.end_object(mut b)
     std.json.end_object(mut b)
     Ok("\(std.json.finish_builder(take b))\n")
+}
+
+pub type MissChange {
+    base: Option[Decision],
+    head: Option[Decision],
+    weight: u64,
+}
+
+pub type MissDiff {
+    reasons: List[(String, u64, u64)],
+    groups: List[(String, prof_export.Table[MissChange])],
+}
+
+fn decision_changed(a: Decision, z: Decision) -> bool {
+    a.samples != z.samples
+        || a.period != z.period
+        || a.count != z.count
+        || a.details.reason_kind != z.details.reason_kind
+        || a.details.reason != z.details.reason
+        || a.details.estimated_upside != z.details.estimated_upside
+        || a.details.next_step != z.details.next_step
+        || a.details.decision_evidence != z.details.decision_evidence
+        || a.details.fact != z.details.fact
+        || a.details.residual_cost != z.details.residual_cost
+}
+
+fn reason_total(t: DecisionTable, reason: String) -> u64 {
+    let mut total = 0u64
+    for r in t.rows {
+        if r.outcome == "missed"
+            && option.unwrap_or(clone(r.details.reason_kind), "unclassified") == reason {
+            total += 1
+        }
+    }
+    total
+}
+
+fn ranked_changes(take changes: List[MissChange], limit: u64) -> prof_export.Table[MissChange] {
+    let mut rows = take changes
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: MissChange, b: MissChange) -> Order {
+            order.compare(b.weight, a.weight)
+        },
+    )
+    prof_export.capped(take rows, limit)
+}
+
+fn compare_misses(
+    base: hprof_format.Hprof,
+    head: hprof_format.Hprof,
+    event: String,
+    limit: u64,
+) -> Result[Option[MissDiff], String] {
+    if !remarks_available(base) || !remarks_available(head) {
+        return Ok(None)
+    }
+    let before = decisions(base, event, true, map.new())?
+    let after = decisions(head, event, true, before.index)?
+    let mut resolved: List[MissChange] = []
+    let mut added: List[MissChange] = []
+    let mut changed: List[MissChange] = []
+    for a in before.rows {
+        let Some(i) = map.get(after.index, decision_key(a, true)) else {
+            list.push(mut resolved, MissChange(base: Some(clone(a)), head: None, weight: a.period))
+            continue
+        }
+        let z = view after.rows[i]
+        if z.outcome == "applied" {
+            list.push(
+                mut resolved,
+                MissChange(base: Some(clone(a)), head: Some(clone(z)), weight: a.period),
+            )
+        } else if decision_changed(a, z) {
+            list.push(
+                mut changed,
+                MissChange(
+                    base: Some(clone(a)),
+                    head: Some(clone(z)),
+                    weight: std.order.max(a.period, z.period),
+                ),
+            )
+        }
+    }
+    for z in after.rows {
+        if z.outcome == "missed" && !map.contains(before.index, decision_key(z, true)) {
+            list.push(mut added, MissChange(base: None, head: Some(clone(z)), weight: z.period))
+        }
+    }
+    let mut reasons: List[(String, u64, u64)] = []
+    for k in ["safety_limit", "profitability", "unsupported", "unavailable_data", "unclassified"] {
+        list.push(mut reasons, (clone(k), reason_total(before, k), reason_total(after, k)))
+    }
+    Ok(Some(MissDiff(
+        reasons: take reasons,
+        groups: [
+            ("resolved_misses", ranked_changes(take resolved, limit)),
+            ("new_misses", ranked_changes(take added, limit)),
+            ("changed_misses", ranked_changes(take changed, limit)),
+        ],
+    )))
+}
+
+fn change_period(side: Option[Decision]) -> Option[f64] {
+    let Some(r) = view side else {
+        return None
+    }
+    number_value(measured_period(r))
+}
+
+fn write_miss_diff(mut b: std.json.Builder, diff: Option[MissDiff], base: String, head: String) {
+    std.json.builder_field_object(mut b, "missed_optimizations")
+    let Some(d) = view diff else {
+        std.json.builder_field_str(mut b, "status", "unavailable")
+        std.json.builder_field_str(mut b, "reason", "missing compiler remarks in base or head")
+        std.json.builder_field_null(mut b, "count")
+        std.json.end_object(mut b)
+        return
+    }
+    std.json.builder_field_str(mut b, "status", "compared")
+    std.json.builder_field_bool(mut b, "measured_cost_deduped", true)
+    std.json.builder_field_object(mut b, "by_reason_kind")
+    for (reason, a, z) in d.reasons {
+        write_delta(mut b, reason, change(Some(real(a)), Some(real(z))))
+    }
+    std.json.end_object(mut b)
+    for (name, group) in d.groups {
+        std.json.builder_field_u64(mut b, "\(name)_count", group.total)
+        std.json.builder_field_array(mut b, name)
+        for row in group.rows {
+            std.json.begin_object(mut b)
+            std.json.builder_key(mut b, "base")
+            match row.base {
+                Some(r) => write_decision(mut b, r, base),
+                None => std.json.builder_null(mut b),
+            }
+            std.json.builder_key(mut b, "head")
+            match row.head {
+                Some(r) => write_decision(mut b, r, head),
+                None => std.json.builder_null(mut b),
+            }
+            write_delta(
+                mut b,
+                "actual_measured_cost",
+                change(change_period(row.base), change_period(row.head)),
+            )
+            if let Some(a) = view row.base {
+                if let Some(z) = view row.head {
+                    write_value(mut b, "count_delta", Some(real(z.count) - real(a.count)))
+                    if let (
+                        Some(x),
+                        Some(y),
+                    ) = (a.details.estimated_upside, z.details.estimated_upside) {
+                        std.json.builder_field_object(mut b, "estimated_upside_delta")
+                        write_value(mut b, "insns", Some(real(y.insns) - real(x.insns)))
+                        write_value(mut b, "spills", Some(real(y.spills) - real(x.spills)))
+                        write_value(mut b, "calls", Some(real(y.calls) - real(x.calls)))
+                        std.json.end_object(mut b)
+                    } else {
+                        std.json.builder_field_null(mut b, "estimated_upside_delta")
+                    }
+                }
+            }
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+    }
+    std.json.end_object(mut b)
+}
+
+fn miss_diff_text(mut out: String, diff: Option[MissDiff], base: String, head: String) {
+    let Some(d) = view diff else {
+        string.push(
+            mut out,
+            "Missed optimizations unavailable · missing compiler remarks in base or head\n",
+        )
+        return
+    }
+    string.push(mut out, "Missed optimizations compared · exclusive samples\n")
+    for (reason, a, z) in d.reasons {
+        string.push(mut out, "  \(reason) \(a) → \(z)")
+    }
+    string.push(mut out, "\n")
+    for (name, group) in d.groups {
+        string.push(mut out, "\(name) \(group.total)\n")
+        for row in group.rows {
+            if let Some(r) = view row.base {
+                string.push(mut out, "  Base \(decision_text(r))\n  \(decision_command(base, r))\n")
+            }
+            if let Some(r) = view row.head {
+                string.push(mut out, "  Head \(decision_text(r))\n  \(decision_command(head, r))\n")
+            } else {
+                string.push(mut out, "  Head eliminated\n")
+            }
+            let delta = difference(change_period(row.base), change_period(row.head))
+            string.push(mut out, "  Period change \(signed_value(delta))\n")
+        }
+    }
 }

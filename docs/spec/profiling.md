@@ -1369,6 +1369,58 @@ sequential compares. Every row's details carry `"evidence": "static"`: these cou
 sites, not executions. The profiler takes the rows only from a file whose GNU build ID
 matches the sampled image. `hirsel prof run` on a package makes the file itself.
 
+### Missed optimizations
+
+A native remark is the nine-element array
+`[def_path, instance, file, line, col, kind, outcome, count, details]`.
+The compiler records decisions with outcomes `missed`, `applied`, `unknown`
+or `required`. The reader also accepts existing source cost outcomes.
+Kinds include `direct_check`, `direct_inlining`, `direct_specialization`,
+`direct_copy`, `direct_spill`, `direct_reload`, `direct_register_copy`,
+`direct_store`, `direct_value`, `direct_result`, `direct_allocation`,
+`direct_reference_count`, `direct_release`, `direct_cse`, `direct_licm`,
+`direct_address_fold`, `direct_const_mat`, `direct_unroll` and `direct_vectorize`.
+
+The v7 archive keeps the original details object. Its scope and evidence stay
+`static`. The following optional fields describe the pass that made the decision.
+
+| Field | Meaning |
+| --- | --- |
+| `pass` | Compiler pass name. |
+| `reason_kind` | One of `safety_limit`, `profitability`, `unsupported` or `unavailable_data`. An absent classification stays null, even when `reason` is present. |
+| `decision_evidence` | JSON object of pass facts or thresholds, stored in the query as compact canonical JSON alongside `fact`, `cost` and `residual_cost`. |
+| `estimated_upside` | Potential savings in static instructions, spills and calls. Like `residual_cost`, requires nonnegative integer `insns`, `spills` and `calls`. |
+| `next_step` | Suggested action. Missing advice and missing estimates are null. |
+| `decision_id` | Stable identity such as `<instance>:<kind>:<pass>:<reason>@<file>:<line>:<col>`. |
+
+Summary, causes, costs, remarks and annotation show `missed_optimizations`
+ordered by measured period and then static count. Each row identifies the
+function, source, inline path and command to annotate its code. A standalone
+query without a supplied archive path prints `<archive>` in the command.
+The reader merges copies with the same decision ID, falling back to instance,
+kind, pass, reason, file, line and column. `deduped_sites` counts copies removed.
+The decision count precedes the display limit. Missing compiler remarks give
+`status: "unavailable"` and a null count. An observed census with no misses has count zero.
+
+`actual_measured_cost` reports samples and period of the primary CPU event.
+Each stack contributes once, at the nearest matching frame. The narrowest
+half-open `emitted` range wins, then compiler order. Both arrays of address
+pairs and flattened pairs are accepted. Without a PC match the reader uses
+the nearest matching function and source line. It uses line totals only when
+the event has no raw samples. `measured_cost_deduped` records this exclusive
+assignment. Disabled sampling or absent attribution yields null. A sample
+locates work at the decision site. It cannot establish how much work a change
+would save. Estimates never enter the measured total.
+
+Diff matches by decision ID and otherwise uses the source key above with the
+definition path in place of the instance. `resolved_misses` pairs a base miss
+with an applied decision or a null head when it disappeared. `new_misses`
+has a null base. `changed_misses` shows both versions of a continuing miss.
+Period deltas are head minus base and stay null if either observation is
+absent. The five `by_reason_kind` totals include `unclassified` for omitted
+classifications. They cover all decisions before the per-group display limit.
+If either profile lacks compiler remarks the comparison is unavailable.
+
 ### Source costs
 
 `hirsel prof costs FILE` lists the expressions that made a program copy, allocate, count

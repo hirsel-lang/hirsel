@@ -61,6 +61,7 @@ pub type CostOutcome {
 }
 
 pub type CostsResult {
+    misses: Misses,
     // None when the file carries no compiler remarks, so nothing is known about its costs.
     outcomes: Option[List[CostOutcome]],
     dynamic_context: Option[RemarksDynamicContext],
@@ -259,6 +260,7 @@ fn cost_outcomes(rows: List[CostRow]) -> List[CostOutcome] {
 
 fn finish_costs(
     take t: CostTable,
+    take misses: Misses,
     remarks: u64,
     take context: Option[RemarksDynamicContext],
     memory_recorded: bool,
@@ -275,6 +277,7 @@ fn finish_costs(
     }
     sort_costs(mut rows)
     CostsResult(
+        misses: take misses,
         outcomes: take outcomes,
         dynamic_context: take context,
         memory_recorded: memory_recorded,
@@ -303,6 +306,11 @@ fn cost_spans(rows: List[CostRow]) -> List[CostSpan] {
             }
         }
     }
+    index_spans(mut out)
+    take out
+}
+
+fn index_spans(mut out: List[CostSpan]) {
     std.list.sort_stable(
         mut out,
         scoped fn(a: CostSpan, b: CostSpan) -> Order {
@@ -314,7 +322,6 @@ fn cost_spans(rows: List[CostRow]) -> List[CostSpan] {
         reach = std.order.max(reach, out[i].end)
         out[i].reach = reach
     }
-    take out
 }
 
 // The spans that hold `address`. A row can have more than one of them.
@@ -562,13 +569,14 @@ pub fn query_costs(p: hprof_format.Hprof, limit: u64) -> Result[CostsResult, Str
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    costs_for(p, limit, compute_quality(p)?)
+    costs_for(p, limit, compute_quality(p)?, true)
 }
 
 fn costs_for(
     p: hprof_format.Hprof,
     limit: u64,
     quality: QualityReport,
+    include_misses: bool,
 ) -> Result[CostsResult, String] {
     let context = context_for(p, quality)?
     let mut t = CostTable(index: map.new(), rows: list.new())
@@ -589,6 +597,11 @@ fn costs_for(
     observe_costs(p, mut t.rows, context)
     Ok(finish_costs(
         take t,
+        if include_misses {
+            missed(p, context.primary_event, limit)?
+        } else {
+            rank_decisions(DecisionTable(index: map.new(), rows: []), false, limit)
+        },
         list.len(p.codegen_remarks),
         Some(take context),
         hprof_format.meta_get(p, "memory_enabled") == Some("1"),
@@ -611,7 +624,16 @@ pub fn query_costs_static(
         let parsed = image.validate_direct_remark(r)?
         add_cost(mut t, r.def_path, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
     }
-    Ok(finish_costs(take t, list.len(remarks), None, false, 0, [], limit))
+    Ok(finish_costs(
+        take t,
+        static_misses(remarks, limit)?,
+        list.len(remarks),
+        None,
+        false,
+        0,
+        [],
+        limit,
+    ))
 }
 
 fn write_amount(mut doc: std.json.Builder, key: String, a: image.Amount) {
@@ -689,6 +711,16 @@ fn write_place(mut doc: std.json.Builder, key: String, place: Option[image.CostP
     }
 }
 
+fn write_inline_path(mut doc: std.json.Builder, calls: List[image.CallPlace]) {
+    std.json.builder_field_array(mut doc, "inlined_at")
+    for call in calls {
+        std.json.begin_object(mut doc)
+        write_position(mut doc, call.file, call.line, call.col)
+        std.json.end_object(mut doc)
+    }
+    std.json.end_array(mut doc)
+}
+
 fn write_sites(mut doc: std.json.Builder, sites: List[CostSiteRow]) {
     std.json.builder_key(mut doc, "total_sites")
     prof_export.write_count(mut doc, list.len(sites))
@@ -696,13 +728,7 @@ fn write_sites(mut doc: std.json.Builder, sites: List[CostSiteRow]) {
     for i in 0u64 .. std.order.min(list.len(sites), max_sites) {
         std.json.begin_object(mut doc)
         std.json.builder_field_str(mut doc, "definition", sites[i].definition)
-        std.json.builder_field_array(mut doc, "inlined_at")
-        for call in sites[i].inlined_at {
-            std.json.begin_object(mut doc)
-            write_position(mut doc, call.file, call.line, call.col)
-            std.json.end_object(mut doc)
-        }
-        std.json.end_array(mut doc)
+        write_inline_path(mut doc, sites[i].inlined_at)
         std.json.builder_key(mut doc, "emitted")
         match sites[i].emitted {
             Some(ranges) => {
@@ -770,7 +796,14 @@ fn write_observation(mut doc: std.json.Builder, o: CostObservation) {
 }
 
 pub fn write_costs(mut doc: std.json.Builder, r: CostsResult) {
+    write_cost_report(mut doc, r, true)
+}
+
+fn write_cost_report(mut doc: std.json.Builder, r: CostsResult, include_misses: bool) {
     std.json.begin_object(mut doc)
+    if include_misses {
+        write_misses(mut doc, r.misses, "")
+    }
     std.json.builder_field_str(
         mut doc,
         "measurement_separation",
@@ -1040,9 +1073,10 @@ fn site_text(mut out: String, r: CostRow) {
 /// The same result for a person to read.
 pub fn costs_text(r: CostsResult) -> String {
     let Some(outcomes) = view r.outcomes else {
-        return "This file carries no compiler remarks, so its source costs are unknown.\nCapture with `hirsel prof run`, or build with `hirsel build --report-frames`.\n"
+        return "Missed optimizations unavailable. This file carries no compiler remarks, so its source costs are unknown.\nCapture with `hirsel prof run`, or build with `hirsel build --report-frames`.\n"
     }
     let mut out = "Estimates count sites in the compiled code, not executions.\n"
+    misses_text(mut out, r.misses, "")
     for o in outcomes {
         let kind = spoken_kind(o.kind)
         string.push(mut out, "  \(kind), \(o.outcome): \(plural(o.expressions, "expression"))\n")
@@ -1093,4 +1127,443 @@ pub fn costs_text(r: CostsResult) -> String {
         )
     }
     take out
+}
+
+type DecisionKey: key =
+    Identified(String)
+    | AtSource(String, String, Option[String], Option[String], String, u32, u32)
+
+pub type Decision {
+    def_path: String,
+    instance: String,
+    owner: u64,
+    file: String,
+    line: u32,
+    col: u32,
+    kind: String,
+    outcome: String,
+    count: u64,
+    details: image.RemarkDetails,
+    sites: List[CostSiteRow],
+    samples: u64,
+    period: u64,
+}
+
+type DecisionTable {
+    index: Map[DecisionKey, u64],
+    rows: List[Decision],
+}
+
+pub type Misses {
+    available: bool,
+    deduped_sites: u64,
+    rows: prof_export.Table[Decision],
+}
+
+fn decision_key(r: Decision, comparing: bool) -> DecisionKey {
+    if let Some(id) = r.details.decision_id {
+        return Identified(clone(id))
+    }
+    let owner = if comparing {
+        clone(r.def_path)
+    } else {
+        clone(r.instance)
+    }
+    AtSource(
+        take owner,
+        clone(r.kind),
+        clone(r.details.pass),
+        clone(r.details.reason),
+        clone(r.file),
+        r.line,
+        r.col,
+    )
+}
+
+fn add_decision(mut t: DecisionTable, take r: Decision, comparing: bool) {
+    let key = decision_key(r, comparing)
+    let site = CostSiteRow(
+        definition: clone(r.def_path),
+        inlined_at: clone(r.details.inlined_at),
+        emitted: clone(r.details.emitted),
+    )
+    if let Some(i) = option.copied(map.get(t.index, key)) {
+        if t.rows[i].outcome == r.outcome {
+            list.push(mut t.rows[i].sites, take site)
+        }
+        return
+    }
+    let i = list.len(t.rows)
+    map.insert(mut t.index, take key, i)
+    list.push(mut t.rows, take r)
+    list.push(mut t.rows[i].sites, take site)
+}
+
+fn rank_decisions(take table: DecisionTable, available: bool, limit: u64) -> Misses {
+    let DecisionTable(rows: take found, ..) = take table
+    let mut rows = take found
+    let mut duplicates = 0u64
+    for row in rows {
+        duplicates += list.len(row.sites) - 1
+    }
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: Decision, b: Decision) -> Order {
+            std.order.then(order.compare(b.period, a.period), order.compare(b.count, a.count))
+        },
+    )
+    Misses(
+        available: available,
+        deduped_sites: duplicates,
+        rows: prof_export.capped(take rows, limit),
+    )
+}
+
+fn static_misses(remarks: List[image.SourceRemark], limit: u64) -> Result[Misses, String] {
+    let mut t = DecisionTable(index: map.new(), rows: [])
+    for r in remarks {
+        if r.outcome == "missed" {
+            add_decision(
+                mut t,
+                Decision(
+                    def_path: clone(r.def_path),
+                    instance: clone(r.instance),
+                    owner: 0,
+                    file: clone(r.file),
+                    line: r.line,
+                    col: r.col,
+                    kind: clone(r.kind),
+                    outcome: clone(r.outcome),
+                    count: r.count,
+                    details: image.validate_direct_remark(r)?,
+                    sites: [],
+                    samples: 0,
+                    period: 0,
+                ),
+                false,
+            )
+        }
+    }
+    Ok(rank_decisions(take t, !list.is_empty(remarks), limit))
+}
+
+fn remarks_available(p: hprof_format.Hprof) -> bool {
+    !list.is_empty(p.codegen_remarks)
+        && hprof_format.meta_get(p, "compiler_remarks") != Some("missing")
+}
+
+fn decisions(
+    p: hprof_format.Hprof,
+    event: String,
+    comparing: bool,
+    base: Map[DecisionKey, u64],
+) -> Result[DecisionTable, String] {
+    let mut t = DecisionTable(index: map.new(), rows: [])
+    if !remarks_available(p) {
+        return Ok(take t)
+    }
+    for outcome in ["missed", "applied"] {
+        if outcome == "applied" && map.is_empty(base) {
+            break
+        }
+        for r in p.codegen_remarks {
+            if r.outcome != outcome {
+                continue
+            }
+            let Some(f) = hprof_format.find_function(p, r.function_id) else {
+                return Error("missing compiler decision function")
+            }
+            let details = image.parse_remark_details(r.details)?
+            if let Some(scope) = details.scope {
+                if scope != "static" {
+                    return Error("remark scope must be 'static'")
+                }
+            }
+            let row = Decision(
+                def_path: option.unwrap_or(clone(f.def_path), clone(f.name)),
+                instance: clone(f.instance_label),
+                owner: r.function_id,
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                count: r.count,
+                details: take details,
+                sites: [],
+                samples: 0,
+                period: 0,
+            )
+            if outcome == "missed" || map.contains(base, decision_key(row, comparing)) {
+                add_decision(mut t, take row, comparing)
+            }
+        }
+    }
+    if !list.is_empty(t.rows) && hprof_format.meta_get(p, "cpu_enabled") != Some("0") {
+        measure_decisions(p, event, mut t.rows)
+    }
+    Ok(take t)
+}
+
+fn missed(p: hprof_format.Hprof, event: String, limit: u64) -> Result[Misses, String] {
+    Ok(rank_decisions(decisions(p, event, false, map.new())?, remarks_available(p), limit))
+}
+
+type DecisionLine: key {
+    owner: u64,
+    file: String,
+    line: u32,
+}
+
+fn credit_decision(mut rows: List[Decision], at: Option[u64], count: u64, period: u64) {
+    if let Some(i) = at {
+        if count > 0 && period > 0 {
+            rows[i].samples += count
+            rows[i].period += period
+        }
+    }
+}
+
+fn measure_decisions(p: hprof_format.Hprof, event: String, mut rows: List[Decision]) {
+    let mut spans: List[CostSpan] = []
+    let mut lines: Map[DecisionLine, u64] = map.new()
+    let mut bases: Map[u64, u64] = map.new()
+    for base in p.code.bases {
+        map.insert(mut bases, base.mapping_id, base.address)
+    }
+    for i in 0u64 .. list.len(rows) {
+        let r = view rows[i]
+        for site in r.sites {
+            if let Some(ranges) = site.emitted {
+                for (start, end) in ranges {
+                    list.push(mut spans, CostSpan(start: start, end: end, reach: 0, row: i))
+                }
+            }
+        }
+        if r.line > 0 {
+            let key = DecisionLine(owner: r.owner, file: clone(r.file), line: r.line)
+            if !map.contains(lines, key) {
+                map.insert(mut lines, take key, i)
+            }
+        }
+    }
+    index_spans(mut spans)
+    let mut weights: Map[u64, (u64, u64)] = map.new()
+    for s in p.cpu_samples {
+        if s.event == event {
+            add_weight(mut weights, s.callsite_id, 1, s.period)
+        }
+    }
+    if map.len(weights) == 0 {
+        for s in p.line_cpu_summary {
+            if s.event == event {
+                let key = DecisionLine(owner: s.function_id, file: clone(s.file), line: s.line)
+                credit_decision(
+                    mut rows,
+                    option.copied(map.get(lines, key)),
+                    s.sample_count,
+                    s.self_total,
+                )
+            }
+        }
+        return
+    }
+    for (first, (count, period)) in weights {
+        let mut next = Some(first)
+        let mut winner: Option[u64] = None
+        for _ in 0u64 .. 4096 {
+            let Some(id) = next else {
+                break
+            }
+            let Some(site) = hprof_format.find_callsite(p, id) else {
+                break
+            }
+            next = site.parent_id
+            let Some(f) = hprof_format.find_frame(p, site.frame_id) else {
+                continue
+            }
+            if let (Some(mapping), Some(rel)) = (f.mapping_id, f.rel_pc) {
+                if let Some(base) = map.get(bases, mapping) {
+                    let mut found: List[u64] = []
+                    rows_at(spans, int.wrapping_add(base, rel), mut found)
+                    let mut best: Option[u64] = None
+                    for i in found {
+                        if let Some(j) = best {
+                            let a = spans[i].end - spans[i].start
+                            let b = spans[j].end - spans[j].start
+                            if a > b || (a == b && spans[i].row >= spans[j].row) {
+                                continue
+                            }
+                        }
+                        best = Some(i)
+                    }
+                    if let Some(i) = best {
+                        winner = Some(spans[i].row)
+                        break
+                    }
+                }
+            }
+            if option.is_none(winner) {
+                if let (
+                    Some(owner),
+                    Some(file),
+                    Some(line),
+                ) = (f.function_id, clone(f.file), f.line) {
+                    let key = DecisionLine(owner: owner, file: clone(file), line: line)
+                    winner = option.copied(map.get(lines, key))
+                }
+            }
+        }
+        credit_decision(mut rows, winner, count, period)
+    }
+}
+
+fn decision_command(path: String, r: Decision) -> String {
+    let archive = if string.is_empty(path) {
+        "<archive>"
+    } else {
+        clone(path)
+    }
+    "\(drill("annotate", archive, r.def_path)) --code"
+}
+
+fn measured_period(r: Decision) -> Option[u64] {
+    if r.samples > 0 {
+        Some(r.period)
+    } else {
+        None
+    }
+}
+
+fn estimate_text(value: Option[image.ResidualCost]) -> String {
+    match value {
+        Some(c) => "\(c.insns) insns, \(c.spills) spills, \(c.calls) calls",
+        None => "unknown",
+    }
+}
+
+fn decision_text(r: Decision) -> String {
+    let d = view r.details
+    let mut out = "\(r.def_path) [\(r.instance)] \(r.file):\(r.line):\(r.col)"
+    for call in d.inlined_at {
+        string.push(mut out, " in \(call.file):\(call.line):\(call.col)")
+    }
+    string.push(mut out, " · \(r.outcome) \(r.kind) ×\(r.count)")
+    if let Some(pass) = d.pass {
+        string.push(mut out, " (\(pass))")
+    }
+    string.push(mut out, " · \(option.unwrap_or(clone(d.reason_kind), "unclassified"))")
+    if let Some(reason) = d.reason {
+        string.push(mut out, " \(reason)")
+    }
+    if r.samples > 0 {
+        string.push(mut out, " · \(r.samples) samples, period \(r.period)")
+    } else {
+        string.push(mut out, " · unmeasured")
+    }
+    if let Some(e) = d.decision_evidence {
+        string.push(mut out, " · \(e)")
+    }
+    if let Some(f) = d.fact {
+        string.push(mut out, " · \(fact_text(f))")
+    }
+    if option.is_some(d.residual_cost) {
+        string.push(mut out, " · residual \(estimate_text(d.residual_cost))")
+    }
+    string.push(mut out, " · estimated upside \(estimate_text(d.estimated_upside))")
+    if let Some(step) = d.next_step {
+        string.push(mut out, " · next \(step)")
+    }
+    take out
+}
+
+fn write_estimate(mut b: std.json.Builder, key: String, value: Option[image.ResidualCost]) {
+    std.json.builder_key(mut b, key)
+    match value {
+        Some(c) => write_residual_cost(mut b, c),
+        None => std.json.builder_null(mut b),
+    }
+}
+
+fn write_decision(mut b: std.json.Builder, r: Decision, path: String) {
+    let d = view r.details
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "def_path", r.def_path)
+    std.json.builder_field_str(mut b, "instance", r.instance)
+    std.json.builder_field_str(mut b, "file", r.file)
+    std.json.builder_field_u64(mut b, "line", int.widen(r.line))
+    std.json.builder_field_u64(mut b, "col", int.widen(r.col))
+    write_inline_path(mut b, d.inlined_at)
+    write_sites(mut b, r.sites)
+    std.json.builder_field_opt_str(mut b, "decision_id", d.decision_id)
+    std.json.builder_field_str(mut b, "kind", r.kind)
+    std.json.builder_field_opt_str(mut b, "pass", d.pass)
+    std.json.builder_field_str(mut b, "outcome", r.outcome)
+    std.json.builder_field_opt_str(mut b, "reason_kind", d.reason_kind)
+    std.json.builder_field_opt_str(mut b, "reason", d.reason)
+    std.json.builder_key(mut b, "count")
+    prof_export.write_count(mut b, r.count)
+    std.json.builder_field_object(mut b, "evidence")
+    std.json.builder_field_str(mut b, "scope", "static")
+    match d.decision_evidence {
+        Some(e) => result.unwrap(std.json.builder_field_raw(mut b, "decision_evidence", e)),
+        None => std.json.builder_field_null(mut b, "decision_evidence"),
+    }
+    std.json.builder_key(mut b, "fact")
+    write_fact(mut b, d.fact)
+    write_estimate(mut b, "residual_cost", d.residual_cost)
+    if let Some(c) = d.cost {
+        std.json.builder_key(mut b, "cost")
+        write_cost(mut b, c)
+    }
+    std.json.end_object(mut b)
+    if r.samples > 0 {
+        std.json.builder_field_object(mut b, "actual_measured_cost")
+        std.json.builder_key(mut b, "samples")
+        prof_export.write_count(mut b, r.samples)
+        std.json.builder_key(mut b, "period")
+        prof_export.write_count(mut b, r.period)
+        std.json.end_object(mut b)
+    } else {
+        std.json.builder_field_null(mut b, "actual_measured_cost")
+    }
+    write_estimate(mut b, "estimated_upside", d.estimated_upside)
+    std.json.builder_field_opt_str(mut b, "next_step", d.next_step)
+    std.json.builder_field_str(mut b, "annotate_command", decision_command(path, r))
+    std.json.builder_field_str(mut b, "description", decision_text(r))
+    std.json.end_object(mut b)
+}
+
+fn write_misses(mut b: std.json.Builder, m: Misses, path: String) {
+    std.json.builder_field_object(mut b, "missed_optimizations")
+    if m.available {
+        std.json.builder_field_str(mut b, "status", "available")
+        std.json.builder_field_u64(mut b, "count", m.rows.total)
+        std.json.builder_field_u64(mut b, "deduped_sites", m.deduped_sites)
+        std.json.builder_field_bool(mut b, "measured_cost_deduped", true)
+        prof_export.write_table_cap(mut b, m.rows)
+        std.json.builder_field_array(mut b, "rows")
+        for r in m.rows.rows {
+            write_decision(mut b, r, path)
+        }
+        std.json.end_array(mut b)
+    } else {
+        std.json.builder_field_str(mut b, "status", "unavailable")
+        std.json.builder_field_str(mut b, "reason", "missing compiler remarks")
+        std.json.builder_field_null(mut b, "count")
+    }
+    std.json.end_object(mut b)
+}
+
+fn misses_text(mut out: String, m: Misses, path: String) {
+    if !m.available {
+        string.push(mut out, "Missed optimizations unavailable · missing compiler remarks\n")
+        return
+    }
+    string.push(
+        mut out, "Missed optimizations · \(m.rows.total) sites · \(m.deduped_sites) duplicates merged · exclusive samples\n",
+    )
+    for r in m.rows.rows {
+        string.push(mut out, "  \(decision_text(r))\n  \(decision_command(path, r))\n")
+    }
 }
