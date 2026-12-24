@@ -38,6 +38,18 @@ build's evidence, and adds that the code this build placed is not the replacemen
 The statement fits any leaf that takes up to six `u64` words, returns one, never fails, and needs
 no frame and no writable memory. Other definitions need a wider `Entry` and `Returned`.
 
+### Decoding
+
+`decode_rfl`, in [`Shared.lean`](HirselMachine/Shared.lean), proves what one instruction's bytes
+decode to by running Rattle's decoder on them, for every processor vendor and with APX on or off. The
+rest of the processor stays any. Rattle's `portableEncodingsDecode` proves the same from its encoder, but
+its proof covers every form of every instruction, and a recheck would check all of it.
+
+- **A negative displacement** has to be written as the decoder makes it: rewrite with
+  `minus_one` first. Lean accepts the literal, but con-leche runs out of fuel on it.
+- **An instruction that needs a processor feature** needs a case for that feature too. Split on the
+  value of `features` there.
+
 ## What is assumed
 
 - Rattle's model matches the processor. The thread runs in 64-bit user mode without a shadow
@@ -87,14 +99,14 @@ An export numbers its records in order, so two exports have the same bytes only 
 that differs. The names in `shared-roots` come first in every proof. The first five are the statement's
 own. The others are the lemmas in [`Shared.lean`](HirselMachine/Shared.lean) and
 [`Rules.lean`](HirselMachine/Rules.lean) that proofs about different functions use, with all they rest
-on: Rattle's encoder and its proofs, and the checked evaluator. No name there is about one function or
+on: Rattle's decoder and instruction semantics, and the checked evaluator. No name there is about one function or
 one build's evidence.
 
 | | `is_power_of_two` | `order.total` |
 | --- | --- | --- |
-| Whole export | 141.1 MB | 136.3 MB |
-| Shared, once for both, in two files | 135.4 MB, or 12 MB compressed | the same bytes |
-| Only in this proof | 5.7 MB, or 0.6 MB compressed | 1.0 MB, or 0.1 MB compressed |
+| Whole export | 72.6 MB | 67.8 MB |
+| Shared, once for both, in two files | 66.8 MB, or 5.2 MB compressed | the same bytes |
+| Only in this proof | 5.8 MB, or 0.6 MB compressed | 1.0 MB, or 0.1 MB compressed |
 
 `pack` checks that the export starts with the shared one. Then it writes the shared files to the user
 cache and the others beside `power.proof`, and `power.proof` lists them.

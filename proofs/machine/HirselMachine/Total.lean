@@ -64,24 +64,24 @@ theorem total_runs {M : Host} {base sp back : U64} {price first second : UInt64}
   have at_start : r.rip = base + Bits.ofNat 64 0 := by
     rw [e.rip]
     exact (BitVec.add_zero _).symm
-  refine .step 0 2 (decodes_of (by kernel_rfl)) e.ordinary e.code e.codeLow at_start (by decide)
+  refine .step 0 2 (by decode_rfl) e.ordinary e.code e.codeLow at_start (by decide)
     fun _ _ => .low (g := .rax) rdi ?_
-  refine .next 2 6 (decodes_of (by kernel_rfl)) e.ordinary e.code e.codeLow (by decide)
+  refine .next 2 6 (by decode_rfl) e.ordinary e.code e.codeLow (by decide)
     fun _ _ _ _ _ _ => .mask (g := .rsi) (bits := 0x7fffffff#32)
       ((get_other (by decide)).trans rsi) fun f1 d1 => ?_
-  refine .next 8 6 (decodes_of (by kernel_rfl)) e.ordinary e.code e.codeLow (by decide)
+  refine .next 8 6 (by decode_rfl) e.ordinary e.code e.codeLow (by decide)
     fun _ _ _ _ _ _ => .mask (g := .rdx) (bits := 0x7fffffff#32)
       ((get_other (by decide)).trans ((get_other (by decide)).trans rdx)) fun f2 d2 => ?_
-  refine .next 14 2 (decodes_of (by kernel_rfl)) e.ordinary e.code e.codeLow (by decide)
+  refine .next 14 2 (by decode_rfl) e.ordinary e.code e.codeLow (by decide)
     fun _ _ _ _ _ _ => .add (g := .rsi) (src := .rdx)
       ((get_other (by decide)).trans get_same) get_same fun f3 d3 => ?_
-  refine .next 16 4 (decodes_of (by kernel_rfl)) e.ordinary e.code e.codeLow (by decide)
+  refine .next 16 4 (by decode_rfl) e.ordinary e.code e.codeLow (by decide)
     fun _ _ _ _ _ _ => .imul (g := .rax) (src := .rsi)
       ((get_other (by decide)).trans ((get_other (by decide)).trans ((get_other (by decide)).trans
         get_same))) get_same fun f4 d4 => ?_
-  refine .next 20 2 (decodes_of (by kernel_rfl)) e.ordinary e.code e.codeLow (by decide)
+  refine .next 20 2 (by decode_rfl) e.ordinary e.code e.codeLow (by decide)
     fun _ _ _ _ _ _ => .clear (g := .rdx) fun f5 d5 => ?_
-  refine .next 22 1 (decodes_of (by kernel_rfl)) e.ordinary e.code e.codeLow (by decide)
+  refine .next 22 1 (by decode_rfl) e.ordinary e.code e.codeLow (by decide)
     fun s saved pages own plain restarts => .ret (sp := sp) (v := back) plain restarts e.aligned
       e.stackLow ((get_other (by decide)).trans ((get_other (by decide)).trans ((get_other
         (by decide)).trans ((get_other (by decide)).trans ((get_other (by decide)).trans

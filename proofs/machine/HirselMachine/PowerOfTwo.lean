@@ -36,9 +36,8 @@ structure Shape (bytes : List Byte) (pred cleared : Gpr) (orEqual : Bool) : Prop
   ret : ∀ cpu, Decodes cpu ((bytes.drop 17).take 1) (.branch (.ret .b64 0#16))
 
 theorem code_shape : Shape code .rsi .rdx false :=
-  ⟨rfl, decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl)⟩
+  ⟨rfl, by rw [minus_one]; decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
+    by decode_rfl, by decode_rfl⟩
 
 /-! ## Running -/
 

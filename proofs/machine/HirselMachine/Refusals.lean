@@ -51,9 +51,8 @@ theorem user_other {x : U64} {i : Gpr} (rsp : i ≠ .rsp) (rdi : i ≠ .rdi) :
 def zeroIsPower : List Byte := code.set 15 0x96#8
 
 theorem zeroIsPower_shape : Shape zeroIsPower .rsi .rdx true :=
-  ⟨rfl, decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl)⟩
+  ⟨rfl, by rw [minus_one]; decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
+    by decode_rfl, by decode_rfl⟩
 
 /-- This code is right for every argument but zero. -/
 theorem zeroIsPower_value (x : U64) : value true x = value false x ↔ x ≠ 0#64 := by
@@ -93,9 +92,8 @@ theorem zeroIsPower_refused {b : EvidenceBundle} (claim : PowerOfTwoTyped b) :
 def noStatus : List Byte := code.set 10 0xc9#8
 
 theorem noStatus_shape : Shape noStatus .rsi .rcx false :=
-  ⟨rfl, decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl)⟩
+  ⟨rfl, by rw [minus_one]; decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
+    by decode_rfl, by decode_rfl⟩
 
 theorem noStatus_refused (b : EvidenceBundle) (clobbers : List Gpr) :
     ¬ Candidate.Refines ⟨noStatus, clobbers, fun _ => 7⟩ b "member.is_power_of_two" 1 "bool" := by
@@ -111,9 +109,8 @@ theorem noStatus_refused (b : EvidenceBundle) (clobbers : List Gpr) :
 def losesRbx : List Byte := ((code.set 2 0x5f#8).set 6 0xdf#8).set 13 0xfb#8
 
 theorem losesRbx_shape : Shape losesRbx .rbx .rdx false :=
-  ⟨rfl, decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl), decodes_of (by kernel_rfl), decodes_of (by kernel_rfl),
-    decodes_of (by kernel_rfl)⟩
+  ⟨rfl, by rw [minus_one]; decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl, by decode_rfl,
+    by decode_rfl, by decode_rfl⟩
 
 theorem losesRbx_refused (b : EvidenceBundle) (clobbers : List Gpr) :
     ¬ Candidate.Refines ⟨losesRbx, clobbers, fun _ => 7⟩ b "member.is_power_of_two" 1 "bool" := by
