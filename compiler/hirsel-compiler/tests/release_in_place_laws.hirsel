@@ -142,6 +142,274 @@ fn a_wide_owner_replaced_by_a_value_made_from_it_is_released_once() {
     assert(ran.result == Some([4266u64]) && ran.leaked == 0)
 }
 
+// A wide value leaves only the words its release reads cleared, or takes its release with it.
+// A second release of either owner would free a block that is gone, and a missed one leaks.
+@test
+fn a_wide_owner_moved_out_on_some_paths_is_released_once() {
+    let types =
+        #|type Row { first: List[u64], data: Inline[u64, 41], last: Option[String] }
+        #|type State = Small(List[u64]) | Full(data: Inline[u64, 41], a: String, row: Row) | Off
+        #|fn row(n: u64) -> Row { Row(first: [n, 2], data: [n + 3; 41], last: Some(clone("r"))) }
+        #|fn full(n: u64) -> State { Full(data: [n + 300; 41], a: clone("a"), row: row(n)) }
+        #|fn eat(take r: Row) -> u64 { r.first[0] + r.data[40] }
+        #|fn size(take s: State) -> u64 {
+        #|    match take s {
+        #|        Small(take xs) => xs[0],
+        #|        Full(data: d, a: take a, row: take r) => d[0] + list.len(string.as_bytes(a)) + eat(take r),
+        #|        Off => 5,
+        #|    }
+        #|}
+        #|fn odd(n: u64) -> Result[u64, String] {
+        #|    if n % 2 == 1 { Ok(n) } else { Error(clone("even")) }
+        #|}
+        #|fn main() -> u64 { run(1) * 1000000 + run(2) * 1000 + run(3) }
+        #|
+    for (code, value) in [
+        // Where the first variant keeps its list, the variant moved out left data.
+        (
+            #|fn run(n: u64) -> u64 {
+            #|    let mut s = Off
+            #|    if n < 9 { s = full(n) }
+            #|    if n == 1 { size(take s) } else { 0 }
+            #|}
+            #|
+            ,
+            307000000u64,
+        ),
+        // One branch moves the value, the other leaves it to be released.
+        (
+            #|fn run(n: u64) -> u64 {
+            #|    let r = row(n)
+            #|    let mut t = 10u64
+            #|    if n == 1 { t = eat(take r) }
+            #|    t
+            #|}
+            #|
+            ,
+            5010010u64,
+        ),
+        // Each turn moves the value out and fills the place again, with either variant.
+        (
+            #|fn run(n: u64) -> u64 {
+            #|    let mut s = full(n)
+            #|    let mut t = 0u64
+            #|    for k in 0u64 .. 3 {
+            #|        t += size(take s)
+            #|        s = if k % 2 == n % 2 { Small([k]) } else { full(k) }
+            #|    }
+            #|    t + size(take s)
+            #|}
+            #|
+            ,
+            922619928u64,
+        ),
+        // A smaller variant fills the place, and is copied whole.
+        (
+            #|fn run(n: u64) -> u64 {
+            #|    let mut s = full(n)
+            #|    let t = size(take s)
+            #|    s = Off
+            #|    let u = clone(s)
+            #|    t + size(take u) + size(take s)
+            #|}
+            #|
+            ,
+            317320323u64,
+        ),
+        // Only one part is moved out, and the rest is released.
+        (
+            #|fn run(n: u64) -> u64 {
+            #|    let s = full(n)
+            #|    let Full(data: d, a: _, row: take r) = take s else { return 0 }
+            #|    if n == 1 { return d[0] + r.data[0] }
+            #|    let Row(first: take a, data: e, last: _) = take r
+            #|    a[0] + e[0]
+            #|}
+            #|
+            ,
+            305007009u64,
+        ),
+        // The function leaves early before the move, after it, or not at all.
+        (
+            #|fn step(n: u64) -> Result[u64, String] {
+            #|    let mut r = row(n + 1)
+            #|    if n < 9 { r = row(n) }
+            #|    let q = row(n)
+            #|    let k = odd(n)?
+            #|    let t = eat(take r)
+            #|    let j = odd(n / 2)?
+            #|    Ok(t + k + j + eat(take q))
+            #|}
+            #|fn run(n: u64) -> u64 {
+            #|    match step(n) {
+            #|        Ok(t) => t,
+            #|        Error(e) => 100 + list.len(string.as_bytes(e)),
+            #|    }
+            #|}
+            #|
+            ,
+            104104022u64,
+        ),
+        // The loop moves the value out as it ends, or never.
+        (
+            #|fn run(n: u64) -> u64 {
+            #|    let r = row(n)
+            #|    let mut t = 0u64
+            #|    for k in 0u64 .. 3 {
+            #|        if k == n {
+            #|            t = eat(take r)
+            #|            break
+            #|        }
+            #|    }
+            #|    t
+            #|}
+            #|
+            ,
+            5007000u64,
+        ),
+        // The fields of a resource are released one by one, and a pattern takes the wide one.
+        (
+            #|resource type Held { name: String, row: Row, n: u64 } drop(h) {}
+            #|fn held(n: u64) -> Held {
+            #|    match Held(name: clone("h"), row: row(n), n: n) { Ok(h) => h, Error(_) => fail("held") }
+            #|}
+            #|fn run(n: u64) -> u64 {
+            #|    match Some(held(n)) {
+            #|        Some(Held(row: take r, n: 1, ..)) => eat(take r) + 1,
+            #|        Some(Held(n: k, ..)) => k + 20,
+            #|        None => 0,
+            #|    }
+            #|}
+            #|
+            ,
+            6022023u64,
+        ),
+        // One path of an arm moves a part, the other shows a part that the call around the match reads.
+        (
+            #|fn both(a: String, n: u64) -> u64 { list.len(string.as_bytes(a)) + n }
+            #|fn run(n: u64) -> u64 {
+            #|    let s = full(n)
+            #|    let mut t = 0u64
+            #|    let k = both(
+            #|        match take s {
+            #|            Full(a: a, row: r, ..) => if n == 1 {
+            #|                t = eat(take r)
+            #|                "moved"
+            #|            } else {
+            #|                a
+            #|            },
+            #|            _ => "",
+            #|        },
+            #|        n,
+            #|    )
+            #|    t + k
+            #|}
+            #|
+            ,
+            11003004u64,
+        ),
+    ] {
+        let (_, c, bodies) = wf_lower("\(types)\(code)")
+        for b in bodies {
+            wf_verify_direct(b)
+        }
+        let ran = rn_start(c, bodies)
+        if ran.result != Some([value]) || ran.leaked != 0 {
+            fail("\(code)left \(ran.leaked) blocks and gave another value: \(ran.label)")
+        }
+    }
+}
+
+// A value that holds a secret leaves nothing in the places it moved from, however deep the
+// secret lies there. Each program moves one such value along, and `word` may stay on the
+// stack `most` times: in the last holder, whose words die with it.
+@test
+fn a_wide_owner_of_a_secret_leaves_its_old_place_zero() {
+    let in_a_sum =
+        #|type Row { data: Inline[u64, 41], key: Option[Secret[Bytes]], first: List[u64] }
+        #|type State[T] = Off | Full(pad: u64, item: T)
+        #|fn last(take s: State[Row]) -> u64 {
+        #|    match s { Off => 0, Full(pad: p, item: r) => p + r.data[40] + r.first[0] }
+        #|}
+        #|fn run(take a: Secret[Bytes], n: u64) -> u64 {
+        #|    let mut s: State[Row] = Off
+        #|    if n < 9 {
+        #|        s = Full(pad: n, item: Row(data: [n; 41], key: Some(take a), first: [n]))
+        #|    }
+        #|    let t = take s
+        #|    let u = take t
+        #|    last(take u)
+        #|}
+        #|
+    let in_a_tuple =
+        #|type Row { data: Inline[u64, 41], pair: (u64, Secret[Bytes]), first: List[u64] }
+        #|fn last(take r: Row) -> u64 { r.pair.0 + r.data[40] + r.first[0] }
+        #|fn run(take a: Secret[Bytes], n: u64) -> u64 {
+        #|    let s = Row(data: [n; 41], pair: (n, take a), first: [n])
+        #|    let t = take s
+        #|    let u = take t
+        #|    last(take u)
+        #|}
+        #|
+    let out_of_a_list =
+        #|type Row { data: Inline[u64, 41], key: Secret[Bytes], first: List[u64] }
+        #|fn last(take r: Row) -> u64 { r.data[3] + r.data[40] + r.first[0] }
+        #|fn run(take a: Secret[Bytes], n: u64) -> u64 {
+        #|    let mut rows: List[Row] = [Row(data: [n; 41], key: take a, first: [n])]
+        #|    match list.pop(mut rows) {
+        #|        Some(take r) => last(take r),
+        #|        None => 0,
+        #|    }
+        #|}
+        #|
+    // The handle itself lies in the list. The words beside the list go all the same.
+    let in_a_list =
+        #|type Row { data: Inline[u64, 41], keys: List[Secret[Bytes]], first: List[u64] }
+        #|type State[T] = Off | Full(pad: u64, item: T)
+        #|fn last(take s: State[Row]) -> u64 {
+        #|    match s { Off => 0, Full(pad: p, item: r) => p + r.first[0] }
+        #|}
+        #|fn run(take a: Secret[Bytes], n: u64) -> u64 {
+        #|    let mut s: State[Row] = Off
+        #|    if n > 9 {
+        #|        s = Full(pad: 5, item: Row(data: [n; 41], keys: [take a], first: [10]))
+        #|    }
+        #|    let t = take s
+        #|    let u = take t
+        #|    last(take u)
+        #|}
+        #|
+    let key = 771177u64
+    for (
+        source,
+        n,
+        word,
+        most,
+    ) in [
+        (in_a_sum, 5u64, key, 1u64),
+        (in_a_tuple, 5u64, key, 1u64),
+        (out_of_a_list, 5u64, key, 1u64),
+        (in_a_list, 990017u64, 990017u64, 42u64),
+    ] {
+        let (_, _, bodies) = wf_lower(source)
+        for b in bodies {
+            wf_verify_direct(b)
+        }
+        let mut vm = rn_vm()
+        assert(rn_body(mut vm, bodies, 1, [key, n]) == Some([15]))
+        assert(vm.secret_drops == [key] && map.len(vm.live) == 0)
+        let mut left = 0u64
+        for k in 0u64 .. 4096 {
+            if rn_load(vm, RN_STACK - 8 * k) == word {
+                left += 1
+            }
+        }
+        if left > most {
+            fail("\(left) words stay behind:\n\(source)")
+        }
+    }
+}
+
 // The granted form also settles every resource against the interpreter's budget.
 @test
 fn wide_finalizers_run_once_in_reverse_order_on_every_exit() {

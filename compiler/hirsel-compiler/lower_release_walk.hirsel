@@ -478,3 +478,346 @@ fn release_walk_body(
     ret(m, c, mut l, ir.empty_list())
     assemble(take l, mut p)
 }
+
+// Mark in `read` the words of a `t` value, whose first word is `at`, that its release reads:
+// each word holding what a string, list, map or box owns, for every variant, and with `tags`
+// each tag. Where all the owning words are zero the release does nothing, whatever the tags.
+// False when the release may do more, and then the whole value counts.
+fn release_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    at: u64,
+    tags: bool,
+    mut read: List[bool],
+) -> bool {
+    if t == types.STRING {
+        read[at] = true
+        return true
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return types.plain(m, c.tys, c.field_ty, t)
+    }
+    match c.tys[int.widen(t)] {
+        types.SimdOf(..) => true,
+        types.InlineOf(element: e, count: count) => {
+            if int.widen(e) < types.FIRST_COMPOSITE && e != types.STRING {
+                return types.plain(m, c.tys, c.field_ty, e)
+            }
+            let size = words(m, c, e)
+            for i in 0u64 .. count {
+                if !release_reads(m, c, e, at + i * size, tags, mut read) {
+                    return false
+                }
+            }
+            true
+        }
+        types.ListOf(_)
+            | types.DequeOf(_)
+            | types.MapOf(..)
+            | types.ColumnsOf(_)
+            | types.BoxOf(_)
+            | types.ArcOf(_)
+            | types.RcOf(_)
+            | types.FrozenBuffer => {
+            read[at] = true
+            true
+        }
+        types.RecordOf(r) => {
+            let def = m.records[int.widen(r)]
+            !def.is_resource
+                && !def.is_scoped
+                && parts_read(m, c, types.payload(m, c.tys, c.field_ty, t, 0), at, tags, mut read)
+        }
+        types.TupleOf(..) => {
+            parts_read(m, c, types.payload(m, c.tys, c.field_ty, t, 0), at, tags, mut read)
+        }
+        types.SumOf(_) | types.OptionOf(_) | types.ResultOf(..) => {
+            if let types.SumOf(x) = c.tys[int.widen(t)] && m.sums[int.widen(x)].is_scoped {
+                return false
+            }
+            if tags {
+                read[at] = true
+            }
+            for k in 0u32 .. types.tags(m, c.tys, t) {
+                let ps = types.payload(m, c.tys, c.field_ty, t, k)
+                if !parts_read(m, c, ps, at + 1, tags, mut read) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn parts_read(
+    m: source.syntax.Module,
+    c: check.Checked,
+    parts: List[u32],
+    from: u64,
+    tags: bool,
+    mut read: List[bool],
+) -> bool {
+    let mut at = from
+    for t in parts {
+        if !release_reads(m, c, t, at, tags, mut read) {
+            return false
+        }
+        at += words(m, c, t)
+    }
+    true
+}
+
+// The words of a `t` value that its release reads, or None when all of them count. All count
+// in a value that holds a secret at any depth, so that a move leaves nothing of it behind.
+fn owed_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    tags: bool,
+) -> Option[List[bool]] {
+    if holds_secret(m, c, mut l, t) {
+        return None
+    }
+    let n = words(m, c, t)
+    let mut read: List[bool] = ir.empty_list()
+    ir.fill(mut read, n, false)
+    if release_reads(m, c, t, 0, tags, mut read) {
+        Some(take read)
+    } else {
+        None
+    }
+}
+
+// The value whose release later reads the `n` slots from `slot` down, and which of its words is
+// in the first. None unless one hold has them all: the fields of a resource are held one by one.
+fn spilled_home(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    slot: u32,
+    n: u64,
+) -> Option[(u32, u64)] {
+    let mut home: Option[(u32, u64)] = None
+    for h in l.scope {
+        let Spill(slot: s, ty: t, ..) = h else {
+            continue
+        }
+        if s < slot {
+            if int.widen(slot - s) < n {
+                return None
+            }
+            continue
+        }
+        let at: u64 = int.widen(s - slot)
+        let size = words(m, c, t)
+        if at < size {
+            if home != None || at + n > size {
+                return None
+            }
+            home = Some((t, at))
+        }
+    }
+    home
+}
+
+// Below this many words a clear costs no more than finding which of them matter.
+const NARROWED: u64 = 4
+
+// A loop clears any number of words in the code of about this many stores.
+const SCATTERED: u64 = 24
+
+// Leave nothing to release in the `n` words of a moved value at `p`, or at `p.offset` in the
+// slots `spilled`. The other words keep what they held, which nothing reads, unless a loop over
+// the whole value takes less code.
+fn clear_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    spilled: u32,
+    p: Place,
+    n: u64,
+) {
+    let home = if n < NARROWED {
+        None
+    } else if spilled != check.NONE {
+        spilled_home(m, c, l, spilled - ir.narrow(p.offset), n)
+    } else if p.at == None && !p.byte {
+        Some((c.local_ty[p.local], p.offset))
+    } else {
+        None
+    }
+    let (mut owed, first) = match home {
+        Some((t, at)) => (owed_words(m, c, mut l, t, true), at),
+        None => (None, 0u64),
+    }
+    if let Some(read) = view owed && n >= LARGE_ARGUMENT {
+        let mut stores = 0u64
+        for j in first .. first + n {
+            if read[j] {
+                stores += 1
+            }
+        }
+        if stores > SCATTERED {
+            owed = None
+        }
+    }
+    for j in 0u64 .. n {
+        if let Some(read) = view owed && !read[first + j] {
+            continue
+        }
+        let zero = constant(mut l, 0)
+        let a = if spilled != check.NONE {
+            slot_address(mut l, spilled - ir.narrow(p.offset + j))
+        } else {
+            spot(mut l, p, j)
+        }
+        if owed == None && n >= LARGE_ARGUMENT && !p.byte && l.cur != None {
+            fill_words(mut l, a, n, zero)
+            // Preserve the clear at the loop's only exit for immediate release elision.
+            let row = l.addresses[int.widen(a.id)]
+            if row.steps.len == 0 || p.at == None && p.offset == 0 {
+                let Some(done) = l.cur else {
+                    return
+                }
+                l.drafts[int.widen(done)].cleared = Some((row.base, n))
+            }
+            return
+        }
+        emit(mut l, ir.Store(address: a, value: zero))
+    }
+}
+
+// The words of `local`, which `e` takes whole. Its release goes too where no path reaches it
+// with the value still there, and otherwise finds nothing left. A secret must leave no copy
+// behind, so its place is always cleared.
+fn take_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    local: u64,
+) -> List[ir.ValueId] {
+    let whole = Place(local: local, at: None, offset: 0, byte: false)
+    let t = c.local_ty[local]
+    let n = words(m, c, t)
+    if owed_words(m, c, mut l, t, false) != None && retire_owner(m, c, mut l, e, local) {
+        // A call can then take the value where it lies.
+        let slot = binding(l, local).slot
+        if n > 1 && slot != check.NONE && binding(l, local).ptr == check.NONE {
+            return run_words(mut l, slot, n)
+        }
+        return place_words(mut l, whole, n)
+    }
+    take_place(m, c, mut l, whole, n)
+}
+
+fn zero_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    spilled: u32,
+    local: u64,
+    offset: u64,
+    n: u64,
+) {
+    let p = Place(local: local, at: None, offset: offset, byte: false)
+    clear_place(m, c, mut l, spilled, p, n)
+}
+
+// The current block ends by storing zero into every word that could hold something for the
+// release of `h` to free, so the release would do nothing.
+fn emptied(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) -> bool {
+    let (t, slot, ptr) = match h {
+        Owner(local) => (c.local_ty[local], binding(l, local).slot, binding(l, local).ptr),
+        Spill(slot: s, ty: t, ..) => (t, s, check.NONE),
+        _ => return false,
+    }
+    let Some(b) = l.cur else {
+        return false
+    }
+    let top: u64 = int.widen(slot)
+    let n = words(m, c, t)
+    if ptr == check.NONE && slot == check.NONE || n == 0 || ptr == check.NONE && top + 1 < n {
+        return false
+    }
+    let home = if ptr != check.NONE {
+        ir.ValueBase(ir.ValueId(id: ptr))
+    } else {
+        ir.SlotBase(ir.SlotId(id: slot))
+    }
+    let d: u64 = int.widen(b)
+    let end = list.len(l.drafts[d].insts)
+    let mut k = end
+    while k > 0 {
+        match l.drafts[d].insts[k - 1] {
+            ir.Const(..) | ir.Literal(..) | ir.Place(..) | ir.Store(..) => {
+                k -= 1
+            }
+            _ => break,
+        }
+    }
+    let mut zeros: List[u32] = list.new()
+    let mut zeroed: List[bool] = list.new()
+    let filled = k == 0 && l.drafts[d].cleared == Some((home, n))
+    list.fill(mut zeroed, n, filled)
+    while k < end {
+        match l.drafts[d].insts[k] {
+            ir.Const(result: r, bits: bits) => if bits == 0 {
+                list.push(mut zeros, r.id)
+            },
+            ir.Store(address: a, value: v) => {
+                let Some(at) = cleared_word(l, a, ptr, top) else {
+                    return false
+                }
+                if at < n {
+                    zeroed[at] = list.contains(zeros, v.id)
+                }
+            }
+            _ => {}
+        }
+        k += 1
+    }
+    if !list.contains(zeroed, false) {
+        return true
+    }
+    if !list.contains(zeroed, true) {
+        return false
+    }
+    let Some(owed) = owed_words(m, c, mut l, t, false) else {
+        return false
+    }
+    for j in 0u64 .. n {
+        if owed[j] && !zeroed[j] {
+            return false
+        }
+    }
+    true
+}
+
+// Which word of the value at pointer `ptr`, or in the slots from `top` down, `a` names. A slot
+// outside the value gives a number past its end. None when `a` may be any word.
+fn cleared_word(l: Lower, a: ir.AddressId, ptr: u32, top: u64) -> Option[u64] {
+    let row = l.addresses[int.widen(a.id)]
+    match row.base {
+        ir.SlotBase(s) if ptr == check.NONE && row.steps.len == 0 => {
+            let at: u64 = int.widen(s.id)
+            Some(
+                if at <= top {
+                    top - at
+                } else {
+                    18446744073709551615
+                },
+            )
+        }
+        ir.ValueBase(v) if v.id == ptr && row.steps.len == 1 => {
+            let ir.Field(j) = l.steps[int.widen(row.steps.start)] else {
+                return None
+            }
+            Some(int.widen(j))
+        }
+        _ => None,
+    }
+}
