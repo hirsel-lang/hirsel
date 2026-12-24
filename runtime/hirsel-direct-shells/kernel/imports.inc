@@ -30,6 +30,7 @@ struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate:
     polls: u64, issued: u64, dirs: u64,
     // @live-begin
     blocked: u64, clocks: u64, notices: u64, notice_lock: u64,
+    later: u64, beside: u64, before: u64,
     // @live-end
     // @observe trace: u64,
     // @record local_task: u64, unit_tape: u64,

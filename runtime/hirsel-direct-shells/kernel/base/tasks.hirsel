@@ -115,7 +115,8 @@ fn unlink_child(q: u64, t: u64) noalloc {
 
 // @live-begin
 // The dispatcher alone edits the queue. Tasks that may run precede host
-// deadlines, indefinite waits and finally supplied clocks. A suspended task
+// deadlines, indefinite waits and finally supplied clocks. The earliest host
+// deadline comes first and the others follow in any order. A suspended task
 // starts among the first and moves only if it still waits when its turn comes,
 // so a wake from a sibling before then takes no lock. The three unused root
 // queue words of a child hold its notice links and a nonzero wait generation.
@@ -177,6 +178,83 @@ fn insert_before(q: u64, t: u64, next: u64) noalloc {
     }
 }
 
+// The waiting host deadlines of a unit form a pairing heap, whose root is the
+// first blocked task. `later` is a task's first child, `beside` its next
+// sibling, and `before` its previous sibling, or its parent if it is the first.
+@private_kernel
+fn timer_node(t: u64) -> u64 noalloc { idle_task(rt.load64(t + 16)) }
+
+@private_kernel
+fn meld_timers(a: u64, b: u64) -> u64 noalloc {
+    let first = if rt.load64(b + 168) < rt.load64(a + 168) { b } else { a }
+    let second = if first == a { b } else { a }
+    let mut parent = rt.borrow_mut(IdleTask, timer_node(first))
+    let mut child = rt.borrow_mut(IdleTask, timer_node(second))
+    child.beside = parent.later
+    child.before = first
+    if parent.later != 0 {
+        let mut next = rt.borrow_mut(IdleTask, timer_node(parent.later))
+        next.before = second
+    }
+    parent.later = second
+    first
+}
+
+// Detaches the children of `t` and returns the root of the heap they form.
+@private_kernel
+fn meld_children(t: u64) -> u64 noalloc {
+    let mut node = rt.borrow_mut(IdleTask, timer_node(t))
+    let mut rest = node.later
+    let mut pairs = 0
+    node.later = 0
+    while rest != 0 {
+        let a = rest
+        let b = rt.borrow(IdleTask, timer_node(a)).beside
+        rest = 0
+        let mut pair = a
+        if b != 0 {
+            rest = rt.borrow(IdleTask, timer_node(b)).beside
+            pair = meld_timers(a, b)
+        }
+        let mut done = rt.borrow_mut(IdleTask, timer_node(pair))
+        done.beside = pairs
+        pairs = pair
+    }
+    let mut root = 0
+    while pairs != 0 {
+        let pair = pairs
+        pairs = rt.borrow(IdleTask, timer_node(pair)).beside
+        root = if root == 0 { pair } else { meld_timers(pair, root) }
+    }
+    root
+}
+
+@private_kernel
+fn leave_timers(q: u64, t: u64, unit: u64) noalloc {
+    let mut state = rt.borrow_mut(IdleTask, unit)
+    let children = meld_children(t)
+    if state.blocked != t {
+        let node = rt.borrow(IdleTask, timer_node(t))
+        let mut previous = rt.borrow_mut(IdleTask, timer_node(node.before))
+        if previous.later == t {
+            previous.later = node.beside
+        } else {
+            previous.beside = node.beside
+        }
+        if node.beside != 0 {
+            let mut next = rt.borrow_mut(IdleTask, timer_node(node.beside))
+            next.before = node.before
+        }
+        if children != 0 {
+            let root = meld_timers(state.blocked, children)
+        }
+    } else if children != 0 {
+        unlink_child(q, children)
+        insert_before(q, children, t)
+        state.blocked = children
+    }
+}
+
 @private_kernel
 fn park_child(q: u64, t: u64) -> bool noalloc {
     let ctx = rt.load64(t + 16)
@@ -206,7 +284,10 @@ fn park_child(q: u64, t: u64) -> bool noalloc {
         } else if due == 0xffffffffffffffff {
             next = state.clocks
         } else {
-            while next != 0 && rt.load64(next + 168) <= due {
+            let mut node = rt.borrow_mut(IdleTask, timer_node(t))
+            node.later = 0
+            let timed = next != 0 && rt.load64(next + 168) != 0xffffffffffffffff
+            if timed && meld_timers(next, t) == next {
                 next = rt.load64(next + 8)
             }
         }
@@ -245,7 +326,7 @@ fn first_ready(q: u64, unit: u64, start: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn unpark_child(t: u64) noalloc {
+fn unpark_child(q: u64, t: u64) noalloc {
     let ctx = rt.load64(t + 16)
     if rt.atomic_load64(ctx + 288, Acquire) != 0 {
         let unit = rt.load64(ctx + 520)
@@ -255,6 +336,9 @@ fn unpark_child(t: u64) noalloc {
         dlist_unlink(list, ctx + 272, 8)
         rt.atomic_store64(ctx + 288, 0, Release)
         unlock(list + 8)
+        if rt.load64(t + 168) != 0xffffffffffffffff && !clock_child(t) {
+            leave_timers(q, t, idle_task(unit))
+        }
         if state.blocked == t {
             state.blocked = rt.load64(t + 8)
         }
@@ -267,7 +351,7 @@ fn unpark_child(t: u64) noalloc {
 @private_kernel
 fn make_runnable(q: u64, t: u64) noalloc {
     let ctx = rt.load64(t + 16)
-    unpark_child(t)
+    unpark_child(q, t)
     rt.store64(t + 168, 0)
     unlink_child(q, t)
     let state = rt.borrow(IdleTask, idle_task(rt.load64(ctx + 520)))
@@ -360,7 +444,7 @@ fn promote_task(ctx: u64) noalloc {
             let last = unit.front
             if prev != 0 && t != last {
                 // @live-begin
-                unpark_child(t)
+                unpark_child(q, t)
                 rt.store64(t + 168, 0)
                 // @live-end
                 unit.spent = unit.spent + 32

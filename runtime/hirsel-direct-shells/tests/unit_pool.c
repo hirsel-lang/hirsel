@@ -643,6 +643,60 @@ static uint8_t one_deadline(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static Word due[WAITERS], woken[WAITERS];
+static unsigned expired;
+
+static uint8_t wait_due(Word ctx, Word *result, Word *input) {
+    Word index = *input, value;
+    Transfer r = hirsel_core_receive_until(ctx, blocked[index].receiver, &value, 1, 3, due[index], 0);
+    assert(!r.status);
+    if (r.kind == 1) {
+        assert(monotonic() >= due[index]);
+        woken[expired++] = due[index];
+    } else {
+        assert(value == index);
+    }
+    *result = index;
+    return 0;
+}
+
+// Deadlines wake their tasks in order, whatever order they were set in and
+// whichever others a message answered first.
+static uint8_t many_deadlines(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word tasks[WAITERS];
+    bool early = false;
+    for (Word lead = 50000000; !early; lead *= 4) {
+        Word start = monotonic() + lead;
+        unsigned answered = 0;
+        expired = 0;
+        for (Word i = 0; i < WAITERS; ++i) {
+            blocked[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+            assert(blocked[i].receiver);
+            due[i] = start + i * 377 % WAITERS * 10000;
+            Spawn s = hirsel_core_spawn(ctx, 10, 4096, &i, wait_due, words, 0);
+            assert(s.task && !s.status);
+            tasks[i] = s.task;
+            assert(hirsel_core_direct_yield(ctx));
+        }
+        for (Word i = 0; i < WAITERS; i += 3, ++answered) {
+            Transfer r = hirsel_core_send(ctx, blocked[i].sender, &i, 0);
+            assert(r.kind == 1 && !r.status);
+        }
+        early = monotonic() < start;
+        for (Word i = 0; i < WAITERS; ++i) {
+            assert(collect(ctx, tasks[i]) == i);
+            hirsel_core_sender_drop(blocked[i].sender);
+            assert(!hirsel_core_receiver_drop(ctx, blocked[i].receiver));
+        }
+        if (early) {
+            assert(expired == WAITERS - answered);
+            for (unsigned i = 1; i < expired; ++i) assert(woken[i - 1] < woken[i]);
+        }
+    }
+    return 0;
+}
+
 static atomic_uint occupied, computing, completed;
 static Word expires, cancel_at;
 static unsigned timer_case;
@@ -1267,6 +1321,7 @@ int main(void) {
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
     input[0] = 67108864;
     assert(!hirsel_core_os_run_with_units(input, 0, 0, one_deadline, false));
+    assert(!hirsel_core_os_run_with_units(input, 0, 0, many_deadlines, false));
     input[0] = 1048576;
     width = input[35] = 2;
     for (timer_case = 0; timer_case < 3; ++timer_case) {
