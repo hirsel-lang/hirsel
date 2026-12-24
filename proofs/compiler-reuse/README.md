@@ -1,6 +1,6 @@
 # Compiler reuse models
 
-Four TLA+ models of when the compiler may use a saved result instead of making it again. The rule
+Five TLA+ models of when the compiler may use a saved result instead of making it again. The rule
 they share: a reused result is the one a fresh build of the same inputs gives. The
 [checker](../gate/check/README.md) runs them as `compiler-reuse`, and the
 [Lean proofs](../checked-ir/README.md) state the same rule for any program and any number of
@@ -12,6 +12,7 @@ inputs, without the interleavings.
 | `CompilerReuse` | Saved rows, the views that list them, and two builders publishing, dying and losing pages. |
 | `CompilerPlan` | Which result words each function leaves out, when declarations, callers and cycles change. |
 | `CompilerOutput` | Saved fragments, the placed image, the evidence beside it and a claim about both. |
+| `CompilerShared` | Several test programs of one run that go on from one check of all their tests. |
 
 ## What a build may say about its sources
 
@@ -31,8 +32,8 @@ something this build saw, and a build opens only what a fresh one would.
 
 ## Worlds
 
-Each world is searched whole. All use two builders, except `CompilerSnapshot` and `CompilerPlan`,
-which follow one build and one sequence of builds.
+Each world is searched whole. All use two builders, except `CompilerSnapshot`, `CompilerPlan` and
+`CompilerShared`, which follow one build, one sequence of builds and one run.
 
 | Config | Bounds |
 | --- | --- |
@@ -48,6 +49,9 @@ which follow one build and one sequence of builds.
 | `CompilerOutput` | two builds, one edit, one crash, one misfiled fragment or rewritten output |
 | `CompilerOutputEdits` | three builds, two edits |
 | `CompilerOutputProgress` | two builds, one crash |
+| `CompilerShared` | three programs, each test with at most two features, one edit |
+| `CompilerSharedPair` | two programs with any two tests, one edit |
+| `CompilerSharedLong` | four programs, each test with at most one feature, one edit |
 
 The builders are interchangeable, and the worlds that check only invariants use that symmetry.
 
@@ -74,6 +78,12 @@ A `Negative` config removes one rule and must break exactly the law named here.
 | `NoFalseFinish`: a build that did not finish does not say it did | `Report`: a killed build reports what was there before |
 | `PairIsLeft`: a build with nothing to do, or alone, leaves an image and its evidence | `Unpaired`: look at the image and not at the evidence |
 | `ClaimIsAboutImage`, `ClaimIsExact`: an accepted claim is about this image and this bundle | `NoImage`: do not compare the image. `ImageOnly`: accept another build's evidence for the same image |
+| `ImageIsItsOwn`: a program's image does not depend on the programs it was checked with | `Beside`: use a fact of a test that this program does not run. `Callers`: count the callers in the other tests. `Terms`: go on from a check whose rounds read other inputs |
+| `ReadersGetTheirWords`, in `CompilerShared` too | `First`: use what the first program reaches |
+| `AcceptedAlone`: an accepted program is accepted by itself | `Grants`: judge every program by the first one's grants. `Kept`: go on from a check that was refused |
+| `RefusedAlone`: a refused program is refused by itself | `Blamed`: refuse a program because the joint check was refused |
+| `OneCapture`: the programs of a run are built from one capture | `Reread`: read the sources again for each program |
+| `HeldFits`: the held module is the one the held state is about | `Continue`: build the next program after one was refused |
 
 `OneRowEach`, `EachWasThere` and the plan's own `ImageIsFresh` are checked in every world too, but
 no fault is aimed at them.
@@ -85,7 +95,9 @@ a build stop for ever and must break the model's own progress law.
 
 Each `Witness` config must reach the state its `Never` invariant denies: a carried, matched, raced,
 dropped, healed or orphaned row; a replayed, woken or discarded plan; a refused fragment, a torn
-image and evidence pair, two bundles for one image.
+image and evidence pair, two bundles for one image; programs that all go on from one check, a
+program checked apart between two that share, a refused joint check whose programs all pass, a
+refused program after an accepted one, an edit before a program goes on.
 
 ## What each action stands for
 
@@ -104,13 +116,19 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Reuse `Lock`, `Repair`, `Root` | `acquire_lock`, a second look at the pages, and the root's rename. The root is replaced only if its digest is still the pinned one, or if there is none to read |
 | Reuse `Reclaim`, `Damage` | the capacity sweep, and a page `lookup_pack` refuses |
 | Plan `Observe`, `Replay` | `plan_bodies` and `valid_probe` in `lower_function.hirsel` |
-| Plan demand | `demanded`, `left_out` and `few_read` in `lower_demand.hirsel`: callers in the current program, reached or not |
+| Plan demand | `demanded`, `left_out` and `few_read` in `lower_demand.hirsel`: callers in the current program, reached or not. A test program counts only the callers its tests reach, and lowers no other body: that is `words` in `CompilerShared` |
 | Plan `Lower` | `member_body_key` and `release_key`, and discovery from the current roots |
 | Output `Take`, `Emit` | `keep_pages`, and the fragment cache with the origin its producer wrote |
 | Output `Link` | placement, with intervals carried from the retained image and never from the output path |
 | Output `Publish`, `Record` | the image's rename, then the evidence's |
 | Output `Start` with nothing to do | the unchanged build, which checks that the evidence names the image at the output path |
 | Output `Accept` | `check` and `check_image` in `prepared_recheck.hirsel` |
+| Shared `GoesOn`, `terms` | `goes_on` and `shared_terms` in `check_shared.hirsel` |
+| Shared `Together` | `member_check` in `prepared_saved_build.hirsel`, with `check_checkpoint_shared` |
+| Shared `Apart` | `selected_check`: the narrow check of a program whose check is known to pass, or the last program |
+| Shared `GoOn`, `Finish` | `shared_finish` in `prepared_account.hirsel`, with `finish_shared` |
+| Shared `Leave` | `leave_module` |
+| Shared `over` | the request loop in `prepared_cli.hirsel`. Only recorded runs go on after a failure, and they share no check |
 
 ## Found by the models
 
@@ -120,13 +138,20 @@ them yet, so those actions are the contract for that writer. The rest names code
   pinned the earlier one then replaces a view it never saw, so the root is compared by digest.
 - Two builds that write one output can leave the image of one beside the evidence of the other after
   both have finished. A consumer refuses the pair, and the next build must notice it.
+- A fact read over the whole module of a joint check is about every program of the run. A program
+  whose own tests serve no stream was given a scheduler because another program's test serves one.
+  The drop code of an erased value has a case for each payload that another program's test erases.
+  Each fact that shapes a program must come from what its own tests reach (`Beside`).
+- A held state is about one module. If the run went on after a refused program, a later one could
+  leave its own module there (`Continue`, which needs four programs).
 
 ## Not modelled
 
 Two different contents under one digest, more than two builders at once, a change of compiler rules
 or target between builds (both are part of every key), reuse across different evidence bundles, and
 the contents of a body: values stand for what a pass computes. A correct key does not show that the
-pass that made the result was correct.
+pass that made the result was correct. `CompilerShared` states the rule for facts of other tests,
+not that every fact the compiler reads follows it.
 
 ## Running
 
