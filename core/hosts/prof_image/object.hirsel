@@ -957,6 +957,106 @@ fn pc_before(pc: u64, addr: u64) -> bool noalloc {
     pc < addr
 }
 
+// --- Runtime entry scanner ---
+
+// Code of the program that the runtime calls through a pointer: the start of a task or of the
+// program, or a callback a binding was given. It calls the body. It stands inside the function that
+// hands it over, whose own code goes around it.
+pub type RuntimeEntry {
+    first: u64,
+    // The address after its last instruction.
+    end: u64,
+    // ARM64: the instructions of the program's own start that run with one more word pair on
+    // the stack, around the call of `main`. Empty in every other entry.
+    pushed: (u64, u64),
+}
+
+// The compiler writes one opening and one closing for every such entry. The opening follows the
+// entry's code descriptor, the word 8, or for the program's own start the trap after its exit.
+// Code that merely saves the same registers has neither before it.
+fn entry_marks(arch: Arch) -> Option[(Bytes, Bytes, Bytes)] {
+    match arch {
+        Aarch64 => Some((
+            b"\x01\x00\x00\xd4\x00\x00\x20\xd4",
+            b"\xfd\x7b\xba\xa9\xf3\x53\x01\xa9\xf5\x5b\x02\xa9\xf7\x63\x03\xa9\xf9\x6b\x04\xa9\xfb\x73\x05\xa9\xfc\x03\x00\xaa",
+            b"\xfb\x73\x45\xa9\xf9\x6b\x44\xa9\xf7\x63\x43\xa9\xf5\x5b\x42\xa9\xf3\x53\x41\xa9\xfd\x7b\xc6\xa8\xc0\x03\x5f\xd6",
+        )),
+        _ => None,
+    }
+}
+
+fn ends_before(code: Bytes, at: u64, mark: Bytes) -> bool noalloc {
+    let n = list.len(mark)
+    at >= n && std.list.starts_with_at(code, at - n, mark)
+}
+
+// The runtime entries of an image, by address. It reads machine code, so it needs neither symbols
+// nor debug information. An image whose code the marks do not fit has none.
+pub fn runtime_entries(raw: Bytes, obj: ObjectFile) -> List[RuntimeEntry] {
+    if obj.format != Elf {
+        return []
+    }
+    let Some((exit_trap, opening, closing)) = entry_marks(obj.arch) else {
+        return []
+    }
+    let descriptor = b"\x08\x00\x00\x00\x00\x00\x00\x00"
+    let mut entries: List[RuntimeEntry] = list.new()
+    for sec in obj.sections {
+        let Some(end) = int.checked_add(sec.offset, sec.size) else {
+            continue
+        }
+        let mapped = option.is_some(int.checked_add(sec.addr, sec.size))
+        if !sec.executable || !mapped || end > list.len(raw) {
+            continue
+        }
+        let code = list.slice(raw, sec.offset, end)
+        let mut from = 0u64
+        while let Some(at) = std.list.find_bytes(code, from, opening) {
+            from = at + list.len(opening)
+            if !ends_before(code, at, descriptor) && !ends_before(code, at, exit_trap) {
+                continue
+            }
+            let Some(close) = std.list.find_bytes(code, from, closing) else {
+                break
+            }
+            if let Some(next) = std.list.find_bytes(code, from, opening) && next < close {
+                continue
+            }
+            let mut pushed = (0u64, 0u64)
+            if obj.arch == Aarch64 {
+                // str x2, [sp, #-16]! and ldr x9, [sp], #16
+                let push = std.list.find_bytes(code, from, b"\xe2\x0f\x1f\xf8")
+                let pop = std.list.find_bytes(code, from, b"\xe9\x07\x41\xf8")
+                if let (Some(a), Some(b)) = (push, pop) && a < b && b < close {
+                    pushed = (sec.addr + a + 4, sec.addr + b + 4)
+                }
+            }
+            from = close + list.len(closing)
+            list.push(mut entries, RuntimeEntry(first: sec.addr + at, end: sec.addr + from, pushed))
+        }
+    }
+    std.list.sort_stable(
+        mut entries,
+        scoped fn(a: RuntimeEntry, b: RuntimeEntry) -> Order {
+            order.compare(a.first, b.first)
+        },
+    )
+    take entries
+}
+
+pub fn runtime_entry_at(entries: List[RuntimeEntry], addr: u64) -> Option[RuntimeEntry] noalloc {
+    let i = std.list.partition_point(entries, addr, entry_by)
+    if i > 0 && addr < entries[i - 1].end {
+        Some(entries[i - 1])
+    } else {
+        None
+    }
+}
+
+fn entry_by(e: RuntimeEntry, addr: u64) -> bool noalloc {
+    e.first <= addr
+}
+
 const MAX_DECOMPRESSED_BYTES: u64 = 268435456
 
 const MAX_ZSTD_WINDOW: u64 = 134217728

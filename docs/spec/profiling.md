@@ -342,6 +342,10 @@ As DWARF restores each frame pointer from the stack copy, the importer checks
 its saved pointer and return address against the frame record and the perf
 callchain. If the stack copy ends, the importer can follow the remaining
 return addresses where CFI places both saved words in the frame record.
+On AArch64 the unwind tables describe the function around the code that starts a task, not that
+code itself. The importer finds that code in an ELF image by the instructions the compiler opens and
+closes it with and by what stands before it, and steps it by its fixed frame. It needs no symbols or
+debug information for that.
 Reaching the end of the callchain before a CFI root leaves the stack truncated.
 
 Each `cpu_sample` row has a `class` and the `evidence` that decided it. The

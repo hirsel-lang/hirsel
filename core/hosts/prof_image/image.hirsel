@@ -81,6 +81,7 @@ pub type Image {
     unwind: cfi.UnwindInfo,
     linkage_jumps: List[object.LinkageJump],
     popped_fp_epilogues: List[u64],
+    runtime_entries: List[object.RuntimeEntry],
     main: bool,
     entry: Option[u64],
     direct_text: Option[u64],
@@ -694,6 +695,7 @@ pub fn slab(
         unwind: cfi.build_unwind_info(arch, list.new(), None, None, 0, 0),
         linkage_jumps: list.new(),
         popped_fp_epilogues: list.new(),
+        runtime_entries: list.new(),
         main: false,
         entry: None,
         direct_text: None,
@@ -883,6 +885,7 @@ pub fn from_object(
         unwind: take unwind,
         linkage_jumps: take jumps,
         popped_fp_epilogues: take epilogues,
+        runtime_entries: object.runtime_entries(raw, obj),
         main,
         entry: obj.entry,
         direct_text: match object.find_section_index(obj, ".text.hirsel") {
@@ -988,6 +991,52 @@ fn in_linkage_jump(img: Image, address: u64) -> bool noalloc {
     false
 }
 
+// The ARM64 unwind tables describe the function around a runtime entry, not the entry itself: they
+// would step over the runtime's function that called it. The entry saves the caller's frame pointer
+// and return address in the lowest words of its 96-byte frame, and makes no frame record.
+fn arm_entry_step(
+    entry: object.RuntimeEntry,
+    address: u64,
+    regs: cfi.Registers,
+    stack_base: u64,
+    stack: Bytes,
+) -> cfi.Step {
+    if address < entry.first + 4 || address >= entry.end - 4 {
+        return match regs.link {
+            Some(
+                pc,
+            ) if pc
+                != 0 => cfi
+                .Caller(cfi.Registers(pc, sp: regs.sp, fp: regs.fp, link: Some(pc), probe: None)),
+            _ => cfi.EvalError,
+        }
+    }
+    let below = if address >= entry.pushed.0 && address < entry.pushed.1 {
+        16u64
+    } else {
+        0
+    }
+    let (
+        Some(frame),
+        Some(sp),
+    ) = (int.checked_add(regs.sp, below), int.checked_add(regs.sp, below + 96)) else {
+        return cfi.EvalError
+    }
+    let Some(at) = int.checked_sub(frame, stack_base) else {
+        return cfi.Truncated
+    }
+    let (
+        Some(fp),
+        Some(pc),
+    ) = (object.word_at(stack, at, U64Le), object.word_at(stack, at + 8, U64Le)) else {
+        return cfi.Truncated
+    }
+    if pc == 0 {
+        return cfi.EvalError
+    }
+    cfi.Caller(cfi.Registers(pc, sp, fp: Some(fp), link: Some(pc), probe: None))
+}
+
 pub fn unwind_step(
     img: Image,
     address: u64,
@@ -996,6 +1045,11 @@ pub fn unwind_step(
     stack: Bytes,
     sampled_pc: bool,
 ) -> cfi.Step {
+    if img.unwind.arch == object.Aarch64 {
+        if let Some(entry) = object.runtime_entry_at(img.runtime_entries, address) {
+            return arm_entry_step(entry, address, regs, stack_base, stack)
+        }
+    }
     let popped_fp = sampled_pc && object.has_popped_fp_epilogue(img.popped_fp_epilogues, address)
     let st = cfi.step(img.unwind, address, regs, stack_base, stack, popped_fp)
     let fallback_or_missing = match st {
