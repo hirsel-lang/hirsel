@@ -1691,8 +1691,29 @@
     mov x3, #0
     mov x8, #56
     svc #0
-    tbnz x0, #63, 1f
-    orr x0, x0, x9
+    tbz x0, #63, 2f
+    cmn x0, #13
+    b.ne 1f
+    ldrh w10, [x1]
+    cmp w10, #0x2e                  // "."
+    b.ne 1f
+    // Without search permission this link still opens the same directory, and each use fails.
+    movz x10, #0x702f               // "/proc/self/cwd"
+    movk x10, #0x6f72, lsl #16
+    movk x10, #0x2f63, lsl #32
+    movk x10, #0x6573, lsl #48
+    movz x11, #0x666c
+    movk x11, #0x632f, lsl #16
+    movk x11, #0x6477, lsl #32
+    stp x10, x11, [sp, #-16]!
+    mov x1, sp
+    mov x0, #-100
+    svc #0
+    add sp, sp, #16
+    tbz x0, #63, 2f
+    mov x0, #-13
+    b 1f
+2:  orr x0, x0, x9
 1:  finish
 
 .section .text.dir_open,"ax"

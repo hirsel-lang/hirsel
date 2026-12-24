@@ -265,6 +265,8 @@ opened stops the program before `main` with guest status 103 and
 appears for a `ScopedDir` grant. A `UnixRoot` directory of a `Net` grant that cannot be
 opened stops it the same way, with
 ``not started: socket directory grant `LABEL` (PATH): ERROR``.
+On Linux, a program whose working directory lacks search permission for it still starts
+with its `.` grant. The grant holds that directory, so each use of it is denied.
 
 `--target` defaults to the host. Cross-build with `hirsel build` and run the
 result on its target. Local `run` requires the host target. `hirsel test --target`

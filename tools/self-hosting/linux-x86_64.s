@@ -28,7 +28,7 @@
 .section .text.dir_grant,"ax"
     push rbp
     mov rbp, rsp
-    sub rsp, 32
+    sub rsp, 48
     mov r8, rsi
     mov rsi, [rdi]
     mov rdi, -100
@@ -36,10 +36,28 @@
     mov QWORD PTR [rbp-16], 0
     mov QWORD PTR [rbp-8], 0
     mov rdx, rsp
-    add rdx, 8
+    add rdx, 24
     mov r10d, 24
     mov eax, 437
     syscall
+    cmp rax, -13
+    jne .Lgrant_opened
+    movzx eax, WORD PTR [rsi]
+    cmp eax, 0x2e                     # "."
+    jne .Lgrant_denied
+    # Without search permission this link still opens the same directory, and each use fails.
+    mov rax, 0x65732f636f72702f       # "/proc/self/cwd"
+    mov [rsp], rax
+    mov rax, 0x6477632f666c
+    mov [rsp+8], rax
+    mov rsi, rsp
+    mov eax, 437
+    syscall
+    test rax, rax
+    jns .Lgrant_opened
+.Lgrant_denied:
+    mov rax, -13
+.Lgrant_opened:
     leave
     test rax, rax
     js .Lgrant_error
