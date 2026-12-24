@@ -2352,7 +2352,7 @@ fn launcher_login(b: Build, kit: String) -> Result[(), String] waits {
     let manifest =
         #|pkg_v1.Package(
         #|    name: "local/operator_host", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-        #|    sources: [("main.hirsel", "main")],
+        #|    sources: [("main.hirsel", "main"), ("saved_plan.hirsel", "saved_plan")],
         #|    dependencies: [
         #|        ("std", Toolchain(package: "std", major: 1, authority: [])),
         #|        ("platform", Path(package: "platform", major: 1, path: "../platform", authority: [Dir, Net, Clock, Random, Telemetry, Stdin, Stdout, Stderr, Tasks, Args, Secret, Cred, Places])),
@@ -2360,6 +2360,7 @@ fn launcher_login(b: Build, kit: String) -> Result[(), String] waits {
         #|    program: Some(Program(module: Some("main"))),
         #|)
     save(h, "\(root)/host/hirsel.hdata", "\(manifest)\n")?
+    run(h, root, ["cp", "\(repo)/tools/pack-host/host/saved_plan.hirsel", "host"])?
     let source = "\(b.runtime)/hirsel-launcher-shell/tests/operator_host.hirsel"
     run(h, root, ["cp", source, "host/main.hirsel"])?
     let packages: List[String] = ["--package-store", "\(repo)/core/vendor"]
@@ -2370,6 +2371,7 @@ fn launcher_login(b: Build, kit: String) -> Result[(), String] waits {
     extend(mut build, packages)
     for grant in [
         "Args",
+        "Stdin",
         "Stdout",
         "Clock",
         "Net=UnixRoot state .;UnixListen state operator.sock",
@@ -2390,12 +2392,14 @@ fn launcher_login(b: Build, kit: String) -> Result[(), String] waits {
     result
 }
 
+// The host says on `ready` when it listens, and later when it stalls. It holds the pipe open, so
+// that a line waits there for its reader.
 fn host_start(h: Host, dir: String, exe: String, hi: u64, lo: u64) -> Result[String, String] waits {
     let script =
         #|umask 077
         #|mkfifo ready || exit 1
-        #|"$1" "$2" "$3" </dev/null >ready 2>/dev/null &
-        #|read -r line <ready && [ "$line" = ready ] && chmod 600 operator.sock && rm ready && echo $!
+        #|"$1" "$2" "$3" </dev/null 3<>ready >ready 2>/dev/null &
+        #|read -r line <ready && [ "$line" = ready ] && chmod 600 operator.sock && echo $!
     text(h, dir, ["sh", "-c", script, "sh", clone(exe), "\(hi)", "\(lo)"])
 }
 
@@ -2427,6 +2431,11 @@ fn login_hosts(
     login_reads(h, work, kit)?
     login_waits(h, work, kit)?
     login_observes(h, work, kit)?
+    login_retires(h, work, kit)?
+    login_retire_replies(h, work, kit)?
+    login_retire_records(h, work, kit)?
+    login_retire_plan(h, work, exe, kit)?
+    login_retire_ends(h, work, kit)?
     login_refusals(h, work, kit)?
     login_replaces(h, work, kit)?
     report(h, "local login and operation read cases passed")
@@ -2936,6 +2945,488 @@ fn login_observe(
                 "Serving",
             ), "\(name) shows a host it cannot vouch for as serving: \(output)",
     )
+}
+
+type RetireRun {
+    // Typed at a terminal, or None to run without one.
+    typed: Option[String],
+    group: String,
+    options: List[String],
+    code: u64,
+    wanted: List[String],
+}
+
+fn retire_run(typed: Option[String], group: String, code: u64, wanted: List[String]) -> RetireRun {
+    RetireRun(typed: clone(typed), group: clone(group), options: [], code, wanted: clone(wanted))
+}
+
+fn plan_run(group: String, code: u64, wanted: List[String]) -> RetireRun {
+    let mut run = retire_run(None, group, code, wanted)
+    run.options = ["--plan"]
+    take run
+}
+
+fn operation_id(output: String) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(output)) else {
+            return None
+        }
+        let Ok(operation) = std.json.object_field(doc, "operation") else {
+            return None
+        }
+        Some(clone(result.ok(std.json.text_field(operation, "id"))?))
+    }
+}
+
+// Runs `host retire --json` and returns the ID of the operation it names.
+fn retires(h: Host, work: String, kit: String, case: RetireRun) -> Result[String, String] waits {
+    let mut words: List[String] = ["host", "retire", "--group", clone(case.group)]
+    extend(mut words, case.options)
+    list.push(mut words, "--json")
+    let mut name = ""
+    string.join(mut name, words, " ")
+    let (code, output, told) = match case.typed {
+        None => {
+            let reply = login_cli(h, work, [], kit, words)?
+            (reply.code, string.lossy_utf8(reply.data), string.lossy_utf8(reply.diagnostics))
+        },
+        Some(typed) => {
+            let line = "env -i 'HOME=\(work)/account' '\(kit)/hirsel' \(name) >answer"
+            let reply = invoke(
+                h, "\(work)/work",
+                ["script", "-qefc", take line, "/dev/null"],
+                string.as_bytes("\(typed)\n"),
+            )?
+            let answer = string.lossy_utf8(get(h, "\(work)/work/answer")?)
+            run(h, work, ["rm", "work/answer"])?
+            (reply.code, take answer, string.lossy_utf8(reply.data))
+        },
+    }
+    verify(code == case.code && is_envelope(output), "\(name): \(code) \(output) \(told)")?
+    for part in case.wanted {
+        verify(string.contains(output, part), "\(name) lacks \(part): \(output)")?
+    }
+    let id = option.unwrap_or(operation_id(output), "")
+    verify(
+        string.starts_with(id, "host/\(FIRST_HOST)/")
+            && string.contains(
+                told, "hirsel: operation \(id)",
+            ), "\(name) named no operation: \(output) \(told)",
+    )?
+    Ok(take id)
+}
+
+// The group's row as the host gives it, or its refusal.
+fn group_row(h: Host, work: String, kit: String, name: String) -> Result[String, String] waits {
+    let reply = login_cli(h, work, [], kit, ["status", "--group", clone(name), "--json"])?
+    Ok(string.lossy_utf8(reply.data))
+}
+
+// The host has taken `held` requests and has retired `retired` groups.
+fn retired_so_far(
+    h: Host,
+    work: String,
+    kit: String,
+    held: u64,
+    retired: u64,
+    after: String,
+) -> Result[(), String] waits {
+    let counts = group_row(h, work, kit, "retirements")?
+    verify(
+        string.contains(counts, "\"activation\":\"\(retired)\"")
+            && string.contains(
+                counts, "\"generation\":\"\(held)\"",
+            ), "\(after): expected \(held) requests and \(retired) retired: \(counts)",
+    )
+}
+
+const PLANNED: String = "\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\""
+
+const RETIRED: String = "\"outcome\":{\"kind\":\"Completed\",\"effect\":\"retired\""
+
+const UNDECIDED: String = "\"outcome\":{\"kind\":\"AwaitDecision\",\"effect\":\"none\""
+
+fn login_retires(h: Host, work: String, kit: String) -> Result[(), String] waits {
+    let before = group_row(h, work, kit, "old")?
+    let plan = plan_run(
+        "old@3",
+        0,
+        [clone(PLANNED), "\"stage\":\"retirement\"", "\"store\":\"keep\"", "\"plan_digest\":\""],
+    )
+    let id = retires(h, work, kit, plan)?
+    let refused = [
+        plan,
+        retire_run(
+            None,
+            "old@3",
+            75,
+            [clone(UNDECIDED), "\"code\":\"held\"", "there is no terminal"],
+        ),
+        retire_run(Some("old@4"), "old@3", 75, [clone(UNDECIDED), "the answer was not old@3"]),
+    ]
+    for case in refused {
+        verify(retires(h, work, kit, case)? == id, "the same command made another request")?
+    }
+    verify(
+        string.contains(before, "\"health\":\"Serving\"")
+            && group_row(h, work, kit, "old")? == before,
+        "a retirement that nobody approved changed its group",
+    )?
+    retired_so_far(h, work, kit, 1, 0, "two plans and two refusals")?
+    let done: List[String] = [clone(RETIRED), "\"phase\":\"retired\"", "\"error\":null"]
+    verify(
+        retires(h, work, kit, retire_run(Some("old@3"), "old@3", 0, done))? == id,
+        "the approval was of another request",
+    )?
+    verify(
+        string.contains(group_row(h, work, kit, "old")?, "\"code\":\"unknown_group\""),
+        "an approved retirement kept its group",
+    )?
+    retired_so_far(h, work, kit, 1, 1, "an approved retirement")?
+    let second = retires(h, work, kit, retire_run(Some("reborn@3"), "reborn@3", 0, done))?
+    let replacement = group_row(h, work, kit, "reborn")?
+    verify(
+        string.contains(
+            replacement,
+            "\"incarnation\":\"4\"",
+        ), "reborn did not come back: \(replacement)",
+    )?
+    for (group, first) in [("old@3", id), ("reborn@3", second)] {
+        verify(
+            retires(h, work, kit, retire_run(None, group, 0, done))?
+                == first, "a repeat for \(group) made another request",
+        )?
+    }
+    retired_so_far(h, work, kit, 2, 2, "repeats after the end")?
+    verify(
+        group_row(h, work, kit, "reborn")? == replacement,
+        "a repeat changed the next incarnation of its group",
+    )?
+    let submitted: List[
+        String,
+    ] = ["\"outcome\":{\"kind\":\"Submitted\",\"effect\":\"retiring\"", "\"--wait\""]
+    let retiring = retires(h, work, kit, retire_run(Some("slow@3"), "slow@3", 0, submitted))?
+    login_observe(
+        h,
+        work,
+        kit,
+        Observation(
+            words: ["op", "get", take retiring, "--wait"],
+            code: 0,
+            wanted: ["\"kind\":\"Completed\"", "\"phase\":\"retired\""],
+        ),
+    )?
+    report(h, "installed retirement cases passed")
+}
+
+// A lost reply leaves one request, which the same command finds. The host has taken three requests
+// and retired three groups before.
+fn login_retire_replies(h: Host, work: String, kit: String) -> Result[(), String] waits {
+    let unavailable = "\"code\":\"unavailable\""
+    for (group, lost, found) in [("unheard@3", 3u64, 4u64), ("unanswered@3", 5u64, 5u64)] {
+        let first = plan_run(group, 75, [clone(unavailable), "\"effect\":\"none\"", "\"retire\""])
+        let id = retires(h, work, kit, first)?
+        retired_so_far(h, work, kit, lost, 3, "a lost reply about \(group)")?
+        verify(
+            retires(h, work, kit, plan_run(group, 0, [clone(PLANNED)]))?
+                == id, "a lost reply about \(group) led to another request",
+        )?
+        retired_so_far(h, work, kit, found, 3, "\(group) again")?
+    }
+    for (
+        group,
+        held,
+        lost,
+        found,
+    ) in [("undecided@3", 6u64, 3u64, 4u64), ("unconfirmed@3", 7u64, 5u64, 5u64)] {
+        let wanted: List[String] = [clone(unavailable), "\"effect\":\"possible\"", "\"op\",\"get\""]
+        let id = retires(h, work, kit, retire_run(Some(clone(group)), group, 75, wanted))?
+        retired_so_far(h, work, kit, held, lost, "a lost approval of \(group)")?
+        let typed: Option[String] = if lost == found {
+            None
+        } else {
+            Some(clone(group))
+        }
+        verify(
+            retires(h, work, kit, retire_run(typed, group, 0, [clone(RETIRED)]))?
+                == id, "a lost approval of \(group) led to another request",
+        )?
+        retired_so_far(h, work, kit, held, found, "\(group) again")?
+    }
+    report(h, "lost retirement replies passed")
+}
+
+// A saved request that is not the command's own is refused, and nothing is sent.
+fn login_retire_records(h: Host, work: String, kit: String) -> Result[(), String] waits {
+    let folder = "account/.local/state/hirsel/operations"
+    let listed = text(h, work, ["ls", clone(folder)])?
+    let plan = plan_run("kept@3", 0, [clone(PLANNED)])
+    let id = retires(h, work, kit, plan)?
+    let mut path = ""
+    for name in lines(text(h, work, ["ls", clone(folder)])?) {
+        if !string.contains(listed, name) {
+            path = "\(work)/\(folder)/\(name)"
+        }
+    }
+    let good = string.lossy_utf8(get(h, path)?)
+    let (_, request) = option.unwrap(string.rsplit_once(id, "/"))
+    let before = group_row(h, work, kit, "retirements")?
+    for (
+        old,
+        new,
+        field,
+    ) in [
+        ("\"version\":\"1\"", "\"version\":\"2\"", "version"),
+        ("\"host retire\"", "\"host remove\"", "kind"),
+        (clone(FIRST_HOST), clone(SECOND_HOST), "catalog"),
+        ("\"group\":\"kept\"", "\"group\":\"shop\"", "group"),
+        ("\"incarnation\":\"3\"", "\"incarnation\":\"4\"", "incarnation"),
+        ("\"store\":\"keep\"", "\"store\":\"delete\"", "store"),
+        ("\"intent\":\"", "\"intent\":\"zz", "intent"),
+        ("\"request\":\"\(request)", "\"request\":\"", "request"),
+        ("\"request\":\"\(request)", "\"request\":\"0123456789abcdef0123456789abcdef", ""),
+    ] {
+        let Some((head, tail)) = string.split_once(good, old) else {
+            return Error("the saved request has no \(old): \(good)")
+        }
+        let changed = "\(head)\(new)\(tail)"
+        save(h, path, changed)?
+        let reply = login_cli(
+            h,
+            work,
+            [],
+            kit,
+            ["host", "retire", "--group", "kept@3", "--plan", "--json"],
+        )?
+        let output = string.lossy_utf8(reply.data)
+        let (code, said) = if field == "" {
+            (2u64, "the saved request asks for something else")
+        } else {
+            (75u64, "in the field \\\"\(field)\\\", so nothing was sent")
+        }
+        verify(
+            reply.code == code
+                && is_envelope(output)
+                && string.contains(
+                    output,
+                    said,
+                ), "a saved request with \(new): \(reply.code) \(output)",
+        )?
+        verify(
+            string.lossy_utf8(get(h, path)?)
+                == changed, "a refused command changed the saved request with \(new)",
+        )?
+    }
+    verify(
+        group_row(h, work, kit, "retirements")? == before,
+        "a changed saved request reached the host",
+    )?
+    save(h, path, good)?
+    verify(retires(h, work, kit, plan)? == id, "the restored request was not found")?
+    report(h, "changed retirement records passed")
+}
+
+// A saved `--plan --json` reply is a plan that its reader accepts, with every fact in it.
+fn login_retire_plan(h: Host, work: String, exe: String, kit: String) -> Result[(), String] waits {
+    let words: List[String] = ["host", "retire", "--group", "kept@3", "--plan", "--json"]
+    let saved = login_cli(h, work, [], kit, words)?
+    let output = string.lossy_utf8(saved.data)
+    let id = option.unwrap_or(operation_id(output), "")
+    let request = match string.strip_prefix(id, "host/\(FIRST_HOST)/") {
+        Some(rest) => clone(rest),
+        None => "",
+    }
+    let digest = match string.split_once(output, "\"plan_digest\":\"") {
+        Some((_, tail)) => match string.split_once(tail, "\"") {
+            Some((head, _)) => clone(head),
+            None => "",
+        },
+        None => "",
+    }
+    let assembly = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let intent = "1111111111111111111111111111111111111111111111111111111111111111"
+    let facts = "\"facts\":{\"stage\":\"retirement\",\"assembly\":\"\(assembly)\",\"store\":\"keep\",\"store_id\":\"00000000000000010000000000000002\",\"left_running\":[{\"param\":\"rooms\",\"count\":2}]}"
+    let review = "{\"request\":\"\(request)\",\"group\":\"kept\",\"incarnation\":\"3\",\"phase\":\"awaiting a decision\",\"stage\":\"retirement\",\"intent_digest\":\"\(intent)\",\(facts),\"kind\":\"host retire\",\"plan_digest\":\"\(digest)\"}"
+    let read = invoke(h, work, [clone(exe), "review"], saved.data)?
+    let found = string.lossy_utf8(read.data)
+    verify(
+        request != ""
+            && digest != ""
+            && read.code == 0
+            && found
+                == "\(id)\n\(review)\n", "the saved retirement plan reads as \(read.code) \(found), not \(id) \(review)",
+    )?
+    report(h, "saved retirement plan read back")
+}
+
+// Kills `host retire --plan` while the host stalls, and returns the ID of the operation it named.
+fn killed_retirement(
+    h: Host,
+    work: String,
+    kit: String,
+    group: String,
+) -> Result[String, String] waits {
+    let script =
+        #|mkfifo told || exit 1
+        #|setsid env -i "HOME=$1" "$2/hirsel" host retire --group "$3" --plan --json </dev/null >/dev/null 2>told &
+        #|exec 3<told
+        #|[ "$(timeout 60 head -n 1 "$4")" = stalled ]; stalled=$?
+        #|kill -KILL "-$!" || stalled=1
+        #|cat <&3
+        #|rm told
+        #|exit $stalled
+    let told = text(
+        h, "\(work)/work",
+        [
+            "sh",
+            "-c",
+            script,
+            "sh", "\(work)/account",
+            clone(kit),
+            clone(group), "\(work)/first/ready",
+        ],
+    )?
+    match string.strip_prefix(told, "hirsel: operation ") {
+        Some(id) => Ok(clone(id)),
+        None => Error("a killed retirement of \(group) named no operation: \(told)"),
+    }
+}
+
+// Two terminals approve the retirement of `group` at the same time.
+fn retires_twice(
+    h: Host,
+    work: String,
+    kit: String,
+    group: String,
+) -> Result[List[String], String] waits {
+    let script =
+        #|one() {
+        #|  printf '%s\n' "$3" | script -qefc "env -i 'HOME=$1' '$2/hirsel' host retire --group $3 --json >$4" /dev/null >/dev/null
+        #|  echo $? >"$4.code"
+        #|}
+        #|one "$1" "$2" "$3" left &
+        #|one "$1" "$2" "$3" right &
+        #|wait
+        #|cat left.code right.code
+    let codes = text(
+        h, "\(work)/work",
+        ["sh", "-c", script, "sh", "\(work)/account", clone(kit), clone(group)],
+    )?
+    let mut answers: List[String] = []
+    for name in ["left", "right"] {
+        list.push(mut answers, string.lossy_utf8(get(h, "\(work)/work/\(name)")?))
+    }
+    run(h, "\(work)/work", ["rm", "left", "right", "left.code", "right.code"])?
+    verify(
+        codes
+            == "0\n0", "two retirements of \(group) at once: \(codes) \(answers[0]) \(answers[1])",
+    )?
+    Ok(take answers)
+}
+
+// The host has taken eight requests and retired five groups before.
+fn login_retire_ends(h: Host, work: String, kit: String) -> Result[(), String] waits {
+    let done: List[String] = [clone(RETIRED), "\"phase\":\"retired\"", "\"error\":null"]
+    let id = retires(h, work, kit, plan_run("replanned@3", 0, [clone(PLANNED), "\"count\":2"]))?
+    let changed = retire_run(
+        Some("replanned@3"),
+        "replanned@3",
+        75,
+        [
+            clone(UNDECIDED),
+            "\"code\":\"held\"",
+            "the plan changed after it was shown",
+            "\"count\":3",
+        ],
+    )
+    verify(retires(h, work, kit, changed)? == id, "a changed plan made another request")?
+    retired_so_far(h, work, kit, 9, 5, "the approval of a changed plan")?
+    let current = retire_run(Some("replanned@3"), "replanned@3", 0, done)
+    verify(retires(h, work, kit, current)? == id, "the current plan is of another request")?
+    retired_so_far(h, work, kit, 9, 6, "the approval of the current plan")?
+
+    for (
+        group,
+        held,
+        found,
+        retired,
+    ) in [("halted@3", 9u64, 10u64, 6u64), ("cut@3", 11u64, 11u64, 7u64)] {
+        let named = killed_retirement(h, work, kit, group)?
+        retired_so_far(h, work, kit, held, retired, "a killed retirement of \(group)")?
+        let again = retire_run(Some(clone(group)), group, 0, done)
+        verify(
+            retires(h, work, kit, again)?
+                == named, "a killed retirement of \(group) led to another request",
+        )?
+        retired_so_far(h, work, kit, found, retired + 1, "\(group) again")?
+    }
+
+    let contexts = string.lossy_utf8(get(h, "\(work)/\(CONTEXTS)")?)
+    let kept = plan_run("kept@3", 0, [clone(PLANNED)])
+    let asked = retires(h, work, kit, kept)?
+    let entry = scoped fn(authority: String) -> String {
+        "{\"active\":\"local\",\"entries\":{\"local\":{\"kind\":\"local\",\"state\":\"\(work)/second\",\"authority\":\"\(authority)\"}}}"
+    }
+    save(h, "\(work)/\(CONTEXTS)", entry(FIRST_HOST))?
+    let strange = plan_run("kept@3", 1, ["\"code\":\"conflict\"", "\"effect\":\"none\""])
+    verify(retires(h, work, kit, strange)? == asked, "another host got another request")?
+    save(h, "\(work)/\(CONTEXTS)", entry(SECOND_HOST))?
+    retired_so_far(h, work, kit, 0, 0, "a request saved for another host")?
+    save(h, "\(work)/\(CONTEXTS)", contexts)?
+    verify(retires(h, work, kit, kept)? == asked, "the other host lost the saved request")?
+    retired_so_far(h, work, kit, 11, 8, "a request that met another host")?
+
+    let before = group_row(h, work, kit, "broken")?
+    let why = "broken@3 was not retired: the approved incarnation or its selection changed"
+    let failed = retire_run(
+        Some("broken@3"),
+        "broken@3",
+        1,
+        ["\"outcome\":{\"kind\":\"Failed\",\"effect\":\"none\"", "\"code\":\"failed\"", clone(why)],
+    )
+    let lost = retires(h, work, kit, failed)?
+    let (_, request) = option.unwrap(string.rsplit_once(lost, "/"))
+    let words: List[
+        String,
+    ] = ["host", "retire", "--group", "broken@3", "--request-id", clone(request)]
+    let plain = login_cli(h, work, [], kit, words)?
+    verify(
+        plain.code == 1
+            && list.is_empty(plain.data)
+            && string.lossy_utf8(plain.diagnostics)
+                == "hirsel: operation \(lost)\nhirsel: failed: \(why)\n", "a failed retirement as text: \(plain.code) \(string.lossy_utf8(plain.data)) \(string.lossy_utf8(plain.diagnostics))",
+    )?
+    retired_so_far(h, work, kit, 12, 8, "a failed retirement")?
+    verify(
+        retires(h, work, kit, plan_run("broken@3", 0, [clone(PLANNED)]))? != lost,
+        "a failed retirement kept its saved request",
+    )?
+    verify(group_row(h, work, kit, "broken")? == before, "a failed retirement changed its group")?
+
+    let mut emptied = retire_run(Some("emptied@3"), "emptied@3", 0, done)
+    emptied.options = ["--delete-store"]
+    let _ = retires(h, work, kit, emptied)?
+    let _ = retires(h, work, kit, retire_run(Some("spared@3"), "spared@3", 0, done))?
+    for (name, there) in [("emptied", false), ("spared", true), ("kept", true)] {
+        verify(
+            string.contains(group_row(h, work, kit, "store-\(name)")?, "\"code\":\"unknown_group\"")
+                != there, "after one --delete-store the Store of \(name) is wrong",
+        )?
+    }
+    retired_so_far(h, work, kit, 15, 10, "retirements with and without --delete-store")?
+
+    let answers = retires_twice(h, work, kit, "shared@3")?
+    for answer in answers {
+        verify(
+            string.contains(answer, RETIRED)
+                && operation_id(answer)
+                    == operation_id(
+                        answers[0],
+                    ), "two retirements at once: \(answers[0]) \(answers[1])",
+        )?
+    }
+    retired_so_far(h, work, kit, 16, 11, "two retirements at once")?
+    report(h, "changed, killed, failed and simultaneous retirements passed")
 }
 
 fn account_facts(h: Host, work: String) -> Result[String, String] waits {

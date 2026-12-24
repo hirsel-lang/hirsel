@@ -555,8 +555,42 @@ nothing. A group the host does not have exits 1. A host that does not answer wit
 no state. With `--json`, `target` is `{"kind":"host","authority":CATALOG}` and the
 outcome is `Observed` with effect `none`.
 
-This version serves `hirsel login STATE --local`, reads a host operation by its ID
-and reads a host's groups and node ledger. It refuses the other forms by name with
+### Retiring a group
+
+`hirsel host retire --group NAME@INCARNATION [--delete-store] [--plan] [--request-id HEX] [--context NAME] [--json]`
+retires one incarnation of a group. The command saves its request under
+`$XDG_STATE_HOME/hirsel/operations` (normally `~/.local/state/hirsel/operations`)
+before it sends it, and prints the operation ID to standard error. The record holds
+names, the store choice and the request bytes, never a key or a token. The host then
+holds the request with its plan, and the group keeps serving. `--plan` ends there.
+Without it, the command shows the plan at a terminal and retires the group once
+NAME@INCARNATION is typed.
+
+The same command finds the same request again, also after a lost reply. For a request that
+has ended it sends the same bytes, and the host answers from its stored request.
+That holds once the group is gone and once a new incarnation has its name: no request is
+opened and nothing changes. Other bytes under a used request ID are refused.
+
+| The command ends when | Exit | `outcome.kind` | `effect` | `error.code` |
+|---|---|---|---|---|
+| `--plan`: the host holds the request | 0 | `Planned` | `none` | |
+| the group is retired | 0 | `Completed` | `retired` | |
+| the host has taken the approval and the group is still retiring | 0 | `Submitted` | `retiring` | |
+| the retirement failed | 1 | `Failed` | `none` | `failed` |
+| the host has no such group or incarnation, refused the request, or is not the host of the context | 1 | `Refused` | `none` | `unknown_group`, `conflict` or `denied` |
+| there is no terminal, NAME@INCARNATION was not typed, or the plan changed after it was shown | 75 | `AwaitDecision` | `none` | `held` |
+| no complete answer came back to the request | 75 | `Blocked` | `none` | `unavailable` |
+| no complete answer came back to the approval | 75 | `Blocked` | `possible` | `unavailable` |
+
+After `Submitted`, `hirsel op get ID --wait` waits until the group is retired. A saved
+request with a field that differs from the command exits 75 and names the field. One
+whose ID or request bytes ask for another retirement exits 2. Neither sends anything,
+and both leave the record as it is. A retirement that failed, or that the host refused
+because the group or the request does not match, loses its record, so the same command
+makes a new request. Two such commands at once share one request.
+
+This version serves `hirsel login STATE --local`, reads a host operation by its ID,
+reads a host's groups and node ledger and retires a group. It refuses the other forms by name with
 exit 75: `login --invitation`, `status --context dev`, an absolute `--context` file
 and, for `op get`, `@PLAN.json` and a Store operation. Signing in from another
 machine comes in a follow-up.

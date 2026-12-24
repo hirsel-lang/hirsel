@@ -1,0 +1,717 @@
+/// The retirement one command line asks for.
+pub type GroupRetirement {
+    context: Option[String],
+    group: String,
+    incarnation: u64,
+    delete_store: bool,
+    plan: bool,
+    request: Option[String],
+}
+
+/// What the launcher does with the saved request of one command.
+pub type RequestChange = SaveRequest(Bytes) | LookRequest | ForgetRequest(Bytes)
+
+pub type RequestAnswer =
+    RequestStored(Bytes)
+    | RequestTaken
+    | RequestMissing
+    | RequestUnsafe
+    | RequestUnsaved
+
+// A saved request. Its catalog, ID, group, incarnation and store choice are public names, and
+// `intent` is the encoded `RetireAsk`: those names again, with the group's release and digests.
+// No field holds a key or a token, and `saved_retirement` accepts no other field.
+type SavedRetirement {
+    request: String,
+    intent: String,
+}
+
+fn retirement_group(
+    req: parse.Request,
+    opts: Map[String, String],
+) -> Result[GroupRetirement, String] {
+    if option.is_some(req.positional) {
+        return Error("host retire takes no operand; name the group with --group")
+    }
+    let named = store_group(required(opts, "--group")?) ?=> |_| "expected --group NAME@INCARNATION"
+    let Some(incarnation) = named.incarnation else {
+        return Error(
+            "host retire needs the exact incarnation: --group NAME@INCARNATION, as hirsel ps shows it",
+        )
+    }
+    let request = match map.get(opts, "--request-id") {
+        Some(given) => {
+            hex_id(given, "--request-id")?
+            Some(std.hex.encode(result.unwrap(std.hex.decode_string(given))))
+        },
+        None => None,
+    }
+    Ok(GroupRetirement(
+        context: optional(opts, "--context"),
+        group: clone(named.name),
+        incarnation,
+        delete_store: map.contains(opts, "--delete-store"),
+        plan: map.contains(opts, "--plan"),
+        request: take request,
+    ))
+}
+
+fn store_choice(group: GroupRetirement) -> String {
+    if group.delete_store {
+        "delete"
+    } else {
+        "keep"
+    }
+}
+
+fn group_label(group: GroupRetirement) -> String {
+    "\(group.group)@\(group.incarnation)"
+}
+
+fn catalog_name(local: LocalCatalog) -> String {
+    "\(local.hi:016x)\(local.lo:016x)"
+}
+
+/// The store choice is part of the name, so adding `--delete-store` is another request.
+fn retirement_key(local: LocalCatalog, group: GroupRetirement) -> String {
+    let subject = std.sha256.hex(string.as_bytes("\(group_label(group)) \(store_choice(group))"))
+    "retire-\(catalog_name(local))-\(subject)"
+}
+
+fn retirement_fields(
+    local: LocalCatalog,
+    group: GroupRetirement,
+    saved: SavedRetirement,
+) -> List[(String, String)] {
+    [
+        ("version", "1"),
+        ("kind", "host retire"),
+        ("catalog", catalog_name(local)),
+        ("request", clone(saved.request)),
+        ("group", clone(group.group)),
+        ("incarnation", "\(group.incarnation)"),
+        ("store", store_choice(group)),
+        ("intent", clone(saved.intent)),
+    ]
+}
+
+fn retirement_record(
+    local: LocalCatalog,
+    group: GroupRetirement,
+    saved: SavedRetirement,
+) -> String {
+    let mut out = "{"
+    for (name, value) in retirement_fields(local, group, saved) {
+        if out != "{" {
+            string.push_char(mut out, ',')
+        }
+        std.json.push_quoted(mut out, name)
+        string.push_char(mut out, ':')
+        std.json.push_quoted(mut out, value)
+    }
+    string.push(mut out, "}\n")
+    take out
+}
+
+/// Reads a saved request that must be the one this command would make, or names the field that
+/// differs.
+fn saved_retirement(
+    local: LocalCatalog,
+    group: GroupRetirement,
+    raw: Bytes,
+) -> Result[SavedRetirement, String] {
+    let text = string.view_utf8(raw) ?=> |_| "encoding"
+    let saved = region r {
+        let Ok(doc) = std.json.parse(r, clone(text)) else {
+            return Error("format")
+        }
+        if !unique_object(doc) {
+            return Error("format")
+        }
+        let request = std.json.text_field(doc, "request") ?=> |_| "request"
+        let intent = std.json.text_field(doc, "intent") ?=> |_| "intent"
+        let found = SavedRetirement(request: clone(request), intent: clone(intent))
+        for (name, value) in retirement_fields(local, group, found) {
+            if std.json.text_field(doc, name) != Ok(clone(value)) {
+                return Error(clone(name))
+            }
+        }
+        take found
+    }
+    for (
+        field,
+        value,
+        whole,
+    ) in [("request", clone(saved.request), true), ("intent", clone(saved.intent), false)] {
+        match std.hex.decode_string(value) {
+            Ok(
+                raw,
+            ) if std.hex.encode(raw) == value
+                && !list.is_empty(raw)
+                && (!whole || list.len(raw) == 16) => (),
+            _ => return Error(clone(field)),
+        }
+    }
+    if let Some(given) = group.request {
+        if given != saved.request {
+            return Error("request")
+        }
+    }
+    if retirement_record(local, group, saved) != text {
+        return Error("format")
+    }
+    Ok(take saved)
+}
+
+fn retire_words(group: GroupRetirement, plan: bool, json: bool) -> List[String] {
+    let mut argv: List[String] = ["hirsel", "host", "retire", "--group", group_label(group)]
+    if group.delete_store {
+        list.push(mut argv, "--delete-store")
+    }
+    if let Some(name) = group.context {
+        list.push(mut argv, "--context")
+        list.push(mut argv, clone(name))
+    }
+    if plan {
+        list.push(mut argv, "--plan")
+    }
+    if json {
+        list.push(mut argv, "--json")
+    }
+    take argv
+}
+
+fn retirement_operation(
+    local: LocalCatalog,
+    group: GroupRetirement,
+    request: String,
+) -> HostOperation {
+    HostOperation(
+        context: clone(group.context),
+        hi: local.hi,
+        lo: local.lo,
+        request: clone(request),
+        wait: None,
+    )
+}
+
+fn waiting_words(op: HostOperation, json: bool) -> List[String] {
+    let mut argv = read_command(op, json)
+    list.push(mut argv, "--wait")
+    take argv
+}
+
+/// The state of the retirement as the host gave it.
+type RetirementReply {
+    raw: String,
+    phase: String,
+    digest: String,
+    detail: String,
+    review: String,
+}
+
+fn retirement_reply(
+    local: LocalCatalog,
+    group: GroupRetirement,
+    request: String,
+    out: Bytes,
+) -> Option[RetirementReply] {
+    let raw = clone(std.string.trim(string.view_utf8(out)?))
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return None
+        }
+        if !unique_object(doc)
+            || std.json.text_field(doc, "request") != Ok(clone(request))
+            || std.json.text_field(doc, "group") != Ok(clone(group.group))
+            || std.json.text_field(doc, "incarnation") != Ok("\(group.incarnation)") {
+            return None
+        }
+        let phase = result.ok(std.json.text_field(doc, "phase"))?
+        let mut reply = RetirementReply(
+            raw: clone(raw),
+            phase: clone(phase),
+            digest: "",
+            detail: "",
+            review: "",
+        )
+        match phase {
+            "retiring" | "retired" => (),
+            "failed" => {
+                reply.detail = clone(result.ok(std.json.text_field(doc, "detail"))?)
+            },
+            "awaiting a decision" => {
+                let digest = result.ok(std.json.text_field(doc, "plan_digest"))?
+                if !result.is_ok(std.hex.decode_fixed32(digest)) {
+                    return None
+                }
+                reply.digest = clone(digest)
+                reply.review = retirement_review(local, group, std.json.field(doc, "facts")?)?
+            },
+            _ => return None,
+        }
+        Some(take reply)
+    }
+}
+
+fn retirement_review(
+    local: LocalCatalog,
+    group: GroupRetirement,
+    facts: std.json.Json,
+) -> Option[String] {
+    if !unique_object(facts)
+        || std.json.text_field(facts, "stage") != Ok("retirement")
+        || std.json.text_field(facts, "store") != Ok(store_choice(group)) {
+        return None
+    }
+    let assembly = result.ok(std.json.text_field(facts, "assembly"))?
+    let mut out = "host: \(catalog_name(local))\ngroup: \(group_label(group))\nassembly: \(assembly)\nstore: "
+    string.push(
+        mut out,
+        if group.delete_store {
+            "DELETED with everything in it"
+        } else {
+            "kept"
+        },
+    )
+    match std.json.field(facts, "store_id")? {
+        Str(
+            _,
+        ) => string.push(mut out, " (\(result.ok(std.json.text_field(facts, "store_id"))?))\n"),
+        Null => string.push(mut out, " (none recorded)\n"),
+        _ => return None,
+    }
+    string.push(
+        mut out, "Retiring stops \(group_label(group)) and closes its listeners. This cannot be undone.\n",
+    )
+    let Ok(classes) = std.json.array_field(facts, "left_running") else {
+        return None
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(classes), 0) {
+        let class = option.unwrap(std.json.array_get(classes, i))
+        let param = result.ok(std.json.text_field(class, "param"))?
+        let count = result.ok(std.json.u64_field(class, "count"))?
+        string.push(mut out, "left running: \(count) Places of \(std.json.quote(param))\n")
+    }
+    Some(take out)
+}
+
+/// How a `host retire` command ends once its request has an ID.
+type RetirementEnd {
+    exit: table.ExitClass,
+    kind: String,
+    effect: String,
+    // The refusal code, empty for a success.
+    code: String,
+    text: String,
+    phase: Option[String],
+    raw: Option[String],
+    next: List[(List[String], String)],
+}
+
+fn retirement_end(
+    exit: table.ExitClass,
+    kind: String,
+    effect: String,
+    code: String,
+    text: String,
+) -> RetirementEnd {
+    RetirementEnd(
+        exit: clone(exit),
+        kind: clone(kind),
+        effect: clone(effect),
+        code: clone(code),
+        text: clone(text),
+        phase: None,
+        raw: None,
+        next: [],
+    )
+}
+
+fn seen_end(take end: RetirementEnd, reply: RetirementReply) -> RetirementEnd {
+    let mut shown = take end
+    shown.phase = Some(clone(reply.phase))
+    shown.raw = Some(clone(reply.raw))
+    take shown
+}
+
+fn retirement_output(plan: Plan, op: HostOperation, end: RetirementEnd) -> render.Output {
+    let class: render.Exit = Class(end.exit)
+    let status = render.exit_status(class)
+    if !plan.json {
+        if end.code == "" {
+            return render.Output(status, out: clone(end.text), err: "")
+        }
+        return render.Output(status, out: "", err: "hirsel: \(end.code): \(end.text)\n")
+    }
+    let (diagnostics, error) = if end.code == "" {
+        ("[]", "null")
+    } else {
+        let mut refusal = render.refusal_envelope(
+            plan.name,
+            plan.contract,
+            class,
+            end.code,
+            render.concern_for(class, end.code),
+            end.text,
+            None,
+        )
+        if end.code == "held" {
+            refusal.retry = NoRetry()
+        }
+        render.refusal_members(refusal)
+    }
+    let mut next: List[String] = []
+    for (argv, summary) in end.next {
+        list.push(mut next, render.argv_action(argv, Some(clone(summary))))
+    }
+    let mut actions = ""
+    string.join(mut actions, next, ",")
+    let phase = match end.phase {
+        Some(name) => ",\"phase\":\(std.json.quote(name))",
+        None => "",
+    }
+    let raw = option.unwrap_or(clone(end.raw), "null")
+    let catalog = "\(op.hi:016x)\(op.lo:016x)"
+    render.Output(
+        status,
+        out: "{\"v\":2,\"command\":\"\(plan.name)\",\"contract\":\"\(plan.contract)\",\"exit\":\(table.exit_code(end.exit)),\"exit_class\":\"\(table.exit_name(end.exit))\",\"target\":{\"kind\":\"host\",\"authority\":\"\(catalog)\"},\"operation\":{\"kind\":\"host\",\"authority\":\"\(catalog)\",\"request_id\":\"\(op.request)\",\"id\":\"host/\(catalog)/\(op.request)\",\"evidence\":\"authority_catalog\"},\"outcome\":{\"kind\":\"\(end.kind)\",\"effect\":\"\(end.effect)\"\(phase)},\"result\":\(raw),\"diagnostics\":\(diagnostics),\"error\":\(error),\"next\":[\(actions)]}\n",
+        err: "",
+    )
+}
+
+fn retire_declined(plan: Plan, exit: table.ExitClass, code: String, why: String) -> render.Output {
+    startup_cmds.install_failure_output(
+        plan.name,
+        plan.contract,
+        plan.json,
+        None,
+        Class(exit),
+        code,
+        None,
+        why,
+        [],
+    )
+}
+
+fn unusable_record(plan: Plan, key: String, why: String) -> render.Output {
+    retire_declined(
+        plan,
+        Blocked(),
+        "filesystem", "\(why), so nothing was sent. The record is \(key) in $XDG_STATE_HOME/hirsel/operations (normally ~/.local/state/hirsel/operations)",
+    )
+}
+
+fn helper_refusal(status: u8, err: Bytes) -> Option[(table.ExitClass, String, String)] {
+    let (exit, code): (table.ExitClass, String) = match status {
+        1 => (Negative(), "conflict"),
+        64 => (Invalid(), "invalid_input"),
+        65 => (Blocked(), "invalid_reply"),
+        66 => (Negative(), "unknown_group"),
+        67 => (Negative(), "conflict"),
+        75 => (Blocked(), "unavailable"),
+        77 => (Negative(), "denied"),
+        _ => return None,
+    }
+    Some((take exit, take code, refusal_reason(status, err, "hirsel: ")))
+}
+
+fn uncertain_end(
+    op: HostOperation,
+    group: GroupRetirement,
+    effect: String,
+    json: bool,
+) -> RetirementEnd {
+    let again = retire_words(group, group.plan, json)
+    let what = if effect == "none" {
+        "the request may have reached the host. This run approved nothing"
+    } else {
+        "the approval may have reached the host, so \(group_label(group)) may be retiring"
+    }
+    let mut end = retirement_end(
+        Blocked(),
+        "Blocked",
+        effect,
+        "unavailable", "no complete answer came back; \(what). Run \(shown_command(again)) again to find the same request, or \(read_later_hint(op))",
+    )
+    end
+        .next = [
+        (read_command(op, json), "Read the operation."),
+        (take again, "Find the same request again."),
+    ]
+    take end
+}
+
+// The end of a retirement the host has decided, or None while it is held.
+fn decided_end(
+    op: HostOperation,
+    group: GroupRetirement,
+    reply: RetirementReply,
+    json: bool,
+) -> Option[RetirementEnd] {
+    let name = group_label(group)
+    match reply.phase {
+        "retired" => {
+            let store = if group.delete_store {
+                "the host deletes its Store"
+            } else {
+                "its Store is kept"
+            }
+            Some(retirement_end(
+                Success(),
+                "Completed",
+                "retired",
+                "", "\(name) is retired; \(store).\n",
+            ))
+        },
+        "retiring" => {
+            let wait = waiting_words(op, false)
+            let mut end = retirement_end(
+                Success(),
+                "Submitted",
+                "retiring",
+                "", "\(name) is retiring. Wait until it has ended with: \(shown_command(wait))\n",
+            )
+            end.next = [(waiting_words(op, json), "Wait until the group is retired.")]
+            Some(take end)
+        },
+        "failed" => Some(retirement_end(
+            Negative(),
+            "Failed",
+            "none",
+            "failed", "\(name) was not retired: \(reply.detail)",
+        )),
+        _ => None,
+    }
+}
+
+fn held_end(
+    group: GroupRetirement,
+    reply: RetirementReply,
+    json: bool,
+    why: String,
+) -> RetirementEnd {
+    let again = retire_words(group, false, json)
+    let mut end = retirement_end(
+        Blocked(),
+        "AwaitDecision",
+        "none",
+        "held", "\(why) To review and approve it, run \(shown_command(again)) at a terminal",
+    )
+    end.next = [(take again, "Review and approve the retirement at a terminal.")]
+    seen_end(take end, reply)
+}
+
+/// Retires one incarnation of a group. The request is on disk before it is sent, so the same
+/// command finds the same request after any interruption. `confirm` shows a text at the terminal
+/// and returns the line typed there, or None when there is no terminal.
+pub fn retire_group(
+    plan: Plan,
+    group: GroupRetirement,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+    records: scoped fn(String, RequestChange) -> RequestAnswer waits,
+    fresh_id: scoped fn() -> Bytes waits,
+    tell: scoped fn(String) -> () waits,
+    confirm: scoped fn(String) -> Option[String] waits,
+) -> render.Output waits {
+    if let Some(name) = group.context {
+        if string.starts_with(name, "/") {
+            return blocked(
+                plan,
+                "a context file is not available yet; give the name of a saved context to --context",
+            )
+        }
+    }
+    let local = match saved_host(plan, group.context, resolve) {
+        Ok(take local) => take local,
+        Error(refused) => return clone(refused),
+    }
+    let key = retirement_key(local, group)
+    let words = scoped fn(verb: String, request: String) -> List[String] {
+        [
+            clone(verb),
+            "json", "\(local.hi)", "\(local.lo)",
+            clone(request),
+            clone(group.group), "\(group.incarnation)",
+            store_choice(group),
+        ]
+    }
+    let mut found = records(key, LookRequest)
+    if let RequestMissing = found {
+        let request = match group.request {
+            Some(given) => clone(given),
+            None => std.hex.encode(fresh_id()),
+        }
+        found = match issue("fleet_ask", clone(local.state), words("retire-make", request)) {
+            Error(why) => return blocked(plan, why),
+            Ok((0, out, _)) => match made_intent(out) {
+                Some(take intent) => {
+                    let made = SavedRetirement(request: take request, intent: take intent)
+                    let raw = string.into_bytes(retirement_record(local, group, made))
+                    match records(key, SaveRequest(clone(raw))) {
+                        RequestStored(_) => RequestStored(take raw),
+                        // Another command saved its request first.
+                        RequestTaken => records(key, LookRequest),
+                        other => clone(other),
+                    }
+                },
+                None => return retire_declined(
+                    plan,
+                    Blocked(),
+                    "invalid_reply",
+                    "the operator helper returned no request, so nothing was sent",
+                ),
+            },
+            Ok((status, _, err)) => match records(key, LookRequest) {
+                // Another command saved its request and may have retired the group since.
+                RequestStored(raw) => RequestStored(clone(raw)),
+                _ => {
+                    let (
+                        exit,
+                        code,
+                        why,
+                    ) = option.unwrap_or(
+                        helper_refusal(status, err),
+                        (Blocked(), "unavailable", refusal_reason(status, err, "hirsel: ")),
+                    )
+                    return retire_declined(plan, exit, code, why)
+                },
+            },
+        }
+    }
+    let raw = match found {
+        RequestStored(raw) => clone(raw),
+        RequestUnsafe => return unusable_record(
+            plan,
+            key,
+            "the saved request of this command is damaged or not private to you",
+        ),
+        _ => return unusable_record(
+            plan,
+            key,
+            "the request could not be saved safely on this disk",
+        ),
+    }
+    let saved = match saved_retirement(local, group, raw) {
+        Ok(take saved) => take saved,
+        Error(
+            field,
+        ) => return unusable_record(
+            plan,
+            key, "the saved request of this command does not match it in the field \(std.json.quote(field))",
+        ),
+    }
+    let op = retirement_operation(local, group, saved.request)
+    tell("hirsel: operation host/\(catalog_name(local))/\(saved.request)\n")
+    let mut asked = words("retire-ask", saved.request)
+    list.push(mut asked, clone(saved.intent))
+    // Only a request that had no effect loses its record.
+    let ended = scoped fn(status: u8, err: Bytes, effect: String) -> RetirementEnd waits {
+        let Some((exit, code, why)) = helper_refusal(status, err) else {
+            return uncertain_end(op, group, effect, plan.json)
+        }
+        if status == 1 || status == 66 {
+            let _ = records(key, ForgetRequest(clone(raw)))
+        }
+        let kind = match exit {
+            Blocked => "Blocked",
+            _ => "Refused",
+        }
+        retirement_end(exit, kind, "none", code, why)
+    }
+    let settled = scoped fn(reply: RetirementReply) -> Option[RetirementEnd] waits {
+        let end = decided_end(op, group, reply, plan.json)?
+        if reply.phase == "failed" {
+            let _ = records(key, ForgetRequest(clone(raw)))
+        }
+        Some(seen_end(take end, reply))
+    }
+    let reply = match issue("fleet_ask", clone(local.state), asked) {
+        Error(why) => return blocked(plan, why),
+        Ok((0, out, _)) => match retirement_reply(local, group, saved.request, out) {
+            Some(take reply) => take reply,
+            None => return retirement_output(plan, op, ended(65, b"", "none")),
+        },
+        Ok((status, _, err)) => return retirement_output(plan, op, ended(status, err, "none")),
+    }
+    if let Some(end) = settled(reply) {
+        return retirement_output(plan, op, end)
+    }
+    if group.plan {
+        let next = retire_words(group, false, plan.json)
+        let mut end = retirement_end(
+            Success(),
+            "Planned",
+            "none",
+            "", "\(reply.review)plan digest: \(reply.digest)\nNothing was retired. To retire it, run at a terminal: \(shown_command(next))\n",
+        )
+        end.next = [(take next, "Review and approve the retirement at a terminal.")]
+        return retirement_output(plan, op, seen_end(take end, reply))
+    }
+    let name = group_label(group)
+    let Some(typed) = confirm("\(reply.review)Type \(name) to retire it: ") else {
+        return retirement_output(
+            plan,
+            op,
+            held_end(
+                group,
+                reply,
+                plan.json,
+                "the retirement waits for approval, and there is no terminal to ask at. Nothing was retired.",
+            ),
+        )
+    }
+    if typed != name {
+        return retirement_output(
+            plan,
+            op,
+            held_end(
+                group,
+                reply,
+                plan.json, "the answer was not \(name), so this run approved nothing.",
+            ),
+        )
+    }
+    let mut approve = words("retire-approve", saved.request)
+    list.push(mut approve, clone(saved.intent))
+    list.push(mut approve, clone(reply.digest))
+    let end = match issue("fleet_ask", clone(local.state), approve) {
+        Error(_) => uncertain_end(op, group, "possible", plan.json),
+        Ok((69, out, _)) => match retirement_reply(local, group, saved.request, out) {
+            Some(
+                now,
+            ) if now.phase
+                == "awaiting a decision" => held_end(
+                group,
+                now,
+                plan.json,
+                "the plan changed after it was shown, so the host approved nothing. Nothing was retired.",
+            ),
+            _ => ended(65, b"", "none"),
+        },
+        Ok((0, out, _)) => match retirement_reply(local, group, saved.request, out) {
+            Some(
+                after,
+            ) => option.unwrap_or(settled(after), uncertain_end(op, group, "possible", plan.json)),
+            None => uncertain_end(op, group, "possible", plan.json),
+        },
+        Ok((status, _, err)) => ended(status, err, "possible"),
+    }
+    retirement_output(plan, op, end)
+}
+
+fn made_intent(out: Bytes) -> Option[String] {
+    let raw = clone(std.string.trim(string.view_utf8(out)?))
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            return None
+        }
+        let intent = result.ok(std.json.text_field(doc, "intent"))?
+        let decoded = result.ok(std.hex.decode_string(intent))?
+        if !unique_object(doc) || list.is_empty(decoded) {
+            return None
+        }
+        Some(clone(intent))
+    }
+}

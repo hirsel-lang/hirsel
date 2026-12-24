@@ -1,0 +1,216 @@
+// The statuses of the `retire-` verbs. 75 means that this run sent nothing. 74 means that the
+// request may have reached the host without a complete answer.
+const RETIREMENT_REFUSED: u8 = 1
+
+const RETIREMENT_UNANSWERED: u8 = 74
+
+type Retirement {
+    id: Bytes,
+    group: String,
+    incarnation: u64,
+    disposal: platform.operator.Disposal,
+}
+
+fn retirement_refusal(why: platform.operator.ClientError) -> (u8, String) {
+    match why {
+        UnknownOutcome(
+            ..,
+        ) => (
+            RETIREMENT_UNANSWERED,
+            "the request may have reached the host, but no complete answer came back",
+        ),
+        Conflict(
+            "retirement subject changed",
+        ) => (
+            RETIREMENT_REFUSED,
+            "the group or its release changed after this request was made, so the host refused it",
+        ),
+        Conflict(
+            "request ID names another intent",
+        ) => (
+            RETIREMENT_REFUSED,
+            "the host already has another request with this ID, so it refused this one",
+        ),
+        Refusal(
+            UnknownRequestClass,
+            _,
+        ) => (RETIREMENT_REFUSED, "the host no longer has this request"),
+        Refusal(InvalidClass, detail) => (RETIREMENT_REFUSED, "the host refused: \(detail)"),
+        Refusal(DeniedClass, detail) => (DENIED_READ, "the host refused: \(detail)"),
+        Refusal(_, detail) => (75, "the host could not take the request: \(detail)"),
+        _ => operation_refusal(why),
+    }
+}
+
+fn store_word(disposal: platform.operator.Disposal) -> String {
+    match disposal {
+        KeepDisposal => "keep",
+        DeleteDisposal => "delete",
+    }
+}
+
+fn retirement_json(
+    request: String,
+    disposal: platform.operator.Disposal,
+    status: platform.operator.OperationStatus,
+) -> String {
+    let mut out = "{\"request\":\"\(request)\""
+    field(mut out, "group", status.group.name)
+    field(mut out, "incarnation", "\(status.group.incarnation)")
+    let (label, facts) = phase_facts(status.phase, status.held)
+    field(mut out, "phase", label)
+    for (name, value) in facts {
+        field(mut out, name, value)
+    }
+    if let Some(review) = view status.held {
+        let subject = view review.plan.subject
+        string.push(mut out, ",\"facts\":{\"stage\":\"retirement\"")
+        field(mut out, "assembly", std.hex.encode(subject.assembly))
+        field(mut out, "store", store_word(disposal))
+        let store = match subject.store_id {
+            Some(id) => Some(catalog_text(id)),
+            None => None,
+        }
+        let mut places: List[String] = []
+        for class in review.plan.facts.classes {
+            list.push(
+                mut places, "{\"param\":\(std.json.quote(class.param)),\"count\":\(class.children)}",
+            )
+        }
+        string.push(
+            mut out, ",\"store_id\":\(quoted(store)),\"left_running\":\(json_list(places))}",
+        )
+    }
+    string.push(mut out, "}\n")
+    take out
+}
+
+/// The one request that retires `asked`, or why the host's group is not the one it names.
+fn retirement_intent(
+    asked: Retirement,
+    take subject: platform.operator.Precondition,
+) -> Result[platform.operator.Ask, String] {
+    if option.is_none(subject.predecessor) {
+        return Error("this host has no group \(asked.group); hirsel ps lists its groups")
+    }
+    if subject.generation != asked.incarnation {
+        return Error(
+            "this host has \(asked.group)@\(subject.generation), not \(asked.group)@\(asked.incarnation)",
+        )
+    }
+    Ok(RetireAsk(clone(asked.id), take subject, clone(asked.disposal)))
+}
+
+/// The saved bytes, only when they ask for exactly the retirement `asked`.
+fn saved_intent(asked: Retirement, saved: String) -> Option[platform.operator.Ask] {
+    let raw = result.ok(std.hex.decode_string(saved))?
+    let intent = platform.operator.decode_ask(raw)?
+    let RetireAsk(id, subject, disposal) = view intent else {
+        return None
+    }
+    if id != asked.id
+        || subject.name != asked.group
+        || subject.generation != asked.incarnation
+        || disposal != asked.disposal
+        || platform.operator.ask_bytes(intent) != raw {
+        return None
+    }
+    Some(take intent)
+}
+
+fn asked_retirement(argv: Args) -> Option[Retirement] {
+    let id = result.ok(std.hex.decode_string(argument(argv, 4)?))?
+    if list.len(id) != 16 {
+        return None
+    }
+    let disposal: platform.operator.Disposal = match argument(argv, 7)? {
+        "keep" => KeepDisposal,
+        "delete" => DeleteDisposal,
+        _ => return None,
+    }
+    Some(Retirement(
+        id: take id,
+        group: argument(argv, 5)?,
+        incarnation: zeroable_count_arg(argv, 6, int.U64_MAX)?,
+        disposal: take disposal,
+    ))
+}
+
+// retire-make json HI LO ID NAME INCARNATION keep|delete
+// retire-ask json HI LO ID NAME INCARNATION keep|delete INTENT
+// retire-approve json HI LO ID NAME INCARNATION keep|delete INTENT DIGEST
+fn ask_retirement(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    verb: String,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let expected = match verb {
+        "retire-make" => 8u64,
+        "retire-ask" => 9u64,
+        _ => 10u64,
+    }
+    let (
+        Some(hi),
+        Some(lo),
+        Some(asked),
+        true,
+    ) = (
+        zeroable_count_arg(argv, 2, int.U64_MAX),
+        zeroable_count_arg(argv, 3, int.U64_MAX),
+        asked_retirement(argv),
+        format == "json" && args.len(argv) == expected,
+    ) else {
+        return Error(refuse(err, verb, "invalid local operator arguments", 64))
+    }
+    let client = platform.operator.unix_client(
+        n,
+        "fleet",
+        platform.operator.CatalogStore(hi, lo),
+        platform.operator.MAX_FRAME,
+    )
+    if verb == "retire-make" {
+        let made = match platform.operator.group_subject(client, asked.group, within(c, ASK_MS)) {
+            Ok(take subject) => match retirement_intent(asked, take subject) {
+                Ok(take intent) => Ok(take intent),
+                Error(why) => Error((UNKNOWN_GROUP, clone(why))),
+            },
+            Error(why) => Error(operation_refusal(why)),
+        }
+        return match made {
+            Ok(intent) => {
+                let raw = std.hex.encode(platform.operator.ask_bytes(intent))
+                stdout.write(out, "{\"intent\":\"\(raw)\"}\n") ?=> |_| Exit(status: 74)
+                Ok(())
+            },
+            Error((status, detail)) => Error(cli_support.refuse(err, "hirsel", detail, status)),
+        }
+    }
+    let Some(intent) = saved_intent(asked, option.unwrap_or(argument(argv, 8), "")) else {
+        return Error(refuse(err, verb, "the saved request asks for something else", 64))
+    }
+    let approved = match argument(argv, 9) {
+        Some(text) => match std.hex.decode_string(text) {
+            Ok(take digest) if list.len(digest) == 32 => Some(take digest),
+            _ => return Error(refuse(err, verb, "expected a plan digest", 64)),
+        },
+        None => None,
+    }
+    match platform.operator.retire(client, intent, approved, within(c, ASK_MS)) {
+        Ok(status) => {
+            stdout.write(out, retirement_json(std.hex.encode(asked.id), asked.disposal, status))
+                ?=> |_| Exit(status: RETIREMENT_UNANSWERED)
+            if option.is_some(approved) && option.is_some(status.held) {
+                return Error(Exit(status: OPERATION_HELD))
+            }
+            Ok(())
+        },
+        Error(why) => {
+            let (status, detail) = retirement_refusal(why)
+            Error(cli_support.refuse(err, "hirsel", detail, status))
+        },
+    }
+}

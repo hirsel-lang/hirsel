@@ -1,6 +1,6 @@
 # Store recovery
 
-**Not available in this version.** `hirsel op inspect`, `hirsel op decide`, `hirsel host adopt` and `hirsel host retire` do not work yet, `hirsel op get` reads an operation only by its host ID, and `hirsel store restore` takes neither a Bucket Place (`@PROFILE.json`) nor `--context`. You can drill a local sealed backup and restore it into an empty directory, as [below](#drill-a-backup-or-archive). You cannot bring the restored child into service on a host, or retire the old group, with the command line. Read the notice in each section before you start, and keep the source and its evidence.
+**Not available in this version.** `hirsel op inspect`, `hirsel op decide` and `hirsel host adopt` do not work yet, `hirsel op get` reads an operation only by its host ID, and `hirsel store restore` takes neither a Bucket Place (`@PROFILE.json`) nor `--context`. You can restore a local sealed backup into an empty directory, as [below](#drill-a-backup-or-archive), but not bring the restored child into service on a host. Read the notice in each section before you start, and keep the source and its evidence.
 
 Quiesce new writes through the serving owner before changing production routing. Keep the source, its raw MANIFEST or head, journal END records, claim and any externally acknowledged positions. Put operation receipts and verifier output on a separate volume. Record the StoreId and the first failed operation, including its file or key and offset when available.
 
@@ -98,17 +98,16 @@ A Platform embedding that supplies Bucket backing can enroll the published child
 
 ## Retire the old incarnation
 
-**`hirsel host retire` does not work in this version, so these steps cannot be completed.** Keep the old incarnation. Do not delete its store directory by hand to free the name.
-
-Read the old incarnation from the pinned host. After moving clients and taking a final backup, prepare the retirement plan. The host keeps the store directory; add `--delete-store` to have it deleted once the group has drained, which the plan then shows as `"store": "delete"`. Wait for the phase `retired` before reusing the name or listener.
+Read the old incarnation from the pinned host. After moving clients and taking a final backup, prepare the retirement plan. The host keeps the store directory; add `--delete-store` to have it deleted once the group has drained, which the plan then shows as `"store": "delete"`. Wait for the phase `retired` before reusing the name or listener. Do not delete the store directory by hand to free the name.
 
 ```sh
 hirsel host retire --group "$OLD_NAME@$OLD_INCARNATION" --context "$CONTEXT" --plan --json > "$EVIDENCE/retirement.json"
-hirsel op inspect "@$EVIDENCE/retirement.json"
 ```
 
-Check the predecessor and assembly against the incarnation you intend to retire, then approve.
+Under `result`, check the group, the incarnation and, in `facts`, the assembly, the StoreId and `store` against the incarnation you intend to retire. Then run the same command at a terminal without `--plan`, with `--delete-store` if the plan had it. It finds the same request, shows the plan again and retires the group once you type its name and incarnation.
 
 ```sh
-hirsel op decide "@$EVIDENCE/retirement.json" --context "$CONTEXT" --approve "$EVIDENCE/retire.hdata" --wait --json > "$EVIDENCE/retired.json"
+hirsel host retire --group "$OLD_NAME@$OLD_INCARNATION" --context "$CONTEXT" --json > "$EVIDENCE/retired.json"
 ```
+
+If the outcome is `Submitted`, the group is still retiring. Wait with the operation ID in that file: `hirsel op get ID --context "$CONTEXT" --wait --json`. If no complete answer came back, run the same command again.

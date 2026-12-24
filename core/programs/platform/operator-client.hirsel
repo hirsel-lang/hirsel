@@ -269,10 +269,152 @@ pub fn operation_status(
         client.catalog,
         id,
         scoped fn(ask: Ask) -> Result[Answer, ClientError] waits {
-            let body = pinned(client, clone(ask))?
-            request(client, body, None, until)
+            conversation(client, ask, None, until)
         },
     )
+}
+
+fn conversation(
+    client: OperatorClient,
+    ask: Ask,
+    id: Option[Bytes],
+    until: Until,
+) -> Result[Answer, ClientError] waits {
+    let body = pinned(client, clone(ask))?
+    request(client, body, id, until)
+}
+
+/// The group of this name as the host has it now, for a request about exactly that state.
+pub fn group_subject(
+    client: OperatorClient,
+    group: String,
+    until: Until,
+) -> Result[Precondition, ClientError] waits {
+    match conversation(client, ObserveGroupAsk(clone(group)), None, until)? {
+        PreconditionAnswer(take subject) if subject.name == group => Ok(take subject),
+        _ => Error(Exchange(Malformed)),
+    }
+}
+
+// The state must be of the group in `intent`, and a held plan of its subject and store choice.
+fn retirement_state(
+    intent: Ask,
+    take status: OperationStatus,
+) -> Result[OperationStatus, ClientError] {
+    let RetireAsk(_, subject, disposal) = intent else {
+        return Error(Exchange(Malformed))
+    }
+    let bound = match status.phase {
+        AwaitDecision(facts) => match facts.stage {
+            RetirementStage(stated) => match status.held {
+                Some(review) => stated == disposal && review.plan.subject == subject,
+                None => false,
+            },
+            _ => false,
+        },
+        RetiringPhase | RetiredPhase | FailedPhase(..) => true,
+        _ => false,
+    }
+    if !bound
+        || status.group.name != subject.name
+        || status.group.incarnation != subject.generation {
+        return Error(Exchange(Malformed))
+    }
+    Ok(take status)
+}
+
+/// Finds the retirement `intent` on the host, or sends it when the host does not have it. An
+/// ended request carries no intent, so these bytes are sent again and the host compares them.
+pub fn submit_retirement(
+    catalog: CatalogStore,
+    intent: Ask,
+    ask: scoped fn(Ask, Option[Bytes]) -> Result[Answer, ClientError] waits,
+) -> Result[OperationStatus, ClientError] waits {
+    let RetireAsk(id, ..) = intent else {
+        return Error(Exchange(Malformed))
+    }
+    let read = scoped fn(question: Ask) -> Result[Answer, ClientError] waits {
+        ask(question, None)
+    }
+    match read_operation(catalog, id, read) {
+        Ok(take found) => if option.is_some(found.held) {
+            return retirement_state(intent, take found)
+        },
+        Error(Refusal(UnknownRequestClass, _)) => (),
+        Error(take why) => return Error(take why),
+    }
+    let answer = ask(intent, Some(clone(id)))?
+    let Ok(take sent) = named_state(id, take answer) else {
+        return Error(UnknownOutcome(clone(id), Malformed))
+    }
+    let AwaitDecision(_) = sent.phase else {
+        return retirement_state(intent, take sent)
+    }
+    match read_operation(catalog, id, read) {
+        Ok(take held) => retirement_state(intent, take held),
+        Error(Exchange(why)) => Error(UnknownOutcome(clone(id), clone(why))),
+        Error(take why) => Error(take why),
+    }
+}
+
+/// Approves the retirement whose plan has `digest`. When another plan waits by then, the host
+/// approves nothing and this returns the operation held on that plan.
+pub fn approve_retirement(
+    catalog: CatalogStore,
+    intent: Ask,
+    digest: Bytes,
+    ask: scoped fn(Ask, Option[Bytes]) -> Result[Answer, ClientError] waits,
+) -> Result[OperationStatus, ClientError] waits {
+    let RetireAsk(id, ..) = intent else {
+        return Error(Exchange(Malformed))
+    }
+    let decision: Ask = DecideAsk(clone(id), clone(digest), Approve(runner.fate.none()))
+    let read = scoped fn(question: Ask) -> Result[Answer, ClientError] waits {
+        ask(question, None)
+    }
+    let unsettled = match ask(decision, Some(clone(id))) {
+        Ok(PlanAnswer(..)) => return retirement_state(intent, read_operation(catalog, id, read)?),
+        Ok(take answer) => {
+            if let Ok(take after) = named_state(id, take answer) {
+                if let Ok(take ended) = retirement_state(intent, take after) {
+                    return Ok(take ended)
+                }
+            }
+            let lost: ClientError = UnknownOutcome(clone(id), Malformed)
+            take lost
+        },
+        // Another command may have decided first.
+        Error(Refusal(DeniedClass, take why)) => {
+            let denied: ClientError = Refusal(DeniedClass, take why)
+            take denied
+        },
+        Error(UnknownOutcome(take lost, why)) => {
+            let unknown: ClientError = UnknownOutcome(take lost, why)
+            take unknown
+        },
+        Error(take why) => return Error(take why),
+    }
+    if let Ok(take now) = read_operation(catalog, id, read) {
+        if option.is_none(now.held) {
+            return retirement_state(intent, take now)
+        }
+    }
+    Error(take unsettled)
+}
+
+pub fn retire(
+    client: OperatorClient,
+    intent: Ask,
+    approved: Option[Bytes],
+    until: Until,
+) -> Result[OperationStatus, ClientError] waits {
+    let ask = scoped fn(question: Ask, id: Option[Bytes]) -> Result[Answer, ClientError] waits {
+        conversation(client, question, clone(id), until)
+    }
+    match approved {
+        Some(digest) => approve_retirement(client.catalog, intent, digest, ask),
+        None => submit_retirement(client.catalog, intent, ask),
+    }
 }
 
 pub fn workload_status(

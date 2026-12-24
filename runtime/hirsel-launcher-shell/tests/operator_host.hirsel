@@ -48,6 +48,10 @@ fn held(id: Bytes, hi: u64, lo: u64) -> platform.operator.Answer {
         facts: decision(),
         entries: None,
     )
+    plan_answer(take plan)
+}
+
+fn plan_answer(take plan: platform.operator.DeployPlan) -> platform.operator.Answer {
     let codec: std.codec.Codec[platform.operator.DeployPlan] = std.codec.of()
     let mut raw: Bytes = list.new()
     result.unwrap(std.codec.encode(codec, mut raw, plan))
@@ -186,10 +190,317 @@ fn node() -> platform.operator.Node {
     )
 }
 
-// What the host has been asked so far. A request that is not a read silences it for good.
+type Retirement {
+    // The bytes that opened the request.
+    begin: Bytes,
+    group: String,
+    phase: platform.operator.Phase,
+    // The Places its plan leaves running.
+    places: u32,
+    // How many of the next questions about it get no answer.
+    mute: u64,
+}
+
+// What the host has been asked so far. A request that is neither a read nor about a retirement
+// silences it for good.
 type Seen {
     reads: Map[u8, u64],
     changed: bool,
+    // The incarnation of each group that can be retired.
+    live: Map[String, u64],
+    stores: Map[String, bool],
+    retirements: Map[String, Retirement],
+    lost: Map[String, bool],
+    asked: u64,
+    retired: u64,
+    // The next question about an unknown request is never answered.
+    halted: bool,
+    // The question just read is never answered: its connection stays open until the client ends it.
+    stalled: bool,
+}
+
+// The groups that can be retired. `slow` is retiring for one more read, and `reborn` comes back as
+// the next incarnation. The plan of `replanned` changes before its first approval arrives, and
+// `broken` fails once approved. `halted` stalls before the host has its request, `cut` after.
+// `unheard`, `unanswered`, `undecided` and `unconfirmed` lose one reply: `unheard` and `unanswered` to the request, before
+// and after the host holds it, `undecided` and `unconfirmed` to the approval, before and after it.
+const RETIRABLE: Inline[
+    String,
+    15,
+] = [
+    "old",
+    "slow",
+    "reborn",
+    "unheard",
+    "unanswered",
+    "undecided",
+    "unconfirmed",
+    "kept",
+    "replanned",
+    "halted",
+    "cut",
+    "broken",
+    "emptied",
+    "spared",
+    "shared",
+]
+
+fn unseen() -> Seen {
+    let mut live: Map[String, u64] = map.new()
+    let mut stores: Map[String, bool] = map.new()
+    for name in RETIRABLE {
+        map.insert(mut live, string.from(name), 3)
+        map.insert(mut stores, string.from(name), true)
+    }
+    Seen(
+        reads: map.new(),
+        changed: false,
+        live: take live,
+        stores: take stores,
+        retirements: map.new(),
+        lost: map.new(),
+        asked: 0,
+        retired: 0,
+        halted: false,
+        stalled: false,
+    )
+}
+
+// `retirements` is no group: its row counts the requests held, the groups retired and the questions
+// asked about either. `store-NAME` is there while the Store of group NAME is.
+fn workload(seen: Seen, name: String) -> Option[platform.operator.Answer] {
+    if name == "retirements" {
+        let mut counts = row(name, ServingHealth)
+        counts.activation = seen.retired
+        counts.generation = Some(map.len(seen.retirements))
+        counts
+            .mailbox_depth = Some(platform.operator.MailboxDepth(sampled_at: seen.asked, depth: 0))
+        return Some(WorkloadAnswer(take counts))
+    }
+    if let Some(owner) = string.strip_prefix(name, "store-") {
+        return if map.contains(seen.stores, owner) {
+            Some(WorkloadAnswer(row(name, ServingHealth)))
+        } else {
+            group(name)
+        }
+    }
+    match map.get(seen.live, name) {
+        Some(incarnation) => {
+            let mut found = row(name, ServingHealth)
+            found.group.incarnation = incarnation
+            Some(WorkloadAnswer(take found))
+        },
+        None => group(name),
+    }
+}
+
+fn subject(seen: Seen, name: String) -> platform.operator.Precondition {
+    let (generation, predecessor): (u64, Option[u64]) = match map.get(seen.live, name) {
+        Some(live) => (clone(live), Some(2)),
+        None => (0, None),
+    }
+    platform.operator.Precondition(
+        name: clone(name),
+        generation,
+        predecessor,
+        assembly: [170u8; 32],
+        store_id: Some(platform.operator.CatalogStore(hi: 1, lo: 2)),
+        policy_digest: [19u8; 32],
+    )
+}
+
+fn retirement_plan(
+    id: Bytes,
+    begin: Bytes,
+    places: u32,
+    hi: u64,
+    lo: u64,
+) -> platform.operator.DeployPlan {
+    let Some(RetireAsk(_, take subject, take disposal)) = platform.operator.decode_ask(begin) else {
+        fail("a held request is not a retirement")
+    }
+    let mut facts = decision()
+    facts.stage = RetirementStage(take disposal)
+    facts.classes = [platform.operator.ClassCount(param: "rooms", children: places)]
+    let incarnation = subject.generation
+    platform.operator.DeployPlan(
+        domain: "hirsel.host.retire.plan.v1",
+        authority: platform.operator.CatalogStore(hi, lo),
+        request: clone(id),
+        intent_digest: [17u8; 32],
+        desired_digest: None,
+        subject: take subject,
+        incarnation: Some(incarnation),
+        create: None,
+        input_digest: [18u8; 32],
+        recovery: None,
+        facts: take facts,
+        entries: None,
+    )
+}
+
+fn retirement_state(id: Bytes, asked: Retirement) -> platform.operator.Answer {
+    StateAnswer(
+        clone(id),
+        Uid(1001),
+        platform.launcher.Group(name: clone(asked.group), incarnation: 3),
+        PublicationInput([170u8; 32]),
+        clone(asked.phase),
+    )
+}
+
+fn loses(mut seen: Seen, group: String, named: String) -> bool {
+    if group != named || map.contains(seen.lost, group) {
+        return false
+    }
+    map.insert(mut seen.lost, clone(group), true)
+    true
+}
+
+fn retirement(
+    mut seen: Seen,
+    ask: platform.operator.Ask,
+    raw: Bytes,
+    hi: u64,
+    lo: u64,
+) -> Option[platform.operator.Answer] {
+    seen.asked += 1
+    match ask {
+        ObserveGroupAsk(name) => {
+            if loses(mut seen, name, "halted") {
+                seen.halted = true
+            }
+            Some(PreconditionAnswer(subject(seen, name)))
+        },
+        RetireAsk(id, wanted, disposal) => {
+            let key = std.hex.encode(id)
+            if let Some(known) = map.get(seen.retirements, key) {
+                if known.begin != raw {
+                    return Some(ErrorAnswer(ConflictClass, "request ID names another intent"))
+                }
+                return Some(retirement_state(id, known))
+            }
+            if subject(seen, wanted.name) != wanted {
+                return Some(ErrorAnswer(ConflictClass, "retirement subject changed"))
+            }
+            if loses(mut seen, wanted.name, "unheard") {
+                return None
+            }
+            let plan = retirement_plan(id, raw, 2, hi, lo)
+            let made = Retirement(
+                begin: clone(raw),
+                group: clone(wanted.name),
+                phase: AwaitDecision(clone(plan.facts)),
+                places: 2,
+                mute: 0,
+            )
+            let reply = retirement_state(id, made)
+            map.insert(mut seen.retirements, take key, take made)
+            if loses(mut seen, wanted.name, "unanswered") {
+                return None
+            }
+            if loses(mut seen, wanted.name, "cut") {
+                seen.stalled = true
+                return None
+            }
+            Some(take reply)
+        },
+        DecideAsk(id, digest, Approve(_)) => {
+            let key = std.hex.encode(id)
+            let mut held = clone(map.get(seen.retirements, key)?)
+            let AwaitDecision(_) = held.phase else {
+                return Some(ErrorAnswer(DeniedClass, "the request is not awaiting a decision"))
+            }
+            if loses(mut seen, held.group, "replanned") {
+                held.places = 3
+                let changed = retirement_plan(id, held.begin, held.places, hi, lo)
+                held.phase = AwaitDecision(clone(changed.facts))
+                map.insert(mut seen.retirements, clone(key), clone(held))
+            }
+            let shown = plan_answer(retirement_plan(id, held.begin, held.places, hi, lo))
+            let PlanAnswer(_, current) = view shown else {
+                return None
+            }
+            if current != digest {
+                return Some(take shown)
+            }
+            if loses(mut seen, held.group, "undecided") {
+                return None
+            }
+            if held.group == "broken" {
+                held
+                    .phase = FailedPhase(
+                    ConflictClass,
+                    "the approved incarnation or its selection changed",
+                    platform.operator.no_report(),
+                )
+                let reply = retirement_state(id, held)
+                map.insert(mut seen.retirements, take key, take held)
+                return Some(take reply)
+            }
+            seen.retired += 1
+            let _ = map.remove(mut seen.live, held.group)
+            if let Some(
+                RetireAsk(_, _, DeleteDisposal),
+            ) = platform.operator.decode_ask(held.begin) {
+                let _ = map.remove(mut seen.stores, held.group)
+            }
+            if held.group == "reborn" {
+                map.insert(mut seen.live, "reborn", 4)
+            }
+            held.phase = if held.group == "slow" {
+                RetiringPhase
+            } else {
+                RetiredPhase
+            }
+            let silent = loses(mut seen, held.group, "unconfirmed")
+            if silent {
+                held.mute = 1
+            }
+            let reply = retirement_state(id, held)
+            map.insert(mut seen.retirements, take key, take held)
+            if silent {
+                return None
+            }
+            Some(take reply)
+        },
+        StatusAsk(id) => {
+            let key = std.hex.encode(id)
+            let mut known = clone(map.get(seen.retirements, key)?)
+            let reply = if known.mute > 0 {
+                known.mute -= 1
+                None
+            } else {
+                Some(retirement_state(id, known))
+            }
+            if let RetiringPhase = known.phase {
+                known.phase = RetiredPhase
+            }
+            map.insert(mut seen.retirements, take key, take known)
+            take reply
+        },
+        PlanAsk(id) => {
+            let known = map.get(seen.retirements, std.hex.encode(id))?
+            Some(plan_answer(retirement_plan(id, known.begin, known.places, hi, lo)))
+        },
+        _ => None,
+    }
+}
+
+fn retirement_ask(seen: Seen, raw: Bytes) -> Option[platform.operator.Ask] {
+    let ask = platform.operator.decode_ask(raw)?
+    let ours = match ask {
+        ObserveGroupAsk(_) | RetireAsk(..) => true,
+        StatusAsk(id)
+            | PlanAsk(id)
+            | DecideAsk(id, _, Approve(_)) => map.contains(seen.retirements, std.hex.encode(id)),
+        _ => false,
+    }
+    if ours {
+        Some(take ask)
+    } else {
+        None
+    }
 }
 
 // The first byte of the operation ID selects what the host says about it. An operation that is
@@ -203,7 +514,6 @@ fn answer(
     if seen.changed {
         return None
     }
-    let attempt = platform.launcher.Attempt(hi: 1, lo: 2)
     match ask {
         IdentifyAsk => Some(CatalogAnswer(hi, lo)),
         PinnedAsk(
@@ -211,23 +521,37 @@ fn answer(
             l,
             _,
         ) if h != hi || l != lo => Some(ErrorAnswer(ConflictClass, "catalog identity changed")),
-        PinnedAsk(_, _, raw) => match platform.operator.decode_ask(raw)? {
-            PlanAsk(id) => Some(held(id, hi, lo)),
-            WorkloadAsk(name, _) => group(name),
-            WorkloadsAsk(after) => page(after),
-            NodeAsk => Some(NodeAnswer(node())),
-            StatusAsk(id) => {
-                let read = match map.get(seen.reads, id[0]) {
-                    Some(count) => count + 1,
-                    None => 1u64,
-                }
-                map.insert(mut seen.reads, id[0], read)
-                status(id, read)
-            },
-            _ => {
-                seen.changed = true
-                None
-            },
+        PinnedAsk(_, _, raw) => {
+            if let Some(ours) = retirement_ask(seen, raw) {
+                return retirement(mut seen, ours, raw, hi, lo)
+            }
+            match platform.operator.decode_ask(raw)? {
+                PlanAsk(id) => Some(held(id, hi, lo)),
+                WorkloadAsk(name, _) => workload(seen, name),
+                WorkloadsAsk(after) => page(after),
+                NodeAsk => Some(NodeAnswer(node())),
+                StatusAsk(id) => {
+                    if seen.halted {
+                        seen.halted = false
+                        seen.stalled = true
+                        return None
+                    }
+                    // The ID of a new request is random, so only its zeros tell a scripted one.
+                    if !string.ends_with(std.hex.encode(id), "000000000000000000000000000000") {
+                        return Some(ErrorAnswer(UnknownRequestClass, "no request has this ID"))
+                    }
+                    let read = match map.get(seen.reads, id[0]) {
+                        Some(count) => count + 1,
+                        None => 1u64,
+                    }
+                    map.insert(mut seen.reads, id[0], read)
+                    status(id, read)
+                },
+                _ => {
+                    seen.changed = true
+                    None
+                },
+            }
         },
         _ => {
             seen.changed = true
@@ -270,7 +594,27 @@ fn status(id: Bytes, read: u64) -> Option[platform.operator.Answer] {
     }
 }
 
-pub fn main(a: Args, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+// Reads a saved plan as `op inspect` does, and prints what it takes from it.
+fn review(input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    let mut raw: Bytes = []
+    std.io.read_all(input, mut raw) ?=> |_| Exit(status: 1)
+    let shown = region r {
+        let Ok(reply) = std.json.parse(r, string.lossy_utf8(raw)) else {
+            return Error(Exit(status: 1))
+        }
+        match saved_plan.read(reply, 2) {
+            Ok(saved) => "\(saved.id)\n\(saved.review)\n",
+            Error(why) => "\(why.field): \(why.message)\n",
+        }
+    }
+    stdout.write(out, shown) ?=> |_| Exit(status: 1)
+    Ok(())
+}
+
+pub fn main(a: Args, n: Net, c: Clock, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    if args.get(a, 0) == Some("review") {
+        return review(input, out)
+    }
     let hi: u64 = result.unwrap(int.parse(option.unwrap(args.get(a, 0))))
     let lo: u64 = result.unwrap(int.parse(option.unwrap(args.get(a, 1))))
     let Ok(take opened) = host.listen_unix(n, "state", "operator.sock", 16) else {
@@ -278,7 +622,7 @@ pub fn main(a: Args, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
     }
     let mut listener = take opened
     stdout.write(out, "ready\n") ?=> |_| Exit(status: 1)
-    let mut seen = Seen(reads: map.new(), changed: false)
+    let mut seen = unseen()
     let end: Until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 300000))
     while let Ok(take socket) = host.accept_unix(mut listener, end) {
         let (take rd, take wr) = net.split(take socket)
@@ -289,6 +633,11 @@ pub fn main(a: Args, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
                 break
             }
             let Some(reply) = answer(mut seen, ask, hi, lo) else {
+                if seen.stalled {
+                    seen.stalled = false
+                    stdout.write(out, "stalled\n") ?=> |_| Exit(status: 1)
+                    let _ = platform.operator.read_frame(mut input, end)
+                }
                 break
             }
             let frame = option
