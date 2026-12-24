@@ -835,7 +835,15 @@ fn checked_graph(
             ?=> |o| TestProblem(o.status, site_paths.led(prepared_run.sites(named), o.err))
         let revision = std.sha256.hex(captured.capture)
         let (
-            (take row, cases, take groups, take covering, take ungranted, take unlinkable),
+            (
+                take row,
+                cases,
+                take groups,
+                take covering,
+                take ungranted,
+                take grouped,
+                take unlinkable,
+            ),
             take parsed,
         ) = prepared_run.discover_tests(
             named,
@@ -871,6 +879,7 @@ fn checked_graph(
                 groups: take groups,
                 covering: take covering,
                 ungranted: take ungranted,
+                grouped: take grouped,
                 unlinkable: if opts.workspace {
                     take unlinkable
                 } else {
@@ -935,7 +944,10 @@ fn freeze_tests(
     opts: TestOptions,
     timeout: Option[u64],
     mut observed: prepared_run.Observed,
-) -> Result[(evaluator.remote_test_client_plan.Comparison, List[FrozenTests]), TestFault] waits {
+) -> Result[
+    (evaluator.remote_test_client_plan.Comparison, List[FrozenTests], List[(String, List[String])]),
+    TestFault,
+] waits {
     let launch = prepared_run.launch_identity(e, opts, timeout)
     let (
         take head,
@@ -977,6 +989,18 @@ fn freeze_tests(
             }
         },
     }
+    let mut grouped: List[(String, String)] = []
+    for run in runs {
+        for row in run.grouped {
+            list.push(mut grouped, clone(row))
+        }
+    }
+    let (
+        take kept,
+        take left,
+    ) = test_selection.split_groups(requested, grouped, opts.groups, exact)
+        ?=> |why| TestProblem(2u8, clone(why))
+    requested = take kept
     if opts.failed {
         let mut failed_names: List[String] = []
         for i in 0u64 .. list.len(runs) {
@@ -1037,6 +1061,8 @@ fn freeze_tests(
     }
     let delta = evaluator.remote_test_client_plan.compare(scope, base, head, requested)
         ?=> |why| TestProblem(1u8, clone(why))
+    let left_all = take left
+    let left = affected_left(scope, base, head, left_all)?
     let mut selected: List[FrozenTests] = []
     let mut at = 0u64
     for take run in runs {
@@ -1048,8 +1074,21 @@ fn freeze_tests(
         }
         list.push(mut selected, take next)
     }
-    if list.is_empty(selected) && list.is_empty(requested) && !opts.listed && !opts.explain {
-        return Error(TestProblem(2, "\(path) has no tests"))
+    // An affected run whose tests all have a group has nothing to do, as when nothing changed.
+    let idle = !list.is_empty(left_all) && scope != evaluator.remote_test_client_plan.All
+    if list.is_empty(selected)
+        && list.is_empty(requested)
+        && !idle
+        && !opts.listed
+        && !opts.explain {
+        let why = if !list.is_empty(opts.groups) {
+            "\(path) has no such test in the groups this command names"
+        } else if list.is_empty(left) {
+            "\(path) has no tests"
+        } else {
+            "\(path): every selected test has a group\n\(left_out_text(left))"
+        }
+        return Error(TestProblem(2, take why))
     }
     if !list.is_empty(delta.selected) {
         prepared_run.save_baseline(e, opts, head)?
@@ -1064,7 +1103,25 @@ fn freeze_tests(
     if let Some(take why) = missing_grants(selected, opts) {
         return Error(TestProblem(1, take why))
     }
-    Ok((take delta, take selected))
+    Ok((take delta, take selected, take left))
+}
+
+// The part of `left` that the comparison selects, so a run of affected tests names no other.
+fn affected_left(
+    scope: evaluator.remote_test_client_plan.Scope,
+    base: Option[evaluator.remote_test_client_plan.Graph],
+    head: evaluator.remote_test_client_plan.Graph,
+    left: List[(String, List[String])],
+) -> Result[List[(String, List[String])], TestFault] {
+    let mut out: List[(String, List[String])] = []
+    for (group, tests) in left {
+        let found = evaluator.remote_test_client_plan.compare(scope, base, head, tests)
+            ?=> |why| TestProblem(1u8, clone(why))
+        if !list.is_empty(found.selected) {
+            list.push(mut out, (clone(group), clone(found.selected)))
+        }
+    }
+    Ok(take out)
 }
 
 // Names every grant the selected tests lack, before anything is checked. A seeded run first
@@ -1414,6 +1471,27 @@ fn enclosing_checkout(path: String) -> Option[(u64, u64)] waits {
     None
 }
 
+// Whether a remote run with `options` leaves out the test of `run`, whose directories it then
+// need not carry.
+fn left_out_remotely(run: check.TestOverride, options: List[String]) -> bool {
+    let mut limited = false
+    let mut wanted = false
+    let mut exact = false
+    for i in 1u64 .. list.len(options) {
+        if options[i - 1] == "--group" {
+            limited = true
+            wanted = wanted || run.group == Some(clone(options[i]))
+        } else if options[i - 1] == "--exact" {
+            exact = exact || options[i] == run.name
+        }
+    }
+    if limited {
+        !wanted
+    } else {
+        run.group != None && !exact
+    }
+}
+
 /// Adds the directories the selected tests declare and the caller approves to a remote request,
 /// and names each one as a grant. The worker unpacks them where the invoking directory was.
 pub fn carry_test_dirs(
@@ -1426,6 +1504,9 @@ pub fn carry_test_dirs(
 ) -> Result[(), String] waits {
     let mut runs: List[(String, List[compiler_flags_core.DeclaredDir])] = []
     for run in input.runs {
+        if left_out_remotely(run, options) {
+            continue
+        }
         if let Some(dirs) = view run.dirs {
             list.push(mut runs, (clone(run.name), prepared_run.declared_dirs(dirs)))
         }

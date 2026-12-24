@@ -636,7 +636,7 @@ because it first refuses the parameters it cannot simulate.
   array. Each instance has a `definition` and a `seed`. The seed is null for an
   unseeded instance.
 - **`--failed`** selects the recorded failed, timed out or stopped instances of the
-  checked tests allowed by `--filter` and `--exact`. It keeps the history's order and
+  checked tests allowed by `--filter`, `--exact` and `--group`. It keeps the history's order and
   selects each `(definition, optional seed)` once; an unseeded instance is not seed zero.
   A test that no longer exists is ignored. History lives in `--test-cache`, keyed by the
   canonical package directory. Executing any instance of a test replaces that test's
@@ -681,6 +681,25 @@ Use `--laws` to observe settled law outcomes without a tape. Use
 `--replay --tape FILE` to replay it without live grants.
 See [recording builds](../recording.md#recording-builds) for admission and verdicts.
 
+### Test groups
+
+`TestRun.group` in the [manifest](hdata.md) puts a test in a group, for example the tests that need an
+installed toolchain. The name is one word.
+
+- A test with a group is left out of every run, under `--all`, `--affected`, `--workspace` and
+  `--filter`, unless `--exact` names the test or `--group` names its group.
+- `--group NAME` selects only the tests of that group. Repeat it to add groups. `--filter` and
+  `--exact` narrow the result, and an `--exact` test outside the named groups is refused.
+- A group that no selected package has is refused with status 2. In a workspace, one member is
+  enough.
+- A left-out test is still type-checked. It is left out before grants, limits and launches are
+  worked out, so it asks for none of them. A test that runs needs its grants as always.
+- The report names each left-out test under its group. With `--json`, `result` has
+  `"left_out": [{"group": NAME, "tests": [DEFINITION, …]}]`, and has no such member when
+  nothing was left out. `--list` and `--explain` report the same. An affected run
+  names only affected tests.
+- A left-out test neither passes nor fails. An `--all` run that leaves out every selected test exits 2.
+
 ### Test failures
 
 Every unsuccessful run carries the same two facts on both outputs:
@@ -689,7 +708,7 @@ Every unsuccessful run carries the same two facts on both outputs:
   SETTINGS…`, that run from the same directory selects only that test
   at that seed and reproduces its run. DIR is the package operand as typed (`.` when omitted).
   SETTINGS are every option of the original command as typed, in order, except selection
-  (`--filter`, `--exact`, `--entry`, `--failed`, `--list`), rounds (`--sim`, `--seed`,
+  (`--filter`, `--exact`, `--group`, `--entry`, `--failed`, `--list`), rounds (`--sim`, `--seed`,
   `--seeds`, `--seed-base`), scheduling (`-j`, `--fail-fast`) and
   report options (`--json`, `--laws`, `--test-outputs`), which change what is reported but not
   what runs. A word with a shell
@@ -914,8 +933,8 @@ with it when it is given again. `--debug` refuses `--replay`, `--property-corpus
 `--link-only`. Without `--debug`, `hirsel test` writes no tape.
 
 The package's [refusal cases](programs.md#refusal-cases) run before its tests.
-A run without `--filter` or `--exact` checks every case, in every round. With
-either selector the cases are skipped; `--refusals` checks them as well.
+A run without `--filter`, `--exact` or `--group` checks every case, in every round. With
+any selector the cases are skipped; `--refusals` checks them as well.
 `--explain` and `--link-only` run no case. The terminal prints `pass checked refusal PATH` or
 `fail checked refusal PATH` for each case, followed by one indented line per
 failure, and the summary names each failed case as `refusal case PATH`. A case

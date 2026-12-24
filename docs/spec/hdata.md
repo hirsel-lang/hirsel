@@ -528,6 +528,8 @@ one or more `places.Places` parameters may
 let named parameters accept `publish` in the test harness with
 `TestRun.open_places: Option[List[String]]`; an omitted parameter pins its code, and
 naming an unknown parameter is refused. See [the places service](launch.md#launcher-services).
+`TestRun.group: Option[String]` puts the test in a named group. An ordinary run leaves it out
+([Test groups](cli-tools.md#test-groups)).
 A test with one or more `Cred` parameters granted a `sealed:` source may supply each
 parameter's credential JSON fixture path with `TestRun.sealed_creds: Option[Map[String, String]]`,
 keyed by parameter name; relative paths resolve from the package manifest's directory.

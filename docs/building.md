@@ -354,6 +354,8 @@ parameters take.
 substrings. When you use both options, only exact paths matching a filter
 are selected. Each filter must match at least one of the eligible paths.
 An unmatched filter stops the command with status 2 before any test runs.
+`--group NAME` runs the tests that `tests.runs` puts in that [group](spec/cli-tools.md#test-groups).
+Other runs leave them out and name them.
 `--test-timeout SECONDS` bounds each test's execution. An earlier failure does
 not stop later tests unless `--fail-fast` is given, and no matching test exits 2.
 A failing row names the outcome (`returned an error, exit status N`, `failed`,
