@@ -1,3 +1,7 @@
+#include "native.h"
+
+HIRSEL_ABI_TEXT
+
 /* The public layout in wayland-util.h is the ABI of the protocol objects. */
 struct wl_interface {
     const char *name;
@@ -21,7 +25,7 @@ static int same_name(const char *actual, const char *expected) {
     return *actual == *expected;
 }
 
-int hfl_system_libraries(void) {
+int32_t hfl_system_libraries(void) {
     if (!same_name(wl_registry_interface.name, "wl_registry") ||
         !same_name(wl_surface_interface.name, "wl_surface"))
         return 1;

@@ -957,9 +957,9 @@ fn handle_placement(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] 
     Ok(())
 }
 
-fn handle_identity(m: source.syntax.Module, c: Ctx, pointer: u32) -> Result[String, String] {
-    let Some(t) = marker_argument(m, c, pointer, "core.foreign", "Ptr") else { return Error("expected a foreign handle") }
-    let types.RecordOf(r) = c.tys[int.widen(t)] else { return Error("expected a handle kind") }
+fn handle_identity(m: source.syntax.Module, tys: List[types.TypeRow], kind: Option[u32]) -> Result[String, String] {
+    let Some(t) = kind else { return Error("expected a foreign handle") }
+    let types.RecordOf(r) = tys[int.widen(t)] else { return Error("expected a handle kind") }
     let record = view m.records[int.widen(r)]
     let mut out: Bytes = ir.empty_list()
     type_definition(m, record.unit, record.name, mut out)
@@ -971,40 +971,53 @@ fn foreign_order(a: source.foreign_header.Function, b: source.foreign_header.Fun
     order.compare(a.symbol, b.symbol)
 }
 
-fn foreign_function(m: source.syntax.Module, c: Ctx, i: u64, prefix: String, contained: bool) -> Result[source.foreign_header.Function, String] {
+// Function `i` as its C header declares it, with result type `r`. `kind_of` names the kind of a
+// `foreign.Ptr` type.
+fn foreign_function(m: source.syntax.Module, tys: List[types.TypeRow], sig: Signature, i: u64, prefix: String, r: u32,
+    kind_of: scoped fn(u32) -> Option[u32]) -> Result[source.foreign_header.Function, String] {
     let f = view m.functions[i]
-    let sig = view c.signatures[i]
     let mut params: List[source.foreign_header.Argument] = ir.empty_list()
     for k in 1u64 .. list.len(sig.params) {
         let t = sig.params[k]
         let mode = sig.modes[k]
         if abi_scalar(t) {
-            ir.push(mut params, source.foreign_header.Scalar(types.type_text(m, c.tys, t)))
+            ir.push(mut params, source.foreign_header.Scalar(types.type_text(m, tys, t)))
         } else if t == types.DIR {
             ir.push(mut params, source.foreign_header.Directory(token_text(m, m.params[low(f.params) + k].name)))
-        } else if let types.ListOf(e) = c.tys[int.widen(t)] {
+        } else if let types.ListOf(e) = tys[int.widen(t)] {
             let name = token_text(m, m.params[low(f.params) + k].name)
             ir.push(mut params, source.foreign_header.Loan(name: take name,
-                element: types.type_text(m, c.tys, e), writable: mode == source.syntax.MUT))
+                element: types.type_text(m, tys, e), writable: mode == source.syntax.MUT))
         } else {
-            ir.push(mut params, source.foreign_header.Handle(kind: handle_identity(m, c, t)?, release: mode == source.syntax.TAKE))
+            ir.push(mut params, source.foreign_header.Handle(kind: handle_identity(m, tys, kind_of(t))?, release: mode == source.syntax.TAKE))
         }
-    }
-    let r = if contained {
-        let Some(value) = guest_value(m, c, sig.result) else { return Error("expected a contained result") }
-        value
-    } else {
-        sig.result
     }
     let result = if r == types.UNIT {
         source.foreign_header.Unit
-    } else if let types.OptionOf(p) = c.tys[int.widen(r)] {
-        source.foreign_header.NewHandle(handle_identity(m, c, p)?)
+    } else if let types.OptionOf(p) = tys[int.widen(r)] {
+        source.foreign_header.NewHandle(handle_identity(m, tys, kind_of(p))?)
     } else {
-        source.foreign_header.Value(types.type_text(m, c.tys, r))
+        source.foreign_header.Value(types.type_text(m, tys, r))
     }
     Ok(source.foreign_header.Function(symbol: ir.cat2(prefix, token_text(m, f.name)), waits: f.waits,
         params: take params, result: take result))
+}
+
+/// FFI-3: the line for foreign function `i` that the ABI text of its module's archive must hold.
+pub fn native_abi_line(m: source.syntax.Module, c: Checked, native: NativeSymbols, i: u64) -> Result[String, String] {
+    let sig = view c.signatures[i]
+    let function = foreign_function(m, c.tys, sig, i, native.prefix, sig.result, scoped fn(t: u32) -> Option[u32] {
+        if int.widen(t) < types.FIRST_COMPOSITE { return None }
+        let types.RecordOf(r) = c.tys[int.widen(t)] else { return None }
+        let args = view map.get(c.record_args, r)?
+        if list.len(args) == 1 { Some(args[0]) } else { None }
+    })?
+    let mut functions: List[source.foreign_header.Function] = ir.empty_list()
+    ir.push(mut functions, take function)
+    let mut line = source.foreign_header.render(functions, native.thread, false, true)
+    let _ = ir.pop(mut line)
+    let Ok(take text) = ir.from_utf8(take line) else { return Error("invalid foreign header text") }
+    Ok(take text)
 }
 
 pub fn inspect_foreign(input: MemberInput, mut m: source.syntax.Module, path: String, abi_only: bool) -> Result[String, String] {
@@ -1025,7 +1038,16 @@ pub fn inspect_foreign(input: MemberInput, mut m: source.syntax.Module, path: St
     let mut functions: List[source.foreign_header.Function] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
         if int.widen::[u32, u64](m.functions[i].unit) == unit {
-            ir.push(mut functions, foreign_function(m, c, i, prefix, contained)?)
+            let sig = view c.signatures[i]
+            let result = if contained {
+                let Some(value) = guest_value(m, c, sig.result) else { return Error("expected a contained result") }
+                value
+            } else {
+                sig.result
+            }
+            ir.push(mut functions, foreign_function(m, c.tys, sig, i, prefix, result, scoped fn(t: u32) -> Option[u32] {
+                marker_argument(m, c, t, "core.foreign", "Ptr")
+            })?)
         }
     }
     list.sort(mut functions, foreign_order)
