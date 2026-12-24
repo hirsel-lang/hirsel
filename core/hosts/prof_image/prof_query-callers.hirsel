@@ -21,6 +21,9 @@ pub type FunctionCost {
     lines: List[RoutineTime],
     // The lines that called it.
     callers: List[RoutineTime],
+    // The time in incomplete stacks without it, which it may have been under. `ns` is a minimum
+    // when there is any.
+    hidden_ns: u64,
 }
 
 // Times are in nanoseconds.
@@ -38,6 +41,10 @@ type FunctionTally {
     pairs: u64,
     turns: u64,
     last: Option[(u64, bool)],
+    // The weight and the blocked time of the incomplete stacks it is in.
+    cut: u64,
+    cut_blocked_ns: u64,
+    hidden_ns: u64,
 }
 
 // The functions of one stack, outermost first, each at its outermost place.
@@ -107,6 +114,9 @@ fn stack_path(
                         pairs: 0,
                         turns: 0,
                         last: None,
+                        cut: 0,
+                        cut_blocked_ns: 0,
+                        hidden_ns: 0,
                     ),
                 )
                 f
@@ -219,7 +229,13 @@ fn function_table(
             continue
         }
         add_time(mut out, at, scaled(weight, t.total, on_cpu))
+        let cut = if stack_whole(p.cpu_samples[sample]) {
+            0u64
+        } else {
+            weight
+        }
         for f in clone(out.paths[at].functions) {
+            out.tallies[f].cut += cut
             let mine = f == out.paths[at].own
             out.tallies[f].samples += 1
             if mine {
@@ -236,13 +252,31 @@ fn function_table(
             out.tallies[f].last = Some((thread, mine))
         }
     }
+    let mut cut_blocked = 0u64
     for x in blocked {
+        let cut = if std.list.any(
+            p.cpu_samples,
+            scoped fn(s: hprof_format.CpuSampleRow) -> bool {
+                s.callsite_id == x.site && !stack_whole(s)
+            },
+        ) {
+            x.ns
+        } else {
+            0u64
+        }
+        cut_blocked += cut
         if let Some(at) = path_of(p, t, mut out, mut index, mut c, x.site) {
             add_time(mut out, at, x.ns)
             for f in clone(out.paths[at].functions) {
                 out.tallies[f].blocked_ns += x.ns
+                out.tallies[f].cut_blocked_ns += cut
             }
         }
+    }
+    for f in 0u64 .. list.len(out.tallies) {
+        out.tallies[f]
+            .hidden_ns = scaled(t.incomplete - out.tallies[f].cut, t.total, on_cpu)
+            + (cut_blocked - out.tallies[f].cut_blocked_ns)
     }
     take out
 }
@@ -416,6 +450,7 @@ fn rank_functions(t: CpuTable, f: FunctionTable, distinct: u64) -> FunctionRanki
                         payer_text(f.sites[at])
                     },
                 ),
+                hidden_ns: f.tallies[i].hidden_ns,
             ),
         )
     }
@@ -485,11 +520,16 @@ fn write_function(mut b: std.json.Builder, x: FunctionCost, windows: u64) {
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "name", x.name)
     write_count_field(mut b, "ns", x.ns)
+    std.json.builder_field_bool(mut b, "ns_is_minimum", x.hidden_ns != 0)
     write_count_field(mut b, "blocked_ns", x.blocked_ns)
     write_count_field(mut b, "error_ns", x.error_ns)
     write_count_field(mut b, "samples", x.samples)
     write_count_field(mut b, "own_ns", x.own_ns)
-    write_count_field(mut b, "saving_at_most_ns_per_window", x.ns / std.order.max(windows, 1))
+    write_count_field(
+        mut b,
+        "saving_at_most_ns_per_window",
+        (x.ns + x.hidden_ns) / std.order.max(windows, 1),
+    )
     write_shares(mut b, "lines", x.lines)
     write_shares(mut b, "callers", x.callers)
     std.json.end_object(mut b)
@@ -504,6 +544,16 @@ fn functions_text(mut out: String, r: CausesResult) {
         mut out,
         "\nThe same time by function, each with everything it calls, so these overlap\n",
     )
+    if std.list.any(
+        r.functions.rows,
+        scoped fn(x: FunctionCost) -> bool {
+            x.hidden_ns != 0
+        },
+    ) {
+        string.push(
+            mut out, "  These are minimums: \(duration_text(r.incomplete_ns / n)) (\(share_text(r.incomplete_ns, r.elapsed_ns))) is in incomplete stacks\n",
+        )
+    }
     for x in r.functions.rows {
         string.push(
             mut out, "  \(x.name): \(duration_text(x.ns / n)) +/- \(duration_text(x.error_ns / n)) (\(share_text(x.ns, r.elapsed_ns))), \(duration_text(x.own_ns / n)) of it in its own lines\n",

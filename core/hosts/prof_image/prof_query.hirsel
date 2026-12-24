@@ -126,6 +126,8 @@ pub type EventClasses {
     by_address: ClassWeight,
     by_neither: ClassWeight,
     attributable: ClassWeight,
+    // The samples whose stacks do not reach a root.
+    incomplete: ClassWeight,
     // Its sample count if every sample had the same period, so that the tiny
     // first periods the kernel takes to find the rate add next to nothing.
     evidence: f64,
@@ -142,6 +144,13 @@ fn add_class(mut w: ClassWeight, period: u64) -> Result[(), String] {
     w.samples += 1
     w.period = sum
     Ok(())
+}
+
+// Whether every function that was running is on the sample's stack. The profiler can't place a
+// contradictory sample, so its stack says nothing.
+fn stack_whole(s: hprof_format.CpuSampleRow) -> bool noalloc {
+    s.class != hprof_format.ContradictoryClass
+        && (s.unwind_status == "ok" || s.unwind_status == "fiber_root")
 }
 
 fn leaf_named(p: hprof_format.Hprof, callsite: u64) -> bool {
@@ -168,6 +177,7 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
         by_address: clone(none),
         by_neither: clone(none),
         attributable: clone(none),
+        incomplete: clone(none),
         evidence: 0.0,
         totals: cpu_totals(p, event)?,
         primary: match hprof_format.meta_get(p, "primary_event") {
@@ -182,6 +192,9 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
             continue
         }
         add_class(mut out.total, s.period)?
+        if !stack_whole(s) {
+            add_class(mut out.incomplete, s.period)?
+        }
         let period: f64 = float.from_int(s.period)
         squares += period * period
         let mut placed = false
@@ -235,6 +248,30 @@ fn write_weight(mut b: std.json.Builder, key: String, w: ClassWeight) {
     std.json.builder_key(mut b, "period")
     prof_export.write_count(mut b, w.period)
     std.json.end_object(mut b)
+}
+
+// The weight that an inclusive total can be too low by, or nothing when every stack is whole.
+fn write_incomplete(mut b: std.json.Builder, key: String, w: ClassWeight, total: u64) {
+    if w.samples == 0 {
+        return
+    }
+    std.json.builder_field_object(mut b, key)
+    std.json.builder_key(mut b, "samples")
+    prof_export.write_count(mut b, w.samples)
+    std.json.builder_key(mut b, "period")
+    prof_export.write_count(mut b, w.period)
+    std.json.builder_key(mut b, "fraction")
+    prof_export.write_ratio(mut b, w.period, total, 1.0)
+    std.json.end_object(mut b)
+}
+
+pub fn incomplete_share(w: ClassWeight, total: u64) -> String {
+    let text = share_text(w.period, total)
+    if text == "0.0%" {
+        "less than 0.1%"
+    } else {
+        text
+    }
 }
 
 fn write_classes(mut b: std.json.Builder, c: EventClasses) {
@@ -690,8 +727,10 @@ pub type TotalRow {
     inclusive_total: u64,
     sample_count: u64,
     self_count: u64,
-    // Some stacks have a gap where this function may stand, so its inclusive total is at least
-    // this much.
+    // The part of `sample_count` in incomplete stacks.
+    incomplete_count: u64,
+    // Other stacks are incomplete or have a gap where this function may stand, so its inclusive
+    // total is at least this much.
     is_minimum: bool,
 }
 
@@ -713,9 +752,19 @@ pub fn compute_totals(
 ) -> Result[List[TotalRow], String] {
     let mut rows: List[TotalRow] = list.new()
     let gaps = has_gaps(p)
+    let mut incomplete = 0u64
     for si in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[si]
-        if s.event != event || s.class == hprof_format.ContradictoryClass {
+        if s.event != event {
+            continue
+        }
+        let cut = if stack_whole(s) {
+            0u64
+        } else {
+            1u64
+        }
+        incomplete += cut
+        if s.class == hprof_format.ContradictoryClass {
             continue
         }
         let mut seen_labels: List[String] = list.new()
@@ -763,6 +812,7 @@ pub fn compute_totals(
                                     rows[ri].self_total += self_add
                                     rows[ri].inclusive_total += s.period
                                     rows[ri].sample_count += 1
+                                    rows[ri].incomplete_count += cut
                                     if is_leaf {
                                         rows[ri].self_count += 1
                                     }
@@ -783,6 +833,7 @@ pub fn compute_totals(
                                         } else {
                                             0u64
                                         },
+                                        incomplete_count: cut,
                                         is_minimum: gaps
                                             && match nm_opt {
                                                 Some(nm) => demangle.calls_runtime_entry(nm),
@@ -798,6 +849,10 @@ pub fn compute_totals(
             is_leaf = false
             cur = cs.parent_id
         }
+    }
+    // Only a function in every incomplete stack can't be missing from one.
+    for i in 0u64 .. list.len(rows) {
+        rows[i].is_minimum = rows[i].is_minimum || rows[i].incomplete_count < incomplete
     }
     std.list.sort_stable(
         mut rows,

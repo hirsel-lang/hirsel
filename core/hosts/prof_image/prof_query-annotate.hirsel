@@ -724,8 +724,18 @@ pub type RelatedRow {
     name: String,
     total: u64,
     sample_count: u64,
-    // The caller of this pair may stand in a gap of other stacks, so the total is at least this.
+    // The part of `sample_count` in incomplete stacks.
+    incomplete_count: u64,
+    // The pair may be missing from other stacks, which are incomplete or have a gap where the
+    // caller may stand, so the total is at least this.
     is_minimum: bool,
+}
+
+pub type RelatedResult {
+    // The weights of the event's samples and of those with incomplete stacks.
+    total: ClassWeight,
+    incomplete: ClassWeight,
+    table: prof_export.Table[RelatedRow],
 }
 
 type ChainNode {
@@ -739,7 +749,7 @@ pub fn query_related(
     max_depth: u32,
     callers: bool,
     limit: u64,
-) -> Result[prof_export.Table[RelatedRow], String] {
+) -> Result[RelatedResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
@@ -752,11 +762,17 @@ pub fn query_related(
     }
     let q = compute_quality(p)?
     let gaps = has_gaps(p)
+    let classes = event_classes(p, q.primary_event)?
     let mut rows: List[RelatedRow] = list.new()
     for si in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[si]
         if s.event != q.primary_event {
             continue
+        }
+        let cut = if stack_whole(s) {
+            0u64
+        } else {
+            1u64
         }
         // Build chain of (depth, function_id)
         let mut chain: List[ChainNode] = list.new()
@@ -832,6 +848,7 @@ pub fn query_related(
                         if rows[ri].distance == dist && rows[ri].function_id == fid {
                             rows[ri].total += s.period
                             rows[ri].sample_count += 1
+                            rows[ri].incomplete_count += cut
                             found = true
                             break
                         }
@@ -848,6 +865,7 @@ pub fn query_related(
                                     name: clone(f.name),
                                     total: s.period,
                                     sample_count: 1,
+                                    incomplete_count: cut,
                                     is_minimum: gaps
                                         && demangle.calls_runtime_entry(
                                             if callers {
@@ -864,6 +882,11 @@ pub fn query_related(
             }
         }
     }
+    for i in 0u64 .. list.len(rows) {
+        rows[i]
+            .is_minimum = rows[i].is_minimum
+            || rows[i].incomplete_count < classes.incomplete.samples
+    }
     std.list.sort_stable(
         mut rows,
         scoped fn(a: RelatedRow, b: RelatedRow) -> Order {
@@ -877,11 +900,17 @@ pub fn query_related(
             )
         },
     )
-    Ok(prof_export.capped(take rows, limit))
+    Ok(RelatedResult(
+        total: clone(classes.total),
+        incomplete: clone(classes.incomplete),
+        table: prof_export.capped(take rows, limit),
+    ))
 }
 
-pub fn write_related(mut out: std.json.Builder, t: prof_export.Table[RelatedRow]) {
-    prof_export.write_table(
+pub fn write_related(mut out: std.json.Builder, r: RelatedResult) {
+    std.json.begin_object(mut out)
+    write_incomplete(mut out, "incomplete_stacks", r.incomplete, r.total.period)
+    prof_export.write_table_fields(
         mut out,
         [
             "depth",
@@ -892,7 +921,7 @@ pub fn write_related(mut out: std.json.Builder, t: prof_export.Table[RelatedRow]
             "sample_count",
             "total_is_minimum",
         ],
-        t,
+        r.table,
         scoped fn(mut b: std.json.Builder, r: RelatedRow) {
             prof_export.write_count(mut b, int.widen(r.distance))
             std.json.builder_opt_str(mut b, r.def_path)
@@ -903,6 +932,7 @@ pub fn write_related(mut out: std.json.Builder, t: prof_export.Table[RelatedRow]
             std.json.builder_bool(mut b, r.is_minimum)
         },
     )
+    std.json.end_object(mut out)
 }
 
 // --- Query 12: Diff ---
@@ -930,6 +960,8 @@ pub type DiffResult {
     withheld: Option[String],
     statistical_noise: bool,
     comparison_warnings: List[String],
+    // For inclusive costs, the event in the base and in the head.
+    inclusive: Option[(EventClasses, EventClasses)],
     rows: prof_export.Table[DiffEntry],
     // Allocation traffic by source site when both captures recorded memory.
     allocations: Option[AllocDiff],
@@ -1099,11 +1131,19 @@ pub fn query_diff(
     if bq.verdict != "healthy" || hq.verdict != "healthy" {
         list.push(mut comp_warnings, "capture_quality")
     }
-    if by_inclusive && (has_gaps(base) || has_gaps(head)) {
+    let ev = clone(bq.primary_event)
+    let b_classes = event_classes(base, ev)?
+    let h_classes = event_classes(head, ev)?
+    if by_inclusive
+        && (
+            has_gaps(base)
+                || has_gaps(head)
+                || b_classes.incomplete.samples != 0
+                || h_classes.incomplete.samples != 0
+        ) {
         list.push(mut comp_warnings, "inclusive_minimums")
     }
 
-    let ev = clone(bq.primary_event)
     let b_rows = compute_totals(base, ev, by_inclusive, by_instance, "*")?
     let h_rows = compute_totals(head, ev, by_inclusive, by_instance, "*")?
     let mut keys: List[String] = list.new()
@@ -1231,12 +1271,7 @@ pub fn query_diff(
         },
     )
     let mut withheld: Option[String] = None
-    for side in ["base", "head"] {
-        let classes = if side == "base" {
-            event_classes(base, ev)?
-        } else {
-            event_classes(head, ev)?
-        }
+    for (side, classes) in [("base", clone(b_classes)), ("head", clone(h_classes))] {
         if let (None, Some(why)) = (view withheld, unranked(classes)) {
             withheld = Some("the \(side) capture cannot be compared. \(why)")
         }
@@ -1250,6 +1285,11 @@ pub fn query_diff(
         withheld: take withheld,
         statistical_noise: !any_significant,
         comparison_warnings: take comp_warnings,
+        inclusive: if by_inclusive {
+            Some((take b_classes, take h_classes))
+        } else {
+            None
+        },
         rows: prof_export.capped(take diffs, limit),
         allocations: alloc_diff(base, head, min_delta_pct_x100, limit)?,
     ))
@@ -1281,6 +1321,10 @@ pub fn write_diff(mut doc: std.json.Builder, r: DiffResult) -> Result[(), String
         std.json.builder_string(mut doc, item)
     }
     std.json.end_array(mut doc)
+    if let Some((base, head)) = view r.inclusive {
+        write_incomplete(mut doc, "base_incomplete_stacks", base.incomplete, base.total.period)
+        write_incomplete(mut doc, "head_incomplete_stacks", head.incomplete, head.total.period)
+    }
     std.json.builder_field_array(mut doc, "rows")
     for d in r.rows.rows {
         std.json.begin_object(mut doc)
@@ -1374,6 +1418,8 @@ pub type RemarksDynamicContext {
     primary_event: String,
     total_samples: u64,
     total_period: u64,
+    // The part in incomplete stacks.
+    incomplete: ClassWeight,
 }
 
 pub type RemarksResult {
@@ -1551,9 +1597,13 @@ fn remarks_context(p: hprof_format.Hprof) -> Result[RemarksDynamicContext, Strin
     let q = compute_quality(p)?
     let mut total_samples = 0u64
     let mut total_period = 0u64
+    let mut incomplete = ClassWeight(samples: 0, period: 0)
     for i in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[i]
         if s.event == q.primary_event {
+            if !stack_whole(s) {
+                add_class(mut incomplete, s.period)?
+            }
             total_samples += 1
             total_period += s.period
         }
@@ -1571,6 +1621,7 @@ fn remarks_context(p: hprof_format.Hprof) -> Result[RemarksDynamicContext, Strin
         primary_event: clone(q.primary_event),
         total_samples: total_samples,
         total_period: total_period,
+        incomplete: take incomplete,
     ))
 }
 

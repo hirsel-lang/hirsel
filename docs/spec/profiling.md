@@ -996,8 +996,10 @@ without a count is held to the primary event's share.
 
 The folded, pprof and timeline exports keep every sample at any coverage. The timeline lists every
 warning of `quality` in `coverage.warnings`, with those of the selection after them. The pprof
-export carries each as a comment, `hirsel warning: NAME`, which `go tool pprof -comments` prints. The
-folded format has no place for them.
+export carries each as a comment, `hirsel warning: NAME`, which `go tool pprof -comments` prints. One
+more comment gives the share of each event that is in [incomplete stacks](#top-callers-and-callees),
+since every cumulative total is then a minimum. The folded format has no place for either. In it, an
+incomplete stack starts at the function where its unwind stopped.
 
 ### Summary and schema
 
@@ -1123,6 +1125,13 @@ row holds several tasks.
 The saving is an upper limit, "at most". Work beside the path may become the path when a cause is
 removed, and the code that replaces it has a cost.
 
+A cause may also have time in stacks that are [incomplete](#top-callers-and-callees) and do not show
+it. The text then adds that time to the saving, and says above the functions that their times are
+minimums. In the data, `incomplete_stacks_ns` is the time of all incomplete stacks and
+`largest_may_add_ns` the part that may belong to the headline. `ns_is_minimum` is true for each
+function that some incomplete stack does not show, and its `saving_at_most_ns_per_window` includes
+the time of those stacks. The figures of `causes` and `operations` do not include it.
+
 **When nothing is ranked.** `coverage` is the part of the elapsed time whose cause is known. The
 rows are empty and `withheld` says why when it is below one half, when no request or sample was
 recorded, when more samples were lost than kept, when a recorded run lost any
@@ -1147,12 +1156,24 @@ and `prof callees` follow sampled stacks up to the depth selected with
 `--depth`, which defaults to 5. A selector that names no function in the capture
 is an error. A function without samples has no rows.
 
-If the capture has a stack with a `[missing runtime frame]`, the time of that stack is missing from
-the inclusive total of the function that the gap stands for. `inclusive_total_is_minimum` in
-`prof top` and in the hotspots of `prof summary` is then true for each runtime function that can
-stand in a gap, and `total_is_minimum` in `prof callers` and `prof callees` is true where such a
-function is the caller. Both are false for every other function, whose totals are whole as far as
-its stacks are. Self totals are never affected.
+**Totals that are minimums.** A stack is incomplete when its `unwind_status` is neither `ok` nor
+`fiber_root`, or when its sample is contradictory. Any function may have been running above the
+place where the unwind stopped, so its time in that stack may be missing from its inclusive total.
+`inclusive_total_is_minimum` in `prof top` and in the hotspots of `prof summary` is then true, and so
+is `total_is_minimum` in `prof callers` and `prof callees`. A function, or a pair of functions, that
+is in every incomplete stack of the event is missing from none, so its total is exact.
+
+`incomplete_stacks` gives the `samples` and `period` of these stacks and their `fraction` of the
+event. A true total is at most the listed one plus that period. The object is in the `coverage` of
+`prof top` and `prof summary`, and at the top of the result of `prof callers`, `prof callees` and
+`prof costs`, whose `with_callees` figures are minimums in the same way. It is absent when every
+stack is complete.
+
+A complete stack may still have a `[missing runtime frame]`. The time of that stack is missing from
+the inclusive total of the function that the gap stands for, so the same fields are true for each
+runtime function that can stand in a gap, or where such a function is the caller.
+
+Self totals are never affected.
 
 ### Diff
 
@@ -1181,7 +1202,9 @@ every event, including `instructions`. The result includes
 `comparison_warnings` names differences in capture mode, command line,
 sampling frequency, duration, enabled collections and memory mode. It includes `capture_quality`
 if either verdict differs from `healthy`, and `inclusive_minimums` if inclusive costs are compared
-and either capture has a [missing runtime frame](#top-callers-and-callees). An empty list cannot establish
+and either capture has [incomplete stacks or a missing runtime frame](#top-callers-and-callees).
+`base_incomplete_stacks` and `head_incomplete_stacks` then give the weight of the incomplete stacks
+of each capture that has any. An empty list cannot establish
 that the workload or the environment matched.
 
 Both captures must pass the [coverage](#coverage) rules that `prof top` applies to one. If

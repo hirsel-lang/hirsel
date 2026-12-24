@@ -211,6 +211,9 @@ pub type CausesResult {
     // Why no cause is ranked.
     withheld: Option[String],
     largest: LargestCause,
+    // The time in incomplete stacks, and the part of it that the largest cause may add to its own.
+    incomplete_ns: u64,
+    largest_hidden_ns: u64,
     confidence: String,
     confidence_reason: String,
     rows: prof_export.Table[CauseRow],
@@ -677,6 +680,8 @@ type CpuRow {
     // The weight and samples of each operation the line called.
     routines: Map[String, (u64, u64)],
     stacks: Map[u64, u64],
+    // The part of `weight` in incomplete stacks, for a row that is no line of the program.
+    unplaced: u64,
 }
 
 type CpuTable {
@@ -687,6 +692,10 @@ type CpuTable {
     unnamed: Map[String, u64],
     // The samples a line of the program pays for, with their weights.
     charged: List[(u64, u64)],
+    // The weight in incomplete stacks, and the part of it that no line of the program pays for.
+    // The profiler's own work is in neither.
+    incomplete: u64,
+    unplaced: u64,
 }
 
 const KERNEL_EDGE: String = "entering or leaving the kernel"
@@ -724,6 +733,15 @@ fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u6
         t.profiler += weight
         return
     }
+    let cut = if stack_whole(p.cpu_samples[sample]) {
+        0u64
+    } else {
+        weight
+    }
+    t.incomplete += cut
+    if option.is_none(c.all[ci].payer) {
+        t.unplaced += cut
+    }
     let payer = match (clone(c.all[ci].payer), clone(c.all[ci].routine)) {
         (Some(payer), _) => take payer,
         (None, Some(routine)) => Payer(definition: take routine, file: None, line: None),
@@ -748,12 +766,16 @@ fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u6
                     site: 0,
                     routines: map.new(),
                     stacks: map.new(),
+                    unplaced: 0,
                 ),
             )
             i
         },
     }
     t.rows[i].weight += weight
+    if option.is_none(c.all[ci].payer) {
+        t.rows[i].unplaced += cut
+    }
     list.push(mut t.rows[i].samples, sample)
     let had = option.unwrap_or(option.copied(map.get(t.rows[i].stacks, callsite)), 0u64)
     map.insert(mut t.rows[i].stacks, callsite, had + weight)
@@ -813,8 +835,24 @@ fn first_sample(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> u64 {
     lo
 }
 
+fn unplaced_of(t: CpuTable, payer: Payer) -> u64 {
+    let Some(i) = option.copied(map.get(t.index, payer)) else {
+        return 0
+    }
+    t.rows[i].unplaced
+}
+
 fn new_cpu_table() -> CpuTable {
-    CpuTable(rows: [], index: map.new(), total: 0, profiler: 0, unnamed: map.new(), charged: [])
+    CpuTable(
+        rows: [],
+        index: map.new(),
+        total: 0,
+        profiler: 0,
+        unnamed: map.new(),
+        charged: [],
+        incomplete: 0,
+        unplaced: 0,
+    )
 }
 
 fn sample_segments(
@@ -1897,6 +1935,17 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         FunctionCause => functions.rows[0].blocked_ns,
         _ => 0,
     }
+    let hidden = match largest {
+        NoCause => 0u64,
+        RowCause if rows[0].kind != CpuCause => 0,
+        RowCause => scaled(
+            table.unplaced - unplaced_of(table, rows[0].payer),
+            table.total,
+            sampled_ns,
+        ),
+        OperationCause => scaled(table.unplaced, table.total, sampled_ns),
+        FunctionCause => functions.rows[0].hidden_ns,
+    }
     let mut counters_lost = 0u64
     for g in p.runtime_gaps {
         if g.category == "counter" {
@@ -1973,6 +2022,8 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         coverage: coverage,
         withheld: withheld,
         largest: largest,
+        incomplete_ns: scaled(table.incomplete, table.total, sampled_ns),
+        largest_hidden_ns: hidden,
         confidence: confidence,
         confidence_reason: reason,
         rows: take shown,
@@ -2194,6 +2245,10 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
             FunctionCause => Some("functions"),
         },
     )
+    if r.incomplete_ns != 0 {
+        write_count_field(mut b, "incomplete_stacks_ns", r.incomplete_ns)
+        write_count_field(mut b, "largest_may_add_ns", r.largest_hidden_ns)
+    }
     std.json.builder_field_str(mut b, "confidence", r.confidence)
     std.json.builder_field_str(mut b, "confidence_reason", r.confidence_reason)
     std.json.builder_key(mut b, "causes")
@@ -2516,8 +2571,13 @@ pub fn causes_text(r: CausesResult) -> String {
             OperationCause => r.operations.rows[0].ns,
             FunctionCause => r.functions.rows[0].ns,
         }
+        let hidden = if r.largest_hidden_ns == 0 {
+            ""
+        } else {
+            ", plus any part it has of \(duration_text(r.largest_hidden_ns / n)) (\(share_text(r.largest_hidden_ns, r.elapsed_ns))) in incomplete stacks"
+        }
         string.push(
-            mut out, "\nLargest removable cause: \(name)\n  Removing it saves at most \(duration_text(saving / n))\(each_window(r)) (\(share_text(saving, r.elapsed_ns))).\n  Confidence that it is the largest: \(r.confidence), \(r.confidence_reason).\n",
+            mut out, "\nLargest removable cause: \(name)\n  Removing it saves at most \(duration_text(saving / n))\(each_window(r)) (\(share_text(saving, r.elapsed_ns)))\(hidden).\n  Confidence that it is the largest: \(r.confidence), \(r.confidence_reason).\n",
         )
         if r.largest == FunctionCause {
             functions_text(mut out, r)

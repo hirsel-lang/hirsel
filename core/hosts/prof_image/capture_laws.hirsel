@@ -1355,13 +1355,20 @@ fn a_stack_copy_that_ends_below_a_runtime_entry_leaves_one_marked_gap(tasks: Tas
         list.push(mut got, "\(names) \(s.unwind_status) \(s.period)")
     }
     assert_same_lines("gaps", want, got)
-    // `run_body` ran in every stack and is seen in one.
+    // Three stacks end too early. Only these two functions are in all three.
     let rows = result.unwrap(prof_query.compute_totals(p, "cpu-clock", true, true, "*"))
     for row in rows {
-        assert(row.is_minimum == (row.key == "run_body"))
+        assert(row.is_minimum == (row.key != "lib_5" && row.key != syn_name(SYN_ENTRY)), row.key)
     }
-    let last = clone(t.samples[5])
-    t.samples = [take last]
+    // Without them, `run_body` ran in every stack and is seen in one.
+    let samples = clone(t.samples)
+    t.samples = [clone(samples[0]), clone(samples[1]), clone(samples[5])]
+    let rooted = result.unwrap(captured(tasks, t, shape_of("run")))
+    let rows = result.unwrap(prof_query.compute_totals(rooted, "cpu-clock", true, true, "*"))
+    for row in rows {
+        assert(row.is_minimum == (row.key == "run_body"), row.key)
+    }
+    t.samples = [clone(samples[5])]
     let whole = result.unwrap(captured(tasks, t, shape_of("run")))
     let rows = result.unwrap(prof_query.compute_totals(whole, "cpu-clock", true, true, "*"))
     assert(std.list.any(
@@ -1378,6 +1385,115 @@ fn a_stack_copy_that_ends_below_a_runtime_entry_leaves_one_marked_gap(tasks: Tas
             },
         ),
     )
+}
+
+// Every report of inclusive costs, as one text for each.
+fn inclusive_reports(base: hprof_format.Hprof, head: hprof_format.Hprof) -> List[(String, String)] {
+    let mut top = std.json.builder()
+    prof_query.write_top(
+        mut top,
+        result.unwrap(prof_query.query_top(head, None, true, true, "*", 100)),
+    )
+    let mut callers = std.json.builder()
+    prof_query.write_related(
+        mut callers,
+        result.unwrap(prof_query.query_related(head, "lib_3", 5, true, 100)),
+    )
+    let mut callees = std.json.builder()
+    prof_query.write_related(
+        mut callees,
+        result.unwrap(prof_query.query_related(head, "enter_task", 5, false, 100)),
+    )
+    let mut diff = std.json.builder()
+    result
+        .unwrap(prof_query.write_diff(
+        mut diff,
+        result.unwrap(prof_query.query_diff(base, head, true, true, 0, 100)),
+    ))
+    let mut comments = clone("")
+    for (number, _, body) in proto_fields(result.unwrap(prof_export.export_pprof(head))) {
+        if number == 6 {
+            string.push(mut comments, "\(result.unwrap(string.from_utf8(clone(body))))\n")
+        }
+    }
+    [
+        ("top", std.json.finish_builder(take top)),
+        ("callers", std.json.finish_builder(take callers)),
+        ("callees", std.json.finish_builder(take callees)),
+        ("diff", std.json.finish_builder(take diff)),
+        ("pprof", take comments),
+    ]
+}
+
+// 20 whole stacks of period 6 and 20 of period 3 that stop at a C function without a frame
+// record. What called that function took 60 of the 180, and no report can say who it was.
+@test
+fn an_inclusive_total_is_a_minimum_when_another_stack_ends_too_early(tasks: Tasks) waits {
+    let mut whole = empty_syn(0, 1, ["cpu-clock"])
+    let mut cut = empty_syn(0, 1, ["cpu-clock"])
+    for i in 0u64 .. 40 {
+        let ends = i % 2 == 1
+        let s = SynSample(
+            ts: SYN_START + 100 + i,
+            worker: 0,
+            event: 0,
+            period: if ends {
+                3
+            } else {
+                6
+            },
+            stack: if ends {
+                [0u64, 4, SYN_FRAMELESS, 3]
+            } else {
+                [0u64, SYN_CALLER, 3]
+            },
+            leaf: 40,
+            copied: if ends {
+                0
+            } else {
+                96
+            },
+            chained: true,
+            task: None,
+        )
+        if !ends {
+            list.push(mut whole.samples, clone(s))
+        }
+        list.push(mut cut.samples, take s)
+    }
+    let base = result.unwrap(captured(tasks, whole, shape_of("run")))
+    let head = result.unwrap(captured(tasks, cut, shape_of("run")))
+    let mut got: List[String] = []
+    for r in result.unwrap(prof_query.compute_totals(head, "cpu-clock", true, true, "*")) {
+        list.push(mut got, "\(r.key) \(r.self_total) \(r.inclusive_total) \(r.is_minimum)")
+    }
+    std.list.sort_ordered(mut got)
+    // The two exact ones are in every stack that ends too early, so they are missing from none.
+    let want: List[
+        String,
+    ] = ["enter_task 0 120 true", "lib_13 0 60 false", "lib_3 180 180 false", "run_body 0 120 true"]
+    assert_same_lines("totals", want, got)
+    let weight = "incomplete_stacks\":{\"samples\":20,\"period\":60,\"fraction\":0.333"
+    for (name, text) in inclusive_reports(base, head) {
+        let said = match name {
+            "pprof" => string.contains(text, "minimums: 33.3% is in incomplete stacks"),
+            "diff" => string.contains(text, "\"head_\(weight)")
+                && string.contains(text, "inclusive_minimums")
+                && !string.contains(text, "base_incomplete_stacks"),
+            _ => string.contains(text, "\"\(weight)"),
+        }
+        assert(said, "\(name): \(text)")
+    }
+    for (name, text) in inclusive_reports(base, base) {
+        assert(
+            !string.contains(text, "incomplete_stacks")
+                && !string.contains(text, "minimums")
+                && !string.contains(text, "is_minimum\":true"), "\(name): \(text)",
+        )
+    }
+    // Self costs lose nothing.
+    let own = result.unwrap(prof_query.query_diff(base, head, false, true, 0, 100))
+    assert(!list.contains(own.comparison_warnings, "inclusive_minimums"))
 }
 
 @test
