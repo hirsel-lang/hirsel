@@ -1,0 +1,312 @@
+// Sockets that wait for bytes, an end or a deadline without a task. The first five
+// fields are those of ReceiveSet, whose list, notes and drop a parked set shares.
+//
+// One allocation holds the set, `limit` records and the heap of record addresses that
+// orders them by deadline. Parking allocates nothing in the set. A record is in use
+// exactly while it is on the heap. Its socket is then in state 512, where the
+// designation neither reads nor closes it.
+type ParkedSet {
+    next: u64,
+    id: u64,
+    sender: u64,
+    note: u64,
+    armed: u64,
+    size: u64,
+    limit: u64,
+    count: u64,
+    used: u64,
+    free: u64,
+    early: u64,
+    woken: u64,
+    inbox: Inline[u64, 2]
+}
+
+type ParkedSocket {
+    next: u64,
+    key: u64,
+    tag: u64,
+    until: u64,
+    fd: u64,
+    place: u64,
+    watch: Inline[u64, 10]
+}
+
+@private_kernel
+fn parked_id(id: u64) -> bool noalloc {
+    id >> 56 == 0x41
+}
+
+@private_kernel
+fn parked_new(ctx: u64, channel: u64, note: u64, limit: u64) -> Outcome noalloc {
+    if channel == 0 || rt.load64(channel + 24) != 8 || rt.load64(channel + 72) != 0 {
+        denied()
+    } else if limit == 0 || limit > socket_limit() {
+        net_error(22)
+    } else if recording(ctx) {
+        result(0, recording_unsupported(), 0)
+    } else {
+        let size = bytes[ParkedSet] + limit * (bytes[ParkedSocket] + 8)
+        let a = c.hirsel_core_alloc(ctx, 0, size, 8, size, false, 0u8)
+        if a.ptr == 0 {
+            result(0, 13, 0)
+        } else {
+            rt.zero(a.ptr, bytes[ParkedSet])
+            let s = rt.borrow_mut(ParkedSet, a.ptr)
+            let head = shared_sets(ctx)
+            s.next = rt.load64(head)
+            s.id = 0x4100000000000000 | c.hirsel_core_dest_id()
+            s.sender = c.hirsel_core_channel_sender(channel)
+            s.note = note
+            s.armed = 1
+            s.size = size
+            s.limit = limit
+            rt.store64(head, a.ptr)
+            result(s.id, 0, 0)
+        }
+    }
+}
+
+@private_kernel
+fn parked_heap(p: u64) -> u64 noalloc {
+    p + bytes[ParkedSet] + rt.borrow(ParkedSet, p).limit * bytes[ParkedSocket]
+}
+
+@private_kernel
+fn parked_until(at: u64) -> u64 noalloc {
+    rt.load64(at + rt.offset_of(ParkedSocket, until))
+}
+
+@private_kernel
+fn parked_place(heap: u64, i: u64, at: u64) noalloc {
+    rt.store64(heap + 8 * i, at)
+    rt.store64(at + rt.offset_of(ParkedSocket, place), i)
+}
+
+@private_kernel
+fn parked_order(p: u64, start: u64, at: u64) noalloc {
+    let heap = parked_heap(p)
+    let count = rt.borrow(ParkedSet, p).count
+    let until = parked_until(at)
+    let mut i = start
+    while i != 0 && until < parked_until(rt.load64(heap + 8 * ((i - 1) / 2))) {
+        parked_place(heap, i, rt.load64(heap + 8 * ((i - 1) / 2)))
+        i = (i - 1) / 2
+    }
+    let mut sinking = i == start
+    while sinking && 2 * i + 1 < count {
+        let mut least = 2 * i + 1
+        if least + 1 < count
+            && parked_until(rt.load64(heap + 8 * (least + 1)))
+                < parked_until(rt.load64(heap + 8 * least)) {
+            least = least + 1
+        }
+        let below = rt.load64(heap + 8 * least)
+        sinking = parked_until(below) < until
+        if sinking {
+            parked_place(heap, i, below)
+            i = least
+        }
+    }
+    parked_place(heap, i, at)
+}
+
+@private_kernel
+fn parked_first(p: u64) -> u64 noalloc {
+    if rt.borrow(ParkedSet, p).count == 0 {
+        0
+    } else {
+        rt.load64(parked_heap(p))
+    }
+}
+
+@private_kernel
+fn parked_due(p: u64) -> u64 noalloc {
+    let first = parked_first(p)
+    if first == 0 {
+        0xffffffffffffffff
+    } else {
+        parked_until(first)
+    }
+}
+
+// Takes the record off the set and gives its socket back to whoever holds the designation.
+@private_kernel
+fn parked_release(ctx: u64, p: u64, at: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(ParkedSet, p)
+    let r = rt.borrow_mut(ParkedSocket, at)
+    c_void.hirsel_core_io_unwatch(ctx, at + rt.offset_of(ParkedSocket, watch))
+    if s.woken == at {
+        s.woken = 0
+    }
+    s.count = s.count - 1
+    if r.place != s.count {
+        parked_order(p, r.place, rt.load64(parked_heap(p) + 8 * s.count))
+    }
+    r.next = s.free
+    s.free = at
+    let key = r.key
+    let row = socket_row(ctx, key, 2, 512)
+    if row == 0 || !socket_move(row, key, 512, 4) {
+        stop(102)
+    }
+    key
+}
+
+// The answer names the socket in every case. On an error it is still the caller's.
+@private_kernel
+fn parked_add(ctx: u64, p: u64, args: u64) -> Outcome noalloc {
+    let key = rt.load64(args)
+    let row = socket_row(ctx, key, 2, 4)
+    let mut code = 0
+    if p == 0 {
+        code = 7
+    } else if row == 0 && key >> 63 == 0 {
+        code = 1
+    } else if row == 0 || rt.load64(row + 56) != 0 {
+        code = unsupported_member().error
+    } else {
+        let s = rt.borrow_mut(ParkedSet, p)
+        if s.count == s.limit {
+            code = 14
+        } else if !socket_move(row, key, 4, 512) {
+            code = 1
+        } else {
+            let mut at = s.free
+            if at == 0 {
+                at = p + bytes[ParkedSet] + s.used * bytes[ParkedSocket]
+                s.used = s.used + 1
+            } else {
+                s.free = rt.load64(at)
+            }
+            let r = rt.borrow_mut(ParkedSocket, at)
+            rt.zero(at, bytes[ParkedSocket])
+            r.key = key
+            r.tag = rt.load64(args + 8)
+            r.until = rt.load64(args + 16)
+            r.fd = rt.load64(row + 24)
+            s.count = s.count + 1
+            parked_order(p, s.count - 1, at)
+            let watch = at + rt.offset_of(ParkedSocket, watch)
+            let inbox = p + rt.offset_of(ParkedSet, inbox)
+            let rc = c.hirsel_core_io_watch(ctx, watch, r.fd, 1, inbox, at)
+            if rc != 0 {
+                let returned = parked_release(ctx, p, at)
+                code = net_error(rt.sys_errno(rc)).error
+            } else if s.armed != 0 && r.place == 0 {
+                // The task in `next` sleeps until an older first deadline.
+                s.early = 1
+                c_void.hirsel_core_shared_pending(ctx)
+            }
+        }
+    }
+    result(key, code, 0)
+}
+
+@private_kernel
+fn parked_woken(ctx: u64, p: u64, refresh: bool, wake: bool) -> u64 noalloc {
+    let s = rt.borrow_mut(ParkedSet, p)
+    if s.woken == 0 {
+        s.woken = c.hirsel_core_io_take(ctx, p + rt.offset_of(ParkedSet, inbox), refresh, wake)
+    }
+    s.woken
+}
+
+// 0 for bytes, 1 for an end or a failure, 2 for neither.
+@private_kernel
+fn parked_state(fd: u64) -> u64 noalloc {
+    let byte = rt.stack_alloc(8, 8)
+    let n = c.hirsel_core_host_recv(
+        fd,
+        byte,
+        1,
+        if apple() {
+            130
+        } else {
+            66
+        },
+    )
+    if n == 1 {
+        0
+    } else if shared_again(n) {
+        2
+    } else {
+        1
+    }
+}
+
+// Bytes that arrived before the deadline was looked at win over it.
+@private_kernel
+fn parked_take(ctx: u64, p: u64, now: u64, out: u64) -> Outcome noalloc {
+    let s = rt.borrow_mut(ParkedSet, p)
+    let due = s.count != 0 && parked_due(p) <= now
+    let mut at = 0
+    if due {
+        at = parked_first(p)
+    } else {
+        at = parked_woken(ctx, p, false, false)
+        if at == 0 {
+            at = parked_woken(ctx, p, true, false)
+        }
+    }
+    if at == 0 {
+        s.armed = 1
+        result(0, 6, 0)
+    } else {
+        let r = rt.borrow(ParkedSocket, at)
+        let state = parked_state(r.fd)
+        rt.store64(out, r.tag)
+        // A report without bytes or an end is the reader's to resolve.
+        rt.store64(
+            out + 8,
+            if state == 2 && !due {
+                0
+            } else {
+                state
+            },
+        )
+        result(parked_release(ctx, p, at), 0, 0)
+    }
+}
+
+@private_kernel
+fn parked_poll(ctx: u64, p: u64) noalloc {
+    let s = rt.borrow_mut(ParkedSet, p)
+    if s.armed != 0 && (s.early != 0 || parked_woken(ctx, p, true, true) != 0) {
+        if c.hirsel_core_shared_note(s.sender, s.note) {
+            s.armed = 0
+            s.early = 0
+        } else {
+            c_void.hirsel_core_shared_pending(ctx)
+        }
+    }
+}
+
+@private_kernel
+fn parked_close(ctx: u64, link: u64) noalloc {
+    let p = rt.load64(link)
+    let s = rt.borrow(ParkedSet, p)
+    rt.store64(link, s.next)
+    while s.count != 0 {
+        let last = rt.load64(parked_heap(p) + 8 * (s.count - 1))
+        hirsel_core_live_socket_drop(ctx, parked_release(ctx, p, last))
+    }
+    c_void.hirsel_core_sender_drop(s.sender)
+    c_void.hirsel_core_free(p, s.size)
+}
+
+@private_kernel
+fn parked_operation(ctx: u64, link: u64, args: u64, mode: u64) -> Outcome noalloc {
+    let p = rt.load64(link)
+    if mode == 24 {
+        parked_close(ctx, link)
+        result(0, 0, 0)
+    } else if mode == 26 {
+        parked_add(ctx, p, args)
+    } else if mode == 27 {
+        parked_take(ctx, p, rt.load64(args), rt.load64(args + 8))
+    } else if mode == 28 {
+        result(parked_due(p), 0, 0)
+    } else {
+        net_error(22)
+    }
+}
