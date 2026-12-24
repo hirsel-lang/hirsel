@@ -57,20 +57,22 @@ pkg type PackDraft: send {
     first: u64,
     size: u64,
     payload: u64,
-    cap: u64
+    cap: u64,
+    separate_levels: bool
 }
 
-pkg fn pack_draft(class: u8, first_pack: u64, cap: u64) -> PackDraft {
+pkg fn pack_draft(class: u8, first_pack: u64, cap: u64, separate_levels: bool) -> PackDraft {
     PackDraft(
         run: PackRun(class: class, frames: list.new(), packs: list.new(), next_pack: first_pack),
         first: 0,
         size: 72,
         payload: 0,
         cap: cap,
+        separate_levels: separate_levels,
     )
 }
 
-// Relocating one pack at a time may otherwise keep invalidating a
+// A cut that leaves moves for the next one may otherwise keep invalidating a
 // parent that shares a new pack with an unrelated child. Separating tree
 // levels makes these follow-on moves strictly ascend toward a root.
 pkg fn different_levels(left: PackFrame, right: PackFrame) -> bool {
@@ -85,11 +87,7 @@ pkg fn different_levels(left: PackFrame, right: PackFrame) -> bool {
 
 // Lays out a frame after the draft's last. The open pack closes first when the
 // frame does not fit it.
-pkg fn draft_frame(
-    mut draft: PackDraft,
-    take frame: PackFrame,
-    separate_levels: bool,
-) -> Result[(), store.Error] {
+pkg fn draft_frame(mut draft: PackDraft, take frame: PackFrame) -> Result[(), store.Error] {
     let slot = list.len(draft.run.frames)
     let width = frame.size
     if slot != draft.first
@@ -97,7 +95,7 @@ pkg fn draft_frame(
             draft.size > draft.cap
                 || 16 + width > draft.cap - draft.size
                 || slot - draft.first == 4294967295
-                || (separate_levels && different_levels(draft.run.frames[slot - 1], frame))
+                || (draft.separate_levels && different_levels(draft.run.frames[slot - 1], frame))
         ) {
         types.capacity(list.try_reserve(mut draft.run.packs, 1))?
         list.push(
@@ -155,10 +153,11 @@ pkg fn layout_packs(
     class: u8,
     first_pack: u64,
     cap: u64,
+    separate_levels: bool,
 ) -> Result[PackRun, store.Error] {
-    let mut draft = pack_draft(class, first_pack, cap)
+    let mut draft = pack_draft(class, first_pack, cap, separate_levels)
     for take frame in take frames {
-        draft_frame(mut draft, take frame, false)?
+        draft_frame(mut draft, take frame)?
     }
     finish_draft(take draft)
 }
@@ -263,6 +262,8 @@ pkg fn apply_pack_layout_units(
                     pack.live -= width
                 },
             ))?
+        } else {
+            known.fresh -= int.widen(old.wire)
         }
         types
             .capacity(disk_index_put(
@@ -651,38 +652,84 @@ pkg fn repair_selection(
     take chosen
 }
 
-// The frames a cut relocates out of classes 0-2: every frame of a sparse
-// pack, and every frame of a pack in the damage set (§11.17) whatever its
-// live ratio.
-pkg fn moved_frames(
+// The installed frames a cut writes again: those it moves and every page above
+// them. `spent` when the budget left a sparse pack with frames to move.
+pkg type Moves: send {
+    marks: Map[u64, ()],
+    spent: bool
+}
+
+pkg fn no_moves() -> Moves {
+    Moves(marks: map.new(), spent: false)
+}
+
+// What a cut may move however little it changed (AP16 "The budget").
+pkg fn move_floor(cap: u64) -> u64 {
+    order.min(1048576, cap)
+}
+
+// What a cut relocates out of classes 0-2 (AP16). Every frame of a pack in
+// `whole` moves. Then the sparse packs drain, emptiest first, until the
+// frames written again reach the larger of `floor` and twice the changed bytes.
+// Without a floor every sparse pack moves whole.
+pkg fn select_moves(
     known: PageLocations,
     lists: bool,
     permille: u64,
-    damaged: Map[u64, ()],
-) -> List[u64] {
-    let mut moved: List[u64] = list.new()
+    whole: Map[u64, ()],
+    floor: Option[u64],
+) -> Moves {
+    let mut moves = no_moves()
+    let mut sparse: List[(u64, u64)] = list.new()
     let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
     while let Some((seq, pack)) = std.omap.next(mut inventory) forever {
-        if pack.class < 3
-            && (pack.class == 2) == lists
-            && pack.live != 0
-            && (
-                map.contains(damaged, seq)
-                    || (pack.frames > 1 && pages.below_live_fraction(pack, permille))
-            ) {
-            let mut members = std.omap.range(
-                known.members.values,
-                Included((seq, 0u64)),
-                Included((seq, 18446744073709551615u64)),
-            )
-            while let Some(((_, stamp), _)) = std.omap.next(mut members) forever {
-                list.push(mut moved, stamp)
-            }
+        if pack.class >= 3 || (pack.class == 2) != lists || pack.live == 0 {
+            continue
+        }
+        if map.contains(whole, seq) {
+            let _ = move_pack(known, seq, None, mut moves)
+        } else if pack.frames > 1 && pages.below_live_fraction(pack, permille) {
+            let share = int.saturating_mul(pack.live, 1048576) / pack.payload_bytes
+            list.push(mut sparse, (share, seq))
         }
     }
-    // The previous stamp-ordered walk seeded the closure in this order.
-    list.sort_ordered(mut moved)
-    take moved
+    list.sort_ordered(mut sparse)
+    let mut left: Option[u64] = None
+    if let Some(least) = floor {
+        left = Some(order.max(least, int.saturating_mul(known.fresh, 2)))
+    }
+    for (_, seq) in sparse {
+        left = move_pack(known, seq, left, mut moves)
+        if moves.spent {
+            break
+        }
+    }
+    take moves
+}
+
+// Moves a pack's frames in stamp order while any budget is left, so the last
+// one may pass it. Returns what remains.
+fn move_pack(known: PageLocations, seq: u64, budget: Option[u64], mut moves: Moves) -> Option[u64] {
+    let mut left = budget
+    let mut members = std.omap.range(
+        known.members.values,
+        Included((seq, 0u64)),
+        Included((seq, 18446744073709551615u64)),
+    )
+    while let Some(((_, stamp), _)) = std.omap.next(mut members) forever {
+        if map.contains(moves.marks, stamp) {
+            continue
+        }
+        if left == Some(0) {
+            moves.spent = true
+            break
+        }
+        let width = mark_moved(known, mut moves.marks, stamp)
+        if let Some(budgeted) = left {
+            left = Some(int.saturating_sub(budgeted, width))
+        }
+    }
+    left
 }
 
 pkg fn encode_pack_row(pack: pages.PagePack) -> Bytes {
@@ -967,21 +1014,22 @@ pkg fn prepare_page_cut[T](
     base: PageLocations,
     damaged: Map[u64, ()],
     permille: u64,
+    cap: u64,
     mut next_stamp: u64,
     attempt: scoped fn(
-        Map[u64, ()],
+        Moves,
         Option[View[core.Log[bool]]],
         mut u64,
     ) -> Result[T, store.Error] waits,
 ) -> Result[T, store.Error] waits {
     let selected = disk_allocation(
-        scoped fn() -> Result[Map[u64, ()], store.Error] {
-            Ok(relocation_ancestors(base, moved_frames(base, false, permille, damaged)))
+        scoped fn() -> Result[Moves, store.Error] {
+            Ok(select_moves(base, false, permille, damaged, Some(move_floor(cap))))
         },
     )
-    let marks = match take selected {
+    let moves = match take selected {
         Ok(take ready) => take ready,
-        Error(Full(Allocation(_))) => map.new(),
+        Error(Full(Allocation(_))) => no_moves(),
         Error(take problem) => return Error(take problem),
     }
     let observer = disk_allocation(
@@ -990,20 +1038,20 @@ pkg fn prepare_page_cut[T](
         },
     )
     if let Ok(take observed) = take observer {
-        let first = attempt(marks, Some(view observed), mut next_stamp)
+        let first = attempt(moves, Some(view observed), mut next_stamp)
         let relocated = log.finish(take observed)
         match take first {
             Ok(take cut) => return Ok(take cut),
             Error(Full(Allocation(problem))) => {
-                if map.len(marks) == 0 && list.len(relocated) == 0 {
+                if map.len(moves.marks) == 0 && list.len(relocated) == 0 {
                     return Error(Full(Allocation(problem)))
                 }
             },
             Error(take problem) => return Error(take problem),
         }
     }
-    let _ = take marks
-    attempt(map.new(), None, mut next_stamp)
+    let _ = take moves
+    attempt(no_moves(), None, mut next_stamp)
 }
 
 // Called under the Directory writer LOCK after reserving seq. CreateNew

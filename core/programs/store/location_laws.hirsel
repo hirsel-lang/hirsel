@@ -682,8 +682,22 @@ fn law_compare_locations(db: Db) -> Result[LawLocationGraph, Error] waits {
     let raw = manifest.read_page_manifest_bytes(d)?
     let oracle = law_parse_locations(d, raw, Some(0u32))?
     let known = manifest.pack_locations(disk.packs)
+    // A retired pack that a lease holds has no row and no live frame. It stays
+    // in the inventory until the lease lets a cut remove it.
+    let mut waiting = 0u64
+    for seq in manifest.pack_carried(disk.packs) {
+        if map.contains(oracle.packs, seq) {
+            continue
+        }
+        if let Some(pack) = manifest.disk_index_get(known.packs, seq) {
+            if pack.live != 0 {
+                fail("location law: a retired pack has live frames")
+            }
+            waiting += 1
+        }
+    }
     if manifest.disk_index_len(known.frames) != map.len(oracle.frames)
-        || manifest.disk_index_len(known.packs) != map.len(oracle.packs) {
+        || manifest.disk_index_len(known.packs) != map.len(oracle.packs) + waiting {
         fail("location law: inventory size")
     }
     let mut pin_names: Map[u64, (pages.PinOwner, String)] = map.new()
@@ -921,6 +935,406 @@ fn disk_test_location_relocations(
     tasks: Tasks,
 ) -> Result[(), Error] waits {
     check_location_relocations(disk_test_directory(d), c, r, tasks)
+}
+
+// AP16 "The budget", from the files before and after one cut. Fresh frames are
+// the changed bytes. The frames written again stay below the larger of
+// `floor` and twice those bytes, plus the last frame moved and its ancestors.
+// Returns the packs that lost some of their live frames to a move and kept
+// others, and the bytes written again.
+fn law_cut_within_budget(
+    before: LawLocationGraph,
+    after: LawLocationGraph,
+    floor: u64,
+) -> (u64, u64) {
+    let mut parents: Map[u64, List[u64]] = map.new()
+    for (stamp, frame) in after.frames {
+        for child in frame.outgoing {
+            map.update_or_insert(
+                mut parents,
+                child,
+                list.new(),
+                fn(mut held: List[u64]) {
+                    list.push(mut held, stamp)
+                },
+            )
+        }
+    }
+    let mut moved_from: Map[u64, ()] = map.new()
+    let mut kept_in: Map[u64, ()] = map.new()
+    let mut written = 0u64
+    for lists in [false, true] {
+        let mut fresh = 0u64
+        let mut again = 0u64
+        let mut widest = 0u64
+        for (stamp, frame) in after.frames {
+            if frame.class > 2 || (frame.class == 2) != lists {
+                continue
+            }
+            let width: u64 = int.widen(frame.place.wire)
+            if !map.contains(before.frames, stamp) {
+                fresh += width
+                continue
+            }
+            let old = law_location_of(before, stamp)
+            if !law_location_moved(before, after, stamp) {
+                map.insert(mut kept_in, old.pack, ())
+                continue
+            }
+            map.insert(mut moved_from, old.pack, ())
+            again += width
+            let mut closure = 0u64
+            let mut seen: Map[u64, ()] = map.new()
+            let mut above: List[u64] = [stamp]
+            while let Some(at) = list.pop(mut above) forever {
+                if map.contains(seen, at) {
+                    continue
+                }
+                map.insert(mut seen, at, ())
+                closure += int.widen(law_location_of(after, at).wire)
+                if let Some(held) = map.get(parents, at) {
+                    list.append(mut above, held)
+                }
+            }
+            widest = order.max(widest, closure)
+        }
+        if again != 0 && again >= order.max(floor, 2 * fresh) + widest {
+            fail("move budget: lists \(lists) fresh \(fresh) written again \(again) last \(widest)")
+        }
+        written += again
+    }
+    let mut partly = 0u64
+    for (seq, _) in moved_from {
+        if map.contains(kept_in, seq) {
+            partly += 1
+        }
+    }
+    (partly, written)
+}
+
+// AP14's rule at 500 per thousand, for the packs of classes 0 and 1.
+fn law_sparse_data_packs(graph: LawLocationGraph) -> u64 {
+    let mut count = 0u64
+    for (_, pack) in graph.packs {
+        if pack.class < 2
+            && pack.live != 0
+            && pack.frames > 1
+            && 2 * pack.live < pack.payload_bytes {
+            count += 1
+        }
+    }
+    count
+}
+
+type LawDrain {
+    db: Db,
+    keep: Table[u64, Bytes],
+    graph: LawLocationGraph
+}
+
+// Each cut packs one part of `keep` beside two of `gone`, pages and blobs.
+// Deleting `gone` then leaves every pack a third live.
+fn law_drain_store(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    options: OpenPlan,
+) -> Result[LawDrain, Error] waits {
+    let mut db = open_funded(tasks, d, c, r, options)?
+    let codec = std.codec.of_bytes()
+    let (
+        keep,
+        gone,
+    ) = law_pair(mut db, "keep", std.codec.key_u64(), codec, "gone", std.codec.key_u64(), codec)?
+    for part in 0u64 .. 24 {
+        law_location_commit(
+            run(
+                mut db,
+                None,
+                (copy_env(keep), copy_env(gone), part),
+                fn(mut tx, call_env) -> Result[(), Error] {
+                    for k in 24 * call_env.2 .. 24 * (call_env.2 + 1) {
+                        put(mut tx, call_env.0, k, law_drain_value(k))?
+                        put(mut tx, call_env.1, 2 * k, law_drain_value(k))?
+                        put(mut tx, call_env.1, 2 * k + 1, law_drain_value(k))?
+                    }
+                    Ok(())
+                },
+            )?,
+        )?
+        let _ = checkpoint(mut db)?
+    }
+    law_location_commit(
+        run(
+            mut db,
+            None,
+            gone,
+            fn(mut tx, call_env) -> Result[(), Error] {
+                for k in 0u64 .. 1152 {
+                    let _ = delete(mut tx, call_env, k)?
+                }
+                Ok(())
+            },
+        )?,
+    )?
+    let graph = law_compare_locations(db)?
+    Ok(LawDrain(db: take db, keep: take keep, graph: take graph))
+}
+
+fn law_drain_value(k: u64) -> Bytes {
+    let mut value: Bytes = list.new()
+    list.fill(
+        mut value,
+        if k % 4 == 0 {
+            2000
+        } else {
+            600
+        },
+        int.truncate(k),
+    )
+    take value
+}
+
+fn law_drain_rows(db: Db, keep: Table[u64, Bytes]) -> Result[(), Error] waits {
+    let read = reader(db)?
+    let held = snapshot(db)
+    for k in 0u64 .. 576 {
+        if get(read, held, keep, k)? != Some(law_drain_value(k)) {
+            fail("move budget: row \(k) changed")
+        }
+    }
+    Ok(())
+}
+
+fn law_drain_step(mut state: LawDrain, floor: u64) -> Result[(u64, u64), Error] waits {
+    let next = law_compare_locations(state.db)?
+    let answer = law_cut_within_budget(state.graph, next, floor)
+    state.graph = take next
+    Ok(answer)
+}
+
+// A pack drained over several cuts, with a pin, a fork, a reopen and a leased
+// backup in the middle. Every cut must match a full rebuild and keep to the
+// budget, and cuts that change nothing must finish the drain.
+@test
+fn disk_test_move_budget(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let source = disk_test_directory(d)
+    let target = disk_test_directory(d)
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.pack_bytes = 65536
+    options.checkpoint_bytes = 2097152
+    let floor = 65536u64
+    let mut state = law_drain_store(source, c, r, tasks, options)?
+    let _ = checkpoint(mut state.db)?
+    let (partly, _) = law_drain_step(mut state, floor)?
+    if partly == 0 || law_sparse_data_packs(state.graph) == 0 {
+        fail("move budget: the first cut must stop inside a pack")
+    }
+    let saved = snapshot(state.db)
+    let _ = pin(mut state.db, "drain", saved)?
+    let _ = law_drain_step(mut state, floor)?
+    let (branch, _) = fork(mut state.db, "drain", saved)?
+    law_location_commit(
+        run_on(
+            mut state.db,
+            branch,
+            None,
+            state.keep,
+            fn(mut tx, call_env) -> Result[(), Error] {
+                put(mut tx, call_env, 300, b"fork")
+            },
+        )?,
+    )?
+    let _ = checkpoint(mut state.db)?
+    let _ = law_drain_step(mut state, floor)?
+    // The copy reads the packs of this generation. The cuts it leases against
+    // drain them further and may retire them, but not remove them.
+    let attempt = b"half-drained-law"
+    let job = result.unwrap(begin_backup(mut state.db, target, clone(attempt)))
+    for _ in 0u64 .. 2 {
+        let _ = checkpoint(mut state.db)?
+        let _ = law_drain_step(mut state, floor)?
+    }
+    let _ = result.unwrap(export_copy(take job))
+    release_export(mut state.db, attempt)
+    manifest.disk_io(host.remove(target, "EXPORT"))?
+    if law_sparse_data_packs(state.graph) == 0 {
+        fail("move budget: the drain must outlast the backup")
+    }
+    let LawDrain(db: take writer, keep: take keep, graph: take graph) = take state
+    close(take writer)?
+    for at in [source, target] {
+        let mut opened = open_funded(tasks, at, c, r, options)?
+        load_cut_locations(mut opened)?
+        let _ = law_compare_locations(opened)?
+        law_drain_rows(opened, keep)?
+        close(take opened)?
+    }
+    let mut resumed = LawDrain(
+        db: open_funded(tasks, source, c, r, options)?,
+        keep: take keep,
+        graph: take graph,
+    )
+    load_cut_locations(mut resumed.db)?
+    // With nothing fresh a frame moves at most once for each level above it,
+    // and a cut that leaves a sparse pack has written `floor` bytes.
+    let mut live_bytes = 0u64
+    let mut height = 0u64
+    for (_, frame) in resumed.graph.frames {
+        if frame.class < 2 {
+            live_bytes += int.widen(frame.place.wire)
+            height = order.max(height, frame.height)
+        }
+    }
+    let most = 2 + (height + 2) * live_bytes / floor
+    let mut cuts = 0u64
+    while law_sparse_data_packs(resumed.graph) != 0 limit most {
+        let _ = checkpoint(mut resumed.db)?
+        let (_, written) = law_drain_step(mut resumed, floor)?
+        if written == 0 {
+            fail("move budget: a cut left sparse packs and moved nothing")
+        }
+        cuts += 1
+    }
+    law_drain_rows(resumed.db, resumed.keep)?
+    let LawDrain(db: take drained, ..) = take resumed
+    close(take drained)
+}
+
+// Purge takes a half-drained Store to one with no dead frame.
+@test
+fn disk_test_purge_ends_a_drain(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let source = disk_test_directory(d)
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.pack_bytes = 65536
+    options.checkpoint_bytes = 2097152
+    let mut state = law_drain_store(source, c, r, tasks, options)?
+    let _ = checkpoint(mut state.db)?
+    let (partly, _) = law_drain_step(mut state, 65536)?
+    if partly == 0 {
+        fail("move budget: the purge must start inside a pack")
+    }
+    for step in 0u64 .. 4096 {
+        match purge(mut state.db)? {
+            PurgeMore(_) => assert(step != 4095),
+            PurgeVerified(_) => break,
+            _ => fail("move budget: the purge did not verify"),
+        }
+    }
+    let after = law_compare_locations(state.db)?
+    for (_, pack) in after.packs {
+        if pack.class < 3 && pack.live != pack.payload_bytes {
+            fail("move budget: a dead frame outlived the purge")
+        }
+    }
+    law_drain_rows(state.db, state.keep)?
+    let LawDrain(db: take purged, ..) = take state
+    close(take purged)
+}
+
+// Runs `quanta` quanta of a cut that continues a drain, then cuts power. The
+// disk must hold a whole Store at either generation, with every row, and the
+// drain must end after it. False once the cut took fewer quanta.
+fn law_drain_power_cut(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    initial: std.sim.fs.Fs,
+    options: OpenPlan,
+    quanta: u64,
+) -> Result[bool, Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, clone(initial), std.sim.world.plan(4100 + quanta), 16777216)
+    let mut due = clone(options)
+    due.checkpoint_bytes = 4096
+    let mut db = open_funded(tasks, root, c, r, due)?
+    let keep = table(mut db, "keep", std.codec.key_u64(), std.codec.of_bytes())?
+    let mut k = 0u64
+    while !cut_due(db) limit 4096 {
+        law_location_commit(
+            run(
+                mut db,
+                None,
+                (clone(keep), k % 60),
+                fn(mut tx, call_env) -> Result[(), Error] {
+                    let (table, key) = call_env
+                    put(mut tx, table, key, law_drain_value(key))
+                },
+            )?,
+        )?
+        k += 1
+    }
+    let mut done = 0u64
+    while done < quanta limit 4096 {
+        let limits = Limits(rows: 1024, byte_limit: 1048576, postings: 4096)
+        let debt = tend(mut db, limits) ?=> projector_refusal
+        if let Idle = debt.did {
+            break
+        }
+        done += 1
+    }
+    drop(take db)
+    let mut image = sim_disk_unmount(take root, take server)
+    let mut plan = std.sim.world.plan(4400 + quanta)
+    std.sim.fs.crash(mut image, mut plan)
+    let (
+        again,
+        restarted,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(4700 + quanta), 16777216)
+    let mut opened = open_funded(tasks, again, c, r, options)?
+    load_cut_locations(mut opened)?
+    let mut graph = law_compare_locations(opened)?
+    if law_sparse_data_packs(graph) == 0 {
+        fail("move budget: the power cut must leave a drain")
+    }
+    law_drain_rows(opened, keep)?
+    while law_sparse_data_packs(graph) != 0 limit 256 {
+        let _ = checkpoint(mut opened)?
+        graph = law_compare_locations(opened)?
+    }
+    law_drain_rows(opened, keep)?
+    close(take opened)?
+    let _ = sim_disk_unmount(take again, take restarted)
+    Ok(done == quanta)
+}
+
+@test
+fn sim_disk_drain_survives_power_cut_at_each_quantum(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(4000)
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.pack_bytes = 65536
+    options.checkpoint_bytes = 2097152
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(4001), 16777216)
+    let mut state = law_drain_store(root, c, r, tasks, options)?
+    let _ = checkpoint(mut state.db)?
+    let (partly, _) = law_drain_step(mut state, 65536)?
+    if partly == 0 {
+        fail("move budget: the power cuts must start inside a pack")
+    }
+    let LawDrain(db: take drained, ..) = take state
+    close(take drained)?
+    let initial = sim_disk_unmount(take root, take server)
+    let mut quanta = 0u64
+    while law_drain_power_cut(tasks, c, r, initial, options, quanta)? limit 256 {
+        quanta += 1
+    }
+    // A cut has at least one quantum for each stage from Pin to Install.
+    if quanta < 13 {
+        fail("move budget: the cut had \(quanta) quanta")
+    }
+    Ok(())
 }
 
 // STORE-SPEC §1.2 walker, the index walker. Rows k = 1..12 hold walk_value(k):

@@ -191,7 +191,7 @@ type CutBasis {
 // The first selects relocations and observes list relocations. A first
 // attempt refused Full(Allocation) with either nonempty retries with neither.
 type CutAttempt {
-    marks: Map[u64, ()],
+    moves: manifest.Moves,
     observer: Option[core.Log[bool]],
     relocated: bool,
     first: bool
@@ -568,21 +568,19 @@ fn plan_quantum(
         },
         WorkClosure(plan: take plan) => {
             let selected = manifest.disk_allocation(
-                scoped fn() -> Result[Map[u64, ()], Error] {
-                    Ok(manifest.relocation_ancestors(
+                scoped fn() -> Result[manifest.Moves, Error] {
+                    Ok(manifest.select_moves(
                         plan.base.locations,
-                        manifest.moved_frames(
-                            plan.base.locations,
-                            false,
-                            disk_state(db).options.compact_permille,
-                            plan.damaged,
-                        ),
+                        false,
+                        disk_state(db).options.compact_permille,
+                        plan.damaged,
+                        cut_move_floor(db, flight.pack_bytes),
                     ))
                 },
             )
-            let marks = match take selected {
+            let moves = match take selected {
                 Ok(take ready) => take ready,
-                Error(Full(Allocation(_))) => map.new(),
+                Error(Full(Allocation(_))) => manifest.no_moves(),
                 Error(take problem) => return Error(take problem),
             }
             let observer = manifest.disk_allocation(
@@ -594,24 +592,31 @@ fn plan_quantum(
                 Ok(
                     take observed,
                 ) => CutAttempt(
-                    marks: take marks,
+                    moves: take moves,
                     observer: Some(take observed),
                     relocated: false,
                     first: true,
                 ),
                 Error(
                     _,
-                ) => CutAttempt(marks: map.new(), observer: None, relocated: false, first: false),
+                ) => CutAttempt(
+                    moves: manifest.no_moves(),
+                    observer: None,
+                    relocated: false,
+                    first: false,
+                ),
             }
             Ok(WorkFrames(plan: take plan, attempt: take attempt))
         },
         WorkFrames(plan: take plan, attempt: take attempt) => {
-            match plan_cut_frames(plan.base, plan.holders, attempt.marks) {
+            let separate_levels = purge_active(db) || attempt.moves.spent
+            match plan_cut_frames(plan.base, plan.holders, attempt.moves.marks, separate_levels) {
                 Ok(take emission) => {
                     let layout = start_layout(
                         take emission,
                         plan.staged.next_pack,
                         flight.pack_bytes,
+                        separate_levels,
                     )
                     Ok(WorkLayout(plan: take plan, attempt: take attempt, layout: take layout))
                 },
@@ -621,13 +626,7 @@ fn plan_quantum(
             }
         },
         WorkLayout(plan: take plan, attempt: take attempt, layout: take layout) => {
-            match layout_quantum(
-                plan.base,
-                take layout,
-                flight.pack_bytes,
-                units,
-                purge_active(db),
-            ) {
+            match layout_quantum(plan.base, take layout, flight.pack_bytes, units) {
                 Ok(
                     LaidOut(
                         candidate: take candidate,
@@ -670,6 +669,7 @@ fn plan_quantum(
                         } else {
                             disk_state(db).options.compact_permille
                         },
+                        cut_move_floor(db, flight.pack_bytes),
                     )),
                     None => None,
                 }
@@ -864,11 +864,11 @@ fn attempt_refused(
         tried.relocated = list.len(log.finish(take observed)) != 0
     }
     if let Full(Allocation(_)) = problem {
-        if tried.first && (map.len(tried.marks) != 0 || tried.relocated) {
+        if tried.first && (map.len(tried.moves.marks) != 0 || tried.relocated) {
             return Ok(WorkFrames(
                 plan: take plan,
                 attempt: CutAttempt(
-                    marks: map.new(),
+                    moves: manifest.no_moves(),
                     observer: None,
                     relocated: false,
                     first: false,
@@ -879,13 +879,27 @@ fn attempt_refused(
     Error(cut_io_error(mut db, take problem))
 }
 
-fn start_layout(take emission: manifest.CutFrames, first: u64, cap: u64) -> LayoutWork {
-    let draft = manifest.pack_draft(1, first, cap)
+// A purge moves every sparse pack whole. Any other cut keeps to its budget.
+fn cut_move_floor(db: Db, cap: u64) -> Option[u64] {
+    if purge_active(db) {
+        None
+    } else {
+        Some(manifest.move_floor(cap))
+    }
+}
+
+fn start_layout(
+    take emission: manifest.CutFrames,
+    first: u64,
+    cap: u64,
+    separate_levels: bool,
+) -> LayoutWork {
+    let draft = manifest.pack_draft(1, first, cap, separate_levels)
     if list.len(emission.blobs) == 0 {
         let manifest.PackDraft(run: take empty, ..) = take draft
         return Drafting(
             emission: take emission,
-            draft: manifest.pack_draft(0, first, cap),
+            draft: manifest.pack_draft(0, first, cap, separate_levels),
             blobs: Some(take empty),
         )
     }
@@ -899,7 +913,6 @@ fn layout_quantum(
     take work: LayoutWork,
     cap: u64,
     units: u64,
-    separate_levels: bool,
 ) -> Result[LayoutWork, Error] {
     match take work {
         Drafting(emission: take emission, draft: take draft, blobs: take blobs) => {
@@ -921,7 +934,7 @@ fn layout_quantum(
                 } else {
                     manifest.blob_frame(emission.blobs[slot])
                 }
-                manifest.draft_frame(mut drafting, take frame, separate_levels)?
+                manifest.draft_frame(mut drafting, take frame)?
                 done += 1
             }
             if list.len(drafting.run.frames) < owed {
@@ -931,10 +944,16 @@ fn layout_quantum(
                     blobs: take blobs,
                 ))
             }
+            let separate_levels = drafting.separate_levels
             let finished = manifest.finish_draft(take drafting)?
             match take blobs {
                 None => {
-                    let data_draft = manifest.pack_draft(0, finished.next_pack, cap)
+                    let data_draft = manifest.pack_draft(
+                        0,
+                        finished.next_pack,
+                        cap,
+                        separate_levels,
+                    )
                     Ok(Drafting(
                         emission: take emission,
                         draft: take data_draft,
@@ -1000,11 +1019,12 @@ fn plan_cut_layout(
     take emission: manifest.CutFrames,
     first_pack: u64,
     cap: u64,
+    separate_levels: bool,
 ) -> Result[(manifest.PageLocations, manifest.PackRun, manifest.PackRun), Error] {
-    let mut work = start_layout(take emission, first_pack, cap)
+    let mut work = start_layout(take emission, first_pack, cap, separate_levels)
     // Bounded: each pass drafts or places every frame of a run.
     loop forever {
-        match layout_quantum(base, take work, cap, 18446744073709551615u64, false)? {
+        match layout_quantum(base, take work, cap, 18446744073709551615u64)? {
             LaidOut(
                 candidate: take candidate,
                 blobs: take blobs,
