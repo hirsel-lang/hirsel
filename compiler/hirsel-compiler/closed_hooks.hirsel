@@ -278,9 +278,121 @@ fn push_hook_element(
     Ok(check.NONE)
 }
 
-// The value a `break` gives a loop of a validation hook. It owns nothing, so a copy of it leaves
-// before the loop's own values are dropped.
-fn break_plain(
+// Collect the locals that `x` gives away whole in a validation hook. It is false when a part
+// of `x` can still belong to something else.
+fn given_leaves(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+    mut leaves: List[u32],
+) -> bool {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    if empty_type(t) || types.plain(m, c.tys, c.field_ty, t) {
+        return true
+    }
+    let kind = c.kind[i]
+    if kind == check.LOCAL {
+        // What a pattern binds can be a part of its subject.
+        if owned_callable(c, t) || list.contains(c.pat_target, c.target[i]) {
+            return false
+        }
+        ir.push(mut leaves, x.index)
+        return true
+    }
+    if kind == check.CLONE || kind == check.LIST_NEW || kind == check.STATIC_TEXT {
+        return true
+    }
+    if kind == check.FUNCTION {
+        return !anchored(m, c.target[i]) && !lends_result(m, c, ids, c.target[i])
+    }
+    let built = kind == check.VARIANT || kind == check.RECORD
+    match source.syntax.expr(m, x) {
+        Literal(..) | Format(..) => true,
+        Call(args: args, ..) if built => given_parts(m, c, ids, args, mut leaves),
+        Elements(items: args, ..) => given_parts(m, c, ids, args, mut leaves),
+        Tuple(items: args, ..) => given_parts(m, c, ids, args, mut leaves),
+        Name(..) | Field(..) => built,
+        Ascribe(value: v, ..) => given_leaves(m, c, ids, v, mut leaves),
+        Moved(operand: v, mode: mode, ..) => {
+            mode == source.syntax.TAKE && given_leaves(m, c, ids, v, mut leaves)
+        },
+        Update(source: v, fields: fields, ..) => {
+            given_leaves(m, c, ids, v, mut leaves) && given_parts(m, c, ids, fields, mut leaves)
+        },
+        Block(tail: Some(y), ..) => given_leaves(m, c, ids, y, mut leaves),
+        If(yes: y, no: Some(n), ..) => {
+            given_leaves(m, c, ids, y, mut leaves) && given_leaves(m, c, ids, n, mut leaves)
+        },
+        Match(arms: arms, ..) => {
+            for k in check.low(arms) .. check.high(arms) {
+                if !given_leaves(m, c, ids, m.arms[k].body, mut leaves) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// Whether `x` can leave its place in a validation hook: reading each local it gives away ends
+// that local's drop.
+fn hook_gives(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> bool {
+    let mut leaves: List[u32] = ir.empty_list()
+    if !given_leaves(m, c, ids, x, mut leaves) {
+        return false
+    }
+    for leaf in leaves {
+        if !ir.map_contains(ids.moves, leaf) {
+            return false
+        }
+    }
+    true
+}
+
+fn given_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    args: source.syntax.Range,
+    mut leaves: List[u32],
+) -> bool {
+    for k in check.low(args) .. check.high(args) {
+        if !given_leaves(m, c, ids, m.args[k].value, mut leaves) {
+            return false
+        }
+    }
+    true
+}
+
+// Mark the locals that a `break` or a record update of a validation hook takes, so that
+// reading one there ends its drop.
+fn mark_hook_moves(m: source.syntax.Module, c: check.Checked, mut ids: Indices, j: u64) {
+    let x = source.syntax.ExprId(index: ir.narrow(j))
+    let mut leaves: List[u32] = ir.empty_list()
+    let given = match source.syntax.expr(m, x) {
+        Break(value: Some(v), ..) => given_leaves(m, c, ids, v, mut leaves),
+        Update(..) => given_leaves(m, c, ids, x, mut leaves),
+        _ => return,
+    }
+    if given {
+        for leaf in leaves {
+            ir.map_insert(mut ids.moves, leaf, true)
+            ir.map_insert(mut ids.moved_locals, c.target[int.widen(leaf)], true)
+        }
+    }
+}
+
+// The value a `break` gives a loop of a validation hook leaves before the loop's own values are
+// dropped. A local it takes is no longer one of them.
+fn hook_break(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
@@ -292,7 +404,7 @@ fn break_plain(
         return Error(Expression(x.index))
     }
     let t = c.types[int.widen(v.index)]
-    if !types.plain(m, c.tys, c.field_ty, t) {
+    if !hook_gives(m, c, ids, v) {
         return Error(Expression(v.index))
     }
     let value = expression(m, c, ids, mut w, v)?
@@ -302,7 +414,7 @@ fn break_plain(
     if empty_type(t) {
         return leave_iteration(mut w, x, false)
     }
-    let kept = plain_copy(c, ids, mut w, t, value)
+    let kept = kept_copy(c, ids, mut w, t, value)
     exit_scopes(mut w, frame.mark, frame.scope_mark, None)
     let Some(target) = ir.pop(mut w.yields) else {
         return Error(Expression(x.index))
@@ -313,7 +425,7 @@ fn break_plain(
     Ok(check.NONE)
 }
 
-fn plain_copy(c: check.Checked, ids: Indices, mut w: Writer, t: u32, value: u32) -> u32 {
+fn kept_copy(c: check.Checked, ids: Indices, mut w: Writer, t: u32, value: u32) -> u32 {
     if let Some(layout) = declared(c, ids, t) {
         snapshot(mut w, layout, value)
     } else {
@@ -321,8 +433,9 @@ fn plain_copy(c: check.Checked, ids: Indices, mut w: Writer, t: u32, value: u32)
     }
 }
 
-// `take v with { .. }` in a validation hook, for a record that owns nothing.
-fn update_plain(
+// `take v with { .. }` in a validation hook. Like its other storage, what a replaced field
+// owned lasts until the invocation ends.
+fn hook_update(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
@@ -336,7 +449,7 @@ fn update_plain(
     let Some(layout) = declared(c, ids, t) else {
         return Error(Layout(t))
     }
-    if !types.plain(m, c.tys, c.field_ty, t) {
+    if !hook_gives(m, c, ids, x) {
         return Error(Expression(x.index))
     }
     let parts = layout_fields(m, c, t, 0)
@@ -350,7 +463,7 @@ fn update_plain(
         let kept = if empty_type(ft) {
             check.NONE
         } else {
-            plain_copy(c, ids, mut w, ft, value)
+            kept_copy(c, ids, mut w, ft, value)
         }
         ir.push(mut values, kept)
     }
