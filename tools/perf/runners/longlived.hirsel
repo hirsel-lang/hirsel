@@ -3,8 +3,10 @@
 //
 // The last sample, at L, is read against those up to L/2 and up to L/4. A leak into storage that
 // doubles is flat between doublings, but not across both of those windows. Each window counts
-// at its lowest sample, because memory that was freed even once has not leaked. The low samples
-// before a step would hide it, so a rise that the last samples hold is looked for by itself.
+// at its lowest sample, because memory that was freed even once has not leaked. Resident memory
+// counts at each window's median: the system may take pages for a moment that the program still
+// holds, so one low sample says nothing of what was freed. The samples before a step would hide
+// it, so a rise that the last samples hold is looked for by itself.
 
 const BYTES_MAX: u64 = 1125899906842624u64
 
@@ -275,16 +277,16 @@ fn read(s: Sample, m: Measure) -> Reading {
     }
 }
 
-/// A window's lowest value and the sample it came from.
-type Low: key {
+/// What a window counts at, and the sample it is dated by.
+type Mark: key {
     bytes: u64,
     sample: u64
 }
 
-type Lows: key {
-    a: Low,
-    b: Low,
-    c: Low
+type Marks: key {
+    a: Mark,
+    b: Mark,
+    c: Mark
 }
 
 /// 0, 1 or 2 for the windows up to a quarter, up to a half and up to the end; None in warm-up.
@@ -300,9 +302,10 @@ fn window(at: u64, warm: u64, end: u64) -> Option[u64] {
     }
 }
 
-fn lows(samples: List[Sample], values: List[u64], warm: u64) -> Option[Lows] {
+/// Each window's lowest value.
+fn lows(samples: List[Sample], values: List[u64], warm: u64) -> Option[Marks] {
     let end = samples[list.len(samples) - 1u64].at
-    let mut found: List[Option[Low]] = [None, None, None]
+    let mut found: List[Option[Mark]] = [None, None, None]
     for i in 0u64 .. list.len(samples) {
         if let Some(w) = window(samples[i].at, warm, end) {
             let lower = match found[w] {
@@ -310,14 +313,38 @@ fn lows(samples: List[Sample], values: List[u64], warm: u64) -> Option[Lows] {
                 None => true,
             }
             if lower {
-                found[w] = Some(Low(bytes: values[i], sample: i))
+                found[w] = Some(Mark(bytes: values[i], sample: i))
             }
         }
     }
     match (clone(found[0]), clone(found[1]), clone(found[2])) {
-        (Some(a), Some(b), Some(c)) => Some(Lows(a: a, b: b, c: c)),
+        (Some(a), Some(b), Some(c)) => Some(Marks(a: a, b: b, c: c)),
         _ => None,
     }
+}
+
+/// Each window's median, which for an even count lies halfway between the middle two.
+fn medians(samples: List[Sample], values: List[u64], warm: u64) -> Option[Marks] {
+    let end = samples[list.len(samples) - 1u64].at
+    let mut found: List[List[(u64, u64)]] = [[], [], []]
+    for i in 0u64 .. list.len(samples) {
+        if let Some(w) = window(samples[i].at, warm, end) {
+            list.push(mut found[w], (values[i], i))
+        }
+    }
+    let mut marks: List[Mark] = []
+    for take one in take found {
+        let mut held = take one
+        let n = list.len(held)
+        if n == 0u64 {
+            return None
+        }
+        list.sort_ordered(mut held)
+        let (low, at) = held[(n - 1u64) / 2u64]
+        let (high, _) = held[n / 2u64]
+        list.push(mut marks, Mark(bytes: low + (high - low) / 2u64, sample: at))
+    }
+    Some(Marks(a: clone(marks[0]), b: clone(marks[1]), c: clone(marks[2])))
 }
 
 fn real(n: u64) -> f64 {
@@ -385,15 +412,16 @@ fn held_rise(samples: List[Sample], values: List[u64], warm: u64) -> u64 {
 }
 
 /// What one figure does once `spared` bytes of growth are allowed for kept things the samples
-/// do not name. None is level.
+/// do not name. None is level. `marks` is what each window of `values` counts at.
 fn trend(
     b: Bound,
     samples: List[Sample],
     values: List[u64],
+    marks: Option[Marks],
     name: String,
     spared: u64,
 ) -> Option[Verdict] {
-    let Some(l) = lows(samples, values, b.warm) else {
+    let Some(l) = marks else {
         return Some(Inconclusive(string.from("a window has no sample")))
     }
     let unit = unit_name(b.unit)
@@ -539,12 +567,15 @@ fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
                 }
                 list.push(mut unchecked, "\(measure_name(m)): \(why)")
             },
-            Values(vs) => match trend(b, samples, vs, measure_name(m), spared) {
-                Some(Growing(l)) => return Growing(l),
-                Some(v) => if doubt == None {
-                    doubt = Some(v)
-                },
-                None => {},
+            Values(vs) => {
+                let marks = lows(samples, vs, b.warm)
+                match trend(b, samples, vs, marks, measure_name(m), spared) {
+                    Some(Growing(l)) => return Growing(l),
+                    Some(v) => if doubt == None {
+                        doubt = Some(v)
+                    },
+                    None => {},
+                }
             },
         }
     }
@@ -557,7 +588,7 @@ fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
         for s in samples {
             list.push(mut sizes, option.unwrap_or(held(s.caches, c.name), 0u64))
         }
-        match trend(b, samples, sizes, c.name, 0u64) {
+        match trend(b, samples, sizes, lows(samples, sizes, b.warm), c.name, 0u64) {
             Some(Growing(l)) => return Growing(l),
             Some(v) => if doubt == None {
                 doubt = Some(v)
@@ -579,15 +610,24 @@ fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
         match series(samples, m, []) {
             Lacking(why) => return Inconclusive("no \(measure_name(m)) bytes: \(why)"),
             Values(vs) => {
-                if let Some(l) = lows(samples, vs, b.warm) {
+                let marks = if m == Resident {
+                    medians(samples, vs, b.warm)
+                } else {
+                    lows(samples, vs, b.warm)
+                }
+                if let Some(l) = view marks {
                     let gained = over(l.c.bytes, l.a.bytes)
                     if gained > most {
-                        return Growing(
-                            leak(samples, measure_name(m), l.a.sample, l.c.sample, gained),
-                        )
+                        return Growing(leak(
+                            samples,
+                            measure_name(m),
+                            l.a.sample,
+                            l.c.sample,
+                            gained,
+                        ))
                     }
                 }
-                if let Some(v) = trend(allowed, samples, vs, measure_name(m), 0u64) {
+                if let Some(v) = trend(allowed, samples, vs, marks, measure_name(m), 0u64) {
                     if doubt == None {
                         doubt = Some(v)
                     }
@@ -601,7 +641,7 @@ fn judge_samples(b: Bound, samples: List[Sample]) -> Verdict {
     let mut level = Level(slack_bytes: 0u64, churn_bytes: 0u64, span: 0u64, unchecked: unchecked)
     match series(samples, Resident, []) {
         Lacking(why) => list.push(mut level.unchecked, "resident: \(why)"),
-        Values(vs) => if let Some(l) = lows(samples, vs, b.warm) {
+        Values(vs) => if let Some(l) = medians(samples, vs, b.warm) {
             level.slack_bytes = over(l.c.bytes, l.a.bytes)
             level.span = samples[l.c.sample].at - samples[l.a.sample].at
         },
@@ -663,7 +703,8 @@ pub fn judge_peaks(b: Bound, runs: List[Peak]) -> Verdict {
     }
     let mut allowed = clone(b)
     allowed.jitter_bytes = b.resident_bytes
-    if let Some(v) = trend(allowed, samples, values, "peak resident", 0u64) {
+    let marks = medians(samples, values, b.warm)
+    if let Some(v) = trend(allowed, samples, values, marks, "peak resident", 0u64) {
         return v
     }
     let end = list.len(runs) - 1u64
