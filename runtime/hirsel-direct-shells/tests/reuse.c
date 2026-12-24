@@ -163,9 +163,29 @@ static Word resident(Word end) {
 }
 
 static int silent[2];
+static Word silent_end, ahead;
+
+// A link that wraps the runtime's clock can move it forward.
+extern Word __real_hirsel_core_host_clock_gettime(Word, struct timespec *) __attribute__((weak));
+Word __wrap_hirsel_core_host_clock_gettime(Word which, struct timespec *ts);
+Word __wrap_hirsel_core_host_clock_gettime(Word which, struct timespec *ts) {
+    Word rc = __real_hirsel_core_host_clock_gettime(which, ts);
+    if (!rc) ts->tv_sec += (time_t)ahead;
+    return rc;
+}
+
+static __attribute__((noinline)) void touch_deep(void) {
+    volatile unsigned char buf[65536];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
+}
 
 static uint8_t read_silent(Context *ctx, void *result, void *input) {
+    volatile unsigned char live[4096];
+    for (size_t i = 0; i < sizeof live; ++i) live[i] = (unsigned char)i;
+    silent_end = check_guard();
+    touch_deep();
     hirsel_core_io_wait(ctx, silent[0], 1, 0, UINT64_MAX, 0, false);
+    for (size_t i = 0; i < sizeof live; ++i) assert(live[i] == (unsigned char)i);
     assert(read(silent[0], input, 1) == 1);
     *(Word *)result = 7;
     return 0;
@@ -173,7 +193,8 @@ static uint8_t read_silent(Context *ctx, void *result, void *input) {
 
 // A stack parked in a deep call stays warm for the next one, until the
 // process has been idle for a second. It stays mapped after that. A task
-// that waits on a quiet descriptor does not make the process busy.
+// that waits on a quiet descriptor does not make the process busy, and keeps
+// only the pages of its live frames after 16 seconds.
 static void idle_stack(Context *ctx, bool wired) {
     Word cross[] = {8, 0, 0}, value = 0;
     HirselCoreTask *reader = NULL;
@@ -184,10 +205,12 @@ static void idle_stack(Context *ctx, bool wired) {
     HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
     assert(c.sender && !c.status);
     Word end = join(ctx, spawn(ctx, park_deep, 0));
-    assert(resident(end) >= 16);
-    Word until = nanos(CLOCK_MONOTONIC) + 1500000000;
+    assert(resident(end) >= 16 && (!wired || resident(silent_end) >= 16));
+    if (wired && __real_hirsel_core_host_clock_gettime) ahead = 15;
+    Word until = nanos(CLOCK_MONOTONIC) + ahead * 1000000000 + 1500000000;
     assert(hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, until, 0).kind == 3);
-    assert(resident(end) <= 4);
+    assert(resident(end) <= 4 && (!wired || resident(silent_end) <= (ahead ? 4 : 32)));
+    ahead = 0;
     hirsel_core_client_drop(ctx, c.sender);
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
     if (wired) {
