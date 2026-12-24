@@ -104,18 +104,21 @@ these results and stay the evidence for a cold build.
 
 The CLI binds `hirsel.ai/git@1` from [hirsel-lang/git](https://github.com/hirsel-lang/git).
 To refresh all bindings and locks from a local checkout, run this from the source root
-with `HIRSEL` set to the absolute path of a current kit. The pinned revision is on
-the `toolchain` branch.
+with `HIRSEL` set to the absolute path of a current kit. `REV` must have a workspace
+lock at its root. The pinned revision, `c0c44b2f06e923b7929ccaa5d9936e5453f06efd` on
+the `toolchain` branch, has none.
 
 ```sh
-make -f tools/self-hosting/git.mk GIT_REPO=../git REV=c0c44b2f06e923b7929ccaa5d9936e5453f06efd
+make -f tools/self-hosting/git.mk GIT_REPO=../git REV=5b61f8da3932bd159248c57f26f4975452e34447
 ```
 
-The command packs the selected library, installs its verified content under its
-package root in `core/vendor` and relocks the four workspaces offline. Regenerate
+The command fetches what the lock of that revision names and packs the library. It
+installs the verified content of the library and its dependencies under their package
+roots in `core/vendor`, allows the library `Dir` and `Tasks`, relocks the three
+workspaces offline and removes the entries nothing names any more. Regenerate
 the vendored table with `tools/ci/cli self-hosting-tables toolchain-lock` using
 the Hirsel exec profile described in [the runner guide](../ci/cli/hirsel_test/README.md).
-Commit the generated table, store entry, manifests and locks together. Use
+Commit the generated table, store entries, manifests and locks together. Use
 `--package-store core/vendor --frozen` for builds and tests from the checkout root.
 
 Bootstrap reads only the checked-in store. The pinned seed needs source files,
