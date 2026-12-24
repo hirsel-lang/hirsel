@@ -722,6 +722,130 @@ fn random_refused_cut(mut db: Db) -> Result[Bytes, Error] waits {
     Ok(list.remove(mut published, final_seal))
 }
 
+// The heads after one step since the last cut, and where the journal then ended.
+type RandomWorld {
+    versions: List[(u32, u64)],
+    heads: Map[u32, Map[u64, u8]],
+    seq: u64,
+    end: u64
+}
+
+// What a crash may legally take back: every world since the last cut, and the
+// disk's receipts that would explain losing the later ones.
+type RandomWatch {
+    tap: Option[Receiver[std.sim.world.Receipt]],
+    ev: CsimEvidence,
+    worlds: List[RandomWorld]
+}
+
+fn random_watch(take tap: Option[Receiver[std.sim.world.Receipt]], group: u64) -> RandomWatch {
+    RandomWatch(tap: take tap, ev: csim_evidence(group), worlds: list.new())
+}
+
+fn random_drain(mut watch: RandomWatch) {
+    let Some(take rx) = replace(mut watch.tap, None) else {
+        return
+    }
+    while let Ok(take receipt) = channel.try_receive(rx) forever {
+        csim_note(mut watch.ev, take receipt, list.len(watch.worlds))
+    }
+    watch.tap = Some(take rx)
+}
+
+fn random_versions(db: Db) -> List[(u32, u64)] {
+    let mut versions: List[(u32, u64)] = list.new()
+    for h in pages.holder_heads(db.holders) {
+        list.push(mut versions, (h.id, h.head))
+    }
+    take versions
+}
+
+fn random_world_note(mut watch: RandomWatch, db: Db, model: RandomModel) {
+    let known = list.len(watch.worlds)
+    if accounts(db).journal == 0 {
+        list.clear(mut watch.worlds)
+        csim_recovery_spends(mut watch.ev, CsimMark(journal: 0, ends: 0, seen: 0))
+    } else if known != 0 && watch.worlds[known - 1].seq != file_seq(db) {
+        // The worlds before that cut would excuse a rollback below it.
+        fail("L69 random: a step that cuts leaves no frame after its cut")
+    }
+    list.push(
+        mut watch.worlds,
+        RandomWorld(
+            versions: random_versions(db),
+            heads: clone(model.heads),
+            seq: file_seq(db),
+            end: file_end(db),
+        ),
+    )
+    random_drain(mut watch)
+}
+
+fn random_touches(r: std.sim.world.Receipt, from: u64, end: u64) -> bool {
+    (r.at < end && r.at + r.len > from) || (r.landed < end && r.landed + r.len > from)
+}
+
+// Whether the open after `opened` receipts read both the HEADER and the END
+// of segment `seq` damaged, so §3.4 step 5 takes the segment as absent.
+fn random_absent(ev: CsimEvidence, seq: u64, opened: u64) -> bool {
+    let name = "j-\(seq)"
+    for w in ev.journal {
+        if csim_leaf(w.receipt.path) != name || !random_touches(w.receipt, 0, 72) {
+            continue
+        }
+        for i in opened .. list.len(ev.seen) {
+            if csim_damaged_read(ev.seen[i])
+                && ev.seen[i].path == w.receipt.path
+                && option.is_some(csim_end_lost(ev, w.receipt, opened)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Whether recorded damage makes §3.4 step 5 stop at world `found`: the first
+// lost frame and its segment's END are damaged, and recovery took that
+// segment as the last one on disk, `newest` being absent or that segment.
+fn random_damage_explains(mut watch: RandomWatch, found: u64, newest: u64, opened: u64) -> bool {
+    let mut first = found
+    while first > 0
+        && watch.worlds[first - 1].versions == watch.worlds[found].versions limit found {
+        first -= 1
+    }
+    let seq = watch.worlds[found + 1].seq
+    let end = watch.worlds[found + 1].end
+    let mut from = if watch.worlds[first].seq == seq {
+        watch.worlds[first].end
+    } else {
+        72
+    }
+    if newest != seq && (newest != seq + 1 || !random_absent(watch.ev, newest, opened)) {
+        return false
+    }
+    // A last segment with a bad HEADER and END loses every frame.
+    if newest == seq && from == 72 {
+        from = 0
+    }
+    let name = "j-\(seq)"
+    let mut frame: List[CsimWrite] = list.new()
+    for w in watch.ev.journal {
+        if csim_leaf(w.receipt.path) == name && random_touches(w.receipt, from, end) {
+            list.push(
+                mut frame,
+                CsimWrite(worlds: w.worlds, crashes: w.crashes, receipt: clone(w.receipt)),
+            )
+        }
+    }
+    let all = replace(mut watch.ev.journal, take frame)
+    let reason = csim_d6(watch.ev, found, opened)
+    watch.ev.journal = take all
+    match reason {
+        Some(d6) => option.is_some(d6.boundary),
+        None => false,
+    }
+}
+
 fn random_crash(
     d: Dir,
     c: Clock,
@@ -730,8 +854,11 @@ fn random_crash(
     take db: Db,
     relabelled: bool,
     options: OpenPlan,
+    mut watch: RandomWatch,
+    mut model: RandomModel,
 ) -> Result[Db, Error] waits {
     let mut crashing = take db
+    let mut newest = file_seq(crashing)
     let sealed = random_refused_cut(mut crashing)?
     // A clean close cuts again and retires journal files `sealed` still names.
     close_without_cut(take crashing)?
@@ -740,10 +867,39 @@ fn random_crash(
     } else {
         manifest.disk_write_synced(d, "MANIFEST.tmp", sealed)?
     }
+    while journal.disk_exists(d, "j-\(newest + 1)")? limit RANDOM_ARM_OPS {
+        newest += 1
+    }
+    random_drain(mut watch)
+    let opened = list.len(watch.ev.seen)
     let reopened = open_funded(tasks, d, c, r, options)?
     if journal.disk_exists(d, "MANIFEST.tmp")? {
         fail("L69 random: open removes an unpublished MANIFEST.tmp")
     }
+    random_drain(mut watch)
+    let versions = random_versions(reopened)
+    let mut found = list.len(watch.worlds)
+    for at in 0 .. list.len(watch.worlds) {
+        if watch.worlds[at].versions == versions {
+            found = at
+        }
+    }
+    if found == list.len(watch.worlds) {
+        fail("L69 random: a reopened store shows heads its steps since the last cut left")
+    }
+    let kept = found + 1 == list.len(watch.worlds)
+    if !kept {
+        if !random_damage_explains(mut watch, found, newest, opened) {
+            fail(
+                "L69 random: a reopen loses acknowledged steps only to damage of the first lost frame and its END",
+            )
+        }
+        model.heads = clone(watch.worlds[found].heads)
+    }
+    // vopr probe
+    let _ = std.prop.sometimes("a crash keeps every acknowledged step", kept)
+    // vopr probe rare
+    let _ = std.prop.sometimes("a damaged frame and END take steps back", !kept)
     Ok(reopened)
 }
 
@@ -866,6 +1022,7 @@ fn random_arm(
     take tables: (Table[u64, Bytes], Table[u64, Bytes]),
     swarm: StoreSwarm,
     mut twin: RandomTwin,
+    mut watch: RandomWatch,
 ) -> Result[(), Error] waits {
     let (take rows, take marks) = take tables
     let options = view swarm.options
@@ -892,6 +1049,7 @@ fn random_arm(
     let mut history: Option[(Snapshot, Map[u64, u8])] = None
     let mut crashes = 0u64
     let mut marks_tiered = false
+    random_world_note(mut watch, db, model)
     for iteration in 0 .. RANDOM_ARM_OPS {
         if iteration % swarm.ttl_every == 0 {
             sweep_streams(
@@ -1215,7 +1373,17 @@ fn random_arm(
             random_twin_release(mut twin)
             let relabelled = op == SWARM_CRASH_AFTER
             let crashing = take db
-            db = random_crash(d, c, r, tasks, take crashing, relabelled, clone(options))?
+            db = random_crash(
+                d,
+                c,
+                r,
+                tasks,
+                take crashing,
+                relabelled,
+                clone(options),
+                mut watch,
+                mut model,
+            )?
             if write_faults {
                 trust_opt_out("L69/seeded-write", mut db)
             }
@@ -1227,6 +1395,7 @@ fn random_arm(
             let _ = checkpoint(mut db)?
             random_check(d, db, rows, Some(clone(marks)), model)?
         }
+        random_world_note(mut watch, db, model)
         random_twin_note(mut twin, db, iteration, op)
     }
     random_twin_release(mut twin)
@@ -1253,12 +1422,23 @@ const L69_SCRIPT_PROVIDERS: u64 = 2
 
 const L69_SCRIPT_DRAWS: u64 = 16
 
+// Seeds whose damage takes acknowledged steps back: the first loses commits,
+// the second a commit and a branch.
+const L69_ROLLBACK_SEEDS: Inline[u64, 2] = [1241245550162, 1241245551042]
+
 @test
 fn test_l69_random_arm(tasks: Tasks, seed_grant: Env) -> Result[(), ()] waits {
-    let seed = match std.sim.world.test_seed(seed_grant) {
-        Some(active) => active,
-        None => 1u64,
+    if let Some(active) = std.sim.world.test_seed(seed_grant) {
+        return l69_random_seed(tasks, seed_grant, active)
     }
+    l69_random_seed(tasks, seed_grant, 1)?
+    for seed in L69_ROLLBACK_SEEDS {
+        l69_random_seed(tasks, seed_grant, seed)?
+    }
+    Ok(())
+}
+
+fn l69_random_seed(tasks: Tasks, seed_grant: Env, seed: u64) -> Result[(), ()] waits {
     let cfg = store_script_config(
         seed_grant,
         seed,
@@ -1472,6 +1652,7 @@ fn swarm_twin_arm(
         33554432,
     )
     let mut twin = random_twin(world_seed, true, beside)
+    let mut watch = random_watch(None, 1)
     match random_arm(
         disk,
         c,
@@ -1481,6 +1662,7 @@ fn swarm_twin_arm(
         take fixture,
         swarm,
         mut twin,
+        mut watch,
     ) {
         Ok(()) => (),
         Error(take problem) => {
@@ -1542,6 +1724,7 @@ fn swarm_case(take case: std.prop.Case[std.sim.world.Script, ()]) -> Result[(), 
         fault_server,
     ) = sim_disk_mount_tapped(tasks, c, take image, take faults, 33554432, Some(take tx))
     let mut unwatched = random_twin(world_seed, false, false)
+    let mut watch = random_watch(Some(take rx), int.widen(swarm.options.group_commits))
     let verdict = random_arm(
         disk,
         c,
@@ -1551,14 +1734,12 @@ fn swarm_case(take case: std.prop.Case[std.sim.world.Script, ()]) -> Result[(), 
         take fixture,
         swarm,
         mut unwatched,
+        mut watch,
     )
     let final_image = sim_disk_unmount(take disk, take fault_server)
     // Corrupt is expected only after the store read damaged bytes of the
     // file it names (store_crash_sim_oracle.hirsel).
-    let mut ev = csim_evidence(1)
-    while let Ok(take receipt) = channel.try_receive(rx) forever {
-        csim_note(mut ev, take receipt, 0)
-    }
+    random_drain(mut watch)
     if std.sim.fs.receipts_dropped(final_image) != 0 {
         return Error(
             "L69 swarm: the disk's receipt tap overflowed, so the fault evidence is incomplete",
@@ -1573,7 +1754,7 @@ fn swarm_case(take case: std.prop.Case[std.sim.world.Script, ()]) -> Result[(), 
         Ok(()) => Ok(()),
         Error(
             take problem,
-        ) if csim_damage_excused(ev, problem)
+        ) if csim_damage_excused(watch.ev, problem)
             && trust_expected_reopen_fault("L69/seeded-write", clone(problem)) => {
             let _ = std.prop.sometimes("disk fault detected", true)
             Ok(())

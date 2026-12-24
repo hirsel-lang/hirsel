@@ -1946,7 +1946,9 @@ O1 makes one slot durable, not two. A power cut between a cut's two slot replace
 - **END is whole**, the last synced one or a later one. The frames at risk are the groups acknowledged since END was last synced: at most `end_groups` (64 by default). For isolated groups that can span idle intervals until the next END sync.
 - **END is torn** (§3.3b, "END older than its data"). There is no `d`, so every acknowledged frame of the last segment is at risk, however long ago it was synced. Earlier segments are not: the next segment's `prev_end` bounds them.
 
-A process death alone leaves no such frame. END is written before each acknowledgement and a process death keeps it, so damage in any acknowledged frame is below `d` and is refused as `Corrupt`.
+While END holds its last write, a process death leaves no such frame. END is written before each acknowledgement and a process death keeps it, so damage in any acknowledged frame is below `d` and is refused as `Corrupt`.
+
+**Damage to a frame and its END needs no crash.** Suppose an acknowledged frame is damaged, and so is its segment's END, or END kept an old `d` because its rewrites landed elsewhere. The next open can then drop that frame's commit and every later commit and fork without an error, with no crash or power cut at all. If the last segment's HEADER and END are both damaged, step 5 takes that segment as absent. Its frames are lost, and the segment before it follows this rule as the last one. At worst the store goes back to its last cut.
 
 A whole frame after the bad one is no evidence of damage, so recovery cannot refuse here. A group is one write of several commits, and a power loss inside it can lose an early frame and keep a later one whole, with neither acknowledged. A single fault, a flip or a crash alone, is always handled exactly.
 
