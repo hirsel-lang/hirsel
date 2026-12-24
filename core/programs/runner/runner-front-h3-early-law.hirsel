@@ -183,6 +183,7 @@ type H3DirectLawJob: send {
     stop: Receiver[()],
     random: Random,
     clock: Clock,
+    tasks: Tasks,
     deadline: u64,
 }
 
@@ -193,6 +194,7 @@ fn h3_direct_law_server(take job: H3DirectLawJob) -> (u64, u64) waits {
         stop: take stop,
         random,
         clock,
+        tasks,
         deadline,
     ) = take job
     let mut socket = take socket
@@ -227,7 +229,8 @@ fn h3_direct_law_server(take job: H3DirectLawJob) -> (u64, u64) waits {
     let mut conn: Option[H3Conn] = None
     let mut seen = 0u64
     let mut retained = 0u64
-    while host.mono_ns(clock) < deadline {
+    let mut last: Option[(quic.StreamId, h3.message.Request)] = None
+    while option.is_none(last) && host.mono_ns(clock) < deadline {
         if let Ok(()) = channel.try_receive(stop) {
             break
         }
@@ -268,14 +271,53 @@ fn h3_direct_law_server(take job: H3DirectLawJob) -> (u64, u64) waits {
             for event in events {
                 if let Requested(id, req) = event {
                     seen += 1u64
-                    if h3_direct_law_request(mut connected, mut ep, clock, to, id, clone(req)) {
+                    if req.path == Some(b"/gone") {
+                        last = Some((id, clone(req)))
+                    } else if h3_direct_law_request(
+                        mut connected,
+                        mut ep,
+                        clock,
+                        to,
+                        id,
+                        clone(req),
+                    ) {
                         retained += 1u64
                     }
                 }
             }
         }
     }
+    if let (Some((id, take req)), Some(take held)) = (take last, take conn) {
+        let (udp, _cmds): (Sender[H3UdpCmd], Receiver[H3UdpCmd]) = channel.new(1u64)
+        let (interrupt, take hand) = provide.clock(0u64, 0u64)
+        let mut m = h3_front_machine(
+            edge,
+            None,
+            limits,
+            take ep,
+            to,
+            take udp,
+            interrupt,
+            take hand,
+            clock,
+            tasks,
+        )
+        h3_gone_law(mut m, take held, id, req)
+    }
     (seen, retained)
+}
+
+fn h3_direct_law_place_request(take head: Bytes) -> H3PlaceRequest {
+    H3PlaceRequest(
+        body_max: None,
+        response: EdgeResponsePolicy(fields: list.new(), no_store: false, strip_cookie: false),
+        inert: false,
+        received: 0u64,
+        req: H3ReqEnded,
+        req_head: take head,
+        req_body: list.new(),
+        coding: front_coding(std.http1.dynamic_request(), false),
+    )
 }
 
 fn h3_direct_law_request(
@@ -289,7 +331,6 @@ fn h3_direct_law_request(
     let sid = h3_stream_key(id)
     let parsed = result.unwrap(h3_build_http1_request(take req, true))
     let dispatch = parsed.path == b"/failed-open"
-    let gone = parsed.path == b"/gone"
     let MuxParsedRequest(
         method: take method,
         path: take path,
@@ -298,20 +339,7 @@ fn h3_direct_law_request(
     ) = take parsed
     let mut head = take parsed_head
     let opening = front_mux_opening(conn.peer, take method, take path, 0u64, None, mut head)
-    let request = H3PlaceRequest(
-        body_max: None,
-        response: EdgeResponsePolicy(fields: list.new(), no_store: false, strip_cookie: false),
-        inert: false,
-        received: 0u64,
-        req: H3ReqEnded,
-        req_head: take head,
-        req_body: list.new(),
-        coding: front_coding(std.http1.dynamic_request(), false),
-    )
-    if gone {
-        h3_gone_law_reply(mut conn, mut ep, clock, to, id, take request)
-        return false
-    }
+    let request = h3_direct_law_place_request(take head)
     let pending = H3PendingPlace(serial: sid, opening: take opening, request: take request)
     let stream = h3_new_stream(id, false, H3StreamResolving(take pending), None)
     h3_insert_stream(mut conn, take stream)
@@ -341,44 +369,48 @@ fn h3_direct_law_request(
     retained
 }
 
-// A Place that is still writing learns that its client's connection is gone, and nothing of the
-// reply stays behind.
-fn h3_gone_law_reply(
-    mut conn: H3Conn,
-    mut ep: quic.Endpoint,
-    clock: Clock,
-    to: Sender[H3FrontInbox],
+// The HTTP/3 library closes the connection while one Place writes. That Place and one that
+// writes nothing both learn of it at once, and nothing of the connection stays behind.
+fn h3_gone_law(
+    mut m: H3FrontMachine,
+    take held: H3Conn,
     id: quic.StreamId,
-    take request: H3PlaceRequest,
-) {
+    req: h3.message.Request,
+) waits {
+    let mut conn = take held
+    let handle = conn.handle
+    let cid = conn.id
     let sid = h3_stream_key(id)
-    let leg: LegId = (1u64, int.widen(conn.id), 7u64)
-    let (port, place): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(1u64)
-    let place_leg = H3PlaceLeg(id: leg, session: None, read_credit: 0u64, port: take port)
-    let mut s = h3_new_stream(id, false, H3StreamActive(take place_leg, take request), None)
-    result
-        .unwrap(h3.respond(
-        mut conn.h3,
-        mut ep,
-        id,
-        200u16,
-        h3_status_fields(None, 4u64, None),
-        false,
-    ))
-    s.resp = H3Responding(MuxRespBodyDone)
-    s.send_buf = clone(b"late")
-    h3_insert_stream(mut conn, take s)
-    quic.close(mut ep, conn.handle, h3.wire.H3_EXCESSIVE_LOAD, b"")
-    let mut lanes = front_lanes(clock)
-    h3_pump_place(mut conn, mut ep, mut lanes, to, sid)
-    let Ok(MuxLegAbort(told, MuxH3Peer(_, stream, _))) = channel.try_receive(place) else {
-        fail("the Place was not told that its client is gone")
+    let quiet = sid + 4u64
+    let mut places: List[(LegId, Receiver[FrontEvent])] = list.new()
+    for (stream, serial) in [(sid, 7u64), (quiet, 8u64)] {
+        let parsed = result.unwrap(h3_build_http1_request(clone(req), true))
+        let MuxParsedRequest(http1_head: take head, ..) = take parsed
+        let leg: LegId = (1u64, int.widen(cid), serial)
+        let (port, place): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(4u64)
+        let place_leg = H3PlaceLeg(id: leg, session: None, read_credit: 0u64, port: take port)
+        let state = H3StreamActive(take place_leg, h3_direct_law_place_request(take head))
+        h3_insert_stream(mut conn, h3_new_stream(StreamId(stream), false, take state, None))
+        list.push(mut places, (leg, take place))
     }
-    assert(told == leg && stream == sid)
-    let Some(left) = map.get(conn.streams, sid) else {
-        fail("the stream did not wait for its Place")
+    h3_insert_conn(mut m, take conn)
+    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n"
+    assert(h3_on_command(mut m, H3WriteOrder(cid, sid, WriteFrame(1u64, head))))
+    assert(map.contains(m.conns, cid))
+    quic.close(mut m.ep, handle, h3.wire.H3_EXCESSIVE_LOAD, b"")
+    assert(h3_on_command(mut m, H3WriteOrder(cid, sid, WriteFrame(1u64, b"late"))))
+    for (leg, place) in places {
+        let told = loop {
+            match channel.try_receive(place) {
+                Ok(ToPlace(_)) => {},
+                Ok(MuxLegAbort(gone, _)) => break gone,
+                Ok(RelayGone(gone)) => break gone,
+                _ => fail("a Place was not told that its client is gone"),
+            }
+        }
+        assert(told == leg)
     }
-    assert(h3_stream_aborted(left.state) && list.is_empty(left.send_buf))
+    assert(map.len(m.conns) == 0u64 && list.is_empty(m.conn_ids))
 }
 
 fn h3_direct_reply_law(r: Random, tasks: Tasks) -> Result[(), String] waits {
@@ -412,6 +444,7 @@ fn h3_direct_reply_law(r: Random, tasks: Tasks) -> Result[(), String] waits {
             stop: take stop_rx,
             random: r,
             clock,
+            tasks,
             deadline,
         ),
         h3_direct_law_server,
@@ -457,7 +490,7 @@ fn h3_direct_reply_law(r: Random, tasks: Tasks) -> Result[(), String] waits {
     for _ in 0 .. 20u64 {
         h3_law_drive_step(mut client, clock, 1000000u64)?
     }
-    let _ = result.unwrap(channel.send(stop, ()))
+    let _ = channel.send(stop, ())
     let (seen, retained) = result.unwrap(task.join(take server))
     let _ = take client
     h3_sim_env_stop(take env)

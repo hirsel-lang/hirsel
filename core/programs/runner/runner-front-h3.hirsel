@@ -583,6 +583,21 @@ fn h3_remove_conn_id_at(mut m: H3FrontMachine, cid: u32, conn_idx: u32) {
     }
 }
 
+// The HTTP/3 library can close the connection during any call, and QUIC reports no event for a
+// close from this side. Every other leg of the connection must end with it.
+fn h3_keep_conn(mut m: H3FrontMachine, take conn: Box[H3Conn]) {
+    if option.is_none(quic.peer_addr(m.ep, conn.handle)) {
+        h3_end_conn(mut m, take conn)
+    } else {
+        map.insert(mut m.conns, conn.id, take conn)
+    }
+}
+
+fn h3_end_conn(mut m: H3FrontMachine, take conn: Box[H3Conn]) {
+    h3_remove_conn_id_at(mut m, conn.id, conn.conn_idx)
+    h3_abort_conn_legs(mut m, take conn)
+}
+
 fn h3_insert_stream(mut conn: H3Conn, take s: H3Stream) {
     let mut held = take s
     let sid = h3_stream_key(held.id)
@@ -1678,11 +1693,10 @@ fn h3_handle_quic_events(
             }
         }
         if closed {
-            h3_remove_conn_id_at(mut m, cid, conn.conn_idx)
-            h3_abort_conn_legs(mut m, take conn)
+            h3_end_conn(mut m, take conn)
         } else {
             h3_sync_blocked(mut m, mut conn)
-            map.insert(mut m.conns, cid, take conn)
+            h3_keep_conn(mut m, take conn)
         }
     }
 }
@@ -1774,7 +1788,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             if h3_finish_lookup(mut conn, mut m.ep, m.inbox, sid, origin, take found) {
                 h3_pump_place(mut conn, mut m.ep, mut m.lanes, m.inbox, sid)
             }
-            map.insert(mut m.conns, cid, take conn)
+            h3_keep_conn(mut m, take conn)
             true
         },
         H3ReadOrder(cid, sid, take ord) => {
@@ -1797,7 +1811,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                 h3_process_events(mut m, mut conn, take more)
             }
             h3_sync_blocked(mut m, mut conn)
-            map.insert(mut m.conns, cid, take conn)
+            h3_keep_conn(mut m, take conn)
             true
         },
         H3WriteOrder(cid, sid, take ord) => {
@@ -1910,14 +1924,14 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                 LegDone => h3_finish_place_stream(mut conn, mut m.ep, mut m.lanes, sid, MuxLegDone),
                 _ => h3_finish_place_stream(mut conn, mut m.ep, mut m.lanes, sid, MuxLegLost),
             }
-            map.insert(mut m.conns, cid, take conn)
+            h3_keep_conn(mut m, take conn)
             true
         },
         H3LegClosed(cid, sid, end) => {
             if let Some(take held) = map.remove(mut m.conns, cid) {
                 let mut conn = take held
                 h3_finish_place_stream(mut conn, mut m.ep, mut m.lanes, sid, end)
-                map.insert(mut m.conns, cid, take conn)
+                h3_keep_conn(mut m, take conn)
             }
             true
         },
@@ -1925,7 +1939,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             if let Some(take held) = map.remove(mut m.conns, cid) {
                 let mut conn = take held
                 h3_retire_stream(mut conn, mut m.ep, sid)
-                map.insert(mut m.conns, cid, take conn)
+                h3_keep_conn(mut m, take conn)
             }
             true
         },
@@ -2058,8 +2072,7 @@ fn h3_commit_flight(
             continue
         }
         quic.close(mut m.ep, held.handle, h3.wire.H3_INTERNAL_ERROR, b"")
-        h3_remove_conn_id_at(mut m, cid, held.conn_idx)
-        h3_abort_conn_legs(mut m, take held)
+        h3_end_conn(mut m, take held)
     }
 }
 
@@ -2120,6 +2133,51 @@ fn h3_all_closed_or_closing_drained(m: H3FrontMachine) -> bool {
         }
     }
     true
+}
+
+fn h3_front_machine(
+    e: Edge,
+    take routing: Option[FrontRouting],
+    limits: EdgeH3Limits,
+    take ep: quic.Endpoint,
+    inbox: Sender[H3FrontInbox],
+    take udp_cmds: Sender[H3UdpCmd],
+    interrupt: Clock,
+    take interrupt_hand: ClockHand,
+    clock: Clock,
+    tasks: Tasks,
+) -> H3FrontMachine {
+    H3FrontMachine(
+        edge: share_edge(e),
+        routing: take routing,
+        limits,
+        h3_limits: h3_front_limits(limits),
+        ep: take ep,
+        conns: map.new(),
+        conn_ids: list.new(),
+        early_events: map.new(),
+        synced_tickets: arc.new(list.new()),
+        synced_cert_ver: H3_NEVER_NS,
+        synced_route_ver: H3_NEVER_NS,
+        installed_sni: list.new(),
+        next_serial: 0u64,
+        inbox: channel.sender(inbox),
+        udp_cmds: take udp_cmds,
+        interrupt,
+        interrupt_hand: take interrupt_hand,
+        interrupt_tick: 0u64,
+        udp_send_flight: false,
+        send_room: None,
+        outputs: list.with_capacity(H3_DRIVE_BATCH + 1u64),
+        clock,
+        tasks,
+        stopping: false,
+        stop_deadline: None,
+        next_quic_deadline: None,
+        next_field_deadline: H3_NEVER_NS,
+        resolve_tasks: map.new(),
+        lanes: front_lanes(clock),
+    )
 }
 
 pub fn serve_edge_h3(
@@ -2212,46 +2270,26 @@ pub fn serve_edge_h3(
         },
         None => None,
     }
-    let mut resolve_tasks: Map[u64, Task[()]] = map.new()
+    let mut m = h3_front_machine(
+        e,
+        front_routing(directory, 0u64, None, HolderRoute),
+        limits,
+        take ep,
+        inbox_tx,
+        take udp_tx,
+        interrupt,
+        take interrupt_hand,
+        clock,
+        tasks,
+    )
     if let Error(
         _,
     ) = map.try_reserve(
-        mut resolve_tasks,
+        mut m.resolve_tasks,
         h3_lookup_slots(limits, int.widen(limits.connections_max)),
     ) {
         return
     }
-    let mut m = H3FrontMachine(
-        edge: share_edge(e),
-        routing: front_routing(directory, 0u64, None, HolderRoute),
-        limits,
-        h3_limits: h3_front_limits(limits),
-        ep: take ep,
-        conns: map.new(),
-        conn_ids: list.new(),
-        early_events: map.new(),
-        synced_tickets: arc.new(list.new()),
-        synced_cert_ver: H3_NEVER_NS,
-        synced_route_ver: H3_NEVER_NS,
-        installed_sni: list.new(),
-        next_serial: 0u64,
-        inbox: channel.sender(inbox_tx),
-        udp_cmds: take udp_tx,
-        interrupt,
-        interrupt_hand: take interrupt_hand,
-        interrupt_tick: 0u64,
-        udp_send_flight: false,
-        send_room: None,
-        outputs: list.with_capacity(H3_DRIVE_BATCH + 1u64),
-        clock,
-        tasks,
-        stopping: false,
-        stop_deadline: None,
-        next_quic_deadline: None,
-        next_field_deadline: H3_NEVER_NS,
-        resolve_tasks: take resolve_tasks,
-        lanes: front_lanes(clock),
-    )
     h3_sync_edge(mut m)
     set_edge_h3_alt_svc(m.edge, Some(format_h3_alt_svc(local_addr.port)))
     loop {
