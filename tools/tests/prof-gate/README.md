@@ -29,6 +29,10 @@ sleep, allocate lists of a stated number and size, read files, exit with 3 or do
 `answers.hirsel` holds the tolerances, each with the reason for its size. If a case fails,
 find the cause and leave the tolerance alone.
 
+Shares are judged by the number of samples taken, so a machine with a low sampling ceiling is
+judged less strictly. `split` must hold 99% of `before`: with 2,200 samples, at 997 a second,
+the gate refuses less than 98.1%, but with 199, at 99 a second, only less than 95.2%.
+
 `cases.hirsel` is the table. `prof --help` lists the commands, flags and choices, and one with
 no case fails the gate. To add a case, state the command and what its report must say.
 
