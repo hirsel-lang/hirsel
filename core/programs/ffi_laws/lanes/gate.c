@@ -89,11 +89,19 @@ uint64_t hfg_cell_w(void) {
     return read_cell();
 }
 
+static int file_status(int fd, struct stat *out) {
+#ifdef __linux__
+    return (int)syscall(SYS_fstat, fd, out);
+#else
+    return fstat(fd, out);
+#endif
+}
+
 static int64_t own_directory(uint32_t before, int d_fd, uint32_t d_flags, uint64_t after) {
     struct stat entry;
     int descriptor = fcntl(d_fd, F_GETFD);
     int status = fcntl(d_fd, F_GETFL);
-    if (descriptor < 0 || status < 0 || fstat(d_fd, &entry) != 0) return -1;
+    if (descriptor < 0 || status < 0 || file_status(d_fd, &entry) != 0) return -1;
     if (!(descriptor & FD_CLOEXEC) || (status & O_ACCMODE) != O_RDONLY) return -2;
     if (!S_ISDIR(entry.st_mode) || fsync(d_fd) != 0) return -3;
     if (close(d_fd) != 0) return -4;
