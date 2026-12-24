@@ -203,6 +203,12 @@ fn s3_proxy_run(
     let mut entries_map: Map[u64, HostEntries] = map.new()
     map.insert(mut dirs, 0u64, backing)
     let mut next_id = 1u64
+    // S3PoisonEnd fixes the order around END. The END write, which precedes the
+    // group's ack, is answered only at RELEASE END, and AWAIT END FAILURE only
+    // once the END sync has failed.
+    let mut end_released = false
+    let mut held_end: Option[(Call[DirOp], DirReply)] = None
+    let mut held_await: Option[Call[DirOp]] = None
     while let Some(take call) = provide.next(mut s) forever {
         let op = provide.dir_op(call)
         if let Released(id) = op {
@@ -222,6 +228,16 @@ fn s3_proxy_run(
             let path = result.unwrap(string.from_utf8(take raw))
             if let Some(msg) = string.strip_prefix(path, S3_MARKER_PREFIX) {
                 s3_handle_marker(mut st, msg)
+                if msg == "RELEASE END" {
+                    end_released = true
+                    if let Some((take write, reply)) = replace(mut held_end, None) {
+                        fd_proxy_reply(mut s, take write, reply)
+                    }
+                }
+                if msg == "AWAIT END FAILURE" && st.failed_syncs == 0 {
+                    held_await = Some(take call)
+                    continue
+                }
                 fd_proxy_reply(mut s, take call, Failed(NotFound))
                 continue
             }
@@ -482,6 +498,13 @@ fn s3_proxy_run(
                 provide.payload(call, 2, mut raw)
                 let info = clone(option.unwrap(map.get(meta, fid)))
                 let reply = s3_proxy_write(backing, mut st, mut files, fid, info, Some(at), raw)
+                if st.mode == S3Poison(S3PoisonEnd)
+                    && st.armed
+                    && !end_released
+                    && s3_is_end(info.name) {
+                    held_end = Some((take call, reply))
+                    continue
+                }
                 fd_proxy_reply(mut s, take call, reply)
             },
             ZeroAt(file: fid, at, len) => {
@@ -515,6 +538,9 @@ fn s3_proxy_run(
                     st.failed_syncs += 1
                     assert(st.failed_syncs == 1)
                     fd_proxy_reply(mut s, take call, Failed(Other(125)))
+                    if let Some(take waiting) = replace(mut held_await, None) {
+                        fd_proxy_reply(mut s, take waiting, Failed(NotFound))
+                    }
                     continue
                 }
                 let mut f = option.unwrap(map.remove(mut files, fid))
@@ -1166,9 +1192,13 @@ fn test_s3_poison_segment(tasks: Tasks) -> Result[(), String] waits {
     s3_single_failure(tasks, "poison-segment", S3Poison(S3PoisonSegment))
 }
 
+// END's sync is off the ack path (§3.3), so a commit already queued may be
+// acknowledged before it fails. Both orders are legal, and each is forced: the
+// sync fails before the second commit is sent, or after it is acknowledged.
 @test
 fn test_s3_poison_end(tasks: Tasks) -> Result[(), String] waits {
-    s3_single_failure(tasks, "poison-end", S3Poison(S3PoisonEnd))
+    s3_single_failure(tasks, "poison-end", S3Poison(S3PoisonEnd))?
+    s3_single_failure(tasks, "poison-end-queued", S3Poison(S3PoisonEnd))
 }
 
 @test
