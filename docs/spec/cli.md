@@ -39,17 +39,40 @@ is no v1 reader for saved plans or receipts.
 
 ## Install a host
 
-`sudo hirsel up [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--fleet-listen IP:PORT] [--invitation FILE]`
+`sudo hirsel up [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--fleet-listen IP:PORT] [--recovery-recipient HEX] [--invitation FILE]`
 installs and starts the system service. The defaults are `--state /var/lib/hirsel`,
 `--units /etc/systemd/system` and `--ports 80,443,443`. Before the service starts, it creates a
 missing state directory for the `hirsel` account, and refuses one that
 another account owns. Passing a single port
 (for example `--ports 8080`) installs only the HTTP socket unit for deployments
-behind a TLS-terminating load balancer or ingress. Passing `--fleet-listen IP:PORT`
-installs a managed founder controller unit (`hirsel-fleet-control.service`) running
-`hirsel fleet control --state DIR --listen IP:PORT --founder` and starts
-`hirsel host run` with `--external-controller` so `hirsel.service` waits on its
-`fleet.sock`. An external founder with `--fleet-listen` requires the bucket coordinates and
+behind a TLS-terminating load balancer or ingress.
+
+With no `--fleet-listen`, no `--join`, no joined state, no `HIRSEL_FLEET_BUCKET_*` variables in the
+process or systemd environment, and no existing external `STATE/store` without `STATE/bucket`,
+`sudo hirsel up` sets up a single-host Fleet on loopback:
+- Before writing unit files or keys, it refuses and changes nothing if `127.0.0.1:7443` or an
+  existing `STATE/bucket/port.json` port is bound by another program, naming that process.
+- It installs and starts units in order: `hirsel-state.service` (oneshot state directory setup),
+  `hirsel-fleet-bucket.service` (`hirsel fleet bucket --state DIR`, binding loopback only with
+  `fsync` on and verified by `ExecStartPost=hirsel host ready --state DIR --bucket-only`),
+  `hirsel-fleet-control.service` (`hirsel fleet control --state DIR --listen 127.0.0.1:7443 --founder`
+  with `ExecStartPost=hirsel host ready --state DIR --fleet-only`), the public socket units, and
+  `hirsel.service` (`hirsel host run ... --external-controller`).
+- When `STATE/sealed/host` does not exist yet, `--recovery-recipient HEX` writes that 32-byte
+  X25519 public key into `STATE/recovery.recipient` (`hirsel:hirsel`, `0600`) without creating a
+  local key file. Otherwise `up` generates a 32-byte raw X25519 private key from system random,
+  atomically writes `/etc/hirsel/recovery.key` (`root:root`, `0400`, never overwriting an existing
+  file), derives its public key into `STATE/recovery.recipient`, and prints the path with a
+  backup warning (never the key itself). If `STATE/sealed/host` already exists, no key is created.
+- On first start, the bucket daemon initializes `STATE/sealed` using that recipient, generates
+  `fleet_control_write` and `fleet_bucket` credentials from system random, and seals them into
+  `STATE/sealed/values/`. If either credential is missing while `STATE/bucket` already holds
+  objects (`index` or `blobs`), it refuses without overwriting.
+
+Passing `--fleet-listen IP:PORT`, or setting `HIRSEL_FLEET_BUCKET_*` in the environment without
+`STATE/bucket`, installs `hirsel-fleet-control.service` without `hirsel-fleet-bucket.service` and
+starts `hirsel host run` with `--external-controller` so `hirsel.service` waits on its
+`fleet.sock`. An external founder requires the bucket coordinates and
 sealed credentials in [Fleet founding](fleet.md#flt-3-control-place-fleet1-and-controller-takeover).
 Every `hirsel fleet dev` command needs `--state DIR`, a private directory you name. It has no default.
 For local development, `hirsel fleet dev start` accepts `--store-share-bytes N`, `--handler-bytes N`

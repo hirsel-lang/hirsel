@@ -941,15 +941,26 @@ can request local founder placement, which also verifies its Catalog attestation
   draining node and an unknown node are refused. The revoked node cannot join on the
   Fleet link, and its own token binding is refused as `Roster(Removed)` on replay.
   Law `fleet_revoke_invited_seat`.
-- **Founding one host.** On a single Linux systemd host, `sudo hirsel up` starts a loopback
-  bucket under `STATE/bucket` and founds node 1 on it. The controller stores its roster in
-  that bucket, and the Catalog keeps `platform.db` locally. Restarting the service reuses
-  the saved bucket, Store ID, identities and credentials. The service stores its P-256 link
-  identity and Ed25519 assignment key under `/var/lib/hirsel/identity`.
+- **Founding one host.** On a single Linux systemd host, `sudo hirsel up` (with no Fleet
+  settings and no `--join`) checks that `127.0.0.1:7443` and any persisted bucket port are
+  free, installs and starts `hirsel-state.service -> hirsel-fleet-bucket.service ->
+  hirsel-fleet-control.service -> hirsel.service`, starts a loopback bucket under
+  `STATE/bucket` with `fsync` on, and founds node 1 on it. If `STATE/sealed/host` does not
+  exist yet, `up` uses `--recovery-recipient HEX` when given, or atomically writes a fresh
+  32-byte X25519 private key to `/etc/hirsel/recovery.key` (`root:root`, `0400`, never
+  overwriting an existing file) and prints the path with a backup warning. The bucket daemon
+  generates `fleet_control_write` and `fleet_bucket` once from system random and stores them
+  sealed in `STATE/sealed/values/`; it refuses cleanly without overwriting if credentials
+  are missing while `STATE/bucket` already holds data (`index` or `blobs`). The controller
+  stores its roster in that bucket, and the Catalog keeps `platform.db` locally. Restarting,
+  rebooting, or repeating `sudo hirsel up` reuses the saved bucket, Store ID, identities,
+  recovery key, and credentials. The service stores its P-256 link identity and Ed25519
+  assignment key under `/var/lib/hirsel/identity`.
   `hirsel fleet status --state /var/lib/hirsel`, run as the service user, reads the
-  controller's durable membership. There is no Directory-to-bucket conversion command: a new
-  single-host install uses the loopback bucket, and `--fleet-listen` founds on a configured
-  bucket.
+  controller's durable membership. An external-bucket or joined host never installs
+  `hirsel-fleet-bucket.service`. There is no Directory-to-bucket conversion command: a new
+  single-host install uses the loopback bucket, and `--fleet-listen` (or
+  `HIRSEL_FLEET_BUCKET_*`) founds on a configured bucket.
 - **The controller process.** `hirsel fleet control --state DIR --listen IP:PORT`
   runs the controller in the foreground (`fleet_control/main`, installed as
   `libexec/hirsel/fleet_control`). `DIR/store` is the operator's descriptor: the control
