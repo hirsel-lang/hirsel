@@ -117,6 +117,11 @@ A candidate's build and test come from a separate qualification client whose own
 `rollout/active.json` names the candidate. The ordinary client reads the real selection and
 refuses any generation that is fenced or not selected.
 
+Only an ordinary build counts, never a release build. A release record's name depends on
+values in the sealed result, which the worker never sees, so it cannot look the record up in
+the Depot. The qualification client's configuration must therefore have no `release.policy`
+or `release.audience`.
+
 Every five seconds the worker replaces the rows for its own generation, or writes nothing if
 any fact is missing. Fleet then sees the old ones expire. Workers of two generations can
 share the file. Each takes `qualification.lock`, reads the rollout and the file again, and

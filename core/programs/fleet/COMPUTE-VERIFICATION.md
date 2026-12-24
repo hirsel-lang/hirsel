@@ -127,7 +127,9 @@ for the active selection and one for the candidate that may replace it. It must 
 launcher record to the matching pinned attempt before reporting the result. A test
 process may exit successfully with failing tests, so the broker must also verify the
 test result. Only the broker can attest the wrong-role refusal, Depot verification,
-reserved resources, shield holder and drain. Missing or expired evidence confers
+reserved resources, shield holder and drain. The build must be an ordinary one: a release
+build never counts, so the qualification client's configuration must have no
+`release.policy` or `release.audience`. Missing or expired evidence confers
 no rollout authority. One process writes every row of a generation, so `reserved` counts
 once for each generation and the sum must equal the sample's.
 
