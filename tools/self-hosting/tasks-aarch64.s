@@ -77,6 +77,11 @@
     ldr x10, [x28, #200]
     cbz x10, .Lfailed\@
     tbnz x1, #63, .Lset_site\@
+    // The kernel keeps a link of the chain in ctx + 632 (causes.hirsel). A cause's own link is
+    // its fifth word.
+    ldr x11, [x28, #632]
+    cbz x11, .Ltail_site\@
+    sub x10, x11, #32
 .Ltail_site\@:
     ldr x11, [x10, #32]
     cbz x11, .Lset_site\@

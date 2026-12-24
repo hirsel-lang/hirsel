@@ -199,6 +199,36 @@ static void serving(void) {
     hirsel_core_context_free(ctx);
 }
 
+typedef struct { bool entered; W available; } Isolate;
+typedef struct { W causes; B status; } Caught;
+extern Isolate hirsel_core_isolate_enter(W);
+extern Caught hirsel_core_isolate_catch(W);
+extern void hirsel_core_raise_builtin(W,B,W), hirsel_core_causes_drop(W);
+extern W hirsel_core_cause_next(W);
+extern const W *hirsel_core_cause_value(W);
+static void caught(W ctx,W first,W last) {
+    W head = hirsel_core_isolate_catch(ctx).causes;
+    for (W at = head; at; at = hirsel_core_cause_next(at)) assert(hirsel_core_cause_value(at)[3] == first++);
+    assert(first == last + 1);
+    hirsel_core_causes_drop(head);
+}
+// FAIL-10: causes keep the order they were raised in. A catch inside takes only its own, and
+// the causes raised after it follow those raised before it.
+static void causes(void) {
+    W ctx = hirsel_core_context_new(65536);
+    hirsel_core_task_bind(ctx);
+    assert(hirsel_core_isolate_enter(ctx).entered);
+    for (W site = 1; site < 5; site++) {
+        hirsel_core_raise_builtin(ctx,1,site);
+        assert(hirsel_core_isolate_enter(ctx).entered);
+        hirsel_core_raise_builtin(ctx,1,10);
+        hirsel_core_raise_builtin(ctx,1,11);
+        caught(ctx,10,11);
+    }
+    caught(ctx,1,4);
+    hirsel_core_context_free(ctx);
+}
+
 static B exit_code;
 static B leave(W ctx,W cfg,B *out) {
     (void)ctx, (void)cfg;
@@ -328,6 +358,7 @@ int main(int argc,char **argv) {
     else if (!strcmp(argv[1],"observers")) observe();
     else if (!strcmp(argv[1],"serving")) serving();
     else if (!strcmp(argv[1],"statuses")) statuses();
+    else if (!strcmp(argv[1],"causes")) causes();
     else if (!strcmp(argv[1],"refused")) refusals();
     else if (!strcmp(argv[1],"services")) service_tests();
     else {

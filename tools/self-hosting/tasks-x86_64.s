@@ -70,6 +70,12 @@
     je .Lfailed\@
     test r11, r11
     jne .Lset_site\@
+    # The kernel keeps a link of the chain in ctx + 632 (causes.hirsel). A cause's own link is
+    # its fifth word.
+    mov rcx, [r14 + 632]
+    test rcx, rcx
+    je .Ltail_site\@
+    lea rax, [rcx - 32]
 .Ltail_site\@:
     mov rcx, [rax + 32]
     test rcx, rcx
