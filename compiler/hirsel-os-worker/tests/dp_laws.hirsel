@@ -498,7 +498,7 @@ fn skip_u32_strings(b: Bytes, mut at: u64) {
     }
 }
 
-fn decode_first_proposal(reply: Bytes) -> DecodedProposal {
+fn decode_proposals(reply: Bytes) -> List[DecodedProposal] {
     if reply[0] != 0u8 {
         let msg = match string.from_utf8(clone(list.slice(reply, 1, list.len(reply)))) {
             Ok(take s) => take s,
@@ -522,34 +522,52 @@ fn decode_first_proposal(reply: Bytes) -> DecodedProposal {
     let prop_n: u32 = list.word_le(reply, at)
     at += 4u64
     assert(prop_n >= 1u32)
-    let path = read_u32_text(reply, mut at)
-    let lock = read_u32_text(reply, mut at)
-    let changes_n: u32 = list.word_le(reply, at)
-    at += 4u64
-    for _ in 0u32 .. changes_n {
-        for _ in 0u32 .. 5u32 {
-            skip_u32_bytes(reply, mut at)
+    let mut out: List[DecodedProposal] = list.new()
+    for _ in 0u32 .. prop_n {
+        let path = read_u32_text(reply, mut at)
+        let lock = read_u32_text(reply, mut at)
+        let changes_n: u32 = list.word_le(reply, at)
+        at += 4u64
+        for _ in 0u32 .. changes_n {
+            for _ in 0u32 .. 5u32 {
+                skip_u32_bytes(reply, mut at)
+            }
         }
+        let authority_n: u32 = list.word_le(reply, at)
+        at += 4u64
+        let mut authority_ids: List[String] = list.new()
+        for _ in 0u32 .. authority_n {
+            list.push(mut authority_ids, read_u32_text(reply, mut at))
+            skip_u32_bytes(reply, mut at)
+            skip_u32_strings(reply, mut at)
+            skip_u32_strings(reply, mut at)
+        }
+        let expanded = reply[at] != 0u8
+        at += 1u64
+        let plan_json = read_u32_text(reply, mut at)
+        list.push(
+            mut out,
+            DecodedProposal(
+                path: take path,
+                lock: take lock,
+                expanded: expanded,
+                authority_ids: take authority_ids,
+                plan_json: take plan_json,
+            ),
+        )
     }
-    let authority_n: u32 = list.word_le(reply, at)
-    at += 4u64
-    let mut authority_ids: List[String] = list.new()
-    for _ in 0u32 .. authority_n {
-        list.push(mut authority_ids, read_u32_text(reply, mut at))
-        skip_u32_bytes(reply, mut at)
-        skip_u32_strings(reply, mut at)
-        skip_u32_strings(reply, mut at)
+    take out
+}
+
+fn decode_first_proposal(reply: Bytes) -> DecodedProposal {
+    let mut props = decode_proposals(reply)
+    while list.len(props) > 1 {
+        let _ = list.pop(mut props)
     }
-    let expanded = reply[at] != 0u8
-    at += 1u64
-    let plan_json = read_u32_text(reply, mut at)
-    DecodedProposal(
-        path: take path,
-        lock: take lock,
-        expanded: expanded,
-        authority_ids: take authority_ids,
-        plan_json: take plan_json,
-    )
+    let Some(take first) = list.pop(mut props) else {
+        fail("expected at least one proposal")
+    }
+    take first
 }
 
 fn app_manifest_with_lib(root_hex: String) -> Bytes {
@@ -943,4 +961,272 @@ fn plan_exports_reports_unresolved_on_broken_baseline_and_stale_lock() {
         assert(json_str_field(lib_diff, "status") == "unresolved")
         assert(json_arr_len(lib_diff, "changes") == 0)
     }
+}
+
+@test
+fn plan_exports_unsupported_keeps_known_changes() {
+    let (
+        v1_hex,
+        v1_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub const RAW: FrozenBytes = b\"\\xff\"\npub type Cfg: codec { count: u64, removed old: u64 }\npub type Step: codec = First(u64) was Zero | Second\npub fn score(n: u64) -> u64 { n }\n",
+            ),
+        ],
+    )
+    let (
+        v2_hex,
+        v2_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        1u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub const RAW: FrozenBytes = b\"\\xff\"\npub type Cfg: codec { count: u64, removed old: u64 }\npub type Step: codec = First(u64) was Zero | Second\npub fn score(n: u32) -> u64 { int.widen(n) }\n",
+            ),
+        ],
+    )
+    let main_src =
+        b"pub fn main() -> Result[(), Exit] {\n    let _ = lib.First(1u64)\n    Ok(())\n}\n"
+    let req = build_dp_frame(
+        0u8,
+        ".",
+        [
+            ("hirsel.hdata", app_manifest_with_lib(clone(v1_hex))),
+            ("hirsel.lock", lib_lock_bytes("1.0.0", clone(v1_hex))),
+            ("main.hirsel", main_src),
+        ],
+        [(clone(v1_hex), v1_bytes), (clone(v2_hex), v2_bytes)],
+        [(2u8, "lib", clone(v2_hex), "", list.new())],
+    )
+    let prop = decode_first_proposal(answer(default_bounds(), req))
+    assert(!prop.expanded)
+    assert(list.is_empty(prop.authority_ids))
+    region r {
+        let Ok(doc) = std.json.parse(r, prop.plan_json) else {
+            fail("plan_json invalid")
+        }
+        let lib_diff = json_field(json_field(doc, "exports"), "fixture.test/lib@1")
+        assert(json_str_field(lib_diff, "status") == "unsupported")
+        let Arr(issues) = json_field(lib_diff, "issues") else {
+            fail("expected issues array")
+        }
+        assert(seq.len(issues) == 6)
+        let mut saw_base_cfg = false
+        let mut saw_base_raw = false
+        let mut saw_base_step = false
+        let mut saw_work_cfg = false
+        let mut saw_work_raw = false
+        let mut saw_work_step = false
+        for item in issues {
+            let Str(s) = item else {
+                fail("expected issue string")
+            }
+            let text_val = text.as_string(s)
+            if text_val
+                == "baseline fixture.test/lib@1/lib/Cfg: unsupported record codec metadata" {
+                saw_base_cfg = true
+            }
+            if text_val == "baseline fixture.test/lib@1/lib/RAW: unsupported non-UTF-8 constant" {
+                saw_base_raw = true
+            }
+            if text_val
+                == "baseline fixture.test/lib@1/lib/Step: unsupported variant wire history" {
+                saw_base_step = true
+            }
+            if text_val == "working fixture.test/lib@1/lib/Cfg: unsupported record codec metadata" {
+                saw_work_cfg = true
+            }
+            if text_val == "working fixture.test/lib@1/lib/RAW: unsupported non-UTF-8 constant" {
+                saw_work_raw = true
+            }
+            if text_val == "working fixture.test/lib@1/lib/Step: unsupported variant wire history" {
+                saw_work_step = true
+            }
+        }
+        assert(
+            saw_base_cfg
+                && saw_base_raw
+                && saw_base_step
+                && saw_work_cfg
+                && saw_work_raw
+                && saw_work_step,
+        )
+        assert(json_arr_len(lib_diff, "changes") == 1)
+        assert_export_change(
+            json_field(lib_diff, "changes"),
+            "fixture.test/lib@1/lib/score",
+            "changed",
+            "function(default u64) -> u64",
+            "function(default u32) -> u64",
+        )
+    }
+}
+
+@test
+fn plan_exports_bind_test_dep_and_reject_invalid_inputs() {
+    let (
+        v1_hex,
+        v1_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub fn keep(x: u64) -> u64 { x }\npub fn score(n: u64) -> u64 { n }\n",
+            ),
+        ],
+    )
+    let (
+        v2_hex,
+        v2_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        1u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub fn keep(x: u64) -> u64 { x }\npub fn score(n: u32) -> u64 { int.widen(n) }\n",
+            ),
+        ],
+    )
+    let main_src = b"pub fn main() -> Result[(), Exit] { Ok(()) }\n"
+    let bind_manifest =
+        b"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])"
+    let bind_req = build_dp_frame(
+        0u8,
+        ".",
+        [("hirsel.hdata", clone(bind_manifest)), ("main.hirsel", clone(main_src))],
+        [(clone(v1_hex), clone(v1_bytes))],
+        [(0u8, "lib", clone(v1_hex), "", list.new())],
+    )
+    let bind_prop = decode_first_proposal(answer(default_bounds(), bind_req))
+    region r_bind {
+        let Ok(doc) = std.json.parse(r_bind, bind_prop.plan_json) else {
+            fail("bind plan_json invalid")
+        }
+        let lib_diff = json_field(json_field(doc, "exports"), "fixture.test/lib@1")
+        assert(json_str_field(lib_diff, "status") == "changed")
+        assert(json_arr_len(lib_diff, "issues") == 0)
+        let Arr(changes) = json_field(lib_diff, "changes") else {
+            fail("expected bind changes array")
+        }
+        let mut saw_score = false
+        for item in changes {
+            if json_str_field(item, "symbol") == "fixture.test/lib@1/lib/score" {
+                assert(json_str_field(item, "change") == "added")
+                let Null = json_field(item, "old") else {
+                    fail("expected null old for added export")
+                }
+                assert(json_str_field(item, "new") == "function(default u64) -> u64")
+                saw_score = true
+            }
+        }
+        assert(saw_score)
+    }
+
+    let test_manifest = string.into_bytes(
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"tests.hirsel\", \"tests\")], dependencies: Some([(\"lib\", Published(package: \"fixture.test/lib\", major: 1, root: \"sha256:\(v1_hex)\", locator: Store, authority: []))]), grants: [], runs: [])))",
+    )
+    let test_src = b"@test\nfn calls_keep() { assert(lib.keep(1u64) == 1u64) }\n"
+    let test_req = build_dp_frame(
+        0u8,
+        ".",
+        [
+            ("hirsel.hdata", take test_manifest),
+            ("main.hirsel", clone(main_src)),
+            ("tests.hirsel", test_src),
+        ],
+        [(clone(v1_hex), clone(v1_bytes)), (clone(v2_hex), clone(v2_bytes))],
+        [(3u8, "lib", clone(v2_hex), "", list.new())],
+    )
+    let props = decode_proposals(answer(default_bounds(), test_req))
+    assert(list.len(props) == 2)
+    assert(props[0].path == "hirsel.lock")
+    assert(props[1].path == "hirsel.test.lock")
+    region r_prod {
+        let Ok(doc) = std.json.parse(r_prod, props[0].plan_json) else {
+            fail("prod plan_json invalid")
+        }
+        let Obj(prod_exports) = json_field(doc, "exports") else {
+            fail("expected prod exports object")
+        }
+        assert(seq.len(prod_exports) == 0)
+    }
+    region r_test {
+        let Ok(doc) = std.json.parse(r_test, props[1].plan_json) else {
+            fail("test plan_json invalid")
+        }
+        let lib_diff = json_field(json_field(doc, "exports"), "fixture.test/lib@1")
+        assert(json_str_field(lib_diff, "status") == "changed")
+        assert(json_arr_len(lib_diff, "changes") == 1)
+        assert_export_change(
+            json_field(lib_diff, "changes"),
+            "fixture.test/lib@1/lib/score",
+            "changed",
+            "function(default u64) -> u64",
+            "function(default u32) -> u64",
+        )
+    }
+
+    let mismatch_req = build_dp_frame(
+        0u8,
+        ".",
+        [("hirsel.hdata", clone(bind_manifest)), ("main.hirsel", clone(main_src))],
+        [(clone(v1_hex), clone(v2_bytes))],
+        [(0u8, "lib", clone(v1_hex), "", list.new())],
+    )
+    let mismatch_reply = answer(default_bounds(), mismatch_req)
+    assert(mismatch_reply[0] == wire.TAG_REJECTED)
+    let Ok(
+        mismatch_msg,
+    ) = string.from_utf8(clone(list.slice(mismatch_reply, 1, list.len(mismatch_reply)))) else {
+        fail("mismatch non-utf8")
+    }
+    assert(mismatch_msg == "content does not match sha256:\(v1_hex)")
+
+    let (
+        bad_hex,
+        bad_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [("lib.hirsel", ["lib"], b"pub fn broken( {\n")],
+    )
+    let bad_src_req = build_dp_frame(
+        0u8,
+        ".",
+        [("hirsel.hdata", take bind_manifest), ("main.hirsel", take main_src)],
+        [(clone(bad_hex), bad_bytes)],
+        [(0u8, "lib", clone(bad_hex), "", list.new())],
+    )
+    let bad_src_reply = answer(default_bounds(), bad_src_req)
+    assert(bad_src_reply[0] == 0u8 && bad_src_reply[1] == 1u8)
+    let mut at = 2u64
+    assert(read_u32_text(bad_src_reply, mut at) == "package_check_failed")
 }
