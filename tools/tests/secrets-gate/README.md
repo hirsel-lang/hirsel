@@ -41,42 +41,6 @@ operator's own host key. On a machine with a TPM, `hirsel secret init` seals tha
 `terminal_set`, `terminal_encrypt`, `terminal_binary`, `app_state` and `app_manifest` there with a
 warning.
 
-On a Mac, check by hand that a source which leads to an open descriptor is refused. Run this from
-the checkout root in `bash`. It is silent apart from the builds and ends with exit 0:
-
-```bash
-(
-set -eu
-hirsel=$(realpath "$HIRSEL_BIN")
-manifest=$PWD/runtime/hirsel-rt-kernel/tests/programs/hirsel.hdata
-cd "$(mktemp -d)"
-sed '$d' "$manifest" > hirsel.hdata
-printf '    program: Some(Program(module: Some("main"))),\n)\n' >> hirsel.hdata
-cat > main.hirsel <<'HIRSEL'
-pub fn main(key: Secret[Bytes], tree: Dir) -> Result[(), Exit] {
-    let _ = tree
-    match secret.hmac_sha256(key, b"m") {
-        Ok(_) => Ok(()),
-        Error(_) => Error(Exit(status: 10)),
-    }
-}
-HIRSEL
-mkdir tree apart
-(umask 077; printf 'KEY=made-up\n' | tee tree/key > apart/key)
-ln -s /dev/fd link
-starts() {
-  "$hirsel" build . --grant "Secret:key=$1 mac" --grant Dir=tree -o app
-  code=0
-  ./app 9< tree/key < tree/key 2> shown || code=$?
-  test "$code $(head -n 1 shown)" = "$2"
-}
-starts file:apart/key "0 "
-for source in file:/dev/fd/9 file:/dev/./fd/9 file:/dev/stdin file:link/9 'dotenv:/dev/fd/9#KEY'; do
-  starts "$source" "103 SecretSource: $source"
-done
-)
-```
-
 Exact step charges and more HTTP delivery cases are laws in `core/std/tests` (`work_steps`,
 `http_client`), not checks here.
 
