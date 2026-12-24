@@ -77,7 +77,7 @@ HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint6
    83 returns NoSpace (tag 6) without appending a prefix. A mode failure after
    exclusive creation sets written to 1. Restrict creates a local designation. */
 HirselCoreHostOutcome hirsel_core_host_dir_entry(HirselCoreContext *, uint8_t op, uint64_t handle, const HirselCoreBuffer *name, HirselCoreBuffer *data, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_dir_restrict(HirselCoreContext *, uint64_t dir, uint8_t subset, uint64_t site);
+HirselCoreHostOutcome hirsel_core_host_dir_restrict(HirselCoreContext *, uint64_t dir, uint64_t subset, uint64_t site);
 /* Live only. The physical working directory relative to dir, as raw components
    separated by NUL. The value is the length needed, 0 for dir itself. Nothing is
    written when it exceeds cap. Denied without DiscoverCwd (16), or when the

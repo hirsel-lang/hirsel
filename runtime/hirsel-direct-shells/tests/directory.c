@@ -43,7 +43,7 @@ extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_served_cell(Word, Word, Word, Word);
-extern Outcome hirsel_core_host_dir_restrict(Word, Word, uint8_t, Word);
+extern Outcome hirsel_core_host_dir_restrict(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_dir_cwd_relative(Word, Word, char *, Word, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
 extern Word hirsel_core_causes_take(Word);

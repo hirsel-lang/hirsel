@@ -40,7 +40,7 @@ A kind 0 directory slot carries a byte pointer and length. The explicit
 with one leading NUL byte. The writable `DirView` spelling is
 `\0view:rw:RIGHTS:PATH` and also takes `create_executable` and `create_link`.
 Both take `discover_cwd`, `read_root`, `read_posix_metadata` and `read_effective_uid`. Any right may be omitted. The registry sets read-only
-(256) for `ro`, and `DIR_RIGHT_VIEW_INSPECT` (512) with the selected low bits.
+(bit 16) for `ro`, and `DIR_RIGHT_VIEW_INSPECT` (bit 17) with the selected low bits.
 A plain path holds only `discover_cwd` (16), and a read-only view of it holds
 nothing. `\0ro:PATH` has none of these rights. Create rights in a read-only
 view, unknown names and repeated rights refuse launch.
@@ -98,7 +98,7 @@ fails with `Other(38)`.
 | 88 | 64 and 2 | HostFile | Null name and four output words | 0 after filling the words as op 87 does, from one `fstat` of the open file. The rights are those that its directory held at the open |
 | 89 | 128 | Dir | Null name and null data | The effective user ID, from one `geteuid` |
 
-Ops 82 to 85 and 87 to 89 require bit 512 and return `Denied` without the selected
+Ops 82 to 85 and 87 to 89 require `DIR_RIGHT_VIEW_INSPECT` and return `Denied` without the selected
 right. Ops 84 and 85 also refuse a read-only view and return `Exists` for
 a taken name. A short output buffer gives `NoSpace` without modifying the buffer.
 Op 86 (`host.sync_dir_at`) validates the path against escape or traversal,
