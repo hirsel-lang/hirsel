@@ -97,6 +97,14 @@ fn format12_manifest() -> Bytes {
 // §13.1 current MANIFEST, word 25 (with AP21 checkpoint index envelope).
 // The frame checks use libxxhash, independent of the encoder.
 fn current_manifest_vector() -> Bytes {
+    let mut raw = whole_index_manifest_vector()
+    list.set_word_le(mut raw, 80, 0xe1b76d5149272118u64)
+    list.set_word_le(mut raw, 308, 0x58444944u32)
+    take raw
+}
+
+// The MANIFEST of a Store whose checkpoints wrote one whole index each.
+fn whole_index_manifest_vector() -> Bytes {
     let words: Inline[
         u64,
         83,
@@ -571,6 +579,9 @@ fn current_manifest_vector_law() -> Result[(), Error] {
         ),
     )
     let raw = manifest.disk_page_manifest_bytes(id, m)?
+    if !unsupported_manifest(disk_read_page_manifest(path, whole_index_manifest_vector())) {
+        return Error(Foreign)
+    }
     if raw != current_manifest_vector() {
         return Error(Foreign)
     }
@@ -595,12 +606,13 @@ fn current_manifest_vector_law() -> Result[(), Error] {
         path,
         list.slice(payload, 0, list.len(payload) - 1),
         1,
+        DirectoryMedium,
     )) {
         return Error(Foreign)
     }
     let mut invalid_owner = clone(payload)
     invalid_owner[431] = 0
-    if !disk_corrupt(manifest.decode_page_manifest(path, invalid_owner, 1)) {
+    if !disk_corrupt(manifest.decode_page_manifest(path, invalid_owner, 1, DirectoryMedium)) {
         return Error(Foreign)
     }
     let mut bound_manifest: manifest.PageManifest = clone(m)
@@ -641,7 +653,7 @@ fn current_manifest_vector_law() -> Result[(), Error] {
     }
     let mut overflow = clone(payload)
     list.set_word_le(mut overflow, 64, 18446744073709551615u64)
-    if !disk_corrupt(manifest.decode_page_manifest(path, overflow, 1)) {
+    if !disk_corrupt(manifest.decode_page_manifest(path, overflow, 1, DirectoryMedium)) {
         return Error(Foreign)
     }
     Ok(())
@@ -1072,4 +1084,347 @@ fn frame_checksum_binding_and_ranges() {
         assert(list.slice(group, 0, lead) == before)
         assert(list.slice(group, lead, lead + 23) == sealed && group[lead + 23] == 0xcd)
     }
+}
+
+// A MANIFEST with the envelope word of Stores whose checkpoints wrote one whole
+// index each, sealed again.
+fn whole_index_manifest(raw: Bytes) -> Bytes {
+    let mut old = clone(raw)
+    list.set_word_le(mut old, 308, 0x58444943u32)
+    let mut binding: Bytes = list.with_capacity(33)
+    list.append(mut binding, list.slice(raw, 32, 40))
+    list.append(mut binding, list.slice(raw, 40, 48))
+    list.push(mut binding, 1u8)
+    list.append(mut binding, list.slice(raw, 56, 64))
+    list.put_word_le(mut binding, 72u64)
+    let size: u32 = list.word_le(raw, 76)
+    let mut check = std.check.start()
+    std.check.add(mut check, binding, 0, 33)
+    std.check.add(mut check, old, 72, 80)
+    std.check.add(mut check, old, 88, 88 + int.widen(size))
+    list.set_word_le(mut old, 80, std.check.finish(check))
+    take old
+}
+
+fn unsupported_manifest(found: Result[(StoreId, manifest.PageManifest), Error]) -> bool {
+    match found {
+        Error(Unsupported(0x0031)) => true,
+        _ => false,
+    }
+}
+
+fn whole_index_refused[T](take answer: Result[T, Error], tool: String) {
+    match take answer {
+        Error(Unsupported(0x0031)) => (),
+        Error(take other) => fail("\(tool) met an old Store with \(refusal_text(other))"),
+        Ok(_) => fail("\(tool) accepted an old Store"),
+    }
+}
+
+fn whole_index_deploy_refused[T](take answer: Result[T, DeployError], tool: String) {
+    match take answer {
+        Error(Store(take cause)) | Error(Scratch(take cause)) => {
+            let refused: Result[(), Error] = Error(take cause)
+            whole_index_refused(take refused, tool)
+        },
+        _ => fail("\(tool) did not refuse an old Store"),
+    }
+}
+
+// The MANIFEST pair of an old Store, and of one that a new and an old program
+// both wrote, in both orders. The last pair has a torn slot beside the old one.
+fn whole_index_slots(which: u64, raw: Bytes) -> (Bytes, Bytes) {
+    let old = whole_index_manifest(raw)
+    let torn = clone(list.slice(old, 0, 100))
+    match which {
+        0 => (clone(old), take old),
+        1 => (take old, clone(raw)),
+        2 => (clone(raw), take old),
+        _ => (take torn, take old),
+    }
+}
+
+fn write_whole_index_slots(d: Dir, raw: Bytes, which: u64) -> Result[(), Error] waits {
+    let (a, b) = whole_index_slots(which, raw)
+    manifest.disk_write_synced(d, manifest.MANIFEST_A, a)?
+    manifest.disk_write_synced(d, manifest.MANIFEST_B, b)
+}
+
+fn same_files(a: Map[String, Bytes], b: Map[String, Bytes]) -> bool {
+    if map.len(a) != map.len(b) {
+        return false
+    }
+    for (name, raw) in a {
+        let Some(other) = map.get(b, name) else {
+            return false
+        }
+        if raw != other {
+            return false
+        }
+    }
+    true
+}
+
+// The sealed backup an older program would have made of this capture.
+fn whole_index_sealed(
+    capture: Dir,
+    target: Dir,
+    ledger: Dir,
+    r: Random,
+) -> (Dir, BackupOpen) waits {
+    let ck = b6_rfc8032_test1()
+    let (opener, recipient) = l89s_make_opener(11)
+    let mut recipients: List[Bytes] = list.new()
+    list.push(mut recipients, take recipient)
+    let signed = result
+        .unwrap(seal_backup(capture, target, l89s_make_seal(ck, recipients, 1u64), None, r))
+    (target, l89s_make_open(ck, opener, backup.backup_pointer(signed.manifest), ledger, r))
+}
+
+// Every opener and offline tool refuses a Store whose index has the old form,
+// before it takes or creates LOCK and before any cleanup or write.
+@test
+fn whole_index_stores_are_refused_unchanged(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let backup = disk_test_directory(d)
+    let root = disk_test_directory(d)
+    let plan = csim_publication_options()
+    let opening = writer_opening(Directory, 2147483648u64, default_settings())
+    let mut db = open_funded(tasks, dir, c, r, plan)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    retirement_put(mut db, rows, 1)?
+    let _ = checkpoint(mut db)?
+    let _ = result
+        .unwrap(export_copy(result.unwrap(begin_backup(mut db, backup, b"whole-index-law!"))))
+    release_export(mut db, b"whole-index-law!")
+    let good = disk_test_directory(d)
+    let _ = result
+        .unwrap(export_copy(result.unwrap(begin_backup(mut db, good, b"whole-index-good"))))
+    release_export(mut db, b"whole-index-good")
+    let RestorePresent(point) = result.unwrap(plan_backup_restore(good, Latest)) else {
+        fail("the current backup has no restore boundary")
+    }
+    let (take repair, _) = l89s_seal_repair_source(mut db, d, r, None)?
+    let Image(sealed, take grant) = take repair
+    retirement_put(mut db, rows, 2)?
+    close_without_cut(take db)?
+    let ro = read_only_opening(dir)?
+    let (_, record) = read_page_manifest_file(dir)?
+    // A cleanup would remove both.
+    for name in [manifest.paged_pack_path(record.next_pack + 7)?, "MANIFEST.tmp"] {
+        manifest.disk_write_synced(dir, name, b"orphan")?
+    }
+    let (_, take made) = init_generation_root(tasks, root, c, r, opening)?
+    close(take made)?
+    let generation = manifest.disk_io(host.open_dir(root, "gen-1"))?
+    for locked in [dir, root, generation] {
+        manifest.disk_io(host.remove(locked, "LOCK"))?
+    }
+    let stamp = result.unwrap(read_export_stamp(backup))
+    let receipt = Restored(
+        child: result.unwrap(fork_restore_identity(r, point.token.parent)),
+        point,
+        attempt: restore_attempt(r),
+    )
+    let founding = ForkRestorePlan(point, child: receipt.child, attempt: receipt.attempt)
+    let budget = ForkRestoreBytes(capture: 268435456, reseal: 268435456)
+    let current = manifest.read_page_manifest_bytes(dir)?
+    let saved = manifest.read_page_manifest_bytes(backup)?
+    let founded = manifest.read_page_manifest_bytes(generation)?
+    for which in 0u64 .. 4 {
+        write_whole_index_slots(dir, current, which)?
+        write_whole_index_slots(backup, saved, which)?
+        write_whole_index_slots(generation, founded, which)?
+        let before = result.unwrap(twin_files(dir))
+        let backup_before = result.unwrap(twin_files(backup))
+        let root_before = result.unwrap(twin_files(root))
+        let generation_before = result.unwrap(twin_files(generation))
+
+        whole_index_refused(open(tasks, dir, c, r, opening), "open")
+        whole_index_refused(open_funded(tasks, dir, c, r, plan), "a funded open")
+        whole_index_refused(
+            open_bound(
+                tasks,
+                dir,
+                c,
+                r,
+                opening,
+                fn(mut declaring: Declare) -> Result[(), Error] {
+                    Ok(())
+                },
+            ),
+            "open_bound",
+        )
+        whole_index_refused(
+            open_activated(
+                tasks,
+                dir,
+                c,
+                r,
+                opening,
+                None,
+                fn(mut declaring: Declare) -> Result[(), Error] {
+                    Ok(())
+                },
+            ),
+            "open_activated",
+        )
+        whole_index_refused(
+            directory_place_need(dir, c, default_settings()),
+            "directory_place_need",
+        )
+        whole_index_refused(
+            repair_open(tasks, dir, sealed, share_backup_open(grant), c, r),
+            "repair_open",
+        )
+        whole_index_refused(
+            cleanup_directory(dir, c, default_settings(), None),
+            "cleanup_directory",
+        )
+        whole_index_refused(open_read_only(dir, c, ro), "open_read_only")
+        whole_index_refused(read_only_opening(dir), "read_only_opening")
+        whole_index_refused(read_only_opening_at(dir, 1048576), "read_only_opening_at")
+        whole_index_refused(open_read_only_pin(dir, c, ro, "held"), "open_read_only_pin")
+        whole_index_refused(open_shared(dir, c, ro), "open_shared")
+        whole_index_refused(scrub_directory(dir, c), "scrub_directory")
+        whole_index_refused(inspect_directory_horizon(dir, c), "inspect_directory_horizon")
+        whole_index_refused(inspect_purge(dir, c, 0), "inspect_purge")
+        for dry in [true, false] {
+            whole_index_refused(purge_directory(tasks, dir, c, r, 0, dry), "purge_directory")
+        }
+        for purpose in [Describe, Values, Check, Copy] {
+            whole_index_refused(prepare(dir, c, purpose), "prepare")
+        }
+        whole_index_deploy_refused(prepare_backup(dir, disk_test_directory(d), c), "prepare_backup")
+        whole_index_deploy_refused(
+            backup_with_writer(
+                tasks,
+                dir,
+                disk_test_directory(d),
+                c,
+                r,
+                clone(opening),
+                b"whole-index-copy",
+            ),
+            "backup_with_writer",
+        )
+        let fresh = disk_test_directory(d)
+        whole_index_deploy_refused(
+            restore(tasks, backup, fresh, c, r, opening, Latest, restore_attempt(r)),
+            "restore",
+        )
+        let staging = disk_test_directory(d)
+        let (
+            old_sealed,
+            take old_grant,
+        ) = whole_index_sealed(backup, disk_test_directory(d), disk_test_directory(d), r)
+        let mut old_source: RestoreSource = Backup(old_sealed, take old_grant, staging)
+        whole_index_deploy_refused(
+            restore_from_source(
+                tasks,
+                mut old_source,
+                fresh,
+                c,
+                r,
+                opening,
+                Latest,
+                restore_attempt(r),
+            ),
+            "restore from a sealed backup",
+        )
+        whole_index_deploy_refused(plan_restore(mut old_source, Latest), "plan_restore")
+        let work = disk_test_directory(d)
+        whole_index_deploy_refused(
+            plan_directory_fork(
+                tasks,
+                backup,
+                work,
+                c,
+                opening,
+                (StoreId(hi: stamp.store_hi, lo: stamp.store_lo), clone(stamp.attempt)),
+                Latest,
+                budget.capture,
+                plain_restore_release,
+            ),
+            "plan_directory_fork",
+        )
+        for empty in [fresh, staging, work] {
+            if map.len(result.unwrap(twin_files(empty))) != 0 {
+                fail("a refused restore wrote its target or its staging")
+            }
+        }
+        // A restore answers for an occupied target before it reads its form.
+        let Error(
+            Scratch(Exists(_)),
+        ) = restore(tasks, good, dir, c, r, opening, Latest, restore_attempt(r)) else {
+            fail("restore replaced an old Store")
+        }
+        whole_index_deploy_refused(
+            found_directory_restore(
+                tasks,
+                Some(StampedBackup(good)),
+                dir,
+                c,
+                r,
+                opening,
+                founding,
+                budget,
+                plain_restore_release,
+            ),
+            "found_directory_restore",
+        )
+        whole_index_deploy_refused(
+            inspect_fork_directory(
+                tasks,
+                dir,
+                c,
+                opening,
+                receipt,
+                budget.reseal,
+                plain_restore_release,
+                fn(_db: Db) -> Result[(), Error] {
+                    Ok(())
+                },
+            ),
+            "inspect_fork_directory",
+        )
+        whole_index_refused(
+            published_restore(
+                dir,
+                point.token,
+                point.branch,
+                point.version,
+                point.at,
+                receipt.attempt,
+            ),
+            "published_restore",
+        )
+        whole_index_deploy_refused(open_backup_mount(backup, Latest), "open_backup_mount")
+        whole_index_refused(
+            open_generation_root(tasks, root, c, r, opening),
+            "open_generation_root",
+        )
+        whole_index_refused(
+            init_generation_root(tasks, root, c, r, opening),
+            "init_generation_root",
+        )
+        whole_index_refused(
+            rebuild_directory_generation(tasks, root, c, r, opening, 1, 1),
+            "rebuild_directory_generation",
+        )
+
+        if !same_files(result.unwrap(twin_files(dir)), before)
+            || !same_files(result.unwrap(twin_files(backup)), backup_before)
+            || !same_files(result.unwrap(twin_files(root)), root_before)
+            || !same_files(result.unwrap(twin_files(generation)), generation_before) {
+            fail("a refused old Store changed, slots \(which)")
+        }
+    }
+    Ok(())
 }

@@ -1,0 +1,1802 @@
+// A checkpoint index is a graph of nodes in index packs. A node is a level byte
+// and sorted fixed-width rows, and every reference to one commits to its bytes.
+// Each listed pack has at most one table: its live frames by offset, written
+// once. A directory names every listed pack and its table. A cut writes the
+// tables of its new packs and the directory nodes that changed.
+type IndexShape: key {
+    base: u64,
+    width: u64,
+    fanout: u64
+}
+
+// A table leaf names one extent with the child stamps of all its frames, so a
+// frame lookup does not read them.
+const TABLE_SHAPE: IndexShape = IndexShape(base: 45, width: 68, fanout: 8)
+
+const DIRECTORY_SHAPE: IndexShape = IndexShape(base: 1, width: 97, fanout: 32)
+
+const FILES_SHAPE: IndexShape = IndexShape(base: 1, width: 24, fanout: 64)
+
+const BRANCH_SHAPE: IndexShape = IndexShape(base: 1, width: 60, fanout: 16)
+
+pkg const CHECKPOINT_HEAD_WIDTH: u64 = 104
+
+const CHECKPOINT_NODE_MAX: u64 = 4096
+
+const INDEX_CHUNK: u64 = 65536
+
+// The least the cleaner may rewrite in one cut.
+const INDEX_MOVE_BYTES: u64 = 1048576
+
+pkg type CheckpointFrame: key {
+    place: page_layout.LocatedFrame,
+    class: u8,
+    digest: Inline[u8, 32]
+}
+
+// `start` is where the table's first node or link extent begins. Its root is
+// its last node, so the table is one range of the file. Pack 0 is no table.
+pkg type IndexTable: key {
+    start: u64,
+    root: page_layout.CheckpointRoot
+}
+
+// `tables` counts the table bytes the file was written with.
+pkg type IndexFile: key {
+    seq: u64,
+    size: u64,
+    tables: u64
+}
+
+// Level 0 has the rows of the leaves. Each level above has one branch row for
+// every node of the level below, up to the one row of the root.
+pkg type IndexTree: shareable + send {
+    levels: List[Bytes]
+}
+
+// What a cut does with old tables: keep them all, move the live ones out of the
+// emptiest files within a budget, or leave no dead one behind.
+pkg type IndexCleaning: key = KeepTables | MoveTables | EraseTables
+
+pkg type CheckpointDirectory: shareable + send {
+    packs: IndexTree,
+    files: IndexTree
+}
+
+fn checkpoint_digest(raw: Bytes, at: u64) -> Inline[u8, 32] noalloc {
+    let mut digest: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        digest[i] = raw[at + i]
+    }
+    digest
+}
+
+fn no_checkpoint_root() -> page_layout.CheckpointRoot noalloc {
+    page_layout.CheckpointRoot(
+        pack: 0,
+        node: page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32]),
+    )
+}
+
+fn checkpoint_ref(raw: Bytes, at: u64) -> page_layout.CheckpointRoot noalloc {
+    page_layout.CheckpointRoot(
+        pack: list.word_le(raw, at),
+        node: page_layout.CheckpointExtent(
+            offset: list.word_le(raw, at + 8),
+            width: list.word_le(raw, at + 16),
+            digest: checkpoint_digest(raw, at + 20),
+        ),
+    )
+}
+
+fn put_checkpoint_ref(mut raw: Bytes, node: page_layout.CheckpointRoot) -> Result[(), store.Error] {
+    types.capacity(list.try_reserve(mut raw, 52))?
+    list.put_word_le(mut raw, node.pack)
+    list.put_word_le(mut raw, node.node.offset)
+    list.put_word_le(mut raw, node.node.width)
+    for byte in node.node.digest {
+        list.push(mut raw, byte)
+    }
+    Ok(())
+}
+
+pkg fn checkpoint_end(root: page_layout.CheckpointRoot) -> u64 noalloc {
+    int.saturating_add(root.node.offset, int.widen(root.node.width))
+}
+
+// The head is the last thing in its file.
+fn check_head_place(
+    path: String,
+    root: page_layout.CheckpointRoot,
+    size: u64,
+) -> Result[(), store.Error] {
+    if root.node.offset < 72
+        || int.widen(root.node.width) != CHECKPOINT_HEAD_WIDTH
+        || checkpoint_end(root) < size {
+        return Error(format.disk_fault(path, root.node.offset, Malformed))
+    }
+    if checkpoint_end(root) > size {
+        return Error(format.disk_fault(path, root.node.offset, Truncated))
+    }
+    Ok(())
+}
+
+fn index_table_bytes(table: IndexTable) -> u64 noalloc {
+    checkpoint_end(table.root) - table.start
+}
+
+fn table_frame(raw: Bytes, at: u64, pack: u64, class: u8) -> CheckpointFrame noalloc {
+    CheckpointFrame(
+        place: page_layout.LocatedFrame(
+            pack,
+            offset: list.word_le(raw, at),
+            stamp: list.word_le(raw, at + 8),
+            logical: list.word_le(raw, at + 16),
+            wire: list.word_le(raw, at + 20),
+            checksum: list.word_le(raw, at + 24),
+        ),
+        class,
+        digest: checkpoint_digest(raw, at + 32),
+    )
+}
+
+fn directory_pack(path: String, raw: Bytes, at: u64) -> Result[pages.PagePack, store.Error] {
+    decode_pack_record(path, at, list.slice(raw, at + 8, at + 37), true)
+}
+
+fn directory_table(raw: Bytes, at: u64) -> IndexTable noalloc {
+    IndexTable(start: list.word_le(raw, at + 37), root: checkpoint_ref(raw, at + 45))
+}
+
+fn checked_table(path: String, table: IndexTable) -> Result[(), store.Error] {
+    if table.start < 72 || table.start > table.root.node.offset || table.root.node.width == 0 {
+        return Error(format.disk_fault(path, table.root.node.offset, Malformed))
+    }
+    Ok(())
+}
+
+fn index_file(raw: Bytes, at: u64) -> IndexFile noalloc {
+    IndexFile(
+        seq: list.word_le(raw, at),
+        size: list.word_le(raw, at + 8),
+        tables: list.word_le(raw, at + 16),
+    )
+}
+
+fn parse_index_node(
+    shape: IndexShape,
+    take raw: Bytes,
+    path: String,
+    at: page_layout.CheckpointExtent,
+    lower: u64,
+    expected: Option[(u8, u64)],
+) -> Result[pages.CheckpointCacheNode, store.Error] {
+    let level = raw[0u64]
+    let rows = node_shape(shape, level)
+    let size = list.len(raw)
+    if level > 15
+        || size <= rows.base
+        || (size - rows.base) % rows.width != 0
+        || (size - rows.base) / rows.width > rows.fanout {
+        return Error(format.disk_fault(path, at.offset, Malformed))
+    }
+    let count = (size - rows.base) / rows.width
+    let mut last = 0u64
+    for i in 0 .. count {
+        let upper: u64 = list.word_le(raw, rows.base + rows.width * i)
+        if upper <= last {
+            return Error(format.disk_fault(path, at.offset, Order))
+        }
+        last = upper
+    }
+    let node = pages.CheckpointCacheNode(
+        raw: take raw,
+        level,
+        count,
+        stride: rows.width,
+        base: rows.base,
+        digest: at.digest,
+    )
+    check_node_place(node, shape, path, at, lower, expected)?
+    Ok(take node)
+}
+
+fn node_shape(shape: IndexShape, level: u8) -> IndexShape noalloc {
+    if level == 0 {
+        shape
+    } else {
+        BRANCH_SHAPE
+    }
+}
+
+// Whether a parsed node is the one this reference names, and belongs here. A
+// node kept from an earlier read may have been named by another reference.
+fn check_node_place(
+    node: pages.CheckpointCacheNode,
+    shape: IndexShape,
+    path: String,
+    at: page_layout.CheckpointExtent,
+    lower: u64,
+    expected: Option[(u8, u64)],
+) -> Result[(), store.Error] {
+    if node.digest != at.digest || list.len(node.raw) != int.widen(at.width) {
+        return Error(format.disk_fault(path, at.offset, Checksum))
+    }
+    let rows = node_shape(shape, node.level)
+    if node.stride != rows.width || node.base != rows.base {
+        return Error(format.disk_fault(path, at.offset, Malformed))
+    }
+    let first: u64 = list.word_le(node.raw, node.base)
+    if first <= lower {
+        return Error(format.disk_fault(path, at.offset, Order))
+    }
+    if let Some((height, upper)) = expected {
+        if height != node.level || upper != index_node_last(node) {
+            return Error(format.disk_fault(path, at.offset, Malformed))
+        }
+    }
+    Ok(())
+}
+
+fn index_node_last(node: pages.CheckpointCacheNode) -> u64 noalloc {
+    list.word_le(node.raw, node.base + node.stride * (node.count - 1))
+}
+
+// The two trees a head names. An absent tree has a zero reference.
+fn parse_checkpoint_head(
+    raw: Bytes,
+    path: String,
+    root: page_layout.CheckpointRoot,
+) -> Result[page_layout.CheckpointHead, store.Error] {
+    let head = page_layout.CheckpointHead(
+        packs: checkpoint_ref(raw, 0),
+        files: checkpoint_ref(raw, 52),
+    )
+    for tree in [head.packs, head.files] {
+        if tree.pack > root.pack
+            || (tree.pack == root.pack && checkpoint_end(tree) > root.node.offset)
+            || (tree.pack == 0 && tree != no_checkpoint_root()) {
+            return Error(format.disk_fault(path, root.node.offset, Malformed))
+        }
+    }
+    Ok(head)
+}
+
+// Reads index packs without a cache, holding one of them open at a time.
+type IndexInput: send {
+    d: Dir,
+    id: store.StoreId,
+    io: (u64, u64),
+    held: Option[(u64, HostFile, u64)]
+}
+
+fn index_input(d: Dir, id: store.StoreId) -> IndexInput {
+    IndexInput(d, id, io: (0, 0), held: None)
+}
+
+fn close_index_input(mut input: IndexInput) -> Result[(), store.Error] waits {
+    if let Some((_, take file, _)) = replace(mut input.held, None) {
+        disk_io(host.close(take file))?
+    }
+    Ok(())
+}
+
+fn open_index_file(mut input: IndexInput, seq: u64) -> Result[u64, store.Error] waits {
+    if let Some((open, _, size)) = view input.held {
+        if open == seq {
+            return Ok(size)
+        }
+    }
+    close_index_input(mut input)?
+    let path = paged_pack_path(seq)?
+    let mut file = match host.open(input.d, path, Read) {
+        Ok(take opened) => take opened,
+        Error(NotFound) => return Error(format.disk_fault(path, 0, Absent)),
+        Error(e) => return Error(Io(e)),
+    }
+    let size = disk_io(host.stat_file(mut file))?.size
+    let head = counted_disk_bytes(mut input.io, mut file, path, 0, 72)?
+    let header = disk_read_header(path, head, 3, Some(seq), Some(input.id))?
+    if header.class != Some(ListPack) {
+        return Error(format.disk_fault(path, 0, Header))
+    }
+    input.held = Some((seq, take file, size))
+    Ok(size)
+}
+
+fn index_bytes(
+    mut input: IndexInput,
+    seq: u64,
+    offset: u64,
+    width: u64,
+) -> Result[Bytes, store.Error] waits {
+    let size = open_index_file(mut input, seq)?
+    let path = paged_pack_path(seq)?
+    if offset < 72 || width == 0 {
+        return Error(format.disk_fault(path, offset, Malformed))
+    }
+    if offset > size || width > size - offset {
+        return Error(format.disk_fault(path, offset, Truncated))
+    }
+    match input.held {
+        Some((_, mut file, _)) => counted_disk_bytes(mut input.io, mut file, path, offset, width),
+        None => Error(format.disk_fault(path, offset, Absent)),
+    }
+}
+
+fn index_extent_bytes(
+    mut input: IndexInput,
+    at: page_layout.CheckpointRoot,
+) -> Result[Bytes, store.Error] waits {
+    let path = paged_pack_path(at.pack)?
+    let width: u64 = int.widen(at.node.width)
+    if width > CHECKPOINT_NODE_MAX {
+        return Error(format.disk_fault(path, at.node.offset, Malformed))
+    }
+    let raw = index_bytes(mut input, at.pack, at.node.offset, width)?
+    if std.sha256.hash(raw) != at.node.digest {
+        return Error(format.disk_fault(path, at.node.offset, Checksum))
+    }
+    Ok(take raw)
+}
+
+fn index_node(
+    mut input: IndexInput,
+    shape: IndexShape,
+    at: page_layout.CheckpointRoot,
+    lower: u64,
+    expected: Option[(u8, u64)],
+) -> Result[pages.CheckpointCacheNode, store.Error] waits {
+    let raw = index_extent_bytes(mut input, at)?
+    parse_index_node(shape, take raw, paged_pack_path(at.pack)?, at.node, lower, expected)
+}
+
+fn read_checkpoint_head(
+    mut input: IndexInput,
+    root: page_layout.CheckpointRoot,
+) -> Result[page_layout.CheckpointHead, store.Error] waits {
+    let path = paged_pack_path(root.pack)?
+    let size = open_index_file(mut input, root.pack)?
+    check_head_place(path, root, size)?
+    let raw = index_extent_bytes(mut input, root)?
+    parse_checkpoint_head(raw, path, root)
+}
+
+fn read_index_tree(
+    mut input: IndexInput,
+    shape: IndexShape,
+    root: page_layout.CheckpointRoot,
+) -> Result[IndexTree, store.Error] waits {
+    read_tree_levels(
+        root,
+        scoped fn(
+            at: page_layout.CheckpointRoot,
+            lower: u64,
+            expected: Option[(u8, u64)],
+        ) -> Result[Arc[pages.CheckpointCacheNode], store.Error] waits {
+            Ok(arc.new(index_node(mut input, shape, at, lower, expected)?))
+        },
+    )
+}
+
+// Keys rise along a level and a node ends at the key that names it, so no node
+// is in a level twice and a tree has no more rows than its files have bytes.
+fn read_tree_levels(
+    root: page_layout.CheckpointRoot,
+    read: scoped fn(
+        page_layout.CheckpointRoot,
+        u64,
+        Option[(u8, u64)],
+    ) -> Result[Arc[pages.CheckpointCacheNode], store.Error] waits,
+) -> Result[IndexTree, store.Error] waits {
+    let mut levels: List[Bytes] = list.new()
+    let mut rows: Bytes = list.new()
+    if root.pack != 0 {
+        let top = read(root, 0, None)?
+        let mut only: Bytes = list.new()
+        types.capacity(list.try_reserve(mut only, BRANCH_SHAPE.width))?
+        list.put_word_le(mut only, index_node_last(top))
+        put_checkpoint_ref(mut only, root)?
+        list.push(mut levels, take only)
+        types.capacity(list.try_reserve(mut rows, list.len(top.raw)))?
+        list.append(mut rows, list.slice(top.raw, top.base, list.len(top.raw)))
+        let mut level = top.level
+        while level != 0 limit 16 {
+            level -= 1
+            let mut below: Bytes = list.new()
+            let mut lower = 0u64
+            for i in 0 .. list.len(rows) / BRANCH_SHAPE.width {
+                let at = BRANCH_SHAPE.width * i
+                let upper: u64 = list.word_le(rows, at)
+                let node = read(checkpoint_ref(rows, at + 8), lower, Some((level, upper)))?
+                types.capacity(list.try_reserve(mut below, list.len(node.raw)))?
+                list.append(mut below, list.slice(node.raw, node.base, list.len(node.raw)))
+                lower = upper
+            }
+            list.push(mut levels, replace(mut rows, take below))
+        }
+    }
+    list.push(mut levels, take rows)
+    list.reverse(mut levels)
+    Ok(IndexTree(levels: take levels))
+}
+
+fn index_tree_root(tree: IndexTree) -> page_layout.CheckpointRoot {
+    let top = list.len(tree.levels) - 1
+    if top == 0 {
+        return no_checkpoint_root()
+    }
+    checkpoint_ref(tree.levels[top], 8)
+}
+
+fn read_checkpoint_directory(
+    mut input: IndexInput,
+    root: page_layout.CheckpointRoot,
+) -> Result[CheckpointDirectory, store.Error] waits {
+    let head = read_checkpoint_head(mut input, root)?
+    let directory = CheckpointDirectory(
+        packs: read_index_tree(mut input, DIRECTORY_SHAPE, head.packs)?,
+        files: read_index_tree(mut input, FILES_SHAPE, head.files)?,
+    )
+    check_index_rows(directory, root)?
+    Ok(take directory)
+}
+
+// Checks every length, offset and file name in the rows of an index, once,
+// where they are read. A file that a table or a node needs but the list does not
+// name would look unused to a cleanup.
+fn check_index_rows(
+    directory: CheckpointDirectory,
+    root: page_layout.CheckpointRoot,
+) -> Result[(), store.Error] {
+    let path = paged_pack_path(root.pack)?
+    let files = view directory.files.levels[0u64]
+    for i in 0 .. list.len(files) / FILES_SHAPE.width {
+        let file = index_file(files, FILES_SHAPE.width * i)
+        if file.seq >= root.pack || file.size < 72 || file.tables > file.size - 72 {
+            return Error(format.disk_fault(path, root.node.offset, Malformed))
+        }
+    }
+    check_tree_files(path, files, root, directory.packs)?
+    check_tree_files(path, files, root, directory.files)?
+    let rows = view directory.packs.levels[0u64]
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
+        if table.root.pack != 0 {
+            checked_table(path, table)?
+            check_index_file(path, files, root, table.root)?
+        }
+    }
+    Ok(())
+}
+
+fn check_tree_files(
+    path: String,
+    files: Bytes,
+    root: page_layout.CheckpointRoot,
+    tree: IndexTree,
+) -> Result[(), store.Error] {
+    for level in 1 .. list.len(tree.levels) {
+        let rows = view tree.levels[level]
+        for i in 0 .. list.len(rows) / BRANCH_SHAPE.width {
+            check_index_file(path, files, root, checkpoint_ref(rows, BRANCH_SHAPE.width * i + 8))?
+        }
+    }
+    Ok(())
+}
+
+// Whether a reference ends inside an index file that the checkpoint lists.
+fn check_index_file(
+    path: String,
+    files: Bytes,
+    root: page_layout.CheckpointRoot,
+    at: page_layout.CheckpointRoot,
+) -> Result[(), store.Error] {
+    let size = if at.pack == root.pack {
+        root.node.offset
+    } else {
+        let Some(row) = index_leaf_row(files, FILES_SHAPE, at.pack) else {
+            return Error(format.disk_fault(path, root.node.offset, Dangling(at.pack)))
+        }
+        index_file(files, row).size
+    }
+    if checkpoint_end(at) > size {
+        return Error(format.disk_fault(path, root.node.offset, Malformed))
+    }
+    Ok(())
+}
+
+// The size of a listed file is its size on disk. The head's place checks that of
+// the newest.
+fn check_index_sizes(
+    d: Dir,
+    files: List[IndexFile],
+    root: page_layout.CheckpointRoot,
+) -> Result[(), store.Error] waits {
+    for file in files {
+        if file.seq == root.pack {
+            continue
+        }
+        let path = paged_pack_path(file.seq)?
+        let size = match host.stat(d, path) {
+            Ok(info) => info.size,
+            Error(NotFound) => return Error(format.disk_fault(path, 0, Absent)),
+            Error(e) => return Error(Io(e)),
+        }
+        if size != file.size {
+            return Error(format.disk_fault(
+                path,
+                order.min(size, file.size),
+                if size < file.size {
+                    Truncated
+                } else {
+                    Malformed
+                },
+            ))
+        }
+    }
+    Ok(())
+}
+
+// All tables of the newest index file are still listed.
+fn loaded_index_files(
+    directory: CheckpointDirectory,
+    root: page_layout.CheckpointRoot,
+) -> Result[List[IndexFile], store.Error] {
+    let rows = view directory.packs.levels[0u64]
+    let mut tables = 0u64
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
+        if table.root.pack == root.pack {
+            tables += index_table_bytes(table)
+        }
+    }
+    index_files_of(directory.files.levels[0u64], root, tables)
+}
+
+// Where the row of `key` begins in the rows of a tree's leaves.
+fn index_leaf_row(rows: Bytes, shape: IndexShape, key: u64) -> Option[u64] noalloc {
+    let mut low = 0u64
+    let mut high = list.len(rows) / shape.width
+    while low < high limit 64 {
+        let middle = (low + high) / 2
+        let found: u64 = list.word_le(rows, shape.width * middle)
+        if found == key {
+            return Some(shape.width * middle)
+        }
+        if found < key {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    None
+}
+
+// Every index pack a checkpoint reads, the newest last.
+fn index_files_of(
+    rows: Bytes,
+    root: page_layout.CheckpointRoot,
+    tables: u64,
+) -> Result[List[IndexFile], store.Error] {
+    let mut files: List[IndexFile] = list.new()
+    let count = list.len(rows) / FILES_SHAPE.width
+    types.capacity(list.try_reserve(mut files, count + 1))?
+    for i in 0 .. count {
+        list.push(mut files, index_file(rows, FILES_SHAPE.width * i))
+    }
+    list.push(mut files, IndexFile(seq: root.pack, size: checkpoint_end(root), tables))
+    Ok(take files)
+}
+
+// One frame of a table and where its child stamps begin in the table's bytes.
+type TableRow: key {
+    frame: CheckpointFrame,
+    links: u64,
+    children: u64
+}
+
+fn table_children(raw: Bytes, row: TableRow) -> Result[List[u64], store.Error] {
+    let mut children: List[u64] = list.new()
+    types.capacity(list.try_reserve(mut children, row.children))?
+    for slot in 0 .. row.children {
+        list.push(mut children, list.word_le(raw, row.links + 8 * slot))
+    }
+    Ok(take children)
+}
+
+fn read_table(
+    mut input: IndexInput,
+    pack: u64,
+    class: u8,
+    table: IndexTable,
+) -> Result[(Bytes, List[TableRow]), store.Error] waits {
+    let raw = index_bytes(mut input, table.root.pack, table.start, index_table_bytes(table))?
+    let rows = parse_table(raw, pack, class, table)?
+    Ok((take raw, take rows))
+}
+
+fn parse_table(
+    raw: Bytes,
+    pack: u64,
+    class: u8,
+    table: IndexTable,
+) -> Result[List[TableRow], store.Error] {
+    project_table(
+        raw,
+        pack,
+        class,
+        table,
+        fn(_at: u64, row: TableRow) -> TableRow {
+            row
+        },
+    )
+}
+
+fn project_table[T](
+    raw: Bytes,
+    pack: u64,
+    class: u8,
+    table: IndexTable,
+    project: scoped fn(u64, TableRow) -> T,
+) -> Result[List[T], store.Error] {
+    let path = paged_pack_path(table.root.pack)?
+    let mut rows: List[T] = list.new()
+    let mut end = 72u64
+    table_rows(raw, path, table, table.root, pack, class, 0, None, mut end, mut rows, project)?
+    Ok(take rows)
+}
+
+fn table_extent(
+    raw: Bytes,
+    path: String,
+    table: IndexTable,
+    extent: page_layout.CheckpointExtent,
+) -> Result[View[Bytes], store.Error] in raw {
+    let width: u64 = int.widen(extent.width)
+    if extent.offset < table.start
+        || extent.offset - table.start > list.len(raw)
+        || width > list.len(raw) - (extent.offset - table.start) {
+        return Error(format.disk_fault(path, extent.offset, Malformed))
+    }
+    let from = extent.offset - table.start
+    let bytes_at = list.slice(raw, from, from + width)
+    if std.sha256.hash(bytes_at) != extent.digest {
+        return Error(format.disk_fault(path, extent.offset, Checksum))
+    }
+    Ok(bytes_at)
+}
+
+fn table_links(node: Bytes) -> page_layout.CheckpointExtent noalloc {
+    page_layout.CheckpointExtent(
+        offset: list.word_le(node, 1),
+        width: list.word_le(node, 9),
+        digest: checkpoint_digest(node, 13),
+    )
+}
+
+fn table_rows[T](
+    raw: Bytes,
+    path: String,
+    table: IndexTable,
+    at: page_layout.CheckpointRoot,
+    pack: u64,
+    class: u8,
+    lower: u64,
+    expected: Option[(u8, u64)],
+    mut end: u64,
+    mut rows: List[T],
+    project: scoped fn(u64, TableRow) -> T,
+) -> Result[(), store.Error] {
+    let offset = at.node.offset
+    if at.pack != table.root.pack || at.node.width == 0 {
+        return Error(format.disk_fault(path, offset, Malformed))
+    }
+    let copied = clone(table_extent(raw, path, table, at.node)?)
+    let node = parse_index_node(TABLE_SHAPE, take copied, path, at.node, lower, expected)?
+    if node.level != 0 {
+        let mut previous = lower
+        for i in 0 .. node.count {
+            let row = node.base + node.stride * i
+            let upper: u64 = list.word_le(node.raw, row)
+            table_rows(
+                raw,
+                path,
+                table,
+                checkpoint_ref(node.raw, row + 8),
+                pack,
+                class,
+                previous,
+                Some((node.level - 1, upper)),
+                mut end,
+                mut rows,
+                project,
+            )?
+            previous = upper
+        }
+        return Ok(())
+    }
+    let links = table_links(node.raw)
+    let width: u64 = int.widen(links.width)
+    if width != 0 {
+        let _ = table_extent(raw, path, table, links)?
+    }
+    types.capacity(list.try_reserve(mut rows, node.count))?
+    let mut from = 0u64
+    for i in 0 .. node.count {
+        let row = node.base + node.stride * i
+        let frame = table_frame(node.raw, row, pack, class)
+        let place = frame.place
+        let children: u32 = list.word_le(node.raw, row + 64)
+        let used: u64 = 8 * int.widen(children)
+        if place.offset < end
+            || place.stamp == 0
+            || place.wire == 0
+            || place.wire > place.logical
+            || used > width - from {
+            return Error(format.disk_fault(path, offset + row, Malformed))
+        }
+        let Some(after) = int.checked_add(place.offset, 16u64 + int.widen(place.wire)) else {
+            return Error(format.disk_fault(path, offset + row, Malformed))
+        }
+        end = after
+        list.push(
+            mut rows,
+            project(
+                offset - table.start + row,
+                TableRow(
+                    frame,
+                    links: if used == 0 {
+                        0
+                    } else {
+                        links.offset - table.start + from
+                    },
+                    children: int.widen(children),
+                ),
+            ),
+        )
+        from += used
+    }
+    if from != width {
+        return Error(format.disk_fault(path, offset, Malformed))
+    }
+    Ok(())
+}
+
+// The bytes of a new index pack. Only complete nodes leave the buffer.
+type IndexOutput: send {
+    d: Dir,
+    funded: bool,
+    seq: u64,
+    temporary: String,
+    raw: Bytes,
+    base: u64,
+    file: Option[HostFile]
+}
+
+fn index_output(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    funded: bool,
+) -> Result[IndexOutput, store.Error] {
+    let temporary = types.capacity(disk_path("p-", seq, ".tmp"))?
+    let context = format.DiskContext(store: id, role: 3, seq)
+    let raw = types.capacity(format.disk_header_bytes(context, 0, 0, 2))?
+    Ok(IndexOutput(d, funded, seq, temporary: take temporary, raw: take raw, base: 0, file: None))
+}
+
+fn output_offset(output: IndexOutput) -> u64 noalloc {
+    output.base + list.len(output.raw)
+}
+
+fn output_node(output: IndexOutput, start: u64) -> page_layout.CheckpointRoot {
+    let end = list.len(output.raw)
+    page_layout.CheckpointRoot(
+        pack: output.seq,
+        node: page_layout.CheckpointExtent(
+            offset: output.base + start,
+            width: int.narrow(end - start),
+            digest: std.sha256.hash(list.slice(output.raw, start, end)),
+        ),
+    )
+}
+
+fn spill_output(mut output: IndexOutput) -> Result[(), store.Error] waits {
+    fund_fold(output.funded, list.len(output.raw))?
+    if option.is_none(output.file) {
+        output.file = Some(disk_io(host.open(output.d, output.temporary, Write))?)
+    }
+    if let Some(mut file) = output.file {
+        if let Error(e) = host.write(mut file, output.raw) {
+            return Error(Io(e.error))
+        }
+    }
+    output.base += list.len(output.raw)
+    list.clear(mut output.raw)
+    Ok(())
+}
+
+fn install_output(take done: IndexOutput) -> Result[(), store.Error] waits {
+    let mut output = take done
+    let path = paged_pack_path(output.seq)?
+    if option.is_some(output.file) {
+        spill_output(mut output)?
+        if let Some(take file) = replace(mut output.file, None) {
+            disk_sync_written(take file, output.base)?
+        }
+    } else {
+        fund_fold(output.funded, list.len(output.raw))?
+        disk_write_synced(output.d, output.temporary, output.raw)?
+    }
+    disk_io(host.rename(output.d, output.temporary, path))
+}
+
+// The table under construction: the rows of the open leaf with the stamps of
+// their children, and the branch rows of its finished leaves.
+type TableDraft: send {
+    start: u64,
+    rows: Bytes,
+    links: Bytes,
+    last: u64,
+    leaves: Bytes
+}
+
+fn table_draft(output: IndexOutput) -> TableDraft {
+    TableDraft(
+        start: output_offset(output),
+        rows: list.new(),
+        links: list.new(),
+        last: 0,
+        leaves: list.new(),
+    )
+}
+
+// The caller adds the frames of one pack by increasing offset.
+fn add_table_frame(
+    mut output: IndexOutput,
+    mut draft: TableDraft,
+    frame: CheckpointFrame,
+    children: List[u64],
+) -> Result[(), store.Error] waits {
+    let place = frame.place
+    if place.offset <= draft.last || place.offset < 72 {
+        return Error(format.disk_fault(output.temporary, place.offset, Order))
+    }
+    if list.len(children) > 4294967295u64 / 8 / TABLE_SHAPE.fanout {
+        return Error(Limit(Ids))
+    }
+    draft.last = place.offset
+    types.capacity(list.try_reserve(mut draft.rows, TABLE_SHAPE.width))?
+    list.put_word_le(mut draft.rows, place.offset)
+    list.put_word_le(mut draft.rows, place.stamp)
+    list.put_word_le(mut draft.rows, place.logical)
+    list.put_word_le(mut draft.rows, place.wire)
+    list.put_word_le(mut draft.rows, place.checksum)
+    for byte in frame.digest {
+        list.push(mut draft.rows, byte)
+    }
+    let count: u32 = int.narrow(list.len(children))
+    list.put_word_le(mut draft.rows, count)
+    types.capacity(list.try_reserve(mut draft.links, 8 * list.len(children)))?
+    for child in children {
+        list.put_word_le(mut draft.links, child)
+    }
+    if list.len(draft.rows) == TABLE_SHAPE.fanout * TABLE_SHAPE.width {
+        finish_table_leaf(mut output, mut draft)?
+    }
+    Ok(())
+}
+
+fn finish_table_leaf(
+    mut output: IndexOutput,
+    mut draft: TableDraft,
+) -> Result[(), store.Error] waits {
+    types
+        .capacity(list.try_reserve(
+        mut output.raw,
+        list.len(draft.links) + TABLE_SHAPE.base + list.len(draft.rows),
+    ))?
+    let mut links = no_checkpoint_root().node
+    if !list.is_empty(draft.links) {
+        let from = list.len(output.raw)
+        list.append(mut output.raw, draft.links)
+        links = output_node(output, from).node
+    }
+    let start = list.len(output.raw)
+    list.push(mut output.raw, 0u8)
+    list.put_word_le(mut output.raw, links.offset)
+    list.put_word_le(mut output.raw, links.width)
+    for byte in links.digest {
+        list.push(mut output.raw, byte)
+    }
+    list.append(mut output.raw, draft.rows)
+    types.capacity(list.try_reserve(mut draft.leaves, BRANCH_SHAPE.width))?
+    list.put_word_le(mut draft.leaves, draft.last)
+    put_checkpoint_ref(mut draft.leaves, output_node(output, start))?
+    list.clear(mut draft.rows)
+    list.clear(mut draft.links)
+    if list.len(output.raw) >= INDEX_CHUNK {
+        spill_output(mut output)?
+    }
+    Ok(())
+}
+
+fn finish_table(
+    mut output: IndexOutput,
+    take open: TableDraft,
+) -> Result[IndexTable, store.Error] waits {
+    let mut draft = take open
+    if !list.is_empty(draft.rows) {
+        finish_table_leaf(mut output, mut draft)?
+    }
+    let mut nodes = replace(mut draft.leaves, list.new())
+    if list.is_empty(nodes) {
+        return Ok(IndexTable(start: 0, root: no_checkpoint_root()))
+    }
+    let mut level = 0u8
+    while list.len(nodes) > BRANCH_SHAPE.width limit 16 {
+        level += 1
+        let mut above: Bytes = list.new()
+        split_index_nodes(mut output, level, nodes, BRANCH_SHAPE, 0, mut above)?
+        nodes = take above
+    }
+    Ok(IndexTable(start: draft.start, root: checkpoint_ref(nodes, 8)))
+}
+
+// Writes the rows from `from` on as nodes of even size and names them in `above`.
+fn split_index_nodes(
+    mut output: IndexOutput,
+    level: u8,
+    rows: Bytes,
+    shape: IndexShape,
+    from: u64,
+    mut above: Bytes,
+) -> Result[(), store.Error] waits {
+    let count = list.len(rows) / shape.width
+    let nodes = (count - from + shape.fanout - 1) / shape.fanout
+    let mut at = from
+    for i in 0 .. nodes {
+        let next = from + (count - from) * (i + 1) / nodes
+        let start = list.len(output.raw)
+        types.capacity(list.try_reserve(mut output.raw, 1 + shape.width * (next - at)))?
+        list.push(mut output.raw, level)
+        list.append(mut output.raw, list.slice(rows, shape.width * at, shape.width * next))
+        types.capacity(list.try_reserve(mut above, BRANCH_SHAPE.width))?
+        let last: u64 = list.word_le(rows, shape.width * (next - 1))
+        list.put_word_le(mut above, last)
+        put_checkpoint_ref(mut above, output_node(output, start))?
+        at = next
+        if list.len(output.raw) >= INDEX_CHUNK {
+            spill_output(mut output)?
+        }
+    }
+    Ok(())
+}
+
+// A tree with the new rows that keeps every old node whose rows are unchanged,
+// except those in a reclaimed file.
+fn write_index_tree(
+    mut output: IndexOutput,
+    shape: IndexShape,
+    before: Option[View[IndexTree]],
+    take rows: Bytes,
+    reclaimed: Map[u64, ()],
+) -> Result[IndexTree, store.Error] waits {
+    let mut levels: List[Bytes] = list.new()
+    let mut items = take rows
+    let mut shape_at = shape
+    let mut level = 0u8
+    loop limit 16 {
+        let count = list.len(items) / shape_at.width
+        if count == 0 || (level != 0 && count == 1) {
+            break
+        }
+        let mut above: Bytes = list.new()
+        let slot: u64 = int.widen(level)
+        match before {
+            Some(
+                tree,
+            ) if slot + 1
+                < list.len(
+                    tree.levels,
+                ) => write_index_level(
+                mut output,
+                level,
+                shape_at,
+                tree.levels[slot],
+                tree.levels[slot + 1],
+                items,
+                reclaimed,
+                mut above,
+            )?,
+            _ => split_index_nodes(mut output, level, items, shape_at, 0, mut above)?,
+        }
+        list.push(mut levels, replace(mut items, take above))
+        shape_at = BRANCH_SHAPE
+        level += 1
+    }
+    list.push(mut levels, take items)
+    Ok(IndexTree(levels: take levels))
+}
+
+fn rows_through(rows: Bytes, width: u64, from: u64, last: u64) -> u64 noalloc {
+    let mut at = from
+    while at < list.len(rows) / width limit list.len(rows) {
+        let key: u64 = list.word_le(rows, width * at)
+        if key > last {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+fn write_index_level(
+    mut output: IndexOutput,
+    level: u8,
+    shape: IndexShape,
+    old_rows: Bytes,
+    old_nodes: Bytes,
+    rows: Bytes,
+    reclaimed: Map[u64, ()],
+    mut above: Bytes,
+) -> Result[(), store.Error] waits {
+    let width = shape.width
+    // Rows from `open` on have no node yet. The last node named so far is an
+    // old one that begins at row `tail`.
+    let mut open = 0u64
+    let mut tail = 0u64
+    let mut old_at = 0u64
+    let mut at = 0u64
+    for i in 0 .. list.len(old_nodes) / BRANCH_SHAPE.width {
+        let row = BRANCH_SHAPE.width * i
+        let last: u64 = list.word_le(old_nodes, row)
+        let old_from = old_at
+        let from = at
+        old_at = rows_through(old_rows, width, old_from, last)
+        at = rows_through(rows, width, from, last)
+        let kept = at != from
+            && !map.contains(reclaimed, checkpoint_ref(old_nodes, row + 8).pack)
+            && list.slice(old_rows, width * old_from, width * old_at)
+                == list.slice(rows, width * from, width * at)
+        // A small rewritten run takes its neighbour in.
+        if !kept || (from != open && at - open <= shape.fanout) {
+            continue
+        }
+        if from != open {
+            write_index_run(mut output, level, shape, rows, tail, open, from, mut above)?
+        }
+        types.capacity(list.try_reserve(mut above, BRANCH_SHAPE.width))?
+        list.append(mut above, list.slice(old_nodes, row, row + BRANCH_SHAPE.width))
+        tail = from
+        open = at
+    }
+    let end = list.len(rows) / width
+    if open != end {
+        write_index_run(mut output, level, shape, rows, tail, open, end, mut above)?
+    }
+    Ok(())
+}
+
+fn write_index_run(
+    mut output: IndexOutput,
+    level: u8,
+    shape: IndexShape,
+    rows: Bytes,
+    tail: u64,
+    open: u64,
+    end: u64,
+    mut above: Bytes,
+) -> Result[(), store.Error] waits {
+    let mut from = open
+    if !list.is_empty(above) && end - tail <= shape.fanout {
+        list.truncate(mut above, list.len(above) - BRANCH_SHAPE.width)
+        from = tail
+    }
+    split_index_nodes(
+        mut output,
+        level,
+        list.slice(rows, 0, shape.width * end),
+        shape,
+        from,
+        mut above,
+    )
+}
+
+fn add_tree_files(tree: IndexTree, mut bytes_in: Map[u64, u64]) -> Result[(), store.Error] {
+    for level in 1 .. list.len(tree.levels) {
+        let rows = view tree.levels[level]
+        for i in 0 .. list.len(rows) / BRANCH_SHAPE.width {
+            let node = checkpoint_ref(rows, BRANCH_SHAPE.width * i + 8)
+            add_index_bytes(mut bytes_in, node.pack, int.widen(node.node.width))?
+        }
+    }
+    Ok(())
+}
+
+fn add_index_bytes(mut bytes_in: Map[u64, u64], seq: u64, more: u64) -> Result[(), store.Error] {
+    types.capacity(map.try_reserve(mut bytes_in, 1))?
+    let held = map.get_or(bytes_in, seq, 0)
+    map.insert(mut bytes_in, seq, held + more)
+    Ok(())
+}
+
+fn put_directory_row(
+    mut rows: Bytes,
+    seq: u64,
+    pack: Bytes,
+    table: IndexTable,
+) -> Result[(), store.Error] {
+    types.capacity(list.try_reserve(mut rows, DIRECTORY_SHAPE.width))?
+    list.put_word_le(mut rows, seq)
+    list.append(mut rows, pack)
+    list.put_word_le(mut rows, table.start)
+    put_checkpoint_ref(mut rows, table.root)
+}
+
+// The live bytes of a data pack are in the pack list. A row repeats them only
+// for a list pack, which that list does not name.
+fn directory_pack_row(pack: pages.PagePack) -> Bytes {
+    let mut row: pages.PagePack = clone(pack)
+    if row.class != 2 {
+        row.live = 0
+    }
+    encode_pack_row(row)
+}
+
+fn directory_rows(locations: PageLocations, removals: List[u64]) -> Result[Bytes, store.Error] {
+    let mut rows: Bytes = list.new()
+    let none: Bytes = list.new()
+    let old = match view locations.directory {
+        Some(held) => view held.packs.levels[0u64],
+        None => view none,
+    }
+    let mut at = 0u64
+    let mut cursor = std.omap.range(locations.packs.values, Unbounded, Unbounded)
+    while let Some((seq, pack)) = std.omap.next(mut cursor) forever {
+        // A fold does not name the list packs it emptied among its removals.
+        if (pack.class == 2 && pack.live == 0) || result.is_ok(list.binary_search(removals, seq)) {
+            continue
+        }
+        let end = rows_through(old, DIRECTORY_SHAPE.width, at, seq)
+        let mut table = IndexTable(start: 0, root: no_checkpoint_root())
+        if end != at {
+            let row = DIRECTORY_SHAPE.width * (end - 1)
+            let held: u64 = list.word_le(old, row)
+            if held == seq {
+                table = directory_table(old, row)
+            }
+        }
+        at = end
+        put_directory_row(mut rows, seq, directory_pack_row(pack), table)?
+    }
+    Ok(take rows)
+}
+
+// Encodes the live frames of a pack from memory. Resealed foundations and newly
+// adopted direct blobs have no digest yet: verify those frames first.
+fn write_pack_table(
+    mut output: IndexOutput,
+    id: store.StoreId,
+    mut locations: PageLocations,
+    seq: u64,
+    mut zstd: ZstdSlot,
+) -> Result[IndexTable, store.Error] waits {
+    let places = scrub_pack_pointers(locations, seq)?
+    let mut draft = table_draft(output)
+    let mut pack: Option[(HostFile, format.DiskHeader)] = None
+    for place in places {
+        let missing = option.is_none(
+            option.unwrap(disk_index_get(locations.frames, place.stamp)).wire_digest,
+        )
+        if missing {
+            let class = option.unwrap(disk_index_get(locations.frames, place.stamp)).class
+            if option.is_none(pack) {
+                pack = Some(open_unindexed_pack(output.d, id, seq)?)
+            }
+            let digest = match pack {
+                Some(
+                    (mut file, header),
+                ) => unindexed_frame_digest(mut file, header, id, place, class, mut zstd)?,
+                None => return Error(format.disk_fault(paged_pack_path(seq)?, 0, Absent)),
+            }
+            let _ = types
+                .capacity(disk_index_update(
+                mut locations.frames,
+                place.stamp,
+                frame_edge_charge,
+                fn(mut row: FrameLocation) {
+                    row.wire_digest = Some(digest)
+                },
+            ))?
+        }
+        let row = option.unwrap(disk_index_get(locations.frames, place.stamp))
+        let frame = CheckpointFrame(place, class: row.class, digest: option.unwrap(row.wire_digest))
+        add_table_frame(mut output, mut draft, frame, row.outgoing)?
+    }
+    close_unindexed_pack(mut pack)?
+    finish_table(mut output, take draft)
+}
+
+fn set_row_table(mut rows: Bytes, at: u64, table: IndexTable) -> Result[(), store.Error] {
+    let mut raw: Bytes = list.new()
+    types.capacity(list.try_reserve(mut raw, 60))?
+    list.put_word_le(mut raw, table.start)
+    put_checkpoint_ref(mut raw, table.root)?
+    for i in 0 .. list.len(raw) {
+        rows[at + 37 + i] = raw[i]
+    }
+    Ok(())
+}
+
+// Moves live tables out of the emptiest index files and returns the files that
+// no table needs any more. An index file is rewritten once less than half of it
+// is live, or to erase tables once any table in it is dead.
+fn clean_index_files(
+    mut output: IndexOutput,
+    id: store.StoreId,
+    mut locations: PageLocations,
+    mut rows: Bytes,
+    fresh: u64,
+    cleaning: IndexCleaning,
+    mut zstd: ZstdSlot,
+) -> Result[(Map[u64, ()], u64), store.Error] waits {
+    let dense = cleaning == EraseTables
+    let budget = if dense {
+        18446744073709551615u64
+    } else {
+        order.max(INDEX_MOVE_BYTES, 2 * fresh)
+    }
+    if cleaning == KeepTables {
+        return Ok((map.new(), 0))
+    }
+    let mut tables: Map[u64, u64] = map.new()
+    let mut nodes: Map[u64, u64] = map.new()
+    let count = list.len(rows) / DIRECTORY_SHAPE.width
+    for i in 0 .. count {
+        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
+        if table.root.pack != 0 {
+            add_index_bytes(mut tables, table.root.pack, index_table_bytes(table))?
+        }
+    }
+    if let Some(held) = view locations.directory {
+        add_tree_files(held.packs, mut nodes)?
+        add_tree_files(held.files, mut nodes)?
+    }
+    let mut reclaimed: Map[u64, ()] = map.new()
+    let mut ranks: Map[u64, u64] = map.new()
+    if let Some(listed) = listed_index_files(locations) {
+        for file in listed {
+            let kept = map.get_or(tables, file.seq, 0)
+            let live = kept + map.get_or(nodes, file.seq, 0)
+            if 2 * live < file.size || (dense && kept < file.tables) {
+                types.capacity(map.try_reserve(mut ranks, 1))?
+                types.capacity(map.try_reserve(mut reclaimed, 1))?
+                map.insert(mut ranks, file.seq, live * 1024 / order.max(1u64, file.size))
+                map.insert(mut reclaimed, file.seq, ())
+            }
+        }
+    }
+    let mut moves: List[(u64, u64, u64)] = list.new()
+    for i in 0 .. count {
+        let seq = directory_table(rows, DIRECTORY_SHAPE.width * i).root.pack
+        if let Some(rank) = map.get(ranks, seq) {
+            types.capacity(list.try_reserve(mut moves, 1))?
+            list.push(mut moves, (rank, seq, i))
+        }
+    }
+    list.sort_ordered(mut moves)
+    let mut moved = 0u64
+    for (_, seq, i) in moves {
+        if moved >= budget {
+            let _ = map.remove(mut reclaimed, seq)
+            continue
+        }
+        let at = DIRECTORY_SHAPE.width * i
+        let table = write_pack_table(
+            mut output,
+            id,
+            mut locations,
+            list.word_le(rows, at),
+            mut zstd,
+        )?
+        if table.root.pack != 0 {
+            moved += index_table_bytes(table)
+        }
+        set_row_table(mut rows, at, table)?
+    }
+    Ok((take reclaimed, moved))
+}
+
+// Writes the index of a cut as its last pack and adds the index packs that no
+// longer hold a live table or node to the packs the cut retires.
+pkg fn write_checkpoint_index(
+    d: Dir,
+    id: store.StoreId,
+    mut layout: PagedCutLayout,
+    cleaning: IndexCleaning,
+) -> Result[(), store.Error] waits {
+    let mut spilled: Option[FrameSpill] = None
+    write_layout_index(d, id, mut layout, cleaning, false, mut spilled)
+}
+
+fn write_layout_index(
+    d: Dir,
+    id: store.StoreId,
+    mut layout: PagedCutLayout,
+    cleaning: IndexCleaning,
+    funded: bool,
+    mut spilled: Option[FrameSpill],
+) -> Result[(), store.Error] waits {
+    let seq = layout.lists.run_packs.next_pack
+    let Some(frontier) = int.checked_add(seq, 1) else {
+        return Error(Limit(Ids))
+    }
+    let retired = write_index_pack(
+        d,
+        id,
+        seq,
+        mut layout.locations,
+        layout.lists.removals,
+        cleaning,
+        funded,
+        mut spilled,
+    )?
+    types.capacity(list.try_reserve(mut layout.lists.removals, list.len(retired)))?
+    for old in retired {
+        list.push(mut layout.lists.removals, old)
+    }
+    list.sort_ordered(mut layout.lists.removals)
+    layout.lists.run_packs.next_pack = frontier
+    Ok(())
+}
+
+pkg fn write_location_index(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    mut locations: PageLocations,
+    removals: List[u64],
+    cleaning: IndexCleaning,
+) -> Result[List[u64], store.Error] waits {
+    let mut spilled: Option[FrameSpill] = None
+    write_index_pack(d, id, seq, mut locations, removals, cleaning, false, mut spilled)
+}
+
+fn write_index_pack(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    mut locations: PageLocations,
+    removals: List[u64],
+    cleaning: IndexCleaning,
+    funded: bool,
+    mut spilled: Option[FrameSpill],
+) -> Result[List[u64], store.Error] waits {
+    let mut output = index_output(d, id, seq, funded)?
+    let mut zstd = zstd_slot()
+    let mut rows = directory_rows(locations, removals)?
+    let mut fresh = 0u64
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let at = DIRECTORY_SHAPE.width * i
+        if directory_table(rows, at).root.pack != 0 {
+            continue
+        }
+        let pack: u64 = list.word_le(rows, at)
+        let table = match spilled {
+            Some(mut spill) if map.contains(spill.heads, pack) => {
+                let class = option.unwrap(disk_index_get(locations.packs, pack)).class
+                write_spilled_table(mut output, id, mut spill, pack, class, mut zstd)?
+            },
+            _ => write_pack_table(mut output, id, mut locations, pack, mut zstd)?,
+        }
+        if table.root.pack != 0 {
+            fresh += index_table_bytes(table)
+            set_row_table(mut rows, at, table)?
+        }
+    }
+    let (
+        reclaimed,
+        moved,
+    ) = clean_index_files(mut output, id, mut locations, mut rows, fresh, cleaning, mut zstd)?
+    let (
+        root,
+        take directory,
+        take files,
+    ) = write_index_directory(
+        take output,
+        locations.directory,
+        locations.index_files,
+        take rows,
+        reclaimed,
+        fresh + moved,
+    )?
+    let mut retired: List[u64] = list.new()
+    let mut at = 0u64
+    if let Some(listed) = listed_index_files(locations) {
+        for file in listed {
+            while files[at].seq < file.seq && files[at].seq != seq limit list.len(files) {
+                at += 1
+            }
+            if files[at].seq != file.seq {
+                types.capacity(list.try_reserve(mut retired, 1))?
+                list.push(mut retired, file.seq)
+            }
+        }
+    }
+    locations.checkpoint = Some(root)
+    locations.directory = Some(arc.new(take directory))
+    locations.index_files = shared_index_files(take files)
+    Ok(take retired)
+}
+
+fn write_index_directory(
+    take started: IndexOutput,
+    before: Option[Arc[CheckpointDirectory]],
+    old_files: Option[Arc[List[IndexFile]]],
+    take rows: Bytes,
+    reclaimed: Map[u64, ()],
+    tables: u64,
+) -> Result[(page_layout.CheckpointRoot, CheckpointDirectory, List[IndexFile]), store.Error] waits {
+    let mut output = take started
+    let old_packs = match view before {
+        Some(held) => Some(view held.packs),
+        None => None,
+    }
+    let old_names = match view before {
+        Some(held) => Some(view held.files),
+        None => None,
+    }
+    let mut needed: Map[u64, u64] = map.new()
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
+        add_index_bytes(mut needed, table.root.pack, 0)?
+    }
+    let packs = write_index_tree(mut output, DIRECTORY_SHAPE, old_packs, take rows, reclaimed)?
+    add_tree_files(packs, mut needed)?
+    // Which nodes of the file tree stay depends on the rows it gets. Listing the
+    // file of every old node covers each choice, for at most one more cut.
+    if let Some(tree) = old_names {
+        add_tree_files(tree, mut needed)?
+    }
+    let mut names: Bytes = list.new()
+    if let Some(listed) = view old_files {
+        for i in 0 .. list.len(listed) {
+            let file = listed[i]
+            if map.contains(needed, file.seq) && !map.contains(reclaimed, file.seq) {
+                types.capacity(list.try_reserve(mut names, FILES_SHAPE.width))?
+                list.put_word_le(mut names, file.seq)
+                list.put_word_le(mut names, file.size)
+                list.put_word_le(mut names, file.tables)
+            }
+        }
+    }
+    let files = write_index_tree(mut output, FILES_SHAPE, old_names, take names, reclaimed)?
+    let start = list.len(output.raw)
+    put_checkpoint_ref(mut output.raw, index_tree_root(packs))?
+    put_checkpoint_ref(mut output.raw, index_tree_root(files))?
+    let root = output_node(output, start)
+    install_output(take output)?
+    let kept = index_files_of(files.levels[0u64], root, tables)?
+    Ok((root, CheckpointDirectory(packs: take packs, files: take files), take kept))
+}
+
+// A frame's digest covers the Store ID, so a restored Store gets new tables, all
+// in one file.
+pkg fn reseal_checkpoint_index(
+    from: Dir,
+    to: Dir,
+    parent: store.StoreId,
+    child: store.StoreId,
+    root: page_layout.CheckpointRoot,
+    funded: bool,
+) -> Result[page_layout.CheckpointRoot, store.Error] waits {
+    let mut input = index_input(from, parent)
+    let directory = read_checkpoint_directory(mut input, root)?
+    let mut rows: Bytes = clone(directory.packs.levels[0u64])
+    let mut output = index_output(to, child, root.pack, funded)?
+    let mut tables = 0u64
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let at = DIRECTORY_SHAPE.width * i
+        let old = directory_table(rows, at)
+        if old.root.pack == 0 {
+            continue
+        }
+        let seq: u64 = list.word_le(rows, at)
+        let class = directory_pack(paged_pack_path(root.pack)?, rows, at)?.class
+        let (take raw, take frames) = read_table(mut input, seq, class, old)?
+        let mut draft = table_draft(output)
+        let (mut file, size) = open_frame_pack(to, paged_pack_path(seq)?)?
+        for row in frames {
+            let mut frame = row.frame
+            frame.digest = checkpoint_wire_digest(mut file, size, frame)?
+            add_table_frame(mut output, mut draft, frame, table_children(raw, row)?)?
+        }
+        disk_io(host.close(take file))?
+        let table = finish_table(mut output, take draft)?
+        tables += index_table_bytes(table)
+        set_row_table(mut rows, at, table)?
+    }
+    close_index_input(mut input)?
+    let (
+        fresh,
+        _,
+        _,
+    ) = write_index_directory(take output, None, None, take rows, map.new(), tables)?
+    Ok(fresh)
+}
+
+// Checks every node and table a checkpoint reaches. Frames in packs from
+// `settled_below` on are read back and compared with their digests.
+pkg fn scrub_checkpoint_index(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+    settled_below: u64,
+) -> Result[(), store.Error] waits {
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    check_index_sizes(d, index_files_of(directory.files.levels[0u64], root, 0)?, root)?
+    let rows = view directory.packs.levels[0u64]
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let at = DIRECTORY_SHAPE.width * i
+        let seq: u64 = list.word_le(rows, at)
+        let pack = directory_pack(paged_pack_path(root.pack)?, rows, at)?
+        let table = directory_table(rows, at)
+        if table.root.pack == 0 {
+            continue
+        }
+        let (_, frames) = read_table(mut input, seq, pack.class, table)?
+        if seq < settled_below {
+            continue
+        }
+        let path = paged_pack_path(seq)?
+        let (mut file, size) = open_frame_pack(d, path)?
+        for row in frames {
+            if checkpoint_wire_digest(mut file, size, row.frame)? != row.frame.digest {
+                return Error(format.disk_fault(path, row.frame.place.offset, Checksum))
+            }
+        }
+        disk_io(host.close(take file))?
+    }
+    close_index_input(mut input)
+}
+
+// One range of an index file that a scrub reads and checks by itself: a node,
+// or the whole table of a pack.
+type IndexCheck: key = NodeCheck(Inline[u8, 32]) | TableCheck(u64, u8, IndexTable)
+
+pkg type IndexUnit: key {
+    seq: u64,
+    start: u64,
+    width: u64,
+    check: IndexCheck
+}
+
+fn node_unit(at: page_layout.CheckpointRoot) -> IndexUnit noalloc {
+    IndexUnit(
+        seq: at.pack,
+        start: at.node.offset,
+        width: int.widen(at.node.width),
+        check: NodeCheck(at.node.digest),
+    )
+}
+
+fn add_tree_units(tree: IndexTree, mut units: List[IndexUnit]) -> Result[(), store.Error] {
+    for level in 1 .. list.len(tree.levels) {
+        let rows = view tree.levels[level]
+        for i in 0 .. list.len(rows) / BRANCH_SHAPE.width {
+            types.capacity(list.try_reserve(mut units, 1))?
+            list.push(mut units, node_unit(checkpoint_ref(rows, BRANCH_SHAPE.width * i + 8)))
+        }
+    }
+    Ok(())
+}
+
+// Everything a checkpoint reads of its index, in file order.
+pkg fn checkpoint_index_units(
+    mut io: (u64, u64),
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[List[IndexUnit], store.Error] waits {
+    let path = paged_pack_path(root.pack)?
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    close_index_input(mut input)?
+    io = (int.saturating_add(io.0, input.io.0), int.saturating_add(io.1, input.io.1))
+    let mut units: List[IndexUnit] = [node_unit(root)]
+    add_tree_units(directory.packs, mut units)?
+    add_tree_units(directory.files, mut units)?
+    let rows = view directory.packs.levels[0u64]
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let at = DIRECTORY_SHAPE.width * i
+        let table = directory_table(rows, at)
+        if table.root.pack == 0 {
+            continue
+        }
+        types.capacity(list.try_reserve(mut units, 1))?
+        list.push(
+            mut units,
+            IndexUnit(
+                seq: table.root.pack,
+                start: table.start,
+                width: index_table_bytes(table),
+                check: TableCheck(
+                    list.word_le(rows, at),
+                    directory_pack(path, rows, at)?.class,
+                    table,
+                ),
+            ),
+        )
+    }
+    let mut order_of: List[(u64, u64, u64)] = list.new()
+    types.capacity(list.try_reserve(mut order_of, list.len(units)))?
+    for i in 0 .. list.len(units) {
+        list.push(mut order_of, (units[i].seq, units[i].start, i))
+    }
+    list.sort_ordered(mut order_of)
+    let mut sorted: List[IndexUnit] = list.new()
+    types.capacity(list.try_reserve(mut sorted, list.len(units)))?
+    for (_, _, i) in order_of {
+        list.push(mut sorted, units[i])
+    }
+    Ok(take sorted)
+}
+
+pkg fn check_index_unit(raw: Bytes, unit: IndexUnit) -> Result[(), store.Error] {
+    match unit.check {
+        NodeCheck(digest) => {
+            if std.sha256.hash(raw) != digest {
+                return Error(format.disk_fault(paged_pack_path(unit.seq)?, unit.start, Checksum))
+            }
+        },
+        TableCheck(pack, class, table) => {
+            let _ = parse_table(raw, pack, class, table)?
+        },
+    }
+    Ok(())
+}
+
+// The frames a checkpoint has in one pack, by offset.
+pkg fn checkpoint_pack_pointers(
+    mut io: (u64, u64),
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+    seq: u64,
+) -> Result[List[page_layout.LocatedFrame], store.Error] waits {
+    let mut input = index_input(d, id)
+    let path = paged_pack_path(root.pack)?
+    let head = read_checkpoint_head(mut input, root)?
+    let mut places: List[page_layout.LocatedFrame] = list.new()
+    let Some((node, at)) = find_index_row(mut input, DIRECTORY_SHAPE, head.packs, seq)? else {
+        return Error(format.disk_fault(path, root.node.offset, Dangling(seq)))
+    }
+    let pack = directory_pack(path, node.raw, at)?
+    let table = directory_table(node.raw, at)
+    if table.root.pack != 0 {
+        checked_table(path, table)?
+        let (_, frames) = read_table(mut input, seq, pack.class, table)?
+        types.capacity(list.try_reserve(mut places, list.len(frames)))?
+        for row in frames {
+            list.push(mut places, row.frame.place)
+        }
+    }
+    close_index_input(mut input)?
+    io = (int.saturating_add(io.0, input.io.0), int.saturating_add(io.1, input.io.1))
+    Ok(take places)
+}
+
+fn find_index_row(
+    mut input: IndexInput,
+    shape: IndexShape,
+    root: page_layout.CheckpointRoot,
+    key: u64,
+) -> Result[Option[(pages.CheckpointCacheNode, u64)], store.Error] waits {
+    if root.pack == 0 {
+        return Ok(None)
+    }
+    let mut at = root
+    let mut lower = 0u64
+    let mut expected: Option[(u8, u64)] = None
+    loop limit 17 {
+        let node = index_node(mut input, shape, at, lower, expected)?
+        let Some(row) = index_row_at(node, key, mut lower) else {
+            return Ok(None)
+        }
+        let upper: u64 = list.word_le(node.raw, row)
+        if node.level == 0 {
+            return Ok(
+                if upper == key {
+                    Some((take node, row))
+                } else {
+                    None
+                },
+            )
+        }
+        expected = Some((node.level - 1, upper))
+        at = checkpoint_ref(node.raw, row + 8)
+    }
+    Ok(None)
+}
+
+// The first row of a node that is not below `key`. Raises `lower` to the key of
+// the row before it.
+fn index_row_at(node: pages.CheckpointCacheNode, key: u64, mut lower: u64) -> Option[u64] noalloc {
+    for i in 0 .. node.count {
+        let at = node.base + node.stride * i
+        let upper: u64 = list.word_le(node.raw, at)
+        if key <= upper {
+            return Some(at)
+        }
+        lower = upper
+    }
+    None
+}
+
+pkg fn check_checkpoint_root(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[(), store.Error] waits {
+    let mut input = index_input(d, id)
+    let _ = read_checkpoint_head(mut input, root)?
+    close_index_input(mut input)
+}
+
+// The index packs a checkpoint reads, the newest last.
+pkg fn checkpoint_index_files(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[List[IndexFile], store.Error] waits {
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    close_index_input(mut input)?
+    let files = loaded_index_files(directory, root)?
+    check_index_sizes(d, files, root)?
+    Ok(take files)
+}
+
+// The bytes of tables in index files whose packs are no longer listed.
+fn dead_table_bytes(rows: Bytes, files: List[IndexFile]) -> Result[u64, store.Error] {
+    let mut tables: Map[u64, u64] = map.new()
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
+        if table.root.pack != 0 {
+            add_index_bytes(mut tables, table.root.pack, index_table_bytes(table))?
+        }
+    }
+    let mut dead = 0u64
+    for file in files {
+        dead += int.saturating_sub(file.tables, map.get_or(tables, file.seq, 0))
+    }
+    Ok(dead)
+}
+
+// Whether the next cut has tables to erase, or cannot tell yet.
+pkg fn index_has_dead_tables(known: PageLocations) -> Result[bool, store.Error] {
+    let Some(held) = view known.directory else {
+        return Ok(option.is_some(known.checkpoint))
+    }
+    let Some(files) = view known.index_files else {
+        return Ok(false)
+    }
+    Ok(dead_table_bytes(held.packs.levels[0u64], files)? != 0)
+}
+
+pkg fn checkpoint_index_usage(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[(List[IndexFile], u64), store.Error] waits {
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    close_index_input(mut input)?
+    let files = loaded_index_files(directory, root)?
+    check_index_sizes(d, files, root)?
+    let dead = dead_table_bytes(directory.packs.levels[0u64], files)?
+    Ok((take files, dead))
+}

@@ -348,27 +348,60 @@ fn o5_stage_rank(s: CutStage) -> u64 {
     }
 }
 
-// Every pack file in `dir` is one the store lists. Run once `tend` is idle,
-// so no removal is owed: a pack a crashed cut wrote and never published, or
-// one a published cut retired and never unlinked, shows as a leak.
-fn o5_packs_listed(db: Db, dir: Dir) -> Result[bool, Error] waits {
-    let mut listed: Map[String, ()] = map.new()
-    let known = manifest.pack_locations(disk_state(db).packs)
-    let mut packs = std.omap.range(known.packs.values, Unbounded, Unbounded)
-    while let Some((seq, _)) = std.omap.next(mut packs) forever {
-        map.insert(mut listed, manifest.paged_pack_path(seq)?, ())
-    }
-    if let Some(index) = known.checkpoint {
-        map.insert(mut listed, manifest.paged_pack_path(index.pack)?, ())
-    }
-    let mut files: List[std.dir.Entry] = list.new()
-    std.dir.list(dir, mut files, None) ?=> |_| Missing("o5: the store directory did not list")
-    for entry in files {
-        if string.starts_with(entry.name, "p-") && !map.contains(listed, entry.name) {
-            return Ok(false)
+// How the pack files in `dir` differ from the ones the store names, None when
+// they are the same. The names come from the MANIFEST on disk: its pack list,
+// its list packs and every index file that a table or a node lies in, whether
+// the index lists that file or not. A listed index file that nothing needs may
+// be there: a cut keeps the files of the old list's nodes for one more cut
+// (`write_index_directory`). A direct blob pack
+// written since that MANIFEST is named by the journal alone. Run once `tend` is
+// idle, so no removal is owed: a pack a crashed cut wrote and never published,
+// or one a published cut retired and never unlinked, shows as left over.
+fn pack_files_differ(db: Db, dir: Dir) -> Result[Option[String], Error] waits {
+    let (id, take found) = read_page_manifest_file(dir)?
+    let mut record = take found
+    let mut named: Map[String, ()] = map.new()
+    let mut spare: Map[String, ()] = map.new()
+    if let Some(root) = replace(mut record.checkpoint, None) {
+        let (needs, listed) = manifest.law_index_needs(dir, id, root)?
+        for seq in needs {
+            map.insert(mut named, manifest.paged_pack_path(seq)?, ())
+        }
+        for seq in listed {
+            map.insert(mut spare, manifest.paged_pack_path(seq)?, ())
         }
     }
-    Ok(true)
+    for seq in manifest.validate_manifest_packs(dir, id, "MANIFEST", record)? {
+        map.insert(mut named, manifest.paged_pack_path(seq)?, ())
+    }
+    let mut direct = std.omap.range(
+        manifest.direct_packs(disk_state(db).packs).rows.values,
+        Unbounded,
+        Unbounded,
+    )
+    while let Some((seq, _)) = std.omap.next(mut direct) forever {
+        map.insert(mut named, manifest.paged_pack_path(seq)?, ())
+    }
+    let mut files: List[std.dir.Entry] = list.new()
+    std.dir.list(dir, mut files, None) ?=> |_| Missing("the store directory did not list")
+    let mut differ = string.new()
+    for entry in files {
+        if string.starts_with(entry.name, "p-")
+            && option.is_none(map.remove(mut named, entry.name))
+            && !map.contains(spare, entry.name) {
+            string.push(mut differ, " \(entry.name) left over")
+        }
+    }
+    for (name, _) in named {
+        string.push(mut differ, " \(name) missing")
+    }
+    Ok(
+        if string.byte_len(differ) == 0 {
+            None
+        } else {
+            Some(take differ)
+        },
+    )
 }
 
 // The rows every O5 cut run holds: each seeded key at edit 0, then the keys
@@ -527,11 +560,12 @@ fn o5_cut_point(tasks: Tasks, target: u64) -> Result[Option[()], String] waits {
             "O5: the resumed debt after stage \(target) did not return to idle",
         ))
     }
-    match o5_packs_listed(recovered, dir) {
-        Ok(true) => (),
-        _ => return Error(string.from(
-            "O5: a pack file leaked after a power cut at stage \(target)",
-        )),
+    match pack_files_differ(recovered, dir) {
+        Ok(None) => (),
+        Ok(
+            Some(take files),
+        ) => return Error(string.from("O5: after a power cut at stage \(target):\(files)")),
+        Error(_) => return Error(string.from("O5: the pack files at stage \(target) did not read")),
     }
     close(take recovered)
         ?=> |_| string.from("O5: the recovered store did not close after stage \(target)")
@@ -757,11 +791,14 @@ fn o5_interleave_point(tasks: Tasks, after: u64) -> Result[Option[()], String] w
             "O5: the resumed debt after quantum \(after) did not return to idle",
         ))
     }
-    match o5_packs_listed(recovered, dir) {
-        Ok(true) => (),
-        _ => return Error(string.from(
-            "O5: a pack file leaked after a power cut at quantum \(after)",
-        )),
+    match pack_files_differ(recovered, dir) {
+        Ok(None) => (),
+        Ok(
+            Some(take files),
+        ) => return Error(string.from("O5: after a power cut at quantum \(after):\(files)")),
+        Error(
+            _,
+        ) => return Error(string.from("O5: the pack files at quantum \(after) did not read")),
     }
     close(take recovered)
         ?=> |_| string.from("O5: the recovered store did not close after quantum \(after)")

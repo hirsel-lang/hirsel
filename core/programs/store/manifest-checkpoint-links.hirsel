@@ -1,227 +1,11 @@
-// The holder and list roots live in MANIFEST. Only page-to-page ownership is
-// stored here, so per-open pin serials can be assigned in manifest order.
-pkg type CheckpointRow {
-    location: FrameLocation,
-    parents: List[u64]
-}
-
-// Every page edge as (child, parent), in that order.
-pkg type ParentEdges {
-    edges: List[(u64, u64)],
-    at: u64
-}
-
-pkg fn parent_edges(known: PageLocations) -> Result[ParentEdges, store.Error] {
-    let mut count = 0u64
-    let mut sizes = std.omap.range(known.families.values, Unbounded, Unbounded)
-    while let Some((_, members)) = std.omap.next(mut sizes) forever {
-        for page in members {
-            count += list.len(family_member(known, page).outgoing)
-        }
-    }
-    let mut edges: List[(u64, u64)] = list.new()
-    types.capacity(list.try_reserve(mut edges, count))?
-    let mut families = std.omap.range(known.families.values, Unbounded, Unbounded)
-    while let Some((_, members)) = std.omap.next(mut families) forever {
-        for page in members {
-            for child in family_member(known, page).outgoing {
-                list.push(mut edges, (child, page))
-            }
-        }
-    }
-    Ok(sorted_parents(take edges))
-}
-
-fn sorted_parents(take edges: List[(u64, u64)]) -> ParentEdges {
-    let mut sorted = take edges
-    list.sort_ordered(mut sorted)
-    ParentEdges(edges: take sorted, at: 0)
-}
-
-// Appends the parents of `stamp`. The caller asks in increasing order.
-fn next_parents(mut from: ParentEdges, stamp: u64, mut parents: List[u64]) {
-    while from.at < list.len(from.edges) limit list.len(from.edges) {
-        let (child, parent) = from.edges[from.at]
-        if child > stamp {
-            return
-        }
-        if child == stamp {
-            list.push(mut parents, parent)
-        }
-        from.at += 1
-    }
-}
-
-pkg fn append_checkpoint_links(
-    mut wire: Bytes,
-    stamp: u64,
-    location: FrameLocation,
-    parents: List[u64],
-) -> Result[page_layout.CheckpointExtent, store.Error] {
-    let children = list.len(location.outgoing)
-    let edges = int.saturating_add(children, list.len(parents))
-    if edges > (4294967295u64 - 18) / 8 {
-        return Error(Limit(Ids))
-    }
-    let at = list.len(wire)
-    types.capacity(list.try_reserve(mut wire, 18 + 8 * edges))?
-    list.put_word_le(mut wire, stamp)
-    let wire_image: u16 = if location.class == 1 || location.class == 4 {
-        0u16
-    } else {
-        int.truncate(location.place.logical)
-    }
-    list.put_word_le(mut wire, wire_image)
-    let child_count: u32 = int.narrow(children)
-    let parent_count: u32 = int.narrow(list.len(parents))
-    list.put_word_le(mut wire, child_count)
-    list.put_word_le(mut wire, parent_count)
-    for child in location.outgoing {
-        list.put_word_le(mut wire, child)
-    }
-    for parent in parents {
-        list.put_word_le(mut wire, parent)
-    }
-    Ok(finish_checkpoint_node(wire, at))
-}
-
-fn checkpoint_location(
-    mut file: HostFile,
-    path: String,
-    record: CheckpointRecord,
-    end: u64,
-) -> Result[CheckpointRow, store.Error] waits {
-    let links = record.links
-    let at = links.offset
-    let width: u64 = int.widen(links.width)
-    if width < 18 || at > end || width > end - at {
-        return Error(format.disk_fault(path, at, Malformed))
-    }
-    let wire = read_disk_bytes(mut file, path, at, width)?
-    if std.sha256.hash(wire) != links.digest {
-        return Error(format.disk_fault(path, at, Checksum))
-    }
-    let stamp: u64 = list.word_le(wire, 0)
-    let image: u16 = list.word_le(wire, 8)
-    let children: u32 = list.word_le(wire, 10)
-    let parents: u32 = list.word_le(wire, 14)
-    let count: u64 = int.widen(children)
-    let owners: u64 = int.widen(parents)
-    if stamp != record.frame.place.stamp || width != 18 + 8 * (count + owners) {
-        return Error(format.disk_fault(path, at, Malformed))
-    }
-    let mut outgoing: List[u64] = list.new()
-    let mut named: List[u64] = list.new()
-    types.capacity(list.try_reserve(mut outgoing, count))?
-    types.capacity(list.try_reserve(mut named, owners))?
-    for i in 0 .. count {
-        let child: u64 = list.word_le(wire, 18 + 8 * i)
-        if child == 0 || child == stamp {
-            return Error(format.disk_fault(path, at, Order))
-        }
-        list.push(mut outgoing, child)
-    }
-    for i in 0 .. owners {
-        let parent: u64 = list.word_le(wire, 18 + 8 * (count + i))
-        if parent == 0 || parent == stamp {
-            return Error(format.disk_fault(path, at, Order))
-        }
-        list.push(mut named, parent)
-    }
-    let location = FrameLocation(
-        wire_digest: Some(record.frame.digest),
-        place: record.frame.place,
-        class: record.frame.class,
-        image,
-        outgoing: take outgoing,
-        family: 0,
-        parent: 0,
-        sources: list.new(),
-    )
-    Ok(CheckpointRow(location: take location, parents: take named))
-}
-
-fn checkpoint_locations_under(
-    mut file: HostFile,
-    path: String,
-    extent: page_layout.CheckpointExtent,
-    end: u64,
-    lower: u64,
-    expected: Option[(u8, u64)],
-    actual_images: Map[u64, u16],
-    mut known: PageLocations,
-) -> Result[(), store.Error] waits {
-    let node = read_checkpoint_node(
-        CHECKPOINT_LEAF_WIDTH,
-        mut file,
-        path,
-        extent,
-        end,
-        lower,
-        expected,
-    )?
-    let mut previous = lower
-    for i in 0 .. node.count {
-        let at = 1 + node.stride * i
-        let upper: u64 = list.word_le(node.raw, at)
-        if node.level == 0 {
-            let record = checkpoint_record(node.raw, at)
-            let CheckpointRow(
-                location: take loaded,
-                parents: take parents,
-            ) = checkpoint_location(mut file, path, record, extent.offset)?
-            let mut row = take loaded
-            for parent in parents {
-                add_owner(mut row, FamilySource(parent))
-            }
-            if !list.is_empty(row.outgoing) {
-                row.family = upper
-                join_family(mut known, upper, upper)?
-            }
-            let place = row.place
-            let Some(pack) = disk_index_get(known.packs, place.pack) else {
-                return Error(format.disk_fault(path, extent.offset, Dangling(upper)))
-            }
-            if row.class != pack.class {
-                return Error(format.disk_fault(path, extent.offset, Malformed))
-            }
-            if row.class != 1 && row.class != 4 {
-                if let Some(width) = map.get(actual_images, upper) {
-                    row.image = width
-                }
-            }
-            known.images = int.saturating_add(known.images, frame_charge(row))
-            types
-                .capacity(disk_index_put(
-                mut known.members,
-                (place.pack, upper),
-                (),
-                member_charge,
-            ))?
-            types.capacity(disk_index_put(mut known.frames, upper, take row, frame_edge_charge))?
-        } else {
-            checkpoint_locations_under(
-                mut file,
-                path,
-                checkpoint_child(node.raw, at),
-                extent.offset,
-                previous,
-                Some((node.level - 1, upper)),
-                actual_images,
-                mut known,
-            )?
-        }
-        previous = upper
-    }
-    Ok(())
-}
-
 pkg fn checkpoint_pack_inventory(
     current: PageManifest,
     inventory: Map[u64, pages.PagePack],
+    index_files: List[IndexFile],
 ) -> Result[PageLocations, store.Error] {
     let mut known = new_page_locations()
     known.checkpoint = current.checkpoint
+    known.index_files = shared_index_files(clone(index_files))
     known.pending = Some(arc.new(clone(current)))
     for (seq, pack) in inventory {
         types.capacity(disk_index_put(mut known.packs, seq, clone(pack), pack_edge_charge))?
@@ -229,8 +13,138 @@ pkg fn checkpoint_pack_inventory(
     Ok(take known)
 }
 
+// Keep only incoming edges until the sweep reaches the frame. As in
+// FrameLocation, the common case of one owning family needs no list storage.
+type WaitingFrame: send {
+    parent: u64,
+    sources: List[IncomingEdge]
+}
+
+fn expect_frame(
+    mut waiting: Map[u64, WaitingFrame],
+    stamp: u64,
+    source: IncomingEdge,
+) -> Result[(), store.Error] {
+    if stamp != 0 {
+        types.capacity(map.try_reserve(mut waiting, 1))?
+        map.update_or_insert(
+            mut waiting,
+            stamp,
+            WaitingFrame(parent: 0, sources: list.new()),
+            fn(mut frame: WaitingFrame) {
+                add_owner(mut frame.parent, mut frame.sources, source)
+            },
+        )
+    }
+    Ok(())
+}
+
+// The raw table stays live through the sweep. Keep offsets into those
+// checked bytes instead of a second copy of every frame and its digest.
+type TablePosition: key {
+    at: u64,
+    links: u64
+}
+
+// A frame's children lie before it, and the copy of a moved frame lies after
+// the one it replaced. So by falling place, the first row of a stamp is its
+// live one, and every owner of a frame comes before it. A row nothing asked for
+// is dead.
+fn load_table_rows(
+    mut known: PageLocations,
+    path: String,
+    raw: Bytes,
+    pack: u64,
+    class: u8,
+    rows: List[TablePosition],
+    actual_images: Map[u64, u16],
+    mut waiting: Map[u64, WaitingFrame],
+) -> Result[(), store.Error] {
+    let mut stamps: List[u64] = list.new()
+    types.capacity(list.try_reserve(mut stamps, list.len(rows)))?
+    for i in 0 .. list.len(rows) {
+        let row = rows[list.len(rows) - 1 - i]
+        let stamp: u64 = list.word_le(raw, row.at + 8)
+        let Some(
+            WaitingFrame(parent, sources: take sources),
+        ) = map.remove(mut waiting, stamp) else {
+            continue
+        }
+        let frame = table_frame(raw, row.at, pack, class)
+        let place = frame.place
+        let count: u32 = list.word_le(raw, row.at + 64)
+        let children: u64 = int.widen(count)
+        let mut location = FrameLocation(
+            wire_digest: Some(frame.digest),
+            place,
+            class,
+            image: 0,
+            outgoing: list.new(),
+            family: 0,
+            parent,
+            sources: take sources,
+        )
+        types.capacity(list.try_reserve(mut location.outgoing, children))?
+        for slot in 0 .. children {
+            let child: u64 = list.word_le(raw, row.links + 8 * slot)
+            if child == 0 || child == place.stamp {
+                return Error(format.disk_fault(path, place.offset, Order))
+            }
+            expect_frame(mut waiting, child, FamilySource(place.stamp))?
+            list.push(mut location.outgoing, child)
+        }
+        if class != 1 && class != 4 {
+            location.image = map.get_or(actual_images, place.stamp, int.truncate(place.logical))
+        }
+        if children != 0 {
+            location.family = place.stamp
+            // Each loaded page starts its own one-member family.
+            types
+                .capacity(disk_index_put(
+                mut known.families,
+                place.stamp,
+                [place.stamp],
+                family_charge,
+            ))?
+        }
+        known.images = int.saturating_add(known.images, frame_charge(location))
+        if !disk_index_insert(mut known.frames, place.stamp, take location, frame_edge_charge) {
+            return Error(format.disk_fault(path, place.offset, Order))
+        }
+        list.push(mut stamps, place.stamp)
+    }
+    // A table supplies a complete pack. Its live stamps are unique after
+    // the frame inserts above. Build that range without a search per member.
+    if !list.is_empty(stamps) {
+        let Some(next) = int.checked_add(pack, 1u64) else {
+            return Error(format.disk_fault(path, 0, Order))
+        }
+        list.sort_ordered(mut stamps)
+        let mut keys: List[(u64, u64)] = list.new()
+        types.capacity(list.try_reserve(mut keys, list.len(stamps)))?
+        for stamp in stamps {
+            list.push(mut keys, (pack, stamp))
+        }
+        let members = std.omap.from_sorted(
+            mut known.members.ids,
+            keys,
+            list.filled(list.len(keys), ()),
+        )
+        known
+            .members
+            .values = std.omap.graft(
+            mut known.members.ids,
+            known.members.values,
+            (pack, 0),
+            (next, 0),
+            members,
+        )
+    }
+    Ok(())
+}
+
 // A cut prepares a private copy. On failure the installed cache still names
-// its checkpoint, and a retry starts from the same immutable ownership rows.
+// its checkpoint, and a retry starts from the same immutable index.
 pkg fn load_checkpoint_locations(
     d: Dir,
     id: store.StoreId,
@@ -241,22 +155,64 @@ pkg fn load_checkpoint_locations(
         return Error(format.disk_fault("MANIFEST", 72, Malformed))
     }
     let root = option.unwrap(base.checkpoint)
-    let mut known = share_page_locations(base)
     let path = paged_pack_path(root.pack)?
-    let mut file = open_checkpoint_index(d, id, root)?
-    let tables = checkpoint_tables(mut file, path, root)?
-    checkpoint_locations_under(
-        mut file,
-        path,
-        tables.frames,
-        root.node.offset,
-        0,
-        None,
-        actual_images,
-        mut known,
-    )?
-    disk_io(host.close(take file))?
-    add_manifest_sources(mut known, current)?
+    let mut known = share_page_locations(base)
+    let mut waiting: Map[u64, WaitingFrame] = map.new()
+    visit_manifest_sources(mut waiting, current, expect_frame)?
+    let mut high = map.len(waiting)
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    let rows = view directory.packs.levels[0u64]
+    let count = list.len(rows) / DIRECTORY_SHAPE.width
+    for i in 0 .. count {
+        let at = DIRECTORY_SHAPE.width * (count - 1 - i)
+        let seq: u64 = list.word_le(rows, at)
+        let class = directory_pack(path, rows, at)?.class
+        let Some(pack) = disk_index_get(known.packs, seq) else {
+            return Error(format.disk_fault(path, root.node.offset, Dangling(seq)))
+        }
+        if pack.class != class {
+            return Error(format.disk_fault(path, root.node.offset, Malformed))
+        }
+        let table = directory_table(rows, at)
+        if table.root.pack == 0 {
+            continue
+        }
+        // Removal leaves map capacity unchanged. Repack between tables
+        // after a fourfold drop, before reading another table into memory.
+        let left = map.len(waiting)
+        high = order.max(high, left)
+        if high >= 4096 && left <= high / 4 {
+            waiting = clone(waiting)
+            high = left
+        }
+        let raw = index_bytes(mut input, table.root.pack, table.start, index_table_bytes(table))?
+        let frames = project_table(
+            raw,
+            seq,
+            class,
+            table,
+            fn(at: u64, row: TableRow) -> TablePosition {
+                TablePosition(at, links: row.links)
+            },
+        )?
+        load_table_rows(
+            mut known,
+            paged_pack_path(table.root.pack)?,
+            raw,
+            seq,
+            class,
+            frames,
+            actual_images,
+            mut waiting,
+        )?
+    }
+    close_index_input(mut input)?
+    if !map.is_empty(waiting) {
+        return Error(format.disk_fault(path, root.node.offset, Dangling(map.len(waiting))))
+    }
+    known.index_files = shared_index_files(loaded_index_files(directory, root)?)
+    known.directory = Some(arc.new(take directory))
     known.pending = None
     Ok(take known)
 }

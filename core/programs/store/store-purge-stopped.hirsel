@@ -282,7 +282,11 @@ fn stopped_relocate(
     take validated: manifest.ValidatedPageManifest,
     cap: u64,
 ) -> Result[(), Error] waits {
-    let inventory = manifest.checkpoint_pack_inventory(validated.manifest, validated.inventory)?
+    let inventory = manifest.checkpoint_pack_inventory(
+        validated.manifest,
+        validated.inventory,
+        validated.index_files,
+    )?
     let loaded = manifest.load_checkpoint_locations(d, id, inventory, map.new())?
     let manifest.LoadedPageStore(
         manifest: take before,
@@ -309,19 +313,14 @@ fn stopped_relocate(
         map.new(),
     )?
     stopped_emit(d, id, mut known, lists.run_packs)?
-    let index = manifest.write_checkpoint_index(
-        d,
-        id,
-        lists.run_packs.next_pack,
-        known,
-        lists.removals,
-    )?
+    let index_seq = lists.run_packs.next_pack
+    let _ = manifest.write_location_index(d, id, index_seq, mut known, lists.removals, EraseTables)?
     let mut record = take before
     record.generation = catalog.stamp_after(record.generation)?
     record.prev_first = record.first_live
-    record.next_pack = catalog.stamp_after(index.pack)?
+    record.next_pack = catalog.stamp_after(index_seq)?
     record.next_stamp = cell.get(issued)
-    record.checkpoint = Some(index)
+    record.checkpoint = known.checkpoint
     record.pack_root = manifest.published_tree_pointer(known, lists.roots.packs)
     record.deferred_frees = manifest.published_tree_pointer(known, lists.roots.deferred)
     record.lineage = manifest.published_tree_pointer(known, lists.roots.lineage)
@@ -365,16 +364,26 @@ type PurgeIntent: key = Reclaim | CleanCopy
 // The checkpoint graph and relocation tables are bounded separately from
 // pack bodies. Admit ten bytes of location, edge and move state per byte of
 // the authenticated index, plus two pack buffers, before any file change.
-fn stopped_admission(record: manifest.PageManifest, share: u64) -> Option[String] {
+fn stopped_admission(
+    d: Dir,
+    id: StoreId,
+    record: manifest.PageManifest,
+    share: u64,
+) -> Result[Option[String], Error] waits {
     if let Some(root) = record.checkpoint {
-        let index = capture.capture_add(root.node.offset, int.widen(root.node.width))
+        let (files, dead) = manifest.checkpoint_index_usage(d, id, root)?
+        let mut index = 0u64
+        for file in files {
+            index = capture.capture_add(index, file.size)
+        }
+        index = int.saturating_sub(index, dead)
         let cap = order.min(default_pack_bytes(share), 1048576u64)
         let need = capture.capture_add(capture.capture_mul(10, index), 2 * cap)
         if need > share {
-            return Some("checkpoint relocation needs \(need) bytes, tool limit \(share) bytes")
+            return Ok(Some("checkpoint relocation needs \(need) bytes, tool limit \(share) bytes"))
         }
     }
-    None
+    Ok(None)
 }
 
 fn dry_horizon(d: Dir, c: Clock) -> Result[HorizonReport, Error] waits {
@@ -386,13 +395,15 @@ fn dry_horizon(d: Dir, c: Clock) -> Result[HorizonReport, Error] waits {
 }
 
 fn stopped_plan(
+    d: Dir,
+    id: StoreId,
     report: HorizonReport,
     record: manifest.PageManifest,
     share: u64,
     intent: PurgeIntent,
-) -> DirectoryPurge {
+) -> Result[DirectoryPurge, Error] waits {
     let Some(physical) = view report.physical else {
-        return PurgeIndeterminate("Directory inventory unavailable")
+        return Ok(PurgeIndeterminate("Directory inventory unavailable"))
     }
     let scope = PurgeScope(
         generation: record.generation,
@@ -406,12 +417,12 @@ fn stopped_plan(
         && physical.obsolete_packs == 0
         && physical.obsolete_journals == 0
         && option.is_none(physical.unknown) {
-        return verify_purge(physical, scope, stopped_holds(report), intent)
+        return Ok(verify_purge(physical, scope, stopped_holds(report), intent))
     }
-    if let Some(take reason) = stopped_admission(record, share) {
-        return PurgeIndeterminate(take reason)
+    if let Some(take reason) = stopped_admission(d, id, record, share)? {
+        return Ok(PurgeIndeterminate(take reason))
     }
-    PurgeMore(scope)
+    Ok(PurgeMore(scope))
 }
 
 /// Inspect a stopped Directory under the same LOCK for the report and the
@@ -426,8 +437,8 @@ pub fn inspect_purge(
         return Error(ExportDirectory)
     }
     let report = dry_horizon(d, c)?
-    let (_, take record) = read_page_manifest_file(d)?
-    let plan = stopped_plan(report, record, share, Reclaim)
+    let (id, take record) = read_page_manifest_file(d)?
+    let plan = stopped_plan(d, id, report, record, share, Reclaim)?
     manifest.disk_io(host.close(take lock))?
     if let PurgeMore(_) = plan {
         if let Some(physical) = view report.physical {
@@ -458,7 +469,7 @@ fn stopped_purge_locked(
     for _ in 0u64 .. 198 {
         let report = inspect_directory_horizon(d, c)?
         let (id, take record, take mirror) = manifest.select_page_manifest_file(d)?
-        match stopped_plan(report, record, share, intent) {
+        match stopped_plan(d, id, report, record, share, intent)? {
             PurgeMore(_) => (),
             take outcome => return Ok(take outcome),
         }
@@ -555,7 +566,7 @@ fn purge_exclusive(
         return take outcome
     }
     let report = inspect_directory_horizon(d, c)?
-    match stopped_plan(report, record, share, intent) {
+    match stopped_plan(d, id, report, record, share, intent)? {
         PurgeMore(_) => (),
         take outcome => return Ok(take outcome),
     }

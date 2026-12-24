@@ -663,9 +663,519 @@ fn csim_posting_scenario(tasks: Tasks) -> Result[(), String] waits {
     Ok(())
 }
 
+// A repairing open with one of several checkpoint index files damaged, and power
+// cut at every write and barrier until it has returned. The damage is in an
+// older index file, whose name the newest one still lists, or in the head of the
+// newest, so no list of index files is readable. The bug this catches is a
+// file removed while a MANIFEST slot still names it: the next repairing open
+// then finds a frame's only copy gone. Another is a rebuilt index that names a
+// dead frame, or has a wrong row for the frame of a large value. Oracles: the
+// rows the law wrote, and the files each slot named before the damage.
+type RepairCrashVictim: key = OlderIndex | NewestHead
+
+const RCR_ROWS: u64 = 8000
+
+fn rcr_fill(
+    mut db: Db,
+    t: Table[u64, u64],
+    from: u64,
+    through: u64,
+    add: u64,
+    mut model: List[Option[u64]],
+) -> Result[(), Error] waits {
+    let done = run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(from), copy_env(through), copy_env(add)),
+        fn(mut tx, env) -> Result[(), Error] {
+            for k in env.1 .. env.2 {
+                put(mut tx, env.0, k, k + env.3)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(Done(ticket: mark, ..)) = done else {
+        fail("repair crash: a fixture commit was refused")
+    }
+    durable(mut db, mark)?
+    for k in from .. through {
+        model[k] = Some(k + add)
+    }
+    Ok(())
+}
+
+fn rcr_delete(
+    mut db: Db,
+    t: Table[u64, u64],
+    from: u64,
+    through: u64,
+    mut model: List[Option[u64]],
+) -> Result[(), Error] waits {
+    let done = run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(from), copy_env(through)),
+        fn(mut tx, env) -> Result[(), Error] {
+            for k in env.1 .. env.2 {
+                let _ = delete(mut tx, env.0, k)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(Done(ticket: mark, ..)) = done else {
+        fail("index crash: a fixture delete was refused")
+    }
+    durable(mut db, mark)?
+    for k in from .. through {
+        model[k] = None
+    }
+    Ok(())
+}
+
+// Every key by itself, some that were never written too, and then the scan.
+fn rcr_expect(
+    db: Db,
+    t: Table[u64, u64],
+    model: List[Option[u64]],
+    at: String,
+) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let head = snapshot(db)
+    let mut cursor = scan(rd, head, t, Unbounded, Unbounded)?
+    for key in 0 .. list.len(model) {
+        let got = get(rd, head, t, key)?
+        if got != model[key] {
+            let what = if option.is_none(model[key]) {
+                "deleted row \(key) is back"
+            } else {
+                "acknowledged row \(key) is lost or old"
+            }
+            fail("index crash: \(what), \(at)")
+        }
+        if let Some(value) = model[key] {
+            if next(rd, mut cursor)? != Some((key, value)) {
+                fail("index crash: the scan differs at row \(key), \(at)")
+            }
+        }
+    }
+    if next(rd, mut cursor)? != None || get(rd, head, t, list.len(model) + 7)? != None {
+        fail("index crash: a row nobody wrote, \(at)")
+    }
+    Ok(())
+}
+
+// Values with a frame of their own, by key: the tag of l96_blob_value, or None
+// for a deleted one.
+fn rcr_expect_blobs(
+    db: Db,
+    t: Table[u64, Bytes],
+    model: List[Option[u8]],
+    at: String,
+) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    for key in 0 .. list.len(model) {
+        let wanted: Option[Bytes] = match model[key] {
+            Some(tag) => Some(l96_blob_value(tag, 1500)),
+            None => None,
+        }
+        if get(rd, snapshot(db), t, key)? != wanted {
+            fail("index crash: large value \(key) differs, \(at)")
+        }
+    }
+    Ok(())
+}
+
+// Both slots are whole, and every file either one names is there.
+fn rcr_slots_whole(d: Dir, at: String) -> Result[(), Error] waits {
+    let slots = rcr_slots(d)?
+    if list.len(slots) != 2 {
+        fail("index crash: a MANIFEST slot is gone, \(at)")
+    }
+    for (index, id, record) in slots {
+        if let Error(e) = manifest.validate_manifest_packs(d, id, "MANIFEST", record) {
+            fail("index crash: the slot with index p-\(index): \(refusal_text(e)), \(at)")
+        }
+    }
+    Ok(())
+}
+
+// Every readable MANIFEST slot, by the index file its checkpoint starts in.
+fn rcr_slots(d: Dir) -> Result[List[(u64, StoreId, manifest.PageManifest)], Error] waits {
+    let mut slots: List[(u64, StoreId, manifest.PageManifest)] = list.new()
+    for name in ["MANIFEST.a", "MANIFEST.b"] {
+        let Ok(raw) = manifest.disk_read_file(d, name, 16777216) else {
+            continue
+        }
+        let (id, take record) = disk_read_page_manifest(name, raw)?
+        let Some(root) = record.checkpoint else {
+            fail("repair crash: \(name) has no checkpoint")
+        }
+        list.push(mut slots, (root.pack, id, take record))
+    }
+    Ok(take slots)
+}
+
+// No slot names a missing file, whichever write the power cut fell on. The
+// index of an old slot is damaged, so its names are the ones read before.
+fn rcr_named_present(d: Dir, before: Map[u64, List[u64]], damaged: u64) -> Result[(), Error] waits {
+    let slots = rcr_slots(d)?
+    if list.len(slots) == 0 {
+        fail("repair crash: no MANIFEST slot is readable")
+    }
+    for (index, id, record) in slots {
+        if let Some(names) = map.get(before, index) {
+            for seq in names {
+                if seq != damaged && result.is_err(host.stat(d, manifest.paged_pack_path(seq)?)) {
+                    fail("repair crash: a slot of the damaged index names p-\(seq), which is gone")
+                }
+            }
+        } else if list.contains(
+            manifest.validate_manifest_packs(d, id, "MANIFEST", record)?,
+            damaged,
+        ) {
+            fail("repair crash: the repaired MANIFEST still names the damaged index file")
+        }
+    }
+    Ok(())
+}
+
+fn rcr_repair(
+    tasks: Tasks,
+    d: Dir,
+    image: Dir,
+    grant: BackupOpen,
+    c: Clock,
+    r: Random,
+) -> Result[RepairStatus, Error] waits {
+    repair_open(tasks, d, image, share_backup_open(grant), c, r)
+}
+
+fn csim_repair_crash_case(tasks: Tasks, victim: RepairCrashVictim) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(4410)
+    let mut options = csim_index_options()
+    // Tables of many frames, so they outweigh the directory nodes beside them.
+    options.pack_bytes = 32768
+    options.probe_budget = 0
+    let (
+        aside,
+        aside_server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(4411), CSIM_ROOM)
+    // Gated, because an ungated unmount would also stop the server of `aside`.
+    let (clean, clean_server, clean_gates) = csim_gate_mount(tasks, c, std.sim.fs.new())
+    let mut db = open_funded(tasks, clean, c, r, options)?
+    let (
+        t,
+        large,
+    ) = law_pair(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+        "large",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let mut model: List[Option[u64]] = list.new()
+    list.fill(mut model, RCR_ROWS, None)
+    let blobs: List[Option[u8]] = [Some(3), Some(14), None, Some(15), Some(16)]
+    // New keys in each cut, so the tables of earlier cuts stay live and their
+    // index files stay listed. The deleted and the overwritten rows leave dead
+    // frames beside live ones.
+    for round in 0u64 .. 4 {
+        rcr_fill(mut db, t, RCR_ROWS / 4 * round, RCR_ROWS / 4 * (round + 1), round, mut model)?
+        match round {
+            0 => for key in 0u64 .. 4 {
+                l96_put_bytes(mut db, large, key, l96_blob_value(3 + int.truncate(key), 1500))?
+            },
+            2 => {
+                l96_put_bytes(mut db, large, 1, l96_blob_value(14, 1500))?
+                l96_put_bytes(mut db, large, 3, l96_blob_value(15, 1500))?
+                l96_put_bytes(mut db, large, 4, l96_blob_value(16, 1500))?
+                l96_delete_bytes(mut db, large, 2)?
+                rcr_fill(mut db, t, 1000, 1040, 90000, mut model)?
+                rcr_delete(mut db, t, 1100, 1140, mut model)?
+            },
+            _ => (),
+        }
+        let _ = checkpoint(mut db)?
+    }
+    let (take source, _) = l89s_seal_repair_source(mut db, aside, r, None)?
+    let Image(image, take grant) = take source
+    // The last acknowledged rows are in the journal alone. None is a large value,
+    // or the repairing cut would write their page anew and not use the old one.
+    rcr_fill(mut db, t, 40, 48, 50000, mut model)?
+    rcr_delete(mut db, t, 50, 54, mut model)?
+    close_without_cut(take db)?
+    let mut before: Map[u64, List[u64]] = map.new()
+    for (index, id, record) in rcr_slots(clean)? {
+        map.insert(
+            mut before,
+            index,
+            manifest.validate_manifest_packs(clean, id, "MANIFEST", record)?,
+        )
+    }
+    let (id, record) = read_page_manifest_file(clean)?
+    let root = option.unwrap(record.checkpoint)
+    let files = manifest.checkpoint_index_files(clean, id, root)?
+    if list.len(files) < 3 {
+        fail("repair crash: the fixture lists only \(list.len(files)) index files")
+    }
+    let damaged = match victim {
+        OlderIndex => files[0u64].seq,
+        NewestHead => root.pack,
+    }
+    let name = manifest.paged_pack_path(damaged)?
+    match victim {
+        OlderIndex => repair_damage_index(clean, damaged)?,
+        NewestHead => {
+            let mut raw = manifest.disk_read_paged_file(clean, name, 67108864)?
+            let at = list.len(raw) - 50
+            raw[at] = raw[at] ^ 1u8
+            manifest.disk_write_synced(clean, name, raw)?
+        },
+    }
+    manifest.disk_io(host.sync_dir(clean))?
+    match manifest.scrub_checkpoint_index(clean, id, root, 18446744073709551615u64) {
+        Error(Corrupt(fault)) if fault.file == name => (),
+        _ => fail("repair crash: the damage is not in a live part of \(name)"),
+    }
+    let listed = result.is_ok(manifest.checkpoint_index_files(clean, id, root))
+    if listed != (victim == OlderIndex) {
+        fail("repair crash: the wrong part of the index is damaged")
+    }
+    let base = csim_gate_unmount(take clean, take clean_server, clean_gates)
+    let mut k = 0u64
+    loop forever {
+        let (d, server, gates) = csim_gate_mount(tasks, c, clone(base))
+        let hit = csim_arm(gates, k)
+        let completed = match rcr_repair(tasks, d, image, grant, c, r) {
+            Ok(status) => {
+                if status.damaged != 0 || status.repaired != 1 {
+                    fail("repair crash: the repairing open did not repair the one damaged file")
+                }
+                // The cuts above end only once neither slot names the damage.
+                let slots = rcr_slots(d)?
+                if list.len(slots) != 2
+                    || map.contains(before, slots[0u64].0)
+                    || map.contains(before, slots[1u64].0) {
+                    fail("repair crash: the new index is not in both MANIFEST slots")
+                }
+                true
+            },
+            Error(Io(Closed)) | Error(Poisoned(Closed)) => false,
+            Error(e) => fail("repair crash: the open at \(k): \(refusal_text(e))"),
+        }
+        let stopped_image = csim_gate_unmount(take d, take server, gates)
+        assert(completed == option.is_none(csim_stopped(stopped_image, hit, k)))
+        for keep in [false, true] {
+            let (
+                again,
+                reboot,
+                commands,
+            ) = csim_gate_mount(tasks, c, csim_persist(stopped_image, keep))
+            rcr_named_present(again, before, damaged)?
+            match rcr_repair(tasks, again, image, grant, c, r) {
+                Ok(status) if status.damaged == 0 => (),
+                Ok(_) => fail("repair crash: damage was left at \(k) keep=\(keep)"),
+                Error(
+                    e,
+                ) => fail("repair crash: the reopen at \(k) keep=\(keep): \(refusal_text(e))"),
+            }
+            let mut recovered = open_funded(tasks, again, c, r, options)?
+            rcr_expect(recovered, t, model, "repaired at \(k) keep=\(keep)")?
+            rcr_expect_blobs(recovered, large, blobs, "repaired at \(k) keep=\(keep)")?
+            if let Some(differ) = pack_files_differ(recovered, again)? {
+                fail("repair crash: after the repair at \(k) keep=\(keep):\(differ)")
+            }
+            if result.is_ok(host.stat(again, name)) {
+                fail("repair crash: the damaged index file was never removed")
+            }
+            if completed {
+                // The next cut and a purge work from the rebuilt index: what it
+                // calls dead goes, and new pages take over its links.
+                let mut later = clone(model)
+                let mut later_blobs = clone(blobs)
+                l96_put_bytes(mut recovered, large, 1, l96_blob_value(17, 1500))?
+                later_blobs[1u64] = Some(17)
+                rcr_fill(mut recovered, t, 0, 40, 60000, mut later)?
+                rcr_delete(mut recovered, t, 20, 30, mut later)?
+                let _ = checkpoint(mut recovered)?
+                close(take recovered)?
+                let PurgeVerified(_) = purge_crash_cut(again, c, r, tasks, false, false)? else {
+                    fail("repair crash: the purge after the repair did not finish")
+                }
+                recovered = open_funded(tasks, again, c, r, options)?
+                rcr_expect(recovered, t, later, "purged after the repair")?
+                rcr_expect_blobs(recovered, large, later_blobs, "purged after the repair")?
+            }
+            close(take recovered)?
+            let _ = csim_gate_unmount(take again, take reboot, commands)
+        }
+        if completed {
+            break
+        }
+        k += 1
+    }
+    if k == 0 {
+        fail("repair crash: the repairing open wrote nothing")
+    }
+    let _ = sim_disk_unmount(take aside, take aside_server)
+    Ok(())
+}
+
+fn csim_repair_crash_scenario(tasks: Tasks) -> Result[(), String] waits {
+    for victim in [OlderIndex, NewestHead] {
+        csim_repair_crash_case(tasks, victim) ?=> |e| "repair crash: \(refusal_text(e))"
+    }
+    Ok(())
+}
+
+// Power is cut at every write and barrier of one cut, from its first page to
+// the last file it removes. The cut writes a new index file and stops listing
+// two old ones: every pack with a table in the first is gone, and the second
+// has a table left, which the cut copies. The bugs this catches are an index
+// file published before it is durable, and an old one removed while a slot still
+// names it. The second hides from a reopen, which reads the newer slot. Oracles:
+// the rows the law wrote and made durable, and the directory listing.
+fn csim_index_cut_crash_case(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(4420)
+    let mut options = csim_index_options()
+    options.pack_bytes = 32768
+    options.probe_budget = 0
+    let (clean, clean_server, clean_gates) = csim_gate_mount(tasks, c, std.sim.fs.new())
+    let mut setup = open_funded(tasks, clean, c, r, options)?
+    let _ = law_table(mut setup, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut setup, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let mut model: List[Option[u64]] = list.new()
+    list.fill(mut model, RCR_ROWS, None)
+    for round in 0u64 .. 4 {
+        rcr_fill(mut setup, t, RCR_ROWS / 4 * round, RCR_ROWS / 4 * (round + 1), round, mut model)?
+        let _ = checkpoint(mut setup)?
+    }
+    // The cut under test covers these: no row of the second round keeps its page,
+    // and some of the third do.
+    rcr_fill(mut setup, t, RCR_ROWS / 4, RCR_ROWS / 2, 70000, mut model)?
+    rcr_fill(mut setup, t, RCR_ROWS / 2, RCR_ROWS * 11 / 16, 80000, mut model)?
+    rcr_delete(mut setup, t, RCR_ROWS / 4 + 100, RCR_ROWS / 4 + 140, mut model)?
+    close_without_cut(take setup)?
+    let (id, record) = read_page_manifest_file(clean)?
+    let old = manifest.law_index_space(clean, id, option.unwrap(record.checkpoint))?
+    let base = csim_gate_unmount(take clean, take clean_server, clean_gates)
+    let mut stops: List[String] = list.new()
+    let mut k = 0u64
+    loop forever {
+        let (d, server, gates) = csim_gate_mount(tasks, c, clone(base))
+        let mut db = open_funded(tasks, d, c, r, options)?
+        let hit = csim_arm(gates, k)
+        let completed = match checkpoint(mut db) {
+            Ok(_) => true,
+            Error(Io(Closed)) | Error(Poisoned(Closed)) => false,
+            Error(e) => fail("index crash: the cut stopped at \(k): \(refusal_text(e))"),
+        }
+        drop(take db)
+        if completed {
+            let (_, after) = read_page_manifest_file(d)?
+            csim_index_cut_reached(
+                old,
+                manifest.law_index_space(d, id, option.unwrap(after.checkpoint))?,
+                stops,
+            )?
+        }
+        let stopped_image = csim_gate_unmount(take d, take server, gates)
+        match csim_stopped(stopped_image, hit, k) {
+            Some(stop) => {
+                assert(!completed)
+                list.push(mut stops, "\(stop.op) \(stop.path)")
+            },
+            None => assert(completed),
+        }
+        for keep in [false, true] {
+            let (
+                again,
+                reboot,
+                commands,
+            ) = csim_gate_mount(tasks, c, csim_persist(stopped_image, keep))
+            let at = "after a cut stopped at \(k) keep=\(keep)"
+            rcr_slots_whole(again, at)?
+            let recovered = open_funded(tasks, again, c, r, options)?
+            rcr_expect(recovered, t, model, at)?
+            if let Some(differ) = pack_files_differ(recovered, again)? {
+                fail("index crash:\(differ), \(at)")
+            }
+            close(take recovered)?
+            let _ = csim_gate_unmount(take again, take reboot, commands)
+        }
+        if completed {
+            break
+        }
+        k += 1
+    }
+    Ok(())
+}
+
+// The cut dropped an index file without a live table and one with, and power was
+// cut at the removal of each and at the write of the new one.
+fn csim_index_cut_reached(
+    old: manifest.LawIndexSpace,
+    new: manifest.LawIndexSpace,
+    stops: List[String],
+) -> Result[(), Error] {
+    let mut emptied = 0u64
+    let mut moved = 0u64
+    for (file, _) in old.files {
+        if map.contains(new.files, file) {
+            continue
+        }
+        let mut live = 0u64
+        for (pack, (home, width)) in old.tables {
+            if home == file && width != 0 && map.contains(new.tables, pack) {
+                live += 1
+            }
+        }
+        if live == 0 {
+            emptied += 1
+        } else {
+            moved += 1
+        }
+        if !csim_stopped_on(stops, file) {
+            fail("index crash: power was never cut at the removal of p-\(file)")
+        }
+    }
+    let mut written = 0u64
+    for (file, _) in new.files {
+        if !map.contains(old.files, file) && csim_stopped_on(stops, file) {
+            written += 1
+        }
+    }
+    if emptied == 0 || moved == 0 || written != 1 {
+        fail(
+            "index crash: the cut dropped \(emptied) empty and \(moved) live index files and wrote \(written)",
+        )
+    }
+    Ok(())
+}
+
+fn csim_stopped_on(stops: List[String], seq: u64) -> bool {
+    for stop in stops {
+        if string.ends_with(stop, "p-\(seq)") || string.ends_with(stop, "p-\(seq).tmp") {
+            return true
+        }
+    }
+    false
+}
+
+fn csim_index_cut_crash_scenario(tasks: Tasks) -> Result[(), String] waits {
+    csim_index_cut_crash_case(tasks) ?=> |e| "index crash: \(refusal_text(e))"
+    Ok(())
+}
+
 // The scripted index scenarios test_store_crash_sim runs before its seeds.
 fn csim_index_scenarios(tasks: Tasks) -> Result[(), String] waits {
     csim_index_conversion_scenario(tasks)?
     csim_cut_edit_retire_scenario(tasks)?
+    csim_index_cut_crash_scenario(tasks)?
+    csim_repair_crash_scenario(tasks)?
     csim_posting_scenario(tasks)
 }

@@ -267,6 +267,220 @@ fn directory_cold_open_page_authentication(
     }
 }
 
+// A checkpoint index whose digests all match, with one untrue thing in it. The
+// first is the control: the same rewrite with nothing changed.
+type CraftedIndex: key =
+    SameIndex
+    | NodeInItself
+    | MissingFile
+    | ShortFile
+    | LongFile
+    | FullOfTables
+    | NewestTwice
+    | TablePastEnd
+
+fn crafted_name(which: CraftedIndex) -> String {
+    match which {
+        SameIndex => "the control",
+        NodeInItself => "a node that names itself",
+        MissingFile => "a file left out of the list",
+        ShortFile => "a listed size of 10",
+        LongFile => "a listed size past the file",
+        FullOfTables => "2^64-1 table bytes",
+        NewestTwice => "the newest file listed",
+        TablePastEnd => "a table that starts past its end",
+    }
+}
+
+fn craft_index(d: Dir, which: CraftedIndex) -> Result[(), Error] waits {
+    let (id, take found) = read_page_manifest_file(d)?
+    let mut record = take found
+    let root = option.unwrap(record.checkpoint)
+    let (take packs_in, take files_in) = manifest.law_index_rows(d, id, root)?
+    let mut packs = take packs_in
+    let mut files = take files_in
+    let size: u64 = list.word_le(files, 8)
+    match which {
+        SameIndex | NodeInItself => (),
+        MissingFile => {
+            files = clone(list.slice(files, 24, list.len(files)))
+        },
+        ShortFile => list.set_word_le(mut files, 8, 10u64),
+        LongFile => list.set_word_le(mut files, 8, size + 8),
+        FullOfTables => list.set_word_le(mut files, 16, 18446744073709551615u64),
+        NewestTwice => {
+            list.put_word_le(mut files, root.pack)
+            list.put_word_le(mut files, 72u64)
+            list.put_word_le(mut files, 0u64)
+        },
+        TablePastEnd => {
+            let mut at = 0u64
+            while list.word_le(packs, at + 45) == 0u64 limit list.len(packs) {
+                at += 97
+            }
+            let offset: u64 = list.word_le(packs, at + 53)
+            let width: u32 = list.word_le(packs, at + 61)
+            list.set_word_le(mut packs, at + 37, offset + int.widen(width) + 8)
+        },
+    }
+    let rows = if which == NodeInItself {
+        None
+    } else {
+        Some(take files)
+    }
+    record.checkpoint = Some(manifest.law_craft_index(d, root, packs, rows)?)
+    manifest.publish_page_manifest_bytes(d, manifest.disk_page_manifest_bytes(id, record)?)
+}
+
+fn crafted_index_refused[T](take answer: Result[T, Error], which: CraftedIndex, tool: String) {
+    match take answer {
+        Error(Corrupt(_)) => (),
+        Error(
+            take other,
+        ) => fail("crafted index \(crafted_name(which)): \(tool): \(refusal_text(other))"),
+        Ok(_) => fail("crafted index \(crafted_name(which)): \(tool) accepted it"),
+    }
+}
+
+fn crafted_files_kept(d: Dir, before: Map[String, Bytes], which: CraftedIndex, what: String) waits {
+    let after = result.unwrap(twin_files(d))
+    let mut same = map.len(after) == map.len(before)
+    for (name, raw) in before {
+        match map.get(after, name) {
+            Some(now) if now == raw => (),
+            _ => {
+                same = false
+            },
+        }
+    }
+    if !same {
+        fail("crafted index \(crafted_name(which)): a refusal changed \(what)")
+    }
+}
+
+// `pack_files_differ` names a removed index file that a table still needs, also
+// when the index no longer lists it.
+fn crafted_file_shows_missing(db: Db, d: Dir) -> Result[(), Error] waits {
+    if let Some(differ) = pack_files_differ(db, d)? {
+        fail("crafted index: the control's files differ:\(differ)")
+    }
+    let (id, record) = read_page_manifest_file(d)?
+    let (_, take files) = manifest.law_index_rows(d, id, option.unwrap(record.checkpoint))?
+    let name = manifest.paged_pack_path(list.word_le(files, 0))?
+    let whole = result.unwrap(twin_files(d))
+    craft_index(d, MissingFile)?
+    host.remove(d, name) ?=> Io
+    let differ = pack_files_differ(db, d)?
+    if differ != Some(" \(name) missing") {
+        fail(
+            "crafted index: \(name) is needed and gone, but the files differ in\(option.unwrap_or(differ, " nothing"))",
+        )
+    }
+    for (kept, raw) in whole {
+        manifest.disk_write_synced(d, kept, raw)?
+    }
+    Ok(())
+}
+
+// Every digest in these indexes is right, so only the rows themselves can give
+// them away. An open, a scrub and a restore refuse them and change no file, and
+// a repairing open brings back every row. The oracles are the rows the law
+// wrote and the bytes of the files before the refusals.
+fn cold_open_rejects_crafted_index(
+    tasks: Tasks,
+    cases: List[CraftedIndex],
+) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(4430)
+    let mut options = csim_index_options()
+    options.pack_bytes = 32768
+    options.probe_budget = 0
+    let (aside, aside_server, aside_gates) = csim_gate_mount(tasks, c, std.sim.fs.new())
+    let (clean, clean_server, clean_gates) = csim_gate_mount(tasks, c, std.sim.fs.new())
+    let mut db = open_funded(tasks, clean, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let mut model: List[Option[u64]] = list.new()
+    list.fill(mut model, RCR_ROWS, None)
+    for round in 0u64 .. 4 {
+        rcr_fill(mut db, t, RCR_ROWS / 4 * round, RCR_ROWS / 4 * (round + 1), round, mut model)?
+        let _ = checkpoint(mut db)?
+    }
+    let (take source, _) = l89s_seal_repair_source(mut db, aside, r, None)?
+    let Image(image, take grant) = take source
+    let backup_dir = result.unwrap(l89s_capture_db(mut db, aside, 0x43u8))
+    let backup_files = result.unwrap(twin_files(backup_dir))
+    close_without_cut(take db)?
+    let base = csim_gate_unmount(take clean, take clean_server, clean_gates)
+    let opening = writer_opening(Directory, 2147483648u64, default_settings())
+    for which in cases {
+        let (d, server, gates) = csim_gate_mount(tasks, c, clone(base))
+        craft_index(d, which)?
+        craft_index(backup_dir, which)?
+        let (id, record) = read_page_manifest_file(d)?
+        let root = option.unwrap(record.checkpoint)
+        let child = disk_test_directory(aside)
+        let before = result.unwrap(twin_files(d))
+        let crafted_backup = result.unwrap(twin_files(backup_dir))
+        if which == SameIndex {
+            manifest.scrub_checkpoint_index(d, id, root, 0)?
+            let mut same = open_funded(tasks, d, c, r, options)?
+            rcr_expect(same, t, model, "with a rewritten index")?
+            let mut faults: List[Fault] = list.new()
+            let mut tour = begin_scrub(mut same)?
+            let _ = scrub_to_end(mut tour, 65536, mut faults)?
+            drop(take tour)
+            if list.len(faults) != 0 {
+                fail("crafted index: the control is damaged in \(faults[0u64].file)")
+            }
+            crafted_file_shows_missing(same, d)?
+            close_without_cut(take same)?
+            let _ = result
+                .unwrap(restore(
+                tasks,
+                backup_dir,
+                child,
+                c,
+                r,
+                opening,
+                Latest,
+                restore_attempt(r),
+            ))
+        } else {
+            crafted_index_refused(open_funded(tasks, d, c, r, options), which, "open")
+            crafted_index_refused(
+                manifest.scrub_checkpoint_index(d, id, root, 18446744073709551615u64),
+                which,
+                "index scrub",
+            )
+            crafted_index_refused(scrub_directory(d, c), which, "scrub")
+            match restore(tasks, backup_dir, child, c, r, opening, Latest, restore_attempt(r)) {
+                Error(Store(Corrupt(_))) => (),
+                Error(
+                    _,
+                ) => fail("crafted index \(crafted_name(which)): restore gave another refusal"),
+                Ok(_) => fail("crafted index \(crafted_name(which)): restore accepted it"),
+            }
+            // It keeps its reservation of the target, for a retry.
+            if manifest.manifest_exists(child)? {
+                fail("crafted index \(crafted_name(which)): the refused restore founded a store")
+            }
+            crafted_files_kept(d, before, which, "the store")
+            crafted_files_kept(backup_dir, crafted_backup, which, "the backup")
+            let _ = repair_open(tasks, d, image, share_backup_open(grant), c, r)?
+            let repaired = open_funded(tasks, d, c, r, options)?
+            rcr_expect(repaired, t, model, "after the repairing open")?
+            close(take repaired)?
+        }
+        let _ = csim_gate_unmount(take d, take server, gates)
+        for (name, raw) in backup_files {
+            manifest.disk_write_synced(backup_dir, name, raw)?
+        }
+    }
+    let _ = csim_gate_unmount(take aside, take aside_server, aside_gates)
+    Ok(())
+}
+
 // An orphan pack and an obsolete segment are both eligible for AP21 cleanup.
 // Damage is injected independently, with the original byte restored between
 // attempts. A successful recovery must eventually remove both canaries.
@@ -277,6 +491,19 @@ fn directory_cold_open_rejects_damaged_base(
     c: Clock,
     r: Random,
 ) -> Result[(), Error] waits {
+    cold_open_rejects_crafted_index(
+        tasks,
+        [
+            SameIndex,
+            NodeInItself,
+            MissingFile,
+            ShortFile,
+            LongFile,
+            FullOfTables,
+            NewestTwice,
+            TablePastEnd,
+        ],
+    )?
     let dir = disk_test_directory(d)
     let mut options = csim_publication_options()
     let mut db = open_funded(tasks, dir, c, r, options)?
@@ -348,8 +575,8 @@ fn directory_cold_open_rejects_damaged_base(
 @test
 fn directory_checkpoint_index_authenticates_selected_path(d: Dir) -> Result[(), Error] waits {
     let dir = disk_test_directory(d)
-    let mut frames: List[manifest.CheckpointRecord] = list.new()
-    let mut index: Bytes = list.new()
+    let id = StoreId(hi: 3, lo: 5)
+    let mut frames: List[manifest.CheckpointFrame] = list.new()
     let mut wire: Bytes = list.new()
     list.fill(mut wire, 72, 0u8)
     for i in 0u64 .. 1025 {
@@ -365,59 +592,37 @@ fn directory_checkpoint_index_authenticates_selected_path(d: Dir) -> Result[(), 
             wire: 8,
             checksum: i,
         )
-        let row = manifest.FrameLocation(
-            wire_digest: Some(digest),
-            place,
-            class: 1,
-            image: 0,
-            outgoing: list.new(),
-            family: 0,
-            parent: 0,
-            sources: list.new(),
-        )
-        let links = manifest.append_checkpoint_links(mut index, place.stamp, row, list.new())?
-        list.push(
-            mut frames,
-            manifest.CheckpointRecord(
-                frame: manifest.CheckpointFrame(place, class: 1, digest),
-                links,
-            ),
-        )
+        list.push(mut frames, manifest.CheckpointFrame(place, class: 1, digest))
     }
-    let first_leaf = list.len(index)
-    let root = manifest.encode_checkpoint_index(frames, mut index)?
-    manifest.disk_write_synced(dir, "index", index)?
+    let root = manifest.law_write_pack_index(dir, id, 2, 1, frames)?
     manifest.disk_write_synced(dir, "p-1", wire)?
-    let mut file = host.open(dir, "index", Read) ?=> Io
-    for i in [0u64, 31u64, 32u64, 1023u64, 1024u64] {
-        let frame = frames[i].frame
-        let Some(
-            found,
-        ) = manifest.find_checkpoint_frame(mut file, "index", root, frame.place.stamp)? else {
-            fail("checkpoint index lost a frame")
-        }
+    for i in [0u64, 7u64, 8u64, 1023u64, 1024u64] {
+        let frame = frames[i]
+        let found = manifest.law_find_frame(dir, id, root, frame.place)?
         let frame_bytes = manifest.read_checkpoint_frame(dir, found, frame.place, 1)?
         if found != frame || list.word_le(frame_bytes, 16) != i {
             fail("checkpoint index returned a different frame")
         }
-        let absent = manifest.find_checkpoint_frame(mut file, "index", root, frame.place.stamp + 1)?
-        if absent != None {
-            fail("checkpoint index confused an absent stamp with a neighbor")
+        let mut later = frame.place
+        later.offset += 1
+        let mut renamed = frame.place
+        renamed.stamp += 1
+        for absent in [later, renamed] {
+            match manifest.law_find_frame(dir, id, root, absent) {
+                Error(Corrupt(_)) => (),
+                _ => fail("checkpoint index confused an absent frame with a neighbor"),
+            }
         }
     }
     // A changed leaf outside the lookup path must not affect its sibling.
-    l66_flip_byte(dir, "index", first_leaf + 1)?
-    let far = frames[1024u64].frame
-    let Some(
-        found,
-    ) = manifest.find_checkpoint_frame(mut file, "index", root, far.place.stamp)? else {
-        fail("unrelated index corruption hid a frame")
-    }
-    match manifest.find_checkpoint_frame(mut file, "index", root, 1) {
-        Error(Corrupt(fault)) if fault.file == "index" && fault.offset == first_leaf => (),
+    let index = manifest.paged_pack_path(root.pack)?
+    l66_flip_byte(dir, index, 73)?
+    let far = frames[1024u64]
+    let found = manifest.law_find_frame(dir, id, root, far.place)?
+    match manifest.law_find_frame(dir, id, root, frames[0u64].place) {
+        Error(Corrupt(fault)) if fault.file == index && fault.offset == 72 => (),
         _ => fail("changed index leaf accepted"),
     }
-    host.close(take file) ?=> Io
     l66_flip_byte(dir, "p-1", far.place.offset + 16)?
     match manifest.read_checkpoint_frame(dir, found, far.place, 1) {
         Error(Corrupt(fault)) if fault.file == "p-1" && fault.offset == far.place.offset => Ok(()),
@@ -445,15 +650,7 @@ fn directory_checkpoint_publishes_frame_index(
             fail("checkpoint published without its frame index")
         }
         manifest.check_checkpoint_root(dir, id, index)?
-        let path = manifest.paged_pack_path(index.pack)?
-        let mut file = host.open(dir, path, Read) ?=> Io
-        let tables = manifest.checkpoint_tables(mut file, path, index)?
-        let Some(
-            frame,
-        ) = manifest.find_checkpoint_frame(mut file, path, tables.frames, place.stamp)? else {
-            fail("published index lost a live leaf")
-        }
-        host.close(take file) ?=> Io
+        let frame = manifest.law_find_frame(dir, id, index, place)?
         let _ = manifest.read_checkpoint_frame(dir, frame, place, 0)?
         if pass == 0 {
             let mut reopened = open_funded(tasks, dir, c, r, options)?

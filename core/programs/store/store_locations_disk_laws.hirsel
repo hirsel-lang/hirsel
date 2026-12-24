@@ -14,7 +14,7 @@ pkg fn scan_location_storage_charge(known: PageLocations) -> u64 {
     if let Some(node) = root {
         total = int.saturating_add(total, location_edge_charge(node))
     }
-    total
+    int.saturating_add(total, directory_charge(known))
 }
 
 fn location_edge_charge(n: Arc[std.omap.Node[u64, FrameLocation]]) -> u64 {
@@ -82,42 +82,293 @@ pkg fn law_families_match(known: PageLocations) -> bool {
     owning == map.len(pages)
 }
 
-pkg type LawIndexedEdges {
-    outgoing: List[u64],
-    parents: List[u64]
+pkg type LawIndexedFrame {
+    frame: CheckpointFrame,
+    outgoing: List[u64]
 }
 
-// The edges each row of a written index names.
-pkg fn law_indexed_edges(
+// Every row of a written index, by the place of its frame.
+pkg fn law_indexed_frames(
     d: Dir,
     id: store.StoreId,
     root: page_layout.CheckpointRoot,
-) -> Result[Map[u64, LawIndexedEdges], store.Error] waits {
-    let mut file = open_checkpoint_index(d, id, root)?
-    let path = paged_pack_path(root.pack)?
-    let tables = checkpoint_tables(mut file, path, root)?
-    let mut reader = FoldReader(
-        file: take file,
-        path: take path,
-        frames: tables.frames,
-        end: root.node.offset,
-        limit: 0,
-        live: map.new(),
-        nodes: map.new(),
-        parents: map.new(),
-    )
-    let mut found: Map[u64, LawIndexedEdges] = map.new()
-    let mut cursor = fold_cursor(mut reader)?
-    while let Some((record, end)) = fold_next(mut reader, mut cursor)? forever {
-        let row = checkpoint_location(mut reader.file, reader.path, record, end)?
-        map.insert(
-            mut found,
-            row.location.place.stamp,
-            LawIndexedEdges(outgoing: clone(row.location.outgoing), parents: clone(row.parents)),
-        )
+) -> Result[Map[(u64, u64), LawIndexedFrame], store.Error] waits {
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    let rows = view directory.packs.levels[0u64]
+    let mut found: Map[(u64, u64), LawIndexedFrame] = map.new()
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let at = DIRECTORY_SHAPE.width * i
+        let seq: u64 = list.word_le(rows, at)
+        let table = directory_table(rows, at)
+        if table.root.pack == 0 {
+            continue
+        }
+        let class = directory_pack(paged_pack_path(root.pack)?, rows, at)?.class
+        let (raw, frames) = read_table(mut input, seq, class, table)?
+        for row in frames {
+            map.insert(
+                mut found,
+                (seq, row.frame.place.offset),
+                LawIndexedFrame(frame: row.frame, outgoing: table_children(raw, row)?),
+            )
+        }
     }
-    close_fold_reader(take reader)?
+    close_index_input(mut input)?
     Ok(take found)
+}
+
+// The table of each listed pack with its index file and width, the bytes of the
+// nodes above the tables, and the size of each index file on disk.
+pkg type LawIndexSpace {
+    tables: Map[u64, (u64, u64)],
+    nodes: u64,
+    files: Map[u64, u64]
+}
+
+pkg fn law_index_space(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[LawIndexSpace, store.Error] waits {
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    close_index_input(mut input)?
+    let mut space = LawIndexSpace(tables: map.new(), nodes: CHECKPOINT_HEAD_WIDTH, files: map.new())
+    let rows = view directory.packs.levels[0u64]
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let at = DIRECTORY_SHAPE.width * i
+        let table = directory_table(rows, at)
+        let seq: u64 = list.word_le(rows, at)
+        map.insert(mut space.tables, seq, (table.root.pack, index_table_bytes(table)))
+    }
+    let mut nodes: Map[u64, u64] = map.new()
+    add_tree_files(directory.packs, mut nodes)?
+    add_tree_files(directory.files, mut nodes)?
+    for (_, width) in nodes {
+        space.nodes += width
+    }
+    for file in index_files_of(directory.files.levels[0u64], root, 0)? {
+        let size = disk_io(host.stat(d, paged_pack_path(file.seq)?))?.size
+        map.insert(mut space.files, file.seq, size)
+    }
+    Ok(take space)
+}
+
+// Every index file that a table or a node of either tree lies in and the newest,
+// then every file the `files` rows name. The two are read apart, so the first
+// also tells what the second leaves out.
+pkg fn law_index_needs(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[(List[u64], List[u64]), store.Error] waits {
+    let mut input = index_input(d, id)
+    let head = read_checkpoint_head(mut input, root)?
+    let packs = read_index_tree(mut input, DIRECTORY_SHAPE, head.packs)?
+    let files = read_index_tree(mut input, FILES_SHAPE, head.files)?
+    close_index_input(mut input)?
+    let mut held: Map[u64, u64] = map.new()
+    map.insert(mut held, root.pack, 0)
+    add_tree_files(packs, mut held)?
+    add_tree_files(files, mut held)?
+    let rows = view packs.levels[0u64]
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
+        if table.root.pack != 0 {
+            map.insert(mut held, table.root.pack, 0)
+        }
+    }
+    let mut needs: List[u64] = list.new()
+    for (seq, _) in held {
+        list.push(mut needs, seq)
+    }
+    list.sort_ordered(mut needs)
+    let mut listed: List[u64] = list.new()
+    let names = view files.levels[0u64]
+    for i in 0 .. list.len(names) / FILES_SHAPE.width {
+        list.push(mut listed, list.word_le(names, FILES_SHAPE.width * i))
+    }
+    Ok((take needs, take listed))
+}
+
+// The rows of both trees a checkpoint head names: `packs`, then `files`.
+pkg fn law_index_rows(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[(Bytes, Bytes), store.Error] waits {
+    let mut input = index_input(d, id)
+    let directory = read_checkpoint_directory(mut input, root)?
+    close_index_input(mut input)?
+    Ok((clone(directory.packs.levels[0u64]), clone(directory.files.levels[0u64])))
+}
+
+fn law_put_node(mut out: Bytes, seq: u64, node: Bytes) -> page_layout.CheckpointRoot {
+    let offset = list.len(out)
+    list.append(mut out, node)
+    page_layout.CheckpointRoot(
+        pack: seq,
+        node: page_layout.CheckpointExtent(
+            offset,
+            width: int.narrow(list.len(node)),
+            digest: std.sha256.hash(node),
+        ),
+    )
+}
+
+fn law_put_tree(
+    mut out: Bytes,
+    seq: u64,
+    shape: IndexShape,
+    leaves: Bytes,
+) -> Result[page_layout.CheckpointRoot, store.Error] {
+    let mut rows = clone(leaves)
+    let mut form = shape
+    for level in 0u64 .. 16 {
+        let count = list.len(rows) / form.width
+        let mut above: Bytes = list.new()
+        let mut last = no_checkpoint_root()
+        let mut from = 0u64
+        while from < count limit count {
+            let through = order.min(count, from + form.fanout)
+            let mut node: Bytes = [int.truncate(level)]
+            list.append(mut node, list.slice(rows, form.width * from, form.width * through))
+            last = law_put_node(mut out, seq, node)
+            let key: u64 = list.word_le(rows, form.width * (through - 1))
+            list.put_word_le(mut above, key)
+            put_checkpoint_ref(mut above, last)?
+            from = through
+        }
+        if count <= form.fanout {
+            return Ok(last)
+        }
+        rows = take above
+        form = BRANCH_SHAPE
+    }
+    fail("the law's tree has too many levels")
+}
+
+// Writes the newest index file again with other rows in both trees, every
+// reference to them correct. No `files` rows means a `files` node that names
+// itself as its only child.
+pkg fn law_craft_index(
+    d: Dir,
+    root: page_layout.CheckpointRoot,
+    packs: Bytes,
+    files: Option[Bytes],
+) -> Result[page_layout.CheckpointRoot, store.Error] waits {
+    let path = paged_pack_path(root.pack)?
+    let raw = disk_read_paged_file(d, path, 67108864)?
+    let mut out = clone(list.slice(raw, 0, list.len(raw) - CHECKPOINT_HEAD_WIDTH))
+    let directory = law_put_tree(mut out, root.pack, DIRECTORY_SHAPE, packs)?
+    let names = match view files {
+        Some(rows) => law_put_tree(mut out, root.pack, FILES_SHAPE, rows)?,
+        None => {
+            let mut node: Bytes = [1u8]
+            list.put_word_le(mut node, 1099511627776u64)
+            put_checkpoint_ref(
+                mut node,
+                page_layout.CheckpointRoot(
+                    pack: root.pack,
+                    node: page_layout.CheckpointExtent(
+                        offset: list.len(out),
+                        width: 61,
+                        digest: [0; 32],
+                    ),
+                ),
+            )?
+            law_put_node(mut out, root.pack, node)
+        },
+    }
+    let mut head: Bytes = list.new()
+    put_checkpoint_ref(mut head, directory)?
+    put_checkpoint_ref(mut head, names)?
+    let fresh = law_put_node(mut out, root.pack, head)
+    disk_write_synced(d, path, out)?
+    Ok(fresh)
+}
+
+// An index of one pack whose frames have no children.
+pkg fn law_write_pack_index(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    pack: u64,
+    frames: List[CheckpointFrame],
+) -> Result[page_layout.CheckpointRoot, store.Error] waits {
+    let mut output = index_output(d, id, seq, false)?
+    let mut draft = table_draft(output)
+    let mut live = 0u64
+    for frame in frames {
+        add_table_frame(mut output, mut draft, frame, list.new())?
+        live += int.widen(frame.place.logical)
+    }
+    let table = finish_table(mut output, take draft)?
+    let row = pages.PagePack(
+        class: frames[0u64].class,
+        frames: int.narrow(list.len(frames)),
+        live,
+        payload_bytes: live,
+        index: 0,
+    )
+    let mut rows: Bytes = list.new()
+    put_directory_row(mut rows, pack, directory_pack_row(row), table)?
+    let (
+        root,
+        _,
+        _,
+    ) = write_index_directory(
+        take output,
+        None,
+        None,
+        take rows,
+        map.new(),
+        index_table_bytes(table),
+    )?
+    Ok(root)
+}
+
+pkg fn law_find_frame(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+    place: page_layout.LocatedFrame,
+) -> Result[CheckpointFrame, store.Error] waits {
+    let mut source = open_checkpoint_reader(d, id, root, 18446744073709551615u64)?
+    let found = reader_frame_row(mut source, place)
+    close_checkpoint_reader(take source)?
+    found
+}
+
+// Two roots and an older copy of the newer root. An edge from the
+// middle row back to the newer one must not revive the older copy.
+fn check_checkpoint_link_order() -> Result[(), store.Error] {
+    let mut rows: List[TablePosition] = list.new()
+    let mut raw = list.filled(8 + 3 * TABLE_SHAPE.width, 0u8)
+    for stamp in [3u64, 2u64, 3u64] {
+        let at = 8 + TABLE_SHAPE.width * list.len(rows)
+        list.set_word_le(mut raw, at, 72u64 + 49 * list.len(rows))
+        list.set_word_le(mut raw, at + 8, stamp)
+        list.set_word_le(mut raw, at + 16, 33u32)
+        list.set_word_le(mut raw, at + 20, 33u32)
+        if stamp == 2 {
+            list.set_word_le(mut raw, at + 64, 1u32)
+        }
+        list.push(mut rows, TablePosition(at, links: 0))
+    }
+    for child in [0u64, 2u64, 3u64] {
+        list.set_word_le(mut raw, 0, child)
+        let mut waiting: Map[u64, WaitingFrame] = map.new()
+        expect_frame(mut waiting, 2, HolderSource(0, 2, 0))?
+        expect_frame(mut waiting, 3, HolderSource(0, 3, 0))?
+        let mut known = new_page_locations()
+        match load_table_rows(mut known, "index", raw, 2, 0, rows, map.new(), mut waiting) {
+            Error(Corrupt(Fault(why: Order, ..))) => (),
+            _ => fail("checkpoint accepted a zero, self or backward link"),
+        }
+    }
+    Ok(())
 }
 
 fn check_page_location_closure() -> Result[(), store.Error] {
@@ -165,6 +416,7 @@ fn check_page_location_closure() -> Result[(), store.Error] {
         add_location(mut installed, page_layout.page_frame(ptr), 0, 0, take outgoing)?
         add_page_source(mut installed, parent, HolderSource(0, parent, 0))?
     }
+    check_checkpoint_link_order()?
     let mut moved: List[u64] = list.with_capacity(1)
     list.push(mut moved, 1)
     let marked = relocation_ancestors(installed, moved)

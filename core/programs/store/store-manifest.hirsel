@@ -1,4 +1,17 @@
-const CHECKPOINT_ENVELOPE: u32 = 0x58444943
+// Where a MANIFEST lives. Only a Directory has a checkpoint index, and its
+// envelope word is that index's format.
+pkg type ManifestMedium: key = DirectoryMedium | ObjectMedium
+
+const DIRECTORY_ENVELOPE: u32 = 0x58444944
+
+const OBJECT_ENVELOPE: u32 = 0x58444943
+
+fn manifest_envelope(medium: ManifestMedium) -> u32 noalloc {
+    match medium {
+        DirectoryMedium => DIRECTORY_ENVELOPE,
+        ObjectMedium => OBJECT_ENVELOPE,
+    }
+}
 
 pkg const MANIFEST_FIXED_BYTES: u64 = 292
 
@@ -112,7 +125,7 @@ pkg fn place_manifest_digest(
     mut m: PageManifest,
 ) -> Result[Inline[u8, 48], store.Error] {
     m.checkpoint_sig = None
-    let unsigned = disk_page_manifest_bytes(id, m)?
+    let unsigned = object_page_manifest_bytes(id, m)?
     Ok(std.sha384.hash(list.slice(unsigned, 72, list.len(unsigned))))
 }
 
@@ -244,22 +257,32 @@ pkg fn disk_read_page_manifest(
     path: String,
     raw: Bytes,
 ) -> Result[(store.StoreId, PageManifest), store.Error] {
-    let (id, take page, _) = parse_page_manifest(path, raw)?
+    let (id, take page, _) = parse_page_manifest(path, raw, DirectoryMedium)?
     Ok((id, take page))
 }
 
 pkg fn read_digested_manifest(
     path: String,
     raw: Bytes,
+    medium: ManifestMedium,
 ) -> Result[(store.StoreId, DigestedManifest), store.Error] {
-    let (id, take page, sig_at) = parse_page_manifest(path, raw)?
+    let (id, take page, sig_at) = parse_page_manifest(path, raw, medium)?
     let body_digest = std.sha384.hash(list.slice(raw, 72, sig_at))
     Ok((id, DigestedManifest(page: take page, body_digest)))
+}
+
+pkg fn object_read_page_manifest(
+    path: String,
+    raw: Bytes,
+) -> Result[(store.StoreId, PageManifest), store.Error] {
+    let (id, take page, _) = parse_page_manifest(path, raw, ObjectMedium)?
+    Ok((id, take page))
 }
 
 fn parse_page_manifest(
     path: String,
     raw: Bytes,
+    medium: ManifestMedium,
 ) -> Result[(store.StoreId, PageManifest, u64), store.Error] {
     let header = disk_read_header(path, raw, 1, None, None)?
     let mut origin: Option[RestoreOrigin] = None
@@ -326,7 +349,7 @@ fn parse_page_manifest(
                 if let Some(_) = found {
                     return Error(format.disk_fault(path, at, Malformed))
                 }
-                found = Some(decode_page_manifest(path, payload, header.context.seq)?)
+                found = Some(decode_page_manifest(path, payload, header.context.seq, medium)?)
             } else {
                 room += frame.end - at
                 if room > UNKNOWN_ROOM {
@@ -352,6 +375,21 @@ fn parse_page_manifest(
 }
 
 pkg fn disk_page_manifest_bytes(id: store.StoreId, m: PageManifest) -> Result[Bytes, store.Error] {
+    page_manifest_bytes(id, m, DirectoryMedium)
+}
+
+pkg fn object_page_manifest_bytes(
+    id: store.StoreId,
+    m: PageManifest,
+) -> Result[Bytes, store.Error] {
+    page_manifest_bytes(id, m, ObjectMedium)
+}
+
+fn page_manifest_bytes(
+    id: store.StoreId,
+    m: PageManifest,
+    medium: ManifestMedium,
+) -> Result[Bytes, store.Error] {
     let size = page_manifest_size(m)
     if size > manifest_limit(m.limits) {
         return Error(Limit(Manifest))
@@ -363,7 +401,7 @@ pkg fn disk_page_manifest_bytes(id: store.StoreId, m: PageManifest) -> Result[By
             + swap_receipt_bytes(m.swap_receipt)
             + base_signature_frame_bytes(m.checkpoint_sig),
     )
-    fill_page_manifest_file(mut raw, id, m)?
+    fill_page_manifest_file(mut raw, id, m, medium)?
     Ok(take raw)
 }
 
@@ -371,6 +409,7 @@ pkg fn fill_page_manifest_file(
     mut raw: Bytes,
     id: store.StoreId,
     m: PageManifest,
+    medium: ManifestMedium,
 ) -> Result[(), store.Error] {
     let size = page_manifest_size(m)
     if size > manifest_limit(m.limits) {
@@ -378,7 +417,7 @@ pkg fn fill_page_manifest_file(
     }
     let context = format.DiskContext(store: id, role: 1, seq: m.generation)
     begin_page_manifest_file(mut raw, context)?
-    append_page_manifest(mut raw, m)?
+    append_page_manifest(mut raw, m, medium)?
     seal_page_manifest_file(mut raw, context, m.fence)?
     append_restore_origin(mut raw, context, m.origin)?
     append_horizon(mut raw, context, m.horizon)?
@@ -719,6 +758,16 @@ pkg fn check_existing_manifest_headers(d: Dir) -> Result[bool, store.Error] wait
         (None, Some(Error(take err))) => Error(take err),
         (None, None) => Ok(false),
     }
+}
+
+// An older Store is refused before anything is written, its LOCK included. Under
+// that lock both slots are read again. Damage is left for then: a live writer
+// may be replacing a slot now.
+pkg fn refuse_older_manifest(d: Dir) -> Result[(), store.Error] waits {
+    for slot in [MANIFEST_A, MANIFEST_B] {
+        let _ = decode_manifest_slot_raw(slot, read_manifest_slot_raw(d, slot)?)?
+    }
+    Ok(())
 }
 
 type ManifestSlotRaw = RawAbsent | RawCorrupt(store.Error) | RawBytes(Bytes)
@@ -1623,6 +1672,9 @@ pkg type ValidatedPageManifest {
     lineage: Lineage,
     graph: PageGraph,
     allow_tiered: bool,
+    // The newest is always listed. Empty beside a checkpoint: a repairing open
+    // could not read the list.
+    index_files: List[IndexFile],
     checkpoint_cache: Option[Arc[pages.CheckpointCache]]
 }
 
@@ -1681,6 +1733,7 @@ pkg fn cleanup_directory_files_with_extras(
     d: Dir,
     inventory: Map[u64, pages.PagePack],
     extra_protected: Option[View[Map[u64, ()]]],
+    keep_below: u64,
     journal_floor: u64,
     remove_manifest_tmp: bool,
     orphan_end_seq: Option[u64],
@@ -1731,7 +1784,8 @@ pkg fn cleanup_directory_files_with_extras(
                     } else {
                         !suffixed
                             && (
-                                map.contains(inventory, seq)
+                                seq < keep_below
+                                    || map.contains(inventory, seq)
                                     || match extra_protected {
                                         Some(held) => map.contains(held, seq),
                                         None => false,

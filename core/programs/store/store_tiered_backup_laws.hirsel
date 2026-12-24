@@ -1026,9 +1026,14 @@ fn test_l100_c_backup_restore_zero_live_pin_and_idle(
     }
 }
 
+// The Bucket signs its base MANIFEST. The signature covers the Bucket's bytes,
+// so no copy may carry it.
 fn residency_export_law(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
     let sim = df_complete_expired_sim(tasks, c, 37589)
-    let auth = bucket_law_authority(sim, tasks, "spare.test", 72)?
+    let auth = with_checkpoint_signer(
+        bucket_law_authority(sim, tasks, "spare.test", 72)?,
+        b6_checkpoint_sign(b6_rfc8032_test1()),
+    )
     let opts = exit_open_opts(true, 1)
     let mut db = open_authority_funded(tasks, take auth, sim.time, r, opts)
         ?=> |Refusal(error: take e, ..)| take e
@@ -1071,12 +1076,39 @@ fn residency_export_law(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(),
     let _ = result.unwrap(export_copy(take backup))
     release_export(mut db, backup_attempt)
     close(take db)?
-    let _ = bucket_law_finish(take sim)
+    let report = bucket_law_finish(take sim)
+    let mut signed = 0u64
+    for (key, object) in report.objects {
+        if string.starts_with(std.path.name(key), "m-") {
+            // The reader takes the disk header, without the Bucket's epoch.
+            let mut raw = clone(object.data)
+            let context = format.DiskContext(
+                store: StoreId(hi: list.word_le(raw, 32), lo: list.word_le(raw, 40)),
+                role: 1,
+                seq: list.word_le(raw, 56),
+            )
+            let header = types.capacity(format.disk_header_bytes(context, 0, 0, raw[30]))?
+            for i in 0u64 .. 72 {
+                raw[i] = header[i]
+            }
+            let (_, base) = manifest.object_read_page_manifest(key, raw)?
+            if option.is_some(base.checkpoint_sig) {
+                signed += 1
+            }
+        }
+    }
+    if signed == 0 {
+        fail("the Bucket of the copies has no signed MANIFEST")
+    }
     for tiered in [false, true] {
         let source = if tiered {
             backup_dir
         } else {
             exported.dir
+        }
+        let (_, copied) = read_page_manifest_file(source)?
+        if option.is_some(copied.checkpoint_sig) {
+            fail("a Directory copy kept the signature of the Bucket's MANIFEST")
         }
         let child_dir = disk_test_directory(d)
         let _ = result
@@ -2302,6 +2334,123 @@ fn purge_recovers_at_every_barrier(tasks: Tasks) -> Result[(), Error] waits {
                 break
             }
             k += 1
+        }
+    }
+    Ok(())
+}
+
+const PIC_ROWS: u64 = 12000
+
+// A purge while an old index file holds the table of a pack with purged rows
+// beside many tables that stay live, so nothing but the purge rewrites it. The
+// bugs this catches are a purge that answers PurgeVerified and leaves that table,
+// whose rows still describe the purged pages, and one that removes the file
+// before its live tables are durable elsewhere. Oracles: the rows the law wrote,
+// and the digests the first index had for the frames of each pack that is gone.
+@test
+fn purge_erases_index_tables_at_every_barrier(tasks: Tasks) -> Result[(), Error] waits {
+    purge_index_crash_case(tasks, false)?
+    purge_index_crash_case(tasks, true)
+}
+
+fn purge_index_crash_case(tasks: Tasks, writer: bool) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(4440)
+    let mut options = csim_index_options()
+    options.compact_permille = 0
+    options.pack_bytes = 32768
+    let (source, setup, commands) = csim_gate_mount(tasks, c, std.sim.fs.new())
+    let mut db = open_funded(tasks, source, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let mut model: List[Option[u64]] = list.new()
+    list.fill(mut model, PIC_ROWS, None)
+    rcr_fill(mut db, t, 0, PIC_ROWS, 0, mut model)?
+    let _ = checkpoint(mut db)?
+    rcr_delete(mut db, t, 1000, 1040, mut model)?
+    let _ = checkpoint(mut db)?
+    close_without_cut(take db)?
+    let (id, record) = read_page_manifest_file(source)?
+    let root = option.unwrap(record.checkpoint)
+    let old = manifest.law_index_space(source, id, root)?
+    let frames = manifest.law_indexed_frames(source, id, root)?
+    let base = csim_gate_unmount(take source, take setup, commands)
+    let mut k = 0u64
+    loop forever {
+        let (d, server, gates) = csim_gate_mount(tasks, c, clone(base))
+        let hit = csim_arm(gates, k)
+        let completed = match purge_crash_cut(d, c, r, tasks, false, writer) {
+            Ok(PurgeVerified(_)) => true,
+            Error(Io(Closed)) | Error(Poisoned(Closed)) => false,
+            Error(e) => fail("index purge at \(k): \(refusal_text(e))"),
+            _ => fail("index purge: unexpected result at \(k)"),
+        }
+        let image = csim_gate_unmount(take d, take server, gates)
+        assert(completed == option.is_none(csim_stopped(image, hit, k)))
+        for keep in [false, true] {
+            let (root_dir, reboot, again) = csim_gate_mount(tasks, c, csim_persist(image, keep))
+            let at = "after a purge stopped at \(k) keep=\(keep) writer=\(writer)"
+            rcr_slots_whole(root_dir, at)?
+            let PurgeVerified(_) = purge_crash_cut(root_dir, c, r, tasks, false, writer)? else {
+                fail("index purge: not finished \(at)")
+            }
+            purge_index_erased(root_dir, old, frames, at)?
+            let recovered = open_funded(tasks, root_dir, c, r, options)?
+            rcr_expect(recovered, t, model, at)?
+            if let Some(differ) = pack_files_differ(recovered, root_dir)? {
+                fail("index purge:\(differ), \(at)")
+            }
+            close(take recovered)?
+            let _ = csim_gate_unmount(take root_dir, take reboot, again)
+        }
+        if completed {
+            break
+        }
+        k += 1
+    }
+    Ok(())
+}
+
+// No file holds the digest of a frame whose pack the purge retired, and the
+// index file that held its table had enough live tables to stay otherwise.
+fn purge_index_erased(
+    d: Dir,
+    old: manifest.LawIndexSpace,
+    frames: Map[(u64, u64), manifest.LawIndexedFrame],
+    at: String,
+) -> Result[(), Error] waits {
+    let (id, record) = read_page_manifest_file(d)?
+    let new = manifest.law_index_space(d, id, option.unwrap(record.checkpoint))?
+    let mut mixed = false
+    for (file, size) in old.files {
+        let mut live = 0u64
+        let mut dead = 0u64
+        for (pack, (home, width)) in old.tables {
+            if home == file {
+                if map.contains(new.tables, pack) {
+                    live += width
+                } else {
+                    dead += width
+                }
+            }
+        }
+        mixed = mixed || (dead != 0 && 2 * live >= size)
+    }
+    if !mixed {
+        fail("index purge: no index file held a purged table beside enough live ones")
+    }
+    let mut files: List[std.dir.Entry] = list.new()
+    std.dir.list(d, mut files, None) ?=> |_| Missing("the store directory did not list")
+    for file in files {
+        let raw = manifest.disk_read_paged_file(d, file.name, 33554432)?
+        for ((pack, offset), row) in frames {
+            if map.contains(new.tables, pack) {
+                continue
+            }
+            if option
+                .is_some(list.find_bytes(raw, 0, bytebuf.view_inline(row.frame.digest, 0, 32))) {
+                fail("index purge: \(file.name) still describes p-\(pack) at \(offset), \(at)")
+            }
         }
     }
     Ok(())

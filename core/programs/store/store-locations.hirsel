@@ -30,9 +30,14 @@ pkg type FrameLocation: shareable + send {
 // charged when it is added and refunded when its last source goes.
 // families has each family's live members, oldest first. A frame names a
 // family exactly while one of its members has the frame in `outgoing`.
+// directory is what the next cut's index keeps from the installed one. Without
+// it that cut writes every table again.
 pkg type PageLocations: send {
     pending: Option[Arc[PageManifest]],
     checkpoint: Option[page_layout.CheckpointRoot],
+    // None until there is an index, so a new Store allocates nothing for it.
+    index_files: Option[Arc[List[IndexFile]]],
+    directory: Option[Arc[CheckpointDirectory]],
     frames: DiskIndex[u64, FrameLocation],
     families: DiskIndex[u64, List[u64]],
     packs: DiskIndex[u64, pages.PagePack],
@@ -45,6 +50,8 @@ pkg fn new_page_locations() -> PageLocations {
     PageLocations(
         pending: None,
         checkpoint: None,
+        index_files: None,
+        directory: None,
         frames: disk_index(),
         families: disk_index(),
         packs: disk_index(),
@@ -58,6 +65,8 @@ pkg fn share_page_locations(known: PageLocations) -> PageLocations {
     PageLocations(
         pending: clone(known.pending),
         checkpoint: known.checkpoint,
+        index_files: clone(known.index_files),
+        directory: clone(known.directory),
         frames: disk_index_share(known.frames),
         families: disk_index_share(known.families),
         packs: disk_index_share(known.packs),
@@ -73,6 +82,20 @@ fn frame_charge(location: FrameLocation) -> u64 {
         return width - 8
     }
     int.widen(location.image)
+}
+
+pkg fn listed_index_files(known: PageLocations) -> Option[View[List[IndexFile]]] in known {
+    match view known.index_files {
+        Some(files) => Some(view files),
+        None => None,
+    }
+}
+
+pkg fn shared_index_files(take files: List[IndexFile]) -> Option[Arc[List[IndexFile]]] {
+    if list.is_empty(files) {
+        return None
+    }
+    Some(arc.new(take files))
 }
 
 fn image_width(image: page_layout.Image) -> u16 {
@@ -95,8 +118,30 @@ pkg fn location_storage_charge(known: PageLocations) -> u64 {
             int.saturating_add(records, packs),
             int.saturating_add(members, families),
         ),
-        int.saturating_add(known.frames.payload, known.families.payload),
+        int.saturating_add(
+            int.saturating_add(known.frames.payload, known.families.payload),
+            directory_charge(known),
+        ),
     )
+}
+
+pkg fn directory_charge(known: PageLocations) -> u64 {
+    let mut total = 0u64
+    if let Some(files) = view known.index_files {
+        total += option.unwrap(charge.counted(bytes[List[IndexFile]]))
+            + bytes[IndexFile] * list.capacity(files)
+    }
+    if let Some(held) = view known.directory {
+        total += option.unwrap(charge.counted(bytes[CheckpointDirectory]))
+            + bytes[Bytes] * (list.capacity(held.packs.levels) + list.capacity(held.files.levels))
+        for level in held.packs.levels {
+            total += list.capacity(level)
+        }
+        for level in held.files.levels {
+            total += list.capacity(level)
+        }
+    }
+    total
 }
 
 pkg fn frame_edge_charge(record: FrameLocation) -> u64 {
@@ -124,10 +169,12 @@ pkg fn live_pack_sequences(known: PageLocations) -> List[u64] {
             list.push(mut result, seq)
         }
     }
-    if let Some(index) = known.checkpoint {
-        list.push(mut result, index.pack)
-        list.sort_ordered(mut result)
+    if let Some(listed) = listed_index_files(known) {
+        for file in listed {
+            list.push(mut result, file.seq)
+        }
     }
+    list.sort_ordered(mut result)
     take result
 }
 
@@ -172,17 +219,17 @@ fn owned_by(row: FrameLocation, source: IncomingEdge) -> bool {
     list.contains(row.sources, source)
 }
 
-fn add_owner(mut row: FrameLocation, source: IncomingEdge) {
+fn add_owner(mut parent: u64, mut sources: List[IncomingEdge], source: IncomingEdge) {
     if let FamilySource(family) = source {
-        if owned_by(row, source) {
+        if parent == family || list.contains(sources, source) {
             return
         }
-        if row.parent == 0 {
-            row.parent = family
+        if parent == 0 {
+            parent = family
             return
         }
     }
-    list.push(mut row.sources, source)
+    list.push(mut sources, source)
 }
 
 fn drop_owner(mut row: FrameLocation, source: IncomingEdge) {
@@ -322,7 +369,7 @@ pkg fn add_page_source(
             stamp,
             frame_edge_charge,
             fn(mut location: FrameLocation) {
-                add_owner(mut location, source)
+                add_owner(mut location.parent, mut location.sources, source)
             },
         ))?
         if changed == None {
@@ -371,7 +418,7 @@ fn insert_location(
         sources: list.new(),
     )
     if let Some(edge) = source {
-        add_owner(mut item, edge)
+        add_owner(mut item.parent, mut item.sources, edge)
     }
     let charge = frame_charge(item)
     types.capacity(disk_index_put(mut known.frames, ptr.stamp, take item, frame_edge_charge))?
@@ -387,22 +434,36 @@ fn insert_location(
     Ok(())
 }
 
-fn add_location_holder(
-    mut known: PageLocations,
+fn visit_location_holder[S](
+    mut state: S,
     kind: u8,
     holder: u64,
     roots: pages.LocatedRoots,
+    visit: scoped fn(mut S, u64, IncomingEdge) -> Result[(), store.Error],
 ) -> Result[(), store.Error] {
-    add_page_source(mut known, roots.collections.stamp, HolderSource(kind, holder, 0))?
-    add_page_source(mut known, roots.streams.stamp, HolderSource(kind, holder, 1))?
-    add_page_source(mut known, roots.catalog.stamp, HolderSource(kind, holder, 2))?
+    visit(mut state, roots.collections.stamp, HolderSource(kind, holder, 0))?
+    visit(mut state, roots.streams.stamp, HolderSource(kind, holder, 1))?
+    visit(mut state, roots.catalog.stamp, HolderSource(kind, holder, 2))?
     for slot in 0 .. list.len(roots.keyed) {
-        add_page_source(
-            mut known,
-            roots.keyed[slot].stamp,
-            HolderSource(kind, holder, int.narrow(3 + slot)),
-        )?
+        visit(mut state, roots.keyed[slot].stamp, HolderSource(kind, holder, int.narrow(3 + slot)))?
     }
+    Ok(())
+}
+
+fn visit_manifest_sources[S](
+    mut state: S,
+    current: PageManifest,
+    visit: scoped fn(mut S, u64, IncomingEdge) -> Result[(), store.Error],
+) -> Result[(), store.Error] {
+    for item in current.branches {
+        visit_location_holder(mut state, 0, int.widen(item.id), item.roots, visit)?
+    }
+    for slot in 0 .. list.len(current.pins) {
+        visit_location_holder(mut state, 1, slot, current.pins[slot].roots, visit)?
+    }
+    visit(mut state, current.pack_root.stamp, ListSource(0))?
+    visit(mut state, current.deferred_frees.stamp, ListSource(2))?
+    visit(mut state, current.lineage.stamp, ListSource(3))?
     Ok(())
 }
 
@@ -413,6 +474,7 @@ pkg fn rebuild_page_locations(
 ) -> Result[PageLocations, store.Error] {
     let mut known = new_page_locations()
     known.checkpoint = validated.manifest.checkpoint
+    known.index_files = shared_index_files(clone(validated.index_files))
     for (seq, pack) in validated.inventory {
         let mut loaded: pages.PagePack = clone(pack)
         if loaded.class < 3 {
@@ -464,16 +526,7 @@ pkg fn add_manifest_sources(
     mut known: PageLocations,
     current: PageManifest,
 ) -> Result[(), store.Error] {
-    for item in current.branches {
-        add_location_holder(mut known, 0, int.widen(item.id), item.roots)?
-    }
-    for slot in 0 .. list.len(current.pins) {
-        add_location_holder(mut known, 1, slot, current.pins[slot].roots)?
-    }
-    add_page_source(mut known, current.pack_root.stamp, ListSource(0))?
-    add_page_source(mut known, current.deferred_frees.stamp, ListSource(2))?
-    add_page_source(mut known, current.lineage.stamp, ListSource(3))?
-    Ok(())
+    visit_manifest_sources(mut known, current, add_page_source)
 }
 
 // Frames that lost their last source and families that lost their last member. Their rows stay in the indexes
@@ -950,6 +1003,18 @@ pkg fn disk_index_put[K: ordered + shareable + send, T: shareable + send](
     take value: T,
     charge: scoped[view] fn(T) -> u64,
 ) -> Result[(), Capacity] {
+    let _ = disk_index_insert(mut table_index, key, take value, charge)
+    Ok(())
+}
+
+// Returns true only for a new key. Checkpoint loading must never replace a
+// frame it already installed from a newer row.
+fn disk_index_insert[K: ordered + shareable + send, T: shareable + send](
+    mut table_index: DiskIndex[K, T],
+    key: K,
+    take value: T,
+    charge: scoped[view] fn(T) -> u64,
+) -> bool {
     // A cut edits one candidate many times. The owned insert copies a node
     // shared with the installed generation once and then edits it in place.
     let added = charge(value)
@@ -963,7 +1028,7 @@ pkg fn disk_index_put[K: ordered + shareable + send, T: shareable + send](
     }
     table_index.payload += added
     table_index.values = take values
-    Ok(())
+    option.is_none(old)
 }
 
 fn disk_index_update[K: ordered + shareable + send, T: shareable + send, R](

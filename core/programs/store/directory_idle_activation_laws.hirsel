@@ -1310,7 +1310,6 @@ fn directory_cold_open_checkpoint_reader_cache_and_fd_bounds(
 // fresh unless a case repeats one on purpose. Sizes are entry charges.
 type CacheLawBatch {
     scan: bool,
-    index: u64,
     packs: List[(u64, u64)],
     nodes: List[(u64, u64)],
     pages: List[(u64, u64)],
@@ -1319,7 +1318,6 @@ type CacheLawBatch {
 
 type CacheLawView {
     cached: u64,
-    index: bool,
     root: u64,
     held: u64,
     packs: List[u64],
@@ -1330,10 +1328,12 @@ type CacheLawView {
 
 const CACHE_LAW_HELD_KEY: u64 = 1000
 
+// The index pack of every node.
+const CACHE_LAW_INDEX: u64 = 3
+
 fn cache_law_batch() -> CacheLawBatch {
     CacheLawBatch(
         scan: false,
-        index: 0,
         packs: list.new(),
         nodes: list.new(),
         pages: list.new(),
@@ -1393,40 +1393,33 @@ fn cache_law_decode(
     map.insert(mut held, (pack, offset), take frame)
 }
 
-fn cache_law_node(offset: u64, size: u64) -> Arc[pages.CheckpointCacheNode] {
+fn cache_law_node(size: u64) -> Arc[pages.CheckpointCacheNode] {
     arc
         .new(pages.CheckpointCacheNode(
-        offset,
         raw: cache_law_bytes(size, 2),
         level: 0,
         count: 1,
         stride: 1,
+        base: 0,
+        digest: [0; 32],
     ))
 }
 
 // `held` 64-byte entries in each class, charged so `room` bytes remain.
-fn cache_law_slot(held: u64, room: u64, index: bool) -> Latest[pages.CheckpointReadCache] {
-    cache_law_scanned_slot(held, room, index, 0)
+fn cache_law_slot(held: u64, room: u64) -> Latest[pages.CheckpointReadCache] {
+    cache_law_scanned_slot(held, room, 0)
 }
 
 // As `cache_law_slot`, with `scanned` of the held bytes admitted by scans.
-fn cache_law_scanned_slot(
-    held: u64,
-    room: u64,
-    index: bool,
-    scanned: u64,
-) -> Latest[pages.CheckpointReadCache] {
+fn cache_law_scanned_slot(held: u64, room: u64, scanned: u64) -> Latest[pages.CheckpointReadCache] {
     let mut cache = pages.empty_checkpoint_read_cache()
     cache.store = cache_law_store()
     cache.index = cache_law_root(1)
-    if index {
-        cache.index_raw = Some(arc.new(cache_law_bytes(64, 1)))
-    }
     let raw = arc.new(cache_law_bytes(64, 1))
     for i in 0 .. held {
         let k = CACHE_LAW_HELD_KEY + i
         map.insert(mut cache.packs_raw, k, arc.share(raw))
-        map.insert(mut cache.nodes, k, cache_law_node(k, 64))
+        map.insert(mut cache.nodes, (CACHE_LAW_INDEX, k), cache_law_node(64))
         cache_law_decode(mut cache.decoded, 1, k, TieredImage(page_layout.empty(0, k, Collection)))
         cache_law_decode(mut cache.decoded, 2, k, TieredValue(arc.share(raw)))
     }
@@ -1436,18 +1429,13 @@ fn cache_law_scanned_slot(
 }
 
 fn cache_law_publish(slot: Latest[pages.CheckpointReadCache], root: u64, batch: CacheLawBatch) {
-    let index_raw: Option[Arc[Bytes]] = if batch.index == 0 {
-        None
-    } else {
-        Some(arc.new(cache_law_bytes(batch.index, 3)))
-    }
     let mut packs: Map[u64, Arc[Bytes]] = map.new()
     for (seq, size) in batch.packs {
         map.insert(mut packs, seq, arc.new(cache_law_bytes(size, 4)))
     }
-    let mut nodes: Map[u64, Arc[pages.CheckpointCacheNode]] = map.new()
+    let mut nodes: Map[(u64, u64), Arc[pages.CheckpointCacheNode]] = map.new()
     for (offset, size) in batch.nodes {
-        map.insert(mut nodes, offset, cache_law_node(offset, size))
+        map.insert(mut nodes, (CACHE_LAW_INDEX, offset), cache_law_node(size))
     }
     let mut frames: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
     for (stamp, value) in batch.pages {
@@ -1456,16 +1444,16 @@ fn cache_law_publish(slot: Latest[pages.CheckpointReadCache], root: u64, batch: 
     for (stamp, size) in batch.blobs {
         cache_law_decode(mut frames, 2, stamp, TieredValue(arc.new(cache_law_bytes(size, 5))))
     }
-    let extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
+    let absent = page_layout.CheckpointRoot(
+        pack: 0,
+        node: page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32]),
+    )
     pages.publish_checkpoint_read_cache(
         slot,
         batch.scan,
         cache_law_store(),
         cache_law_root(root),
-        1,
-        extent,
-        extent,
-        take index_raw,
+        page_layout.CheckpointHead(packs: absent, files: absent),
         take packs,
         take nodes,
         take frames,
@@ -1492,10 +1480,10 @@ fn cache_law_held_count[V](m: Map[u64, V]) -> u64 {
     n
 }
 
-// The keys of the decoded frames under `pack`.
-fn cache_law_decoded(c: pages.CheckpointReadCache, pack: u64) -> Map[u64, ()] {
+// The offsets of the entries under `pack`.
+fn cache_law_under[V](m: Map[(u64, u64), V], pack: u64) -> Map[u64, ()] {
     let mut out: Map[u64, ()] = map.new()
-    for (at, _) in c.decoded {
+    for (at, _) in m {
         if at.0 == pack {
             map.insert(mut out, at.1, ())
         }
@@ -1507,16 +1495,15 @@ fn cache_law_view(slot: Latest[pages.CheckpointReadCache]) -> CacheLawView {
     let c = latest.read(slot)
     CacheLawView(
         cached: int.widen(c.cached_bytes),
-        index: option.is_some(c.index_raw),
         root: c.index.pack,
         held: cache_law_held_count(c.packs_raw)
-            + cache_law_held_count(c.nodes)
-            + cache_law_held_count(cache_law_decoded(c, 1))
-            + cache_law_held_count(cache_law_decoded(c, 2)),
+            + cache_law_held_count(cache_law_under(c.nodes, CACHE_LAW_INDEX))
+            + cache_law_held_count(cache_law_under(c.decoded, 1))
+            + cache_law_held_count(cache_law_under(c.decoded, 2)),
         packs: cache_law_fresh(c.packs_raw),
-        nodes: cache_law_fresh(c.nodes),
-        pages: cache_law_fresh(cache_law_decoded(c, 1)),
-        blobs: cache_law_fresh(cache_law_decoded(c, 2)),
+        nodes: cache_law_fresh(cache_law_under(c.nodes, CACHE_LAW_INDEX)),
+        pages: cache_law_fresh(cache_law_under(c.decoded, 1)),
+        blobs: cache_law_fresh(cache_law_under(c.decoded, 2)),
     )
 }
 
@@ -1530,7 +1517,6 @@ fn cache_law_expect(
     name: String,
     got: CacheLawView,
     cached: u64,
-    index: bool,
     root: u64,
     held: u64,
     packs: List[u64],
@@ -1539,7 +1525,6 @@ fn cache_law_expect(
     blobs: List[u64],
 ) {
     if got.cached != cached
-        || got.index != index
         || got.root != root
         || got.held != held
         || got.packs != packs
@@ -1547,7 +1532,7 @@ fn cache_law_expect(
         || got.pages != pages
         || got.blobs != blobs {
         fail(
-            "checkpoint read cache \(name): cached \(got.cached) index \(got.index) root \(got.root) held \(got.held) packs \(list.len(got.packs)) nodes \(list.len(got.nodes)) pages \(list.len(got.pages)) blobs \(list.len(got.blobs))",
+            "checkpoint read cache \(name): cached \(got.cached) root \(got.root) held \(got.held) packs \(list.len(got.packs)) nodes \(list.len(got.nodes)) pages \(list.len(got.pages)) blobs \(list.len(got.blobs))",
         )
     }
 }
@@ -1560,8 +1545,8 @@ const CACHE_LAW_STEPS: u64 = 1000000000
 
 // Steps one publish of `batch` takes on a fresh matching slot holding `held`
 // entries per map. Building the batch costs the same for every `held`.
-fn cache_law_steps(held: u64, room: u64, index: bool, batch: CacheLawBatch) -> u64 {
-    let slot = cache_law_slot(held, room, index)
+fn cache_law_steps(held: u64, room: u64, batch: CacheLawBatch) -> u64 {
+    let slot = cache_law_slot(held, room)
     let publish: scoped[view] fn() -> () = scoped fn() -> () {
         cache_law_publish(slot, 1, batch)
     }
@@ -1573,9 +1558,9 @@ fn cache_law_steps(held: u64, room: u64, index: bool, batch: CacheLawBatch) -> u
 
 // A batch the matching cache refuses copies no held map, so its publish costs
 // the same steps whether the cache holds few entries or many.
-fn cache_law_flat(name: String, room: u64, index: bool, batch: CacheLawBatch) {
-    let few = cache_law_steps(CACHE_LAW_FEW, room, index, batch)
-    let many = cache_law_steps(CACHE_LAW_MANY, room, index, batch)
+fn cache_law_flat(name: String, room: u64, batch: CacheLawBatch) {
+    let few = cache_law_steps(CACHE_LAW_FEW, room, batch)
+    let many = cache_law_steps(CACHE_LAW_MANY, room, batch)
     if many != few {
         fail(
             "checkpoint read cache \(name): refused publish took \(few) steps over \(CACHE_LAW_FEW) held entries and \(many) over \(CACHE_LAW_MANY)",
@@ -1584,7 +1569,7 @@ fn cache_law_flat(name: String, room: u64, index: bool, batch: CacheLawBatch) {
 }
 
 // Retained contents per case, and flat cost for refused batches. Expected
-// sets follow the cache rules by hand: the index, packs and BLOBs skip what
+// sets follow the cache rules by hand: packs and BLOBs skip what
 // they cannot take, nodes and pages stop their class, held keys are skipped,
 // only an unbound slot takes a checkpoint it does not hold, and scans stop
 // at their share of the allowance. A refused batch on a matching cache
@@ -1597,7 +1582,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     let all_held = 4 * held
 
     // 1 KiB left and one new 8 KiB BLOB.
-    let slot = cache_law_slot(held, 1024, false)
+    let slot = cache_law_slot(held, 1024)
     let mut b = cache_law_batch()
     list.push(mut b.blobs, (1, 8192))
     cache_law_publish(slot, 1, b)
@@ -1605,7 +1590,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "no fit",
         cache_law_view(slot),
         max - 1024,
-        false,
         1,
         all_held,
         list.new(),
@@ -1613,12 +1597,11 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         list.new(),
     )
-    cache_law_flat("no fit", 1024, false, b)
+    cache_law_flat("no fit", 1024, b)
 
     // Every incoming entry is already held.
-    let slot = cache_law_slot(held, 65536, true)
+    let slot = cache_law_slot(held, 65536)
     let mut b = cache_law_batch()
-    b.index = 64
     list.push(mut b.packs, (CACHE_LAW_HELD_KEY, 64))
     list.push(mut b.nodes, (CACHE_LAW_HELD_KEY, 64))
     list.push(mut b.pages, (CACHE_LAW_HELD_KEY, 16))
@@ -1628,7 +1611,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "duplicates",
         cache_law_view(slot),
         max - 65536,
-        true,
         1,
         all_held,
         list.new(),
@@ -1636,10 +1618,10 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         list.new(),
     )
-    cache_law_flat("duplicates", 65536, true, b)
+    cache_law_flat("duplicates", 65536, b)
 
     // Exact fit fills the allowance.
-    let slot = cache_law_slot(held, 8192, false)
+    let slot = cache_law_slot(held, 8192)
     let mut b = cache_law_batch()
     list.push(mut b.blobs, (1, 8192))
     cache_law_publish(slot, 1, b)
@@ -1647,7 +1629,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "exact fit",
         cache_law_view(slot),
         max,
-        false,
         1,
         all_held,
         list.new(),
@@ -1655,8 +1636,8 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         cache_law_keys(1),
     )
-    let few = cache_law_steps(CACHE_LAW_FEW, 8192, false, b)
-    let many = cache_law_steps(CACHE_LAW_MANY, 8192, false, b)
+    let few = cache_law_steps(CACHE_LAW_FEW, 8192, b)
+    let many = cache_law_steps(CACHE_LAW_MANY, 8192, b)
     if many < few + 4 * (CACHE_LAW_MANY - CACHE_LAW_FEW) {
         fail(
             "checkpoint read cache: admitted publish took \(few) steps over \(CACHE_LAW_FEW) held entries and \(many) over \(CACHE_LAW_MANY), too few to have copied them",
@@ -1666,7 +1647,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     // Mixed classes: the pack fits, the large node stops its class so the
     // small node behind it stays out, the large BLOB is skipped and the
     // small one behind it fits.
-    let slot = cache_law_slot(held, 9216, true)
+    let slot = cache_law_slot(held, 9216)
     let mut b = cache_law_batch()
     list.push(mut b.packs, (1, 8192))
     list.push(mut b.nodes, (1, 4096))
@@ -1678,7 +1659,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "mixed",
         cache_law_view(slot),
         max,
-        true,
         1,
         all_held,
         cache_law_keys(1),
@@ -1689,7 +1669,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
 
     // Only a late candidate fits: a stopped node class and a skipped BLOB
     // come first, and the second BLOB is still admitted.
-    let slot = cache_law_slot(held, 1024, false)
+    let slot = cache_law_slot(held, 1024)
     let mut b = cache_law_batch()
     list.push(mut b.nodes, (1, 4096))
     list.push(mut b.nodes, (2, 64))
@@ -1700,7 +1680,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "late fit",
         cache_law_view(slot),
         max,
-        false,
         1,
         all_held,
         list.new(),
@@ -1710,9 +1689,8 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     )
 
     // Several candidates in one class against the per-entry caps.
-    let slot = cache_law_slot(held, 2097152, false)
+    let slot = cache_law_slot(held, 2097152)
     let mut b = cache_law_batch()
-    b.index = 262145
     list.push(mut b.packs, (1, 524289))
     list.push(mut b.packs, (2, 524288))
     list.push(mut b.blobs, (1, 262145))
@@ -1722,7 +1700,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "caps",
         cache_law_view(slot),
         max - 2097152 + 524288 + 262144,
-        false,
         1,
         all_held,
         cache_law_keys(2),
@@ -1731,11 +1708,10 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         cache_law_keys(2),
     )
 
-    // Saturated cache holding packs, nodes and pages: a new index and one
-    // entry of each class are all refused.
-    let slot = cache_law_slot(held, 0, false)
+    // Saturated cache holding packs, nodes and pages: one new entry
+    // of each class is refused.
+    let slot = cache_law_slot(held, 0)
     let mut b = cache_law_batch()
-    b.index = 64
     list.push(mut b.packs, (1, 64))
     list.push(mut b.nodes, (1, 64))
     list.push(mut b.pages, (1, 16))
@@ -1745,7 +1721,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "saturated",
         cache_law_view(slot),
         max,
-        false,
         1,
         all_held,
         list.new(),
@@ -1753,25 +1728,23 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         list.new(),
     )
-    cache_law_flat("saturated", 0, false, b)
+    cache_law_flat("saturated", 0, b)
 
-    // The same batch with 64 bytes left admits only the index.
-    let slot = cache_law_slot(held, 64, false)
+    // The same batch with 64 bytes left admits only the pack.
+    let slot = cache_law_slot(held, 64)
     let mut b = cache_law_batch()
-    b.index = 64
     list.push(mut b.packs, (1, 64))
     list.push(mut b.nodes, (1, 64))
     list.push(mut b.pages, (1, 16))
     list.push(mut b.blobs, (1, 64))
     cache_law_publish(slot, 1, b)
     cache_law_expect(
-        "index only",
+        "pack only",
         cache_law_view(slot),
         max,
-        true,
         1,
         all_held,
-        list.new(),
+        cache_law_keys(1),
         list.new(),
         list.new(),
         list.new(),
@@ -1782,7 +1755,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     // the same charge after it is admitted.
     let small = cache_law_page_charge(16)
     let large = cache_law_page_charge(1024)
-    let slot = cache_law_slot(held, 64 + small, false)
+    let slot = cache_law_slot(held, 64 + small)
     let mut b = cache_law_batch()
     list.push(mut b.nodes, (1, 64))
     list.push(mut b.pages, (1, 1024))
@@ -1796,7 +1769,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "page stop",
         cache_law_view(slot),
         max,
-        false,
         1,
         all_held,
         list.new(),
@@ -1807,7 +1779,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
 
     // A full cache refuses a zero-length BLOB on its own, and takes it beside
     // a held node, which needs a copy either way.
-    let slot = cache_law_slot(held, 0, false)
+    let slot = cache_law_slot(held, 0)
     let mut b = cache_law_batch()
     list.push(mut b.blobs, (1, 0))
     cache_law_publish(slot, 1, b)
@@ -1815,7 +1787,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "full, empty BLOB",
         cache_law_view(slot),
         max,
-        false,
         1,
         all_held,
         list.new(),
@@ -1823,8 +1794,8 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         list.new(),
     )
-    cache_law_flat("full, empty BLOB", 0, false, b)
-    let slot = cache_law_slot(held, 0, false)
+    cache_law_flat("full, empty BLOB", 0, b)
+    let slot = cache_law_slot(held, 0)
     let mut b = cache_law_batch()
     list.push(mut b.nodes, (CACHE_LAW_HELD_KEY, 64))
     list.push(mut b.blobs, (1, 0))
@@ -1833,7 +1804,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "full, empty BLOB and node",
         cache_law_view(slot),
         max,
-        false,
         1,
         all_held,
         list.new(),
@@ -1843,7 +1813,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     )
 
     // A publish for another checkpoint leaves a bound cache as it was.
-    let slot = cache_law_slot(held, 1024, false)
+    let slot = cache_law_slot(held, 1024)
     let mut b = cache_law_batch()
     list.push(mut b.blobs, (1, 8192))
     cache_law_publish(slot, 2, b)
@@ -1851,7 +1821,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "other root",
         cache_law_view(slot),
         max - 1024,
-        false,
         1,
         all_held,
         list.new(),
@@ -1867,7 +1836,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "unbound",
         cache_law_view(slot),
         8192,
-        false,
         2,
         0,
         list.new(),
@@ -1883,7 +1851,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "unbound, none fit",
         cache_law_view(slot),
         0,
-        false,
         2,
         0,
         list.new(),
@@ -1901,7 +1868,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "retired",
         cache_law_view(slot),
         0,
-        false,
         0,
         0,
         list.new(),
@@ -1919,13 +1885,12 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     let mut b = cache_law_batch()
     b.scan = true
     list.push(mut b.blobs, (1, 8192))
-    let slot = cache_law_scanned_slot(held, 2097152, false, share - 8192)
+    let slot = cache_law_scanned_slot(held, 2097152, share - 8192)
     cache_law_publish(slot, 1, b)
     cache_law_expect(
         "scan share fit",
         cache_law_view(slot),
         max - 2097152 + 8192,
-        false,
         1,
         all_held,
         list.new(),
@@ -1936,13 +1901,12 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     if int.widen(latest.read(slot).scan_bytes) != share {
         fail("checkpoint read cache: a scan admission did not count against the scan share")
     }
-    let slot = cache_law_scanned_slot(held, 2097152, false, share - 8191)
+    let slot = cache_law_scanned_slot(held, 2097152, share - 8191)
     cache_law_publish(slot, 1, b)
     cache_law_expect(
         "scan share over",
         cache_law_view(slot),
         max - 2097152,
-        false,
         1,
         all_held,
         list.new(),
@@ -1950,14 +1914,13 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         list.new(),
     )
-    let slot = cache_law_scanned_slot(held, 2097152, false, share)
+    let slot = cache_law_scanned_slot(held, 2097152, share)
     b.scan = false
     cache_law_publish(slot, 1, b)
     cache_law_expect(
         "point past scan share",
         cache_law_view(slot),
         max - 2097152 + 8192,
-        false,
         1,
         all_held,
         list.new(),
@@ -1971,20 +1934,20 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
 
     // The first held-map reserve is refused for an admissible batch: the
     // publish stops there and the cache stays as it was.
-    let slot = cache_law_slot(held, 8192, false)
+    let slot = cache_law_slot(held, 8192)
     let mut frames: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
     cache_law_decode(mut frames, 2, 1, TieredValue(arc.new(cache_law_bytes(8192, 5))))
-    let extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
+    let absent = page_layout.CheckpointRoot(
+        pack: 0,
+        node: page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32]),
+    )
     let refused = bound bytes 0 {
         pages.publish_checkpoint_read_cache(
             slot,
             false,
             cache_law_store(),
             cache_law_root(1),
-            1,
-            extent,
-            extent,
-            None,
+            page_layout.CheckpointHead(packs: absent, files: absent),
             map.new(),
             map.new(),
             take frames,
@@ -1997,7 +1960,6 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         "reserve refused",
         cache_law_view(slot),
         max - 8192,
-        false,
         1,
         all_held,
         list.new(),

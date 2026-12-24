@@ -2,6 +2,7 @@ type ScrubSource = DirectorySource(Dir) | BucketSource(ObjectScrubReader)
 
 type ScrubInputState =
     Closed
+    | IndexInput(format.JournalInput)
     | PackInput(manifest.ScrubInput)
     | SegmentInput(manifest.ScrubSegmentInput)
 
@@ -16,6 +17,10 @@ pub opaque type Scrub {
     remaining: u64,
     // Live journal segments captured at tour begin: (seq, min_acked_end).
     segments: List[(u64, u64)],
+    // The live parts of the checkpoint index, once `units_read`.
+    units: List[manifest.IndexUnit],
+    units_read: bool,
+    unit: u64,
     tail_inode: u64,
     successor: bool,
     seg_position: u64,
@@ -40,6 +45,9 @@ pub opaque type Scrub {
     // The Db's `Scrub` owed cell (§1.16 O6).
     owed: Latest[ScrubOwed]
 }
+
+// The most a scrub reads at once between two live parts of an index file.
+const SCRUB_GAP: u64 = 65536
 
 pub type ScrubMode: key + send = Device | Buffered
 
@@ -94,15 +102,38 @@ fn scrub_inventory(
                         frames: int.widen(pack.frames),
                         payload_bytes: pack.payload_bytes,
                         index: pack.index,
+                        checkpoint: false,
                     ),
                 )
                 list.push(mut seqs, seq)
             }
             let known = manifest.pack_locations(disk_state(db).packs)
-            if let Some(_) = view known.pending {
-                list.push(mut seqs, option.unwrap(known.checkpoint).pack)
-                list.sort_ordered(mut seqs)
+            if let Some(listed) = manifest.listed_index_files(known) {
+                for file in listed {
+                    list.push(mut seqs, file.seq)
+                    if option.is_some(disk_directory(disk_state(db))) {
+                        list.push(
+                            mut packs,
+                            manifest.ScrubPack(
+                                object: None,
+                                seq: file.seq,
+                                class: 2,
+                                frames: 0,
+                                payload_bytes: file.size - 72,
+                                index: 0,
+                                checkpoint: true,
+                            ),
+                        )
+                    }
+                }
             }
+            list.sort_ordered(mut seqs)
+            list.sort(
+                mut packs,
+                fn(a: manifest.ScrubPack, b: manifest.ScrubPack) -> Order {
+                    order.compare(a.seq, b.seq)
+                },
+            )
             Ok((take packs, take seqs))
         },
     )?
@@ -237,6 +268,9 @@ pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error
         position: 0,
         remaining: remaining,
         segments: take segments,
+        units: list.new(),
+        units_read: false,
+        unit: 0,
         tail_inode: 0,
         successor: false,
         seg_position: 0,
@@ -340,7 +374,10 @@ pub fn scrub_repair(mut db: Db) -> Result[Option[Ticket], Error] waits {
             }
         }
     }
-    if segment_due {
+    let packs_state = disk_state(db).packs
+    let index_due = manifest.pack_index_damaged(packs_state)
+        && option.is_none(manifest.pack_locations(packs_state).pending)
+    if segment_due || index_due {
         return Ok(Some(checkpoint(mut db)?))
     }
     let mut due = false
@@ -481,10 +518,17 @@ fn scrub_mark_segment_damaged(tour: Scrub) {
 }
 
 fn scrub_finish_pack(mut tour: Scrub) -> Result[(), Error] waits {
-    if let PackInput(take reading) = replace(mut tour.input, Closed) {
-        let manifest.ScrubInput(input: take input, ..) = take reading
-        scrub_close_io(mut tour, input)
-        format.close_scrub_input(take input)?
+    match replace(mut tour.input, Closed) {
+        PackInput(take reading) => {
+            let manifest.ScrubInput(input: take input, ..) = take reading
+            scrub_close_io(mut tour, input)
+            format.close_scrub_input(take input)?
+        },
+        IndexInput(take input) => {
+            scrub_close_io(mut tour, input)
+            format.close_scrub_input(take input)?
+        },
+        _ => (),
     }
     tour.remaining -= 1
     tour.position += 1
@@ -493,6 +537,176 @@ fn scrub_finish_pack(mut tour: Scrub) -> Result[(), Error] waits {
     }
     tour.at = 0
     Ok(())
+}
+
+// The parts of the checkpoint index in file order, read once per tour. A tour
+// that cannot read them reports that once and checks only the HEADER and size of
+// the other index files: the repairing cut replaces them all.
+fn scrub_index_units(mut tour: Scrub, dir: Dir) -> Result[(), Error] waits {
+    if tour.units_read {
+        return Ok(())
+    }
+    let mut io = (tour.reads, tour.read_bytes)
+    let loaded = manifest.checkpoint_index_units(
+        mut io,
+        dir,
+        tour.store,
+        option.unwrap(tour.known.checkpoint),
+    )
+    tour.reads = io.0
+    tour.read_bytes = io.1
+    match take loaded {
+        Ok(take units) => {
+            tour.units = take units
+            tour.units_read = true
+            Ok(())
+        },
+        Error(Corrupt(take fault)) => {
+            tour.units_read = true
+            Error(Corrupt(take fault))
+        },
+        Error(take problem) => Error(take problem),
+    }
+}
+
+// Opens the current index file and checks its HEADER and size, before the first
+// one reads the live parts: a short or foreign file is then named by itself.
+fn scrub_open_index(mut tour: Scrub, dir: Dir, mut spent: u64) -> Result[(), Error] waits {
+    let seq = tour.packs[tour.position].seq
+    let size = scrub_pack_bytes(tour.packs[tour.position])
+    let path = manifest.paged_pack_path(seq)?
+    let (take opened, source) = scrub_open(dir, path, tour.mode)?
+    let mut input = scrub_file_input(take opened, source)?
+    let header = match manifest.scrub_prefix(mut input, path, 0, 72, mut spent) {
+        Ok(take raw) => manifest.disk_read_header(path, raw, 3, Some(seq), Some(tour.store)),
+        Error(take problem) => Error(take problem),
+    }
+    let checked: Result[(), Error] = match take header {
+        Ok(found) if found.class != Some(ListPack) => Error(format.disk_fault(path, 0, Header)),
+        Ok(_) if format.journal_input_size(input) < size => {
+            Error(format.disk_fault(path, format.journal_input_size(input), Truncated))
+        },
+        Ok(_) if format.journal_input_size(input) > size => {
+            Error(format.disk_fault(path, size, Malformed))
+        },
+        Ok(_) => Ok(()),
+        Error(take problem) => Error(take problem),
+    }
+    let ready = match take checked {
+        Ok(()) => scrub_index_units(mut tour, dir),
+        Error(take problem) => Error(take problem),
+    }
+    if let Error(take problem) = take ready {
+        scrub_close_io(mut tour, input)
+        let _ = format.close_scrub_input(take input)
+        return Error(take problem)
+    }
+    if tour.provenance != Some(BufferedFallback) {
+        tour.provenance = Some(source)
+    }
+    let mark = scrub_pack_mark(tour.packs[tour.position], format.scrub_file(input))
+    tour.input = IndexInput(take input)
+    tour.at = 72
+    tour.unit = 0
+    let units = view tour.units
+    while tour.unit < list.len(units) && units[tour.unit].seq < seq limit list.len(units) {
+        tour.unit += 1
+    }
+    if let Some(IndexCursor(file, resume_at)) = view tour.cursor {
+        if file == scrub_file(mark) {
+            let mut next = tour.unit
+            let mut end = 72u64
+            while next < list.len(units)
+                && units[next].seq == seq
+                && units[next].start < resume_at limit list.len(units) {
+                end = units[next].start + units[next].width
+                next += 1
+            }
+            if end <= resume_at {
+                tour.unit = next
+                tour.at = resume_at
+                tour.checked = int.saturating_add(tour.checked, resume_at)
+                tour.resumed_bytes = resume_at
+                spent -= 72
+            }
+        }
+    }
+    Ok(())
+}
+
+// Checks one part of the current index file: its HEADER, one node or one pack's
+// table. The bytes between them belong to no reference any more; they are read,
+// so the file counts in full, but there is nothing to compare them with.
+fn scrub_next_index(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits {
+    let DirectorySource(dir) = tour.source else {
+        return Error(Lost)
+    }
+    let pack = tour.packs[tour.position]
+    if let Closed = view tour.input {
+        return scrub_open_index(mut tour, dir, mut spent)
+    }
+    if list.len(tour.units) == 0 {
+        return scrub_finish_pack(mut tour)
+    }
+    let path = manifest.paged_pack_path(pack.seq)?
+    let size = scrub_pack_bytes(pack)
+    let at = tour.at
+    let units = view tour.units
+    let unit = if tour.unit < list.len(units) && units[tour.unit].seq == pack.seq {
+        Some(units[tour.unit])
+    } else {
+        None
+    }
+    let next = match unit {
+        Some(found) => found.start,
+        None => size,
+    }
+    if at == size && option.is_none(unit) {
+        if list.len(tour.covered) > 0 {
+            if let IndexInput(input) = view tour.input {
+                tour.covered[tour.position] = Some(scrub_pack_mark(pack, format.scrub_file(input)))
+            }
+        }
+        return scrub_finish_pack(mut tour)
+    }
+    if next < at || next > size {
+        return Error(format.disk_fault(path, next, Malformed))
+    }
+    let width = match unit {
+        Some(found) if found.start == at => found.width,
+        _ => order.min(next - at, SCRUB_GAP),
+    }
+    let raw = match tour.input {
+        IndexInput(mut input) => manifest.scrub_prefix(mut input, path, at, width, mut spent)?,
+        _ => fail("store: scrub has no open index file"),
+    }
+    if let Some(found) = unit {
+        if found.start == at {
+            manifest.check_index_unit(raw, found)?
+            tour.unit += 1
+        }
+    }
+    tour.at = at + width
+    Ok(())
+}
+
+fn scrub_file_input(
+    take opened: HostFile,
+    source: ScrubRead,
+) -> Result[format.JournalInput, Error] waits {
+    if source != Direct {
+        return journal.journal_input(take opened, false)
+    }
+    format.open_device_input(
+        take opened,
+        fn() -> Result[Bytes, Error] {
+            manifest.disk_allocation(
+                fn() -> Result[Bytes, Error] {
+                    Ok(list.with_capacity_aligned(65536, 65536))
+                },
+            )
+        },
+    )
 }
 
 fn scrub_finish_segment(mut tour: Scrub) -> Result[(), Error] waits {
@@ -537,20 +751,7 @@ fn scrub_next_segment(mut tour: Scrub, mut spent: u64) -> Result[(), Error] wait
         }
         let path = manifest.journal_path(seq, "")?
         let (take opened, source) = scrub_open(dir, path, tour.mode)?
-        let mut input = if source == Direct {
-            format.open_device_input(
-                take opened,
-                fn() -> Result[Bytes, Error] {
-                    manifest.disk_allocation(
-                        fn() -> Result[Bytes, Error] {
-                            Ok(list.with_capacity_aligned(65536, 65536))
-                        },
-                    )
-                },
-            )?
-        } else {
-            journal.journal_input(take opened, false)?
-        }
+        let mut input = scrub_file_input(take opened, source)?
         let header_raw = match manifest.scrub_prefix(mut input, path, 0u64, 72u64, mut spent) {
             Ok(take raw) => take raw,
             Error(take problem) => {
@@ -633,6 +834,9 @@ fn scrub_next_segment(mut tour: Scrub, mut spent: u64) -> Result[(), Error] wait
 // Checks one unit of the current pack: its HEADER, one frame, or its end
 // against the pack's record. Charges bytes as they are examined.
 fn scrub_next(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits {
+    if tour.packs[tour.position].checkpoint {
+        return scrub_next_index(mut tour, mut spent)
+    }
     let seq = tour.packs[tour.position].seq
     let class = tour.packs[tour.position].class
     if let Closed = tour.input {

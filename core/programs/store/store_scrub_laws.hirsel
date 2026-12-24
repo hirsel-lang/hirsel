@@ -61,8 +61,7 @@ fn disk_test_scrub_misdirected(
     scrub_fill(mut db, t, 2000, 0)?
     let _ = checkpoint(mut db)?
     // Control: the undamaged generation reads clean, and the tour reads every
-    // byte of every listed pack, by the files' own sizes.
-    let mut listed: List[u64] = list.new()
+    // byte of every listed file, by the files' own sizes.
     let mut data: List[u64] = list.new()
     let mut cursor = std.omap.range(
         manifest.pack_locations(disk_state(db).packs).packs.values,
@@ -70,17 +69,11 @@ fn disk_test_scrub_misdirected(
         Unbounded,
     )
     while let Some((seq, pack)) = std.omap.next(mut cursor) forever {
-        list.push(mut listed, seq)
         if pack.class == 0 {
             list.push(mut data, seq)
         }
     }
-    let mut total = 0u64
-    for seq in listed {
-        total += list.len(
-            manifest.disk_read_paged_file(path, manifest.paged_pack_path(seq)?, 67108864)?,
-        )
-    }
+    let (_, total) = repair_listing(db, path)?
     let mut clean: List[Fault] = list.new()
     let control = begin_scrub(mut db)?
     let mut tour = take control
@@ -285,6 +278,9 @@ fn disk_test_scrub_damage_budget(
     let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
     scrub_fill(mut db, t, 2000, 0)?
     let _ = checkpoint(mut db)?
+    // The first two packs, and the listed file after each: a pack or a file of
+    // the checkpoint index.
+    let (_, take seqs, _, _) = scrub_inventory(db)?
     let mut listed = std.omap.range(
         manifest.pack_locations(disk_state(db).packs).packs.values,
         Unbounded,
@@ -296,7 +292,21 @@ fn disk_test_scrub_damage_budget(
     let Some((second, _)) = std.omap.next(mut listed) else {
         return Error(MigrationFault)
     }
-    let Some((third, _)) = std.omap.next(mut listed) else {
+    let mut between = 0u64
+    let mut after_first: Option[u64] = None
+    let mut third: Option[u64] = None
+    for seq in seqs {
+        if seq > first && after_first == None {
+            after_first = Some(seq)
+        }
+        if seq > first && seq < second {
+            between += (host.stat(path, manifest.paged_pack_path(seq)?) ?=> Io).size
+        }
+        if seq > second && third == None {
+            third = Some(seq)
+        }
+    }
+    if third == None {
         return Error(MigrationFault)
     }
     let first_name = manifest.paged_pack_path(first)?
@@ -311,14 +321,20 @@ fn disk_test_scrub_damage_budget(
     let mut tour = begin_scrub(mut db)?
     let damaged = scrub_step(mut tour, budget)?
     if damaged.checked != budget
-        || damaged.next != Some(second)
+        || damaged.next != after_first
         || list.len(damaged.faults) != 1
         || !scrub_fault_is(damaged.faults[0], first, 72, Checksum)? {
         fail("the damaged frame must spend the budget before the next pack")
     }
+    if between != 0 {
+        let index = scrub_step(mut tour, between)?
+        if index.checked != budget + between || list.len(index.faults) != 0 {
+            fail("the index files between two packs must count every byte")
+        }
+    }
     let partial = scrub_step(mut tour, 7)?
-    if partial.checked != budget + 7
-        || partial.next != Some(third)
+    if partial.checked != budget + between + 7
+        || partial.next != third
         || list.len(partial.faults) != 1
         || !scrub_fault_is(partial.faults[0], second, 0, Truncated)? {
         fail("the partial header must spend its seven bytes before the next pack")
@@ -665,21 +681,7 @@ fn disk_test_scrub_paced_and_history(d: Dir, r: Random, tasks: Tasks) -> Result[
         fail("interrupted round must never refresh last_clean_ms or last_complete_scrub_round")
     }
     // Recompute current on-disk pack bytes after the checkpoint above.
-    let mut live_total = 0u64
-    let mut live_data_pack = 0u64
-    let mut c3 = std.omap.range(
-        manifest.pack_locations(disk_state(db).packs).packs.values,
-        Unbounded,
-        Unbounded,
-    )
-    while let Some((seq, pack)) = std.omap.next(mut c3) forever {
-        live_total += list.len(
-            manifest.disk_read_paged_file(path, manifest.paged_pack_path(seq)?, 67108864)?,
-        )
-        if pack.class == 0 && live_data_pack == 0 {
-            live_data_pack = seq
-        }
-    }
+    let (live_data_pack, live_total) = repair_listing(db, path)?
     // 3. Feasible target: finishes within target_ms under max_rate_bps, updates
     // last_clean_ms, persists round, and surfaces in describe_capture.
     let feasible = ScrubConfig(
@@ -818,7 +820,8 @@ fn repair_damage_first_frame(path: Dir, seq: u64) -> Result[u64, Error] waits {
     Ok(format.read_le(raw, 96, 8))
 }
 
-// The first listed data pack, and the sum of every listed pack's file size.
+// The first listed data pack, and the sum of every listed file's size: the
+// packs and the files of the checkpoint index.
 fn repair_listing(db: Db, path: Dir) -> Result[(u64, u64), Error] waits {
     let mut first: Option[u64] = None
     let mut listed: List[u64] = list.new()
@@ -831,6 +834,13 @@ fn repair_listing(db: Db, path: Dir) -> Result[(u64, u64), Error] waits {
         list.push(mut listed, seq)
         if pack.class == 0 && first == None {
             first = Some(seq)
+        }
+    }
+    if let Some(
+        files,
+    ) = manifest.listed_index_files(manifest.pack_locations(disk_state(db).packs)) {
+        for file in files {
+            list.push(mut listed, file.seq)
         }
     }
     let mut total = 0u64
@@ -846,8 +856,15 @@ fn repair_listing(db: Db, path: Dir) -> Result[(u64, u64), Error] waits {
 }
 
 fn repair_listed(db: Db, seq: u64) -> bool {
-    option
-        .is_some(manifest.disk_index_get(manifest.pack_locations(disk_state(db).packs).packs, seq))
+    let known = manifest.pack_locations(disk_state(db).packs)
+    if let Some(listed) = manifest.listed_index_files(known) {
+        for file in listed {
+            if file.seq == seq {
+                return true
+            }
+        }
+    }
+    option.is_some(manifest.disk_index_get(known.packs, seq))
 }
 
 fn repair_rows_are(db: Db, t: Table[u64, u64], rows: u64, add: u64) -> Result[bool, Error] waits {
@@ -925,6 +942,120 @@ fn disk_test_scrub_repairs_from_resident(
         fail("the repaired store reopened with a wrong row")
     }
     close(take reopened)
+}
+
+// Which two index files of four are damaged: a table in each of two older ones,
+// or the head of the newest, which leaves no list of tables, and the HEADER of
+// an older one.
+type IndexDamage: key = TwoTables | HeadAndHeader
+
+// §11.17 over the checkpoint index: one tour names each of two damaged index
+// files, the first fault does not end the check of the others. The one repairing
+// cut writes a whole new index, so no old index file stays, damaged or not. The
+// oracles are the injected places, the rows the law wrote, and the directory
+// listing.
+@test
+fn disk_test_scrub_names_every_damaged_index_file(tasks: Tasks) -> Result[(), Error] waits {
+    for damage in [TwoTables, HeadAndHeader] {
+        scrub_index_damage_case(tasks, damage)?
+    }
+    Ok(())
+}
+
+fn scrub_index_damage_case(tasks: Tasks, damage: IndexDamage) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(4430)
+    let (
+        path,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(4431), CSIM_ROOM)
+    let mut options = csim_index_options()
+    options.pack_bytes = 32768
+    options.probe_budget = 0
+    let mut db = open_funded(tasks, path, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let mut model: List[Option[u64]] = list.new()
+    list.fill(mut model, RCR_ROWS, None)
+    for round in 0u64 .. 4 {
+        rcr_fill(mut db, t, RCR_ROWS / 4 * round, RCR_ROWS / 4 * (round + 1), round, mut model)?
+        let _ = checkpoint(mut db)?
+    }
+    let (id, record) = read_page_manifest_file(path)?
+    let root = option.unwrap(record.checkpoint)
+    let files = manifest.checkpoint_index_files(path, id, root)?
+    if list.len(files) < 3 || files[list.len(files) - 1].seq != root.pack {
+        fail("scrub index: the fixture needs two older index files, not \(list.len(files) - 1)")
+    }
+    let mut names: List[String] = list.new()
+    match damage {
+        TwoTables => for i in 0u64 .. 2 {
+            let name = manifest.paged_pack_path(files[i].seq)?
+            repair_damage_index(path, files[i].seq)?
+            match manifest.scrub_checkpoint_index(path, id, root, 18446744073709551615u64) {
+                Error(Corrupt(fault)) if fault.file == name => (),
+                _ => fail("scrub index: the damage is not in a live part of \(name)"),
+            }
+            // The same flip again takes the damage back, so the next file is
+            // checked alone too.
+            repair_damage_index(path, files[i].seq)?
+            list.push(mut names, take name)
+        },
+        HeadAndHeader => {
+            list.push(mut names, manifest.paged_pack_path(files[1u64].seq)?)
+            list.push(mut names, manifest.paged_pack_path(root.pack)?)
+            l66_flip_byte(path, names[0u64], 40)?
+            l66_flip_byte(path, names[1u64], files[list.len(files) - 1].size - 50)?
+        },
+    }
+    if damage == TwoTables {
+        repair_damage_index(path, files[0u64].seq)?
+        repair_damage_index(path, files[1u64].seq)?
+    }
+    let mut faults: List[Fault] = list.new()
+    let mut tour = begin_scrub(mut db)?
+    let _ = scrub_to_end(mut tour, 4096, mut faults)?
+    drop(take tour)
+    let mut found: List[String] = list.new()
+    for fault in faults {
+        list.push(mut found, clone(fault.file))
+    }
+    list.sort_ordered(mut found)
+    list.sort_ordered(mut names)
+    if found != names {
+        let mut named = ""
+        string.join(mut named, found, ", ")
+        fail(
+            "scrub index: \(names[0u64]) and \(names[1u64]) are damaged, and the tour named \(named)",
+        )
+    }
+    let Some(_) = scrub_repair(mut db)? else {
+        fail("scrub index: a damaged index file must run the repairing cut")
+    }
+    if repair_status(mut db).damaged != 0 {
+        fail("scrub index: damage is left after the repairing cut")
+    }
+    for file in files {
+        if result.is_ok(host.stat(path, manifest.paged_pack_path(file.seq)?)) {
+            fail("scrub index: the repairing cut kept p-\(file.seq) of the damaged index")
+        }
+    }
+    if let Some(differ) = pack_files_differ(db, path)? {
+        fail("scrub index: after the repairing cut\(differ)")
+    }
+    let mut clean: List[Fault] = list.new()
+    let mut second = begin_scrub(mut db)?
+    let _ = scrub_to_end(mut second, 4096, mut clean)?
+    drop(take second)
+    if list.len(clean) != 0 {
+        fail("scrub index: the new index is damaged in \(clean[0u64].file)")
+    }
+    close_without_cut(take db)?
+    let reopened = open_funded(tasks, path, c, r, options)?
+    rcr_expect(reopened, t, model, "after the repairing cut")?
+    close(take reopened)?
+    let _ = sim_disk_unmount(take path, take server)
+    Ok(())
 }
 
 // §11.17 bug law, second half: no frame the store freed or superseded comes
@@ -1800,6 +1931,7 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     scrub_rest_after_append(tasks, scratch)?
     scrub_rest_after_retirement(tasks, scratch, false)?
     scrub_rest_after_retirement(tasks, scratch, true)?
+    scrub_resume_in_retired_file(tasks, scratch)?
     let (time, take hand) = provide.clock(0, 10000)
     let mut wall = take hand
     let r = provide.random(9341)
@@ -1818,19 +1950,33 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     let _ = checkpoint(mut original)?
     io_put_rows(mut original, rows, 512, 1)?
     let (_, pack_bytes) = repair_listing(original, d)?
-    let mut first = begin_upkeep_scrub(original, 10000, rest, 1)?
-    let header = scrub_pacer_step(mut first, mut original, 10000)?
+    // The reopen's own cut retires the small catalog packs, and only a file that
+    // stays listed can resume. Start in the largest file, the rows' pack.
+    let (take files, _, _, _) = scrub_inventory(original)?
+    let mut total = 0u64
+    let mut widest = (0u64, 0u64)
+    for file in files {
+        let size = (host.stat(d, manifest.paged_pack_path(file.seq)?) ?=> Io).size
+        if size > widest.1 - widest.0 {
+            widest = (total, total + size)
+        }
+        total += size
+    }
+    let from = scrub_origin_time(10000, original.accounting.checkpointed, total, widest.0, widest.1)
+    clock.set_wall(mut wall, from)
+    let mut first = begin_upkeep_scrub(original, from, rest, 1)?
+    let header = scrub_pacer_step(mut first, mut original, from)?
     if header.status.checked != 72 || header.status.reads == 0 {
         fail("missing first pack header")
     }
-    let _ = scrub_pacer_stop(mut first, original, 10000)?
+    let _ = scrub_pacer_stop(mut first, original, from)?
     io_put_rows(mut original, rows, 513, 1)?
     let mut captured = file_seq(original)
     close(take original)?
     options.create = false
     let mut interrupted = open_funded(tasks, d, time, r, options)?
-    let mut active = begin_upkeep_scrub(interrupted, 10001, rest, 1)?
-    let frame = scrub_pacer_step(mut active, mut interrupted, 10001)?
+    let mut active = begin_upkeep_scrub(interrupted, from + 1, rest, 1)?
+    let frame = scrub_pacer_step(mut active, mut interrupted, from + 1)?
     if frame.status.checked <= 72 {
         fail("reopen repeated the same header")
     }
@@ -1861,16 +2007,19 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     let mut cold_bytes = 0u64
     let mut finished = false
     for i in 0 .. 256u64 {
-        let now = 10002 + i
+        let now = from + 2 + i
         clock.set_wall(mut wall, now)
         let mut db = open_funded(tasks, dir, time, r, options)?
         // Idle recovery retires all but the last of four empty segments (§3.4).
         let first_live = journal.first_live(disk_state(db).retention)
-        if captured < first_live {
-            captured = file_seq(db)
-        }
         if i == 0 {
             cold_bytes = repair_listing(db, dir)?.1
+        }
+        // Retired segments leave the round with their headers. The packs stay,
+        // so no byte of a pack may be examined again.
+        if captured < first_live {
+            captured = file_seq(db)
+            previous = order.min(previous, cold_bytes)
         }
         let expected = cold_bytes + 72 * (captured - first_live + 1)
         let mut pace = begin_upkeep_scrub(db, now, rest, 1)?
@@ -1879,7 +2028,7 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
             fail("power cut skipped unsaved work")
         }
         if let Some(round) = step.completed {
-            if round.examined != expected || round.faults != 0 || round.started_ms != 10000 {
+            if round.examined != expected || round.faults != 0 || round.started_ms != from {
                 fail(
                     "resumed scan checked \(round.examined) of \(expected) since \(round.started_ms)",
                 )
@@ -1904,7 +2053,7 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     if !finished {
         fail("short opens never finished a clean round")
     }
-    let due = 10000 + rest
+    let due = from + rest
     clock.set_wall(mut wall, due - 1)
     host.sync_dir(cold) ?=> Io
     let mut reopened = open_funded(tasks, dir, time, r, options)?
@@ -1934,13 +2083,13 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     if !after.stepped || after.status.checked != 72 || !after.status.overdue {
         fail("overdue restart did not begin with one header")
     }
-    let rewind = scrub_pacer_step(mut next, mut late, 9000)?
+    let rewind = scrub_pacer_step(mut next, mut late, from - 1000)?
     if !rewind.stepped || rewind.status.checked != 72 {
         fail("clock rewind retained future work")
     }
     drop(take next)
-    let mut skew = begin_upkeep_scrub(late, 9000, rest, 1)?
-    if !scrub_pacer_step(mut skew, mut late, 9000)?.stepped {
+    let mut skew = begin_upkeep_scrub(late, from - 1000, rest, 1)?
+    if !scrub_pacer_step(mut skew, mut late, from - 1000)?.stepped {
         fail("future clean round earned rest")
     }
     drop(take skew)
@@ -1956,12 +2105,13 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     }
     drop(take invalid)
     manifest.disk_write_synced(dir, "SCRUB", b"torn")?
-    let mut damaged = begin_upkeep_scrub(late, 10100, rest, 1048576)?
-    let replaced = scrub_pacer_step(mut damaged, mut late, 10100)?
-    if replaced.status.last_clean_ms != Some(10100) || replaced.status.saved_ms != Some(10100) {
+    let mut damaged = begin_upkeep_scrub(late, from + 100, rest, 1048576)?
+    let replaced = scrub_pacer_step(mut damaged, mut late, from + 100)?
+    if replaced.status.last_clean_ms != Some(from + 100)
+        || replaced.status.saved_ms != Some(from + 100) {
         fail("torn history blocked the replacement scan")
     }
-    let mut journal_scan = begin_upkeep_scrub(late, 10100 + rest, rest, 1)?
+    let mut journal_scan = begin_upkeep_scrub(late, from + 100 + rest, rest, 1)?
     let seq = file_seq(late)
     let name = manifest.journal_path(seq, "")?
     let node = (host.stat(dir, name) ?=> Io).inode
@@ -1969,8 +2119,8 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     let mut delta_reads = 0u64
     let mut delta_loaded = 0u64
     loop forever {
-        let before = scrub_pacer_status(journal_scan, 10100 + rest)
-        let step = scrub_pacer_step(mut journal_scan, mut late, 10100 + rest)?
+        let before = scrub_pacer_status(journal_scan, from + 100 + rest)
+        let step = scrub_pacer_step(mut journal_scan, mut late, from + 100 + rest)?
         host.sync_dir(cold) ?=> Io
         if let Some(_) = step.completed {
             break
@@ -2342,6 +2492,93 @@ fn scrub_rest_after_retirement(
     }
     trust_opt_out("scrub/tiered-repair", mut reopened)
     close(take reopened)
+}
+
+// A round stopped in a file that is gone at the next open: a pack, then an index
+// file. The round goes on from its first start, earns nothing for the lost file
+// and examines every listed byte once. The oracle is the size of the files.
+fn scrub_resume_in_retired_file(tasks: Tasks, scratch: Dir) -> Result[(), Error] waits {
+    let rest = 3600000u64
+    for index in [false, true] {
+        let (time, take hand) = provide.clock(0, 10000)
+        let mut wall = take hand
+        let r = provide.random(9347)
+        let path = disk_test_directory(scratch)
+        let mut options = io_options()
+        options.pack_bytes = 32768
+        let mut db = open_funded(tasks, path, time, r, options)?
+        let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        io_put_rows(mut db, rows, 0, 512)?
+        let _ = checkpoint(mut db)?
+        io_put_rows(mut db, rows, 512, 1)?
+        let _ = checkpoint(mut db)?
+        let (take files, _, _, _) = scrub_inventory(db)?
+        let mut total = 0u64
+        let mut chosen: Option[(u64, u64, u64)] = None
+        for file in files {
+            let size = (host.stat(path, manifest.paged_pack_path(file.seq)?) ?=> Io).size
+            if file.checkpoint == index {
+                let smaller = match chosen {
+                    Some((_, start, end)) => size < end - start,
+                    None => true,
+                }
+                if smaller {
+                    chosen = Some((file.seq, total, total + size))
+                }
+            }
+            total += size
+        }
+        let (seq, start, end) = option.unwrap(chosen)
+        let from = scrub_origin_time(10000, db.accounting.checkpointed, total, start, end)
+        clock.set_wall(mut wall, from)
+        let mut pace = begin_upkeep_scrub(db, from, rest, 1)?
+        if scrub_pacer_step(mut pace, mut db, from)?.status.checked != 72 {
+            fail("the round did not begin with one header")
+        }
+        let _ = scrub_pacer_stop(mut pace, db, from)?
+        let stopped = option.unwrap(read_scrub_record(path, db.store)?)
+        match view option.unwrap(clone(stopped.progress)).cursor {
+            Some(IndexCursor(file, _)) if index && file.seq == seq => (),
+            Some(PackCursor(file, _, _)) if !index && file.seq == seq => (),
+            _ => fail("the round did not stop in the chosen file"),
+        }
+        io_put_rows(mut db, rows, 513, 1)?
+        let mut captured = file_seq(db)
+        close(take db)?
+        options.create = false
+        let mut reopened = open_funded(tasks, path, time, r, options)?
+        let (take left, _, _, _) = scrub_inventory(reopened)?
+        for file in left {
+            if file.seq == seq {
+                fail("the reopened store still lists the chosen file")
+            }
+        }
+        let first_live = journal.first_live(disk_state(reopened).retention)
+        if captured < first_live {
+            captured = file_seq(reopened)
+        }
+        let expected = repair_listing(reopened, path)?.1 + 72 * (captured - first_live + 1)
+        let mut resumed = begin_upkeep_scrub(reopened, from + 1, rest, 1)?
+        let first = scrub_pacer_step(mut resumed, mut reopened, from + 1)?
+        if first.status.checked != 72 {
+            fail("the round counts \(first.status.checked) bytes after one header")
+        }
+        let round = loop forever {
+            let step = scrub_pacer_step(mut resumed, mut reopened, from + 1)?
+            if let Some(round) = step.completed {
+                break round
+            }
+            if step.status.checked > expected {
+                fail("the round passed \(expected) bytes")
+            }
+        }
+        if round.examined != expected || round.faults != 0 || round.started_ms != from {
+            fail("the round examined \(round.examined) of \(expected) since \(round.started_ms)")
+        }
+        close(take reopened)?
+    }
+    Ok(())
 }
 
 fn scrub_rest_after_append(tasks: Tasks, scratch: Dir) -> Result[(), Error] waits {
