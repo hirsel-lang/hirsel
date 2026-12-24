@@ -16,7 +16,7 @@ reversible defaults of the same day:
 - **D3.** A site is a one-byte reached flag, not a hit counter.
 - **D4.** Sites are function entries and source control-flow arms. Failure edges are not
   sites.
-- **D5.** Only packages given as source have sites.
+- **D5.** Only the package under test has sites.
 - **D6.** The raw profile is a file mapped over the flags at process entry.
 
 D3 to D6 are reversible until slice C4 publishes the profile format.
@@ -221,10 +221,17 @@ One key can name decisions in more than one code variant of a body (the step-fre
 returnable copies). Their sites are equal, and only the first anchored place of an arm's
 target can differ.
 
-**Scope.** Only items of packages given as source in the request have sites: the workspace
-members, plus `core` and `std` when they are given as source (`--source-core`,
-`--libraries`). Published dependencies and the installed std product have
-no sites. To cover `std.sim`, run std's own tests with std given as source.
+**Scope.** Only items of the package under test have sites. Its dependencies, including
+other workspace members, `core` and `std`, have none. `--libraries` and `--source-core`
+do not change this. To cover `std.sim`, test the package in the toolchain repository that
+compiles std's internal modules as its own source:
+
+```sh
+hirsel test core --all --coverage --filter /prop/ \
+  --grant Tasks --grant Clock --grant Random --grant Env
+```
+
+The report also lists the `std.sim` functions that these tests never enter.
 
 **The denominator.** The total is the sites of every in-scope body that the selected tests
 reach in the build. A function no selected test references is never lowered and has no
@@ -750,8 +757,8 @@ Seed 0 and the seeds of an earlier night's reds are not in the campaign's profil
   it, so a coverage build links from scratch.
 - **The edit loop is untouched.** A plain build's tuple has the bytes it has without the
   switch. Nothing it looks up or writes changes, and a `--coverage` run evicts nothing.
-- **Installed std.** Std is out of scope unless given as source, so the release std's key
-  does not take the field. A coverage run over an installed std compiles only the program.
+- **Installed std.** `std` has no sites in a run that tests another package, so the release
+  std's key does not take the field.
 - **Map fragments** are stored with each object, in the store that holds it, named by its
   identity. The link reads each object's fragment from that store: the program's store for a
   development object, the shared parts store for a release part. A fragment is written once.
