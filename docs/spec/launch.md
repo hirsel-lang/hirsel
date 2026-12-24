@@ -5106,8 +5106,12 @@ The Linux service uses managed lifecycle. The development launcher tracks direct
   `/proc/self/cgroup`, joined with that path less the root, so a relocated or namespaced
   mount resolves. On systemd 254 and later the installed unit runs its launcher in
   `hirsel-launcher`. Its marked delegated parent holds the state-keyed workload directory.
-  The launcher enables the available memory controller for this subtree. Older or
-  memory-unaccounted delegations still manage child lifetimes. Each child is born in its own cgroup with a pidfd. After the leader exits,
+  A launcher alone in a group that carries systemd's `user.delegate` mark moves itself to
+  that subgroup, so `Delegate=yes` is enough. The launcher enables the available memory and
+  pids controllers for this subtree. It never moves another process. Where the group holds
+  one, carries no mark or lacks a controller, children start without it: a memory limit
+  refuses its workload and compiler calls answer `Unavailable`. These delegations still
+  manage child lifetimes. Each child is born in its own cgroup with a pidfd. After the leader exits,
   the launcher requests `cgroup.kill` and reads `cgroup.events`. If the cgroup is still
   populated, epoll waits for a population change. The launcher reports `Ended` after
   observing `populated 0`, reaping any adopted descendants and removing the cgroup. An
