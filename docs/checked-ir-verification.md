@@ -171,7 +171,7 @@ A kit staged without the option holds neither, and `--recheck` exits `3`.
 
 Packages can declare executable properties in `verify.json` (binding a subject
 function and an executable boolean rule predicate in Hirsel) and verify them
-without changing ordinary builds (`hirsel build` produces byte-identical images).
+without changing ordinary builds (`hirsel build --release` produces byte-identical images).
 
 ### Bounded Proof Maintenance (`hirsel verify --maintain`)
 
