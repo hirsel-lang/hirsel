@@ -214,11 +214,26 @@
     ret
 .endm
 
+# A guard and a large charge pass their failure location short when the source's number and
+# the place both fit 16 bits: the number above the place in one 32-bit word. A full location
+# is never below 2^32, because its number starts at one.
+.macro WIDEN_SITE full, word, half
+    mov rax, \full
+    shr rax, 32
+    jne .Lfull\@
+    movzx eax, \half
+    shr \word, 16
+    shl \full, 32
+    or \full, rax
+.Lfull\@:
+.endm
+
 .section .text.task_tick
     mov rax, [r14+16]
     sub rax, 1
     mov [r14+16], rax
     jg .Lpaid
+    WIDEN_SITE rdi, edi, di
     STATUS_CALL
 .Lpaid:
     xor edx, edx
@@ -277,6 +292,7 @@
     xor edx, edx
     ret
 .Lwork_slow:
+    WIDEN_SITE r9, r9d, r9w
     mov r8, r9
     mov rcx, rdx
     mov rdx, rsi
@@ -430,6 +446,7 @@
     xor edx, edx
     ret
 .Lstack_out:
+    WIDEN_SITE rdi, edi, di
     STATUS_CALL
 
 .section .text.task_isolate_enter
