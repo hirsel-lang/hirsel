@@ -104,6 +104,29 @@ pub fn simplify(b: ir.Body) -> Result[Simplified, ir.Invalid] {
     simplify_counted(b, mut work, no_clock, mut known)
 }
 
+/// `b` after `promote` and `reuse_words` alone, checked once when either changed it. For a body
+/// already checked, and written by a compiler that folded its constants.
+pub fn settled(take b: ir.Body) -> Result[ir.Body, ir.Invalid] {
+    let mut known = nothing_known()
+    let mut changed = false
+    if let Some(take w) = promote(b, mut known) {
+        b = take w
+        changed = true
+    }
+    if let Simplified(body: Some(take w), ..) = rw_simplify(b)? {
+        b = take w
+        changed = true
+    }
+    if let Some(take w) = reuse_led(b, mut known) {
+        b = take w
+        changed = true
+    }
+    if changed {
+        ir.validate(b, ir.After)?
+    }
+    Ok(take b)
+}
+
 fn no_clock() -> u64 {
     0
 }
@@ -265,37 +288,54 @@ fn rw_replaced(
     changed
 }
 
+// What block `block - 1` has shown so far of the words it makes. Each is made once: `set` is
+// twice the block that made it, plus one where `bits` is its value, and any other is unknown.
+type Words {
+    block: u64,
+    set: List[u64],
+    bits: List[u64]
+}
+
+fn known_word(mut k: Words, v: ir.ValueId, bits: u64) {
+    k.set[ir.value_name(v)] = k.block * 2 + 1
+    k.bits[ir.value_name(v)] = bits
+}
+
+fn bounded_word(mut k: Words, v: ir.ValueId) {
+    k.set[ir.value_name(v)] = k.block * 2
+}
+
+fn word_known(k: Words, v: ir.ValueId) -> Option[u64] {
+    if k.set[ir.value_name(v)] == k.block * 2 + 1 {
+        Some(k.bits[ir.value_name(v)])
+    } else {
+        None
+    }
+}
+
+fn is_bounded(k: Words, v: ir.ValueId) -> bool {
+    k.set[ir.value_name(v)] / 2 == k.block
+}
+
 fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
     let mut w = ir.dup(base)
     let mut applied: List[Rewrite] = ir.empty_list()
     let mut judged: List[Judged] = ir.empty_list()
     let mut samples: List[Sample] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    let mut uses: List[u64] = ir.empty_list()
+    let mut known = Words(block: 0, set: ir.empty_list(), bits: ir.empty_list())
+    ir.fill(mut known.set, int.widen(w.values), 0)
+    ir.fill(mut known.bits, int.widen(w.values), 0)
     for t in 0u64 .. list.len(w.blocks) {
-        let mut known: Map[u32, u64] = map.new()
-        let mut bounded: Map[u32, bool] = map.new()
+        known.block = t + 1
         let start: u64 = int.widen(w.blocks[t].insts.start)
         for k in start .. ir.end(w.blocks[t].insts) {
             let inst = w.insts[k]
-            let proposal = rw_propose(inst, known, bounded, k)
-            ir.clear(mut defs)
-            ir.clear(mut uses)
-            ir.operands(w, inst, mut uses, mut defs)
-            for d in defs {
-                if d < int.widen(w.values) {
-                    let _ = ir.map_remove(mut known, ir.narrow::[u64, u32](d))
-                    let _ = ir.map_remove(mut bounded, ir.narrow::[u64, u32](d))
-                }
-            }
+            let proposal = rw_propose(inst, known, k)
             match inst {
-                ir.Const(result: r, bits: bits) => {
-                    ir.map_insert(mut known, r.id, bits)
-                    ir.map_insert(mut bounded, r.id, true)
-                }
-                ir.Compare(result: r, ..) => ir.map_insert(mut bounded, r.id, true),
+                ir.Const(result: r, bits: bits) => known_word(mut known, r, bits),
+                ir.Compare(result: r, ..) => bounded_word(mut known, r),
                 ir.Binary(op: ir.BitAnd, result: r, ..) | ir.Binary(op: ir.Rem, result: r, ..) => {
-                    ir.map_insert(mut bounded, r.id, true)
+                    bounded_word(mut known, r)
                 }
                 _ => {}
             }
@@ -304,12 +344,12 @@ fn rw_simplify(base: ir.Body) -> Result[Simplified, ir.Invalid] {
             }
             if rw_consider(mut w, rewrite, mut applied, mut judged, mut samples) {
                 if let ir.Const(result: r, bits: bits) = w.insts[k] {
-                    ir.map_insert(mut known, r.id, bits)
+                    known_word(mut known, r, bits)
                 }
             }
         }
         if let ir.Branch(condition: c, ..) = w.blocks[t].term {
-            if let Some(bits) = ir.map_get(known, c.id) {
+            if let Some(bits) = word_known(known, c) {
                 let _ = rw_consider(
                     mut w,
                     Decide(block: t, taken: bits != 0),
@@ -375,15 +415,10 @@ fn rw_finish(
 
 // The untrusted proposer: wrapping words, unsigned division, and a word
 // `+ - *` over operands it believes bounded. The judge decides.
-fn rw_propose(
-    inst: ir.Inst,
-    known: Map[u32, u64],
-    bounded: Map[u32, bool],
-    k: u64,
-) -> Option[Rewrite] {
+fn rw_propose(inst: ir.Inst, known: Words, k: u64) -> Option[Rewrite] {
     match inst {
         ir.Binary(op: op, ty: ty, left: l, right: x, fail: f, ..) => {
-            let pair = match (ir.map_get(known, l.id), ir.map_get(known, x.id)) {
+            let pair = match (word_known(known, l), word_known(known, x)) {
                 (Some(a), Some(c)) => Some((a, c)),
                 _ => None,
             }
@@ -424,20 +459,16 @@ fn rw_propose(
                 return Some(Fold(inst: k, bits: bits))
             }
             let word = op == ir.Add || op == ir.Sub || op == ir.Mul
-            if word
-                && ty == ir.I64
-                && f != None
-                && option.is_some(ir.map_get(bounded, l.id))
-                && option.is_some(ir.map_get(bounded, x.id)) {
+            if word && ty == ir.I64 && f != None && is_bounded(known, l) && is_bounded(known, x) {
                 return Some(Unchecked(inst: k))
             }
             None
         }
         ir.Compare(op: op, ty: ty, left: l, right: x, ..) => {
-            let Some(a) = ir.map_get(known, l.id) else {
+            let Some(a) = word_known(known, l) else {
                 return None
             }
-            let Some(c) = ir.map_get(known, x.id) else {
+            let Some(c) = word_known(known, x) else {
                 return None
             }
             let holds = if rw_signed(ty) {

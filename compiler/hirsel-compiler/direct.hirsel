@@ -505,7 +505,11 @@ fn allocate_dense(
     }
     list.sort_ordered(mut order)
     let mut colors = color(clash, f, regs, spill_base, hints, limits, order, locs)
-    if colors.lost != 0 && by_room(clash, limits, regs, names, mut order) {
+    // Contained code is made each time it is assembled, where a second order costs more than it
+    // saves.
+    if colors.lost != 0
+        && limits.convention != Contained
+        && by_room(clash, limits, regs, names, mut order) {
         let mut roomy = color(clash, f, regs, spill_base, hints, limits, order, locs)
         if roomy.lost < colors.lost {
             colors = take roomy
@@ -540,7 +544,14 @@ pub fn allocate(b: ir.Body, regs: List[u8]) -> Result[Homes, SelectError] {
 }
 
 // Every Arm member preserves x19..x27, whichever way its own homes were chosen.
-pkg type Convention: key = Ordinary | Contained | X86Native | ArmOrdinary | ArmNative
+// A recipe's code keeps the C callee's registers on x86-64. Its ARM64 code is written from the
+// same kind of plan with those homes in registers that calls destroy, so it keeps none.
+pkg type Convention: key = Ordinary | Contained | ContainedArm | X86Native | ArmOrdinary | ArmNative
+
+// Whether an x86-64 body saves the registers that `keeps` names before it uses them.
+fn saves_homes(c: Convention) -> bool {
+    c == X86Native || c == Contained
+}
 
 fn is_arm(c: Convention) -> bool {
     c == ArmOrdinary || c == ArmNative
@@ -551,7 +562,9 @@ fn keeps(c: Convention, r: u8) -> bool {
     match c {
         X86Native => machine.preserved(r),
         ArmOrdinary | ArmNative => machine.arm_preserved(r),
-        Ordinary | Contained => false,
+        // Its calls all keep r15, which holds the module context and is no home.
+        Contained => r == machine.RBX || r == machine.R12 || r == machine.R13,
+        Ordinary | ContainedArm => false,
     }
 }
 
@@ -1706,7 +1719,7 @@ fn term_ops(
             } else {
                 ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
             }
-            saved_moves(mut ops, saved, h.frame, false)
+            saved_moves(mut ops, saved, h.frame - import_out(b), false)
             ir.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
             ir.push(mut ops, machine.Ret)
         }
@@ -1753,18 +1766,33 @@ pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
 // The machine plan of a body of contained code, which may call imports and refills a
 // spent step window through import slot `step_out`.
 pub fn select_contained(b: ir.Body, step_out: u32) -> Result[machine.Plan, SelectError] {
-    let (take p, _) = contained_selection(b, step_out)?
+    let (take p, _) = contained_selection(b, step_out, false)?
     Ok(take p)
 }
 
+// `arm` selects a plan that is written as ARM64 code.
 pub fn contained_selection(
     b: ir.Body,
     step_out: u32,
+    arm: bool,
 ) -> Result[(machine.Plan, liveness.Live), SelectError] {
-    let (take h0, take live) = allocation(b, contained_pool(), false, Contained, [])?
+    let convention = if arm {
+        ContainedArm
+    } else {
+        Contained
+    }
+    let (take h0, take live) = allocation(b, contained_pool(), !arm, convention, [])?
     let mut h = take h0
+    let saved: List[u8] = if arm {
+        ir.empty_list()
+    } else {
+        native_saves(h)
+    }
+    if !list.is_empty(saved) {
+        h.frame = align16(h.frame + list.len(saved) * 8)
+    }
     h.frame = h.frame + import_out(b)
-    let p = plan(b, h, true, step_out, ir.empty_list(), false, ir.empty_list())?
+    let p = plan(b, h, true, step_out, saved, false, ir.empty_list())?
     Ok((take p, take live))
 }
 
@@ -1877,7 +1905,7 @@ fn plan(
     // Entry: open the frame, clear the status and bind the parameters.
     let mut ops: List[machine.Op] = ir.empty_list()
     ir.push(mut ops, machine.Enter(bytes: h.frame))
-    saved_moves(mut ops, saved, h.frame, true)
+    saved_moves(mut ops, saved, h.frame - import_out(b), true)
     if clear {
         ir.push(mut ops, machine.Status(code: 0))
     }
@@ -1990,7 +2018,7 @@ fn plan(
         let mut ops: List[machine.Op] = ir.empty_list()
         ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(h.status)))
         ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
-        saved_moves(mut ops, saved, h.frame, false)
+        saved_moves(mut ops, saved, h.frame - import_out(b), false)
         ir.push(mut ops, machine.Ret)
         ir.push(mut blocks, machine.MBlock(kind: machine.Exit, ops: take ops))
     }
