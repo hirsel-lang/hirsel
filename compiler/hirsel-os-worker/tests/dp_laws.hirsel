@@ -268,7 +268,10 @@ fn dependency_requests_hold_manifests_and_pins_to_the_running_release() {
     let app = request("1.0.0", "0.7.0", main_src, current, raw)
     let pinned = request("1.0.0", "0.7.0", main_src, late_root, late)
     let mut bounds = default_bounds()
-    for (version, valid) in [
+    for (
+        version,
+        valid,
+    ) in [
         ("4294967295.0.0-rc.1-a", true),
         ("4294967296.0.0", false),
         ("01.0.0", false),
@@ -460,4 +463,484 @@ fn transitive_head_leaf_and_test_dependencies_lock() {
     )
     let eff_reply = answer(default_bounds(), eff_req)
     assert(eff_reply[0] == 0u8)
+}
+
+type DecodedProposal {
+    path: String,
+    lock: String,
+    expanded: bool,
+    authority_ids: List[String],
+    plan_json: String,
+}
+
+fn read_u32_text(b: Bytes, mut at: u64) -> String {
+    let n: u32 = list.word_le(b, at)
+    at += 4u64
+    let len: u64 = int.widen(n)
+    let Ok(s) = string.from_utf8(clone(list.slice(b, at, at + len))) else {
+        fail("reply text non-utf8")
+    }
+    at += len
+    take s
+}
+
+fn skip_u32_bytes(b: Bytes, mut at: u64) {
+    let n: u32 = list.word_le(b, at)
+    at += 4u64
+    at += int.widen(n)
+}
+
+fn skip_u32_strings(b: Bytes, mut at: u64) {
+    let n: u32 = list.word_le(b, at)
+    at += 4u64
+    for _ in 0u32 .. n {
+        skip_u32_bytes(b, mut at)
+    }
+}
+
+fn decode_first_proposal(reply: Bytes) -> DecodedProposal {
+    if reply[0] != 0u8 {
+        let msg = match string.from_utf8(clone(list.slice(reply, 1, list.len(reply)))) {
+            Ok(take s) => take s,
+            Error(_) => "non-utf8",
+        }
+        fail("expected ok reply, got tag=\(reply[0]) msg=\(msg)")
+    }
+    if reply[1] != 0u8 {
+        let mut at = 2u64
+        let code = read_u32_text(reply, mut at)
+        let msg = read_u32_text(reply, mut at)
+        fail("expected proposal, got diag code=\(code) msg=\(msg)")
+    }
+    let mut at = 2u64
+    let changed_n: u32 = list.word_le(reply, at)
+    at += 4u64
+    for _ in 0u32 .. changed_n {
+        skip_u32_bytes(reply, mut at)
+        skip_u32_bytes(reply, mut at)
+    }
+    let prop_n: u32 = list.word_le(reply, at)
+    at += 4u64
+    assert(prop_n >= 1u32)
+    let path = read_u32_text(reply, mut at)
+    let lock = read_u32_text(reply, mut at)
+    let changes_n: u32 = list.word_le(reply, at)
+    at += 4u64
+    for _ in 0u32 .. changes_n {
+        for _ in 0u32 .. 5u32 {
+            skip_u32_bytes(reply, mut at)
+        }
+    }
+    let authority_n: u32 = list.word_le(reply, at)
+    at += 4u64
+    let mut authority_ids: List[String] = list.new()
+    for _ in 0u32 .. authority_n {
+        list.push(mut authority_ids, read_u32_text(reply, mut at))
+        skip_u32_bytes(reply, mut at)
+        skip_u32_strings(reply, mut at)
+        skip_u32_strings(reply, mut at)
+    }
+    let expanded = reply[at] != 0u8
+    at += 1u64
+    let plan_json = read_u32_text(reply, mut at)
+    DecodedProposal(
+        path: take path,
+        lock: take lock,
+        expanded: expanded,
+        authority_ids: take authority_ids,
+        plan_json: take plan_json,
+    )
+}
+
+fn app_manifest_with_lib(root_hex: String) -> Bytes {
+    string.into_bytes(
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"lib\", Published(package: \"fixture.test/lib\", major: 1, root: \"sha256:\(root_hex)\", locator: Store, authority: []))])",
+    )
+}
+
+fn lib_lock_bytes(version: String, root_hex: String) -> Bytes {
+    string.into_bytes(
+        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"fixture.test/lib@1\", LockRow(\n            kind: Published(\n                version: \"\(version)\",\n                root: \"sha256:\(root_hex)\",\n                source: Store,\n            ),\n            edges: [],\n        )),\n        (\"local/app@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \".\",\n            ),\n            edges: [\"fixture.test/lib@1\"],\n        )),\n    ],\n)\n",
+    )
+}
+
+fn json_field(doc: std.json.Json, key: String) -> View[std.json.Json] in doc {
+    let Obj(fields) = doc else {
+        fail("expected object for field \(key)")
+    }
+    let Some(value) = std.json.find(fields, key) else {
+        fail("missing field \(key)")
+    }
+    value
+}
+
+fn json_str_field(doc: std.json.Json, key: String) -> String {
+    let Str(s) = json_field(doc, key) else {
+        fail("expected string field \(key)")
+    }
+    clone(text.as_string(s))
+}
+
+fn json_arr_len(doc: std.json.Json, key: String) -> u64 {
+    let Arr(items) = json_field(doc, key) else {
+        fail("expected array field \(key)")
+    }
+    seq.len(items)
+}
+
+fn assert_export_change(
+    changes: std.json.Json,
+    symbol: String,
+    expected_change: String,
+    expected_old: String,
+    expected_new: String,
+) {
+    let Arr(items) = changes else {
+        fail("expected changes array")
+    }
+    for item in items {
+        if json_str_field(item, "symbol") == symbol {
+            assert(json_str_field(item, "change") == expected_change)
+            assert(json_str_field(item, "old") == expected_old)
+            assert(json_str_field(item, "new") == expected_new)
+            return
+        }
+    }
+    fail("missing export change for \(symbol)")
+}
+
+@test
+fn plan_exports_ignores_whitespace_rename_and_body() {
+    let (
+        v1_hex,
+        v1_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub const LIMIT: u64 = 10 + 10\npub fn pick(first: Bytes, second: Bytes) -> View[Bytes] in first { view first }\npub fn id[T: plain](item: T) -> T { item }\n",
+            ),
+        ],
+    )
+    let (
+        v2_hex,
+        v2_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        1u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"// reformatted\npub const LIMIT: u64 = 20\n\npub fn pick(\n    left: Bytes,\n    right: Bytes,\n) -> View[Bytes] in left {\n    let kept = view left\n    kept\n}\n\npub fn id[U: plain](value: U) -> U {\n    let out = value\n    out\n}\n",
+            ),
+        ],
+    )
+    let main_src =
+        b"pub fn main() -> Result[(), Exit] {\n    let a: Bytes = [1u8, 2u8]\n    let b: Bytes = [3u8]\n    let _ = lib.pick(a, b)\n    let _ = lib.id(lib.LIMIT)\n    Ok(())\n}\n"
+    let req = build_dp_frame(
+        0u8,
+        ".",
+        [
+            ("hirsel.hdata", app_manifest_with_lib(clone(v1_hex))),
+            ("hirsel.lock", lib_lock_bytes("1.0.0", clone(v1_hex))),
+            ("main.hirsel", main_src),
+        ],
+        [(clone(v1_hex), v1_bytes), (clone(v2_hex), v2_bytes)],
+        [(2u8, "lib", clone(v2_hex), "", list.new())],
+    )
+    let prop = decode_first_proposal(answer(default_bounds(), req))
+    assert(prop.path == "hirsel.lock")
+    assert(!prop.expanded)
+    assert(list.is_empty(prop.authority_ids))
+    assert(string.contains(prop.lock, "sha256:\(v2_hex)"))
+    region r {
+        let Ok(doc) = std.json.parse(r, prop.plan_json) else {
+            fail("plan_json invalid")
+        }
+        let Arr(locks) = json_field(doc, "locks") else {
+            fail("expected locks array")
+        }
+        assert(seq.len(locks) == 1)
+        for lock_row in locks {
+            assert(json_str_field(lock_row, "id") == "fixture.test/lib@1")
+            assert(json_str_field(json_field(lock_row, "before"), "root") == "sha256:\(v1_hex)")
+            assert(json_str_field(json_field(lock_row, "after"), "root") == "sha256:\(v2_hex)")
+        }
+        let exports = json_field(doc, "exports")
+        let lib_diff = json_field(exports, "fixture.test/lib@1")
+        assert(json_str_field(lib_diff, "status") == "unchanged")
+        assert(json_arr_len(lib_diff, "issues") == 0)
+        assert(json_arr_len(lib_diff, "changes") == 0)
+    }
+}
+
+@test
+fn plan_exports_reports_type_mode_anchor_and_noalloc() {
+    let (
+        v1_hex,
+        v1_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub scoped type Cursor { data: View[Bytes] }\npub fn keep(x: u64) -> u64 { x }\npub fn pick(first: Bytes, second: Bytes) -> View[Bytes] in first { view first }\npub fn read(a: Cursor, b: Cursor) -> View[Bytes] in a { a.data }\npub fn sized(buf: Bytes) -> u64 { list.len(buf) }\npub fn score(n: u64) -> u64 { n }\npub fn fast(n: u64) -> u64 noalloc { n }\n",
+            ),
+        ],
+    )
+    let (
+        v2_hex,
+        v2_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        1u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub scoped type Cursor { data: View[Bytes] }\npub fn keep(x: u64) -> u64 { x }\npub fn pick(first: Bytes, second: Bytes) -> View[Bytes] in second { view second }\npub fn read(a: Cursor, b: Cursor) -> View[Bytes] in source(a) { a.data }\npub fn sized(take buf: Bytes) -> u64 { list.len(buf) }\npub fn score(n: u32) -> u64 { int.widen(n) }\npub fn fast(n: u64) -> u64 { n }\n",
+            ),
+        ],
+    )
+    let main_src =
+        b"pub fn main() -> Result[(), Exit] {\n    let a: Bytes = [1u8]\n    let b: Bytes = [2u8]\n    let _ = lib.pick(a, b)\n    let _ = lib.keep(1u64)\n    Ok(())\n}\n"
+    let req = build_dp_frame(
+        0u8,
+        ".",
+        [
+            ("hirsel.hdata", app_manifest_with_lib(clone(v1_hex))),
+            ("hirsel.lock", lib_lock_bytes("1.0.0", clone(v1_hex))),
+            ("main.hirsel", clone(main_src)),
+        ],
+        [(clone(v1_hex), v1_bytes), (clone(v2_hex), clone(v2_bytes))],
+        [(2u8, "lib", clone(v2_hex), "", list.new())],
+    )
+    let prop = decode_first_proposal(answer(default_bounds(), req))
+    assert(!prop.expanded)
+    assert(list.is_empty(prop.authority_ids))
+    assert(!string.contains(prop.plan_json, "\"noalloc\":"))
+    region r {
+        let Ok(doc) = std.json.parse(r, prop.plan_json) else {
+            fail("plan_json invalid")
+        }
+        let exports = json_field(doc, "exports")
+        let lib_diff = json_field(exports, "fixture.test/lib@1")
+        assert(json_str_field(lib_diff, "status") == "changed")
+        assert(json_arr_len(lib_diff, "issues") == 0)
+        assert(json_arr_len(lib_diff, "changes") == 5)
+        let changes = json_field(lib_diff, "changes")
+        assert_export_change(
+            changes,
+            "fixture.test/lib@1/lib/fast",
+            "changed",
+            "function(default u64) -> u64 noalloc",
+            "function(default u64) -> u64",
+        )
+        assert_export_change(
+            changes,
+            "fixture.test/lib@1/lib/pick",
+            "changed",
+            "function(default Bytes, default Bytes) -> View[Bytes] in parameter 0",
+            "function(default Bytes, default Bytes) -> View[Bytes] in parameter 1",
+        )
+        assert_export_change(
+            changes,
+            "fixture.test/lib@1/lib/read",
+            "changed",
+            "function(default fixture.test/lib@1/lib/Cursor, default fixture.test/lib@1/lib/Cursor) -> View[Bytes] in parameter 0",
+            "function(default fixture.test/lib@1/lib/Cursor, default fixture.test/lib@1/lib/Cursor) -> View[Bytes] in source parameter 0",
+        )
+        assert_export_change(
+            changes,
+            "fixture.test/lib@1/lib/score",
+            "changed",
+            "function(default u64) -> u64",
+            "function(default u32) -> u64",
+        )
+        assert_export_change(
+            changes,
+            "fixture.test/lib@1/lib/sized",
+            "changed",
+            "function(default Bytes) -> u64",
+            "function(take Bytes) -> u64",
+        )
+    }
+
+    let (
+        b1_hex,
+        b1_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [("lib.hirsel", ["lib"], b"pub fn score(n: u64) -> u64 { n }\n")],
+    )
+    let (
+        b2_hex,
+        b2_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        1u32,
+        0u32,
+        list.new(),
+        [("lib.hirsel", ["lib"], b"pub fn score(n: u32) -> u64 { int.widen(n) }\n")],
+    )
+    let breaking_req = build_dp_frame(
+        0u8,
+        ".",
+        [
+            ("hirsel.hdata", app_manifest_with_lib(clone(b1_hex))),
+            ("hirsel.lock", lib_lock_bytes("1.0.0", clone(b1_hex))),
+            (
+                "main.hirsel",
+                b"pub fn main() -> Result[(), Exit] {\n    let _ = lib.score(1u64)\n    Ok(())\n}\n",
+            ),
+        ],
+        [(clone(b1_hex), b1_bytes), (clone(b2_hex), b2_bytes)],
+        [(2u8, "lib", clone(b2_hex), "", list.new())],
+    )
+    let bad = answer(default_bounds(), breaking_req)
+    assert(bad[0] == 0u8 && bad[1] == 1u8)
+    let mut at = 2u64
+    assert(read_u32_text(bad, mut at) == "package_check_failed")
+}
+
+@test
+fn plan_exports_reports_unresolved_on_broken_baseline_and_stale_lock() {
+    let (
+        v1_hex,
+        v1_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [("lib.hirsel", ["lib"], b"pub fn old_only() -> u64 { 1u64 }\n")],
+    )
+    let (
+        v2_hex,
+        v2_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        1u32,
+        0u32,
+        list.new(),
+        [("lib.hirsel", ["lib"], b"pub fn new_only() -> u64 { 2u64 }\n")],
+    )
+    let broken_base_req = build_dp_frame(
+        0u8,
+        ".",
+        [
+            ("hirsel.hdata", app_manifest_with_lib(clone(v1_hex))),
+            ("hirsel.lock", lib_lock_bytes("1.0.0", clone(v1_hex))),
+            (
+                "main.hirsel",
+                b"pub fn main() -> Result[(), Exit] {\n    let _ = lib.new_only()\n    Ok(())\n}\n",
+            ),
+        ],
+        [(clone(v1_hex), v1_bytes), (clone(v2_hex), v2_bytes)],
+        [(2u8, "lib", clone(v2_hex), "", list.new())],
+    )
+    let prop1 = decode_first_proposal(answer(default_bounds(), broken_base_req))
+    assert(!prop1.expanded)
+    region r1 {
+        let Ok(doc) = std.json.parse(r1, prop1.plan_json) else {
+            fail("prop1 plan_json invalid")
+        }
+        let lib_diff = json_field(json_field(doc, "exports"), "fixture.test/lib@1")
+        assert(json_str_field(lib_diff, "status") == "unresolved")
+        assert(json_arr_len(lib_diff, "changes") == 0)
+    }
+
+    let (
+        s1_hex,
+        s1_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        0u32,
+        0u32,
+        list.new(),
+        [("lib.hirsel", ["lib"], b"pub fn val() -> u64 { 1u64 }\n")],
+    )
+    let (
+        s2_hex,
+        s2_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        1u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub fn val() -> u64 { 2u64 }\npub fn added() -> u64 { 3u64 }\n",
+            ),
+        ],
+    )
+    let (
+        s3_hex,
+        s3_bytes,
+    ) = encode_test_lib_v7(
+        "fixture.test/lib",
+        1u32,
+        2u32,
+        0u32,
+        list.new(),
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                b"pub fn val() -> u64 { 2u64 }\npub fn added() -> u64 { 3u64 }\n",
+            ),
+        ],
+    )
+    let stale_lock_req = build_dp_frame(
+        0u8,
+        ".",
+        [
+            ("hirsel.hdata", app_manifest_with_lib(clone(s2_hex))),
+            ("hirsel.lock", lib_lock_bytes("1.0.0", clone(s1_hex))),
+            (
+                "main.hirsel",
+                b"pub fn main() -> Result[(), Exit] {\n    let _ = lib.val()\n    Ok(())\n}\n",
+            ),
+        ],
+        [(clone(s1_hex), s1_bytes), (clone(s2_hex), s2_bytes), (clone(s3_hex), s3_bytes)],
+        [(2u8, "lib", clone(s3_hex), "", list.new())],
+    )
+    let prop2 = decode_first_proposal(answer(default_bounds(), stale_lock_req))
+    region r2 {
+        let Ok(doc) = std.json.parse(r2, prop2.plan_json) else {
+            fail("prop2 plan_json invalid")
+        }
+        let lib_diff = json_field(json_field(doc, "exports"), "fixture.test/lib@1")
+        assert(json_str_field(lib_diff, "status") == "unresolved")
+        assert(json_arr_len(lib_diff, "changes") == 0)
+    }
 }
