@@ -130,6 +130,8 @@ hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 
 Review the plan before approving it, and review each later held stage before deciding it.
 
+This version cannot decide a deployment: the last command exits 75 and changes nothing. `hirsel op decide` decides only [the retirement of a group](spec/cli.md#deciding-a-held-retirement).
+
 ## Publish a library
 
 To share an archive or prepare a dependency closure for guest compilation, see [Pack a library offline](packages.md#pack-a-library-offline).

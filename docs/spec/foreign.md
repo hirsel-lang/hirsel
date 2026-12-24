@@ -562,7 +562,8 @@ holds `--grant Foreign=D`; without that, each such test is not started and is re
 with `not granted: Foreign[D]: pass --grant Foreign=D to hirsel test`, one line for each grant
 it is not given (`Exec` lines first, then `Foreign`, each in parameter order), and the other tests run.
 `hirsel deploy` takes no `--grant`. Its plan's grant diff names each `Foreign` binding of the
-recipe, and `hirsel op decide` settles a plan that holds.
+recipe. `hirsel op decide` is to settle a plan that holds; this version decides only
+[a held retirement](cli.md#deciding-a-held-retirement).
 Its `foreign:` lines (FFI-1) are written
 after admission and before any child of the attempt runs, preview and prepare included, and
 those children receive the same `Foreign` bindings as the serving child. `hirsel run`

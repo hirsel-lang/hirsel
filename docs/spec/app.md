@@ -400,6 +400,10 @@ and rollback preserves the version floor. Use `rollback --revision REV
 --plan --plan-out rollback.json` and review the result before
 `hirsel op decide @rollback.json`.
 
+**Not available in this version:** deciding a deployment, an update or a rollback. `hirsel op decide`
+refuses these plans and `--wait` with exit 75, and decides only
+[a held retirement](cli.md#deciding-a-held-retirement).
+
 #### The archive's bytes
 
 Counts, lengths and numbers are minimal unsigned LEB128, text and bytes carry a length before them, and a flag is one byte, 0 or 1. An App archive is the nine ASCII bytes `HIRSAPPAR`, version byte 1, the 32-byte App root, the header with its length before it, and the payload bodies. The header holds at most 8 MiB:

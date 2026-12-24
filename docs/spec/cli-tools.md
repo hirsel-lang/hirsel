@@ -194,7 +194,8 @@ as unchanged; if every member is already at its target, the command exits 0 with
 For an installed App, save and review the rollback with
 `hirsel rollback --revision REV --plan --plan-out rollback.json`.
 Submit that exact operation with `hirsel op decide @rollback.json`.
-The installation requires this separate decision.
+The installation requires this separate decision. **Not available in this version:** `op decide`
+refuses a rollback with exit 75 and decides only [a held retirement](cli.md#deciding-a-held-retirement).
 
 ## Debug commands
 
