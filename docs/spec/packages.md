@@ -343,7 +343,10 @@ workspace as follows:
    because a package inside a workspace that does not list it would resolve differently
    depending on where a command runs. If there is no such manifest, M's directory is a
    single-package workspace. The search ends at a directory the tool may not open. A manifest
-   that exists and cannot be read is refused, never skipped.
+   that exists and cannot be read is refused, never skipped. `hirsel build D --workspace-root DIR`
+   ends the search at DIR: a manifest in DIR counts, and nothing above DIR is opened. DIR must be D
+   or a directory above it. The option chooses only where the search ends, so the output is that
+   of the same files with no workspace above DIR.
 3. If M has a workspace record without a root package, it is a root and not a package. A command that
    needs one package (build, publish, run, test, inspect, replay, sdk, pack) is refused there.
    `check`, `lock`, `fetch` and `vendor` act on the whole workspace.
