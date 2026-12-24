@@ -203,7 +203,16 @@ fn test_named_slots(clock: Clock, random: Random, tasks: Tasks) -> Result[(), St
     Ok(())
 }
 
-// Adds the cold row to `value` and keeps the sum under the row's own key.
+// The session that sends the parked call.
+const SLOT_LAW_SESSION: SessionId = SessionId(
+    store_hi: 11u64,
+    store_lo: 22u64,
+    branch: 0u32,
+    version: 33u64,
+)
+
+// Adds `value` and the cold row to what the row's own key holds, so that a
+// second commit shows.
 fn slot_law_write(
     mut tx: store.Tx,
     h: SlotLawHandles,
@@ -214,10 +223,16 @@ fn slot_law_write(
     if caller.subject != b"author" {
         return Error(2u32)
     }
+    if call_session(tx) != Some(SLOT_LAW_SESSION) {
+        return Error(3u32)
+    }
     let Ok(Some(held)) = store.fetch(tx, h.primary, 9u64) else {
         return Error(1u32)
     }
-    store.put(mut tx, h.other, key, value + held) ?=> |_| 1u32
+    let Ok(before) = store.fetch(tx, h.other, key) else {
+        return Error(1u32)
+    }
+    store.put(mut tx, h.other, key, option.unwrap_or(before, 0u64) + value + held) ?=> |_| 1u32
     Ok(())
 }
 
@@ -239,7 +254,19 @@ fn slot_law_right(
     slot_law_write(mut tx, h, caller, 2u64, value)
 }
 
+fn slot_law_gone(
+    mut _tx: store.Tx,
+    _h: SlotLawHandles,
+    _caller: Caller,
+    _id: SessionId,
+    _cause: CloseCause,
+) -> Result[(), store.Error] {
+    Ok(())
+}
+
+// Only a Place with a disconnect hook tells its writes the session.
 fn slot_law_writes(mut r: Registry[(), SlotLawHandles]) -> Result[(), RegisterError] {
+    on_disconnect(mut r, slot_law_gone, 65536u64, DEFAULT_STEPS)?
     transact_recovered(mut r, slot_law_left, 65536u64, DEFAULT_STEPS)?
     transact_recovered(mut r, slot_law_right, 65536u64, DEFAULT_STEPS)
 }
@@ -247,8 +274,37 @@ fn slot_law_writes(mut r: Registry[(), SlotLawHandles]) -> Result[(), RegisterEr
 // What happens to a write between its park and the arrival of its page.
 type SlotLawPark: key = Untouched | TableReleased | DeadlinePassed | AdmissionClosed
 
+// What the caller of the parked write was told.
+type SlotLawTold: key = Silent | Wrote | Raised | Late | TurnedAway | Other
+
+fn slot_law_told(inbox: Receiver[RelayEvent]) -> SlotLawTold {
+    let Ok(RelayTold(id, take answer)) = channel.try_receive(inbox) else {
+        return Silent
+    }
+    assert(id == 5u64)
+    if let Ok(_) = channel.try_receive(inbox) {
+        fail("the caller was answered twice")
+    }
+    let codec: std.codec.Codec[Outcome] = std.codec.of()
+    match result.unwrap(std.codec.decode(codec, answer.payload)) {
+        Returned(raw) => {
+            let reply: std.codec.Codec[Result[(), u32]] = std.codec.of()
+            if result.unwrap(std.codec.decode(reply, raw)) == Ok(()) {
+                Wrote
+            } else {
+                Other
+            }
+        },
+        Failed(Raised(_)) => Raised,
+        Refused(Deadline) => Late,
+        Refused(Overloaded) => TurnedAway,
+        _ => Other,
+    }
+}
+
 // Parks the second row's write on a cold page, lets `event` happen and then runs
-// parked calls until none is left. The answer is what each row's write kept.
+// parked calls until none is left. Gives what each row's write kept and what the
+// caller was told.
 fn slot_law_parked(
     d: Dir,
     clock: Clock,
@@ -256,7 +312,7 @@ fn slot_law_parked(
     tasks: Tasks,
     trace_sink: Telemetry,
     event: SlotLawPark,
-) -> (Option[u64], Option[u64]) waits {
+) -> (Option[u64], Option[u64], SlotLawTold) waits {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(host.mkdtemp(d, mut name))
     let mut sizes = store.default_settings()
@@ -293,7 +349,7 @@ fn slot_law_parked(
         entry.result_fp,
         entry.described.recovery,
     )
-    let (out, _published) = publisher_channel(8u64, RowsOnly)
+    let (out, published) = publisher_channel(8u64, RowsOnly)
     let mut hd = law_head(
         take db,
         take writers,
@@ -304,7 +360,8 @@ fn slot_law_parked(
     let notices = option.unwrap(store.park_notices(mut hd.db))
     let mut arg: Bytes = list.new()
     std.codec.put_u64(mut arg, 7u64)
-    let (to, _answers): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(4u64)
+    let (to, _wire): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(4u64)
+    let (relay, answers): (Sender[RelayEvent], Receiver[RelayEvent]) = channel.new(4u64)
     let mut request = only_request(head_request(
         store.Caller(issuer: 1u8, subject: b"author"),
         store.StreamId(t: store.keyed_time(hd.db), n: 51u64),
@@ -314,6 +371,12 @@ fn slot_law_parked(
         wire_port(take to),
     ))
     request.deadline = 1u64
+    request.origin = Relayed(RelayRecipient(
+        to: take relay,
+        position: 5u64,
+        backing: list.with_capacity(65536u64),
+        session: Some(SLOT_LAW_SESSION),
+    ))
     let saved = store.StreamKey(caller: clone(request.caller), id: request.stream_id)
     let admission = result.unwrap(store.admit(mut hd.db, saved, request.p, request.digest))
     let Admitted(take complete) = take admission else {
@@ -340,11 +403,14 @@ fn slot_law_parked(
     while !result.unwrap(rerun_parked(mut hd, None)) && list.len(hd.parked) != 0u64 {
         result.unwrap(channel.receive(notices))
     }
+    result.unwrap(gate(mut hd))
+    continuity_deliver(published, store.main_commit_version(hd.db))
     let reading = result.unwrap(store.reader(hd.db))
     let at = store.snapshot(hd.db)
     let kept = (
         result.unwrap(store.get(reading, at, h.other, 1u64)),
         result.unwrap(store.get(reading, at, h.other, 2u64)),
+        slot_law_told(answers),
     )
     release_bindings(handle)
     let Head(db: take finished, ..) = take hd
@@ -353,7 +419,7 @@ fn slot_law_parked(
     kept
 }
 
-// A parked write resumes with its own row, argument and caller.
+// A parked write resumes with its own row, argument, caller and session, and commits once.
 @test
 fn a_parked_write_resumes_as_its_own_row(
     d: Dir,
@@ -362,7 +428,8 @@ fn a_parked_write_resumes_as_its_own_row(
     tasks: Tasks,
     trace_sink: Telemetry,
 ) -> Result[(), ()] waits {
-    assert(slot_law_parked(d, clock, random, tasks, trace_sink, Untouched) == (None, Some(47u64)))
+    let done = slot_law_parked(d, clock, random, tasks, trace_sink, Untouched)
+    assert(done == (None, Some(47u64), Wrote))
     Ok(())
 }
 
@@ -375,7 +442,8 @@ fn a_parked_write_ends_with_its_table(
     tasks: Tasks,
     trace_sink: Telemetry,
 ) -> Result[(), ()] waits {
-    assert(slot_law_parked(d, clock, random, tasks, trace_sink, TableReleased) == (None, None))
+    let done = slot_law_parked(d, clock, random, tasks, trace_sink, TableReleased)
+    assert(done == (None, None, Raised))
     Ok(())
 }
 
@@ -387,8 +455,9 @@ fn a_cancelled_parked_write_keeps_nothing(
     tasks: Tasks,
     trace_sink: Telemetry,
 ) -> Result[(), ()] waits {
-    for event in [DeadlinePassed, AdmissionClosed] {
-        assert(slot_law_parked(d, clock, random, tasks, trace_sink, event) == (None, None))
-    }
+    let late = slot_law_parked(d, clock, random, tasks, trace_sink, DeadlinePassed)
+    assert(late == (None, None, Late))
+    let closed = slot_law_parked(d, clock, random, tasks, trace_sink, AdmissionClosed)
+    assert(closed == (None, None, TurnedAway))
     Ok(())
 }
