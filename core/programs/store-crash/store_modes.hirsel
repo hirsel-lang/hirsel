@@ -1470,7 +1470,9 @@ fn second_writer(p: Place, d: Dir) -> Result[Result[(), store.Error], Trouble] w
 }
 
 // A second writer. A Directory refuses it while the first is open. A Bucket
-// lets it take over, and then the first can acknowledge nothing more.
+// lets it take over, and then the first can acknowledge nothing more. A streamed
+// one is taken over twice: through the first writer's stream service, which holds
+// the Place, and through a new service, which ends the old one's incarnation.
 fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[(), Trouble] waits {
     settle(mut run, voice)?
     let dir: Option[Dir] = match p.site {
@@ -1488,6 +1490,22 @@ fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[
         run.report.fenced += 1
         return Ok(())
     }
+    // The second reopening also shows that the late commit of the first loser is absent.
+    if p.streamed {
+        take_over(mut run, mut p, lines, true, voice)?
+    }
+    take_over(mut run, mut p, lines, false, voice)?
+    run.report.fenced += 1
+    Ok(())
+}
+
+fn take_over(
+    mut run: Run,
+    mut p: Place,
+    lines: List[Line],
+    own_service: bool,
+    voice: Voice,
+) -> Result[(), Trouble] waits {
     let commit = run.commit
     let Some(take old) = replace(mut run.db, None) else {
         return Error(Wrong("no Store is open"))
@@ -1497,18 +1515,35 @@ fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[
     if let Some(mut k) = p.packs {
         k.away = !k.away
     }
+    let old_service = if own_service {
+        part_service(mut p)
+    } else {
+        None
+    }
     resume(mut run, mut p, lines, commit, commit, voice)?
-    refuse_loser(take old, take old_handles, false)?
-    run.report.fenced += 1
+    refuse_loser(
+        take old,
+        take old_handles,
+        if own_service {
+            Superseded
+        } else {
+            Fenced
+        },
+    )?
+    drop(take old_service)
     let (_, wanted) = after_commit(lines, commit)?
     check_head(mut run, p, option.unwrap(wanted))
 }
+
+// How a writer learns that it lost the Store: from the head, from its superseded
+// stream service or from the head first, or with an earlier commit undecided.
+type Loss: key = Fenced | Superseded | Either
 
 // A writer that lost the Store to another can acknowledge nothing more.
 fn refuse_loser(
     take old: store.Db,
     take handles: Handles,
-    unsure: bool,
+    loss: Loss,
 ) -> Result[(), Trouble] waits {
     let mut loser = take old
     store.allow_unverified_teardown(mut loser)
@@ -1516,14 +1551,23 @@ fn refuse_loser(
     list.push(mut edits, Remove(0))
     list.push(mut edits, Name("the-old-writer", 1))
     let late = Work(handles: take handles, commit: 999999, edits: take edits)
-    let wrote = match store.run(mut loser, Some(STEPS), store.copy_env(late), work_body) {
-        Ok(Committed(take done)) => store.durable(mut loser, done.ticket),
-        Ok(_) => return Error(Wrong("the old writer's transaction did not run")),
-        Error(take e) => Error(take e),
+    let mut ran = store.run(mut loser, Some(STEPS), store.copy_env(late), work_body)
+    // A Tiered read can meet the link its stream service has just ended. It decides
+    // nothing, and the next attempt must say why.
+    if let Error(Remote(Retriable(_))) = ran {
+        ran = store.run(mut loser, Some(STEPS), store.copy_env(late), work_body)
     }
+    let (sent, wrote) = match take ran {
+        Ok(Committed(take done)) => (true, store.durable(mut loser, done.ticket)),
+        Ok(_) => return Error(Wrong("the old writer's transaction did not run")),
+        Error(take e) => (false, Error(take e)),
+    }
+    // STORE-SPEC 12.11.10: a superseded service leaves a commit it was sent undecided,
+    // and every commit after that is refused.
     match take wrote {
         Error(Fenced(_)) => (),
-        Error(Undecided | Latched(Superseded)) if unsure => (),
+        Error(Undecided) if loss == Either || loss == Superseded && sent => (),
+        Error(Latched(Superseded)) if loss != Fenced && !sent => (),
         Error(take e) => return Error(Refused("the old writer", take e)),
         Ok(()) => return Error(Wrong("the old writer was not fenced: its write was acknowledged")),
     }
@@ -1581,7 +1625,9 @@ fn claim(take c: Claimer) -> Result[(), store.Error] waits {
 // Another writer opens and closes the Store while the last commit of this one is
 // still on its way, or while it is in the middle of a checkpoint when there is no
 // `ticket`. Each may win. What this writer acknowledged must be there afterwards,
-// and its next commit must fail. STORE-SPEC 12.3 also lets it end undecided.
+// and its next commit must fail. STORE-SPEC 12.3 also lets it end undecided. A
+// streamed commit ends `Fenced` only when the new head's cutoff leaves it out
+// (12.11.4), so it must be absent; in a plain Bucket `Fenced` doesn't tell.
 fn overtaken(
     mut run: Run,
     mut p: Place,
@@ -1623,12 +1669,13 @@ fn overtaken(
     }
     let claimed = task.join(take next) ?=> |_| Wrong("the next writer's task ended")
     told("the next writer", take claimed)?
-    let floor = match take ended {
-        Ok(()) => ceiling,
-        Error(Fenced(_) | Undecided) => acked,
+    let (floor, ceiling) = match take ended {
+        Ok(()) => (ceiling, ceiling),
+        Error(Fenced(_)) if p.streamed && option.is_some(ticket) => (acked, ceiling - 1),
+        Error(Fenced(_) | Undecided) => (acked, ceiling),
         Error(take e) => return Error(Refused("the overtaken writer", take e)),
     }
-    refuse_loser(take old, take old_handles, true)?
+    refuse_loser(take old, take old_handles, Either)?
     drop(part_service(mut p))
     run.report.fenced += 1
     resume(mut run, mut p, lines, floor, ceiling, voice)?
