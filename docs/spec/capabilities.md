@@ -88,7 +88,7 @@ command or by its [operator's approval](cli.md#approving-what-an-app-asks-for) (
 installation's install record, or the presence of a helper on the host adds no authority to
 it ([installed profiles](exec.md#installed-profiles)). A `HostExec` parameter is granted only by
 `Exec=host` on the build of a standalone executable whose root declares it, or by the operator's
-approval of one `hirsel run` of an App
+approval of one `hirsel run`
 ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)). No capability alone
 permits writing a secret in plaintext, which needs a rule of the application root and the
 build's approval ([SECRET-7](secret.md#secret-7-plaintext-delivery)).

@@ -2088,7 +2088,7 @@ manifest that declares grants is refused.
 
 `Exec=host` is a `--grant` for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 `run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec` only
-from an `app.hirsel`, once its operator [allowed it](#approving-what-an-app-asks-for).
+once its operator [allowed that run](#approving-what-an-app-asks-for).
 `Disclose=RULE` ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is likewise for `hirsel build`
 alone.
 
@@ -2146,7 +2146,8 @@ differences:
 - The rows hold the values that `--set` and `--rebind-dir` give.
 - A grant that `--grant` approves is not asked about. Where `--grant` or `--dir` replaces the
   manifest's grants, only `Foreign` asks.
-- `run` refuses a program with `HostExec` or `Disclose` without asking.
+- `run` refuses a program with `Disclose`, or with both `HostExec` and fixed `Exec` profiles,
+  without asking.
 - Nothing asks for a `.hirsel` file, or for a build with `--recipe`, `--inputs`, `--workspace`,
   `--built-program`, `--show-settings` or an `--emit` other than `exe`. These refuse `--approve`.
 

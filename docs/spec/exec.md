@@ -1079,7 +1079,7 @@ pipe, wait and release rules apply, including EXEC-8 for recording and replay.
 
 `HostExec` is a capability type of its own. The grant is `Exec=host`, and the application root
 must declare it. It is given when a standalone executable is built, or by the operator who
-allows one `hirsel run` of an App ([approval](cli.md#approving-what-an-app-asks-for)). A dependency can take a
+allows one `hirsel run` ([approval](cli.md#approving-what-an-app-asks-for)). A dependency can take a
 `HostExec` parameter but cannot add the grant. An `Exec` declaration, an `Exec` grant or a
 missing profile never authorizes a host command, and `HostExec` never opens a profile.
 
@@ -1096,8 +1096,8 @@ network and services that the program's other grants exclude. EXEC-1's promises 
 descriptors, run memory and new privileges hold. Its promises about the image, the inputs
 and the launch group do not.
 
-**Where it runs.** Only a standalone executable on Linux or macOS, and a program of an
-`app.hirsel` that its operator allowed `hirsel run` to start, run with `Exec=host`.
+**Where it runs.** Only a standalone executable on Linux or macOS, and a program that its
+operator allowed `hirsel run` to start, run with `Exec=host`.
 `hirsel run`, `hirsel dev`, `hirsel test` and `hirsel deploy` refuse the grant as an option and
 never read a standalone grant in place of an operator's approval. `hirsel dev` and `hirsel test`
 start no program that declares `HostExec`. An embedded launch and the iOS targets refuse it.
@@ -1108,7 +1108,8 @@ holds `Exec=host` or fixed profiles, not both.
 
 **Startup.** The run binds two things before `main`: its working directory, held open, and a
 copy of its environment. Nothing from the build host takes part. Under `hirsel run` the
-directory is the App's workspace, and the environment is the caller's without the names
+directory is the App's workspace, or the caller's working directory for a package outside an
+App, and the environment is the caller's without the names
 [no `Env` grant covers](launch.md#child-environments). A start that succeeds
 prints nothing. A start that cannot bind runs no part of the program, exits 103 and prints
 one line on standard error, `not started: Exec=host ` followed by one of:
