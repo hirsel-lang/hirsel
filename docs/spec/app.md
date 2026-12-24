@@ -163,7 +163,7 @@ File selection and member selection are independent.
 |---|---|
 | `hirsel dev` | Select `editor`. Start one local `sync` instance unless attached or disconnected. Launch `editor`. Never run `import`. |
 | `hirsel dev --member sync` | Serve only `sync` and its required local dependencies. |
-| `hirsel run --member editor` | Start `editor` with supplied bindings; with no `NOTES_SYNC` binding it runs offline. |
+| `hirsel run --member editor` | Start `editor` with the bindings that `--attach` supplies; with no `NOTES_SYNC` binding it runs offline. |
 | `hirsel run --member import -- data.csv` | Refuse an absent `NOTES_SYNC` binding before invocation; otherwise pass `data.csv` as argument zero. |
 | `hirsel build --member editor` | Deliver `editor`, `themes`, `index`, and required client contracts for the selected target; exclude `sync`, its Store, and server credentials. |
 | `hirsel build` | Build all declared entries and hosted artifacts without launching them. |

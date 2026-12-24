@@ -122,6 +122,10 @@ does. It finds the installed workers at `libexec/hirsel/` in or beside the toolc
 
 `hirsel_core_issue_run` takes the session byte alone, or followed by the thirteen
 little-endian u64 words of `compiler.Limits`. Out-of-range words fail the start with EINVAL.
+A session byte of 5 or 7 (1 or 3 with 4 added) is followed by NUL-terminated environment
+entries instead: `NAME=value` replaces the caller's variable and `NAME` removes it. The start
+is refused when no entry follows or the last one has no NUL. One launch cannot carry both
+entries and limits.
 [Launcher services](../../docs/spec/launch.md#launcher-services) states the cgroup and
 settings rules. Darwin starts no workers, so such a program refuses startup there.
 

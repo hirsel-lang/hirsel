@@ -1851,6 +1851,13 @@ The entry sees the caller's environment through its `Env` grant, except the name
 [no `Env` grant covers](launch.md). A package or source that `hirsel run` refuses exits 1
 and starts nothing.
 
+`hirsel run app.hirsel --attach CONSUMER/SLOT=ADDRESS` gives the App entry `CONSUMER` the
+address of a running service for its declared input `SLOT`. Repeat it for more inputs. The
+address is `http://`, `https://`, `tcp://` or `udp://` with `HOST:PORT`, in the input's
+protocol. An `Env` input replaces the caller's variable of that name, and one that is left
+unattached is removed from the entry's environment. An input cannot bind a name that no `Env`
+grant covers.
+
 A manifest that declares an `Exec` or `InstalledExec` grant needs its approval on the
 command line: `hirsel run . --grant 'Exec=FILE NAME[,NAME]'` with the same policy path and
 profiles. That grant approves the declared one and changes none of the others. Without it, or

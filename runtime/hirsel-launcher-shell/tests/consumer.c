@@ -522,7 +522,7 @@ int main(int argc, char **argv, char **envp) {
     W failures = hirsel_core_slot_laws();
     if (failures) fprintf(stderr,"Hirsel slot law failures %#lx\n",failures);
     assert(!failures);
-    puts("33/33 bare Hirsel slot checks passed");
+    puts("35/35 bare Hirsel slot checks passed");
     if (argc == 4 && !strcmp(argv[1],"--home")) {
         hirsel_core_boot(envp,stamp,digest);
         return home_case(argv[2],!strcmp(argv[3],"accept"));

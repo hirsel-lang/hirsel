@@ -2,9 +2,16 @@
 // with a first argument of one byte, outside the guest's argv:
 //   1  the guest gets the caller's environment
 //   3  and also writes stdout and stderr to the caller's descriptors 3 and 4
-// Thirteen little-endian u64 `compiler.Limits` words may follow that byte. They bound the
-// workers of the guest's Compiler grant.
+// Adding 4 to either binds environment names: NUL-terminated entries follow the byte. `NAME=value`
+// replaces the caller's variable and `NAME` removes it.
+// Without the 4, thirteen little-endian u64 `compiler.Limits` words may follow that byte. They
+// bound the workers of the guest's Compiler grant.
 const session: u64 = 0
+
+// The running session's bound environment entries, from the first byte to past the last.
+const session_bindings: u64 = 0
+
+const session_bindings_end: u64 = 0
 
 // The running session's limit words, or 0 for the defaults.
 const compiler_limits: u64 = 0
@@ -34,10 +41,15 @@ fn session_flags(args: u64) -> u64 noalloc {
     } else {
         0
     }
-    if first != 0 && (count(first) == 1 || count(first) == 105) {
-        rt.load8(ptr(first))
-    } else {
+    if first == 0 || count(first) == 0 {
         0
+    } else {
+        let flags = rt.load8(ptr(first))
+        if flags == 5 || flags == 7 || count(first) == 1 || count(first) == 105 {
+            flags
+        } else {
+            0
+        }
     }
 }
 
@@ -216,7 +228,10 @@ fn issue_session(
     } else {
         let first = rt.load64(ptr(args))
         let limits = rt.stack_alloc(104, 8)
-        if count(first) == 105 {
+        if (flags & 4) != 0 {
+            rt.store64(rt.global(session_bindings), ptr(first) + 1)
+            rt.store64(rt.global(session_bindings_end), ptr(first) + count(first))
+        } else if count(first) == 105 {
             rt.copy(limits, ptr(first) + 1, 104)
             rt.store64(rt.global(compiler_limits), limits)
         }
@@ -224,6 +239,8 @@ fn issue_session(
         let r = issue(out, image, dev, ino, dir, args, 0, 0, 0, 0)
         rt.store64(rt.global(session), 0)
         rt.store64(rt.global(compiler_limits), 0)
+        rt.store64(rt.global(session_bindings), 0)
+        rt.store64(rt.global(session_bindings_end), 0)
         session_issued(out)
         r
     }
@@ -232,12 +249,18 @@ fn issue_session(
 @private_kernel
 fn issue_run(out: u64, image: u64, dev: u64, ino: u64, dir: u64, args: u64) -> Reply noalloc {
     let flags = session_flags(args)
-    let fault = if flags == 3 {
+    let first = if (flags & 4) != 0 {
+        rt.load64(ptr(args))
+    } else {
+        0
+    }
+    let open = first != 0 && rt.load8(ptr(first) + count(first) - 1) != 0
+    let fault = if (flags & 3) == 3 && !open {
         session_streams()
     } else {
         0
     }
-    if flags != 0 && flags != 1 && flags != 3 {
+    if open || flags > 7 || (flags != 0 && (flags & 1) == 0) {
         refused(out)
     } else if fault != 0 {
         execution(out, 0 - fault)
@@ -273,6 +296,48 @@ fn entries(envp: u64) -> u64 noalloc {
     n
 }
 
+@private_kernel
+fn next_binding(at: u64) -> u64 noalloc {
+    let mut end = at
+    while rt.load8(end) != 0 {
+        end = end + 1
+    }
+    end + 1
+}
+
+@private_kernel
+fn binding_count() -> u64 noalloc {
+    let mut at = rt.load64(rt.global(session_bindings))
+    let mut n = 0
+    while at < rt.load64(rt.global(session_bindings_end)) {
+        at = next_binding(at)
+        n = n + 1
+    }
+    n
+}
+
+// The offset of the `=` or NUL that ends an entry's name.
+@private_kernel
+fn name_end(p: u64) -> u64 noalloc {
+    let mut i = 0
+    while rt.load8(p + i) != 0 && rt.load8(p + i) != 61 {
+        i = i + 1
+    }
+    i
+}
+
+@private_kernel
+fn binding_names(p: u64) -> bool noalloc {
+    let n = name_end(p)
+    let mut at = rt.load64(rt.global(session_bindings))
+    let mut found = false
+    while at < rt.load64(rt.global(session_bindings_end)) && !found {
+        found = name_end(at) == n && same(p, at, n)
+        at = next_binding(at)
+    }
+    found
+}
+
 // The names that select the user cache root.
 @private_kernel
 fn cache_name(p: u64) -> bool noalloc {
@@ -281,7 +346,8 @@ fn cache_name(p: u64) -> bool noalloc {
         || same(p, rt.global(str_HOME_), 5)
 }
 
-// The child's environment: the launcher's own entries, then the session's for `hirsel run`.
+// The child's environment: the launcher's own entries, then the session's for `hirsel run`,
+// with its bindings in place of the caller's variables of those names.
 // The profiler starts this launcher again to build, so it gets the names that select the
 // cache root.
 @private_kernel
@@ -293,14 +359,22 @@ fn session_envp(own: u64) -> u64 noalloc {
         let from = rt.load64(rt.global(initial_env))
         let kept = entries(own)
         let n = entries(from)
-        let envp = map_args((kept + n + 1) * 8)
+        let envp = map_args((kept + binding_count() + n + 1) * 8)
         if !failed(envp) {
             rt.copy(envp, own, kept * 8)
             let mut at = envp + kept * 8
+            let mut bound = rt.load64(rt.global(session_bindings))
+            while bound < rt.load64(rt.global(session_bindings_end)) {
+                if rt.load8(bound + name_end(bound)) != 0 {
+                    rt.store64(at, bound)
+                    at = at + 8
+                }
+                bound = next_binding(bound)
+            }
             let mut i = 0
             while i < n {
                 let p = rt.load64(from + i * 8)
-                if (whole && session_name(p)) || (!whole && cache_name(p)) {
+                if (whole && session_name(p) && !binding_names(p)) || (!whole && cache_name(p)) {
                     rt.store64(at, p)
                     at = at + 8
                 }
@@ -314,6 +388,7 @@ fn session_envp(own: u64) -> u64 noalloc {
 @private_kernel
 fn session_release(envp: u64, own: u64) noalloc {
     if envp != own && !failed(envp) {
-        unmap_args(envp, (entries(own) + entries(rt.load64(rt.global(initial_env))) + 1) * 8)
+        let inherited = entries(rt.load64(rt.global(initial_env)))
+        unmap_args(envp, (entries(own) + binding_count() + inherited + 1) * 8)
     }
 }
