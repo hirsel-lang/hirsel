@@ -214,9 +214,9 @@ pkg fn index_chunk(
 // A declaration's build runs inside the declaration's plan, so the index
 // publishes with the schema commit that declares it. A preview reports the
 // rows it read and wrote. An entry index is built bottom up (AP13): one pass
-// extracts every row's entries, charging each to the workspace as it is
-// kept, a sort orders them, and the collection built from them replaces the
-// one the record had. A Backfilling record is rebuilt whole the same way: a
+// extracts every row's entries into sorted runs, and a merge of the runs
+// writes the collection that replaces the one the record had. A Backfilling
+// record is rebuilt whole the same way: a
 // write keeps its entries ahead of the cursor, so the result is the same.
 // Inserting chunk by chunk copied every touched page per chunk, growing
 // superlinearly. An aggregate writes its rows' totals into one draft of the
@@ -231,14 +231,8 @@ pkg fn build_declared_index(
     if let Grouped(_) = indexes.catalog_index(record)?.form {
         return declared_totals(mut plan, key, record, extractor)
     }
-    let unique = if let Entry(UniqueEntry, _) = indexes.catalog_index(record)?.form {
-        true
-    } else {
-        false
-    }
-    let mut extracted: List[page_layout.Row] = list.new()
+    let mut build = begin_entries(plan)
     let mut read_count = 0u64
-    let mut workspace = plan.live
     {
         let mut rows = read.byte_cursor(
             plan.roots.collections,
@@ -247,17 +241,95 @@ pkg fn build_declared_index(
         )?
         while let Some((take logical, raw)) = catalog.next_bytes(mut rows)? forever {
             read_count += 1
-            extract_entries(mut extracted, mut workspace, plan.ceiling, extractor, logical, raw)?
+            add_row_entries(mut build, plan.ceiling, extractor, logical, raw)?
         }
     }
-    bulk_declared_index(mut plan, key, record, unique, take extracted, read_count, preview)
+    let (take duplicate, written) = finish_entries(mut plan, take build, key, record, preview)?
+    Ok((take duplicate, read_count, written))
 }
 
-// One row's entries for a bottom-up build, each charged to `workspace` as it
-// is kept.
-pkg fn extract_entries(
-    mut extracted: List[page_layout.Row],
-    mut workspace: u64,
+// An entry index being built bottom up. Extracted entries wait in `batch` as
+// records of a key, without its collection prefix, and a value, with their
+// sort words in `order`. A full batch is sorted into a run. `held` is the
+// plan's live bytes plus every byte the build keeps, each charged before it
+// is allocated.
+pkg type EntriesBuild {
+    held: u64,
+    batch: Bytes,
+    order: List[(u64, u64, u64)],
+    runs: List[EntryRun]
+}
+
+// Sorted records in blocks, and where the next one starts. A block is freed
+// once it is read, so pages take its place.
+type EntryRun {
+    blocks: List[Bytes],
+    block: u64,
+    at: u64
+}
+
+// A record's key width and value width.
+const RECORD_HEAD: u64 = 6
+
+const RUN_BLOCK: u64 = 65536
+
+// What a block keeps past its bytes: its own record, with the room its list
+// grows by, and its allocation.
+const BLOCK_KEEP: u64 = 128
+
+const ORDER_WORDS: u64 = 24
+
+pkg fn begin_entries(plan: catalog.SchemaPlan) -> EntriesBuild {
+    EntriesBuild(held: plan.live, batch: list.new(), order: list.new(), runs: list.new())
+}
+
+fn keep_bytes(mut held: u64, ceiling: u64, more: u64) -> Result[(), store.Error] {
+    let next = int.saturating_add(held, more)
+    catalog.over_ceiling(next, ceiling)?
+    held = next
+    Ok(())
+}
+
+// Room for `more` items of `width` bytes. A list that grows holds its old
+// block until the new one is filled.
+fn keep_room[T](
+    mut held: u64,
+    ceiling: u64,
+    mut items: List[T],
+    more: u64,
+    width: u64,
+) -> Result[(), store.Error] {
+    let had = list.capacity(items)
+    let needed = list.len(items) + more
+    if needed <= had {
+        return Ok(())
+    }
+    keep_bytes(mut held, ceiling, order.max(needed, order.max(4, 2 * had)) * width)?
+    types.capacity(list.try_reserve(mut items, more))?
+    held -= had * width
+    Ok(())
+}
+
+fn record_key(raw: Bytes, at: u64) -> View[Bytes] in raw {
+    let width: u16 = list.word_le(raw, at)
+    let start = at + RECORD_HEAD
+    list.slice(raw, start, start + int.widen(width))
+}
+
+fn record_end(raw: Bytes, at: u64) -> u64 {
+    let key: u16 = list.word_le(raw, at)
+    let value: u32 = list.word_le(raw, at + 2)
+    at + RECORD_HEAD + int.widen(key) + int.widen(value)
+}
+
+fn record_value(raw: Bytes, at: u64) -> View[Bytes] in raw {
+    let key: u16 = list.word_le(raw, at)
+    list.slice(raw, at + RECORD_HEAD + int.widen(key), record_end(raw, at))
+}
+
+// Adds one row's entries.
+pkg fn add_row_entries(
+    mut build: EntriesBuild,
     ceiling: u64,
     extractor: indexes.RegisteredIndex,
     logical: Bytes,
@@ -269,51 +341,200 @@ pkg fn extract_entries(
         if list.len(row) > 4096 {
             return Error(Limit(Key))
         }
-        let charge = txn.entry(row, values.payload)
-        workspace = int.saturating_add(workspace, charge + 8)
-        catalog.over_ceiling(workspace, ceiling)?
-        types.capacity(list.try_reserve(mut extracted, 1))?
-        list.push(
-            mut extracted,
-            page_layout.Row(
-                key: clone(list.slice(row, 4, list.len(row))),
-                value: clone(values.payload),
-                charge: charge,
-            ),
-        )
+        let key = list.slice(row, 4, list.len(row))
+        let width = RECORD_HEAD + list.len(key) + list.len(values.payload)
+        let waiting = list.len(build.batch) + ORDER_WORDS * list.len(build.order)
+        if waiting > 0 && waiting + width + ORDER_WORDS > INDEX_CHUNK_BYTES {
+            write_run(mut build, ceiling)?
+        }
+        keep_room(mut build.held, ceiling, mut build.batch, width, 1)?
+        keep_room(mut build.held, ceiling, mut build.order, 1, ORDER_WORDS)?
+        let at = list.len(build.batch)
+        let key_width: u16 = int.truncate(list.len(key))
+        let value_width: u32 = int.truncate(list.len(values.payload))
+        list.put_word_le(mut build.batch, key_width)
+        list.put_word_le(mut build.batch, value_width)
+        list.append(mut build.batch, key)
+        list.append(mut build.batch, values.payload)
+        list.push(mut build.order, (key_word_at(key, 0), key_word_at(key, 8), at))
     }
     Ok(())
 }
 
-// Sorts the extracted entries and builds the collection from them, which
-// replaces the one the record had (AP13).
-pkg fn bulk_declared_index(
+// Sorts the batch into a run and empties it. Entries of one key stay in the
+// order they came, which is their rows' primary order.
+fn write_run(mut build: EntriesBuild, ceiling: u64) -> Result[(), store.Error] {
+    let n = list.len(build.order)
+    if n == 0 {
+        return Ok(())
+    }
+    let mut batch = replace(mut build.batch, list.new())
+    let mut order_keys = replace(mut build.order, list.new())
+    list.sort(
+        mut order_keys,
+        scoped fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+            if a.0 != b.0 {
+                return order.compare(a.0, b.0)
+            }
+            if a.1 != b.1 {
+                return order.compare(a.1, b.1)
+            }
+            match list.compare_bytes(record_key(batch, a.2), record_key(batch, b.2)) {
+                Equal => order.compare(a.2, b.2),
+                different => different,
+            }
+        },
+    )
+    let mut blocks: List[Bytes] = list.new()
+    let mut first = 0u64
+    while first < n forever {
+        let mut end = first
+        let mut size = 0u64
+        while end < n forever {
+            let at = order_keys[end].2
+            let width = record_end(batch, at) - at
+            if size > 0 && size + width > RUN_BLOCK {
+                break
+            }
+            size += width
+            end += 1
+        }
+        keep_bytes(mut build.held, ceiling, size + BLOCK_KEEP)?
+        let mut block: Bytes = list.new()
+        types.capacity(list.try_reserve(mut block, size))?
+        for slot in first .. end {
+            let at = order_keys[slot].2
+            list.append(mut block, list.slice(batch, at, record_end(batch, at)))
+        }
+        list.push(mut blocks, take block)
+        first = end
+    }
+    list.push(mut build.runs, EntryRun(blocks: take blocks, block: 0, at: 0))
+    list.clear(mut batch)
+    list.clear(mut order_keys)
+    build.batch = take batch
+    build.order = take order_keys
+    Ok(())
+}
+
+// The runs' next records as a heap, least first: two key words and the run.
+fn run_before(runs: List[EntryRun], a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 {
+        return a.0 < b.0
+    }
+    if a.1 != b.1 {
+        return a.1 < b.1
+    }
+    let left = view runs[a.2]
+    let right = view runs[b.2]
+    match list.compare_bytes(
+        record_key(left.blocks[left.block], left.at),
+        record_key(right.blocks[right.block], right.at),
+    ) {
+        Less => true,
+        Equal => a.2 < b.2,
+        Greater => false,
+    }
+}
+
+fn sift_run(runs: List[EntryRun], mut heap: List[(u64, u64, u64)], start: u64) {
+    let n = list.len(heap)
+    let mut at = start
+    while 2 * at + 1 < n forever {
+        let mut least = 2 * at + 1
+        if least + 1 < n && run_before(runs, heap[least + 1], heap[least]) {
+            least += 1
+        }
+        if !run_before(runs, heap[least], heap[at]) {
+            return
+        }
+        list.swap(mut heap, at, least)
+        at = least
+    }
+}
+
+fn run_words(run: EntryRun, slot: u64) -> (u64, u64, u64) {
+    let key = record_key(run.blocks[run.block], run.at)
+    (key_word_at(key, 0), key_word_at(key, 8), slot)
+}
+
+// Moves past the run's next record and frees a block it has read. False at
+// the run's end.
+fn next_record(mut run: EntryRun, mut held: u64) -> bool {
+    let size = list.len(run.blocks[run.block])
+    run.at = record_end(run.blocks[run.block], run.at)
+    if run.at < size {
+        return true
+    }
+    run.blocks[run.block] = list.new()
+    held -= size + BLOCK_KEEP
+    run.block += 1
+    run.at = 0
+    run.block < list.len(run.blocks)
+}
+
+// Merges the runs into the collection, which replaces the one the record had
+// (AP13). It returns the two owners of a repeated Unique key and the entries
+// written; without `preview`, a repeat leaves the plan as it was.
+pkg fn finish_entries(
     mut plan: catalog.SchemaPlan,
+    take built: EntriesBuild,
     key: Bytes,
     record: indexes.Catalog,
-    unique: bool,
-    take found: List[page_layout.Row],
-    read: u64,
     preview: bool,
-) -> Result[(Option[(Bytes, Bytes)], u64, u64), store.Error] {
-    let mut extracted = take found
-    // The sort keeps rows of one key in primary order, so the first is the
-    // owner the chunked builder kept. The pair reported is the one a scan in
-    // primary order meets first: the least repeating primary key.
-    sort_bulk_rows(mut extracted)?
+) -> Result[(Option[(Bytes, Bytes)], u64), store.Error] {
+    let mut build = take built
+    write_run(mut build, plan.ceiling)?
+    let buffers = list.capacity(build.batch) + ORDER_WORDS * list.capacity(build.order)
+    let mut held = build.held - buffers
+    build.batch = list.new()
+    build.order = list.new()
+    let mut runs = replace(mut build.runs, list.new())
+    let mut heap: List[(u64, u64, u64)] = list.with_capacity(list.len(runs))
+    for slot in 0 .. list.len(runs) {
+        list.push(mut heap, run_words(runs[slot], slot))
+    }
+    for back in 0 .. list.len(heap) / 2 {
+        sift_run(runs, mut heap, list.len(heap) / 2 - 1 - back)
+    }
+    let mut current = copied_record(record)?
+    let unique = if let Entry(UniqueEntry, _) = indexes.catalog_index(current)?.form {
+        true
+    } else {
+        false
+    }
+    let mut roots = pages.share_roots(plan.roots)
+    let mut live_bytes = plan.live
+    let mut next_node = plan.next_node
+    let former = catalog.remove_store_collection(mut roots.collections, current.id, mut next_node)?
+    if !plan.retained {
+        live_bytes = int.saturating_sub(live_bytes, former)
+    }
+    live_bytes = int.saturating_add(live_bytes, 126)
+    let first = catalog.stamp_after(next_node)?
+    let mut tree = pages
+        .page_result(page_layout.bulk_tree(Collection, roots.collections.inline, first))?
     let mut duplicate: Option[(Bytes, Bytes)] = None
-    let mut kept: List[page_layout.Row] = list.new()
-    types.capacity(list.try_reserve(mut kept, list.len(extracted)))?
-    for take row in take extracted {
-        if let Some(previous) = list.last(kept) {
-            if previous.key == row.key {
+    let mut written = 0u64
+    while list.len(heap) > 0 forever {
+        let slot = heap[0u64].2
+        {
+            let run = view runs[slot]
+            let block = view run.blocks[run.block]
+            let entry_key = record_key(block, run.at)
+            let value = record_value(block, run.at)
+            let repeated = match page_layout.bulk_last_key(tree) {
+                Some(before) => before == entry_key,
+                None => false,
+            }
+            if repeated {
+                // A key's first entry is kept. The pair reported is the one a
+                // scan in primary order meets first: the least repeating
+                // primary key.
                 if unique {
-                    let owner = list.slice(
-                        previous.value,
-                        4,
-                        indexes.unique_owner_end(previous.value)?,
-                    )
-                    let second = list.slice(row.value, 4, indexes.unique_owner_end(row.value)?)
+                    let kept = option.unwrap(page_layout.bulk_last_value(tree))
+                    let owner = list.slice(kept, 4, indexes.unique_owner_end(kept)?)
+                    let second = list.slice(value, 4, indexes.unique_owner_end(value)?)
                     let earlier = match view duplicate {
                         Some((_, met)) => second < met,
                         None => true,
@@ -322,34 +543,45 @@ pkg fn bulk_declared_index(
                         duplicate = Some((clone(owner), clone(second)))
                     }
                 }
-                continue
+            } else {
+                let charge = txn.entry_len(4 + list.len(entry_key), list.len(value))
+                live_bytes = int.saturating_add(live_bytes, charge)
+                catalog.over_ceiling(live_bytes, plan.ceiling)?
+                keep_bytes(
+                    mut held,
+                    plan.ceiling,
+                    page_layout.bulk_push_cost(tree, entry_key, list.len(value)),
+                )?
+                pages.page_result(page_layout.bulk_push(mut tree, entry_key, value, charge))?
+                written += 1
             }
         }
-        list.push(mut kept, take row)
+        if next_record(mut runs[slot], mut held) {
+            heap[0u64] = run_words(runs[slot], slot)
+        } else {
+            let _ = list.swap_remove(mut heap, 0)
+        }
+        sift_run(runs, mut heap, 0)
     }
     if !preview {
         if let Some(_) = duplicate {
-            return Ok((take duplicate, read, 0))
+            return Ok((take duplicate, 0))
         }
     }
-    let mut current = copied_record(record)?
-    let mut roots = pages.share_roots(plan.roots)
-    let mut live_bytes = plan.live
-    let former = catalog.remove_store_collection(
-        mut roots.collections,
-        current.id,
-        mut plan.next_node,
-    )?
-    if !plan.retained {
-        live_bytes = int.saturating_sub(live_bytes, former)
-    }
-    live_bytes = int.saturating_add(live_bytes, 126)
-    for row in kept {
-        live_bytes = int.saturating_add(live_bytes, row.charge)
-    }
+    keep_bytes(mut held, plan.ceiling, page_layout.bulk_open_cost(tree))?
     catalog.over_ceiling(live_bytes, plan.ceiling)?
-    let written = list.len(kept)
-    catalog.bulk_store_collection(mut roots.collections, current.id, 2, kept, mut plan.next_node)?
+    let mut next_stamp = first
+    let root = pages.page_result(page_layout.finish_bulk(take tree, mut next_stamp))?
+    pages.put_collection(
+        mut roots.collections,
+        catalog.prefix(current.id)?,
+        root,
+        2,
+        first,
+        mut next_stamp,
+    )?
+    pages.canonical_tree(mut roots.collections)?
+    next_node = next_stamp - 1
     // F4: mark the replaced collection id superseded so a non-empty bulk
     // redefinition under an export lease is caught as Drift at the cut.
     types.capacity(list.try_reserve(mut plan.superseded, 1))?
@@ -357,10 +589,11 @@ pkg fn bulk_declared_index(
     indexes.set_index_state(mut current, Public)?
     let raw = indexes.encode_catalog(current)?
     live_bytes = txn.catalog_recharge(live_bytes, roots, key, raw, plan.retained)
-    roots = catalog.catalog_insert(mut plan.next_node, roots, key, raw)?
+    roots = catalog.catalog_insert(mut next_node, roots, key, raw)?
     let next_table = plan.next_table
     catalog.keep_schema(mut plan, take roots, live_bytes, next_table)?
-    Ok((take duplicate, read, written))
+    plan.next_node = next_node
+    Ok((take duplicate, written))
 }
 
 // An aggregate's declared build: every row after the record's cursor, read

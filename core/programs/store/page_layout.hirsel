@@ -1625,10 +1625,11 @@ fn delete_slot(mut page: Page, slot: u64) {
     changed_totals(mut page, old_rows, old_charge, 0, 0)
 }
 
+// `separator` divides the page from the one before it on its level, and is
+// empty on the level's first.
 type Built: shareable + send {
     root: Arc[Page],
-    first: Bytes,
-    last: Bytes,
+    separator: Bytes,
     rows: u64,
     charge: u64
 }
@@ -1649,16 +1650,11 @@ scoped type BulkRow {
 type BulkSource = scoped fn(u64, scoped fn(BulkRow) -> Result[(), Error]) -> Result[(), Error]
 
 fn bulk_row_width(row: BulkRow, inline: u64) -> u64 noalloc {
-    let width = list.len(row.value)
-    4
-        + list.len(row.key)
-        + (
-            if width <= inline {
-                3 + width
-            } else {
-                1 + REF_BYTES
-            }
-        )
+    row_width(list.len(row.key), list.len(row.value), inline)
+}
+
+fn leaf_takes(sum: u64, rows: u64, common: u64) -> bool noalloc {
+    compressed(sum, rows, common) <= TARGET
 }
 
 fn bulk_leaf_end(
@@ -1685,7 +1681,7 @@ fn bulk_leaf_end(
                         },
                     )?
                 }
-                fits_leaf = i == start || compressed(sum + width, i - start + 1, common) <= TARGET
+                fits_leaf = i == start || leaf_takes(sum + width, i - start + 1, common)
                 if fits_leaf {
                     sum += width
                     prefix = common
@@ -1700,6 +1696,7 @@ fn bulk_leaf_end(
     Ok((end, prefix, sum))
 }
 
+// `prior` is the last key of the leaf before, and becomes this leaf's.
 fn bulk_leaf(
     row_at: BulkSource,
     lo: u64,
@@ -1710,6 +1707,7 @@ fn bulk_leaf(
     domain: Domain,
     mut next: u64,
     mut bulk_blobs: Option[u64],
+    mut prior: Option[Bytes],
 ) -> Result[Built, Error] {
     let mut refs: List[BlobRef] = list.new()
     let mut blobs: List[BlobSlot] = list.new()
@@ -1754,8 +1752,7 @@ fn bulk_leaf(
     let mut at = HEADER + p
     let mut ordinal = 0u64
     let mut slot = 0u64
-    let mut first: Bytes = list.new()
-    let mut last: Bytes = list.new()
+    let mut divider: Bytes = list.new()
     for i in lo .. hi {
         row_at(
             i,
@@ -1764,10 +1761,12 @@ fn bulk_leaf(
                     if p != 0 {
                         list.copy_from_slice(mut raw, HEADER, list.slice(row.key, 0, p))
                     }
-                    first = clone(row.key)
+                    if let Some(before) = view prior {
+                        separator(mut divider, before, row.key)?
+                    }
                 }
                 if i + 1 == hi {
-                    last = clone(row.key)
+                    prior = Some(clone(row.key))
                 }
                 put16(mut raw, slot_start + 2 * slot, at)
                 let cell = write_key(mut raw, at, p, row.key)
@@ -1784,24 +1783,23 @@ fn bulk_leaf(
     }
     let image = Image(raw: take raw, domain: domain)
     let root = arc.new(new_page(take image, list.new(), take blobs, false))
-    Ok(Built(root: take root, first: take first, last: take last, rows: n, charge: charge))
+    Ok(Built(root: take root, separator: take divider, rows: n, charge: charge))
 }
 
-fn branch_end(seps: List[Bytes], start: u64) -> u64 {
+fn branch_end(nodes: List[Built], start: u64) -> u64 {
     let mut sum = 4 + BRANCH_BYTES
-    for i in start + 1 .. list.len(seps) {
-        sum += 4 + BRANCH_BYTES + list.len(seps[i])
-        let p = common_prefix(seps[start + 1], seps[i])
+    for i in start + 1 .. list.len(nodes) {
+        sum += 4 + BRANCH_BYTES + list.len(nodes[i].separator)
+        let p = common_prefix(nodes[start + 1].separator, nodes[i].separator)
         if i - start >= 2 && compressed(sum, i - start, p) > TARGET {
             return i
         }
     }
-    list.len(seps)
+    list.len(nodes)
 }
 
 fn bulk_branch(
     nodes: List[Built],
-    seps: List[Bytes],
     lo: u64,
     hi: u64,
     domain: Domain,
@@ -1822,7 +1820,7 @@ fn bulk_branch(
         let key: Bytes = if i == lo {
             list.new()
         } else {
-            clone(seps[i])
+            clone(node.separator)
         }
         let branch = Branch(
             child: unlocated(stamp(node.root.image)),
@@ -1844,28 +1842,15 @@ fn bulk_branch(
         loose: false,
         loose_below: false,
     ))
-    Ok(Built(
-        root: take root,
-        first: clone(nodes[lo].first),
-        last: clone(nodes[hi - 1].last),
-        rows: rows,
-        charge: charge,
-    ))
+    Ok(Built(root: take root, separator: clone(nodes[lo].separator), rows: rows, charge: charge))
 }
 
 fn bulk_level(nodes: List[Built], domain: Domain, mut next: u64) -> Result[List[Built], Error] {
     let n = list.len(nodes)
-    let mut seps: List[Bytes] = list.with_capacity(n)
-    list.push(mut seps, list.new())
-    for i in 1 .. n {
-        let mut sep: Bytes = list.new()
-        separator(mut sep, nodes[i - 1].last, nodes[i].first)?
-        list.push(mut seps, take sep)
-    }
     let mut out: List[Built] = list.new()
     let mut lo = 0u64
     while lo < n forever {
-        let mut hi = branch_end(seps, lo)
+        let mut hi = branch_end(nodes, lo)
         if hi == n - 1 {
             // Merge a unary tail with a two-child predecessor, or borrow its
             // predecessor's final child before computing the next level.
@@ -1875,7 +1860,7 @@ fn bulk_level(nodes: List[Built], domain: Domain, mut next: u64) -> Result[List[
                 hi - 1
             }
         }
-        list.push(mut out, bulk_branch(nodes, seps, lo, hi, domain, mut next)?)
+        list.push(mut out, bulk_branch(nodes, lo, hi, domain, mut next)?)
         lo = hi
     }
     Ok(take out)
@@ -1941,17 +1926,288 @@ pkg fn bulk(
     }
     let mut bulk_blobs: Option[u64] = None
     let mut nodes: List[Built] = list.new()
+    let mut prior: Option[Bytes] = None
     let mut lo = 0u64
     while lo < n forever {
         let (hi, prefix, width) = bulk_leaf_end(row_at, lo, n, inline)?
         list.push(
             mut nodes,
-            bulk_leaf(row_at, lo, hi, prefix, width, inline, domain, mut cursor, mut bulk_blobs)?,
+            bulk_leaf(
+                row_at,
+                lo,
+                hi,
+                prefix,
+                width,
+                inline,
+                domain,
+                mut cursor,
+                mut bulk_blobs,
+                mut prior,
+            )?,
         )
         lo = hi
     }
     while list.len(nodes) > 1 forever {
         nodes = bulk_level(nodes, domain, mut cursor)?
+    }
+    Ok(Some(arc.share(nodes[0u64].root)))
+}
+
+// What a finished page keeps past its own bytes and separator until its tree
+// is built: its record, its place in its level and its entry in its parent.
+const PAGE_KEEP: u64 = 640
+
+// `key_end` and `value_end` delimit the row in the open leaf's bytes. A value
+// past the inline limit is in `bodies` and leaves the two equal.
+type OpenRow {
+    key_end: u64,
+    value_end: u64,
+    charge: u64
+}
+
+/// `bulk` for rows that arrive one at a time in ascending key order. It gives
+/// the same pages and stamps, and holds the finished pages and one open leaf.
+pkg opaque type BulkTree {
+    domain: Domain,
+    inline: u64,
+    first: u64,
+    next: u64,
+    nodes: List[Built],
+    prior: Option[Bytes],
+    raw: Bytes,
+    open: List[OpenRow],
+    bodies: List[(u64, Arc[Bytes])],
+    sum: u64,
+    prefix: u64,
+    rows: u64,
+    blobs: u64
+}
+
+pkg fn bulk_tree(domain: Domain, inline: u64, next: u64) -> Result[BulkTree, Error] {
+    if inline > INLINE_MAX || domain == CollectionMap {
+        return Error(MalformedPage)
+    }
+    if next == 0 {
+        return Error(StampLimit)
+    }
+    Ok(BulkTree(
+        domain: domain,
+        inline: inline,
+        first: next,
+        next: next,
+        nodes: list.new(),
+        prior: None,
+        raw: list.new(),
+        open: list.new(),
+        bodies: list.new(),
+        sum: 0,
+        prefix: 0,
+        rows: 0,
+        blobs: 0,
+    ))
+}
+
+fn open_start(tree: BulkTree, i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        tree.open[i - 1].value_end
+    }
+}
+
+fn open_key(tree: BulkTree, i: u64) -> View[Bytes] in tree {
+    list.slice(tree.raw, open_start(tree, i), tree.open[i].key_end)
+}
+
+fn open_body(tree: BulkTree, i: u64) -> Option[View[Arc[Bytes]]] in tree {
+    for (row, body) in tree.bodies {
+        if row == i {
+            return Some(body)
+        }
+    }
+    None
+}
+
+/// The key of the last row added.
+pkg fn bulk_last_key(tree: BulkTree) -> Option[View[Bytes]] in tree {
+    let n = list.len(tree.open)
+    if n == 0 {
+        return None
+    }
+    Some(open_key(tree, n - 1))
+}
+
+/// The value of the last row added.
+pkg fn bulk_last_value(tree: BulkTree) -> Option[View[Bytes]] in tree {
+    let n = list.len(tree.open)
+    if n == 0 {
+        return None
+    }
+    if let Some(body) = open_body(tree, n - 1) {
+        return Some(view body)
+    }
+    let row = view tree.open[n - 1]
+    Some(list.slice(tree.raw, row.key_end, row.value_end))
+}
+
+// The open leaf's shared prefix with `key` in it, or None when the leaf is
+// full without it.
+fn open_prefix(tree: BulkTree, key: Bytes, width: u64) -> Option[u64] {
+    let n = list.len(tree.open)
+    if n == 0 {
+        return Some(list.len(key))
+    }
+    let common = common_prefix(open_key(tree, 0), key)
+    if leaf_takes(tree.sum + width, n + 1, common) {
+        Some(common)
+    } else {
+        None
+    }
+}
+
+fn row_width(key: u64, value: u64, inline: u64) -> u64 noalloc {
+    4
+        + key
+        + (
+            if value <= inline {
+                3 + value
+            } else {
+                1 + REF_BYTES
+            }
+        )
+}
+
+/// The bytes `finish_bulk` keeps for the open leaf.
+pkg fn bulk_open_cost(tree: BulkTree) -> u64 {
+    let n = list.len(tree.open)
+    if n == 0 {
+        return 0
+    }
+    // Its separator, at most its first key, is also in its parent's entry and
+    // page and at the level above.
+    compressed(tree.sum, n, tree.prefix) + PAGE_KEEP + 4 * tree.open[0u64].key_end
+}
+
+/// The bytes `bulk_push` keeps for this row: a value past the inline limit,
+/// and the open leaf's page when the row starts the next one.
+pkg fn bulk_push_cost(tree: BulkTree, key: Bytes, value: u64) -> u64 {
+    let body = if value > tree.inline {
+        value + PAGE_KEEP
+    } else {
+        0
+    }
+    match open_prefix(tree, key, row_width(list.len(key), value, tree.inline)) {
+        Some(_) => body,
+        None => body + bulk_open_cost(tree),
+    }
+}
+
+fn close_leaf(mut tree: BulkTree) -> Result[(), Error] {
+    let n = list.len(tree.open)
+    if n == 0 {
+        return Ok(())
+    }
+    let mut next = tree.next
+    let mut prior = replace(mut tree.prior, None)
+    let mut no_blobs: Option[u64] = None
+    let leaf = {
+        let row_at = scoped fn(
+            at: u64,
+            visit: scoped fn(BulkRow) -> Result[(), Error],
+        ) -> Result[(), Error] {
+            let row = view tree.open[at]
+            let key = open_key(tree, at)
+            match open_body(tree, at) {
+                Some(
+                    body,
+                ) => visit(BulkRow(
+                    key: key,
+                    value: view body,
+                    shared: Some(body),
+                    charge: row.charge,
+                )),
+                None => visit(BulkRow(
+                    key: key,
+                    value: list.slice(tree.raw, row.key_end, row.value_end),
+                    shared: None,
+                    charge: row.charge,
+                )),
+            }
+        }
+        bulk_leaf(
+            row_at,
+            0,
+            n,
+            tree.prefix,
+            tree.sum,
+            tree.inline,
+            tree.domain,
+            mut next,
+            mut no_blobs,
+            mut prior,
+        )?
+    }
+    tree.next = next
+    tree.prior = take prior
+    list.push(mut tree.nodes, take leaf)
+    list.clear(mut tree.raw)
+    list.clear(mut tree.open)
+    list.clear(mut tree.bodies)
+    tree.sum = 0
+    Ok(())
+}
+
+pkg fn bulk_push(mut tree: BulkTree, key: Bytes, value: Bytes, charge: u64) -> Result[(), Error] {
+    let size = list.len(value)
+    if list.len(key) > key_limit(tree.domain) || size > VALUE_MAX {
+        return Error(PageLimit)
+    }
+    if let Some(before) = bulk_last_key(tree) {
+        if list.compare_bytes(before, key) != Less {
+            return Error(OutOfOrder)
+        }
+    }
+    let width = row_width(list.len(key), size, tree.inline)
+    let prefix = match open_prefix(tree, key, width) {
+        Some(common) => common,
+        None => {
+            close_leaf(mut tree)?
+            list.len(key)
+        },
+    }
+    list.append(mut tree.raw, key)
+    let key_end = list.len(tree.raw)
+    if size > tree.inline {
+        list.push(mut tree.bodies, (list.len(tree.open), arc.new(clone(value))))
+        tree.blobs += 1
+    } else {
+        list.append(mut tree.raw, value)
+    }
+    list.push(
+        mut tree.open,
+        OpenRow(key_end: key_end, value_end: list.len(tree.raw), charge: charge),
+    )
+    tree.sum += width
+    tree.prefix = prefix
+    tree.rows += 1
+    Ok(())
+}
+
+/// The finished tree's root, None without rows. `next` becomes the counter
+/// `bulk` leaves for the same rows.
+pkg fn finish_bulk(take built: BulkTree, mut next: u64) -> Result[Option[Arc[Page]], Error] {
+    let mut tree = take built
+    close_leaf(mut tree)?
+    let mut end = tree.first
+    let _ = reserve_stamps(mut end, tree.rows, tree.blobs)?
+    let mut cursor = tree.next
+    let mut nodes = replace(mut tree.nodes, list.new())
+    while list.len(nodes) > 1 forever {
+        nodes = bulk_level(nodes, tree.domain, mut cursor)?
+    }
+    next = end
+    if list.len(nodes) == 0 {
+        return Ok(None)
     }
     Ok(Some(arc.share(nodes[0u64].root)))
 }

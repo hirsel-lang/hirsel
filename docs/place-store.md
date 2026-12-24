@@ -233,7 +233,7 @@ Store resolves schema changes by comparing each table's append-only stored schem
 
 ### Migrate a store that is at its resident limit
 
-A release that rebuilds indexes needs room below [`store.resident_limit`](operator-settings.md#store-resident-limit) while it migrates. An entry index is the costly case: its new entries are charged while the old index is still charged too. An aggregate, which includes the statistics of a text index, frees the old totals first.
+A release that rebuilds indexes needs room below [`store.resident_limit`](operator-settings.md#store-resident-limit) while it migrates. An entry index is the costly case: it is built in memory, and everything the build holds is charged while the old index is still charged too. An aggregate, which includes the statistics of a text index, frees the old totals first.
 
 A migration that runs out of room is refused with `Full(Resident(..))` and commits nothing. The previous release still opens the store. The refusal's `requested` is the point at which the build stopped, so it does not say how much room the whole build needs.
 

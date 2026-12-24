@@ -1036,3 +1036,123 @@ fn test_lix_parts_bounded(c: Clock) -> Result[(), Error] waits {
     }
     Ok(())
 }
+
+fn spread_key(at: u64) -> u64 {
+    int.wrapping_mul(at, 11400714819323198485)
+}
+
+// 2,000 keys a row, scattered over the whole key order and distinct, and the
+// first key of row `v` again where that is another row.
+fn spread_keys(k: u64, v: u64) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.with_capacity(2001)
+    for j in 0u64 .. 2000 {
+        list.push(mut keys, spread_key(2000 * k + j))
+    }
+    if v != k {
+        list.push(mut keys, spread_key(2000 * v))
+    }
+    Ok(take keys)
+}
+
+fn spread_schema(mut d: Declare, kind: IndexKind) -> Result[Index[u64, u64, u64, ()], Error] {
+    let key = std.codec.key_u64()
+    let mut rows = declare_table_with(mut d, "rows", key, std.codec.of_u64())?
+    let by_key = index(mut d, mut rows, "by_key", kind, spread_keys, key)?
+    let _ = finish(mut d, take rows)?
+    Ok(by_key)
+}
+
+fn spread_unique(mut d: Declare) -> Result[(), Error] {
+    let _ = spread_schema(mut d, Unique)?
+    Ok(())
+}
+
+fn spread_store(c: Clock, ceiling: u64, repeats: List[(u64, u64)]) -> Result[Db, Error] waits {
+    let mut db = test_db(c, ceiling)
+    let key = std.codec.key_u64()
+    let _ = law_table(mut db, "rows", key, std.codec.of_u64())?
+    let t = table(mut db, "rows", key, std.codec.of_u64())?
+    for k in 0u64 .. 100 {
+        lix_write(mut db, t, k, Some(k))?
+    }
+    for (row, owner) in repeats {
+        lix_write(mut db, t, row, Some(owner))?
+    }
+    Ok(take db)
+}
+
+fn spread_build(mut db: Db) -> Result[Index[u64, u64, u64, ()], Error] waits {
+    let mut d = declare(db, Migrate)?
+    let by_key = spread_schema(mut d, Many)?
+    let _ = seal(mut db, take d)?
+    Ok(by_key)
+}
+
+// The resident ceiling bounds what a declared entry index allocates, both
+// when its 200,000 entries of 86 bytes fit and when they do not. Each fills
+// several sorted runs.
+@test
+fn test_lix_entries_bounded(c: Clock) -> Result[(), Error] waits {
+    let mut small = spread_store(c, 16777216, [])?
+    let before = version(snapshot(small))
+    let refused = bound bytes 16777216u64 {
+        spread_build(mut small)
+    }
+    let Ok(Error(Full(Resident(_)))) = refused else {
+        fail("L-IX: an entry index past the ceiling is refused before its memory is used")
+    }
+    let mut undeclared = declare(small, Open)?
+    if version(snapshot(small)) != before {
+        fail("L-IX: a refused entry index commits nothing")
+    }
+    if let Ok(_) = spread_schema(mut undeclared, Many) {
+        fail("L-IX: a refused entry index is not declared")
+    }
+    let t = table(mut small, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    lix_write(mut small, t, 100, Some(100))?
+
+    let mut db = spread_store(c, 33554432, [])?
+    let built = bound bytes 33554432u64 {
+        spread_build(mut db)
+    }
+    let Ok(Ok(by_key)) = built else {
+        fail("L-IX: an entry index within the ceiling builds within it")
+    }
+    let Seen(
+        Seen(value: Ok(true), ..),
+    ) = look(
+        reader(db)?,
+        snapshot(db),
+        Some(100000000),
+        by_key,
+        fn(tx: Tx, input: Index[u64, u64, u64, ()]) -> Result[bool, Error] {
+            let mut expected: List[(u64, u64)] = list.new()
+            for at in 0u64 .. 200000 {
+                list.push(mut expected, (spread_key(at), at / 2000))
+            }
+            exact_index_entries(tx, input, take expected)
+        },
+    )? else {
+        fail("L-IX: an entry index merged from several runs holds its rows' entries")
+    }
+    Ok(())
+}
+
+// Rows 88 and 95 repeat row 7's first key, and row 90 the first key of row
+// 5, which sorts before it. The rows of one key are in different runs.
+@test
+fn test_lix_unique_across_runs(c: Clock) -> Result[(), Error] waits {
+    let db = spread_store(c, 67108864, [(88, 7), (90, 5), (95, 7)])?
+    let plan = plan_evolution(db, spread_unique)?
+    if list.len(plan.refusals) != 1 {
+        fail("L-IX: a repeated Unique key is one refusal")
+    }
+    let UniqueConflict(keys) = plan.refusals[0].reason else {
+        fail("L-IX: a repeated Unique key is a conflict")
+    }
+    if keys.first != b"\x00\x00\x00\x00\x00\x00\x00\x07"
+        || keys.second != b"\x00\x00\x00\x00\x00\x00\x00\x58" {
+        fail("L-IX: the conflict names the least row that repeats a key, and the key's owner")
+    }
+    Ok(())
+}
