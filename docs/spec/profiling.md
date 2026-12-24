@@ -1391,14 +1391,15 @@ The v7 archive keeps the original details object. Its scope and evidence stay
 | `decision_evidence` | JSON object of pass facts or thresholds, stored in the query as compact canonical JSON alongside `fact`, `cost` and `residual_cost`. |
 | `estimated_upside` | Potential savings in static instructions, spills and calls. Like `residual_cost`, requires nonnegative integer `insns`, `spills` and `calls`. |
 | `next_step` | Suggested action. Missing advice and missing estimates are null. |
-| `decision_id` | Stable identity such as `<instance>:<kind>:<pass>:<reason>@<file>:<line>:<col>`. |
+| `decision_id` | Compiler decision identifier such as `reuse.impure_call`. It can recur at different source sites. |
 
 Summary, causes, costs, remarks and annotation show `missed_optimizations`
 ordered by measured period and then static count. Each row identifies the
 function, source, inline path and command to annotate its code. A standalone
 query without a supplied archive path prints `<archive>` in the command.
-The reader merges copies with the same decision ID, falling back to instance,
-kind, pass, reason, file, line and column. `deduped_sites` counts copies removed.
+The reader merges copies with the same instance, kind, file, line, column and
+decision ID. When the ID is absent, pass and reason take its place.
+`deduped_sites` counts copies removed.
 The decision count precedes the display limit. Missing compiler remarks give
 `status: "unavailable"` and a null count. An observed census with no misses has count zero.
 
@@ -1412,8 +1413,8 @@ assignment. Disabled sampling or absent attribution yields null. A sample
 locates work at the decision site. It cannot establish how much work a change
 would save. Estimates never enter the measured total.
 
-Diff matches by decision ID and otherwise uses the source key above with the
-definition path in place of the instance. `resolved_misses` pairs a base miss
+Diff uses the same key with the definition path in place of the instance.
+`resolved_misses` pairs a base miss
 with an applied decision or a null head when it disappeared. `new_misses`
 has a null base. `changed_misses` shows both versions of a continuing miss.
 Period deltas are head minus base and stay null if either observation is
