@@ -65,7 +65,9 @@ covering the header and all sections. Readers accept only version `5` and refuse
 unknown magic, unsupported versions, unknown section tags, cyclic callsite
 ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. The
 refusal of another version names both versions and asks for a new capture or
-the hirsel that wrote the file. Pre-1.0
+the hirsel that wrote the file. A raw task recording, a memory report, compiler
+remarks and a saved build report of another version are refused by name too, and
+so is a file of another kind. Pre-1.0
 SQLite v9 profiles are retired with no reader or migration. A `cpu_sample`
 row's `cpu` is null when the host does not report which CPU ran the sampled
 thread. Source snippets and symbol names are recorded in the archive so it can
@@ -1473,7 +1475,7 @@ capture builds. The package's entry must take `Tasks`. The command refuses befor
 the program starts when:
 
 - the kit has no such runtime, as on ARM64 Linux, or its file is missing or changed.
-  macOS has no `prof run`.
+  macOS has no `prof run`: it refuses `--tasks` by name and says what works there.
 - the entry takes no `Tasks`, or takes `Exec`.
 - `--mem` is also given, because it links a different runtime.
 
