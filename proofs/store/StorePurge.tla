@@ -31,7 +31,8 @@ CONSTANTS MaxVal, MaxFile, MaxCrash, Mutant
 
 Mutants == {"none", "certify_unsynced", "certify_over_hold", "certify_over_lease",
             "certify_over_replay", "certify_partly_live", "unlink_before_mirror",
-            "unlink_leased", "copy_main_only", "publish_before_sync"}
+            "unlink_leased", "copy_main_only", "publish_before_sync",
+            "stopped_unsynced"}
 ASSUME Mutant \in Mutants
 
 Vals == 1..MaxVal
@@ -207,6 +208,16 @@ PurgeNext ==
                ELSE soft' = {} /\ gone' = {}
             /\ Answer(IF pin # {} /\ Mutant # "certify_over_hold" THEN "blocked" ELSE "verified")
 
+\* `stopped_plan`: a purge of a stopped Store that finds nothing left to remove. LOCK rules out
+\* a writer, a pass and a cut. `fenced_capture_walk` syncs the directory before the inventory.
+StoppedAnswer ==
+    /\ ~pass /\ pc = "idle" /\ lease = {}
+    /\ PartlyLive = {} /\ Extra = {}
+    /\ Puts(Segs(Man)) = {} /\ Dels(Segs(Man)) = {}
+    /\ IF Mutant = "stopped_unsynced" THEN UNCHANGED <<soft, gone>>
+       ELSE soft' = {} /\ gone' = {}
+    /\ Answer(IF pin # {} THEN "blocked" ELSE "verified")
+
 -----------------------------------------------------------------------------
 \* Death, or a power cut when `back` or `lost` is not empty. The open recovers.
 
@@ -223,7 +234,7 @@ Next ==
     \/ Put \/ (\E v \in Vals : Delete(v)) \/ Lease \/ Release
     \/ OrdinaryCut \/ PinCut \/ Copy \/ Sync \/ Publish \/ Mirror \/ Done
     \/ \E f \in Files : Unlink(f)
-    \/ PurgeStart \/ PurgeNext
+    \/ PurgeStart \/ PurgeNext \/ StoppedAnswer
     \/ \E back \in SUBSET gone, lost \in SUBSET soft : Crash(back, lost)
 
 Spec == Init /\ [][Next]_vars

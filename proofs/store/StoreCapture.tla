@@ -18,18 +18,31 @@
  * segment, past the end that recovery gives the successor. A crash of the source
  * ends its copy and lease. A power cut of the target loses what was not synced.
  *
- * Not modelled: Bucket sources, direct packs, forks, sealing (§15.1), a second
- * attempt under the one lease, and damaged bytes.
+ * With Bucket TRUE the source is a Place. A pack is an object, a segment is the run of
+ * entry objects between two checkpoints, and a frame is one entry: written by its PUT and
+ * acknowledged by the head CAS. An entry whose writer lost the head stays as an object
+ * outside the chain. Names carry a digest, so a GET answers the right bytes or NotFound.
+ * Two readers copy from it:
+ *   writer  the holder's own backup (`object_export_capture`, `run_object_export_copy`,
+ *           `advance_object_export`): its lane keeps the listed names and every entry from
+ *           `tail_floor` on, until another holder takes the Place, whose cleanup knows
+ *           nothing of the lease. A tail round moves the point forward.
+ *   place   a restore that reads a serving or retired Place with no lease
+ *           (`stage_place_once`): after NotFound it reads the head again and starts over
+ *           if that moved.
+ *
+ * Not modelled: direct packs, forks, sealing (§15.1), a second attempt under the one
+ * lease, damaged bytes, and a point older than the head (StoreHorizon).
  *
  * Mutant names one broken rule, or "none"; mutants.txt gives each one's text.
  *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS MaxFrame, MaxCut, MaxCrash, Mutant
+CONSTANTS MaxFrame, MaxCut, MaxCrash, Bucket, Mutant
 
 Mutants == {"none", "unlink_leased", "live_manifest", "terminal_to_eof", "middle_to_eof",
-            "lease_before_durable", "stamp_first"}
-ASSUME Mutant \in Mutants
+            "lease_before_durable", "stamp_first", "list_entries", "skip_missing", "tail_unheld"}
+ASSUME Mutant \in Mutants /\ Bucket \in BOOLEAN
 
 VARIABLES
     n,          \* frames drawn
@@ -47,10 +60,14 @@ VARIABLES
     img,        \* frames copied and synced
     imgSoft,    \* frames copied, not synced
     stamp,      \* EXPORT is in the target
-    missing     \* the copy found no file
+    missing,    \* the copy found no file
+    kind,       \* who copies: directory, writer or place
+    taken,      \* another holder has the Place
+    retired,    \* the Place's head is a tombstone
+    tails       \* a tail round or a new start was taken
 
 vars == <<n, state, sent, packs, segs, names, man, open, cuts, crashes, lease, job, todo, img,
-          imgSoft, stamp, missing>>
+          imgSoft, stamp, missing, kind, taken, retired, tails>>
 
 Ids == 0..(MaxCut + MaxCrash + 1)
 NoSeg == [all |-> {}, upto |-> {}]
@@ -63,21 +80,21 @@ Init ==
     /\ names = {<<"j", 0>>} /\ man = [packs |-> {}, first |-> 0] /\ open = 0
     /\ cuts = 0 /\ crashes = 0
     /\ lease = {} /\ job = NoJob /\ todo = {} /\ img = {} /\ imgSoft = {} /\ stamp = FALSE
-    /\ missing = FALSE
+    /\ missing = FALSE /\ kind = "directory" /\ taken = FALSE /\ retired = FALSE /\ tails = 0
 
-Copying == <<lease, job, todo, img, imgSoft, stamp, missing>>
+Copying == <<lease, job, todo, img, imgSoft, stamp, missing, kind, taken, retired, tails>>
 
 -----------------------------------------------------------------------------
 \* The writer.
 
 Write ==
-    /\ n < MaxFrame /\ n' = n + 1
+    /\ n < MaxFrame /\ n' = n + 1 /\ ~retired
     /\ sent' = sent \cup {n + 1}
     /\ segs' = [segs EXCEPT ![open].all = @ \cup {n + 1}]
     /\ UNCHANGED <<state, packs, names, man, open, cuts, crashes>> /\ UNCHANGED Copying
 
 Ack ==
-    /\ sent # {} /\ sent' = {}
+    /\ sent # {} /\ sent' = {} /\ ~retired
     /\ state' = state \cup sent
     /\ segs' = [segs EXCEPT ![open].upto = @ \cup sent]
     /\ UNCHANGED <<n, packs, names, man, open, cuts, crashes>> /\ UNCHANGED Copying
@@ -87,28 +104,51 @@ Cut(compact) ==
     LET id == open + 1
         kept == IF compact THEN {} ELSE man.packs
         held == UNION {packs[i] : i \in kept}
-    IN /\ cuts < MaxCut /\ sent = {} /\ cuts' = cuts + 1
+    IN /\ cuts < MaxCut /\ sent = {} /\ ~retired /\ cuts' = cuts + 1
        /\ packs' = [packs EXCEPT ![id] = state \ held]
        /\ names' = names \cup {<<"p", id>>, <<"j", id>>}
        /\ man' = [packs |-> kept \cup {id}, first |-> id]
        /\ open' = id
        /\ UNCHANGED <<n, state, sent, segs, crashes>> /\ UNCHANGED Copying
 
+\* `reclaim_erase`: the entries from `tail_floor` on, which a later tail round reads.
+TailHeld(f) ==
+    /\ kind = "writer" /\ ~taken /\ ~stamp /\ Mutant # "tail_unheld"
+    /\ f[1] = "j" /\ f[2] >= job.term
+
+\* A retired Place's sweep takes every name; a holder's cleanup keeps what its head lists.
 Unlink(f) ==
-    /\ f \in names \ Listed(man, open)
-    /\ f \notin lease \/ Mutant = "unlink_leased"
+    /\ f \in names /\ (retired \/ f \notin Listed(man, open))
+    /\ (f \notin lease /\ ~TailHeld(f)) \/ Mutant = "unlink_leased"
     /\ names' = names \ {f}
     /\ UNCHANGED <<n, state, sent, packs, segs, man, open, cuts, crashes>> /\ UNCHANGED Copying
 
 \* The next open drops frames past the end and starts a successor.
 SourceCrash ==
-    /\ crashes < MaxCrash /\ crashes' = crashes + 1
+    /\ ~Bucket /\ crashes < MaxCrash /\ crashes' = crashes + 1
     /\ sent' = {} /\ open' = open + 1
     /\ names' = names \cup {<<"j", open + 1>>}
     /\ lease' = {} /\ todo' = {} /\ imgSoft' = {}
     /\ job' = IF stamp THEN job ELSE NoJob
     /\ img' = IF stamp THEN img ELSE {}
-    /\ UNCHANGED <<n, state, packs, segs, man, cuts, stamp, missing>>
+    /\ UNCHANGED <<n, state, packs, segs, man, cuts, stamp, missing, kind, taken, retired, tails>>
+
+\* Another holder claims the Place (StoreHeadClaim) while the earlier one's copy runs on. An
+\* entry that never got into the head stays in its segment.
+Takeover ==
+    /\ Bucket /\ ~retired /\ crashes < MaxCrash /\ crashes' = crashes + 1
+    /\ sent' = {} /\ open' = open + 1
+    /\ names' = names \cup {<<"j", open + 1>>}
+    /\ lease' = {} /\ taken' = TRUE
+    /\ UNCHANGED <<n, state, packs, segs, man, cuts, job, todo, img, imgSoft, stamp, missing,
+                   kind, retired, tails>>
+
+\* The tombstone replaces the head (StoreErase).
+Retire ==
+    /\ Bucket /\ ~retired /\ retired' = TRUE
+    /\ sent' = {} /\ lease' = {} /\ taken' = TRUE
+    /\ UNCHANGED <<n, state, packs, segs, names, man, open, cuts, crashes, job, todo, img,
+                   imgSoft, stamp, missing, kind, tails>>
 
 -----------------------------------------------------------------------------
 \* The capture.
@@ -116,16 +156,47 @@ SourceCrash ==
 Source == <<n, state, sent, packs, segs, names, man, open, cuts, crashes>>
 
 Begin ==
-    /\ ~job.on
+    /\ ~Bucket /\ ~job.on
     /\ sent = {} \/ Mutant = "lease_before_durable"
     /\ job' = [on |-> TRUE, man |-> man, term |-> open, end |-> segs[open].all,
                h |-> state \cup sent]
     /\ lease' = Listed(man, open) /\ todo' = Listed(man, open)
     /\ stamp' = (Mutant = "stamp_first")
-    /\ UNCHANGED <<img, imgSoft, missing>> /\ UNCHANGED Source
+    /\ UNCHANGED <<img, imgSoft, missing, kind, taken, retired, tails>> /\ UNCHANGED Source
+
+\* One head gives the point, its packs and its chain. The holder's lane is paused meanwhile.
+\* A retired Place gives them through the receipt (StoreHorizon `RestoreExact`).
+BeginBucket(k) ==
+    /\ Bucket /\ ~job.on /\ (k = "writer" => ~taken)
+    /\ kind' = k
+    /\ job' = [on |-> TRUE, man |-> man, term |-> man.first, end |-> {},
+               h |-> IF Mutant = "lease_before_durable" THEN state \cup sent ELSE state]
+    /\ todo' = Listed(man, open)
+    /\ lease' = IF k = "writer" THEN Listed(man, open) ELSE lease
+    /\ UNCHANGED <<img, imgSoft, stamp, missing, taken, retired, tails>> /\ UNCHANGED Source
+
+\* `advance_object_export`: the entries since the first round, and a new point.
+Tail ==
+    /\ kind = "writer" /\ job.on /\ ~stamp /\ ~taken /\ todo = {} /\ tails = 0
+    /\ tails' = 1
+    /\ job' = [job EXCEPT !.h = state]
+    /\ todo' = {<<"j", i>> : i \in job.term..open}
+    /\ UNCHANGED <<lease, img, imgSoft, stamp, missing, kind, taken, retired>>
+    /\ UNCHANGED Source
+
+\* `restore_stage_serving_place`: NotFound, the head moved, and the staging is cleared.
+Replan ==
+    /\ kind = "place" /\ missing /\ ~stamp /\ ~retired /\ Mutant # "skip_missing"
+    /\ job' = [on |-> TRUE, man |-> man, term |-> man.first, end |-> {}, h |-> state]
+    /\ todo' = Listed(man, open) /\ missing' = FALSE
+    /\ img' = {} /\ imgSoft' = {}
+    /\ tails' = 1
+    /\ UNCHANGED <<lease, stamp, kind, taken, retired>> /\ UNCHANGED Source
 
 Bytes(f) ==
     IF f[1] = "p" THEN packs[f[2]]
+    ELSE IF Bucket
+         THEN IF Mutant = "list_entries" THEN segs[f[2]].all ELSE segs[f[2]].upto \cap job.h
     ELSE IF f[2] = job.term
          THEN IF Mutant = "terminal_to_eof" THEN segs[f[2]].all ELSE job.end
          ELSE IF Mutant = "middle_to_eof" THEN segs[f[2]].all ELSE segs[f[2]].upto
@@ -139,21 +210,23 @@ CopyFile(f) ==
     /\ todo' = IF Mutant = "live_manifest"
                THEN (todo \ {f}) \cap ({<<"p", i>> : i \in man.packs} \cup {<<"j", i>> : i \in Ids})
                ELSE todo \ {f}
-    /\ UNCHANGED <<lease, job, img, stamp>> /\ UNCHANGED Source
+    /\ UNCHANGED <<lease, job, img, stamp, kind, taken, retired, tails>> /\ UNCHANGED Source
 
 SyncImage ==
     /\ imgSoft # {} /\ img' = img \cup imgSoft /\ imgSoft' = {}
-    /\ UNCHANGED <<lease, job, todo, stamp, missing>> /\ UNCHANGED Source
+    /\ UNCHANGED <<lease, job, todo, stamp, missing, kind, taken, retired, tails>> /\ UNCHANGED Source
 
 Stamp ==
-    /\ job.on /\ ~stamp /\ todo = {} /\ imgSoft = {} /\ ~missing
+    /\ job.on /\ ~stamp /\ todo = {} /\ imgSoft = {}
+    /\ ~missing \/ Mutant = "skip_missing"
     /\ stamp' = TRUE /\ lease' = {}
-    /\ UNCHANGED <<job, todo, img, imgSoft, missing>> /\ UNCHANGED Source
+    /\ UNCHANGED <<job, todo, img, imgSoft, missing, kind, taken, retired, tails>> /\ UNCHANGED Source
 
 Next ==
     \/ Write \/ Ack \/ Cut(TRUE) \/ Cut(FALSE) \/ SourceCrash
     \/ \E f \in {"p", "j"} \X Ids : Unlink(f) \/ CopyFile(f)
     \/ Begin \/ SyncImage \/ Stamp
+    \/ Takeover \/ Retire \/ Tail \/ Replan \/ \E k \in {"writer", "place"} : BeginBucket(k)
 
 Spec == Init /\ [][Next]_vars
 
@@ -163,7 +236,10 @@ Spec == Init /\ [][Next]_vars
 \* A stamped capture is the store as it was at the lease, whatever ran during the copy.
 ImageIsPoint == stamp => img = job.h
 \* The copy finds every file it was given.
-CaptureReads == ~missing
+CaptureReads == missing => (kind = "writer" /\ taken) \/ kind = "place"
+\* A read with no lease misses an object only once the head has moved, so NotFound under an
+\* unmoved head is damage.
+MissingMoved == missing /\ kind = "place" => retired \/ man # job.man
 \* The captured point is one the source still has after any crash.
 PointDurable == job.on => job.h \subseteq state
 
@@ -172,4 +248,10 @@ NoCutInCopy   == ~(stamp /\ job.man # man /\ crashes = 0)
 NoLateFrame   == ~(stamp /\ job.term = open /\ segs[open].all # job.end)
 NoDeadFrames  == ~(stamp /\ \E i \in job.man.first..job.term : segs[i].all # segs[i].upto /\ i < job.term)
 NoLeaseKeeps  == ~(\E f \in lease \cap names : f \notin Listed(man, open))
+NoReplan      == ~(stamp /\ kind = "place" /\ tails = 1)
+NoTailPoint   == ~(stamp /\ tails = 1 /\ cuts > 0 /\ man.first > job.term /\ job.h \cap segs[man.first].upto # {})
+NoTakenCopy   == ~(stamp /\ kind = "writer" /\ taken /\ ~retired /\ man # job.man)
+NoTakenMiss   == ~(missing /\ kind = "writer" /\ ~retired)
+NoRetiredCopy == ~(stamp /\ kind = "place" /\ retired /\ man = job.man /\ job.h # {})
+NoOrphan      == ~(stamp /\ \E i \in job.man.first..open : segs[i].all # segs[i].upto /\ i < open)
 =============================================================================
