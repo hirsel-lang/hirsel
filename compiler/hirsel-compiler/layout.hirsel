@@ -18,6 +18,7 @@ pub type Link: codec {
     cells: List[u64],
     members: List[member.Member],
     image: List[u8],
+    // Empty in a link of `link_shared` until the first repair needs it.
     index: Index,
     work: Work
 }
@@ -203,37 +204,55 @@ pub fn index_charge(l: Link) -> u64 {
         + option.unwrap(charge.seq(bytes[Edge], list.capacity(l.index.edges)))
 }
 
-fn definitions(members: List[member.Member], mut symbols: Map[member.Symbol, u64]) -> Index {
-    let mut idx = Index(bindings: ir.empty_list(), first: ir.empty_list(), edges: ir.empty_list())
-    let mut count = 0u64
+fn definitions(members: List[member.Member], mut symbols: member.SymbolTable) -> List[Binding] {
+    let mut bindings: List[Binding] = ir.empty_list()
     for i in 0u64 .. list.len(members) {
-        count += list.len(members[i].refs)
         let defs = view members[i].defs
         for d in 0u64 .. list.len(defs) {
             let symbol = defs[d].symbol
-            if let Some(slot) = ir.map_get(symbols, symbol) {
-                idx.bindings[slot].ambiguous = true
+            if let Some(slot) = member.symbol_get(symbols, symbol) {
+                bindings[slot].ambiguous = true
             } else {
-                ir.map_insert(mut symbols, symbol, list.len(idx.bindings))
+                member.symbol_set(mut symbols, symbol, list.len(bindings))
                 ir.push(
-                    mut idx.bindings,
+                    mut bindings,
                     Binding(owner: i, definition: d, ambiguous: false, incoming: 0),
                 )
             }
         }
     }
-    list.reserve(mut idx.first, list.len(members))
-    list.reserve(mut idx.edges, count)
+    take bindings
+}
+
+// The definitions of `members` and room for the edges of every reference.
+fn unconnected(members: List[member.Member], mut symbols: member.SymbolTable) -> Index {
+    let mut count = 0u64
+    for m in members {
+        count += list.len(m.refs)
+    }
+    Index(
+        bindings: definitions(members, mut symbols),
+        first: list.with_capacity(list.len(members)),
+        edges: list.with_capacity(count),
+    )
+}
+
+fn index_of(members: List[member.Member], mut work: Work) -> Index {
+    let mut symbols = member.symbol_table()
+    let mut idx = unconnected(members, mut symbols)
+    for i in 0u64 .. list.len(members) {
+        ir.push(mut idx.first, list.len(idx.edges))
+        for x in members[i].refs {
+            connect(mut idx, i, lookup(symbols, x.target, mut work))
+        }
+    }
     take idx
 }
 
 // Keep missing targets until patching so failures follow member and reference order.
-fn lookup(symbols: Map[member.Symbol, u64], target: member.Symbol, mut work: Work) -> u64 {
+fn lookup(symbols: member.SymbolTable, target: member.Symbol, mut work: Work) -> u64 {
     work.lookups += 1
-    match ir.map_get(symbols, target) {
-        Some(slot) => slot,
-        None => map.len(symbols),
-    }
+    option.unwrap_or(member.symbol_get(symbols, target), member.symbol_count(symbols))
 }
 
 fn target_slot(idx: Index, i: u64, r: u64) -> u64 {
@@ -260,17 +279,17 @@ fn address(b: Binding, members: List[member.Member], starts: List[u64]) -> u64 {
 }
 
 fn destination(
-    idx: Index,
+    bindings: List[Binding],
+    slot: u64,
     members: List[member.Member],
     starts: List[u64],
     i: u64,
     r: u64,
 ) -> Result[u64, LinkFault] {
-    let slot = target_slot(idx, i, r)
-    if slot == list.len(idx.bindings) {
+    if slot == list.len(bindings) {
         return Error(Unresolved(index: i, reference: r))
     }
-    let b = idx.bindings[slot]
+    let b = bindings[slot]
     let d = members[b.owner].defs[b.definition]
     if branches(members[i].refs[r].kind) && d.role != member.Code {
         return Error(NotCode(index: i, reference: r))
@@ -317,6 +336,46 @@ fn external_field(r: member.Reference) -> bool {
     }
 }
 
+// The patched value of reference `r` of member `i`, which reaches `bindings[slot]`.
+fn patch_value(
+    bindings: List[Binding],
+    slot: u64,
+    members: List[member.Member],
+    starts: List[u64],
+    i: u64,
+    r: u64,
+) -> Result[u32, LinkFault] {
+    let m = view members[i]
+    let x = m.refs[r]
+    if external_field(x) {
+        return Ok(0)
+    }
+    let s = destination(bindings, slot, members, starts, i, r)?
+    let base = starts[i] + m.sections[x.section].start
+    if member.is_arm64(m.header.target) {
+        let word: u32 = ir.word_le(m.bytes, m.sections[x.section].start + x.field)
+        return patch_word(word, x, base + x.insn, s, i, r)
+    }
+    let at = base
+        + match x.pc {
+            member.FieldStart => x.field,
+            member.InstructionStart => x.insn,
+        }
+    let Some(target): Option[i64] = int.try_narrow(s) else {
+        return Error(Range(index: i, reference: r))
+    }
+    let Some(pc): Option[i64] = int.try_narrow(at) else {
+        return Error(Range(index: i, reference: r))
+    }
+    let Some(v) = int.checked_add(target - pc, x.addend) else {
+        return Error(Range(index: i, reference: r))
+    }
+    let Some(narrow): Option[i32] = int.try_narrow(v) else {
+        return Error(Range(index: i, reference: r))
+    }
+    Ok(int.truncate(narrow))
+}
+
 // The patched values of member `i`'s references, in reference order.
 fn patches(
     idx: Index,
@@ -324,52 +383,22 @@ fn patches(
     starts: List[u64],
     i: u64,
 ) -> Result[List[u32], LinkFault] {
-    let m = view members[i]
     let mut out: List[u32] = ir.empty_list()
-    for r in 0u64 .. list.len(m.refs) {
-        let x = m.refs[r]
-        if external_field(x) {
-            ir.push(mut out, 0)
-            continue
-        }
-        let s = destination(idx, members, starts, i, r)?
-        let base = starts[i] + m.sections[x.section].start
-        if member.is_arm64(m.header.target) {
-            let word: u32 = ir.word_le(m.bytes, m.sections[x.section].start + x.field)
-            ir.push(mut out, patch_word(word, x, base + x.insn, s, i, r)?)
-            continue
-        }
-        let at = base
-            + match x.pc {
-                member.FieldStart => x.field,
-                member.InstructionStart => x.insn,
-            }
-        let Some(target): Option[i64] = int.try_narrow(s) else {
-            return Error(Range(index: i, reference: r))
-        }
-        let Some(pc): Option[i64] = int.try_narrow(at) else {
-            return Error(Range(index: i, reference: r))
-        }
-        let Some(v) = int.checked_add(target - pc, x.addend) else {
-            return Error(Range(index: i, reference: r))
-        }
-        let Some(narrow): Option[i32] = int.try_narrow(v) else {
-            return Error(Range(index: i, reference: r))
-        }
-        ir.push(mut out, int.truncate(narrow))
+    for r in 0u64 .. list.len(members[i].refs) {
+        let slot = target_slot(idx, i, r)
+        ir.push(mut out, patch_value(idx.bindings, slot, members, starts, i, r)?)
     }
     Ok(out)
 }
 
-// Write member `i`'s whole cell window using precomputed reference patches.
-fn write_patched(
+// Write member `i`'s whole cell window. The fields of its references keep their bytes.
+fn write_window(
     mut image: List[u8],
     plan: Plan,
     members: List[member.Member],
     starts: List[u64],
     cells: List[u64],
     i: u64,
-    values: List[u32],
 ) {
     if cells[i] == 0 {
         return
@@ -398,12 +427,11 @@ fn write_patched(
         list.copy_from_slice(mut image, start + sec.start, data)
         list.fill_slice(mut image, start + sec.start + sec.len, sec.zero, 0)
     }
-    for r in 0u64 .. list.len(values) {
-        let x = m.refs[r]
-        let v = values[r]
-        let at = start + m.sections[x.section].start + x.field
-        ir.set_word_le(mut image, at, v)
-    }
+}
+
+fn write_value(mut image: List[u8], m: member.Member, start: u64, r: u64, value: u32) {
+    let x = m.refs[r]
+    ir.set_word_le(mut image, start + m.sections[x.section].start + x.field, value)
 }
 
 // The field of a `call [rip + disp32]` through an import slot, at `field` of the image,
@@ -433,7 +461,7 @@ pub fn slot_sites(l: Link) -> List[SlotSite] {
 
 // Place `members` in order and patch every reference; import slot fields stay zero.
 pub fn link(plan: Plan, take members: List[member.Member]) -> Result[Link, LinkFault] {
-    link_members(plan, take members, [], false)
+    link_members(plan, take members, [], false, true)
 }
 
 pkg fn link_shared(
@@ -441,7 +469,7 @@ pkg fn link_shared(
     take members: direct_check.Proved,
     owners: List[u64],
 ) -> Result[Link, LinkFault] {
-    link_members(plan, direct_check.take_proved(take members), owners, true)
+    link_members(plan, direct_check.take_proved(take members), owners, true, false)
 }
 
 fn link_members(
@@ -449,22 +477,30 @@ fn link_members(
     take members: List[member.Member],
     owners: List[u64],
     proved: bool,
+    indexed: bool,
 ) -> Result[Link, LinkFault] {
     let (starts, cells, size) = place(plan, members, owners, proved)?
     let mut image: List[u8] = list.with_capacity(size)
     let n = list.len(starts)
-    let mut symbols: Map[member.Symbol, u64] = map.new()
-    let mut idx = definitions(members, mut symbols)
+    let mut symbols = member.symbol_table()
+    let bindings = definitions(members, mut symbols)
     let mut work = Work(lookups: 0, incoming: 0, patches: 0)
     for i in 0u64 .. n {
-        ir.push(mut idx.first, list.len(idx.edges))
+        write_window(mut image, plan, members, starts, cells, i)
         for r in 0u64 .. list.len(members[i].refs) {
             let slot = lookup(symbols, members[i].refs[r].target, mut work)
-            connect(mut idx, i, slot)
+            let value = patch_value(bindings, slot, members, starts, i, r)?
+            work.patches += 1
+            if cells[i] != 0 {
+                write_value(mut image, members[i], starts[i], r, value)
+            }
         }
-        let values = patches(idx, members, starts, i)?
-        work.patches += list.len(values)
-        write_patched(mut image, plan, members, starts, cells, i, values)
+    }
+    let mut unread = Work(lookups: 0, incoming: 0, patches: 0)
+    let idx = if indexed {
+        index_of(members, mut unread)
+    } else {
+        Index(bindings: ir.empty_list(), first: ir.empty_list(), edges: ir.empty_list())
     }
     Ok(Link(
         plan: plan,
@@ -573,8 +609,8 @@ fn reindex(
     mut remap: List[u64],
     mut work: Work,
 ) -> Index {
-    let mut symbols: Map[member.Symbol, u64] = map.new()
-    let mut idx = definitions(members, mut symbols)
+    let mut symbols = member.symbol_table()
+    let mut idx = unconnected(members, mut symbols)
     for k in 0u64 .. list.len(prev.index.bindings) {
         let b = prev.index.bindings[k]
         if b.incoming == 0 {
@@ -675,7 +711,7 @@ fn member_cause(
         }
         let b = prev.index.bindings[target_slot(prev.index, i, r)]
         let was = address(b, prev.members, prev.starts)
-        let now = destination(idx, members, starts, i, r)?
+        let now = destination(idx.bindings, target_slot(idx, i, r), members, starts, i, r)?
         if was != now {
             return Ok(ReferenceTargetMoved(
                 reference: r,
@@ -742,12 +778,16 @@ fn repair_members(
     proved: bool,
 ) -> Result[Diagnosis, LinkFault] {
     if let Some(cause) = relink_cause(prev, plan, members) {
-        let fresh = link_members(plan, take members, owners, proved)?
+        let fresh = link_members(plan, take members, owners, proved, !proved)?
         prev = take fresh
         return Ok(FullRelink(cause: cause))
     }
     let (starts, cells, size) = place(plan, members, owners, proved)?
     let n = list.len(members)
+    if list.len(prev.index.first) != n {
+        let mut unread = Work(lookups: 0, incoming: 0, patches: 0)
+        prev.index = index_of(prev.members, mut unread)
+    }
     let mut work = Work(lookups: 0, incoming: 0, patches: 0)
     let mut remap: List[u64] = ir.empty_list()
     let replacement = if topology_changed(prev, members) {
@@ -769,7 +809,12 @@ fn repair_members(
     let mut p_idx = 0u64
     for i in 0u64 .. n {
         if causes[i] != Unchanged {
-            write_patched(mut prev.image, plan, members, starts, cells, i, patched[p_idx])
+            write_window(mut prev.image, plan, members, starts, cells, i)
+            if cells[i] != 0 {
+                for r in 0u64 .. list.len(patched[p_idx]) {
+                    write_value(mut prev.image, members[i], starts[i], r, patched[p_idx][r])
+                }
+            }
             p_idx += 1
         }
     }
