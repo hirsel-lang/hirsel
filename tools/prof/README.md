@@ -195,7 +195,8 @@ independently of runtime observations.
 
 `hirsel prof run PACKAGE --tasks --out run.hprof` supplies a private
 `HIRSEL_PROFILE` path and `HIRSEL_PROFILE_TASKS=1` to the child. Ambient
-settings cannot redirect the file. `prof exec APP --tasks` does the same for
+settings cannot redirect the file, and a host command that the program starts
+inherits neither. `prof exec APP --tasks` does the same for
 an executable already linked with this shell, and refuses any other before
 it starts. Guard marker calls with `if prof.enabled()`. `PACKAGE` must take
 `Tasks` and grant it in its manifest `program`, as
