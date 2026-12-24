@@ -663,7 +663,7 @@ captures, and each activation checks them (OWN-9 to OWN-11). The descriptor is s
 where the closure is defined, and a closure that does not fit is refused here; the
 diagnostic points at the first `mut` entry. A `scoped[view] fn` fits a `scoped fn` of the
 same parameters and result, losing its promise; a `scoped fn` never fits a `scoped[view]
-fn`. Its result names no anchor (OWN-20). An owning closure is never `shareable`
+fn`. Its result names no anchor but a region (OWN-20). An owning closure is never `shareable`
 ([OWN-4](ownership.md#own-4-bounds)). A callable type also says whether it is `waits` and whether it is `noalloc` (LANG-8). A callable fits a callable type
 when its parameter modes and types and its result are identical, its kind is admitted, and
 the expected type admits its declared `waits` mark. A callable that does not fit is

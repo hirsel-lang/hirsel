@@ -355,3 +355,130 @@ pub fn streamable_type(m: source.syntax.Module, name: u32) -> bool {
     let mut seen: List[u32] = ir.empty_list()
     streamable_name(m, name, mut seen)
 }
+
+// Whether the type written `id` in `unit` names a view, itself or through an alias at any depth.
+fn spells_view(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> bool {
+    if mentions_view(m, id) { return true }
+    if list.is_empty(m.aliases) { return false }
+    let mut seen: List[u32] = ir.empty_list()
+    alias_spells_view(m, unit, id, mut seen)
+}
+
+fn alias_spells_view(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId, mut seen: List[u32]) -> bool {
+    let args = match source.syntax.type_expr_of(m, id) {
+        Named(args: a, ..) | Qualified(args: a, ..) => a,
+        TupleType(items: a, ..) => a,
+        _ => return false,
+    }
+    for i in low(args) .. high(args) {
+        if alias_spells_view(m, unit, m.type_args[i], mut seen) { return true }
+    }
+    let Some(name) = signature_name(m, unit, id) else { return false }
+    let Some(AliasDecl(a)) = name.decl else { return false }
+    for prev in seen { if prev == a { return false } }
+    ir.push(mut seen, a)
+    let def = m.aliases[int.widen(a)]
+    mentions_view(m, def.ty) || alias_spells_view(m, def.unit, def.ty, mut seen)
+}
+
+// MEM-12: how a type is encoded as an element. A packed encoding has a positive size and holds no
+// capability, callable, scoped, own or counted part. MEM-9 fixes the bytes of a fixed one.
+const ENCODED_NOT: u8 = 0
+const ENCODED_PACKED: u8 = 1
+const ENCODED_FIXED: u8 = 2
+
+// A declaration met while its own parts are read, with the encodings its parameters have there.
+type PackedDecl { alias: bool, row: u32, known: List[u8], encoding: u8 }
+
+// Refuse the element of a `SeqSpan` or `IndexedSpan` written `id` unless it is packed.
+fn packed_element(
+    m: source.syntax.Module, unit: u32, g: source.syntax.Range, bounds: source.syntax.Range, id: source.syntax.TypeId,
+) -> Result[(), Refusal] {
+    let Some(element) = spanned_element(m, unit, id) else { return Ok(()) }
+    let mut known: List[u8] = ir.empty_list()
+    for i in low(g) .. high(g) {
+        let k: u32 = ir.narrow(i)
+        let scalar = formal_bound(m, k, bounds, "integer") || formal_bound(m, k, bounds, "float")
+        let packed = formal_bound(m, k, bounds, "packed") || formal_bound(m, k, bounds, "streamable")
+        ir.push(mut known, if scalar { ENCODED_FIXED } else if packed { ENCODED_PACKED } else { ENCODED_NOT })
+    }
+    let mut seen: List[PackedDecl] = ir.empty_list()
+    if encoding(m, unit, g, known, element, mut seen) != ENCODED_NOT { return Ok(()) }
+    Error(refuse(m, type_token(m, element), "MEM-12", "a sequence holds elements of a `packed` type"))
+}
+
+// The `T` of a written `SeqSpan[T]` or `IndexedSpan[T]`, in a region or not.
+fn spanned_element(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> Option[source.syntax.TypeId] {
+    let mut bare = id
+    bare.anchor = source.syntax.NO_TOKEN
+    for name in ["SeqSpan", "IndexedSpan"] {
+        if let Some(a) = stream_args(m, unit, bare, name) && a.len == 1 { return Some(m.type_args[low(a)]) }
+    }
+    None
+}
+
+// The encoding of the type written `id` in `unit`, where the parameters `g` have those in `known`.
+fn encoding(
+    m: source.syntax.Module, unit: u32, g: source.syntax.Range, known: List[u8],
+    id: source.syntax.TypeId, mut seen: List[PackedDecl],
+) -> u8 {
+    if let TupleType(items: r, ..) = source.syntax.type_expr_of(m, id) {
+        let mut least = if r.len == 0 { ENCODED_NOT } else { ENCODED_FIXED }
+        for i in low(r) .. high(r) {
+            let part = encoding(m, unit, g, known, m.type_args[i], mut seen)
+            if part < least { least = part }
+        }
+        return least
+    }
+    let Some(name) = signature_name(m, unit, id) else { return ENCODED_NOT }
+    let count: u64 = int.widen(g.len)
+    for k in 0 .. count {
+        if name.unit == unit && name.args.len == 0 && same_name(m, m.generics[low(g) + k].name, name.token) { return known[k] }
+    }
+    let Some(decl) = name.decl else {
+        if let Some(element) = spanned_element(m, unit, id) {
+            return if encoding(m, unit, g, known, element, mut seen) == ENCODED_NOT { ENCODED_NOT } else { ENCODED_PACKED }
+        }
+        if let Some(a) = span_args(m, unit, id) && a.len == 1 {
+            return if encoding(m, unit, g, known, m.type_args[low(a)], mut seen) == ENCODED_FIXED { ENCODED_PACKED } else { ENCODED_NOT }
+        }
+        let mut bare = id
+        bare.anchor = source.syntax.NO_TOKEN
+        if stream_args(m, unit, bare, "Text") != None || stream_args(m, unit, bare, "Link") != None { return ENCODED_PACKED }
+        let Some(t) = fixed_type(m, name.token) else { return ENCODED_NOT }
+        return if types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.CHAR { ENCODED_FIXED } else { ENCODED_NOT }
+    }
+    let (alias, row, params) = match decl {
+        SumDecl(i) => return if m.sums[int.widen(i)].compact != source.syntax.NO_TOKEN { ENCODED_PACKED } else { ENCODED_NOT },
+        RecordDecl(i) => {
+            let r = view m.records[int.widen(i)]
+            if r.compact != source.syntax.NO_TOKEN { return ENCODED_PACKED }
+            if r.is_scoped || r.is_resource || r.fields.len == 0 { return ENCODED_NOT }
+            (false, i, r.generics)
+        }
+        AliasDecl(i) => (true, i, m.aliases[int.widen(i)].generics),
+    }
+    if params.len != name.args.len { return ENCODED_NOT }
+    let mut given: List[u8] = ir.empty_list()
+    for i in low(name.args) .. high(name.args) {
+        ir.push(mut given, encoding(m, unit, g, known, m.type_args[i], mut seen))
+    }
+    for prev in seen {
+        if prev.alias == alias && prev.row == row && prev.known == given { return prev.encoding }
+    }
+    let at = list.len(seen)
+    ir.push(mut seen, PackedDecl(alias: alias, row: row, known: ir.dup(given), encoding: ENCODED_FIXED))
+    let mut least = ENCODED_FIXED
+    if alias {
+        let def = m.aliases[int.widen(row)]
+        least = encoding(m, def.unit, params, given, def.ty, mut seen)
+    } else {
+        let r = m.records[int.widen(row)]
+        for i in low(r.fields) .. high(r.fields) {
+            let part = encoding(m, r.unit, params, given, m.fields[i].ty, mut seen)
+            if part < least { least = part }
+        }
+    }
+    seen[at].encoding = least
+    least
+}

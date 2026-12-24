@@ -618,7 +618,7 @@ fn bounded(m: source.syntax.Module, mut c: Ctx, k: u64, t: u32, at: u32) -> Resu
         return Ok(())
     }
     if scoped_reader(m, c, t) || is_view_option(c, t) || types.scoped_callable(c.tys, t) {
-        return Error(refuse(m, at, "OWN-19", "a scoped value cannot be a type argument"))
+        return Error(scoped_argument(m, at))
     }
     let p = m.generics[k]
     for j in low(p.bounds) .. high(p.bounds) {
@@ -644,6 +644,71 @@ fn bounded(m: source.syntax.Module, mut c: Ctx, k: u64, t: u32, at: u32) -> Resu
         }
     }
     Ok(())
+}
+
+// OWN-19: a `take` parameter receives view `e` as a view, so a type parameter that `e` alone would
+// settle would be scoped. An unmarked parameter reads through it (OWN-7).
+fn taken_view(
+    m: source.syntax.Module, c: Ctx, g: source.syntax.Range, p: source.syntax.Param, given: source.syntax.Arg,
+) -> Result[(), Refusal] {
+    let Named(name: n, args: a) = source.syntax.type_expr_of(m, p.ty) else { return Ok(()) }
+    if a.len != 0 || given.mode == source.syntax.COPY { return Ok(()) }
+    for k in low(g) .. high(g) {
+        if !same_name(m, m.generics[k].name, n) { continue }
+        if given.mode != source.syntax.VIEW && !stands_for_view(m, c, given.value) { return Ok(()) }
+        let mut r = scoped_argument(m, token_of(m, given.value))
+        let got = c.types[int.widen(given.value.index)]
+        r.detail.rows[0].finding.declared = Some(ir.cat3("View[", text(m, c, got), "]"))
+        r.detail.rows[0].finding.required = Some("not scoped")
+        return Error(take r)
+    }
+    Ok(())
+}
+
+// Whether `e` is a view, of a plain type included: a projection or call that gives one, or a name
+// declared as `View[T]` or bound to one (OWN-3).
+fn stands_for_view(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    let mut x = e
+    loop {
+        if projected_view(m, c, x) || direct_view_fn(m, c, x) { return true }
+        match source.syntax.expr(m, x) {
+            Moved(mode: md, ..) => return md == source.syntax.VIEW,
+            Name(..) if c.kind[int.widen(x.index)] == LOCAL => {}
+            _ => return false,
+        }
+        let local = c.target[int.widen(x.index)]
+        if c.local_mut[int.widen(local)] { return false }
+        let mut n = source.syntax.NO_TOKEN
+        for k in 0u64 .. list.len(c.scope.locals) {
+            if c.scope.locals[k] == local { n = c.scope.names[k] }
+        }
+        if n == source.syntax.NO_TOKEN { return false }
+        if spelled(m, n + 1, ":") { return written_view(m, c.unit, n + 2) }
+        if !spelled(m, n - 1, "let") { return false }
+        let mut bound: Option[source.syntax.ExprId] = None
+        for s in first_stmt(m, c) .. list.len(m.stmts) {
+            if c.binds[s] != local { continue }
+            if let Let(name: t, value: v, ..) = m.stmts[s] && t == n { bound = Some(v); break }
+        }
+        let Some(v) = bound else { return false }
+        x = v
+    }
+}
+
+// Whether the type written at token `t` in `unit` is a view, itself or through an alias.
+fn written_view(m: source.syntax.Module, unit: u32, t: u32) -> bool {
+    if core_type(m, t, "View") { return true }
+    let mut n = t
+    while spelled(m, n + 1, ".") { n += 2 }
+    let from = if n == t { Some(unit) } else { unit_named(m, unit, (t, n - 2)) }
+    let Some(u) = from else { return false }
+    let Some(a) = alias_in(m, u, n) else { return false }
+    let def = m.aliases[int.widen(a)]
+    spells_view(m, def.unit, def.ty)
+}
+
+fn scoped_argument(m: source.syntax.Module, at: u32) -> Refusal {
+    refuse(m, at, "OWN-19", "a scoped value cannot be a type argument")
 }
 
 // Whether type `t` has bound `b`. A type met again while its own fields are read has it,
@@ -1273,7 +1338,9 @@ fn generic_call(
                     let keeps = passing_mode(m, p) == source.syntax.TAKE
                     if !keeps { lend_arg(m, mut c, arg(m, args, i), def.result) }
                     if keeps || w == types.NO_TYPE {
-                        passed(m, mut c, args, i, w)?
+                        let got = passed(m, mut c, args, i, w)?
+                        if keeps && w == types.NO_TYPE { taken_view(m, c, g, p, arg(m, args, i))? }
+                        got
                     } else {
                         written_arg(m, mut c, args, i, w, p.ty)?
                     }
@@ -1532,6 +1599,7 @@ fn template_expr(
                         template_operators(m, mut c, f, mut locals, v)?
                         if let Some(t) = ty {
                             template_types(m, mut c, f.unit, f.generics, t, false)?
+                            template_load(m, c, f, locals, v, Some(t))?
                             if f.noalloc && !mentions_view(m, t) {
                                 template_cleanup(m, mut c, f, n, t)?
                             }
