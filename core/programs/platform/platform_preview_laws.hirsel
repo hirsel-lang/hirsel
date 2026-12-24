@@ -2074,3 +2074,180 @@ fn class_rollout_approved_template(
     result.unwrap(host.remove_tree(d, prefix))
     Ok(())
 }
+
+/// What the Catalog keeps of a group, and every record of a Place or a Store it could hold.
+type GroupLeft: codec {
+    row: Option[GroupRow],
+    lines: List[(String, PlacesRow)],
+    adopted: bool,
+    tenant_groups: u64,
+    places: u64,
+    stores: u64,
+}
+
+fn rows_in[K, V](r: Rig, table: store.Table[K, V]) -> u64 waits {
+    let reader = result.unwrap(store.reader(r.h.db))
+    let mut rows = result
+        .unwrap(store.scan(reader, store.snapshot(r.h.db), table, Unbounded, Unbounded))
+    let mut n = 0u64
+    while let Some(_) = result.unwrap(store.next(reader, mut rows)) {
+        n += 1u64
+    }
+    n
+}
+
+fn group_left(r: Rig, name: String) -> GroupLeft waits {
+    GroupLeft(
+        row: must(group_row(r.h, name), "group row"),
+        lines: class_rows(r, name),
+        adopted: option.is_some(must(review_read(r.h, r.h.t.wake, name), "wake row")),
+        tenant_groups: usage_or_zero(must(review_read(r.h, r.h.t.usage, "t"), "usage row")).groups,
+        places: rows_in(r, r.h.t.places.records),
+        stores: rows_in(r, r.h.t.standalone_buckets) + rows_in(r, r.h.t.restored_groups),
+    )
+}
+
+fn held_plan(mut r: Rig, id: Bytes) -> (operator.DeployPlan, Bytes) waits {
+    let PlanAnswer(plan, digest) = observe_answer(mut r, PlanAsk(clone(id))) else {
+        fail("the request is not held")
+    }
+    (clone(plan), clone(digest))
+}
+
+fn admits_with_clock(mut r: Rig) waits {
+    let app = r.a
+    feed(mut r, [Admitted(app, image_two(), summary_of(1u64, 0u64, grants_of("Clock", "")), "")])
+}
+
+/// Refuses the held request and checks that it leaves `wanted`, then refuses it again.
+fn refuse_leaves(mut r: Rig, id: Bytes, name: String, wanted: GroupLeft) waits {
+    let (_, digest) = held_plan(mut r, id)
+    r.conns += 1u64
+    let conn = r.conns
+    send(mut r, conn, DecideAsk(clone(id), clone(digest), Refuse))
+    assert(is_failed(phase_on(r, conn), DeniedClass))
+    assert(is_failed(status_of(mut r, id), DeniedClass))
+    assert(plan_bytes(group_left(r, name)) == plan_bytes(wanted))
+    let version = catalog_version(r)
+    let ErrorAnswer(
+        DeniedClass,
+        _,
+    ) = observe_answer(mut r, DecideAsk(clone(id), take digest, Refuse)) else {
+        fail("a request was refused twice")
+    }
+    assert(catalog_version(r) == version)
+}
+
+/// A group whose first release waits has a registration, and nothing that holds data.
+fn holds_no_data(r: Rig, name: String) waits {
+    let left = group_left(r, name)
+    let row = option.unwrap(clone(left.row))
+    assert(option.is_none(row.store_id) && option.is_none(row.store_claim))
+    assert(!left.adopted && left.places == 0u64 && left.stores == 0u64)
+    for child in r.starts {
+        if let Serving(_) = child.role {
+            assert(child.group.name != name)
+        }
+    }
+}
+
+@test
+fn refusal_of_a_first_registration_loses_no_data(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    let before = group_left(r, "hub")
+    let first = request_id(41u64)
+    let _ = propose(mut r, first, hub_with_class("hub", [repos_class()]))
+    let (proposed, _) = held_plan(mut r, first)
+    assert(option.is_some(proposed.create) && option.is_none(proposed.incarnation))
+    refuse_leaves(mut r, first, "hub", before)
+
+    let second = request_id(42u64)
+    let _ = propose(mut r, second, hub_with_class("hub", [repos_class()]))
+    let (_, seen) = held_plan(mut r, second)
+    let _ = register_as(mut r, second, hub_with_class("hub", [repos_class()]))
+    let Some((built, Publication(template))) = last_admit(r) else {
+        fail("the class template was not admitted first")
+    }
+    template_grants(mut r, built, template, repos_bindings())
+    template_built(mut r, built, image())
+    let Some((root, _)) = last_admit(r) else {
+        fail("the root was not admitted after its class template")
+    }
+    r.a = root
+    admits_with_clock(mut r)
+    let (made, digest) = held_plan(mut r, second)
+    let AdmissionStage = made.facts.stage else {
+        fail("the registration is not held at admission")
+    }
+    assert(option.is_some(made.create) && option.is_some(made.incarnation))
+    holds_no_data(r, "hub")
+    let held = group_left(r, "hub")
+    assert(holds_repos_line(held.lines) && held.tenant_groups == before.tenant_groups + 1u64)
+    // Only a serving run may create a Place, and this group has none.
+    let row = option.unwrap(clone(held.row))
+    let run = launcher.Child(group: group_of("hub", row.incarnation), role: Serving(1u64))
+    let ask = place_request(1u8, row.generation, ensure_body("k", "s", 1u8), list.new())
+    if let Some(reply) = frame_answer(mut r, run, take ask) {
+        assert(option.is_none(ensured(reply)))
+    }
+    // The plan changed after the operator saw it.
+    let PlanAnswer(
+        _,
+        now,
+    ) = observe_answer(mut r, DecideAsk(clone(second), take seen, Refuse)) else {
+        fail("a refusal of another plan was taken")
+    }
+    assert(now == digest && plan_bytes(group_left(r, "hub")) == plan_bytes(held))
+    refuse_leaves(mut r, second, "hub", before)
+    unplug(mut r)
+
+    let mut b = bucket_rig(c, rnd)
+    must(enroll(mut b.h, 7u64, join_seed()), "enroll")
+    let unregistered = group_left(b, "audio")
+    relay_law_register(mut b)
+    describe_fresh_root(mut b)
+    let (placing, _) = held_plan(mut b, request_id(1u64))
+    let RegistrationStage(_) = placing.facts.stage else {
+        fail("the registration is not held for its placement")
+    }
+    assert(option.is_some(placing.create) && option.is_some(placing.incarnation))
+    holds_no_data(b, "audio")
+    refuse_leaves(mut b, request_id(1u64), "audio", unregistered)
+    unplug(mut b)
+    Ok(())
+}
+
+@test
+fn refusal_of_a_later_release_keeps_the_group(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    live_hub(mut r, "hub")
+    let _ = serving_root(mut r)
+    let place = created_as(mut r, "k", "s", 1u8)
+    let before = group_left(r, "hub")
+    assert(before.adopted && before.places == 1u64)
+
+    let mut wider = repos_class()
+    wider.children = 6000u64
+    let classes = request_id(43u64)
+    let _ = redeploy(mut r, classes, hub_with_class("hub", [take wider]))
+    let (widened, _) = held_plan(mut r, classes)
+    let ClassStage = widened.facts.stage else {
+        fail("the wider class is not held")
+    }
+    assert(option.is_none(widened.create))
+    refuse_leaves(mut r, classes, "hub", before)
+
+    let grants = request_id(44u64)
+    let conn = redeploy(mut r, grants, hub_with_class("hub", [repos_class()]))
+    r.a = option.unwrap(attempt_of(option.unwrap(phase_on(r, conn))))
+    admits_with_clock(mut r)
+    let (admitted, _) = held_plan(mut r, grants)
+    let AdmissionStage = admitted.facts.stage else {
+        fail("the release is not held at admission")
+    }
+    assert(option.is_none(admitted.create))
+    refuse_leaves(mut r, grants, "hub", before)
+    assert(has_group(r, place) && ensured_as(mut r, "k", "s", 2u8) == Some((false, clone(place))))
+    unplug(mut r)
+    Ok(())
+}
