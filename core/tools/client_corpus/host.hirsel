@@ -6,6 +6,8 @@ pub type Host {
     out: Stdout,
     err: Stderr,
     programs: Exec,
+    tasks: Tasks,
+    clock: Clock,
 }
 
 pub fn say(h: Host, s: String) -> Result[(), String] waits {
@@ -92,20 +94,6 @@ pub type Ran {
     err: Bytes,
 }
 
-fn drain(mut pipe: ReadHalf, mut data: Bytes) -> Result[(), String] waits {
-    let mut scratch: Bytes = list.with_capacity(65536)
-    while true {
-        list.clear(mut scratch)
-        let n = host.recv_bounded(mut pipe, mut scratch, 65536, Never)
-            ?=> |_| "cannot read a child pipe"
-        if n == 0 {
-            break
-        }
-        list.append(mut data, scratch)
-    }
-    Ok(())
-}
-
 fn launch(
     program: String,
     args: List[String],
@@ -138,8 +126,12 @@ fn status(t: Termination) -> u64 {
     }
 }
 
-/// Runs a policy profile in checkout directory `path` to completion. It reads stdout to the end,
-/// then stderr: a run holding Exec cannot also hold Tasks to read both at once.
+const OUTPUT_MAX: u64 = 8388608
+
+const RUN_NS: u64 = 3600000000000
+
+/// Runs a policy profile in checkout directory `path` to completion, for at most an hour and
+/// 8 MiB from each of its outputs.
 pub fn run(
     h: Host,
     program: String,
@@ -147,23 +139,38 @@ pub fn run(
     env: List[(String, String)],
     path: String,
 ) -> Result[Ran, String] waits {
+    let reply = std.exec.exchange(
+        h.tasks,
+        h.programs,
+        launch(program, args, env, path, Discard),
+        list.new(),
+        bytes OUTPUT_MAX,
+        bytes OUTPUT_MAX,
+        h.clock,
+        int.saturating_add(host.mono_ns(h.clock), RUN_NS),
+    )
     let Ok(
-        Spawned(take child, _, take o, take e),
-    ) = exec.spawn(h.programs, launch(program, args, env, path, Discard)) else {
+        Exchange(
+            termination: ended,
+            stop: stop,
+            stdout: Stream(data: take out, ..),
+            stderr: Stream(data: take err, ..),
+            ..,
+        ),
+    ) = take reply else {
         return Error("cannot launch \(program) in \(path) (is it in the Exec policy?)")
     }
-    let mut proc = take child
-    let mut out: Bytes = list.new()
-    if let Some(take half) = take o {
-        let mut pipe = take half
-        drain(mut pipe, mut out)?
+    let why = match stop {
+        Some(Deadline) => "ran for over an hour",
+        Some(StdoutLimit) | Some(StderrLimit) => "wrote over 8 MiB",
+        None => "",
     }
-    let mut err: Bytes = list.new()
-    if let Some(take half) = take e {
-        let mut pipe = take half
-        drain(mut pipe, mut err)?
+    if why != "" {
+        return Error("\(program) \(why) in \(path)")
     }
-    let t = exec.wait(mut proc, Never) ?=> |_| "cannot wait for \(program)"
+    let Some(t) = ended else {
+        return Error("cannot wait for \(program)")
+    }
     Ok(Ran(code: status(t), out: take out, err: take err))
 }
 

@@ -210,7 +210,7 @@ policy that pins `$cli` as `sdk-dist` next to the compiler and Node:
 
 ```bash
 hirsel run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
-    --grant "Exec=target/client-corpus/exec.hdata hirsel,sdk-dist,node" --dir . -- \
+    --grant Tasks --grant Clock --grant "Exec=target/client-corpus/exec.hdata hirsel,sdk-dist,node" --dir . -- \
     --root "$PWD" --check --node --control all
 ```
 

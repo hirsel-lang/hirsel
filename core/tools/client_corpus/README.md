@@ -25,7 +25,7 @@ profile() { local i; i=$(realpath "$2"); printf '("%s", Profile(image: "%s", arg
 printf 'exec_v1.Policy(profiles: [%s%s%s])\n' "$(profile hirsel "$HIRSEL_BIN")" \
   "$(profile sdk-dist "$SDK_DIST")" "$(profile node "$(command -v node)")" > "$work/exec.hdata"
 run() { "$HIRSEL_BIN" run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
-  --grant "Exec=$work/exec.hdata $1" --dir . -- --root "$PWD" "${@:2}"; }
+  --grant Tasks --grant Clock --grant "Exec=$work/exec.hdata $1" --dir . -- --root "$PWD" "${@:2}"; }
 
 run hirsel --room-playout                                     # replay the playout traces only
 run hirsel                                                    # replay it, then rewrite client-corpus.json
@@ -64,7 +64,7 @@ run hirsel,swift --swift build
 profiles=$(while read -r name image; do profile "$name" "$image"; done < "$work/swift/images.txt")
 printf 'exec_v1.Policy(profiles: [%s])\n' "$profiles" > "$work/swift.hdata"
 "$HIRSEL_BIN" run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
-  --grant "Exec=$work/swift.hdata place,corpus,corpus-tap" --dir . -- --root "$PWD" --swift replay
+  --grant Tasks --grant Clock --grant "Exec=$work/swift.hdata place,corpus,corpus-tap" --dir . -- --root "$PWD" --swift replay
 ```
 
 The laws run with `hirsel test core/tools/client_corpus --all`.
