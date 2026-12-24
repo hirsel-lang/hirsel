@@ -386,6 +386,163 @@ fn stream_unhold_race_b_run(
     close_journal_service(take service)
 }
 
+// L90-H(iv) (§12.11.4): A's own probe of the head finds B's claim while a frame is
+// outstanding. The probe is reclaim's, or the one a reader sends for a missing
+// pack. The service still decides the frame it was sent, t1, by B's sealed cutoff k:
+// Ok, as its batch is <= k. t2 is queued behind it in A's worker, was never sent and
+// ends Fenced with the worker. Once a cut has consumed k, both end Undecided.
+@test
+fn bucket_stream_unhold_probe(c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    for reclaim in [false, true] {
+        for consumed in [false, true] {
+            stream_unhold_probe(c, r, tasks, reclaim, consumed)?
+        }
+    }
+    Ok(())
+}
+
+fn stream_unhold_probe(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    reclaim: bool,
+    consumed: bool,
+) -> Result[(), Error] waits {
+    let reg = stream_service_key(string.from("reg"))
+    let b3 = stream_service_key(string.from("b-00000000000000000001-00000000000000000003"))
+    let mut holds: List[s3.sim.Hold] = list.with_capacity(4)
+    // B's hold and A's batch 3 as in L90-H(i) order 2: k = 3 and t1 stalls.
+    list.push(
+        mut holds,
+        s3.sim.Hold(
+            method: "PUT",
+            key: clone(reg),
+            from: 3,
+            count: 1,
+            until: Requested("PUT", clone(b3), 1),
+            then: Apply,
+        ),
+    )
+    list.push(
+        mut holds,
+        s3.sim.Hold(
+            method: "PUT",
+            key: clone(b3),
+            from: 1,
+            count: 1,
+            until: Applied("PUT", clone(reg), 3),
+            then: Apply,
+        ),
+    )
+    // PUT p1/head #1-3: standalone setup; #4: A attach; #5: A's cut; #6: B's H;
+    // then B's close. LIST #1 is the setup's. Reclaim's first waits until A may
+    // send t1, and its second until the head says what the probe is to find.
+    if reclaim {
+        list.push(
+            mut holds,
+            s3.sim.Hold(
+                method: "LIST",
+                key: "",
+                from: 2,
+                count: 1,
+                until: Requested("PUT", clone(reg), 3),
+                then: Apply,
+            ),
+        )
+        list.push(
+            mut holds,
+            s3.sim.Hold(
+                method: "LIST",
+                key: "",
+                from: 3,
+                count: 1,
+                until: Applied(
+                    "PUT",
+                    "p1/head",
+                    if consumed {
+                        7
+                    } else {
+                        6
+                    },
+                ),
+                then: Apply,
+            ),
+        )
+    }
+    let mut spec = s3.bucket.spec(104)
+    spec.holds = take holds
+    let s = s3.bucket.start(tasks, c, take spec)
+    let outcome = stream_unhold_probe_run(s, tasks, r, reg, reclaim, consumed)
+    let _ = s3.bucket.finish(take s)
+    outcome
+}
+
+fn stream_unhold_probe_run(
+    s: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    reg: String,
+    reclaim: bool,
+    consumed: bool,
+) -> Result[(), Error] waits {
+    let mut service = stream_unhold_service(s, tasks, r, 4)?
+    stream_unhold_make_place(s, tasks, r)?
+    let mut a = stream_unhold_open_attached(s, tasks, r, mut service, 85)?
+    bucket_law_commit(mut a, 1)?
+    let mut claim = 5u64
+    if reclaim {
+        let cut = checkpoint(mut a)?
+        durable(mut a, cut)?
+        claim = 6
+    }
+    let slot_b = journal_slot(mut service, "p1/")?
+    let claimant = UnholdClaimant(
+        endpoint: s.endpoint,
+        clock: s.time,
+        tasks,
+        r,
+        slot: take slot_b,
+        seed: 204,
+        expect_rows: Some(2),
+        close_after: consumed,
+    )
+    let running = task.spawn(tasks, bytes 33554432, take claimant, stream_unhold_claim_task)
+    result.unwrap(s3.sim.requested(s.endpoint, "PUT", reg, 3))
+    let t1 = stream_unhold_commit_ticket(mut a, 2)?
+    result.unwrap(s3.sim.requested(s.endpoint, "PUT", string.from("p1/head"), claim))
+    let t2 = stream_unhold_commit_ticket(mut a, 3)?
+    match task.join(take running) {
+        Ok(take ended) => ended?,
+        Error(_) => fail("L90-H(iv): B task failed"),
+    }
+    if !reclaim {
+        let (ask, answer): (Sender[Result[(), Error]], Receiver[Result[(), Error]]) = channel.new(1)
+        result.unwrap(channel.send(object_sender(disk_state(a)), ObjectSkipFence(take ask)))
+        match channel.receive(answer) {
+            Ok(Error(Fenced(2))) => (),
+            _ => fail("L90-H(iv): the reader's probe did not find B's claim"),
+        }
+    }
+    let first = durable(mut a, t1)
+    let second = durable(mut a, t2)
+    match (view first, view second) {
+        (Ok(_), Error(Fenced(2))) if !consumed => (),
+        (Error(Undecided), Error(Undecided)) if consumed => (),
+        _ => fail("L90-H(iv): B's cutoff did not decide A's tickets"),
+    }
+    match stream_unhold_commit_ticket(mut a, 4) {
+        Error(Fenced(2) | Undecided) => (),
+        _ => fail("L90-H(iv): A took a commit after its tickets ended"),
+    }
+    let _ = close(take a)
+    let mut next = stream_unhold_open_attached(s, tasks, r, mut service, 205)?
+    if bucket_law_rows(mut next)? != 2 {
+        fail("L90-H(iv): the history does not hold exactly the rows B recovered")
+    }
+    close(take next)?
+    close_journal_service(take service)
+}
+
 // L90-H(ii) (§12.11.6 M1 token pinning): after A's settle applies, C's hold
 // lands before A's removal CAS. A's retry removes only B's fixed token and
 // keeps C's row, so X stays stalled until C's row is gone; when C stalls past

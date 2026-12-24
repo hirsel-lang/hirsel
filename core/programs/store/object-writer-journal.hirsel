@@ -688,26 +688,19 @@ fn journal_dispatch(
             )
             match take observed {
                 Ok(()) => owe_head_poll(input.owed, None),
-                Error(Fenced(e)) => return Error(Fenced(e)),
+                Error(Fenced(_)) => (),
                 Error(take problem) => owe_head_poll(input.owed, Some(types.owed_cause(problem))),
             }
         },
         ObjectFresh(take destination, deadline) => {
             let due = order.min(deadline, s3.deadline_after_ms(lane.client, lane.op_ms))
             let observed = object_journal_fresh_probe(mut lane, due)
-            let terminal = match observed {
-                Error(Fenced(e)) => Some(e),
-                _ => None
-            }
             // A probe that answers confirms the head (§1.16 O2); its
             // failure is the caller's, so it records nothing.
             if let Ok(()) = observed {
                 owe_head_poll(input.owed, None)
             }
             let _ = channel.send(destination, take observed)
-            if let Some(e) = terminal {
-                return Error(Fenced(e))
-            }
         },
         ObjectSkipFence(take first) => {
             // Coalesce immediately-queued ObjectSkipFence waiters already
@@ -757,7 +750,9 @@ fn journal_dispatch(
             if let Ok(()) = observed {
                 owe_head_poll(input.owed, None)
             }
-            if let Some(e) = terminal {
+            // Health decides tickets too, so a frame the service still owes an
+            // answer for keeps it as it was.
+            if let Some(e) = terminal && state.stream_in_flight == None {
                 if let Some(signal) = input.health_signal {
                     emit_health(signal, health_failure(Fenced(e)))
                 }
@@ -772,9 +767,6 @@ fn journal_dispatch(
                     let _ = channel.send(destination, clone(observed))
                 }
                 let _ = channel.send(last, take observed)
-            }
-            if let Some(e) = terminal {
-                return Error(Fenced(e))
             }
         },
         ObjectExportRead(take request) => {
@@ -815,6 +807,33 @@ fn journal_healthy(lane: ObjectJournalSession) -> Result[(), store.Error] {
     Ok(())
 }
 
+// Only the service can decide a frame it was sent (STORE-SPEC §12.11.4), so a
+// moved head found while one is outstanding is reported to it with that head's
+// sealed cutoff, and the worker stays for the answer.
+fn journal_fenced(
+    take session: ObjectJournalSession,
+    mut state: JournalTurns,
+) -> Result[ObjectJournalSession, store.Error] waits {
+    let Error(take problem) = journal_healthy(session) else {
+        return Ok(take session)
+    }
+    if state.stream_awaiting_fence {
+        return Ok(take session)
+    }
+    match problem {
+        Fenced(_) if state.stream_in_flight != None => (),
+        _ => return Error(take problem),
+    }
+    let (take lane, take polled) = with_object_settle(take session, host_stream.stream_poll_head)
+    let Ok(Some((moved_epoch, cutoff))) = polled else {
+        return Error(Undecided)
+    }
+    let mut lane = take lane
+    state.stream_awaiting_fence = true
+    paused_report_fenced(mut lane, moved_epoch, cutoff)
+    Ok(take lane)
+}
+
 fn journal_next(input: ObjectJournalTask, mut state: JournalTurns) -> Option[JournalMsg] {
     if let Some(take first) = replace(mut state.deferred, None) {
         return Some(take first)
@@ -853,7 +872,7 @@ fn object_journal_loop(
         )
     }
     loop forever {
-        journal_healthy(lane)?
+        lane = journal_fenced(take lane, mut state)?
         if reclaim_due && !state.stream_awaiting_fence {
             if let ReclaimPending(take fixed) = replace(mut lane.reclaim, ReclaimIdle) {
                 lane.reclaim = ReclaimRunning
@@ -900,8 +919,7 @@ fn object_journal_loop(
                 let Some(take back) = take owner else {
                     return take stopped
                 }
-                lane = take back
-                journal_healthy(lane)?
+                lane = journal_fenced(take back, mut state)?
                 let finished = finish_reclaim(mut lane, cursor, take result)
                 let newer = match replace(mut lane.reclaim, ReclaimIdle) {
                     ReclaimFollowing(take next) => {
@@ -918,7 +936,6 @@ fn object_journal_loop(
                             give_back_page(input.page)
                         }
                     },
-                    Error(Fenced(e)) => return Error(Fenced(e)),
                     Error(take problem) => {
                         if !newer {
                             lane.reclaim = ReclaimPending(take fixed)
