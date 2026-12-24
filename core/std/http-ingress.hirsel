@@ -244,13 +244,17 @@ fn change_source(inbox: Sender[ConnectionSignal], slot: u64, ip: Ip) -> bool wai
 fn connection[S: send, E: send, P: shareable + send](
     take opening: ConnectionStart[S, P],
     take state: E,
-    run: fn(take ConnectionStart[S, P], take E) waits,
+    run: fn(take Box[ConnectionStart[S, P]], take E) waits,
 ) waits {
-    run(take opening, take state)
+    if let Some(desk) = view opening.desk {
+        http_desk.started(desk)
+    }
+    // This task pays for the block: the supervisor may have nothing left to pay with.
+    run(box.new(take opening), take state)
 }
 
 fn shared_connection[S: shareable + send](
-    take opening: ConnectionStart[S, ()],
+    take opening: Box[ConnectionStart[S, ()]],
     take state: Arc[S],
 ) waits {
     let run: fn(
@@ -262,7 +266,7 @@ fn shared_connection[S: shareable + send](
     let unbound: Option[HeadState[(), (), (), Arc[S]]] = None
     let mut held = Some(take state)
     let mut context: Option[()] = None
-    plain_connection(
+    run_connection(
         take opening,
         mut held,
         take unbound,
@@ -274,7 +278,7 @@ fn shared_connection[S: shareable + send](
     )
 }
 
-fn owned_connection[S: send](take opening: ConnectionStart[S, ()], take state: Box[S]) waits {
+fn owned_connection[S: send](take opening: Box[ConnectionStart[S, ()]], take state: Box[S]) waits {
     let run: fn(
         mut Job[S],
         Box[HeadBox],
@@ -284,7 +288,7 @@ fn owned_connection[S: send](take opening: ConnectionStart[S, ()], take state: B
     let unbound: Option[HeadState[(), (), (), Box[S]]] = None
     let mut held = Some(take state)
     let mut context: Option[()] = None
-    plain_connection(
+    run_connection(
         take opening,
         mut held,
         take unbound,
@@ -298,81 +302,16 @@ fn owned_connection[S: send](take opening: ConnectionStart[S, ()], take state: B
 
 // Under a TLS ingress the handshake runs here, in the connection's own task,
 // under the first head's deadline and before any request.
-fn plain_connection[S: send, E: send, P: shareable + send, X: shareable + send, C: send](
-    take opening: ConnectionStart[S, P],
-    mut state: Option[E],
-    take binding: Option[HeadState[P, X, C, E]],
-    mut context: Option[C],
-    run: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
-    direct: DirectCall[S, E],
-    notify: fn(fn(S, RequestEnd) waits, E, RequestEnd) waits,
-    finish_route: fn(fn(S), E),
-) waits {
-    let ConnectionStart(
-        tasks,
-        reports: take reports,
-        socket: take socket,
-        tls: take tls,
-        c,
-        cfg: take cfg,
-        source: take source,
-        peer,
-        charged,
-        at: accepted,
-        target: take exchange_target,
-        routes: take routes,
-        inbox: take inbox,
-        slot,
-        turn,
-        desk: take desk,
-        stop: take signal,
-        completion: take notice,
-        request_done,
-    ) = take opening
-    let mut completion = take notice
-    completion.armed = true
-    let (take r, take w) = match take tls {
-        Some(
-            take t,
-        ) => match (t.handshake)(
-            take socket,
-            t.server,
-            At(c, clock.deadline_after_ms(accepted, cfg.first_head_ms)),
-        ) {
-            Ok(take halves) => take halves,
-            Error(_) => return,
-        },
-        None => net.split(take socket),
+cold fn open_halves(
+    take socket: Socket,
+    take tls: Option[https.Terminator],
+    c: Clock,
+    until: u64,
+) -> Option[(ReadHalf, WriteHalf)] waits {
+    match take tls {
+        Some(take t) => result.ok((t.handshake)(take socket, t.server, At(c, until))),
+        None => Some(net.split(take socket)),
     }
-    let _ = run_connection(
-        take r,
-        take w,
-        c,
-        cfg,
-        source,
-        peer,
-        charged,
-        accepted,
-        routes,
-        mut state,
-        binding,
-        mut context,
-        inbox,
-        channel.sender(completion.done),
-        mut completion.trace,
-        slot,
-        turn,
-        take desk,
-        signal,
-        request_done,
-        take exchange_target,
-        tasks,
-        reports,
-        run,
-        direct,
-        notify,
-        finish_route,
-    )
 }
 
 fn reply_head_error(
@@ -500,37 +439,194 @@ cold fn open_wire(
     ))
 }
 
-fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C: send](
+// What a connection keeps for the overload limit, apart from the stack of its wait.
+type Gate: send {
+    desk: http_desk.Desk,
+    turn: http_desk.BatchTurn,
+    place: Option[http_desk.Place],
+    refusing: bool,
+    ended_early: bool
+}
+
+cold fn open_gate(take desk: http_desk.Desk, accepted: u64) -> Box[Gate] {
+    box
+        .new(Gate(
+        desk: take desk,
+        turn: http_desk.new_turn(accepted),
+        place: None,
+        refusing: false,
+        ended_early: false,
+    ))
+}
+
+cold fn enter_batch(mut g: Gate, c: Clock) waits {
+    g.refusing = false
+    g.ended_early = false
+    match http_desk.start_batch(g.desk, mut g.turn, host.mono_ns(c)) {
+        Free => {},
+        Placed(take got) => {
+            g.place = Some(take got)
+        },
+        Refused => {
+            g.refusing = true
+        },
+    }
+}
+
+// False when the connection has to end.
+cold fn refuse_request(
+    mut b: WireBody,
+    mut input: Bytes,
+    h: http1.Head,
+    first: bool,
+    mut claim_rx: Option[Receiver[ClaimReply]],
+) -> bool waits {
+    if !hold_refusal(mut b, mut input, h) {
+        reply_head_error(mut b, 503, first, mut claim_rx)
+        return false
+    }
+    list.len(input) != 0 || send_held(mut b)
+}
+
+cold fn close_gate(
+    take gate: Option[Box[Gate]],
     take r: ReadHalf,
     take w: WriteHalf,
-    c: Clock,
-    cfg: Arc[Config],
-    source: Option[Arc[SourcePolicy]],
     peer: TransportPeer,
-    charged: Option[Ip],
-    accepted: u64,
-    routes: HeadRouting[S, P],
+    c: Clock,
+) -> (ReadHalf, WriteHalf) waits {
+    let Some(mut g) = take gate else {
+        return (take r, take w)
+    }
+    g.place = None
+    let IpPeer(_) = peer else {
+        return (take r, take w)
+    }
+    if !g.ended_early {
+        return (take r, take w)
+    }
+    let (take reader, take writer, lost) = client_lost(take r, take w, c)
+    if lost {
+        http_desk.client_lost(g.desk)
+    }
+    (take reader, take writer)
+}
+
+// Apart from the loop, so the halves take no room on a waiting connection's stack.
+cold fn close_wire(
+    take b: Box[WireBody],
+    take gate: Option[Box[Gate]],
+    peer: TransportPeer,
+    reported: bool,
+    linger_ms: Option[u64],
+) waits {
+    let WireBody(
+        reader: take r,
+        writer: take w,
+        clock: c,
+        stop: take stop,
+        read_control: take control,
+        turn,
+        ..,
+    ) = box.unbox(take b)
+    let (take reader, take writer) = close_gate(take gate, take r, take w, peer, c)
+    if reported {
+        // Queued before the shutdown, so it precedes any connection the peer opens on seeing it.
+        let _ = channel.send(control.inbox, Closing(control.slot, turn))
+    }
+    if let Some(ms) = linger_ms {
+        let _ = net.finish(
+            take writer,
+            take reader,
+            c,
+            clamp_deadline(stop, clock.deadline_after_ms(host.mono_ns(c), ms)),
+        )
+    }
+}
+
+// Whether the client has already ended its side. More of what it sent can arrive here.
+cold fn client_ended(
+    mut r: ReadHalf,
+    mut input: Bytes,
+    head_end: u64,
+    c: Clock,
+    cfg: Config,
+) -> bool waits {
+    let surplus = list.len(input) - head_end
+    if surplus > cfg.pipeline_max {
+        return false
+    }
+    if list.len(input) == list.capacity(input) {
+        widen_input(mut input, cfg)
+    }
+    let room = order.min(8192, cfg.pipeline_max + 1 - surplus)
+    match host.recv_bounded(mut r, mut input, room, At(c, host.mono_ns(c) + 1)) {
+        Ok(n) => n == 0,
+        Error(TimedOut) => false,
+        Error(_) => true,
+    }
+}
+
+// The time a client's reset has to answer a reply that it can no longer receive.
+const RESET_WAIT_NS: u64 = 20000000
+
+// A client that ended its side can still be reading. Only one that has left resets the
+// connection when a reply reaches it, and then the socket has no peer.
+fn client_lost(take r: ReadHalf, take w: WriteHalf, c: Clock) -> (ReadHalf, WriteHalf, bool) waits {
+    host.sleep_until(c, host.mono_ns(c) + RESET_WAIT_NS)
+    match net.join(take r, take w) {
+        Ok(take socket) => {
+            let lost = result.is_err(net.peer_addr(socket))
+            let (take reader, take writer) = net.split(take socket)
+            (take reader, take writer, lost)
+        },
+        Error(Unjoined(take reader, take writer)) => (take reader, take writer, false),
+    }
+}
+
+fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C: send](
+    take opening: Box[ConnectionStart[S, P]],
     // The caller owns the head's state and the connection's context, so a planned
     // connection's guard still holds them when this task traps or is cancelled.
     mut state: Option[E],
-    binding: Option[HeadState[P, X, C, E]],
+    take binding: Option[HeadState[P, X, C, E]],
     mut context: Option[C],
-    inbox: Sender[ConnectionSignal],
-    done_tx: Sender[ChildSlot],
-    mut trace: Option[RequestTrace],
-    slot: u64,
-    turn: u64,
-    take desk: Option[http_desk.Desk],
-    signal: Option[DrainSignal],
-    request_done: Option[fn(S, RequestEnd) waits],
-    take exchange_target: Option[ExchangeTarget],
-    tasks: Tasks,
-    reports: Sender[http_diagnostics.Note],
     invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
     direct: DirectCall[S, E],
     notify: fn(fn(S, RequestEnd) waits, E, RequestEnd) waits,
     finish_route: fn(fn(S), E),
-) -> u64 waits {
+) waits {
+    let ConnectionStart(
+        tasks,
+        reports: take reports,
+        socket: take socket,
+        tls: take tls,
+        c,
+        cfg: take cfg,
+        source: take source,
+        peer,
+        charged,
+        at: accepted,
+        target: take exchange_target,
+        routes: take routes,
+        inbox: take inbox,
+        slot,
+        turn,
+        desk: take desk,
+        stop: take signal,
+        completion: take own_completion,
+        request_done,
+    ) = box.unbox(take opening)
+    let mut gate = match take desk {
+        Some(take desk) => Some(open_gate(take desk, accepted)),
+        None => None,
+    }
+    let mut completion = take own_completion
+    completion.armed = true
+    let until = clock.deadline_after_ms(accepted, cfg.first_head_ms)
+    let Some((take r, take w)) = open_halves(take socket, take tls, c, until) else {
+        return
+    }
     let mut note: Option[http_diagnostics.Note] = None
     // Most heads are small and most open connections are idle, so the buffer starts small.
     // It grows to its full size once, between exchanges, while the handler and output
@@ -540,7 +636,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     let mut current_source = charged
     let mut start = accepted
     let mut batch: u64 = 0
-    let mut completed_replies: u64 = 0
     let mut date = http_writer.date_cache()
     let notice = match view exchange_target {
         Some(t) => Some(exchange_notice_copy(t.notice)),
@@ -548,7 +643,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     }
     let control = ReadControl(
         inbox: channel.sender(inbox),
-        done: channel.sender(done_tx),
+        done: channel.sender(completion.done),
         slot: slot,
     )
     let mut b = open_wire(
@@ -564,7 +659,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     let mut unasked = false
     let unobserved = option.is_none(signal)
         && option.is_none(request_done)
-        && option.is_none(trace)
+        && option.is_none(completion.trace)
         && option.is_none(binding)
         && option.is_none(exchange_target)
     let mut moved: Option[SocketMove] = None
@@ -575,9 +670,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         segments: None,
         start: None,
     )
-    let mut batch_turn = http_desk.new_turn(accepted)
-    let mut place: Option[http_desk.Place] = None
-    let mut refusing = false
     loop {
         let fresh = list.len(input) == 0
         // Only the parsed field prefix is visible to request consumers.
@@ -609,42 +701,30 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             },
             Ready(at) => at,
         }
-        if fresh {
-            refusing = false
-            if let Some(d) = view desk {
-                match http_desk.start_batch(d, mut batch_turn, host.mono_ns(c)) {
-                    Free => {},
-                    Placed(take got) => {
-                        place = Some(take got)
-                    },
-                    Refused => {
-                        refusing = true
-                    },
-                }
+        if let Some(mut g) = gate {
+            if fresh {
+                enter_batch(mut g, c)
             }
-        }
-        if refusing {
-            if !hold_refusal(mut b, mut input, view hb.head) {
-                reply_head_error(mut b, 503, first, mut pool.claim_rx)
-                break
+            if http_desk.looked_at(g.turn) && !g.ended_early {
+                g.ended_early = client_ended(mut b.reader, mut input, hb.head.end, c, cfg)
             }
-            pool.head = Some(take hb)
-            if first {
-                let _ = channel.send(inbox, FirstResponse(slot))
-            }
-            first = false
-            if list.len(input) == 0 {
-                if !send_held(mut b) {
+            if g.refusing {
+                if !refuse_request(mut b, mut input, view hb.head, first, mut pool.claim_rx) {
                     break
                 }
+                pool.head = Some(take hb)
+                if first {
+                    let _ = channel.send(inbox, FirstResponse(slot))
+                }
+                first = false
                 start = host.mono_ns(c)
-                if option.is_some(signal) {
+                if list.len(input) == 0 && option.is_some(signal) {
                     if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
                         break
                     }
                 }
+                continue
             }
-            continue
         }
         // HTTP-11: each head binds the current router once, before attribution or
         // route selection, and keeps it through dispatch and any promotion.
@@ -658,7 +738,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
             let mut connection_context = take carried
             if let Some(start_trace) = head_state.request_trace {
-                trace = start_trace(mut connection_context, input, hb.head)
+                completion.trace = start_trace(mut connection_context, input, hb.head)
             }
             if let Some(mut held) = state {
                 (head_state.bind)(mut held, (head_state.state)(snapshot), take connection_context)
@@ -679,10 +759,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     clock.deadline_after_ms(host.mono_ns(c), cfg.write_ms),
                     signal,
                 )
-                if let Some(mut active) = trace {
+                if let Some(mut active) = completion.trace {
                     active.facts.status = 400
                 }
-                finish_request_trace(mut trace, Completed)
+                finish_request_trace(mut completion.trace, Completed)
                 break
             }
         }
@@ -691,10 +771,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 Ok(ip) => ip,
                 Error(status) => {
                     reply_head_error(mut b, status, first, mut pool.claim_rx)
-                    if let Some(mut active) = trace {
+                    if let Some(mut active) = completion.trace {
                         active.facts.status = status
                     }
-                    finish_request_trace(mut trace, Completed)
+                    finish_request_trace(mut completion.trace, Completed)
                     break
                 },
             }
@@ -708,10 +788,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 }
                 if !change_source(inbox, slot, attributed) {
                     reply_head_error(mut b, 503, first, mut pool.claim_rx)
-                    if let Some(mut active) = trace {
+                    if let Some(mut active) = completion.trace {
                         active.facts.status = 503
                     }
-                    finish_request_trace(mut trace, Completed)
+                    finish_request_trace(mut completion.trace, Completed)
                     break
                 }
                 current_source = next_source
@@ -721,10 +801,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             Ok(p) => p,
             Error(status) => {
                 reply_head_error(mut b, status, first, mut pool.claim_rx)
-                if let Some(mut active) = trace {
+                if let Some(mut active) = completion.trace {
                     active.facts.status = status
                 }
-                finish_request_trace(mut trace, Completed)
+                finish_request_trace(mut completion.trace, Completed)
                 break
             },
         }
@@ -749,10 +829,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             Ok(f) => f,
             Error(e) => {
                 reply_head_error(mut b, e.status, first, mut pool.claim_rx)
-                if let Some(mut active) = trace {
+                if let Some(mut active) = completion.trace {
                     active.facts.status = e.status
                 }
-                finish_request_trace(mut trace, Completed)
+                finish_request_trace(mut completion.trace, Completed)
                 break
             },
         }
@@ -794,7 +874,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             take restored,
         ) = handle(
             take b,
-            mut trace,
+            mut completion.trace,
             mut pool,
             turn,
             policy,
@@ -845,7 +925,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
         let reuse = match step {
             Keep(at, end) => {
-                completed_replies += 1
                 start = at
                 if first {
                     let _ = channel.send(inbox, FirstResponse(slot))
@@ -858,7 +937,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 whole
             },
             RepliedAndClose(_) => {
-                completed_replies += 1
                 if first {
                     let _ = channel.send(inbox, FirstResponse(slot))
                 }
@@ -866,7 +944,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             },
             _ => false,
         }
-        if let Some(mut active) = trace {
+        if let Some(mut active) = completion.trace {
             active
                 .facts = RequestFacts(
                 route: active.facts.route,
@@ -881,7 +959,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         } else {
             ending
         }
-        finish_request_trace(mut trace, trace_end)
+        finish_request_trace(mut completion.trace, trace_end)
         input = trade_input(mut b.input, take vacant)
         if let MoveSocket = step {
             let SocketMove(
@@ -908,7 +986,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     }
                 }
                 if !hand_over(head_state, option.unwrap(take plan), mut context) {
-                    return completed_replies
+                    return
                 }
             }
             match take accepted_offer {
@@ -969,7 +1047,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     send_stream_promotion(inbox, slot, take route, take transfer, signal)
                 },
             }
-            return completed_replies
+            return
         }
         if let Some(head_state) = binding {
             // HTTP-11: the head's plan and router go before its hook runs, so a hook that
@@ -997,7 +1075,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             if !b.handed {
                 let _ = exchange_decided(reusable_exchange.notice, Reuse)
             }
-            return completed_replies
+            return
         }
         // Still active when it sees the stop here, the connection closes in order. When the
         // stop comes later, `Finished` reaches a stopping supervisor, which cancels it.
@@ -1015,7 +1093,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             let _ = list.append(mut input, list.slice(b.scratch, b.scratch_at, list.len(b.scratch)))
         }
         if list.len(input) == 0 {
-            place = None
+            if let Some(mut g) = gate {
+                g.place = None
+            }
         }
         first = false
         batch += 1
@@ -1025,25 +1105,20 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
     }
     let _ = send_held(mut b)
-    place = None
-    completed_replies -= b.held_replies
-    let WireBody(reader: take reader, writer: take writer, ..) = box.unbox(take b)
-    if option.is_none(exchange_target) {
-        // Queued before the shutdown, so it precedes any connection the peer opens on seeing it.
-        let _ = channel.send(inbox, Closing(slot, turn))
-    }
-    if !unasked {
-        let _ = net.finish(
-            take writer,
-            take reader,
-            c,
-            clamp_deadline(signal, clock.deadline_after_ms(host.mono_ns(c), cfg.linger_ms)),
-        )
-    }
+    close_wire(
+        take b,
+        take gate,
+        peer,
+        option.is_none(exchange_target),
+        if unasked {
+            None
+        } else {
+            Some(cfg.linger_ms)
+        },
+    )
     if let Some(take report) = take note {
         let _ = channel.send(reports, take report)
     }
-    completed_replies
 }
 
 pub type ServeError: send =
@@ -1315,6 +1390,7 @@ fn refuse(
     take socket: Socket,
     at: u64,
     mut scrap: Bytes,
+    desk: http_desk.Desk,
     c: Clock,
 ) waits {
     for i in 0 .. list.len(slots) {
@@ -1327,21 +1403,40 @@ fn refuse(
         }
     }
     if list.len(slots) != 0 {
-        refuse_now(take socket, mut scrap, c)
+        if refuse_now(take socket, mut scrap, http_desk.counting(desk), c) {
+            http_desk.client_lost(desk)
+        }
     }
 }
 
 const SCRAP_BYTES: u64 = 8192
 
+const REFUSALS_PER_TURN: u64 = 128
+
+// A woken task overtakes the ones that are ready, and new sockets wake the supervisor all the
+// time. A new task runs after all that are ready now.
+fn let_others_run(tasks: Tasks) waits {
+    let _ = task.join(task.spawn(tasks, bytes 64, fn() {}))
+}
+
 // Never waits: a socket that was just accepted has room for the reply. Closing with unread
-// bytes would reset the connection, and the client could lose the reply.
-fn refuse_now(take socket: Socket, mut scrap: Bytes, c: Clock) waits {
+// bytes would reset the connection, and the client could lose the reply. With `look`, returns
+// whether the client had left.
+fn refuse_now(take socket: Socket, mut scrap: Bytes, look: bool, c: Clock) -> bool waits {
+    let present = look && result.is_ok(net.peer_addr(socket))
     let (take input, take output) = net.split(take socket)
     let mut r = take input
     let mut w = take output
     list.clear(mut scrap)
     let _ = host.recv_bounded(mut r, mut scrap, SCRAP_BYTES, At(c, host.mono_ns(c) + 1))
     let _ = http_writer.reply_error_until(mut w, 503, c, host.mono_ns(c) + 1000000, None)
+    if !present {
+        return false
+    }
+    match net.join(take r, take w) {
+        Ok(take back) => result.is_err(net.peer_addr(back)),
+        Error(_) => false,
+    }
 }
 
 /// HTTP-15 supervisor reservation (caller owns routes/ingress/listeners; kernel buffers outside).
@@ -1841,7 +1936,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     take cfg: Config,
     take routing: HeadRouting[S, P],
     make_state: scoped[view] fn() -> Result[ConnectionPlan[E, R], Capacity],
-    run: fn(take ConnectionStart[S, P], take E) waits,
+    run: fn(take Box[ConnectionStart[S, P]], take E) waits,
     hooks: StreamHooks[Q, R, K],
     make_session: scoped[view] fn(u64, Option[R], mut Option[K]) -> Option[upgrade.Session[U]],
     request_done: Option[fn(S, RequestEnd) waits],
@@ -1998,13 +2093,19 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     }
     let child_bytes = bytes_for_connection(settings)
     let connection_task = option.unwrap(charge.task(bytes[()], child_bytes))
+    let (desk, mut start_line, _desk_task) = http_desk.open(tasks, http_slots, c)
     let mut scrap: Bytes = list.with_capacity(SCRAP_BYTES)
     let mut in_first_phase: u64 = 0
     let mut generation: u64 = 0
     let mut turn: u64 = 0
     let mut stopping = false
     let mut pending: Option[ConnectionSignal] = None
+    let mut refused = 0u64
     loop {
+        if refused >= REFUSALS_PER_TURN {
+            let_others_run(tasks)
+            refused = 0
+        }
         if option.is_none(pending) {
             let next = if list.len(waiting) == 0 {
                 match channel.receive(rx) {
@@ -2061,6 +2162,11 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 let vacant = option.unwrap_or(http_seats.lowest_vacant(group.seats), http_slots)
                 if stopping {
                     discard_socket(take socket)
+                } else if option.is_none(exchange_target)
+                    && list.len(group.refusals) != 0
+                    && http_desk.start_line_full(desk, mut start_line) {
+                    refused += 1
+                    let _ = refuse_now(take socket, mut scrap, false, c)
                 } else if vacant == http_slots
                     || http_seats.sockets(group.seats) >= settings.sockets_max
                     || from_source >= source_max
@@ -2086,7 +2192,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         claim_closing(mut group.seats, mut held)
                         list.push(mut waiting, take held)
                     } else {
-                        refuse(mut group.refusals, take socket, at, mut scrap, c)
+                        refused += 1
+                        refuse(mut group.refusals, take socket, at, mut scrap, desk, c)
                     }
                 } else {
                     // A refused reservation and a recoverable failure inside the
@@ -2100,7 +2207,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     let owned_state = match take made {
                         Ok(Ok(Ok(take state))) => take state,
                         _ => {
-                            refuse(mut group.refusals, take socket, at, mut scrap, c)
+                            refuse(mut group.refusals, take socket, at, mut scrap, desk, c)
                             continue
                         },
                     }
@@ -2113,7 +2220,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     ) {
                         Ok(take x) => take x,
                         Error((cap, _)) => {
-                            refuse(mut group.refusals, take socket, at, mut scrap, c)
+                            refuse(mut group.refusals, take socket, at, mut scrap, desk, c)
                             let requested = int.saturating_add(cap.requested, connection_task)
                             // try_send-drop-ok: a busy diagnostic worker must not block acceptance
                             let _ = channel.try_send(
@@ -2135,8 +2242,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         Some(policy) => Some(arc.share(policy)),
                         None => None,
                     }
-                    // Off: the desk refuses loads that the server can still answer.
-                    let own_desk: Option[http_desk.Desk] = None
+                    let counted = option.is_none(exchange_target)
                     let opening = ConnectionStart(
                         tasks,
                         reports: channel.sender(reports),
@@ -2153,7 +2259,11 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         inbox: channel.sender(tx),
                         slot: vacant,
                         turn,
-                        desk: take own_desk,
+                        desk: if counted {
+                            Some(http_desk.another(desk))
+                        } else {
+                            None
+                        },
                         stop: share_signal(signal),
                         completion: take completion,
                         request_done,
@@ -2186,6 +2296,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             )
                             turn = int.wrapping_add(turn, 1)
                             in_first_phase += 1
+                            if counted {
+                                http_desk.joined(mut start_line)
+                            }
                         },
                         Error((cap, take refused)) => {
                             let (take returned, _, _) = take refused
@@ -2196,7 +2309,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             ) = take returned
                             let mut unarmed = take rejected
                             unarmed.armed = false
-                            refuse(mut group.refusals, take declined, at, mut scrap, c)
+                            refuse(mut group.refusals, take declined, at, mut scrap, desk, c)
                             // try_send-drop-ok: a busy diagnostic worker must not block acceptance
                             let _ = channel.try_send(reports, ConnectionAdmission(cap))
                         },

@@ -60,9 +60,13 @@ bounds or policies.
 | `ip_sockets_max` | 32 | 512 | Live sockets per source |
 | `refuse_max`, `refuse_ms` | 16, 1000 | = | Refusal slots and time from accept |
 | Slot wait | `refuse_ms / 5`, from 1 to 20 ms | = | Time a socket that meets a cap waits for a connection to end or start closing |
-| Overload start and end | 100 ms | = | How long the processor's queue must stand before batches wait for a place, and how long the server must go without refusing one before they stop |
+| Overload start and end | 500 ms | = | How long the processor's queue must stand before the server looks for lost clients, and how long the server must go without refusing a batch before batches stop waiting for a place |
+| Overload count | 100 ms | = | How long the server counts lost clients before it starts again |
+| Overload looks, lost clients | 64, 16 | = | Batches looked at in one count, and the lost clients in each of two counts in a row after which batches wait for a place |
 | Overload queue threshold | 100 µs | = | Delay of a new task that counts as a standing queue |
 | Overload places, line | 16, 64 | = | Batches served at a time under overload, and batches that wait for a place |
+| Overload start line | 16 | = | New connections under overload whose task has not started yet |
+| Refusals in a row | 128 | = | Sockets the supervisor refuses under load before it lets every ready task run |
 | `inbox_cap` | 64 | = | Supervisor inbox capacity |
 | `http1.HEAD_MAX`, head field capacity | 32 KiB, 64 | = | Shared head ceilings |
 | `head_max`, `fields_max` | shared head ceilings | = | Per-connection head and trailer limits, lowerable |
@@ -206,18 +210,25 @@ socket that waited. With no free slot the supervisor discards what has already a
 without a response. Refusals occupy their own population and never wait on a client in the
 supervisor.
 
-The limit in the next two paragraphs is switched off, because it refuses loads that the server can
-still answer.
-
 When requests arrive faster than the processor can answer them, every reply would come later and
-later until no client still waits for it. An `std.http` server therefore limits the work it takes on.
-A batch is what one HTTP/1.1 connection, with or without TLS, has sent when the server reads its
-next request with no input left. While the server keeps up, each batch starts at once. When its
-processor's queue has stood for the overload start time, a batch waits for one of the overload
-places. Batches wait in arrival order. When the line is full, the server refuses, in turn, the
-waiting batch whose connection was served most recently and the newest one, so a client that asks
-again after a refusal gets served. Handlers that wait for something other than the processor leave
-its queue short, and then the server adds places, so they do not hold the line up.
+later until no client still waits for it. An `std.http` server therefore limits the work it takes
+on. A batch is what one HTTP/1.1 connection, with or without TLS, has sent when the server reads
+its next request with no input left. Each batch normally starts at once, also when the processor's
+queue never empties, because clients that ask again after each reply keep it full and still get
+every reply. When the queue has stood for the overload start time, the server looks at up to 64
+batches in each overload count. It counts a client as lost when the client had ended its side
+before the handler of one of the batch's requests started and, 20 ms after the connection's last
+reply, the socket has no peer any more. A client
+that ended its side and still reads is not lost. A socket refused without a free refusal slot
+counts too when its client had left. After two counts in a row with at least 16 lost clients each,
+a batch waits for one of the overload places. Batches wait in arrival order. When the line is full,
+the server refuses, in turn, the waiting batch whose connection was served most recently and the
+newest one, so a client that asks again after a refusal gets served. It refuses a waiting batch only after
+every task that was ready has run once, so that clients that ask again do not hold up the batches
+being served. While batches wait for places, at most 16 new connections wait for their task to
+start. A further socket gets the 503 at once. Handlers that wait for
+something other than the processor leave its queue short, and then the server adds places, so they
+do not hold the line up.
 
 Each request without a body in a refused batch gets a 503 with the transport refusal retry delay
 and `Content-Length: 0`, in order, and the connection stays open. A refused request that has a
@@ -763,8 +774,8 @@ promotion while the connection still owns its slot.
 
 | Reservation | Contents and release |
 |---|---|
-| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. A refusal worker costs `R = T(0) + 64 + I`, and refusals without a slot share one buffer of `I`. The overload task costs `T(0) + 1024` and one entry per HTTP slot, with `ch(1, notice)`, a channel of two notes per HTTP slot and two more, and one shared flag. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
-| 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + W + ch(1, reply) + ch(1, place) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H is the block that holds each parsed head in turn, and `ch(1, reply)` the channel that answers the connection's route claims. `ch(1, place)` answers its batches under overload. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain, finish and held replies share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
+| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. A refusal worker costs `R = T(0) + 64 + I`, and refusals without a slot share one buffer of `I`. The overload task costs `T(0) + 1024` and one entry per HTTP slot, with `ch(1, notice)`, channels of 64 and 16 notices for the overload count, a channel of two notes per HTTP slot and two more, a channel of one notice per HTTP slot, and one shared flag. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
+| 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + G + W + ch(1, reply) + ch(1, place) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H is the block that holds each parsed head in turn, and `ch(1, reply)` the channel that answers the connection's route claims. `ch(1, place)` answers its batches under overload, and G is the block of the connection's turn and place there. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain, finish and held replies share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
 | 8–9 · Handler | X funds the job block and a task whose result holds the state handle, the head's block and the job block. The job block carries the request, the channel ends and then the handler outcome, which stays in place. The connection allocates it, so it does not count against `handler_bytes`. A handler that never uses its body leaves the channel ends in the block, and the next exchange reuses both channels. The target and its normalized segments draw on `handler_bytes`; the child gets the balance. It returns state on success. The connection funds the failure write independently. Measured response callbacks remain in the child’s account through their last flush. |
 | 13c · Stream handover | The handler funds one block of `round8(out_cap + state_max)` for the head and encoded state. The charge survives until the writer copies the head and the source releases the block. |
 | 13d · Relayed reply | The handler funds the boxed upstream connection from `handler_bytes`, including its wire buffer, final-head storage (HTTP-16), authority and encoding buffer. It stays charged there, as an owned reply body does, until the connection task drops the reply at the end of the body, before the next head is read. |
