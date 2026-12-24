@@ -1,0 +1,402 @@
+// Where a build goes on from an earlier one. The rounds that find a program's generic copies end
+// with the same copies in the same order when no declaration changed and every changed body asks,
+// in each round, for what it asked before. So a build saves its copies, and the next one makes
+// them at once and has only the changed bodies ask again. Any other difference, and anything that
+// this cannot tell, leaves the check to begin as if nothing had been saved.
+
+// The parts of `Checkpoint.facts` that follow what `unpack_facts` reads.
+const COPIES_PART: u64 = 1
+
+// `own` is what `unpack_facts` reads, or empty.
+fn join_facts(own: Bytes, parts: List[(u64, Bytes)]) -> Bytes {
+    let mut out: Bytes = ir.empty_list()
+    put_u64(mut out, list.len(own))
+    ir.extend(mut out, own)
+    for (kind, data) in view parts {
+        put_u64(mut out, kind)
+        put_u64(mut out, list.len(data))
+        put_digest(mut out, digest_bytes(data))
+        ir.extend(mut out, data)
+    }
+    take out
+}
+
+fn own_facts(buf: Bytes) -> Option[Bytes] {
+    let mut pos = 0u64
+    let mut ok = true
+    let n = par_rd_u64(buf, mut pos, mut ok)
+    if !ok || n == 0 || n > list.len(buf) - pos {
+        return None
+    }
+    Some(ir.dup(ir.slice_list(buf, pos, pos + n)))
+}
+
+// The part of that kind, or None when there is none that is whole.
+fn facts_part(buf: Bytes, kind: u64) -> Option[Bytes] {
+    let mut pos = 0u64
+    let mut ok = true
+    let own = par_rd_u64(buf, mut pos, mut ok)
+    if !ok || own > list.len(buf) - pos {
+        return None
+    }
+    pos += own
+    while pos < list.len(buf) {
+        let found = par_rd_u64(buf, mut pos, mut ok)
+        let n = par_rd_u64(buf, mut pos, mut ok)
+        let digest = rd_digest(buf, mut pos, mut ok)
+        if !ok || n > list.len(buf) - pos {
+            return None
+        }
+        if found == kind {
+            let data = ir.slice_list(buf, pos, pos + n)
+            return if digest_bytes(data) == digest {
+                Some(ir.dup(data))
+            } else {
+                None
+            }
+        }
+        pos += n
+    }
+    None
+}
+
+// Adds what the next build starts from to an accepted round's record.
+fn keep_resume(c: Ctx, mut r: Recording) {
+    if !r.enabled {
+        return
+    }
+    let mut parts: List[(u64, Bytes)] = ir.empty_list()
+    if r.next.build != None {
+        if let Some(take copies) = pack_copies(c) {
+            ir.push(mut parts, (COPIES_PART, take copies))
+        }
+    }
+    if list.is_empty(parts) && list.is_empty(r.next.facts) {
+        return
+    }
+    r.next.facts = join_facts(r.next.facts, parts)
+}
+
+// The copies with who asked for each first, and the types their arguments name. None when a type
+// holds a token, which any edit before it moves.
+fn pack_copies(c: Ctx) -> Option[Bytes] {
+    let g = view c.generic.instances
+    if requested(c) {
+        return None
+    }
+    let mut to = Settle(
+        rows: ir.empty_list(),
+        slots: ir.empty_list(),
+        moved: ir.empty_list(),
+        find: false,
+    )
+    ir.fill(mut to.rows, types.FIRST_COMPOSITE, types.Fixed)
+    ir.fill(mut to.moved, list.len(c.tys), NONE)
+    let mut args: Bytes = ir.empty_list()
+    put_var(mut args, list.len(g.args))
+    for t in g.args {
+        put_var(mut args, int.widen(transplant(c.tys, mut to, t)))
+    }
+    let mut buf: Bytes = ir.empty_list()
+    put_var(mut buf, list.len(to.rows) - types.FIRST_COMPOSITE)
+    for k in types.FIRST_COMPOSITE .. list.len(to.rows) {
+        let held = match to.rows[k] {
+            types.Formal(..) | types.CompactRef(..) => true,
+            types.Stream(region: at, ..) => at != source.syntax.NO_TOKEN,
+            _ => false,
+        }
+        if held {
+            return None
+        }
+        par_put_type_row(mut buf, to.rows[k])
+    }
+    ir.extend(mut buf, args)
+    put_var(mut buf, list.len(g.rows))
+    for x in g.rows {
+        put_u8(mut buf, x.kind)
+        put_var(mut buf, int.widen(x.template))
+        put_var(mut buf, int.widen(x.len))
+        put_var(mut buf, int.widen(x.maker))
+        put_var(
+            mut buf,
+            if x.parent == NONE {
+                0
+            } else {
+                int.widen::[u32, u64](x.parent) + 1
+            },
+        )
+    }
+    put_rows(mut buf, g.batches)
+    Some(take buf)
+}
+
+fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.TypeRow], Instances)] {
+    let mut pos = 0u64
+    let mut ok = true
+    let none: List[u32] = ir.empty_list()
+    let mut tys: List[types.TypeRow] = ir.empty_list()
+    ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+    for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+        ir.push(mut tys, par_rd_type_row(buf, mut pos, int.U64_MAX, none, mut ok))
+    }
+    let mut g = no_instances()
+    g.args = rd_rows(buf, mut pos, mut ok)
+    let n = rd_count(buf, mut pos, mut ok)
+    let mut start = 0u64
+    for _ in 0u64 .. n {
+        let kind = par_rd_u8(buf, mut pos, mut ok)
+        let template = rd_var(buf, mut pos, mut ok)
+        let len = rd_var(buf, mut pos, mut ok)
+        let maker = rd_var(buf, mut pos, mut ok)
+        let parent = rd_var(buf, mut pos, mut ok)
+        let declared = if kind == GENERIC_FUNCTION {
+            list.len(m.functions)
+        } else if kind == GENERIC_RECORD {
+            list.len(m.records)
+        } else {
+            list.len(m.sums)
+        }
+        if !ok || template >= declared {
+            return None
+        }
+        // Only a refusal shows where a copy was asked for first, and none is given from here.
+        let at = if kind == GENERIC_FUNCTION {
+            m.functions[template].name
+        } else if kind == GENERIC_RECORD {
+            m.records[template].name
+        } else {
+            m.sums[template].name
+        }
+        ir.push(
+            mut g.rows,
+            Instance(
+                kind: kind,
+                template: ir.narrow(template),
+                start: ir.narrow(start),
+                len: ir.narrow(len),
+                index: NONE,
+                at: at,
+                parent: if parent == 0 {
+                    NONE
+                } else {
+                    ir.narrow(parent - 1)
+                },
+                maker: ir.narrow(maker),
+            ),
+        )
+        start += len
+    }
+    g.batches = rd_rows(buf, mut pos, mut ok)
+    if !ok || pos != list.len(buf) || start != list.len(g.args) {
+        return None
+    }
+    let mut cap = 16u64
+    while cap < n * 2 {
+        cap *= 2
+    }
+    if n > 0 {
+        rehash_instances(mut g, cap)
+    }
+    Some((take tys, take g))
+}
+
+// Leaves `r` where a check that found every copy goes into its last round, or as it was.
+fn resume_build(
+    mut s: Session,
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    schemas: List[source.syntax.Range],
+    own: (u64, u64, u64),
+    mut r: Rounds,
+) {
+    if s.recording.next.build == None
+        || s.recording.next.build != s.recording.previous.build
+        || !s.recording.enabled
+        || !list.is_empty(m.faults) {
+        return
+    }
+    let Some(row) = view selected else {
+        return
+    }
+    let written = source.syntax.extent(m)
+    let Error(why) = resume_copies(mut s, mut m, row, selected, schemas, own, mut r) else {
+        return
+    }
+    compile_stats.enter(mut s.stats.sections)
+    compile_stats.leave(mut s.stats.sections, ir.cat2("full_check_", why))
+    source.syntax.cut(mut m, written)
+    r = first_round()
+    ir.clear(mut s.stats.why)
+    ir.clear(mut s.stats.paths)
+    s.recording.templates = no_templates()
+}
+
+fn resume_copies(
+    mut s: Session,
+    mut m: source.syntax.Module,
+    row: MemberEntry,
+    selected: Option[MemberEntry],
+    schemas: List[source.syntax.Range],
+    own: (u64, u64, u64),
+    mut r: Rounds,
+) -> Result[(), String] {
+    if let Some(why) = outline_differs(s.recording.next, s.recording.previous) {
+        return Error(why)
+    }
+    if list.len(s.recording.next.bodies) != own.0 {
+        return Error("record_damaged")
+    }
+    let Some(take part) = facts_part(s.recording.previous.facts, COPIES_PART) else {
+        return Error("record_missing")
+    }
+    let Some((take tys, take saved)) = unpack_copies(m, part) else {
+        return Error("record_damaged")
+    }
+    let mut g = take saved
+    let batches = replace(mut g.batches, ir.empty_list())
+    instantiate(mut m, mut g) ?=> |_| "refused_copy"
+    g.batches = take batches
+    let mut c = context(m, take tys, take g, own, mut r.headers)
+    c.stated_loops = ir.dup(row.stated_loops)
+    c.contained_kinds = contained_kinds(m, row.foreign)
+    begin_templates(m, c, mut s.recording)
+    let (
+        entry,
+        _,
+    ) = round_headers(m, mut c, schemas, selected, mut r.headers, mut s.recording.templates)
+        ?=> |_| "refused_header"
+    compile_stats.lap(
+        mut s.stats,
+        compile_stats.HEADERS,
+        list.len(m.records) + list.len(m.sums) + list.len(m.functions),
+    )
+    r.work.rounds += 1
+    settle_keys(mut c, mut r.work)
+    if requested(c) {
+        return Error("other_copies")
+    }
+    extend_rev_index(m, c, mut r.idx)
+    settle_templates(m, mut c, mut s.recording, true, mut s.stats)
+    if s.recording.templates.over {
+        return Error("refused_header")
+    }
+    for i in 0u64 .. own.0 {
+        if s.recording.next.bodies[i] == s.recording.previous.bodies[i]
+            || !has_body(m.functions[i]) {
+            continue
+        }
+        if !asks_again(m, mut c, mut r.work, i, entry) ?=> |_| "refused_body" {
+            return Error("other_copies")
+        }
+    }
+    r
+        .work
+        .unsettled = next_round(
+        mut c,
+        mut r.headers,
+        mut r.entered,
+        mut r.tys,
+        mut r.generic,
+        true,
+        true,
+    )
+    Ok(())
+}
+
+// Whether body `i` asks for the same new copies in each round as when these copies were found. A
+// round shows it only the copies made before that round, and of those asked for in it the ones
+// that headers and earlier bodies came to first.
+fn asks_again(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut work: LookupWork,
+    i: u64,
+    entry: Option[u32],
+) -> Result[bool, Refusal] {
+    let n = list.len(c.generic.instances.rows)
+    let own: u32 = ir.narrow(i + 1)
+    let mut made: List[u32] = ir.empty_list()
+    for x in c.generic.instances.rows {
+        ir.push(mut made, x.index)
+    }
+    let mut from = 0u64
+    let mut waits = true
+    for batch in 0u64 .. list.len(c.generic.instances.batches) {
+        let end: u64 = int.widen(c.generic.instances.batches[batch])
+        // In a round that headers alone asked in, no body was checked.
+        if end == from || c.generic.instances.rows[end - 1].maker == 0 {
+            from = end;
+            continue
+        }
+        let mut lo = from
+        while lo < end && c.generic.instances.rows[lo].maker < own {
+            lo += 1
+        }
+        let mut hi = lo
+        while hi < end && c.generic.instances.rows[hi].maker == own {
+            hi += 1
+        }
+        if !waits {
+            // It was done, so it asks no more.
+            if hi > lo {
+                return Ok(false)
+            }
+            from = end
+            continue
+        }
+        for k in from .. n {
+            c.generic.instances.rows[k].index = NONE
+        }
+        let asked = visit_body(m, mut c, mut work, i, entry)
+        for k in from .. n {
+            c.generic.instances.rows[k].index = made[k]
+        }
+        waits = c.generic.pending
+        let mut next = lo
+        for row in asked? {
+            let k: u64 = int.widen(row)
+            if k < lo || k < next {
+                continue
+            }
+            if k != next || k >= hi {
+                return Ok(false)
+            }
+            next += 1
+        }
+        if next != hi || list.len(c.generic.instances.rows) != n {
+            return Ok(false)
+        }
+        from = end
+    }
+    if waits {
+        let _ = visit_body(m, mut c, mut work, i, entry)?
+        waits = c.generic.pending
+    }
+    Ok(!waits && !requested(c))
+}
+
+// The rows of the copies that body `i` asks for and that are not made, in the order it asks.
+fn visit_body(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut work: LookupWork,
+    i: u64,
+    entry: Option[u32],
+) -> Result[List[u32], Refusal] {
+    c.generic.pending = false
+    c.unit = m.functions[i].unit
+    leave_items(mut c)
+    c.tracing = true
+    let outcome = inspect_alone(m, mut c, i, entry)
+    c.tracing = false
+    ir.clear(mut c.trace)
+    let _ = outcome?
+    let mut out: List[u32] = ir.empty_list()
+    for (row, _) in c.asked {
+        if row & AWAITED != 0 {
+            ir.push(mut out, row & (AWAITED - 1))
+        }
+    }
+    end_visit(mut c, mut work, i)
+    Ok(take out)
+}
