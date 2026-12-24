@@ -1477,8 +1477,7 @@ Cleanup cannot observe another request recursively.
 
 **Stack.** The contained call runs on a fiber of `contained_fiber_stack_bytes`
 with the guest allowance [`host.foreign.wasm_stack`](../operator-settings.md#host-foreign-wasm-stack) from this run's launch metadata.
-The host binds foreign settings for `hirsel run` from the private configuration's
-`foreign: Some(ForeignSettings(...))` or a scoped `--set KEY=VALUE`. For a native executable, pass assignments before program arguments, as in
+Pass assignments to a native executable before its program arguments, as in
 `./program --hirsel-set=host.foreign.wasm_stack=65536`.
 Exhausting the guest allowance
 returns `Error(StackOverflow)`. The fiber is host memory. The guest's overflow point

@@ -2148,11 +2148,10 @@ whose `If-None-Match: *` or `If-Match` does not hold. The trust rules:
   skips the HTTP endpoint, makes the request build again.
 - A transport failure or a 5xx answer pauses requests to that remote for [`host.remote.down_s`](../launch-settings.md#host-remote-down-s);
   no other answer does.
-  [`host.remote.requests`](../launch-settings.md#host-remote-requests) bounds the requests in flight to the remote:
-  the listed builders' catalogs, and the ranges of one lookup, are asked for at once.
   [`host.remote.connect_s`](../launch-settings.md#host-remote-connect-s) bounds connection setup and
   [`host.remote.read_s`](../launch-settings.md#host-remote-read-s) bounds each read. The request binds these settings
-  before connecting. A scoped `--set KEY=VALUE` supplies a field omitted in the file.
+  before connecting. `hirsel build --set host.remote.NAME=VALUE` supplies a field omitted in
+  the file; `run` and `check` refuse these names.
 
 #### Portable compilation cache
 

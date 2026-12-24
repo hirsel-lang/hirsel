@@ -1196,7 +1196,7 @@ To take it now: hirsel update json@1.4.1
 ```
 
 Build/fetch of registry roots uses one `GET /c/<64hex>.zst` per missing root. Use the
-Phase 0 pooled HTTP/1.1 agent with [`host.registry.fetch_workers`](../launch-settings.md#host-registry-fetch-workers) and the per-read timeout [`host.registry.worker_silence`](../launch-settings.md#host-registry-worker-silence), incremental bounded Zstd, framed
+Phase 0 pooled HTTP/1.1 agent, one root after another, with each wait bounded by [`host.registry.worker_silence`](../launch-settings.md#host-registry-worker-silence), incremental bounded Zstd, framed
 streaming root hash and sharded `xx/<62hex>` store. Verify root, identity and canonical C
 before installing. Walk actual selected children. An unlogged exact child's bytes can be
 served by its registry carrier without conferring release history on it. Offline uses the
