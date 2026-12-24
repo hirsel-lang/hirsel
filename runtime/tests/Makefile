@@ -19,8 +19,7 @@ ifeq ($(RT_BUILD),$(OUT)/rt-build)
 	"$(HIRSEL)" build compiler/hirsel-runtime-build --frozen --package-store core/vendor -o "$(OUT)/rt-build"
 	chmod 500 "$(OUT)/rt-build"
 endif
-	cat runtime/tests/native/host.hirsel runtime/tests/native/posix.inc runtime/tests/native/posix.hirsel runtime/tests/native/$(OS).hirsel >"$(OUT)/host.hirsel"
-	"$(RT_BUILD)" --runtime-build --target=$(TARGET) --emit=obj <"$(OUT)/host.hirsel" >"$(OUT)/host.o"
+	"$(RT_BUILD)" --runtime-build --target=$(TARGET) --emit=obj runtime/tests/native/host.hirsel runtime/tests/native/posix.hirsel runtime/tests/native/$(OS).hirsel >"$(OUT)/host.o"
 ifeq ($(OS),darwin)
 	cp "$(SDK)" "$(OUT)/libSystem.tbd"
 	"$(RT_BUILD)" --runtime-link --target=$(TARGET) --emit=program _hirsel_core_test_main "$(OUT)/libSystem.tbd" "$(OUT)/host.o" >"$(OUT)/host"
@@ -28,4 +27,6 @@ else
 	cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_test_main "$(OUT)/host.o" -o "$(OUT)/host"
 endif
 	chmod 500 "$(OUT)/host"
+	"$(HIRSEL)" build compiler/hirsel-address-rows --frozen --package-store core/vendor -o "$(OUT)/address-rows"
+	chmod 500 "$(OUT)/address-rows"
 	"$(HIRSEL)" build runtime/tests/driver --frozen -o "$(OUT)/driver" --grant Stdin --grant Stdout --grant Stderr --grant Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LIBSYSTEM_TBD,QEMU_LD_PREFIX
