@@ -673,8 +673,9 @@ static void concurrent_spawn_reuse(Context *ctx) {
     HirselCoreValueLayout word = {8, 8, 8, NULL};
     HirselCoreTaskLayout layout = {word, word};
     settle_recorder();
-    // Warm up slabs (touching all 4 pages of each cached 16 KiB slab) and 32 cached stacks.
-    for (unsigned w = 0; w < 10; ++w) {
+    // Warm up the pages these tasks use in cached slabs, and 32 cached stacks. A slab
+    // faults in a page at its first use, and may serve several classes before that.
+    for (unsigned w = 0; w < 40; ++w) {
         for (Word i = 0; i < Conc; ++i) {
             HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 4096, &i, concurrent_worker, layout, 0);
             assert(s.task && !s.status);
