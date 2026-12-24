@@ -195,21 +195,98 @@ fn framing_fields() -> FramingFields noalloc {
     FramingFields(lengths: 0, encoding_fields: 0, length: empty)
 }
 
-fn count_framing(
-    mut fields: FramingFields,
-    kind: RequestField,
+/// What the fields that steer a connection say, gathered while the head is parsed.
+pub type RequestRules {
+    /// The status of the first field that refuses the request, or 0.
+    refused: u16,
+    /// Empty without a Host field, whose value is never empty.
+    host: http1.Span,
+    expect: bool,
+    close: bool,
+    keep_alive: bool,
+    upgrade: bool,
+    accepts_trailers: bool,
+    /// The Connection fields, a bit for each index.
+    connections: u64,
+    framing: FramingFields
+}
+
+pkg fn request_rules() -> RequestRules noalloc {
+    RequestRules(
+        refused: 0,
+        host: http1.Span(start: 0, end: 0),
+        expect: false,
+        close: false,
+        keep_alive: false,
+        upgrade: false,
+        accepts_trailers: false,
+        connections: 0,
+        framing: framing_fields(),
+    )
+}
+
+fn refuse(mut r: RequestRules, status: u16) noalloc {
+    if r.refused == 0 {
+        r.refused = status
+    }
+}
+
+/// Judges one whole field line. A refusal counts only once the head is complete, so a
+/// malformed head keeps its own status.
+pkg fn judge_field(
+    mut r: RequestRules,
+    b: Bytes,
+    name: http1.Span,
     value: http1.Span,
     index: u64,
+    version: u8,
 ) noalloc {
-    match kind {
+    match request_field(part(b, name)) {
+        OtherField => {},
+        HostField => {
+            if r.host.end != 0 || !valid_authority(part(b, value)) {
+                refuse(mut r, 400)
+            }
+            r.host = value
+        },
+        ConnectionField => {
+            r.connections |= int.wrapping_shl(1u64, int.narrow(index))
+            let options = part(b, value)
+            if http1.equal_ascii_lower(options, string.as_bytes("keep-alive")) {
+                r.keep_alive = true
+            } else {
+                r.close = r.close || http1.contains(options, string.as_bytes("close"))
+                if version == 0 && !r.close {
+                    r
+                        .keep_alive = r.keep_alive
+                        || http1.contains(options, string.as_bytes("keep-alive"))
+                }
+            }
+        },
         LengthField => {
-            fields.lengths += 1
-            fields.length = value
+            r.framing.lengths += 1
+            r.framing.length = value
         },
         EncodingField => {
-            fields.encoding_fields |= int.wrapping_shl(1u64, int.narrow(index))
+            r.framing.encoding_fields |= int.wrapping_shl(1u64, int.narrow(index))
         },
-        _ => {}
+        ExpectField => {
+            if r.expect
+                || version == 0
+                || !http1.equal_ascii(part(b, value), string.as_bytes("100-continue")) {
+                refuse(mut r, 417)
+            }
+            r.expect = true
+        },
+        UpgradeField => {
+            r.upgrade = true
+        },
+        AcceptsField => {
+            r
+                .accepts_trailers = r.accepts_trailers
+                || version == 1
+                    && http1.accepts_weighted_token(part(b, value), string.as_bytes("trailers"))
+        },
     }
 }
 
@@ -225,67 +302,22 @@ fn connection_upgrade(b: Bytes, h: View[http1.Head], connections: u64) -> bool n
     false
 }
 
-pub fn request_policy(
-    b: Bytes,
-    h: View[http1.Head],
-) -> Result[(RequestHead, FramingFields), u16] noalloc {
-    let verb = part(b, h.method)
-    let mut host: Option[http1.Span] = None
-    let mut expect = false
-    let mut close = false
-    let mut keep_alive = false
-    let mut upgrade_field = false
-    let mut accepts_trailers = false
-    let mut connections: u64 = 0
-    let mut wire_fields = framing_fields()
-    for i in 0 .. h.count {
-        let f = h.fields[i]
-        let kind = request_field(part(b, f.name))
-        match kind {
-            HostField => {
-                if host != None || !valid_authority(part(b, f.value)) {
-                    return Error(400)
-                }
-                host = Some(f.value)
-            },
-            ExpectField => {
-                if expect
-                    || h.version == 0
-                    || !http1.equal_ascii(part(b, f.value), string.as_bytes("100-continue")) {
-                    return Error(417)
-                }
-                expect = true
-            },
-            ConnectionField => {
-                connections |= int.wrapping_shl(1u64, int.narrow(i))
-                let value = part(b, f.value)
-                if http1.equal_ascii_lower(value, string.as_bytes("keep-alive")) {
-                    keep_alive = true
-                } else {
-                    close = close || http1.contains(value, string.as_bytes("close"))
-                    if h.version == 0 && !close {
-                        keep_alive = keep_alive
-                            || http1.contains(value, string.as_bytes("keep-alive"))
-                    }
-                }
-            },
-            UpgradeField => {
-                upgrade_field = true
-            },
-            AcceptsField => {
-                accepts_trailers = accepts_trailers
-                    || h.version == 1
-                        && http1.accepts_weighted_token(
-                            part(b, f.value),
-                            string.as_bytes("trailers"),
-                        )
-            },
-            _ => count_framing(mut wire_fields, kind, f.value, i)
+/// Judges a complete request head: what its fields said, then its target.
+pub fn request_policy(b: Bytes, h: View[http1.Head]) -> Result[RequestHead, u16] noalloc {
+    let rules = view h.rules
+    if rules.refused != 0 {
+        return Error(rules.refused)
+    }
+    let mut host = if rules.host.end == 0 {
+        if h.version == 1 {
+            return Error(400)
         }
+        None
+    } else {
+        Some(rules.host)
     }
-    if h.version == 1 && host == None {
-        return Error(400)
-    }
+    let close = rules.close || h.version == 0 && !rules.keep_alive
+    let verb = part(b, h.method)
     if verb == string.as_bytes("CONNECT") {
         if authority_port(part(b, h.target)) == None {
             return Error(400)
@@ -295,17 +327,17 @@ pub fn request_policy(
             authority: Some(h.target),
             path: http1.Span(start: end, end),
             query: http1.Span(start: end, end),
-            expect_continue: expect,
+            expect_continue: rules.expect,
             upgrade_requested: false,
             connect: true,
-            close: close || h.version == 0 && !keep_alive,
-            accepts_trailers,
+            close,
+            accepts_trailers: rules.accepts_trailers,
         )
-        return Ok((head, wire_fields))
+        return Ok(head)
     }
     let mut start = h.target.start
     let end = h.target.end
-    if part(b, h.target) == string.as_bytes("*") {
+    if b[start] != b'/' && part(b, h.target) == string.as_bytes("*") {
         if verb != string.as_bytes("OPTIONS") {
             return Error(400)
         }
@@ -356,35 +388,27 @@ pub fn request_policy(
     } else {
         path_end + 1
     }
-    let head = RequestHead(
+    Ok(RequestHead(
         authority: host,
         path: http1.Span(start, end: path_end),
         query: http1.Span(start: query_at, end),
-        expect_continue: expect,
-        upgrade_requested: h.version == 1 && upgrade_field && connection_upgrade(b, h, connections),
+        expect_continue: rules.expect,
+        upgrade_requested: h.version == 1
+            && rules.upgrade
+            && connection_upgrade(b, h, rules.connections),
         connect: false,
-        close: close || h.version == 0 && !keep_alive,
-        accepts_trailers,
-    )
-    Ok((head, wire_fields))
-}
-
-pub fn collect_framing(b: Bytes, h: View[http1.Head]) -> FramingFields noalloc {
-    let mut fields = framing_fields()
-    for i in 0 .. h.count {
-        let f = h.fields[i]
-        count_framing(mut fields, request_field(part(b, f.name)), f.value, i)
-    }
-    fields
+        close,
+        accepts_trailers: rules.accepts_trailers,
+    ))
 }
 
 // The connection checks policy first, then interprets the recorded framing spans.
 pub fn frame_fields(
     b: Bytes,
     h: View[http1.Head],
-    fields: FramingFields,
     body_max: u64,
 ) -> Result[http.Framing, http.BodyError] noalloc {
+    let fields = h.rules.framing
     if fields.length.end - fields.length.start > 19
         && fields.lengths == 1
         && fields.encoding_fields == 0 {
