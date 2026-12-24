@@ -63,6 +63,43 @@ fn view_try(m: source.syntax.Module, c: Ctx, v: source.syntax.ExprId) -> bool {
         || lends_option(m, c.tys, c.types, v) && unique_storage(m, c, c.types[int.widen(v.index)], true)
 }
 
+// The first word of a `mut` binding in `p`. One marked `take mut` counts when `owning`.
+fn mut_binding(m: source.syntax.Module, p: source.syntax.PatId, owning: bool) -> Option[u32] {
+    match source.syntax.pattern_of(m, p) {
+        Bind(name: n, mutable: true) => if n < 2 || !spelled(m, n - 2, "take") {
+            return Some(n - 1)
+        } else if owning {
+            return Some(n - 2)
+        },
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => for i in low(r) .. high(r) {
+            if let Some(n) = mut_binding(m, m.pat_fields[i].pattern, owning) { return Some(n) }
+        },
+        _ => {}
+    }
+    None
+}
+
+/// LANG-17: refuses `mut` in the pattern of a `let` whose value `x` is a place that isn't taken.
+/// The name would be a copy, so writing it would never write the place.
+pub fn let_mut(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, x: source.syntax.ExprId, falls: bool) -> Result[(), Refusal] {
+    let Some(n) = mut_binding(m, p, false) else { return Ok(()) }
+    let place = match source.syntax.expr(m, x) { Ascribe(value: v, ..) => v, _ => x }
+    if !view_subject_place(m, c, place) { return Ok(()) }
+    let name = token_text(m, n + 1)
+    let write = if falls {
+        "use `if let` or `match` to write into the place"
+    } else {
+        "assign to the place's own part to change it"
+    }
+    Error(refuse(m, n, "LANG-17", "`mut` in a `let` pattern makes a new local, and this value stays in its place: \(write), or bind `\(name)` and then `let mut m = \(name)` for a copy"))
+}
+
+/// LANG-17: refuses `mut` and `take mut` in a `for` pattern.
+pub fn for_mut(m: source.syntax.Module, p: source.syntax.PatId) -> Result[(), Refusal] {
+    let Some(n) = mut_binding(m, p, true) else { return Ok(()) }
+    Error(refuse(m, n, "LANG-17", "a `for` pattern cannot bind `mut`: bind the name, then write `let mut` in the body"))
+}
+
 // The local a match subject, or the place it views, is rooted in. A subject with no root local is a fresh value, so the
 // names its pattern binds own their parts as their types do.
 fn fresh_subject(
@@ -239,6 +276,59 @@ fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId
         }
         _ => if direct_borrowed(m, c, w, e) && !owned_field(m, c, w, e) { JOINED_VIEW } else { JOINED_NONE },
     }
+}
+
+// Whether a branch of `e` may end in a place that owns its value, such as a local or a part of
+// one. A call, a literal and a marked operand say themselves what they give. `from` is the first
+// token of the whole value.
+fn ends_in_place(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, from: u32) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.types[at] == types.NEVER { return false }
+    match source.syntax.expr(m, e) {
+        If(yes: y, no: n, ..) => {
+            if ends_in_place(m, c, w, y, from) { return true }
+            match n { Some(x) => ends_in_place(m, c, w, x, from), None => false }
+        }
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) { if ends_in_place(m, c, w, m.arms[i].body, from) { return true } }
+            false
+        }
+        Block(..) | Loop(..) => {
+            for x in block_ends(m, e) { if ends_in_place(m, c, w, x, from) { return true } }
+            false
+        }
+        Ascribe(value: x, ..) => ends_in_place(m, c, w, x, from),
+        Call(..) | Moved(..) | Literal(..) => false,
+        Name(..) | Field(..) | Index(..) => {
+            if c.kind[at] == VARIANT { return false }
+            let Some(local) = root_local(m, c, e) else { return true }
+            !lent_local(m, c, w, local, from, token_of(m, e))
+        }
+        _ => true,
+    }
+}
+
+// Whether `local`, used at the token `at`, only lends what it names. The walk has yet to mark the
+// names bound between the token `from` and there: one that a pattern binds without `take` or
+// `mut` lends, and so does one that a `let` gives a view, or a part of a name that lends.
+fn lent_local(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, from: u32, at: u32) -> bool {
+    let k: u64 = int.widen(local)
+    if c.local_view[k] || w.views[k - w.base] || scoped_reader(m, c, c.local_ty[k]) { return true }
+    if c.local_mut[k] { return false }
+    for i in 0u64 .. list.len(m.patterns) {
+        if c.pat_kind[i] != patterns.P_BIND || c.pat_target[i] != local { continue }
+        let p = source.syntax.PatId(index: ir.narrow(i))
+        if let Bind(name: n, ..) = source.syntax.pattern_of(m, p) && n > from && n < at { return !takes_name(m, p) }
+    }
+    for s in source.syntax.unit_stmts(m, int.widen(c.unit)) .. list.len(m.stmts) {
+        if c.binds[s] != local { continue }
+        let Let(name: n, value: v, ..) = m.stmts[s] else { continue }
+        if n <= from || n >= at { continue }
+        if let Moved(mode: md, ..) = source.syntax.expr(m, v) { return md == source.syntax.VIEW }
+        let Some(root) = root_local(m, c, v) else { return false }
+        return lent_local(m, c, w, root, from, n)
+    }
+    false
 }
 
 // Each completing branch of `e` whose value is surely a view, as `branch_view` judges it, or surely

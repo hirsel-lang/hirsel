@@ -297,7 +297,9 @@ fn f(take p: P) { let q = p; p.a = 1 }                    // refused: OWN-5, at 
 
 ### OWN-6: let, take and copy
 
-`let y = x` moves `x` when its type moves (OWN-3), and copies it otherwise. `take p` moves
+`let y = x` moves `x` when its type moves (OWN-3), and copies it otherwise. A block, `if` or
+`match` that ends in `x` does the same wherever its value goes: `let (n, s) = { x }` and
+`match ({ x }) { .. }` both move `x`. `take p` moves
 the place `p`, which must be a whole slot, at an argument, field or `replace` position.
 `take` is required where a place of a moving type is moved. It is allowed on a whole owned
 variable of a copyable type, wherever a value is consumed: it ends the variable's use until
@@ -754,13 +756,13 @@ let` or a `while let` names the place it matches in the scrutinee; nothing is mo
 copied or dropped, and the scrutinee stays its owner. This is the one way to write a variant
 payload in place. The scrutinee must be a writable place (OWN-12), an index or a `Box`
 payload included; a `mut` binding of a temporary or of a place reached through a view, a
-counted value or a region value is refused here, at the binding, as is a `mut` binding that
-is an arm's whole pattern, or that is in a `let`, `let .. else` or `for` pattern
-([LANG-17](language.md#lang-17-match)). The scrutinee's place, its indexes evaluated, is
-resolved once. Patterns and guards are tested through views as above, and a guard sees `x`
-as a view; once the arm is chosen and its guard has succeeded, those views end and the arm
-lends each `mut` place to its binding until the arm ends. A chosen pattern that both takes
-and lends is refused here, at the later binding.
+counted value or a region value is refused here, at the binding. A `mut` binding that is an
+arm's whole pattern or is in a `for` pattern is refused, and one in a `let` or `let .. else`
+pattern is a new local, not a place ([LANG-17](language.md#lang-17-match)). The scrutinee's
+place, its indexes evaluated, is resolved once. Patterns and guards are tested through views
+as above, and a guard sees `x` as a view; once the arm is chosen and its guard has
+succeeded, those views end and the arm lends each `mut` place to its binding until the arm
+ends. A chosen pattern that both takes and lends is refused here, at the later binding.
 
 While the arm lasts, `x` is held as a `mut` parameter is (OWN-11): through it the arm reads,
 assigns, replaces and lends `mut`, and `take` of `x` or of a place under it is refused there.

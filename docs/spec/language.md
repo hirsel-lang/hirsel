@@ -906,9 +906,19 @@ refutable patterns. Arms of an owned scrutinee bind by
 pattern of a `match` arm, an `if let` or a `while let`, a name may be marked `take`
 (`Some(take s)`) or `mut` (`File(mut f)`); `mut x` names the matched place of a writable
 scrutinee rather than binding a value (OWN-15). A `mut` binding that is an arm's whole
-pattern, or that is in a `let`, `let .. else` or `for` pattern, is refused here, at the
-binding. A `take mut x` binding makes `x` a writable local owner in a `match` arm,
-an `if let`, a `while let` or a `?=>` mapper arm.
+pattern is refused here, at the binding. A `take mut x` binding makes `x` a writable local
+owner in a `match` arm, an `if let`, a `while let`, a `?=>` mapper arm, a `let` or a
+`let .. else`.
+
+In the pattern of a `let` or `let .. else`, `mut x` instead makes `x` a new writable local
+that holds what `x` alone would bind, so `if let Some(mut n) = o { n += 1 }` writes into
+`o`, while `let Some(mut n) = take o else { .. }` makes a local `n` and writing it writes
+nothing else. The value must then be a temporary or a `take`: where it is a place that isn't
+taken, such as `o`, `r.count` or `xs[0]`, `mut x` is refused here, at the binding, for a
+plain part too, because a write to `x` would not reach the place. Use `if let` or `match` to
+write into the place, or bind `n` and then `let mut m = n` for a copy. `take mut x` is
+refused here as the whole pattern of a `let`, where `let mut x = take ..` says it, and `mut`
+and `take mut` are refused here in a `for` pattern, both at the binding.
 
 An or-pattern `P1 | P2` tests alternatives from left to right against the same value.
 Its coverage is the union of their coverage. Each alternative must match the scrutinee
@@ -951,7 +961,14 @@ fn read_some(mut input: Option[HostFile], mut buf: Bytes) -> Result[u64, IoError
 fn whole(mut s: String) { match s { mut t => {} } }      // refused: LANG-17, a mut binding is a payload
 ```
 ```hirsel
-fn unpack(take o: Option[String]) { let Some(mut s) = o else { return } }  // refused: LANG-17
+fn unpack(take o: Option[String]) { let Some(mut s) = o else { return } }  // refused: LANG-17, `o` isn't taken
+```
+```hirsel
+fn first(p: (u64, u64)) -> u64 { let (mut a, b) = p; a += b; a }   // refused: LANG-17, `p` isn't taken
+```
+```hirsel
+fn bump(mut o: Option[u64]) { if let Some(mut n) = o { n += 1 } }   // writes into `o`
+fn bumped(take o: Option[u64]) -> u64 { let Some(mut n) = take o else { return 0 }; n += 1; n }   // `n` is a local
 ```
 
 ### LANG-18: Errors
