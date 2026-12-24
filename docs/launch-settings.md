@@ -120,7 +120,9 @@ Sets the root allowance for this named test alone.
 
 Accepts a `u64` in bytes from 1 through 18446744073709551614. Defaults to 16777216 bytes.
 
-Sets the registration allowance used by Describe, install and serving. In a release it contributes to the recipe identity and must fit the root allowance.
+Sets the registration allowance used by Describe, install and serving. A build takes the package's `Place.n_place`, and `--set place.n_place` replaces it. The value must fit the root allowance. In a release it contributes to the recipe identity.
+
+A macOS executable cannot carry the allowance. A macOS build does not use the package's value and refuses `--set place.n_place`.
 
 <a id="build-place-timeout-ms"></a>
 
