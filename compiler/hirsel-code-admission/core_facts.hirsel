@@ -12,6 +12,125 @@ fn ref_label(r: Reference) -> String {
     if r.kind == AddressRef { "a\(r.id)" } else { "v\(r.id)" }
 }
 
+type MovedOwns: key = OwnsEverything | OwnsNothing | OwnsType(u32)
+
+// What a by-value move of a pointer value releases. A move of an owning box or
+// a counted handle releases the storage it names; a move of a pointer to a
+// scalar releases no stated storage; any other base (an environment, a static,
+// a raw or region pointer) is taken to release whatever it can reach.
+fn moved_owns(raw: Bytes, m: Module, pt: u32) -> Result[MovedOwns, AdmissionError] {
+    let row = view m.tables.pointees[int.widen(pt)]
+    match raw[row.start] {
+        0 => match storage_type(raw, row.place_at)? {
+            Declared(t) => Ok(OwnsType(t)),
+            Word(w) => if w >= 13u8 { Ok(OwnsEverything) } else { Ok(OwnsNothing) },
+            Pointer(_) => Ok(OwnsEverything),
+        },
+        1 => match raw[row.start+1] {
+            1 | 4 | 5 | 21 => Ok(OwnsType(row.refs[0].id)),
+            _ => Ok(OwnsEverything),
+        },
+        _ => Ok(OwnsEverything),
+    }
+}
+
+// Walk what a value of inline type `ty` reaches by inline fields and owning
+// pointers, marking every inline type reached in `bits` (including `ty`) and
+// returning whether any field can hand out or write storage the walk cannot
+// bound: a view or mutable loan, a sequence, map or column of values, a region
+// or raw pointer, a closure, a handle, a grant word, or a held field. A plain
+// scalar, immutable text and frozen bytes reach nothing of the sort.
+//
+// A move of `ty` can release or write a stated sum `s` exactly when the walk is
+// unbounded or `bits[s]` is set; a list header fact is ended only by an
+// unbounded move. Computing `bits` once lets one move answer both for every
+// followed place without walking again.
+fn scan_owned(raw: Bytes, m: Module, ty: u32, mut bits: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
+    let id: u64 = int.widen(ty)
+    if bits[id] != 0 { return Ok(false) }
+    bits[id] = 1
+    charge(mut d, 1u64)?
+    let row = view m.tables.shapes[id]
+    let mut unbounded = raw[row.held_at] != 0
+    for field in row.field_ranges {
+        let Some(base) = array_base(raw, field) else { continue }
+        let mut at = base.start + 1
+        match raw[base.start] {
+            0 => { if raw[at] >= 13u8 { unbounded = true } },
+            14 | 20 => {},
+            1 | 2 | 4 | 5 | 21 => {
+                if scan_owned(raw, m, index(raw, mut at)?, mut bits, mut d)? { unbounded = true }
+            },
+            _ => { unbounded = true },
+        }
+    }
+    Ok(unbounded)
+}
+
+// Whether a by-value move of `arg` could end a list header fact. Only a move of
+// an owning box or counted handle whose type reaches no sequence-like storage
+// leaves a list header intact. A pointer to a bare word may reach a list's own
+// length word, so it does not spare; the header-word match then settles whether
+// any tracked list is actually reached.
+fn move_ends_seq(raw: Bytes, m: Module, b: LocalBody, arg: Reference, mut d: Debit) -> Result[bool, AdmissionError] {
+    let owns = match value_type(b, arg.id) {
+        Pointer(pt) => moved_owns(raw, m, pt)?,
+        _ => OwnsEverything,
+    }
+    match owns {
+        OwnsNothing => Ok(true),
+        OwnsEverything => Ok(true),
+        OwnsType(t) => {
+            charge(mut d, list.len(m.tables.shapes))?
+            let mut bits = filled(list.len(m.tables.shapes), 0)
+            scan_owned(raw, m, t, mut bits, mut d)
+        },
+    }
+}
+
+// End the cases a by-value move of `arg` could release or re-case. A move that
+// provably releases no storage able to hold a tracked place's stated sum type
+// leaves that place's case intact; every place whose type cannot be settled
+// this way is ended as a plain move would end it.
+fn move_invalidate(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: ExactPaths,
+                   tracked: List[CasePlace], sum_ty: List[Option[u32]], read_slot: List[u64],
+                   arg: Reference, at: u64, mut known: List[u32], mut valid: Bytes, mut d: Debit) -> Result[(), AdmissionError] {
+    let owns = match value_type(b, arg.id) {
+        Pointer(pt) => moved_owns(raw, m, pt)?,
+        _ => OwnsEverything,
+    }
+    let t = match owns {
+        OwnsNothing => return Ok(()),
+        OwnsEverything => {
+            invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+            return Ok(())
+        },
+        OwnsType(ty) => ty,
+    }
+    // Walk the moved type once; a followed place's case ends when the walk is
+    // unbounded or reaches that place's stated sum type.
+    let n = list.len(m.tables.shapes)
+    charge(mut d, n)?
+    let mut bits = filled(n, 0)
+    let unbounded = scan_owned(raw, m, t, mut bits, mut d)?
+    for tw in w.names[at] {
+        for k in 0u64 .. list.len(tracked) {
+            if !word_under(w, uncut(w, tw), tracked[k].word) || spares_case(exact, exact.of[at], tracked[k].exact) { continue }
+            let kill = match sum_ty[k] {
+                Some(s) => unbounded || bits[int.widen(s)] != 0,
+                None => true,
+            }
+            if kill {
+                known[k] = 0xffffffffu32
+                for ri in 0u64 .. list.len(read_slot) {
+                    if read_slot[ri] == k { valid[ri] = 0 }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_call_aliasing(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: ExactPaths, f: u64) -> Result[(), AdmissionError] {
     for bi in 0u64 .. list.len(b.blocks) {
         let block = view b.blocks[bi]
@@ -192,13 +311,35 @@ fn invalidate_case_place(w: WordPaths, exact: ExactPaths, tracked: List[CasePlac
 
 fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mut exact: ExactPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let mut tracked: List[CasePlace] = list.new()
+    let mut tracked_sum_ty: List[Option[u32]] = list.new()
+    let mut tracked_sum_set: List[u8] = list.new()
     let mut case_counts: List[u64] = list.new()
     let mut checks: List[CaseCheck] = list.new()
+    // Whether the place each address names is one whose stated type the type
+    // rule can trust for a by-value move: it starts at a slot, or at a pointer
+    // whose pointee is a place that resolves to a declared type, and reaches the
+    // case by field and case steps alone. A move that cannot be settled by type
+    // is ended as a plain move would end it. The spare is sound because it never
+    // applies to a `mut` argument, and because the moved type cannot reach the
+    // sum's type, so a callee cannot release or write that sum through what it is
+    // given. A pointer-to-pointer base, an
+    // environment, static, descriptor or pack base, and any deref, carrier or
+    // header step drop the mark.
+    let mut addr_rooted: Bytes = filled(list.len(b.addresses), 0)
     let n_vals = list.len(b.values)
     for ai in 0u64 .. list.len(b.addresses) {
         let a = view b.addresses[ai]
         let base = view a.refs[0]
         let mut ty = projected_row(raw, m, b, base)?
+        let mut rooted = if base.kind == SlotRef { true }
+            else if base.kind == AddressRef { addr_rooted[int.widen(base.id)] != 0 }
+            else if let Pointer(pt) = value_type(b, base.id) {
+                let prow = view m.tables.pointees[int.widen(pt)]
+                if raw[prow.start] == 0 {
+                    match storage_type(raw, prow.place_at)? { Declared(_) => true, _ => false }
+                } else { false }
+            }
+            else { false }
         let mut places: List[u64] = list.new()
         let mut here = NO_PATH
         if base.kind == SlotRef {
@@ -226,6 +367,23 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                 if !only_case {
                     if let Some(place) = case_place(w, places, here) {
                         let k = add_tracked_place(mut tracked, mut case_counts, place, n_cases)
+                        while list.len(tracked_sum_ty) <= k {
+                            list.push(mut tracked_sum_ty, None)
+                            list.push(mut tracked_sum_set, 0u8)
+                        }
+                        // A place can be reached by several addresses. Spare its
+                        // case only when every one of them is rooted and states
+                        // the same sum type; once the merge is None it stays None.
+                        let this = if rooted { ty } else { None }
+                        if tracked_sum_set[k] == 0u8 {
+                            tracked_sum_ty[k] = this
+                            tracked_sum_set[k] = 1u8
+                        } else {
+                            let keep = if let Some(a) = tracked_sum_ty[k] {
+                                if let Some(bb) = this { if a == bb { Some(a) } else { None } } else { None }
+                            } else { None }
+                            tracked_sum_ty[k] = keep
+                        }
                         list.push(mut checks, CaseCheck(addr: ai, slot: Some(k), case_id: x))
                     } else {
                         list.push(mut checks, CaseCheck(addr: ai, slot: None, case_id: x))
@@ -258,7 +416,9 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
             } else {
                 ty = None
             }
+            if t != 1 && t != 2 { rooted = false }
         }
+        addr_rooted[ai] = if rooted { 1u8 } else { 0u8 }
     }
     if list.is_empty(checks) { return Ok(()) }
     let k_len = list.len(tracked)
@@ -368,11 +528,16 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                 let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
                 let args = list.slice(c.row.refs, c.args, c.results.start)
                 for ai in 0u64 .. list.len(args) {
-                    let moved = call_arg_is_mut(sig, dest, skip, ai, args[ai])
-                        || (args[ai].kind == ValueRef && b.lanes[int.widen(args[ai].id)] == 12)
+                    let ismut = call_arg_is_mut(sig, dest, skip, ai, args[ai])
+                    let lane12 = args[ai].kind == ValueRef && b.lanes[int.widen(args[ai].id)] == 12
+                    let moved = ismut || lane12
                     if moved {
                         let at = local_id(b, args[ai])
-                        invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                        if lane12 && !ismut {
+                            move_invalidate(raw, m, b, w, exact, tracked, tracked_sum_ty, read_slot, args[ai], at, mut known, mut valid, mut d)?
+                        } else {
+                            invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                        }
                     }
                 }
                 if c.results.start != c.results.end {
@@ -493,11 +658,16 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                 let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
                 let args = list.slice(c.row.refs, c.args, c.results.start)
                 for ai in 0u64 .. list.len(args) {
-                    let moved = call_arg_is_mut(sig, dest, skip, ai, args[ai])
-                        || (args[ai].kind == ValueRef && b.lanes[int.widen(args[ai].id)] == 12)
+                    let ismut = call_arg_is_mut(sig, dest, skip, ai, args[ai])
+                    let lane12 = args[ai].kind == ValueRef && b.lanes[int.widen(args[ai].id)] == 12
+                    let moved = ismut || lane12
                     if moved {
                         let at = local_id(b, args[ai])
-                        invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                        if lane12 && !ismut {
+                            move_invalidate(raw, m, b, w, exact, tracked, tracked_sum_ty, read_slot, args[ai], at, mut known, mut valid, mut d)?
+                        } else {
+                            invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                        }
                     }
                 }
                 if c.results.start != c.results.end {
@@ -1435,9 +1605,9 @@ fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: 
         let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
         let args = list.slice(c.row.refs, c.args, c.results.start)
         for ai in 0u64 .. list.len(args) {
-            let moved = call_arg_is_mut(sig, dest, skip, ai, args[ai])
-                || (args[ai].kind == ValueRef && b.lanes[int.widen(args[ai].id)] == 12)
-            if moved {
+            let ismut = call_arg_is_mut(sig, dest, skip, ai, args[ai])
+            let lane12 = args[ai].kind == ValueRef && b.lanes[int.widen(args[ai].id)] == 12
+            if ismut || (lane12 && move_ends_seq(raw, m, b, args[ai], mut d)?) {
                 let at = local_id(b, args[ai])
                 if kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 0, false, mut live) { ended = true }
             }
