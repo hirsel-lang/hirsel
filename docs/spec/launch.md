@@ -3326,7 +3326,8 @@ A release that stops withholding a grant always waits for a Decision, which show
   list into Register or Begin without inferring approval from uploaded files.
   A member's `grants` and `dirs` become its tree's grant arguments. The CLI sends both
   empty for a package that declares `Program.grants`, and the build follows the manifest without
-  the member's `withheld` grants.
+  the member's `withheld` grants. What it accepts for a held member is in
+  [FLT-6](fleet.md#unattended-releases).
 - **Library release files.** For `LibraryAssets` carried by a saved pre-cutover desired row
   (fresh releases stage immutable files with [`app.place_assets`](app.md#app-1-one-value-in-ordinary-hirsel)),
   the operator binds the

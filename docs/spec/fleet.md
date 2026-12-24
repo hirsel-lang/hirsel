@@ -1238,6 +1238,26 @@ post-send stall.
   writes nothing outside its reserved child and deletes nothing anywhere; an orphan is
   reclaimed only by Fleet removal.
 
+### Unattended releases
+
+`fleet_ask publish DIGEST MODE` deploys a saved release. The mode says which decisions it may
+approve without a person:
+
+| Mode | Approves |
+|---|---|
+| `review` | None. |
+| `approve` | A decision that adds no `Net`, `Env`, `Dir`, `Secret`, `Foreign` or `Exec` grant, and holds no class change, migration or held trigger. This applies to a first release too. |
+| The digest of a decision | That exact decision, unless it has held triggers. |
+
+Removing a grant, or keeping a `Net` rule with fewer addresses or ports, adds none. Memory and `Cores` counts
+are not grants of these kinds.
+
+A member that waits is reported with state `held`, each added grant in `message` and `asks`, and
+the digest of its decision in `decision`. The command exits 75 and the installed release keeps
+serving. A digest of another decision approves nothing: the member is reported as `refused` with
+its current decision, and the command exits 1. Once the named decision is approved, later members
+of the same release are treated as with `approve`.
+
 ### Membership and peer links
 
 The `fleet_kernel@1/roster` module defines operator invitations, joins, drain intent and

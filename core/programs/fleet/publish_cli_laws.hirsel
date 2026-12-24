@@ -59,24 +59,136 @@ fn release_input_becomes_a_source_request() {
     assert(std.hex.encode(before) == "18d4cb3515b540c7e4283a6ef28345b7")
 }
 
-@test
-fn a_release_never_approves_exec_or_foreign_by_itself() {
-    let mut facts = platform.operator.Decision(
-        gate_toolchain: None,
-        tree: None,
-        root: None,
-        stage: CreationStage,
-        grants: platform.launcher.Grants(added: ["Clock"], dropped: []),
-        approvals: None,
-        migration: None,
-        triggers: runner.TriggerReport(rows: [], unmatched: []),
-        classes: [],
-        sizing: None,
+fn held_plan(added: List[String], dropped: List[String]) -> platform.operator.DeployPlan {
+    platform.operator.DeployPlan(
+        domain: "hirsel.host.deploy.plan.v2",
+        authority: platform.operator.CatalogStore(hi: 1, lo: 2),
+        request: [7u8; 16],
+        intent_digest: [],
+        desired_digest: None,
+        subject: platform.operator.Precondition(
+            name: "web",
+            generation: 4,
+            predecessor: None,
+            assembly: [],
+            store_id: None,
+            policy_digest: [],
+        ),
+        incarnation: None,
+        create: None,
+        input_digest: [],
+        recovery: None,
+        facts: platform.operator.Decision(
+            gate_toolchain: None,
+            tree: None,
+            root: None,
+            stage: CreationStage,
+            grants: platform.launcher.Grants(added: clone(added), dropped: clone(dropped)),
+            approvals: None,
+            migration: None,
+            triggers: runner.TriggerReport(rows: [], unmatched: []),
+            classes: [],
+            sizing: None,
+        ),
+        entries: None,
     )
-    assert(plainly_approved(facts))
-    for grant in ["Foreign(\"libm\")", "Exec(\"/usr/bin/git\")"] {
-        facts.grants.added = ["Clock", clone(grant)]
-        assert(!plainly_approved(facts))
+}
+
+/// What the client does with one held member, and the digests it sent to be approved.
+fn settle_held(
+    plan: platform.operator.DeployPlan,
+    consent: Consent,
+) -> (String, u8, List[Bytes]) waits {
+    let mut sent: List[Bytes] = []
+    let settled = settle_member(
+        [9u8; 32],
+        "web",
+        plan.request,
+        consent,
+        scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+            match ask {
+                PlanAsk(
+                    _,
+                ) => Some(PlanAnswer(clone(plan), platform.operator.deploy_plan_digest(plan))),
+                DeploymentDecideAsk(revision, reviews) => {
+                    for review in reviews {
+                        list.push(mut sent, clone(review.digest))
+                    }
+                    Some(DeploymentStatusAnswer(clone(revision), true, []))
+                },
+                _ => None,
+            }
+        },
+    )
+    let (
+        line,
+        status,
+    ) = outcome_line(
+        platform.operator.PublishedMember(name: "web", outcome: Ok(MemberHeld(clone(plan.facts)))),
+        settled,
+    )
+    (take line, status, take sent)
+}
+
+/// oracle: docs/spec/fleet.md, FLT-6, `Unattended releases`.
+@test
+fn a_blanket_approval_holds_each_new_grant_that_reaches_outside() waits {
+    for grant in [
+        "Net=Listen 0.0.0.0/0 443-443",
+        "Env=LANG",
+        "Env",
+        "Dir=data",
+        "Secret tls",
+        "Secret=sealed:tls",
+        "no longer withheld 2: Env([\"LANG\"])",
+        "no longer withheld 0: ReadOnlyDir(\"data\")",
+        "Foreign=libm",
+        "Exec=git",
+    ] {
+        let plan = held_plan(["Clock", clone(grant)], [])
+        let digest = platform.operator.deploy_plan_digest(plan)
+        let (line, status, sent) = settle_held(plan, Blanket)
+        region r {
+            let row = result.unwrap(std.json.parse(r, line))
+            assert(release_words(row, "asks") == Some([clone(grant)]))
+            assert(string.contains(result.unwrap(std.json.text_field(row, "message")), grant))
+            assert(result.unwrap(std.json.text_field(row, "decision")) == std.hex.encode(digest))
+        }
+        assert(status == 75 && list.is_empty(sent))
+        let (_, _, named) = settle_held(plan, Reviewed(clone(digest)))
+        assert(named == [clone(digest)])
+        let earlier = platform.operator.deploy_plan_digest(held_plan(["Clock"], []))
+        let (refused, code, none) = settle_held(plan, Reviewed(take earlier))
+        assert(code == 1 && string.contains(refused, "\"refused\"") && list.is_empty(none))
+    }
+    // A Net rule outside the ports, or without the `public` limit, that the release had.
+    for (
+        asked,
+        had,
+    ) in [
+        ("Net=Listen 10.0.0.0/8 80-444", "Net=Listen 10.0.0.0/8 80-443"),
+        ("Net=Connect 0.0.0.0/0 443-443", "Net=Connect 0.0.0.0/0 443-443 public"),
+        ("Net=Connect 10.0.0.0/8 80-80", "Net=Listen 10.0.0.0/8 80-80"),
+        ("Net=Listen 10.0.0.0/8 80-80;Resolve a.test", "Net=Listen 10.0.0.0/8 80-80"),
+    ] {
+        let (_, status, sent) = settle_held(held_plan([clone(asked)], [clone(had)]), Blanket)
+        assert(status == 75 && list.is_empty(sent))
+    }
+    let accepted: List[
+        (List[String], List[String]),
+    ] = [
+        (["Clock", "Random", "cores: 4", "Places parts"], []),
+        ([], ["Net=Listen ::/0 1-9", "Env"]),
+        (["Net=Listen 10.0.0.0/8 80-90"], ["Net=Listen 10.0.0.0/8 80-443;Resolve a.test"]),
+        (["Net=Connect 10.1.0.0/16 80-80"], ["Net=Connect 10.0.0.0/8 80-80"]),
+        (["cores: 4"], ["cores: 2"]),
+    ]
+    for (added, dropped) in accepted {
+        let plan = held_plan(added, dropped)
+        let (_, _, sent) = settle_held(plan, Blanket)
+        assert(sent == [platform.operator.deploy_plan_digest(plan)])
+        let (_, code, none) = settle_held(plan, Reviewed([3u8; 32]))
+        assert(code == 1 && list.is_empty(none))
     }
 }
 

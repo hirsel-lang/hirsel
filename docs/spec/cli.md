@@ -2082,7 +2082,9 @@ before the question.
 
 `hirsel dev` asks once, before anything starts. An edit that asks for more leaves the last allowed
 version running, and the session names the new rows. It takes the edit once a record covers them,
-or at the next start.
+or at the next start. The session's host holds a Place that adds `Net`, `Env`, `Dir` or `Secret`
+([FLT-6](fleet.md#unattended-releases)). `dev` then names the digest of that decision, because it
+sends the exact files that this review covered. It names none that asks for anything else.
 
 ### Rebinding a local directory
 

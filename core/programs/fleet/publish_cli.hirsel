@@ -3,14 +3,20 @@
 // the digest between the two, so it can always name the host's current revision.
 //
 // The input is a little-endian u64 length, that many bytes of JSON, then the bytes of every
-// listed file back to back. MODE `approve` accepts a held member that adds no Foreign or Exec
-// grant, no class, no migration and no held trigger row. `review` accepts none.
+// listed file back to back. MODE `approve` accepts a held member that adds no Foreign, Exec, Net,
+// Env, Dir or Secret grant, no class, no migration and no held trigger row. `review` accepts none.
+// Any other MODE is the digest of one reviewed decision. It accepts that decision, refuses any
+// other in its place, and treats later members as `approve` does.
 
 const RELEASE_BYTES: u64 = 67108864
 
 const PUBLISH_MS: u64 = 600000
 
 const APPROVE_ROUNDS: u64 = 8
+
+const HELD: u8 = 75
+
+const PUBLISH_MODES: String = "expected the mode approve, review or the digest of a decision"
 
 type ReleaseFile {
     path: String,
@@ -325,28 +331,168 @@ fn release_plan(
     ))
 }
 
-fn plainly_approved(d: platform.operator.Decision) -> bool {
-    option.is_none(d.migration)
-        && list.is_empty(d.classes)
-        && !platform.operator.shows_held(d)
-        && !list.any(
-            d.grants.added,
-            fn(grant: String) -> bool {
-                platform.launcher.foreign_or_exec(grant)
+type Consent: key = Review | Blanket | Reviewed(Bytes)
+
+/// A member that waits for a person: the digest that names its decision, and what it asks for.
+type Waiting {
+    member: String,
+    digest: Bytes,
+    asks: List[String],
+}
+
+// `Accepted` says whether the caller named this very decision.
+type Settled = Accepted(bool) | Waits(Waiting) | Mismatched(Waiting) | Unsettled
+
+fn grant_kind(grant: String) -> String {
+    let raw = string.as_bytes(grant)
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b' ' || raw[i] == b'=' || raw[i] == b'(' {
+            return clone(string.slice(grant, 0, i))
+        }
+    }
+    clone(grant)
+}
+
+type NetRule {
+    kind: String,
+    prefix: std.net.Prefix,
+    first: u64,
+    last: u64,
+    public: bool,
+}
+
+fn net_rule(rule: String) -> Option[NetRule] {
+    let (kind, reach) = string.split_once(rule, " ")?
+    let (prefix, ports) = string.split_once(reach, " ")?
+    let (first, rest) = string.split_once(ports, "-")?
+    let (last, public) = match string.strip_suffix(rest, " public") {
+        Some(last) => (last, true),
+        None => (rest, false),
+    }
+    Some(NetRule(
+        kind: clone(kind),
+        prefix: std.net.parse_prefix(prefix)?,
+        first: result.ok(int.parse(first))?,
+        last: result.ok(int.parse(last))?,
+        public: public,
+    ))
+}
+
+fn rule_within(asked: String, had: String) -> bool {
+    if asked == had {
+        return true
+    }
+    let (Some(inner), Some(outer)) = (net_rule(asked), net_rule(had)) else {
+        return false
+    }
+    outer.kind == inner.kind
+        && std.net.prefix_length(outer.prefix) <= std.net.prefix_length(inner.prefix)
+        && std.net.contains(outer.prefix, std.net.network(inner.prefix))
+        && outer.first <= inner.first
+        && outer.last >= inner.last
+        && (inner.public || !outer.public)
+}
+
+fn net_rules(grant: String) -> List[String] {
+    let mut rules: List[String] = []
+    if let Some(text) = string.strip_prefix(grant, "Net=") {
+        let mut at = 0u64
+        while let Some((rule, next)) = string.next_split(text, at, ";") {
+            at = next
+            list.push(mut rules, clone(rule))
+        }
+    }
+    take rules
+}
+
+/// Whether every rule of `grant` lies within one that the installed release had.
+fn narrows(grant: String, dropped: List[String]) -> bool {
+    let mut had: List[String] = []
+    for old in dropped {
+        for rule in net_rules(old) {
+            list.push(mut had, clone(rule))
+        }
+    }
+    let asked = net_rules(grant)
+    !list.is_empty(asked)
+        && list.all(
+            asked,
+            scoped fn(rule: String) -> bool {
+                list.any(
+                    had,
+                    scoped fn(old: String) -> bool {
+                        rule_within(rule, old)
+                    },
+                )
             },
         )
 }
 
-fn approve_member(
-    revision: Bytes,
-    request: Bytes,
-    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
-) -> bool waits {
-    let Some(PlanAnswer(plan, digest)) = send(PlanAsk(clone(request))) else {
-        return false
+/// A grant that an App stops leaving out is listed as `no longer withheld N: GRANT`.
+fn grant_asks(grant: String, dropped: List[String]) -> bool {
+    let text = match string.split_once(grant, ": ") {
+        Some((head, rest)) if string.starts_with(head, "no longer withheld ") => clone(rest),
+        _ => clone(grant),
     }
-    if !plainly_approved(plan.facts) {
-        return false
+    let kinds: List[
+        String,
+    ] = [
+        "Net",
+        "Env",
+        "Secret",
+        "Dir",
+        "ReadOnlyDir",
+        "InstalledDir",
+        "ReadOnlyDirView",
+        "DirView",
+        "ScopedDir",
+    ]
+    list.contains(kinds, grant_kind(text)) && !narrows(text, dropped)
+}
+
+/// What a blanket approval does not accept, one line each.
+fn decision_asks(d: platform.operator.Decision) -> List[String] {
+    let mut asks: List[String] = []
+    for grant in d.grants.added {
+        if platform.launcher.foreign_or_exec(grant) || grant_asks(grant, d.grants.dropped) {
+            list.push(mut asks, clone(grant))
+        }
+    }
+    if option.is_some(d.migration) {
+        list.push(mut asks, "a migration")
+    }
+    if !list.is_empty(d.classes) {
+        list.push(mut asks, "a class change")
+    }
+    if platform.operator.shows_held(d) {
+        list.push(mut asks, "held triggers")
+    }
+    take asks
+}
+
+fn settle_member(
+    revision: Bytes,
+    member: String,
+    request: Bytes,
+    consent: Consent,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Settled waits {
+    let Some(PlanAnswer(plan, digest)) = send(PlanAsk(clone(request))) else {
+        return Unsettled
+    }
+    let waiting = Waiting(
+        member: clone(member),
+        digest: clone(digest),
+        asks: decision_asks(plan.facts),
+    )
+    match consent {
+        Review => return Waits(take waiting),
+        Blanket => if !list.is_empty(waiting.asks) {
+            return Waits(take waiting)
+        },
+        Reviewed(named) => if named != digest {
+            return Mismatched(take waiting)
+        },
     }
     let review = platform.operator.DeploymentApproval(
         request: clone(request),
@@ -354,24 +500,53 @@ fn approve_member(
         fates: runner.fate.none(),
     )
     match send(DeploymentDecideAsk(clone(revision), [take review])) {
-        Some(DeploymentStatusAnswer(..)) => true,
-        _ => false,
+        Some(DeploymentStatusAnswer(..)) => Accepted(consent == Reviewed(clone(digest))),
+        _ => Unsettled,
     }
 }
 
-fn outcome_line(member: platform.operator.PublishedMember) -> (String, bool) {
-    let (state, why): (String, Option[String]) = match member.outcome {
-        Ok(MemberInstalled(..)) => ("installed", None),
-        Ok(MemberUnchanged(..)) => ("unchanged", None),
-        Ok(MemberRetired) => ("retired", None),
-        Ok(MemberHeld(_)) => ("held", Some("the host holds this change for review")),
-        Ok(MemberNotStarted(why)) => ("not_started", Some(clone(why))),
-        Ok(MemberFailed(_, why)) => ("failed", Some(clone(why))),
-        Error(Client(e)) => ("refused", Some(clone(client_refusal(e).1))),
+fn waiting_text(waiting: Waiting) -> String {
+    let mut out = "the host holds this change for review"
+    for i in 0u64 .. list.len(waiting.asks) {
+        string.push(
+            mut out,
+            if i == 0 {
+                ": it adds "
+            } else {
+                ", "
+            },
+        )
+        string.push(mut out, waiting.asks[i])
+    }
+    string.push(mut out, "; its decision is \(std.hex.encode(waiting.digest))")
+    take out
+}
+
+/// The line for one member, and the exit status it asks for.
+fn outcome_line(member: platform.operator.PublishedMember, settled: Settled) -> (String, u8) {
+    let mut waiting: Option[Waiting] = None
+    let (state, why, status): (String, Option[String], u8) = match member.outcome {
+        Ok(MemberInstalled(..)) => ("installed", None, 0),
+        Ok(MemberUnchanged(..)) => ("unchanged", None, 0),
+        Ok(MemberRetired) => ("retired", None, 0),
+        Ok(MemberHeld(_)) => match settled {
+            Waits(w) => {
+                waiting = Some(clone(w))
+                ("held", Some(waiting_text(w)), HELD)
+            },
+            Mismatched(w) => {
+                waiting = Some(clone(w))
+                ("refused", Some("the named digest is of another decision; \(waiting_text(w))"), 1)
+            },
+            _ => ("held", Some("the host holds this change for review"), HELD),
+        },
+        Ok(MemberNotStarted(why)) => ("not_started", Some(clone(why)), 1),
+        Ok(MemberFailed(_, why)) => ("failed", Some(clone(why)), 1),
+        Error(Client(e)) => ("refused", Some(clone(client_refusal(e).1)), 1),
         Error(
             MissingObject(_),
-        ) => ("refused", Some("the host asked for a file this release does not list")),
-        Error(Declined) => ("refused", Some("the publication was declined")),
+        ) => ("refused", Some("the host asked for a file this release does not list"), 1),
+        Error(Declined) => ("refused", Some("the publication was declined"), 1),
     }
     let mut out = "{\"member\":"
     std.json.push_quoted(mut out, member.name)
@@ -380,19 +555,29 @@ fn outcome_line(member: platform.operator.PublishedMember) -> (String, bool) {
         string.push(mut out, ",\"message\":")
         std.json.push_quoted(mut out, text)
     }
+    if let Some(w) = waiting {
+        string.push(mut out, ",\"decision\":\"\(std.hex.encode(w.digest))\",\"asks\":[")
+        for i in 0u64 .. list.len(w.asks) {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            std.json.push_quoted(mut out, w.asks[i])
+        }
+        string.push(mut out, "]")
+    }
     string.push(mut out, "}\n")
-    (take out, option.is_none(why))
+    (take out, status)
 }
 
-/// Deploys `plan` and prints one line per member. True means every member runs this release.
+/// Deploys `plan` and prints one line per member. Status 0 means every member runs this release.
 fn deploy_release(
     client: platform.operator.OperatorClient,
     release: Release,
     plan: platform.operator.DeploymentPlan,
-    approve: bool,
+    consent: Consent,
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     until: Until,
-) -> Result[(String, bool), PublishRefusal] waits {
+) -> Result[(String, u8), PublishRefusal] waits {
     let object = scoped fn(wanted: platform.launcher.Wanted) -> Option[Bytes] waits {
         match wanted {
             BlobKey(digest) => match map.get(release.blobs, digest) {
@@ -403,6 +588,7 @@ fn deploy_release(
         }
     }
     let mut rounds = 0u64
+    let mut given = clone(consent)
     loop {
         let published = platform.operator.publish_revision(
             client,
@@ -417,27 +603,35 @@ fn deploy_release(
             until,
         )
             ?=> |e| client_refusal(e)
-        if approve && rounds < APPROVE_ROUNDS && !list.is_empty(published.members) {
+        let mut settled: Settled = Unsettled
+        if rounds < APPROVE_ROUNDS && !list.is_empty(published.members) {
             let last = view published.members[list.len(published.members) - 1]
             if let (
                 Ok(MemberHeld(_)),
                 platform.operator.Revision(revision),
             ) = (view last.outcome, view published.saved) {
-                let request = member_request(plan, last.name)
-                if approve_member(revision, option.unwrap(request), send) {
+                let request = option.unwrap(member_request(plan, last.name))
+                settled = settle_member(revision, last.name, request, given, send)
+                if let Accepted(named) = settled {
+                    // A digest names one decision, so a later member is held as in `approve`.
+                    if named {
+                        given = Blanket
+                    }
                     rounds += 1
                     continue
                 }
             }
         }
         let mut out = ""
-        let mut done = true
+        let mut status = 0u8
         for member in published.members {
-            let (line, ok) = outcome_line(member)
+            let (line, code) = outcome_line(member, settled)
             string.push(mut out, line)
-            done = done && ok
+            if code != 0 {
+                status = code
+            }
         }
-        return Ok((take out, done))
+        return Ok((take out, status))
     }
 }
 
@@ -463,8 +657,19 @@ fn ask_publish(
     let (Some(wanted), Some(mode)) = (args.get(argv, 1), args.get(argv, 2)) else {
         return Error(refuse(err, "publish", "expected a revision digest or -, and a mode", 64))
     }
-    if args.len(argv) != 3 || (mode != "approve" && mode != "review") {
-        return Error(refuse(err, "publish", "expected the mode approve or review", 64))
+    let consent: Option[Consent] = match mode {
+        "review" => Some(Review),
+        "approve" => Some(Blanket),
+        _ => match std.hex.decode_string(mode) {
+            Ok(digest) if list.len(digest) == 32 => Some(Reviewed(clone(digest))),
+            _ => None,
+        },
+    }
+    let Some(consent) = consent else {
+        return Error(refuse(err, "publish", PUBLISH_MODES, 64))
+    }
+    if args.len(argv) != 3 {
+        return Error(refuse(err, "publish", PUBLISH_MODES, 64))
     }
     let mut raw: Bytes = []
     loop {
@@ -496,14 +701,14 @@ fn ask_publish(
     }
     let catalog = platform.operator.CatalogStore(hi, lo)
     let client = platform.operator.unix_client(n, "fleet", catalog, platform.operator.MAX_FRAME)
-    let answer = publish_answer(client, catalog, release, wanted, mode == "approve", send, until)
+    let answer = publish_answer(client, catalog, release, wanted, consent, send, until)
     match answer {
-        Ok((text, done)) => {
+        Ok((text, status)) => {
             stdout.write(out, text) ?=> |_| Exit(status: 74)
-            if done {
+            if status == 0 {
                 Ok(())
             } else {
-                Error(Exit(status: 1))
+                Error(Exit(status: status))
             }
         },
         Error((status, why)) => Error(refuse(err, "publish", why, status)),
@@ -515,18 +720,18 @@ fn publish_answer(
     catalog: platform.operator.CatalogStore,
     release: Release,
     wanted: String,
-    approve: bool,
+    consent: Consent,
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     until: Until,
-) -> Result[(String, bool), PublishRefusal] waits {
+) -> Result[(String, u8), PublishRefusal] waits {
     let previous = current_revision(client, release.previous, until)?
     let plan = release_plan(release, previous, send)?
     let digest = std.hex.encode(platform.operator.revision_digest(catalog, plan))
     if wanted == "-" {
-        return Ok(("\(digest)\n", true))
+        return Ok(("\(digest)\n", 0))
     }
     if wanted != digest {
         return Error((75, "the host changed since this release was planned"))
     }
-    deploy_release(client, release, plan, approve, send, until)
+    deploy_release(client, release, plan, consent, send, until)
 }
