@@ -2012,6 +2012,9 @@ neither read nor write it, and no command there shares std sides, package images
 yet. A build sends its requests one after another, and it uploads before it exits.
 `hirsel build --no-remote-cache` skips the remote cache for one build. The disk caches, package
 fetches and registry routes stay as configured, and the build identity does not change.
+The build sends the remote no request, but it may reuse members on disk that an earlier build
+received under a key that `trusted` still lists, as it may with `--offline` and `--frozen`. A
+build without any received member needs an empty cache.
 
 `signing_key` is the absolute path of an unencrypted PKCS#8 Ed25519 key in DER form.
 Verified catalogs and pack indexes are kept in `packs/depots` of the user's build
