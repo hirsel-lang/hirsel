@@ -12,6 +12,8 @@ pkg type TieredCache: send {
     entries: Map[TieredCacheKey, (Option[pages.PackRef], Arc[format.TieredFrame])],
     policy: S3Fifo[TieredCacheKey],
     overlap: List[Option[Arc[format.TieredFrame]]],
+    // Pages offered since the last walk of `overlap`.
+    offered: u64,
     reader_grants: List[Option[Arc[TieredReaderGrant]]],
     overlap_bytes: u64,
     reader_reserved: u64,
@@ -307,6 +309,9 @@ pkg const TIERED_CACHE_GHOSTS_MAX: u64 = 4096
 // their sizes, so the cache's tables on the pager task stay bounded.
 pkg const TIERED_CACHE_FRAMES_MAX: u64 = 32768
 
+// The overlap entries that one offered page pays to look at (§13.2).
+pkg const TIERED_OVERLAP_VISITS: u64 = 64
+
 pkg fn new_tiered_cache(shared: u64) -> TieredCache {
     let ghost_scaled = shared / 4096
     let ghost_limit = if ghost_scaled > TIERED_CACHE_GHOSTS_MAX {
@@ -318,6 +323,7 @@ pkg fn new_tiered_cache(shared: u64) -> TieredCache {
         entries: map.new(),
         policy: s3fifo_new(shared / 10, TIERED_CACHE_FRAMES_MAX, ghost_limit),
         overlap: list.new(),
+        offered: 0,
         reader_grants: list.new(),
         overlap_bytes: 0,
         reader_reserved: 0,
@@ -420,6 +426,7 @@ pkg fn tiered_cache_refresh_overlap(mut pager_cache: TieredCache) {
         }
     }
     list.truncate(mut pager_cache.overlap, kept)
+    pager_cache.offered = 0
 }
 
 pkg fn tiered_cache_refresh_grants(mut pager_cache: TieredCache) {
@@ -493,14 +500,20 @@ pkg fn tiered_cache_evict(mut pager_cache: TieredCache) -> Result[bool, store.Er
 }
 
 // The shared room left once enough frames are evicted for `extra` more bytes
-// (and, for `slot`, one more frame under the count cap).
+// (and, for `slot`, one more frame under the count cap). A frame whose last
+// holder let go since the last walk of `overlap` still counts. For a page that
+// costs at most its place in the cache, so its walk may wait. A Reader's grant
+// would be refused, so it always walks.
 fn tiered_cache_room(
     mut pager_cache: TieredCache,
     extra: u64,
     slot: bool,
 ) -> Result[u64, store.Error] waits {
     tiered_cache_refresh_grants(mut pager_cache)
-    tiered_cache_refresh_overlap(mut pager_cache)
+    pager_cache.offered += 1
+    if !slot || list.len(pager_cache.overlap) <= pager_cache.offered * TIERED_OVERLAP_VISITS {
+        tiered_cache_refresh_overlap(mut pager_cache)
+    }
     loop forever {
         let available = pager_cache.shared_bytes -
             pager_cache.reader_reserved -
