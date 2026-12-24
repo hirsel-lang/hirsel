@@ -2860,3 +2860,235 @@ fn a_kit_is_reused_only_with_the_compiler_that_built_it(tasks: Tasks) -> Result[
     }
     Ok(())
 }
+
+/// Two cpufreq policies and the turbo switch, each with the value it starts with.
+fn cpu_files() -> List[(String, String)] {
+    [
+        ("cpu/cpufreq/policy0/scaling_governor", "powersave\n"),
+        ("cpu/cpufreq/policy0/energy_performance_preference", "balance_performance\n"),
+        ("cpu/cpufreq/policy4/scaling_governor", "powersave\n"),
+        ("cpu/cpufreq/policy4/energy_performance_preference", "balance_power\n"),
+        ("cpu/intel_pstate/no_turbo", "0\n"),
+    ]
+}
+
+/// The box's systemd over `d`. The clock's unit runs the real program and, as the kernel does, a
+/// `performance` governor drags the energy preference along. `stop` exits 0 whatever ExecStopPost
+/// did, and with `d/stuck` it does nothing. A row leaves the clock it saw in `d/seen`, and with
+/// `d/broken` it exits 1.
+fn box_programs(take port: Served[ExecOp], d: Dir) waits {
+    let mut served = take port
+    let mut next = 1u64
+    let mut status = 0u8
+    let cpu = result.unwrap(std.dir.narrow(d, "cpu"))
+    let run = result.unwrap(std.dir.narrow(d, "run"))
+    loop {
+        let Some(take call) = provide.next(mut served) else {
+            return ()
+        }
+        let reply: ExecReply = match provide.exec_op(call) {
+            Spawn(program: _, args: a, env: _, dir: _, path: _, io: _) => {
+                let mut raw: Bytes = list.with_capacity(a)
+                provide.payload(call, 1, mut raw)
+                let words = launch_words(raw)
+                let verb = clone(words[list.len(words) - 2])
+                let unit = clone(words[list.len(words) - 1])
+                status = 0u8
+                if unit == boxlease.CLOCK_UNIT {
+                    if verb == "start" {
+                        if result.is_err(host.clock.hold(cpu, run)) {
+                            status = 1u8
+                        }
+                        for (name, _) in cpu_files() {
+                            if string.ends_with(name, "preference") {
+                                store(d, name, "performance\n")
+                            }
+                        }
+                    } else if string.is_empty(stored(d, "stuck")) {
+                        let _ = host.clock.restore(cpu, run)
+                    }
+                } else if verb == "start" {
+                    let governor = stored(d, cpu_files()[2].0)
+                    store(d, "seen", "\(governor)\(stored(d, cpu_files()[4].0))")
+                    let mut at = string.from("runs/")
+                    string.push_replaced(mut at, unit, "hirsel-perf-measure@", "")
+                    let at = string.from(string.slice(at, 0u64, string.byte_len(at) - 8))
+                    store(d, "\(at)/counts", counts(1000u64, 2000u64))
+                    if !string.is_empty(stored(d, "broken")) {
+                        status = 1u8
+                    }
+                }
+                next += 4
+                Started(proc: next, stdin: 0, stdout: next + 1, stderr: next + 2)
+            },
+            Await(proc: _) => Ended(Exited(status)),
+            Recv(pipe: _, room: _, max: _) => Count(0),
+            _ => Done,
+        }
+        let _ = provide.reply(mut served, take call, provide.exec_reply(reply))
+    }
+}
+
+/// However a reservation ends, the clock is what it was before the first one, and a reading never
+/// joins the series of another clock. The box starts at powersave with turbo on.
+@test
+fn a_reservation_puts_the_clock_back_however_it_ends(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    let images: List[
+        (String, Bytes),
+    ] = [
+        ("hirsel-read-release", b"read"),
+        ("hirsel-release", b"abc"),
+        (
+            "hirsel-release.response.json",
+            string.into_bytes(response(0u64, "direct", "checked-reach")),
+        ),
+    ]
+    let manifest = store_manifest(A, images)
+    let kit = std.sha256.hex(string.as_bytes(manifest))
+    for at in [
+        "spool",
+        "runs",
+        "run",
+        "cpu/cpufreq/policy0",
+        "cpu/cpufreq/policy4",
+        "cpu/intel_pstate", "kits/\(kit)",
+    ] {
+        let _ = result.unwrap(std.dir.create_dir_all(d, at))
+    }
+    for (name, data) in images {
+        result.unwrap(std.file.write(d, "kits/\(kit)/\(name)", data))
+    }
+    store(d, "kits/\(kit)/\(host.bundle.MANIFEST_NAME)", manifest)
+    for (name, text) in cpu_files() {
+        store(d, name, text)
+    }
+    let (programs, port) = provide.exec(bytes 65536)
+    let host_programs = task.spawn(tasks, bytes 1048576, take port, d, box_programs)
+    let b = boxlease.Box(
+        state: d,
+        proc: d,
+        cpu: result.unwrap(std.dir.narrow(d, "cpu")),
+        tasks: tasks,
+        e: programs,
+        c: clock,
+    )
+    let env = commands.Env(
+        data: d,
+        root: d,
+        site: d,
+        briefs: d,
+        tasks: tasks,
+        e: programs,
+        c: clock,
+        now: 0,
+        head: None,
+    )
+    // Each step: its name, the setting, a fault, how the reply starts, the clock its row saw and
+    // whether the clock ends as it began. A killed reservation leaves what `unrestored` leaves: a
+    // fixed clock and its record. The last clock was fixed by someone else.
+    let mut wrong = string.new()
+    let mut methods: List[String] = list.new()
+    for (
+        name,
+        setting,
+        fault,
+        want,
+        saw,
+        back,
+    ) in [
+        ("off", "", "", "ok:", "powersave\n0\n", true),
+        ("normal", "clock fixed\n", "", "ok:", "performance\n1\n", true),
+        ("failing", "clock fixed\n", "broken", "failed: ", "performance\n1\n", true),
+        (
+            "unrestored",
+            "clock fixed\n",
+            "stuck",
+            "failed: the CPU clock was powersave/turbo-on and was not put back",
+            "performance\n1\n",
+            false,
+        ),
+        ("repeated", "clock fixed\n", "", "ok:", "performance\n1\n", true),
+        (
+            "foreign",
+            "clock fixed\n",
+            "foreign",
+            "failed: the CPU clock could not be fixed",
+            "",
+            false,
+        ),
+    ] {
+        store(d, "box", "host box-1\nclass i9\npmu portable\n\(setting)")
+        for f in ["broken", "stuck", "seen"] {
+            store(
+                d,
+                f,
+                if f == fault {
+                    "yes"
+                } else {
+                    ""
+                },
+            )
+        }
+        if fault == "foreign" {
+            for (
+                file,
+                value,
+            ) in [
+                (clone(cpu_files()[0].0), "performance\n"),
+                (clone(cpu_files()[2].0), "performance\n"),
+                (clone(cpu_files()[4].0), "1\n"),
+            ] {
+                store(d, file, value)
+            }
+        }
+        let mut r = request([ROW])
+        r.lease = clone(name)
+        r.kit = clone(kit)
+        store(d, "spool/\(name).alive", "")
+        let client = match std
+            .file
+            .try_lock(result.unwrap(std.file.open(d, "spool/\(name).alive", Read))) {
+            Ok(l) => l,
+            Error(_) => return Error("\(name): the client's lock was refused"),
+        }
+        store(d, "spool/\(name).request", "measure\n\(control.measure.request_text(r))")
+        let said = boxlease.serve(b)
+        drop(take client)
+        let mut reply = string.new()
+        result.unwrap(std.file.read_string_bounded(d, mut reply, "spool/\(name).reply", 65536u64))
+        if !string.starts_with(reply, want) {
+            string.push(mut wrong, "\(name): \(result.unwrap_or(take said, "no reply"))\n")
+        }
+        if stored(d, "seen") != saw {
+            string.push(mut wrong, "\(name): the row saw \(stored(d, "seen"))")
+        }
+        let mut same = true
+        for (file, text) in cpu_files() {
+            same = same && stored(d, file) == text
+        }
+        if same != back {
+            string.push(mut wrong, "\(name): the clock was put back: \(same)\n")
+        }
+        if want == "ok:" {
+            match commands.received(env, deployment(), r, reply) {
+                Ok((_, runs, _)) => list.push(mut methods, clone(runs[0].method)),
+                Error(f) => string.push(mut wrong, "\(name): \(commands.fail_text(f))\n"),
+            }
+        }
+    }
+    drop(take b)
+    drop(take env)
+    drop(take programs)
+    drop(take d)
+    let _ = result.unwrap(task.join(take host_programs))
+    let _ = result.unwrap(task.join(take disk))
+    if !string.is_empty(wrong) {
+        return Error(wrong)
+    }
+    // Off, normal and repeated.
+    assert(methods[0] != methods[1])
+    assert(methods[1] == methods[2])
+    Ok(())
+}

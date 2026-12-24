@@ -18,14 +18,19 @@
 // read-only. Each row then runs as hirsel-perf-measure@ instances: system units that
 // give perf CAP_PERFMON from outside the Exec helper, pinned to the measure CPU. An AWFY row also
 // runs an input its harness must refuse, so a harness that verifies anything measures nothing.
-// Each row's folder goes back in one hashed `ok:` frame.
+// Each row's folder goes back in one hashed `ok:` frame, with the clock state it ran in.
+//
+// A box whose identity says `clock fixed` runs timed rows at a fixed CPU clock: the service starts
+// hirsel-perf-clock.service before them and stops it after, before it answers. systemd stops that
+// unit too when this service ends in any other way.
 
 pub const SPOOL: String = "spool"
 
 /// The state directory's absolute path, as the units and the build's `--dir` name it.
 pub const STATE_ROOT: String = "/var/lib/hirsel-perf-lease"
 
-/// The box's identity, one `key value` line each: host, class and pmu (portable or hybrid).
+/// The box's identity, one `key value` line each: host, class, pmu (portable or hybrid) and, on a
+/// box that fixes its CPU clock for timed rows, `clock fixed`.
 pub const IDENTITY: String = "box"
 
 /// Verified, read-only kits by manifest digest, and the per-row run directories.
@@ -54,6 +59,12 @@ const ROW_RUN_S: u64 = 900u64
 pub fn measure_unit(instance: String) -> String {
     "hirsel-perf-measure@\(instance).service"
 }
+
+/// The unit that holds the CPU clock fixed while it is active.
+pub const CLOCK_UNIT: String = "hirsel-perf-clock.service"
+
+/// The file of a row's folder that names the clock state it ran in.
+pub const CLOCK_FILE: String = "clock"
 
 /// The reply's last line: a reader that sees it has the whole reply.
 pub const END: String = "\nend\n"
@@ -86,9 +97,11 @@ fn field(text: String, key: String) -> Option[String] {
 
 // ---- the box ------------------------------------------------------------------------------
 
-type Box {
+pub type Box {
     state: Dir,
     proc: Dir,
+    /// /sys/devices/system/cpu.
+    cpu: Dir,
     tasks: Tasks,
     e: Exec,
     c: Clock
@@ -1950,11 +1963,87 @@ fn run_rows(
     Ok(take out)
 }
 
+fn clock_state(b: Box) -> Result[String, String] waits {
+    Ok(host.clock.state(host.clock.controls(b.cpu)?))
+}
+
+const CLOCK_WAIT_S: u64 = 60u64
+
+const CLOCK_LOG: String = "journalctl -u hirsel-perf-clock.service has the reason"
+
+fn fix_clock(b: Box) -> Result[(), String] waits {
+    let (code, _) = ctl(b, ["start", CLOCK_UNIT], CLOCK_WAIT_S)?
+    let now = clock_state(b)?
+    if code != 0u8 || now != host.clock.FIXED {
+        return Error("the CPU clock could not be fixed and is \(now): \(CLOCK_LOG)")
+    }
+    Ok(())
+}
+
+/// Stops the clock's unit. A clock that was already fixed `before` is what an earlier reservation
+/// left, so only the unit knows what it was and any other state will do.
+fn free_clock(b: Box, before: String) -> Result[(), String] waits {
+    let (code, _) = ctl(b, ["stop", CLOCK_UNIT], CLOCK_WAIT_S)?
+    let now = clock_state(b)?
+    let back = if before == host.clock.FIXED {
+        now != before
+    } else {
+        now == before
+    }
+    if code != 0u8 || !back {
+        return Error("the CPU clock was \(before) and was not put back, it is \(now): \(CLOCK_LOG)")
+    }
+    Ok(())
+}
+
+/// The requested rows, each with the clock state they all ran in.
+fn clocked_rows(
+    b: Box,
+    id: String,
+    kit: String,
+    r: control.measure.Request,
+    hybrid: bool,
+) -> Result[List[control.measure.RowFiles], String] waits {
+    let clock = clock_state(b)?
+    let mut out = run_rows(b, id, kit, r, hybrid)?
+    let after = clock_state(b)?
+    if after != clock {
+        return Error("the CPU clock went from \(clock) to \(after) while the rows ran")
+    }
+    for i in 0u64 .. list.len(out) {
+        list.push(mut out[i].files, (string.from(CLOCK_FILE), "\(clock)\n"))
+    }
+    Ok(out)
+}
+
+/// The rows at a fixed clock, which is put back whether or not they ran. Rows whose clock was not
+/// put back fail too.
+fn fixed_rows(
+    b: Box,
+    id: String,
+    kit: String,
+    r: control.measure.Request,
+    hybrid: bool,
+) -> Result[List[control.measure.RowFiles], String] waits {
+    let before = clock_state(b)?
+    let ran = match fix_clock(b) {
+        Ok(()) => clocked_rows(b, id, kit, r, hybrid),
+        Error(why) => Error(why),
+    }
+    match (ran, free_clock(b, before)) {
+        (Ok(out), Ok(())) => Ok(out),
+        (Error(why), Ok(())) => Error(why),
+        (Ok(_), Error(why)) => Error(why),
+        (Error(why), Error(more)) => Error("\(why); \(more)"),
+    }
+}
+
 /// What a request asks: whether the service answers, the rows of an admitted request whose kit
-/// is staged, or on a build host the untimed run of such a request.
+/// is staged and whether they run at a fixed clock, or on a build host the untimed run of such a
+/// request.
 type Ask =
     Probe
-    | Rows(control.measure.Request, String, bool)
+    | Rows(control.measure.Request, String, bool, bool)
     | Try(control.measure.Request, String, bool)
 
 fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
@@ -1986,11 +2075,16 @@ fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
         "portable" => false,
         other => return Error("the box identity's pmu \(other) is neither hybrid nor portable"),
     }
+    let fixed = match field(who, "clock") {
+        None => false,
+        Some("fixed") => true,
+        Some(other) => return Error("the box identity's clock \(other) is not fixed"),
+    }
     let kit = staged_kit(b, clone(r), me)?
     if builds {
         return Ok(Try(r, kit, hybrid))
     }
-    Ok(Rows(r, kit, hybrid))
+    Ok(Rows(r, kit, hybrid, fixed))
 }
 
 /// Runs an admitted request and returns the reply.
@@ -2007,10 +2101,14 @@ fn run(b: Box, id: String, wanted: Ask) -> Result[String, String] waits {
             }
             Ok("deferred: \(control.measure.DRY_RUN)")
         },
-        Rows(r, kit, hybrid) => {
+        Rows(r, kit, hybrid, fixed) => {
             clear_runs(b)?
             let at = seconds(b)
-            let ev = run_rows(b, clone(id), clone(kit), clone(r), hybrid)?
+            let ev = if fixed {
+                fixed_rows(b, id, kit, r, hybrid)?
+            } else {
+                clocked_rows(b, id, kit, r, hybrid)?
+            }
             let frame = control.measure.frame(id, ev)
             Ok("\(frame)\nmeasured \(list.len(ev)) rows in \(seconds(b) - at) s")
         },
@@ -2018,7 +2116,7 @@ fn run(b: Box, id: String, wanted: Ask) -> Result[String, String] waits {
 }
 
 /// Serves the first spooled request, if any, and returns the line to log.
-fn serve(b: Box) -> Result[String, String] waits {
+pub fn serve(b: Box) -> Result[String, String] waits {
     let Some(id) = next_request(b)? else {
         return Ok(string.from("no request is spooled"))
     }
@@ -2061,6 +2159,7 @@ pub fn main(
     err: Stderr,
     state: Dir,
     proc: Dir,
+    cpu: Dir,
     tasks: Tasks,
     e: Exec,
     c: Clock,
@@ -2069,7 +2168,7 @@ pub fn main(
         (1u64, Some(r)) => clone(r),
         _ => string.new(),
     }
-    let b = Box(state: state, proc: proc, tasks: tasks, e: e, c: c)
+    let b = Box(state: state, proc: proc, cpu: cpu, tasks: tasks, e: e, c: c)
     let done = match role {
         "serve" => serve(b),
         _ => {

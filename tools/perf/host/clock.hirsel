@@ -1,0 +1,217 @@
+// The CPU clock of a measurement box: the governor and energy preference of every cpufreq policy,
+// and Intel's turbo switch. `hold` fixes the clock for one reservation and `restore` puts back
+// what was there. Both run as root in hirsel-perf-clock.service (deploy/box-lease); the lease
+// only reads. The original values are written before any control changes and are removed only
+// once every one of them reads back, so whatever ends a reservation, the next `restore` or
+// `hold` still knows them. The record and the controls both start afresh at boot.
+
+/// The file below the run directory that holds the original values, one `PATH VALUE` a line.
+pub const ORIGINAL: String = "original"
+
+const POLICIES: String = "cpufreq"
+
+const GOVERNOR: String = "scaling_governor"
+
+const TURBO: String = "intel_pstate/no_turbo"
+
+const VALUE_BYTES_MAX: u64 = 4096u64
+
+const RECORD_BYTES_MAX: u64 = 1048576u64
+
+/// The state of every reading taken before readings recorded one.
+pub const USUAL: String = "powersave/turbo-on"
+
+/// The state `hold` sets.
+pub const FIXED: String = "performance/turbo-off"
+
+/// One control file, by its path below /sys/devices/system/cpu, and its value.
+pub type Control: key {
+    path: String,
+    value: String
+}
+
+fn value(cpu: Dir, path: String) -> Result[Option[String], String] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(cpu, mut out, path, VALUE_BYTES_MAX) {
+        Ok(()) => Ok(Some(string.from(string.trim(out)))),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error("cannot read \(path)"),
+    }
+}
+
+/// Every control this host has, in the order they are written back: a governor of `performance`
+/// refuses another energy preference, so the governors come first.
+pub fn controls(cpu: Dir) -> Result[List[Control], String] waits {
+    let mut found: List[std.dir.Entry] = list.new()
+    match std.dir.list(cpu, mut found, Some(string.from(POLICIES))) {
+        Ok(()) => (),
+        Error(Io(NotFound)) => (),
+        Error(_) => return Error("cannot list \(POLICIES)"),
+    }
+    let mut policies: List[String] = list.new()
+    for x in found {
+        if string.starts_with(x.name, "policy") {
+            list.push(mut policies, clone(x.name))
+        }
+    }
+    let mut paths: List[String] = list.new()
+    for file in [GOVERNOR, "energy_performance_preference"] {
+        for p in policies {
+            list.push(mut paths, "\(POLICIES)/\(p)/\(file)")
+        }
+    }
+    list.push(mut paths, string.from(TURBO))
+    let mut out: List[Control] = list.new()
+    for p in paths {
+        if let Some(v) = value(cpu, p)? {
+            list.push(mut out, Control(path: clone(p), value: v))
+        }
+    }
+    Ok(out)
+}
+
+/// What a reading records: `GOVERNOR/turbo-on` or `GOVERNOR/turbo-off`, with every governor in use
+/// and `unknown` for a control the host does not have.
+pub fn state(cs: List[Control]) -> String {
+    let mut governors: List[String] = list.new()
+    let mut turbo = "unknown"
+    for c in cs {
+        if string.ends_with(c.path, "/\(GOVERNOR)") {
+            list.push(mut governors, clone(c.value))
+        }
+        if c.path == TURBO {
+            turbo = match c.value {
+                "0" => "on",
+                "1" => "off",
+                _ => "unknown",
+            }
+        }
+    }
+    "\(option.unwrap_or(machine.agreed(governors), "unknown"))/turbo-\(turbo)"
+}
+
+/// A recorded state: words of lower-case letters, digits, dashes, underscores and commas around
+/// one slash.
+pub fn state_ok(s: String) -> bool {
+    let Some((governor, turbo)) = string.split_once(s, "/") else {
+        return false
+    }
+    if string.is_empty(governor) || !string.starts_with(turbo, "turbo-") {
+        return false
+    }
+    for b in string.as_bytes("\(governor)\(turbo)") {
+        if !(int.is_ascii_alnum(b) || b == b'-' || b == b'_' || b == b',') {
+            return false
+        }
+    }
+    true
+}
+
+/// The method a reading's series is kept under: its own at the usual clock, and at any other one
+/// its own with that state, so readings at different clocks never join one series.
+pub fn method(digest: String, state: String) -> String {
+    if state == USUAL {
+        clone(digest)
+    } else {
+        "\(digest)+\(state)"
+    }
+}
+
+/// The clock state a method names, if it is not the usual one.
+pub fn state_of(method: String) -> Option[String] {
+    match string.split_once(method, "+") {
+        Some((_, s)) => Some(string.from(s)),
+        None => None,
+    }
+}
+
+/// Writes each control that differs, then reads every one back. Each is tried, and the first
+/// failure is returned.
+fn settle(cpu: Dir, wanted: List[Control]) -> Result[(), String] waits {
+    let mut failed: Option[String] = None
+    for w in wanted {
+        if value(cpu, w.path) == Ok(Some(clone(w.value))) {
+            continue
+        }
+        if let Error(e) = std.file.write(cpu, w.path, string.as_bytes("\(w.value)\n")) {
+            if failed == None {
+                failed = Some("cannot write \(w.value) to \(w.path): \(durable.io_text(e))")
+            }
+        }
+    }
+    if let Some(why) = failed {
+        return Error(clone(why))
+    }
+    for w in wanted {
+        let got = value(cpu, w.path)?
+        if got != Some(clone(w.value)) {
+            return Error("\(w.path) reads \(option.unwrap_or(got, "nothing")), not \(w.value)")
+        }
+    }
+    Ok(())
+}
+
+/// The recorded original values, or None when no reservation changed anything.
+fn original(run: Dir) -> Result[Option[List[Control]], String] waits {
+    let mut text = string.new()
+    match std.file.read_string_bounded(run, mut text, ORIGINAL, RECORD_BYTES_MAX) {
+        Ok(()) => (),
+        Error(ReadError(Io(NotFound))) => return Ok(None),
+        Error(_) => return Error("cannot read the original clock settings"),
+    }
+    let mut out: List[Control] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let Some((path, v)) = string.split_once(line, " ") else {
+            return Error("the original clock settings hold a malformed line")
+        }
+        list.push(mut out, Control(path: string.from(path), value: string.from(v)))
+    }
+    Ok(Some(out))
+}
+
+/// Fixes the clock. A record that is already there is the original of a reservation that never
+/// restored it, so it is kept. A clock that is already fixed without one is refused: nothing
+/// knows what to put back.
+pub fn hold(cpu: Dir, run: Dir) -> Result[(), String] waits {
+    let now = controls(cpu)?
+    if original(run)? == None {
+        let seen = state(now)
+        if seen == FIXED {
+            return Error(
+                "the clock is already \(FIXED) and no original is recorded: set the governor and turbo by hand first",
+            )
+        }
+        if string.contains(seen, "unknown") {
+            return Error("this host's clock cannot be fixed: it reads \(seen)")
+        }
+        let mut text = string.new()
+        for c in now {
+            string.push(mut text, "\(c.path) \(c.value)\n")
+        }
+        if let Error(_) = std.file.replace(run, ORIGINAL, string.as_bytes(text)) {
+            return Error("cannot record the original clock settings")
+        }
+    }
+    let mut wanted: List[Control] = list.new()
+    for c in now {
+        if string.ends_with(c.path, "/\(GOVERNOR)") {
+            list.push(mut wanted, Control(path: clone(c.path), value: "performance"))
+        } else if c.path == TURBO {
+            list.push(mut wanted, Control(path: clone(c.path), value: "1"))
+        }
+    }
+    settle(cpu, wanted)
+}
+
+/// Puts the recorded original values back and removes the record once they all read back.
+pub fn restore(cpu: Dir, run: Dir) -> Result[(), String] waits {
+    let Some(was) = original(run)? else {
+        return Ok(())
+    }
+    settle(cpu, was)?
+    std.file.remove(run, ORIGINAL)
+        ?=> |e| "cannot remove the original clock settings: \(durable.io_text(e))"
+    Ok(())
+}

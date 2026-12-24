@@ -4,7 +4,8 @@
 takes no host lock and stops no other service, so other work may share the box. It runs only under the system unit `hirsel-perf-lease.service`.
 The unit runs it as the unprivileged `hirsel-perf-lease` user, because the Exec
 helper refuses to run as root. `50-hirsel-perf-lease.rules` lets that user
-start and stop `hirsel-perf-measure@*.service` and nothing else.
+start and stop `hirsel-perf-measure@*.service` and `hirsel-perf-clock.service`
+and nothing else.
 
 The SSH entry (`hirsel-perf-entry ROLE`) runs as the box user. Its `kit` role
 writes one chunk of a staged kit below `spool/kits`. Its `probe` and
@@ -63,6 +64,16 @@ handles one request per run:
   have no capability, so a row with counters needs a box whose
   `kernel.perf_event_paranoid` lets a plain user count. The box also needs `gcc`, `git`
   and `libz.so.1`.
+- With the line `clock fixed` in the box identity, a timing host runs the rows at a
+  fixed CPU clock: every governor at `performance` and turbo off. The lease starts
+  `hirsel-perf-clock.service` before the rows and stops it before it answers. If the clock
+  cannot be fixed, or does not read as it did before once it is put back, the request fails.
+  systemd also stops that unit when the lease service is killed or runs out of time. The
+  original settings stay in `/run/hirsel-perf-clock/original` until they are back, so the
+  next reservation repairs what an interrupted one left. Without the line nothing changes.
+- Each row's folder also names the clock state it ran in (`clock`, such as
+  `powersave/turbo-on`). The controller keeps readings at any other state than that one as
+  series of their own, so they start without a limit.
 - A request ends when its rows are measured, when the entry process ends or on the
   1,100 s `RuntimeMaxSec`.
 
@@ -88,12 +99,15 @@ k=~/.cache/hirsel/self-host
 cp deploy/box-lease/exec.policy exec.policy
 "$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/boxlease/main \
   --dir /var/lib/hirsel-perf-lease --grant ReadOnlyDir=/proc \
+  --grant ReadOnlyDir=/sys/devices/system/cpu \
   --grant Stdout --grant Stderr --grant Tasks --grant Clock \
   --grant "Exec=exec.policy systemctl,chmod" -o target/hirsel-perf-lease
 rm exec.policy
 "$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/entry/main \
   --grant Stdin --grant Stdout --grant Stderr \
   --dir /var/lib/hirsel-perf-lease/spool --grant Clock -o target/hirsel-perf-entry
+"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/boxclock/main \
+  --grant Stderr --dir /sys/devices/system/cpu --dir /run/hirsel-perf-clock -o target/hirsel-perf-clock
 ```
 
 On the box, as the operator, with the binaries and this directory's files copied over:
@@ -114,6 +128,18 @@ sudo install -o root -g root -m 0644 hirsel-perf-lease.service hirsel-perf-lease
 sudo systemctl daemon-reload && sudo systemctl enable --now hirsel-perf-lease.path
 install -m 0555 hirsel-perf-entry ~/.local/bin/hirsel-perf-entry
 ```
+
+To fix the CPU clock on this box, also install the clock's program and unit, then add the
+setting. It takes effect with the next request:
+
+```
+sudo install -o root -g root -m 0755 hirsel-perf-clock /usr/local/sbin/hirsel-perf-clock
+sudo install -o root -g root -m 0644 hirsel-perf-clock.service /etc/systemd/system/
+sudo systemctl daemon-reload
+echo 'clock fixed' | sudo tee -a /var/lib/hirsel-perf-lease/box
+```
+
+To stop fixing it, remove that line.
 
 A deployment host whose `remote` names a `kits` program also builds the
 controller's kits, so the controller compiles nothing. Install `hirsel-perf` on
