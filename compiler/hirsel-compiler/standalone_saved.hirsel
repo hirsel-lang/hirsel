@@ -1,0 +1,346 @@
+// The file hashes serve the line tables, task markers and source digest section.
+fn file_digest(m: source.syntax.Module, i: u64, hashes: List[Bytes]) -> Bytes {
+    if i < list.len(hashes) {
+        return ir.dup(hashes[i])
+    }
+    let file = view m.units[i]
+    sha256_bytes(ir.slice_list(m.source, file.start, file.start + file.len))
+}
+
+fn file_hashes(m: source.syntax.Module, saving: bool) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    if saving {
+        for i in 0u64 .. list.len(m.units) {
+            ir.push(mut out, file_digest(m, i, []))
+        }
+    }
+    take out
+}
+
+// Compare file-relative positions. A change to an earlier file shifts every
+// token in the concatenated module without changing any of these positions.
+fn stamp_place(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    at: Option[u32],
+    mut files: Map[u64, bool],
+) {
+    let Some(offset) = at else {
+        ir.put_word_le(mut buf, 0u64)
+        return
+    }
+    let i = check.source_file(m, offset)
+    ir.put_word_le(mut buf, i + 1)
+    ir.put_word_le(mut buf, int.widen::[u32, u64](offset) - m.units[i].start)
+    ir.map_insert(mut files, i, true)
+}
+
+fn stamp_body(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: check.Checked,
+    base: u64,
+    embedded: bool,
+    mut files: Map[u64, bool],
+) {
+    let Some(i) = based_definition(c, base) else {
+        ir.put_word_le(mut buf, 0u64)
+        return
+    }
+    ir.put_word_le(mut buf, 1u64)
+    stamp_place(mut buf, m, written_at(m, c, i), mut files)
+    if embedded {
+        if i < list.len(m.functions) {
+            put_sized_bytes(mut buf, string.as_bytes(check.def_path(m, i)))
+            let token = source.syntax.token(m, m.functions[i].name)
+            stamp_place(mut buf, m, Some(source.lex.span_of(token).start), mut files)
+        } else {
+            ir.put_word_le(mut buf, 0u64)
+        }
+    }
+}
+
+// A CU depends on its placed definitions and source rows, including the
+// definitions of inlined calls. The canonical member key already covers
+// instruction sites and call nesting, but deliberately abstracts source IDs.
+fn unit_stamp(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    prefix: u64,
+    row: Stretch,
+    hashes: List[Bytes],
+    generated: List[bool],
+) -> Bytes {
+    if option.is_none(s.build_flags) {
+        return []
+    }
+    let runtime = direct.runtime_names()
+    let mut files: Map[u64, bool] = map.new()
+    let mut buf: Bytes = []
+    ir.put_word_le(mut buf, row.from)
+    ir.put_word_le(mut buf, row.to)
+    for pos in row.first .. row.last {
+        let k = layout.by_pc(link, pos)
+        if link.cells[k] == 0 {
+            continue
+        }
+        let item = view link.members[k]
+        for d in item.defs {
+            if d.role != member.Code || d.extent == 0 {
+                continue
+            }
+            let (take name, origin) = def_origin(m, c, s, runtime, d.symbol)
+            ir.put_word_le(
+                mut buf,
+                prefix + link.starts[k] + item.sections[d.section].start + d.offset,
+            )
+            ir.put_word_le(mut buf, d.extent)
+            put_sized_bytes(mut buf, string.as_bytes(name))
+            stamp_place(mut buf, m, origin, mut files)
+            let src = view item.exec.source
+            if d.symbol != item.header.origin || d.offset != 0 || src.base == 0 {
+                ir.put_byte(mut buf, 0u8)
+                continue
+            }
+            ir.put_byte(mut buf, 1u8)
+            stamp_body(mut buf, m, c, src.base, false, mut files)
+            ir.put_word_le(mut buf, list.len(src.inlined))
+            for call in src.inlined {
+                stamp_body(mut buf, m, c, call.base, true, mut files)
+                ir.put_word_le(mut buf, call.call)
+            }
+            if let member.Function(id) = d.symbol {
+                if let Some((digest, _)) = map.get(s.inputs.slots, id) {
+                    ir.put_byte(mut buf, 1u8)
+                    for j in 0u64 .. 8 {
+                        ir.put_word_le(mut buf, digest[j])
+                    }
+                    continue
+                }
+            }
+            ir.put_byte(mut buf, 0u8)
+            ir.put_word_le(mut buf, list.len(src.rows))
+            for site in src.rows {
+                ir.put_word_le(mut buf, site.insn)
+                ir.put_word_le(mut buf, site.at)
+            }
+        }
+    }
+    for (i, _) in files {
+        ir.put_word_le(mut buf, i)
+        ir.put_bytes(mut buf, hashes[i])
+        if generated[i] {
+            ir.put_word_le(mut buf, 0u64)
+        } else {
+            put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
+        }
+    }
+    sha256_bytes(buf)
+}
+
+fn saved_slice(image: Bytes, span: (u64, u64)) -> Option[Bytes] {
+    let (at, size) = span
+    if at > list.len(image) || size > list.len(image) - at {
+        return None
+    }
+    Some(ir.dup(ir.slice_list(image, at, at + size)))
+}
+
+// Undo the old section bases. dwarf_sections applies the new ones, including
+// when a preceding unit's string table or line program has changed length.
+fn saved_unit(
+    s: native.Session,
+    link: layout.Link,
+    k: u64,
+    stamp: Bytes,
+    previous: Bytes,
+) -> Option[DebugUnit] {
+    if !link.reused {
+        return None
+    }
+    let Some(table) = view s.saved_image else {
+        return None
+    }
+    if k >= list.len(table.units) || table.units[k].stamp != stamp {
+        return None
+    }
+    let u = view table.units[k]
+    let mut info = saved_slice(previous, u.info)?
+    let mut line = saved_slice(previous, u.line)?
+    let strs = saved_slice(previous, u.strs)?
+    if u.program > list.len(info)
+        || list.len(info) - u.program < 4
+        || u.start > list.len(line)
+        || list.len(line) - u.start < 8
+        || int.widen::[u32, u64](ir.word_le(info, u.program)) != u.line_base {
+        return None
+    }
+    set_u32_le(mut info, u.program, 0)
+    for at in u.names {
+        if at > list.len(info) || list.len(info) - at < 4 {
+            return None
+        }
+        let value: u64 = int.widen(ir.word_le::[u32](info, at))
+        if value < u.strs_base || value - u.strs_base >= list.len(strs) {
+            return None
+        }
+        set_u32_le(mut info, at, ir.narrow(value - u.strs_base))
+    }
+    for at in u.addresses {
+        if at > list.len(info) || list.len(info) - at < 8 {
+            return None
+        }
+        let addr: u64 = ir.word_le(info, at)
+        if addr < table.text.vaddr || addr - table.text.vaddr > table.text.len {
+            return None
+        }
+        ir.set_word_le(mut info, at, addr - table.text.vaddr)
+    }
+    let pc: u64 = ir.word_le(line, u.start)
+    if pc < table.text.vaddr || pc - table.text.vaddr > table.text.len {
+        return None
+    }
+    ir.set_word_le(mut line, u.start, pc - table.text.vaddr)
+    Some(DebugUnit(
+        stamp: ir.dup(stamp),
+        files: ir.dup(u.files),
+        info: take info,
+        line: take line,
+        strs: take strs,
+        program: u.program,
+        names: ir.dup(u.names),
+        addresses: ir.dup(u.addresses),
+        start: u.start,
+    ))
+}
+
+// The CFI program is relative to the function. write_unwind supplies the
+// current CIE, range and PC-relative fields in physical address order.
+fn saved_frame(
+    session: Option[View[native.Session]],
+    link: layout.Link,
+    k: u64,
+    item: member.Member,
+    previous: Bytes,
+) -> Option[Bytes] {
+    if !link.reused {
+        return None
+    }
+    let s = session?
+    let Some(old) = view s.old_link else {
+        return None
+    }
+    let row = view old.rows[k]
+    let span = row.fde?
+    let digest = if k > 0 && k < list.len(s.features) {
+        s.features[k].digest
+    } else {
+        check.digest_bytes(item.bytes)
+    }
+    if row.digest != digest
+        || row.sections != item.sections
+        || (row.origin == member.Runtime(native.START))
+            != (item.header.origin == member.Runtime(native.START))
+        || row.frame != item.exec.frame
+        || row.guarded != item.exec.guarded {
+        return None
+    }
+    saved_slice(previous, span)
+}
+
+fn index_parts(
+    mut table: native.SavedImage,
+    link: layout.Link,
+    prog: Program,
+    sections: List[evidence.ElfSection],
+    debug: DebugUnits,
+    sources: Bytes,
+    source_at: u64,
+) {
+    let mut info = 0u64
+    let mut line = 0u64
+    let mut strs = 0u64
+    let mut frame = 0u64
+    for section in sections {
+        match section.name {
+            ".debug_info" => {
+                info = section.off
+            },
+            ".debug_line" => {
+                line = section.off
+            },
+            ".debug_str" => {
+                strs = section.off
+            },
+            ".eh_frame.hirsel" => {
+                frame = section.off + list.len(standard_cie(table.target))
+            },
+            _ => (),
+        }
+    }
+    let mut line_base = 0u64
+    let mut strs_base = 0u64
+    let mut f = 0u64
+    let rows = stretches(link, table.prefix)
+    for k in 0u64 .. list.len(rows) {
+        let u = view debug.units[k]
+        ir.push(
+            mut table.units,
+            native.SavedUnit(
+                stamp: ir.dup(u.stamp),
+                files: ir.dup(u.files),
+                info: (info, list.len(u.info)),
+                line: (line + line_base, list.len(u.line)),
+                strs: (strs + strs_base, list.len(u.strs)),
+                line_base: line_base,
+                strs_base: strs_base,
+                program: u.program,
+                names: ir.dup(u.names),
+                addresses: ir.dup(u.addresses),
+                start: u.start,
+            ),
+        )
+        info += list.len(u.info)
+        line_base += list.len(u.line)
+        strs_base += list.len(u.strs)
+        for pos in rows[k].first .. rows[k].last {
+            let i = layout.by_pc(link, pos)
+            table.rows[i].cu_idx = Some(k)
+            if frame == 0 || f >= list.len(prog.unwind) {
+                continue
+            }
+            let item = view link.members[i]
+            let Some(cs) = member.code_section(item) else {
+                continue
+            }
+            let fde = view prog.unwind[f]
+            if fde.pc_offset == table.prefix + link.starts[i] + item.sections[cs].start {
+                let size = list.len(fde.program)
+                table.rows[i].fde = Some((frame + 17, size))
+                frame += (17 + size + 7) / 8 * 8
+                f += 1
+            }
+        }
+    }
+    // Each live source number has a row. Many rows share one marker stream.
+    if !list.is_empty(sources) {
+        let mut last = 0u64
+        for i in 0u64 .. ir.word_le::[u64](sources, 0) {
+            let at = 8 + 72 * i
+            let pos: u64 = ir.word_le(sources, at + 16)
+            if pos <= last {
+                continue
+            }
+            last = pos
+            let size: u64 = ir.word_le(sources, at + 24)
+            let digest = ir.dup(ir.slice_list(sources, at + 40, at + 72))
+            ir.map_insert(
+                mut table.task_sources,
+                take digest,
+                (table.data.off + source_at + 8 + pos, size),
+            )
+        }
+    }
+}

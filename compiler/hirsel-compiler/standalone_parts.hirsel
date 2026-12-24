@@ -73,6 +73,7 @@ fn next_row(data: Bytes, mut at: u64) -> List[u64] {
 }
 
 fn put_unit_part(mut out: Bytes, u: DebugUnit, unwind: List[UnwindFde]) {
+    put_sized_bytes(mut out, u.stamp)
     ir.put_word_le(mut out, list.len(u.files))
     for (path, origin) in u.files {
         put_sized_bytes(mut out, string.as_bytes(path))
@@ -94,6 +95,7 @@ fn put_unit_part(mut out: Bytes, u: DebugUnit, unwind: List[UnwindFde]) {
 }
 
 fn next_part(data: Bytes, mut at: u64, mut out: ImageParts) {
+    let stamp = next_sized(data, mut at)
     let mut files: List[(String, u64)] = ir.empty_list()
     for _ in 0u64 .. next_word(data, mut at) {
         let Ok(take path) = ir.from_utf8(next_sized(data, mut at)) else {
@@ -110,6 +112,7 @@ fn next_part(data: Bytes, mut at: u64, mut out: ImageParts) {
     ir.push(
         mut out.units,
         DebugUnit(
+            stamp: take stamp,
             files: take files,
             info: take info,
             line: take line,
@@ -141,13 +144,22 @@ fn image_parts(
     arm: bool,
     tasks: bool,
     tail: Option[SourceTail],
+    hashes: List[Bytes],
+    previous: Bytes,
 ) -> ImageParts {
     let rows = stretches(link, prefix_len)
     let n = list.len(rows)
+    let generated = check.generated_files(m)
     let unit = scoped fn(k: u64, mut lines: List[check.FileLines]) -> DebugUnit {
         let row = rows[k]
-        let d = member_debug(m, c, s, link, prefix_len, mut lines, row.first, row.last)
-        debug_unit(d, row.from, row.to)
+        let stamp = unit_stamp(m, c, s, link, prefix_len, row, hashes, generated)
+        if let Some(take saved) = saved_unit(s, link, k, stamp, previous) {
+            return take saved
+        }
+        let d = member_debug(m, c, s, link, prefix_len, mut lines, row.first, row.last, generated)
+        let mut u = debug_unit(d, row.from, row.to)
+        u.stamp = take stamp
+        take u
     }
     let mut out = ImageParts(
         sources: ir.empty_list(),
@@ -164,19 +176,37 @@ fn image_parts(
     }
     let workers = native.par_width(list.len(costs), None)
     let owner = native.balance(costs, workers)
+    // On a full link many workers read the same files. Build the line starts
+    // once, then give each worker its own cursor and long-line cache.
+    let mut indexed: List[check.FileLines] = []
+    if !link.reused && workers > 1 && n > 1 && option.is_some(s.build_flags) {
+        for i in 0u64 .. list.len(generated) {
+            if !generated[i] && m.units[i].len != 0 {
+                let _ = check.line_column(m, mut indexed, ir.narrow(m.units[i].start))
+            }
+        }
+    }
     if let Some(take made) = native.par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
             let mut data: Bytes = ir.empty_list()
-            let mut lines: List[check.FileLines] = ir.empty_list()
+            let mut lines = ir.dup(indexed)
             for k in 0u64 .. n {
                 if owner[k] == w {
-                    let unwind = member_frames(link, prefix_len, arm, rows[k].first, rows[k].last)
+                    let unwind = member_frames(
+                        link,
+                        prefix_len,
+                        arm,
+                        rows[k].first,
+                        rows[k].last,
+                        Some(view s),
+                        previous,
+                    )
                     put_unit_part(mut data, unit(k, mut lines), unwind)
                 }
             }
             if tasks && owner[n] == w {
-                task_sources(m, c, s, mut data, tail)
+                image_sources(m, c, s, mut data, tail, hashes, previous)
             }
             take data
         },
@@ -196,9 +226,18 @@ fn image_parts(
     for k in 0u64 .. n {
         ir.push(mut out.units, unit(k, mut lines))
     }
-    out.unwind = frame_fdes(link, prefix_len, arm)
+    out
+        .unwind = member_frames(
+        link,
+        prefix_len,
+        arm,
+        0,
+        list.len(link.members),
+        Some(view s),
+        previous,
+    )
     if tasks {
-        task_sources(m, c, s, mut out.sources, tail)
+        image_sources(m, c, s, mut out.sources, tail, hashes, previous)
     }
     take out
 }

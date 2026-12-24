@@ -225,7 +225,7 @@ fn x86_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
 }
 
 pkg fn frame_fdes(link: layout.Link, prefix_len: u64, arm: bool) -> List[UnwindFde] {
-    member_frames(link, prefix_len, arm, 0, list.len(link.members))
+    member_frames(link, prefix_len, arm, 0, list.len(link.members), None, [])
 }
 
 // `frame_fdes` of the members from `first` to `last`.
@@ -235,6 +235,8 @@ fn member_frames(
     arm: bool,
     first: u64,
     last: u64,
+    session: Option[View[native.Session]],
+    previous: Bytes,
 ) -> List[UnwindFde] {
     let mut out: List[UnwindFde] = ir.empty_list()
     for pos in first .. last {
@@ -260,7 +262,11 @@ fn member_frames(
         // The direct process entry exits through exit_group and has no
         // caller frame. Mark its return address undefined (DW_CFA_undefined).
         let entry = mem.header.origin == member.Runtime(native.START)
-        let program: Option[Bytes] = if entry && list.is_empty(mem.exec.returns) {
+        let program: Option[
+            Bytes,
+        ] = if let Some(take saved) = saved_frame(session, link, k, mem, previous) {
+            Some(take saved)
+        } else if entry && list.is_empty(mem.exec.returns) {
             Some([
                 0x07u8,
                 if arm {
@@ -720,12 +726,16 @@ const NEAR_LINES: u64 = 16
 const NEAR_COLUMNS: u64 = 256
 
 fn debug_sources(m: source.syntax.Module) -> DebugSources {
+    unit_sources(check.generated_files(m))
+}
+
+fn unit_sources(generated: List[bool]) -> DebugSources {
     DebugSources(
         files: ir.empty_list(),
         origins: ir.empty_list(),
         ids: map.new(),
         units: map.new(),
-        generated: check.generated_files(m),
+        generated: ir.dup(generated),
         lines: ir.empty_list(),
         bodies: ir.empty_list(),
         body_ids: map.new(),
@@ -890,10 +900,19 @@ fn near_place(
     if to - from > NEAR_COLUMNS {
         return None
     }
-    for i in from .. to {
+    let mut i = from
+    while i + 8 <= to {
+        let word: u64 = ir.word_le(m.source, i)
+        // Count UTF-8 continuation bytes (10xxxxxx) in all eight lanes.
+        let continued = word & ~(word << 1) & 0x8080808080808080
+        column += 8 - int.widen(int.count_ones(continued))
+        i += 8
+    }
+    while i < to {
         if m.source[i] & 0xC0 != 0x80 {
             column += 1
         }
+        i += 1
     }
     Some((row + 1, column))
 }
@@ -1035,7 +1054,17 @@ pub fn debug_info(
     prefix_len: u64,
 ) -> ImageDebug {
     let mut lines: List[check.FileLines] = ir.empty_list()
-    member_debug(m, c, s, link, prefix_len, mut lines, 0, list.len(link.members))
+    member_debug(
+        m,
+        c,
+        s,
+        link,
+        prefix_len,
+        mut lines,
+        0,
+        list.len(link.members),
+        check.generated_files(m),
+    )
 }
 
 // `debug_info` of the members from `first` to `last`. `lines` holds the line starts of each
@@ -1049,9 +1078,10 @@ fn member_debug(
     mut lines: List[check.FileLines],
     first: u64,
     last: u64,
+    generated: List[bool],
 ) -> ImageDebug {
     let runtime = direct.runtime_names()
-    let mut sources = debug_sources(m)
+    let mut sources = unit_sources(generated)
     sources.lines = replace(mut lines, ir.empty_list())
     let mut functions: List[DebugFunction] = ir.empty_list()
     for pos in first .. last {
@@ -1198,13 +1228,16 @@ fn debug_line(d: ImageDebug, from: u64, to: u64) -> (Bytes, u64) {
 
 // The profiler reads a JSON object mapping DWARF file names to SHA-256
 // octet arrays. Write in file table order without a runtime JSON dependency.
-fn source_digests(m: source.syntax.Module, files: List[(String, u64)]) -> Bytes {
+fn source_digests(
+    m: source.syntax.Module,
+    files: List[(String, u64)],
+    hashes: List[Bytes],
+) -> Bytes {
     let mut out = ir.dup(b"{")
     let hex = b"0123456789abcdef"
     for i in 0u64 .. list.len(files) {
         let (path, origin) = view files[i]
-        let unit = view m.units[origin]
-        let digest = sha256_bytes(ir.slice_list(m.source, unit.start, unit.start + unit.len))
+        let digest = file_digest(m, origin, hashes)
         if i != 0 {
             ir.put_byte(mut out, 44u8)
         }
@@ -1358,6 +1391,7 @@ const DEBUG_LINE: u64 = 2
 // One DWARF unit, made apart from the others of its image. Its text addresses count from the
 // start of the text, and its places in other sections from where its own part of them starts.
 type DebugUnit {
+    stamp: Bytes,
     files: List[(String, u64)],
     info: Bytes,
     line: Bytes,
@@ -1376,7 +1410,11 @@ type DebugUnits {
     digests: Bytes
 }
 
-fn debug_units(m: source.syntax.Module, take units: List[DebugUnit]) -> DebugUnits {
+fn debug_units(
+    m: source.syntax.Module,
+    take units: List[DebugUnit],
+    hashes: List[Bytes],
+) -> DebugUnits {
     let mut files: List[(String, u64)] = ir.empty_list()
     let mut listed: Map[String, bool] = map.new()
     for u in units {
@@ -1387,7 +1425,7 @@ fn debug_units(m: source.syntax.Module, take units: List[DebugUnit]) -> DebugUni
             }
         }
     }
-    DebugUnits(units: take units, digests: source_digests(m, files))
+    DebugUnits(units: take units, digests: source_digests(m, files, hashes))
 }
 
 // The entry shapes every unit shares.
@@ -1530,6 +1568,7 @@ fn debug_unit(d: ImageDebug, from: u64, to: u64) -> DebugUnit {
         ir.push(mut files, (ir.dup(d.files[i]), d.origins[i]))
     }
     DebugUnit(
+        stamp: [],
         files: take files,
         info: take info,
         line: take line,
@@ -1587,7 +1626,7 @@ fn dwarf_sections(d: DebugUnits, text: u64, mut places: List[(u64, u64)]) -> Lis
 // The DWARF of a Mach-O object whose code starts its text. A Mach-O section name has at most
 // 16 bytes, so a longer name is cut there.
 fn object_debug(m: source.syntax.Module, d: ImageDebug, text_len: u64) -> archive_object.Debug {
-    let units = debug_units(m, [debug_unit(d, 0, text_len)])
+    let units = debug_units(m, [debug_unit(d, 0, text_len)], [])
     let mut places: List[(u64, u64)] = ir.empty_list()
     let mut sections: List[(String, Bytes)] = ir.empty_list()
     for (name, data) in dwarf_sections(units, 0, mut places) {
@@ -1736,7 +1775,7 @@ pub fn name_launcher(
     frames_header.align = 8
     ir.push(mut sections, frames_header)
     ir.put_bytes(mut out, frames)
-    let d = debug_units(m, [debug_unit(debug_info(m, c, s, link, 0), 0, text_len)])
+    let d = debug_units(m, [debug_unit(debug_info(m, c, s, link, 0), 0, text_len)], [])
     append_debug(mut out, mut shstr, mut sections, d, None, text)?
     let mut names = empty
     names.name = add_string(mut shstr, ".shstrtab")?
@@ -1801,6 +1840,18 @@ pkg fn task_sources(
     mut data: Bytes,
     tail: Option[SourceTail],
 ) {
+    image_sources(m, c, s, mut data, tail, [], [])
+}
+
+fn image_sources(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    mut data: Bytes,
+    tail: Option[SourceTail],
+    hashes: List[Bytes],
+    previous: Bytes,
+) {
     let mut live: List[bool] = []
     ir.fill(mut live, list.len(c.signatures), false)
     let mut compiled: List[bool] = []
@@ -1836,7 +1887,7 @@ pkg fn task_sources(
     }
     let n = list.len(ids) + count
     ir.put_word_le(mut data, n)
-    let current = source_rows(m, c, ids, base)
+    let current = source_rows(m, c, ids, base, hashes, s.saved_image, previous)
     append_sources(mut data, current, 72 * n)
     if let Some(saved) = view tail {
         append_sources(mut data, saved.finalizers, 72 * n + list.len(current.views))
@@ -1889,7 +1940,15 @@ fn put_markers(mut out: Bytes, text: Bytes) {
     }
 }
 
-fn source_rows(m: source.syntax.Module, c: check.Checked, ids: List[u64], base: u64) -> SourceRows {
+fn source_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: List[u64],
+    base: u64,
+    hashes: List[Bytes],
+    saved: Option[native.SavedImage],
+    previous: Bytes,
+) -> SourceRows {
     // The runtime looks a place up in ascending order.
     let mut order: List[(u64, u64)] = list.with_capacity(list.len(ids))
     for i in ids {
@@ -1922,9 +1981,19 @@ fn source_rows(m: source.syntax.Module, c: check.Checked, ids: List[u64], base: 
             let n = string.byte_len(label)
             ir.extend(mut views, string.as_bytes(label))
             let first = list.len(views)
-            ir.push(mut views, 0xFFu8)
-            put_markers(mut views, ir.slice_list(m.source, u.start, u.start + u.len))
-            let digest = sha256_bytes(ir.slice_list(m.source, u.start, u.start + u.len))
+            let digest = file_digest(m, unit, hashes)
+            let markers = match view saved {
+                Some(table) => ir.map_get(table.task_sources, digest),
+                None => None,
+            }
+            if let Some(
+                (pos, size),
+            ) = markers && pos <= list.len(previous) && size <= list.len(previous) - pos {
+                ir.put_bytes(mut views, ir.slice_list(previous, pos, pos + size))
+            } else {
+                ir.push(mut views, 0xFFu8)
+                put_markers(mut views, ir.slice_list(m.source, u.start, u.start + u.len))
+            }
             ir.map_insert(mut files, unit, (at, n, at + n, list.len(views) - first, take digest))
         }
         let Some(row) = map.get(files, unit) else {
