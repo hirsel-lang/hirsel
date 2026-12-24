@@ -491,7 +491,8 @@ of 1 byte to 64 MiB as its input. `DIGEST` is `-` or the revision the caller exp
 `fleet_ask` uses its existing local socket grants. Readiness checks
 `fleet.sock` and, unless `--fleet-only` was requested, `operator.sock`.
 A bucket host must report node 1 enrolled and a ready journal. Polling
-uses the Fleet exchange window and cannot attest to systemd process
+lasts up to 60 seconds, because a restarted controller first waits out the
+last writer's hold on its bucket. It cannot attest to systemd process
 liveness. Operator inventory and revocation require a verified local
 catalog. Each request carries its pin. A context name never doubles as a
 state path.
