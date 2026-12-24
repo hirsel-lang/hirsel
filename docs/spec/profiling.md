@@ -300,7 +300,8 @@ events have no precise samples. Its separate `ibs_op` sampler names what waits t
 dispatched behind a slow load, and gave the same function 1% to 30% of the cycles.
 
 The unwinder reads DWARF CFI (`.eh_frame`, `.debug_frame`) with gimli and
-uses the captured stack and registers. A Mach-O image's linker keeps an
+uses the captured stack and registers. The code of a native archive has its rows in
+`.debug_frame`, which [FFI-3](foreign.md) describes. A Mach-O image's linker keeps an
 `__eh_frame` FDE only where compact unwind cannot state the rules, so for
 arm64 Mach-O images the unwinder also reads `__TEXT,__unwind_info`: a frame
 encoding recovers the caller from the frame record at X29, a frameless

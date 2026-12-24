@@ -1,0 +1,362 @@
+// The call frame rows of placed code, as one `.debug_frame` whose addresses are text offsets.
+// A row says at each instruction where the caller's registers are. Rows come from the
+// archives' own `.eh_frame` sections and from the generator of the call thunks. A row that
+// cannot be checked in full is left out: its function is placed all the same.
+// The place of an AArch64 shared entry with Clang's factors, after the one with GCC's.
+const CLANG_ENTRY: u64 = 24
+
+// A shared entry that is not one of these.
+const OTHER_ENTRY: u64 = 1
+
+// The shared entries of a `.debug_frame`: version 1, no augmentation, the code and data
+// alignment factors, the return address column, and the rules at the first instruction of a
+// function, where the CFA is the stack pointer at the call.
+fn shared_entries(machine: Machine) -> Bytes {
+    if machine == X86_64 {
+        return b"\x14\0\0\0\xff\xff\xff\xff\x01\0\x01\x78\x10\x0c\x07\x08\x90\x01\0\0\0\0\0\0"
+    }
+    b"\x14\0\0\0\xff\xff\xff\xff\x01\0\x04\x78\x1e\x0c\x1f\0\0\0\0\0\0\0\0\0\x14\0\0\0\xff\xff\xff\xff\x01\0\x01\x7c\x1e\x0c\x1f\0\0\0\0\0\0\0\0\0"
+}
+
+// Adds a row and returns its place.
+fn add_frame(
+    mut p: Placement,
+    entry: u64,
+    at: u64,
+    size: u64,
+    rules: Bytes,
+    mut d: Ledger,
+) -> Result[u64, ArchiveError] {
+    charge(mut d, list.len(rules) + 72)?
+    if list.is_empty(p.frames) {
+        p.frames = shared_entries(p.machine)
+    }
+    let start = list.len(p.frames)
+    list.put_word_le(mut p.frames, entry << 32)
+    list.put_word_le(mut p.frames, at)
+    list.put_word_le(mut p.frames, size)
+    list.append(mut p.frames, rules)
+    while list.len(p.frames) % 8 != 0 {
+        list.push(mut p.frames, 0)
+    }
+    let length: u32 = int.truncate(list.len(p.frames) - start - 4)
+    list.set_word_le(mut p.frames, start, length)
+    Ok(start)
+}
+
+// DW_CFA_advance_loc or DW_CFA_advance_loc4.
+fn advance_frame(mut rules: Bytes, by: u64) {
+    if by < 64 {
+        return list.push(mut rules, 0x40 | int.truncate::[u64, u8](by))
+    }
+    list.push(mut rules, 0x04)
+    list.put_word_le(mut rules, int.truncate::[u64, u32](by))
+}
+
+fn frame_number(raw: Bytes, mut pos: u64, end: u64) -> Option[u64] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while pos < end && shift < 28 {
+        let byte: u64 = int.widen(raw[pos])
+        pos += 1
+        value |= (byte & 127) << shift
+        if byte < 128 {
+            return Some(value)
+        }
+        shift += 7
+    }
+    None
+}
+
+// Whether each instruction in `raw[start .. end]` only moves the CFA by a register and an offset or
+// says that a register is unchanged or saved at an offset from it, inside `size` bytes of code.
+fn plain_rules(raw: Bytes, start: u64, end: u64, scale: u64, size: u64) -> bool {
+    let mut pos = start
+    let mut at = 0u64
+    let mut kept = 0u64
+    while pos < end {
+        let op = raw[pos]
+        pos += 1
+        let mut register = false
+        let mut offset = false
+        match op >> 6 {
+            1 => {
+                at += int.widen::[u8, u64](op & 63) * scale
+            }
+            2 => {
+                offset = true
+            }
+            3 => {}
+            _ => match op {
+                0x00 => {}
+                0x02 | 0x03 | 0x04 => {
+                    let width = 1u64 << int.widen::[u8, u64](op - 2)
+                    if end - pos < width {
+                        return false
+                    }
+                    let mut by = 0u64
+                    for i in 0u64 .. width {
+                        by |= int.widen::[u8, u64](raw[pos + i]) << (8 * i)
+                    }
+                    at += by * scale
+                    pos += width
+                }
+                0x05 | 0x0c => {
+                    register = true
+                    offset = true
+                }
+                0x06 | 0x0d => {
+                    register = true
+                }
+                0x0a => {
+                    kept += 1
+                }
+                0x0b => {
+                    if kept == 0 {
+                        return false
+                    }
+                    kept -= 1
+                }
+                0x0e => {
+                    offset = true
+                }
+                _ => return false,
+            },
+        }
+        if register {
+            let Some(number) = frame_number(raw, mut pos, end) else {
+                return false
+            }
+            if number >= 96 {
+                return false
+            }
+        }
+        if offset && option.is_none(frame_number(raw, mut pos, end)) {
+            return false
+        }
+        if at >= size {
+            return false
+        }
+    }
+    true
+}
+
+// The text offset of the code that a row's first field names, when all `size` bytes of it lie in
+// one placed section. `relocation` is that field's row, and its table is that of section `table`.
+fn frame_start(at: Placed, table: u64, relocation: u64, size: u64, arm: bool) -> Option[u64] {
+    let raw = view at.raw
+    let word: u64 = list.word_le(raw, relocation + 8)
+    if word & 0xffffffff
+        != (
+            if arm {
+                261u64
+            } else {
+                2u64
+            }
+        ) {
+        return None
+    }
+    let link = object32(raw, at.sections.start + table * 64 + 40)
+    if link == 0 || link >= at.sections.count {
+        return None
+    }
+    let symbols = elf_content(raw, at.sections.start + link * 64)?
+    let symbol = word >> 32
+    if symbol >= (symbols.end - symbols.start) / 24 {
+        return None
+    }
+    let entry = symbols.start + symbol * 24
+    let section = object16(raw, entry + 6)
+    if section >= at.sections.count {
+        return None
+    }
+    let Some(Region(InText(base))) = at.bases[section] else {
+        return None
+    }
+    let room: u64 = list.word_le(raw, at.sections.start + section * 64 + 32)
+    let offset = offset_by_addend(list.word_le(raw, entry + 8), list.word_le(raw, relocation + 16))?
+    if offset > room || size > room - offset {
+        return None
+    }
+    Some(base + offset)
+}
+
+fn section_frames(
+    at: Placed,
+    section: Span,
+    relocations: Option[(u64, Span)],
+    mut out: Placement,
+    mut rows: List[(u64, u64)],
+    mut d: Ledger,
+) -> Result[(), ArchiveError] {
+    let raw = view at.raw
+    let arm = out.machine == AArch64
+    let (table, fields) = option.unwrap_or(relocations, (0, Span(start: 0, end: 0)))
+    let mut field = fields.start
+    let mut entries: Map[u64, u64] = map.new()
+    let mut pos = section.start
+    while pos < section.end {
+        edges(mut d, 1)?
+        let start = pos
+        if section.end - pos < 4 {
+            return Error(split_refusal(at))
+        }
+        let mut size = object32(raw, pos)
+        pos += 4
+        if size == 0 {
+            continue
+        }
+        if size == 0xffffffff {
+            if section.end - pos < 8 {
+                return Error(split_refusal(at))
+            }
+            size = list.word_le(raw, pos)
+            pos += 8
+        }
+        if size < 4 || size > section.end - pos {
+            return Error(split_refusal(at))
+        }
+        let id = pos
+        let end = pos + size
+        pos = end
+        // The relocations of this entry, which the assembler writes in ascending order.
+        let first = field
+        while fields.end - field >= 24 && list.word_le::[u64](raw, field) < end - section.start {
+            field += 24
+        }
+        let back = object32(raw, id)
+        if back == 0 {
+            charge(mut d, 32)?
+            let entry = if first == field {
+                known_entry(raw, id + 4, end, arm)
+            } else {
+                OTHER_ENTRY
+            }
+            map.insert(mut entries, start, entry)
+            continue
+        }
+        if back > id - section.start {
+            return Error(split_refusal(at))
+        }
+        let Some(entry) = map.get(entries, id - back) else {
+            return Error(split_refusal(at))
+        }
+        // The start and size of the code in four bytes each, and an empty augmentation.
+        if entry == OTHER_ENTRY
+            || size < 13
+            || raw[id + 12] != 0
+            || field - first != 24
+            || list.word_le::[u64](raw, first) != id + 4 - section.start {
+            continue
+        }
+        let code = object32(raw, id + 8)
+        let scale = if arm && entry != CLANG_ENTRY {
+            4u64
+        } else {
+            1u64
+        }
+        if code == 0 || !plain_rules(raw, id + 13, end, scale, code) {
+            continue
+        }
+        let Some(placed) = frame_start(at, table, first, code, arm) else {
+            continue
+        }
+        row(mut d, list.len(rows), 16)?
+        let place = add_frame(mut out, entry, placed, code, list.slice(raw, id + 13, end), mut d)?
+        list.push(mut rows, (placed, place))
+    }
+    Ok(())
+}
+
+fn split_refusal(at: Placed) -> ArchiveError {
+    place_refusal(at, "an .eh_frame section that does not split into rows")
+}
+
+// The shared entry of ours that says what the one in `raw[at .. end]` does: version 1, code
+// addresses as four PC-relative bytes, the usual factors and first rules, and nothing else.
+fn known_entry(raw: Bytes, at: u64, end: u64, arm: bool) -> u64 {
+    let known: List[Bytes] = if arm {
+        [b"\x01zR\0\x04\x78\x1e\x01\x1b\x0c\x1f\0", b"\x01zR\0\x01\x7c\x1e\x01\x1b\x0c\x1f\0"]
+    } else {
+        [b"\x01zR\0\x01\x78\x10\x01\x1b\x0c\x07\x08\x90\x01"]
+    }
+    for i in 0u64 .. list.len(known) {
+        let mut pos = at + list.len(known[i])
+        if pos > end || list.slice(raw, at, pos) != known[i] {
+            continue
+        }
+        while pos < end && raw[pos] == 0 {
+            pos += 1
+        }
+        if pos == end {
+            return i * CLANG_ENTRY
+        }
+    }
+    OTHER_ENTRY
+}
+
+fn member_frames(
+    at: Placed,
+    mut out: Placement,
+    mut rows: List[(u64, u64)],
+    mut d: Ledger,
+) -> Result[(), ArchiveError] {
+    let raw = view at.raw
+    for i in 1u64 .. at.sections.count {
+        let header = at.sections.start + i * 64
+        let kind = object32(raw, header + 4)
+        if kind != 1 && kind != 0x70000001 {
+            continue
+        }
+        let named = match object_string(raw, at.sections.names, object32(raw, header)) {
+            Some(name) => list.slice(raw, name.start, name.end) == b".eh_frame",
+            None => false,
+        }
+        if !named {
+            continue
+        }
+        let Some(section) = elf_content(raw, header) else {
+            return Error(split_refusal(at))
+        }
+        let mut relocations: Option[(u64, Span)] = None
+        for k in 1u64 .. at.sections.count {
+            let table = at.sections.start + k * 64
+            if object32(raw, table + 4) == 4 && object32(raw, table + 44) == i {
+                relocations = match elf_content(raw, table) {
+                    Some(fields) => Some((k, fields)),
+                    None => None,
+                }
+                break
+            }
+        }
+        section_frames(at, section, relocations, mut out, mut rows, mut d)?
+    }
+    Ok(())
+}
+
+// Orders the rows by address. Of rows that share code none can be trusted, so all of them are
+// left out. Each of `rows` is an address and the place of its row.
+fn sort_frames(
+    mut p: Placement,
+    mut rows: List[(u64, u64)],
+    mut d: Ledger,
+) -> Result[(), ArchiveError] {
+    if list.is_empty(rows) {
+        return Ok(())
+    }
+    charge(mut d, list.len(p.frames))?
+    let old = clone(p.frames)
+    p.frames = shared_entries(p.machine)
+    list.sort_ordered(mut rows)
+    let mut covered = 0u64
+    for i in 0u64 .. list.len(rows) {
+        let (at, row) = rows[i]
+        let end = at + list.word_le::[u64](old, row + 16)
+        if at >= covered && (i + 1 == list.len(rows) || rows[i + 1].0 >= end) {
+            let length: u32 = list.word_le(old, row)
+            list.append(mut p.frames, list.slice(old, row, row + 4 + int.widen::[u32, u64](length)))
+        }
+        covered = order.max(covered, end)
+    }
+    Ok(())
+}

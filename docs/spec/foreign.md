@@ -277,6 +277,29 @@ passes the linker no other library, search path or option for it. A member that 
 another library never pulls one in: the import check below refuses it before the linker
 runs.
 
+**Frame rows of archive code** (Linux). An image with an archive has a `.debug_frame` section, from
+which a debugger or profiler finds the caller of archive code. It holds one row for each call
+stub that the compiler writes for a foreign function, and the rows of the members' `.eh_frame`
+sections with the addresses at which their code was placed. A row is included when all of it is
+checked: its shared entry has version 1, augmentation `zR`, four-byte PC-relative addresses, the
+factors, return address column and first rules that GCC or Clang writes for the target; its code
+is defined in one placed section and no other row covers any of it; and its instructions only move
+the frame address by a register and an offset, or say that a register is unchanged or saved at an
+offset from it. A function whose row is left out is placed as any other, and a stack that passes
+through it may end there. These rows are left out:
+
+- a row with a personality routine or an exception table, as C++ code with cleanups or handlers has;
+- a row with a DWARF expression, as a function that realigns its stack has;
+- a signal frame's row;
+- a row for signed return addresses (AArch64 `-mbranch-protection`);
+- a row with any other instruction, or for code that is not placed.
+
+An `.eh_frame` section that does not split into rows is refused: `FFI-3: archive F of P for T:
+member N has an .eh_frame section that does not split into rows, which the native layout cannot
+place`. A member without one is accepted. The section is not loaded, so a stripped program has
+no such rows, and `backtrace` or an exception inside the process does not see them: no unwind
+crosses from archive code into the program.
+
 The member, symbol, feature, prefix and ABI rows of the table are written for an ELF target
 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`). The other rows, and the import
 check, apply to every target.
