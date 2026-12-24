@@ -35,11 +35,11 @@ def prepare(compiler, work, *, events=False):
 
 def replay(compiler, package, inputs, tape, work, *, diagnose=False):
     flags = ["--diagnose"] if diagnose else []
-    completed = subprocess.run([
-        compiler, "tape", "replay", package, *inputs,
-        "--tape", tape,
-        *flags,
-    ], cwd=work, capture_output=True, text=True)
+    return replayed([compiler, "tape", "replay", package, *inputs, "--tape", tape, *flags], work)
+
+
+def replayed(command, work):
+    completed = subprocess.run(command, cwd=work, capture_output=True, text=True)
     verdicts = [line for line in completed.stderr.splitlines() if line.startswith("replay: ")]
     outcomes = [line for line in verdicts if " at " in line]
     if completed.returncode == 0:
@@ -64,11 +64,14 @@ def check(compiler, work):
     ], cwd=work, stdout=subprocess.PIPE, check=True)
     if recorded.stdout != (42).to_bytes(8, "little"):
         raise ValueError("the recorded call did not return 42")
-    result = replay(compiler, package, inputs, tape, work)
+    outputs = work / "replayed"
+    result = replayed([compiler, "tape", "replay", tape, "--outputs", outputs.name], work)
+    if result["status"] == "clean" and (outputs / "stdout").read_bytes() != recorded.stdout:
+        result["status"] = "failed"
     source = work / package / FIXTURE
     source.write_text(source.read_text().replace("WITNESS_ADD: u64 = 1u64",
                                                  "WITNESS_ADD: u64 = 2u64"))
-    control = replay(compiler, package, inputs, tape, work, diagnose=True)
+    control = replayed([compiler, "tape", "replay", tape, "--candidate", package, *flags], work)
     result["diagnose_control"] = control
     if (control["status"] != "different" or "replay: revision differs" not in control["verdicts"]
             or not any(line.startswith("replay: Diverged(Arg)") for line in control["verdicts"])):
