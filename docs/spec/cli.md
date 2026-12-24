@@ -1975,8 +1975,9 @@ A build refuses:
 - a directory path that is relative or has a `.`, `..` or empty part
 - another root for an `InstalledDir` or `ScopedDir` grant
 - the root of another directory grant of the program
-- these options with `--grant`, `--dir`, `--remote`, `--emit`, `--recipe`, `--inputs`,
-  `--workspace` or `--built-program`
+- these options with `--dir`, `--remote`, `--emit`, `--recipe`, `--inputs`, `--workspace` or
+  `--built-program`, or with a `--grant` that replaces the manifest's grants. `Exec=host` and
+  `Disclose=RULE` only approve a declared grant, so they can stand beside these options.
 
 The values are part of the program's identity, so builds with different values never share a
 cached executable. The manifest and lock stay as they are. `hirsel dev` takes none of these
