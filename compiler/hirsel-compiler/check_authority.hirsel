@@ -396,8 +396,8 @@ fn sealed_helper(m: source.syntax.Module, c: Ctx, f: source.syntax.Function, tar
 }
 
 // Tests and the entry hold their Secret parameters as grants, so they cannot defer them.
-fn forwards_secret(f: source.syntax.Function, fi: u64, entry: MemberEntry) -> bool {
-    !f.test && (entry.row == NONE || fi != int.widen(entry.row))
+fn forwards_secret(f: source.syntax.Function, fi: u64, row: u32) -> bool {
+    !f.test && (row == NONE || fi != int.widen(row))
 }
 
 fn reached_capability(t: u32) -> u32 {
@@ -787,19 +787,35 @@ fn selected_authority(
     m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], recipe: bool, names: List[String],
     mut saved: Bytes,
 ) -> Result[ServedProviders, Refusal] {
+    let (take scope, take w) = begin_authority(m, c, entry, local_base, recipe, !list.is_empty(names))?
+    judge_walked(m, c, entry, take scope, take w, names, mut saved)
+}
+
+// Judges the grants from the declarations, and starts the walk over the bodies that judges the rest.
+fn begin_authority(
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], recipe: bool, saves: bool,
+) -> Result[(AuthorityScope, FactsWalk), Refusal] {
     let scope = authority_scope(m, c, entry, recipe)?
     dependency_refusal(m, c.kind, c.target, c.unread, entry.ceilings)?
-    let every: List[bool] = ir.empty_list()
+    // Nothing in a library answers for a kind. A later check still asks what each body calls.
+    let w = if saves || !entry.library { begin_facts(m, c, entry, local_base, scope)? } else { no_walk() }
+    Ok((take scope, take w))
+}
+
+fn judge_walked(
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, take scope: AuthorityScope, take walked: FactsWalk,
+    names: List[String], mut saved: Bytes,
+) -> Result[ServedProviders, Refusal] {
+    let mut w = take walked
+    if w.wanted {
+        let mut nodes = bare_nodes(0)
+        facts_before(m, c, ir.empty_list(), list.len(m.functions), mut nodes, mut w)
+    }
+    let facts = end_facts(m, take w)
     if entry.library {
-        // Nothing here answers for a kind. A later check still asks what each body calls.
-        if !list.is_empty(names) {
-            if let Ok(take facts) = authority_facts(m, c, entry, local_base, scope, every) {
-                saved = saved_facts(m, c, entry, scope, facts, names)
-            }
-        }
+        if !list.is_empty(names) { saved = saved_facts(m, c, entry, scope, facts, names) }
         return Ok(scope.served)
     }
-    let facts = authority_facts(m, c, entry, local_base, scope, every)?
     let mut served = scope.served
     if list.contains(facts.streams, true) { served.streams = true }
     if !list.is_empty(names) { saved = saved_facts(m, c, entry, scope, facts, names) }
@@ -939,179 +955,243 @@ const SHAPE_VALUE: u8 = 2
 const SHAPE_DESCRIPTOR: u8 = 4
 const SHAPE_DROPS: u8 = 8
 
-fn authority_facts(
-    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], scope: AuthorityScope, read: List[bool],
-) -> Result[AuthorityFacts, Refusal] {
-    let (is_test, owner, unit_source) = (scope.is_test, scope.owner, scope.unit_source)
+// A walk over the bodies that gathers what `AuthorityFacts` holds. Whoever reads a body for a
+// reason of its own hands its expressions over, and the walk reads the others itself.
+type FactsWalk {
+    is_test: bool,
+    library: bool,
+    unit_source: bool,
+    owner: u32,
+    row: u32,
+    decoder: Option[u64],
+    // Whether anyone asks for the facts, and the first body that they lack.
+    wanted: bool,
+    next: u64,
+    facts: AuthorityFacts
+}
+
+fn begin_facts(
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], scope: AuthorityScope,
+) -> Result[FactsWalk, Refusal] {
+    let (owner, unit_source) = (scope.owner, scope.unit_source)
     let n_fn = list.len(m.functions)
     let mut provides_clock: List[bool] = list.new()
     list.fill(mut provides_clock, n_fn, false)
     let mut streams: List[bool] = list.new()
     list.fill(mut streams, n_fn, false)
-    let mut reach: List[(u32, u32)] = list.new()
     let mut shape: Bytes = list.new()
     list.fill(mut shape, n_fn, 0u8)
-    let decoder = data_decoder(m)
+    let mut forwards: List[bool] = list.new()
+    list.fill(mut forwards, n_fn, false)
     let mut bits: List[u32] = list.new()
     let mut unsup: List[(u32, u32)] = list.new()
     for _ in 0u64 .. n_fn {
         ir.push(mut bits, 0u32)
         ir.push(mut unsup, (source.syntax.NO_TOKEN, types.NO_TYPE))
     }
-    let mut next = 0u64
-    for j in 0u64 .. list.len(c.local_ty) {
-        let t = c.local_ty[j]
-        if t == types.CAUSES || (!types.is_grant(t) && !types.is_owned_handle(t) && t != types.HOST_FILE) { continue }
-        while next < list.len(local_base) && int.widen(local_base[next]) <= j { next += 1 }
-        if next == 0 { return Error(refuse(m, 0, "CAP-10", "member capability unsupported")) }
-        let fi = next - 1
-        let pkg = m.units[int.widen(m.functions[fi].unit)].package
-        if pkg > STD_PACKAGE && pkg != owner { continue }
-        if unit_source && pkg == owner && t == types.TELEMETRY_SOURCE { continue }
-        if reached_capability(t) == 0 && !kindless(t) { unsup[fi] = (m.functions[fi].name, t) }
-        else { bits[fi] = bits[fi] | held_capability(t, pkg <= STD_PACKAGE) }
+    if !entry.library {
+        let mut next = 0u64
+        for j in 0u64 .. list.len(c.local_ty) {
+            let t = c.local_ty[j]
+            if t == types.CAUSES || (!types.is_grant(t) && !types.is_owned_handle(t) && t != types.HOST_FILE) { continue }
+            while next < list.len(local_base) && int.widen(local_base[next]) <= j { next += 1 }
+            if next == 0 { return Error(refuse(m, 0, "CAP-10", "member capability unsupported")) }
+            let fi = next - 1
+            let pkg = m.units[int.widen(m.functions[fi].unit)].package
+            if pkg > STD_PACKAGE && pkg != owner { continue }
+            if unit_source && pkg == owner && t == types.TELEMETRY_SOURCE { continue }
+            if reached_capability(t) == 0 && !kindless(t) { unsup[fi] = (m.functions[fi].name, t) }
+            else { bits[fi] = bits[fi] | held_capability(t, pkg <= STD_PACKAGE) }
+        }
     }
-    let mut edges: List[(u32, u32, u32)] = list.new()
-    let mut secret_edges: List[(u64, u64, u8)] = list.new()
-    let mut forwards: List[bool] = list.new()
-    list.fill(mut forwards, n_fn, false)
-    let mut nodes = BodyNodes(
-        arguments: list.new(), structure: [0u32; 8], first_token: 0,
-        formats: list.new(), exprs: list.new(), stmts: list.new(),
-        pats: list.new(), pat_fields: list.new(), args: list.new(),
+    Ok(FactsWalk(
+        is_test: scope.is_test, library: entry.library, unit_source: unit_source, owner: owner, row: entry.row,
+        decoder: data_decoder(m), wanted: true, next: 0,
+        facts: AuthorityFacts(
+            bits: take bits, clock: take provides_clock, unsupported: take unsup, edges: list.new(),
+            secret_edges: list.new(), forwards: take forwards, streams: take streams, reach: list.new(), shape: take shape,
+        ),
+    ))
+}
+
+// The walk of a check that no one asks for the facts.
+fn no_walk() -> FactsWalk {
+    FactsWalk(
+        is_test: false, library: true, unit_source: false, owner: 0, row: NONE, decoder: None, wanted: false, next: 0,
+        facts: AuthorityFacts(
+            bits: list.new(), clock: list.new(), unsupported: list.new(), edges: list.new(), secret_edges: list.new(),
+            forwards: list.new(), streams: list.new(), reach: list.new(), shape: list.new(),
+        ),
     )
-    for fi in 0u64 .. n_fn {
+}
+
+// Adds what body `fi` does, whose expressions are `nodes`, after that of every body before it.
+fn walked_facts(m: source.syntax.Module, c: Ctx, fi: u64, nodes: BodyNodes, mut spare: BodyNodes, mut w: FactsWalk) {
+    if !w.wanted { return }
+    facts_before(m, c, ir.empty_list(), fi, mut spare, mut w)
+    w.next = fi + 1
+    let f = view m.functions[fi]
+    if !signature_only(f) && (f.generics.len == 0 || f.codec_value) && !unread_facts(m, c, fi, mut w) {
+        body_facts(m, c, fi, nodes, mut w)
+    }
+}
+
+// Reads the bodies before `end` that the walk lacks, of those in `read` unless that is empty.
+fn facts_before(
+    m: source.syntax.Module, c: Ctx, read: List[bool], end: u64, mut nodes: BodyNodes, mut w: FactsWalk,
+) {
+    while w.next < end {
+        let fi = w.next
+        w.next += 1
         let f = view m.functions[fi]
         if signature_only(f) || (f.generics.len > 0 && !f.codec_value) || !list.is_empty(read) && !read[fi] { continue }
-        let fpkg = m.units[int.widen(f.unit)].package
-        if let Some(take calls) = unread_calls(c.unread, f.body) {
-            for t in calls {
-                let ci: u64 = int.widen(t)
-                if ci == fi { continue }
-                if let Some(glue) = decoder && data_operation(m, ci, "decode") { ir.push(mut reach, (int.narrow(fi), int.narrow(glue))) }
-                let Some(inherited) = inherited_authority(m, c, is_test, owner, fpkg, ci) else {
-                    ir.push(mut reach, (int.narrow(fi), t))
-                    continue
-                }
-                // No argument of an unread body is a secret.
-                if fpkg == owner && m.units[int.widen(m.functions[ci].unit)].package == owner {
-                    ir.push(mut secret_edges, (fi, ci, SECRET_NONE))
-                }
-                ir.push(mut edges, (int.narrow(fi), t, inherited))
+        if unread_facts(m, c, fi, mut w) { continue }
+        card_clear(mut nodes)
+        walk_expr_nodes(m, mut nodes, f.body)
+        body_facts(m, c, fi, nodes, mut w)
+    }
+}
+
+// Whether body `fi` is one that this check did not read, whose saved calls then answer for it.
+fn unread_facts(m: source.syntax.Module, c: Ctx, fi: u64, mut w: FactsWalk) -> bool {
+    let Some(take calls) = unread_calls(c.unread, m.functions[fi].body) else { return false }
+    let fpkg = m.units[int.widen(m.functions[fi].unit)].package
+    for t in calls {
+        let ci: u64 = int.widen(t)
+        if ci == fi { continue }
+        if let Some(glue) = w.decoder && data_operation(m, ci, "decode") { ir.push(mut w.facts.reach, (int.narrow(fi), int.narrow(glue))) }
+        let Some(inherited) = inherited_authority(m, c, w.is_test, w.owner, fpkg, ci) else {
+            ir.push(mut w.facts.reach, (int.narrow(fi), t))
+            continue
+        }
+        // No argument of an unread body is a secret.
+        if fpkg == w.owner && m.units[int.widen(m.functions[ci].unit)].package == w.owner {
+            ir.push(mut w.facts.secret_edges, (fi, ci, SECRET_NONE))
+        }
+        ir.push(mut w.facts.edges, (int.narrow(fi), t, inherited))
+    }
+    true
+}
+
+fn body_facts(m: source.syntax.Module, c: Ctx, fi: u64, nodes: BodyNodes, mut w: FactsWalk) {
+    let n_fn = list.len(m.functions)
+    let f = view m.functions[fi]
+    let (owner, fpkg) = (w.owner, m.units[int.widen(f.unit)].package)
+    for (expr, _, _) in nodes.formats {
+        if let Some(plan) = map.get(c.formats, expr) {
+            for helper in format_helpers(plan) { ir.push(mut w.facts.reach, (int.narrow(fi), helper)) }
+        }
+    }
+    for ei in nodes.exprs {
+        let i: u64 = int.widen(ei)
+        if i >= list.len(c.kind) { continue }
+        let k = c.kind[i]
+        if k == FUNCTION_VALUE {
+            w.facts.shape[fi] = w.facts.shape[fi] | SHAPE_VALUE
+        } else if k == HANDLE_CALL || k == HANDLE_TAKE {
+            if scheduled_operation(m, k, ei) { w.facts.shape[fi] = w.facts.shape[fi] | SHAPE_SCHEDULED }
+        } else if k == CODE_TYPE_TEXT || k == CODE_IDENTITY || k == CODE_REVISION {
+            w.facts.shape[fi] = w.facts.shape[fi] | SHAPE_DESCRIPTOR
+        } else if k == RECORD && m.records[int.widen(c.target[i])].finalizer != None {
+            w.facts.shape[fi] = w.facts.shape[fi] | SHAPE_DROPS
+        }
+        if k == FUNCTION || k == FUNCTION_VALUE {
+            if let Some(glue) = w.decoder && data_operation(m, int.widen(c.target[i]), "decode") {
+                ir.push(mut w.facts.reach, (int.narrow(fi), int.narrow(glue)))
+            }
+        }
+        if w.library || fpkg > STD_PACKAGE && fpkg != owner {
+            // A dependency's kinds answer to its row, and those of a library to nothing here. A served output
+            // still needs the scheduler.
+            if k == STREAM_PROVIDER { w.facts.streams[fi] = true }
+            if (k == FUNCTION || k == FUNCTION_VALUE) && int.widen(c.target[i]) < n_fn {
+                ir.push(mut w.facts.reach, (int.narrow(fi), c.target[i]))
             }
             continue
         }
-        list.clear(mut nodes.exprs)
-        list.clear(mut nodes.stmts)
-        list.clear(mut nodes.pats)
-        list.clear(mut nodes.pat_fields)
-        list.clear(mut nodes.args)
-        list.clear(mut nodes.formats)
-        walk_expr_nodes(m, mut nodes, f.body)
-        for (expr, _, _) in nodes.formats {
-            if let Some(plan) = map.get(c.formats, expr) {
-                for helper in format_helpers(plan) { ir.push(mut reach, (int.narrow(fi), helper)) }
+        let t = c.types[i]
+        if k == FUNCTION || k == FUNCTION_VALUE {
+            let ci: u64 = int.widen(c.target[i])
+            if ci < n_fn && ci != fi {
+                if let Some(inherited) = inherited_authority(m, c, w.is_test, owner, fpkg, ci) {
+                    if fpkg == owner && m.units[int.widen(m.functions[ci].unit)].package == owner {
+                        let src = if k == FUNCTION { secret_source(m, c, nodes, f, ei) } else { SECRET_OTHER }
+                        ir.push(mut w.facts.secret_edges, (fi, ci, src))
+                    }
+                    ir.push(mut w.facts.edges, (int.narrow(fi), c.target[i], inherited))
+                } else {
+                    ir.push(mut w.facts.reach, (int.narrow(fi), c.target[i]))
+                }
             }
+        } else if k == LIBRARY_CALL && c.target[i] == types.CLOCK {
+            w.facts.bits[fi] = w.facts.bits[fi] | CLOCK_USE
+            w.facts.clock[fi] = true
+        } else if k == LIBRARY_CALL && c.target[i] == types.RANDOM {
+            w.facts.bits[fi] = w.facts.bits[fi] | RANDOM_PROVIDER | RANDOM_USE
+        } else if k == LIBRARY_CALL || k == HOST_CALL {
+            // A core operation reaches the Net or Cred it is handed, where holding one does not.
+            if let source.syntax.Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ei)) {
+                for j in low(args) .. high(args) {
+                    let b = reached_capability(c.types[int.widen(m.args[j].value.index)])
+                    w.facts.bits[fi] = w.facts.bits[fi] | (b & (NET_USE | CRED_USE))
+                }
+            }
+        } else if k == WRITE_BYTES || k == TERMINAL_QUERY {
+            w.facts.bits[fi] = w.facts.bits[fi] | stream_bit(if (c.target[i] & 1) == 1 { types.STDOUT } else { types.STDERR })
+        } else if k == STDIN_READ || k == STDIN_TRY_READ || k == STDIN_TERMINAL || k == STDIN_SECRET {
+            w.facts.bits[fi] = w.facts.bits[fi] | stream_bit(types.STDIN)
+        } else if k == ARGS_LEN || k == ARGS_GET {
+            w.facts.bits[fi] = w.facts.bits[fi] | stream_bit(c.target[i])
+        } else if k == HANDLE_CALL || k == HANDLE_TAKE {
+            match handle_call_authority(m, ei, fpkg == owner) {
+                Some(b) => {
+                    let src = if fpkg == owner && b & SECRET_USE != 0 { secret_source(m, c, nodes, f, ei) } else { SECRET_OTHER }
+                    if src == SECRET_PARAM && forwards_secret(f, fi, w.row) { w.facts.forwards[fi] = true }
+                    let sealed = src == SECRET_SEALED || (src == SECRET_PARAM && w.facts.forwards[fi])
+                    w.facts.bits[fi] = w.facts.bits[fi] | (if sealed { b & ~SECRET_USE } else { b })
+                },
+                None => {
+                    let at = match handle_call_target(m, ei) {
+                        Some((_, op)) => op,
+                        None => token_of(m, source.syntax.ExprId(index: ei)),
+                    }
+                    w.facts.unsupported[fi] = (if at == source.syntax.NO_TOKEN { f.name } else { at }, types.NO_TYPE)
+                },
+            }
+        } else if k == ENV_CALL {
+            w.facts.bits[fi] = w.facts.bits[fi] | ENV_USE
+        } else if k == STREAM_PROVIDER {
+            w.facts.bits[fi] = w.facts.bits[fi] | SERVED_STREAM
         }
-        for ei in nodes.exprs {
-            let i: u64 = int.widen(ei)
-            if i >= list.len(c.kind) { continue }
-            let k = c.kind[i]
-            if k == FUNCTION_VALUE {
-                shape[fi] = shape[fi] | SHAPE_VALUE
-            } else if k == HANDLE_CALL || k == HANDLE_TAKE {
-                if scheduled_operation(m, k, ei) { shape[fi] = shape[fi] | SHAPE_SCHEDULED }
-            } else if k == CODE_TYPE_TEXT || k == CODE_IDENTITY || k == CODE_REVISION {
-                shape[fi] = shape[fi] | SHAPE_DESCRIPTOR
-            } else if k == RECORD && m.records[int.widen(c.target[i])].finalizer != None {
-                shape[fi] = shape[fi] | SHAPE_DROPS
-            }
-            if k == FUNCTION || k == FUNCTION_VALUE {
-                if let Some(glue) = decoder && data_operation(m, int.widen(c.target[i]), "decode") {
-                    ir.push(mut reach, (int.narrow(fi), int.narrow(glue)))
-                }
-            }
-            if fpkg > STD_PACKAGE && fpkg != owner {
-                // A dependency's kinds answer to its row; its served output still needs the scheduler.
-                if k == STREAM_PROVIDER { streams[fi] = true }
-                if (k == FUNCTION || k == FUNCTION_VALUE) && int.widen(c.target[i]) < n_fn {
-                    ir.push(mut reach, (int.narrow(fi), c.target[i]))
-                }
-                continue
-            }
-            let t = c.types[i]
-            if k == FUNCTION || k == FUNCTION_VALUE {
-                let ci: u64 = int.widen(c.target[i])
-                if ci < n_fn && ci != fi {
-                    if let Some(inherited) = inherited_authority(m, c, is_test, owner, fpkg, ci) {
-                        if fpkg == owner && m.units[int.widen(m.functions[ci].unit)].package == owner {
-                            let src = if k == FUNCTION { secret_source(m, c, nodes, f, ei) } else { SECRET_OTHER }
-                            ir.push(mut secret_edges, (fi, ci, src))
-                        }
-                        ir.push(mut edges, (int.narrow(fi), c.target[i], inherited))
-                    } else {
-                        ir.push(mut reach, (int.narrow(fi), c.target[i]))
-                    }
-                }
-            } else if k == LIBRARY_CALL && c.target[i] == types.CLOCK {
-                bits[fi] = bits[fi] | CLOCK_USE
-                provides_clock[fi] = true
-            } else if k == LIBRARY_CALL && c.target[i] == types.RANDOM {
-                bits[fi] = bits[fi] | RANDOM_PROVIDER | RANDOM_USE
-            } else if k == LIBRARY_CALL || k == HOST_CALL {
-                // A core operation reaches the Net or Cred it is handed, where holding one does not.
-                if let source.syntax.Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ei)) {
-                    for j in low(args) .. high(args) {
-                        let b = reached_capability(c.types[int.widen(m.args[j].value.index)])
-                        bits[fi] = bits[fi] | (b & (NET_USE | CRED_USE))
-                    }
-                }
-            } else if k == WRITE_BYTES || k == TERMINAL_QUERY {
-                bits[fi] = bits[fi] | stream_bit(if (c.target[i] & 1) == 1 { types.STDOUT } else { types.STDERR })
-            } else if k == STDIN_READ || k == STDIN_TRY_READ || k == STDIN_TERMINAL || k == STDIN_SECRET {
-                bits[fi] = bits[fi] | stream_bit(types.STDIN)
-            } else if k == ARGS_LEN || k == ARGS_GET {
-                bits[fi] = bits[fi] | stream_bit(c.target[i])
-            } else if k == HANDLE_CALL || k == HANDLE_TAKE {
-                match handle_call_authority(m, ei, fpkg == owner) {
-                    Some(b) => {
-                        let src = if fpkg == owner && b & SECRET_USE != 0 { secret_source(m, c, nodes, f, ei) } else { SECRET_OTHER }
-                        if src == SECRET_PARAM && forwards_secret(f, fi, entry) { forwards[fi] = true }
-                        let sealed = src == SECRET_SEALED || (src == SECRET_PARAM && forwards[fi])
-                        bits[fi] = bits[fi] | (if sealed { b & ~SECRET_USE } else { b })
-                    },
-                    None => {
-                        let at = match handle_call_target(m, ei) {
-                            Some((_, op)) => op,
-                            None => token_of(m, source.syntax.ExprId(index: ei)),
-                        }
-                        unsup[fi] = (if at == source.syntax.NO_TOKEN { f.name } else { at }, types.NO_TYPE)
-                    },
-                }
-            } else if k == ENV_CALL {
-                bits[fi] = bits[fi] | ENV_USE
-            } else if k == STREAM_PROVIDER {
-                bits[fi] = bits[fi] | SERVED_STREAM
-            }
-            if t != types.CAUSES && (types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE) {
-                if unit_source && fpkg == owner && t == types.TELEMETRY_SOURCE { continue }
-                if reached_capability(t) == 0 && !kindless(t) {
-                    let at = token_of(m, source.syntax.ExprId(index: ei))
-                    unsup[fi] = (if at == source.syntax.NO_TOKEN { f.name } else { at }, t)
-                } else { bits[fi] = bits[fi] | held_capability(t, fpkg <= STD_PACKAGE) }
-            }
+        if t != types.CAUSES && (types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE) {
+            if w.unit_source && fpkg == owner && t == types.TELEMETRY_SOURCE { continue }
+            if reached_capability(t) == 0 && !kindless(t) {
+                let at = token_of(m, source.syntax.ExprId(index: ei))
+                w.facts.unsupported[fi] = (if at == source.syntax.NO_TOKEN { f.name } else { at }, t)
+            } else { w.facts.bits[fi] = w.facts.bits[fi] | held_capability(t, fpkg <= STD_PACKAGE) }
         }
     }
+}
+
+fn end_facts(m: source.syntax.Module, take w: FactsWalk) -> AuthorityFacts {
+    let FactsWalk(facts: take walked, ..) = take w
+    let mut facts = take walked
     // A Compiler call exchanges its request over a stream the grant opened, so no Net is reached.
-    for fi in 0u64 .. n_fn {
+    for fi in 0u64 .. list.len(facts.bits) {
         if compiler_unit(m, m.functions[fi].unit) {
-            bits[fi] = bits[fi] & ~(NET_USE | HALF_USE)
+            facts.bits[fi] = facts.bits[fi] & ~(NET_USE | HALF_USE)
         }
     }
-    Ok(AuthorityFacts(
-        bits: take bits, clock: take provides_clock, unsupported: take unsup, edges: take edges,
-        secret_edges: take secret_edges, forwards: take forwards, streams: take streams, reach: take reach, shape: take shape,
-    ))
+    take facts
+}
+
+fn authority_facts(
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], scope: AuthorityScope, read: List[bool],
+) -> Result[AuthorityFacts, Refusal] {
+    let mut w = begin_facts(m, c, entry, local_base, scope)?
+    let mut nodes = bare_nodes(0)
+    facts_before(m, c, read, list.len(m.functions), mut nodes, mut w)
+    Ok(end_facts(m, take w))
 }
 
 // Refuses an entry or test that reaches more than `mask`, its declared grants, allows. `facts` may
@@ -1138,7 +1218,7 @@ fn judge_authority(
         changed = false
         for (a, b, src) in secret_edges {
             if forwards[b] && src == SECRET_PARAM && !forwards[a]
-                && (a >= known || forwards_secret(view m.functions[a], a, entry)) {
+                && (a >= known || forwards_secret(view m.functions[a], a, entry.row)) {
                 forwards[a] = true
                 changed = true
             }
