@@ -45,10 +45,10 @@ implementation lane starts.
 | `StoreHorizon.tla` | The reclaim horizon of a Bucket Place (§12.6 "The reclaim horizon", §12.3 "Retiring a Place with a window", §15.3 "A retired Place as a source"): policy revisions installed r + 1 over r, scoped Fleet time, the run and its selection, residuals of a shortened window, the base index trimmed by whole chunk, reclaim after the publish only, a claim, late DELETEs, and removal with a receipt before the terminal CAS and an erase gated on the end of every window. See "The reclaim horizon" below. |
 | `StoreSequence.tla` | A collection rebuilt under a new id beside its writers: the cut that installs it keeps every live row, loses no issued sequence number, revives no erased row, and refuses writes through the old handle. |
 | `StoreForkJournal.tla` | A live-head fork's journal durability, apart from checkpoint publication (`store-fork.hirsel` `fork_live`): prepare, send, sync, install and return, a crash between any two (a lost acknowledgement), reopen from the MANIFEST and the journal's durable prefix, cuts and `delete_branch`. See "Fork journal durability" below. |
-| `StoreCommitPath.tla` | An acknowledged Directory write (§3.1 to §3.6, §11.12a TEND-5): commits beside the journal worker and a tended cut, segment creation, both MANIFEST slots, removal, and recovery step by step, with a process death or a power cut between any two steps and one damaged frame or slot. See "Commit path" below. |
+| `StoreCommitPath.tla` | An acknowledged Directory write (§3.1 to §3.6, §11.12a TEND-5): commits beside the journal worker and a tended cut, segment creation, the chain of checkpoint index files, both MANIFEST slots, removal, and recovery step by step, with a process death or a power cut between any two steps and one damaged frame or slot. See "Commit path" below. |
 | `StoreHeadClaim.tla` | A standalone Bucket Place's head (§12.3): genesis, claim and advance as conditional PUTs that can be lost, land late or be sent twice, with opens that can die at any step. See "Bucket head claims" below. |
-| `StorePurge.tla` | Directory reclamation (§15.6): cuts that move live values out of partly live packs, removal under pins and reader leases, and what `PurgeVerified` and `PurgeBlocked` promise about the bytes on disk, with a process death or a power cut between any two steps. See "Directory purge" below. |
-| `StoreCapture.tla` | An online backup (§15.1, §15.2) from a Directory or a Bucket: the copy runs file by file while the writer commits and cuts, with a crash of either side. For a Bucket also a takeover, a retired Place and a restore that reads it with no lease. See "Backup and restore" below. |
+| `StorePurge.tla` | Directory reclamation (§15.6): cuts that move live values out of partly live packs and tables out of older index files, removal under pins and reader leases, and what `PurgeVerified` and `PurgeBlocked` promise about the bytes on disk, with a process death or a power cut between any two steps. See "Directory purge" below. |
+| `StoreCapture.tla` | An online backup (§15.1, §15.2) from a Directory or a Bucket: the copy runs file by file, a Directory's index files included, while the writer commits and cuts, with a crash of either side. For a Bucket also a takeover, a retired Place and a restore that reads it with no lease. See "Backup and restore" below. |
 | `StoreRestore.tla` | A writable restore into a Directory (§15.3 R1 to R5) or a Bucket: retries, two processes at once, and a process death or a power cut between any two steps. For a Bucket also lost replies, late and repeated creates, another attempt, and a Place given up. See "Backup and restore" below. |
 | `StoreSecondStart.tla` | Several starts of one Place on one host and one stream (§12.11.4, §12.11.5): sealed tails read at their own epoch, and which acknowledgements stand. See "Second start on one host" below. |
 | `StoreSnapshot.tla` | Snapshots held through checkpoints, compaction and pack removal, on a Directory and on a Bucket (§13.5): what a lease keeps, how it ends, and promotion to a pin. See "Held snapshots" below. |
@@ -122,7 +122,7 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `AckedSurvives` (`StoreCommitPath`) | §3.6; L3 | A commit that was acknowledged, or that an earlier open served, is in every later open, also when one MANIFEST slot is lost. |
 | `PrefixOnly` | §3.3 | An open serves a prefix of what the crashed writer had committed. |
 | `AnswerSurvives` | §3.2; §11.12 | A call that returned with a cut's generation finds that generation, or a later one, after a crash. |
-| `NoFalseCorrupt` | §3.4 | No crash makes an open refuse. Only a damaged frame may; one lost slot may not. |
+| `NoFalseCorrupt` | §3.4 | No crash makes an open refuse. Only a damaged frame may; one lost slot may not. At every step each index file that either MANIFEST slot or the running writer names has a durable name. |
 | `DamageRefused` | §3.4, the residual | After a process death, an acknowledged frame that has gone bad is refused, never dropped as a torn tail. |
 | `LossBounded` | §3.4, the residual | Unless a power cut tore END, a damaged frame costs at most the `end_groups` acknowledged groups past the synced END. |
 | `AckedInHead` (`StoreHeadClaim`) | §12.3 Q5 "Safety"; L3 | An acknowledged entry is in the history of every later head. |
@@ -132,10 +132,10 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `LostIsLost` | §12.3 steps 5 and 6 | After `Lost`, another holder has the store. The open's own claim never applied, or a later claim replaced it before its CLAIM entry was acknowledged. |
 | `OpenRecorded` | §12.3 step 6 | An open store has its CLAIM entry in the history. |
 | `FreshReads` | §12.3 `fresh_snapshot` | A fresh read has every entry acknowledged before its GET. |
-| `SlotsUsable` (`StorePurge`) | §15.6; §3.4 | At every step either MANIFEST slot opens the store: its packs are synced and hold every value the head and the pin read, and its journal gives the current rows. |
+| `SlotsUsable` (`StorePurge`) | §15.6; §3.4 | At every step either MANIFEST slot opens the store: its packs are synced and hold every value the head and the pin read, its listed index files are synced and hold a table for each pack, and its journal gives the current rows. |
 | `LeaseReadable` | §15.6 | A reader's files stay until it releases them. |
-| `CertHolds` | §15.6 | After `PurgeVerified` no file holds a value the current rows don't, and a scoped `PurgeBlocked` leaves only the named holds' values. A power cut brings none back. |
-| `ImageIsPoint` (`StoreCapture`) | §15.1, §15.2 | A stamped image holds exactly the state at the moment the lease was taken, whatever ran during the copy. |
+| `CertHolds` | §15.6 | After `PurgeVerified` no file holds a value the current rows don't, and a scoped `PurgeBlocked` leaves only the named holds' values. A table counts as its pack's values, and no listed index file holds a removed pack's table. A power cut brings none back. |
+| `ImageIsPoint` (`StoreCapture`) | §15.1, §15.2 | A stamped image holds exactly the state at the moment the lease was taken, whatever ran during the copy. From a Directory it also holds exactly the index files that MANIFEST lists, and so a table for each of its packs. |
 | `CaptureReads` | §15.1 | Every file the copy still needs exists. A Bucket backup can miss one only after another holder took the Place, and a read with no lease can always miss one; both then fail or start over. |
 | `MissingMoved` | §15.2 | A read of a Place with no lease misses an object only if the head moved or the Place is retired, so NotFound under an unmoved head is damage. |
 | `PointDurable` | §15.1 | The source still has the captured point after any crash. |
@@ -173,11 +173,11 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreRetention` v2164, tail base on (`retention_tail`) | no error; 270,388 distinct states, depth 22, about 6 min on 2 workers |
 | `StoreRetention` count3157 (3157's rejected rule) | no error; 610,802 distinct states, depth 22, about 34 min on 2 workers |
 | `StoreForkJournal` (`fork_journal`: two names, ids up to 3, two crashes) | no error; 2,012 distinct states, depth 30, about 1 s on 2 workers |
-| `StoreCommitPath` (`commit_path`: four commits, groups of two, END synced after every group, four segments, two generations, two crashes, one damaged frame or slot) | no error; 2,176,520 distinct states, depth 61. Its 14 mutants are caught and its 6 witnesses reached, each in under 5 s |
+| `StoreCommitPath` (`commit_path`: four commits, groups of two, END synced after every group, four segments, two generations, two crashes, one damaged frame or slot) | no error; 9,805,347 distinct states, depth 68, 3 min 20 s on 2 workers. Its witnesses are reached. Before index files were modelled its 14 mutants were caught; they have not run since |
 | `StoreHeadClaim` (`head_claim`: three opens, each writing only its CLAIM entry) | no error; 752,311 distinct states, depth 30, 15 s on 2 workers |
 | `StoreHeadClaim` (`head_claim_writes`: two opens, three more writes) | no error; 63,975 distinct states, depth 37, 2 s on 2 workers. The module's 9 mutants are caught and its 6 witnesses reached, each in under 3 s |
-| `StorePurge` (`purge`: two values, one pin, one lease, seven files, one crash) | no error; 1,262,605 distinct states, depth 49, 16 s on 2 workers. Its 10 mutants are caught and its 5 witnesses reached |
-| `StoreCapture` (`capture`: three frames, two cuts, one crash) | no error; 139,411 distinct states, depth 20. Its 6 mutants are caught and its 4 witnesses reached |
+| `StorePurge` (`purge`: two values, one pin, one lease, seven files, one crash) | no error; 17,237,086 distinct states, depth 54, 8 min 15 s on 2 workers. Its witnesses are reached. Before index files were modelled its 10 mutants were caught; they have not run since |
+| `StoreCapture` (`capture`: three frames, two cuts, one crash) | no error; 2,680,227 distinct states, depth 24, 38 s on 2 workers. Its witnesses are reached. Before index files were modelled its 6 mutants were caught; they have not run since |
 | `StoreCapture` (`capture_bucket`: two frames, two cuts, one crash) | no error; 1,755,296 distinct states, depth 24. Its 6 mutants are caught and its 6 witnesses reached |
 | `StoreRestore` (`restore`: two processes, two packs, two crashes) | no error; 572 distinct states, depth 17. Its 6 mutants are caught and its 5 witnesses reached |
 | `StoreRestore` (`restore_bucket`: two processes on one attempt, two packs, one retry) | no error; 1,140,527 distinct states, depth 42 |
@@ -210,7 +210,7 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreHorizon` mutants and witnesses | 14 of 14 caught, each in under 25 s, and 9 of 9 reached, each in under 3 s |
 | `StoreSequence` (`sequence`) | no error; 6,748 distinct states, depth 16 |
 | Mutants | 159 of 159 caught (21 `StoreRetention` including the four in-place mutants above, 14 each `StoreHorizon`, `StoreRestore` and `StoreCommitPath`, 12 `StoreCapture`, 10 `StorePurge`, 9 `StoreHeadClaim`, 8 `StoreSnapshot`, 6 each `StoreSecondStart` and `StoreErase`, 8 each `StoreStreamPark` and `StoreInPlace`, 6 `StoreSequence`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
-| Reachability witnesses | 129 of 129 reached, each in under 8 s: 6 each on `StoreCommitPath` and `StoreHeadClaim`, 5 on `StorePurge`, 10 on `StoreCapture`, 11 on `StoreRestore`, 6 each on `StoreSecondStart`, `StoreSnapshot` and `StoreErase`, 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
+| Reachability witnesses | 129 of 129 reached, each in under 8 s: 6 each on `StoreCommitPath` and `StoreHeadClaim`, 5 on `StorePurge`, 10 on `StoreCapture`, 11 on `StoreRestore`, 6 each on `StoreSecondStart`, `StoreSnapshot` and `StoreErase`, 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses. The six for index files are reached too: `NoIndexOrphan` and `NoIndexGone` on `StoreCommitPath`, `NoChain`, `NoPartMoved` and `NoDeadTable` on `StorePurge`, `NoIndexLeased` on `StoreCapture`, all six in 29 s together |
 | §3.9 models (`models/`) | 40 of 40 laws pass, about 30 s |
 | Whole default run | 2,020 s on 2026-11-30 (shared host; the two retention baselines are most of it). Hosted CI splits it into one cell per module |
 
@@ -513,8 +513,16 @@ settled frame or one MANIFEST slot may then go bad.
 
 Between groups the worker may also write zeros past the last frame, and later groups land on them.
 
+The checkpoint index is a chain of files. The run starts with two of them, from earlier checkpoints.
+A cut writes a third and moves any choice of the older tables into it, so either old file, both or
+neither leaves. `NoFalseCorrupt` includes `IndexHeld`, which catches these wrong orders:
+
+- the first slot replaced before the directory sync that makes the new file's name durable;
+- an old index file removed before both slots name the new directory;
+- an open that sweeps an index file the selected MANIFEST names, or sweeps while the slots differ.
+
 What it leaves out: when a zero step is due, pack contents, FORK frames, failed host calls (§3.8), readers,
-and the Bucket's HEAD. Removals are durable at once, because a leftover below `first_live` is never
+the Bucket's HEAD, a repairing open, and an index file emptied in part (`StorePurge`). Removals are durable at once, because a leftover below `first_live` is never
 read. The verdict on each open is taken where the writer starts.
 
 ## Bucket head claims
@@ -541,8 +549,20 @@ dry run may not sync, so `CertHolds` does not cover its answer across a power cu
 stopped Store with nothing left to remove syncs too, because an earlier purge may have died between
 its unlinks and its sync (`StoppedAnswer`, `purge_recovers_at_every_barrier`).
 
-What it leaves out: page levels, stale separators, Tiered's deferred frees, the probe allowance, an
-inventory that cannot be read, and torn slots and journal tails (`StoreCommitPath`).
+Each cut adds one index file with the new pack's table. An ordinary cut also empties any choice of
+the older files, and may move some tables out of one more; that one stays listed with tables nobody
+uses. A file with no live table stays at most one cut longer. A pass's cut empties every file with
+an unused table. The wrong orders, by invariant:
+
+- `SlotsUsable`: a slot names an index file that is not synced, or a cut removes one while the
+  other slot lists it, or drops a file from the list before all its live tables moved.
+- `LeaseReadable`: a cut removes an index file a reader holds.
+- `CertHolds`: a purge answers while an index file, listed or left on disk, holds a removed pack's
+  table, or before its removal is synced.
+
+What it leaves out: index nodes that still name a removed pack (they hold no values), page levels,
+stale separators, Tiered's deferred frees, the probe allowance, an inventory that cannot be read, and
+torn slots and journal tails (`StoreCommitPath`).
 
 ## Backup and restore
 
@@ -550,6 +570,11 @@ inventory that cannot be read, and torn slots and journal tails (`StoreCommitPat
 the image can be compared with the captured point frame by frame. The case that matters most is a
 frame that was written but never acknowledged when a writer died: it stays in its segment, past the
 end recovery gives the successor, and the copy must stop before it.
+
+From a Directory the lease and the copy include every index file the MANIFEST lists. The run starts
+with one, and each cut adds one and empties any choice of the others, so files leave the list while
+the copy still needs them. `CaptureReads` catches one removed under the lease. `ImageIsPoint` catches
+a copy that takes only the newest index file, or the list of a later MANIFEST.
 
 `StoreRestore` keeps two values for each name, the one a process sees and the one on disk. A power
 cut picks either, name by name. Its unmodified run first failed `OpenWhole`: a try that died between

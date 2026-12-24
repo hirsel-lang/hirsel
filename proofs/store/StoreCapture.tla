@@ -8,6 +8,12 @@
  * moves the head's frames into packs (all of them when it compacts), publishes, then
  * unlinks what the MANIFEST no longer lists.
  *
+ * A Directory's MANIFEST also names a chain of index files: each listed pack has its table in
+ * one of them. A cut writes a new one, moves the tables of any older ones into it, and
+ * those leave the list. The run starts with one index file, which holds an older table. A
+ * Bucket has no such files. Index files are copied first, and copied and removed in id
+ * order: a cut can still land before any copy, so the order hides no lost file.
+ *
  * `begin_backup` waits until every acknowledged frame is durable, then takes the
  * MANIFEST, the terminal segment's end and the lease in one writer step. The copy
  * reads packs whole, a middle segment through its successor's `prev_end` and the
@@ -50,14 +56,14 @@ VARIABLES
     sent,       \* frames written to the open segment, not acknowledged
     packs,      \* pack id -> frames; ids are cut numbers
     segs,       \* segment id -> [all, upto]: its bytes, and the part before its end
-    names,      \* files present: <<"p", i>> and <<"j", i>>
-    man,        \* MANIFEST: [packs, first]
+    names,      \* files present: <<"p", i>>, <<"j", i>> and, for an index file, <<"x", i>>
+    man,        \* MANIFEST: [packs, first, tab, ixs]; tab gives a pack's index file
     open,       \* the open segment
     cuts, crashes,
     lease,      \* files the copy still needs
     job,        \* the capture: [on, man, term, end, h]
     todo,       \* files still to copy
-    img,        \* frames copied and synced
+    img,        \* frames copied and synced, and index files as Ix(i)
     imgSoft,    \* frames copied, not synced
     stamp,      \* EXPORT is in the target
     missing,    \* the copy found no file
@@ -71,13 +77,19 @@ vars == <<n, state, sent, packs, segs, names, man, open, cuts, crashes, lease, j
 
 Ids == 0..(MaxCut + MaxCrash + 1)
 NoSeg == [all |-> {}, upto |-> {}]
-NoJob == [on |-> FALSE, man |-> [packs |-> {}, first |-> 0], term |-> 0, end |-> {}, h |-> {}]
+NoTab == [i \in Ids |-> 0]
+Ix(i) == MaxFrame + 1 + i
+\* The cut with id i writes index file i; 0 is there from the start. tab[0] is the older table.
+NoMan == [packs |-> {}, first |-> 0, tab |-> NoTab, ixs |-> {}]
+NoJob == [on |-> FALSE, man |-> NoMan, term |-> 0, end |-> {}, h |-> {}]
 Listed(m, last) == {<<"p", i>> : i \in m.packs} \cup {<<"j", i>> : i \in m.first..last}
+                   \cup {<<"x", i>> : i \in m.ixs}
 
 Init ==
     /\ n = 0 /\ state = {} /\ sent = {}
     /\ packs = [i \in Ids |-> {}] /\ segs = [i \in Ids |-> NoSeg]
-    /\ names = {<<"j", 0>>} /\ man = [packs |-> {}, first |-> 0] /\ open = 0
+    /\ man = IF Bucket THEN NoMan ELSE [NoMan EXCEPT !.ixs = {0}]
+    /\ names = Listed(man, 0) /\ open = 0
     /\ cuts = 0 /\ crashes = 0
     /\ lease = {} /\ job = NoJob /\ todo = {} /\ img = {} /\ imgSoft = {} /\ stamp = FALSE
     /\ missing = FALSE /\ kind = "directory" /\ taken = FALSE /\ retired = FALSE /\ tails = 0
@@ -106,8 +118,14 @@ Cut(compact) ==
         held == UNION {packs[i] : i \in kept}
     IN /\ cuts < MaxCut /\ sent = {} /\ ~retired /\ cuts' = cuts + 1
        /\ packs' = [packs EXCEPT ![id] = state \ held]
-       /\ names' = names \cup {<<"p", id>>, <<"j", id>>}
-       /\ man' = [packs |-> kept \cup {id}, first |-> id]
+       /\ \E drop \in SUBSET man.ixs :
+            LET ixs == IF Bucket THEN {} ELSE {id} \cup (man.ixs \ drop)
+                tab == [i \in Ids |-> IF Bucket \/ i \notin kept \cup {0, id} THEN 0
+                                      ELSE IF i = id \/ man.tab[i] \in drop THEN id
+                                      ELSE man.tab[i]]
+            IN /\ man' = [packs |-> kept \cup {id}, first |-> id, tab |-> tab, ixs |-> ixs]
+               /\ names' = names \cup {<<"p", id>>, <<"j", id>>}
+                                \cup (IF Bucket THEN {} ELSE {<<"x", id>>})
        /\ open' = id
        /\ UNCHANGED <<n, state, sent, segs, crashes>> /\ UNCHANGED Copying
 
@@ -120,6 +138,8 @@ TailHeld(f) ==
 Unlink(f) ==
     /\ f \in names /\ (retired \/ f \notin Listed(man, open))
     /\ (f \notin lease /\ ~TailHeld(f)) \/ Mutant = "unlink_leased"
+    /\ f[1] = "x" => \A i \in 0..(f[2] - 1) :
+         <<"x", i>> \in names => <<"x", i>> \in Listed(man, open) \cup lease
     /\ names' = names \ {f}
     /\ UNCHANGED <<n, state, sent, packs, segs, man, open, cuts, crashes>> /\ UNCHANGED Copying
 
@@ -195,6 +215,7 @@ Replan ==
 
 Bytes(f) ==
     IF f[1] = "p" THEN packs[f[2]]
+    ELSE IF f[1] = "x" THEN {Ix(f[2])}
     ELSE IF Bucket
          THEN IF Mutant = "list_entries" THEN segs[f[2]].all ELSE segs[f[2]].upto \cap job.h
     ELSE IF f[2] = job.term
@@ -203,12 +224,14 @@ Bytes(f) ==
 
 CopyFile(f) ==
     /\ job.on /\ f \in todo
+    /\ \A i \in Ids : <<"x", i>> \in todo => f[1] = "x" /\ f[2] <= i
     /\ IF f \in names
        THEN imgSoft' = imgSoft \cup Bytes(f) /\ UNCHANGED missing
        ELSE missing' = TRUE /\ UNCHANGED imgSoft
     \* `live_manifest`: the list comes from the MANIFEST as it is now.
     /\ todo' = IF Mutant = "live_manifest"
-               THEN (todo \ {f}) \cap ({<<"p", i>> : i \in man.packs} \cup {<<"j", i>> : i \in Ids})
+               THEN (todo \ {f}) \cap ({<<"p", i>> : i \in man.packs} \cup {<<"j", i>> : i \in Ids}
+                                          \cup {<<"x", i>> : i \in man.ixs})
                ELSE todo \ {f}
     /\ UNCHANGED <<lease, job, img, stamp, kind, taken, retired, tails>> /\ UNCHANGED Source
 
@@ -224,7 +247,7 @@ Stamp ==
 
 Next ==
     \/ Write \/ Ack \/ Cut(TRUE) \/ Cut(FALSE) \/ SourceCrash
-    \/ \E f \in {"p", "j"} \X Ids : Unlink(f) \/ CopyFile(f)
+    \/ \E f \in {"p", "j", "x"} \X Ids : Unlink(f) \/ CopyFile(f)
     \/ Begin \/ SyncImage \/ Stamp
     \/ Takeover \/ Retire \/ Tail \/ Replan \/ \E k \in {"writer", "place"} : BeginBucket(k)
 
@@ -233,8 +256,12 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* Safety.
 
+\* The image has the index files the captured MANIFEST lists, and with them every pack's table.
+IndexCopied ==
+    /\ {i \in Ids : Ix(i) \in img} = job.man.ixs
+    /\ ~Bucket => \A p \in job.man.packs \cup {0} : Ix(job.man.tab[p]) \in img
 \* A stamped capture is the store as it was at the lease, whatever ran during the copy.
-ImageIsPoint == stamp => img = job.h
+ImageIsPoint == stamp => img \cap (1..MaxFrame) = job.h /\ IndexCopied
 \* The copy finds every file it was given.
 CaptureReads == missing => (kind = "writer" /\ taken) \/ kind = "place"
 \* A read with no lease misses an object only once the head has moved, so NotFound under an
@@ -254,4 +281,6 @@ NoTakenCopy   == ~(stamp /\ kind = "writer" /\ taken /\ ~retired /\ man # job.ma
 NoTakenMiss   == ~(missing /\ kind = "writer" /\ ~retired)
 NoRetiredCopy == ~(stamp /\ kind = "place" /\ retired /\ man = job.man /\ job.h # {})
 NoOrphan      == ~(stamp /\ \E i \in job.man.first..open : segs[i].all # segs[i].upto /\ i < open)
+NoIndexLeased == ~(stamp = FALSE /\ \E i \in Ids : <<"x", i>> \in lease /\ i \notin man.ixs
+                   /\ <<"x", i>> \in todo /\ cuts = MaxCut)
 =============================================================================
