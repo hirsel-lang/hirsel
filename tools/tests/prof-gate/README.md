@@ -15,7 +15,9 @@ Each case prints one line, and any `RED` or `BUSY` line fails the gate:
 - `RED`: it doesn't, with what was found and expected.
 - `BUSY`: other work left the program too little processor time for an answer. Nothing was
   checked; run the gate again on a quieter machine. A wrong time is `BUSY` only if, by
-  `/proc/schedstat`, programs waited for a processor for at least as long as it is off.
+  `/proc/schedstat`, programs waited for a processor for at least as long as it is off. The
+  kernel also lowers its sampling limit by itself, and a capture is `BUSY` if that refuses the
+  rate the gate had chosen.
 - `gap`: this machine or this kit can't show it, so nothing was checked.
 
 ## Where the answers come from
@@ -92,7 +94,14 @@ cp -R core/vendor "$work/vendor"
 HIRSEL_REPLAY_STATE="$work/state" "$h" run "$d/tape" --frozen --record "$work/known.tape"
 cc -O2 "$d/count.c" -o "$work/count"
 ln -s "$(dirname "$h")/toolchain/libexec/hirsel/prof" "$work/prof"
-printf '#!/bin/sh\nexec taskset -c %s "%s" "$@"\n' "$(taskset -cp $$ | sed 's/.*[^0-9]//')" "$h" > "$work/pinned"
+cat > "$work/pinned" <<EOF
+#!/bin/sh
+# Leaves the kernel's sampling limit, which may have dropped since \`ceiling\` was chosen.
+taskset -c $(taskset -cp $$ | sed 's/.*[^0-9]//') "$h" "\$@"
+code=\$?
+cat /proc/sys/kernel/perf_event_max_sample_rate > limit
+exit \$code
+EOF
 printf '#!/bin/sh\nexec "%s" "$@" 3> guest.out 4> guest.err\n' "$h" > "$work/reply"
 cat > "$work/timed" <<EOF
 #!/bin/sh
