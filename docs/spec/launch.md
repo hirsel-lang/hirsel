@@ -829,11 +829,10 @@ deployment service that only schedules deploys for others, never forwards a raw 
 selects a publication the host has recorded, by its R, or submits source, which the host
 publishes itself with the normal checker, using the host's own compiler caches and package
 images and the bounds below. A publication is the same R whichever cache answered. The operator approves the grant bindings for each deploy.
-A recipe that grants `Foreign=D` is deployed only when the request passes `--grant Foreign=D`
-itself, and the deploy's output shows, before any child runs,
-the interface, target, selected archive digest and recipe of each such grant
-([FFI-4](foreign.md#ffi-4-the-foreign-capability)). A recipe that grants `Exec=FILE NAME`
-is deployed only when the request passes that grant itself. The host then loads the
+`hirsel deploy` takes no `--grant`: the plan's grant diff names each `Foreign` and `Exec`
+grant, and `hirsel op decide` settles a plan that holds. The deploy's output shows, before any
+child runs, the interface, target, selected archive digest and recipe of each `Foreign` grant
+([FFI-4](foreign.md#ffi-4-the-foreign-capability)). For `Exec=FILE NAME` the host loads the
 policy from `FILE`, resolved against the place's working directory, and compares its digest
 with the binding's before any child of the attempt runs. Preview, prepare and serving each
 check the digest again, and refuse to start on a different one
@@ -3480,8 +3479,8 @@ class to have no live births and no outstanding retirements at review and
 approval. A class can use immutable data files without declaring an origin.
 
 The operator approves the class line in the deploy decision before the host admits
-templates. Changing any of the approved facts holds for a new decision. The CLI's
-`--approve all` stops at that decision so the operator can review the exact plan. An approval
+templates. Changing any of the approved facts holds for a new decision, so that the
+operator can review the exact plan. An approval
 binds the values in the ceiling, including each network rule and each named Secret or
 Cred binding with its source and uses. The same inclusion check requires the class
 ceiling to contain the template's verified grants. A `Dir`, `Secret`, `Cred`, `Foreign`,
