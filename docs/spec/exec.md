@@ -294,8 +294,9 @@ returns `Denied` when one of them refuses it:
 
 - No argument, at any position, is a program option: none starts with "--hirsel-".
 - Each variable is one that the helper declares, is given once, and does not start with
-  `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. The build refuses a declaration of such a name. The
-  helper receives nothing else, so it never inherits a variable.
+  `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. The build refuses a declaration of such a name, except
+  [`HIRSEL_CONFINED`](app.md#behind-a-launcher), which a start refuses all the same. The helper
+  receives nothing else, so it never inherits a variable.
 - `dir` is `"."` and `path` is empty. The helper starts in the working directory of the
   program that starts it.
 
