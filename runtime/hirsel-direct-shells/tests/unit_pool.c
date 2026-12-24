@@ -277,7 +277,8 @@ static uint8_t metered_entry(Word ctx, Word *result, Word *input) {
 static void completion_credit(Word ctx, Word n) {
     Word initial = budget(ctx), answer = 0, capacity = 1;
     Unit unit = {.bridge=metered_entry, .layout=words, .input={8}, .output={8}};
-    assert(hirsel_core_step_enter(ctx, 0, n));
+    Word bound1[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound1, n));
     Word set = completion(ctx, 0, &capacity).written;
     UnitSpawn child = hirsel_core_spawn_unit(ctx, 10, 1024, &n, &unit, 11);
     assert(child.task && !child.status);
@@ -578,7 +579,8 @@ static void foreign_calls(void) {
 }
 
 static uint8_t stepped(Word ctx, Word *result, Word *input) {
-    assert(hirsel_core_step_enter(ctx, 0, 65539));
+    Word bound2[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound2, 65539));
     assert(!hirsel_core_work_steps(ctx, 65536, 0, 0, 311));
     assert(hirsel_core_direct_yield(ctx) && hirsel_core_step_remaining(ctx) == 3);
     assert(!hirsel_core_work_steps(ctx, 3, 0, 0, 312));

@@ -308,7 +308,8 @@ static bool stops(Word ctx, Word op, Word a, Word b, Word packed) {
 // Steps left of `steps` after the call, or all ones once they ran out.
 static Word spend(Word ctx, Word steps, uint8_t expected, Word op, Word a, Word b) {
     Word out;
-    assert(hirsel_core_step_enter(ctx, 0, steps));
+    Word bound1[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound1, steps));
     uint8_t status = run(ctx, &act_task, 0, &out, op, a, b);
     Word left = hirsel_core_step_remaining(ctx);
     Pair caught = hirsel_core_step_catch(ctx);
@@ -443,7 +444,8 @@ static void loan_cases(Word ctx) {
     assert(run(ctx, &act_owned, key, blocked, COUNT, 0, 0) == 1 && said(ctx, "foreign instance discarded", 9));
     // 20,000 bytes are two granules in, and two more back when exclusive.
     Word sizes[][2] = {{(Word)big, 20000}, {(Word)big, 5000}};
-    assert(hirsel_core_step_enter(ctx, 0, 100));
+    Word bound2[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound2, 100));
     assert(!hirsel_core_contained_call_v4(ctx, &measure, 0, 0, sizes[0], &out, 9) && out == 25000 && hirsel_core_step_remaining(ctx) == 94);
     hirsel_core_step_leave(ctx);
 }

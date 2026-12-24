@@ -98,12 +98,14 @@ static void check_inputs(Word ctx, Word *args, Word bad) {
     assert(length(ctx, key, "p=tls-unique,," FIRST, SERVER "1000001").error == 3);
     assert(length(ctx, key, "p=tls-server-end-point,," FIRST, SERVER "4096").error == 4);
     assert(ok(length(ctx, key, "y,,n=,r=" NONCE, SERVER "1000000,x=one")) == strlen(PROOF));
-    assert(hirsel_core_step_enter(ctx, 0, 4095));
+    Word bound1[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound1, 4095));
     assert(start(ctx, args).status == 1);
     Catch c = hirsel_core_step_catch(ctx);
     assert(c.caught && c.site == 77);
     assert(hirsel_core_limit_enter(ctx, 31).ptr);
-    assert(hirsel_core_step_enter(ctx, 0, 4096));
+    Word bound2[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound2, 4096));
     Outcome r = start(ctx, args);
     assert(!r.status && r.error == 6 && r.value == 32 && r.written == 31);
     assert(hirsel_core_step_remaining(ctx) == 0);

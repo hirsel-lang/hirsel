@@ -228,7 +228,8 @@ static void public_counts(Word ctx) {
     hirsel_core_limit_exit(ctx);
     assert(hirsel_core_limit_enter(ctx, 65600 + 40000).ptr);
     refused(make(ctx, shorts), 2, 0, 0);
-    assert(hirsel_core_step_enter(ctx, 0, 200));
+    Word bound1[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound1, 200));
     Word r = ok(make(ctx, s));
     refused(add(ctx, r, other), 1, 0, 0);
     refused(add(ctx, r, shorts), 2, 0, 0);
@@ -244,7 +245,8 @@ static void public_counts(Word ctx) {
     }
     pad(26000);
     Bytes out = {storage, 0, SIZE}, small = {storage, 0, 16};
-    assert(hirsel_core_step_enter(ctx, 0, 1 + 1536));
+    Word bound2[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound2, 1 + 1536));
     assert(!ok(feed(ctx, r, input, 1, &out)));
     refused(add(ctx, r, s), 2, 0, 0);
     assert(!ok(feed(ctx, r, input + 1, HOLD - 1, &out)));

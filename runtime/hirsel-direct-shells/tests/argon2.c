@@ -45,7 +45,8 @@ static void check(Outcome r, Word value, Word error, Word written, uint8_t statu
 }
 
 static void refuse(Word ctx, Word handle, Word *args, uint8_t mode, Word requested, Word available) {
-    assert(hirsel_core_step_enter(ctx, 0, 1));
+    Word bound1[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound1, 1));
     check(hirsel_core_host_io(ctx, 236, handle, args, mode, 42),
           requested, requested ? 2 : 1, available, 0);
     assert(hirsel_core_step_remaining(ctx) == 0);
@@ -113,7 +114,8 @@ static void vector(Word ctx, Word *args, Word steps, const char *hex) {
     out.len = 1;
     out.cap = 1 + args[7];
     assert(strlen(hex) == 2 * args[7]);
-    assert(hirsel_core_step_enter(ctx, 0, steps));
+    Word bound2[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound2, steps));
     check(hirsel_core_host_io(ctx, 236, 0, args, 0, 42), 0, 0, 0, 0);
     assert(hirsel_core_step_remaining(ctx) == 0);
     hirsel_core_step_leave(ctx);
@@ -147,7 +149,8 @@ static void sealed(Word ctx, Bytes *password, Bytes *salt) {
     }
     r = hirsel_core_host_io(ctx, 236, other, args, 5, 42);
     assert(!r.status && r.error == 1 && !r.value);
-    assert(hirsel_core_step_enter(ctx, 0, 12288));
+    Word bound3[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound3, 12288));
     r = hirsel_core_host_io(ctx, 236, id, args, 5, 42);
     assert(!r.status && !r.error && r.value && hirsel_core_step_remaining(ctx) == 0);
     hirsel_core_step_leave(ctx);
@@ -183,7 +186,8 @@ static uint8_t exercise(Word ctx, Word cfg, Word result) {
 
     // All three calls share one exact workspace, including the failed work debit.
     assert(hirsel_core_limit_enter(ctx, 32768).ptr);
-    assert(hirsel_core_step_enter(ctx, 0, 96));
+    Word bound4[6];
+    assert(hirsel_core_step_enter(ctx, (Word)bound4, 96));
     check(hirsel_core_host_io(ctx, 236, 0, args, 0, 42), 0, 0, 0, 1);
     Catch caught = hirsel_core_step_catch(ctx);
     assert(caught.caught == 1 && caught.site == 42);
