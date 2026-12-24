@@ -257,8 +257,9 @@ def program_driver(host, scratch, work, arguments):
                            env=dict(PATH='', HOME=str(work), TMPDIR=str(work), HIRSEL_JOBS='1'))
 
 
-def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None):
-    """Run the product program checks or builds. `target` cross-builds the Linux helpers."""
+def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None, builder=None):
+    """Run the product program checks or builds. `target` cross-builds the Linux helpers.
+    `builder` compiles the driver when `image` has no library packages yet."""
     if mode in ('parity', 'packet_sdk', 'exports', 'all') and not node:
         raise ValueError('SDK checks require --node')
     if mode in ('exports', 'all') and not tsc:
@@ -281,7 +282,7 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None
         # Up to HIRSEL_JOBS product helper builds run at once.
         jobs = os.environ.get('HIRSEL_JOBS') or '4'
         arguments = [mode, ROOT, jobs, *([target] if target else [])] if mode in ('darwin', 'linux') else [mode, script] if script else [mode]
-        status = program_driver(tools[0] if output else compiler(), scratch, run, [*tools, *arguments])
+        status = program_driver(builder or (tools[0] if output else compiler()), scratch, run, [*tools, *arguments])
         if status:
             raise subprocess.CalledProcessError(status, arguments)
         if output is None:
