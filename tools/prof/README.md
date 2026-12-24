@@ -106,7 +106,8 @@ on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
 not require guest perf data. Sampling affects traffic estimates. Live and peak bytes
 come from replaying every address lifetime. These are payload bytes, excluding
-RSS, allocator slack and budget charges. HIRSOBS7 jobs use the runtime importer.
+RSS, allocator slack and budget charges. Task recordings
+(`HIRSOBS7`) have their own reader.
 
 For folded allocation stacks weighted by observed bytes use
 `prof export run.hprof --format folded --mem --out stacks`. For Linux
