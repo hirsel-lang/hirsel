@@ -1,0 +1,195 @@
+// An operator's approval of what one program may reach from one checkout. Reads and writes
+// nothing: the caller holds the files and the terminal.
+
+const MAGIC: String = "hirsel approval 1\n"
+
+const KEY_DOMAIN: String = "hirsel.app.approval.key.v1"
+
+const CHECKOUT_DOMAIN: String = "hirsel.app.approval.checkout.v1"
+
+pub const RECORD_MAX_BYTES: u64 = 4194304
+
+/// One checkout of a program. A directory recreated at the same path has another birth time.
+pub type Checkout {
+    // The canonical path.
+    path: String,
+    device: u64,
+    inode: u64,
+    born_seconds: i64,
+    born_nanoseconds: u32,
+}
+
+pub type Choice: key = Once | Remember | Deny
+
+fn put_checkout(mut out: Bytes, at: Checkout) {
+    app_review_core.put_text(mut out, at.path)
+    list.put_word_le(mut out, at.device)
+    list.put_word_le(mut out, at.inode)
+    list.put_word_le(mut out, at.born_seconds)
+    list.put_word_le(mut out, at.born_nanoseconds)
+}
+
+/// What the name of every record of one checkout starts with.
+pub fn checkout_prefix(at: Checkout) -> String {
+    let mut raw: Bytes = []
+    put_checkout(mut raw, at)
+    let sum = std.digest.domain_hash(string.as_bytes(CHECKOUT_DOMAIN), raw)
+    "\(app_review_core.hex_digest(sum))-"
+}
+
+/// The file that holds the approval of `program` for `target` in one checkout.
+pub fn record_name(at: Checkout, program: String, target: String) -> String {
+    let mut raw: Bytes = []
+    app_review_core.put_text(mut raw, program)
+    app_review_core.put_text(mut raw, target)
+    let sum = std.digest.domain_hash(string.as_bytes(KEY_DOMAIN), raw)
+    "\(checkout_prefix(at))\(app_review_core.hex_digest(sum))"
+}
+
+pub fn encode_record(rows: List[app_authority.Row]) -> Bytes {
+    let mut out = clone(string.as_bytes(MAGIC))
+    list.append(mut out, app_authority.encode_rows(rows))
+    take out
+}
+
+pub fn decode_record(raw: Bytes) -> Result[List[app_authority.Row], String] {
+    let mut at = string.byte_len(MAGIC)
+    if !list.starts_with(raw, string.as_bytes(MAGIC)) {
+        return Error("not an approval record")
+    }
+    let rows = app_authority.decode_rows(raw, mut at)?
+    if at != list.len(raw) {
+        return Error("the approval record has bytes after its last row")
+    }
+    Ok(take rows)
+}
+
+/// The rows to keep once the operator remembers `review`. Rows of members it did not cover stay,
+/// so approving `run` does not undo what `test` was allowed.
+pub fn remember(
+    approved: List[app_authority.Row],
+    review: app_authority.Review,
+) -> List[app_authority.Row] {
+    let mut out = clone(review.rows)
+    for row in approved {
+        if !list.any(
+            review.rows,
+            scoped fn(new: app_authority.Row) -> bool {
+                new.subject == row.subject
+            },
+        ) {
+            list.push(mut out, clone(row))
+        }
+    }
+    take out
+}
+
+/// None when the answer is not one of the choices offered.
+pub fn choice(line: Bytes, can_remember: bool) -> Option[Choice] {
+    let answer = string.trim(string.view_utf8(line)?)
+    match answer {
+        "o" | "once" => Some(Once),
+        "r" | "remember" if can_remember => Some(Remember),
+        "d" | "deny" => Some(Deny),
+        _ => None,
+    }
+}
+
+pub fn question(can_remember: bool) -> String {
+    if can_remember {
+        "Allow this? [once / remember / deny] "
+    } else {
+        "Allow this? [once / deny] "
+    }
+}
+
+/// The review as the operator sees it. `known` is whether part of it was approved before.
+pub fn review_text(
+    review: app_authority.Review,
+    asked: List[app_authority.Row],
+    known: bool,
+) -> String {
+    let mut out = if known {
+        "\(review.program) now asks for more than you approved:\n"
+    } else {
+        "\(review.program) asks for access beyond its workspace:\n"
+    }
+    for line in app_authority.lines(asked) {
+        string.push(mut out, "\(line)\n")
+    }
+    if !list.is_empty(review.listed) {
+        string.push(mut out, "Whoever starts the built program decides these:\n")
+        for line in app_authority.lines(review.listed) {
+            string.push(mut out, "\(line)\n")
+        }
+    }
+    take out
+}
+
+/// `request` as one shell command, with `--approve` naming `digest`.
+pub fn approving_command(
+    commands: List[table.Command],
+    request: parse.Request,
+    digest: String,
+) -> String {
+    let command = commands[request.command]
+    let options = table.options(command)
+    let mut words: List[String] = ["hirsel", clone(command.name)]
+    for given in request.options {
+        let name = table.option_name(command, given.option)
+        if name == "--approve" {
+            continue
+        }
+        match view given.value {
+            None => list.push(mut words, clone(name)),
+            Some(value) => match options[given.option].kind {
+                table.OptionalWait(_)
+                    | table.OptionalMem(
+                        _,
+                    ) => list.push(mut words, "\(name)=\(startup_cmds.shell_word(value))"),
+                _ => {
+                    list.push(mut words, clone(name))
+                    list.push(mut words, startup_cmds.shell_word(value))
+                },
+            },
+        }
+    }
+    list.push(mut words, "--approve")
+    list.push(mut words, clone(digest))
+    if let Some(path) = view request.positional {
+        list.push(mut words, startup_cmds.shell_word(path))
+    }
+    // A command with a tail takes `arguments` only after `--`.
+    if let Tail() = command.operands {
+        if !list.is_empty(request.arguments) || !list.is_empty(request.program) {
+            list.push(mut words, "--")
+        }
+    }
+    for word in request.arguments {
+        list.push(mut words, startup_cmds.shell_word(word))
+    }
+    if !list.is_empty(request.program) {
+        for word in request.program {
+            list.push(
+                mut words,
+                match string.view_utf8(word) {
+                    Some(text) => startup_cmds.shell_word(text),
+                    None => "'<argument that is not UTF-8>'",
+                },
+            )
+        }
+    }
+    let mut out = ""
+    string.join(mut out, words, " ")
+    take out
+}
+
+/// Why nothing started, where nobody can be asked.
+pub fn refusal_text(
+    review: app_authority.Review,
+    asked: List[app_authority.Row],
+    known: bool,
+    command: String,
+) -> String {
+    "\(review_text(review, asked, known))Nothing was started. To approve exactly this, run:\n  \(command)\n"
+}
