@@ -412,12 +412,18 @@ fn move_x86(mut m: Moving, code: Bytes) -> bool {
         return true
     }
     if rep {
-        assert(op == 0xa4)
+        assert(op == 0xa4 || op == 0xaa)
         while m.r[1] != 0 {
-            let b = move_load(m, m.r[6], 1)
+            let b = if op == 0xa4 {
+                move_load(m, m.r[6], 1)
+            } else {
+                m.r[0]
+            }
             let to = m.r[7]
             move_store(mut m, to, 1, b)
-            m.r[6] += 1
+            if op == 0xa4 {
+                m.r[6] += 1
+            }
             m.r[7] += 1
             m.r[1] -= 1
         }
@@ -468,7 +474,7 @@ fn move_x86(mut m: Moving, code: Bytes) -> bool {
         }
     }
     if op == 0x0f {
-        assert(!direct)
+        assert(direct == (wide == 0x57))
         match wide {
             0x10 => {
                 m.low[reg] = move_load(m, addr, 8)
@@ -478,6 +484,10 @@ fn move_x86(mut m: Moving, code: Bytes) -> bool {
                 let (low, high) = (m.low[reg], m.high[reg])
                 move_store(mut m, addr, 8, low)
                 move_store(mut m, addr + 8, 8, high)
+            }
+            0x57 => {
+                m.low[reg] = m.low[reg] ^ m.low[rm]
+                m.high[reg] = m.high[reg] ^ m.high[rm]
             }
             0xb6 => {
                 m.r[reg] = move_load(m, addr, 1)
@@ -546,8 +556,16 @@ fn move_x86(mut m: Moving, code: Bytes) -> bool {
     false
 }
 
-// Run the AArch64 instruction at pc. Whether it returned. No form here names sp or xzr
-// except as the discarded result of a comparison.
+fn move_stored(m: Moving, at: u64) -> u64 {
+    if at == 31 {
+        0
+    } else {
+        m.r[at]
+    }
+}
+
+// Run the AArch64 instruction at pc. Whether it returned. No form here names sp, or xzr
+// except as the discarded result of a comparison or the value of a store.
 fn move_arm(mut m: Moving, code: Bytes) -> bool {
     let w: u64 = int.widen(list.word_le::[u32](code, m.pc))
     let pc = m.pc
@@ -639,10 +657,10 @@ fn move_arm(mut m: Moving, code: Bytes) -> bool {
                 m.r[second] = move_load(m, addr + 8, 8)
             }
         } else {
-            let v = m.r[d]
+            let v = move_stored(m, d)
             move_store(mut m, addr, size, v)
             if pair {
-                let v = m.r[second]
+                let v = move_stored(m, second)
                 move_store(mut m, addr + 8, 8, v)
             }
         }
@@ -653,18 +671,18 @@ fn move_arm(mut m: Moving, code: Bytes) -> bool {
     false
 }
 
-// Run the helper on `n` bytes from offset `src` to offset `dst` of `before`, and compare it
-// with a copy byte by byte out of a second buffer.
-fn moves_like_bytes(code: Bytes, arm: bool, before: Bytes, dst: u64, src: u64, n: u64) {
-    let len = if dst > src {
-        dst + n + 17
-    } else {
-        src + n + 17
-    }
+// Run the helper on `n` bytes at offset `dst` of `before`, and compare it with a loop byte by
+// byte: a copy out of a second buffer from offset `src`, or zeroes without one.
+fn acts_like_bytes(code: Bytes, arm: bool, before: Bytes, dst: u64, src: Option[u64], n: u64) {
+    let len = std.order.max(dst, option.unwrap_or(src, 0)) + n + 17
     let from = list.slice(before, 0, len)
     let mut want = clone(from)
     for i in 0u64 .. n {
-        want[dst + i] = from[src + i]
+        want[dst + i] = if let Some(src) = src {
+            from[src + i]
+        } else {
+            0
+        }
     }
     let mut r: List[u64] = []
     for i in 0u64 .. 32 {
@@ -677,15 +695,22 @@ fn moves_like_bytes(code: Bytes, arm: bool, before: Bytes, dst: u64, src: u64, n
         (7u64, 6u64, 2u64)
     }
     r[to] = MOVE_BASE + dst
-    r[at] = MOVE_BASE + src
-    r[count] = n
+    // Without a source every load is a stray one.
+    let mut readable = 0u64
+    if let Some(src) = src {
+        readable = MOVE_BASE + src
+        r[at] = readable
+        r[count] = n
+    } else {
+        r[at] = n
+    }
     let mut m = Moving(
         r: take r,
-        low: list.filled(16, 0u64),
-        high: list.filled(16, 0u64),
+        low: list.filled(16, 0x5a5a5a5a5a5a5a5a),
+        high: list.filled(16, 0x5a5a5a5a5a5a5a5a),
         mem: clone(from),
         dst: MOVE_BASE + dst,
-        src: MOVE_BASE + src,
+        src: readable,
         n: n,
         pc: 0,
         carry: false,
@@ -709,34 +734,36 @@ fn moves_like_bytes(code: Bytes, arm: bool, before: Bytes, dst: u64, src: u64, n
     for i in kept {
         assert(m.r[i] == first[i])
     }
-    if m.mem != want || m.r[0] != MOVE_BASE + dst {
-        fail("arm \(arm): \(n) bytes from \(src) to \(dst) returned \(m.r[0])")
+    if m.mem != want || option.is_some(src) && m.r[0] != MOVE_BASE + dst {
+        fail("arm \(arm): \(n) bytes from \(readable) to \(MOVE_BASE + dst) returned \(m.r[0])")
     }
 }
 
-// The helper's own bytes run on a small executor of each machine.
+// The helpers' own bytes run on a small executor of each machine.
 @test
-fn recipe_memmove_copies_like_bytes_through_a_second_buffer() {
+fn recipe_memmove_and_bzero_act_like_loops_over_bytes() {
     let mut before: Bytes = []
     for i in 0u64 .. 12000 {
         list.push(mut before, int.truncate((i * 0x9e3779b1) >> 13))
     }
-    let mut sizes: List[u64] = [1023, 1024, 1025, 4099]
+    let mut sizes: List[u64] = [1023, 1024, 1025, 2047, 2048, 4099]
     for n in 0u64 .. 301 {
         list.push(mut sizes, n)
     }
     for arm in [false, true] {
         let code = memory_leaf("memmove", arm)
         assert(memory_leaf("memcpy", arm) == code)
+        let clear = memory_leaf("bzero", arm)
         for n in sizes {
             for p in 0u64 .. 18 {
+                acts_like_bytes(clear, arm, before, p, None, n)
                 for q in 0u64 .. 18 {
-                    moves_like_bytes(code, arm, before, p, q, n)
+                    acts_like_bytes(code, arm, before, p, Some(q), n)
                 }
                 // Touching ranges, and ranges that share half of their bytes.
                 for by in [n, n / 2] {
-                    moves_like_bytes(code, arm, before, p, p + by, n)
-                    moves_like_bytes(code, arm, before, p + by, p, n)
+                    acts_like_bytes(code, arm, before, p, Some(p + by), n)
+                    acts_like_bytes(code, arm, before, p + by, Some(p), n)
                 }
             }
         }
