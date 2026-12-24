@@ -1307,8 +1307,7 @@ Workspace JSON is available for tests, including
 `--explain` and `--link-only`. `--workspace` refuses
 `-o`, `--entry`, `--recipe`, `--inputs`, `--against`, `--emit`,
 `--metrics`, `--manifest`,
-`--logical-charge-report` and `--coverage-out`, which
-name one package or one output.
+and `--logical-charge-report`, which name one package or one output.
 
 ### Library sources
 

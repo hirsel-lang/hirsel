@@ -514,19 +514,19 @@ also when the plan has a refusal.
 
 ## Coverage
 
-*[Coverage](../coverage.md) is the full text.* A coverage build adds reached flags at
-function entries and source control-flow arms. It is the same build
-([CAP-9](capabilities.md#cap-9-recording-is-outside-the-program)), and no program reads a
-flag (R28).
+*[Coverage](../coverage.md) is the full text.* A coverage build also records the functions and
+source control-flow arms that a run reaches. It is the same build
+([CAP-9](capabilities.md#cap-9-recording-is-outside-the-program)), and no program reads the
+records (R28).
 
 | Form | Does |
 |---|---|
-| `hirsel test --all [package-dir] --coverage [--json]` | builds the coverage build, runs the selected tests and reports reached entries and arms; with `--laws`, also each test's law rows |
+| `hirsel test --all [package-dir] --coverage [--json]` | builds the coverage build, runs the selected tests and reports the functions and arms they reached; with `--laws`, also each test's law rows |
 | `--coverage-out FILE` | also writes the merged profile |
 | `--coverage-base FILE` | adds a diff against an earlier profile |
-| `--coverage-targets FILE` | restricts the uncovered list to the source ranges in FILE |
+| `--coverage-targets FILE` | restricts the list of unreached sites to the source ranges in FILE |
 | `--coverage-runs` | keeps one row per run in the profile |
-| `hirsel coverage merge FILE|DIR|@LIST... [--map FILE]... [--base FILE] [--targets FILE] [--json] [-o FILE]` | merges profiles, and raw files read against their site maps, and reports; runs nothing |
+| `hirsel coverage merge FILE... [--base FILE] [--targets FILE] [--json] [-o FILE]` | merges profiles and reports; runs nothing |
 | `hirsel coverage diff BASE NEW [--json]` | lists the sites reached in one profile and not the other |
 | `hirsel coverage diff PROFILE --test DEFINITION [--json]` | lists the sites only the profile's other tests reached, and only that test reached |
 

@@ -729,8 +729,8 @@ end. Decoding and re-encoding a body gives the same bytes. Its
 **body hash** is `H("hirsel.code-body.v13", body)`. Positions and hints go to the body's
 **annex** instead, in the body's order: each entry names a position of that body, and an annex
 whose entries do not match its body's instructions, terminators and calls in number and kind is
-malformed. Each terminator's entry also says whether it is a source decision (a coverage site,
-[docs/coverage.md](../coverage.md)); only an anchored branch or switch can be one. A program
+malformed. Each terminator's entry also says whether it is a source decision
+([tripwire reach](../laws.md#tripwire-reach)); only an anchored branch or switch can be one. A program
 entry's annex in a recipe also carries the entry's checked parameter types and their names for
 startup diagnostics. A `places.Ref` parameter carries its full argument and result value schemas.
 When the entry's error type differs from `Exit`, the annex also carries the description used for its PROG-3 line;

@@ -175,9 +175,12 @@ suite reaches and which it never does. An unreached tripwire guards a path no la
 |---|---|---|---|
 | `assert` | a call of core's `assert` | the call runs | its condition is true |
 | `unwrap` | a call that names `option.unwrap` or `result.unwrap` | the call runs | not recorded |
-| `fail` | a source decision ([coverage](coverage.md#sites)) with an arm whose first anchored position is inside a call of `fail` | the decision is tested | the other arm is taken |
+| `fail` | a source decision with an arm whose first anchored position is inside a call of `fail` | the decision is tested | the other arm is taken |
 | `loop` | the `limit` of a limited `loop` or `while` ([LANG-16](spec/language.md#lang-16-loops)) | a run of the loop enters its body | not recorded; the site keeps its high-water count instead |
 
+- A **source decision** is the test of an `if`, `else if` or `while` condition, a `for` loop's
+  head test, a `?`, each test of a refutable pattern, a `match` guard, and the left side of
+  `&&` and `||`.
 - A `fail` decision is one site however many of its arms fail. A `fail` that no decision
   leads straight into is not a tripwire: it is reached exactly when it raises.
 - A tripwire called through a function value is not a site, as its failure names the call
