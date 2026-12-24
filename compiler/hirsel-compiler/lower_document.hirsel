@@ -1235,3 +1235,118 @@ fn copy_text_in_region(mut l: Lower, arena: ir.ValueId, s: ir.ValueId) -> List[i
     let _ = runtime3(mut l, "move_bytes", body, src, slen, 0, false)
     [hdr, eight, slen]
 }
+
+// A new list in `arena` that holds the `n` elements of list `src` from byte `at`.
+fn copy_in_region(
+    mut l: Lower, arena: ir.ValueId, src: ir.ValueId, at: ir.ValueId, n: ir.ValueId, layout: ListLayout,
+) -> ir.ValueId {
+    let stride = constant(mut l, layout.stride)
+    let size = wrap(mut l, ir.Mul, n, stride)
+    text_copy_work(mut l, size)
+    let hdr = arena_list(mut l, arena)
+    let data = extend_list(mut l, hdr, layout, n, 0)
+    let held = read_word(mut l, src, 0)
+    let from = wrap(mut l, ir.Add, held, at)
+    let _ = runtime3(mut l, "move_bytes", data, from, size, 0, false)
+    store_word(mut l, hdr, 1, n)
+    hdr
+}
+
+// MEM-17: copies region data `v[1..]` of type `t` into region `v[0]`. A Text view holds
+// no width, so its copy has no count word. Data that may hold a link is copied with its
+// whole blob, where every link stays right.
+fn clone_in_region(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, v: List[ir.ValueId],
+) -> Result[List[ir.ValueId], String] {
+    let zero = constant(mut l, 0)
+    if let types.Stream(item: item, ..) = c.tys[int.widen(t)] {
+        let layout = list_layout(m, c, item)?
+        let n = read_word(mut l, v[1], 1)
+        return Ok([copy_in_region(mut l, v[0], v[1], zero, n, layout)])
+    }
+    let types.CompactRef(name: name, indexed: indexed, ..) = c.tys[int.widen(t)] else { return Error("expected region data") }
+    if name == source.syntax.NO_TOKEN {
+        return Ok([copy_in_region(mut l, v[0], v[1], v[2], v[3], packed_list(1)), zero, v[3]])
+    }
+    if !check.streamable_type(m, name) {
+        let used = read_word(mut l, v[1], 1)
+        return Ok([copy_in_region(mut l, v[0], v[1], zero, used, packed_list(1)), v[2], v[0]])
+    }
+    let end = if indexed {
+        let width = check.indexed_width(m, name)?
+        indexed_end(mut l, v[1], v[2], width)
+    } else {
+        compact_end(m, mut l, name, v[1], v[2])?
+    }
+    let n = wrap(mut l, ir.Sub, end, v[2])
+    Ok([copy_in_region(mut l, v[0], v[1], v[2], n, packed_list(1)), zero, v[0]])
+}
+
+// MEM-12: a count, the byte length of the elements, the elements and one offset for each.
+fn indexed_end(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: u64) -> ir.ValueId {
+    let count = compact_word(mut l, data, pos, width)
+    let second = compact_add(mut l, pos, width)
+    let size = compact_word(mut l, data, second, width)
+    let start = compact_add(mut l, second, width)
+    let table = wrap(mut l, ir.Add, start, size)
+    let each = constant(mut l, width)
+    let offsets = wrap(mut l, ir.Mul, count, each)
+    wrap(mut l, ir.Add, table, offsets)
+}
+
+// The position after the streamable compact value `name` that starts at `pos`.
+fn compact_end(
+    m: source.syntax.Module, mut l: Lower, name: u32, data: ir.ValueId, pos: ir.ValueId,
+) -> Result[ir.ValueId, String] {
+    for r in m.records {
+        if r.name == name { return compact_fields_end(m, mut l, r.unit, r.fields, check.compact_width(m, r.compact), data, pos) }
+    }
+    for s in m.sums {
+        if s.name != name { continue }
+        let tag = one(integer_call(mut l, check.WORD_LE, types.U8, [data, pos]))
+        let start = compact_add(mut l, pos, 1)
+        let done = block(mut l, 1)
+        for i in check.low(s.variants) .. check.high(s.variants) {
+            let fields = m.variants[i].fields
+            if fields.len == 0 { continue }
+            let hit = block(mut l, 0)
+            let next = block(mut l, 0)
+            let own = constant(mut l, i - check.low(s.variants))
+            let same = compare(mut l, ir.Eq, types.U64, tag, own)
+            branch(mut l, same, hit, next)
+            l.cur = Some(hit)
+            let end = compact_fields_end(m, mut l, s.unit, fields, check.compact_width(m, s.compact), data, start)?
+            jump1(mut l, done, end)
+            l.cur = Some(next)
+        }
+        jump1(mut l, done, start)
+        l.cur = Some(done)
+        return Ok(params_of(l, done)[0])
+    }
+    Error("missing compact type")
+}
+
+fn compact_fields_end(
+    m: source.syntax.Module, mut l: Lower, unit: u32, fields: source.syntax.Range, width: u64,
+    data: ir.ValueId, start: ir.ValueId,
+) -> Result[ir.ValueId, String] {
+    let mut pos = start
+    for j in check.low(fields) .. check.high(fields) {
+        let field = m.fields[j].ty
+        if let Some(sc) = check.compact_scalar_type(m, unit, field) {
+            pos = compact_add(mut l, pos, check.compact_scalar_bytes(sc))
+            continue
+        }
+        pos = match check.compact_projection(m, unit, field, unit) {
+            Some((name, None)) if name == source.syntax.NO_TOKEN => {
+                let len = compact_word(mut l, data, pos, width)
+                let body = compact_add(mut l, pos, width)
+                wrap(mut l, ir.Add, body, len)
+            }
+            Some((name, None)) => compact_end(m, mut l, name, data, pos)?,
+            Some((_, Some(_))) => indexed_end(mut l, data, pos, width),
+            None => return Error("unsupported variable compact field offset"),
+        }
+    }
+    Ok(pos)
+}
