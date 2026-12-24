@@ -226,6 +226,7 @@ fi
   codesign -s - -f --entitlements allow.plist allowed.bin
   printf 'echo $$\nexec ./allowed.bin "$@"\n' > allowed
   HIRSEL_MEMORY_REPORT=points ./known.bin lists
+  ln -s /etc/hosts out.hprof
   id=$(dwarfdump --uuid known.bin | awk '{ gsub("-", ""); print tolower($2) }')
   pc=$(dwarfdump --debug-info known.sym | awk '/main\/left"/ { f = 1 } f && /low_pc/ { gsub("[()]", "", $2); print $2; exit }')
   # A return address at the start of a function would belong to the one before.

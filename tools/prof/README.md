@@ -133,8 +133,9 @@ so and exits 2. The capture samples the first enumerated thread, whether it runs
 Pauses of a millisecond last longer than that, so each sample stands for the time since the
 one before it. The capture keeps the newest 131,072 samples, over two minutes, and counts the
 rest as lost. The oldest one kept then stands for a millisecond. The walk
-follows up to 14 frame records and stores raw addresses. Darwin offline input paths are relative to the
-working directory. Use a fresh output name on every platform.
+follows up to 14 frame records and stores raw addresses. If the program ends early,
+the capture holds what was sampled until then. The Darwin reader is granted the working directory
+alone, so an offline input path is relative to it and holds no `..`. Use a fresh output name on every platform.
 
 ## Linux sampling and detached debug
 

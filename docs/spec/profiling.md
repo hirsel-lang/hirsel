@@ -369,6 +369,13 @@ image's build ID or digest. Attach checks the selected file against the
 [image identity](#dwarf-and-symbol-resolution). A bundle file can travel
 without the directory.
 
+If the program ends before `--duration`, the capture holds the samples taken until
+then and the command succeeds. On macOS a program that ends before its first sample
+leaves no capture, and the command says so and exits 2.
+
+On macOS the commands that read a profile open only files under the folder that they run
+in, named by a relative path without `..`. They refuse any other path and say why.
+
 Compiler remarks are only in the detached debug file, so a `full_dwarf` program can
 lack them. Without `--debug`, a Linux attach looks for that file beside the running
 executable, where `hirsel build` puts it, and uses it only if it matches the image
