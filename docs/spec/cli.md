@@ -2021,8 +2021,9 @@ with a different one, `run` exits 1 and names the grant to pass. Any other `--gr
 beside a manifest that declares grants is refused. In an App the operator's
 [approval](#approving-what-an-app-asks-for) takes the place of this `--grant`.
 
-`Exec=host` is a grant for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
-`run`, `test` and `deploy` refuse it, and `run` refuses a program that declares `HostExec`.
+`Exec=host` is a `--grant` for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
+`run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec` only
+from an `app.hirsel`, once its operator [allowed it](#approving-what-an-app-asks-for).
 `Disclose=RULE` ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is likewise for `hirsel build`
 alone.
 
@@ -2047,7 +2048,7 @@ shows one row for each of these grants, after the App has narrowed them:
 |---|---|
 | `Dir`, `ReadOnlyDir` and their views | When the real path, with symbolic links and `..` resolved, lies outside the workspace. A writable directory that is, holds or lies in a `.git`, and any directory inside one, asks as well. Nested repositories are not searched for. If the workspace is `/`, the home directory or a parent of it, every directory asks. |
 | `Exec` | Always, with a row for each profile: image, `argv0`, argument forms, environment names, directories and whether the program may give it a terminal, which is a new one and never the caller's. A profile that takes arguments its policy does not fix is marked `full access as you`. |
-| `HostExec` | Always. Such a command has full access as the caller and may use the caller's own terminal, and the row says so. |
+| `HostExec` | Always. Such a command has full access as the caller and may use the caller's own terminal, and the row says so. A warning below the rows says that the program gets the caller's full access and that its other grants do not limit it. |
 | `Foreign` | Always, with the archive's SHA-256 and its system libraries. |
 | `Exec` of a [bundled helper](app.md#app-5-files-and-private-executables) | Never by itself. What the helper may do asks in rows of its own, headed `PROGRAM helper SLOT`, by the same rules as a program's grants. |
 | `Clock`, `Random`, `Tasks`, `Telemetry`, `Cores`, `Process`, `Args`, `InstalledDir` and the standard streams | Never. |
@@ -2057,6 +2058,10 @@ At a terminal the command shows the rows and asks `[once / remember / deny]`. `o
 invocation. `remember` also records the rows, so that later commands ask only for what the record
 does not cover. A narrower grant and an edit to source, a helper's included, ask nothing. Denial, end of input and an
 interruption start nothing and record nothing.
+
+`run` asks each time for a program with `HostExec`. It shows every row, offers only `once` and
+`deny`, and neither reads nor writes a record, so an approval remembered for `build` does not
+count. `dev` refuses such a program without asking.
 
 A prompt needs a terminal on both standard input and standard error. Without one, and with
 `--json`, the command exits 1 with `approval_required` before anything starts. It prints the rows

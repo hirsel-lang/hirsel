@@ -166,7 +166,7 @@ such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
 (exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
 
-`hirsel run` and `prof run` both refuse a program that takes `HostExec`. To profile one, build
+`prof run` refuses a program that takes `HostExec`. To profile one, build
 it with `hirsel build PACKAGE --grant Exec=host --prof-markers -o APP`, then run the kit's
 `libexec/hirsel/prof exec APP --out FILE.hprof`.
 

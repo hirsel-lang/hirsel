@@ -1058,8 +1058,9 @@ pipe, wait and release rules apply, including EXEC-8 for recording and replay.
 
 ### EXEC-10: A host command runs a program the user chose
 
-`HostExec` is a capability type of its own. The grant is `Exec=host`, given when a standalone
-executable is built, and the application root must declare it. A dependency can take a
+`HostExec` is a capability type of its own. The grant is `Exec=host`, and the application root
+must declare it. It is given when a standalone executable is built, or by the operator who
+allows one `hirsel run` of an App ([approval](cli.md#approving-what-an-app-asks-for)). A dependency can take a
 `HostExec` parameter but cannot add the grant. An `Exec` declaration, an `Exec` grant or a
 missing profile never authorizes a host command, and `HostExec` never opens a profile.
 
@@ -1075,14 +1076,20 @@ network and services that the program's other grants exclude. EXEC-1's promises 
 descriptors, run memory and new privileges hold. Its promises about the image, the inputs
 and the launch group do not.
 
-**Where it runs.** Only a standalone executable on Linux or macOS runs with `Exec=host`.
-`hirsel run`, `hirsel test` and `hirsel deploy` refuse the grant and never read a standalone
-grant in place of an operator's approval. An embedded launch and the iOS targets refuse it.
+**Where it runs.** Only a standalone executable on Linux or macOS, and a program of an
+`app.hirsel` that its operator allowed `hirsel run` to start, run with `Exec=host`.
+`hirsel run`, `hirsel dev`, `hirsel test` and `hirsel deploy` refuse the grant as an option and
+never read a standalone grant in place of an operator's approval. `hirsel dev` and `hirsel test`
+start no program that declares `HostExec`. An embedded launch and the iOS targets refuse it.
+A program that also needs a compiler worker, a sealed secret or an STS endpoint with a DNS name
+does not start: only a launcher supplies those, and a program with `HostExec` takes no launcher state.
 A recorded run refuses each launch, and so does every simulated provider. One executable
 holds `Exec=host` or fixed profiles, not both.
 
 **Startup.** The run binds two things before `main`: its working directory, held open, and a
-copy of its environment. Nothing from the build host takes part. A start that succeeds
+copy of its environment. Nothing from the build host takes part. Under `hirsel run` the
+directory is the App's workspace, and the environment is the caller's without the names
+[no `Env` grant covers](launch.md#child-environments). A start that succeeds
 prints nothing. A start that cannot bind runs no part of the program, exits 103 and prints
 one line on standard error, `not started: Exec=host ` followed by one of:
 
@@ -1175,7 +1182,8 @@ command launched from the main thread also dies with the run.
 
 **Foreground.** A launch may ask for the caller's terminal. The run must have a controlling
 terminal (`ENOTTY` otherwise) and be its foreground group, with no other foreground command
-running (`EBUSY` otherwise).
+running (`EBUSY` otherwise). `hirsel run` starts its program in a session of its own, which
+has no controlling terminal.
 
 - The terminal's keys, such as Ctrl-C, signal the command and not the run. The wait reports
   the signal.
