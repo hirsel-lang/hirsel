@@ -1306,8 +1306,9 @@ Mode 25 takes a channel like mode 0. Its set holds idle plain sockets without a
 task, and only modes 24 and 26 to 28 apply to it. Mode 26 names the socket in
 `value` even when it refuses, and the socket then stays the caller's. The two
 `ready` words are the tag and the reason: 0 to read the socket, 1 for an end
-with nothing before it, 2 for the deadline. Dropping the set closes the sockets
-it holds. A tape cannot replay the order in which sockets wake, so mode 25
+with nothing before it, 2 for the deadline. A served socket waits on its
+provider's `Ready` and never gives reason 1. Its call is the one allocation of
+mode 26, uncharged. Dropping the set closes the sockets it holds. A tape cannot replay the order in which sockets wake, so mode 25
 returns the error of an operation that recording does not support.
 
 The runtime uses nonblocking live TCP and Unix sockets and asynchronous served

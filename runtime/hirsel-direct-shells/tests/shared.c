@@ -1146,6 +1146,57 @@ static void refusals(Word ctx) {
     drop_set(p);
 }
 
+static Word served_socket(Word ctx, Word *port) {
+    Outcome net = hirsel_core_provide_net(ctx, 1024, 0);
+    Word done = 0;
+    *port = net.written;
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, port, connected, (Layout){word, word}, 0);
+    assert(!s.status && s.task);
+    Word sock = ok(hirsel_core_host_connect(ctx, ok(net), 0, 0, 0x7f000001, 443, 0, 0, 0, 0));
+    Join j = hirsel_core_join(ctx, s.task, &done, 0);
+    assert(!j.kind && !j.status && !j.causes && done);
+    return sock;
+}
+
+// A served socket rests on its provider's `Ready`. The provider sees one Released for it,
+// and an answer that comes after the socket left the set finds nobody.
+static void provided(Word ctx) {
+    Parked p = parked_set(ctx, 1);
+    Word port, told[2] = {0}, sock = served_socket(ctx, &port);
+    wire.near = 0;
+    given(p, sock, 1, 50);
+    Word late = request(ctx, port, 18);
+    assert(parked(ctx, p.id, 27, 49, (Word)told, 0).error == 6);
+    assert(next(p, 50, told) == sock && told[0] == 1 && told[1] == 2);
+    given(p, sock, 2, UINTPTR_MAX);
+    assert(reply(ctx, port, late, 0, 0) == 1);
+    Word call = request(ctx, port, 18);
+    assert(next(p, UINTPTR_MAX, told) == sock && told[0] == 2 && told[1] == 2);
+    empty(p);
+    given(p, sock, 3, UINTPTR_MAX);
+    call = request(ctx, port, 18);
+    assert(!reply(ctx, port, call, 0, 0));
+    assert(next(p, 0, told) == sock && told[0] == 3 && !told[1]);
+    given(p, sock, 4, 50);
+    assert(!reply(ctx, port, request(ctx, port, 18), 1, 5));
+    assert(next(p, 50, told) == sock && told[0] == 4 && !told[1]);
+    given(p, sock, 5, UINTPTR_MAX);
+    call = request(ctx, port, 18);
+    drop_set(p);
+    assert(reply(ctx, port, call, 0, 0) == 1);
+    assert(!reply(ctx, port, request(ctx, port, 8), 0, 0));
+    hirsel_core_hostfile_drop(ctx, port);
+
+    p = parked_set(ctx, 1);
+    sock = served_socket(ctx, &port);
+    given(p, sock, 6, UINTPTR_MAX);
+    request(ctx, port, 18);
+    hirsel_core_hostfile_drop(ctx, port);
+    assert(next(p, 0, told) == sock && told[0] == 6 && !told[1]);
+    given(p, sock, 7, UINTPTR_MAX);
+    drop_set(p);
+}
+
 static int left_open[3][2];
 
 // The run ends with one socket at rest, one with bytes and one with a report.
@@ -1175,6 +1226,7 @@ static uint8_t races(Word ctx, Word cfg, Word out) {
     listener_closes(ctx);
     reused(ctx);
     refusals(ctx);
+    provided(ctx);
     return 0;
 }
 
