@@ -1378,8 +1378,9 @@ or `required`. The reader also accepts existing source cost outcomes.
 Kinds include `direct_check`, `direct_inlining`, `direct_specialization`,
 `direct_copy`, `direct_spill`, `direct_reload`, `direct_register_copy`,
 `direct_store`, `direct_value`, `direct_result`, `direct_allocation`,
-`direct_reference_count`, `direct_release`, `direct_cse`, `direct_licm`,
-`direct_address_fold`, `direct_const_mat`, `direct_unroll` and `direct_vectorize`.
+`direct_reference_count`, `direct_release`, `direct_forwarding`,
+`direct_cse`, `direct_licm`, `direct_address_fold`, `direct_const_mat`,
+`direct_unroll` and `direct_vectorize`.
 
 The v7 archive keeps the original details object. Its scope and evidence stay
 `static`. The following optional fields describe the pass that made the decision.
