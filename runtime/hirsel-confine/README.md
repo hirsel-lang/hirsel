@@ -110,9 +110,10 @@ hirsel-confine run --memory=268435456 --cpu=60 --files=16
     --system=libc.so.6 --system=libm.so.6 -- /usr/lib/convert/convert
 ```
 
-* `NAME` is the plain name that the helper needs, as `readelf -d HELPER` lists it. The
-  standard glibc loader, `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`, needs
-  no option.
+* `NAME` is the plain name under which the helper needs the library. If one is left out, the
+  refusal names it. Go by that for a Hirsel program with foreign code, where `readelf -d` can
+  show a wrong name. The standard glibc loader, `/lib64/ld-linux-x86-64.so.2` or
+  `/lib/ld-linux-aarch64.so.1`, needs no option.
 * The launcher takes the first file of that name in `/lib/x86_64-linux-gnu` or
   `/lib/aarch64-linux-gnu`, `/lib64` and `/lib`, each also below `/usr`. This covers Debian,
   Ubuntu, Fedora and Arch.
