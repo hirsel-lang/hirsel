@@ -2959,9 +2959,11 @@ builds it; the agent or person who proposed the release holds no deploy authorit
 - **The grant diff.** The launcher's `Admitted` summary names every authority NEW's recipe
   gains or loses against OLD's approved recipe, as two sorted lists of lines (`added`,
   `removed`). A line is one value of a `Dir`, `Net`, `Env` or `Foreign` grant (`Dir=/data`,
-  `Net=RULE`), one whole `Exec`, `Secret` or `Cred` binding with its policy digest when it
-  has one (a `Secret` line names its source and patterns, never a secret's value), or one
-  other capability by name (`Clock`), or one whole `Places` class ("Place classes" below).
+  `Net=RULE`), one whole `Exec` or `Cred` binding with its policy digest when it has one, or
+  one other capability by name (`Clock`). A `Secret`, `Ref` or `Places` line names the
+  parameter (`Secret tls`), and so does the line of any parameter the recipe binds to no
+  value (`Dir root`). Such a line says nothing about the source or value the parameter gets
+  at launch, and renaming the parameter removes one line and adds one.
   The program's own arguments (`Args`) are not
   authority and make no line. A registration has no OLD, so its diff is empty.
 - **The entries.** Every entry OLD or NEW exports, by code identity and sorted by it:
