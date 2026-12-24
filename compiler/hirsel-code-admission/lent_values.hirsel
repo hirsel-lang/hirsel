@@ -10,6 +10,9 @@ const LENT_ENDED: u64 = 2
 // What is lent is the owner's place, not the value in it. The place may be
 // changed or filled again, and has to hold a value when the loan is used.
 const LENT_PLACE: u64 = 4
+// On some path the place may hold something else than this loan.
+const LENT_UNSURE: u64 = 8
+const LENT_BITS: u64 = 15
 
 fn lent_entry(t: u64, s: u64, bits: u64) -> u64 { (t << 50) | (s << 36) | bits }
 
@@ -66,7 +69,7 @@ fn track_lent(raw: Bytes, m: Module, b: LocalBody, p: Places, mut n: DropNames, 
         if raw[c.row.start] != 4 || !unsaid(call_sig(m, c)) { continue }
         let r = view c.row.refs[c.args]
         let at = b.addresses[int.widen(r.id)].place_at
-        if !borrows(raw, m, at, false, mut n.owned, mut d)? { continue }
+        if !borrows(raw, m, at, mut n.owned, mut d)? { continue }
         let id = local_id(b, r)
         for k in 0u64 .. list.len(n.words.names[id]) {
             let node = n.words.names[id][k]
@@ -94,7 +97,7 @@ fn track_lent(raw: Bytes, m: Module, b: LocalBody, p: Places, mut n: DropNames, 
     for a in 0u64 .. list.len(b.addresses) {
         let at = b.addresses[a].place_at
         // A place of a word holds a loan when that is a pointer.
-        if n.holds[a] == 0 && (if raw[at] == 0 { raw[at+1] == 1 } else { borrows(raw, m, at, true, mut n.owned, mut d)? }) { n.holds[a] = 1 }
+        if n.holds[a] == 0 && (if raw[at] == 0 { raw[at+1] == 1 } else { borrows(raw, m, at, mut n.owned, mut d)? }) { n.holds[a] = 1 }
         if p.addresses[a].hold != Viewed { continue }
         let id = list.len(b.values)+a
         for k in 0u64 .. list.len(n.words.names[id]) {
@@ -113,7 +116,7 @@ fn track_borrowed(raw: Bytes, m: Module, at: u64, node: u64, add: bool, mut n: D
     // A part too deep for a name counts as the closest place around it.
     if raw[at] != 1 || !exact_name(n.words, node) {
         if add { let _ = track(mut n, uncut(n.words, node), true, mut d)? }
-        return Ok(if let Some(q) = tracked_over(n, node) { n.lent[q] == 1 } else { false })
+        return Ok(if let Some(q) = tracked_over(n, node) { (n.lent[q] & 1) != 0 } else { false })
     }
     let mut next = at+1
     let row = view m.tables.shapes[int.widen(index(raw, mut next)?)]
@@ -124,7 +127,7 @@ fn track_borrowed(raw: Bytes, m: Module, at: u64, node: u64, add: bool, mut n: D
             let field: u32 = int.narrow(k-fields.start)
             let (tag, x, y): (u8, u32, u32) = if row.is_variant { (2u8, int.narrow(c), field) } else { (1u8, field, 0u32) }
             let inner = row.field_ranges[k].start
-            if !borrows(raw, m, inner, true, mut n.owned, mut d)? { continue }
+            if !borrows(raw, m, inner, mut n.owned, mut d)? { continue }
             let part = if add { intern_word(mut n.words, node, tag, x, y, mut d)? } else if let Some(k) = known_word(n.words, node, tag, x, y) { k } else { return Ok(false) }
             if !track_borrowed(raw, m, inner, part, add, mut n, mut d)? { return Ok(false) }
         }
@@ -134,9 +137,8 @@ fn track_borrowed(raw: Bytes, m: Module, at: u64, node: u64, add: bool, mut n: D
 
 // Whether a value of the type at `start` can hold what it does not own, in
 // any depth. A number, a grant and code are no one's, and a token to
-// release is its holder's. What an owning closure holds is not in its type:
-// `closures` says what to answer for one.
-fn borrows(raw: Bytes, m: Module, start: u64, closures: bool, mut owned: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
+// release is its holder's. What an owning closure captures holds no borrow.
+fn borrows(raw: Bytes, m: Module, start: u64, mut owned: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
     let held = d.decoded
     let mut seen: List[u64] = list.new()
     let mut todo: List[u64] = [start]
@@ -145,8 +147,7 @@ fn borrows(raw: Bytes, m: Module, start: u64, closures: bool, mut owned: Bytes, 
         charge(mut d, 16)?
         let mut at = here+1
         any = match raw[here] {
-            0 | 8 | 20 | 23 | 26 | 28 | 29 => false,
-            9 => closures,
+            0 | 8 | 9 | 20 | 23 | 26 | 28 | 29 => false,
             12 => raw[at] == 4,
             3 | 7 | 22 => { list.push(mut todo, at); false },
             13 => {
@@ -196,12 +197,14 @@ fn lend(dg: DropGuards, now: Flow, from: u64, to: u64, whole: bool, own: bool, i
     let n = view dg.names
     let w = view n.words
     let mut parts: List[u64] = list.new()
+    let mut unsure = if option.is_none(names_one(dg, now, to)) { LENT_UNSURE } else { 0u64 }
     for y in w.names[to] {
         if whole || !exact_name(w, y) {
+            unsure = LENT_UNSURE
             if let Some(q) = tracked_over(n, y) { list.push(mut parts, q) }
             continue
         }
-        for q in n.below[y] { if n.lent[q] == 1 { list.push(mut parts, q) } }
+        for q in n.below[y] { if (n.lent[q] & 1) != 0 { list.push(mut parts, q) } }
     }
     if list.is_empty(parts) { return }
     for x in w.names[from] {
@@ -219,7 +222,7 @@ fn lend(dg: DropGuards, now: Flow, from: u64, to: u64, whole: bool, own: bool, i
                 if !overlaps(w, n.tracked[e], owner) { continue }
                 if word_under(w, uncut(w, n.tracked[e]), owner) { lent = true }
                 k = o
-                bits = now.lent[i] & 7
+                bits = now.lent[i] & LENT_BITS
             } else if i < last {
                 let (a, b) = link_ends(now.links[i-held])
                 k = if a == s { b } else if b == s { a } else { continue }
@@ -227,7 +230,7 @@ fn lend(dg: DropGuards, now: Flow, from: u64, to: u64, whole: bool, own: bool, i
                 lent = true
             } else if !own { continue }
             else if lent || past_pointer(w, owner, x) { bits = 0 }
-            for t in parts { list.push(mut more, lent_entry(t, k, bits)) }
+            for t in parts { list.push(mut more, lent_entry(t, k, bits | unsure)) }
         }
     }
 }
@@ -252,6 +255,7 @@ fn behind(n: DropNames, node: u64, held: bool) -> u64 {
 fn pass_lent(dg: DropGuards, now: Flow, from: u64, to: u64, held: u8, element: bool, gives: bool, mut more: List[u64]) {
     let n = view dg.names
     let w = view n.words
+    let unsure = if element || option.is_none(names_one(dg, now, to)) { LENT_UNSURE } else { 0 }
     for entry in now.lent {
         let (e, s) = link_ends(entry)
         let node = n.tracked[e]
@@ -264,7 +268,7 @@ fn pass_lent(dg: DropGuards, now: Flow, from: u64, to: u64, held: u8, element: b
             for y in w.names[to] {
                 let into = behind(n, y, held == 2)
                 let (at, _) = if over || element { (into, true) } else { lands_at(w, node, x, into) }
-                if let Some(t) = tracked_over(n, at) { if t != e { list.push(mut more, lent_entry(t, s, entry & 7)) } }
+                if let Some(t) = tracked_over(n, at) { if t != e { list.push(mut more, lent_entry(t, s, entry & LENT_BITS | if n.tracked[t] == at { unsure } else { LENT_UNSURE })) } }
             }
         }
     }
@@ -364,18 +368,137 @@ fn begin_lent(dg: DropGuards, mut now: Flow, places: List[u64]) {
 }
 
 // A callee may change what it is given to change, so nothing read out of
-// it before the call is still what it holds.
-fn change_place(dg: DropGuards, mut now: Flow, id: u64) {
+// it before the call is still what it holds. Another loan of what a part
+// only shows goes on: the callee does not own that part.
+fn change_place(dg: DropGuards, p: Places, raw: Bytes, m: Module, mut now: Flow, id: u64, r: Reference, mut d: Debit) -> Result[(), AdmissionError] {
     for x in dg.names.words.names[id] { end_lent(dg, mut now, x, Released) }
-    if list.is_empty(now.links) { return }
+    if list.is_empty(now.links) { return Ok(()) }
     let inside = place_mask(dg, parts_of(dg, now, id))
+    let loans = loan_mask(now)
     for link in now.links {
         let (a, b) = link_ends(link)
         if inside[a] == inside[b] { continue }
         let (near, far) = if inside[a] != 0 { (a, b) } else { (b, a) }
-        if !only_lent(now, near, far) { list.push(mut now.lent, lent_entry(far, near, LENT_ENDED)) }
+        if only_lent(now, near, far) { continue }
+        if r.kind == AddressRef && loans[near] == 1 && lent_alike(now, near, far, mut d)? && shows_plain(dg.names, raw, m, p.addresses[int.widen(r.id)].kind, id, dg.names.tracked[near], mut d)? { continue }
+        list.push(mut now.lent, lent_entry(far, near, LENT_ENDED))
     }
     sort_links(mut now.lent)
+    Ok(())
+}
+
+// A write that may go to another place leaves what these hold open.
+fn unsure_lent(dg: DropGuards, mut now: Flow, id: u64) {
+    let w = view dg.names.words
+    for i in 0u64 .. list.len(now.lent) {
+        let (t, _) = link_ends(now.lent[i])
+        for x in w.names[id] { if overlaps(w, dg.names.tracked[t], x) { now.lent[i] = now.lent[i] | LENT_UNSURE } }
+    }
+}
+
+// By tracked place: one when it holds loans and nothing else on every path
+// here.
+fn loan_mask(now: Flow) -> Bytes {
+    let mut out = filled(list.len(now.derived), 0)
+    for x in now.lent {
+        let (t, _) = link_ends(x)
+        if (x & LENT_BITS) != LENT_THERE || (now.derived[t] & (BORROWED | HELD)) != BORROWED { out[t] = 2 }
+        else if out[t] == 0 { out[t] = 1 }
+    }
+    take out
+}
+
+// Where two paths meet, a loan that only one of them has is not sure.
+fn meet_lent(mut a: List[u64], mut b: List[u64]) -> bool {
+    let mut changed = false
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(a) || j < list.len(b) {
+        if j == list.len(b) || (i < list.len(a) && link_key(a[i]) < link_key(b[j])) {
+            if (a[i] & LENT_UNSURE) == 0 {
+                a[i] = a[i] | LENT_UNSURE
+                changed = true
+            }
+            i += 1
+        } else if i == list.len(a) || link_key(b[j]) < link_key(a[i]) {
+            b[j] = b[j] | LENT_UNSURE
+            j += 1
+        } else {
+            i += 1
+            j += 1
+        }
+    }
+    changed
+}
+
+// Whether `b` has a loan from an owner that `a` has one from.
+// Places are linked for other reasons too: one that shares nothing with `a`
+// but the link is not known to be a loan, and ends as before.
+fn lent_alike(now: Flow, a: u64, b: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+    for x in now.lent {
+        let (t, s) = link_ends(x)
+        if t != a { continue }
+        charge(mut d, list.len(now.lent))?
+        for y in now.lent { if link_key(y) == link_key(lent_entry(b, s, 0)) && (y & LENT_BITS) == LENT_THERE { return Ok(true) } }
+    }
+    Ok(false)
+}
+
+// Whether every name of `id` holds `node` in a view field, of a type through
+// which nothing can be changed.
+fn shows_plain(n: DropNames, raw: Bytes, m: Module, kind: At, id: u64, node: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+    if !in_view_field(n, raw, m, kind, id, node)? { return Ok(false) }
+    let w = view n.words
+    for offset in [0u64, n.bank] {
+        for x in w.names[offset+id] {
+            if !word_under(w, x, node) { continue }
+            let mut at = node
+            while at != x {
+                let step = view w.paths[at]
+                let mut hold = Owned
+                let up = part_kind(w, raw, m, kind, x, step.parent, mut hold)?
+                at = step.parent
+                if hold != Owned { continue }
+                // The field that shows it.
+                let (AtDecl(t) | AtPointer(t)) = up else { return Ok(false) }
+                let row = view m.tables.shapes[int.widen(t)]
+                if row.is_variant != (step.tag == 2) { return Ok(false) }
+                let k: u64 = if step.tag == 2 { row.cases[int.widen(step.x)].start+int.widen(step.y) } else { int.widen(step.x) }
+                let start = row.field_ranges[k].start
+                if raw[start] != 11 || !plain(raw, m, start+1, mut d)? { return Ok(false) }
+                break
+            }
+        }
+    }
+    Ok(true)
+}
+
+// Whether the type at `start` is made of numbers and of what it owns alone:
+// no pointer, closure or handle, and nothing with another holder.
+fn plain(raw: Bytes, m: Module, start: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+    let mut seen: List[u32] = list.new()
+    let mut todo: List[u64] = [start]
+    while let Some(here) = list.pop(mut todo) {
+        charge(mut d, 16)?
+        let mut at = here+1
+        match raw[here] {
+            0 | 20 => {},
+            3 | 7 | 22 => list.push(mut todo, at),
+            13 => {
+                list.push(mut todo, at)
+                list.push(mut todo, field_end(raw, at)?)
+            },
+            1 | 2 => {
+                let t = index(raw, mut at)?
+                if list.contains(seen, t) { continue }
+                charge(mut d, list.len(seen)*4)?
+                list.push(mut seen, t)
+                for field in m.tables.shapes[int.widen(t)].field_ranges { list.push(mut todo, field.start) }
+            },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 // Nothing reads a value whose owner is gone. Reading the case of a place
