@@ -1644,6 +1644,105 @@ static void launch_read_root(void) {
     }
 }
 
+#ifdef __APPLE__
+#define st_mtim st_mtimespec
+#define st_ctim st_ctimespec
+#endif
+
+static Outcome described(Word ctx, Word dir, const char *name, Word out[4]) {
+    return hirsel_core_host_dir_entry(ctx, 87, dir, &(Buffer){(char *)name, strlen(name), 0}, (Buffer *)out, 0);
+}
+
+static Word nanoseconds(struct timespec t) {
+    return (Word)t.tv_sec * 1000000000 + (Word)t.tv_nsec;
+}
+
+// Each answer is the probe's own lstat below root. Returns the change time.
+static Word describes(Word ctx, Word dir, const char *name) {
+    char path[64];
+    struct stat want;
+    Word out[5] = {[4] = 35};
+    assert(snprintf(path, sizeof path, "root/%s", name) < (int)sizeof path && !lstat(path, &want));
+    assert(!ok(described(ctx, dir, name, out)) && out[4] == 35);
+    Word kind = S_ISREG(want.st_mode) ? 0 : S_ISDIR(want.st_mode) ? 1 : S_ISLNK(want.st_mode) ? 2 : 3;
+    assert(out[0] == (want.st_uid | (Word)(want.st_mode & 07777) << 32 | kind << 48));
+    assert(out[1] == (Word)want.st_size && out[2] == nanoseconds(want.st_mtim) && out[3] == nanoseconds(want.st_ctim));
+    return out[3];
+}
+
+static void rewritten(const char *text) {
+    int file = open("root/f", O_WRONLY);
+    assert(file >= 0 && write(file, text, 4) == 4 && !close(file));
+}
+
+static uint8_t posix_metadata(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word ro = 1UL << 62, words[4], dirs[6];
+    for (unsigned i = 0; i < 6; ++i) dirs[i] = hirsel_core_entry_grant(cfg, 0, i);
+    Word dir = dirs[0];
+    struct stat before, after;
+    Word first = describes(ctx, dir, "f");
+    describes(ctx, dirs[1], "f");
+    describes(ctx, dir | ro, "f");
+    describes(ctx, dir, "a");
+    describes(ctx, dir, "a/pipe");
+    describes(ctx, dir, "dangling");
+
+    // A coarse kernel clock can give two changes one time.
+    assert(!lstat("root/f", &before) && !usleep(20000));
+    rewritten("two\n");
+    assert(!utimensat(AT_FDCWD, "root/f", (struct timespec[]){{.tv_nsec = UTIME_OMIT}, before.st_mtim}, 0));
+    assert(!lstat("root/f", &after) && after.st_size == before.st_size);
+    assert(nanoseconds(after.st_mtim) == nanoseconds(before.st_mtim));
+    assert(describes(ctx, dir, "f") != first);
+
+    static const mode_t modes[] = {0, 0400, 0755, 01644, 02755, 04711, 07777};
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; ++i) {
+        assert(!chmod("root/f", modes[i]));
+        describes(ctx, dir, "f");
+    }
+    assert(!unlink("root/f") && !symlink("a", "root/f"));
+    describes(ctx, dir, "f");
+    describes(ctx, dir, "f/pipe");
+    assert(described(ctx, dir, "missing", words).error == 1);
+
+    denied(described(ctx, dir, "../root", words));
+    Word child = ok(hirsel_core_host_op(ctx, 43, dir, &(Buffer){"a", 1, 0}, 0, 0));
+    Word kept = ok(hirsel_core_host_dir_restrict(ctx, dir, 66, 0));
+    describes(ctx, kept, "a/pipe");
+    assert(!ok(described(ctx, child, "pipe", words)));
+    Word refused[] = {dirs[2], dirs[3], dirs[4], dirs[5], ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0)),
+                      ok(hirsel_core_host_dir_restrict(ctx, dir, 64, 0)),
+                      ok(hirsel_core_host_dir_restrict(ctx, child, 2, 0))};
+    for (unsigned i = 0; i < sizeof refused / sizeof *refused; ++i) {
+        memset(words, '#', sizeof words);
+        denied(described(ctx, refused[i], i == 6 ? "pipe" : "a", words));
+        for (unsigned j = 0; j < 4; ++j) assert(words[j] == 0x2323232323232323);
+    }
+    denied(hirsel_core_host_dir_restrict(ctx, refused[4], 64, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, dirs[4], 64, 0));
+    return 0;
+}
+
+static void launch_posix_metadata(void) {
+    char tmp[] = "posix-metadata-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("root", 0700) && !mkdir("root/a", 0750));
+    assert(!mkfifo("root/a/pipe", 0640) && !symlink("nowhere", "root/dangling"));
+    int file = open("root/f", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(file >= 0 && write(file, "one\n", 4) == 4 && !close(file));
+#define SLOT(s) (Word)(s), sizeof(s) - 1
+    Word params[] = {0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5};
+    Word dirs[] = {SLOT("\0view:rw:classify_executable,read_posix_metadata:root"),
+                   SLOT("\0view:ro:classify_executable,read_posix_metadata:root"),
+                   SLOT("\0view:ro:read_posix_metadata:root"), SLOT("\0view:rw:classify_executable:root"),
+                   SLOT("root"), SLOT("\0ro:root")};
+#undef SLOT
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 6, [7] = (Word)params, [8] = 6};
+    assert(!hirsel_core_os_run(input, 0, posix_metadata));
+    assert(!unlink("root/f") && !unlink("root/dangling") && !unlink("root/a/pipe") && !rmdir("root/a"));
+    assert(!rmdir("root") && !chdir("..") && !rmdir(tmp));
+}
+
 #ifdef __x86_64__
 static uint8_t begun(Word ctx, Word cfg, Word out) {
     (void)ctx; (void)cfg; (void)out;
@@ -1705,6 +1804,7 @@ int main(void) {
     launch_private();
     launch_cwd_relative();
     launch_read_root();
+    launch_posix_metadata();
 #ifdef __x86_64__
     launch_without_openat2();
 #endif

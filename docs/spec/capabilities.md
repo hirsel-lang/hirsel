@@ -148,7 +148,8 @@ launch transport that cannot carry the view.
 
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
-`ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd` and `ReadRoot`. An unknown or repeated
+`ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd`, `ReadRoot` and
+`ReadPosixMetadata`. An unknown or repeated
 choice fails checking. A read-only view rejects either create right. No
 command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
 to every view.
@@ -171,6 +172,13 @@ program serves several installations. Its path must be absolute and spelled one 
 text that the program reads.
 `--rebind-dir` changes both. No other directory grant has the right, and nothing opened below
 the view gets it. `dir.restrict` keeps it only when listed.
+
+A view with both `ReadPosixMetadata` and `ClassifyExecutable` lets `dir.posix_metadata` and
+`dir.posix_metadata_component` read an entry's owner, its permission bits and the time its
+inode last changed. With only one of the two they answer `Denied`, because the permission bits
+also tell whether a file is executable. No other directory grant has `ReadPosixMetadata`. A
+directory opened below the view keeps it, and `dir.restrict` keeps it only when listed. A
+served directory and a directory in a test answer `Denied`.
 
 A `Dir("/")` grant covers the whole filesystem. No program has it by default. The
 build and `hirsel inspect --binary` [mark it](cli.md#embedded-policy). No directory right allows starting a process.

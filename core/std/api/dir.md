@@ -50,6 +50,8 @@ one directory keep separate rights, even across a rename.
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
 | `dir.root(d)` | `host.ReadRoot` | The absolute path that granted `d`, as written. |
+| `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` and `host.ClassifyExecutable` | A `PosixMetadata` for the entry at a `String` path below `d`. |
+| `dir.posix_metadata_component(d, name)` | The same two | The same for an entry of `d` itself. |
 | `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 
 Each name is one `Component`. The path of `dir.open_regular_at` is one or more components
@@ -82,6 +84,15 @@ link and not its target. The last part can't be a link, because a launch refuses
 grant. Only a [`DirView`](../../../docs/spec/capabilities.md) that lists `ReadRoot` has the
 right. `Denied` answers a call on any other directory, on one opened below it and in a test. The text gives no access: a program still opens everything
 through `d`.
+
+`PosixMetadata` holds `kind`, `size`, `modified_ns`, `changed_ns`, `uid` and `mode`, all from
+one look at the entry. `changed_ns` is the time its inode last changed, which a program can't
+set, so it moves even when a rewrite keeps the size and puts the modification time back. It
+is not the creation time. `mode` holds the permission bits with setuid, setgid and sticky, and
+no file type. A symbolic link is described itself, also when it points nowhere. A link earlier in the path is followed
+while it stays below `d`, as in `dir.stat`. Without both rights the answer is `Denied`, never a
+mode with bits left out. For now the [simulator](sim/fs.md) answers `Denied` too. `dir.stat` needs no
+right and has none of the owner, mode or change time.
 
 These operations require live execution. Recording and replay refuse them.
 Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin
