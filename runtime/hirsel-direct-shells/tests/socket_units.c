@@ -48,6 +48,9 @@ extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t
 extern Address hirsel_core_host_udp_bind_group(Word, Word, uint8_t, Word, Word, uint16_t, Word *, uint16_t, uint32_t, Buffer *, Word);
 extern Outcome hirsel_core_host_udp_try_recv(Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_host_udp_recv(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
+extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
+extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
 extern void hirsel_core_socket_drop(Word, Word);
 extern Word hirsel_core_live_sockets(Word);
 
@@ -453,6 +456,134 @@ static void reissued(Word ctx) {
     close(accepting);
 }
 
+typedef struct { Word key; int peer; } Stream;
+
+static void leave(Word ctx, Word key) {
+    hirsel_core_socket_drop(ctx, key | 1);
+    hirsel_core_socket_drop(ctx, key | 2);
+}
+
+static Stream stream(Word ctx, int accepting, uint16_t port) {
+    Stream s = {ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0)), 0};
+    s.peer = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+    assert(s.peer >= 0);
+    ok(hirsel_core_net_split(ctx, s.key, 0));
+    return s;
+}
+
+static bool readable(Word ctx, Word key, Word millis) {
+    return hirsel_core_io_wait(ctx, key, 1, 0, nanos() + millis * 1000000, 0, false) != 0;
+}
+
+static char byte_of(Word ctx, Word key) {
+    char byte = 0;
+    Buffer buf = {&byte, 0, 1};
+    assert(ok(hirsel_core_host_recv_bounded(ctx, key | 1, &buf, 1, 0, 0, 0, 0)) == 1);
+    return byte;
+}
+
+// What has come for every socket is in the poller's hands once this returns.
+static void settle(Word ctx, Stream other) {
+    assert(send(other.peer, "s", 1, MSG_NOSIGNAL) == 1 && readable(ctx, other.key, 10000));
+    assert(byte_of(ctx, other.key) == 's');
+    assert(!readable(ctx, other.key, 1));
+}
+
+// A wait reports what came while nobody waited, and an end however often it is asked.
+// A socket's late events never answer for the next one on its row and descriptor, even
+// while a duplicate keeps the old one open.
+static void remembered(Word ctx) {
+    uint16_t port;
+    int accepting = listener(&port);
+    Stream other = stream(ctx, accepting, port);
+    assert(!readable(ctx, other.key, 1));
+    for (unsigned reset = 0; reset < 2; ++reset) {
+        int number = next_descriptor();
+        Stream old = stream(ctx, accepting, port);
+        assert(!readable(ctx, old.key, 1));
+        assert(send(old.peer, "a", 1, MSG_NOSIGNAL) == 1);
+        settle(ctx, other);
+        assert(readable(ctx, old.key, 10000) && byte_of(ctx, old.key) == 'a');
+        assert(!readable(ctx, old.key, 1));
+
+        int held = dup(number);
+        assert(held >= 0);
+        leave(ctx, old.key);
+        assert(next_descriptor() == number);
+        Stream new = stream(ctx, accepting, port);
+        assert(new.key != old.key && (uint32_t)(new.key & 0x1fffffff) == (old.key & 0x1fffffff));
+        assert(!readable(ctx, new.key, 1));
+        for (unsigned waiting = 0; waiting < 2; ++waiting) {
+            assert(send(old.peer, "b", 1, MSG_NOSIGNAL) == 1);
+            if (!waiting) settle(ctx, other);
+            assert(!readable(ctx, new.key, 20));
+        }
+        close(held);
+        close(old.peer);
+
+        struct linger now = {1, 0};
+        assert(send(new.peer, "c", 1, MSG_NOSIGNAL) == 1);
+        if (!reset) assert(!shutdown(new.peer, SHUT_WR));
+        assert(readable(ctx, new.key, 10000) && byte_of(ctx, new.key) == 'c');
+        if (reset) {
+            assert(!setsockopt(new.peer, SOL_SOCKET, SO_LINGER, &now, sizeof now) && !close(new.peer));
+            settle(ctx, other);
+        }
+        for (unsigned again = 0; again < 3; ++again) {
+            assert(readable(ctx, new.key, 10000));
+            char byte;
+            Buffer buf = {&byte, 0, 1};
+            Outcome r = hirsel_core_host_recv_bounded(ctx, new.key | 1, &buf, 1, 0, 0, 0, 0);
+            assert(!r.status && !buf.len && (again || !r.error == !reset));
+        }
+        leave(ctx, new.key);
+        if (!reset) close(new.peer);
+    }
+    leave(ctx, other.key);
+    close(other.peer);
+    close(accepting);
+}
+
+enum { CALLERS = 24 };
+
+static uint8_t answers(Word ctx, Word *result, Word *key) {
+    for (Word i = 0; i < CALLERS; ++i) {
+        Address a = hirsel_core_host_accept(ctx, *key, 1, 3, nanos() + 10000000000, 0);
+        assert(!a.status && !a.error);
+        Buffer data = {"y", 1, 1}, none = {"", 0, 0};
+        ok(hirsel_core_net_split(ctx, a.value, 0));
+        assert(ok(hirsel_core_host_send_pair(ctx, a.value | 2, &data, &none, 0, 0, 0, 0)) == 1);
+        leave(ctx, a.value);
+    }
+    *result = 0;
+    return 0;
+}
+
+// Connections that arrive together can share one event. A server that takes one at a time
+// still answers them all.
+static void crowd(Word ctx) {
+    Address at = hirsel_core_host_listen(ctx, 2, 0, 0, HOST, 0, 128, 0);
+    assert(!at.status && !at.error && at.port);
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &at.value, answers, words, 0);
+    assert(s.task && !s.status);
+    for (unsigned turn = 0; turn < 64; ++turn) hirsel_core_direct_yield(ctx);
+    int callers[CALLERS];
+    struct sockaddr_in to = loopback(at.port);
+    for (unsigned i = 0; i < CALLERS; ++i) {
+        callers[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert(callers[i] >= 0 && !connect(callers[i], (void *)&to, sizeof to));
+    }
+    Word result;
+    Join j = hirsel_core_join(ctx, s.task, &result, 0);
+    assert(!j.kind && !j.status && !j.causes);
+    for (unsigned i = 0; i < CALLERS; ++i) {
+        char byte;
+        assert(recv(callers[i], &byte, 1, 0) == 1 && byte == 'y');
+        close(callers[i]);
+    }
+    hirsel_core_socket_drop(ctx, at.value);
+}
+
 static void *bursts(void *unused) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     assert(fd >= 0);
@@ -500,6 +631,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(!hirsel_core_live_sockets(cfg));
     reissued(ctx);
     assert(!hirsel_core_live_sockets(cfg));
+    remembered(ctx);
+    assert(!hirsel_core_live_sockets(cfg));
+    crowd(ctx);
+    assert(!hirsel_core_live_sockets(cfg));
     together(ctx, streams);
     assert(!hirsel_core_live_sockets(cfg));
     for (unsigned round = 0; round < GROUPS; ++round) {
@@ -539,9 +674,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
 int main(void) {
     Word grants[] = {9, 0, 1, 0, 2, 0};
     Word rules[][11] = {{0, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
+                        {1, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
                         {6, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
                         {7, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)}};
-    Word input[40] = {67108864, [5]=518, [7]=(Word)grants, [8]=3, [9]=(Word)rules, [10]=3, [35]=UNITS};
+    Word input[40] = {67108864, [5]=518, [7]=(Word)grants, [8]=3, [9]=(Word)rules, [10]=4, [35]=UNITS};
     assert(!hirsel_core_os_run(input, 0, exercise));
     ended(left_open);
     closed(left_open);
