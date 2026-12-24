@@ -3,6 +3,12 @@
 Use `hirsel prof` to sample a running Hirsel program and attribute samples to definitions.
 This chapter specifies the sampler, the profile file and the queries it supports.
 
+The profiler is a program of its own, `toolchain/libexec/hirsel/prof` beside `hirsel`, and a
+toolchain may come without it. `hirsel prof` then says "this toolchain does not include prof"
+and how to add it. It starts only the program whose SHA-256 it was given when the profiler
+was added, and calls any other one, or a missing one, "unavailable or invalid". `prof exec`
+and `prof self-check` are commands of that program, and `hirsel prof` does not take them.
+
 The compiler always applies its optimizations.
 
 ## Native unwind information
@@ -376,7 +382,7 @@ directory in `/usr/lib/debug`. The build ID or debuglink CRC must match.
 ### Attach
 
 `hirsel prof attach` samples a running process without stopping it.
-Sampling ends after `--duration`, at process exit or on Ctrl+C. macOS refuses
+Sampling ends after `--duration`, at process exit or, on Linux, on Ctrl+C. macOS refuses
 `prof attach` unless the profiler has the `com.apple.security.cs.debugger`
 entitlement or the target has `com.apple.security.get-task-allow`. For an
 executable without embedded DWARF, `--debug` selects a detached native debug
@@ -884,7 +890,9 @@ capture and the program is not signalled.
 forwards each of these signals to `prof` and returns with its status once the profile is
 written. A third signal kills `prof`, everything in its process group and any unwritten profile.
 Under `prof run` that holds once the package is built. A signal during the build ends the
-command. On macOS a signal ends `hirsel` at once.
+command. On macOS a signal ends `hirsel` at once and does not reach `prof`. After Ctrl+C in
+`hirsel prof attach`, `prof` goes on in the background until `--duration` is up and then
+writes the capture.
 
 Query results encode
 unsigned integers above 2^53 as decimal strings.

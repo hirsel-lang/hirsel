@@ -6,7 +6,8 @@ without it. Run the block below from the checkout root, saved as `gate.sh`:
 - `bash gate.sh quick` takes about half a minute. `linux-ci` runs it on each change.
 - `bash gate.sh` runs every case and prints what a capture costs. The nightly support job runs it.
 
-`HIRSEL_BIN` names the staged CLI. The host must let the user sample a child process, which
+`HIRSEL_BIN` names the CLI of a kit staged with the profiler, as `tools/compiler-cycle kit OUT prof`
+does. The host must let the user sample a child process, which
 `kernel.perf_event_paranoid=2` does.
 
 Each case prints one line, and any `RED` or `BUSY` line fails the gate:
@@ -61,6 +62,8 @@ event or allocation record, or has no rows where the workload must leave some.
 set -eu
 h=$(realpath "${HIRSEL_BIN:-target/release-prof/hirsel}")
 mode=${1:-}
+prof=$(dirname "$h")/toolchain/libexec/hirsel/prof
+[ -x "$prof" ] || { echo "no profiler at $prof: stage a kit with tools/compiler-cycle kit OUT prof" >&2; exit 64; }
 export HIRSEL_CACHE_DIR=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel} HIRSEL_MAX_JOBS=${HIRSEL_MAX_JOBS:-2}
 d=tools/tests/prof-gate
 # Equal work costs equal cycles only on one kind of core.
@@ -93,7 +96,7 @@ cp -R core/vendor "$work/vendor"
 )
 HIRSEL_REPLAY_STATE="$work/state" "$h" run "$d/tape" --frozen --record "$work/known.tape"
 cc -O2 "$d/count.c" -o "$work/count"
-ln -s "$(dirname "$h")/toolchain/libexec/hirsel/prof" "$work/prof"
+ln -s "$prof" "$work/prof"
 cat > "$work/pinned" <<EOF
 #!/bin/sh
 # Leaves the kernel's sampling limit, which may have dropped since \`ceiling\` was chosen.
@@ -170,7 +173,7 @@ waiting $(realpath /bin/sh) waiting
 alone $(realpath /bin/sh) alone
 slow $(realpath /bin/sh) slow
 hirsel $h
-prof $(dirname "$h")/toolchain/libexec/hirsel/prof
+prof $prof
 workload $work/workload
 EOF
   echo '])'
@@ -189,7 +192,9 @@ fresh directory because the profiler refuses to overwrite a capture.
 root, saved as `mac-gate.sh`:
 
 - `bash mac-gate.sh KIT` checks an installed kit, the folder that holds `hirsel` and `toolchain`.
-- `PROF=PROGRAM` names a profiler to use in place of the kit's own, for a kit without one.
+  [Bootstrap](../../self-hosting/bootstrap.md) says how to make one with the profiler.
+- `PROF=PROGRAM` names a profiler to use in place of the kit's own: a changed one, or for a kit
+  without one. The CLI starts only its own, so with `PROF` the cases run the program directly.
 - `LINUX=DIR` names a copy of the scratch folder that a full run of the gate left on Linux, made
   with a kit of the same version. The cases that only read a capture run on it again. Without
   it they are gaps, because a Mac can't record tasks or times of day.

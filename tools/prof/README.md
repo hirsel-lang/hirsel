@@ -35,9 +35,8 @@ Run the [native toolchain gate](../tests/prof-gate/README.md) with the staged CL
 The [native driver](../../runtime/tests/driver/prof.hirsel) builds the
 profiler shell and runs the bare ring checks. The runtime bootstrap compiles
 the driver with standard streams and a restricted environment. The Linux
-process host owns the pipes for the live tests. Use `shell OUT` for staging
-without the ring checks, or `compile KIT WORK` to prepare just the reader
-compiler and its package in a fresh directory.
+process host owns the pipes for the live tests. Use `shell OUT` to build the shell
+without the ring checks.
 
 To run the checked laws outside
 the parent hosts workspace, copy the package to an empty directory.
@@ -50,7 +49,8 @@ target/release-prof/hirsel test target/prof-laws --all --grant Tasks --rerun -j 
 ```
 
 Use `target/release-prof/hirsel prof run . --out run.hprof` for packages or
-`target/prof exec ./app --out run.hprof -- arg` for a native executable.
+`target/release-prof/toolchain/libexec/hirsel/prof exec ./app --out run.hprof -- arg`
+for a native executable, since `hirsel prof` has no `exec`.
 Choose a new destination. Linux publication writes an anonymous temporary file,
 syncs it, links it under a random temporary name, renames it with
 `RENAME_NOREPLACE` and syncs the directory. Reading and capture need a writable current directory
@@ -68,7 +68,7 @@ covers it through the tarball SHA-256. To rebuild just those images, use a stage
 for target in linux-x86_64 linux-arm64 darwin-arm64; do
     tools/compiler-cycle programs "$KIT" "$target" "$OUTPUT/$target/libexec/hirsel" prof
 done
-target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" workloads "$DIRECT_COMPILER" "$SHELL_KITS" "$SEED" target/prof-workloads
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" workloads "$DIRECT_COMPILER" "$SHELL_KITS" "$HIRSEL" target/prof-workloads
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" inflight "$OUTPUT" target/prof-workloads
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" targets "$OUTPUT" target/prof-image spin.hprof memory.hprof
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" snapshots "$OUTPUT/linux-x86_64/libexec/hirsel/prof"
@@ -100,7 +100,7 @@ Use `--mem --set host.prof.mem_rate=1` for every allocation. On Linux x86-64,
 `prof run --mem` selects the kit's pinned memory shell. It adds [root charges,
 region slack, release frames and residency](../../docs/spec/profiling.md#memory-and-budgets)
 to the allocation stream. For an allocation-only capture use
-`target/prof exec APP --mem --out FILE` with a regular build.
+`target/release-prof/toolchain/libexec/hirsel/prof exec APP --mem --out FILE` with a regular build.
 The observer records aligned payload allocations, releases, allocation sites and timestamps
 on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
@@ -200,7 +200,7 @@ To test a changed observing runtime without a full kit, use the staged compiler
 above and run this from the repository root:
 
 ```sh
-target/runtime-tools/host target/runtime-tools/driver direct runtime "$RT_BUILD" target/observe "$SEED" x86_64 --profile
+target/runtime-tools/host target/runtime-tools/driver direct runtime "$RT_BUILD" target/observe "$HIRSEL" x86_64 --profile
 target/release-prof/hirsel self-host stage --observing-shell target/observe/sim.shell --out target/observer
 tools/compiler-cycle programs target/observer linux-x86_64 target/observer-prof prof
 tools/compiler-cycle add-programs target/observer target/observer-prof
