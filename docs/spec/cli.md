@@ -1936,8 +1936,10 @@ that is closed, not writable or the same file as standard output exits 2 with
 ### Approving what an App asks for
 
 `hirsel run`, `hirsel build` and `hirsel dev` of an `app.hirsel` ask before a selected Program
-reaches beyond its workspace, the directory that holds `app.hirsel`. The review shows one row for
-each of these grants, after the App has narrowed them:
+reaches beyond its workspace, the directory of the nearest manifest at or above `app.hirsel`.
+Relative directories, `Exec` policies and key files are the ones in the workspace, both in the
+review and for the program that `run` or `dev` starts, wherever the command is given. The review
+shows one row for each of these grants, after the App has narrowed them:
 
 | Grant | Asks |
 |---|---|
