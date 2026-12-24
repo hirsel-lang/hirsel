@@ -337,8 +337,21 @@ enum { LARGEST_KEPT = 224 };
 enum { LARGEST_KEPT = 2097152 };
 #endif
 
+static bool observed = true;
+
+// A context made here carries an observer, which keeps its blocks off the short path. The
+// runtime attaches none to an ordinary run, so the run's pass takes it off.
+static Context *block_context(uint64_t limit) {
+    Context *ctx = hirsel_core_context_new(limit);
+#ifndef NO_EMITTERS
+    enum { OBSERVER = 152 };
+    if (!observed) *(uint64_t *)((char *)ctx + OBSERVER) = 0;
+#endif
+    return ctx;
+}
+
 static void verify_extended_bins_and_slabs(void) {
-    Context *ctx = hirsel_core_context_new(32UL << 20);
+    Context *ctx = block_context(32UL << 20);
     hirsel_core_task_bind(ctx);
 
     // The 96-byte class opens once the ordinary slab's 63 slots are taken.
@@ -477,7 +490,7 @@ static void verify_new_blocks_are_zero(void) {
         {1000, 16, 60}, {4096, 8, 20}, {48, 64, 6}, {5000, 8, 6}, {60000, 16, 6},
         {300000, 8, 6}, {3000000, 16, 3},
     };
-    Context *ctx = hirsel_core_context_new(64UL << 20);
+    Context *ctx = block_context(64UL << 20);
     hirsel_core_task_bind(ctx);
     for (int round = 0; round < 3; ++round) {
         for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
@@ -505,7 +518,7 @@ static void verify_class_edges(void) {
     for (size_t e = 0; e < sizeof(edges) / sizeof(edges[0]); ++e) {
         size_t n = edges[e].n, count = 2 * edges[e].slots;
         unsigned char *blocks[MOST];
-        Context *ctx = hirsel_core_context_new(1UL << 20);
+        Context *ctx = block_context(1UL << 20);
         hirsel_core_task_bind(ctx);
         for (size_t i = 0; i < count; ++i) {
             blocks[i] = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0).pointer;
@@ -614,7 +627,7 @@ static bool mapped(uint64_t *p) {
 // Returns the slots of the class's slabs.
 static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
     static uint64_t *blocks[5 * MOST_SLOTS];
-    Context *ctx = hirsel_core_context_new(8UL << 20);
+    Context *ctx = block_context(8UL << 20);
     hirsel_core_task_bind(ctx);
     // Fresh slots of one slab are evenly spaced. A new slab breaks the run.
     size_t starts[3], made = 0, run = 0;
@@ -665,7 +678,7 @@ static void verify_slabs_follow_live_blocks(size_t n, size_t slots, bool remote)
     enum { ROUNDS = 160, PER_ROUND = 4 };
     static uint64_t *kept[8 * MOST_SLOTS], *bursts[2][4 * MOST_SLOTS];
     size_t keep = 8 * slots, burst = PER_ROUND * slots;
-    Context *ctx = hirsel_core_context_new(64UL << 20);
+    Context *ctx = block_context(64UL << 20);
     hirsel_core_task_bind(ctx);
     for (size_t i = 0; i < keep; ++i) kept[i] = stamped(ctx, n, i);
     pthread_t threads[FREERS];
@@ -708,7 +721,7 @@ static void verify_close_during_returns(const size_t *slots) {
     size_t n = 0;
     for (size_t round = 0; round <= ROUNDS; ++round) {
         uint64_t *before[SPARED] = {spared[0], spared[1]};
-        Context *ctx = hirsel_core_context_new(16UL << 20);
+        Context *ctx = block_context(16UL << 20);
         hirsel_core_task_bind(ctx);
         for (size_t i = 0; round && i < SPARED; ++i) free_stamped(spared[i], n, spared[i][0]);
         n = slab_payloads[round % CLASSES];
@@ -773,6 +786,7 @@ static void verify_blocks(void) {
 // Only a run without a watcher takes and returns slots by the short path.
 static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
+    observed = false;
     verify_blocks();
     hirsel_core_task_bind(ctx);
     return 0;
