@@ -96,6 +96,12 @@ type Split =
         env: Option[u32],
     )
     | StackCheck(Option[hcompiler.ir.BlockId])
+    | WorkStep(
+        row: u32,
+        units: hcompiler.ir.ValueId,
+        shift: u64,
+        fail: Option[hcompiler.ir.BlockId],
+    )
     | Release(node: hcompiler.ir.ValueId, ty: u32, atomic: bool)
     | Truncate(
         ft: u64,
@@ -570,6 +576,53 @@ fn wrapping(
         ),
     )
     v
+}
+
+// A zero-weight row costs exactly one step for 1..=quantum units.
+// The runtime keeps the boundary step: paying it may yield or refuse.
+fn work_step(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    c: Cursor,
+    row: u32,
+    units: hcompiler.ir.ValueId,
+    shift: u64,
+    fail: Option[hcompiler.ir.BlockId],
+) -> u32 {
+    let slow = new_block(mut out)
+    let one = constant(mut b, mut out, 1)
+    let last = wrapping(mut b, mut out, hcompiler.ir.Sub, units, one)
+    let limit = constant(mut b, mut out, 1u64 << (shift & 63))
+    let outside = compare_words(mut b, mut out, hcompiler.ir.Ge, last, limit)
+    let check = branch_on(mut b, mut out, c.id, c.params, c.start, outside, slow)
+    let start = list.len(b.insts)
+    let ctx = fresh(mut out)
+    symbol(mut b, hcompiler.ir.ContextBase, ctx)
+    let window = load_word(mut b, mut out, ctx, 16)
+    let refill = compare_words(mut b, mut out, hcompiler.ir.Le, window, one)
+    let pay = branch_on(mut b, mut out, check, empty_range(), start, refill, slow)
+    let fast = begin(b, pay)
+    let left = wrapping(mut b, mut out, hcompiler.ir.Sub, window, one)
+    store_word(mut b, ctx, 16, left)
+    let join = new_block(mut out)
+    jump(mut b, mut out, fast, join)
+
+    let at = list.len(b.insts)
+    let result = fresh(mut out)
+    let bits = constant(mut b, mut out, shift)
+    let zero = constant(mut b, mut out, 0)
+    import_call(mut b, row, true, false, [units, bits, zero, zero], [result])
+    let mask = constant(mut b, mut out, 255)
+    let failed = wrapping(mut b, mut out, hcompiler.ir.BitAnd, result, mask)
+    let raise = new_block(mut out)
+    let yes = edge_to(mut b, raise)
+    let no = edge_to(mut b, join)
+    let term = hcompiler.ir.Branch(condition: failed, yes: yes, no: no)
+    let call = hcompiler.ir.Block(params: empty_range(), insts: insts_from(b, at), term: term)
+    finish(mut b, mut out, slow, call)
+    let bad = begin(b, raise)
+    complete(mut b, mut out, bad, hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: fail))
+    join
 }
 
 fn unless_zero(
@@ -1752,6 +1805,12 @@ fn body(
                     id = c.id
                     params = c.params
                     start = c.start
+                },
+                WorkStep(row: row, units: units, shift: shift, fail: fail) => {
+                    let c = Cursor(id: id, params: params, start: start)
+                    id = work_step(mut b, mut out, c, row, units, shift, fail)
+                    start = list.len(b.insts)
+                    params = empty_range()
                 },
                 StackCheck(cleanup) => {
                     if !contained {

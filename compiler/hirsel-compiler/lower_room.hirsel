@@ -54,8 +54,14 @@ fn room_compare(i: ir.Inst, op: ir.CompareOp, l: ir.ValueId, r: ir.ValueId) -> O
 
 // The two complementary guards are (carry || next > cap) and
 // (!carry && next <= cap). The capacity of a borrowed byte list is zero.
-fn room_test(b: ir.Body, t: u64, octets: bool, reserve: bool) -> Option[RoomTest] {
-    let blk = b.blocks[t]
+fn room_test(
+    b: ir.Body,
+    t: u64,
+    guard_block: u64,
+    octets: bool,
+    reserve: bool,
+) -> Option[RoomTest] {
+    let blk = b.blocks[guard_block]
     let ir.Branch(condition: c, yes: yes, no: no) = blk.term else {
         return None
     }
@@ -71,11 +77,17 @@ fn room_test(b: ir.Body, t: u64, octets: bool, reserve: bool) -> Option[RoomTest
     } else {
         6u64
     }
-    let n = header + guard
-    if int.widen(blk.insts.len) < n {
+    let split = t != guard_block
+    let n = header
+        + if split {
+            2u64
+        } else {
+            guard
+        }
+    if int.widen(b.blocks[t].insts.len) < n {
         return None
     }
-    let i = ir.end(blk.insts) - n
+    let i = ir.end(b.blocks[t].insts) - n
     let ir.Place(address: a, ..) = b.insts[i] else {
         return None
     }
@@ -101,6 +113,9 @@ fn room_test(b: ir.Body, t: u64, octets: bool, reserve: bool) -> Option[RoomTest
         tag_bits = y
         k += 5
     }
+    if split {
+        k = int.widen(blk.insts.start)
+    }
     let ir.Binary(
         op: ir.Add,
         ty: ir.I64,
@@ -113,6 +128,18 @@ fn room_test(b: ir.Body, t: u64, octets: bool, reserve: bool) -> Option[RoomTest
     }
     if old != len {
         return None
+    }
+    if split {
+        let j = ir.end(b.blocks[t].insts) - 2
+        let ir.Const(result: zero, bits: 0) = b.insts[j] else {
+            return None
+        }
+        let ir.Branch(condition: some, ..) = b.blocks[t].term else {
+            return None
+        }
+        if room_compare(b.insts[j + 1], ir.Ne, count, zero)? != some {
+            return None
+        }
     }
     let carry = room_compare(b.insts[k + 1], ir.Lt, next, len)?
     let edge = if reserve {
@@ -149,18 +176,42 @@ fn room_test(b: ir.Body, t: u64, octets: bool, reserve: bool) -> Option[RoomTest
     ))
 }
 
-// Only len and next may escape the second test. Its failure is unreachable,
-// so their original names can become parameters of its sole success edge.
-fn room_private(b: ir.Body, t: u64, test: RoomTest, uses: List[u64]) -> bool {
-    let mut read: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
+fn room_operands(b: ir.Body, t: u64, mut read: List[u64], mut defs: List[u64]) {
     let r = b.blocks[t].insts
     for i in int.widen(r.start) .. ir.end(r) {
         ir.operands(b, b.insts[i], mut read, mut defs)
     }
     ir.terminator_uses(b, t, mut read)
+}
+
+// Only len and next may escape the second test. Its failure is unreachable,
+// so their original names can become parameters of its sole success edge.
+fn room_private(
+    b: ir.Body,
+    t: u64,
+    guard: u64,
+    target: u64,
+    test: RoomTest,
+    uses: List[u64],
+) -> bool {
+    let mut read: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    room_operands(b, t, mut read, mut defs)
+    // A split check can also exit on zero. Only move len if every use
+    // outside the check is in the nonempty success block.
+    if t != guard {
+        room_operands(b, guard, mut read, mut defs)
+        let mut other: List[u64] = ir.empty_list()
+        let mut ignored: List[u64] = ir.empty_list()
+        room_operands(b, target, mut other, mut ignored)
+        for x in other {
+            if x == ir.value_name(test.len) {
+                ir.push(mut read, x)
+            }
+        }
+    }
     for x in defs {
-        if x == ir.value_name(test.len) || x == ir.value_name(test.next) {
+        if (t == guard && x == ir.value_name(test.len)) || x == ir.value_name(test.next) {
             continue
         }
         let mut local = 0u64
@@ -184,20 +235,43 @@ fn room_forward(mut b: ir.Body, mut known: Known) -> bool {
     // Keep address_name stable for the use counts until all matches are done.
     let mut values = b.values
     let mut changed = false
-    for t in 0u64 .. list.len(b.blocks) {
+    let blocks = list.len(b.blocks)
+    for t in 0u64 .. blocks {
         let ir.Branch(no: e, ..) = b.blocks[t].term else {
             continue
         }
         let check: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+        if check >= blocks {
+            continue
+        }
         let blk = b.blocks[check]
-        if blk.params.len != 0 || (blk.insts.len != 10 && blk.insts.len != 15) {
+        if blk.params.len != 0 {
             continue
         }
-        let octets = blk.insts.len == 15
-        let Some(first) = room_test(b, t, octets, true) else {
+        let n = blk.insts.len
+        let mut guard = check
+        if n == 6 || n == 11 {
+            let ir.Branch(yes: nonempty, ..) = blk.term else {
+                continue
+            }
+            let on = b.edges[int.widen(nonempty.id)]
+            guard = int.widen(on.target.id)
+            if guard == check
+                || guard == 0
+                || guard >= blocks
+                || on.args.len != 0
+                || b.blocks[guard].params.len != 0
+                || b.blocks[guard].insts.len != 6 {
+                continue
+            }
+        } else if n != 10 && n != 15 {
             continue
         }
-        let Some(second) = room_test(b, check, octets, false) else {
+        let octets = n == 15 || n == 11
+        let Some(first) = room_test(b, t, t, octets, true) else {
+            continue
+        }
+        let Some(second) = room_test(b, check, guard, octets, false) else {
             continue
         }
         if first.base != second.base
@@ -209,6 +283,8 @@ fn room_forward(mut b: ir.Body, mut known: Known) -> bool {
         let target: u64 = int.widen(b.edges[int.widen(second.edge.id)].target.id)
         if target == 0
             || target == t
+            || target >= blocks
+            || target == guard
             || target == check
             || b.blocks[target].params.len != 0
             || b.edges[int.widen(e.id)].args.len != 0
@@ -225,7 +301,10 @@ fn room_forward(mut b: ir.Body, mut known: Known) -> bool {
         let Some(f) = view known.flow else {
             return false
         }
-        if !f.reach[t] || !f.tested[target] || !room_private(b, check, second, uses) {
+        if !f.reach[t]
+            || !f.tested[target]
+            || (guard != check && !f.tested[guard])
+            || !room_private(b, check, guard, target, second, uses) {
             continue
         }
         // Rename only the read, sum and their two uses in the slow guard.
@@ -238,7 +317,7 @@ fn room_forward(mut b: ir.Body, mut known: Known) -> bool {
         }
         values += 2
         b.insts[i + 1] = ir.Read(address: a, result: len)
-        let k = ir.end(blk.insts) - 6
+        let k = ir.end(b.blocks[guard].insts) - 6
         b.insts[
             k
         ] = ir.Binary(
@@ -270,9 +349,23 @@ fn room_forward(mut b: ir.Body, mut known: Known) -> bool {
         let fast = pk_pool(mut b, [first.len, first.next])
         let cold = pk_pool(mut b, [len, next])
         b.blocks[target].params = params
-        b.edges[
-            int.widen(first.edge.id)
-        ] = ir.Edge(target: ir.BlockId(id: ir.narrow(target)), args: fast)
+        let to = ir.BlockId(id: ir.narrow(target))
+        if check == guard {
+            b.edges[int.widen(first.edge.id)] = ir.Edge(target: to, args: fast)
+        } else {
+            let none = ir.Range(start: 0, len: 0)
+            let yes = step_edge(mut b, to, fast)
+            // Zero still takes the original empty exit. The growth path
+            // also goes through the original header and range checks.
+            let skip = ir.BlockId(id: ir.narrow(check))
+            let no = step_edge(mut b, skip, none)
+            let gate = ir.BlockId(id: ir.narrow(list.len(b.blocks)))
+            let end = ir.Range(start: ir.narrow(list.len(b.insts)), len: 0)
+            let term = ir.Branch(condition: first.count, yes: yes, no: no)
+            ir.push(mut b.blocks, ir.Block(params: none, insts: end, term: term))
+            ir.push(mut b.raises, 0)
+            b.edges[int.widen(first.edge.id)].target = gate
+        }
         b.edges[int.widen(second.edge.id)].args = cold
         changed = true
     }
