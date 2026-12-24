@@ -994,17 +994,21 @@ fn bundled_file(install: check.ExecInstall, name: String) -> bool {
 pub fn holds_bundled(g: Grant) -> bool {
     if let Some(policy) = view g.policy {
         for p in policy.profiles {
-            if p.bundled {
+            if starts_bundled(p) {
                 return true
-            }
-            for form in p.forms {
-                if check.holds_bundled(form) {
-                    return true
-                }
             }
         }
     }
     false
+}
+
+fn starts_bundled(p: check.ExecProfile) -> bool {
+    for form in p.forms {
+        if check.holds_bundled(form) {
+            return true
+        }
+    }
+    p.bundled
 }
 
 // The policy path and profile names an `InstalledExec` value gives.
@@ -1021,6 +1025,49 @@ pub fn installed_policy(value: String) -> Result[(String, String), String] {
 // A built image reads the policy beneath the directory that holds it.
 pub fn installed_grant(value: String, take data: Bytes, target: String) -> Result[Grant, String] {
     let (path, names) = installed_policy(value)?
+    beneath_grant(types.EXEC, path, names, take data, target)
+}
+
+/// The helpers in `slots`, which the record at `path` beneath the program's directory names. The
+/// program starts them without an approval argument. `writes` gives the `Dir` grants of each
+/// helper.
+pub fn bundled_grant(
+    path: String,
+    take data: Bytes,
+    target: String,
+    slots: List[String],
+    writes: List[(String, List[String])],
+) -> Result[Grant, String] {
+    if !check.valid_installed_dir(path) || path == "." {
+        return Error("invalid installed Exec policy path")
+    }
+    for (slot, dirs) in writes {
+        if !list.is_empty(dirs) {
+            return Error(
+                "bundled helper `\(slot)` takes a writable `Dir`, which is not supported yet",
+            )
+        }
+    }
+    let mut names = ""
+    string.join(mut names, slots, ",")
+    let grant = beneath_grant(BUNDLED_EXEC, path, names, take data, target)?
+    if let Some(policy) = view grant.policy {
+        for p in policy.profiles {
+            if !starts_bundled(p) {
+                return Error("Exec profile \(p.name) starts no bundled helper")
+            }
+        }
+    }
+    Ok(take grant)
+}
+
+fn beneath_grant(
+    kind: u32,
+    path: String,
+    names: String,
+    take data: Bytes,
+    target: String,
+) -> Result[Grant, String] {
     let digest = standalone.sha256_bytes(data)
     let (take profiles, take install) = check.run_exec_profiles(take data, names, target)?
     let beneath = Beneath(target: ir.dup(target), install: take install)
@@ -1034,8 +1081,8 @@ pub fn installed_grant(value: String, take data: Bytes, target: String) -> Resul
         beneath: Some(take beneath),
     )
     Ok(Grant(
-        kind: types.EXEC,
-        value: ir.dup(value),
+        kind: kind,
+        value: "\(path) \(names)",
         read_only: false,
         installed: false,
         policy: Some(take policy),
@@ -1158,6 +1205,7 @@ pub fn grant_facts(g: Grant) -> List[(String, GrantFact)] {
         (VIEW_DIR, "DirView"),
         (LAUNCH_DIR, "LaunchDir"),
         (LAUNCH_EXEC, "LaunchExec"),
+        (BUNDLED_EXEC, "BundledExec"),
     ] {
         if ty == g.kind {
             kind = ir.dup(name)
@@ -1182,7 +1230,7 @@ pub fn grant_facts(g: Grant) -> List[(String, GrantFact)] {
         if let Some(n) = core_count(g.value) {
             ir.push(mut facts, ("count", Count(int.widen(n))))
         }
-    } else if g.kind == types.EXEC {
+    } else if g.kind == types.EXEC || g.kind == BUNDLED_EXEC {
         policy_facts(mut facts, g.value)
     } else if g.kind == LAUNCH_EXEC {
         ir.push(mut facts, ("profiles", names_in(g.value, b',')))
@@ -1384,7 +1432,7 @@ fn darwin_grant_relocations(
                     let _ = relative_list(mut pool, mut sites, g.1 - check.STATIC + j * 8)
                 }
             }
-        } else if g.0 == types.EXEC {
+        } else if parameter_kind(g.0) == types.EXEC {
             if g.3 {
                 relative_policy(
                     mut pool,
@@ -1630,16 +1678,40 @@ fn scoped_exec(
     Ok(binding)
 }
 
+// Whether startup compares argv[1] with the approval before it enables Exec.
+type ExecGate: key = NoExec | Compared | Approved
+
+fn exec_gate(c: check.Checked, grants: List[(u32, u64, bool, bool)]) -> ExecGate {
+    if option.is_none(c.exec_helper) {
+        return NoExec
+    }
+    for g in grants {
+        if g.0 == BUNDLED_EXEC {
+            return Approved
+        }
+    }
+    Compared
+}
+
 // r12 points to argc, rdi to the copied OsConfig. Compare argv[1] through
 // the terminating byte before enabling kind 13 or loading the RELRO word.
 // A mismatch writes the refusal text that precedes the binding, then exits 103.
-fn exec_approval_gate(mut code: Bytes) {
+fn exec_approval_gate(mut code: Bytes, gate: ExecGate) {
+    if gate == NoExec {
+        return
+    }
+    let enable =
+        b"\x48\x8b\x87\xc0\x00\x00\x00\x48\x8b\x00\x48\x89\x87\xc0\x00\x00\x00\x48\x8b\x47\x28\x48\x81\xc8\x00\x20\x00\x00\x48\x89\x47\x28"
+    if gate == Approved {
+        ir.put_bytes(mut code, enable)
+        return
+    }
     ir.put_bytes(mut code, b"\x49\x8b\x04\x24\x48\x83\xf8\x02\x72\x4d\x4d\x8b\x44\x24\x10")
     ir.put_bytes(mut code, b"\x4c\x8b\x8f\xb0\x00\x00\x00\x4d\x8b\x09\x49\x83\xe9\x0e")
     ir.put_bytes(mut code, b"\x41\x0f\xb6\x00\x41\x0f\xb6\x09\x39\xc8\x75\x2e")
     ir.put_bytes(mut code, b"\x49\x83\xc0\x01\x49\x83\xc1\x01\x85\xc0\x75\xe8")
-    ir.put_bytes(mut code, b"\x48\x8b\x87\xc0\x00\x00\x00\x48\x8b\x00\x48\x89\x87\xc0\x00\x00\x00")
-    ir.put_bytes(mut code, b"\x48\x8b\x47\x28\x48\x81\xc8\x00\x20\x00\x00\x48\x89\x47\x28\xeb\x27")
+    ir.put_bytes(mut code, enable)
+    ir.put_bytes(mut code, b"\xeb\x27")
     ir.put_bytes(mut code, b"\x48\x8b\x87\xb0\x00\x00\x00\x48\x8b\x70\xf0\x48\x8b\x50\xf8")
     ir.put_bytes(mut code, b"\xbf\x02\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05")
     ir.put_bytes(mut code, b"\xbf\x67\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05")
@@ -1647,10 +1719,22 @@ fn exec_approval_gate(mut code: Bytes) {
 
 // Exec and private argument views are disjoint, so the comparison replaces that
 // block. The refusal goes after the import pair: inserting it there moves the
-// PC-relative size literal and its load together.
-fn arm_exec_approval_gate(take start: Bytes) -> Result[Bytes, String] {
+// PC-relative size literal and its load together. An approved start inserts nothing
+// and branches over the rest of the block.
+fn arm_exec_approval_gate(take start: Bytes, gate: ExecGate) -> Result[Bytes, String] {
+    if gate == NoExec {
+        return Ok(take start)
+    }
     if ir.word_le::[u32](start, 39 * 4) != 0xf9400ac9 {
         return Error("unexpected scoped startup")
+    }
+    let enable: List[u32] = [0xf94062c9, 0xf9400129, 0xf90062c9, 0xf94016c9, 0xb2730129, 0xf90016c9]
+    if gate == Approved {
+        for i in 0u64 .. list.len(enable) {
+            ir.set_word_le(mut start, 4 * (39 + i), enable[i])
+        }
+        ir.set_word_le(mut start, 4 * 45, 0x1400000du32)
+        return Ok(take start)
     }
     let refusal: List[
         u32,
@@ -1670,7 +1754,7 @@ fn arm_exec_approval_gate(take start: Bytes) -> Result[Bytes, String] {
         ir.put_word_le(mut code, word)
     }
     ir.put_bytes(mut code, list.slice(start, 8, list.len(start)))
-    let gate: List[
+    let compare: List[
         u32,
     ] = [
         0xf9400309,
@@ -1685,17 +1769,14 @@ fn arm_exec_approval_gate(take start: Bytes) -> Result[Bytes, String] {
         0x6b0c017f,
         0x54fff921,
         0x35ffff8b,
-        0xf94062c9,
-        0xf9400129,
-        0xf90062c9,
-        0xf94016c9,
-        0xb2730129,
-        0xf90016c9,
-        0xd503201f,
     ]
-    for i in 0u64 .. list.len(gate) {
-        ir.set_word_le(mut code, 4 * (48 + i), gate[i])
+    for i in 0u64 .. list.len(compare) {
+        ir.set_word_le(mut code, 4 * (48 + i), compare[i])
     }
+    for i in 0u64 .. list.len(enable) {
+        ir.set_word_le(mut code, 4 * (60 + i), enable[i])
+    }
+    ir.set_word_le(mut code, 4 * 66, 0xd503201fu32)
     Ok(take code)
 }
 
