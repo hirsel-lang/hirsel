@@ -174,7 +174,22 @@ type L61Phase {
     writes: u64,
     cut: bool,
     marked: bool,
-    floor: u64
+    floor: u64,
+    unacked: bool
+}
+
+// Whether the cut refused the END write of a group whose segment write, the
+// operation just before it, was served: that commit is durable, not acknowledged.
+fn l61_durable_unacked(image: std.sim.fs.Fs) -> bool {
+    let Some(refused) = std.sim.fs.stopped_at(image) else {
+        return false
+    }
+    let served = std.sim.fs.served_ops(image)
+    if refused.op != "write" || list.len(served) == 0u64 {
+        return false
+    }
+    let last = served[list.len(served) - 1].stop
+    last.op == "write" && refused.path == "\(last.path).end"
 }
 
 // Runs one phase over `image`; `stop` arms a cut before that write or barrier.
@@ -227,6 +242,7 @@ fn l61_phase(
     let d = channel.receive(wait_ready) ?=> |_| "the mount did not start"
     let (kill_tx, kill): (Sender[bool], Receiver[bool]) = channel.new(4u64)
     if let Some(k) = stop {
+        let _ = channel.try_send(gate_tx, Record(scope: WriteOrBarrier))
         let _ = channel.try_send(
             gate_tx,
             ArmStop(after: k, scope: WriteOrBarrier, fired: channel.sender(kill_tx)),
@@ -323,13 +339,25 @@ fn l61_phase(
             return Error("\(scenario) \(phase) client: \(said)")
         }
     }
-    Ok(L61Phase(image: take image, writes: latest.read(ops).writes, cut, marked, floor: acked))
+    let unacked = option.is_some(stop) && l61_durable_unacked(image)
+    Ok(L61Phase(
+        image: take image,
+        writes: latest.read(ops).writes,
+        cut,
+        marked,
+        floor: acked,
+        unacked,
+    ))
 }
+
+// `Marked` has the writes ahead of the crash mark. `Stopped` says whether the cut
+// left a commit durable but unacknowledged.
+type L61Killed = Marked(u64) | Stopped(bool)
 
 // One write phase that a crash mark kills (or a cut stops first), then the
 // read over what the kill leaves. A kill at the mark comes after exactly
-// `floor` acknowledgements. Returns the writes ahead of the mark, or None when
-// the cut stopped the disk first.
+// `floor` acknowledgements. The read must find every acknowledged commit, the
+// one a cut left durable but unacknowledged, and no other.
 fn l61_killed(
     rig: L61Rig,
     base: std.sim.fs.Fs,
@@ -337,9 +365,9 @@ fn l61_killed(
     floor: u64,
     stop: Option[u64],
     seed: u64,
-) -> Result[Option[u64], String] waits {
+) -> Result[L61Killed, String] waits {
     let wrote = l61_phase(rig, clone(base), seed, "write", scenario, 0u64, stop)?
-    let L61Phase(image: take written, writes, cut, marked, floor: acked) = take wrote
+    let L61Phase(image: take written, writes, cut, marked, floor: acked, unacked) = take wrote
     if !cut {
         return Error("\(scenario): the write phase outlived its crash mark")
     }
@@ -352,22 +380,28 @@ fn l61_killed(
     let mut image = take written
     let mut cut_plan = std.sim.world.plan(seed + 1000000u64)
     std.sim.fs.crash(mut image, mut cut_plan)
-    let _ = l61_phase(rig, take image, seed + 2000000u64, "read", scenario, acked, None)?
-    if marked {
-        Ok(Some(writes))
+    let durable = if unacked {
+        acked + 1u64
     } else {
-        Ok(None)
+        acked
+    }
+    let _ = l61_phase(rig, take image, seed + 2000000u64, "read", scenario, durable, None)?
+    if marked {
+        Ok(Marked(writes))
+    } else {
+        Ok(Stopped(unacked))
     }
 }
 
 // Kills the write phase at its crash mark and, with `sweep`, also cuts it
 // before each write and barrier ahead of the mark: each of those cuts is
 // reached, the one past the last is not, and every kill or cut recovers what
-// its acknowledgements promised.
+// its acknowledgements promised. Exactly one cut falls between the segment write
+// and the END write of each commit the uncut run acknowledges.
 fn l61_sweep(rig: L61Rig, scenario: String, floor: u64, sweep: bool) -> Result[(), String] waits {
     let init = l61_phase(rig, std.sim.fs.new(), 0u64, "init", scenario, 0u64, None)?
     let L61Phase(image: take base, ..) = take init
-    let Some(total) = l61_killed(rig, base, scenario, floor, None, 1u64)? else {
+    let Marked(total) = l61_killed(rig, base, scenario, floor, None, 1u64)? else {
         return Error("\(scenario): the uncut write phase was cut")
     }
     if !sweep {
@@ -376,15 +410,26 @@ fn l61_sweep(rig: L61Rig, scenario: String, floor: u64, sweep: bool) -> Result[(
     if total == 0u64 {
         return Error("\(scenario): the write phase wrote nothing before its crash mark")
     }
+    let mut before_end = 0u64
     for k in 0u64 .. total + 1u64 {
         let reached = l61_killed(rig, base, scenario, floor, Some(k), 3u64 + k)
             ?=> |e| "cut \(k) of \(total): \(e)"
-        if k < total && option.is_some(reached) {
-            return Error("\(scenario): cut \(k) of \(total) writes was not reached")
+        match reached {
+            Marked(_) => if k < total {
+                return Error("\(scenario): cut \(k) of \(total) writes was not reached")
+            },
+            Stopped(unacked) => {
+                if k == total {
+                    return Error("\(scenario): cut \(k) past the last write fired")
+                }
+                if unacked {
+                    before_end += 1
+                }
+            },
         }
-        if k == total && option.is_none(reached) {
-            return Error("\(scenario): cut \(k) past the last write fired")
-        }
+    }
+    if before_end != floor {
+        return Error("\(scenario): \(before_end) cuts before a commit's END write, not \(floor)")
     }
     Ok(())
 }
