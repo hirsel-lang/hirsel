@@ -78,11 +78,12 @@ type TransactEntry[H, Env: inert + send, A, R, E]: send {
     room: u64,
 }
 
-type TransactBody[H, Env: inert + send, A, R, E] {
-    entry: TransactEntry[H, Env, A, R, E],
-    handles: H,
-    caller: Caller,
-    sent_by: Option[SessionId]
+// One write reads its row and operands in place.
+scoped type TransactBody[H, Env: inert + send, A, R, E] {
+    entry: View[TransactEntry[H, Env, A, R, E]],
+    handles: View[H],
+    caller: View[Caller],
+    sent_by: View[Option[SessionId]],
 }
 
 // The store entry bound covers decoding, the adapter and reply encoding. The
@@ -167,24 +168,27 @@ fn local_outcome(take ran: Result[Ran, Capacity]) -> Result[Outcome, Outcome] {
 
 fn run_trigger_body[H: shareable + inert + send, Env: inert + send, A, R, E](
     mut tx: store.Tx,
-    env: (TransactBody[H, Env, A, R, E], triggers.Tables, triggers.Pending, u64),
+    env: TransactBody[H, Env, A, R, E],
+    tables: triggers.Tables,
+    pending: triggers.Pending,
+    n: u64,
 ) -> Result[TriggerSettlement, TriggerBodyError] {
     // The wall can move backwards between the scheduler's sample and this transaction.
-    if store.info(mut tx).at < triggers.due_time(env.2) {
+    if store.info(mut tx).at < triggers.due_time(pending) {
         return Error(NotDue)
     }
-    triggers.check_transact(mut tx, env.1, env.2) ?=> Store
+    triggers.check_transact(mut tx, tables, pending) ?=> Store
     let ran = store.rollback_writes_on_error(
         mut tx,
         scoped fn(mut draft: store.Tx) -> Result[Bytes, TriggerRollback] {
             trigger_result(
-                bound bytes env.3 {
-                    transact_body(mut draft, env.0, triggers.argument(env.2))
+                bound bytes n {
+                    transact_body(mut draft, env, triggers.argument(pending))
                 },
             )
         },
     )
-    settle_body(mut tx, env.1, env.2, take ran)
+    settle_body(mut tx, tables, pending, take ran)
 }
 
 type TriggerRollback: send = BusinessTerminal(Bytes) | NotRun
@@ -234,11 +238,12 @@ fn check_attempt(
 
 fn run_transact_attempt[H: shareable + inert + send, Env: inert + send, A, R, E](
     mut tx: store.Tx,
-    env: (TransactBody[H, Env, A, R, E], u64),
+    env: TransactBody[H, Env, A, R, E],
     raw: Bytes,
+    n: u64,
 ) -> Result[Outcome, FencedRefusal] {
-    let ran = bound bytes env.1 {
-        transact_body(mut tx, env.0, raw)
+    let ran = bound bytes n {
+        transact_body(mut tx, env, raw)
     }
     match take ran {
         Ok(Commit(take payload)) => Ok(Returned(take payload)),
@@ -284,13 +289,16 @@ fn transact_reply_on[H: shareable + inert + send, Env: inert + send, A, R, E](
 fn packed_trigger_body[H: shareable + inert + send, Env: inert + send, A, R, E](
     mut draft: store.BodyDraft,
     writes: store.WriteIndexes,
-    env: (TransactBody[H, Env, A, R, E], triggers.Tables, triggers.Pending, u64),
+    env: TransactBody[H, Env, A, R, E],
+    tables: triggers.Tables,
+    pending: triggers.Pending,
+    n: u64,
 ) -> Result[TriggerSettlement, TriggerBodyError] {
     store.apply_body(
         mut draft,
         writes,
         scoped fn(mut tx: store.Tx) -> Result[TriggerSettlement, TriggerBodyError] {
-            run_trigger_body(mut tx, env)
+            run_trigger_body(mut tx, env, tables, pending, n)
         },
     )
 }
@@ -298,14 +306,15 @@ fn packed_trigger_body[H: shareable + inert + send, Env: inert + send, A, R, E](
 fn transact_attempt_on[H: shareable + inert + send, Env: inert + send, A, R, E](
     mut draft: store.BodyDraft,
     writes: store.WriteIndexes,
-    env: (TransactBody[H, Env, A, R, E], u64),
+    env: TransactBody[H, Env, A, R, E],
     raw: Bytes,
+    n: u64,
 ) -> Result[Outcome, FencedRefusal] {
     store.apply_body(
         mut draft,
         writes,
         scoped fn(mut tx: store.Tx) -> Result[Outcome, FencedRefusal] {
-            run_transact_attempt(mut tx, env, raw)
+            run_transact_attempt(mut tx, env, raw, n)
         },
     )
 }
@@ -499,10 +508,10 @@ fn register_transact[
             raw: Bytes,
         ) -> Result[Outcome, Outcome] {
             let body = TransactBody(
-                entry: store.copy_env(local_entry),
-                handles: store.copy_env(h),
-                caller: clone(author),
-                sent_by,
+                entry: view local_entry,
+                handles: view h,
+                caller: view author,
+                sent_by: view sent_by,
             )
             local_transact_on(mut draft, writes, body, raw, n)
         }
@@ -520,10 +529,10 @@ fn register_transact[
         arg: Bytes,
     ) -> Result[Bytes, Bytes] {
         let body = TransactBody(
-            entry: store.copy_env(serve_entry_descriptor),
-            handles: store.copy_env(h),
-            caller: clone(author),
-            sent_by,
+            entry: view serve_entry_descriptor,
+            handles: view h,
+            caller: view author,
+            sent_by: view sent_by,
         )
         transact_reply_on(mut draft, writes, body, arg)
     }
@@ -537,10 +546,10 @@ fn register_transact[
         arg: Bytes,
     ) -> Result[Bytes, Bytes] {
         let body = TransactBody(
-            entry: store.copy_env(resume_entry_descriptor),
-            handles: store.copy_env(h),
-            caller: clone(author),
-            sent_by,
+            entry: view resume_entry_descriptor,
+            handles: view h,
+            caller: view author,
+            sent_by: view sent_by,
         )
         transact_reply_on(mut draft, writes, body, arg)
     }
@@ -553,17 +562,14 @@ fn register_transact[
         tables: triggers.Tables,
         pending: triggers.Pending,
     ) -> Result[TriggerSettlement, TriggerBodyError] {
+        let unsent: Option[SessionId] = None
         let body = TransactBody(
-            entry: store.copy_env(trigger_descriptor),
-            handles: store.copy_env(h),
-            caller: clone(author),
-            sent_by: None,
+            entry: view trigger_descriptor,
+            handles: view h,
+            caller: view author,
+            sent_by: view unsent,
         )
-        packed_trigger_body(
-            mut draft,
-            writes,
-            (take body, store.copy_env(tables), store.copy_env(pending), n),
-        )
+        packed_trigger_body(mut draft, writes, body, tables, pending, n)
     }
     let attempt_descriptor = store.copy_env(entry)
     let attempt = fn(
@@ -575,13 +581,14 @@ fn register_transact[
         _active: triggers.Attempt,
         arg: Bytes,
     ) -> Result[Outcome, FencedRefusal] {
+        let unsent: Option[SessionId] = None
         let body = TransactBody(
-            entry: store.copy_env(attempt_descriptor),
-            handles: store.copy_env(h),
-            caller: clone(author),
-            sent_by: None,
+            entry: view attempt_descriptor,
+            handles: view h,
+            caller: view author,
+            sent_by: view unsent,
         )
-        transact_attempt_on(mut draft, writes, (take body, n), arg)
+        transact_attempt_on(mut draft, writes, body, arg, n)
     }
     let adapters = TransactAdapters(
         local: take local,
@@ -590,14 +597,8 @@ fn register_transact[
         trigger: take trigger,
         attempt: take attempt,
     )
-    let bodies: WriteBodies[BoundTransact[H, Env, A, R, E], H] = WriteBodies(
-        local: bound_transact,
-        reply: bound_serve,
-        trigger: bound_trigger,
-        attempt: bound_transact_attempt,
-    )
     let row: BoundRow[G, H] = BoundRow(
-        run: write_run(bodies, BoundTransact(entry: store.copy_env(entry), n: n)),
+        run: write_run(BoundTransact(entry: store.copy_env(entry), n: n)),
         room: n,
         steps: s,
     )
@@ -617,58 +618,46 @@ type BoundTransact[H, Env: inert + send, A, R, E]: send {
     n: u64
 }
 
-fn bound_transact[H: shareable + inert + send, Env: inert + send, A, R, E](
-    capture: BoundTransact[H, Env, A, R, E],
-    mut draft: store.BodyDraft,
-    operands: PackedWrite[H],
-) -> Result[Outcome, Outcome] {
-    let body = captured_write(capture, operands.handles, operands.author, operands.sent_by)
-    local_transact_on(mut draft, store.write_indexes(operands.indexes), body, operands.raw, capture.n)
-}
-
-fn captured_write[H: shareable + inert + send, Env: inert + send, A, R, E](
-    capture: BoundTransact[H, Env, A, R, E],
-    handles: H,
-    author: Caller,
-    sent_by: Option[SessionId],
-) -> TransactBody[H, Env, A, R, E] {
-    TransactBody(
-        entry: store.copy_env(capture.entry),
-        handles: store.copy_env(handles),
-        caller: clone(author),
-        sent_by,
+// One closure runs every kind of write, so a row keeps its entry once.
+fn write_run[G: send, H: shareable + inert + send, Env: inert + send, A, R, E](
+    take capture: BoundTransact[H, Env, A, R, E],
+) -> InstalledRun[G, H] {
+    RunsWrite(
+        fn(mut draft: store.BodyDraft, kind: WriteKind, operands: PackedWrite[H]) -> WriteAnswer {
+            let writes = store.write_indexes(operands.indexes)
+            let body = TransactBody(
+                entry: view capture.entry,
+                handles: view operands.handles,
+                caller: view operands.author,
+                sent_by: view operands.sent_by,
+            )
+            match kind {
+                LocalWrite => LocalAnswer(local_transact_on(
+                    mut draft,
+                    writes,
+                    body,
+                    operands.raw,
+                    capture.n,
+                )),
+                ReplyWrite => ReplyAnswer(transact_reply_on(mut draft, writes, body, operands.raw)),
+                TriggerWrite(cause) => TriggerAnswer(packed_trigger_body(
+                    mut draft,
+                    writes,
+                    body,
+                    cause.tables,
+                    cause.pending,
+                    capture.n,
+                )),
+                AttemptWrite => AttemptAnswer(transact_attempt_on(
+                    mut draft,
+                    writes,
+                    body,
+                    operands.raw,
+                    capture.n,
+                )),
+            }
+        },
     )
-}
-
-fn bound_serve[H: shareable + inert + send, Env: inert + send, A, R, E](
-    capture: BoundTransact[H, Env, A, R, E],
-    mut draft: store.BodyDraft,
-    operands: PackedWrite[H],
-) -> Result[Bytes, Bytes] {
-    let body = captured_write(capture, operands.handles, operands.author, operands.sent_by)
-    transact_reply_on(mut draft, store.write_indexes(operands.indexes), body, operands.raw)
-}
-
-fn bound_trigger[H: shareable + inert + send, Env: inert + send, A, R, E](
-    capture: BoundTransact[H, Env, A, R, E],
-    mut draft: store.BodyDraft,
-    operands: PackedTrigger[H],
-) -> Result[TriggerSettlement, TriggerBodyError] {
-    let body = captured_write(capture, operands.handles, operands.author, None)
-    packed_trigger_body(
-        mut draft,
-        store.write_indexes(operands.indexes),
-        (take body, store.copy_env(operands.tables), store.copy_env(operands.pending), capture.n),
-    )
-}
-
-fn bound_transact_attempt[H: shareable + inert + send, Env: inert + send, A, R, E](
-    capture: BoundTransact[H, Env, A, R, E],
-    mut draft: store.BodyDraft,
-    operands: PackedTransactAttempt[H],
-) -> Result[Outcome, FencedRefusal] {
-    let body = captured_write(capture, operands.handles, operands.author, None)
-    transact_attempt_on(mut draft, store.write_indexes(operands.indexes), (take body, capture.n), operands.raw)
 }
 
 type BoundFenced[H, Env: inert + send, A, R]: send {
@@ -868,6 +857,20 @@ pub scoped type PackedTransactAttempt[H] {
     active: View[triggers.Attempt],
     raw: View[Bytes],
 }
+
+// The kind of write that an installed row runs. Serving and resuming run the same body.
+type WriteKind = LocalWrite | ReplyWrite | TriggerWrite(Box[TriggerCause]) | AttemptWrite
+
+type TriggerCause {
+    tables: triggers.Tables,
+    pending: triggers.Pending,
+}
+
+type WriteAnswer =
+    LocalAnswer(Result[Outcome, Outcome])
+    | ReplyAnswer(Result[Bytes, Bytes])
+    | TriggerAnswer(Result[TriggerSettlement, TriggerBodyError])
+    | AttemptAnswer(Result[Outcome, FencedRefusal])
 
 pub scoped type PackedAttempt[H] {
     indexes: View[store.WriteRows],
