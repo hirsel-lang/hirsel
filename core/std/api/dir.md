@@ -36,7 +36,7 @@ read-only and holds `host.ReadLinkData` and `host.ClassifyExecutable`. A manifes
 `DirView(path: "out", read_only: false, rights: [CreateExecutable, CreateLink])` grants a
 writable view with the listed rights. No command-line grant carries a create right.
 An ordinary granted root starts with only `host.DiscoverCwd`, and a served root with none. Descending preserves the
-effective rights. `host.read_only(d)` removes both create rights and `host.DiscoverCwd`.
+effective rights. `host.read_only(d)` removes both create rights, `host.SetMode` and `host.DiscoverCwd`.
 `dir.restrict(d, rights)` returns a fresh view of the same directory. It gives
 `Denied` for repeated choices or a request that exceeds the parent. Two views of
 one directory keep separate rights, even across a rename.
@@ -53,6 +53,7 @@ one directory keep separate rights, even across a rename.
 | `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` and `host.ClassifyExecutable` | A `PosixMetadata` for the entry at a `String` path below `d`. |
 | `dir.posix_metadata_component(d, name)` | The same two | The same for an entry of `d` itself. |
 | `dir.effective_uid(d)` | `host.ReadEffectiveUid` | The process's effective user ID as a `u32`, to compare with an entry's `uid`. |
+| `file.create_mode(d, name, mode)` | `host.SetMode` | A new file with chosen permission bits, open for writing ([file](file.md)). An execute bit also needs `host.CreateExecutable`. |
 | `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 
 Each name is one `Component`. The path of `dir.open_regular_at` is one or more components

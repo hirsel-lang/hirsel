@@ -1740,6 +1740,171 @@ static void process_owner(Word ctx, const Word dirs[8]) {
     denied(effective_uid(ctx, ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0))));
 }
 
+static Outcome creates(Word ctx, Word dir, const char *name, Word mode) {
+    return hirsel_core_host_dir_entry(ctx, 90, dir, &(Buffer){(char *)name, strlen(name), 0}, (Buffer *)mode, 0);
+}
+
+static Outcome sets(Word ctx, Word file, Word mode) {
+    return hirsel_core_host_dir_entry(ctx, 91, file, NULL, (Buffer *)mode, 0);
+}
+
+static void has_mode(const char *path, mode_t mode) {
+    struct stat got;
+    assert(!lstat(path, &got) && got.st_mode == (S_IFREG | mode));
+}
+
+static uint8_t chosen_modes(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word ro = 1UL << 62, dirs[7];
+    for (unsigned i = 0; i < 7; ++i) dirs[i] = hirsel_core_entry_grant(cfg, 0, i);
+    Word dir = dirs[0], plain = dirs[1];
+    umask(0027);
+
+    // Creation loses the umask's bits. set_mode does not.
+    static const struct { Word asked; mode_t made; } modes[] = {
+        {0, 0}, {0666, 0640}, {0777, 0750}, {0444, 0440}, {0111, 0110}, {0007, 0}};
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; ++i) {
+        Word file = ok(creates(ctx, dir, "new", modes[i].asked));
+        has_mode("root/new", modes[i].made);
+        Outcome wrote = hirsel_core_host_op(ctx, 2, file, &(Buffer){"abc", 3, 0}, 0, 0);
+        assert(!ok(wrote) && wrote.written == 3);
+        for (unsigned j = 0; j < sizeof modes / sizeof *modes; ++j) {
+            assert(!ok(sets(ctx, file, modes[j].asked)));
+            has_mode("root/new", modes[j].asked);
+        }
+        static const Word special[] = {01000, 02000, 04000, 04755, 07777, 0100644, 1UL << 32};
+        for (unsigned j = 0; j < sizeof special / sizeof *special; ++j) {
+            denied(sets(ctx, file, special[j]));
+            denied(creates(ctx, dir, "special", special[j]));
+        }
+        has_mode("root/new", 0007);
+        assert(access("root/special", F_OK) && errno == ENOENT);
+        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+        assert(sets(ctx, file, 0600).error);
+        assert(!unlink("root/new"));
+    }
+
+    // An occupied name keeps its file, and a dangling link gains no target.
+    assert(creates(ctx, dir, "f", 0666).error == 3 && creates(ctx, dir, "dangling", 0666).error == 3);
+    has_mode("root/f", 0600);
+    assert(access("root/nowhere", F_OK) && errno == ENOENT);
+    denied(creates(ctx, dir, "a/new", 0600));
+    denied(creates(ctx, dir, "..", 0600));
+    denied(creates(ctx, dir, "", 0600));
+
+    // Neither right gives what the other one allows, and a read-only view gives nothing.
+    Word modes_only = ok(hirsel_core_host_dir_restrict(ctx, dir, 256, 0));
+    Word programs = ok(hirsel_core_host_dir_restrict(ctx, dir, 4, 0));
+    Word none = ok(hirsel_core_host_dir_restrict(ctx, dir, 0, 0));
+    Word without[] = {programs, none, plain, dirs[2], dirs[3], dirs[4], dir | ro, dirs[5] | ro};
+    for (unsigned i = 0; i < sizeof without / sizeof *without; ++i) {
+        denied(creates(ctx, without[i], "new", 0600));
+        denied(hirsel_core_host_dir_restrict(ctx, without[i], 256, 0));
+    }
+    denied(hirsel_core_host_dir_restrict(ctx, dir, 512, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, modes_only, 260, 0));
+    assert(access("root/new", F_OK) && errno == ENOENT);
+    Word narrow[] = {modes_only, dirs[5]};
+    for (unsigned i = 0; i < 2; ++i) {
+        denied(creates(ctx, narrow[i], "new", 0700));
+        denied(creates(ctx, narrow[i], "new", 0601));
+        assert(access("root/new", F_OK) && errno == ENOENT);
+        Word file = ok(creates(ctx, narrow[i], "new", 0600));
+        denied(sets(ctx, file, 0610));
+        assert(!ok(sets(ctx, file, 0666)));
+        has_mode("root/new", 0666);
+        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+        assert(!unlink("root/new"));
+    }
+
+    // Only an exclusive creation gives the file to the program: not a truncation, an append
+    // or a read and write open, even when that open made the file.
+    for (uint8_t mode = 0; mode < 6; ++mode) {
+        if (mode == 3) continue;
+        Word named = opens(ctx, dir, "f", mode);
+        denied(sets(ctx, named, 0600));
+        ok(hirsel_core_host_op(ctx, 3, named, NULL, 0, 0));
+        if (mode == 0) continue;
+        Word made = opens(ctx, dir, "new", mode);
+        denied(sets(ctx, made, 0600));
+        ok(hirsel_core_host_op(ctx, 3, made, NULL, 0, 0));
+        assert(!unlink("root/new"));
+    }
+    has_mode("root/f", 0600);
+    Word created = ok(creates(ctx, dir, "new", 0600)), again = opens(ctx, dir, "new", 4);
+    denied(sets(ctx, again, 0644));
+    denied(sets(ctx, dir, 0644));
+    ok(hirsel_core_host_op(ctx, 3, again, NULL, 0, 0));
+
+    // The open file is the one that changes, whatever its name means by then.
+    int held = open("root/new", O_RDONLY);
+    struct stat got;
+    assert(held >= 0 && !rename("root/f", "root/new"));
+    assert(!ok(sets(ctx, created, 0755)));
+    assert(!fstat(held, &got) && got.st_mode == (S_IFREG | 0755));
+    has_mode("root/new", 0600);
+    assert(!close(held) && !rename("root/new", "root/f"));
+    ok(hirsel_core_host_op(ctx, 3, created, NULL, 0, 0));
+
+    // The rights are those at the creation, also for the older exclusive creations.
+    Word below = ok(hirsel_core_host_op(ctx, 43, dir, &(Buffer){"a", 1, 0}, 0, 0));
+    created = opens(ctx, below, "new", 3);
+    has_mode("root/a/new", 0640);
+    assert(!ok(sets(ctx, created, 0751)));
+    has_mode("root/a/new", 0751);
+    ok(hirsel_core_host_op(ctx, 3, created, NULL, 0, 0));
+    assert(!unlink("root/a/new"));
+    created = ok(hirsel_core_host_dir_entry(ctx, 84, dir, &(Buffer){"new", 3, 0}, NULL, 0));
+    assert(!ok(sets(ctx, created, 0644)));
+    has_mode("root/new", 0644);
+    ok(hirsel_core_host_op(ctx, 3, created, NULL, 0, 0));
+    assert(!unlink("root/new"));
+    Word lacking[] = {none, programs, plain, dirs[3]};
+    for (unsigned i = 0; i < sizeof lacking / sizeof *lacking; ++i) {
+        created = opens(ctx, lacking[i], "new", 3);
+        denied(sets(ctx, created, 0600));
+        has_mode("root/new", 0640);
+        ok(hirsel_core_host_op(ctx, 3, created, NULL, 0, 0));
+        assert(!unlink("root/new"));
+    }
+
+    // A temporary file stays for its owner, and never gets a wider mode.
+    char name[64] = "root/";
+    Buffer tmp = {name + 5, 0, sizeof name - 6};
+    created = ok(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
+    static const Word wider[] = {0601, 0610, 0604, 0640, 0644, 0700, 0777};
+    for (unsigned i = 0; i < sizeof wider / sizeof *wider; ++i) denied(sets(ctx, created, wider[i]));
+    has_mode(name, 0600);
+    assert(!ok(sets(ctx, created, 0400)));
+    has_mode(name, 0400);
+    denied(sets(ctx, created, 0440));
+    ok(hirsel_core_host_op(ctx, 3, created, NULL, 0, 0));
+    assert(!unlink(name));
+    umask(0002);
+    return 0;
+}
+
+static void launch_chosen_modes(void) {
+    char tmp[] = "chosen-modes-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("root", 0700) && !mkdir("root/a", 0750));
+    assert(!symlink("nowhere", "root/dangling"));
+    int file = open("root/f", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(file >= 0 && !close(file));
+#define SLOT(s) (Word)(s), sizeof(s) - 1
+    Word params[] = {0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6};
+    Word dirs[] = {SLOT("\0view:rw:create_executable,set_mode:root"), SLOT("root"), SLOT("\0ro:root"),
+                   SLOT("\0view:rw:create_executable,classify_executable,read_posix_metadata:root"),
+                   SLOT("\0view:ro:classify_executable:root"), SLOT("\0view:rw:set_mode:root"), SLOT("root")};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 7, [7] = (Word)params, [8] = 7};
+    assert(!hirsel_core_os_run(input, 0, chosen_modes));
+    Word fixed[] = {SLOT("\0view:ro:set_mode:root")};
+#undef SLOT
+    Word refused[40] = {1048576, [3] = (Word)fixed, [4] = 1, [7] = (Word)params, [8] = 1};
+    assert(hirsel_core_os_run(refused, 0, chosen_modes) == 103);
+    assert(!unlink("root/f") && !unlink("root/dangling") && !rmdir("root/a") && !rmdir("root"));
+    assert(!chdir("..") && !rmdir(tmp));
+}
+
 static void rewritten(const char *text) {
     int file = open("root/f", O_WRONLY);
     assert(file >= 0 && write(file, text, 4) == 4 && !close(file));
@@ -1879,6 +2044,7 @@ int main(void) {
     launch_cwd_relative();
     launch_read_root();
     launch_posix_metadata();
+    launch_chosen_modes();
 #ifdef __x86_64__
     launch_without_openat2();
 #endif

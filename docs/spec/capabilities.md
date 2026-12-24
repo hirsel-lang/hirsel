@@ -149,8 +149,8 @@ launch transport that cannot carry the view.
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
 `ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd`, `ReadRoot`,
-`ReadPosixMetadata` and `ReadEffectiveUid`. An unknown or repeated
-choice fails checking. A read-only view rejects either create right. No
+`ReadPosixMetadata`, `ReadEffectiveUid` and `SetMode`. An unknown or repeated
+choice fails checking. A read-only view rejects `SetMode` and either create right. No
 command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
 to every view.
 
@@ -188,6 +188,19 @@ A view with `ReadEffectiveUid` lets `dir.effective_uid` read the process's effec
 which a program compares with an entry's `uid`. No other directory grant has the right. It
 passes to directories opened below the view, `dir.restrict` keeps it only when listed, and a
 served directory or a directory in a test answers `Denied`.
+
+A writable view with `SetMode` lets a program choose permission bits from 0 to 0777.
+`file.create_mode` creates a file exclusively with the given bits, less the process umask, and
+`file.set_mode` gives an open file exactly the given bits. Any execute bit also needs
+`CreateExecutable`, and the setuid, setgid and sticky bits are always refused. No other
+directory grant has the right. It passes to directories opened below the view, and
+`dir.restrict` keeps it only when listed.
+
+`file.set_mode` is not a `chmod` of a path. It takes only a file that this program created
+exclusively and still has open from that creation, and the rights count that the directory held
+then. A file opened by name answers `Denied`, even when the program created it earlier. A
+temporary file stays for its owner, so it never gets a bit beyond 0600. A served directory or a
+directory in a test answers `Denied` to both operations.
 
 A `Dir("/")` grant covers the whole filesystem. No program has it by default. The
 build and `hirsel inspect --binary` [mark it](cli.md#embedded-policy). No directory right allows starting a process.

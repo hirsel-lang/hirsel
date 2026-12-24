@@ -38,11 +38,11 @@ are separate from payload counts. Ordinary shells omit these probes.
 A kind 0 directory slot carries a byte pointer and length. The explicit
 `ReadOnlyDirView` spelling is `\0view:ro:read_link_data,classify_executable:PATH`,
 with one leading NUL byte. The writable `DirView` spelling is
-`\0view:rw:RIGHTS:PATH` and also takes `create_executable` and `create_link`.
+`\0view:rw:RIGHTS:PATH` and also takes `create_executable`, `create_link` and `set_mode`.
 Both take `discover_cwd`, `read_root`, `read_posix_metadata` and `read_effective_uid`. Any right may be omitted. The registry sets read-only
 (bit 16) for `ro`, and `DIR_RIGHT_VIEW_INSPECT` (bit 17) with the selected low bits.
 A plain path holds only `discover_cwd` (16), and a read-only view of it holds
-nothing. `\0ro:PATH` has none of these rights. Create rights in a read-only
+nothing. `\0ro:PATH` has none of these rights. `set_mode` or a create right in a read-only
 view, unknown names and repeated rights refuse launch.
 
 A `ScopedDir` slot is `\0xdg-FORM:APP`, with FORM one of `config`, `cache`,
@@ -97,15 +97,20 @@ fails with `Other(38)`.
 | 87 | 64 and 2 | Dir | Relative path of one or more components and four output words | 0 after filling the words from one `fstatat` of the last component that follows no link there: `uid`, with the mode from bit 32 and the kind from bit 48, then the size and the modification and change times in nanoseconds. The mode is `st_mode & 07777`, and the kind is 0 file, 1 directory, 2 symlink, 3 other |
 | 88 | 64 and 2 | HostFile | Null name and four output words | 0 after filling the words as op 87 does, from one `fstat` of the open file. The rights are those that its directory held at the open |
 | 89 | 128 | Dir | Null name and null data | The effective user ID, from one `geteuid` |
+| 90 | 256, and 4 for an execute bit | Dir | Single component, and the mode in place of the data pointer | A HostFile open for writing. The creation is exclusive and gives it the mode less the umask |
+| 91 | 256, and 4 for an execute bit | HostFile | Null name, and the mode in place of the data pointer | 0 after `fchmod` and an `fstat` that shows exactly that mode. `Other(5)` if it differs. The rights are those that its directory held at the creation |
 
-Ops 82 to 85 and 87 to 89 require `DIR_RIGHT_VIEW_INSPECT` and return `Denied` without the selected
-right. Ops 84 and 85 also refuse a read-only view and return `Exists` for
+Ops 82 to 85 and 87 to 91 require `DIR_RIGHT_VIEW_INSPECT` and return `Denied` without the selected
+right. Ops 84, 85 and 90 also refuse a read-only view and return `Exists` for
 a taken name. A short output buffer gives `NoSpace` without modifying the buffer.
 Op 86 (`host.sync_dir_at`) validates the path against escape or traversal,
 rejects symlinks in any component, returns `Result[(), IoError]`, and never
 retains a file descriptor across the call.
 Ops 87 and 88 write nothing unless they succeed. For op 87 a single component takes one system call. A
 nested path also opens and closes its parent, by the rule for `host_stat` 46.
+Ops 90 and 91 refuse a mode above 0777 before any system call. The registry marks a file
+record as created (bit 18) only when `CreateNew`, op 84, op 90 or op 119 made it, and op 91 needs that mark.
+Op 119 also marks its temporary file for the owner only (bit 19), and op 91 then refuses a bit beyond 0600.
 Child directories and files inherit the opening view without its `read_root`. `host_dir_restrict`
 accepts only a subset of the low rights. An empty subset drops inspection
 and preserves read-only access. The original view and open files keep their

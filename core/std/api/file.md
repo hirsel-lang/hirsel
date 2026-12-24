@@ -23,6 +23,20 @@ removed. The `Dir` that opened `f` must have held both `host.ReadPosixMetadata` 
 `host.ClassifyExecutable` at the open. Otherwise, and for any file from another source, the
 answer is `Denied`.
 
+`file.create_mode(d, name, mode)` creates a regular file and opens it for writing. Its permission
+bits are `mode` less the process umask. Creation is exclusive: any occupied name, also a link
+that points nowhere, gives `Exists`. `file.set_mode(mut f, mode)` gives an open file exactly the
+bits in `mode`, whatever the umask is, and reads them back. Both need `host.SetMode` on the
+`Dir`, and `host.CreateExecutable` for any execute bit ([directory rights](dir.md)). A mode above
+`0o777` gives `Denied`.
+
+`file.set_mode` takes only a file that this program created exclusively and has open from that
+creation, by `file.create_mode`, `CreateNew` or `dir.create_executable`. The rights that count are
+those the `Dir` held then. A file opened by name gives `Denied`, and so does a file from
+`file.create_temp` for a bit beyond `0o600`. Example: to replace a file and keep its mode, read the
+mode with `file.posix_metadata`, create the new file under another name, write it, give it that mode and
+rename it.
+
 `file.read_into` and `host.read` append to the existing prefix and return the count.
 `Ok(0)` means EOF. A full buffer, including one with capacity zero, gives
 `Error(NoSpace)` before issue, even at EOF, and leaves the cursor and buffer unchanged.
@@ -222,14 +236,14 @@ sync, and crash one image both ways.
   steps and the removal of the temp file on failure. REPLACED: Goose ignores the directory
   sync's result (`gs_os_sync_dir(p)`), and here it is `Unsynced`. Goose returns one bool,
   and here the error separates not replaced from replaced with unknown durability. NOT
-  TAKEN: Goose copies the old file's permission bits (`fchmod`). Hirsel has no permission
-  operations (dir.md, Metadata), so a replaced file has the temp file's mode, 0600.
+  TAKEN: Goose copies the old file's permission bits (`fchmod`). `replace` needs no right for
+  permission bits, so a replaced file has the temp file's mode, 0600.
 
 ### Open
 
 - **Permissions are not kept.** A replaced file gets a new file's permissions, because
-  Hirsel has no permission operations. A program that keeps a file private would see
-  `replace` reset it. If permission operations are ever added, `replace` would copy the
+  `replace` works without the rights that copying them needs. A program that keeps a file private would see
+  `replace` reset it. With `file.create_mode` and `file.set_mode` a program can do the steps itself and keep the mode. If `replace` used them, it would copy the
   old bits, as Goose does. That change is additive.
 - **Stale temporary files.** A crash between `mkstemp` and `rename` leaves a
   `.hirsel-tmp-` file that nothing removes. The prefix does not say which writer owns
