@@ -114,14 +114,12 @@ By default the desktop build produces all three archives. To build a subset,
 append one or more of `linux-x86_64`, `linux-arm64` and `darwin-arm64`.
 The input list contains one path per line relative to the runtime directory.
 Select ordinary, sdk, recording, embed or embed-gate. An empty SDK selects
-only Linux x86-64 for helper builds and the target inventory, and `linux-arm64`
+only Linux x86-64 for the Exec helper and the target inventory, and `linux-arm64`
 selects both Linux targets.
 
 ```sh
 "$runner/host" "$runner/driver" inputs runtime linux-x86_64 ordinary
 "$runner/host" "$runner/driver" inventory targets "$sdk"
-"$runner/host" "$runner/driver" inventory programs
-"$runner/host" "$runner/driver" inventory helpers
 ```
 
 ## Apple embed archives

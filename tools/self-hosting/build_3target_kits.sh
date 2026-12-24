@@ -11,8 +11,7 @@ tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
 trap 'rm -rf -- "$tests"' EXIT
 make -sf runtime/tests/Makefile OUT="$tests/rt" HIRSEL="$work/hirsel" RT_BUILD="$work/rt-build"
 runtime=("$tests/rt/host" "$tests/rt/driver")
-"${runtime[@]}" inventory helpers >"$tests/linux_helpers"
-mapfile -t linux_helpers <"$tests/linux_helpers"
+"$work/hirsel" config export tools/toolchain-dist/product.hdata --json >"$tests/product.json"
 src=runtime/kit
 out=$install/kits
 mkdir "$out"
@@ -30,9 +29,18 @@ if [[ -d $inputs/downloads ]]; then
     sdk=$inputs/downloads/$tbd
     extra=$inputs/downloads
 fi
+# Build programs "${@:2}" for $target into $1 with the staged x86-64 kit, never from the remote cache.
+programs() {
+    python3 -B tools/compiler-cycle programs "$work" "$target" "$@" >/dev/null
+}
 for target in "${targets[@]}"; do
     dest=$out/$target
     t=$dest/toolchain
+    pinned=$work/programs/$target
+    # `manifest helper-path` reads the exec helper here.
+    support=$work/helpers/$target
+    jq -er --arg os "${target%%-*}" '.result.value.programs.fields[0][$os][]' "$tests/product.json" >"$tests/names"
+    mapfile -t names <"$tests/names"
     lib=$work/libhirsel_rt_${target//-/_}.a
     mkdir -p "$t" "$dest/lib"
     install -m400 "$lib" "$dest/lib/libhirsel_core_rt.a"
@@ -40,10 +48,9 @@ for target in "${targets[@]}"; do
     if [[ $target == linux-* ]]; then
         stage=$work
         if [[ $target == linux-arm64 ]]; then
-            # Its CLI pins the helpers that the x86-64 iteration built for it.
             stage=$work/$target
             "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
-            python3 -B tools/compiler-cycle stage-arm64 "$work" "$work/helpers" "$work/arm" "$work/shells/$target" "$stage"
+            python3 -B tools/compiler-cycle stage-arm64 "$work" "$work/arm" "$work/shells/$target" "$stage"
             bash tools/self-hosting/link-prepared-arm64.sh "$target" "$stage" "$work/rt-build" "$work"
         fi
         install -m500 "$stage/hirsel" "$dest/hirsel"
@@ -65,6 +72,9 @@ for target in "${targets[@]}"; do
             install -m400 "$work/arm/small.shell" "$arm/shell"
             install -m400 "$work/arm/small.shell.descriptor" "$arm/shell.descriptor"
             test "$(cat "$arm"/{,shell.}descriptor | wc -c)" = 130
+            # The ARM64 programs link these.
+            mkdir -p "$work/toolchain/targets"
+            cp -R "$arm" "$work/toolchain/targets/"
         elif [[ $target == linux-arm64 ]]; then
             # A cross build must link the shells this kit links.
             arm=$out/linux-x86_64/toolchain/targets/aarch64-unknown-linux-gnu
@@ -93,13 +103,25 @@ for target in "${targets[@]}"; do
         install -m400 "$sim/exec.shell" "$mac/exec-shell"
         install -m400 "$sim/exec.descriptor" "$mac/exec-descriptor"
         install -m400 "$sim/libhirsel_direct_exec_v1.a" "$mac/"
-        install -m400 "$work/helpers/$target/hirsel-exec-helper" "$mac/"
         install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
         # Security serves only the runtime, so no archive may declare it.
         mkdir -p "$mac/system"
         install -m400 tools/native-toolchain/darwin/*.symbols "$mac/system/"
         rm -f "$mac/system/Security.symbols"
         (cd "$mac/system" && sha256sum -- *.symbols >lists.sha256)
+        # The Mac programs link these.
+        mac=$work/toolchain/targets/aarch64-apple-darwin
+        mkdir -p "$mac"
+        cp -R "$t/targets/aarch64-apple-darwin/." "$mac/"
+        install -m400 "$sim/libhirsel_direct_sim_v1.a" "$mac/"
+        install -m400 "$sdk" "$mac/libSystem.tbd"
+    fi
+    programs "$pinned" "${names[@]}"
+    if [[ $target == linux-* ]]; then
+        programs "$support" hirsel-exec-helper hirsel-precompile
+    else
+        programs "$support" hirsel-exec-helper hirsel-precompile store_retain
+        install -m400 "$support/hirsel-exec-helper" "$t/targets/aarch64-apple-darwin/"
     fi
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +
@@ -109,41 +131,18 @@ for target in "${targets[@]}"; do
         chmod 500 "$t"/runtime/*/*/hirsel-exec-helper
     fi
     chmod 500 "$dest/hirsel"
-    if [[ $target == linux-x86_64 ]]; then
-        # The assembly worker resolves frozen toolchain dependencies beside
-        # the builder. The release packs its own copies after installation.
-        cp -R "$work/core-packages" "$dest/"
-        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$extra" "$work/helpers"
-        mv "$dest/core-packages" "$tests/"
-        # `dev`, `host` and `store` start only the serving helpers their CLI pins, and the helpers are
-        # built with that CLI's compiler. Stage it again with their digests.
-        python3 -B tools/compiler-cycle pin-serving-helpers "$work" \
-            "$work/helpers/$target/libexec/hirsel" "$work/pinned"
-        install -m500 "$work/pinned/hirsel" "$dest/hirsel"
-    fi
+    HIRSEL_BIN=$work/hirsel python3 -B tools/compiler-cycle add-programs "$dest" "$pinned" >/dev/null
     helper=$(cd "$work" && ./manifest helper-path "$target")
-    install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"
+    install -D -m500 "$support/hirsel-exec-helper" "$out/$helper"
+    # Release inventory uses prefix/libexec. The CLI starts the copies in its toolchain, which
+    # refuses hardlinks.
     mkdir -p "$dest/libexec/hirsel"
-    install -m500 "$work/helpers/$target/libexec/hirsel/"{hirsel-precompile,store_retain,prof} "$dest/libexec/hirsel/"
-    if [[ $target == linux-* ]]; then
-        # The prepared CLI opens helpers relative to its private toolchain.
-        # Release inventory uses prefix/libexec. Never overwrite staged pins
-        # with different bytes, or use hardlinks (the launcher checks nlink).
-        mkdir -p "$t/libexec/hirsel"
-        for name in "${linux_helpers[@]}"; do
-            image=$work/helpers/$target/libexec/hirsel/$name
-            if [[ -e $t/libexec/hirsel/$name ]]; then
-                cmp "$image" "$t/libexec/hirsel/$name"
-            else
-                install -m500 "$image" "$t/libexec/hirsel/$name"
-            fi
-            install -m500 "$image" "$dest/libexec/hirsel/$name"
-        done
-        for dir in "$t" "$dest"; do
-            install -m500 "$work/helpers/$target/hirsel-confine" "$dir/libexec/hirsel/"
-        done
+    for name in "${names[@]}"; do install -m500 "$pinned/$name" "$dest/libexec/hirsel/"; done
+    install -m500 "$support/hirsel-precompile" "$dest/libexec/hirsel/"
+    if [[ $target == darwin-arm64 ]]; then
+        install -m500 "$support/store_retain" "$dest/libexec/hirsel/"
     fi
-    (cd "$dest" && "$check" kit-inspect kit "$target" <"$slots")
+    (cd "$dest" && "$check" kit-inspect kit "$target" "${names[@]}" <"$slots")
     # The inspector reads the kit without a mode right; the modes are this script's.
     for x in {"$dest","$t"}/libexec/hirsel/* "$t/lsp/hirsel-lsp" "$dest"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
     if [[ $target == linux-* ]]; then

@@ -1,5 +1,7 @@
 # Linux x86-64. From the repository root with HIRSEL pointing at a prepared kit:
 # make -f runtime/hirsel-serving-linux/tests/Makefile packed
+# The other suites also start host-run, packed-place, code_publish and more from that kit. Stage it
+# with `tools/compiler-cycle kit OUT dev`.
 SHELL := /bin/bash
 .ONESHELL:
 .SHELLFLAGS := -eu -o pipefail -c
@@ -16,8 +18,8 @@ COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/li
 packed-tree:
 	@test -n "$(OUT)"
 	$(MAKE) -sf runtime/tests/Makefile OUT=$(OUT)/rt HIRSEL=$(HIRSEL)
-	bash tools/self-hosting/build_helpers.sh "$(KIT)" "$(OUT)/rt" "" "$(OUT)/kit" host-run
-	cp $(OUT)/kit/linux-x86_64/libexec/hirsel/{host-run,pack-worker,pack-check} $(OUT)/
+	python3 -B tools/compiler-cycle programs "$(KIT)" linux-x86_64 "$(OUT)/programs" host-run pack-worker pack-check >/dev/null
+	cp $(OUT)/programs/* $(OUT)/
 	mkdir -m700 $(OUT)/state
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
 	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture \

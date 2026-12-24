@@ -7,7 +7,7 @@ type MachImage {
     minimum: String,
     legacy: bool,
     uuid: Bytes,
-    signed: bool,
+    signature: Option[Span],
     writable_code: bool,
     initializers: bool,
 }
@@ -74,7 +74,7 @@ fn macho(b: Bytes, platform: u64) -> Result[MachImage, String] {
         minimum: "",
         legacy: false,
         uuid: [],
-        signed: false,
+        signature: None,
         writable_code: false,
         initializers: false,
     )
@@ -147,12 +147,14 @@ fn macho(b: Bytes, platform: u64) -> Result[MachImage, String] {
                 image.uuid = clone(list.slice(b, at + 8, at + 24))
             },
             0x1d => {
-                if n != 16 || image.signed {
+                if n != 16 || option.is_some(image.signature) {
                     return Error("invalid LC_CODE_SIGNATURE")
                 }
                 let size = word(b, at + 12)
-                let _ = span(b, word(b, at + 8), size)?
-                image.signed = size != 0
+                let place = span(b, word(b, at + 8), size)?
+                if size != 0 {
+                    image.signature = Some(take place)
+                }
             },
             _ => {},
         }
@@ -162,6 +164,58 @@ fn macho(b: Bytes, platform: u64) -> Result[MachImage, String] {
         return Error("invalid load command extent")
     }
     Ok(take image)
+}
+
+fn big(b: Bytes, at: u64) -> u64 {
+    int.widen::[u32, u64](int.swap_bytes(list.word_le(b, at)))
+}
+
+/// Hash the pages with bytes in `start..end` again in the ad hoc signature of a Mach-O image, so it
+/// covers what was stamped there. An ELF image and an unsigned one have none. Only an ad hoc
+/// signature can be renewed like this, since any other also signs the hashes.
+fn reseal(mut b: Bytes, start: u64, end: u64) -> Result[(), String] {
+    if list.starts_with(b, b"\x7fELF") {
+        return Ok(())
+    }
+    let Some(place) = clone(macho(b, 1)?.signature) else {
+        return Ok(())
+    }
+    let bad = "compiler image has no ad hoc SHA-256 code signature"
+    if place.end - place.start < 20
+        || big(b, place.start) != 0xfade0cc0
+        || big(b, place.start + 8) == 0
+        || big(b, place.start + 12) != 0 {
+        return Error(bad)
+    }
+    let directory = place.start + big(b, place.start + 16)
+    if directory + 44 > place.end || big(b, directory) != 0xfade0c02 {
+        return Error(bad)
+    }
+    let flags = big(b, directory + 12)
+    let pages = big(b, directory + 28)
+    let limit = big(b, directory + 32)
+    let hashes = directory + big(b, directory + 16)
+    let bits = int.widen::[u8, u64](b[directory + 39])
+    if flags & 2 == 0
+        || b[directory + 36] != 32
+        || b[directory + 37] != 2
+        || bits < 12
+        || bits > 16
+        || limit > place.start
+        || end > limit
+        || hashes + 32 * pages > place.end
+        || (limit + (1 << bits) - 1) >> bits != pages {
+        return Error(bad)
+    }
+    for page in start >> bits .. ((end - 1) >> bits) + 1 {
+        let digest = std
+            .sha256
+            .hash(list.slice(b, page << bits, order.min((page + 1) << bits, limit)))
+        for i in 0u64 .. 32 {
+            b[hashes + 32 * page + i] = digest[i]
+        }
+    }
+    Ok(())
 }
 
 type Policy {
@@ -261,7 +315,7 @@ fn check_image(image: MachImage, role: FileClass, policy: Policy) -> Result[bool
     if signed && list.is_empty(image.uuid) {
         return Error("no LC_UUID")
     }
-    if signed && !image.signed {
+    if signed && option.is_none(image.signature) {
         return Error("no LC_CODE_SIGNATURE")
     }
     if signed && image.writable_code {

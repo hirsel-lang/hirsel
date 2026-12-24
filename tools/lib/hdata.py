@@ -167,6 +167,7 @@ def product(path, compiler=None):
 def product_fields(data):
     for field in ('hosts', 'runtime_targets', 'runtime_slots', 'helpers'):
         data[field] = dict(data[field])
+    data['programs'] = option(data['programs'])
     for group, field in [('runtime_targets', 'slots'), ('helpers', 'package'),
                          ('helpers', 'source_workspace'), ('helpers', 'source_package'),
                          ('helpers', 'root_limit')]:

@@ -22,6 +22,26 @@ fn emit_constant(name: String, digest: Bytes) -> Bytes {
     take out
 }
 
+// The table of the programs a kit includes, empty until `tools/toolchain-dist/images` stamps the
+// finished CLI. That tool finds it by a mark which must occur once in the CLI, so the mark is
+// never written whole here, and the table is a static, whose bytes stay together.
+fn emit_program_pins() -> Bytes {
+    let mut table: Bytes = []
+    list.append(mut table, b"HIRSEL-PROGRAMS")
+    list.push(mut table, 1)
+    list.fill(mut table, 4096, 0)
+    let mut out: Bytes = []
+    push_str(mut out, "const PROGRAM_TABLE: FrozenBytes = ")
+    push_hex_literal(mut out, table)
+    push_str(mut out, "\nfn serving_pins() -> Bytes { clone(bytebuf.as_bytes(PROGRAM_TABLE)) }\n")
+    for (function, program) in [("prof_pin", "prof"), ("place_client_pin", "place-client")] {
+        push_str(
+            mut out, "fn \(function)() -> Bytes { option.unwrap_or(stamped_program(\"\(program)\"), []) }\n",
+        )
+    }
+    take out
+}
+
 fn contract_package_paths(contracts_raw: Bytes) -> Result[List[String], String] {
     let Ok(text) = string.from_utf8(clone(contracts_raw)) else {
         return Error("invalid UTF-8 in proofs/checked-ir/contracts.json")
@@ -164,10 +184,7 @@ fn build_owner_units(
     memory_shell_digest: Bytes,
     observing_shell_digest: Bytes,
     exec_pins: Bytes,
-    prof_digest: Bytes,
-    serving: Bytes,
     remote: Bytes,
-    place_client: Bytes,
     staged: ToolchainStaged,
     distribution: Option[String],
 ) -> Result[(List[(String, Bytes)], Bytes), String] waits {
@@ -181,11 +198,8 @@ fn build_owner_units(
     list.append(mut pins, emit_constant("recording_shell_pin", recording_shell_digest))
     list.append(mut pins, emit_constant("memory_shell_pin", memory_shell_digest))
     list.append(mut pins, emit_constant("observing_shell_pin", observing_shell_digest))
-    list.append(mut pins, emit_constant("prof_pin", prof_digest))
     list.append(mut pins, emit_constant("exec_pins", exec_pins))
-    list.append(mut pins, emit_constant("serving_pins", serving))
     list.append(mut pins, emit_constant("remote_pins", remote))
-    list.append(mut pins, emit_constant("place_client_pin", place_client))
     list.append(mut pins, emit_constant("lsp_pin", staged.lsp_digest))
     list.append(mut pins, emit_constant("lsp_std_pin", staged.lsp_std_digest))
     list.append(mut pins, emit_constant("lsp_hdata_schemas_pin", staged.lsp_hdata_schemas_digest))
@@ -259,8 +273,8 @@ fn build_owner_units(
             read_regular_bounded(d, "tools/self-hosting/dir_view.hirsel", SOURCE_FILE_LIMIT_BYTES)?,
         ),
     )
-    // A previous-generation seed has no profiler pin. It compiles the empty
-    // declaration and fails closed. This generation supplies the pin above.
+    // The first stage of a bootstrap compiles these empty declarations and fails closed. The pins
+    // above replace them here.
     let runner = read_regular_bounded(
         d,
         "tools/self-hosting/prepared_run.hirsel",
@@ -685,8 +699,9 @@ fn build_owner_units(
     list.append(mut sources, units_digest(worker))
     let source = sha256_vec(sources)
     list.append(mut pins, emit_constant("program_pin", source))
-    list.push(mut owner, ("prepared_run", clone(pins)))
-    list.push(mut owner, ("driver_call", take pins))
+    list.push(mut owner, ("driver_call", clone(pins)))
+    list.append(mut pins, emit_program_pins())
+    list.push(mut owner, ("prepared_run", take pins))
     let standard = frame_capture(capture_std_library(d)?)
     if sha256_vec(standard) != staged.standard_digest {
         return Error("standard library changed while staging")
@@ -891,6 +906,121 @@ fn stage_remote(
     Ok(take pins)
 }
 
+fn serve_stage_toolchain(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    words: List[String],
+) -> render.Output waits {
+    let t0 = prepared_run.now_ns()
+    let mut cache_rel: Option[String] = None
+    let mut key_rel: Option[String] = None
+    let mut out_rel = "target/self-host-stage"
+    let mut compiler_rel = "compiler"
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" {
+            let v = match parse_opt_value(words, i, "--cache") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            cache_rel = Some(take v)
+            i += 2
+        } else if w == "--key-file" {
+            let v = match parse_opt_value(words, i, "--key-file") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            key_rel = Some(take v)
+            i += 2
+        } else if w == "--out" {
+            let v = match parse_opt_value(words, i, "--out") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            out_rel = take v
+            i += 2
+        } else if w == "--compiler" {
+            let v = match parse_opt_value(words, i, "--compiler") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            compiler_rel = take v
+            i += 2
+        } else {
+            return sh_err(2, "unknown option `\(w)` for self-host stage-toolchain")
+        }
+    }
+
+    let cache = match cache_open_default(d, launcher, cache_rel, key_rel, true) {
+        Ok(take c) => take c,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let boot = match bootstrap_driver(d, t, launcher, cache, compiler_rel, false) {
+        Ok(take b) => take b,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let staged = match stage_toolchain(d, cache, boot, None, clone(out_rel)) {
+        Ok(take s) => take s,
+        Error(msg) => return sh_err(1, msg),
+    }
+
+    let elapsed_ns = prepared_run.now_ns() - t0
+    let mut out = "{\"ok\":true,\"out\":"
+    std.json.push_quoted(mut out, out_rel)
+    string.push(mut out, ",\"driver_digest\":")
+    std.json.push_quoted(mut out, hex_encode(boot.digest))
+    string.push(mut out, ",\"driver_fixpoint\":")
+    std.json.push_quoted(mut out, driver_fixpoint(boot))
+    string.push(mut out, ",\"lsp_digest\":")
+    std.json.push_quoted(mut out, hex_encode(staged.lsp_digest))
+    string.push(mut out, ",\"lsp_hit\":")
+    string.push(
+        mut out,
+        if staged.lsp_hit {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    string.push(mut out, ",\"dev_control_digest\":")
+    std.json.push_quoted(mut out, hex_encode(staged.dev_control_digest))
+    string.push(mut out, ",\"dev_control_hit\":")
+    string.push(
+        mut out,
+        if staged.dev_control_hit {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    string.push(mut out, ",\"place_starter_digest\":")
+    std.json.push_quoted(mut out, hex_encode(staged.place_starter_digest))
+    string.push(mut out, ",\"place_starter_hit\":")
+    string.push(
+        mut out,
+        if staged.place_starter_hit {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    string.push(mut out, ",\"secret_tool_digest\":")
+    std.json.push_quoted(mut out, hex_encode(staged.secret_tool_digest))
+    string.push(mut out, ",\"secret_tool_hit\":")
+    string.push(
+        mut out,
+        if staged.secret_tool_hit {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    string.push(mut out, ",\"elapsed_ms\":\(sh_ms_str(elapsed_ns))}\n")
+    render.Output(status: 0, out: take out, err: "")
+}
+
 pub fn serve_stage(
     d: Dir,
     t: Dir,
@@ -902,12 +1032,8 @@ pub fn serve_stage(
     let mut key_rel: Option[String] = None
     let mut out_rel = "target/self-host-stage"
     let mut compiler_rel = "compiler"
-    let mut prof_shell: Option[String] = None
-    let mut prof_image: Option[String] = None
-    let mut serving_dir: Option[String] = None
     let mut remote_client: Option[String] = None
     let mut remote_runner: Option[String] = None
-    let mut place_client: Option[String] = None
     let mut proof_checker: Option[(String, String)] = None
     let mut tasks_shell_rel: Option[String] = None
     let mut memory_path: Option[String] = None
@@ -958,17 +1084,11 @@ pub fn serve_stage(
         } else if w == "--remote-client" && remote_client == None && i + 1 < list.len(words) {
             remote_client = Some(clone(words[i + 1]))
             i += 2
-        } else if w == "--place-client" && place_client == None && i + 1 < list.len(words) {
-            place_client = Some(clone(words[i + 1]))
-            i += 2
         } else if w == "--proof-checker" && proof_checker == None && i + 2 < list.len(words) {
             proof_checker = Some((clone(words[i + 1]), clone(words[i + 2])))
             i += 3
         } else if w == "--remote-runner" && remote_runner == None && i + 1 < list.len(words) {
             remote_runner = Some(clone(words[i + 1]))
-            i += 2
-        } else if w == "--serving-helpers" && serving_dir == None && i + 1 < list.len(words) {
-            serving_dir = Some(clone(words[i + 1]))
             i += 2
         } else if w == "--memory-shell" && memory_path == None && i + 1 < list.len(words) {
             memory_path = Some(clone(words[i + 1]))
@@ -981,12 +1101,6 @@ pub fn serve_stage(
             && i + 2 < list.len(words) {
             supplied_recording = Some((clone(words[i + 1]), clone(words[i + 2])))
             i += 3
-        } else if w == "--prof-shell" && i + 1 < list.len(words) {
-            prof_shell = Some(clone(words[i + 1]))
-            i += 2
-        } else if w == "--prof-image" && prof_image == None && i + 1 < list.len(words) {
-            prof_image = Some(clone(words[i + 1]))
-            i += 2
         } else if w == "--program-shell" && program_shell == None && i + 2 < list.len(words) {
             program_shell = Some((clone(words[i + 1]), clone(words[i + 2])))
             i += 3
@@ -1137,7 +1251,6 @@ pub fn serve_stage(
         None
     }
     let cross = object_target != None
-    let arm_linux = object_target == Some("aarch64-unknown-linux-gnu")
     let foreign = clone(supplied_program)
 
     let snap1 = match load_compiler_snapshot(d, clone(compiler_rel)) {
@@ -1250,54 +1363,6 @@ pub fn serve_stage(
         return sh_err(1, msg)
     }
 
-    let mut prof_digest: Bytes = []
-    let prof_shell_bytes = if let Some(path) = prof_shell {
-        let Ok(take raw) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
-            return sh_err(1, "cannot read profiler shell")
-        }
-        Some(take raw)
-    } else if object_target == None && distribution == None && prepared_run.has_profiler() {
-        let Ok(take raw) = prepared_run.load_prof_shell(t) else {
-            return sh_err(1, "failed to load verified profiler shell from toolchain")
-        }
-        Some(take raw)
-    } else {
-        None
-    }
-    let profiler: Option[Bytes] = if let Some(path) = prof_image {
-        if !arm_linux {
-            return sh_err(2, "--prof-image requires a Linux ARM64 object target")
-        }
-        let Ok(take raw) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
-            return sh_err(1, "cannot read profiler image")
-        }
-        if !matches_shell(program, raw, LAUNCHER_LIMIT_BYTES) {
-            return sh_err(1, "wrong profiler image")
-        }
-        Some(take raw)
-    } else if option.is_some(prof_shell_bytes) {
-        if cross {
-            return sh_err(2, "--prof-shell requires an x86-64 Linux kit")
-        }
-        match build_profiler(d, cache, boot, prof_shell_bytes) {
-            Ok((take prof, _)) => Some(take prof),
-            Error(msg) => return sh_err(1, msg),
-        }
-    } else {
-        None
-    }
-    if let Some(prof) = profiler {
-        prof_digest = sha256_vec(prof)
-        if let Error(
-            msg,
-        ) = write_staged_rel(d, "\(out_rel)/toolchain/libexec/hirsel/prof", prof, MODE_STAGE_EXEC) {
-            return sh_err(1, msg)
-        }
-    } else if let Error(
-        msg,
-    ) = prepared_run.remove_stale(d, "\(out_rel)/toolchain/libexec/hirsel/prof") {
-        return sh_err(1, msg)
-    }
     let exec_pins = match stage_exec_runtime(
         d,
         out_rel,
@@ -1307,61 +1372,8 @@ pub fn serve_stage(
         Ok(take pins) => take pins,
         Error(msg) => return sh_err(1, msg),
     }
-    // A helper absent from the directory keeps a zero pin, which `serving_pin` refuses.
-    let mut serving: Bytes = []
-    let mut serving_digests = ""
-    for name in prepared_run.serving_helpers() {
-        if let Error(
-            msg,
-        ) = prepared_run.remove_stale(d, "\(out_rel)/toolchain/libexec/hirsel/\(name)") {
-            return sh_err(1, msg)
-        }
-    }
-    if let Some(dir) = serving_dir {
-        if object_target == Some("aarch64-apple-darwin") {
-            return sh_err(2, "--serving-helpers requires a Linux target")
-        }
-        for name in prepared_run.serving_helpers() {
-            if let Error(NotFound) = host.stat(d, "\(dir)/\(name)") {
-                list.fill(mut serving, 32, 0)
-                continue
-            }
-            let Ok(take data) = read_regular_bounded(d, "\(dir)/\(name)", 268435456) else {
-                return sh_err(1, "cannot read serving helper \(name)")
-            }
-            if list.len(data) < 64
-                || !std.list.starts_with(data, b"\x7fELF\x02\x01")
-                || data[16] != 3u8
-                || data[17] != 0u8
-                || data[18] != program[18]
-                || data[19] != 0u8 {
-                return sh_err(1, "wrong serving image \(name)")
-            }
-            let digest = sha256_vec(data)
-            if !string.is_empty(serving_digests) {
-                string.push(mut serving_digests, ",")
-            }
-            std.json.push_quoted(mut serving_digests, name)
-            string.push(mut serving_digests, ":")
-            std.json.push_quoted(mut serving_digests, hex_encode(digest))
-            list.append(mut serving, digest)
-            if let Error(
-                msg,
-            ) = write_staged_rel(
-                d, "\(out_rel)/toolchain/libexec/hirsel/\(name)",
-                data,
-                MODE_STAGE_EXEC,
-            ) {
-                return sh_err(1, msg)
-            }
-        }
-    }
     let remote = match stage_remote(d, t, out_rel, remote_client, remote_runner, object_target) {
         Ok(take pins) => take pins,
-        Error(msg) => return sh_err(1, msg),
-    }
-    let place_pin = match stage_place_client(d, out_rel, place_client, program) {
-        Ok(take pin) => take pin,
         Error(msg) => return sh_err(1, msg),
     }
     if let Error(msg) = stage_proof_checker(d, out_rel, proof_checker, object_target != None) {
@@ -1382,10 +1394,7 @@ pub fn serve_stage(
         clone(memory_shell_digest),
         clone(observing_shell_digest),
         exec_pins,
-        clone(prof_digest),
-        serving,
         remote,
-        place_pin,
         staged,
         distribution,
     ) {
@@ -1558,7 +1567,6 @@ pub fn serve_stage(
     push_digest(mut rec, "lsp_digest", staged.lsp_digest)
     push_digest(mut rec, "lsp_hdata_schemas_digest", staged.lsp_hdata_schemas_digest)
     push_digest(mut rec, "place_starter_digest", staged.place_starter_digest)
-    push_digest(mut rec, "prof_digest", prof_digest)
     push_digest(mut rec, "memory_shell_digest", memory_shell_digest)
     push_digest(mut rec, "observing_shell_digest", observing_shell_digest)
     push_digest(mut rec, "program_digest", program_digest)
@@ -1566,7 +1574,6 @@ pub fn serve_stage(
     push_digest(mut rec, "rule_links_sha256", sha256_vec(staged.rule_links))
     push_digest(mut rec, "scope", l_scope)
     push_digest(mut rec, "secret_tool_digest", staged.secret_tool_digest)
-    string.push(mut rec, ",\"serving_digests\":{\(serving_digests)}")
     push_digest(mut rec, "settings_data_sha256", sha256_vec(staged.settings_data))
     string.push(mut rec, ",\"tasks_shell_digest\":")
     if list.is_empty(tasks_shell_digest) {

@@ -131,11 +131,16 @@ def toolchain_sources(target):
     return core + [f'targets/{target}/system/{name}' for name in system if name != 'Security.symbols']
 
 
+def cli_programs(product, target):
+    """The programs a release's CLI for `target` starts from its toolchain."""
+    return product['programs']['darwin' if target == 'aarch64-apple-darwin' else 'linux']
+
+
 def inventory_inputs(product, target, files=None):
     darwin = target == 'aarch64-apple-darwin'
     installed = (darwin or files is None or 'libexec/hirsel/hirsel-lsp' in files
                  or 'libexec/hirsel/hirsel-native' in files)
-    return dict(toolchain=toolchain_sources(target) if darwin else [],
+    return dict(toolchain=toolchain_sources(target) if darwin else [], programs=cli_programs(product, target),
                 target=target, host=product['hosts'][target], slots=product['slots'][target],
                 roles=product['host_payload'], certificates=product['certificate_packages'],
                 libraries=libraries(('std@1', 'hdata_schemas@1')) if installed else {})
@@ -299,9 +304,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('test')
-    places = sub.add_parser('places')
-    places.add_argument('compiler', type=Path)
-    places.add_argument('output', type=Path)
     compute = sub.add_parser('compute')
     compute.add_argument('compiler', type=Path)
     compute.add_argument('case', choices=['witness', 'sizes', 'parity', 'packet_sdk', 'admission', 'lean', 'residue', 'bundle', 'exports', 'all'])
@@ -332,9 +334,6 @@ def main():
         cmd.add_argument('archives', type=Path)
     args = parser.parse_args()
     op = args.command
-    if op == 'places':
-        os.environ['HIRSEL_BIN'] = str(args.compiler.resolve())
-        return programs(args.compiler, None, 'places', output=args.output)
     if op == 'compute':
         try:
             return programs(args.compiler, None, args.case, node=args.node, tsc=args.tsc)

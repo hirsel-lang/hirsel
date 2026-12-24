@@ -1,0 +1,654 @@
+// Builds the programs a kit carries, by name, and keeps each image under a key
+// made of everything it was built from.
+//
+// The top directory outlives one run and holds what was built before:
+//   cache/programs/KEY   names the SHA-256 of an image built here
+//   cache/fetched/KEY    names the SHA-256 of one that the caller fetched
+//   cache/images/SHA256  is that image
+// The caller makes one directory in it for each run, starts this program there and
+// reads the images from it:
+//   kit/     the kit whose CLI builds, with its toolchain/ and record.json
+//   work/    one new directory for each build
+//   images/  the images asked for, by name
+// `keys` prints what `build` and `shared` would make and builds nothing. Only `shared`
+// takes a fetched image.
+type Kept: cross {
+    tasks: Tasks,
+    host: HostExec,
+    repo: Dir,
+    top: Dir,
+    here: Dir,
+    // The absolute path of `here`, and of the build cache the CLI keeps its own results in.
+    path: String,
+    builds: String,
+    // The compiler, the CLI before its programs' digests were written into it, and std.
+    compiler: String,
+    identity: String,
+    // The UDP peers `platform_main` and `fleet_link` may reach, separated by spaces.
+    edge: String,
+    fleet: String,
+    shared: bool
+}
+
+type Made: cross {
+    key: String,
+    sha256: String,
+    // `built`, `kept` or `fetched`.
+    how: String,
+    shells: String
+}
+
+type Plan {
+    recipe: Recipe,
+    inputs: List[Input],
+    shells: List[Input],
+    used: List[(String, String)],
+    key: String
+}
+
+const IMAGE_LIMIT: u64 = 67108864
+
+// Every tool a build runs is a program of the machine it runs on.
+fn host_target() -> String {
+    if target.os == Macos {
+        "darwin-arm64"
+    } else {
+        "linux-x86_64"
+    }
+}
+
+const SYSTEM_PATH: String = "/usr/bin:/bin"
+
+fn put_program(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    let into = match std.path.parent(path) {
+        Some(parent) => std.dir.create_dir_all(d, parent) ?=> |_| "cannot create \(parent)",
+        None => d,
+    }
+    let name = std.dir.component(clone(string.as_bytes(std.path.name(path))))
+        ?=> |_| "invalid name \(path)"
+    let mut file = std.dir.create_executable(into, name) ?=> |_| "cannot create \(path)"
+    std.file.write_all(mut file, data) ?=> |_| "cannot write \(path)"
+    std.file.close(take file) ?=> |_| "cannot close \(path)"
+    Ok(())
+}
+
+fn put_input(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    if let Some(parent) = std.path.parent(path) {
+        let _ = std.dir.create_dir_all(d, parent) ?=> |_| "cannot create \(parent)"
+    }
+    std.file.write(d, path, data) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn image_at(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read_bounded(d, mut data, path, IMAGE_LIMIT) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+// Runs one command in `run` with nothing from this program's environment.
+fn command(
+    k: Kept,
+    run: String,
+    image: String,
+    words: List[String],
+) -> Result[Bytes, String] waits {
+    let home = "\(k.path)/\(run)"
+    let mut argv: List[Bytes] = []
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let started = HostCommand(
+        args: take argv,
+        inherit_env: false,
+        set: [
+            ("PATH", clone(string.as_bytes(SYSTEM_PATH))),
+            ("HOME", clone(string.as_bytes(home))),
+            ("TMPDIR", clone(string.as_bytes(home))),
+            ("LC_ALL", clone(string.as_bytes("C"))),
+            ("SOURCE_DATE_EPOCH", clone(string.as_bytes("0"))),
+            ("HIRSEL_CACHE_DIR", clone(string.as_bytes(k.builds))),
+        ],
+        remove: [],
+        cwd: clone(run),
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let res = output(k.tasks, k.host, image, started, IMAGE_LIMIT, 1048576)
+        ?=> |why| "cannot run \(image): \(why)"
+    let ok = match res.termination {
+        Exited(n) => n == 0,
+        _ => false
+    }
+    if !ok || res.stdout.truncated {
+        let said = string.lossy_utf8(res.stderr.data)
+        return Error("\(image) \(words[0]) failed: \(said)")
+    }
+    let std.exec.Output(termination: _, stdout: take kept, stderr: _) = take res
+    let std.exec.Capture(data: take data, truncated: _) = take kept
+    Ok(take data)
+}
+
+// One field of a key. Its length keeps two fields from reading as another two.
+fn pin(mut into: String, label: String, value: String) {
+    let n = string.byte_len(value)
+    string.push(mut into, "\(label) \(n) \(value)\n")
+}
+
+// What a C compiler adds to an image: itself, the linker it starts, and the C library.
+fn pin_linker(k: Kept, mut into: String, cc: String) -> Result[(), String] waits {
+    let ld = trimmed(command(k, "work", cc, ["-print-prog-name=ld"])?)
+    pin(mut into, "cc", trimmed(command(k, "work", cc, ["--version"])?))
+    pin(mut into, "ld", trimmed(command(k, "work", "/usr/bin/env", [take ld, "--version"])?))
+    for name in ["crt1.o", "Scrt1.o", "crti.o", "crtn.o", "libc.a", "libgcc.a", "libc.so.6"] {
+        let path = trimmed(command(k, "work", cc, ["-print-file-name=\(name)"])?)
+        let sum = command(k, "work", "/usr/bin/sha256sum", ["--", clone(path)])?
+        pin(mut into, clone(name), trimmed(sum))
+    }
+    Ok(())
+}
+
+fn trimmed(raw: Bytes) -> String {
+    clone(string.trim(string.lossy_utf8(raw)))
+}
+
+fn key_of(
+    k: Kept,
+    target: String,
+    r: Recipe,
+    inputs: List[Input],
+    shells: List[Input],
+    used: List[(String, String)],
+) -> Result[String, String] waits {
+    let mut text = "hirsel.kit.program.v1\n"
+    string.push(mut text, k.identity)
+    pin(mut text, "target", target)
+    for part in inputs {
+        pin(mut text, "file", part.path)
+        pin(mut text, "sha256", std.sha256.hex(part.data))
+    }
+    for part in shells {
+        pin(mut text, "kit", part.path)
+        pin(mut text, "sha256", std.sha256.hex(part.data))
+    }
+    for (name, key) in used {
+        pin(mut text, "uses", name)
+        pin(mut text, "key", key)
+    }
+    if r.linker != "" {
+        pin_linker(k, mut text, r.linker)?
+    }
+    for step in r.steps {
+        pin(mut text, "run", step.tool)
+        for word in step.words {
+            pin(mut text, "word", word)
+        }
+        pin(mut text, "out", step.out)
+    }
+    pin(mut text, "image", r.image)
+    Ok(std.sha256.hex(string.as_bytes(text)))
+}
+
+// The image of `key` that `from` names, or none when there is no whole one.
+fn recorded(k: Kept, from: String, key: String) -> Option[String] waits {
+    let mut sha256 = ""
+    if let Error(_) = std.file.read_string_bounded(k.top, mut sha256, "cache/\(from)/\(key)", 64) {
+        return None
+    }
+    if string.byte_len(sha256) != 64 || !std.path.is_name(sha256) {
+        return None
+    }
+    match image_at(k.top, "cache/images/\(sha256)") {
+        Ok(data) if std.sha256.hex(data) == sha256 => Some(take sha256),
+        _ => None,
+    }
+}
+
+fn recall(k: Kept, plan: Plan) -> Option[Made] waits {
+    let (take sha256, how) = match recorded(k, "programs", plan.key) {
+        Some(take sha256) => (take sha256, "kept"),
+        None if k.shared => (recorded(k, "fetched", plan.key)?, "fetched"),
+        None => return None,
+    }
+    Some(Made(
+        key: clone(plan.key),
+        sha256: take sha256,
+        how: clone(how),
+        shells: linked(plan.shells),
+    ))
+}
+
+// The kit's shells among `parts`, each with its SHA-256.
+fn linked(parts: List[Input]) -> String {
+    let mut rows: List[String] = []
+    for part in parts {
+        if std.string.ends_with(part.path, "shell") {
+            let name = string.slice(part.path, 14, string.byte_len(part.path))
+            list.push(mut rows, "\(name)=\(std.sha256.hex(part.data))")
+        }
+    }
+    let mut out = ""
+    std.string.join(mut out, rows, ",")
+    take out
+}
+
+fn keep(k: Kept, key: String, data: Bytes) -> Result[String, String] waits {
+    let sha256 = std.sha256.hex(data)
+    let images = std.dir.narrow(k.top, "cache/images") ?=> |_| "cannot open cache/images"
+    std.file.replace(images, sha256, data) ?=> |_| "cannot keep the image \(sha256)"
+    let programs = std.dir.narrow(k.top, "cache/programs") ?=> |_| "cannot open cache/programs"
+    std.file.replace(programs, key, string.as_bytes(sha256)) ?=> |_| "cannot keep the key \(key)"
+    Ok(take sha256)
+}
+
+fn expanded(k: Kept, words: List[String], inputs: List[Input], run: String) -> List[String] {
+    let mut out: List[String] = []
+    for word in words {
+        if word == "{compiler}" {
+            list.push(mut out, clone(k.compiler))
+            continue
+        }
+        if let Some(rest) = std.string.strip_prefix(word, "{run}/") {
+            list.push(mut out, "\(run)/\(rest)")
+            continue
+        }
+        let Some(dir) = std.string.strip_suffix(word, "/*.hirsel") else {
+            list.push(mut out, clone(word))
+            continue
+        }
+        for part in inputs {
+            if std.path.parent(part.path) == Some(view dir)
+                && string.ends_with(part.path, ".hirsel") {
+                list.push(mut out, clone(part.path))
+            }
+        }
+    }
+    take out
+}
+
+// std's capture after its length, then each unit's name and text, each after its
+// length, in the order of the names.
+fn packaged(run: Dir, words: List[String]) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    let standard = image_at(run, words[0])?
+    list.put_word_le(mut out, list.len(standard))
+    list.append(mut out, standard)
+    let mut paths: List[String] = []
+    add(mut paths, list.slice(words, 1, list.len(words)))
+    list.sort_ordered(mut paths)
+    for path in paths {
+        let data = image_at(run, path)?
+        sized(mut out, string.as_bytes(std.path.name(path)))
+        sized(mut out, data)
+    }
+    Ok(take out)
+}
+
+fn sized(mut into: Bytes, field: Bytes) {
+    list.put_word_le(mut into, int.narrow::[u64, u32](list.len(field)))
+    list.append(mut into, field)
+}
+
+// The recipe's kit files and the few that every `hirsel build` for `target` reads. A
+// build sees no other part of the kit.
+fn kit_files(
+    k: Kept,
+    r: Recipe,
+    target: String,
+    inputs: List[Input],
+) -> Result[List[Input], String] waits {
+    let mut out: List[Input] = []
+    let mut names: List[String] = []
+    if std.list.any(
+        r.steps,
+        fn(step: Step) -> bool {
+            step.tool == "hirsel"
+        },
+    ) {
+        add(mut names, ["toolchain/shell", "toolchain/std@1.capture", "toolchain/std@1.sha256"])
+        if target == "linux-arm64" {
+            // A Linux kit checks a shell for another machine against the descriptor beside it.
+            for leaf in ["shell", "shell.descriptor", "descriptor"] {
+                list.push(mut names, "toolchain/targets/\(triple(target)?)/\(leaf)")
+            }
+        }
+    }
+    add(mut names, r.kit)
+    if r.lock != "" {
+        add(mut names, locked_archives(r.lock, inputs)?)
+    }
+    for name in names {
+        let path = "kit/\(name)"
+        list.push(mut out, Input(path: clone(path), data: image_at(k.here, path)?))
+    }
+    Ok(take out)
+}
+
+fn planned(k: Kept, name: String, target: String) -> Result[Plan, String] waits {
+    let r = recipe(k, name, target)?
+    let inputs = inputs_of(k.repo, r)?
+    let shells = kit_files(k, r, target, inputs)?
+    let mut used: List[(String, String)] = []
+    for (other, its) in r.uses {
+        let plan = planned(k, other, its)?
+        list.push(mut used, (clone(other), clone(plan.key)))
+    }
+    let key = key_of(k, target, r, inputs, shells, used)?
+    Ok(Plan(
+        recipe: take r,
+        inputs: take inputs,
+        shells: take shells,
+        used: take used,
+        key: take key,
+    ))
+}
+
+fn make(k: Kept, name: String, target: String) -> Result[Made, String] waits {
+    let plan = planned(k, name, target)?
+    if let Some(take done) = recall(k, plan) {
+        return Ok(take done)
+    }
+    let r = view plan.recipe
+    let inputs = view plan.inputs
+    let shells = view plan.shells
+    let mut used: List[(String, Made)] = []
+    for (other, its) in r.uses {
+        list.push(mut used, (clone(other), make(k, other, its)?))
+    }
+    let mut held = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 64)
+    let all = std.dir.narrow(k.here, "work") ?=> |_| "cannot open work"
+    let run = std.dir.create_temp(all, mut held) ?=> |_| "cannot create a build directory"
+    for part in inputs {
+        put_input(run, part.path, part.data)?
+    }
+    for part in shells {
+        put_input(run, part.path, part.data)?
+    }
+    if !list.is_empty(shells) {
+        put_program(run, "kit/hirsel", image_at(k.here, "kit/hirsel")?)?
+        // `hirsel` finds `core-packages` by where this directory is, and takes it only
+        // when no other account can enter it.
+        let _ = command(k, "work/\(held)", "/bin/mkdir", ["-m", "700", "kit/toolchain/core"])?
+    }
+    for (other, made) in used {
+        put_program(run, "tool/\(other)", image_at(k.top, "cache/images/\(made.sha256)")?)?
+    }
+    let path = "\(k.path)/work/\(held)"
+    for step in r.steps {
+        let words = expanded(k, step.words, inputs, path)
+        if step.tool == "package" {
+            put_input(run, step.out, packaged(run, words)?)?
+            continue
+        }
+        if step.tool == "join" {
+            let mut whole = image_at(run, step.words[0])?
+            let last = image_at(run, step.words[1])?
+            list.append(mut whole, last)
+            list.put_word_le(mut whole, list.len(last))
+            put_program(run, step.out, whole)?
+            continue
+        }
+        let tool = if step.tool == "hirsel" {
+            "\(path)/kit/hirsel"
+        } else if string.starts_with(step.tool, "/") {
+            clone(step.tool)
+        } else {
+            "\(path)/tool/\(step.tool)"
+        }
+        let data = command(k, "work/\(held)", tool, words) ?=> |why| "\(name): \(why)"
+        if step.out != "" {
+            put_program(run, step.out, data)?
+        }
+    }
+    let sha256 = keep(k, plan.key, image_at(run, r.image)?)?
+    std.dir.remove_all(all, held) ?=> |_| "cannot remove work/\(held)"
+    Ok(Made(key: clone(plan.key), sha256: take sha256, how: "built", shells: linked(plan.shells)))
+}
+
+// The product's arguments for a serving program and the package it is in.
+fn product_flags(k: Kept, name: String) -> Result[(String, List[String]), String] waits {
+    let raw = exported(k, "tools/toolchain-dist/product.hdata")?
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid product.hdata"
+        let product = at(doc, "/result/value")?
+        let rows = at(product, "/helpers")?
+        for i in 0u64 .. count(rows)? {
+            if label(rows, "/\(i)/0")? != name {
+                continue
+            }
+            let helper = at(rows, "/\(i)/1")?
+            let pkg = configured(helper, "package", "platform")?
+            let data = exported(k, "\(PROGRAMS)/\(pkg)/hirsel.hdata")?
+            let manifest = std.json.parse(r, data) ?=> |_| "invalid manifest of \(pkg)"
+            let mut words: List[String] = ["--compile-timeout", HELPER_COMPILE]
+            add(
+                mut words,
+                build_flags(name, helper, product, at(manifest, "/result/value")?, false)?,
+            )
+            if name == "platform_main" {
+                scope_peers(mut words, name, spaced(k.edge))?
+            } else if name == "fleet_link" {
+                scope_peers(mut words, name, spaced(k.fleet))?
+            }
+            return Ok((take pkg, take words))
+        }
+    }
+    Error("unknown program \(name)")
+}
+
+fn exported(k: Kept, path: String) -> Result[String, String] waits {
+    let data = read(k.repo, path)?
+    let mut held = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 64)
+    let all = std.dir.narrow(k.here, "work") ?=> |_| "cannot open work"
+    let run = std.dir.create_temp(all, mut held) ?=> |_| "cannot create a directory"
+    put_input(run, "config.hdata", data)?
+    let said = command(
+        k, "work/\(held)", "\(k.path)/kit/hirsel",
+        ["config", "export", "config.hdata", "--json"],
+    )?
+    std.dir.remove_all(all, held) ?=> |_| "cannot remove work/\(held)"
+    Ok(string.from_utf8(take said) ?=> |_| "invalid export of \(path)")
+}
+
+fn spaced(text: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = std.string.next_split(text, at, " ") {
+        at = next
+        if part != "" {
+            list.push(mut out, clone(part))
+        }
+    }
+    take out
+}
+
+fn opened(
+    a: Args,
+    tasks: Tasks,
+    host: HostExec,
+    repo: Dir,
+    top: Dir,
+) -> Result[Kept, String] waits {
+    let mode = match args.get(a, 7) {
+        Some(word) => clone(word),
+        None => "",
+    }
+    if args.len(a) < 9 || !list.contains(["build", "shared", "keys"], mode) {
+        return Error(
+            "expected kept TOP RUN BUILD-CACHE TARGET EDGE-PEERS FLEET-PEERS build|shared|keys PROGRAM...",
+        )
+    }
+    let path = option.unwrap(args.get(a, 1))
+    let run = option.unwrap(args.get(a, 2))
+    if !std.path.is_name(run) {
+        return Error("invalid run \(run)")
+    }
+    for part in [
+        "cache/programs",
+        "cache/fetched",
+        "cache/images", "\(run)/work", "\(run)/images",
+    ] {
+        let _ = std.dir.create_dir_all(top, part) ?=> |_| "cannot create \(part)"
+    }
+    let here = std.dir.narrow(top, run) ?=> |_| "cannot open \(run)"
+    let raw = text(here, "kit/record.json")?
+    let mut identity = ""
+    let mut compiler = ""
+    region r {
+        let record = std.json.parse(r, raw) ?=> |_| "invalid kit/record.json"
+        compiler = label(record, "/driver_digest")?
+        pin(mut identity, "compiler", compiler)
+        pin(mut identity, "cli", label(record, "/program_digest")?)
+    }
+    Ok(Kept(
+        tasks: tasks,
+        host: host,
+        repo: repo,
+        top: top,
+        here: here,
+        path: "\(path)/\(run)",
+        builds: clone(option.unwrap(args.get(a, 3))),
+        compiler: take compiler,
+        identity: take identity,
+        edge: clone(option.unwrap(args.get(a, 5))),
+        fleet: clone(option.unwrap(args.get(a, 6))),
+        shared: mode == "shared",
+    ))
+}
+
+// One program or tool to build, moved into its own unit.
+type Job: cross {
+    k: Kept,
+    name: String,
+    target: String
+}
+
+const JOB_BUDGET: u64 = 402653184
+
+const JOBS: u64 = 4
+
+fn made(take job: Job) -> Result[Made, String] waits {
+    make(job.k, job.name, job.target)
+}
+
+// The images a program's build runs, and theirs.
+fn needed(
+    k: Kept,
+    mut into: List[(String, String)],
+    name: String,
+    target: String,
+) -> Result[(), String] waits {
+    for (other, its) in recipe(k, name, target)?.uses {
+        if !list.contains(into, (clone(other), clone(its))) {
+            needed(k, mut into, other, its)?
+            list.push(mut into, (clone(other), clone(its)))
+        }
+    }
+    Ok(())
+}
+
+fn side_by_side(k: Kept, names: List[String], target: String) -> Result[List[Made], String] waits {
+    let mut jobs: List[task.Work[Job]] = []
+    for name in names {
+        let job = Job(k: clone(k), name: clone(name), target: clone(target))
+        list.push(mut jobs, task.Work(budget: JOB_BUDGET, input: take job))
+    }
+    let results = task.map_ordered(k.tasks, JOBS, take jobs, made)
+        ?=> |e| match e {
+            Spawn(i, _) => "cannot start the build of \(names[i])",
+            Join(i, _) => "the build of \(names[i]) stopped",
+            Sink(i, _) => "the build of \(names[i]) was refused",
+        }
+    let mut out: List[Made] = []
+    let mut failed: List[String] = []
+    for one in results {
+        match one {
+            Ok(m) => list.push(mut out, clone(m)),
+            Error(why) => list.push(mut failed, clone(why)),
+        }
+    }
+    if list.is_empty(failed) {
+        return Ok(take out)
+    }
+    let mut why = ""
+    std.string.join(mut why, failed, "\n")
+    Error(take why)
+}
+
+fn make_all(k: Kept, a: Args, out: Stdout) -> Result[(), String] waits {
+    let target = option.unwrap(args.get(a, 4))
+    let keys = option.unwrap(args.get(a, 7)) == "keys"
+    let mut names: List[String] = []
+    let mut tools: List[(String, String)] = []
+    for i in 8u64 .. args.len(a) {
+        let name = option.unwrap(args.get(a, i))
+        if !std.path.is_name(name) || list.contains(names, name) {
+            return Error("invalid or repeated program \(name)")
+        }
+        let plan = planned(k, name, target)?
+        if keys {
+            let has = option.is_some(recall(k, plan))
+            print_made(
+                k,
+                out,
+                name,
+                Made(
+                    key: clone(plan.key),
+                    sha256: "-",
+                    how: if has {
+                        "kept"
+                    } else {
+                        "absent"
+                    },
+                    shells: linked(plan.shells),
+                ),
+            )?
+        } else if option.is_none(recall(k, plan)) {
+            needed(k, mut tools, name, target)?
+        }
+        list.push(mut names, clone(name))
+    }
+    if keys {
+        return Ok(())
+    }
+    // The tools come first, each after those it runs, so that no two builds make one.
+    for (name, its) in tools {
+        let _ = make(k, name, its)?
+    }
+    let images = side_by_side(k, names, target)?
+    for i in 0u64 .. list.len(images) {
+        let name = names[i]
+        let one = view images[i]
+        put_program(k.here, "images/\(name)", image_at(k.top, "cache/images/\(one.sha256)")?)?
+        print_made(k, out, name, one)?
+    }
+    Ok(())
+}
+
+fn print_made(k: Kept, out: Stdout, name: String, one: Made) -> Result[(), String] waits {
+    stdout.write(out, "\(name) \(one.key) \(one.sha256) \(k.compiler) \(one.how) \(one.shells)\n")
+        ?=> |_| "cannot print the result"
+    Ok(())
+}
+
+fn kept(
+    a: Args,
+    tasks: Tasks,
+    host: HostExec,
+    repo: Dir,
+    top: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let done = match opened(a, tasks, host, repo, top) {
+        Ok(k) => make_all(k, a, out),
+        Error(why) => Error(clone(why)),
+    }
+    if let Error(why) = done {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

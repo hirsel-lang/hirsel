@@ -677,6 +677,9 @@ fn prepare_libexec(
     flags: u64,
     limit: u64,
 ) -> Result[(HostFile, List[Bytes], List[u64]), PrepareError] waits {
+    if list.is_empty(pin) {
+        let _ = helper_pin(std.path.name(rel))?
+    }
     let rel_bytes = clone(string.as_bytes(rel))
     let (
         take exe_opened,
@@ -758,57 +761,76 @@ fn run_libexec(
     }
 }
 
-// One ordered, immutable digest vector per kit. Earlier bootstrap drivers
-// compile the empty declaration and cannot dispatch serving helpers.
-pub fn serving_helpers() -> List[String] {
-    [
-        "host-run",
-        "host-units",
-        "platform_main",
-        "supervisor",
-        "fleet_control",
-        "fleet_ask",
-        "fleet_link",
-        "fleet_redeem",
-        "fleet_dev",
-        "fleet_sim",
-        "fleet_janitor",
-        "local_bucket",
-        "store_desk",
-        "store_tool",
-        "store_control",
-        "store_retain",
-        "fleet_pair",
-        "fleet_join",
-        "store_seal",
-        "store_open",
-        "places_harness",
-        "code_publish",
-        "pack-worker",
-        "pack-check",
-        "assembly-worker",
-        "packed-place",
-    ]
-}
+// `serving_pins` is the table that `tools/toolchain-dist/images` stamps into the finished CLI: a
+// 16-byte mark, then 64 rows of a name padded with zeros to 32 bytes and a SHA-256.
+const PROGRAMS_MARK: u64 = 16
 
-pub fn serving_pin(name: String) -> Result[Bytes, PrepareError] {
-    let names = serving_helpers()
-    let pins = serving_pins()
-    if list.len(pins) != 32 * list.len(names) {
-        return Error(Refused)
+const PROGRAMS_BYTES: u64 = 4112
+
+fn stamped_program(name: String) -> Option[Bytes] {
+    let table = serving_pins()
+    let key = string.as_bytes(name)
+    let n = list.len(key)
+    // A CLI staged by an older seed holds bare digests here, which are never this long.
+    if list.len(table) != PROGRAMS_BYTES || n == 0 || n >= 32 {
+        return None
     }
-    for i in 0u64 .. list.len(names) {
-        if names[i] == name {
-            let pin = list.slice(pins, i * 32, (i + 1) * 32)
+    let mut at = PROGRAMS_MARK
+    while at < PROGRAMS_BYTES {
+        if list.slice(table, at, at + n) == key && table[at + n] == 0 {
+            let pin = list.slice(table, at + 32, at + 64)
             for byte in pin {
                 if byte != 0 {
-                    return Ok(clone(pin))
+                    return Some(clone(pin))
                 }
             }
-            return Error(Refused)
+            return None
+        }
+        at += 64
+    }
+    None
+}
+
+/// Refuses unless this toolchain includes every one of `names`, and lists all that are missing.
+pub fn require_programs(names: List[String]) -> Result[(), String] {
+    let mut missing: List[String] = []
+    for name in names {
+        if option.is_none(stamped_program(name)) {
+            list.push(mut missing, clone(name))
         }
     }
-    Error(Refused)
+    if list.is_empty(missing) {
+        return Ok(())
+    }
+    let mut why = "this toolchain does not include "
+    string.join(mut why, missing, ", ")
+    if host_triple() == "aarch64-apple-darwin" {
+        string.push(
+            mut why,
+            if missing == ["prof"] {
+                "; on Linux, build it with `tools/compiler-cycle programs KIT darwin-arm64 OUT prof` and add it to this one with `tools/compiler-cycle add-programs THIS_KIT OUT`"
+            } else {
+                ", which needs Linux"
+            },
+        )
+    } else {
+        string.push(mut why, "; stage one that does with `tools/compiler-cycle kit OUT ")
+        string.join(mut why, missing, " ")
+        string.push(mut why, "`")
+    }
+    Error(take why)
+}
+
+pub fn serving_pin(name: String) -> Result[Bytes, String] {
+    if let Some(take pin) = stamped_program(name) {
+        return Ok(take pin)
+    }
+    require_programs([clone(name)])?
+    Error("no pinned \(name)")
+}
+
+fn helper_pin(name: String) -> Result[Bytes, PrepareError] {
+    Ok(serving_pin(name) ?=> |why| CheckFailed(clone(why)))
 }
 
 pub fn host_image_path(launcher: Launcher, name: String) -> Result[String, PrepareError] waits {
@@ -816,7 +838,7 @@ pub fn host_image_path(launcher: Launcher, name: String) -> Result[String, Prepa
         "platform_main" | "fleet_link" | "host-run" | "host-units" | "fleet_ask" => (),
         _ => return Error(Refused),
     }
-    let pin = serving_pin(name)?
+    let pin = helper_pin(name)?
     let rel = "libexec/hirsel/\(name)"
     let (
         take opened,
@@ -858,7 +880,7 @@ fn control_issue(
     ) = prepare_libexec(
         launcher,
         "libexec/hirsel/fleet_control",
-        serving_pin("fleet_control")?,
+        helper_pin("fleet_control")?,
         cwd,
         argv,
         5,
@@ -1046,7 +1068,16 @@ pub fn run_host_helper(
         "libexec/hirsel/host-units" => ("host-units", 4u64),
         _ => return Error(Refused),
     }
-    let pin = serving_pin(name)?
+    if flags == 3 {
+        let mut needed: List[
+            String,
+        ] = ["host-run", "platform_main", "assembly-worker", "packed-place", "code_publish"]
+        if list.len(argv) == 11 {
+            list.push(mut needed, "fleet_link")
+        }
+        require_programs(needed) ?=> |why| CheckFailed(clone(why))
+    }
+    let pin = helper_pin(name)?
     if flags == 3 {
         if (list.len(argv) != 5 && list.len(argv) != 11)
             || argv[2] != host_platform_path(launcher)?
@@ -1059,11 +1090,11 @@ pub fn run_host_helper(
         // Private mode-3 metadata, stripped before exec. The launcher checks
         // the pinned bytes again on the very descriptor it gives execveat.
         let second = if list.len(argv) == 11 {
-            serving_pin("fleet_link")?
+            helper_pin("fleet_link")?
         } else {
             clone(launcher.compiler)
         }
-        let ids = "\(hex_lower(serving_pin("platform_main")?))\(hex_lower(second))\(hex_lower(serving_pin("assembly-worker")?))\(hex_lower(serving_pin("packed-place")?))\(hex_lower(serving_pin("code_publish")?))"
+        let ids = "\(hex_lower(helper_pin("platform_main")?))\(hex_lower(second))\(hex_lower(helper_pin("assembly-worker")?))\(hex_lower(helper_pin("packed-place")?))\(hex_lower(helper_pin("code_publish")?))"
         list.push(mut words, "HIRSEL_SERVING_PINS=\(ids)")
     }
     list.push(mut words, clone(name))
@@ -1113,7 +1144,7 @@ pub fn activation_step(
     words: List[String],
 ) -> Result[(u8, String), String] waits {
     let denied = "privileged host activation refused"
-    let pin = serving_pin("host-units") ?=> |_| denied
+    let pin = serving_pin("host-units")?
     let (
         take file,
         specs,
@@ -1176,7 +1207,7 @@ fn prepare_store(
     if list.len(dirs) != required {
         return Error("expected \(required) directories for \(name)")
     }
-    let pin = serving_pin(name) ?=> |_| "no pinned \(name) in the installed toolchain"
+    let pin = serving_pin(name)?
     let mut held: List[HeldFixture] = []
     let mut words = clone(dirs)
     for path in dirs {
@@ -1280,7 +1311,7 @@ fn run_pair(
     list.put_word_le(mut dest, held.inode)
     list.append(mut dest, argument(parent) ?=> |_| denied)
     list.append(mut dest, string.as_bytes(leaf))
-    let pin = serving_pin("fleet_pair") ?=> |_| denied
+    let pin = serving_pin("fleet_pair")?
     let (
         take file,
         take words,
@@ -1331,8 +1362,9 @@ pub fn read_join(
     token: String,
 ) -> Result[(service_commands.FleetLink, Bytes), String] waits {
     let bad = "Fleet enrollment unavailable or untrusted"
+    require_programs(["fleet_link", "fleet_join"])?
     let image = host_image_path(launcher, "fleet_link") ?=> |_| bad
-    let pin = serving_pin("fleet_join") ?=> |_| bad
+    let pin = serving_pin("fleet_join")?
     let (
         take file,
         specs,
@@ -1381,7 +1413,9 @@ pub fn install_join(
     units: String,
     io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
 ) -> Result[(), String] waits {
-    for name in ["host-units", "host-run", "fleet_ask"] {
+    let needed: List[String] = ["host-units", "host-run", "fleet_ask"]
+    require_programs(needed)?
+    for name in needed {
         let _ = host_image_path(launcher, name) ?=> |_| "missing pinned joined host helper"
     }
     let _ = readonly_dir(units) ?=> |_| "cannot open units directory"
@@ -1415,7 +1449,7 @@ pub fn spawn_bound(
     input: Bytes,
     mode: u64,
 ) -> Result[(Proc, HostFile, HostFile), String] waits {
-    let pin = serving_pin(name) ?=> |_| "no pinned \(name) in the installed toolchain"
+    let pin = serving_pin(name)?
     let (
         take file,
         specs,
@@ -1514,8 +1548,7 @@ pub fn run_fleet_sim(
     launcher: Launcher,
     words: List[String],
 ) -> Result[(u8, Bytes, Bytes), String] waits {
-    let pin = serving_pin("fleet_sim")
-        ?=> |_| "no pinned fleet_sim in the installed toolchain; pass a package directory"
+    let pin = serving_pin("fleet_sim") ?=> |why| "\(why), or pass a package directory"
     let bad = "cannot verify installed fleet_sim"
     let path = "libexec/hirsel/fleet_sim"
     let (
@@ -1783,39 +1816,6 @@ pub fn load_launcher_shell(tools: Dir) -> Result[Bytes, PrepareError] waits {
     trusted_input(tools, "launcher-shell", launcher_shell_pin())
 }
 
-pub fn load_prof_shell(tools: Dir) -> Result[Bytes, PrepareError] waits {
-    let pin = prof_pin()
-    if list.is_empty(pin) {
-        return Error(Refused)
-    }
-    let (
-        take opened,
-        _,
-        _,
-    ) = open_toolchain_file(tools, clone(b"libexec/hirsel/prof"), true) ?=> |_| Refused
-    let mut file = take opened
-    let read = read_installed_all(mut file, 67108864)
-    let _ = host.close(take file)
-    let prof = read?
-    if standalone.sha256_bytes(prof) != pin || list.len(prof) < 16 {
-        return Error(Refused)
-    }
-    let total = list.len(prof)
-    let mut tail = 0u64
-    for i in 0u64 .. 8 {
-        let byte: u64 = int.widen(prof[total - 8 + i])
-        tail = tail | (byte << (8u64 * i))
-    }
-    if tail == 0 || tail > total - 8 {
-        return Error(Refused)
-    }
-    let shell_len = total - 8 - tail
-    if shell_len < 64 {
-        return Error(Refused)
-    }
-    Ok(clone(list.slice(prof, 0, shell_len)))
-}
-
 pub fn load_tasks_shell(launcher: Launcher) -> Result[(Bytes, Bytes), PrepareError] waits {
     let pin = tasks_shell_pin()
     if list.is_empty(pin) {
@@ -1936,10 +1936,6 @@ pub fn remove_stale(d: Dir, rel: String) -> Result[(), String] waits {
         Ok(()) | Error(NotFound) => Ok(()),
         Error(_) => Error("cannot remove stale \(rel)"),
     }
-}
-
-pub fn has_profiler() -> bool {
-    !list.is_empty(prof_pin())
 }
 
 pub fn run_prof(

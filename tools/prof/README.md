@@ -4,22 +4,30 @@ The launcher in `native/` owns Linux file descriptors, perf rings and process
 lifetimes. The checked `core/hosts/prof_image` package handles requests, producer
 events, symbolization, HPROF and exports. The development launcher contains that checked
 image followed by its little-endian 64-bit length. The launcher executes the
-image from a sealed memfd. A staged CLI verifies the entire executable digest.
+image from a sealed memfd. A staged CLI starts the profiler only when its SHA-256 is the one
+the CLI was stamped with.
 
-From the repository root, set `RT_BUILD` to an existing native
-`hirsel-runtime-build` compiler and `SEED` to a compatible staged CLI. Both must
-be absolute paths. The old seed needs one generation to learn the profiler pin.
+From the repository root, stage a kit with the profiler. `RT_BUILD` is the runtime compiler
+that the runtime tests build.
 
 ```sh
-export HIRSEL="$SEED"
-make -sf runtime/tests/Makefile HIRSEL="$HIRSEL" RT_BUILD="$RT_BUILD"
+tools/compiler-cycle kit target/release-prof prof
+export HIRSEL="$PWD/target/release-prof/hirsel" RT_BUILD="$PWD/target/runtime-tools/rt-build"
+make -sf runtime/tests/Makefile HIRSEL="$HIRSEL"
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" build
-"$SEED" self-host stage --out target/seed-prof
-target/seed-prof/hirsel self-host stage --prof-shell target/prof-shell --out target/release-prof
-target/release-prof/hirsel self-host prof
-target/release-prof/hirsel self-host prof-image
-cmp target/prof target/release-prof/toolchain/libexec/hirsel/prof
-target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" live target/prof target/prof-image
+```
+
+After a change to the profiler alone, run the first command again. It reuses the rest of the kit.
+
+The live tests also need the checked reader on its own, built outside the parent hosts
+workspace.
+
+```sh
+mkdir -p target/prof-image-src
+cp core/hosts/prof_image/*.{hirsel,lock,hdata} target/prof-image-src/
+"$HIRSEL" build target/prof-image-src --frozen -o target/prof-image
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" live \
+    target/release-prof/toolchain/libexec/hirsel/prof target/prof-image
 ```
 
 Run the [native toolchain gate](../tests/prof-gate/README.md) with the staged CLI to verify attach, capture, readers and exports.
@@ -52,11 +60,14 @@ for private staging and an output filesystem with O_TMPFILE support.
 
 From the repository root, run `tools/self-hosting/build_3target_kits.sh` with
 the prepared inputs from `bootstrap_zero_rust.sh`. The builder installs a
-standalone `libexec/hirsel/prof` in each kit. The kit manifest covers the
-profiler through the tarball SHA-256. To rebuild just those images, use
+copy of the profiler its CLI starts at `libexec/hirsel/prof` in each kit. The kit manifest
+covers it through the tarball SHA-256. To rebuild just those images, use a staged x86-64 Linux
+`KIT` that holds each target's shells under `toolchain/targets`.
 
 ```sh
-HIRSEL="$EXTRACTED_X86_KIT/hirsel" target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" kits "$EXTRACTED_X86_KIT" "$ARCHIVES" "$LIBSYSTEM_TBD" "$OUTPUT"
+for target in linux-x86_64 linux-arm64 darwin-arm64; do
+    tools/compiler-cycle programs "$KIT" "$target" "$OUTPUT/$target/libexec/hirsel" prof
+done
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" workloads "$DIRECT_COMPILER" "$SHELL_KITS" "$SEED" target/prof-workloads
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" inflight "$OUTPUT" target/prof-workloads
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" targets "$OUTPUT" target/prof-image spin.hprof memory.hprof
@@ -71,10 +82,9 @@ capture `spin.hprof` from `tools/tests/prof-gate/spin` built with `--release`,
 and `memory.hprof` from `target/prof-workloads/linux-x86_64` with
 `--mem --set host.prof.mem_rate=1`, which records every allocation.
 
-An empty `LIBSYSTEM_TBD` selects Linux x86-64 alone and `linux-arm64` both Linux
-targets. With the SDK stub,
-the cross build emits objects for the same checked reader and links them with
-the target runtime. The Linux binaries use static libc. Darwin links libSystem.
+The cross builds emit objects for the same checked reader and link them with the target
+runtime. The x86-64 profiler is a PIE that needs only libc, the ARM64 Linux one is static and
+the Mac one links libSystem.
 The pinned release CLIs predate the `prof` subcommand. Invoke the installed
 executable directly, with `--cli /absolute/path/to/hirsel` before `run` for
 a package build. The staged x86 CLI above also supports `hirsel prof run`.
@@ -187,12 +197,13 @@ a candidate that doesn't match, and reports `compiler_remarks=missing` when none
 `tools/compiler-cycle kit` builds and stages for x86-64 Linux. In every other
 shell all `// @observe` lines remain comments and the profile sources are absent.
 To test a changed observing runtime without a full kit, use the staged compiler
-and profiler shell above and run this from the repository root:
+above and run this from the repository root:
 
 ```sh
 target/runtime-tools/host target/runtime-tools/driver direct runtime "$RT_BUILD" target/observe "$SEED" x86_64 --profile
-target/release-prof/hirsel self-host stage --prof-shell target/prof-shell \
-    --observing-shell target/observe/sim.shell --out target/observer
+target/release-prof/hirsel self-host stage --observing-shell target/observe/sim.shell --out target/observer
+tools/compiler-cycle programs target/observer linux-x86_64 target/observer-prof prof
+tools/compiler-cycle add-programs target/observer target/observer-prof
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources target/release-prof/toolchain/libexec/hirsel/prof \
     target/release-prof/hirsel tools/tests/prof-gate/spin target/observer/hirsel
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" markers target/observe target/observer/hirsel

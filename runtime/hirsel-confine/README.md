@@ -22,10 +22,10 @@ There is no weaker mode. macOS has no launcher, so a host there has to refuse.
 
 ## Where it is installed
 
-Every Linux kit, x86-64 and ARM64, carries the launcher at `libexec/hirsel/hirsel-confine`.
-The macOS kit does not. A kit that `tools/compiler-cycle kit` stages on Linux x86-64 holds it
-at `toolchain/libexec/hirsel/hirsel-confine`. It is not on `PATH`, and no `hirsel` command
-starts it or looks for it.
+Every Linux release, x86-64 and ARM64, carries the launcher at `libexec/hirsel/hirsel-confine`.
+The macOS release does not, and neither does a kit staged from a checkout, which
+[builds it on request](#build). It is not on `PATH`, and no `hirsel` command starts it or looks
+for it.
 
 The standalone installer keeps each release in its own directory, so this path changes with
 an upgrade. `hirsel env` prints the current one as `installed root`. Copy the launcher to a
@@ -183,18 +183,14 @@ prlimit --core=1:1 bwrap --unshare-all --as-pid-1 --new-session --die-with-paren
 
 ## Build
 
-The [helper build](../../tools/self-hosting/build_helpers.sh) writes
-`TARGET/hirsel-confine` for each Linux target. To build it alone, build the runtime tools
-with the self-hosted compiler and pass an output directory. Add `linux-arm64` in place of the
-empty argument for both targets.
+From the repository root, build it with a staged kit. Use `linux-arm64` for the other target.
 
 ```sh
-H=$HOME/.cache/hirsel/self-host/hirsel
-make -sf runtime/tests/Makefile HIRSEL="$H"
-target/runtime-tools/host target/runtime-tools/driver confine-launcher runtime target/runtime-tools/rt-build target/confine ""
+tools/compiler-cycle kit target/kit
+tools/compiler-cycle programs target/kit linux-x86_64 target/confine hirsel-confine
 ```
 
-The [kit builder](../../tools/self-hosting/build_3target_kits.sh) installs it in the Linux kits.
+The [release build](../../tools/toolchain-dist/README.md) installs it in the Linux bundles.
 
 ## Test
 

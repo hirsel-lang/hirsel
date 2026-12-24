@@ -1,0 +1,281 @@
+// The files a program is built from, at the paths they have in the repository.
+// A build runs in a directory that holds only these, so a file it reads without
+// being listed here is missing there and cannot be left out of its key.
+type Input {
+    path: String,
+    data: Bytes
+}
+
+type Inputs {
+    mounts: List[(String, String)],
+    seen: List[String],
+    files: List[Input]
+}
+
+// The repository path of a build path. The longest mount that holds it decides.
+fn origin(into: Inputs, path: String) -> String {
+    let mut best = 0u64
+    let mut found = clone(path)
+    for (at, from) in into.mounts {
+        let n = string.byte_len(at)
+        if n > best && path == at {
+            best = n
+            found = clone(from)
+        } else if n > best {
+            if let Some(rest) = std.string.strip_prefix(path, "\(at)/") {
+                best = n
+                found = "\(from)/\(rest)"
+            }
+        }
+    }
+    take found
+}
+
+const INPUT_LIMIT: u64 = 33554432
+
+fn gather(mut into: Inputs, repo: Dir, path: String) -> Result[(), String] waits {
+    if list.contains(into.seen, path) {
+        return Ok(())
+    }
+    let mut data: Bytes = []
+    let from = origin(into, path)
+    std.file.read_bounded(repo, mut data, from, INPUT_LIMIT) ?=> |_| "cannot read \(from)"
+    list.push(mut into.seen, clone(path))
+    list.push(mut into.files, Input(path: clone(path), data: take data))
+    Ok(())
+}
+
+fn gather_tree(mut into: Inputs, repo: Dir, path: String) -> Result[(), String] waits {
+    let from = std.dir.narrow(repo, path) ?=> |_| "cannot open \(path)"
+    let mut walker = std.dir.walk(from, None)
+    while let Some(entry) = std.dir.next(mut walker) ?=> |_| "cannot walk \(path)" {
+        match entry.kind {
+            Directory => {},
+            File => gather(mut into, repo, "\(path)/\(entry.name)")?,
+            _ => return Error("unexpected file \(path)/\(entry.name)"),
+        }
+    }
+    Ok(())
+}
+
+// The units directly in a directory, as `dir/*.hirsel` names them.
+fn gather_units(mut into: Inputs, repo: Dir, path: String) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(repo, mut entries, Some(clone(path))) ?=> |_| "cannot list \(path)"
+    for entry in entries {
+        if string.ends_with(entry.name, ".hirsel") {
+            gather(mut into, repo, "\(path)/\(entry.name)")?
+        }
+    }
+    Ok(())
+}
+
+type Hdata = source.hdata.Document
+
+type HdataId = source.hdata.NodeId
+
+fn hdata(path: String, take raw: Bytes) -> Result[Hdata, String] {
+    let doc = source.hdata.read(take raw, source.hdata.limits())
+        ?=> |e| "invalid HDATA in \(path) at byte \(e.span.start)"
+    Ok(take doc)
+}
+
+fn spelled(doc: Hdata, id: HdataId, name: String) -> bool {
+    let n = source.hdata.node(doc, id)
+    n.token.index != source.hdata.NONE
+        && source.lex.spelled(
+            doc.source,
+            source.lex.span_of(source.hdata.token(doc, n.token)),
+            name,
+        )
+}
+
+fn quoted(doc: Hdata, id: HdataId) -> Result[String, String] {
+    let n = source.hdata.node(doc, id)
+    if n.kind != source.hdata.LITERAL {
+        return Error("expected a string")
+    }
+    let token = source.hdata.token(doc, n.token)
+    let mut raw: Bytes = []
+    if source.lex.kind_of(token) != source.lex.STRING
+        || !source.lex.decode(doc.source, token, mut raw, list.len(doc.source)) {
+        return Error("invalid string")
+    }
+    Ok(string.from_utf8(take raw) ?=> |_| "invalid UTF-8 string")
+}
+
+// The rows of a list field, or none when the field is absent.
+fn rows_of(doc: Hdata, id: HdataId, key: String) -> Result[List[HdataId], String] {
+    let mut out: List[HdataId] = []
+    let Some(value) = source.hdata.field(doc, id, key) ?=> |_| "duplicate field \(key)" else {
+        return Ok(take out)
+    }
+    let n = source.hdata.node(doc, value)
+    if n.kind != source.hdata.LIST {
+        return Error("expected a list at \(key)")
+    }
+    for i in 0u32 .. n.count {
+        list.push(mut out, source.hdata.child(doc, value, i))
+    }
+    Ok(take out)
+}
+
+// `path` as named from the directory `dir`, without `.` and `..` parts.
+fn resolved(dir: String, path: String) -> Result[String, String] {
+    let whole = "\(dir)/\(path)"
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = std.string.next_split(whole, at, "/") {
+        at = next
+        match part {
+            "" | "." => {},
+            ".." => {
+                if list.pop(mut parts) == None {
+                    return Error("\(path) leaves the repository")
+                }
+            },
+            _ => list.push(mut parts, clone(part)),
+        }
+    }
+    let mut out = ""
+    std.string.join(mut out, parts, "/")
+    Ok(take out)
+}
+
+const PROGRAMS: String = "core/programs"
+
+fn exists(d: Dir, path: String) -> bool waits {
+    match std.dir.stat(d, path) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+// Every member of a workspace is locked together, so a build in it reads every
+// member's manifest and the one lock. Takes the workspace that encloses `dir`.
+fn gather_workspace(mut into: Inputs, repo: Dir, dir: String) -> Result[(), String] waits {
+    let mut at = clone(dir)
+    while let Some(parent) = std.path.parent(at) {
+        let root = clone(parent)
+        let path = "\(root)/hirsel.hdata"
+        if list.contains(into.seen, path) {
+            return Ok(())
+        }
+        if exists(repo, origin(into, path)) {
+            let doc = hdata(path, read(repo, origin(into, path))?)?
+            let members = rows_of(doc, source.hdata.root(), "members")?
+            if !list.is_empty(members) {
+                gather(mut into, repo, path)?
+                if exists(repo, origin(into, "\(root)/hirsel.lock")) {
+                    gather(mut into, repo, "\(root)/hirsel.lock")?
+                }
+                for row in members {
+                    let member = resolved(root, quoted(doc, row)?)?
+                    gather(mut into, repo, "\(member)/hirsel.hdata")?
+                }
+                return Ok(())
+            }
+        }
+        at = take root
+    }
+    Ok(())
+}
+
+// A package's manifest, lock, sources and assets, and those of every package it
+// names by path.
+fn gather_package(mut into: Inputs, repo: Dir, first: String) -> Result[(), String] waits {
+    let mut waiting: List[String] = [clone(first)]
+    let mut done: List[String] = []
+    while let Some(dir) = list.pop(mut waiting) {
+        if list.contains(done, dir) {
+            continue
+        }
+        gather_workspace(mut into, repo, dir)?
+        if exists(repo, origin(into, "\(dir)/hirsel.lock")) {
+            gather(mut into, repo, "\(dir)/hirsel.lock")?
+        }
+        let path = "\(dir)/hirsel.hdata"
+        gather(mut into, repo, path)?
+        let doc = hdata(path, read(repo, origin(into, path))?)?
+        let root = source.hdata.root()
+        for key in ["sources", "assets"] {
+            for row in rows_of(doc, root, key)? {
+                let n = source.hdata.node(doc, row)
+                let name = if n.kind == source.hdata.TUPLE {
+                    quoted(doc, source.hdata.child(doc, row, 0))?
+                } else {
+                    quoted(doc, row)?
+                }
+                gather(mut into, repo, resolved(dir, name)?)?
+            }
+        }
+        for row in rows_of(doc, root, "dependencies")? {
+            let place = source.hdata.child(doc, row, 1)
+            if spelled(doc, place, "Path") {
+                let Some(
+                    at,
+                ) = source.hdata.field(doc, place, "path") ?=> |_| "duplicate path" else {
+                    return Error("\(path) has a Path dependency without a path")
+                }
+                list.push(mut waiting, resolved(dir, quoted(doc, at)?)?)
+            }
+        }
+        list.push(mut done, take dir)
+    }
+    Ok(())
+}
+
+fn before(a: Input, b: Input) -> Order {
+    order.compare(a.path, b.path)
+}
+
+fn inputs_of(repo: Dir, r: Recipe) -> Result[List[Input], String] waits {
+    let mut into = Inputs(mounts: clone(r.mounts), seen: [], files: [])
+    for path in r.packages {
+        gather_package(mut into, repo, path)?
+    }
+    for path in r.units {
+        gather_units(mut into, repo, path)?
+    }
+    for path in r.trees {
+        gather_tree(mut into, repo, path)?
+    }
+    for path in r.files {
+        gather(mut into, repo, path)?
+    }
+    for (path, body) in r.texts {
+        list.push(mut into.files, Input(path: clone(path), data: clone(string.as_bytes(body))))
+    }
+    let Inputs(mounts: _, seen: _, files: take files) = take into
+    let mut sorted = take files
+    std.list.sort(mut sorted, before)
+    Ok(take sorted)
+}
+
+// The archives of the toolchain packages a lock names, std aside, as a kit holds them.
+fn locked_archives(path: String, inputs: List[Input]) -> Result[List[String], String] {
+    let mut out: List[String] = []
+    for part in inputs {
+        if part.path != path {
+            continue
+        }
+        let doc = hdata(path, clone(part.data))?
+        for row in rows_of(doc, source.hdata.root(), "packages")? {
+            let Some(
+                kind,
+            ) = source.hdata.field(doc, source.hdata.child(doc, row, 1), "kind")
+                ?=> |_| "duplicate kind in \(path)" else {
+                return Error("missing kind in \(path)")
+            }
+            let name = quoted(doc, source.hdata.child(doc, row, 0))?
+            if spelled(doc, kind, "Toolchain") && name != "std@1" {
+                let Some((stem, major)) = std.string.split_once(name, "@") else {
+                    return Error("invalid package \(name) in \(path)")
+                }
+                list.push(mut out, "core-packages/\(stem)-\(major).hpkg")
+            }
+        }
+        return Ok(take out)
+    }
+    Error("missing lock \(path)")
+}

@@ -71,34 +71,71 @@ two digests may differ from each other: the CLI that runs the bootstrap supplies
 ## Kit of a commit
 
 ```sh
-tools/compiler-cycle kit OUT [--remote-client PATH]
+tools/compiler-cycle kit OUT [PROGRAM...] [--remote-client PATH]
 ```
 
 This puts the checkout's complete kit at `OUT` and prints its path. It first asks
-the remote cache of `config.hdata` for the kit published under this commit's kit key. On a miss it stages the kit and, for a user with a signing key,
-publishes it. A checkout that edits a kit source has no key and only stages; its
-kit names no commit. `OUT` holds the commit in `revision` and in the version slot of
-`hirsel`, and the compiler in `record.json` as `driver_digest`, with its size as
-`driver_bytes`. The published kit names no commit, because it serves every commit
-with its key.
+the remote cache of `config.hdata` for the kit published under this commit's kit key. On a
+miss it stages the kit and, for a user with a signing key, publishes it. A checkout that edits
+a kit source has no key and only stages; its kit names no commit. Each `PROGRAM` is then built,
+or fetched under a key of its own, and [added](#programs-of-a-kit).
+
+`OUT` holds the commit in `revision` and in the version slot of `hirsel`, and the compiler in
+`record.json` as `driver_digest`, with its size as `driver_bytes`. The published kit names no
+commit, because it serves every commit with its key.
 
 The seed is the kit executable `HIRSEL_BIN` names. A path that cannot be used is an
 error. Without `HIRSEL_BIN` it is the checkout's own native or staged CLI, the one in
 the user's cache, or `hirsel` on `PATH`, in that order.
 
 The key is the SHA-256 over the digest of the seed's compiler, the `git ls-tree`
-entries of `KIT_TREES` in `tools/compiler_cycle/cache.py`, the remote client's digest
-and `HIRSEL_EDGE_UDP_PEERS`. Its signed catalog has the domain `kit:<triple>:<key>`.
+entries of `KIT_TREES` in `tools/compiler_cycle/cache.py` and the remote client's digest.
+Its signed catalog has the domain `kit:<triple>:<key>`.
 A fetch takes only a kit staged by the same compiler.
 
 The stage reuses, from the user's caches:
 
 - the fixed point, the launcher and each tool, by the compiler and their sources
-- the launcher, Tasks, Exec and profiler shells, from a kit that records the same sources and compiler
-- the Place client and host images, by the compiler, those shells and their sources
+- each added program, by the compiler, the shells it links and its sources
+
+It links the core shells afresh with the compiler it staged. An earlier kit's shells only save
+time: when they are the same bytes, the CLI that pins them needs no second build. If a rebuilt
+compiler links other shells once more, the stage is refused.
+
+The launcher shell links the static C library of the machine that stages it. Two kits of one
+commit are the same bytes only when they were staged with the same one.
 
 `tools/compiler-bootstrap --fresh` and `hirsel self-host stage --fresh` use none of
 these results and stay the evidence for a cold build.
+
+## Programs of a kit
+
+A kit holds the compiler, the CLI, its shells and the few programs the CLI embeds or pins at build time. The
+CLI starts any other program, such as the profiler, only from `toolchain/libexec/hirsel` and only with
+the SHA-256 in its own table. That table is empty until the programs are added, all at once.
+A command whose program is absent names it and the command that adds it.
+
+```sh
+tools/compiler-cycle kit OUT prof
+```
+
+This stages the kit and adds the profiler for this machine. Two more commands do it in steps, for
+another target or for a release:
+
+```sh
+tools/compiler-cycle programs KIT TARGET OUT PROGRAM...
+tools/compiler-cycle add-programs KIT PROGRAMS
+```
+
+`programs` builds for `TARGET`, which is `linux-x86_64`, `linux-arm64` or `darwin-arm64`, with a
+kit that runs on this machine. For another target it needs Linux x86-64 and that target's Tasks shell in
+`toolchain/targets` of `KIT`. It never fetches. Here and in `kit`, the name `dev` stands for all
+the programs that `hirsel dev` starts. `add-programs` installs what `programs` left in
+`PROGRAMS`, stamps the table and renews the digest in `record.json`. It refuses programs of
+another compiler, fetched ones, and a kit that already has some.
+
+`record.json` lists them under `programs`, each with its `key`, `sha256`, `compiler`, the
+`shells` it links and its `source`, `built` or `fetched`. `product.hdata` lists those of a release.
 
 ## Git library
 
@@ -149,7 +186,17 @@ pin=$(sha256sum "$shell" | cut -d' ' -f1)
 ```
 
 The kit of an Apple Silicon Mac is always cross-built this way: `hirsel self-host stage`
-refuses to run on a Mac.
+refuses to run on a Mac. On Linux x86-64 with `aarch64-linux-gnu-objdump`, this makes one with
+the profiler at `target/mac`:
+
+```sh
+tools/compiler-cycle kit target/kit
+tools/self-hosting/bootstrap_zero_rust.sh --cross target/kit "$LIBSYSTEM_TBD" target/mac
+mkdir -p target/kit/toolchain/targets
+cp -R target/mac/toolchain/targets/aarch64-apple-darwin target/kit/toolchain/targets/
+tools/compiler-cycle programs target/kit darwin-arm64 target/mac-programs prof
+HIRSEL_BIN=$PWD/target/kit/hirsel tools/compiler-cycle add-programs target/mac target/mac-programs
+```
 
 Set `ARCHIVES` to the [runtime archive directory](../../runtime/README.md) and
 `LIBSYSTEM_TBD` to the macOS 26 SDK stub. The runtime builder links the Darwin CLI,
@@ -160,11 +207,11 @@ functions and source lines, so a profile of a build names the compiler's own cod
 and data stay the same. Only the compiler those sources build can add the names, so stage once
 without the flag and then again with that kit. The launcher shell's own routines stay unnamed.
 
-The Linux ARM64 CLI pins its own target's Sim and Exec shells, Exec helper,
-profiler, Place client and serving helpers, so its stage needs them built first.
-`bootstrap_zero_rust.sh STAGE LISTS linux-arm64` followed by
+The Linux ARM64 CLI pins its own target's Sim and Exec shells and Exec helper, so its stage
+needs them built first. `bootstrap_zero_rust.sh STAGE LISTS linux-arm64` followed by
 `build_3target_kits.sh STAGE INSTALL LISTS` builds them, stages the CLI with
-`tools/compiler-cycle stage-arm64` and links it with the GNU AArch64 cross tools.
+`tools/compiler-cycle stage-arm64`, links it with the GNU AArch64 cross tools and adds the
+release's programs to each kit.
 
 The client offers TLS 1.3 X25519MLKEM768 and X25519 shares, SHA-256,
 AES-128-GCM and ChaCha20-Poly1305. Both shares are present in the first
