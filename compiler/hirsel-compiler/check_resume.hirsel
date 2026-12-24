@@ -159,7 +159,8 @@ fn pack_copies(m: source.syntax.Module, c: Ctx) -> Result[Bytes, String] {
     Ok(take buf)
 }
 
-fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.TypeRow], Instances)] {
+// `v` says where the functions of the build that packed them are.
+fn unpack_copies(m: source.syntax.Module, v: Moved, buf: Bytes) -> Option[(List[types.TypeRow], Instances)] {
     let mut pos = 0u64
     let mut ok = true
     let none: List[u32] = ir.empty_list()
@@ -184,9 +185,11 @@ fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.Type
     let mut start = 0u64
     for _ in 0u64 .. n {
         let kind = par_rd_u8(buf, mut pos, mut ok)
-        let template = rd_var(buf, mut pos, mut ok)
+        let packed = rd_var(buf, mut pos, mut ok)
+        let template = if kind == GENERIC_FUNCTION { place_now(v, packed) } else { packed }
         let len = rd_var(buf, mut pos, mut ok)
-        let maker = rd_var(buf, mut pos, mut ok)
+        let made_by = rd_var(buf, mut pos, mut ok)
+        let maker = if made_by == 0 || made_by == int.widen(AFTER_BODIES) { made_by } else { place_now(v, made_by - 1) + 1 }
         let parent = rd_var(buf, mut pos, mut ok)
         let declared = if kind == GENERIC_FUNCTION {
             list.len(m.functions)
@@ -239,6 +242,217 @@ fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.Type
     Some((take tys, take g))
 }
 
+// Where the functions of the program that a build goes on from are in this one, when functions were
+// added to it. Both lists are empty when none was.
+type Moved {
+    // The place of each function that it declared.
+    went: List[u32],
+    // The place there of each function declared here, or `NONE` for one that was added.
+    back: List[u32]
+}
+
+fn no_move() -> Moved {
+    Moved(went: ir.empty_list(), back: ir.empty_list())
+}
+
+fn functions_added(v: Moved) -> bool {
+    !list.is_empty(v.back)
+}
+
+// The place here of function `old` there. The copies stand behind the declared ones in one order.
+fn place_now(v: Moved, old: u64) -> u64 {
+    if old < list.len(v.went) {
+        return int.widen(v.went[old])
+    }
+    old + (list.len(v.back) - list.len(v.went))
+}
+
+// The place there of function `i` here, or None for one that was added.
+fn place_before(v: Moved, i: u64) -> Option[u64] {
+    if i >= list.len(v.back) {
+        return Some(i - (list.len(v.back) - list.len(v.went)))
+    }
+    if v.back[i] == NONE { None } else { Some(int.widen(v.back[i])) }
+}
+
+// Where the functions of `prior` went, when `next` differs from it outside its ordinary bodies in
+// nothing but functions that were added.
+fn only_added(m: source.syntax.Module, next: Checkpoint, prior: Checkpoint) -> Option[Moved] {
+    let had = list.len(prior.bodies)
+    if next.frame != prior.frame || next.build != prior.build || list.len(next.bodies) <= had
+        || list.is_empty(next.texts) || list.len(next.texts) != list.len(prior.texts)
+        || list.len(prior.fn_units) != had || list.len(prior.fn_names) != had {
+        return None
+    }
+    let mut v = no_move()
+    for i in 0u64 .. list.len(next.bodies) {
+        let k = list.len(v.went)
+        if k < had && next.fn_units[i] == prior.fn_units[k] && next.fn_names[i] == prior.fn_names[k] {
+            ir.push(mut v.went, ir.narrow(i))
+            ir.push(mut v.back, ir.narrow(k))
+        } else if next.bodies[i] != [0; 8] && plain_function(m, i) {
+            ir.push(mut v.back, NONE)
+        } else {
+            return None
+        }
+    }
+    if list.len(v.went) != had {
+        return None
+    }
+    let mut named = 0u64
+    for row in view prior.names.rows {
+        if row.kind == source.syntax.FUNCTION_NAME { named += 1 }
+    }
+    if named != had {
+        return None
+    }
+    for u in 0u64 .. list.len(next.texts) {
+        if next.texts[u] != prior.texts[u] && text_before(m, next.bodies, v, u) != Some(prior.texts[u]) {
+            return None
+        }
+    }
+    Some(take v)
+}
+
+// Whether nothing but a call by its name can come to function `i`.
+fn plain_function(m: source.syntax.Module, i: u64) -> bool {
+    let f = view m.functions[i]
+    if f.test || f.private_kernel || f.secret_fn || m.units[int.widen(f.unit)].package <= STD_PACKAGE || clone_body(m, f.name) {
+        return false
+    }
+    // A build looks for a function of these names itself.
+    for name in ["main", "run", "component", "bound_place", "worker_startup_image"] {
+        if spelled(m, f.name, name) { return false }
+    }
+    true
+}
+
+// The digest that `checkpoint_texts` gives file `u` without the functions that were added and the
+// space on one side of each: behind the first declaration of a file, before any other.
+fn text_before(m: source.syntax.Module, bodies: List[Digest], v: Moved, u: u64) -> Option[Digest] {
+    let start = m.units[u].start
+    let end = start + m.units[u].len
+    let mut text: Bytes = ir.empty_list()
+    let mut piece: Bytes = ir.empty_list()
+    let mut at = start
+    let mut first = start
+    for i in 0u64 .. list.len(bodies) {
+        if bodies[i] == [0; 8] {
+            continue
+        }
+        let span = source.syntax.expr_span(m, m.functions[i].body)
+        let lo: u64 = int.widen(span.start)
+        if lo < start || lo >= end {
+            continue
+        }
+        let hi = source.lex.end(span)
+        let mut from = lo
+        let mut to = hi
+        if v.back[i] == NONE {
+            from = declaration_start(m, start, int.widen(source.lex.span_of(source.syntax.token(m, m.functions[i].name)).start))
+            let begins = from
+            while from > first && blank(m.source[from - 1]) { from -= 1 }
+            if from == first {
+                from = begins
+                while to < end && blank(m.source[to]) { to += 1 }
+                first = to
+            }
+        }
+        if from < at {
+            return None
+        }
+        ir.extend(mut piece, ir.slice_list(m.source, at, from))
+        if v.back[i] != NONE {
+            put_piece(mut text, piece, 0, list.len(piece))
+            ir.clear(mut piece)
+        }
+        at = to
+    }
+    ir.extend(mut piece, ir.slice_list(m.source, at, end))
+    put_piece(mut text, piece, 0, list.len(piece))
+    Some(digest_bytes(text))
+}
+
+fn blank(b: u8) -> bool {
+    b == b' ' || b == b'\n' || b == b'\r' || b == b'\t'
+}
+
+// Where ordinary bodies spell one of `names`, those of the functions that were added. None when
+// anything else does. What does not spell a name cannot find another thing by it.
+fn spelled_in_bodies(
+    m: source.syntax.Module,
+    bodies: List[Digest],
+    v: Moved,
+    take names: Map[String, List[NameChange]],
+) -> Option[List[u64]] {
+    let mut added = no_changes()
+    added.by_name = take names
+    let mut out: List[u64] = ir.empty_list()
+    let mut i = 0u64
+    for at in changed_spellings(m, added) {
+        while i < list.len(bodies)
+            && (bodies[i] == [0; 8] || source.lex.end(source.syntax.expr_span(m, m.functions[i].body)) <= at) {
+            i += 1
+        }
+        if i == list.len(bodies) {
+            return None
+        }
+        if at >= int.widen(source.syntax.expr_span(m, m.functions[i].body).start) {
+            ir.push(mut out, at)
+        } else if v.back[i] != NONE
+            || at != int.widen(source.lex.span_of(source.syntax.token(m, m.functions[i].name)).start) {
+            return None
+        }
+    }
+    Some(take out)
+}
+
+// `saved` with every function at its place here. One that was added has no facts yet.
+fn facts_now(take saved: SavedFacts, v: Moved) -> Option[SavedFacts] {
+    if !functions_added(v) {
+        return Some(take saved)
+    }
+    let SavedFacts(facts: take facts, head: take kept) = take saved
+    let mut head = take kept
+    if head.declared != list.len(v.went) {
+        return None
+    }
+    let had = list.len(facts.bits)
+    let n = place_now(v, had)
+    let mut to: List[u64] = ir.empty_list()
+    let mut all: List[bool] = ir.empty_list()
+    let mut roots: List[bool] = ir.empty_list()
+    let mut dropped: List[bool] = ir.empty_list()
+    let mut linked: List[bool] = ir.empty_list()
+    ir.fill(mut all, had, true)
+    ir.fill(mut roots, n, false)
+    ir.fill(mut dropped, n, false)
+    ir.fill(mut linked, n, false)
+    for old in 0u64 .. had {
+        let i = place_now(v, old)
+        ir.push(mut to, i)
+        roots[i] = head.roots[old]
+        dropped[i] = head.dropped[old]
+        linked[i] = head.linked[old]
+    }
+    let mut none = no_facts()
+    ir.fill(mut none.bits, n, 0)
+    ir.fill(mut none.clock, n, false)
+    ir.fill(mut none.unsupported, n, (source.syntax.NO_TOKEN, types.NO_TYPE))
+    ir.fill(mut none.forwards, n, false)
+    ir.fill(mut none.streams, n, false)
+    ir.fill(mut none.shape, n, 0)
+    let moved = merge_rows(none, facts, all, to, n)?
+    head.declared = list.len(v.back)
+    head.roots = take roots
+    head.dropped = take dropped
+    head.linked = take linked
+    for k in 0u64 .. list.len(head.advice) {
+        head.advice[k].0 = ir.narrow(place_now(v, int.widen(head.advice[k].0)))
+    }
+    Some(SavedFacts(facts: take moved, head: take head))
+}
+
 // Leaves `r` where a check that found every copy goes into its last round, or as it was.
 fn resume_build(
     mut s: Session,
@@ -269,6 +483,7 @@ fn resume_build(
     r = first_round()
     ir.clear(mut s.stats.why)
     ir.clear(mut s.stats.paths)
+    s.recording.moved = no_move()
     s.recording.templates = no_templates()
 }
 
@@ -282,7 +497,19 @@ fn resume_copies(
     mut r: Rounds,
 ) -> Result[(), String] {
     if let Some(why) = outline_differs(s.recording.next, s.recording.previous) {
-        return Error(why)
+        let Some(take moved) = only_added(m, s.recording.next, s.recording.previous) else {
+            return Error(why)
+        }
+        s.recording.moved = take moved
+    }
+    let mut names: Map[String, List[NameChange]] = map.new()
+    for i in 0u64 .. list.len(s.recording.moved.back) {
+        if s.recording.moved.back[i] == NONE {
+            ir.map_insert(mut names, token_text(m, m.functions[i].name), ir.empty_list())
+        }
+    }
+    let Some(spelled) = spelled_in_bodies(m, s.recording.next.bodies, s.recording.moved, take names) else {
+        return Error("name_added")
     }
     if list.len(s.recording.next.bodies) != own.0 {
         return Error("record_damaged")
@@ -290,7 +517,7 @@ fn resume_copies(
     let Some(take part) = facts_part(s.recording.previous.facts, COPIES_PART) else {
         return Error("record_missing")
     }
-    let Some((take tys, take saved)) = unpack_copies(m, part) else {
+    let Some((take tys, take saved)) = unpack_copies(m, s.recording.moved, part) else {
         return Error("record_damaged")
     }
     let mut g = take saved
@@ -322,8 +549,11 @@ fn resume_copies(
         return Error("templates")
     }
     for i in 0u64 .. own.0 {
-        if s.recording.next.bodies[i] == s.recording.previous.bodies[i]
-            || !has_body(m.functions[i]) {
+        let same = match place_before(s.recording.moved, i) {
+            Some(old) => s.recording.next.bodies[i] == s.recording.previous.bodies[old] && !spells(m, spelled, i),
+            None => false,
+        }
+        if same || !has_body(m.functions[i]) {
             continue
         }
         if !asks_again(m, mut c, mut r.work, i, entry) ?=> |_| "refused_body" {
@@ -443,8 +673,8 @@ fn visit_body(
     Ok(take out)
 }
 
-// What the build that this one goes on from learned of each function. Every function is where it
-// was when the copies have the same names.
+// What the build that this one goes on from learned of each function, at its place in this one. The
+// copies are the same when they have the same names.
 fn earlier_facts(
     m: source.syntax.Module,
     c: Ctx,
@@ -454,7 +684,7 @@ fn earlier_facts(
     if !r.resumed || list.len(names) != list.len(m.functions) {
         return None
     }
-    let saved = unpack_facts(facts_part(r.previous.facts, OWN_PART)?)?
+    let saved = facts_now(unpack_facts(facts_part(r.previous.facts, OWN_PART)?)?, r.moved)?
     let declared = c.generic.functions
     let Sealed(digest) = saved.head.copies else {
         return None

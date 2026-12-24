@@ -22,8 +22,32 @@ fn resumed_entry(m: source.syntax.Module, steps: u64) -> check.MemberEntry {
     )
 }
 
-// What each constant is: its words, and the literals that some of them are places in.
-type Constants: key { words: List[List[u64]], statics: List[u8] }
+// What each constant is: its words, and the literals that some of them are places in. Beside them
+// where the check advises on a cleanup.
+type Constants: key { words: List[List[u64]], statics: List[u8], advice: List[(String, u32)] }
+
+// Reads `text`. What stands behind a line `// far` is another package, which the first calls `far`,
+// and behind a line `// core` the module `arc` of core, whose functions may have no body.
+fn read_resumed(text: String) -> source.syntax.Module {
+    if let Some((app, arc)) = string.split_once(text, "// core\n") {
+        let Ok(take m) = staged_read(
+            [scope_package("app@1", "app", [])],
+            ["core.arc", "app"],
+            [(check.CORE_PACKAGE, ["arc"], clone(arc)), (2u32, ["app"], clone(app))],
+            [true, false],
+        ) else { fail("unread beside core") }
+        return take m
+    }
+    let Some((app, rest)) = string.split_once(text, "// far\n") else { return read_single(text) }
+    match scope_read(
+        [scope_package("app@1", "app", [("far", 3u32)]), scope_package("lib@1", "lib", [])],
+        ["app", "lib"],
+        [(2u32, ["app"], clone(app)), (3u32, ["lib"], clone(rest))],
+    ) {
+        Ok(take m) => take m,
+        Error(why) => fail(why),
+    }
+}
 
 // Checks `text` as a build for `target` that goes on from `saved`, which it replaces. Says whether
 // it did go on, or why it began again, and what each constant is.
@@ -41,7 +65,7 @@ fn resumed_within(
     target: u32,
     steps: u64,
 ) -> Result[(String, Constants), String] {
-    let mut m = read_single(text)
+    let mut m = read_resumed(text)
     let entry = resumed_entry(m, steps)
     let mut next = check.checkpoint_input(m, Some(clone(entry)))
     next.build = Some([target; 8])
@@ -67,18 +91,17 @@ fn resumed_within(
                     why = clone(row.name)
                 }
             }
-            Ok((take why, Constants(words: clone(checked.const_words), statics: clone(checked.statics))))
+            let mut advice: List[(String, u32)] = []
+            for d in check.discarded_cleanups(m, checked, None) { list.push(mut advice, (clone(d.operation), d.span.start)) }
+            Ok((take why, Constants(words: clone(checked.const_words), statics: clone(checked.statics), advice: take advice)))
         },
         Error(why) => Error(clone(why[0].message)),
     }
 }
 
-// A build that goes on from an earlier one saves the copies, names and facts of a fresh build, and
-// its constants have the same values. One that asks for other copies, or for the same in another
-// order, begins again, and so does one for another target or from a damaged record.
-@test
-fn a_changed_body_goes_on_from_the_saved_copies() {
-    let text = clone(
+// The program that the builds below edit.
+fn resumed_program() -> String {
+    clone(
         #|type Pair[A: plain, B] { a: A, b: B }
         #|type Row[T: key + send] { one: Pair[u8, T], more: List[Pair[u64, T]] }
         #|type Either[L, R] = Left(L) | Right(Pair[u64, R]) | Neither
@@ -103,6 +126,19 @@ fn a_changed_body_goes_on_from_the_saved_copies() {
         #|fn same[T](x: T) -> u64 { 8 }
         #|fn scale(x: u64) -> u64 { x * 2 }
         #|fn early() -> u64 { 1 }
+        #|fn given(n: u64) -> u64 {
+        #|    let mut a = n
+        #|    replace(mut a, 4)
+        #|}
+        #|fn shown(n: u64) -> String {
+        #|    let mut a = n
+        #|    "\(replace(mut a, 5))"
+        #|}
+        #|fn moves(d: Dir) waits { let _ = host.rename(d, "from", "to") }
+        #|fn local() -> u64 {
+        #|    let near = 5u64
+        #|    near + 1
+        #|}
         #|fn two() -> u64 { same(1u32) + same(true) }
         #|fn first[T: key + send](x: Row[T]) -> Option[T] {
         #|    for p in x.more { return Some(clone(p.b)) }
@@ -121,6 +157,26 @@ fn a_changed_body_goes_on_from_the_saved_copies() {
         #|
         ,
     )
+}
+
+// Goes on from `base` to `edited` and compares all that it saves with what a fresh build does.
+fn goes_on_as_fresh(base: check.Checkpoint, edited: String, target: u32, says: String, about: String) {
+    let mut fresh = check.no_checkpoint()
+    let (_, values) = resumed_check(mut fresh, edited, target)
+    let mut saved = clone(base)
+    let (why, constants) = resumed_check(mut saved, edited, target)
+    if why != says { fail("\(why) after \(about)") }
+    if constants != values { fail("another constant after \(about)") }
+    same_proofs(saved, fresh, about)
+    if saved.names != fresh.names || saved.facts != fresh.facts { fail("other facts after \(about)") }
+}
+
+// A build that goes on from an earlier one saves the copies, names and facts of a fresh build, and
+// its constants have the same values. One that asks for other copies, or for the same in another
+// order, begins again, and so does one for another target or from a damaged record.
+@test
+fn a_changed_body_goes_on_from_the_saved_copies() {
+    let text = resumed_program()
     let mut base = check.no_checkpoint()
     let _ = resumed_check(mut base, text, 1)
     let says = ["resumed_check", "full_check_body_copies", "full_check_context_changed", "full_check_outline_changed"]
@@ -142,15 +198,7 @@ fn a_changed_body_goes_on_from_the_saved_copies() {
         ("{ 1 }", "{ same(3u8) }", 1u32, other),
         ("{ 1 }", "{ 2 }", 2u32, apart),
     ] {
-        let edited = swap(text, from, to)
-        let mut fresh = check.no_checkpoint()
-        let (_, values) = resumed_check(mut fresh, edited, target)
-        let mut saved = clone(base)
-        let (why, constants) = resumed_check(mut saved, edited, target)
-        if why != says[expected] { fail("\(why) after \(to)") }
-        if constants != values { fail("another constant after \(to)") }
-        same_proofs(saved, fresh, to)
-        if saved.names != fresh.names || saved.facts != fresh.facts { fail("other facts after \(to)") }
+        goes_on_as_fresh(base, swap(text, from, to), target, says[expected], to)
     }
     let edited = swap(text, "{ 1 }", "{ 3 }")
     // What one budget had room for has none in a lower one.
@@ -165,5 +213,73 @@ fn a_changed_body_goes_on_from_the_saved_copies() {
         let (_, constants) = resumed_check(mut saved, edited, 1)
         if constants != values { fail("another constant from a record damaged at \(at)") }
         if saved.facts != fresh.facts { fail("other facts from a record damaged at \(at)") }
+    }
+}
+
+// A build after functions were added goes on in the same way. It begins again when anything else
+// outside the bodies changed too, when something there spells a new name, or for other copies.
+@test
+fn an_added_function_goes_on_from_the_saved_check() {
+    let text = resumed_program()
+    let mut base = check.no_checkpoint()
+    let _ = resumed_check(mut base, text, 1)
+    let early = "fn early() -> u64 { 1 }\n"
+    let first = "fn fresh_one(x: u64) -> u64 { scale(x) + 7 }\n"
+    let behind = swap(text, early, "\(early)\n// About it.\n\(first)")
+    let calls = "fn early() -> u64 { fresh_one(2) }\n"
+    let doubled = swap(text, "{ x * 2 }", "{ doubled(x) }")
+    let went_on = 0u64
+    let copies = 1u64
+    let outline = 2u64
+    let named = 3u64
+    let reasons = ["resumed_check", "full_check_body_copies", "full_check_outline_changed", "full_check_name_added"]
+    for (edited, says, about) in [
+        ("\(first)\(text)", went_on, "one at the start"),
+        ("\(first)\nfn fresh_two() -> u64 { fresh_one(1) }\n\n\(text)", went_on, "two at the start"),
+        (clone(behind), went_on, "one in the middle"),
+        ("\(text)\n\(first)", went_on, "one at the end"),
+        ("\(first)\(swap(text, early, "\(early)fn fresh_two() -> u64 { 8 }\n"))", went_on, "one at the start and one in the middle"),
+        (swap(text, early, "\(calls)\(first)"), went_on, "one that an edited body calls"),
+        ("\(doubled)\nfn doubled(x: u64) -> u64 { x * 5 }\n", went_on, "one that a constant now runs"),
+        ("\(text)\nfn replace(mut a: u64, b: u64) -> u64 { a + b }\n", went_on, "one that takes the name of a built-in"),
+        ("\(text)\nfn near() -> u64 { 9 }\n", went_on, "one with the name of a local"),
+        ("fn also(d: Dir) waits { let _ = host.rename(d, \"c\", \"d\") }\n\(text)", went_on, "one that drops an error"),
+        ("\(text)\nfn asks() -> u64 { same(true) }\n", went_on, "one that asks for a copy after others"),
+        ("fn asks() -> u64 { same(true) }\n\(text)", copies, "one that asks for a copy before others"),
+        ("\(text)\nfn asks() -> u64 { same(3u16) }\n", copies, "one that asks for a new copy"),
+        ("\(text)\nfn long() -> u64 { 9 }\n", named, "one with the name of a parameter"),
+        ("\(text)\nfn run() -> u64 { 9 }\n", outline, "one that a build looks for"),
+        ("\(text)\nfn asks[T](x: T) -> u64 { 9 }\n", outline, "a generic one"),
+        ("\(swap(text, "scale(3)", "scale(4)"))\n\(first)", outline, "one beside another constant"),
+        ("\(swap(text, "turned[T](x: T) -> u64", "turned[T](y: T) -> u64"))\n\(first)", outline, "one beside another signature"),
+    ] {
+        goes_on_as_fresh(base, edited, 1, reasons[says], about)
+    }
+    let two = "\(text)// far\npub fn low() -> u64 { 5 }\npub fn high() -> u64 { low() }\n"
+    let mut apart = check.no_checkpoint()
+    let _ = resumed_check(mut apart, two, 1)
+    let below = swap(two, "pub fn high()", "pub fn between() -> u64 { low() + 1 }\npub fn high()")
+    goes_on_as_fresh(apart, below, 1, reasons[went_on], "one in another package")
+    goes_on_as_fresh(apart, swap(below, "{ 1 }", "{ far.between() }"), 1, reasons[went_on], "one called in another package")
+    let declared = "\(text)// core\npub fn share[T: shareable + send](h: Arc[T]) -> Arc[T] noalloc\n"
+    let mut beside = check.no_checkpoint()
+    let _ = resumed_check(mut beside, declared, 1)
+    goes_on_as_fresh(beside, "\(first)\(declared)", 1, reasons[went_on], "one beside a function without a body")
+    let twice = "\(text)\nfn early() -> u64 { 2 }\n"
+    let mut fresh = check.no_checkpoint()
+    let mut saved = clone(base)
+    let Error(told) = resumed_within(mut fresh, twice, 1, 16777216) else { fail("a function twice") }
+    let Error(says) = resumed_within(mut saved, twice, 1, 16777216) else { fail("a function twice, gone on") }
+    if says != told { fail("\(says) for \(told)") }
+    let mut larger = check.no_checkpoint()
+    let (_, values) = resumed_check(mut larger, behind, 1)
+    goes_on_as_fresh(larger, text, 1, reasons[outline], "one that was removed")
+    for part in 0u64 .. list.len(base.facts) / 37 {
+        let at = part * 37
+        let mut damaged = clone(base)
+        damaged.facts[at] = damaged.facts[at] ^ 4
+        let (_, constants) = resumed_check(mut damaged, behind, 1)
+        if constants != values { fail("another constant from a record damaged at \(at)") }
+        if damaged.facts != larger.facts { fail("other facts from a record damaged at \(at)") }
     }
 }
