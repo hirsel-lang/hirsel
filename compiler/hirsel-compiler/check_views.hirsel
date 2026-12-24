@@ -459,3 +459,399 @@ fn keeps_view(c: Ctx, t: u32) -> bool {
         _ => is_view_option(c, t),
     }
 }
+
+// OWN-19: a scoped formal has the anchors its written type names.
+fn formal_anchors(m: source.syntax.Module, c: Ctx, mut w: Flow, def: source.syntax.Function) {
+    for k in 0u64 .. int.widen(def.params.len) {
+        let t = m.params[low(def.params) + k].ty
+        if t.anchor == source.syntax.NO_TOKEN || region_data(m, def.unit, t)
+            || !scoped_reader(m, c, c.local_ty[w.base + k]) && !w.views[k] { continue }
+        if let Some(root) = active_root(m, w, t.anchor) { ir.push(mut w.slot_roots, (k, int.widen(root) - w.base)) }
+    }
+}
+
+// OWN-19: what value `v` gives slot `slot`, its rows from `from` to `to` and the captures of the
+// callbacks in it, lies inside the anchors written on that slot.
+fn check_slot_source(
+    m: source.syntax.Module, c: Ctx, w: Flow, slot: u64, from: u64, to: u64, v: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    if !slot_has_roots(w, slot) { return Ok(()) }
+    let lifts = callbacks_in(m, c, w, v)
+    let mut inside = captures_within(m, c, w, slot, lifts)
+    // A value whose views have no recorded place is taken only when it can have none.
+    let mut known = !list.is_empty(lifts) || types.scoped_callable(c.tys, c.local_ty[w.base + slot])
+    for i in from .. to {
+        if w.held[i].holder != slot { continue }
+        known = true
+        inside = inside && within_anchors(m, c, w, slot, w.held[i])
+    }
+    known = known || static_value(m, c, w, v)
+    if inside && !known && viewless_reader(m, c, c.local_ty[w.base + slot]) {
+        let mut roots: List[u64] = ir.empty_list()
+        known = made_from(m, c, w, v, mut roots)
+        for r in roots {
+            inside = inside && within_anchors(m, c, w, slot, Held(carried: false, holder: slot, local: r, place: v, kept: false, turns: 0))
+        }
+    }
+    if inside && known { return Ok(()) }
+    Error(refuse(m, token_of(m, v), "OWN-19", "a scoped slot may read only its declared anchors"))
+}
+
+// Whether a scoped value of type `t` holds no view at any depth, so nothing it reads is recorded.
+fn viewless_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    scoped_reader(m, c, t) && !type_holds(m, c, t, fn(x: u32) -> bool {
+        if keeps_view(c, x) || types.scoped_callable(c.tys, x) { return true }
+        match c.tys[int.widen(x)] {
+            types.ViewParamOf(_) | types.RegionParam | types.CompactRef(..) => true,
+            types.RecordOf(r) => writes_view(m, m.records[int.widen(r)].fields),
+            types.SumOf(r) => {
+                let variants = m.sums[int.widen(r)].variants
+                for j in low(variants) .. high(variants) {
+                    if writes_view(m, m.variants[j].fields) { return true }
+                }
+                false
+            }
+            _ => false,
+        }
+    })
+}
+
+// Whether a field of `fields` is written as a view or with an anchor.
+fn writes_view(m: source.syntax.Module, fields: source.syntax.Range) -> bool {
+    for i in low(fields) .. high(fields) {
+        let t = m.fields[i].ty
+        if mentions_view(m, t) || t.anchor != source.syntax.NO_TOKEN { return true }
+    }
+    false
+}
+
+// Slot `k`, which names no anchor, takes scoped value `v`: note what `v` was made from when it
+// holds no view. A slot of an unknown origin counts as made from itself, which no anchor allows.
+fn note_made(m: source.syntax.Module, c: Ctx, mut w: Flow, k: u64, v: source.syntax.ExprId) {
+    if !viewless_reader(m, c, c.local_ty[w.base + k]) { return }
+    let mut roots: List[u64] = ir.empty_list()
+    if made_from(m, c, w, v, mut roots) { for r in roots { ir.push(mut w.made, (k, r)) } } else { ir.push(mut w.made, (k, k)) }
+}
+
+// Adds to `roots` the locals that scoped value `v` was made from, which a value without a view
+// leaves no row for. False when one of them is unknown.
+fn made_from(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId, mut roots: List[u64]) -> bool {
+    if static_value(m, c, w, v) { return true }
+    let at: u64 = int.widen(v.index)
+    match source.syntax.expr(m, v) {
+        Name(..) => {
+            if c.kind[at] != LOCAL { return false }
+            let k = int.widen(c.target[at]) - w.base
+            let before = list.len(roots)
+            for (holder, root) in w.slot_roots { if holder == k { ir.push(mut roots, root) } }
+            for (holder, root) in w.made { if holder == k { ir.push(mut roots, root) } }
+            for h in w.held { if h.holder == k { ir.push(mut roots, h.local) } }
+            if list.len(roots) > before { return true }
+            for s in w.static_readers { if s == k { return true } }
+            if k < w.first || k >= w.first + int.widen(w.params.len) { return false }
+            ir.push(mut roots, k)
+            true
+        },
+        Moved(operand: x, ..) | Ascribe(value: x, ..) | Try(value: x, ..) => made_from(m, c, w, x, mut roots),
+        Field(base: b, ..) if scoped_reader(m, c, c.types[int.widen(b.index)]) => made_from(m, c, w, b, mut roots),
+        Block(..) | Loop(..) => {
+            let ends = block_ends(m, v)
+            for x in ends { if !made_from(m, c, w, x, mut roots) { return false } }
+            !list.is_empty(ends)
+        },
+        If(yes: a, no: Some(b), ..) => made_from(m, c, w, a, mut roots) && made_from(m, c, w, b, mut roots),
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) { if !made_from(m, c, w, m.arms[i].body, mut roots) { return false } }
+            true
+        },
+        Call(args: r, ..) if c.kind[at] == FUNCTION => {
+            let f = m.functions[int.widen(c.target[at])]
+            let Ok(sources) = result_regions(m, f) else { return false }
+            for s in sources { if !source_root(m, c, w, arg(m, r, s.1).value, mut roots) { return false } }
+            let Ok(Some(i)) = view_parameter(m, f) else { return !list.is_empty(sources) }
+            source_root(m, c, w, arg(m, r, i).value, mut roots)
+        },
+        Call(args: r, ..) if c.kind[at] == RECORD || c.kind[at] == VARIANT => {
+            for i in low(r) .. high(r) { if !made_from(m, c, w, m.args[i].value, mut roots) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+// The locals behind an argument that a call's result reads: the place, or what a view or a
+// scoped value there reads.
+fn source_root(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId, mut roots: List[u64]) -> bool {
+    if static_place(m, c, x) { return true }
+    let Some(local) = root_local(m, c, x) else { return made_from(m, c, w, x, mut roots) }
+    let k = int.widen(local) - w.base
+    if !scoped_reader(m, c, c.local_ty[int.widen(local)]) && (w.owning[k] || !viewing(m, c, w, k)) {
+        ir.push(mut roots, k)
+        return true
+    }
+    let Name(..) = source.syntax.expr(m, x) else {
+        ir.push(mut roots, k)
+        return true
+    }
+    made_from(m, c, w, x, mut roots)
+}
+
+// Whether place `h` is a part of an anchor of slot `slot`, or what such an anchor itself reads.
+fn within_anchors(m: source.syntax.Module, c: Ctx, w: Flow, slot: u64, h: Held) -> bool {
+    if slot_allows_root(w, slot, h.local) { return true }
+    if is_view_option(c, c.local_ty[w.base + slot]) && !lifted_view(w, h) { return false }
+    for k in w.static_views { if k == h.local { return true } }
+    let mut formal = false
+    for (holder, root) in w.slot_roots {
+        if holder == slot {
+            for s in w.held {
+                if s.holder == root && s.local == h.local && s.place == h.place { return true }
+            }
+        } else if holder == h.local && h.local < w.first + int.widen(w.params.len) {
+            if !slot_allows_root(w, slot, root) { return false }
+            formal = true
+        }
+    }
+    formal
+}
+
+// Whether place `h` is a view that left a block as its value.
+fn lifted_view(w: Flow, h: Held) -> bool {
+    for (_, f) in w.unplaced { if f.local == h.local && f.place == h.place { return true } }
+    false
+}
+
+// Slot `k` reads what the value of block or loop body `b` reads through views that name no place.
+fn keep_unplaced(mut w: Flow, k: u64, b: source.syntax.ExprId) {
+    let turns = list.len(w.heads)
+    for i in 0u64 .. list.len(w.unplaced) {
+        let (from, f) = w.unplaced[i]
+        if from != b.index || f.local == k { continue }
+        let mut known = false
+        for h in w.held { known = known || h.holder == k && h.local == f.local && h.place == f.place }
+        if known { continue }
+        ir.push(
+            mut w.held,
+            Held(carried: f.carried, holder: k, local: f.local, place: f.place, kept: false, turns: turns),
+        )
+    }
+}
+
+// A view bound in a block ends with it: what it read is recorded for that block, so drop the
+// rows since `from` that name the view itself.
+fn drop_ended(m: source.syntax.Module, c: Ctx, mut w: Flow, from: u64) {
+    let mut write = from
+    for i in from .. list.len(w.held) {
+        let h = w.held[i]
+        if ended(w, h.local) && viewing(m, c, w, h.local) && recorded(m, c, w, h.place) { continue }
+        w.held[write] = h
+        write += 1
+    }
+    ir.truncate(mut w.held, write)
+}
+
+// Whether `place` lies in a block whose value is over and has its reads recorded.
+fn recorded(m: source.syntax.Module, c: Ctx, w: Flow, place: source.syntax.ExprId) -> bool {
+    for y in c.yields { if inside_block(m, y.0, place) { return true } }
+    unplaced_in(m, w, place)
+}
+
+fn unplaced_in(m: source.syntax.Module, w: Flow, place: source.syntax.ExprId) -> bool {
+    for y in w.unplaced { if inside_block(m, y.0, place) { return true } }
+    false
+}
+
+fn inside_block(m: source.syntax.Module, b: u32, place: source.syntax.ExprId) -> bool {
+    let block = source.syntax.ExprId(index: b)
+    let at = token_of(m, place)
+    token_of(m, block) <= at && at <= closing(m, block)
+}
+
+// Whether row `h` names storage that a record owns, not only what a view in the record reads.
+fn own_part(m: source.syntax.Module, c: Ctx, w: Flow, h: Held) -> bool {
+    let at = w.base + h.local
+    !h.carried && !w.views[h.local] && !w.indexed[h.local] && !c.local_view[at]
+        && scoped_reader(m, c, c.local_ty[at]) && !through_view(m, c, h.place)
+}
+
+// Record the names that pattern `p` binds to the parts that calls make for the tuple of views `x`,
+// and whether each part `lasts` as long as the value that views it.
+fn note_made_parts(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, x: source.syntax.ExprId, p: source.syntax.PatId, lasts: bool,
+) {
+    let Tuple(items: r, ..) = source.syntax.expr(m, x) else { return }
+    match source.syntax.pattern_of(m, p) {
+        TuplePattern(items: parts, ..) if parts.len == r.len => for i in 0u64 .. int.widen(r.len) {
+            let v = arg(m, r, i).value
+            let Call(..) = source.syntax.expr(m, v) else { continue }
+            if !owning_type(m, c, c.types[int.widen(v.index)]) || borrowed(m, c, w, v) { continue }
+            let mut names: List[u32] = ir.empty_list()
+            pattern_slots(m, c, m.pat_fields[low(parts) + i].pattern, mut names)
+            for local in names { ir.push(mut w.made_parts, int.widen(local) - w.base) }
+            if lasts { note_temporaries(m, c, mut w, m.pat_fields[low(parts) + i].pattern) }
+        },
+        Alt(items: ps) => for i in low(ps) .. high(ps) { note_made_parts(m, c, mut w, x, m.pat_fields[i].pattern, lasts) },
+        _ => {}
+    }
+}
+
+// Whether every end of `x` is a place or a view, so that the reads of `x` can be followed.
+fn gives_view(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(x.index)
+    if c.types[at] == types.NEVER || c.kind[at] == UNWRAP_VIEW || view_result(m, c, x) || projected_view(m, c, x)
+        || source.syntax.names_place(m, x) { return true }
+    match source.syntax.expr(m, x) {
+        Moved(mode: md, operand: y, ..) => md == source.syntax.VIEW && gives_view(m, c, y),
+        Ascribe(value: y, ..) => gives_view(m, c, y),
+        Block(..) | Loop(..) => {
+            let ends = block_ends(m, x)
+            for y in ends { if !gives_view(m, c, y) { return false } }
+            !list.is_empty(ends)
+        }
+        If(yes: a, no: Some(b), ..) => gives_view(m, c, a) && gives_view(m, c, b),
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) { if !gives_view(m, c, m.arms[i].body) { return false } }
+            true
+        }
+        // A lookup reads the place it looks into.
+        Call(args: r, ..) if borrows_first(c.kind[at]) && r.len > 0 => gives_view(m, c, arg(m, r, 0).value),
+        // An option built here of views alone owns no storage and lends what they read.
+        Call(args: r, ..) if c.kind[at] == VARIANT && is_view_option(c, c.types[at]) => {
+            for i in low(r) .. high(r) {
+                let mut y = m.args[i].value
+                while c.kind[int.widen(y.index)] == UNWRAP_VIEW {
+                    y = match source.syntax.expr(m, y) {
+                        Try(value: z, ..) => z,
+                        Call(args: z, ..) => arg(m, z, 0).value,
+                        _ => return false,
+                    }
+                }
+                if !literal_view(m, y) && !gives_view(m, c, y) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// Whether every view in value `v` reads only literals and constants.
+fn static_value(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(v.index)
+    let t = c.types[at]
+    let reader = keeps_view(c, t) || scoped_reader(m, c, t) || types.scoped_callable(c.tys, t)
+    if !reader && !view_value(m, c, w, v) || static_place(m, c, v) { return true }
+    match source.syntax.expr(m, v) {
+        Name(..) | Field(..) | Index(..) => {
+            if c.kind[at] == VARIANT { return true }
+            let Some(local) = root_local(m, c, v) else { return false }
+            for k in w.static_views { if k + w.base == int.widen(local) { return true } }
+            false
+        }
+        Moved(mode: md, operand: x, ..) if md == source.syntax.VIEW => static_view(m, c, w, x),
+        Ascribe(value: x, ..) => static_value(m, c, w, x),
+        Try(value: x, ..) if c.kind[at] == UNWRAP_VIEW => static_value(m, c, w, x),
+        Block(..) | Loop(..) => {
+            let ends = block_ends(m, v)
+            for x in ends { if !static_value(m, c, w, x) { return false } }
+            !list.is_empty(ends)
+        }
+        If(yes: a, no: Some(b), ..) => static_value(m, c, w, a) && static_value(m, c, w, b),
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) { if !static_value(m, c, w, m.arms[i].body) { return false } }
+            true
+        }
+        Call(args: r, ..) => {
+            if c.kind[at] == UNWRAP_VIEW { return static_value(m, c, w, arg(m, r, 0).value) }
+            if let Some(x) = viewed_argument(m, c, v) { return static_view(m, c, w, x) }
+            let built = c.kind[at] == VARIANT || c.kind[at] == RECORD
+            if !built && c.kind[at] != FUNCTION { return false }
+            for i in low(r) .. high(r) {
+                let x = m.args[i].value
+                if !(if built { static_value(m, c, w, x) } else { static_place(m, c, x) }) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// Whether a view of `x` reads only literals and constants.
+fn static_view(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId) -> bool {
+    static_place(m, c, x)
+        || (keeps_view(c, c.types[int.widen(x.index)]) || view_value(m, c, w, x)) && static_value(m, c, w, x)
+}
+
+// A plain value copied out of place `x` lends nothing. An owner moved out of it lends only what
+// it reads, not `x` itself, which `keep` records last. A scoped formal stands for its anchors.
+fn lent_only(m: source.syntax.Module, c: Ctx, mut w: Flow, before: u64, x: source.syntax.ExprId) {
+    if plain_copy(m, c, w, x) {
+        ir.truncate(mut w.held, before)
+    } else if list.len(w.held) > before && owned_operand(m, c, w, x) {
+        let t = c.types[int.widen(x.index)]
+        let last = w.held[list.len(w.held) - 1].local
+        let formal = last < w.first + int.widen(w.params.len) && scoped_reader(m, c, c.local_ty[w.base + last])
+        // A type without views reads nothing, whatever place its value left.
+        let reader = keeps_view(c, t) || scoped_reader(m, c, t) || types.scoped_callable(c.tys, t)
+        if !reader || !formal && root_local(m, c, x) == Some(ir.narrow(w.base + last)) { let _ = ir.pop(mut w.held) }
+    }
+}
+
+// OWN-20: whether what a value gives slot `slot`, its rows since `from`, reads only the anchor
+// of the result, or a formal whose written anchors all are that anchor.
+fn within_result(m: source.syntax.Module, c: Ctx, w: Flow, slot: u64, from: u64, v: source.syntax.ExprId) -> bool {
+    let formals = w.first + int.widen(w.params.len)
+    if !list.is_empty(callbacks_in(m, c, w, v)) { return false }
+    for i in from .. list.len(w.held) {
+        let h = w.held[i]
+        if h.holder != slot || w.anchored[h.local] { continue }
+        let mut named = false
+        for (holder, root) in w.slot_roots {
+            if holder != h.local || holder >= formals { continue }
+            if !w.anchored[root] { return false }
+            named = true
+        }
+        if !named { return false }
+    }
+    true
+}
+
+// The callbacks in each value that `v` may give.
+fn callbacks_in(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -> List[u32] {
+    match source.syntax.expr(m, v) {
+        Ascribe(value: x, ..) | Try(value: x, ..) | TryMap(value: x, ..) => callbacks_in(m, c, w, x),
+        Block(..) | Loop(..) => {
+            let mut lifts: List[u32] = ir.empty_list()
+            for x in block_ends(m, v) { ir.extend(mut lifts, callbacks_in(m, c, w, x)) }
+            lifts
+        }
+        If(yes: a, no: Some(b), ..) => {
+            let mut lifts = callbacks_in(m, c, w, a)
+            ir.extend(mut lifts, callbacks_in(m, c, w, b))
+            lifts
+        }
+        Match(arms: r, ..) => {
+            let mut lifts: List[u32] = ir.empty_list()
+            for i in low(r) .. high(r) { ir.extend(mut lifts, callbacks_in(m, c, w, m.arms[i].body)) }
+            lifts
+        }
+        _ => callbacks_of(m, c, w, v),
+    }
+}
+
+fn captures_within(m: source.syntax.Module, c: Ctx, w: Flow, slot: u64, lifts: List[u32]) -> bool {
+    for lift in lifts {
+        for local in c.lifted[int.widen(lift)].captures {
+            let k = int.widen(local) - w.base
+            if slot_allows_root(w, slot, k) { continue }
+            let mut inside = false
+            for h in w.held {
+                if h.holder != k { continue }
+                if !within_anchors(m, c, w, slot, h) { return false }
+                inside = true
+            }
+            if !inside || !viewing(m, c, w, k) { return false }
+            if let Some(more) = map.get(w.callbacks, local) && !captures_within(m, c, w, slot, more) { return false }
+        }
+    }
+    true
+}

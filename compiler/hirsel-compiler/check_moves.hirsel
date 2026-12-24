@@ -43,10 +43,19 @@ type Flow {
     lent_parts: Map[u64, List[List[Step]]],
     source_param: Option[u64],
     static_readers: List[u64],
+    // Slots bound once to a view of static data.
+    static_views: List[u64],
+    // Slots bound to a part that a call made for a tuple of views: lent, but ending with the slot.
+    made_parts: List[u64],
+    // What the value of a block or loop body reads through views that name no place.
+    unplaced: List[(u32, Held)],
     // In a generic instance, the arguments of its parameters that are not bound `plain`.
     formal_args: List[u32],
     region_name: u32,
+    // OWN-19: each slot with written anchors, and one local they name.
     slot_roots: List[(u64, u64)],
+    // Each scoped slot without a view or a written anchor, and one local its value was made from.
+    made: List[(u64, u64)],
     active: List[u32],
     lent_record: u32,
     let_value: u32,
@@ -207,9 +216,13 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         lent_parts: map.new(),
         source_param: None,
         static_readers: ir.empty_list(),
+        static_views: ir.empty_list(),
+        made_parts: ir.empty_list(),
+        unplaced: ir.empty_list(),
         formal_args: ir.empty_list(),
         region_name: source.syntax.NO_TOKEN,
         slot_roots: ir.empty_list(),
+        made: ir.empty_list(),
         active: ir.empty_list(),
         lent_record: NONE,
         let_value: NONE,
@@ -283,6 +296,7 @@ fn parameter_flow(m: source.syntax.Module, c: Ctx, f: u64, base: u64, end: u64) 
         ir.push(mut w.active, ir.narrow(base + k))
         w.next = k + 1
     }
+    formal_anchors(m, c, mut w, def)
     take w
 }
 
@@ -377,14 +391,6 @@ fn view_branch(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId
             && !types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)]),
         _ => false,
     }
-}
-
-fn view_arms(m: source.syntax.Module, c: Ctx, v: source.syntax.ExprId) -> bool {
-    let Match(subject: x, arms: r, ..) = source.syntax.expr(m, v) else { return false }
-    for i in low(r) .. high(r) {
-        if views_reader_payload(m, c, x, m.arms[i].pattern, m.arms[i].body) { return true }
-    }
-    false
 }
 
 // The state after one of two paths, given whether each reaches its end: `a` and `alive_a`
@@ -718,6 +724,7 @@ fn walk(
                     if borrowed_pattern(m, c, mut w, a.pattern, writable_scoped(m, c, x), owned_payload(m, c, x, a.pattern) || fresh_result(m, c, x)
                         || built(m, c, x) || owned)? {
                         freeze_subject(m, mut c, x, a.pattern)?
+                        note_made_parts(m, c, mut w, x, a.pattern, lasts)
                         if view_tuple_branch(m, c, w, x) || view_branch(m, c, w, x) { freeze_branches(m, mut c, x)? }
                     }
                     None
@@ -1255,7 +1262,7 @@ fn moving_call_args(
     }
     call_kept_views(m, c, w, mark, e)?
     ir.truncate(mut w.call_holds, mark)
-    if kind == REPLACE { install_view(m, mut c, mut w, arg(m, r, 0).value, arg(m, r, 1).value)? }
+    if kind == REPLACE { install_view(m, mut c, mut w, arg(m, r, 0).value, arg(m, r, 1).value, false)? }
     // Argument evaluation may have consumed a captured local.
     if activates(m, c, w, r) {
         activate_callbacks(m, mut c, w, f, r, kind)?
@@ -1389,32 +1396,6 @@ fn active_root(m: source.syntax.Module, w: Flow, name: u32) -> Option[u32] {
     None
 }
 
-fn check_slot_source(
-    m: source.syntax.Module,
-    w: Flow,
-    slot: u64,
-    from: u64,
-    v: source.syntax.ExprId,
-) -> Result[(), Refusal] {
-    for root in w.slot_roots {
-        if root.0 != slot {
-            continue
-        }
-        for i in from .. list.len(w.held) {
-            let h = w.held[i]
-            if h.holder == slot && h.local != root.1 {
-                return Error(refuse(
-                    m,
-                    token_of(m, v),
-                    "OWN-19",
-                    "a scoped slot may read only its declared anchors",
-                ))
-            }
-        }
-    }
-    Ok(())
-}
-
 fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result[bool, Refusal] {
     match m.stmts[s] {
         Let(name: n, ty: ty, value: v, last_anchor: last, ..) => {
@@ -1504,13 +1485,20 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             reads(m, c, mut w, k, mark, v, false)?
             if list.len(w.held) == initial
                 && scoped_reader(m, c, c.local_ty[int.widen(local)])
-                && static_input(m, c, w, v) {
+                && (static_input(m, c, w, v) || static_value(m, c, w, v)) {
                 ir.push(mut w.static_readers, k)
             }
+            let read = list.len(w.held)
+            if read == initial && anchor == source.syntax.NO_TOKEN { note_made(m, c, mut w, k, v) }
             w.views[
                 k
-            ] = payload || view_value(m, c, w, v) && !literal_view(m, v) || view_arms(m, c, v)
+            ] = payload || view_value(m, c, w, v) && !literal_view(m, v) || view_branch(m, c, w, v)
             w.view_tuples[k] = of_views
+            let named_view = match ty { Some(t) => direct_view(m, t), None => false }
+            if !c.local_mut[int.widen(local)]
+                && (w.views[k] || named_view || c.local_view[int.widen(local)]
+                    || keeps_view(c, c.local_ty[int.widen(local)]) || scoped_reader(m, c, c.local_ty[int.widen(local)]))
+                && static_value(m, c, w, v) { ir.push(mut w.static_views, k) }
             w.owning[
                 k
             ] = !payload
@@ -1563,16 +1551,14 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                             ),
                         )?
                     }
-                    if option_view_item(m, t) != None {
-                        let j = int.widen(root) - w.base
-                        ir.push(mut w.slot_roots, (k, j))
-                        check_slot_source(m, w, k, initial, v)?
-                        if !list.is_empty(w.anchored) {
-                            w.anchored[k] = w.anchored[j]
-                        }
+                    let j = int.widen(root) - w.base
+                    ir.push(mut w.slot_roots, (k, j))
+                    if option_view_item(m, t) != None && !list.is_empty(w.anchored) {
+                        w.anchored[k] = w.anchored[j]
                     }
                     name += 2
                 }
+                check_slot_source(m, c, w, k, initial, read, v)?
             }
             if !list.is_empty(w.anchored) && scoped_reader(m, c, c.local_ty[int.widen(local)]) {
                 w.anchored[k] = anchored(m, c, w, v)
@@ -1616,7 +1602,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if op == source.syntax.SET && (captured_scoped_target(m, c, w, x, target) || literal_install(m, c, x, v)) {
                 return captured_scoped_assign(m, mut c, mut w, x, v)
             }
-            if scoped_reader(m, c, target) && !replaceable_scoped(m, c, x) && !rewritable(m, c, op, x)
+            if scoped_reader(m, c, target) && !replaceable_scoped(m, c, x) && !rewritable(m, c, w, op, x)
                 || types.scoped_callable(c.tys, target) {
                 return Error(refuse(m, token_of(m, x), "OWN-12", "cannot replace a scoped borrow"))
             }
@@ -1630,22 +1616,10 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             step_write(m, mut c, w, x)?
             if op == source.syntax.SET {
-                install_view(m, mut c, mut w, x, v)?
+                install_view(m, mut c, mut w, x, v, whole)?
             }
             if whole {
-                let k = int.widen(c.target[int.widen(x.index)]) - w.base
-                if !list.is_empty(w.anchored)
-                    && w.anchored[k]
-                    && (is_view_option(c, target) || scoped_reader(m, c, target))
-                    && !anchored(m, c, w, v) {
-                    return Error(refuse(
-                        m,
-                        token_of(m, v),
-                        "OWN-20",
-                        "returned view is not derived from its anchor",
-                    ))
-                }
-                w.state[k] = LIVE
+                w.state[int.widen(c.target[int.widen(x.index)]) - w.base] = LIVE
             }
             Ok(true)
         }

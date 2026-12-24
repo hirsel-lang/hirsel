@@ -89,16 +89,6 @@ fn slot_anchors(m: source.syntax.Module, c: Ctx, tt: source.syntax.TypeId, last:
     Ok(())
 }
 
-// Whether `root` is one of the locals the anchors `tt.anchor ..= last` name.
-fn written_anchor(m: source.syntax.Module, c: Ctx, tt: source.syntax.TypeId, last: u32, root: u32) -> bool {
-    let mut t = tt.anchor
-    while t <= last {
-        if local_of(m, c, t) == Some(root) { return true }
-        t += 2
-    }
-    false
-}
-
 // The `let` that binds `local`, as the expression `at` after it finds it. Workers may give two
 // functions, or two copies of one, the same numbers. So a local in scope is found by the token
 // that names it, in the last such row before `at`.
@@ -116,56 +106,14 @@ fn let_of(m: source.syntax.Module, c: Ctx, local: u32, at: source.syntax.ExprId)
     found
 }
 
-// OWN-19: a value initialising or replacing a slot with written anchors reads only those. A
-// scoped local it takes or views reads what its own anchors or initialiser read.
-fn slot_reads(
-    m: source.syntax.Module, c: Ctx, tt: source.syntax.TypeId, last: u32, v: source.syntax.ExprId,
-) -> Result[(), Refusal] {
-    let at: u64 = int.widen(v.index)
-    let place = match source.syntax.expr(m, v) {
-        Call(
-            args: r,
-            ..,
-        ) if c.kind[at] == FUNCTION && m.functions[int.widen(c.target[at])].source_result => {
-            let Some(i) = view_parameter(m, m.functions[int.widen(c.target[at])])? else {
-                return Ok(())
-            }
-            Some(arg(m, r, i).value)
-        }
-        Moved(mode: md, operand: y, ..) if md == source.syntax.TAKE => Some(y),
-        _ => anchor(m, c, v),
-    }
-    let Some(place) = place else { return Ok(()) }
-    let Some(root) = root_local(m, c, place) else { return Ok(()) }
-    if written_anchor(m, c, tt, last, root) { return Ok(()) }
-    let at = token_of(m, place)
-    if scoped_reader(m, c, c.local_ty[int.widen(root)]) {
-        if let Some(Let(ty: ty, last_anchor: a, value: x, ..)) = let_of(m, c, root, place) {
-            let Some(own) = ty else { return slot_reads(m, c, tt, last, x) }
-            if own.anchor == source.syntax.NO_TOKEN { return slot_reads(m, c, tt, last, x) }
-            let end = if a == source.syntax.NO_TOKEN { own.anchor } else { a }
-            let mut t = own.anchor
-            while t <= end && written_anchor(m, c, tt, last, option.unwrap_or(local_of(m, c, t), NONE)) { t += 2 }
-            if t > end { return Ok(()) }
-        }
-    }
-    Error(refuse(m, at, "OWN-19", "a scoped slot may read only its declared anchors"))
-}
-
-// The written type of the scoped record slot `x` names, when it writes its anchors, and the
-// last of them.
-fn written_slot(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> Option[(source.syntax.TypeId, u32)] {
+// OWN-19: a scoped record slot with written anchors may be replaced by a value that reads only
+// those.
+fn rewritable(m: source.syntax.Module, c: Ctx, w: Flow, op: u8, x: source.syntax.ExprId) -> bool {
+    if !whole_install(m, c, op, x) { return false }
     let at: u64 = int.widen(x.index)
-    let Name(..) = source.syntax.expr(m, x) else { return None }
-    if c.kind[at] != LOCAL || !scoped_reader(m, c, c.types[at]) { return None }
-    let Some(Let(ty: Some(tt), last_anchor: a, ..)) = let_of(m, c, c.target[at], x) else { return None }
-    if tt.anchor == source.syntax.NO_TOKEN || scoped_record(m, c.unit, tt) == None { return None }
-    Some((tt, if a == source.syntax.NO_TOKEN { tt.anchor } else { a }))
-}
-
-// OWN-19: a slot with written anchors may be replaced by a value that reads only those.
-fn rewritable(m: source.syntax.Module, c: Ctx, op: u8, x: source.syntax.ExprId) -> bool {
-    op == source.syntax.SET && written_slot(m, c, x) != None
+    let types.RecordOf(..) = c.tys[int.widen(c.types[at])] else { return false }
+    let k = int.widen(c.target[at]) - w.base
+    k >= w.first + int.widen(w.params.len) && slot_has_roots(w, k)
 }
 
 // Hold the target `x` of an assignment while its value is walked, and give the mark to
@@ -198,16 +146,45 @@ fn heap_address(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> boo
     }
 }
 
+// OWN-5: an owner that value `v` names whole moves into the slot that stores it.
+fn move_ends(m: source.syntax.Module, mut c: Ctx, mut w: Flow, v: source.syntax.ExprId) -> Result[(), Refusal] {
+    let at: u64 = int.widen(v.index)
+    match source.syntax.expr(m, v) {
+        Name(..) | Field(..) | Index(..) => {
+            if c.kind[at] == VARIANT || !owning_type(m, c, c.types[at]) { return Ok(()) }
+            let Some(local) = root_local(m, c, v) else { return Ok(()) }
+            let k = int.widen(local) - w.base
+            if c.kind[at] != LOCAL || !w.owning[k] {
+                return Error(refuse(m, token_of(m, v), "OWN-8", "cannot move out of a view"))
+            }
+            if !ended(w, k) { explicit_mode(m, mut c, mut w, v, source.syntax.TAKE)? }
+        }
+        Ascribe(value: x, ..) => move_ends(m, mut c, mut w, x)?,
+        If(yes: a, no: Some(b), ..) => {
+            move_ends(m, mut c, mut w, a)?
+            move_ends(m, mut c, mut w, b)?
+        }
+        Match(arms: r, ..) => for i in low(r) .. high(r) { move_ends(m, mut c, mut w, m.arms[i].body)? },
+        Block(..) | Loop(..) => for x in block_ends(m, v) { move_ends(m, mut c, mut w, x)? },
+        _ => {}
+    }
+    Ok(())
+}
+
 // The value `x = v` stores: a slot with written anchors takes a scoped record whole from a
 // local, its anchors moving with it.
 fn slot_value(
     m: source.syntax.Module, mut c: Ctx, mut w: Flow, op: u8, x: source.syntax.ExprId, v: source.syntax.ExprId,
 ) -> Result[bool, Refusal] {
-    if !rewritable(m, c, op, x) { return walk(m, mut c, mut w, v, op == source.syntax.SET) }
-    let Moved(mode: md, operand: y, ..) = source.syntax.expr(m, v) else { return walk(m, mut c, mut w, v, false) }
-    if md != source.syntax.TAKE || c.kind[int.widen(y.index)] != LOCAL { return walk(m, mut c, mut w, v, false) }
-    let alive = walk(m, mut c, mut w, y, false)?
-    explicit_mode(m, mut c, mut w, y, md)?
+    if !rewritable(m, c, w, op, x) { return walk(m, mut c, mut w, v, op == source.syntax.SET) }
+    if let Moved(mode: md, operand: y, ..) = source.syntax.expr(m, v)
+        && md == source.syntax.TAKE && c.kind[int.widen(y.index)] == LOCAL {
+        let alive = walk(m, mut c, mut w, y, false)?
+        explicit_mode(m, mut c, mut w, y, md)?
+        return Ok(alive)
+    }
+    let alive = walk(m, mut c, mut w, v, false)?
+    if alive { move_ends(m, mut c, mut w, v)? }
     Ok(alive)
 }
 
@@ -588,11 +565,6 @@ fn check_statement(
                 }
                 if !diverges { return Error(refuse(m, n, "LANG-11", "a binding needs a value")) }
             }
-            if let Some(tt) = ty {
-                if held {
-                    slot_reads(m, c, tt, last, v)?
-                }
-            }
             // A call returning a direct `View[T]` binds a view.
             // `let mut` copies a plain payload into its own slot.
             let copied = mutable && types.plain(m, c.tys, c.field_ty, got)
@@ -692,9 +664,6 @@ fn check_statement(
             c.arg = outer
             let got = got?
             expect(m, c, v, got, rhs)?
-            if let Some((tt, last)) = (if op == source.syntax.SET { written_slot(m, c, x) } else { None }) {
-                slot_reads(m, c, tt, last, v)?
-            }
             if reader_borrow(m, c, x) && !(op == source.syntax.SET
                 && (preserves_reader_anchor(m, c, x, v) || callback_field_write(m, c, x, v))) {
                 return Error(refuse(m, token_of(m, x), "OWN-12", "cannot replace a scoped borrow"))
@@ -1597,13 +1566,19 @@ fn yielded(
     w.lending = 0
     for i in from .. list.len(w.held) {
         let h = w.held[i]
-        if h.holder != holder || viewing(m, c, w, h.local) { continue }
+        if h.holder != holder { continue }
+        if viewing(m, c, w, h.local) && !own_part(m, c, w, h) {
+            ir.push(mut w.unplaced, (b.index, h))
+            continue
+        }
         if h.local >= floor && !(h.local >= own && outlasts(w, h.local)) {
             // The function's own result rule names a local that its body gives back.
             if c.demand.body == Some(b) || through_view(m, c, h.place) || gives(m, x, h.place) { continue }
             return Error(escaping_value(m, c, closing(m, b), x, h.place))
         }
-        ir.push(mut c.yields, (b.index, loan(ir.narrow(w.base + h.local), h.place)))
+        let mut f = loan(ir.narrow(w.base + h.local), h.place)
+        f.carried = h.carried || through_view(m, c, h.place)
+        ir.push(mut c.yields, (b.index, f))
     }
     ir.truncate(mut w.held, from)
     Ok(())
@@ -1683,16 +1658,6 @@ fn value_reads(m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.synta
     named(m, c, mut w, holder, x, false)
 }
 
-// A plain value copied out of place `x` lends nothing. An owner moved out of it lends only what
-// it reads, not `x` itself, which `keep` records last.
-fn lent_only(m: source.syntax.Module, c: Ctx, mut w: Flow, before: u64, x: source.syntax.ExprId) {
-    if plain_copy(m, c, w, x) {
-        ir.truncate(mut w.held, before)
-    } else if list.len(w.held) > before && owned_operand(m, c, w, x) {
-        let _ = ir.pop(mut w.held)
-    }
-}
-
 fn plain_copy(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId) -> bool {
     let at: u64 = int.widen(x.index)
     let t = c.types[at]
@@ -1767,8 +1732,32 @@ fn keep_lifted(
         let mut known = false
         for h in w.held { known = known || h.holder == k && h.local == local && h.place == f.place }
         if known { continue }
-        let turns = list.len(w.heads)
+        let (turns, row) = (list.len(w.heads), list.len(w.held))
         keep(m, c, mut w, Held(carried: f.carried, holder: k, local: local, place: f.place, kept: kept, turns: turns))?
+        if w.state[local] != LIVE && gives(m, b, f.place) { lent_only(m, c, mut w, row, f.place) }
+    }
+    Ok(())
+}
+
+// Slot `k` keeps what the blocks that end in its value `v` read of the places outside them.
+fn keep_ends(m: source.syntax.Module, c: Ctx, mut w: Flow, k: u64, v: source.syntax.ExprId) -> Result[(), Refusal] {
+    match source.syntax.expr(m, v) {
+        Ascribe(value: x, ..) | Try(value: x, ..) | Moved(operand: x, ..) => keep_ends(m, c, mut w, k, x)?,
+        Block(tail: t, ..) => {
+            if let Some(x) = t { keep_ends(m, c, mut w, k, x)? }
+            keep_lifted(m, c, mut w, k, v, false)?
+            keep_unplaced(mut w, k, v)
+        }
+        Loop(body: b, ..) => keep_unplaced(mut w, k, b),
+        If(yes: a, no: Some(b), ..) => {
+            keep_ends(m, c, mut w, k, a)?
+            keep_ends(m, c, mut w, k, b)?
+        }
+        Match(arms: r, ..) => for i in low(r) .. high(r) { keep_ends(m, c, mut w, k, m.arms[i].body)? },
+        Call(args: r, ..) | Tuple(items: r, ..) => {
+            for i in low(r) .. high(r) { keep_ends(m, c, mut w, k, m.args[i].value)? }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1870,18 +1859,49 @@ fn lent_subject(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, p: sou
 fn lift_arm_loans(
     m: source.syntax.Module, mut c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, mark: u64,
 ) -> Result[(), Refusal] {
-    let mut through = false
+    let mut lent: List[Frozen] = ir.empty_list()
     let mut keep = mark
     for j in mark .. list.len(c.frozen) {
-        if binds(m, c, p, c.frozen[j].local) {
-            through = true
-        } else {
+        if binds(m, c, p, c.frozen[j].local) { ir.push(mut lent, c.frozen[j]) } else {
             c.frozen[keep] = c.frozen[j]
             keep += 1
         }
     }
     ir.truncate(mut c.frozen, keep)
-    if through && !freeze(m, mut c, x) { freeze_binding(m, mut c, x)? }
+    lift_subject(m, mut c, x, p, lent)
+}
+
+// The loans `lent` of names that pattern `p` binds are loans of the subject `x`: of the item that
+// each name was bound to where `x` is written as a tuple.
+fn lift_subject(
+    m: source.syntax.Module, mut c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, lent: List[Frozen],
+) -> Result[(), Refusal] {
+    if let Tuple(items: r, ..) = source.syntax.expr(m, x) {
+        match source.syntax.pattern_of(m, p) {
+            TuplePattern(items: parts, ..) if parts.len == r.len => {
+                for i in 0u64 .. int.widen(r.len) {
+                    lift_subject(m, mut c, arg(m, r, i).value, m.pat_fields[low(parts) + i].pattern, lent)?
+                }
+                return Ok(())
+            },
+            Alt(items: parts) => {
+                for i in low(parts) .. high(parts) { lift_subject(m, mut c, x, m.pat_fields[i].pattern, lent)? }
+                return Ok(())
+            },
+            _ => {},
+        }
+    }
+    let mut through = false
+    let mut carried = true
+    for f in lent {
+        if !binds(m, c, p, f.local) { continue }
+        through = true
+        carried = carried && through_view(m, c, f.place)
+    }
+    if through {
+        if !freeze_read(m, mut c, x) { return freeze_binding(m, mut c, x) }
+        if carried && source.syntax.names_place(m, x) { c.frozen[list.len(c.frozen) - 1].carried = true }
+    }
     Ok(())
 }
 
@@ -1904,18 +1924,25 @@ fn freeze_callback(m: source.syntax.Module, mut c: Ctx, v: source.syntax.ExprId)
 // The slot of place `x` keeps what the view value `v` reads (OWN-10). Through a `mut` parameter
 // it may keep only a region or an anchor the parameter already has (OWN-11).
 fn install_view(
-    m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.syntax.ExprId, v: source.syntax.ExprId,
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.syntax.ExprId, v: source.syntax.ExprId, whole: bool,
 ) -> Result[(), Refusal] {
-    if !keeps_view(c, c.types[int.widen(x.index)]) { return Ok(()) }
+    let t = c.types[int.widen(x.index)]
+    if !keeps_view(c, t) && !scoped_reader(m, c, t) { return Ok(()) }
     let Some(local) = root_local(m, c, x) else { return Ok(()) }
     let k = int.widen(local) - w.base
     let mark = list.len(c.frozen)
     let from = list.len(w.held)
-    freeze_binding(m, mut c, v)?
+    freeze_value(m, mut c, v, true)?
     resolve_sources(m, mut c, w, mark)?
     reads(m, c, mut w, k, mark, v, true)?
-    check_slot_source(m, w, k, from, v)?
+    keep_ends(m, c, mut w, k, v)?
+    check_slot_source(m, c, w, k, from, list.len(w.held), v)?
+    if !slot_has_roots(w, k) { note_made(m, c, mut w, k, v) }
     ir.truncate(mut c.frozen, mark)
+    if !list.is_empty(w.anchored) && w.anchored[k] && !anchored(m, c, w, v)
+        && (whole || !within_result(m, c, w, k, from, v)) {
+        return Error(refuse(m, token_of(m, v), "OWN-20", "returned view is not derived from its anchor"))
+    }
     if k < w.first || k - w.first >= int.widen(w.params.len)
         || m.params[low(w.params) + k - w.first].mode != source.syntax.MUT { return Ok(()) }
     for i in from .. list.len(w.held) {
@@ -1924,7 +1951,7 @@ fn install_view(
             types.RegionParam | types.CompactRef(..) => true,
             _ => false,
         }
-        if h.holder == k && !regional {
+        if h.holder == k && !regional && !within_anchors(m, c, w, k, h) {
             let why = ir.cat5("`", shown(m, h.place), "` is not an anchor of `", token_text(m, w.names[k]), "`")
             return Error(refuse(m, token_of(m, x), "OWN-11", take why))
         }
