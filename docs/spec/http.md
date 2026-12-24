@@ -206,6 +206,9 @@ socket that waited. With no free slot the supervisor discards what has already a
 without a response. Refusals occupy their own population and never wait on a client in the
 supervisor.
 
+The limit in the next two paragraphs is switched off, because it refuses loads that the server can
+still answer.
+
 When requests arrive faster than the processor can answer them, every reply would come later and
 later until no client still waits for it. An `std.http` server therefore limits the work it takes on.
 A batch is what one HTTP/1.1 connection, with or without TLS, has sent when the server reads its
