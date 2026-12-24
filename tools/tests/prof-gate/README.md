@@ -90,7 +90,7 @@ approved() {
   said=$("$@" 2>&1) && return
   printf '%s\n' "$said" >&2
   digest=$(printf '%s\n' "$said" | sed -n 's/.*--approve \(sha256:[0-9a-f]*\).*/\1/p')
-  [ -n "$digest" ] && "$@" --approve "$digest"
+  [ -n "$digest" ] && printf '%s\n' "$digest" > known.approve && "$@" --approve "$digest"
 }
 (
   cd "$work"

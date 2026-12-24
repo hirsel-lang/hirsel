@@ -1729,7 +1729,7 @@ hirsel audit --since origin/main --release --frozen
 ## CPU profiles
 
 ```text
-hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--tasks | --mem[=exact|sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
+hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--approve DIGEST] [--tasks | --mem[=exact|sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
 hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--json]
 hirsel prof snapshot <FILE.hprof>
@@ -1753,8 +1753,8 @@ hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_pa
 hirsel prof export <FILE.hprof> --format pprof|folded [--mem] --out <PATH>
 ```
 
-`prof run` builds the package (accepting `--release`, `--entry DEFINITION` and
-`--package-store DIR`), applies capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
+`prof run` builds the package (accepting `--release`, `--entry DEFINITION`,
+`--approve DIGEST` and `--package-store DIR`), applies capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`), and forwards arguments after
 `--` to the program. Grants come from the package manifest. The native profiler
