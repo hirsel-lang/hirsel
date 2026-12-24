@@ -919,6 +919,9 @@ behind the generated bindings to `FILE` from the same build; see
 file there in one step. A relative `PATH` stays under the working directory: one that
 leaves it through `..` is refused with `hirsel: cannot write PATH`. An absolute `PATH`
 may name any directory you can write.
+Only a `--release` build to a path outside the working directory waits until the disk holds
+the file. After a power cut any other output may be empty or incomplete. The next build
+writes it again.
 
 ## Output kinds
 
