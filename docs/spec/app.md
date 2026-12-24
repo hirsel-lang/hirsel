@@ -218,6 +218,8 @@ Beside the grants, `root_limits` gives the bytes the App sets for a member and `
 
 `build_values` lists, for each member, the grants that [build options](cli.md#fixing-hosts-ports-and-directories-in-a-build) fixed, with their final values. `requested_grants` still shows them as the manifest writes them. The values are part of the `desired_state_digest`.
 
+`helpers` lists each [bundled helper](#app-5-files-and-private-executables): the program that starts it (`key`), its `slot` and `package`, the directories it may write (`writes`), and the variables it may receive (`env`, or every one that is not reserved with `any_env`).
+
 The `capture_digest` binds original inputs for stale review detection. The `desired_state_digest` binds canonical release facts, including readiness, normalized package inputs, configuration and grant ceilings. The `operation_digest` covers the serialized plan up to the final digest field, including source sites, selection, decisions, approval evidence and unresolved work. Review clients preserve the original plan bytes for verification. Offline recipe pins remain unverified until their contents can be checked.
 
 ## APP-4: Invocation, capability checks, and input binding
@@ -249,7 +251,7 @@ Invocation-specific overrides use typed settings scoped to selected keys and inp
 
 ## APP-5: Files and private executables
 
-`app.bundle(program, slot, package)` ships the program of `package` beside `program`, which starts it with `exec.spawn` under the name `slot`. `hirsel build` builds each helper first, for the same target, and writes its place and SHA-256 into the installation's `exec.hdata` ([bundled helpers](exec.md#bundled-helpers)).
+`app.bundle(program, slot, package)` ships the program of `package` beside `program`, which starts it with `exec.spawn` under the name `slot`. `hirsel build` builds each helper first, for the same target, and writes its place and SHA-256 into the installation's `exec.hdata` ([bundled helpers](exec.md#bundled-helpers)). Every start of a helper [runs the recorded bytes or nothing](exec.md#bundled-helpers).
 
 **What a helper may do.** A helper has exactly the grants of its own manifest. Narrowing a program with `app.program_grants` does not narrow its helpers, and the [review](cli.md#approving-what-an-app-asks-for) shows each helper's grants in rows of their own. The build refuses a helper that declares one of these, and names it:
 
@@ -282,7 +284,7 @@ A helper in its own process is not sandboxed. A policy profile can start it thro
 
 **Knowing that it is confined.** `hirsel-confine` sets `HIRSEL_CONFINED=1`. A bundled helper may declare `Env(["HIRSEL_CONFINED"])` to read it, by that exact name. No other program of an App may. The program that starts the helper can neither pass the variable nor hand its own on, so a helper that it starts directly does not see it. Whoever starts the helper's file by hand can set it. It is a hint and not proof: a helper may refuse to work without it, but must not skip a check because it is there.
 
-The build writes an installation that only its owner can change, whatever the umask, because a launcher may refuse a helper that others can write to.
+The build writes an installation that only its owner can change, whatever the umask, because a launcher may refuse a helper that others can write to. No one may write the helpers and assets, which `exec.hdata` records, because a [start](exec.md#exec-2-launch-profiles-and-narrowing) refuses a recorded file that anyone can.
 
 Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) with install-root-relative images and working directories resolved against a fixed root supplied by the verified installation:
 - Reject absolute path substitutions, parent traversal (`..`), symlink escapes, digest drift, target mismatches, duplicate destinations, and missing files.
