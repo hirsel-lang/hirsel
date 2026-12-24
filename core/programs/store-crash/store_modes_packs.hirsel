@@ -1,0 +1,174 @@
+// The local pack cache of a Bucket Store, and what may happen to it while no
+// writer has it open. The slab's layout here is STORE-SPEC 13.2's, not Store's code.
+const SLAB: String = "objects-cache/tiles.slab"
+
+const TILE_BYTES: u64 = 131072
+
+const TILE_SHARE: u64 = 131136
+
+const TILE_NAME: u64 = 48
+
+/// Room for every tile that a workload caches, so that none is evicted.
+pub const PACKS_BYTES: u64 = 8388608
+
+/// What the cache went through. `Rotten` flips a byte of each tile and `Misnamed`
+/// one of each tile's checksum. `Stale` gives each tile the bytes of another, under
+/// a checksum that fits them, so only the page that asks for them can tell.
+pub type Wear: key = Kept | Rotten | Misnamed | Stale
+
+/// Two machines have a cache each, below `dir`. A rival opens the Store on the
+/// one that is not in use. After a crash the first is used again, and holds what an
+/// older writer left there. Each reopen takes the next `wear`. `marked` names the
+/// slots it damaged, and their generations. After `Kept` it names those of the packs
+/// that are one tile long. Store may drop the sound tiles of a longer one, when it
+/// has to read another of its tiles again.
+pub type Packs {
+    dir: Dir,
+    slab_bytes: u64,
+    wear: List[Wear],
+    turn: u64,
+    away: bool,
+    sound: bool,
+    marked: List[(u64, u64)]
+}
+
+pub fn new_packs(dir: Dir, slab_bytes: u64, take wear: List[Wear], turn: u64) -> Packs {
+    Packs(dir, slab_bytes, wear: take wear, turn, away: false, sound: true, marked: list.new())
+}
+
+fn packs_dir(k: Packs) -> Result[Dir, store.Error] waits {
+    let name = if k.away {
+        "second"
+    } else {
+        "first"
+    }
+    Ok(std.dir.create_dir_all(k.dir, name) ?=> |e| Io(e))
+}
+
+fn with_packs(p: Place, take a: store.Authority) -> Result[store.Authority, store.Error] waits {
+    match p.packs {
+        Some(k) => Ok(store.objects_cache(take a, packs_dir(k)?, k.slab_bytes, 0)),
+        None => Ok(take a),
+    }
+}
+
+type Slab {
+    file: HostFile,
+    names: Bytes,
+    tiles_at: u64
+}
+
+fn read_part(mut f: HostFile, at: u64, len: u64) -> Result[Bytes, Trouble] waits {
+    let mut out: Bytes = list.with_capacity(len)
+    while list.len(out) < len {
+        let got = std.file.read_at(mut f, at + list.len(out), mut out)
+            ?=> |_| Wrong("the cache could not be read")
+        if got == 0 {
+            return Error(Wrong("the cache ends before its last tile"))
+        }
+    }
+    list.truncate(mut out, len)
+    Ok(take out)
+}
+
+// The cache in use, or none before the first open made it.
+fn open_slab(k: Packs) -> Result[Option[Slab], Trouble] waits {
+    let d = told("the cache's directory", packs_dir(k))?
+    let mut file = match std.file.open(d, SLAB, ReadWrite) {
+        Ok(take f) => take f,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error(Wrong("the cache could not be opened")),
+    }
+    let size = k.slab_bytes / TILE_SHARE * TILE_NAME
+    let names = read_part(mut file, 0, size)?
+    Ok(Some(Slab(file: take file, names: take names, tiles_at: (size + 4095) / 4096 * 4096)))
+}
+
+fn put_part(mut s: Slab, at: u64, data: Bytes) -> Result[(), Trouble] waits {
+    std.file.write_at(mut s.file, at, data) ?=> |_| Wrong("the cache could not be damaged")
+    Ok(())
+}
+
+fn tile_bytes(mut s: Slab, slot: u64) -> Result[Bytes, Trouble] waits {
+    let short: u32 = list.word_le(s.names, slot * TILE_NAME + 28)
+    read_part(mut s.file, s.tiles_at + slot * TILE_BYTES, int.widen(short))
+}
+
+fn generation(names: Bytes, slot: u64) -> u64 {
+    list.word_le(names, slot * TILE_NAME + 40)
+}
+
+fn wear_packs(mut k: Packs) -> Result[(), Trouble] waits {
+    let wear = k.wear[k.turn % list.len(k.wear)]
+    k.turn += 1
+    k.sound = wear == Kept
+    list.clear(mut k.marked)
+    let Some(take slab) = open_slab(k)? else {
+        return Ok(())
+    }
+    let mut s = take slab
+    let mut held: List[u64] = list.new()
+    for slot in 0 .. k.slab_bytes / TILE_SHARE {
+        if generation(s.names, slot) != 0 {
+            list.push(mut held, slot)
+        }
+    }
+    let mut next: Bytes = list.new()
+    if wear == Stale && !list.is_empty(held) {
+        next = tile_bytes(mut s, held[0])?
+    }
+    for i in 0 .. list.len(held) {
+        let slot = held[list.len(held) - 1 - i]
+        if k.sound {
+            let nth: u32 = list.word_le(s.names, slot * TILE_NAME + 24)
+            let len: u32 = list.word_le(s.names, slot * TILE_NAME + 28)
+            if nth == 0 && int.widen(len) < TILE_BYTES {
+                list.push(mut k.marked, (slot, generation(s.names, slot)))
+            }
+            continue
+        }
+        let name = slot * TILE_NAME
+        let at = s.tiles_at + slot * TILE_BYTES
+        let own = tile_bytes(mut s, slot)?
+        if wear == Stale {
+            let mut other = replace(mut next, clone(own))
+            list.truncate(mut other, list.len(own))
+            list.fill(mut other, list.len(own) - list.len(other), 0)
+            if other == own {
+                continue
+            }
+            let mut check = std.check.start()
+            std.check.add(mut check, s.names, name, name + 32)
+            std.check.add(mut check, other, 0, list.len(other))
+            let mut sum: Bytes = list.new()
+            list.put_word_le(mut sum, std.check.finish(check))
+            put_part(mut s, at, other)?
+            put_part(mut s, name + 32, sum)?
+        } else if wear == Rotten {
+            let half = list.len(own) / 2
+            put_part(mut s, at + half, [own[half] ^ 1])?
+        } else {
+            let flipped = s.names[name + 32] ^ 1
+            put_part(mut s, name + 32, [flipped])?
+        }
+        list.push(mut k.marked, (slot, generation(s.names, slot)))
+    }
+    Ok(())
+}
+
+// The marked tiles that Store has since dropped or fetched again: it clears or
+// replaces their names. With room for every tile it does that to those it read and
+// refused, and to sound ones only if it does not use them.
+fn replaced(k: Packs) -> Result[u64, Trouble] waits {
+    let mut n = 0u64
+    if !list.is_empty(k.marked) {
+        if let Some(s) = open_slab(k)? {
+            for (slot, was) in k.marked {
+                if generation(s.names, slot) != was {
+                    n += 1
+                }
+            }
+        }
+    }
+    Ok(n)
+}

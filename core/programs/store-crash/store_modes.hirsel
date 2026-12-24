@@ -87,7 +87,8 @@ pub type Site =
 /// `cache` gives a Tiered Store only so many bytes of cache to spare, and each
 /// state is then read twice. `readers` tasks hold snapshots while the run goes on.
 /// `backup` names a line whose commit is copied after the file's next checkpoint
-/// and restored to a Directory, and from a Bucket also to a new prefix.
+/// and restored to a Directory, and from a Bucket also to a new prefix. `packs` is
+/// a Bucket's local pack cache.
 pub type Place {
     tasks: Tasks,
     clock: Clock,
@@ -100,6 +101,7 @@ pub type Place {
     cache: Option[u64],
     readers: u64,
     backup: Option[u64],
+    packs: Option[Packs],
     site: Site
 }
 
@@ -179,6 +181,10 @@ pub type Report {
     watched: u64,
     outlived: u64,
     restored: u64,
+    /// Tiles of the local pack cache that were damaged between two opens, and those
+    /// among them that Store threw out by the time it had answered.
+    worn: u64,
+    thrown_out: u64,
     /// When each line began, on the place's clock.
     begun: List[(u64, u64)]
 }
@@ -448,7 +454,10 @@ fn open_plain(
     create: bool,
 ) -> Result[store.Db, store.Error] waits {
     let client = cloud_client(p, link, prefix, lanes())?
-    let authority = store.object_authority(take client, "bucket", OP_MS)
+    let mut authority = store.object_authority(take client, "bucket", OP_MS)
+    if prefix == PLACE_PREFIX {
+        authority = with_packs(p, take authority)?
+    }
     open_claimed(p, take authority, Bucket(Lanes(lanes())), create)
 }
 
@@ -468,7 +477,8 @@ fn open_cloud(
         Some(mut running) => store.journal_slot(mut running, PLACE_PREFIX)?,
         None => return Error(Missing("stream service")),
     }
-    let authority = store.streamed(p.tasks, p.clock, p.random, take slot, s3.relayed)?
+    let streamed = store.streamed(p.tasks, p.clock, p.random, take slot, s3.relayed)?
+    let authority = with_packs(p, take streamed)?
     open_claimed(p, take authority, Bucket(Relayed(false)), create)
 }
 
@@ -563,6 +573,9 @@ fn crash_site(mut p: Place) -> Result[(), Trouble] waits {
         },
         Cloud(take link, take service) => {
             drop(take service)
+            if let Some(mut k) = p.packs {
+                k.away = false
+            }
             // The one partition a run may have cuts off the first address only.
             let next: Link = match take link {
                 SimLink(take endpoint, _) if p.hazard == Failing => {
@@ -1315,7 +1328,7 @@ fn transact(
             run.last = Some(done.ticket)
             run.report.commits += 1
             if p.usurp == Some(run.at + 1) {
-                overtaken(mut run, mut p, lines, Some(done.ticket))?
+                overtaken(mut run, mut p, lines, Some(done.ticket), voice)?
                 run.at -= 1
                 return Ok(())
             }
@@ -1352,7 +1365,11 @@ fn resume(
     lines: List[Line],
     floor: u64,
     ceiling: u64,
+    voice: Voice,
 ) -> Result[(), Trouble] waits {
+    if let Some(mut k) = p.packs {
+        wear_packs(mut k)?
+    }
     let mut db = told("reopen", open_place(mut p, false))?
     let (handles, _) = told("the schema after reopen", declare_all(mut db, Open))?
     run.handles = handles
@@ -1377,6 +1394,17 @@ fn resume(
     let (_, wanted) = after_commit(lines, found)?
     if let Some(state) = wanted {
         check_head(mut run, p, state)?
+    }
+    if let Some(k) = p.packs {
+        let marked = list.len(k.marked)
+        let gone = replaced(k)?
+        if k.sound {
+            speak(voice, "SOUND \(marked) \(gone)")
+        } else {
+            run.report.worn += marked
+            run.report.thrown_out += gone
+            speak(voice, "WORN \(marked) \(gone)")
+        }
     }
     Ok(())
 }
@@ -1406,6 +1434,7 @@ fn open_second(take s: Second) -> Result[(), store.Error] waits {
         cache: None,
         readers: 0,
         backup: None,
+        packs: None,
         site: Ram,
     )
     let mut db = open_dir(place, s.dir, false, false)?
@@ -1465,7 +1494,10 @@ fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[
     }
     let old_handles = clone(run.handles)
     forget_snapshots(mut run)?
-    resume(mut run, mut p, lines, commit, commit)?
+    if let Some(mut k) = p.packs {
+        k.away = !k.away
+    }
+    resume(mut run, mut p, lines, commit, commit, voice)?
     refuse_loser(take old, take old_handles, false)?
     run.report.fenced += 1
     let (_, wanted) = after_commit(lines, commit)?
@@ -1540,6 +1572,7 @@ fn claim(take c: Claimer) -> Result[(), store.Error] waits {
         cache: None,
         readers: 0,
         backup: None,
+        packs: None,
         site: Cloud(take link, None),
     )
     store.close(open_place(mut place, false)?)
@@ -1554,6 +1587,7 @@ fn overtaken(
     mut p: Place,
     lines: List[Line],
     ticket: Option[store.Ticket],
+    voice: Voice,
 ) -> Result[(), Trouble] waits {
     p.usurp = None
     let link = match p.site {
@@ -1597,7 +1631,7 @@ fn overtaken(
     refuse_loser(take old, take old_handles, true)?
     drop(part_service(mut p))
     run.report.fenced += 1
-    resume(mut run, mut p, lines, floor, ceiling)?
+    resume(mut run, mut p, lines, floor, ceiling, voice)?
     run.at = after_commit(lines, run.commit)?.0
     Ok(())
 }
@@ -1690,7 +1724,7 @@ fn step(
     } else if verb == "cut" {
         tick(run)
         if p.usurp == Some(run.at + 1) {
-            return overtaken(mut run, mut p, lines, None)
+            return overtaken(mut run, mut p, lines, None, voice)
         }
         let cut = match run.db {
             Some(mut db) => told("checkpoint", store.checkpoint(mut db))?,
@@ -1735,7 +1769,7 @@ fn step(
                     spoil(d, spot)?
                 }
             }
-            resume(mut run, mut p, lines, commit, commit)?
+            resume(mut run, mut p, lines, commit, commit, voice)?
         }
     } else if verb == "crash" {
         crashes += 1
@@ -1756,7 +1790,7 @@ fn step(
             drop(take db)
             crash_site(mut p)?
             run.report.crashes += 1
-            resume(mut run, mut p, lines, floor, ceiling)?
+            resume(mut run, mut p, lines, floor, ceiling, voice)?
             if run.commit < ceiling {
                 let (next, _) = after_commit(lines, run.commit)?
                 run.at = next
@@ -1796,6 +1830,7 @@ fn recover(
     mut p: Place,
     lines: List[Line],
     take why: Trouble,
+    voice: Voice,
 ) -> Result[(), Trouble] waits {
     let poisoned = match why {
         Refused(_, e) if admitted(p, e) => match e {
@@ -1829,7 +1864,7 @@ fn recover(
     }
     let (floor, ceiling) = (run.acked, order.max(run.commit, run.tried))
     crash_site(mut p)?
-    resume(mut run, mut p, lines, floor, ceiling)?
+    resume(mut run, mut p, lines, floor, ceiling, voice)?
     run.at = after_commit(lines, run.commit)?.0
     Ok(())
 }
@@ -1937,6 +1972,8 @@ pub fn run_workload(
             watched: 0,
             outlived: 0,
             restored: 0,
+            worn: 0,
+            thrown_out: 0,
             begun: list.new(),
         ),
     )
@@ -1945,7 +1982,7 @@ pub fn run_workload(
             return Error(Wrong("no Store is open"))
         }
         told("close", store.close(take first))?
-        resume(mut run, mut p, lines, start.floor, start.ceiling)?
+        resume(mut run, mut p, lines, start.floor, start.ceiling, voice)?
         run.at = after_commit(lines, run.commit)?.0
         speak(voice, "ACK \(run.commit)")
     }
@@ -1954,7 +1991,7 @@ pub fn run_workload(
         let mut crashes = crashes_before(lines, run.at)?
         let at = run.at
         if let Error(take why) = step(mut run, mut p, lines, mut crashes, fired, voice) {
-            recover(mut run, mut p, lines, within("line \(at + 1)", take why))?
+            recover(mut run, mut p, lines, within("line \(at + 1)", take why), voice)?
         }
         fired = order.max(fired, crashes)
         if p.opens == 1 {
