@@ -31,12 +31,8 @@ type WrittenPath {
     modes: List[u8]
 }
 
-// A declaration of the program's own module table or of the standard library's.
-type SourceDecl: plain {
-    library: bool,
-    unit: u64,
-    decl: LibraryDecl
-}
+// A declaration of a unit of the program's module table, or of a file of the standard library.
+type SourceDecl: plain = Declared(u64, LibraryDecl) | Standard(u64, u64)
 
 type NameCandidate {
     rank: u64,
@@ -61,37 +57,149 @@ fn held_core_module(path: List[String]) -> bool {
     list.len(path) == 1 && list.contains(words(core_modules()), path[0])
 }
 
-/// The standard library's units as the capture holds them, parsed and unchecked.
-pub fn standard_library(raw: Bytes) -> Option[source.syntax.Module] {
-    let Ok(take inventory) = standard_inventory(raw) else { return None }
-    let Standard(sources: take sources, ..) = take inventory
-    let mut text: Bytes = ir.empty_list()
-    let mut names: List[String] = ir.empty_list()
-    let mut owners: List[source.syntax.Owner] = ir.empty_list()
-    let mut ends: List[u64] = ir.empty_list()
-    let mut signatures: List[bool] = ir.empty_list()
-    for (name, path, data) in sources {
-        ir.put_bytes(mut text, data)
-        ir.push(mut names, ir.dup(path))
-        ir.push(mut owners, source.syntax.Owner(package: STD_PACKAGE, module: components(name)))
-        ir.push(mut ends, list.len(text))
-        ir.push(mut signatures, false)
-    }
-    let size = list.len(text)
-    match source.syntax.read_staged_units(take text, names, owners, ends, toolchain(), size, signatures) {
-        Ok(take m) => Some(take m),
-        Error(_) => None,
-    }
+/// A file of the standard library that may correct a name: its module's path below `std`
+/// and its public declarations in source order. `row` is its place among the library's files.
+pub type StandardFile {
+    row: u64,
+    path: String,
+    decls: List[StandardDecl]
 }
 
-/// Whether `r` leaves a qualified name unresolved, so that `name_help` can answer it.
-pub fn unresolved_path(m: source.syntax.Module, r: Refusal) -> bool {
-    option.is_some(written_path(m, r))
+/// A public declaration, with a function's parameters and its interface text.
+pub type StandardDecl {
+    name: String,
+    params: Option[List[source.syntax.Param]],
+    signature: String
+}
+
+/// A search of the standard library's capture, read in pieces, for the files that may correct
+/// a name: those of the modules the names' paths write, and those that declare a written name.
+pub opaque type StandardSearch {
+    names: Map[Bytes, bool],
+    modules: Map[String, bool],
+    unread: Bytes,
+    sources: Map[String, (u64, String)],
+    files: List[StandardFile]
+}
+
+/// The search for the qualified names `refusals` leave unresolved, or None without one.
+pub fn standard_search(m: source.syntax.Module, refusals: List[Refusal]) -> Option[StandardSearch] {
+    let mut names: Map[Bytes, bool] = map.new()
+    let mut modules: Map[String, bool] = map.new()
+    for r in refusals {
+        let Some(w) = written_path(m, r) else { continue }
+        if !seeks_standard(m, w) { continue }
+        ir.map_insert(mut names, ir.dup(string.as_bytes(w.name)), true)
+        ir.map_insert(mut modules, core_path(w.qualifier), true)
+        ir.map_insert(mut modules, ir.dup(w.qualifier), true)
+    }
+    if map.is_empty(names) { return None }
+    Some(StandardSearch(
+        names: take names, modules: take modules, unread: ir.empty_list(), sources: map.new(), files: ir.empty_list(),
+    ))
+}
+
+/// Reads the next piece of the capture, whose first file is its manifest. Each file is
+/// parsed alone and dropped before the next.
+pub fn search_piece(mut s: StandardSearch, piece: Bytes) -> Result[(), String] {
+    ir.put_bytes(mut s.unread, piece)
+    let mut read = 0u64
+    loop {
+        let mut at = read
+        let Some(size) = frame_size(s.unread, at) else { break }
+        let Some(next) = frame_size(s.unread, at + size) else { break }
+        let Ok(path) = ir.from_utf8(capture_part(s.unread, mut at)?) else { return Error("invalid capture path") }
+        let data = capture_part(s.unread, mut at)?
+        read += size + next
+        if map.is_empty(s.sources) {
+            if path != "hirsel.hdata" { return Error("the capture does not start with its manifest") }
+            s.sources = standard_rows(take data)?
+            continue
+        }
+        let Some((row, module)) = view map.get(s.sources, path) else { continue }
+        let named = option.is_some(map.get(s.modules, module)) || option.is_some(map.get(s.modules, ir.cat2("std.", module)))
+        if !named && !declares_any(data, s.names) { continue }
+        ir.push(mut s.files, standard_file(row, take data, module)?)
+    }
+    s.unread = ir.dup(ir.slice_list(s.unread, read, list.len(s.unread)))
+    Ok(())
+}
+
+/// The files found, in the order of the library's manifest.
+pub fn standard_files(take s: StandardSearch) -> List[StandardFile] {
+    let StandardSearch(files: take mut files, ..) = take s
+    list.sort_stable(mut files, fn(a: StandardFile, b: StandardFile) -> Order { order.compare(a.row, b.row) })
+    take files
+}
+
+// The bytes a capture field takes with its length, once they are all there.
+fn frame_size(raw: Bytes, at: u64) -> Option[u64] {
+    if list.len(raw) - at < 4 { return None }
+    let size: u64 = 4 + int.widen(ir.word_le::[u32](raw, at))
+    if size > list.len(raw) - at { None } else { Some(size) }
+}
+
+// The place and module of each file the library's manifest names.
+fn standard_rows(take data: Bytes) -> Result[Map[String, (u64, String)], String] {
+    let doc = cfg_document(take data, "Package", ["name", "version", "charge", "sources", "dependencies"])?
+    let mut rows: Map[String, (u64, String)] = map.new()
+    let mut row = 0u64
+    for (path, module) in cfg_pairs(doc, "sources")? {
+        ir.map_insert(mut rows, ir.dup(path), (row, cfg_text(doc, module)?))
+        row += 1
+    }
+    Ok(take rows)
+}
+
+// Whether the standard library may correct `w`: the package binds it, and the path's alias
+// binds no other package.
+fn seeks_standard(m: source.syntax.Module, w: WrittenPath) -> bool {
+    if !binds_std(m, w.package) { return false }
+    if own_module(m, w.from, w.first) != None { return true }
+    let bound = alias_package(m, w.from, w.first)
+    bound == None || bound == Some(STD_PACKAGE) || bound == Some(CORE_PACKAGE)
+}
+
+// Whether `src` declares one of `names`, at any depth and visibility.
+fn declares_any(src: Bytes, names: Map[Bytes, bool]) -> bool {
+    let Ok(toks) = source.lex.scan_generated(src, list.len(src)) else { return true }
+    let mut declares = false
+    for t in toks {
+        if !library_code(t) { continue }
+        let s = source.lex.span_of(t)
+        if declares && option.is_some(map.get(names, ir.slice_list(src, int.widen(s.start), source.lex.end(s)))) { return true }
+        declares = source.lex.kind_of(t) == source.lex.KEYWORD && (source.lex.spelled(src, s, "fn")
+            || source.lex.spelled(src, s, "const") || source.lex.spelled(src, s, "type"))
+    }
+    false
+}
+
+fn standard_file(row: u64, take data: Bytes, module: String) -> Result[StandardFile, String] {
+    let size = list.len(data)
+    let owner = source.syntax.Owner(package: STD_PACKAGE, module: components(module))
+    let Ok(m) = source.syntax.read_staged_units(take data, [ir.dup(module)], [take owner], [size], toolchain(), size, [false]) else {
+        return Error("a library file does not parse")
+    }
+    let Ok(toks) = source.lex.scan_generated(m.source, size) else { return Error("a library file does not scan") }
+    let Ok(placed) = library_placed(m, 0, m.source, toks) else { return Error("a library declaration has no item") }
+    let mut decls: List[StandardDecl] = ir.empty_list()
+    for (d, item, t) in placed {
+        let params = if d.kind == LIBRARY_FUNCTION {
+            let r = m.functions[d.row].params
+            Some(ir.dup(ir.slice_list(m.params, low(r), high(r))))
+        } else { None }
+        ir.push(mut decls, StandardDecl(
+            name: token_text(m, d.name),
+            params: take params,
+            signature: library_signature(m.source, toks, item, t, d),
+        ))
+    }
+    Ok(StandardFile(row: row, path: ir.dup(module), decls: take decls))
 }
 
 /// Corrections of the qualified name `r` leaves unresolved. A name of a package the path's
 /// alias binds is sought in that package alone, or in core too when it binds `std`.
-pub fn name_help(m: source.syntax.Module, r: Refusal, library: Option[source.syntax.Module]) -> NameHelp {
+pub fn name_help(m: source.syntax.Module, r: Refusal, library: Option[List[StandardFile]]) -> NameHelp {
     let mut help = NameHelp(fixes: ir.empty_list(), members: ir.empty_list())
     let Some(take w) = written_path(m, r) else { return take help }
     let mut found: List[NameCandidate] = ir.empty_list()
@@ -125,20 +233,29 @@ pub fn name_help(m: source.syntax.Module, r: Refusal, library: Option[source.syn
             if m.units[u].package != package { continue }
             let path = module_spelling(m, u, alias)
             for d in library_declared(m, u, Some(w.from)) {
-                offer(mut found, mut members, w, m, path == w.qualifier, path, SourceDecl(library: false, unit: u, decl: d))
+                let mut fits = true
+                if d.kind == LIBRARY_FUNCTION {
+                    let params = m.functions[d.row].params
+                    fits = call_fits(w, ir.slice_list(m.params, low(params), high(params)))
+                }
+                offer(mut found, mut members, w, fits, path == w.qualifier, path, token_text(m, d.name), Declared(u, d))
             }
         }
     }
     if let Some(lib) = library {
         if (bound == None || toolchain_only) && binds_std(m, w.package) {
-            for u in 0u64 .. list.len(lib.units) {
-                if lib.units[u].package != STD_PACKAGE { continue }
-                let path = module_spelling(lib, u, "std")
-                let extended = ir.slice_text(path, 4, string.byte_len(path))
+            for u in 0u64 .. list.len(lib) {
+                let file = view lib[u]
+                let path = ir.cat2("std.", file.path)
                 let same = path == w.qualifier
-                    || extended == core_path(w.qualifier) && !string.is_empty(core_names(string.as_bytes(extended)))
-                for d in library_declared(lib, u, None) {
-                    offer(mut found, mut members, w, lib, same, path, SourceDecl(library: true, unit: u, decl: d))
+                    || file.path == core_path(w.qualifier) && !string.is_empty(core_names(string.as_bytes(file.path)))
+                for k in 0u64 .. list.len(file.decls) {
+                    let d = view file.decls[k]
+                    let fits = match view d.params {
+                        Some(params) => call_fits(w, params),
+                        None => true,
+                    }
+                    offer(mut found, mut members, w, fits, same, path, d.name, Standard(u, k))
                 }
             }
         }
@@ -273,23 +390,21 @@ fn upper_first(name: String) -> bool {
 
 fn offer(
     mut found: List[NameCandidate], mut members: List[SourceDecl], w: WrittenPath,
-    table: source.syntax.Module, same: bool, path: String, d: SourceDecl,
+    fits: bool, same: bool, path: String, name: String, d: SourceDecl,
 ) {
-    let name = token_text(table, d.decl.name)
     // A program cannot write the name of a function the compiler generated.
     if list.find_byte(string.as_bytes(name), 0, string.byte_len(name), b'$') != None { return }
     if upper_first(w.name) == upper_first(name) && same { ir.push(mut members, d) }
-    if d.decl.kind == LIBRARY_FUNCTION && !call_fits(table, w, d.decl.row) { return }
+    if !fits { return }
     consider(mut found, w, same, path, name, Some(d))
 }
 
-// Whether the written call contradicts function row `row` by its count of arguments or by a
-// `mut` or `take` mark. A path that is not called fits any function.
-fn call_fits(table: source.syntax.Module, w: WrittenPath, row: u64) -> bool {
-    let params = table.functions[row].params
-    if params.len != w.arity { return !w.called }
+// Whether the written call agrees with a function's parameters in its count of arguments and
+// their `mut` and `take` marks. A path that is not called fits any function.
+fn call_fits(w: WrittenPath, params: List[source.syntax.Param]) -> bool {
+    if list.len(params) != int.widen(w.arity) { return !w.called }
     for i in 0u64 .. list.len(w.modes) {
-        let mode = table.params[int.widen(params.start) + i].mode
+        let mode = params[i].mode
         if (mode == source.syntax.MUT) != (w.modes[i] == source.syntax.MUT) { return false }
         if w.modes[i] == source.syntax.TAKE && mode != source.syntax.TAKE { return false }
     }
@@ -396,19 +511,24 @@ fn correction(m: source.syntax.Module, w: WrittenPath, c: NameCandidate) -> Repa
     Repair(kind: SuggestedEdit, start: start, end: start + k, text: ir.dup(c.text))
 }
 
-fn declaration_text(m: source.syntax.Module, library: Option[source.syntax.Module], d: SourceDecl) -> Option[String] {
-    if !d.library { return unit_signature(m, d.unit, d.decl) }
-    match library {
-        Some(lib) => unit_signature(lib, d.unit, d.decl),
-        None => None,
+fn declaration_text(m: source.syntax.Module, library: Option[List[StandardFile]], d: SourceDecl) -> Option[String] {
+    match d {
+        Declared(u, decl) => unit_signature(m, u, decl),
+        Standard(u, k) => {
+            let Some(lib) = library else { return None }
+            Some(ir.dup(lib[u].decls[k].signature))
+        }
     }
 }
 
-fn declared_name(m: source.syntax.Module, library: Option[source.syntax.Module], d: SourceDecl) -> String {
-    if d.library {
-        if let Some(lib) = library { return token_text(lib, d.decl.name) }
+fn declared_name(m: source.syntax.Module, library: Option[List[StandardFile]], d: SourceDecl) -> String {
+    match d {
+        Declared(_, decl) => token_text(m, decl.name),
+        Standard(u, k) => {
+            let Some(lib) = library else { return ir.empty_text() }
+            ir.dup(lib[u].decls[k].name)
+        }
     }
-    token_text(m, d.decl.name)
 }
 
 /// The refusal of field `n` of a value of type `t`. A call written as a method of a core
