@@ -1,0 +1,929 @@
+// A moved value leaves zeros in the words its release reads, so that a release on any path
+// from there finds nothing. Where every path to a release comes from such a clear, the release
+// goes, and a clear that nothing reads any more goes with it.
+
+// A call that releases the `words` slots from `slot` down, which hold a `ty` value.
+type SlotRelease: plain {
+    call: u64,
+    slot: u32,
+    words: u64,
+    ty: u32
+}
+
+// A loop that stores zero into the `words` slots from `slot` down: its block, and the block it
+// leaves for.
+type SlotFill: plain {
+    body: u32,
+    done: u32,
+    slot: u32,
+    words: u64,
+    base: u32
+}
+
+// What a body's slots hold and which of its instructions clear or release them, as lowering
+// left them. Address ids `clears[i].0 .. clears[i].1` are those of clears that may go.
+type SlotUse {
+    out: u32,
+    groups: List[(u32, u32)],
+    settled: List[(u32, u64)],
+    private: List[PrivateResult],
+    results: List[(u32, u64)],
+    releases: List[SlotRelease],
+    clears: List[(u32, u32)],
+    fills: List[SlotFill]
+}
+
+const VC_NONE: u64 = 18446744073709551615
+
+const VC_MAX_BLOCKS: u64 = 65536
+
+// Bit `from` is one word, or with `VC_USE`, `VC_SPOIL` and `VC_KILL` the first of `count`.
+const VC_ZERO: u8 = 0
+
+const VC_WRITE: u8 = 1
+
+const VC_CLEAR: u8 = 2
+
+const VC_USE: u8 = 3
+
+const VC_SPOIL: u8 = 4
+
+const VC_KILL: u8 = 5
+
+// `from` is a block, a row of `releases`, or a row of `fills`.
+const VC_FAIL: u8 = 6
+
+const VC_RELEASE: u8 = 7
+
+const VC_FILL: u8 = 8
+
+const VC_GONE: u8 = 9
+
+type VacantEffect: plain {
+    kind: u8,
+    from: u64,
+    count: u64,
+    inst: u64
+}
+
+// Each word a release may read has a bit of its own, in slot order from the top of its group.
+// The other words of a group share its last bit: set when all of them are zero, or when any of
+// them may be read.
+type VacantBits {
+    group: List[u64],
+    low: List[u64],
+    high: List[u64],
+    bit: List[u64],
+    first: List[u64],
+    rest: List[u64],
+    others: List[u64],
+    escaped: List[bool],
+    held: List[u64],
+    count: u64
+}
+
+fn vc_group(v: VacantBits, slot: u64) -> u64 {
+    if slot < list.len(v.group) {
+        v.group[slot]
+    } else {
+        VC_NONE
+    }
+}
+
+type VacantPlace: plain {
+    group: u64,
+    slot: u64
+}
+
+// The slot that `a` names, or only the group when that may be any slot of it.
+fn vc_place(b: ir.Body, v: VacantBits, a: ir.AddressId) -> VacantPlace {
+    let row = b.addresses[int.widen(a.id)]
+    let top = match row.base {
+        ir.SlotBase(s) => int.widen(s.id),
+        ir.ValueBase(x) => v.held[ir.value_name(x)],
+        _ => VC_NONE,
+    }
+    if top == VC_NONE {
+        return VacantPlace(group: VC_NONE, slot: VC_NONE)
+    }
+    let g = vc_group(v, top)
+    if g == VC_NONE {
+        return VacantPlace(group: VC_NONE, slot: VC_NONE)
+    }
+    let mut slot = top
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        let ir.Field(k) = b.steps[i] else {
+            return VacantPlace(group: g, slot: VC_NONE)
+        }
+        if slot < v.low[g] + int.widen(k) {
+            return VacantPlace(group: g, slot: VC_NONE)
+        }
+        slot -= int.widen(k)
+    }
+    VacantPlace(group: g, slot: slot)
+}
+
+fn vc_set(mut bits: List[u64], from: u64, count: u64, on: bool) {
+    let mut at = from
+    let end = from + count
+    while at < end {
+        let skip = at & 63
+        let width = least(64 - skip, end - at)
+        let mask = if width == 64 {
+            18446744073709551615u64
+        } else {
+            ((1u64 << width) - 1) << skip
+        }
+        let w = at / 64
+        bits[w] = if on {
+            bits[w] | mask
+        } else {
+            bits[w] & (mask ^ 18446744073709551615u64)
+        }
+        at += width
+    }
+}
+
+fn vc_any(bits: List[u64], from: u64, count: u64) -> bool {
+    for i in from .. from + count {
+        if rs_has_bit(bits, 0, i) {
+            return true
+        }
+    }
+    false
+}
+
+// The bits of the `n` slots from `slot` down: the first, how many, and whether they take in
+// every word that shares the last bit of the group.
+fn vc_span(v: VacantBits, slot: u64, n: u64) -> (u64, u64, bool) {
+    let g = v.group[slot]
+    let mut first = v.rest[g]
+    let mut count = 0u64
+    let mut others = 0u64
+    for j in 0u64 .. n {
+        let x = v.bit[slot - j]
+        if x == VC_NONE {
+            others += 1
+        } else {
+            if count == 0 {
+                first = x
+            }
+            count += 1
+        }
+    }
+    (first, count, others == v.others[g])
+}
+
+fn vc_note(mut effects: List[VacantEffect], kind: u8, from: u64, count: u64, inst: u64) {
+    if count != 0 {
+        ir.push(mut effects, VacantEffect(kind: kind, from: from, count: count, inst: inst))
+    }
+}
+
+fn vc_all(v: VacantBits, mut effects: List[VacantEffect], kind: u8, g: u64, inst: u64) {
+    vc_note(mut effects, kind, v.first[g], v.rest[g] + 1 - v.first[g], inst)
+}
+
+// The words of a `t` value that its release reads, or None when that may be any.
+fn vc_owed(m: source.syntax.Module, c: check.Checked, t: u32, tags: bool) -> List[bool] {
+    let n = words(m, c, t)
+    let mut read: List[bool] = ir.empty_list()
+    ir.fill(mut read, n, false)
+    if !release_reads(m, c, t, 0, tags, mut read) {
+        ir.clear(mut read)
+        ir.fill(mut read, n, true)
+    }
+    read
+}
+
+// Of each released type, once, the words that its release frees and those that it reads.
+type VacantTypes {
+    types: List[u32],
+    frees: List[List[bool]],
+    reads: List[List[bool]]
+}
+
+fn vc_type(m: source.syntax.Module, c: check.Checked, mut known: VacantTypes, t: u32) -> u64 {
+    for i in 0u64 .. list.len(known.types) {
+        if known.types[i] == t {
+            return i
+        }
+    }
+    ir.push(mut known.types, t)
+    list.push(mut known.frees, vc_owed(m, c, t, false))
+    list.push(mut known.reads, vc_owed(m, c, t, true))
+    list.len(known.types) - 1
+}
+
+// The constant that a call passes as argument `j`.
+fn vc_size(b: ir.Body, bits: List[u64], row: ir.CallRow, j: u64) -> u64 {
+    let ir.ByValue(v) = b.args[int.widen(row.args.start) + j] else {
+        return VC_NONE
+    }
+    bits[ir.value_name(v)]
+}
+
+fn vc_argument(b: ir.Body, v: VacantBits, a: ir.Arg) -> VacantPlace {
+    match a {
+        ir.ByAddress(x) => vc_place(b, v, x),
+        ir.ByValue(x) => {
+            let slot = v.held[ir.value_name(x)]
+            if slot == VC_NONE {
+                VacantPlace(group: VC_NONE, slot: VC_NONE)
+            } else {
+                VacantPlace(group: v.group[slot], slot: slot)
+            }
+        }
+    }
+}
+
+fn vc_escape(mut v: VacantBits, x: ir.ValueId) {
+    let slot = v.held[ir.value_name(x)]
+    if slot != VC_NONE {
+        v.escaped[v.group[slot]] = true
+    }
+}
+
+// Drop the releases that find nothing on any path, then the clears that nothing reads.
+fn drop_vacant(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    mut b: ir.Body,
+    mut u: SlotUse,
+) {
+    let nb = list.len(b.blocks)
+    if list.is_empty(u.clears) && list.is_empty(u.fills) || nb > VC_MAX_BLOCKS {
+        return
+    }
+    let na = list.len(b.addresses)
+    let nv: u64 = int.widen(b.values)
+    let ns = slot_bound(b)
+    let ng = list.len(u.groups)
+    let mut v = VacantBits(
+        group: ir.empty_list(),
+        low: ir.empty_list(),
+        high: ir.empty_list(),
+        bit: ir.empty_list(),
+        first: ir.empty_list(),
+        rest: ir.empty_list(),
+        others: ir.empty_list(),
+        escaped: ir.empty_list(),
+        held: ir.empty_list(),
+        count: 0,
+    )
+    ir.fill(mut v.group, ns, VC_NONE)
+    ir.fill(mut v.bit, ns, VC_NONE)
+    ir.fill(mut v.first, ng, 0)
+    ir.fill(mut v.rest, ng, 0)
+    ir.fill(mut v.others, ng, 0)
+    ir.fill(mut v.escaped, ng, false)
+    ir.fill(mut v.held, nv, VC_NONE)
+    for g in 0u64 .. ng {
+        let lo: u64 = int.widen(u.groups[g].0)
+        ir.push(mut v.low, lo)
+        ir.push(mut v.high, lo + int.widen(u.groups[g].1))
+        for s in lo .. least(v.high[g], ns) {
+            v.group[s] = g
+        }
+    }
+    let mut bits: List[u64] = ir.empty_list()
+    ir.fill(mut bits, nv, VC_NONE)
+    for inst in b.insts {
+        match inst {
+            ir.Const(result: r, bits: x) => {
+                bits[ir.value_name(r)] = x
+            }
+            ir.Locate(result: r, address: a) => {
+                if let Some(s) = addr_slot(b, a) {
+                    v.held[ir.value_name(r)] = int.widen(s)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut clears: List[bool] = ir.empty_list()
+    ir.fill(mut clears, na, false)
+    let mut chosen: List[bool] = ir.empty_list()
+    ir.fill(mut chosen, ng, false)
+    let mut own: List[bool] = ir.empty_list()
+    ir.fill(mut own, ns, false)
+    for (from, to) in u.clears {
+        let end: u64 = int.widen(to)
+        for i in int.widen(from) .. end {
+            let at = vc_place(b, v, ir.AddressId(id: ir.narrow(i)))
+            if at.slot != VC_NONE {
+                clears[i] = true
+                chosen[at.group] = true
+                own[at.slot] = true
+            }
+        }
+    }
+    for f in u.fills {
+        chosen[v.group[int.widen(f.slot)]] = true
+    }
+    let mut known = VacantTypes(types: ir.empty_list(), frees: list.new(), reads: list.new())
+    let mut kind: List[u64] = ir.empty_list()
+    let mut release_of: List[u64] = ir.empty_list()
+    ir.fill(mut release_of, list.len(b.calls), VC_NONE)
+    for i in 0u64 .. list.len(u.releases) {
+        let r = u.releases[i]
+        ir.push(mut kind, VC_NONE)
+        let top: u64 = int.widen(r.slot)
+        let g = vc_group(v, top)
+        if g == VC_NONE || !chosen[g] {
+            continue
+        }
+        if type_holds_secret(m, c, mut p, r.ty) || top + 1 < v.low[g] + r.words {
+            v.escaped[g] = true
+            continue
+        }
+        let k = vc_type(m, c, mut known, r.ty)
+        kind[i] = k
+        release_of[r.call] = i
+        for j in 0u64 .. r.words {
+            if known.reads[k][j] {
+                own[top - j] = true
+            }
+        }
+    }
+    for g in 0u64 .. ng {
+        if !chosen[g] {
+            for s in v.low[g] .. least(v.high[g], ns) {
+                v.group[s] = VC_NONE
+            }
+            continue
+        }
+        v.first[g] = v.count
+        let mut s = least(v.high[g], ns)
+        while s > v.low[g] {
+            s -= 1
+            if own[s] {
+                v.bit[s] = v.count
+                v.count += 1
+            } else {
+                v.others[g] += 1
+            }
+        }
+        v.rest[g] = v.count
+        v.count += 1
+    }
+    for x in 0u64 .. nv {
+        if v.held[x] != VC_NONE && vc_group(v, v.held[x]) == VC_NONE {
+            v.held[x] = VC_NONE
+        }
+    }
+    let mut result_of: List[u64] = ir.empty_list()
+    ir.fill(mut result_of, list.len(b.calls), VC_NONE)
+    for (id, n) in u.results {
+        result_of[int.widen(id)] = n
+    }
+    let mut filled: List[u64] = ir.empty_list()
+    ir.fill(mut filled, nb, VC_NONE)
+    let mut counted: List[bool] = ir.empty_list()
+    ir.fill(mut counted, nv, false)
+    for i in 0u64 .. list.len(u.fills) {
+        filled[int.widen(u.fills[i].done)] = i
+        counted[int.widen(u.fills[i].base)] = true
+    }
+    let mut effects: List[VacantEffect] = ir.empty_list()
+    let mut starts: List[u64] = ir.empty_list()
+    let mut names: List[u64] = ir.empty_list()
+    for t in 0u64 .. nb {
+        ir.push(mut starts, list.len(effects))
+        if filled[t] != VC_NONE {
+            vc_note(mut effects, VC_FILL, filled[t], 1, VC_NONE)
+        }
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            match b.insts[k] {
+                ir.Read(address: a, ..) => {
+                    let at = vc_place(b, v, a)
+                    if at.group == VC_NONE {
+                        continue
+                    }
+                    if at.slot == VC_NONE {
+                        v.escaped[at.group] = true
+                    } else {
+                        let x = v.bit[at.slot]
+                        vc_note(
+                            mut effects,
+                            VC_USE,
+                            if x == VC_NONE {
+                                v.rest[at.group]
+                            } else {
+                                x
+                            },
+                            1,
+                            k,
+                        )
+                    }
+                }
+                ir.Store(address: a, value: x) => {
+                    vc_escape(mut v, x)
+                    let at = vc_place(b, v, a)
+                    if at.group == VC_NONE {
+                        continue
+                    }
+                    if at.slot == VC_NONE {
+                        v.escaped[at.group] = true
+                        continue
+                    }
+                    let zero = bits[ir.value_name(x)] == 0
+                    let word = v.bit[at.slot]
+                    if word == VC_NONE {
+                        if !zero {
+                            vc_note(mut effects, VC_SPOIL, v.rest[at.group], 1, k)
+                        }
+                    } else {
+                        vc_note(
+                            mut effects,
+                            if !zero {
+                                VC_WRITE
+                            } else if clears[int.widen(a.id)] {
+                                VC_CLEAR
+                            } else {
+                                VC_ZERO
+                            },
+                            word,
+                            1,
+                            k,
+                        )
+                    }
+                }
+                ir.Locate(address: a, ..) | ir.Place(address: a, ..) => {
+                    let row = b.addresses[int.widen(a.id)]
+                    if let ir.Locate(..) = b.insts[k] && row.steps.len == 0 {
+                        if let ir.SlotBase(_) = row.base {
+                            continue
+                        }
+                    }
+                    let at = vc_place(b, v, a)
+                    if at.group != VC_NONE {
+                        if let ir.Locate(..) = b.insts[k] {
+                            v.escaped[at.group] = true
+                        } else if at.slot == VC_NONE {
+                            v.escaped[at.group] = true
+                        }
+                    }
+                }
+                ir.Drop(address: a, ..) => {
+                    let at = vc_place(b, v, a)
+                    if at.group != VC_NONE {
+                        v.escaped[at.group] = true
+                    }
+                }
+                ir.Binary(left: x, right: y, ..) => {
+                    if !counted[ir.value_name(x)] {
+                        vc_escape(mut v, x)
+                    }
+                    vc_escape(mut v, y)
+                }
+                ir.Compare(left: x, right: y, ..) => {
+                    vc_escape(mut v, x)
+                    vc_escape(mut v, y)
+                }
+                ir.Call(call: id) => {
+                    if !vc_call(
+                        m,
+                        c,
+                        p,
+                        b,
+                        mut v,
+                        bits,
+                        release_of[int.widen(id.id)],
+                        result_of[int.widen(id.id)],
+                        int.widen(id.id),
+                        k,
+                        mut effects,
+                    ) {
+                        return
+                    }
+                    continue
+                }
+                _ => {}
+            }
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                vc_note(mut effects, VC_FAIL, int.widen(f.id), 1, k)
+            }
+        }
+        ir.clear(mut names)
+        ir.terminator_uses(b, t, mut names)
+        for x in names {
+            if x < nv {
+                if !counted[x] {
+                    vc_escape(mut v, ir.ValueId(id: ir.narrow(x)))
+                }
+            } else {
+                let at = vc_place(b, v, ir.AddressId(id: ir.narrow(x - nv)))
+                if at.group != VC_NONE {
+                    vc_all(v, mut effects, VC_USE, at.group, VC_NONE)
+                }
+            }
+        }
+    }
+    ir.push(mut starts, list.len(effects))
+    for a in b.addresses {
+        if let ir.BaseAddress(x) = a.base {
+            let at = vc_place(b, v, x)
+            if at.group != VC_NONE {
+                v.escaped[at.group] = true
+            }
+        }
+        for j in int.widen(a.steps.start) .. ir.end(a.steps) {
+            match b.steps[j] {
+                ir.Index(x) | ir.Element(x) | ir.Byte(x) => vc_escape(mut v, x),
+                _ => {}
+            }
+        }
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut unplaced: List[bool] = ir.empty_list()
+    ir.fill(mut unplaced, na, false)
+    let mut changed = false
+    let emptied = vc_emptied(b, v, u, known, kind, effects, starts)
+    for i in 0u64 .. list.len(effects) {
+        let e = effects[i]
+        if e.kind != VC_RELEASE || !emptied[e.from] {
+            continue
+        }
+        changed = true
+        gone[e.inst] = true
+        effects[i].kind = VC_GONE
+        if i + 1 < list.len(effects)
+            && effects[i + 1].kind == VC_FAIL
+            && effects[i + 1].inst == e.inst {
+            effects[i + 1].kind = VC_GONE
+        }
+        let ir.Call(call: id) = b.insts[e.inst] else {
+            continue
+        }
+        if let ir.ByAddress(a) = b.args[int.widen(b.calls[int.widen(id.id)].args.start)] {
+            unplaced[int.widen(a.id)] = true
+        }
+    }
+    let unread = vc_unread(b, v, u, known, kind, effects, starts)
+    for i in 0u64 .. list.len(effects) {
+        let e = effects[i]
+        if !unread[i] {
+            continue
+        }
+        changed = true
+        if e.kind == VC_FILL {
+            vc_skip(mut b, u.fills[e.from])
+        } else if let ir.Store(address: a, ..) = b.insts[e.inst] {
+            gone[e.inst] = true
+            unplaced[int.widen(a.id)] = true
+        }
+    }
+    if !changed {
+        return
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Place(address: a, ..) = b.insts[k] && unplaced[int.widen(a.id)] {
+            gone[k] = true
+        }
+    }
+    pr_apply(mut b, ir.empty_list(), gone)
+    let to = compact_calls(mut b)
+    renumber_results(mut u.results, to)
+}
+
+// The effects of call `id`. False when the body catches failures, whose handler may run
+// after any instruction.
+fn vc_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    b: ir.Body,
+    mut v: VacantBits,
+    bits: List[u64],
+    release: u64,
+    result: u64,
+    id: u64,
+    k: u64,
+    mut effects: List[VacantEffect],
+) -> bool {
+    let row = b.calls[id]
+    let mut copies = false
+    let mut keeps: Option[bool] = None
+    match row.callee {
+        ir.Runtime(r) => {
+            if ir.spelled(b, r, "isolate_catch") || ir.spelled(b, r, "task_isolate_catch") {
+                return false
+            }
+            copies = ir.spelled(b, r, "move_bytes")
+            keeps = Some(!safe_nonretaining_runtime(b, r))
+        }
+        ir.Closure(a) => {
+            let at = vc_place(b, v, a)
+            if at.group != VC_NONE {
+                v.escaped[at.group] = true
+            }
+        }
+        ir.Indirect(x) => vc_escape(mut v, x),
+        _ => {}
+    }
+    let first: u64 = int.widen(row.args.start)
+    let mut written: Option[(u64, u64, u64)] = None
+    if release != VC_NONE {
+        vc_note(mut effects, VC_RELEASE, release, 1, k)
+    } else {
+        for j in 0u64 .. int.widen(row.args.len) {
+            let at = vc_argument(b, v, b.args[first + j])
+            if at.group == VC_NONE {
+                continue
+            }
+            let retains = match keeps {
+                Some(x) => x,
+                None => {
+                    let x = match row.callee {
+                        ir.Direct(f) => {
+                            direct_retains_arg(m, c, p, b, id, int.widen(f), result != VC_NONE)
+                        }
+                        _ => true,
+                    }
+                    keeps = Some(x)
+                    x
+                }
+            }
+            if retains || at.slot == VC_NONE {
+                v.escaped[at.group] = true
+                continue
+            }
+            let mut n = if copies && j < 2 {
+                let size = vc_size(b, bits, row, 2)
+                if size == VC_NONE || size % 8 != 0 {
+                    VC_NONE
+                } else {
+                    size / 8
+                }
+            } else if j == 0 {
+                result
+            } else {
+                VC_NONE
+            }
+            if n != VC_NONE && at.slot + 1 < v.low[at.group] + n {
+                n = VC_NONE
+            }
+            if n == VC_NONE {
+                vc_all(v, mut effects, VC_USE, at.group, k)
+                vc_all(v, mut effects, VC_SPOIL, at.group, k)
+                continue
+            }
+            let (from, count, all) = vc_span(v, at.slot, n)
+            if j == 1 {
+                vc_note(mut effects, VC_USE, from, count, k)
+                vc_note(mut effects, VC_USE, v.rest[at.group], 1, k)
+                continue
+            }
+            vc_note(mut effects, VC_SPOIL, from, count, k)
+            vc_note(mut effects, VC_SPOIL, v.rest[at.group], 1, k)
+            written = Some((
+                from,
+                count,
+                if all {
+                    v.rest[at.group]
+                } else {
+                    VC_NONE
+                },
+            ))
+        }
+    }
+    if let Some(f) = row.fail {
+        vc_note(mut effects, VC_FAIL, int.widen(f.id), 1, k)
+    }
+    if let Some((from, count, rest)) = written {
+        vc_note(mut effects, VC_KILL, from, count, k)
+        if rest != VC_NONE {
+            vc_note(mut effects, VC_KILL, rest, 1, k)
+        }
+    }
+    true
+}
+
+// Go past the loop of `f`, straight to the block it leaves for.
+fn vc_skip(mut b: ir.Body, f: SlotFill) {
+    let body: u64 = int.widen(f.body)
+    let ir.Branch(yes: again, ..) = b.blocks[body].term else {
+        return
+    }
+    let turn: u64 = int.widen(b.edges[int.widen(again.id)].target.id)
+    for t in 0u64 .. list.len(b.blocks) {
+        if t == turn {
+            continue
+        }
+        if let ir.Jump(e) = b.blocks[t].term {
+            let at: u64 = int.widen(e.id)
+            if int.widen(b.edges[at].target.id) == body {
+                b.edges[
+                    at
+                ] = ir.Edge(target: ir.BlockId(id: f.done), args: ir.Range(start: 0, len: 0))
+            }
+        }
+    }
+}
+
+fn vc_meet(mut into: List[u64], t: u64, cur: List[u64], nw: u64, mut changed: bool) {
+    for w in 0u64 .. nw {
+        let next = into[t * nw + w] & cur[w]
+        if next != into[t * nw + w] {
+            into[t * nw + w] = next
+            changed = true
+        }
+    }
+}
+
+// For each row of `u.releases`, whether every path to it leaves nothing for it to free.
+fn vc_emptied(
+    b: ir.Body,
+    v: VacantBits,
+    u: SlotUse,
+    known: VacantTypes,
+    kind: List[u64],
+    effects: List[VacantEffect],
+    starts: List[u64],
+) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, list.len(u.releases), false)
+    let mut any = false
+    for i in 0u64 .. list.len(kind) {
+        if kind[i] != VC_NONE && !v.escaped[v.group[int.widen(u.releases[i].slot)]] {
+            any = true
+        }
+    }
+    if !any {
+        return out
+    }
+    let nb = list.len(b.blocks)
+    let nw = (v.count + 63) / 64
+    let mut into: List[u64] = ir.empty_list()
+    ir.fill(mut into, nb * nw, 18446744073709551615)
+    for w in 0u64 .. nw {
+        into[w] = 0
+    }
+    let mut cur: List[u64] = ir.empty_list()
+    ir.fill(mut cur, nw, 0)
+    let mut next: List[u64] = ir.empty_list()
+    let mut changed = true
+    let mut last = false
+    while changed || !last {
+        last = !changed
+        changed = false
+        for t in 0u64 .. nb {
+            for w in 0u64 .. nw {
+                cur[w] = into[t * nw + w]
+            }
+            for i in starts[t] .. starts[t + 1] {
+                let e = effects[i]
+                if e.kind == VC_ZERO || e.kind == VC_CLEAR {
+                    vc_set(mut cur, e.from, 1, true)
+                } else if e.kind == VC_WRITE || e.kind == VC_SPOIL {
+                    vc_set(mut cur, e.from, e.count, false)
+                } else if e.kind == VC_FAIL {
+                    vc_meet(mut into, e.from, cur, nw, mut changed)
+                } else if e.kind == VC_FILL {
+                    let f = u.fills[e.from]
+                    let (from, count, all) = vc_span(v, int.widen(f.slot), f.words)
+                    vc_set(mut cur, from, count, true)
+                    if all {
+                        vc_set(mut cur, v.rest[v.group[int.widen(f.slot)]], 1, true)
+                    }
+                } else if e.kind == VC_RELEASE && last {
+                    let r = u.releases[e.from]
+                    let top: u64 = int.widen(r.slot)
+                    out[e.from] = !v.escaped[v.group[top]]
+                    for j in 0u64 .. r.words {
+                        if known.frees[kind[e.from]][j] && !rs_has_bit(cur, 0, v.bit[top - j]) {
+                            out[e.from] = false
+                        }
+                    }
+                }
+            }
+            ir.clear(mut next)
+            ir.successors(b, t, mut next)
+            for s in next {
+                vc_meet(mut into, s, cur, nw, mut changed)
+            }
+        }
+    }
+    out
+}
+
+// For each effect, whether it clears words that no path reads before it writes them again.
+fn vc_unread(
+    b: ir.Body,
+    v: VacantBits,
+    u: SlotUse,
+    known: VacantTypes,
+    kind: List[u64],
+    effects: List[VacantEffect],
+    starts: List[u64],
+) -> List[bool] {
+    let nb = list.len(b.blocks)
+    let nw = (v.count + 63) / 64
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, list.len(effects), false)
+    let mut exposed: List[bool] = ir.empty_list()
+    ir.fill(mut exposed, v.count, false)
+    for g in 0u64 .. list.len(v.escaped) {
+        if v.escaped[g] {
+            for x in v.first[g] .. v.rest[g] + 1 {
+                exposed[x] = true
+            }
+        }
+    }
+    let mut live: List[u64] = ir.empty_list()
+    ir.fill(mut live, nb * nw, 0)
+    let mut cur: List[u64] = ir.empty_list()
+    ir.fill(mut cur, nw, 0)
+    let mut next: List[u64] = ir.empty_list()
+    let mut changed = true
+    let mut last = false
+    while changed || !last {
+        last = !changed
+        changed = false
+        for back in 0u64 .. nb {
+            let t = nb - 1 - back
+            for w in 0u64 .. nw {
+                cur[w] = 0
+            }
+            ir.clear(mut next)
+            ir.successors(b, t, mut next)
+            for s in next {
+                rs_or_slice(mut cur, 0, live, s * nw, nw)
+            }
+            let mut i = starts[t + 1]
+            while i > starts[t] {
+                i -= 1
+                let e = effects[i]
+                if e.kind == VC_USE {
+                    vc_set(mut cur, e.from, e.count, true)
+                } else if e.kind == VC_ZERO || e.kind == VC_WRITE || e.kind == VC_KILL {
+                    vc_set(mut cur, e.from, e.count, false)
+                } else if e.kind == VC_CLEAR {
+                    if last {
+                        out[i] = !rs_has_bit(cur, 0, e.from) && !exposed[e.from]
+                    }
+                    vc_set(mut cur, e.from, 1, false)
+                } else if e.kind == VC_FAIL {
+                    rs_or_slice(mut cur, 0, live, e.from * nw, nw)
+                } else if e.kind == VC_FILL {
+                    let f = u.fills[e.from]
+                    let (from, count, all) = vc_span(v, int.widen(f.slot), f.words)
+                    let rest = v.rest[v.group[int.widen(f.slot)]]
+                    if last {
+                        out[
+                            i
+                        ] = !vc_any(cur, from, count) && !rs_has_bit(cur, 0, rest) && !exposed[rest]
+                    }
+                    vc_set(mut cur, from, count, false)
+                    if all {
+                        vc_set(mut cur, rest, 1, false)
+                    }
+                } else if e.kind == VC_RELEASE {
+                    let r = u.releases[e.from]
+                    let top: u64 = int.widen(r.slot)
+                    for j in 0u64 .. r.words {
+                        if known.reads[kind[e.from]][j] {
+                            vc_set(mut cur, v.bit[top - j], 1, true)
+                        }
+                    }
+                }
+            }
+            for w in 0u64 .. nw {
+                if live[t * nw + w] != cur[w] {
+                    live[t * nw + w] = cur[w]
+                    changed = true
+                }
+            }
+        }
+    }
+    out
+}
+
+fn forwarded(
+    mut b: ir.Body,
+    mut slots: SlotUse,
+    mut p: Program,
+    body: Option[u64],
+) -> Result[(), String] {
+    sink_results(mut b, slots.private)
+    if let Some(i) = body {
+        forward_choices_groups(
+            mut b,
+            slots.out,
+            slots.results,
+            i,
+            p.forward,
+            mut p.forward_remarks,
+            mut slots.groups,
+        )
+            ?=> ir.diagnostic
+    } else {
+        forward_destinations(mut b, slots.out, slots.results) ?=> ir.diagnostic
+    }
+    share_exit(mut b)
+    Ok(())
+}
