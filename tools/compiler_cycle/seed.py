@@ -272,6 +272,11 @@ NATIVE_SEEDS = {
         "archive_sha256": "f322eee87edaff6a3b755334ac0e4b366bb0663721168bd46ad524aa42fd65ee",
         "executable_sha256": "c748935acd2cffc447f90b93cbba6122c1d2bb8ba7a056940af45e1167f591ce",
     },
+    ("linux", "aarch64"): {
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-4fc037ac/hirsel-seed-aarch64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "444800a62472d982a6de3f5ac4f772afd0017555166b5175efccc3addc6f9418",
+        "executable_sha256": "fc28d39415e5fce05106f0196e49e61cf3963720ed3e3b373dafa28ec74c3bf1",
+    },
     ("darwin", "arm64"): {
         "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-4fc037ac/hirsel-seed-aarch64-apple-darwin.tar.gz",
         "archive_sha256": "4a7772698e7f6f5bcccda4c7e57c1008f5d72111516b4a608670ca28d0892c2e",
