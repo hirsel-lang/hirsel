@@ -70,11 +70,13 @@ const REL32_DATA: u8 = 3
 
 type Hash = Inline[u8, 32]
 
+type InlineKind: key = NoInline | LeafBody | Wrapper
+
 type Def {
     body: u64,
     function: u64,
     flags: u8,
-    leaf: bool,
+    inline: InlineKind,
 }
 
 // x86 emits symbolic references. Keep the checked code and only the
@@ -114,7 +116,7 @@ fn define(m: admission.publication.Module, i: u64, mut index: Index) -> Result[(
         add_definition(
             name,
             id,
-            Def(body: i, function: f, flags: m.functions[f].flags, leaf: false),
+            Def(body: i, function: f, flags: m.functions[f].flags, inline: NoInline),
             mut index,
         )
     }
@@ -1153,6 +1155,28 @@ type Leaf {
     drops: List[(u32, hcompiler.ir.Body)],
 }
 
+// reach releases the raw body once its last definition is visited. Cache
+// both positive and negative decisions for callers reached after that.
+fn remember_leaf(
+    mut leaves: Map[Hash, Option[Leaf]],
+    id: Hash,
+    first: u64,
+    unit: core_direct.Unit,
+    eligible: bool,
+) {
+    if map.contains(leaves, id) {
+        return
+    }
+    let leaf = if eligible
+        && list.is_empty(unit.recipes)
+        && hcompiler.lower.recipe_leaf(unit.graph, first, list.len(unit.drops)) {
+        Some(Leaf(body: clone(unit.graph), first: first, drops: clone(unit.drops)))
+    } else {
+        None
+    }
+    map.insert(mut leaves, id, take leaf)
+}
+
 fn projected_body(
     a: Admitted,
     name: String,
@@ -1168,12 +1192,24 @@ fn projected_body(
     let sites = resolve_sites(raw, d.body, d.function)
     let mut unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
     if allow
-        && !d.leaf
-        && splice_calls(mut unit.graph, a, raw, index, refused, mut leaves, mut unit.drops)? {
+        && d.inline != LeafBody
+        && splice_calls(
+            mut unit.graph,
+            a,
+            raw,
+            index,
+            refused,
+            mut leaves,
+            mut unit.drops,
+            d.inline != Wrapper,
+        )? {
         let written = replace(mut unit.graph, hcompiler.ir.empty())
         if let Ok(take g) = hcompiler.lower.settle_recipe(take written, true) {
-            if let Ok(take code) = packed_plan(target, name, g, 0, false, true) {
-                unit.graph = take g
+            unit.graph = take g
+            if d.inline == Wrapper {
+                remember_leaf(mut leaves, id, list.len(a.module.functions), unit, true)
+            }
+            if let Ok(take code) = packed_plan(target, name, unit.graph, 0, false, true) {
                 return Ok((take unit, Some(take code)))
             }
         }
@@ -1182,36 +1218,50 @@ fn projected_body(
     }
     let written = replace(mut unit.graph, hcompiler.ir.empty())
     unit.graph = passed(name, take written)?
-    if allow && d.leaf && !map.contains(leaves, id) {
-        let first = list.len(a.module.functions)
-        let graph = if list.is_empty(unit.recipes)
-            && hcompiler.lower.recipe_leaf(unit.graph, first, list.len(unit.drops)) {
-            Some(Leaf(body: clone(unit.graph), first: first, drops: clone(unit.drops)))
-        } else {
-            None
-        }
-        map.insert(mut leaves, id, take graph)
+    if allow && d.inline != NoInline {
+        remember_leaf(mut leaves, id, list.len(a.module.functions), unit, d.inline == LeafBody)
     }
     Ok((take unit, None))
 }
 
-fn small_leaf(raw: Bodies, index: Index, d: Def, name: String) -> Result[Option[Leaf], String] {
+fn small_leaf(
+    raw: Bodies,
+    index: Index,
+    d: Def,
+    name: String,
+    refused: Map[Hash, Bytes],
+    mut leaves: Map[Hash, Option[Leaf]],
+) -> Result[Option[Leaf], String] {
     let a = load(raw, [], index, d.body)?
     let sites = resolve_sites(raw, d.body, d.function)
     let core_direct.Unit(
         graph: take g,
-        drops,
+        drops: take drops,
         recipes,
     ) = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
     if !list.is_empty(recipes) {
         return Ok(None)
     }
-    let leaf = passed(name, take g)?
+    let mut body = take g
+    let mut generated = take drops
+    // Only raw leaves are eligible inside a wrapper. After compaction
+    // recipe_leaf rejects any surviving direct call except local cleanup.
+    let leaf = if d.inline == Wrapper {
+        if !splice_calls(mut body, a, raw, index, refused, mut leaves, mut generated, false)? {
+            return Ok(None)
+        }
+        let Ok(take settled) = hcompiler.lower.settle_recipe(take body, true) else {
+            return Ok(None)
+        }
+        take settled
+    } else {
+        passed(name, take body)?
+    }
     let first = list.len(a.module.functions)
-    if !hcompiler.lower.recipe_leaf(leaf, first, list.len(drops)) {
+    if !hcompiler.lower.recipe_leaf(leaf, first, list.len(generated)) {
         return Ok(None)
     }
-    Ok(Some(Leaf(body: take leaf, first: first, drops: take drops)))
+    Ok(Some(Leaf(body: take leaf, first: first, drops: take generated)))
 }
 
 fn splice_calls(
@@ -1222,18 +1272,23 @@ fn splice_calls(
     refused: Map[Hash, Bytes],
     mut leaves: Map[Hash, Option[Leaf]],
     mut generated: List[(u32, hcompiler.ir.Body)],
+    wrappers: bool,
 ) -> Result[bool, String] {
     let size = list.len(b.insts)
-    if size >= 400
+    if size >= 2048
         || b.packed.len != 0
         || list.is_empty(b.calls)
         || !hcompiler.lower.entry_check(b) {
         return Ok(false)
     }
-    let mut budget = if size < 200 {
+    // Allow a small caller at least one branch-heavy leaf. Limit total
+    // growth even for large callers and only visit the original blocks.
+    let mut budget = if size < 128 {
+        128u64
+    } else if size < 384 {
         size
     } else {
-        400 - size
+        384u64
     }
     let mut changed = false
     let blocks = list.len(b.blocks)
@@ -1266,11 +1321,14 @@ fn splice_calls(
             let Some(d) = map.get(index.defs, key) else {
                 continue
             }
-            if !d.leaf || map.contains(refused, key) || member(id) != key {
+            if d.inline == NoInline
+                || (!wrappers && d.inline == Wrapper)
+                || map.contains(refused, key)
+                || member(id) != key {
                 continue
             }
             if !map.contains(leaves, key) {
-                let found = small_leaf(raw, index, d, id.definition)?
+                let found = small_leaf(raw, index, d, id.definition, refused, mut leaves)?
                 map.insert(mut leaves, key, take found)
             }
             let Some(Some(leaf)) = map.get(leaves, key) else {
