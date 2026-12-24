@@ -243,9 +243,15 @@ fn direct_borrowed(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.Ex
 // An `if`, `match` or block whose every branch that completes gives a view gives that view.
 // A labelled block also completes at each `break` that leaves it.
 fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> u8 {
+    branch_view_in(m, c, w, e, None)
+}
+
+fn branch_view_in(
+    m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, scope: Option[source.syntax.ExprId],
+) -> u8 {
     if c.types[int.widen(e.index)] == types.NEVER { return JOINED_NEVER }
     match source.syntax.expr(m, e) {
-        If(yes: y, no: Some(n), ..) => view_join(branch_view(m, c, w, y), branch_view(m, c, w, n)),
+        If(yes: y, no: Some(n), ..) => view_join(branch_view_in(m, c, w, y, scope), branch_view_in(m, c, w, n, scope)),
         If(..) => JOINED_NONE,
         Block(stmts: r, ..) => {
             let ends = block_ends(m, e)
@@ -255,8 +261,6 @@ fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId
             let owns = lets(m, c, r)
             let mut all = JOINED_NEVER
             for x in ends {
-                // A carried call may outlive its local reader. The exit
-                // still has to prove that every borrowed input survives.
                 if owns
                     && c.types[int.widen(x.index)] != types.NEVER
                     && !(
@@ -265,23 +269,119 @@ fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId
                     ) {
                     return JOINED_NONE
                 }
-                all = view_join(all, branch_view(m, c, w, x))
+                all = view_join(all, branch_view_in(m, c, w, x, scope))
             }
             all
         }
         Match(arms: r, ..) => {
             let mut all = JOINED_NEVER
-            for i in low(r) .. high(r) { all = view_join(all, branch_view(m, c, w, m.arms[i].body)) }
+            for i in low(r) .. high(r) { all = view_join(all, branch_view_in(m, c, w, m.arms[i].body, scope)) }
             all
         }
-        _ => if direct_borrowed(m, c, w, e) && !owned_field(m, c, w, e) { JOINED_VIEW } else { JOINED_NONE },
+        Loop(body: b, ..) => {
+            let within = match scope { Some(_) => scope, None => Some(b) }
+            let mut all = JOINED_NEVER
+            for x in exit_values(m, e) { all = view_join(all, branch_view_in(m, c, w, x, within)) }
+            all
+        }
+        _ => {
+            if direct_borrowed(m, c, w, e) && !owned_field(m, c, w, e) { return JOINED_VIEW }
+            if let Some(within) = scope {
+                if let Name(..) = source.syntax.expr(m, e) {
+                    let at: u64 = int.widen(e.index)
+                    if c.kind[at] == LOCAL {
+                        let local = c.target[at]
+                        let k = int.widen(local) - w.base
+                        if w.names[k] == source.syntax.NO_TOKEN && !c.local_mut[int.widen(local)]
+                            && (c.local_view[int.widen(local)]
+                                || bound_view_in(m, c, w, within, within, local, token_of(m, e))) {
+                            return JOINED_VIEW
+                        }
+                    }
+                }
+            }
+            JOINED_NONE
+        }
+    }
+}
+
+fn bound_view_in(
+    m: source.syntax.Module,
+    c: Ctx,
+    w: Flow,
+    root_body: source.syntax.ExprId,
+    e: source.syntax.ExprId,
+    local: u32,
+    at: u32,
+) -> bool {
+    match source.syntax.expr(m, e) {
+        Block(stmts: r, tail: tail, ..) => {
+            for i in low(r) .. high(r) {
+                match m.stmts[i] {
+                    Let(name: n, value: v, ..) => {
+                        if c.binds[i] == local && n < at {
+                            return branch_view_in(m, c, w, v, Some(root_body)) == JOINED_VIEW
+                        }
+                        if bound_view_in(m, c, w, root_body, v, local, at) { return true }
+                    }
+                    Eval(v) => if bound_view_in(m, c, w, root_body, v, local, at) { return true },
+                    Assign(target: x, value: v, ..) => {
+                        if bound_view_in(m, c, w, root_body, x, local, at)
+                            || bound_view_in(m, c, w, root_body, v, local, at) { return true }
+                    }
+                }
+            }
+            match tail { Some(x) => bound_view_in(m, c, w, root_body, x, local, at), None => false }
+        }
+        For(pattern: p, iter: x, body: b, token: t, ..) => {
+            if t < at && binds_view(m, c, p, local) { return !spelled(m, t + 1, "take") }
+            bound_view_in(m, c, w, root_body, x, local, at)
+                || bound_view_in(m, c, w, root_body, b, local, at)
+        }
+        Match(subject: x, arms: r, token: t) => {
+            if t < at {
+                for i in low(r) .. high(r) {
+                    let a = m.arms[i]
+                    if binds_view(m, c, a.pattern, local) {
+                        let xat: u64 = int.widen(x.index)
+                        if is_view_option(c, c.types[xat]) || c.kind[xat] == SPLIT_BYTE
+                            || c.kind[xat] == NEXT_LINE || c.kind[xat] == VIEW_BINDING
+                            || unwrapped_view(m, c, x) || view_call_subject(m, c, x, a.pattern)
+                            || lent_subject(m, c, x, a.pattern)
+                            || held_reaches(c, c.types[xat], c.pat_ty[int.widen(a.pattern.index)]) {
+                            return true
+                        }
+                        let root = match source.syntax.expr(m, x) {
+                            _ if c.kind[xat] == VARIANT || c.kind[xat] == CONSTANT => None,
+                            Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => root_local(m, c, o),
+                            _ => root_local(m, c, x),
+                        }
+                        return root != None && !spelled(m, t, "let") && !spelled(m, t, "|")
+                    }
+                    if bound_view_in(m, c, w, root_body, a.body, local, at) { return true }
+                }
+            }
+            bound_view_in(m, c, w, root_body, x, local, at)
+        }
+        If(condition: a, yes: b, no: n, ..) => bound_view_in(m, c, w, root_body, a, local, at)
+            || bound_view_in(m, c, w, root_body, b, local, at)
+            || match n { Some(x) => bound_view_in(m, c, w, root_body, x, local, at), None => false },
+        Loop(body: b, ..) => bound_view_in(m, c, w, root_body, b, local, at),
+        While(condition: a, body: b, ..) => bound_view_in(m, c, w, root_body, a, local, at)
+            || bound_view_in(m, c, w, root_body, b, local, at),
+        Break(value: Some(b), ..) | Return(value: Some(b), ..)
+            | Bound(body: b, ..) | StepBound(body: b, ..) | RegionBlock(body: b, ..) | Entered(body: b, ..)
+            | Ascribe(value: b, ..) | Moved(operand: b, ..) | Try(value: b, ..) | TryMap(value: b, ..) => {
+            bound_view_in(m, c, w, root_body, b, local, at)
+        }
+        _ => false,
     }
 }
 
 // A `match` some arm of which yields such a binding: the local it makes views as the binding does.
 fn view_branch(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, x) {
-        If(..) | Match(..) | Block(..) => borrowed(m, c, w, x) && ok_tuple_match(m, c, x) == None
+        If(..) | Match(..) | Block(..) | Loop(..) => borrowed(m, c, w, x) && ok_tuple_match(m, c, x) == None
             && !types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)]),
         _ => false,
     }
@@ -346,19 +446,35 @@ fn lent_local(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, from: u32, a
 fn branch_leaves(
     m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, mut out: List[(source.syntax.ExprId, bool)],
 ) {
+    branch_leaves_in(m, c, w, e, None, mut out)
+}
+
+fn branch_leaves_in(
+    m: source.syntax.Module,
+    c: Ctx,
+    w: Flow,
+    e: source.syntax.ExprId,
+    scope: Option[source.syntax.ExprId],
+    mut out: List[(source.syntax.ExprId, bool)],
+) {
     if c.types[int.widen(e.index)] == types.NEVER { return }
     match source.syntax.expr(m, e) {
         If(yes: y, no: Some(n), ..) => {
-            branch_leaves(m, c, w, y, mut out)
-            branch_leaves(m, c, w, n, mut out)
+            branch_leaves_in(m, c, w, y, scope, mut out)
+            branch_leaves_in(m, c, w, n, scope, mut out)
         }
         Block(stmts: r, ..) => if !lets(m, c, r) || !list.is_empty(exit_values(m, e)) {
-            for x in block_ends(m, e) { branch_leaves(m, c, w, x, mut out) }
+            for x in block_ends(m, e) { branch_leaves_in(m, c, w, x, scope, mut out) }
         },
-        Loop(..) => for v in exit_values(m, e) { branch_leaves(m, c, w, v, mut out) },
-        Match(arms: r, ..) => for i in low(r) .. high(r) { branch_leaves(m, c, w, m.arms[i].body, mut out) },
+        Loop(body: b, ..) => {
+            let within = match scope { Some(_) => scope, None => Some(b) }
+            for v in exit_values(m, e) { branch_leaves_in(m, c, w, v, within, mut out) }
+        }
+        Match(arms: r, ..) => for i in low(r) .. high(r) {
+            branch_leaves_in(m, c, w, m.arms[i].body, scope, mut out)
+        },
         Call(..) | Moved(..) if !direct_borrowed(m, c, w, e) => ir.push(mut out, (e, false)),
-        _ => if branch_view(m, c, w, e) == JOINED_VIEW { ir.push(mut out, (e, true)) },
+        _ => if branch_view_in(m, c, w, e, scope) == JOINED_VIEW { ir.push(mut out, (e, true)) },
     }
 }
 
@@ -508,7 +624,7 @@ fn built_scoped(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> boo
         Try(..) | TryMap(..) => fresh_result(m, c, e),
         Name(..) | Field(..) => c.kind[at] == VARIANT,
         If(yes: y, no: Some(n), ..) => built_scoped(m, c, y) && built_scoped(m, c, n),
-        Block(..) => {
+        Block(..) | Loop(..) => {
             let ends = block_ends(m, e)
             for x in ends {
                 if !built_scoped(m, c, x) { return false }
