@@ -146,14 +146,22 @@ pub type Inputs {
     // The base this image was lowered under, and what tells apart the programs that share one.
     base: Option[Digest],
     guard: Digest,
-    // What images under other bases left, and the number of this save.
-    bases: List[SavedBase],
+    // What the last image of this program left, or else those of other programs left, and
+    // whether this link starts from one of those.
+    left: List[SavedBase],
+    first: bool,
+    lent: bool,
     coder: Option[(LoweringEncoder, LoweringDecoder)],
-    save: u64,
     // Whether the next save keeps what earlier selections of a member's tests compiled.
     carry: bool,
-    // Saved rows this build had no use for, each with its key.
-    carried: List[(Digest, Bytes)],
+    // The pages of earlier saves that the next one still names, and the keys they hold for it.
+    kept: List[u64],
+    // The bytes of those pages, unless the session is `stored`.
+    held: List[Bytes],
+    // The keys of its code, and whether one of those pages holds it.
+    saved: Map[Digest, bool],
+    // Rows of pages it no longer names, each with its function and key.
+    carried: List[(u32, Digest, Bytes)],
     // Functions whose code a cache or an earlier link supplied.
     served: List[u32],
     // Those of them whose code an earlier link of this compiler checked.
@@ -326,6 +334,8 @@ pub type Session {
     names: List[Digest],
     partition: Option[ReleasePartition],
     retain_ir: bool,
+    // Whether the pages it was given stay in a store, where the next save can go on naming them.
+    stored: bool,
     // Set only for the trusted build worker, whose compiler units are package units.
     units_hooks: bool,
     // Set only by the standalone emitter, once it has read the shell this program
@@ -383,10 +393,14 @@ fn inputs(object: bool) -> Inputs {
         literals: ir.empty_list(),
         base: None,
         guard: [0; 8],
-        bases: ir.empty_list(),
+        left: ir.empty_list(),
+        first: false,
+        lent: false,
         coder: None,
-        save: 0,
         carry: false,
+        kept: ir.empty_list(),
+        held: ir.empty_list(),
+        saved: map.new(),
         carried: [],
         served: ir.empty_list(),
         checked: ir.empty_list(),
@@ -408,6 +422,7 @@ pub fn session() -> Session {
         known_shell: false,
         trace_forwarding: false,
         omit_frames: false,
+        stored: false,
         roots: ir.empty_list(),
         assembly: None,
         inputs: inputs(false),
@@ -552,6 +567,7 @@ type CheckpointJob {
     row: Bytes,
 }
 
+// The functions no kept page holds.
 fn checkpoint_jobs(s: Session, members: List[member.Member]) -> List[CheckpointJob] {
     let mut jobs: List[CheckpointJob] = list.with_capacity(map.len(s.inputs.index))
     let mut seen: Map[Digest, bool] = map.new()
@@ -563,19 +579,21 @@ fn checkpoint_jobs(s: Session, members: List[member.Member]) -> List[CheckpointJ
             continue
         }
         ir.map_insert(mut seen, digest, true)
+        let key = row_key(digest, members[slot + 1])
+        ir.map_insert(mut seen, key, true)
+        if is_saved(s.inputs.saved, key) {
+            continue
+        }
         ir.push(
             mut jobs,
-            CheckpointJob(
-                id: id,
-                slot: slot + 1,
-                fingerprint: row_key(digest, members[slot + 1]),
-                callees: ir.dup(cs),
-                row: [],
-            ),
+            CheckpointJob(id: id, slot: slot + 1, fingerprint: key, callees: ir.dup(cs), row: []),
         )
     }
-    for (key, row) in s.inputs.carried {
-        let job = CheckpointJob(id: 0, slot: 0, fingerprint: key, callees: [], row: ir.dup(row))
+    for (id, key, row) in s.inputs.carried {
+        if map.contains(seen, key) {
+            continue
+        }
+        let job = CheckpointJob(id: id, slot: 0, fingerprint: key, callees: [], row: ir.dup(row))
         ir.push(mut jobs, take job)
     }
     take jobs
@@ -625,13 +643,8 @@ pub fn checkpoint(s: Session) -> Members {
         return take next
     }
     let jobs = checkpoint_jobs(s, link.members)
-    let mut idxs: List[u64] = list.with_capacity(list.len(jobs))
-    for i in 0u64 .. list.len(jobs) {
-        ir.push(mut idxs, i)
-    }
-    sort_job_indices(jobs, mut idxs)
     let mut page: Bytes = []
-    for idx in idxs {
+    for idx in placed_jobs(jobs) {
         let job = view jobs[idx]
         let start = list.len(page)
         append_digest(mut page, job.fingerprint)
@@ -643,12 +656,29 @@ pub fn checkpoint(s: Session) -> Members {
         let size = list.len(page) - start - CHECKPOINT_ROW_HEADER
         ir.set_word_le(mut page, start + CHECKPOINT_ROW_HEADER - 8, size)
     }
+    for page in s.inputs.held {
+        let _ = merge_member_page(mut next, ir.dup(page), true)
+    }
     if !list.is_empty(page) {
         let _ = merge_member_page(mut next, take page, true)
     }
     take next
 }
 
+/// The places of the pages this program goes on naming, among those it was given.
+pub fn kept_pages(s: Session) -> List[u64] {
+    ir.dup(s.inputs.kept)
+}
+
+fn job_size(members: List[member.Member], job: CheckpointJob) -> u64 {
+    if list.is_empty(job.row) {
+        list.len(members[job.slot].bytes)
+    } else {
+        list.len(job.row)
+    }
+}
+
+/// New pages with the code that no kept page holds.
 pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
     let Some(link) = checked_link(s) else {
         return []
@@ -658,25 +688,19 @@ pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
     if n == 0 {
         return []
     }
-    let nb = if n < CHECKPOINT_BUCKETS {
-        1u64
-    } else {
-        CHECKPOINT_BUCKETS
+    let mut size = 0u64
+    for job in jobs {
+        size += job_size(link.members, job)
     }
+    let nb = std.order.min(size / PAGE_BYTES + 1, FRESH_PAGES)
     let mut buckets: List[List[u64]] = list.with_capacity(nb)
     for _ in 0u64 .. nb {
         ir.push(mut buckets, [])
     }
-    for i in 0u64 .. n {
-        let b = if nb == 1 {
-            0u64
-        } else {
-            int.widen::[u32, u64](jobs[i].fingerprint[0]) & (CHECKPOINT_BUCKETS - 1)
-        }
-        ir.push(mut buckets[b], i)
-    }
-    for b in 0u64 .. nb {
-        sort_job_indices(jobs, mut buckets[b])
+    let mut at = 0u64
+    for i in placed_jobs(jobs) {
+        ir.push(mut buckets[at * nb / (size + 1)], i)
+        at += job_size(link.members, jobs[i])
     }
     let workers = par_width(nb, Some(worker_count(n)))
     let mut pages: List[Bytes] = list.with_capacity(nb)
@@ -738,7 +762,10 @@ pub fn release_program(mut s: Session) {
     s.link = None
     s.inputs.slots = map.new()
     s.inputs.proofs = map.new()
-    s.inputs.bases = ir.empty_list()
+    s.inputs.left = ir.empty_list()
+    s.inputs.kept = ir.empty_list()
+    s.inputs.held = ir.empty_list()
+    s.inputs.saved = map.new()
     s.inputs.carried = []
 }
 
@@ -1272,86 +1299,72 @@ fn publish(
         ready.rows[slot].core.body = replace(mut s.inputs.rows[old].core.body, ir.empty())
     }
     ready.reused += list.len(shared)
+    let mut wanted: List[(u32, Digest)] = []
+    // A saved row that this link did not take over is not its code, so its page does not count.
+    let mut known: Map[Digest, bool] = map.new()
     let prior = replace(mut ready.prior, None)
     if let Some((_, members)) = view prior {
-        carry_leaves(mut ready, members, s.omit_frames)
+        let mut taken: Map[u32, bool] = map.new()
+        for id in ready.checked {
+            ir.map_insert(mut taken, id, true)
+        }
+        wanted = list.with_capacity(map.len(ready.slots))
+        for (id, (digest, _)) in ready.slots {
+            ir.push(mut wanted, (id, digest))
+            if !map.contains(taken, id) {
+                if let Some(key) = saved_key(members.index, digest, s.omit_frames) {
+                    ir.map_insert(mut known, key, false)
+                }
+            }
+        }
         if s.inputs.carry {
             ready.guard = s.inputs.guard
             ready.coder = s.inputs.coder
-            ready.save = s.inputs.save
-            carry_code(mut ready, mut s.inputs, members)
+            // Proofs of another program that this one has no use for stay with that program.
+            if !s.inputs.lent {
+                carry_proofs(mut ready, mut s.inputs, members, mut wanted)
+            }
         }
     }
     s.inputs = take ready
+    if let Some((_, take members)) = take prior {
+        keep_pages(mut s.inputs, take members, wanted, take known, s.stored)
+    }
     s.work = work
     s.marks = marks
     s.spans = spans
     confirm_assembly(mut s)
 }
 
-// One saved row serves every selection of a member's tests, so the code this one had no use for
-// stays in it: first what images under other bases left, the longest unused before the rest,
-// each base only as a whole and only within the limit. Then this base's own, all or none. The
-// next build takes a proof on trust when its function has not changed since this one, so
-// `outdated_proofs` have to be gone.
-fn carry_code(mut ready: Inputs, mut last: Inputs, members: Members) {
+// Keep what the last image under this base proved about functions that this one did not reach,
+// as much as fits, when their code is still there. The next build takes a proof on trust when its
+// function has not changed since this one, so `outdated_proofs` have to be gone.
+fn carry_proofs(
+    mut ready: Inputs,
+    mut last: Inputs,
+    members: Members,
+    mut wanted: List[(u32, Digest)],
+) {
     let mut held: Map[Digest, bool] = map.new()
-    for (_, (digest, _)) in ready.slots {
-        for key in saved_forms(digest) {
-            ir.map_insert(mut held, key, true)
-        }
+    for (_, digest) in wanted {
+        ir.map_insert(mut held, digest, true)
     }
     let mut size = 0u64
-    let mut rows: List[Digest] = []
-    for take saved in replace(mut last.bases, ir.empty_list()) {
-        if !keeps_base(list.len(ready.bases), ready.save - saved.save) {
-            continue
-        }
-        let mut more = size
-        let mut fresh: List[Digest] = []
-        for k in 0u64 .. list.len(saved.codes) / 32 {
-            let digest = digest_at(saved.codes, 32 * k)
-            more += option.unwrap_or(add_rows(mut fresh, held, members, digest), 0)
-        }
-        if more > CARRIED_BYTES {
-            continue
-        }
-        size = more
-        for key in fresh {
-            ir.map_insert(mut held, key, true)
-            ir.push(mut rows, key)
-        }
-        ir.push(mut ready.bases, take saved)
-    }
-    let old = replace(mut last.proofs, map.new())
-    let mut keys: List[LoweringKey] = []
-    let mut fresh: List[Digest] = []
-    for (key, saved) in old {
+    for (key, saved) in last.proofs {
         if map.contains(ready.proofs, key) {
             continue
         }
-        let from = list.len(fresh)
-        let Some(more) = add_rows(mut fresh, held, members, saved.fingerprint) else {
-            continue
-        }
-        size += more
-        for k in from .. list.len(fresh) {
-            ir.map_insert(mut held, fresh[k], true)
-        }
-        ir.push(mut keys, key)
-    }
-    if size <= CARRIED_BYTES {
-        for key in keys {
-            if let Some(saved) = map.get(old, key) {
-                ir.map_insert(mut ready.proofs, key, ir.dup(saved))
+        if !map.contains(held, saved.fingerprint) {
+            let more = saved_size(members, saved.fingerprint)
+            if more == 0 || size + more > CARRIED_BYTES {
+                continue
             }
+            size += more
+            ir.map_insert(mut held, saved.fingerprint, true)
+            // This build has no number for it.
+            ir.push(mut wanted, (int.U32_MAX, saved.fingerprint))
         }
-        ir.extend(mut rows, fresh)
-    }
-    for key in rows {
-        if let Some(row) = member_row(members, key) {
-            ir.push(mut ready.carried, (key, ir.dup(row)))
-        }
+        ir.map_insert(mut ready.proofs, key, ir.dup(saved))
     }
 }
 
@@ -1359,7 +1372,7 @@ fn carry_code(mut ready: Inputs, mut last: Inputs, members: Members) {
 /// Once the row is full the one used last makes room: images that take turns then keep most of
 /// their bases, where dropping the longest unused would drop each just before its turn. A base
 /// its program has left goes with age.
-pkg fn keeps_base(held: u64, unused: u64) -> bool {
+pub fn keeps_base(held: u64, unused: u64) -> bool {
     held + 1 < SAVED_BASES && unused <= UNUSED_SAVES
 }
 
@@ -1738,22 +1751,19 @@ pub opaque type Lowering: codec {
     proofs: Map[LoweringKey, SavedDiscovery],
 }
 
-/// What the last image under one base left. The bodies in `lowering` say which of its proofs
-/// still hold, so a base is read, replaced and dropped as one value.
+/// What the last image of one program left. The bodies in `lowering` say which of its proofs
+/// still hold, so it is read, replaced and dropped as one value.
 pub opaque type SavedBase: codec {
     base: Digest,
     guard: Digest,
-    // The save that wrote it, counted within its row.
-    save: u64,
-    // The digests of the code its proofs name, for a build that does not read them.
-    codes: Bytes,
     // An encoded `Lowering`.
     lowering: Bytes,
 }
 
-pkg const SAVED_BASES: u64 = 32
+/// How many programs of one member keep what their last image left.
+pub const SAVED_BASES: u64 = 32
 
-pkg const UNUSED_SAVES: u64 = 128
+pub const UNUSED_SAVES: u64 = 128
 
 pub fn no_lowering() -> Lowering {
     Lowering(names: [], placement: None, probes: lower.probes(), proofs: map.new())
@@ -1766,18 +1776,19 @@ fn resumes(s: Session, c: check.Checked) -> bool {
         && check.lowering_eligible(c)
 }
 
-/// Start a test image from what images of the same member left. `guard` is that of its check.
-pub fn resume_bases(
+/// Start a test image from what the last image of its program left, or on its `first` build from
+/// what those of other programs left. `guard` is that of its check.
+pub fn resume_program(
     mut s: Session,
     c: check.Checked,
     guard: Digest,
     coder: (LoweringEncoder, LoweringDecoder),
-    take saved: List[SavedBase],
+    first: bool,
+    take left: List[SavedBase],
 ) {
     if s.retain_ir || option.is_none(view s.inputs.prior) {
         return
     }
-    // An image that cannot start from proofs still passes on what the others left.
     if resumes(s, c) {
         s.names = ir.dup(c.names)
         s.inputs.release_replay = true
@@ -1785,65 +1796,52 @@ pub fn resume_bases(
     s.inputs.carry = c.test_entry
     s.inputs.guard = guard
     s.inputs.coder = Some(coder)
-    // They are in the order of their saves.
-    for row in saved {
-        s.inputs.save = row.save
-    }
-    s.inputs.save += 1
-    s.inputs.bases = take saved
+    s.inputs.first = first
+    s.inputs.left = take left
 }
 
-// Take up what the last image under `base` left, now that the plan has settled it.
+// Take up what an image with the same `base` left, which the plan has now settled: the one with
+// the most when there are several, since a run of a few tests may have been the last.
 fn resume_base(mut s: Session, base: Option[Digest]) {
     let (Some(wanted), Some((_, decode))) = (base, s.inputs.coder) else {
         return
     }
-    let mut others: List[SavedBase] = ir.empty_list()
-    for take saved in replace(mut s.inputs.bases, ir.empty_list()) {
+    let mut chosen: Option[SavedBase] = None
+    for take saved in replace(mut s.inputs.left, ir.empty_list()) {
         if saved.base != wanted || saved.guard != s.inputs.guard {
-            ir.push(mut others, take saved)
             continue
         }
-        if let Some(take last) = (code.callable(decode))(saved.lowering) {
-            let Lowering(probes: take probes, proofs: take proofs, ..) = take last
-            s.inputs.probes = take probes
-            s.inputs.proofs = take proofs
+        let held = match view chosen {
+            Some(other) => list.len(other.lowering),
+            None => 0,
+        }
+        if list.len(saved.lowering) > held {
+            chosen = Some(take saved)
         }
     }
-    s.inputs.bases = take others
+    let Some(saved) = take chosen else {
+        return
+    }
+    if let Some(take last) = (code.callable(decode))(saved.lowering) {
+        let Lowering(probes: take probes, proofs: take proofs, ..) = take last
+        s.inputs.probes = take probes
+        s.inputs.proofs = take proofs
+        s.inputs.lent = s.inputs.first
+    }
 }
 
-/// What the next image of the member starts from.
-pub fn take_bases(mut s: Session) -> List[SavedBase] {
-    let mut out = replace(mut s.inputs.bases, ir.empty_list())
-    let (Some(base), Some((encode, _))) = (s.inputs.base, s.inputs.coder) else {
-        return take out
-    }
-    let mut codes: Bytes = []
-    let mut held: Map[Digest, bool] = map.new()
-    for (_, saved) in s.inputs.proofs {
-        if !map.contains(held, saved.fingerprint) {
-            ir.map_insert(mut held, saved.fingerprint, true)
-            append_digest(mut codes, saved.fingerprint)
-        }
-    }
+/// What the next image under this base starts from.
+pub fn take_base(mut s: Session) -> Option[SavedBase] {
+    let base = s.inputs.base?
+    let (encode, _) = s.inputs.coder?
     let kept = Lowering(
         names: [],
         placement: None,
         probes: replace(mut s.inputs.probes, lower.probes()),
         proofs: replace(mut s.inputs.proofs, map.new()),
     )
-    if let Some(take lowering) = (code.callable(encode))(kept) {
-        let own = SavedBase(
-            base: base,
-            guard: s.inputs.guard,
-            save: s.inputs.save,
-            codes: take codes,
-            lowering: take lowering,
-        )
-        ir.push(mut out, take own)
-    }
-    take out
+    let take lowering = (code.callable(encode))(kept)?
+    Some(SavedBase(base: base, guard: s.inputs.guard, lowering: take lowering))
 }
 
 pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {

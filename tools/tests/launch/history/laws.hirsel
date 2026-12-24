@@ -49,6 +49,124 @@ fn result_of(name: String) -> Bytes {
     lines("the result of \(name)", 10)
 }
 
+// The test programs, all of one package, whose row they share.
+const PROGRAMS: Inline[String, 2] = ["a1", "b1"]
+
+fn tests_are_run(name: String) -> bool {
+    name == PROGRAMS[0] || name == PROGRAMS[1]
+}
+
+fn package() -> Bytes {
+    clone(b"one checker for the tests of this package")
+}
+
+// The code a program links: what every program links, and its own.
+fn functions(name: String) -> List[String] {
+    ["shared code", "code of \(name)"]
+}
+
+fn left_by(name: String) -> Bytes {
+    lines("what \(name) left", 6)
+}
+
+// One build of the test program `name`, that links `wanted`. It uses the saved pages it is given
+// and compiles the rest. Returns how much it compiled.
+fn tested(
+    store: self_host.BuildCache,
+    name: String,
+    wanted: List[String],
+    saves: bool,
+) -> Result[u64, String] waits {
+    tested_beside(store, name, wanted, saves, None)
+}
+
+// While it compiles, another build may save `other` in a cache of `room` bytes.
+fn tested_beside(
+    store: self_host.BuildCache,
+    name: String,
+    wanted: List[String],
+    saves: bool,
+    other: Option[(String, u64)],
+) -> Result[u64, String] waits {
+    let mut timed = compile_stats.sections(false)
+    let mut notes = ""
+    let tag = std.sha256.hash(string.as_bytes(name))
+    let mut given: List[CodePage] = []
+    let mut seen = 0u64
+    let mut based = false
+    let rows = revisions(store, package(), 0, mut timed)
+    if !list.is_empty(rows) {
+        let TestPrograms(programs) = view rows[0].pages else {
+            return Error("the row of \(name) lost its programs")
+        }
+        for program in programs {
+            if program.tag != tag {
+                continue
+            }
+            if let Some(raw) = read_object(store, program.base) {
+                let codec: std.codec.Codec[native.SavedBase] = std.codec.of()
+                let base = std.codec.decode(codec, raw) ?=> |_| "what \(name) left does not decode"
+                if base.left != left_by(name) {
+                    return Error("\(name) was given what another program left")
+                }
+                based = true
+            }
+        }
+        let (take pages, last) = program_pages(programs, tag)
+        given = take pages
+        seen = last
+    }
+    let (members, loaded) = read_code(store, given, mut timed)
+    if let Some((next, room)) = view other {
+        let mut small = clone(store)
+        small.capacity = room
+        save(small, next)?
+    }
+    let mut fresh: List[Bytes] = []
+    let mut old: List[CodePage] = []
+    for function in wanted {
+        let page = lines(function, 20)
+        match list.position(
+            members.pages,
+            scoped fn(x: Bytes) -> bool {
+                x == page
+            },
+        ) {
+            Some(at) => {
+                list.push(mut old, loaded[at])
+            },
+            None => list.push(mut fresh, take page),
+        }
+    }
+    let compiled = list.len(fresh)
+    if saves && (compiled > 0 || !based) {
+        save_revision(
+            store,
+            package(),
+            "tests",
+            None,
+            (
+                MemberPages(pages: take fresh, old: take old),
+                TestRevision(tag, seen, native.SavedBase(left: left_by(name))),
+            ),
+            None,
+            mut notes,
+            mut timed,
+        )?
+    }
+    if notes != "" {
+        return Error("the tests of \(name) were not saved: \(notes)")
+    }
+    Ok(
+        compiled
+            + if based {
+                0
+            } else {
+                1
+            },
+    )
+}
+
 fn save(store: self_host.BuildCache, name: String) -> Result[(), String] waits {
     let mut notes = ""
     let mut timed = compile_stats.sections(false)
@@ -57,7 +175,7 @@ fn save(store: self_host.BuildCache, name: String) -> Result[(), String] waits {
         identity(name),
         "main",
         Some((key(name), "shell", None, (0, 0), None, built(name))),
-        (pages(name), SessionRevision(bodies(name))),
+        (MemberPages(pages: pages(name), old: []), SessionRevision(bodies(name))),
         None,
         mut notes,
         mut timed,
@@ -65,6 +183,9 @@ fn save(store: self_host.BuildCache, name: String) -> Result[(), String] waits {
     let _ = self_host.cache_store(store, scope(), key(name), result_of(name))?
     if notes != "" {
         return Error("\(name) was not saved: \(notes)")
+    }
+    if tests_are_run(name) {
+        let _ = tested(store, name, functions(name), true)?
     }
     save_parse_cache(store, identity(name), check.UnitParseCache(pages: parsed(name)), mut timed)
     Ok(())
@@ -119,7 +240,8 @@ fn answered(store: self_host.BuildCache, name: String) -> Result[bool, String] w
     }
     match exact_artifact(store, mut rows, key(name), mut timed) {
         Some((_, _, _, _, _, image)) => if image == built(name) {
-            Ok(option.is_some(found))
+            let ready = !tests_are_run(name) || tested(store, name, functions(name), false)? == 0
+            Ok(option.is_some(found) && ready)
         } else {
             Error("the executable of \(name) changed")
         },
@@ -213,84 +335,132 @@ fn named(at: Option[std.sim.fs.GateStop]) -> String {
     }
 }
 
-// Two builds at once where no cache exists yet, stopped together before each of their writes, then
-// again with the power cut, which keeps only some of what no sync has made durable.
-@test
-fn stopped_saves_leave_a_cache_that_answers_as_an_empty_one(
-    tasks: Tasks,
-) -> Result[(), String] waits {
+// Two builds at once where no cache exists yet, stopped together before each of their writes, with
+// the power cut if `cuts`, which keeps only some of what no sync has made durable.
+fn stopped_saves(tasks: Tasks, cuts: bool) -> Result[(), String] waits {
     let mut after = 0u64
     let mut stopped = true
     while stopped {
         assert(after < 1000)
-        for cuts in [false, true] {
-            let (time, take hand) = provide.clock(0, 0)
-            let (disk, port) = provide.dir(bytes 262144)
-            let (
-                gate,
-                gates,
-            ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
-            let (
-                tap,
-                receipts,
-            ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
-            let (fired, heard): (Sender[bool], Receiver[bool]) = channel.new(1)
-            let server = task.spawn(
-                tasks,
-                bytes 16777216,
-                Served(
-                    image: std.sim.fs.new(),
-                    time,
-                    port: take port,
-                    gates: take gates,
-                    tap: take tap,
-                ),
-                serves,
-            )
-            result
-                .unwrap(channel.send(
-                gate,
-                ArmStop(after: after, scope: WriteOrBarrier, fired: take fired),
-            ))
-            let left = task.spawn(
-                tasks,
-                bytes 16777216,
-                Build(disk, seed: 1, capacity: None, names: ["a1", "a2"], asks: ["b1", "a1"]),
-                builds,
-            )
-            let right = task.spawn(
-                tasks,
-                bytes 16777216,
-                Build(disk, seed: 2, capacity: None, names: ["b1", "c1"], asks: ["a1", "a2"]),
-                builds,
-            )
-            let first = task.join(take left) ?=> |_| "a build crashed"
-            let second = task.join(take right) ?=> |_| "a build crashed"
-            drop(take disk)
-            let mut image = task.join(take server) ?=> |_| "the disk crashed"
-            let at = std.sim.fs.stopped_at(image)
-            stopped = option.is_some(at)
-            if !stopped {
-                first?
-                second?
-            }
-            if cuts {
-                let mut cut = std.sim.world.plan(after)
-                std.sim.fs.crash(mut image, mut cut)
-            }
-            let (
-                again,
-                take server,
-            ) = std.sim.fs.mount(tasks, time, take image, 262144, bytes 16777216)
-            if let Error(why) = recovers(again) {
-                return Error("stopped at \(after), power cut \(cuts): \(why)\(named(at))")
-            }
-            drop(take again)
-            let _ = task.join(take server) ?=> |_| "the disk crashed"
-            drop(take hand)
+        let (time, take hand) = provide.clock(0, 0)
+        let (disk, port) = provide.dir(bytes 262144)
+        let (
+            gate,
+            gates,
+        ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+        let (
+            tap,
+            receipts,
+        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+        let (fired, heard): (Sender[bool], Receiver[bool]) = channel.new(1)
+        let server = task.spawn(
+            tasks,
+            bytes 16777216,
+            Served(
+                image: std.sim.fs.new(),
+                time,
+                port: take port,
+                gates: take gates,
+                tap: take tap,
+            ),
+            serves,
+        )
+        result
+            .unwrap(channel.send(
+            gate,
+            ArmStop(after: after, scope: WriteOrBarrier, fired: take fired),
+        ))
+        let left = task.spawn(
+            tasks,
+            bytes 16777216,
+            Build(disk, seed: 1, capacity: None, names: ["a1", "a2"], asks: ["b1", "a1"]),
+            builds,
+        )
+        let right = task.spawn(
+            tasks,
+            bytes 16777216,
+            Build(disk, seed: 2, capacity: None, names: ["b1", "c1"], asks: ["a1", "a2"]),
+            builds,
+        )
+        let first = task.join(take left) ?=> |_| "a build crashed"
+        let second = task.join(take right) ?=> |_| "a build crashed"
+        drop(take disk)
+        let mut image = task.join(take server) ?=> |_| "the disk crashed"
+        let at = std.sim.fs.stopped_at(image)
+        stopped = option.is_some(at)
+        if !stopped {
+            first?
+            second?
         }
+        if cuts {
+            let mut cut = std.sim.world.plan(after)
+            std.sim.fs.crash(mut image, mut cut)
+        }
+        let (again, take server) = std.sim.fs.mount(tasks, time, take image, 262144, bytes 16777216)
+        if let Error(why) = recovers(again) {
+            return Error("stopped at \(after), power cut \(cuts): \(why)\(named(at))")
+        }
+        drop(take again)
+        let _ = task.join(take server) ?=> |_| "the disk crashed"
+        drop(take hand)
         after += 1
     }
+    Ok(())
+}
+
+@test
+fn stopped_saves_leave_a_cache_that_answers_as_an_empty_one(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    stopped_saves(tasks, false)
+}
+
+@test
+fn a_power_cut_leaves_a_cache_that_answers_as_an_empty_one(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    stopped_saves(tasks, true)
+}
+
+fn tests(take job: Build) -> Result[(), String] waits {
+    let store = opened(job.disk, job.seed)?
+    for name in job.names {
+        let compiled = tested(store, name, functions(name), true)?
+        assert(compiled > 0)
+    }
+    Ok(())
+}
+
+// Neither of two programs saved at one moment may lose its entry to the other: a third then finds
+// the code of both. What it adds is found by the two, though they link other code beside it.
+@test
+fn test_programs_saved_at_once_serve_each_other(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 67108864)
+    let mut running: List[Task[Result[(), String]]] = []
+    for i in 0u64 .. 2 {
+        let job = Build(disk, seed: i + 1, capacity: None, names: [clone(PROGRAMS[i])], asks: [])
+        list.push(mut running, task.spawn(tasks, bytes 16777216, take job, tests))
+    }
+    while let Some(take build) = list.pop(mut running) {
+        let done = task.join(take build) ?=> |_| "a build crashed"
+        done?
+    }
+    let store = opened(disk, 3)?
+    let both: List[String] = ["shared code", "code of a1", "code of b1"]
+    // Only what the third program itself leaves is new.
+    assert(tested(store, "c1", both, true)? == 1)
+    let added: List[String] = ["shared code", "code of c1", "added code"]
+    assert(tested(store, "c1", added, true)? == 2)
+    for name in PROGRAMS {
+        assert(tested(store, name, functions(name), false)? == 0)
+        assert(tested(store, name, ["added code", "code of \(name)"], false)? == 0)
+    }
+    drop(take hand)
+    let _ = server
     Ok(())
 }
 
@@ -298,7 +468,7 @@ fn saved_files(disk: Dir, at: String, mut out: List[String]) waits {
     for entry in some_entries(disk, Some(clone(at)), int.U64_MAX) {
         let path = "\(at)/\(entry.name)"
         if entry.folder {
-            saved_files(disk, take path, mut out)
+            saved_files(disk, path, mut out)
         } else {
             list.push(mut out, take path)
         }
@@ -356,6 +526,53 @@ fn a_damaged_or_exchanged_file_is_never_an_answer(tasks: Tasks) -> Result[(), St
     Ok(())
 }
 
+// The files that the two indexes name, all of which are there, and their size.
+fn indexed_files(
+    disk: Dir,
+    store: self_host.BuildCache,
+    rows: List[Revision],
+) -> Result[(Map[String, bool], u64), String] waits {
+    let mut timed = compile_stats.sections(false)
+    let mut live: Map[String, bool] = map.new()
+    let parses = option.unwrap(read_parse_index(store, mut timed))
+    let mut used = charge_parses(mut live, parses)
+    for row in rows {
+        used += charge_revision(mut live, row)
+    }
+    map.insert(mut live, INDEX_NAME, true)
+    map.insert(mut live, PARSE_INDEX, true)
+    let at = history_rel(store)
+    for (name, _) in live {
+        if result.is_err(host.stat(disk, "\(at)/\(name)")) {
+            return Error("\(name) is named and gone")
+        }
+    }
+    Ok((take live, used))
+}
+
+// A build that goes on naming pages it was given saves after another has dropped them.
+@test
+fn a_page_dropped_during_a_build_is_not_named_again(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 67108864)
+    let store = opened(disk, 1)?
+    save(store, "a1")?
+    let edited: List[String] = ["shared code", "code of a1", "edited code"]
+    assert(tested_beside(store, "a1", edited, true, Some(("c1", 12000)))? == 1)
+    let mut timed = compile_stats.sections(false)
+    let (_, rows) = read_index(store, true, mut timed)
+    let _ = indexed_files(disk, store, rows)?
+    // What was dropped is compiled again, once.
+    assert(tested(store, "a1", edited, true)? == 2)
+    assert(tested(store, "a1", edited, false)? == 0)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
 // Four builds at once in a cache with room for one to three of their rows, so that each save drops
 // rows whose pages the others still use.
 @test
@@ -389,24 +606,12 @@ fn saves_at_once_keep_every_file_their_index_names(tasks: Tasks) -> Result[(), S
     store.capacity = capacity
     let mut timed = compile_stats.sections(false)
     let (_, rows) = read_index(store, true, mut timed)
-    assert(!list.is_empty(rows) && list.len(rows) < 4)
-    let mut live: Map[String, bool] = map.new()
-    let parses = option.unwrap(read_parse_index(store, mut timed))
-    let mut used = charge_parses(mut live, parses)
-    for row in rows {
-        used += charge_revision(mut live, row)
-    }
+    assert(!list.is_empty(rows) && list.len(rows) < 5)
+    let (live, used) = indexed_files(disk, store, rows)?
     assert(used <= capacity / STORE_SHARE)
-    map.insert(mut live, INDEX_NAME, true)
-    map.insert(mut live, PARSE_INDEX, true)
     let at = history_rel(store)
-    for (name, _) in live {
-        if result.is_err(host.stat(disk, "\(at)/\(name)")) {
-            return Error("\(name) is named and gone")
-        }
-    }
     let mut files: List[String] = []
-    saved_files(disk, clone(at), mut files)
+    saved_files(disk, at, mut files)
     for file in files {
         if !map.contains(live, string.slice(file, string.byte_len(at) + 1, string.byte_len(file))) {
             return Error("\(file) is left and not named")

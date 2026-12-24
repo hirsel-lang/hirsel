@@ -40,5 +40,5 @@ History runs the build cache's own lock, setup, packs, history and saved parses 
 simulated disk, cut from the modules that also hold the compiler. `history/`
 stands in for the checker, the native writer and the launcher. Two builds are
 stopped before each write, with and without a power cut, every saved file is
-damaged in turn, four builds share a cache too small for them, and one build asks
-for what another is saving. Each answer must be the bytes a build makes or nothing.
+damaged in turn, four builds share a cache too small for them, two test programs
+of one package are saved at once, and one build asks for what another is saving. Each answer must be the bytes a build makes or nothing.

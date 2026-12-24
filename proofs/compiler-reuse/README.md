@@ -106,7 +106,7 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Plan `Observe`, `Replay` | `plan_bodies` and `valid_probe` in `lower_function.hirsel` |
 | Plan demand | `demanded`, `left_out` and `few_read` in `lower_demand.hirsel`: callers in the current program, reached or not |
 | Plan `Lower` | `member_body_key` and `release_key`, and discovery from the current roots |
-| Output `Take`, `Emit` | `carry_code`, and the fragment cache with the origin its producer wrote |
+| Output `Take`, `Emit` | `keep_pages`, and the fragment cache with the origin its producer wrote |
 | Output `Link` | placement, with intervals carried from the retained image and never from the output path |
 | Output `Publish`, `Record` | the image's rename, then the evidence's |
 | Output `Start` with nothing to do | the unchanged build, which checks that the evidence names the image at the output path |

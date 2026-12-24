@@ -1318,7 +1318,7 @@ pub fn release_flight(take lock: HostFile) waits {
     self_host.release_lock(take lock)
 }
 
-type Blob = (Inline[u8, 32], u64)
+pub type Blob = (Inline[u8, 32], u64)
 
 type BodyHashes = List[Inline[u32, 8]]
 
@@ -1333,11 +1333,33 @@ type CheckpointPages: codec {
     // The rows of a member's check without its tests, and the proofs of both checks.
     alone: List[Blob],
     proofs: List[Blob],
-    // The pages of one `Lowering`, or in a row of test code one `SavedBase` each.
+    // The pages of one `Lowering`.
     lowered: List[Blob]
 }
 
-type RevisionPages: codec = NoPages | SessionPages(List[Blob]) | CheckpointProofs(CheckpointPages)
+// A page of code, and the save of its row that added it.
+pub type CodePage = (Blob, u64)
+
+// What one test program of a member left. A save writes the entry of the program it built and
+// names those of the others as they are, without reading them.
+type TestProgram: codec {
+    // Which tests it runs, and with what options.
+    tag: Inline[u8, 32],
+    save: u64,
+    // The last save whose pages it has seen.
+    seen: u64,
+    // An encoded `SavedBase`.
+    base: Blob,
+    // The newest first, since a function compiled again counts before its older code.
+    pages: List[CodePage]
+}
+
+type RevisionPages: codec =
+    NoPages
+    | SessionPages(List[Blob])
+    | CheckpointProofs(CheckpointPages)
+    // The one saved longest ago first.
+    | TestPrograms(List[TestProgram])
 
 pub opaque type Revision: codec {
     identity: Bytes,
@@ -1361,8 +1383,36 @@ const HISTORY_OBJECT_BYTES: u64 = 67108864
 
 const MAX_PROOF_BYTES: u64 = 134217728
 
-pub fn member_pages(code: native.Session) -> List[Bytes] {
-    native.checkpoint_pages(code, HISTORY_OBJECT_BYTES - 1024)
+/// The code pages a build goes on naming: new ones, and those of `old`, which it was given and
+/// still uses.
+pub type MemberPages {
+    pages: List[Bytes],
+    old: List[CodePage],
+}
+
+pub fn no_pages() -> MemberPages {
+    MemberPages(pages: [], old: [])
+}
+
+/// The pages of `code`, which was given `loaded`.
+pub fn member_pages(code: native.Session, loaded: List[CodePage]) -> MemberPages {
+    let mut old: List[CodePage] = []
+    for at in native.kept_pages(code) {
+        list.push(mut old, loaded[at])
+    }
+    let pages = native.checkpoint_pages(code, HISTORY_OBJECT_BYTES - 1024)
+    MemberPages(pages: take pages, old: take old)
+}
+
+/// The bytes of all of `pages` that can be read.
+pub fn whole_pages(store: self_host.BuildCache, pages: MemberPages) -> List[Bytes] waits {
+    let mut out = clone(pages.pages)
+    for page in pages.old {
+        if let Some(take raw) = read_object(store, page.0) {
+            list.push(mut out, take raw)
+        }
+    }
+    take out
 }
 
 fn history_scope() -> Bytes {
@@ -1630,8 +1680,8 @@ pub type RevisionFacts =
     | CheckpointRevision(check.Checkpoint, native.Lowering, Bytes)
     // The code of a build, whose proofs are kept with the member's checks.
     | LoweredRevision(Inline[u32, 8], native.Lowering)
-    // What the images of a member's tests left, whose check keeps nothing.
-    | TestRevision(List[native.SavedBase])
+    // The tag of a test program, the last save it has seen, and what its image left.
+    | TestRevision(Inline[u8, 32], u64, native.SavedBase)
 
 // Lowered code, unlike a proof, is only valid for the same entry and packages.
 fn saved_lowering(
@@ -1708,24 +1758,39 @@ pub fn prior_members(
     rows: List[Revision],
     chosen: Option[u64],
     mut timed: compile_stats.Sections,
-) -> native.Members waits {
+) -> (native.Members, List[CodePage]) waits {
+    let mut wanted: List[CodePage] = []
+    if let Some(idx) = chosen && idx < list.len(rows) {
+        for page in rows[idx].members {
+            list.push(mut wanted, (page, 0))
+        }
+    }
+    read_code(store, wanted, mut timed)
+}
+
+// The pages that can be read, in order, and their code. The functions of any other page are
+// compiled again.
+fn read_code(
+    store: self_host.BuildCache,
+    wanted: List[CodePage],
+    mut timed: compile_stats.Sections,
+) -> (native.Members, List[CodePage]) waits {
     let mut members = native.empty_members()
-    let Some(idx) = chosen else {
-        return take members
+    let mut loaded: List[CodePage] = []
+    if list.is_empty(wanted) {
+        return (take members, take loaded)
     }
-    if idx >= list.len(rows) {
-        return take members
-    }
-    let row = view rows[idx]
     compile_stats.enter(mut timed)
-    for page in row.members {
-        if let Some(take raw) = read_object(store, page) {
+    for page in wanted {
+        if let Some(take raw) = read_object(store, page.0) {
             compile_stats.handled(mut timed, 1, list.len(raw))
-            let _ = native.merge_member_page(mut members, take raw, true)
+            if native.merge_member_page(mut members, take raw, true) {
+                list.push(mut loaded, page)
+            }
         }
     }
     compile_stats.leave(mut timed, "code_read")
-    take members
+    (take members, take loaded)
 }
 
 fn add_object(mut objects: Objects, take data: Bytes) -> Blob {
@@ -1780,58 +1845,6 @@ fn add_proofs(
         proofs: add_pages(mut objects, proofs),
         lowered: add_pages(mut objects, second),
     ))
-}
-
-fn charge_blob(mut live: Map[String, bool], blob: Blob) -> u64 {
-    charge_file(mut live, blob_name(blob.0), blob.1)
-}
-
-fn charge_file(mut live: Map[String, bool], name: String, size: u64) -> u64 {
-    if map.contains(live, name) {
-        return 0
-    }
-    map.insert(mut live, clone(name), true)
-    option.unwrap_or(
-        pack.record_pack_bytes((size + 7) / 8 * 8, 1, HISTORY_OBJECT_BYTES),
-        int.U64_MAX,
-    )
-}
-
-fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
-    let mut size = 0u64
-    if let Some((_, _, _, _, _, image)) = view row.output {
-        size = int.saturating_add(size, charge_blob(mut live, image))
-    }
-    for blob in row.component {
-        size = int.saturating_add(size, charge_blob(mut live, blob))
-    }
-    match view row.pages {
-        NoPages => {},
-        SessionPages(pages) => {
-            for blob in pages {
-                size = int.saturating_add(size, charge_blob(mut live, blob))
-            }
-        },
-        CheckpointProofs(pages) => {
-            size = int.saturating_add(size, charge_blob(mut live, pages.bodies))
-            for blob in pages.checked {
-                size = int.saturating_add(size, charge_blob(mut live, blob))
-            }
-            for blob in pages.alone {
-                size = int.saturating_add(size, charge_blob(mut live, blob))
-            }
-            for blob in pages.proofs {
-                size = int.saturating_add(size, charge_blob(mut live, blob))
-            }
-            for blob in pages.lowered {
-                size = int.saturating_add(size, charge_blob(mut live, blob))
-            }
-        },
-    }
-    for page in row.members {
-        size = int.saturating_add(size, charge_blob(mut live, page))
-    }
-    size
 }
 
 fn write_record(

@@ -22,7 +22,22 @@ type SelectionRun {
     saved: Bytes,
     reused: u64,
     // The functions this run had to lower.
-    lowered: u64
+    lowered: u64,
+    // The pages its program names now, and how many of them it wrote.
+    named: u64,
+    added: u64,
+}
+
+// The saved code of a member's test programs, and what the last image of each left.
+type SavedRow: codec {
+    pages: List[Bytes],
+    programs: List[SavedProgram],
+}
+
+type SavedProgram: codec {
+    name: String,
+    base: native.SavedBase,
+    pages: List[u64],
 }
 
 const EXEC_POLICY: String =
@@ -148,12 +163,44 @@ fn narrowed_run(
     if let Error(why) = native.standalone_link(mut clean, m, c, grants) {
         fail(why)
     }
-    let codec: std.codec.Codec[(native.Members, List[native.SavedBase])] = std.codec.of()
-    let none: List[native.SavedBase] = []
-    let (take members, take bases) = if list.is_empty(previous) {
-        (native.empty_members(), take none)
+    let codec: std.codec.Codec[SavedRow] = std.codec.of()
+    let mut row = if list.is_empty(previous) {
+        SavedRow(pages: [], programs: [])
     } else {
         result.unwrap(std.codec.decode(codec, previous))
+    }
+    let mut program = ""
+    for name in names {
+        string.push(mut program, "\(name) ")
+    }
+    string.push(mut program, "\(held == HostPrograms) \(held == Helper) \(records)")
+    // As the driver does: a program reads its own pages before those of others, and on its first
+    // build all that they left.
+    let mut at: List[u64] = []
+    let mut left: List[native.SavedBase] = []
+    let mut first = true
+    for own in [true, false] {
+        for old in row.programs {
+            if (old.name == program) != own || !own && !first {
+                continue
+            }
+            first = !own
+            for i in old.pages {
+                if !list.contains(at, i) {
+                    list.push(mut at, i)
+                }
+            }
+            list.push(mut left, clone(old.base))
+        }
+    }
+    for i in 0u64 .. list.len(row.pages) {
+        if !list.contains(at, i) {
+            list.push(mut at, i)
+        }
+    }
+    let mut members = native.empty_members()
+    for i in at {
+        assert(native.merge_member_page(mut members, clone(row.pages[i]), true))
     }
     let coder = (code.describe(encode_lowering), code.describe(decode_lowering))
     let mut code = native.encoded_incremental(
@@ -163,7 +210,8 @@ fn narrowed_run(
     )
     code.recording = records
     code.recording_plan = [0; 32]
-    native.resume_bases(mut code, c, keys.guard, coder, take bases)
+    code.stored = true
+    native.resume_program(mut code, c, keys.guard, coder, first, take left)
     if let Error(why) = native.standalone_link(mut code, m, c, grants) {
         fail(why)
     }
@@ -172,12 +220,40 @@ fn narrowed_run(
         option.unwrap(native.checked_link(clean)),
     )
     let reused = code.inputs.replayed
-    let kept = native.checkpoint(code)
+    let mut pages: List[u64] = []
+    for page in native.checkpoint_pages(code, 67107840) {
+        list.push(mut pages, list.len(row.pages))
+        list.push(mut row.pages, clone(page))
+    }
+    let added = list.len(pages)
+    for i in native.kept_pages(code) {
+        list.push(mut pages, at[i])
+    }
+    let mut programs: List[SavedProgram] = []
+    for take old in replace(mut row.programs, []) {
+        if old.name != program {
+            list.push(mut programs, take old)
+        }
+    }
+    let named = list.len(pages)
+    if let Some(take base) = native.take_base(mut code) {
+        list.push(
+            mut programs,
+            SavedProgram(name: take program, base: take base, pages: take pages),
+        )
+    }
+    row.programs = take programs
     let mut data: Bytes = []
-    if result.is_err(std.codec.encode(codec, mut data, (take kept, native.take_bases(mut code)))) {
+    if result.is_err(std.codec.encode(codec, mut data, row)) {
         fail("encode")
     }
-    SelectionRun(saved: take data, reused: reused, lowered: list.len(code.inputs.rows) - reused)
+    SelectionRun(
+        named: named,
+        added: added,
+        saved: take data,
+        reused: reused,
+        lowered: list.len(code.inputs.rows) - reused,
+    )
 }
 
 // The static data and the code of the image that runs the tests of `missed`, without the numbers
@@ -1272,26 +1348,74 @@ fn losing_what_one_image_left_costs_only_that_image() {
     let input = selection_input("local/selections", "", laws)
     let plain = selection_run(input, [ONE], Nothing, [])
     let host = selection_run(input, [ONE], HostPrograms, plain.saved)
-    let codec: std.codec.Codec[(native.Members, List[native.SavedBase])] = std.codec.of()
-    let (take members, take bases) = result.unwrap(std.codec.decode(codec, host.saved))
-    assert(list.len(bases) == 2)
+    let codec: std.codec.Codec[SavedRow] = std.codec.of()
+    let mut row = result.unwrap(std.codec.decode(codec, host.saved))
+    assert(list.len(row.programs) == 2)
     // The plain image was saved first.
-    let mut left: List[native.SavedBase] = []
-    let mut lost = true
-    for take base in bases {
-        if !lost {
-            list.push(mut left, take base)
-        }
-        lost = false
-    }
+    let lost = list.remove(mut row.programs, 0)
     let mut saved: Bytes = []
-    assert(result.is_ok(std.codec.encode(codec, mut saved, (take members, take left))))
+    assert(result.is_ok(std.codec.encode(codec, mut saved, row)))
     let host_again = selection_run(input, [ONE], HostPrograms, saved)
     let plain_again = selection_run(input, [ONE], Nothing, host_again.saved)
     let whole = selection_run(input, [ONE], Nothing, plain_again.saved)
     assert(host_again.lowered < plain_again.lowered)
     assert(plain_again.reused == 0)
     assert(whole.reused > 4 && whole.lowered == host_again.lowered)
+}
+
+fn edited_functions(rows: List[u64], scale: u64) -> String {
+    let mut out = "const SCALE: u64 = \(scale)\n"
+    let mut called: List[String] = []
+    for i in 0u64 .. list.len(rows) {
+        string.push(
+            mut out, "fn f\(i)(n: u64) -> (u64, u64, u64, u64) {\n    let mut t = n + \(i)\n    for i in 0u64 .. 9 { t = t * 3 % 1009 + i }\n    (t, \(rows[i]), t + n, t * SCALE)\n}\n",
+        )
+        list.push(mut called, "f\(i)")
+    }
+    "\(out)\(wide_test("one", false, called))\(wide_test("two", false, ["f0", "f9"]))"
+}
+
+// Every edit adds a page to what its program names, until the pages are too many or mostly hold
+// code that no image uses any more. Each image equals a fresh one all the way.
+@test
+fn many_edits_leave_a_program_few_pages_and_all_its_code() {
+    let mut rows: List[u64] = []
+    for i in 0u64 .. 134 {
+        list.push(mut rows, 1000 + i)
+    }
+    let mut scale = 2u64
+    let mut saved: Bytes = []
+    let mut named = 0u64
+    let mut idle = 0u64
+    let mut merged = false
+    let mut compacted = false
+    for step in 0u64 .. 142 {
+        if step == 138 {
+            scale = 5
+        } else if step > 1 {
+            rows[(step - 2) % 134] += 5000
+        }
+        let input = selection_input("local/selections", "", edited_functions(rows, scale))
+        let one = selection_run(input, [ONE], Nothing, saved)
+        if step == 1 {
+            idle = one.lowered
+            assert(one.added == 0 && one.reused > 134)
+        } else if step > 1 && step != 138 {
+            assert(one.lowered == idle + 1)
+        }
+        assert(one.named <= native.PROGRAM_PAGES)
+        if step == 138 {
+            compacted = one.named <= named
+        } else if one.named < named {
+            merged = true
+        }
+        named = one.named
+        saved = clone(one.saved)
+        if step % 20 == 0 {
+            saved = clone(selection_run(input, [TWO], Nothing, saved).saved)
+        }
+    }
+    assert(merged && compacted)
 }
 
 // How many of `turns` find what the same image last saved, when each saves after it.
