@@ -1802,6 +1802,10 @@ shrinking, growing and further sealing. Otherwise it prints
 the seals, another process could cut the file short, and the program's next record
 would end it with a bus error.
 
+The recording belongs to one process. C code can fork without starting another program, and
+the child has no copy of that memory. It can run C code and exit, but it ends with a
+segmentation fault if it returns into Hirsel code that records something.
+
 Import refuses any record kind outside this table:
 
 | Kinds | Records |
