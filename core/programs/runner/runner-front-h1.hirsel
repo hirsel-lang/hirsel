@@ -729,6 +729,78 @@ fn h1_on_place_found(
     true
 }
 
+// Sends to this group's Place, or to a remote group. A full remote inbox makes the part wait
+// in the leg's lane, and callers send nothing more while it does.
+fn h1_send_part(
+    mut group: FrontGroup,
+    session: u64,
+    take part: Bytes,
+    remote: Option[(LegId, Sender[FrontEvent])],
+    out: Option[Sender[FrontIn]],
+) -> bool {
+    match remote {
+        Some((leg, port)) => match channel.try_send(port, ReadPart(session, take part)) {
+            Ok(()) => true,
+            Error(Closed(_)) => false,
+            Error(Full(take back)) => {
+                front_park(
+                    mut group,
+                    PlaceLane(leg),
+                    DueLeg,
+                    ToFront(channel.sender(port), take back),
+                )
+                true
+            },
+        },
+        None => match out {
+            Some(place) => forward_front_part(mut group, session, take part, place),
+            None => false,
+        },
+    }
+}
+
+fn h1_remote_waits(group: FrontGroup, remote: Option[(LegId, Sender[FrontEvent])]) -> bool {
+    match remote {
+        Some((leg, _)) => front_leg_waits(group, leg),
+        None => false,
+    }
+}
+
+// While a part waits, the socket keeps the rest of the body. After the body, only the
+// client's end is still to come.
+fn h1_relayed_want_credit(
+    group: FrontGroup,
+    leg: LegId,
+    ex: H1Exchange,
+    buffered: Bytes,
+    credit: u64,
+) -> u64 {
+    if !ex.body_done && front_leg_waits(group, leg) {
+        return 0u64
+    }
+    h1_body_want_credit(ex, buffered, credit)
+}
+
+fn h1_upgraded_want_credit(waits: bool, buffered: Bytes, credit: u64) -> u64 noalloc {
+    if waits || list.len(buffered) != 0u64 {
+        return 0u64
+    }
+    credit
+}
+
+// The leg's inbox took everything that waited, so the client's bytes flow again.
+fn h1_resume_leg(mut group: FrontGroup, leg: LegId, out: Option[Sender[FrontIn]]) -> bool waits {
+    let resumes = match map.get(group.h1_readers, leg.1) {
+        Some(conn) => match view conn.phase {
+            H1Relayed(rel) => rel.leg_id == leg && !rel.reuse_asked,
+            H1Upgraded(_, Some(rem), _) => rem.1 == leg,
+            _ => false,
+        },
+        None => false,
+    }
+    !resumes || h1_on_shared_piece(mut group, leg.1, b"", false, out)
+}
+
 // Drain buffered head/body bytes against `credit_in`, delivering Parts either directly
 // to this group's Place or to a remote group's `port`. Returns:
 //   Ok(remaining_credit) on healthy progress (credit may still be > 0 if awaiting more bytes),
@@ -739,11 +811,11 @@ fn h1_drain_exchange(
     mut buffered: Bytes,
     mut ex: H1Exchange,
     credit_in: u64,
-    remote: Option[Sender[FrontEvent]],
+    remote: Option[(LegId, Sender[FrontEvent])],
     out: Option[Sender[FrontIn]],
 ) -> Result[u64, u16] {
     let mut credit = credit_in
-    while credit > 0u64 {
+    while credit > 0u64 && !h1_remote_waits(group, remote) {
         if ex.head_left != 0u64 {
             let count = order.min(ex.head_left, credit)
             let part: Bytes = clone(list.slice(buffered, 0u64, count))
@@ -753,17 +825,7 @@ fn h1_drain_exchange(
             }
             ex.head_left -= count
             credit -= count
-            let sent = match remote {
-                Some(port) => match channel.try_send(port, ReadPart(session, take part)) {
-                    Ok(()) => true,
-                    Error(_) => false,
-                },
-                None => match out {
-                    Some(place) => forward_front_part(mut group, session, take part, place),
-                    None => false,
-                },
-            }
-            if !sent {
+            if !h1_send_part(mut group, session, take part, remote, out) {
                 return Error(0u16)
             }
             continue
@@ -791,17 +853,7 @@ fn h1_drain_exchange(
                 buffered = list.new()
             }
             credit -= used
-            let sent = match remote {
-                Some(port) => match channel.try_send(port, ReadPart(session, take part)) {
-                    Ok(()) => true,
-                    Error(_) => false,
-                },
-                None => match out {
-                    Some(place) => forward_front_part(mut group, session, take part, place),
-                    None => false,
-                },
-            }
-            if !sent {
+            if !h1_send_part(mut group, session, take part, remote, out) {
                 return Error(0u16)
             }
             continue
@@ -816,11 +868,11 @@ fn h1_drain_upgraded(
     session: u64,
     mut buffered: Bytes,
     credit_in: u64,
-    remote: Option[Sender[FrontEvent]],
+    remote: Option[(LegId, Sender[FrontEvent])],
     out: Option[Sender[FrontIn]],
 ) -> Option[u64] {
     let mut credit = credit_in
-    while credit > 0u64 && list.len(buffered) > 0u64 {
+    while credit > 0u64 && list.len(buffered) > 0u64 && !h1_remote_waits(group, remote) {
         let count = order.min(credit, list.len(buffered))
         let part: Bytes = clone(list.slice(buffered, 0u64, count))
         list.drop_prefix(mut buffered, count)
@@ -828,17 +880,7 @@ fn h1_drain_upgraded(
             buffered = list.new()
         }
         credit -= count
-        let sent = match remote {
-            Some(port) => match channel.try_send(port, ReadPart(session, take part)) {
-                Ok(()) => true,
-                Error(_) => false,
-            },
-            None => match out {
-                Some(place) => forward_front_part(mut group, session, take part, place),
-                None => false,
-            },
-        }
-        if !sent {
+        if !h1_send_part(mut group, session, take part, remote, out) {
             return None
         }
     }
@@ -1132,11 +1174,17 @@ fn h1_on_order(
                         mut conn.buffered,
                         mut rel.ex,
                         next_credit,
-                        Some(channel.sender(rel.port)),
+                        Some((rel.leg_id, channel.sender(rel.port))),
                         None,
                     ) {
                         Ok(left) => {
-                            let want = h1_body_want_credit(rel.ex, conn.buffered, left)
+                            let want = h1_relayed_want_credit(
+                                group,
+                                rel.leg_id,
+                                rel.ex,
+                                conn.buffered,
+                                left,
+                            )
                             rel.credit = left
                             conn.phase = H1Relayed(take rel)
                             map.insert(mut group.h1_readers, id, take conn)
@@ -1183,15 +1231,15 @@ fn h1_on_order(
                         session,
                         mut conn.buffered,
                         credit,
-                        Some(channel.sender(port)),
+                        Some((leg_id, channel.sender(port))),
                         None,
                     ) {
                         Some(left) => {
-                            let want = if list.len(conn.buffered) == 0u64 {
-                                left
-                            } else {
-                                0u64
-                            }
+                            let want = h1_upgraded_want_credit(
+                                front_leg_waits(group, leg_id),
+                                conn.buffered,
+                                left,
+                            )
                             conn
                                 .phase = H1Upgraded(
                                 session,
@@ -1230,10 +1278,15 @@ fn h1_on_order(
                     }
                     h1_set_credit(mut group, id, 0u64)
                     let tail = replace(mut conn.buffered, list.new())
-                    let sent = channel.try_send(port, RelayedRowPiece(session, take tail))
+                    let sent = front_deliver(
+                        mut group,
+                        PlaceLane(leg_id),
+                        DueLeg,
+                        ToFront(channel.sender(port), RelayedRowPiece(session, take tail)),
+                    )
                     conn.phase = H1Framed(session, Some(box.new((ser, leg_id, take port))))
                     map.insert(mut group.h1_readers, id, take conn)
-                    if let Error(_) = sent {
+                    if !sent {
                         return h1_finish(mut group, id, out)
                     }
                     true
@@ -1278,15 +1331,15 @@ fn h1_on_order(
                         session,
                         mut conn.buffered,
                         next_credit,
-                        Some(channel.sender(rem_box.2)),
+                        Some((rem_box.1, channel.sender(rem_box.2))),
                         None,
                     ) {
                         Some(left) => {
-                            let want = if list.len(conn.buffered) == 0u64 {
-                                left
-                            } else {
-                                0u64
-                            }
+                            let want = h1_upgraded_want_credit(
+                                front_leg_waits(group, rem_box.1),
+                                conn.buffered,
+                                left,
+                            )
                             conn.phase = H1Upgraded(session, Some(take rem_box), left)
                             map.insert(mut group.h1_readers, id, take conn)
                             h1_set_credit(mut group, id, want)
@@ -1419,14 +1472,20 @@ fn h1_on_shared_piece(
         },
         H1Framed(session, Some(take rem_box)) => {
             h1_set_credit(mut group, id, 0u64)
-            let sent = if is_eof {
-                channel.try_send(rem_box.2, RelayedRowEnd(session))
+            let row = if is_eof {
+                RelayedRowEnd(session)
             } else {
-                channel.try_send(rem_box.2, RelayedRowPiece(session, clone(piece)))
+                RelayedRowPiece(session, clone(piece))
             }
+            let sent = front_deliver(
+                mut group,
+                PlaceLane(rem_box.1),
+                DueLeg,
+                ToFront(channel.sender(rem_box.2), take row),
+            )
             conn.phase = H1Framed(session, Some(take rem_box))
             map.insert(mut group.h1_readers, id, take conn)
-            if let Error(_) = sent {
+            if !sent {
                 return h1_finish(mut group, id, out)
             }
             true
@@ -1505,11 +1564,17 @@ fn h1_on_shared_piece(
                 mut conn.buffered,
                 mut rel.ex,
                 rel.credit,
-                Some(channel.sender(rel.port)),
+                Some((rel.leg_id, channel.sender(rel.port))),
                 None,
             ) {
                 Ok(left) => {
-                    let want = h1_body_want_credit(rel.ex, conn.buffered, left)
+                    let want = h1_relayed_want_credit(
+                        group,
+                        rel.leg_id,
+                        rel.ex,
+                        conn.buffered,
+                        left,
+                    )
                     rel.credit = left
                     conn.phase = H1Relayed(take rel)
                     map.insert(mut group.h1_readers, id, take conn)
@@ -1541,8 +1606,8 @@ fn h1_on_shared_piece(
                 return h1_finish(mut group, id, out)
             }
             list.append(mut conn.buffered, piece)
-            let remote_port: Option[Sender[FrontEvent]] = match view remote {
-                Some(rem_box) => Some(channel.sender(rem_box.2)),
+            let remote_port: Option[(LegId, Sender[FrontEvent])] = match view remote {
+                Some(rem_box) => Some((rem_box.1, channel.sender(rem_box.2))),
                 None => None,
             }
             match h1_drain_upgraded(
@@ -1554,11 +1619,11 @@ fn h1_on_shared_piece(
                 out,
             ) {
                 Some(left) => {
-                    let want = if list.len(conn.buffered) == 0u64 {
-                        left
-                    } else {
-                        0u64
-                    }
+                    let want = h1_upgraded_want_credit(
+                        h1_remote_waits(group, remote_port),
+                        conn.buffered,
+                        left,
+                    )
                     conn.phase = H1Upgraded(session, take remote, left)
                     map.insert(mut group.h1_readers, id, take conn)
                     h1_set_credit(mut group, id, want)

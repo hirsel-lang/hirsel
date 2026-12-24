@@ -1,0 +1,555 @@
+const H1_LAW_SESSION: u64 = 7u64
+
+const H1_LAW_STALL_NS: u64 = 20000000u64
+
+// A front group whose requests for `target` go to an inbox that the law holds itself.
+type FrontLawTarget {
+    world: H2SimWorld,
+    dir: FrontDirectory,
+    dir_task: Task[()],
+    place: Task[A4PlaceReport],
+    group: Task[Result[(), NetError]],
+    control: FrontControl,
+    listener: Listener,
+    addr: Addr,
+    target_tx: Sender[FrontEvent],
+    target_rx: Receiver[FrontEvent],
+}
+
+fn front_law_target(tasks: Tasks, seed: u64, inbox: u64) -> FrontLawTarget waits {
+    let world = h2_sim_world(tasks, seed, false)
+    let (take dir, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let (target_tx, target_rx): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(inbox)
+    let target_routing = option
+        .unwrap(front_routing(dir, 1u64, Some(clone(b"target")), HolderRoute))
+    register_front_place(Some(target_routing), channel.sender(target_tx))
+    let front_routing_opt = front_routing(dir, 2u64, Some(clone(b"front")), HolderRoute)
+    let (take host_link, take place_link) = local_front_link()
+    let (take place_in, take place_out) = split_front_link(take place_link)
+    let (take control, take commands) = front_group_control(64u64)
+    let place = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        A4PlaceJob(
+            input: take place_in,
+            output: take place_out,
+            clock: world.clock,
+            tasks,
+            seed: seed,
+            cap: 4u64,
+        ),
+        run_a4_mock_place,
+    )
+    let group = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        take host_link,
+        take commands,
+        tasks,
+        world.clock,
+        take front_routing_opt,
+        fn(take link, take inbox, take t, take c, take rt) -> Result[(), NetError] waits {
+            let mut cfg = std.http.defaults()
+            cfg.sockets_max = 4u64
+            run_front_group(
+                RoutedOnly,
+                take link,
+                t,
+                c,
+                take cfg,
+                GroupLimits(
+                    generation: 1u64,
+                    frame: 16384u64,
+                    reader_bytes: 262144u64,
+                    writer_bytes: 131072u64,
+                    scratch: 16384u64,
+                ),
+                Some(take inbox),
+                take rt,
+            )
+        },
+    )
+    host.sleep_until(world.clock, int.saturating_add(host.mono_ns(world.clock), 2000000u64))
+    let (take listener, addr) = result.unwrap(host.listen(world.net, std.net.localhost(0u16), 4u16))
+    FrontLawTarget(
+        world: take world,
+        dir: take dir,
+        dir_task: take dir_task,
+        place: take place,
+        group: take group,
+        control: take control,
+        listener: take listener,
+        addr,
+        target_tx: take target_tx,
+        target_rx: take target_rx,
+    )
+}
+
+fn h1_law_until(home: FrontLawTarget) -> Until {
+    At(home.world.clock, int.saturating_add(host.mono_ns(home.world.clock), 5000000000u64))
+}
+
+fn h1_law_stall(home: FrontLawTarget) waits {
+    let now = host.mono_ns(home.world.clock)
+    host.sleep_until(home.world.clock, int.saturating_add(now, H1_LAW_STALL_NS))
+}
+
+fn h1_law_fill(home: FrontLawTarget) {
+    while let Ok(()) = channel.try_send(home.target_tx, LinkRoom) {}
+}
+
+fn h1_law_stop(take home: FrontLawTarget) waits {
+    let FrontLawTarget(
+        world: take world,
+        dir: take dir,
+        dir_task: take dir_task,
+        place: take place,
+        group: take group,
+        ..,
+    ) = take home
+    h2_law_target_stop(take world, take group, take place, take dir, take dir_task)
+}
+
+fn h1_law_client(mut home: FrontLawTarget) -> (ReadHalf, WriteHalf) waits {
+    let client = result.unwrap(host.connect(home.world.net, home.addr, Never))
+    let (take server, peer) = result.unwrap(host.accept(mut home.listener, Never))
+    let now = host.mono_ns(home.world.clock)
+    let _ = channel.send(
+        home.control.events,
+        HandedClient(box.new(NetworkClient(take server, peer)), now),
+    )
+    net.split(take client)
+}
+
+// A client whose request body must arrive within `body_ms`.
+fn h1_law_timed_client(mut home: FrontLawTarget, body_ms: u64) -> (ReadHalf, WriteHalf) waits {
+    let client = result.unwrap(host.connect(home.world.net, home.addr, Never))
+    let (take server, peer) = result.unwrap(host.accept(mut home.listener, Never))
+    let (take from, take to) = net.split(take server)
+    let mut paths = edge_default_routes()
+    paths[0u64].body_timeout_ms = Some(body_ms)
+    let routes = option
+        .unwrap(compile_edge_routes([
+        EdgeFeedRow(
+            group: "default",
+            incarnation: 1u64,
+            names: [EdgeFeedName(name: "*.test", challenge: Dns01)],
+            forward: EdgeFeedHttp("default", take paths),
+        ),
+    ]))
+    let (closed, _): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let (wake, _): (Sender[EdgeEvent], Receiver[EdgeEvent]) = channel.new(1u64)
+    let lease = result
+        .unwrap(EdgeLease(
+        id: 1u64,
+        binding: EdgeBinding(
+            routes: arc.new(take routes),
+            sni: Some(string.from("web.test")),
+            owner: clone(b"default"),
+            attached: false,
+        ),
+        closed: take closed,
+        wake: HttpsWake(take wake),
+    ))
+    let arrival = EdgeClient(
+        take from,
+        take to,
+        peer,
+        None,
+        None,
+        Some(take lease),
+        list.new(),
+        false,
+    )
+    let now = host.mono_ns(home.world.clock)
+    let _ = channel.send(home.control.events, HandedClient(box.new(take arrival), now))
+    net.split(take client)
+}
+
+fn h1_law_opened(home: FrontLawTarget) -> Result[LegId, String] waits {
+    let until = h1_law_until(home)
+    loop {
+        match channel.receive_until(home.target_rx, until) {
+            Ok(RelayOpen(take leg)) => {
+                let RouteLeg(id, ..) = box.unbox(take leg)
+                return Ok(id)
+            },
+            Ok(_) => {},
+            Error(_) => return Error("a request was not handed to its Place"),
+        }
+    }
+}
+
+fn h1_law_order(home: FrontLawTarget, leg: LegId, take order: ClientReadOrder) waits {
+    let _ = channel.send(home.control.events, H1Order(leg.1, leg.2, take order))
+}
+
+// The next `count` body bytes in the order the Place takes them.
+fn h1_law_body(home: FrontLawTarget, count: u64) -> Result[Bytes, String] waits {
+    let until = h1_law_until(home)
+    let mut got: Bytes = list.new()
+    while list.len(got) < count {
+        match channel.receive_until(home.target_rx, until) {
+            Ok(ReadPart(session, data)) if session == H1_LAW_SESSION => list.append(mut got, data),
+            Ok(
+                RelayGone(_),
+            ) => return Error("the request ended after \(list.len(got)) of \(count) bytes"),
+            Ok(_) => {},
+            Error(_) => return Error("only \(list.len(got)) of \(count) bytes arrived"),
+        }
+    }
+    Ok(take got)
+}
+
+fn h1_law_gone(home: FrontLawTarget, leg: LegId) -> Result[(), String] waits {
+    let until = h1_law_until(home)
+    loop {
+        match channel.receive_until(home.target_rx, until) {
+            Ok(RelayGone(ended)) => {
+                assert(ended == leg)
+                return Ok(())
+            },
+            Ok(ReadPart(..)) => return Error("body bytes followed the request's last"),
+            Ok(_) => {},
+            Error(_) => return Error("the Place was not told that the client left"),
+        }
+    }
+}
+
+fn h1_law_measure(home: FrontLawTarget) -> Result[FrontChargeSample, String] waits {
+    let (
+        reply,
+        sampled,
+    ): (Sender[FrontChargeSample], Receiver[FrontChargeSample]) = channel.new(1u64)
+    let _ = channel.send(home.control.events, MeasureFront(take reply))
+    match channel.receive_until(sampled, h1_law_until(home)) {
+        Ok(take sample) => Ok(take sample),
+        Error(_) => Error("the group stopped answering"),
+    }
+}
+
+// What the client reads until the group closes the connection.
+fn h1_law_reply(mut from: ReadHalf, home: FrontLawTarget) -> Bytes waits {
+    let until = h1_law_until(home)
+    let mut got: Bytes = list.with_capacity(512u64)
+    while let Ok(n) = host.recv_bounded(mut from, mut got, 512u64 - list.len(got), until) {
+        if n == 0u64 {
+            break
+        }
+    }
+    take got
+}
+
+// Another connection of the same group is served: it learns that no such Place runs, not that
+// the group is full.
+fn h1_law_other(mut home: FrontLawTarget) -> Result[(), String] waits {
+    let (take from0, take to0) = h1_law_client(mut home)
+    let mut from = take from0
+    let mut to = take to0
+    let _ = h2_law_send(mut to, b"GET /place/absent/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let got = h1_law_reply(mut from, home)
+    if !list.ends_with(got, b"{\"refused\":\"place_unknown\"}") {
+        return Error("another connection of the group got \(string.lossy_utf8(got))")
+    }
+    Ok(())
+}
+
+fn h1_law_sender(tasks: Tasks, take to: WriteHalf, take data: Bytes) -> Task[WriteHalf] {
+    task.spawn(
+        tasks,
+        bytes 4194304u64,
+        take to,
+        take data,
+        fn(take sink: WriteHalf, take all: Bytes) -> WriteHalf waits {
+            let mut w = take sink
+            let _ = h2_law_send(mut w, all)
+            take w
+        },
+    )
+}
+
+fn h1_law_upload(chunked: bool, count: u64) -> (Bytes, Bytes) {
+    let body = h2_backpressure_pattern(count, 5u64)
+    let mut wire: Bytes = list.new()
+    let mut head = string.from("POST /place/target/up HTTP/1.1\r\nHost: web.test\r\n")
+    if !chunked {
+        string.push(mut head, "Content-Length: \(count)\r\n\r\n")
+        return (string.into_bytes(take head), take body)
+    }
+    string.push(mut head, "Transfer-Encoding: chunked\r\n\r\n")
+    let mut at = 0u64
+    while at < count {
+        // 4,096 bytes a chunk, so that chunk edges fall inside socket reads.
+        let end = order.min(at + 4096u64, count)
+        if end - at == 4096u64 {
+            list.append(mut wire, b"1000\r\n")
+            list.append(mut wire, list.slice(body, at, end))
+            list.append(mut wire, b"\r\n")
+        } else {
+            for i in at .. end {
+                list.append(mut wire, b"1\r\n")
+                list.push(mut wire, body[i])
+                list.append(mut wire, b"\r\n")
+            }
+        }
+        at = end
+    }
+    list.append(mut wire, b"0\r\n\r\n")
+    (string.into_bytes(take head), take wire)
+}
+
+// The Place's inbox is full while the head and the body go by, and again when the body's last
+// bytes are due. The client leaves before those are taken.
+fn h1_law_full_inbox_upload(tasks: Tasks, chunked: bool) -> Result[(), String] waits {
+    let mut home = front_law_target(tasks, 30401u64, 1u64)
+    let (take from, take to) = h1_law_client(mut home)
+    let (take head, take body) = h1_law_upload(chunked, 1048579u64)
+    let last = 5u64
+    let first = list.len(body) - last
+    let mut early = clone(head)
+    list.append(mut early, list.slice(body, 0u64, first))
+    let sender = h1_law_sender(tasks, take to, take early)
+    let leg = h1_law_opened(home)?
+    let before = h1_law_measure(home)?
+    h1_law_fill(home)
+    // The Place's credit covers the whole request and arrives while its inbox is full.
+    for _ in 0 .. 4u64 {
+        h1_law_order(home, leg, ReadCredit(H1_LAW_SESSION, 524288u64))
+        h1_law_stall(home)
+    }
+    let waiting = h1_law_measure(home)?
+    if waiting.connections != 1u64 {
+        return Error("a full inbox ended the upload")
+    }
+    if before.free > waiting.free && before.free - waiting.free > 65536u64 {
+        return Error("the waiting upload took \(before.free - waiting.free) bytes")
+    }
+    h1_law_other(mut home)?
+    // The Place's own path has no `/place/target` in front.
+    let cut = list.len(head) - 13u64
+    let got = h1_law_body(home, cut + first)?
+    if list.slice(got, 0u64, 9u64) != b"POST /up " {
+        return Error("the request's head changed")
+    }
+    if list.slice(got, cut, cut + first) != list.slice(body, 0u64, first) {
+        return Error("the body changed on its way")
+    }
+    let mut client = result.unwrap(task.join(take sender))
+    h1_law_fill(home)
+    if !h2_law_send(mut client, list.slice(body, first, first + last)) {
+        return Error("the body's end was not taken")
+    }
+    h1_law_stall(home)
+    let _ = take client
+    let _ = take from
+    h1_law_stall(home)
+    let end = h1_law_body(home, last)?
+    if end != list.slice(body, first, first + last) {
+        return Error("the body's end changed on its way")
+    }
+    h1_law_gone(home, leg)?
+    h1_law_stop(take home)
+    Ok(())
+}
+
+@test
+fn front_h1_full_inbox_keeps_a_fixed_length_upload(tasks: Tasks) -> Result[(), String] waits {
+    h1_law_full_inbox_upload(tasks, false)
+}
+
+@test
+fn front_h1_full_inbox_keeps_a_chunked_upload(tasks: Tasks) -> Result[(), String] waits {
+    h1_law_full_inbox_upload(tasks, true)
+}
+
+// The group has four slots, so a slot that one of the rounds keeps refuses a later round.
+@test
+fn front_h1_clients_that_leave_a_full_inbox_free_their_slots(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut home = front_law_target(tasks, 30402u64, 1u64)
+    let (take head, take body) = h1_law_upload(false, 50000u64)
+    for _ in 0 .. 9u64 {
+        let (take from, take to) = h1_law_client(mut home)
+        let mut client = take to
+        if !h2_law_send(mut client, head) {
+            return Error("a client was refused")
+        }
+        let leg = h1_law_opened(home)?
+        h1_law_fill(home)
+        h1_law_order(home, leg, ReadCredit(H1_LAW_SESSION, 1048576u64))
+        if !h2_law_send(mut client, list.slice(body, 0u64, 30000u64)) {
+            return Error("a client was cut off")
+        }
+        h1_law_stall(home)
+        let _ = take client
+        let _ = take from
+        h1_law_stall(home)
+        let got = h1_law_body(home, list.len(head) - 13u64 + 30000u64)?
+        if list.slice(got, list.len(head) - 13u64, list.len(got))
+            != list.slice(body, 0u64, 30000u64) {
+            return Error("the bytes sent before the client left changed")
+        }
+        h1_law_gone(home, leg)?
+    }
+    h1_law_stop(take home)
+    Ok(())
+}
+
+// A Place that never takes anything: each upload ends at its own deadline, and its slot
+// comes back once the Place's inbox is gone.
+@test
+fn front_h1_upload_to_a_stuck_place_ends_at_its_deadline(tasks: Tasks) -> Result[(), String] waits {
+    let mut home = front_law_target(tasks, 30403u64, 1u64)
+    let (take head, take body) = h1_law_upload(false, 50000u64)
+    let mut froms: List[ReadHalf] = list.new()
+    let mut tos: List[WriteHalf] = list.new()
+    let mut legs: List[LegId] = list.new()
+    for _ in 0 .. 4u64 {
+        let (take from, take to0) = h1_law_timed_client(mut home, 400u64)
+        let mut to = take to0
+        if !h2_law_send(mut to, head) {
+            return Error("a client was refused")
+        }
+        list.push(mut legs, h1_law_opened(home)?)
+        list.push(mut froms, take from)
+        list.push(mut tos, take to)
+    }
+    h1_law_fill(home)
+    for i in 0 .. 4u64 {
+        h1_law_order(home, legs[i], ReadCredit(H1_LAW_SESSION, 1048576u64))
+        let _ = h2_law_send(mut tos[i], list.slice(body, 0u64, 30000u64))
+    }
+    for i in 0 .. 4u64 {
+        let got = h1_law_reply(mut froms[i], home)
+        if !list.starts_with(got, b"HTTP/1.1 408 ") {
+            return Error("an upload that waited past its deadline got \(string.lossy_utf8(got))")
+        }
+    }
+    let _ = take froms
+    let _ = take tos
+    let end = int.saturating_add(host.mono_ns(home.world.clock), 5000000000u64)
+    while h1_law_measure(home)?.connections != 0u64 {
+        if host.mono_ns(home.world.clock) >= end {
+            return Error("an upload outlived its deadline")
+        }
+        h1_law_stall(home)
+    }
+    let (unused_tx, unused_rx): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(1u64)
+    let _ = replace(mut home.target_tx, take unused_tx)
+    let _ = replace(mut home.target_rx, take unused_rx)
+    h1_law_stall(home)
+    h1_law_other(mut home)?
+    h1_law_stop(take home)
+    Ok(())
+}
+
+fn h1_law_upgrade() -> Bytes {
+    b"GET /place/target/ws HTTP/1.1\r\nHost: web.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+}
+
+// The WebSocket pieces that reach the Place, up to `count` bytes, or its end for zero. Each
+// piece costs the Place one `FrameCredit` and finds the inbox full.
+fn h1_law_pieces(home: FrontLawTarget, leg: LegId, count: u64) -> Result[Bytes, String] waits {
+    let mut got: Bytes = list.new()
+    loop {
+        match channel.receive_until(home.target_rx, h1_law_until(home)) {
+            Ok(RelayedRowPiece(session, data)) if session == H1_LAW_SESSION => {
+                list.append(mut got, data)
+                if count != 0u64 && list.len(got) >= count {
+                    return Ok(take got)
+                }
+                h1_law_fill(home)
+                h1_law_order(home, leg, FrameCredit(std.wsock.RECEIVE_LOAN_BYTES))
+                h1_law_stall(home)
+            },
+            Ok(RelayedRowEnd(session)) if session == H1_LAW_SESSION => {
+                if count == 0u64 {
+                    return Ok(take got)
+                }
+                return Error("the end came after \(list.len(got)) of \(count) bytes")
+            },
+            Ok(RelayGone(_)) => return Error("a full inbox ended the WebSocket"),
+            Ok(_) => {},
+            Error(_) => return Error("only \(list.len(got)) of \(count) bytes arrived"),
+        }
+    }
+}
+
+@test
+fn front_h1_full_inbox_keeps_an_upgraded_stream(tasks: Tasks) -> Result[(), String] waits {
+    let mut home = front_law_target(tasks, 30404u64, 1u64)
+    let (take from, take to0) = h1_law_client(mut home)
+    let mut to = take to0
+    if !h2_law_send(mut to, h1_law_upgrade()) {
+        return Error("the client was refused")
+    }
+    let leg = h1_law_opened(home)?
+    let head = list.len(h1_law_upgrade()) - 13u64
+    h1_law_order(home, leg, ReadCredit(H1_LAW_SESSION, head))
+    let _ = h1_law_body(home, head)?
+    let sent = h2_backpressure_pattern(1048579u64, 9u64)
+    let sender = h1_law_sender(tasks, take to, clone(sent))
+    let before = h1_law_measure(home)?
+    h1_law_fill(home)
+    h1_law_order(home, leg, UpgradeClient)
+    for _ in 0 .. 4u64 {
+        h1_law_order(home, leg, ReadCredit(H1_LAW_SESSION, 524288u64))
+        h1_law_stall(home)
+    }
+    let waiting = h1_law_measure(home)?
+    if waiting.connections != 1u64 {
+        return Error("a full inbox ended the upgraded stream")
+    }
+    if before.free > waiting.free && before.free - waiting.free > 65536u64 {
+        return Error("the waiting stream took \(before.free - waiting.free) bytes")
+    }
+    if h1_law_body(home, list.len(sent))? != sent {
+        return Error("the stream changed on its way")
+    }
+    let _ = task.join(take sender)
+    let _ = take from
+    h1_law_gone(home, leg)?
+    h1_law_stop(take home)
+    Ok(())
+}
+
+// A WebSocket whose frames the Place's group decodes: the bytes read with the head, a later
+// piece and the end each meet a full inbox.
+@test
+fn front_h1_full_inbox_keeps_framed_pieces_before_their_end(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut home = front_law_target(tasks, 30405u64, 1u64)
+    let (take from, take to0) = h1_law_client(mut home)
+    let mut to = take to0
+    let mut opening = h1_law_upgrade()
+    list.append(mut opening, b"early")
+    if !h2_law_send(mut to, opening) {
+        return Error("the client was refused")
+    }
+    let leg = h1_law_opened(home)?
+    let head = list.len(h1_law_upgrade()) - 13u64
+    h1_law_order(home, leg, ReadCredit(H1_LAW_SESSION, head))
+    let _ = h1_law_body(home, head)?
+    let later = h2_backpressure_pattern(3000u64, 11u64)
+    h1_law_fill(home)
+    h1_law_order(home, leg, FrameClient)
+    h1_law_stall(home)
+    if h1_law_pieces(home, leg, 5u64)? != b"early" {
+        return Error("the bytes read with the head changed on their way")
+    }
+    if !h2_law_send(mut to, later) {
+        return Error("the client was cut off")
+    }
+    let _ = take to
+    h1_law_fill(home)
+    h1_law_order(home, leg, FrameCredit(std.wsock.RECEIVE_LOAN_BYTES))
+    h1_law_stall(home)
+    if h1_law_pieces(home, leg, 0u64)? != later {
+        return Error("the stream changed on its way")
+    }
+    let _ = take from
+    h1_law_stop(take home)
+    Ok(())
+}
