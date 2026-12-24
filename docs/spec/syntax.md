@@ -38,7 +38,9 @@ pub opaque const where true false bytes
 
 A keyword can name a record field or a labelled variant payload. It can be written as a
 constructor or pattern label, or as the field of a projection after a `.`. A record field
-may also use a keyword as its former name after `was`. In other positions a keyword cannot
+may also use a keyword as its former name after `was` or as a member of a part path.
+`parts` is contextual before `{` after record fields or a bodyless core record header.
+It remains an ordinary name elsewhere. In other positions a keyword cannot
 be used as a name. These words are contextual and ordinary elsewhere: `drop` after a resource declaration; `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `integer`, `float`, `byte_array`, `packed`,
 `streamable`, `codec` and `inert` in a bound list; `via` after a bound list, and `to` and `from` in
 its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
@@ -169,8 +171,9 @@ No semicolons are inserted. These rules use syntax only:
      however its lines break.
    - `;` always ends a statement, and a match arm's expression continues as a statement's
      does (rule 7).
-4. These continue across newlines and comments: `else` after an `if` block; `drop` after a
-   resource declaration; `->`, `waits`, `where`, `in` and a body `{` after a
+4. These continue across newlines and comments: `else` after an `if` block; `parts {` after
+   record fields or a bodyless core record header; `drop` after a resource declaration
+   including its optional parts; `->`, `waits`, `where`, `in` and a body `{` after a
    function header that has no body yet. A closure result arrow may also start its own line.
 5. `;` ends a statement explicitly. `}` and the end of file end a pending complete
    statement, so no END is needed before them. Two statements on one line are always
@@ -277,7 +280,10 @@ const-def   = "const", name, ":", type, "=", expression ;
 function    = "fn", name, fn-header, block ;
 fn-header   = [ generics ], "(", list(parameter), ")", [ "->", type ],
               [ "waits" ], [ "noalloc" ], [ outlives ] ;
-parameter   = [ "take" | "mut" | "bytes" | "steps" ], parameter-name, ":", type ;
+parameter   = [ "take" | "mut" | "bytes" | "steps" ], parameter-name, ":", type, [ param-parts ] ;
+param-parts = "{", nonempty(part-access), "}" ;
+part-access = [ "mut" ], part-path ;
+part-path   = member-name, { ".", member-name } ;
 parameter-name = name | "_" ;
 generics    = "[", nonempty(generic), "]" ;
 generic     = name, [ ":", bounds ] | "in", name ;
@@ -290,7 +296,11 @@ outlives    = "where", place, ":", place, { ",", place, ":", place } ;
 type-def    = [ "resource" | "scoped" ], "type", name, [ generics ],
               ( ":", bounds, { former }, [ via ] | { former } ), [ "grant", "bytes", integer ],
               [ former ],   (* only when none stands earlier *)
-              ( fields | "=", type-rhs | empty ), [ drop ] ;
+              ( fields, [ parts ] | "=", type-rhs | [ parts ] ), [ drop ] ;
+parts       = "parts", "{", part-def, { entry-sep, part-def }, [ entry-sep ], "}" ;
+part-def    = name, "=", part-rhs | name ;
+part-rhs    = part-member | "{", nonempty(part-member), "}" ;
+part-member = member-name, { ".", member-name } ;
 member-name = name | keyword ;   (* LANG-2 *)
 fields      = "{", [ field, { entry-sep, field }, [ entry-sep ] ], "}" ;
 via         = "via", type, "(", "to", ":", name, ",", "from", ":", name, ")" ;
@@ -311,7 +321,7 @@ drop        = "drop", "(", name, ")", [ "noalloc" ], block ;
 type        = type-atom, [ "in", place ] ;
 slot-type   = type-atom, [ anchor ] ;
 anchor      = "in", place, { ",", place } ;
-place       = name, { ".", name } ;
+place       = name, { ".", member-name } ;
 type-atom   = type-path, [ "[", nonempty(type-arg), "]" ]
             | "(", ")" | "(", type, ")" | "(", type, ",", list(type), ")"
             | [ ( "scoped" | "own" ), [ "[", callable-bound, { "+", callable-bound }, "]" ] ],
@@ -453,7 +463,18 @@ parameter's mark. A parameter marked
 a name in a parameter and before a name, an integer, `if`, `match`, `true` or `false` in an
 argument. An item that begins `clone` is a clone body ([MEM-17](memory.md#mem-17-clone)). An
 expression has no postfix `in`: `e in r` is refused by [MEM-2](memory.md#mem-2-region-data). In a file of the package `core` ([core](core.md)) a function may end at
-its header, with no body, and a type with no body is built in. A function of a foreign
+its header, with no body, and a type with no body is built in.
+
+Only records declare parts. A definition gives a single member such as `state = session.state`
+or a nonempty set such as `commands = {session.commands, next_handle}`. Only a bodyless
+core record in a signature unit lists bare part names, with no definitions. A part list
+must contain at least one entry. Only parameters of top-level `fn` declarations can have
+`param-parts`. A clone hook, closure or callable type cannot use them. In a part access,
+`mut` marks a write when followed by a member name. A result or slot can name a dotted
+place such as `in r.data`, including in `R[in r.a, in r.b]`. The special result spelling
+`in source(r)` accepts one bare parameter name ([OWN-20](ownership.md#own-20-scoped-results-name-their-anchor)).
+
+A function of a foreign
 module ([FFI-2](foreign.md#ffi-2-foreign-modules)) ends at its header too. In any other place a
 function without a body is refused here, at the end of its header. Malformed syntax with no
 more specific rule is LANG-5.

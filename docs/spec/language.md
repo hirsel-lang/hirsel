@@ -54,6 +54,11 @@ inferred parameter types and after a parameter mode. LANG-2 reports the reserved
 word at its token when it appears in a parameter name position in
 [LANG-5](syntax.md#lang-5-grammar).
 
+Record part names are distinct within their record. A part may share a field's name
+only when that field alone is its complete definition, as in `data = data` or
+`data = {data}`. Declaring a part gives no permission to project its members as
+values. [OWN-9](ownership.md#own-9-overlap) defines their expansion.
+
 A generic function's body resolves its names where it is declared, whether or not anything
 instantiates it. A name that depends on a type parameter, such as a field of a `T` value,
 is resolved at each instance.
@@ -200,9 +205,27 @@ fn g() -> env.EnvError { let e: env.EnvError = NotUtf8; e } // the fix: an expec
 
 Every top-level function writes a complete signature: parameter names, modes and types,
 the result type and its anchors ([OWN-20](ownership.md#own-20-scoped-results-name-their-anchor)),
-`waits` and region outlives clauses ([MEM-6](memory.md#mem-6-roots)). Checking a body reads that body, the signatures and type
-summaries ([OWN-2](ownership.md#own-2-type-summaries)) it names. Ordinary calls take their
-checking facts from the callee's signature.
+`waits` and region outlives clauses ([MEM-6](memory.md#mem-6-roots)). Checking a body
+uses the signatures, borrow summaries and [type summaries](ownership.md#own-2-type-summaries)
+it names.
+
+For a `pub fn`, an unrefined borrowed parameter permits a whole read or, for `mut`, a
+whole write. A bare result anchor `in r` covers the whole argument. The same promises
+apply to callers in the defining unit. A written refinement such as
+`mut r: Reader {data, mut cursor}` or a dotted result anchor such as `in r.data`
+sets a checked upper bound at every visibility, including on an uninstantiated generic.
+
+For direct calls to `fn` and `pkg fn` without these bounds, infer the field reads and
+exclusive writes of each borrowed record parameter and the result paths within each
+written root. Include calls through helpers, captures, branches, error exits and cleanup.
+Resolve mutually recursive functions together until their summaries stabilize. Preserve
+arbitrary finite inline nesting. Widen only a path that grows through recursion or loses
+a known projection, using a containing prefix. An uncertain origin within a written
+root uses that whole root. A function with inferred access can still be used as a
+function value. Calls through a callable type, closures, foreign calls and unknown
+callees use whole access at each actual argument. A body edit that changes an inferred
+summary can change whether a caller checks.
+
 The transform-fragment check for a `StaticFn` given to `flow.stage`
 ([CONC-14](tasks.md#conc-14-flows)) also reads each body in the instance set
 [PROG-9](programs.md#prog-9-code-descriptors) defines. Editing a dependency's body

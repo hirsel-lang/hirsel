@@ -1,0 +1,342 @@
+pub const LOAN_PARTIAL: u8 = 3
+
+pub type FieldPath = List[u32]
+
+pub type ParamAccess: codec + key {
+    reads: List[FieldPath],
+    writes: List[FieldPath],
+}
+
+pub type AccessKind: plain + key = WholeRead | WholeWrite | Partial
+
+pub type ResultOrigin: codec + key {
+    param: u32,
+    path: FieldPath,
+}
+
+pub type BorrowContract: codec + key {
+    params: List[ParamAccess],
+    results: List[ResultOrigin],
+    source_result: bool,
+}
+
+pub type SurfacePartPerm: codec + key {
+    path: List[String],
+    mutable: bool,
+}
+
+pub type SurfaceParamAccess: codec + key {
+    whole: bool,
+    parts: List[SurfacePartPerm],
+}
+
+pub type SurfaceContract: codec + key {
+    params: List[SurfaceParamAccess],
+    result_anchor: Option[(u32, List[String])],
+    source_result: bool,
+}
+
+pub fn path_compare(a: FieldPath, b: FieldPath) -> Order {
+    for i in 0u64 .. list.len(a) {
+        if i == list.len(b) {
+            return Greater
+        }
+        if a[i] != b[i] {
+            return order.compare(a[i], b[i])
+        }
+    }
+    order.compare(list.len(a), list.len(b))
+}
+
+pub fn path_is_prefix(prefix: FieldPath, full: FieldPath) -> bool {
+    if list.len(prefix) > list.len(full) {
+        return false
+    }
+    for i in 0u64 .. list.len(prefix) {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn path_overlaps(a: FieldPath, b: FieldPath) -> bool {
+    path_is_prefix(a, b) || path_is_prefix(b, a)
+}
+
+fn normalize_paths(mut paths: List[FieldPath]) {
+    list.sort_stable(mut paths, path_compare)
+    list.dedup_by(mut paths, path_is_prefix)
+}
+
+fn covered(paths: List[FieldPath], path: FieldPath) -> bool {
+    match list.binary_search_by(
+        paths,
+        scoped fn(p: FieldPath) -> Order {
+            path_compare(p, path)
+        },
+    ) {
+        Ok(_) => true,
+        Error(i) => i > 0 && path_is_prefix(paths[i - 1], path),
+    }
+}
+
+fn remove_written(mut reads: List[FieldPath], writes: List[FieldPath]) {
+    list.retain(
+        mut reads,
+        scoped fn(p: FieldPath) -> bool {
+            !covered(writes, p)
+        },
+    )
+}
+
+pub fn normalize_access(mut a: ParamAccess) {
+    normalize_paths(mut a.reads)
+    normalize_paths(mut a.writes)
+    remove_written(mut a.reads, a.writes)
+}
+
+pub fn access_kind(a: ParamAccess) -> AccessKind {
+    if !list.is_empty(a.writes) && list.is_empty(a.writes[0]) {
+        return WholeWrite
+    }
+    if list.is_empty(a.writes) && !list.is_empty(a.reads) && list.is_empty(a.reads[0]) {
+        return WholeRead
+    }
+    Partial
+}
+
+pub fn access_covered_by(witnessed: ParamAccess, ceiling: ParamAccess) -> bool {
+    for r in witnessed.reads {
+        if !covered(ceiling.reads, r) && !covered(ceiling.writes, r) {
+            return false
+        }
+    }
+    for w in witnessed.writes {
+        if !covered(ceiling.writes, w) {
+            return false
+        }
+    }
+    true
+}
+
+fn overlaps(a: List[FieldPath], b: List[FieldPath]) -> bool {
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(a) && j < list.len(b) {
+        if path_overlaps(a[i], b[j]) {
+            return true
+        }
+        if path_compare(a[i], b[j]) == Less {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    false
+}
+
+pub fn access_conflicts(a: ParamAccess, b: ParamAccess) -> bool {
+    overlaps(a.writes, b.reads) || overlaps(b.writes, a.reads) || overlaps(a.writes, b.writes)
+}
+
+pub fn access_union(a: ParamAccess, b: ParamAccess) -> ParamAccess {
+    let mut out = clone(a)
+    for p in b.reads {
+        list.push(mut out.reads, clone(p))
+    }
+    for p in b.writes {
+        list.push(mut out.writes, clone(p))
+    }
+    normalize_access(mut out)
+    take out
+}
+
+fn extend_paths(prefix: FieldPath, paths: List[FieldPath]) -> List[FieldPath] {
+    let mut out: List[FieldPath] = list.with_capacity(list.len(paths))
+    for p in paths {
+        let mut path = clone(prefix)
+        list.append(mut path, p)
+        list.push(mut out, take path)
+    }
+    take out
+}
+
+pub fn access_extend(prefix: FieldPath, sub: ParamAccess) -> ParamAccess {
+    ParamAccess(reads: extend_paths(prefix, sub.reads), writes: extend_paths(prefix, sub.writes))
+}
+
+pub fn origin_covered_by(witnessed: ResultOrigin, ceiling: ResultOrigin) -> bool {
+    witnessed.param == ceiling.param && path_is_prefix(ceiling.path, witnessed.path)
+}
+
+pub fn normalize_origins(mut origins: List[ResultOrigin]) {
+    list.sort_stable(
+        mut origins,
+        scoped fn(a: ResultOrigin, b: ResultOrigin) -> Order {
+            if a.param == b.param {
+                path_compare(a.path, b.path)
+            } else {
+                order.compare(a.param, b.param)
+            }
+        },
+    )
+    list.dedup_by(
+        mut origins,
+        scoped fn(a: ResultOrigin, b: ResultOrigin) -> bool {
+            origin_covered_by(b, a)
+        },
+    )
+}
+
+fn write_path(mut out: Bytes, path: FieldPath) {
+    bytebuf.append_uleb(mut out, list.len(path))
+    for step in path {
+        list.put_word_le(mut out, step)
+    }
+}
+
+fn write_access(mut out: Bytes, a: ParamAccess) {
+    bytebuf.append_uleb(mut out, list.len(a.reads))
+    for path in a.reads {
+        write_path(mut out, path)
+    }
+    bytebuf.append_uleb(mut out, list.len(a.writes))
+    for path in a.writes {
+        write_path(mut out, path)
+    }
+}
+
+fn canonical(paths: List[FieldPath]) -> bool {
+    for i in 0u64 .. list.len(paths) {
+        if i > 0
+            && (
+                path_compare(paths[i - 1], paths[i]) != Less
+                    || path_is_prefix(paths[i - 1], paths[i])
+            ) {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_partial(a: ParamAccess) -> bool {
+    if access_kind(a) != Partial || !canonical(a.reads) || !canonical(a.writes) {
+        return false
+    }
+    for r in a.reads {
+        if covered(a.writes, r) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn encode_param_access(mut out: Bytes, a: ParamAccess) -> bool {
+    if !valid_partial(a) {
+        return false
+    }
+    write_access(mut out, a)
+    true
+}
+
+fn scan_paths(
+    mut c: std.cursor.Cursor,
+    remaining: u64,
+    depth: u64,
+) -> Result[u64, std.cursor.Error] {
+    let count = std.cursor.uleb(mut c)?
+    if count > remaining {
+        return Error(Limit)
+    }
+    if count > std.cursor.remaining(c) {
+        return Error(Short)
+    }
+    for _ in 0u64 .. count {
+        let n = std.cursor.uleb(mut c)?
+        if n > depth {
+            return Error(Limit)
+        }
+        if n > std.cursor.remaining(c) / 4 {
+            return Error(Short)
+        }
+        let _ = std.cursor.take_bytes(mut c, n * 4)?
+    }
+    Ok(count)
+}
+
+fn read_paths(mut c: std.cursor.Cursor) -> Result[List[FieldPath], std.cursor.Error] {
+    let count = std.cursor.uleb(mut c)?
+    let mut paths: List[FieldPath] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let n = std.cursor.uleb(mut c)?
+        let mut path: FieldPath = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            list.push(mut path, std.cursor.take_le::[u32](mut c)?)
+        }
+        list.push(mut paths, take path)
+    }
+    Ok(take paths)
+}
+
+fn read_access(
+    raw: Bytes,
+    at: u64,
+    max_paths: u64,
+    max_depth: u64,
+) -> Result[(ParamAccess, u64), std.cursor.Error] {
+    let mut scan = std.cursor.over(raw, at, list.len(raw))?
+    let reads = scan_paths(mut scan, max_paths, max_depth)?
+    let _ = scan_paths(mut scan, max_paths - reads, max_depth)?
+    let end = list.len(raw) - std.cursor.remaining(scan)
+    let mut c = std.cursor.over(raw, at, end)?
+    let a = ParamAccess(reads: read_paths(mut c)?, writes: read_paths(mut c)?)
+    if !valid_partial(a) {
+        return Error(NonCanonical)
+    }
+    Ok((take a, end))
+}
+
+pub fn decode_param_access(
+    raw: Bytes,
+    mut at: u64,
+    max_paths: u64,
+    max_depth: u64,
+) -> Result[ParamAccess, String] {
+    let (take access, end) = read_access(raw, at, max_paths, max_depth)
+        ?=> |why| match why {
+            Limit => "partial loan exceeds path budget",
+            NonCanonical => "noncanonical partial loan",
+            _ => "invalid partial loan encoding",
+        }
+    at = end
+    Ok(take access)
+}
+
+pub fn hash_param_access(a: ParamAccess) -> Inline[u8, 32] {
+    let mut out: Bytes = []
+    write_access(mut out, a)
+    std.digest.domain_hash(b"hirsel.param-access.v1", out)
+}
+
+pub fn hash_borrow_contract(contract: BorrowContract) -> Inline[u8, 32] {
+    let mut out: Bytes = []
+    bytebuf.append_uleb(mut out, list.len(contract.params))
+    for a in contract.params {
+        write_access(mut out, a)
+    }
+    bytebuf.append_uleb(mut out, list.len(contract.results))
+    for origin in contract.results {
+        list.put_word_le(mut out, origin.param)
+        write_path(mut out, origin.path)
+    }
+    list.push(
+        mut out,
+        if contract.source_result {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    std.digest.domain_hash(b"hirsel.borrow-contract.v1", out)
+}

@@ -180,3 +180,191 @@ fn missing_values(raw: Bytes, saved: Bytes) -> Option[u64] {
     }
     Some(missing)
 }
+
+fn field_path_text(m: Module, path: Range) -> String {
+    let mut out = ""
+    for i in 0u32 .. path.len {
+        if i > 0 {
+            string.push(mut out, ".")
+        }
+        let raw = spelling(m, m.path_tokens[int.widen(path.start + i)])
+        let Some(s) = string.view_utf8(raw) else {
+            fail("path token")
+        }
+        string.push(mut out, s)
+    }
+    take out
+}
+
+fn check_field_rows(m: Module, record: u64, function: u64) {
+    let parts = m.records[record].parts
+    assert(parts.len == 2)
+    let state = m.record_parts[int.widen(parts.start)]
+    let commands = m.record_parts[int.widen(parts.start + 1)]
+    assert(spelling(m, state.name) == b"state" && state.members.len == 1)
+    assert(spelling(m, commands.name) == b"commands" && commands.members.len == 2)
+    assert(
+        field_path_text(m, m.part_members[int.widen(state.members.start)].path) == "session.state",
+    )
+    assert(
+        field_path_text(m, m.part_members[int.widen(commands.members.start)].path)
+            == "session.commands",
+    )
+    assert(
+        field_path_text(m, m.part_members[int.widen(commands.members.start + 1)].path)
+            == "next_handle",
+    )
+    let f = m.functions[function]
+    let r = m.params[int.widen(f.params.start)]
+    assert(r.mode == MUT && r.parts.len == 2)
+    let a = m.param_parts[int.widen(r.parts.start)]
+    let b = m.param_parts[int.widen(r.parts.start + 1)]
+    assert(!a.mutable && field_path_text(m, a.path) == "state")
+    assert(b.mutable && field_path_text(m, b.path) == "commands")
+    let Some(t) = f.result else {
+        fail("result")
+    }
+    assert(spelling(m, t.anchor) == b"r" && field_path_text(m, anchor_path(m, t)) == "a.b")
+}
+
+@test
+fn field_borrow_parse_copy_wire_replay() -> Result[(), String] {
+    let prefix =
+        b"type Other { a: X } parts { one = a }\nfn other(x: Other {one}) -> X in x.one { x.a }\n"
+    let raw =
+        b"pub opaque type Live { session: S, next_handle: u64 }\nparts { state = session.state\ncommands = {session.commands, next_handle} }\nfn get(mut r: Live {state, mut commands}) -> View[Bytes] in r.a.b { let v: V in r.a = x; v }\nfn pair(r: Live) -> R[in r.a, in r.b] { x }\n"
+    let names: List[String] = ["a.hirsel", "b.hirsel"]
+    let owners: List[Owner] = [Owner(package: 0, module: ["a"]), Owner(package: 0, module: ["b"])]
+    let packages: List[Package] = [Package(id: "", root: "", aliases: [])]
+    let mut joined = clone(prefix)
+    list.append(mut joined, raw)
+    let ends: List[u64] = [list.len(prefix), list.len(joined)]
+    let limit = 1048576u64
+    let mut serial = read_units(clone(joined), names, owners, ends, clone(packages), limit)
+        ?=> |_| "serial"
+    check_field_rows(serial, 1, 1)
+    let Some(pair) = serial.functions[2].result else {
+        fail("pair")
+    }
+    let Named(args: args, ..) = type_expr_of(serial, pair) else {
+        fail("scoped")
+    }
+    assert(
+        field_path_text(serial, anchor_path(serial, serial.type_args[int.widen(args.start)]))
+            == "a",
+    )
+    assert(
+        field_path_text(serial, anchor_path(serial, serial.type_args[int.widen(args.start + 1)]))
+            == "b",
+    )
+    let Let(ty: Some(slot), ..) = serial.stmts[0] else {
+        fail("slot")
+    }
+    assert(field_path_text(serial, anchor_path(serial, slot)) == "a")
+    let before = extent(serial)
+    let r = copy_record(mut serial, 1)
+    let f = copy_function(mut serial, 1)
+    check_field_rows(serial, int.widen(r), int.widen(f))
+    cut(mut serial, before)
+    assert(extent(serial) == before)
+    let mut wire: Bytes = []
+    let mut offsets: List[u64] = []
+    for piece in [clone(prefix), clone(raw)] {
+        list.push(mut offsets, list.len(wire))
+        let tokens = lex.scan_source(piece, limit) ?=> |_| "scan"
+        assert(parse_unit_wire(piece, tokens, false, false, mut wire))
+    }
+    let parallel = assemble_parallel_units(
+        clone(joined),
+        names,
+        owners,
+        ends,
+        clone(packages),
+        limit,
+        [],
+        2,
+        [0, 0],
+        [take wire],
+        offsets,
+    )
+        ?=> |_| "parallel"
+    check_field_rows(parallel, 1, 1)
+    let mut old = reads(true)
+    let mut first = b"type P { x: Y }\n"
+    let start = list.len(first)
+    list.append(mut first, raw)
+    let first_ends: List[u64] = [start, list.len(first)]
+    let _ = read_cached(
+        take first,
+        names,
+        owners,
+        first_ends,
+        clone(packages),
+        limit,
+        [],
+        saved_units(reads(false)),
+        mut old,
+        None,
+    )
+        ?=> |_| "initial"
+    let mut next = reads(true)
+    let replay = read_cached(
+        take joined,
+        names,
+        owners,
+        ends,
+        take packages,
+        limit,
+        [],
+        saved_units(old),
+        mut next,
+        None,
+    )
+        ?=> |_| "replay"
+    assert(read_work(next).replayed == 1)
+    check_field_rows(replay, 1, 1)
+    assert(serial.path_tokens == parallel.path_tokens && serial.path_tokens == replay.path_tokens)
+    assert(
+        serial.anchor_paths == parallel.anchor_paths && serial.anchor_paths == replay.anchor_paths,
+    )
+    assert(serial.param_parts == parallel.param_parts && serial.param_parts == replay.param_parts)
+    assert(
+        serial.record_parts == parallel.record_parts && serial.record_parts == replay.record_parts,
+    )
+    assert(
+        serial.part_members == parallel.part_members && serial.part_members == replay.part_members,
+    )
+    Ok(())
+}
+
+@test
+fn field_borrow_grammar() -> Result[(), String] {
+    let d = read_document(
+        b"pub type Reader parts {data, cursor}\npub fn next(mut r: Reader {data, mut cursor}) -> View[Bytes] in r.data",
+        4096,
+        Signatures,
+    )
+        ?=> |_| "core signature"
+    assert(d.records[0].parts.len == 2 && d.record_parts[0].members.len == 0)
+    assert(d.params[0].parts.len == 2)
+    assert(d.param_parts[1].mutable && list.len(d.anchor_paths) == 1)
+    assert(result.is_ok(read(b"fn parts(parts: T) -> T { parts }", 4096)))
+    assert(result.is_ok(read(b"resource type R { f: T } parts { item = {f} } drop(r) {}", 4096)))
+    for raw in [
+        b"type R parts {data}",
+        b"type R {} parts {}",
+        b"type R {} parts {a = {}}",
+        b"type R {} parts {a}",
+        b"type R = X parts {a = x}",
+        b"type R = A | B parts {a = x}",
+        b"fn f(r: R {}) {}",
+        b"fn f(r: R {a.}) {}",
+        b"fn f(cb: fn(R {x})) {}",
+        b"fn f() { let c = fn(r: R {x}) { r } }",
+        b"fn f(r: R) -> T in source(r.a) {}",
+        b"fn f(r: R) -> T in r. {}",
+    ] {
+        assert(result.is_err(read(clone(raw), 4096)))
+    }
+    Ok(())
+}

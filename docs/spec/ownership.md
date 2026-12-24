@@ -33,8 +33,8 @@ this state; every rule of this specification that refuses a body is decided from
   binding ends no loan and schedules no cleanup of the hidden owner. `let x = take x` takes
   the old owner; `let x: T` introduces an uninitialized slot. Assignment still writes the
   resolved slot. Normal and propagating exits clean all remaining owners in reverse order;
-- the **capture descriptors**: for each scoped callable value, the whole slots or formal
-  anchors it captures, each with its mode (view or `mut`) and lexical scope, and the loans
+- the **capture descriptors**: for each scoped callable value, the slots or formal
+  anchors it captures, each with its read and write paths and lexical scope, and the loans
   each activation holds ([OWN-21](#own-21-scoped-callbacks));
 - the **construction frames**: for each open `emit` literal, its type and next field, and
   whether the current expression is a `?` operand or in tail position
@@ -358,6 +358,20 @@ itself, so `list.len(string.as_bytes(s))` passes the `View[Bytes]` unchanged. `m
 but as such an argument, and a view parameter of a moving type is never moved; either is
 refused here, at the `mut p` or at the move.
 
+A borrowed record parameter can refine its access. In
+`mut r: Reader {data, mut cursor}` the body may read `data` and may read or
+write `cursor`. It may access no other part through `r`. The caller still writes
+`next(mut r, width)`. The type must resolve to a record, possibly an instance
+such as `Table[K, V]`. A bare type parameter, sum, scalar or container is refused.
+Only an unmarked or `mut` parameter may have a refinement. A shared parameter
+permits only reads. A `mut` refinement must include at least one write.
+
+A public signature may name visible fields and declared parts. Every step into
+an opaque record in a public signature must use a declared part, even in the
+defining unit. The same restriction applies outside the record's unit at any
+visibility (PROG-2). Such a part ends the path. Private fields omitted from
+the record's parts remain available to a whole receiver in its defining unit.
+
 ```hirsel
 fn len(xs: List[u64]) -> u64 { list.len(xs) }
 fn add(mut xs: List[u64], x: u64) { list.push(mut xs, x) }
@@ -506,9 +520,20 @@ that a callable argument of the call reserves. This one
 relation governs views, reservations, `mut` loans, moves, assignments, replacements,
 arguments of one call and captures.
 
-A compiler may rely on this rule for the call's whole extent: storage a `mut` argument
-owns, its place and the buffer of a `List`, `Columns`, `String` or `Bytes`, shares no byte with any
-other argument's, and nothing writes the buffer of a viewed one. It may assume nothing
+A part member starts at a live field. Each intermediate field must itself be an
+inline record. A leaf may have any type. Paths stop at an index, indirection,
+sum, tuple or view. A wrapper may forward a visible part of another unit's
+opaque record as its final step. Expand parts to concrete field paths.
+Within a record's declarations and separately within a parameter refinement,
+no two expanded paths may be equal or one a prefix of the other. This includes
+members of a single part.
+
+At a call, append each permitted path to the actual place. Two accesses conflict
+when their places overlap and at least one writes. A whole read can coexist
+in an inferred summary with writes to particular descendants. Shared reads
+can coincide. Only a write path has exclusive access to its place and owned
+storage, including a buffer it owns. A whole write makes the entire place
+exclusive. The compiler may assume nothing
 about storage that values only refer to, which two arguments can share: `Rc` and `Arc`
 payloads, region and compact storage, map and queue storage.
 
@@ -532,10 +557,18 @@ fn same(mut s: String) -> bool {
 A live view **freezes** every place in its anchor set. Moving, lending `mut`,
 assigning, replacing, destructuring or dropping an overlapping place conflicts if any
 holder can still observe the storage. The refusal points to that action, the borrow
-and the reachable use or contract requiring it. A whole-place argument lends all
-fields even if its callee changes only one. When the live view is of another field,
-a helper can take the field it changes instead. To keep a plain element past the change,
-copy it out of its view first, as `option.copied(deque.get(d, i))` does.
+and the reachable use or contract requiring it. A call conflicts with a live view
+where a write path overlaps a frozen place. A view anchored to `r.data` survives
+a call permitted to read `data` and write only `cursor`. A whole write still
+conflicts, even if a public callee happens to change only the cursor. A slot
+declared `in r.data` freezes those same paths for its contracted extent (OWN-19).
+
+Check each access against the parameter's permissions, including captured uses,
+calls, error exits and cleanup. A read needs a covering read or write path.
+A write needs a covering write path. Assignment, replacement and taking a mutable
+loan count at the operation even when the body restores the original value.
+A permission covers its descendants. Reading a field through a projection
+does not by itself read all its siblings.
 
 Each arm starts with its own continuation. Before the choice either arm can run.
 Two tests of the same predicate are separate choices. A result carries the dependencies
@@ -609,11 +642,11 @@ fn f() -> u64 { let n = string.byte_len({ let s = string.new(); view s }); n }
 ### OWN-11: Call arguments
 
 Each argument of a call is **reserved** from its evaluation until the call completes. A
-`mut p` argument lends the live place `p`: no later argument of the call may read, view,
-move or lend a place overlapping it. A view argument freezes its place from its evaluation
-(OWN-10). The callee holds a `mut` place, not its value: it may read, assign and replace
-through its `mut` parameter and lend it on, but `take` of a `mut` parameter or of a place
-under it is refused. When the call ends, by return or failure, the caller's place holds
+`mut p` argument reserves the read and write paths on `p` given by LANG-8.
+Later arguments must respect those reservations under OWN-9. A view argument
+freezes its read paths from its evaluation (OWN-10). Within the permitted paths,
+the callee may read through a `mut` parameter, assign, replace and lend it on.
+Taking the parameter or a place under it is refused. When the call ends, by return or failure, the caller's place holds
 whatever value was last installed ([T2.5](#own-26-the-transition-table)).
 A value installed through a `mut` parameter, or into a place under it, reads only anchors
 the caller's place already has: the parameter itself, its parts and sub-views of them, as
@@ -625,7 +658,7 @@ caller's place also keeps its capture descriptor across the call.
 
 When a call's result is anchored to a `mut` parameter (OWN-20), the call's completed return
 (after the callee's cleanup and the delivery of its pending result,
-[FAIL-9](failure.md#fail-9-pending-results)) turns the reservation of that argument's place
+[FAIL-9](failure.md#fail-9-pending-results)) turns the reservation of the result's anchor paths
 into a freeze (OWN-10) with no program step between, whatever variant is returned. The
 freeze opens as that call expression completes, before a later argument, field or operand
 is evaluated, and lasts for the result's extent like any scoped result's, a discarded
@@ -936,8 +969,11 @@ back edge. A refusal is reported at the `continue`, or at the closing `}` of the
 edge breaks this; the change it undoes is a secondary site
 ([PROG-7](diagnostics.md#prog-7-one-rule-one-site)). A scoped slot declared outside the
 loop reaches every back edge with the anchor set it had at the head, and a scoped callback
-with the same capture descriptor (OWN-21): the same captured places, each in the same
-mode. Reassigning it in the body to an equal set is accepted; a different set is refused
+with the same capture descriptor (OWN-21). Each captured slot must have exactly the
+same normalized read and write paths. Sort each set by field path, retaining a path
+only once and removing descendants of a retained path in that set. Remove reads
+covered by a write. A read of an ancestor stays when only a descendant is written.
+Reassigning the callback to an equal descriptor is accepted. A different set is refused
 at that edge. A `while` condition's false edge and
 each `break` merge into the loop's exit state by OWN-16. An outer view is needed across a back edge if another turn can read it.
 A fresh binding on each turn ends demand for the previous binding. A `break` follows
@@ -1095,7 +1131,7 @@ preserves its origins. A view of an owned field still borrows its owner.
 Neither that field, a local owner nor an unknown origin satisfies this promise.
 Use `in p` when the result may also borrow the reader or its owned scratch.
 
-The caller supplies a borrowed scoped argument. A `mut` loan remains exclusive
+The caller supplies a borrowed scoped argument. Each write path remains exclusive
 during the call (OWN-9). The result keeps all the argument's incoming borrowed
 roots, including every root of a multi-input reader, without adding the
 reader itself. Each root stays frozen through the result's last use (OWN-10).
@@ -1113,18 +1149,25 @@ fn first(input: Bytes) -> Result[View[Bytes], std.cursor.Error] in input noalloc
 
 A result that can borrow a place directly writes its anchors in the result type, `View[T] in
 p` for one, `R[in a, in b]` for a scoped type with several. Each names a view parameter, a
-`mut` parameter, or a region whose region values the result reads; a projected formal such
-as `p.f` is not an anchor. A direct view result needs a borrowed parameter as its
-anchor even in a generic declaration. A region parameter alone provides no access
-to a field hidden by a scoped type. The caller's argument for each stays frozen for the result's
-extent: a view argument's from its evaluation (OWN-10), a `mut` argument's from the call's
-completed return (OWN-11). The result may denote the anchored argument, a part of it (a
-field, element or payload, at any depth), or a sub-view that a call gave for the argument
-or for such a part (OWN-8), core operations' included, or a part or sub-view of such a
-sub-view, at any depth; such a result has the argument's anchor and keeps the same freeze.
-When an actual is put for an anchor, the result keeps every anchor and region root the
-actual already has; a projected actual such as `mut x.f` freezes `x.f`. It is a scoped
-value and copies as OWN-3 says. No anchor is inferred from a body. A missing or wrong anchor
+`mut` parameter, or a region whose region values the result reads. A direct view result
+needs a borrowed parameter as its anchor even in a generic declaration. A region
+anchor is a single name. A region parameter alone provides no access to a field
+hidden by a scoped type.
+
+A dotted anchor such as `in r.data` starts at a borrowed record parameter.
+Apply the visibility and path rules of OWN-7 and OWN-9. Every expanded result
+path must be covered by the parameter's permissions when refined. This applies to
+views, views inside `Option`, `Result` or tuples, and scoped results including
+`R[in r.a, in r.b]`. Check every returned borrow against its declared origin on
+every exit. The caller substitutes the actual place for each root and freezes
+the resulting paths for the result's extent. The freeze starts at evaluation for
+a view argument (OWN-10) and at completed return for a `mut` argument (OWN-11).
+The result may denote the anchored place, a field, element or payload of that place,
+or a sub-view obtained from it through any number of projections or calls, including
+core operations (OWN-8). It keeps the anchors and region roots that place already has.
+For example, passing `mut x.f` for `r` with result `in r.data` freezes `x.f.data`.
+The result is a scoped value and copies as OWN-3 says. The root must be written. LANG-8 allows inference
+of more precise paths within that root for private and package functions. A missing or wrong anchor
 is refused at the written result type. While the result lives, its anchored argument may
 still be read and viewed, as any frozen place may, and nothing writes, moves or frees what
 the result exposes (OWN-8). An actual `mut x` for a `mut` pattern binding `x` (OWN-15)
@@ -1214,10 +1257,10 @@ passed on as an argument. Its view parameters last for one invocation, so neithe
 any capture may be anchored to a parameter.
 
 Every scoped callable value carries a static **capture descriptor**, computed once with the
-closure body: the slots or formal anchors it captures, each with its mode (view, or `mut`
-when the body assigns or lends it `mut`) and lexical scope. The descriptor follows the value
-through moves, scoped aggregates, argument substitution, returned anchors and joins, where
-descriptors unite and `mut` dominates view. It is **activated** for a direct invocation,
+closure body. It records each captured slot or formal anchor, its lexical scope
+and its normalized read and write paths (OWN-17). The descriptor follows the value
+through moves, scoped aggregates, argument substitution, returned anchors and joins,
+where descriptors unite and a write covers reads of that place and its descendants. It is **activated** for a direct invocation,
 for that invocation, and for a call that receives it as an argument, for that whole call,
 except that a field callback of an `emit` literal is active only while its field is written
 ([MEM-4](memory.md#mem-4-sized-destinations)). At
