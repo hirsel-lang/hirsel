@@ -1,0 +1,120 @@
+// Stands in front of the S3 server and cuts connections at seeded points. It
+// forwards bytes without reading them, so TLS stays between the two ends.
+
+type Carry: send {
+    clock: Clock,
+    net1: Net,
+    tasks: Tasks,
+    origin: u16,
+    client: Socket,
+    up: u64,
+    down: u64,
+}
+
+type Dropper: send {
+    clock: Clock,
+    net1: Net,
+    tasks: Tasks,
+    origin: u16,
+    listener: Listener,
+    seed: u64,
+    stop: Receiver[()],
+}
+
+const NO_CUT: u64 = 1u64 << 62
+
+/// Forwards until an end closes, or until `left` bytes went through. Then half of
+/// the next piece still arrives and the connection goes. True when it was cut.
+fn pump(take from: ReadHalf, take to: WriteHalf, take left: u64) -> Result[bool, NetError] waits {
+    let mut input = take from
+    let mut output = take to
+    let mut room = left
+    let mut buf: Bytes = list.with_capacity(16384)
+    loop {
+        list.clear(mut buf)
+        let n = host.recv_bounded(mut input, mut buf, 16384, Never)?
+        if n == 0 {
+            return Ok(false)
+        }
+        if n > room {
+            list.truncate(mut buf, n / 2)
+            std.net.send_all(mut output, buf, b"", Never) ?=> |_| Aborted
+            return Ok(true)
+        }
+        room = room - n
+        std.net.send_all(mut output, buf, b"", Never) ?=> |_| Aborted
+    }
+}
+
+fn carry(take job: Carry) -> bool waits {
+    let Carry(clock: c, net1: n, tasks, origin, client: take client, up, down) = take job
+    let until = At(c, host.mono_ns(c) + 4000000000)
+    let Ok(take server) = host.connect(n, std.net.localhost(origin), until) else {
+        return false
+    }
+    let (take from_client, take to_client) = net.split(take client)
+    let (take from_server, take to_server) = net.split(take server)
+    let ends = task.join_first_ok(
+        [
+            task.spawn(tasks, bytes 65536, take from_client, take to_server, up, pump),
+            task.spawn(tasks, bytes 65536, take from_server, take to_client, down, pump),
+        ],
+        Never,
+    )
+    match task.winner(take ends) {
+        Ok(cut) => cut,
+        Error(_) => false,
+    }
+}
+
+/// Two connections in three are cut somewhere in their first 300 KB. Returns how
+/// many it accepted and how many it cut.
+fn drop_connections(take job: Dropper) -> Result[(u64, u64), String] waits {
+    let mut j = take job
+    let mut dice = std.rand.new(j.seed, 7)
+    let mut open: List[Task[bool]] = []
+    let mut seen = 0u64
+    let mut cut = 0u64
+    while result.is_err(channel.try_receive(j.stop)) {
+        let mut left: List[Task[bool]] = []
+        for take t in take open {
+            match task.try_join(take t) {
+                Ok(end) => if option.unwrap_or(result.ok(take end), false) {
+                    cut = cut + 1
+                },
+                Error(take t) => list.push(mut left, take t),
+            }
+        }
+        open = take left
+        let client = match host.accept(
+            mut j.listener,
+            At(j.clock, host.mono_ns(j.clock) + 50000000),
+        ) {
+            Ok((take socket, _)) => take socket,
+            Error(TimedOut) => continue,
+            Error(_) => return Error("the dropping proxy cannot accept"),
+        }
+        seen = seen + 1
+        let mut up = NO_CUT
+        let mut down = NO_CUT
+        if std.rand.below(mut dice, 3) < 2 {
+            let at = 6000 + std.rand.below(mut dice, 294000)
+            if std.rand.below(mut dice, 2) == 0 {
+                up = at
+            } else {
+                down = at
+            }
+        }
+        let next = Carry(
+            clock: j.clock,
+            net1: j.net1,
+            tasks: j.tasks,
+            origin: j.origin,
+            client: take client,
+            up,
+            down,
+        )
+        list.push(mut open, task.spawn(j.tasks, bytes 262144, take next, carry))
+    }
+    Ok((seen, cut))
+}
