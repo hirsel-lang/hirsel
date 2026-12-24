@@ -1690,7 +1690,9 @@ Two different things can happen to tasks when a run has more than 8,192.
 `earlier_tasks_missing` is true when newer tasks took the rows of ended ones. JSON
 quality, `summary` and `tail` say so. `prof units` gives the totals of the replaced
 tasks in `replaced_tasks`: how many, their CPU, ready and waiting time, allocations and
-bytes. Every other count stays exact. `tail` withholds its percentiles, because a
+bytes. A program that ends or is killed while a row changes hands can leave part of that
+one task out of the totals, so after a crash or a kill read them as minimums. Every other count
+stays exact. `tail` withholds its percentiles, because a
 replaced task has no single time.
 
 `later_tasks_missing` is true when a task found every row in use by tasks that had not
