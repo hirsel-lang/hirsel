@@ -98,11 +98,8 @@ fn named_unit(d: Dir, module: String, path: String) -> Result[(String, Bytes), S
     Ok((file_unit("", module, path), take data))
 }
 
-fn verification_units(d: Dir, mut owner: List[(String, Bytes)]) -> Result[(), String] waits {
-    for name in ["tree", "claims", "explain", "replay"] {
-        let path = "proofs/gate/check/\(name).hirsel"
-        list.push(mut owner, named_unit(d, "verification", path)?)
-    }
+// The claims and contracts that `recheck` compares with.
+fn verification_pins(d: Dir) -> Result[Bytes, String] waits {
     let contracts_raw = read_regular_bounded(
         d,
         "proofs/checked-ir/contracts.json",
@@ -125,14 +122,7 @@ fn verification_units(d: Dir, mut owner: List[(String, Bytes)]) -> Result[(), St
     let mut pins: Bytes = []
     emit_chunked_bytes_fn(mut pins, "package_claims", packages_raw, GEN_CHUNK_4K, false, true)
     emit_chunked_bytes_fn(mut pins, "contract_pins", contracts_raw, GEN_CHUNK_4K, false, true)
-    list.push(mut owner, ("recheck", take pins))
-    let (name, cli) = named_unit(d, "recheck", "tools/self-hosting/prepared_recheck_cli.hirsel")?
-    let Some(end) = std.list.find_bytes(cli, 0, b"// Bootstrap seed") else {
-        return Error("missing verification bootstrap declaration")
-    }
-    list.push(mut owner, (take name, clone(list.slice(cli, 0, end))))
-    list.push(mut owner, named_unit(d, "recheck", "tools/self-hosting/prepared_verify.hirsel")?)
-    Ok(())
+    Ok(take pins)
 }
 
 // Whether `units` has this source for this module. The bootstrap copies some units into another
@@ -174,7 +164,7 @@ fn units_digest(units: List[(String, Bytes)]) -> Bytes {
 // The command-line program's units, and a digest of the sources among them.
 fn build_owner_units(
     d: Dir,
-    compiler_units: List[(String, Bytes)],
+    compiler: CompilerSnapshot,
     driver_digest: Bytes,
     shell: Bytes,
     descriptor: Bytes,
@@ -213,6 +203,7 @@ fn build_owner_units(
 
     let cli_units = load_cli_units(
         d,
+        compiler.unreached,
         staged.diag_data,
         staged.lock_witness_data,
         staged.settings_data,
@@ -266,20 +257,25 @@ fn build_owner_units(
     list.push(mut owner, ("prepared_run", take c_prepared))
     list.push(mut owner, ("dir_view", take c_dir_view))
     list.push(mut owner, ("generation_platform", take c_gen))
-    list.push(
-        mut owner,
-        (
-            "dir_view",
-            read_regular_bounded(d, "tools/self-hosting/dir_view.hirsel", SOURCE_FILE_LIMIT_BYTES)?,
-        ),
-    )
+    for u in compiler.units {
+        if !is_module(u.0, "main") {
+            list.push(mut owner, (clone(u.0), clone(u.1)))
+            continue
+        }
+        let (_, file) = check.unit_parts(u.0)
+        let name = match file {
+            Some(take path) => "driver_call=\(path)",
+            None => "driver_call",
+        }
+        list.push(mut owner, (take name, clone(u.1)))
+    }
+    for u in cli_units {
+        if !has_unit(compiler.units, u) {
+            list.push(mut owner, (clone(u.0), clone(u.1)))
+        }
+    }
     // The first stage of a bootstrap compiles these empty declarations and fails closed. The pins
     // above replace them here.
-    let runner = read_regular_bounded(
-        d,
-        "tools/self-hosting/prepared_run.hirsel",
-        SOURCE_FILE_LIMIT_BYTES,
-    )?
     let mut seed: Bytes = []
     for declared in [
         "fn prof_pin",
@@ -296,36 +292,27 @@ fn build_owner_units(
     ] {
         push_str(mut seed, "\(declared)() -> Bytes {\n    []\n}\n\n")
     }
-    if !std.list.starts_with(runner, seed) {
-        return Error(
-            "prepared_run.hirsel does not open with the declarations that the stage fills in",
-        )
+    let runner = file_unit("", "prepared_run", "tools/self-hosting/prepared_run.hirsel")
+    let recheck = file_unit("", "recheck", "tools/self-hosting/prepared_recheck_cli.hirsel")
+    let launcher = load_launcher_sources(d, owner)?
+    for take (name, held) in launcher {
+        let mut data = take held
+        if name == runner {
+            if !std.list.starts_with(data, seed) {
+                return Error(
+                    "prepared_run.hirsel does not open with the declarations that the stage fills in",
+                )
+            }
+            data = clone(list.slice(data, list.len(seed), list.len(data)))
+        } else if name == recheck {
+            let Some(end) = std.list.find_bytes(data, 0, b"// Bootstrap seed") else {
+                return Error("missing verification bootstrap declaration")
+            }
+            list.truncate(mut data, end)
+        }
+        list.push(mut owner, (take name, take data))
     }
-    list.push(
-        mut owner,
-        ("prepared_run", clone(list.slice(runner, list.len(seed), list.len(runner)))),
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "prepared_run", "tools/self-hosting/prepared_driver.hirsel")?,
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "prepared_run", "tools/self-hosting/prepared_foreign.hirsel")?,
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "prepared_run", "tools/self-hosting/prepared_foreign_link.hirsel")?,
-    )
-    for name in [
-        "prepared_results",
-        "prepared_account",
-        "prepared_doc_examples",
-        "prepared_saved_build",
-        "prepared_test_rooms",
-    ] {
-        list.push(mut owner, named_unit(d, "prepared_run", "tools/self-hosting/\(name).hirsel")?)
-    }
+    list.push(mut owner, ("recheck", verification_pins(d)?))
     let mut trust: Bytes = []
     let trust_files = [("release_trust_root", "root.pub"), ("release_trust_keys", "keys.json")]
     for (function, file) in trust_files {
@@ -334,320 +321,10 @@ fn build_owner_units(
         list.append(mut trust, emit_constant(function, data))
     }
     list.push(mut owner, ("prepared_run", take trust))
-    list.push(mut owner, named_unit(d, "prepared_run", "tools/self-hosting/prepared_https.hirsel")?)
-    list.push(
-        mut owner,
-        named_unit(d, "prepared_run", "tools/self-hosting/prepared_https_policy.hirsel")?,
-    )
-    list.push(mut owner, named_unit(d, "check", "tools/self-hosting/prepared_capture.hirsel")?)
-    list.push(mut owner, named_unit(d, "check", "tools/self-hosting/prepared_audit_check.hirsel")?)
-    list.push(mut owner, named_unit(d, "check", "tools/self-hosting/prepared_fix_check.hirsel")?)
-    for u in compiler_units {
-        if !is_module(u.0, "main") {
-            list.push(mut owner, (clone(u.0), clone(u.1)))
-        }
-    }
-    for u in compiler_units {
-        if is_module(u.0, "main") {
-            let (_, file) = check.unit_parts(u.0)
-            let name = match file {
-                Some(take path) => "driver_call=\(path)",
-                None => "driver_call",
-            }
-            list.push(mut owner, (take name, clone(u.1)))
-        }
-    }
-    for name in [
-        "prepared_call",
-        "prepared_assembly",
-        "prepared_corpus",
-        "prepared_eval_engine",
-        "prepared_app_eval",
-    ] {
-        list.push(mut owner, named_unit(d, "driver_call", "tools/self-hosting/\(name).hirsel")?)
-    }
-    for (
-        unit,
-        path,
-    ) in [
-        ("search", "runtime/hirsel-rt-sim/search.hirsel"),
-        ("disasm", "core/hosts/prof_image/disasm.hirsel"),
-        ("optimize_cli", "tools/self-hosting/prepared_optimize.hirsel"),
-    ] {
-        let one = named_unit(d, unit, path)?
-        if !has_unit(cli_units, one) {
-            list.push(mut owner, take one)
-        }
-    }
-    for u in cli_units {
-        if !has_unit(compiler_units, u) {
-            list.push(mut owner, (clone(u.0), clone(u.1)))
-        }
-    }
-    list.push(
-        mut owner,
-        named_unit(d, "source.hdata", "tools/self-hosting/config-export/root.hirsel")?,
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "evaluator.validate", "tools/self-hosting/config-export/structure.hirsel")?,
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "evaluator.project", "tools/self-hosting/config-export/project.hirsel")?,
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "config_export_cli", "tools/self-hosting/prepared_config_export.hirsel")?,
-    )
     list.push(mut owner, ("config_export_cli", clone(config_pins)))
-
-    // zstd_std
-    list.push(
-        mut owner,
-        ("std.crc32", read_regular_bounded(d, "core/std/crc32.hirsel", SOURCE_FILE_LIMIT_BYTES)?),
-    )
-    for name in ["flate", "flate-fast"] {
-        list.push(
-            mut owner,
-            (
-                std_unit("flate", name),
-                read_regular_bounded(d, "core/std/\(name).hirsel", SOURCE_FILE_LIMIT_BYTES)?,
-            ),
-        )
-    }
-    for name in ["zstd", "zstd-frame", "zstd-header", "zstd-tables", "zstd-encoder"] {
-        list.push(
-            mut owner,
-            (
-                std_unit("zstd", name),
-                read_regular_bounded(d, "core/std/\(name).hirsel", SOURCE_FILE_LIMIT_BYTES)?,
-            ),
-        )
-    }
-    for name in ["zstd_encode", "zstd_encode-literals", "zstd_encode-parse"] {
-        list.push(
-            mut owner,
-            (
-                std_unit("zstd_encode", name),
-                read_regular_bounded(d, "core/std/\(name).hirsel", SOURCE_FILE_LIMIT_BYTES)?,
-            ),
-        )
-    }
-
-    // pkg_archive
-    for name in [
-        "codec",
-        "archive",
-        "lock",
-        "vendor",
-        "assets",
-        "publish",
-        "pack",
-        "bridge",
-        "cache",
-        "discovery",
-        "registry_admin",
-    ] {
-        list.push(
-            mut owner,
-            named_unit(d, "pkg_archive", "tools/self-hosting/prepared_pkg_\(name).hirsel")?,
-        )
-    }
-
-    list.push(
-        mut owner,
-        (
-            "secret_x25519",
-            read_regular_bounded(
-                d,
-                "tools/self-hosting/secret_x25519.hirsel",
-                SOURCE_FILE_LIMIT_BYTES,
-            )?,
-        ),
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "secret_runner", "tools/self-hosting/prepared_secret_runner.hirsel")?,
-    )
-    for name in ["prepared_recheck", "prepared_recheck_machine"] {
-        list.push(mut owner, named_unit(d, "recheck", "tools/self-hosting/\(name).hirsel")?)
-    }
-    verification_units(d, mut owner)?
-    for name in ["driver", "driver_serve"] {
-        list.push(mut owner, named_unit(d, "driver", "compiler/hirsel-cli-args/\(name).hirsel")?)
-    }
-    for name in ["hex", "map", "order"] {
-        list.push(
-            mut owner,
-            (
-                "std.\(name)",
-                read_regular_bounded(d, "core/std/\(name).hirsel", SOURCE_FILE_LIMIT_BYTES)?,
-            ),
-        )
-    }
-    list.push(mut owner, named_unit(d, "generation", "tools/self-hosting/cli_generation.hirsel")?)
-    list.push(
-        mut owner,
-        (
-            "generation_platform",
-            read_regular_bounded(
-                d,
-                "tools/self-hosting/generation_platform.hirsel",
-                SOURCE_FILE_LIMIT_BYTES,
-            )?,
-        ),
-    )
-    for name in [
-        "test_report",
-        "run_cases",
-        "show_settings",
-        "remote_build_plan",
-        "remote_test_client_plan",
-        "request_fix",
-    ] {
-        list.push(
-            mut owner,
-            (
-                "evaluator.\(name)",
-                read_regular_bounded(
-                    d, "compiler/hirsel-guest-eval/\(name).hirsel",
-                    SOURCE_FILE_LIMIT_BYTES,
-                )?,
-            ),
-        )
-    }
-    list.push(
-        mut owner,
-        named_unit(d, "compiler_flags_cli", "tools/self-hosting/prepared_compiler_flags.hirsel")?,
-    )
-    for name in [
-        "prepared_app_plan",
-        "prepared_app_values",
-        "prepared_app_cli",
-        "prepared_app_dist_codec",
-        "prepared_app_dist",
-        "prepared_app_authority",
-        "prepared_app_helpers",
-        "prepared_approval",
-    ] {
-        list.push(mut owner, named_unit(d, "app_cli", "tools/self-hosting/\(name).hirsel")?)
-    }
-    list.push(mut owner, ("app_cli", emit_constant("standard_pin", staged.standard_digest)))
-    for (
-        unit,
-        path,
-    ) in [
-        ("driver", "tools/self-hosting/prepared_inspect.hirsel"),
-        ("prepared_run", "tools/self-hosting/prepared_coverage.hirsel"),
-        ("driver", "tools/self-hosting/prepared_coverage_cli.hirsel"),
-        ("config_export_cli", "tools/self-hosting/prepared_schema.hirsel"),
-        ("serve_cli", "tools/self-hosting/prepared_serve.hirsel"),
-        ("store_cli", "tools/self-hosting/prepared_store.hirsel"),
-        ("watch_cli", "tools/self-hosting/prepared_watch.hirsel"),
-        ("eval_cli", "tools/self-hosting/prepared_eval.hirsel"),
-        ("audit_cli", "tools/self-hosting/prepared_audit_model.hirsel"),
-        ("audit_cli", "tools/self-hosting/prepared_audit.hirsel"),
-        ("lean_cli", "tools/self-hosting/prepared_lean_model.hirsel"),
-        ("lean_cli", "tools/self-hosting/prepared_lean_expr.hirsel"),
-        ("lean_cli", "tools/self-hosting/prepared_lean_stmt.hirsel"),
-        ("lean_cli", "tools/self-hosting/prepared_lean.hirsel"),
-    ] {
-        list.push(mut owner, named_unit(d, unit, path)?)
-    }
-    for name in [
-        "prepared_dep_edit_hdata",
-        "prepared_dep_edit",
-        "prepared_pkg_ops",
-        "prepared_fix",
-    ] {
-        list.push(mut owner, named_unit(d, "dep_edit_cli", "tools/self-hosting/\(name).hirsel")?)
-    }
-    list.push(mut owner, ("sdk_protocol_data", clone(staged.sdk_protocol_data)))
-    // `dist.archive` has this file too. No two units share a file, so a failure here names the
-    // module.
-    let regular = read_regular_bounded(
-        d,
-        "tools/self-hosting/prepared_regular.hirsel",
-        SOURCE_FILE_LIMIT_BYTES,
-    )?
-    list.push(mut owner, ("dist.catalog", take regular))
-    for (
-        unit,
-        path,
-    ) in [
-        ("sdk_web", "tools/self-hosting/prepared_sdk.hirsel"),
-        ("sdk_web", "tools/self-hosting/prepared_sdk_web.hirsel"),
-        ("sdk_cli", "tools/self-hosting/prepared_sdk_apple.hirsel"),
-        ("sdk_cli", "tools/self-hosting/prepared_sdk_publish.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/sdk-bindings/apple.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/sdk-bindings/swift_sources.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/sdk-bindings/customer.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/sdk-bindings/kernel.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/sdk-bindings/describe.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/sdk-bindings/http.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/sdk-bindings/publish.hirsel"),
-        ("sdk_describe.sdk_describe", "core/programs/runner/runner-manifest.hirsel"),
-        ("sdk_describe.sdk_describe", "tools/self-hosting/prepared_sdk_manifest.hirsel"),
-        ("sdk_cli", "tools/self-hosting/prepared_dist.hirsel"),
-        ("client.release_download", "core/net_client/release_refusal.hirsel"),
-        ("dist.archive", "tools/distribution/archive.hirsel"),
-        ("dist.archive", "tools/distribution/assemble.hirsel"),
-        ("dist.archive", "tools/distribution/host.hirsel"),
-        ("dist.archive", "tools/distribution/transaction.hirsel"),
-        ("dist.archive", "tools/self-hosting/prepared_regular.hirsel"),
-        ("dist.archive", "tools/self-hosting/prepared_access.hirsel"),
-        ("dist.catalog", "tools/self-hosting/hirsel_install_catalog.hirsel"),
-        ("dist.catalog", "tools/self-hosting/hirsel_install_statements.hirsel"),
-        ("dist.catalog", "tools/self-hosting/hirsel_install_transaction.hirsel"),
-        ("builtin_rules_cli", "tools/self-hosting/config-export/identity.hirsel"),
-        ("builtin_rules_cli", "tools/self-hosting/prepared_builtin_rules.hirsel"),
-    ] {
-        list.push(mut owner, named_unit(d, unit, path)?)
-    }
     list.push(mut owner, ("builtin_rules_cli", take config_pins))
-    list.push(
-        mut owner,
-        named_unit(d, "build_describe_cli", "tools/self-hosting/prepared_build_describe.hirsel")?,
-    )
-    list.push(
-        mut owner,
-        named_unit(
-            d,
-            "evaluator.dev_session_plan",
-            "compiler/hirsel-guest-eval/dev_session_plan.hirsel",
-        )?,
-    )
-    list.push(
-        mut owner,
-        named_unit(d, "evaluator.dev_classes", "compiler/hirsel-guest-eval/dev_classes.hirsel")?,
-    )
-    for name in ["prepared_dev_token", "prepared_launcher_run", "prepared_dev"] {
-        list.push(mut owner, named_unit(d, "dev_cli", "tools/self-hosting/\(name).hirsel")?)
-    }
-    for (
-        unit,
-        path,
-    ) in [
-        ("mcp_cli", "tools/self-hosting/prepared_mcp.hirsel"),
-        ("std.check", "core/std/check.hirsel"),
-        ("pack", "tools/compiler_cycle/hirsel-build-cache/pack.hirsel"),
-        ("cache_auth", "tools/compiler_cycle/hirsel-build-cache/auth.hirsel"),
-        ("checker_scope", "tools/compiler_cycle/hirsel-build-cache/checker_scope.hirsel"),
-        ("root_state", "tools/compiler_cycle/hirsel-build-cache/root_state.hirsel"),
-    ] {
-        list.push(mut owner, named_unit(d, unit, path)?)
-    }
-    for name in [
-        "prepared_build_cache",
-        "prepared_launcher_bind",
-        "prepared_self_host_gen",
-        "prepared_self_host_helpers",
-        "prepared_self_host_stage",
-        "prepared_self_host",
-    ] {
-        list.push(mut owner, named_unit(d, "self_host", "tools/self-hosting/\(name).hirsel")?)
-    }
+    list.push(mut owner, ("app_cli", emit_constant("standard_pin", staged.standard_digest)))
+    list.push(mut owner, ("sdk_protocol_data", clone(staged.sdk_protocol_data)))
     if let Some(name) = distribution {
         for (
             unit,
@@ -1403,7 +1080,7 @@ pub fn serve_stage(
         program_digest,
     ) = match build_owner_units(
         d,
-        snap1.units,
+        snap1,
         boot.digest,
         program,
         program_descriptor,
@@ -1676,27 +1353,6 @@ pub fn serve_stage(
     )
     string.push(mut out, ",\"elapsed_ms\":\(sh_ms_str(elapsed_ns))}\n")
     render.Output(status: 0, out: take out, err: "")
-}
-
-// Whether toolchain dependency `spec` is std@1 with no authority. The staged compiler's unit
-// graph binds std for every package, so this binding adds no source to read.
-fn hdata_binds_std(doc: source.hdata.Document, spec: source.hdata.NodeId) -> bool {
-    let Some(package) = hdata_find_field(doc, spec, "package") else {
-        return false
-    }
-    let Some(major) = hdata_find_field(doc, spec, "major") else {
-        return false
-    }
-    let Some(authority) = hdata_find_field(doc, spec, "authority") else {
-        return false
-    }
-    let m = source.hdata.node(doc, major)
-    let a = source.hdata.node(doc, authority)
-    hdata_string_literal(doc, package) == Some("std")
-        && m.kind == source.hdata.LITERAL
-        && hdata_tok_text(doc, m.token) == "1"
-        && a.kind == source.hdata.LIST
-        && a.count == 0
 }
 
 // The protected resident compiler builds the ordinary executable first.

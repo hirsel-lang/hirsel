@@ -1,0 +1,758 @@
+const SOURCE_FILE_LIMIT_BYTES: u64 = 4194304
+
+type DependencyUnit {
+    alias: String,
+    module: String,
+    unit: String,
+    data: Bytes,
+    reached: bool,
+    read: bool,
+}
+
+pub fn read_regular_bounded(d: Dir, rel: String, max_bytes: u64) -> Result[Bytes, String] waits {
+    match read_if_present(d, rel, max_bytes)? {
+        Some(take body) => Ok(take body),
+        None => Error("missing file: \(rel)"),
+    }
+}
+
+/// The bytes of the regular file `rel`, or None if opening it finds nothing there.
+fn read_if_present(d: Dir, rel: String, max_bytes: u64) -> Result[Option[Bytes], String] waits {
+    let mut f = match host.open(d, clone(rel), Read) {
+        Ok(take h) => take h,
+        Error(NotFound) => return Ok(None),
+        Error(e) => {
+            let why = match e {
+                NotFound => "No such file or directory (os error 2)",
+                Denied => "Permission denied (os error 13)",
+                Exists => "File exists (os error 17)",
+                Closed => "Bad file descriptor (os error 9)",
+                NoSpace => "No space left on device (os error 28)",
+                Other(code) => "os error \(code)",
+            }
+            return Error("cannot open file: \(rel): \(why)")
+        },
+    }
+    let expected = match host.stat_file(mut f) {
+        Ok(Stat(kind: File, size, ..)) => {
+            if size > max_bytes {
+                let _ = host.close(take f)
+                return Error("file exceeds limit: \(rel)")
+            }
+            size
+        },
+        _ => {
+            let _ = host.close(take f)
+            return Error("expected regular file: \(rel)")
+        },
+    }
+    // One byte more than the file holds, so the read that finds its end needs no larger buffer.
+    let mut out: Bytes = list.with_capacity(expected + 1)
+    loop {
+        let at = list.len(out)
+        if at > max_bytes {
+            let _ = host.close(take f)
+            return Error("file grew past limit: \(rel)")
+        }
+        let step = if max_bytes - at + 1 < 65536 {
+            max_bytes - at + 1
+        } else {
+            65536
+        }
+        if at == list.capacity(out) {
+            list.reserve(mut out, step)
+        }
+        match host.read(mut f, mut out) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Error(_) => {
+                let _ = host.close(take f)
+                return Error("failed reading file: \(rel)")
+            },
+        }
+    }
+    if let Error(_) = host.close(take f) {
+        return Error("failed closing file: \(rel)")
+    }
+    if list.len(out) > max_bytes {
+        return Error("file exceeded limit: \(rel)")
+    }
+    Ok(Some(take out))
+}
+
+fn hdata_tok_text(doc: source.hdata.Document, id: source.lex.TokenId) -> String {
+    let tok = source.hdata.token(doc, id)
+    let start: u64 = int.widen(source.lex.span_of(tok).start)
+    let end = source.lex.end(source.lex.span_of(tok))
+    match string.from_utf8(clone(list.slice(doc.source, start, end))) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+fn hdata_string_literal(doc: source.hdata.Document, nid: source.hdata.NodeId) -> Option[String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.LITERAL {
+        return None
+    }
+    let tok = source.hdata.token(doc, n.token)
+    let start: u64 = int.widen(source.lex.span_of(tok).start)
+    let end = source.lex.end(source.lex.span_of(tok))
+    if end < start + 2 || doc.source[start] != b'"' || doc.source[end - 1] != b'"' {
+        return None
+    }
+    let mut out: Bytes = list.with_capacity(end - start - 2)
+    let mut i = start + 1
+    while i < end - 1 {
+        let ch = doc.source[i]
+        if ch == b'\\' {
+            if i + 1 >= end - 1 {
+                return None
+            }
+            let esc = doc.source[i + 1]
+            let decoded = if esc == b'"' {
+                b'"'
+            } else if esc == b'\\' {
+                b'\\'
+            } else if esc == b'n' {
+                b'\n'
+            } else if esc == b'r' {
+                b'\r'
+            } else if esc == b't' {
+                b'\t'
+            } else {
+                return None
+            }
+            list.push(mut out, decoded)
+            i += 2
+        } else {
+            list.push(mut out, ch)
+            i += 1
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn hdata_find_field(
+    doc: source.hdata.Document,
+    parent: source.hdata.NodeId,
+    label: String,
+) -> Option[source.hdata.NodeId] {
+    let pn = source.hdata.node(doc, parent)
+    for k in 0u32 .. pn.count {
+        let cid = source.hdata.child(doc, parent, k)
+        let cn = source.hdata.node(doc, cid)
+        if cn.kind == source.hdata.LABELLED
+            && cn.count == 1
+            && hdata_tok_text(doc, cn.token) == label {
+            return Some(source.hdata.child(doc, cid, 0))
+        }
+    }
+    None
+}
+
+fn hdata_text_field(
+    doc: source.hdata.Document,
+    parent: source.hdata.NodeId,
+    label: String,
+) -> Option[String] {
+    let Some(node) = hdata_find_field(doc, parent, label) else {
+        return None
+    }
+    hdata_string_literal(doc, node)
+}
+
+fn hdata_read_sources(
+    doc: source.hdata.Document,
+    root: source.hdata.NodeId,
+) -> Result[List[(String, String)], String] {
+    let Some(list_id) = hdata_find_field(doc, root, "sources") else {
+        return Error("missing `sources` field in package manifest")
+    }
+    let ln = source.hdata.node(doc, list_id)
+    if ln.kind != source.hdata.LIST {
+        return Error("`sources` field must be a list")
+    }
+    let mut out: List[(String, String)] = list.with_capacity(int.widen(ln.count))
+    for k in 0u32 .. ln.count {
+        let item_id = source.hdata.child(doc, list_id, k)
+        let item = source.hdata.node(doc, item_id)
+        if item.kind != source.hdata.TUPLE || item.count != 2 {
+            return Error("source entry must be a 2-tuple (file, unit)")
+        }
+        let Some(file) = hdata_string_literal(doc, source.hdata.child(doc, item_id, 0)) else {
+            return Error("source file must be a string literal")
+        }
+        let Some(unit) = hdata_string_literal(doc, source.hdata.child(doc, item_id, 1)) else {
+            return Error("source unit must be a string literal")
+        }
+        list.push(mut out, (take file, take unit))
+    }
+    Ok(take out)
+}
+
+fn hdata_read_path_deps(
+    doc: source.hdata.Document,
+    root: source.hdata.NodeId,
+) -> Result[List[(String, String)], String] {
+    let Some(list_id) = hdata_find_field(doc, root, "dependencies") else {
+        return Ok(list.new())
+    }
+    let ln = source.hdata.node(doc, list_id)
+    if ln.kind != source.hdata.LIST {
+        return Error("`dependencies` field must be a list")
+    }
+    let mut out: List[(String, String)] = list.new()
+    for k in 0u32 .. ln.count {
+        let item_id = source.hdata.child(doc, list_id, k)
+        let item = source.hdata.node(doc, item_id)
+        if item.kind != source.hdata.TUPLE || item.count != 2 {
+            return Error("dependency entry must be a 2-tuple (alias, spec)")
+        }
+        let Some(alias) = hdata_string_literal(doc, source.hdata.child(doc, item_id, 0)) else {
+            return Error("dependency alias must be a string literal")
+        }
+        let spec_id = source.hdata.child(doc, item_id, 1)
+        let spec = source.hdata.node(doc, spec_id)
+        if spec.kind == source.hdata.CALL && hdata_tok_text(doc, spec.token) == "Toolchain" {
+            if alias == "std" && hdata_binds_std(doc, spec_id) {
+                continue
+            }
+            return Error(
+                "compiler dependency `\(alias)` is not `std` bound to std@1 without authority",
+            )
+        }
+        if spec.kind != source.hdata.CALL || hdata_tok_text(doc, spec.token) != "Path" {
+            return Error("compiler dependency `\(alias)` is not a Path dependency")
+        }
+        let Some(path_id) = hdata_find_field(doc, spec_id, "path") else {
+            return Error("Path dependency `\(alias)` missing `path`")
+        }
+        let Some(rel_path) = hdata_string_literal(doc, path_id) else {
+            return Error("Path dependency `\(alias)` path must be a string literal")
+        }
+        list.push(mut out, (take alias, take rel_path))
+    }
+    Ok(take out)
+}
+
+// Whether toolchain dependency `spec` is std@1 with no authority. The staged compiler's unit
+// graph binds std for every package, so this binding adds no source to read.
+fn hdata_binds_std(doc: source.hdata.Document, spec: source.hdata.NodeId) -> bool {
+    let Some(package) = hdata_find_field(doc, spec, "package") else {
+        return false
+    }
+    let Some(major) = hdata_find_field(doc, spec, "major") else {
+        return false
+    }
+    let Some(authority) = hdata_find_field(doc, spec, "authority") else {
+        return false
+    }
+    let m = source.hdata.node(doc, major)
+    let a = source.hdata.node(doc, authority)
+    hdata_string_literal(doc, package) == Some("std")
+        && m.kind == source.hdata.LITERAL
+        && hdata_tok_text(doc, m.token) == "1"
+        && a.kind == source.hdata.LIST
+        && a.count == 0
+}
+
+fn resolve_rel_dir(base_dir: String, rel: String) -> Result[String, String] {
+    let mut stack: List[String] = list.new()
+    let bb = string.as_bytes(base_dir)
+    let bn = list.len(bb)
+    let mut bstart = 0u64
+    for i in 0u64 .. bn + 1 {
+        if i == bn || bb[i] == b'/' {
+            if i > bstart {
+                list.push(mut stack, clone(string.slice(base_dir, bstart, i)))
+            }
+            bstart = i + 1
+        }
+    }
+    let rb = string.as_bytes(rel)
+    let rn = list.len(rb)
+    let mut rstart = 0u64
+    for i in 0u64 .. rn + 1 {
+        if i == rn || rb[i] == b'/' {
+            if i > rstart {
+                let seg = clone(string.slice(rel, rstart, i))
+                if seg == "." {
+                    // no-op
+                } else if seg == ".." {
+                    if list.is_empty(stack) {
+                        return Error("relative path escapes workspace: \(rel)")
+                    }
+                    let _ = list.pop(mut stack)
+                } else {
+                    list.push(mut stack, take seg)
+                }
+            }
+            rstart = i + 1
+        }
+    }
+    if list.is_empty(stack) {
+        return Error("relative path resolves to workspace root: \(rel)")
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(stack) {
+        if i > 0 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, stack[i])
+    }
+    Ok(take out)
+}
+
+/// The unit of module `module` in the file `path` of its package. Failures name the file, and
+/// every key made from the unit's name holds it. A dependency's file goes under its alias, so
+/// it can't be taken for the root package's file of that name.
+fn file_unit(alias: String, module: String, path: String) -> String {
+    if alias == "" {
+        return "\(module)=\(path)"
+    }
+    "\(alias).\(module)=\(alias)/\(path)"
+}
+
+/// The unit of the standard library's `stem.hirsel`, a file of `module`. It has a file only where its module has
+/// another name, because the compiler knows some library units by theirs.
+fn std_unit(module: String, stem: String) -> String {
+    if module == stem {
+        return "std.\(module)"
+    }
+    "std.\(module)=std@1/\(stem).hirsel"
+}
+
+/// Whether the unit named `given` is of module `module`.
+fn is_module(given: String, module: String) -> bool {
+    given == module || std.string.starts_with(given, "\(module)=")
+}
+
+fn reach_module(
+    mut units: List[DependencyUnit],
+    alias: String,
+    src: Bytes,
+    name: source.lex.Token,
+) {
+    for i in 0u64 .. list.len(units) {
+        if units[i].alias == alias
+            && source.lex.spelled(src, source.lex.span_of(name), units[i].module) {
+            units[i].reached = true
+        }
+    }
+}
+
+// Reaches the modules that `src` names: `alias.module.` in the package's own files, and `module.`
+// in the files of the dependency `within`. A field access that looks the same only adds a module.
+fn reach_named(mut units: List[DependencyUnit], within: Option[String], src: Bytes) {
+    let Ok(tokens) = source.lex.scan_source(src, SOURCE_FILE_LIMIT_BYTES) else {
+        // The stage reports the fault itself, with every module present.
+        for i in 0u64 .. list.len(units) {
+            units[i].reached = true
+        }
+        return
+    }
+    let mut aliases: List[String] = []
+    for unit in units {
+        if !std.list.contains(aliases, unit.alias) {
+            list.push(mut aliases, clone(unit.alias))
+        }
+    }
+    for i in 1u64 .. list.len(tokens) {
+        if source.lex.kind_of(tokens[i]) != source.lex.DOT
+            || (i > 1 && source.lex.kind_of(tokens[i - 2]) == source.lex.DOT) {
+            continue
+        }
+        if let Some(alias) = within {
+            reach_module(mut units, alias, src, tokens[i - 1])
+            continue
+        }
+        if i + 1 == list.len(tokens) {
+            continue
+        }
+        for alias in aliases {
+            if source.lex.spelled(src, source.lex.span_of(tokens[i - 1]), alias) {
+                reach_module(mut units, alias, src, tokens[i + 1])
+            }
+        }
+    }
+}
+
+// Splits the dependency modules into those that a package's own files reach, directly or through
+// one another, and the rest. A stage without the whole standard library compiles only the first.
+// With `across`, a dependency's module can also reach one of another dependency.
+fn split_reached(
+    take units: List[DependencyUnit],
+    own: List[(String, Bytes)],
+    across: bool,
+) -> (List[(String, Bytes)], List[(String, Bytes)]) {
+    let mut units = take units
+    for (_, data) in own {
+        reach_named(mut units, None, data)
+    }
+    let mut again = true
+    while again {
+        again = false
+        for i in 0u64 .. list.len(units) {
+            if units[i].reached && !units[i].read {
+                units[i].read = true
+                again = true
+                let alias = clone(units[i].alias)
+                let data = clone(units[i].data)
+                reach_named(mut units, Some(alias), data)
+                if across {
+                    reach_named(mut units, None, data)
+                }
+            }
+        }
+    }
+    let mut reached: List[(String, Bytes)] = list.new()
+    let mut unreached: List[(String, Bytes)] = list.new()
+    for take held in units {
+        let DependencyUnit(unit: take name, data: take data, reached: found, ..) = take held
+        if found {
+            list.push(mut reached, (take name, take data))
+        } else {
+            list.push(mut unreached, (take name, take data))
+        }
+    }
+    (take reached, take unreached)
+}
+
+/// The modules of the package at `dir`, a dependency under the name `alias`.
+fn dependency_units(
+    d: Dir,
+    dir: String,
+    alias: String,
+    sources: List[(String, String)],
+) -> Result[List[DependencyUnit], String] waits {
+    let mut out: List[DependencyUnit] = []
+    for (file, module) in sources {
+        let data = read_regular_bounded(d, "\(dir)/\(file)", SOURCE_FILE_LIMIT_BYTES)?
+        list.push(
+            mut out,
+            DependencyUnit(
+                alias: clone(alias),
+                module: clone(module),
+                unit: file_unit(alias, module, file),
+                data: take data,
+                reached: false,
+                read: false,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn read_manifest(d: Dir, path: String) -> Result[source.hdata.Document, String] waits {
+    let raw = read_regular_bounded(d, clone(path), SOURCE_FILE_LIMIT_BYTES)?
+    Ok(source.hdata.read(take raw, source.hdata.limits()) ?=> |_| "failed to parse \(path)")
+}
+
+const LAUNCHER_DIR: String = "tools/self-hosting"
+
+const LAUNCHER_MANIFEST: String = "tools/self-hosting/launcher.hdata"
+
+// The name of a row's unit. The compiler knows the units of `core` and some of `std` by theirs.
+fn launcher_unit(module: String, path: String) -> String {
+    if std.string.starts_with(path, "core/core/") {
+        return clone(module)
+    }
+    if let (
+        Some(name),
+        Some(file),
+    ) = (std.string.strip_prefix(module, "std."), std.string.strip_prefix(path, "core/std/")) {
+        if let Some(stem) = std.string.strip_suffix(file, ".hirsel") {
+            return std_unit(string.from(name), string.from(stem))
+        }
+    }
+    file_unit("", module, path)
+}
+
+// A `prepared_` file that belongs to another program, or that the stage reads by its name.
+fn outside_launcher(name: String) -> bool {
+    std.string.ends_with(name, "_laws.hirsel")
+        || std.string.starts_with(name, "prepared_host")
+        || std.list.contains(
+            [
+                "prepared_builder.hirsel",
+                "prepared_cli.hirsel",
+                "prepared_contract.hirsel",
+                "prepared_hybrid.hirsel",
+            ],
+            name,
+        )
+}
+
+/// The command-line program's sources: the rows of `launcher.hdata`, then what they and
+/// `others` reach in its dependencies. A source without a row, or a row without a source, is
+/// refused here by name, before anything is compiled.
+pub fn load_launcher_sources(
+    d: Dir,
+    others: List[(String, Bytes)],
+) -> Result[List[(String, Bytes)], String] waits {
+    let doc = read_manifest(d, LAUNCHER_MANIFEST)?
+    let mut own: List[(String, Bytes)] = []
+    let mut paths: List[String] = []
+    // A `hirsel` holds its sources in the order that they come in, so only their names decide it.
+    let mut rows = hdata_read_sources(doc, source.hdata.root())?
+    list.sort_ordered(mut rows)
+    let mut dependencies = hdata_read_path_deps(doc, source.hdata.root())?
+    list.sort_ordered(mut dependencies)
+    for (file, module) in rows {
+        let path = resolve_rel_dir(LAUNCHER_DIR, file) ?=> |why| "\(LAUNCHER_MANIFEST): \(why)"
+        if let Ok(Stat(kind: Symlink, ..)) = host.stat(d, path) {
+            return Error("\(LAUNCHER_MANIFEST): \(path) is a symbolic link")
+        }
+        let Some(take data) = read_if_present(d, path, SOURCE_FILE_LIMIT_BYTES)? else {
+            return Error("\(LAUNCHER_MANIFEST): no file \(path) for module \(module)")
+        }
+        list.push(mut own, (launcher_unit(module, path), take data))
+        list.push(mut paths, take path)
+    }
+    let mut entries: List[std.dir.Entry] = []
+    let Ok(()) = std.dir.list(d, mut entries, Some(LAUNCHER_DIR)) else {
+        return Error("could not list \(LAUNCHER_DIR)")
+    }
+    for entry in entries {
+        let path = "\(LAUNCHER_DIR)/\(entry.name)"
+        if std.string.starts_with(entry.name, "prepared_")
+            && std.string.ends_with(entry.name, ".hirsel")
+            && !outside_launcher(entry.name)
+            && !std.list.contains(paths, path) {
+            return Error("\(path) has no row in \(LAUNCHER_MANIFEST)")
+        }
+    }
+
+    refuse_absent_files(d, rows, paths, own)?
+
+    let library = read_manifest(d, "core/std/hirsel.hdata")?
+    let mut absent: List[DependencyUnit] = []
+    for take (file, module) in hdata_read_sources(library, source.hdata.root())? {
+        let unit = "std.\(module)"
+        if !has_module(own, unit) && !has_module(others, unit) {
+            list.push(
+                mut absent,
+                DependencyUnit(
+                    alias: "std",
+                    module: take module,
+                    unit: "core/std/\(file)",
+                    data: [],
+                    reached: false,
+                    read: false,
+                ),
+            )
+        }
+    }
+    let mut packages: List[DependencyUnit] = []
+    for (alias, rel) in dependencies {
+        let dir = resolve_rel_dir(LAUNCHER_DIR, rel) ?=> |why| "\(LAUNCHER_MANIFEST): \(why)"
+        let manifest = read_manifest(d, "\(dir)/hirsel.hdata")?
+        let mut sources = hdata_read_sources(manifest, source.hdata.root())?
+        list.sort_ordered(mut sources)
+        // A row for one of a module's files leaves out the others.
+        let mut taken: List[String] = []
+        for (file, module) in sources {
+            if std.list.contains(paths, "\(dir)/\(file)") {
+                list.push(mut taken, clone(module))
+            }
+        }
+        for take unit in dependency_units(d, dir, alias, sources)? {
+            if !std.list.contains(taken, unit.module) {
+                list.push(mut packages, take unit)
+            }
+        }
+    }
+    for (_, data) in others {
+        reach_named(mut packages, None, data)
+    }
+    let (take reached, _) = split_reached(take packages, own, true)
+    for take unit in reached {
+        list.push(mut own, take unit)
+    }
+    refuse_absent_std(own, mut absent)?
+    refuse_absent_std(others, mut absent)?
+    Ok(take own)
+}
+
+// Refuses a file without a row when a file of its module that has one calls a function of it, and
+// no other row of the module that they are built as defines it. Many modules leave files out on
+// purpose, so only such a call tells.
+fn refuse_absent_files(
+    d: Dir,
+    rows: List[(String, String)],
+    paths: List[String],
+    own: List[(String, Bytes)],
+) -> Result[(), String] waits {
+    let mut dirs: List[String] = []
+    for path in paths {
+        if let Some((dir, _)) = string.rsplit_once(path, "/") {
+            if !std.list.contains(dirs, string.from(dir)) {
+                list.push(mut dirs, string.from(dir))
+            }
+        }
+    }
+    for dir in dirs {
+        let manifest = "\(dir)/hirsel.hdata"
+        if option.is_none(read_if_present(d, manifest, SOURCE_FILE_LIMIT_BYTES)?) {
+            continue
+        }
+        let doc = read_manifest(d, manifest)?
+        let sources = hdata_read_sources(doc, source.hdata.root())?
+        let mut seen: List[String] = []
+        for (_, module) in sources {
+            if std.list.contains(seen, module) {
+                continue
+            }
+            list.push(mut seen, clone(module))
+            let mut absent: List[String] = []
+            let mut built: List[String] = []
+            for (file, other) in sources {
+                if other != module {
+                    continue
+                }
+                let path = "\(dir)/\(file)"
+                let mut listed = false
+                for at in 0u64 .. list.len(paths) {
+                    if paths[at] == path {
+                        listed = true
+                        list.push(mut built, clone(rows[at].1))
+                    }
+                }
+                if !listed {
+                    list.push(mut absent, take path)
+                }
+            }
+            let mut called: List[String] = []
+            let mut defined: List[String] = []
+            for at in 0u64 .. list.len(rows) {
+                if std.list.contains(built, rows[at].1) {
+                    function_names(own[at].1, true, mut defined, mut called)
+                }
+            }
+            if list.is_empty(called) {
+                continue
+            }
+            for path in absent {
+                let Some(data) = read_if_present(d, path, SOURCE_FILE_LIMIT_BYTES)? else {
+                    continue
+                }
+                let mut offered: List[String] = []
+                let mut ignored: List[String] = []
+                function_names(data, false, mut offered, mut ignored)
+                for name in offered {
+                    if std.list.contains(called, name) && !std.list.contains(defined, name) {
+                        return Error(
+                            "module \(module) uses \(name) of \(path), which has no row in \(LAUNCHER_MANIFEST)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Adds the functions that `src` defines, outside of any block unless `nested`, and the names that
+// it calls without a module or a value before them.
+fn function_names(src: Bytes, nested: bool, mut defined: List[String], mut called: List[String]) {
+    let Ok(tokens) = source.lex.scan_source(src, SOURCE_FILE_LIMIT_BYTES) else {
+        return
+    }
+    let mut depth = 0u64
+    for i in 1u64 .. list.len(tokens) {
+        let before = source.lex.kind_of(tokens[i - 1])
+        if before == source.lex.LBRACE {
+            depth += 1
+        } else if before == source.lex.RBRACE && depth > 0 {
+            depth -= 1
+        }
+        // A function type also has an `fn`, with a parenthesis behind it.
+        if source.lex.kind_of(tokens[i]) != source.lex.IDENT {
+            continue
+        }
+        let span = source.lex.span_of(tokens[i])
+        let defines = source.lex.spelled(src, source.lex.span_of(tokens[i - 1]), "fn")
+        let calls = i + 1 < list.len(tokens)
+            && source.lex.kind_of(tokens[i + 1]) == source.lex.LPAREN
+            && before != source.lex.DOT
+        if !defines && !calls || defines && depth > 0 && !nested {
+            continue
+        }
+        let Ok(
+            take name,
+        ) = string
+            .from_utf8(clone(list.slice(src, int.widen(span.start), source.lex.end(span)))) else {
+            continue
+        }
+        if defines {
+            list.push(mut defined, take name)
+        } else if !std.list.contains(called, name) {
+            list.push(mut called, take name)
+        }
+    }
+}
+
+// Whether `src`, a file of `std`, uses its library's module `module`. The name of a variable or
+// a parameter also stands somewhere without a dot behind it, and a module's never does.
+fn names_sibling(src: Bytes, module: String) -> bool {
+    let Ok(tokens) = source.lex.scan_source(src, SOURCE_FILE_LIMIT_BYTES) else {
+        return false
+    }
+    let mut named = false
+    for i in 0u64 .. list.len(tokens) {
+        if !source.lex.spelled(src, source.lex.span_of(tokens[i]), module)
+            || (i > 0 && source.lex.kind_of(tokens[i - 1]) == source.lex.DOT) {
+            continue
+        }
+        if i + 1 == list.len(tokens) || source.lex.kind_of(tokens[i + 1]) != source.lex.DOT {
+            return false
+        }
+        named = true
+    }
+    named
+}
+
+// Refuses a use of a `std` module that no row brings in.
+fn refuse_absent_std(
+    units: List[(String, Bytes)],
+    mut absent: List[DependencyUnit],
+) -> Result[(), String] {
+    for (name, data) in units {
+        reach_named(mut absent, None, data)
+        for missing in absent {
+            if missing.reached {
+                return absent_std(name, missing)
+            }
+        }
+        if !std.string.starts_with(name, "std.") {
+            continue
+        }
+        reach_named(mut absent, Some("std"), data)
+        for i in 0u64 .. list.len(absent) {
+            if absent[i].reached && names_sibling(data, absent[i].module) {
+                return absent_std(name, absent[i])
+            }
+            absent[i].reached = false
+        }
+    }
+    Ok(())
+}
+
+fn absent_std(name: String, missing: DependencyUnit) -> Result[(), String] {
+    Error(
+        "\(name) uses std.\(missing.module), but \(LAUNCHER_MANIFEST) has no row for \(missing.unit)",
+    )
+}
+
+fn has_module(units: List[(String, Bytes)], module: String) -> bool {
+    for (name, _) in units {
+        if is_module(name, module) {
+            return true
+        }
+    }
+    false
+}

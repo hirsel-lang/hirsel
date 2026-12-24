@@ -139,6 +139,18 @@ another compiler, fetched ones, and a kit that already has some.
 `record.json` lists them under `programs`, each with its `key`, `sha256`, `compiler`, the
 `shells` it links and its `source`, `built` or `fetched`. `product.hdata` lists those of a release.
 
+## Sources of the command-line program
+
+`tools/self-hosting/launcher.hdata` lists the sources of `hirsel` itself, each with its module. To
+add one, add its row there. The stage reads the list from the checkout and refuses, by the name of
+the file, a row without a file, a `prepared_*.hirsel` file without a row, and a use of a `std`
+module that no row brings in.
+
+The pinned seed is older than that list and knows only the files it was built from, so
+`bootstrap_zero_rust.sh --reader` hands it the others. That covers the rows alone: when `hirsel`
+starts to use a new module of a package under `dependencies`, give the module a row as well until
+the pinned seed has it. A seed built since the list exists reads it, and that step can go.
+
 ## Git library
 
 The CLI binds `hirsel.ai/git@1` from [hirsel-lang/git](https://github.com/hirsel-lang/git).
