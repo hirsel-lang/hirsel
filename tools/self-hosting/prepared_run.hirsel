@@ -75,6 +75,7 @@ pub opaque type Launcher {
     limits: Option[deadline.Policy],
     sites: site_paths.Base,
     network: Option[Network],
+    err: Option[Stderr],
     // The images of the helpers that the started program ships, by their paths beside its record.
     helpers: List[(String, Bytes)],
 }
@@ -87,8 +88,15 @@ pub fn launcher(workspace: Dir, toolchain: Dir) -> Launcher {
         limits: None,
         sites: site_paths.base(None),
         network: None,
+        err: None,
         helpers: [],
     )
+}
+
+pub fn streaming_err(launcher: Launcher, err: Stderr) -> Launcher {
+    let mut next = clone(launcher)
+    next.err = Some(err)
+    next
 }
 
 /// The launcher for a program whose `NativePlan.starts` names these helpers.
@@ -1949,6 +1957,28 @@ pub fn run_sealed_bounded(
     stdout_limit: u64,
     stderr_limit: u64,
 ) -> Result[(u8, bool, Bytes, Bytes), ExecError] waits {
+    run_sealed_bounded_err(
+        workspace,
+        image,
+        arguments,
+        stdin_data,
+        timeout_ms,
+        stdout_limit,
+        stderr_limit,
+        None,
+    )
+}
+
+fn run_sealed_bounded_err(
+    workspace: Dir,
+    image: Bytes,
+    arguments: List[String],
+    stdin_data: Bytes,
+    timeout_ms: i64,
+    stdout_limit: u64,
+    stderr_limit: u64,
+    live_err: Option[Stderr],
+) -> Result[(u8, bool, Bytes, Bytes), ExecError] waits {
     if list.is_empty(arguments) {
         return Error(Denied)
     }
@@ -1960,7 +1990,7 @@ pub fn run_sealed_bounded(
     let identity: List[u64] = [dev, ino]
     let started = issue_piped(fd, workspace, argv, stdin_data, identity)
     let _ = host.close(take fd)
-    collect((take started)?, timeout_ms, stdout_limit, stderr_limit)
+    collect_with_err((take started)?, timeout_ms, stdout_limit, stderr_limit, live_err)
 }
 
 fn collect(
@@ -1969,21 +1999,66 @@ fn collect(
     stdout_limit: u64,
     stderr_limit: u64,
 ) -> Result[(u8, bool, Bytes, Bytes), ExecError] waits {
+    collect_with_err(take started, timeout_ms, stdout_limit, stderr_limit, None)
+}
+
+fn collect_with_err(
+    take started: (Proc, HostFile, HostFile),
+    timeout_ms: i64,
+    stdout_limit: u64,
+    stderr_limit: u64,
+    live_err: Option[Stderr],
+) -> Result[(u8, bool, Bytes, Bytes), ExecError] waits {
     let (take child, take out_fd, take err_fd) = take started
     let mut procs: List[Proc] = list.with_capacity(1)
     list.push(mut procs, take child)
-    let ready = poll_ready(procs, timeout_ms)?
-    if ready >= list.len(procs) {
+    let mut err_file = take err_fd
+    let waited = wait_streaming_err(
+        timeout_ms,
+        stderr_limit,
+        option.is_some(live_err),
+        scoped fn(op: StreamOp, mut buf: Bytes) -> Result[u64, ExecError] waits {
+            match op {
+                Poll(wait_ms) => Ok(
+                    if poll_ready(procs, wait_ms)? < list.len(procs) {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+                Now => Ok(sample_time()),
+                ReadErr(at) => Ok(host.read_at(mut err_file, at, mut buf) ?=> |_| Other(5)),
+                EmitErr(start) => {
+                    if let Some(stream) = live_err {
+                        let _ = stderr.write_bytes(stream, list.slice(buf, start, list.len(buf)))
+                    }
+                    Ok(0)
+                },
+            }
+        },
+    )
+    let (timed_out, mut err_bytes) = match take waited {
+        Ok(take pair) => take pair,
+        Error(e) => {
+            if let Some(take proc) = list.pop(mut procs) {
+                let _ = take proc
+            }
+            let _ = host.close(take out_fd)
+            let _ = host.close(take err_file)
+            return Error(e)
+        },
+    }
+    if timed_out {
         if let Some(take proc) = list.pop(mut procs) {
             let _ = take proc
         }
         let _ = host.close(take out_fd)
-        let _ = host.close(take err_fd)
+        let _ = host.close(take err_file)
         return Ok((124u8, true, b"", b""))
     }
     let Some(take done_proc) = list.pop(mut procs) else {
         let _ = host.close(take out_fd)
-        let _ = host.close(take err_fd)
+        let _ = host.close(take err_file)
         return Error(Other(5))
     }
     let mut done_child = take done_proc
@@ -1992,7 +2067,26 @@ fn collect(
         Signalled(sig) => 128u8 + sig,
     }
     let out_bytes = captured_with_limit(take out_fd, stdout_limit)?
-    let err_bytes = captured_with_limit(take err_fd, stderr_limit)?
+    let final_drain = drain_err_stream(
+        mut err_bytes,
+        stderr_limit,
+        scoped fn(op: StreamOp, mut buf: Bytes) -> Result[u64, ExecError] waits {
+            match op {
+                Poll(_) => Ok(1),
+                Now => Ok(0),
+                ReadErr(at) => Ok(host.read_at(mut err_file, at, mut buf) ?=> |_| Other(5)),
+                EmitErr(start) => {
+                    if let Some(stream) = live_err {
+                        let _ = stderr.write_bytes(stream, list.slice(buf, start, list.len(buf)))
+                    }
+                    Ok(0)
+                },
+            }
+        },
+        status == 0u8 && option.is_some(live_err),
+    )
+    let _ = host.close(take err_file)
+    final_drain?
     Ok((status, false, take out_bytes, take err_bytes))
 }
 
