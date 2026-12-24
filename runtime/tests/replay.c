@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 typedef uint64_t word;
@@ -93,19 +94,33 @@ static byte closed_root(void *ctx, word *cfg, byte *out) {
 
 // Five variants: the first holds a list of words, the last a list of bytes, and
 // the rest own nothing. Both lists cross in the three words after the payload.
-static byte sum_root(void *ctx, word *cfg, byte *out) {
-    (void)cfg; (void)out;
-    static const word rows[] = {
-        0, 8, 32 | 96UL << 32, 96 | 96UL << 32,
-        64, 0, 0, 0,
+// The skips after the fifth are spare.
+static word sum_count, sum_tag;
+static Channel sum_channel(void *ctx) {
+    word rows[] = {
+        0, 8 | sum_count << 32, 32 | 96UL << 32, 96 | 96UL << 32,
+        64 | 96UL << 32, 0, 0, 0,
         32, 32UL << 32, 8, 8,
         32, 0, 1, 1,
     };
-    static const struct { word tag, len, cap, width; } arms[] = {{0,2,3,8}, {4,9,16,1}};
-    word room = **(word **)ctx;
     word cross[] = {56, (word)rows, 4};
     Channel c = hirsel_core_conn_new(ctx, 1, 16, cross, 56, 0);
     assert(!c.status && c.sender && c.receiver);
+    return c;
+}
+
+static byte bad_sum_root(void *ctx, word *cfg, byte *out) {
+    (void)cfg; (void)out;
+    word item[7] = {sum_tag};
+    hirsel_core_conn_send(ctx, sum_channel(ctx).sender, item, 0, false);
+    return 0;
+}
+
+static byte sum_root(void *ctx, word *cfg, byte *out) {
+    (void)cfg; (void)out;
+    static const struct { word tag, len, cap, width; } arms[] = {{0,2,3,8}, {4,9,16,1}};
+    word room = **(word **)ctx;
+    Channel c = sum_channel(ctx);
     word open = **(word **)ctx;
     for (word i = 0; i < 2; i++) {
         word bytes = arms[i].len * arms[i].width, charge = arms[i].cap * arms[i].width;
@@ -366,6 +381,18 @@ void replay_checks(void) {
     assert(!hirsel_core_run(plain,clock_root));
     assert(!hirsel_core_run(plain,closed_root));
     assert(!hirsel_core_run(plain,sum_root));
+    sum_count = 5;
+    assert(!hirsel_core_run(plain,sum_root));
+    // The second tag has a valid low half, and four times it wraps to a valid skip.
+    const word tags[] = {5, 1UL << 62 | 1};
+    for (int i = 0; i < 2; i++) {
+        sum_tag = tags[i];
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) _exit(hirsel_core_run(plain,bad_sum_root));
+        int status;
+        assert(waitpid(pid,&status,0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 102);
+    }
     plain[4] = 1;
     expected_epoch = 1;
     assert(!hirsel_core_run(plain,clock_root));

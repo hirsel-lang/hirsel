@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -246,9 +248,67 @@ static uint8_t exclusions(Word ctx, Word config, Word out) {
     return 0;
 }
 
+// Three variants, of which only the last owns its list. The fourth skip is spare.
+static Word tag_count, bad_tag;
+
+static Channel tagged(Word ctx) {
+    Word rows[] = {0, 8 | tag_count << 32, 32 | 32UL << 32, 32UL << 32, 8, 0, 1, 1};
+    Channel c = hirsel_core_conn_new(ctx, 1, 512, (Word[]){32, (Word)rows, 2}, 32, 0);
+    assert(!c.status && c.sender && c.receiver);
+    return c;
+}
+
+static uint8_t valid_tags(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word initial = available(ctx);
+    Channel c = tagged(ctx);
+    for (Word tag = 0; tag < 3; ++tag) {
+        Word p = tag == 2 ? allocate(ctx, 512, 512) : 1;
+        if (tag == 2) memset((void *)p, 41, 512);
+        Word item[] = {tag, p, 512, 512};
+        post(ctx, c, item);
+        memset(item, 0, sizeof item);
+        receive(ctx, c, item);
+        assert(item[0] == tag && item[2] == 512 && item[3] == 512);
+        if (tag != 2) assert(item[1] == p);
+        else {
+            for (Word i = 0; i < 512; ++i) assert(((uint8_t *)item[1])[i] == 41);
+            hirsel_core_free_value(ctx, item[1], 512);
+        }
+    }
+    close_pair(ctx, c);
+    assert(available(ctx) == initial);
+    return 0;
+}
+
+static uint8_t invalid_tag(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word item[] = {bad_tag, 0, 0, 0};
+    hirsel_core_conn_send(ctx, tagged(ctx).sender, item, 0, false);
+    return 0;
+}
+
+static void sum_tags(Word *input) {
+    // The second tag has a valid low half, and four times it wraps to a valid skip.
+    const Word tags[] = {3, 1UL << 62 | 2};
+    tag_count = 3;
+    for (int i = 0; i < 2; ++i) {
+        bad_tag = tags[i];
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) _exit(hirsel_core_os_run(input, 0, invalid_tag));
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 102);
+    }
+    assert(!hirsel_core_os_run(input, 0, valid_tags));
+    tag_count = 0;
+    assert(!hirsel_core_os_run(input, 0, valid_tags));
+}
+
 int main(void) {
     Word params[] = {9, 0, 23, 0};
     Word input[40] = {1 << 22, [5]=(1 << 9) | (1 << 23), [7]=(Word)params, [8]=2, [35]=2, [38]=2};
+    sum_tags(input);
     // A mapping of its own, then the largest and smallest adoptable slab blocks.
     const Word sizes[] = {65536, 4096, 520};
     for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
