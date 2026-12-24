@@ -1135,11 +1135,15 @@ changed and any round it refused.
 builds the output its options select. It checks every definition in the
 package's sources and in the sources of the packages the request supplies,
 whether or not the entry reaches it, and a refusal of any of them refuses the
-build: the build accepts exactly the sources `check` accepts, apart from the
+build: the build checks exactly the sources `check` checks, apart from the
 package's tests, which only `check` and `test` read, and its [compute exports](#checking-packages),
-which a build for the host does not select. `run`, `dev` and every
-other command that builds follow the same rule. It exits as `check` does, and
-2 when the build stopped after an accepted check.
+which a build for the host does not select. A build also refuses a function
+whose machine frame is past the ceiling of
+[FAIL-17](failure.md#fail-17-stack-exhaustion). The frame depends on the target
+and the build options, so `check` does not report it. `run`, `dev` and every
+other command that builds follow the same rules. `hirsel build` exits as `check`
+does, 1 when it refuses such a frame, and 2 when the build stopped for another
+reason after an accepted check.
 
 To build a target-specific C archive, generate the header with `hirsel inspect . --foreign-header MODULE`.
 See [One program, several platforms](../building.md#one-program-several-platforms) for the recipe.
