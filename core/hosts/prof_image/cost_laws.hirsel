@@ -137,6 +137,50 @@ fn costs_observe_an_expression_at_its_own_instructions() {
     assert(seven.executions == Some(25) && seven.copied_bytes == Some(25 * 416))
     // This run recorded no memory, which is not the same as no allocations.
     assert(option.is_none(seven.allocations) && !r.memory_recorded)
+    // With memory, line 7 made the 2 allocations below it. Of others, 5 have incomplete stacks.
+    for cut in [0u64, 3u64] {
+        let mut p = cost_capture(None)
+        list.push(
+            mut p.mem_alloc_agg,
+            hprof_format.MemAllocAggRow(
+                callsite_id: p.cpu_samples[1].callsite_id,
+                allocation_kind: "heap",
+                observed_count: 2,
+                observed_bytes: 48,
+                estimated_count_x1000: 2000,
+                estimated_bytes_x1000: 48000,
+                freed_count: 0,
+                lifetime_ns: 0,
+            ),
+        )
+        for (
+            key,
+            value,
+        ) in [
+            ("memory_enabled", 1u64),
+            ("mem_state_lost", 0u64),
+            ("mem_unmatched", 0u64),
+            ("mem_callsites_exact", 1u64),
+            ("mem_stacks_truncated", cut),
+            ("mem_unwind_failed", cut / 3 * 2),
+        ] {
+            hprof_format.meta_set(mut p.meta, key, "\(value)", true)
+        }
+        hprof_format.meta_set(mut p.meta, "mem_mode", "exact", false)
+        let r = result.unwrap(prof_query.query_costs(p, 10))
+        assert(option.unwrap(clone(cost_row(r, 7).observed)).allocations == Some((2, 48)))
+        let mut b = std.json.builder()
+        prof_query.write_costs(mut b, r)
+        let json = std.json.finish_builder(take b)
+        assert(string.contains(json, "\"incomplete_allocation_stacks\":5") == (cut != 0), json)
+        assert(
+            string.contains(
+                prof_query.costs_text(r),
+                "Allocations with callees are minimums: up to 5",
+            )
+                == (cut != 0),
+        )
+    }
     let eight = option.unwrap(clone(cost_row(r, 8).observed))
     assert(eight.with_callees.samples == 1 && eight.with_callees.period == 5)
     // Its executions are known and its copy's size is not.
@@ -1095,7 +1139,7 @@ fn library_costs_are_charged_to_the_line_that_called_them() {
     }
 }
 
-// A stack written outermost first as `function:line`.
+// A stack written outermost first as `function:line`, where line 0 is an operation of `core`.
 fn stack_site(mut b: prof_import.ProfileBuilder, code: u64, stack: String) -> u64 {
     let mut parent: Option[u64] = None
     let mut at = 0u64
@@ -1104,14 +1148,23 @@ fn stack_site(mut b: prof_import.ProfileBuilder, code: u64, stack: String) -> u6
         let (name, after) = option.unwrap(string.next_split(place, 0, ":"))
         let digits = string.slice(place, after, string.byte_len(place))
         let line: u32 = int.truncate(result.unwrap(int.parse_uint(digits, 10)))
-        let f = prof_import.intern_function(mut b, Some("app/\(name)"), name, name, "hirsel")
+        let path = if line == 0 {
+            string.from(name)
+        } else {
+            "app/\(name)"
+        }
+        let f = prof_import.intern_function(mut b, Some(path), name, name, "hirsel")
         let frame = prof_import.intern_frame(
             mut b,
             Some(code),
             Some(int.widen(line)),
             Some(f),
             Some("app.hirsel"),
-            Some(line),
+            if line == 0 {
+                None
+            } else {
+                Some(line)
+            },
             None,
             false,
         )
@@ -1272,6 +1325,101 @@ fn a_function_near_the_largest_line_lowers_the_confidence() {
         let r = result.unwrap(prof_query.query_causes(p, 20))
         assert(r.largest == prof_query.RowCause && r.rows.rows[0].payer.line == Some(40))
         assert((r.confidence == "high") == sure, r.confidence_reason)
+    }
+}
+
+// Line 40 has 40 of 100 samples, with an error of 9.6. Line 50 has 12 with an error of 6.4, all in
+// `push`. 28 more lines have one each, all in `get`, with an error of 8.8. The last 20 are in
+// `push`, and in the capture that is cut they show no line, since their callers are missing.
+// So each line and both operations, but not the row without a line, may have 200 ms more. Of the
+// allocations, 3 of 96 bytes
+// are line 50's and 2 of 64 bytes show no line, and one stack was cut.
+@test
+fn incomplete_stacks_limit_what_a_ranking_may_claim() {
+    let mut others: List[String] = []
+    for i in 0u64 .. 28 {
+        list.push(mut others, "main:3 other\(i):\(100 + i) core/get:0")
+    }
+    let stacks = joined([
+        in_turn(["main:2 hot:40"], 40),
+        in_turn(["main:2 warm:50 core/push:0"], 12),
+        others,
+        in_turn(["core/push:0"], 20),
+    ])
+    let ns = scoped fn(ms: u64) -> u64 {
+        ms * CAUSE_MS
+    }
+    for (first, last, confidence, reason) in [
+        // Every stack is complete.
+        (0u64, 0u64, "high", "it leads by more than the error of both"),
+        // The cut ones all show line 40, so nothing else gains by them.
+        (0u64, 20u64, "high", "it leads by more than the error of both"),
+        // `get` may have 280 + 88 + 200 ms, more than the 400 - 96 that are sure to be line 40's.
+        (80u64, 100u64, "low", "incomplete stacks could make core/get larger"),
+    ] {
+        let mut p = stack_capture(stacks)
+        for i in first .. last {
+            p.cpu_samples[i].unwind_status = clone("missing_cfi")
+        }
+        for (sample, count, size) in [(40u64, 3u64, 96u64), (80u64, 2u64, 64u64)] {
+            list.push(
+                mut p.mem_alloc_agg,
+                hprof_format.MemAllocAggRow(
+                    callsite_id: p.cpu_samples[sample].callsite_id,
+                    allocation_kind: "heap",
+                    observed_count: count,
+                    observed_bytes: size,
+                    estimated_count_x1000: count * 1000,
+                    estimated_bytes_x1000: size * 1000,
+                    freed_count: 0,
+                    lifetime_ns: 0,
+                ),
+            )
+        }
+        let cut = first != 0
+        for (
+            key,
+            value,
+        ) in [
+            ("memory_enabled", "1"),
+            ("mem_state_lost", "0"),
+            ("mem_unmatched", "0"),
+            ("mem_callsites_exact", "1"),
+            ("mem_unwind_failed", "0"),
+            (
+                "mem_stacks_truncated",
+                if cut {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
+        ] {
+            hprof_format.meta_set(mut p.meta, key, value, true)
+        }
+        hprof_format.meta_set(mut p.meta, "mem_mode", "exact", false)
+        let r = result.unwrap(prof_query.query_causes(p, 50))
+        assert(r.largest == prof_query.RowCause && r.rows.rows[0].payer.line == Some(40))
+        assert(r.confidence == confidence && r.confidence_reason == reason, r.confidence_reason)
+        let mut b = std.json.builder()
+        prof_query.write_causes(mut b, r)
+        let json = std.json.finish_builder(take b)
+        let text = prof_query.causes_text(r)
+        let wants: List[
+            String,
+        ] = [
+            "\"may_add_ns\":\(ns(200)),\"saving_at_most_ns_per_window\":\(ns(600))", "\"may_add_ns\":\(ns(200)),\"saving_at_most_ns_per_window\":\(ns(320))", "\"name\":\"core/get\",\"ns\":\(ns(280)),\"may_add_ns\":\(ns(200))", "\"name\":\"core/push\",\"ns\":\(ns(120)),\"may_add_ns\":\(ns(200))",
+            "\"bytes\":96,\"freed\":0,\"mean_lifetime_ns\":null,\"live_at_peak_bytes\":0,\"may_add_allocations\":1,\"may_add_bytes\":64",
+        ]
+        for want in wants {
+            assert(string.contains(json, want) == cut, "\(want): \(json)")
+        }
+        assert(
+            string.contains(json, "\"blocked\":[],\"saving_at_most_ns_per_window\":\(ns(200))"),
+            json,
+        )
+        assert(string.contains(json, "\"may_add_") == cut, json)
+        assert(string.contains(text, "minimums") == cut, text)
     }
 }
 

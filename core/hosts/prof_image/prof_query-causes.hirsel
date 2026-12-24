@@ -124,6 +124,10 @@ pub type CauseMemory {
     freed: u64,
     mean_lifetime_ns: Option[u64],
     live_at_peak_bytes: u64,
+    // The allocations with incomplete stacks that no line is charged for, at most, and their
+    // bytes. The figures are minimums when there are any.
+    hidden_allocations: u64,
+    hidden_bytes: u64,
 }
 
 // Time a line was blocked in the kernel during one stage.
@@ -147,6 +151,9 @@ pub type CauseRow {
     count: u64,
     // The part of `ns` in which the line was blocked.
     blocked_ns: u64,
+    // The time in incomplete stacks that no line is charged for, which may be this row's. `ns` is
+    // a minimum when there is any.
+    hidden_ns: u64,
     blocked: List[BlockedPart],
     // Time in library and runtime routines the line called. The rest is the line's own.
     routines: List[RoutineTime],
@@ -168,6 +175,8 @@ pub type OperationRow {
     samples: u64,
     // Lines that called it. 0 for work of the runtime that no line called.
     lines: u64,
+    // As in `CauseRow`.
+    hidden_ns: u64,
     // The lines that spent the most in it.
     callers: List[RoutineTime],
 }
@@ -1074,11 +1083,27 @@ type MemorySum {
     live: u64,
 }
 
-fn memory_by_payer(p: hprof_format.Hprof, mut c: Charges, exact: bool) -> Map[Payer, MemorySum] {
+type MemoryByPayer {
+    sums: Map[Payer, MemorySum],
+    // What no line is charged for because its stack may be incomplete, at most.
+    hidden: MemorySum,
+}
+
+fn memory_by_payer(
+    p: hprof_format.Hprof,
+    mut c: Charges,
+    exact: bool,
+) -> Result[MemoryByPayer, String] {
+    let incomplete = incomplete_memory_stacks(p)?
     let mut out: Map[Payer, MemorySum] = map.new()
+    let mut hidden = MemorySum(allocations: 0, bytes: 0, freed: 0, lifetime_ns: 0, live: 0)
     let mut add = scoped fn(callsite: u64, take more: MemorySum) {
         let ci = charge_of(p, mut c, callsite)
         let Some(payer) = view c.all[ci].payer else {
+            if !c.all[ci].profiler {
+                hidden.allocations += more.allocations
+                hidden.bytes += more.bytes
+            }
             return
         }
         let mut sum = option.unwrap_or(
@@ -1121,16 +1146,28 @@ fn memory_by_payer(p: hprof_format.Hprof, mut c: Charges, exact: bool) -> Map[Pa
             )
         }
     }
-    take out
+    // The capture counts its incomplete stacks and does not say which ones they are.
+    let scale = memory_scale(exact)
+    hidden.allocations = std.order.min((hidden.allocations + scale - 1) / scale, incomplete)
+    hidden.bytes = if hidden.allocations == 0 {
+        0
+    } else {
+        (hidden.bytes + scale - 1) / scale
+    }
+    Ok(MemoryByPayer(sums: take out, hidden: take hidden))
 }
 
-fn memory_row(sums: Map[Payer, MemorySum], payer: Payer, exact: bool) -> CauseMemory {
-    let scale = if exact {
-        1u64
+fn memory_scale(exact: bool) -> u64 {
+    if exact {
+        1
     } else {
-        1000u64
+        1000
     }
-    match map.get(sums, payer) {
+}
+
+fn memory_row(all: MemoryByPayer, payer: Payer, exact: bool) -> CauseMemory {
+    let scale = memory_scale(exact)
+    match map.get(all.sums, payer) {
         Some(
             m,
         ) => CauseMemory(
@@ -1144,6 +1181,8 @@ fn memory_row(sums: Map[Payer, MemorySum], payer: Payer, exact: bool) -> CauseMe
                 Some(m.lifetime_ns / m.freed)
             },
             live_at_peak_bytes: m.live,
+            hidden_allocations: all.hidden.allocations,
+            hidden_bytes: all.hidden.bytes,
         ),
         None => CauseMemory(
             exact: exact,
@@ -1152,6 +1191,8 @@ fn memory_row(sums: Map[Payer, MemorySum], payer: Payer, exact: bool) -> CauseMe
             freed: 0,
             mean_lifetime_ns: None,
             live_at_peak_bytes: 0,
+            hidden_allocations: all.hidden.allocations,
+            hidden_bytes: all.hidden.bytes,
         ),
     }
 }
@@ -1392,6 +1433,7 @@ fn observed_row(key: WaitKey, count: u64, ns: u64) -> CauseRow {
         error_ns: None,
         count: count,
         blocked_ns: 0,
+        hidden_ns: 0,
         blocked: [],
         routines: [],
         stack: [],
@@ -1488,6 +1530,7 @@ fn cpu_rows(p: hprof_format.Hprof, t: CpuTable, on_cpu: u64, distinct: u64) -> L
                 error_ns: Some(half_interval(ns, list.len(r.samples), distinct)),
                 count: list.len(r.samples),
                 blocked_ns: 0,
+                hidden_ns: 0,
                 blocked: [],
                 routines: take routines,
                 stack: match heaviest(r.stacks) {
@@ -1505,7 +1548,10 @@ fn cpu_rows(p: hprof_format.Hprof, t: CpuTable, on_cpu: u64, distinct: u64) -> L
     take out
 }
 
-fn operation_rows(rows: List[CauseRow], distinct: u64) -> List[OperationRow] {
+// `unplaced` is the time in incomplete stacks that no line is charged for.
+fn operation_rows(rows: List[CauseRow], distinct: u64, unplaced: u64) -> List[OperationRow] {
+    // What of that time is an operation's already.
+    let mut placed: Map[String, u64] = map.new()
     let mut sums: Map[String, (u64, u64, u64)] = map.new()
     let mut callers: Map[String, List[RoutineTime]] = map.new()
     let mut add = scoped fn(name: String, ns: u64, samples: u64, lines: u64) {
@@ -1518,6 +1564,7 @@ fn operation_rows(rows: List[CauseRow], distinct: u64) -> List[OperationRow] {
         }
         if option.is_none(r.payer.line) && !string.contains(r.payer.definition, "/") {
             add(r.payer.definition, r.ns, r.count, 0)
+            count_in(mut placed, clone(r.payer.definition), unplaced - r.hidden_ns)
         }
         for x in r.routines {
             add(x.name, x.ns, x.samples, 1)
@@ -1543,6 +1590,7 @@ fn operation_rows(rows: List[CauseRow], distinct: u64) -> List[OperationRow] {
                 error_ns: half_interval(ns, samples, distinct),
                 samples: samples,
                 lines: lines,
+                hidden_ns: unplaced - option.unwrap_or(option.copied(map.get(placed, name)), 0u64),
             ),
         )
     }
@@ -1672,15 +1720,20 @@ fn withheld_reason(
 }
 
 type Contender {
+    name: String,
     ns: u64,
     error_ns: u64,
+    // The time in incomplete stacks that may be its own too.
+    hidden_ns: u64,
     // None when the time was observed.
     samples: Option[u64],
 }
 
 fn row_contender(r: CauseRow) -> Contender {
     Contender(
+        name: payer_text(r.payer),
         ns: r.ns,
+        hidden_ns: r.hidden_ns,
         error_ns: option.unwrap_or(r.error_ns, 0),
         samples: if option.is_some(r.error_ns) {
             Some(r.count)
@@ -1691,15 +1744,67 @@ fn row_contender(r: CauseRow) -> Contender {
 }
 
 fn operation_contender(r: OperationRow) -> Contender {
-    Contender(ns: r.ns, error_ns: r.error_ns, samples: Some(r.samples))
+    Contender(
+        name: clone(r.name),
+        ns: r.ns,
+        error_ns: r.error_ns,
+        hidden_ns: r.hidden_ns,
+        samples: Some(r.samples),
+    )
 }
 
-// How far the first can be trusted to be the first. `nested` is a function that may be the better
-// answer, and `doubt` says what may be larger.
+// The largest of `rows` that the incomplete stacks could bring to more than `least`.
+fn may_reach(rows: List[Contender], least: u64) -> Option[String] {
+    let mut best: Option[String] = None
+    let mut most = least
+    for r in rows {
+        let ns = r.ns + r.error_ns + r.hidden_ns
+        if r.hidden_ns != 0 && ns > most {
+            best = Some(clone(r.name))
+            most = ns
+        }
+    }
+    take best
+}
+
+// The time in incomplete stacks that show the line `payer` or the operation `routine`.
+fn shown_incomplete(
+    p: hprof_format.Hprof,
+    t: CpuTable,
+    on_cpu: u64,
+    blocked: List[BlockedLine],
+    payer: Payer,
+    routine: Option[String],
+    mut c: Charges,
+) -> u64 {
+    let mut weight = unplaced_of(t, payer)
+    for (sample, more) in t.charged {
+        let s = view p.cpu_samples[sample]
+        if stack_whole(s) {
+            continue
+        }
+        let ci = charge_of(p, mut c, s.callsite_id)
+        if c.all[ci].payer == Some(clone(payer))
+            || option.is_some(routine) && c.all[ci].routine == routine {
+            weight += more
+        }
+    }
+    let mut ns = scaled(weight, t.total, on_cpu)
+    for x in blocked {
+        if x.payer == payer && cut_short(p, x) {
+            ns += x.ns
+        }
+    }
+    ns
+}
+
+// How far the first can be trusted to be the first. `nested` says what may be the better answer,
+// `doubt` what may be larger, and `overturned` what incomplete stacks could make larger.
 fn judge(
     rows: List[Contender],
     nested: Option[String],
     doubt: Option[String],
+    overturned: Option[String],
     inferred: bool,
     coverage: f64,
     lost: bool,
@@ -1722,8 +1827,11 @@ fn judge(
     if let Some(why) = doubt {
         return ("low", clone(why))
     }
-    if let Some(name) = nested {
-        return ("medium", "\(name) costs about as much, and most of that is in this one")
+    if let Some(why) = overturned {
+        return ("low", clone(why))
+    }
+    if let Some(why) = nested {
+        return ("medium", "\(why), and most of that is in this one")
     }
     if inferred {
         return ("medium", "it leads, but samples and not a record show which line was blocked")
@@ -1806,6 +1914,11 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         charged += r.ns
     }
     charge_blocked(p, mut rows, blocked)
+    let unplaced = scaled(table.unplaced, table.total, sampled_ns)
+    for i in 0u64 .. list.len(rows) {
+        let own = scaled(unplaced_of(table, rows[i].payer), table.total, sampled_ns)
+        rows[i].hidden_ns = unplaced - own
+    }
     let profiler = scaled(table.profiler, table.total, sampled_ns)
     let mut unnamed = 0u64
     let mut unnamed_places: List[(String, u64)] = []
@@ -1882,7 +1995,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     sort_causes(mut rows)
     sort_causes(mut outside)
     list.truncate(mut outside, limit)
-    let by_operation = operation_rows(rows, distinct)
+    let by_operation = operation_rows(rows, distinct, unplaced)
     let mut largest = NoCause
     let mut contenders: List[Contender] = []
     if !list.is_empty(rows) {
@@ -1903,18 +2016,15 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
             let first = function_contender(functions.rows[0])
             if first.ns > contenders[0].ns {
                 largest = FunctionCause
-                contenders = [first]
-                list.append(mut contenders, beside(table, functions, rows, by_operation))
+                contenders = [take first]
+                for c in beside(table, functions, rows, by_operation) {
+                    list.push(mut contenders, clone(c))
+                }
             } else if list.len(contenders) == 1 || first.ns > contenders[1].ns {
                 list.truncate(mut contenders, 1)
-                list.push(mut contenders, first)
+                list.push(mut contenders, take first)
             }
         }
-    }
-    let nested = if largest == FunctionCause {
-        clone(functions.nested)
-    } else {
-        None
     }
     let mut doubt = match functions.unsettled {
         Some(
@@ -1935,15 +2045,59 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         FunctionCause => functions.rows[0].blocked_ns,
         _ => 0,
     }
+    let mut nested: Option[String] = None
+    let mut overturned: Option[String] = None
+    if !list.is_empty(contenders) {
+        let least = contenders[0].ns - std.order.min(contenders[0].ns, contenders[0].error_ns)
+        let unseen = match largest {
+            FunctionCause => functions.rows[0].hidden_ns,
+            OperationCause => {
+                let name = clone(by_operation[0].name)
+                let payer = Payer(definition: clone(name), file: None, line: None)
+                let shown = shown_incomplete(
+                    p,
+                    table,
+                    sampled_ns,
+                    [],
+                    payer,
+                    Some(name),
+                    mut charges,
+                )
+                functions.incomplete_ns - shown
+            },
+            _ => {
+                let payer = rows[0].payer
+                let shown = shown_incomplete(
+                    p,
+                    table,
+                    sampled_ns,
+                    blocked,
+                    payer,
+                    None,
+                    mut charges,
+                )
+                functions.incomplete_ns - shown
+            },
+        }
+        let (outside, inside) = rivals(table, functions, rows, by_operation, largest)
+        if let Some(name) = may_reach(outside, least) {
+            overturned = Some("incomplete stacks could make \(name) larger")
+        } else if unseen > least {
+            overturned = Some("incomplete stacks could hold a larger cause that none of them shows")
+        }
+        if let Some(name) = may_reach(inside, least) {
+            nested = Some("incomplete stacks could make \(name) cost as much")
+        }
+        if largest == FunctionCause {
+            if let Some(name) = functions.nested {
+                nested = Some("\(name) costs about as much")
+            }
+        }
+    }
     let hidden = match largest {
         NoCause => 0u64,
-        RowCause if rows[0].kind != CpuCause => 0,
-        RowCause => scaled(
-            table.unplaced - unplaced_of(table, rows[0].payer),
-            table.total,
-            sampled_ns,
-        ),
-        OperationCause => scaled(table.unplaced, table.total, sampled_ns),
+        RowCause => rows[0].hidden_ns,
+        OperationCause => by_operation[0].hidden_ns,
         FunctionCause => functions.rows[0].hidden_ns,
     }
     let mut counters_lost = 0u64
@@ -1962,6 +2116,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         contenders,
         nested,
         doubt,
+        overturned,
         inferred != 0,
         coverage,
         lost != 0
@@ -1972,11 +2127,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     )
     let operations = prof_export.capped(take by_operation, limit)
     let mut shown = prof_export.capped(take rows, limit)
-    let memory = if memory_recorded {
-        memory_by_payer(p, mut charges, memory_exact)
-    } else {
-        map.new()
-    }
+    let memory = memory_by_payer(p, mut charges, memory_exact)?
     for i in 0u64 .. list.len(shown.rows) {
         if shown.rows[i].kind != CpuCause {
             continue
@@ -2062,6 +2213,13 @@ fn write_count_field(mut b: std.json.Builder, key: String, n: u64) {
     prof_export.write_count(mut b, n)
 }
 
+// Beside a time that is a minimum, what incomplete stacks could add to it.
+fn write_may_add(mut b: std.json.Builder, hidden: u64) {
+    if hidden != 0 {
+        write_count_field(mut b, "may_add_ns", hidden)
+    }
+}
+
 fn write_wait_end(mut b: std.json.Builder, ended: Option[WaitEnd]) {
     let (how, waker): (Option[String], Option[String]) = match ended {
         Some(Unrecorded) => (Some("unrecorded"), None),
@@ -2106,8 +2264,9 @@ fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64) {
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
+    write_may_add(mut b, r.hidden_ns)
     std.json.builder_key(mut b, "saving_at_most_ns_per_window")
-    prof_export.write_count(mut b, r.ns / std.order.max(windows, 1))
+    prof_export.write_count(mut b, (r.ns + r.hidden_ns) / std.order.max(windows, 1))
     std.json.builder_key(mut b, "routines")
     std.json.begin_array(mut b)
     for x in r.routines {
@@ -2154,6 +2313,10 @@ fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64) {
             std.json.builder_key(mut b, "mean_lifetime_ns")
             prof_export.write_optional_count(mut b, m.mean_lifetime_ns)
             write_count_field(mut b, "live_at_peak_bytes", m.live_at_peak_bytes)
+            if m.hidden_allocations != 0 {
+                write_count_field(mut b, "may_add_allocations", m.hidden_allocations)
+                write_count_field(mut b, "may_add_bytes", m.hidden_bytes)
+            }
             std.json.end_object(mut b)
         },
         None => std.json.builder_null(mut b),
@@ -2264,6 +2427,7 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
         std.json.begin_object(mut b)
         std.json.builder_field_str(mut b, "name", x.name)
         write_count_field(mut b, "ns", x.ns)
+        write_may_add(mut b, x.hidden_ns)
         write_count_field(mut b, "error_ns", x.error_ns)
         write_count_field(mut b, "samples", x.samples)
         write_count_field(mut b, "lines", x.lines)
@@ -2445,9 +2609,23 @@ fn cause_text(mut out: String, rank: u64, x: CauseRow, r: CausesResult) {
             string.push(mut out, " after \(duration_text(ns)) on average")
         }
         string.push(mut out, ", \(plural(m.live_at_peak_bytes, "byte")) live at the peak\n")
+        if m.hidden_allocations != 0 {
+            string.push(
+                mut out, "   these are minimums: up to \(plural(m.hidden_allocations, "allocation")) of up to \(plural(m.hidden_bytes, "byte")), whose stacks do not show the line, may add to them\n",
+            )
+        }
     }
     for y in x.remarks {
         string.push(mut out, "   compiler: \(remark_text(y))\n")
+    }
+}
+
+// Says above a list what incomplete stacks could add to each of its times.
+fn minimums_text(mut out: String, what: String, hidden: u64, r: CausesResult) {
+    if hidden != 0 {
+        string.push(
+            mut out, "  \(what) are minimums: up to \(duration_text(hidden / std.order.max(r.windows, 1))) (\(share_text(hidden, r.elapsed_ns))) in incomplete stacks may add to each\n",
+        )
     }
 }
 
@@ -2583,6 +2761,11 @@ pub fn causes_text(r: CausesResult) -> String {
             functions_text(mut out, r)
         }
         string.push(mut out, "\nBy line and wait\n")
+        let mut most = 0u64
+        for x in r.rows.rows {
+            most = std.order.max(most, x.hidden_ns)
+        }
+        minimums_text(mut out, "Times on the CPU", most, r)
         for i in 0u64 .. list.len(r.rows.rows) {
             cause_text(mut out, i + 1, r.rows.rows[i], r)
         }
@@ -2593,6 +2776,11 @@ pub fn causes_text(r: CausesResult) -> String {
         }
         if !list.is_empty(r.operations.rows) {
             string.push(mut out, "\nThe same CPU time by the operation called, over all lines\n")
+            let mut most = 0u64
+            for x in r.operations.rows {
+                most = std.order.max(most, x.hidden_ns)
+            }
+            minimums_text(mut out, "These", most, r)
         }
         for x in r.operations.rows {
             let from = if x.lines == 0 {

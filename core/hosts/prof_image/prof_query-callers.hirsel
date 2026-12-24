@@ -63,6 +63,8 @@ type FunctionTable {
     sites: List[Payer],
     tallies: List[FunctionTally],
     paths: List[StackPath],
+    // The time in incomplete stacks, with the time blocked in them.
+    incomplete_ns: u64,
 }
 
 // What of each function, line and operation ran under one function.
@@ -203,6 +205,16 @@ fn add_time(mut out: FunctionTable, at: u64, ns: u64) {
     }
 }
 
+// Whether the stack that a line's blocked time goes by is incomplete.
+fn cut_short(p: hprof_format.Hprof, x: BlockedLine) -> bool {
+    std.list.any(
+        p.cpu_samples,
+        scoped fn(s: hprof_format.CpuSampleRow) -> bool {
+            s.callsite_id == x.site && !stack_whole(s)
+        },
+    )
+}
+
 fn function_table(
     p: hprof_format.Hprof,
     t: CpuTable,
@@ -210,7 +222,7 @@ fn function_table(
     blocked: List[BlockedLine],
     mut c: Charges,
 ) -> FunctionTable {
-    let mut out = FunctionTable(names: [], sites: [], tallies: [], paths: [])
+    let mut out = FunctionTable(names: [], sites: [], tallies: [], paths: [], incomplete_ns: 0)
     let mut index = PathIndex(functions: map.new(), sites: map.new(), paths: map.new())
     let mut samples = clone(t.charged)
     std.list.sort_stable(
@@ -254,12 +266,7 @@ fn function_table(
     }
     let mut cut_blocked = 0u64
     for x in blocked {
-        let cut = if std.list.any(
-            p.cpu_samples,
-            scoped fn(s: hprof_format.CpuSampleRow) -> bool {
-                s.callsite_id == x.site && !stack_whole(s)
-            },
-        ) {
+        let cut = if cut_short(p, x) {
             x.ns
         } else {
             0u64
@@ -273,6 +280,7 @@ fn function_table(
             }
         }
     }
+    out.incomplete_ns = scaled(t.incomplete, t.total, on_cpu) + cut_blocked
     for f in 0u64 .. list.len(out.tallies) {
         out.tallies[f]
             .hidden_ns = scaled(t.incomplete - out.tallies[f].cut, t.total, on_cpu)
@@ -356,6 +364,8 @@ type FunctionRanking {
     nested: Option[String],
     // A function that holds more, where the samples do not show whether it does work itself.
     unsettled: Option[(String, u64)],
+    // As in `FunctionTable`.
+    incomplete_ns: u64,
 }
 
 fn rank_functions(t: CpuTable, f: FunctionTable, distinct: u64) -> FunctionRanking {
@@ -365,6 +375,7 @@ fn rank_functions(t: CpuTable, f: FunctionTable, distinct: u64) -> FunctionRanki
         held: Held(functions: [], lines: map.new(), operations: map.new()),
         nested: None,
         unsettled: None,
+        incomplete_ns: f.incomplete_ns,
     )
     let mut ranked: List[u64] = []
     let mut unsettled: List[u64] = []
@@ -459,7 +470,88 @@ fn rank_functions(t: CpuTable, f: FunctionTable, distinct: u64) -> FunctionRanki
 }
 
 fn function_contender(r: FunctionCost) -> Contender {
-    Contender(ns: r.ns, error_ns: r.error_ns, samples: Some(r.samples))
+    Contender(
+        name: clone(r.name),
+        ns: r.ns,
+        error_ns: r.error_ns,
+        hidden_ns: r.hidden_ns,
+        samples: Some(r.samples),
+    )
+}
+
+// What of a row ran under the first function.
+fn held_of_row(t: CpuTable, f: FunctionRanking, r: CauseRow) -> u64 {
+    match option.copied(map.get(t.index, r.payer)) {
+        Some(
+            at,
+        ) if r.kind == CpuCause => option.unwrap_or(option.copied(map.get(f.held.lines, at)), 0u64),
+        _ => 0u64,
+    }
+}
+
+fn time_in(routines: List[RoutineTime], name: String) -> u64 {
+    for x in routines {
+        if x.name == name {
+            return x.ns
+        }
+    }
+    0
+}
+
+// Every cost but the largest: first those that would be another choice, then those that would be
+// mostly part of the largest whatever the incomplete stacks add to them.
+fn rivals(
+    t: CpuTable,
+    f: FunctionRanking,
+    rows: List[CauseRow],
+    operations: List[OperationRow],
+    largest: LargestCause,
+) -> (List[Contender], List[Contender]) {
+    let mut outside: List[Contender] = []
+    let mut inside: List[Contender] = []
+    let mut add = scoped fn(take c: Contender, held: u64) {
+        if held * 2 > c.ns + c.hidden_ns {
+            list.push(mut inside, take c)
+        } else {
+            list.push(mut outside, take c)
+        }
+    }
+    for i in 0u64 .. list.len(rows) {
+        let r = view rows[i]
+        let held = match largest {
+            RowCause if i == 0 => continue,
+            FunctionCause => held_of_row(t, f, r),
+            OperationCause if option.is_none(r.payer.line)
+                && r.payer.definition == operations[0].name => r.ns,
+            OperationCause => time_in(r.routines, operations[0].name),
+            _ => 0,
+        }
+        add(row_contender(r), held)
+    }
+    for i in 0u64 .. list.len(operations) {
+        let r = view operations[i]
+        let held = match largest {
+            OperationCause if i == 0 => continue,
+            FunctionCause => option.unwrap_or(
+                option.copied(map.get(f.held.operations, r.name)),
+                0u64,
+            ),
+            RowCause => time_in(rows[0].routines, r.name),
+            _ => 0,
+        }
+        if r.lines > 1 {
+            add(operation_contender(r), held)
+        }
+    }
+    for i in 0u64 .. list.len(f.rows) {
+        let held = match largest {
+            FunctionCause if i == 0 => continue,
+            FunctionCause => f.held.functions[f.ids[i]],
+            _ => 0,
+        }
+        add(function_contender(f.rows[i]), held)
+    }
+    (take outside, take inside)
 }
 
 // The largest cost that is not mostly part of the first function.
@@ -471,14 +563,7 @@ fn beside(
 ) -> List[Contender] {
     let mut out: List[Contender] = []
     for r in rows {
-        let held = match option.copied(map.get(t.index, r.payer)) {
-            Some(
-                at,
-            ) if r.kind
-                == CpuCause => option.unwrap_or(option.copied(map.get(f.held.lines, at)), 0u64),
-            _ => 0u64,
-        }
-        if held * 2 <= r.ns {
+        if held_of_row(t, f, r) * 2 <= r.ns {
             list.push(mut out, row_contender(r))
             break
         }

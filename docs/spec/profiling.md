@@ -1126,11 +1126,17 @@ The saving is an upper limit, "at most". Work beside the path may become the pat
 removed, and the code that replaces it has a cost.
 
 A cause may also have time in stacks that are [incomplete](#top-callers-and-callees) and do not show
-it. The text then adds that time to the saving, and says above the functions that their times are
+it. The text then adds that time to the saving, and says above each list that its times are
 minimums. In the data, `incomplete_stacks_ns` is the time of all incomplete stacks and
-`largest_may_add_ns` the part that may belong to the headline. `ns_is_minimum` is true for each
-function that some incomplete stack does not show, and its `saving_at_most_ns_per_window` includes
-the time of those stacks. The figures of `causes` and `operations` do not include it.
+`largest_may_add_ns` the part that may belong to the headline. In `causes` and `operations`,
+`may_add_ns` is the time of the incomplete stacks that no line is charged for, which may be the
+row's too. It is absent when there is none. `ns_is_minimum` is true for each function that some
+incomplete stack does not show. Every `saving_at_most_ns_per_window` includes this time.
+
+Allocations follow the same rule. The capture counts the allocations with incomplete stacks and does
+not say which they are. In the `memory` of a cause, `may_add_allocations` and `may_add_bytes` are the
+most that such allocations could add to the line. They are absent when every allocation shows a line
+or has a complete stack.
 
 **When nothing is ranked.** `coverage` is the part of the elapsed time whose cause is known. The
 rows are empty and `withheld` says why when it is below one half, when no request or sample was
@@ -1140,11 +1146,13 @@ task, or when the event itself [cannot be ranked](#coverage). `confidence` is ab
 | `confidence` | Meaning |
 |---|---|
 | `high` | The first leads the second by more than the error of both, and nothing was lost. |
-| `medium` | It leads, but records were lost, less than 80% of the time has a known cause, a helper inside it costs about as much in all, or samples and not a record show which line was blocked. |
-| `low` | The two are within the error of both, fewer than 10 samples hit the first, or a function holds more and too few samples show whether a fifth of that is its own. Also when more time than the first has was off the CPU for an unknown reason. |
+| `medium` | It leads, but records were lost, less than 80% of the time has a known cause, a helper inside it costs about as much in all, samples and not a record show which line was blocked, or incomplete stacks could make a cost that is mostly inside it as large. |
+| `low` | The two are within the error of both, fewer than 10 samples hit the first, or a function holds more and too few samples show whether a fifth of that is its own. Also when more time than the first has was off the CPU for an unknown reason, or when the time in incomplete stacks could make another cost larger. |
 | `none` | Nothing is ranked. |
 
-The second is the largest row, operation or function that is not mostly part of the first.
+The second is the largest row, operation or function that is not mostly part of the first. For
+incomplete stacks, every other one counts with its error and all the time that they could add to it,
+against the first without its own error or any addition. So does a cost that no stack shows.
 Lost queue counters are reported and do not lower it, since no cause is read from them.
 
 ### Top, callers and callees
@@ -1168,6 +1176,10 @@ event. A true total is at most the listed one plus that period. The object is in
 `prof top` and `prof summary`, and at the top of the result of `prof callers`, `prof callees` and
 `prof costs`, whose `with_callees` figures are minimums in the same way. It is absent when every
 stack is complete.
+
+The `allocations` of `prof costs` also include those of callees. `incomplete_allocation_stacks`, beside
+`incomplete_stacks`, is how many allocations may be missing from them. The capture does not record
+how many bytes those had. It is absent when there are none.
 
 A complete stack may still have a `[missing runtime frame]`. The time of that stack is missing from
 the inclusive total of the function that the gap stands for, so the same fields are true for each
@@ -1218,7 +1230,9 @@ because callsite IDs are local to a capture. It is null when either has no memor
 - `exact` is true when both captures counted every allocation, so that every difference was
   observed. Otherwise the figures are weighted estimates or incomplete, and `inexact_because`
   names each capture that is not exact and why: it is sampled, lost records or track of
-  allocations, has events without a partner, or stops before the end of the program's records.
+  allocations, has events without a partner, or stops before the end of the program's records. So
+  is one with incomplete allocation stacks when some allocation shows no line, since a line may then
+  have more.
 - `withheld` is null when differences are given. When a capture lost memory records, has events
   without a partner or lost track of allocations, any number of bytes may be missing at any site.
   `withheld` then names each such capture and what is missing, and both tables are empty. A
@@ -1570,7 +1584,9 @@ tools. It emits one `root;...;leaf weight` line per distinct stack of the
 primary event. The weight is the stack's summed sample period, and lines
 are sorted by stack. Frame labels match `prof top`. Inside a label, `;`
 becomes `:` and line breaks become spaces. With `--mem` the weight is the bytes
-observed in allocations made by the stack, and the capture must have recorded memory.
+observed in allocations made by the stack, and the capture must have recorded memory. As with CPU
+stacks, an incomplete one starts where its unwind stopped, and the format has no place to say so.
+The counters `mem_stacks_truncated` and `mem_unwind_failed` of `prof summary` tell how many there are.
 
 ## Runtime archives
 
