@@ -11,8 +11,13 @@ type HolderInput: send =
     | Relayed(Bytes, Sender[Option[platform.operator.Answer]])
     | Operated(Bytes, Sender[Option[platform.operator.Answer]])
     | Reach(bool)
-    | LoseReceipt
+    | LoseReceipts
+    | HelperDied
+    | Restart(Sender[Bytes])
     | Stop
+
+/// Where the holder's helper stops for good, as if its process died there.
+type HelperCut: send + key = Uncut | BeforeClear | BeforeRecord | AfterRecord
 
 /// What the holder's catalog did with a clear request, or with its helper's result.
 type HolderEvent: send =
@@ -21,6 +26,7 @@ type HolderEvent: send =
     | Answered(platform.operator.StreamClearReceipt)
     | Lost(platform.operator.StreamClearReceipt)
     | Cleared(u64, u64)
+    | CutShort
 
 type HolderSeat: send {
     node: u64,
@@ -45,6 +51,7 @@ type HolderHelper: send {
 
 type Holder {
     inputs: Sender[HolderInput],
+    notes: Sender[HolderEvent],
     events: Receiver[HolderEvent],
     public: Bytes,
     catalog: Task[()],
@@ -119,7 +126,7 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
                     None
                 }
                 if clearing {
-                    lose_receipt(events, reached, mut losing, mut answer)
+                    lose_receipt(events, reached, losing, mut answer)
                 }
                 let _ = channel.send(reply, take answer)
             },
@@ -131,20 +138,56 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
                     None
                 }
                 if clearing {
-                    lose_receipt(events, reached, mut losing, mut answer)
+                    lose_receipt(events, reached, losing, mut answer)
                 }
                 let _ = channel.send(reply, take answer)
             },
             Reach(up) => {
                 reached = up
+                losing = false
             },
-            LoseReceipt => {
+            LoseReceipts => {
                 losing = true
+            },
+            HelperDied => {
+                let ended = platform.launcher.End(
+                    status: Signal(9i32),
+                    report: None,
+                    readable: false,
+                    oom_kills: None,
+                    ordered_stop: false,
+                )
+                let inc = platform.host_incarnation(h.catalog)
+                let _ = platform.step(
+                    mut h.catalog,
+                    mut h.driver,
+                    Got(JournalEnded(inc, take ended)),
+                    seat_now(clock),
+                )
+            },
+            Restart(take reopened) => {
+                h = reopen_holder_catalog(take h, node, clock, tasks)
+                let public = result.unwrap(platform.catalog_public_key(h.catalog))
+                result.unwrap(channel.send(reopened, take public))
             },
             Stop => break,
         }
     }
     finish_seat_host(take h)
+}
+
+fn reopen_holder_catalog(
+    take h: SeatHost,
+    node: u64,
+    clock: Clock,
+    tasks: Tasks,
+) -> SeatHost waits {
+    let SeatHost(catalog: take catalog, driver: take driver, ..) = take h
+    platform.stop(take driver)
+    let (take opened, _) = open_seat_catalog(platform.close(take catalog), node, clock, tasks)
+    let mut reopened = take opened
+    platform.enable_fleet_journal(mut reopened.catalog)
+    take reopened
 }
 
 fn asks_to_clear(body: Bytes) -> bool {
@@ -155,17 +198,16 @@ fn asks_to_clear(body: Bytes) -> bool {
     }
 }
 
-/// Reports a clear request's answer, and drops the first signed receipt once `losing`.
+/// Reports a clear request's answer, and drops every signed receipt while `losing`.
 fn lose_receipt(
     events: Sender[HolderEvent],
     reached: bool,
-    mut losing: bool,
+    losing: bool,
     mut answer: Option[platform.operator.Answer],
 ) waits {
     if losing {
         if let Some(StreamClearAnswer(Some(receipt))) = answer {
             result.unwrap(channel.send(events, Lost(clone(receipt))))
-            losing = false
             answer = None
             return
         }
@@ -251,6 +293,8 @@ fn read_holder_journal(
     take input: ReadHalf,
     take output: WriteHalf,
     take to: Sender[HolderInput],
+    take notes: Sender[HolderEvent],
+    cut: HelperCut,
 ) waits {
     let mut rd = take input
     let mut wr = take output
@@ -258,6 +302,14 @@ fn read_holder_journal(
     let answers: std.codec.Codec[platform.journal_wire.Answer] = std.codec.of()
     while let Some(raw) = runner.read_frame(mut rd, platform.journal_wire.FRAME_BYTES, Never) {
         let ask = result.unwrap(std.codec.decode(asks, raw))
+        let recording = match ask {
+            StreamCleared(_, Some(_)) => true,
+            _ => false,
+        }
+        if recording && cut == BeforeRecord {
+            hold_helper(mut rd, notes)
+            return
+        }
         let (
             reply,
             replied,
@@ -271,12 +323,26 @@ fn read_holder_journal(
         let Ok(take answer) = channel.receive(replied) else {
             return
         }
+        let clearing = match answer {
+            ClearStream(_, _) => true,
+            _ => false,
+        }
+        if (recording && cut == AfterRecord) || (clearing && cut == BeforeClear) {
+            hold_helper(mut rd, notes)
+            return
+        }
         let mut body: Bytes = list.new()
         result.unwrap(std.codec.encode(answers, mut body, answer))
         if !runner.send_frame(mut wr, body, platform.journal_wire.FRAME_BYTES, Never) {
             return
         }
     }
+}
+
+/// The helper gets no answer, and no end of file either, until the law kills it.
+fn hold_helper(mut rd: ReadHalf, notes: Sender[HolderEvent]) waits {
+    result.unwrap(channel.send(notes, CutShort))
+    let _ = runner.read_frame(mut rd, platform.journal_wire.FRAME_BYTES, Never)
 }
 
 fn no_clearing_streams(_transfer: u64) -> Option[runner.JournalStreams] {
@@ -306,9 +372,11 @@ fn run_holder_helper(take job: HolderHelper) waits {
 fn start_holder_helper(
     cl: MoveCluster,
     inputs: Sender[HolderInput],
+    notes: Sender[HolderEvent],
     sid: store.host_stream.Id,
     session: u64,
     err: Stderr,
+    cut: HelperCut,
 ) -> (Task[()], Task[()]) waits {
     let (take near, take far) = seat_stream(cl.network)
     let (take input, take output) = net.split(take near)
@@ -320,6 +388,8 @@ fn start_holder_helper(
         take input,
         take output,
         channel.sender(inputs),
+        channel.sender(notes),
+        cut,
         read_holder_journal,
     )
     let at = fleet_bucket(cl.network, cl.port, cl.key)
@@ -370,7 +440,7 @@ fn start_holder(cl: MoveCluster, node: u64, incarnation: u64) -> Holder waits {
             tasks: cl.tasks,
             clock: cl.clock,
             inputs: take received,
-            events: take noted,
+            events: channel.sender(noted),
             ready: take ready,
         ),
         open_holder_catalog,
@@ -378,6 +448,7 @@ fn start_holder(cl: MoveCluster, node: u64, incarnation: u64) -> Holder waits {
     let public = result.unwrap(channel.receive(opened))
     Holder(
         inputs: take inputs,
+        notes: take noted,
         events: take events,
         public: take public,
         catalog: take catalog,
@@ -385,12 +456,17 @@ fn start_holder(cl: MoveCluster, node: u64, incarnation: u64) -> Holder waits {
     )
 }
 
-fn stop_holder(take holder: Holder) waits {
-    let Holder(inputs: take inputs, catalog: take catalog, helper: take helper, ..) = take holder
-    if let Some((take reader, take running)) = helper {
+fn kill_helper(mut holder: Holder) waits {
+    if let Some((take reader, take running)) = replace(mut holder.helper, None) {
         let _ = task.cancel_join(take running)
         let _ = task.cancel_join(take reader)
     }
+}
+
+fn stop_holder(take stopping: Holder) waits {
+    let mut holder = take stopping
+    kill_helper(mut holder)
+    let Holder(inputs: take inputs, catalog: take catalog, ..) = take holder
     result.unwrap(channel.send(inputs, Stop))
     let _ = task.join(take catalog)
 }
@@ -634,7 +710,8 @@ type HolderSeen {
     queued: u64,
     receipts: List[platform.operator.StreamClearReceipt],
     lost: List[platform.operator.StreamClearReceipt],
-    clears: List[(u64, u64)]
+    clears: List[(u64, u64)],
+    cuts: u64
 }
 
 type ClearingLaw {
@@ -646,6 +723,7 @@ type ClearingLaw {
     removal: ClearingRemoval,
     frames: live.StreamFrames,
     sid: store.host_stream.Id,
+    session: u64,
     seen: HolderSeen
 }
 
@@ -707,19 +785,30 @@ fn clearing_law(
         removal: take removal,
         frames: live.stream_frames(),
         sid,
+        session: 0,
         seen: HolderSeen(
             unreached: 0,
             queued: 0,
             receipts: list.new(),
             lost: list.new(),
             clears: list.new(),
+            cuts: 0,
         ),
     )
 }
 
 /// A running helper owns the stream, so it starts once the law's founder has let go of it.
-fn start_clearing(mut law: ClearingLaw, err: Stderr) waits {
-    let helper = start_holder_helper(law.cl, law.holder.inputs, law.sid, 1, err)
+fn start_clearing(mut law: ClearingLaw, err: Stderr, cut: HelperCut) waits {
+    law.session += 1
+    let helper = start_holder_helper(
+        law.cl,
+        law.holder.inputs,
+        law.holder.notes,
+        law.sid,
+        law.session,
+        err,
+        cut,
+    )
     law.holder.helper = Some(take helper)
 }
 
@@ -739,6 +828,9 @@ fn clearing_step(mut law: ClearingLaw) waits {
             Lost(take receipt) => list.push(mut law.seen.lost, take receipt),
             Answered(take receipt) => list.push(mut law.seen.receipts, take receipt),
             Cleared(inc, revision) => list.push(mut law.seen.clears, (inc, revision)),
+            CutShort => {
+                law.seen.cuts += 1
+            },
         }
     }
     if option.is_some(finish_designation(law.cl)) {
@@ -759,21 +851,21 @@ fn saved_phase(cl: MoveCluster) -> live.RemovalPhase waits {
 
 fn check_outstanding(mut law: ClearingLaw) waits {
     if option.is_some(clearance_row(law.cl, law.removal.clearing.entry)) {
-        fail("a clearance was saved without its holder")
+        fail("a clearance was saved before its holder answered")
     }
     if option.is_some(finish_designation(law.cl)) {
-        fail("the final erase was designated without its holder")
+        fail("the final erase was designated before its holder answered")
     }
     if saved_phase(law.cl) != Retained(until_ms: law.removal.end) {
-        fail("the removal left its retained phase without its holder")
+        fail("the removal left its retained phase before its holder answered")
     }
     let PendingStream(
         Some(left),
     ) = operator_ask(mut law.cl, RemovalStream(2, law.removal.generation, None)) else {
-        fail("the absent holder's stream left the removal report")
+        fail("the unanswered stream left the removal report")
     }
     if left != law.removal.clearing.entry {
-        fail("the removal report does not name the absent holder's stream")
+        fail("the removal report does not name the unanswered stream")
     }
 }
 
@@ -801,9 +893,9 @@ fn absent_holder_law(
         check_time(clock, back, "the controller stopped asking a catalog without its helper")
     }
     check_outstanding(mut law)
-    start_clearing(mut law, err)
+    start_clearing(mut law, err, Uncut)
     let final_raw = await_finish(mut law)
-    settle_cleared_removal(take law, final_raw)
+    settle_cleared_removal(take law, final_raw, false)
 }
 
 fn await_finish(mut law: ClearingLaw) -> Bytes waits {
@@ -821,7 +913,12 @@ fn await_finish(mut law: ClearingLaw) -> Bytes waits {
     }
 }
 
-fn settle_cleared_removal(take ended: ClearingLaw, final_raw: Bytes) -> Result[(), ()] waits {
+/// With `restarted`, the controller also restarts on its saved settlement and gets the receipt again.
+fn settle_cleared_removal(
+    take ended: ClearingLaw,
+    final_raw: Bytes,
+    restarted: bool,
+) -> Result[(), ()] waits {
     let ClearingLaw(
         cl: take cluster,
         key: take key,
@@ -869,6 +966,17 @@ fn settle_cleared_removal(take ended: ClearingLaw, final_raw: Bytes) -> Result[(
         move_step(mut cl, clock, random)
         check_time(clock, erased, "the cleared removal never settled")
     }
+    if restarted {
+        reopen_clearing_controller(mut cl)
+        for _ in 0u64 .. 6 {
+            let _ = host_links.rpc(mut cl.c.hub, cl.controller, 0, clone(done))
+            cl.control.erases_sent_ns = 0
+            move_step(mut cl, clock, random)
+            if saved_phase(cl) != Removed {
+                fail("a restart reopened the settled removal")
+            }
+        }
+    }
     if result.unwrap(store.read_place_tombstone(mut sweeper, sweep, 15000)) != removal.pair {
         fail("the settled removal lost or altered its permanent tombstone")
     }
@@ -884,9 +992,9 @@ fn fleet_removal_finishes_after_the_real_helper_clears(
     err: Stderr,
 ) -> Result[(), ()] waits {
     let mut law = clearing_law(network, clock, random, tasks, 3)
-    start_clearing(mut law, err)
+    start_clearing(mut law, err, Uncut)
     let final_raw = await_finish(mut law)
-    settle_cleared_removal(take law, final_raw)
+    settle_cleared_removal(take law, final_raw, false)
 }
 
 @test
@@ -898,9 +1006,9 @@ fn fleet_removal_finishes_after_its_own_catalog_clears(
     err: Stderr,
 ) -> Result[(), ()] waits {
     let mut law = clearing_law(network, clock, random, tasks, CLEAR_CONTROLLER)
-    start_clearing(mut law, err)
+    start_clearing(mut law, err, Uncut)
     let final_raw = await_finish(mut law)
-    settle_cleared_removal(take law, final_raw)
+    settle_cleared_removal(take law, final_raw, false)
 }
 
 @test
@@ -935,14 +1043,16 @@ fn lost_receipt_law(
     node: u64,
 ) -> Result[(), ()] waits {
     let mut law = clearing_law(network, clock, random, tasks, node)
-    result.unwrap(channel.send(law.holder.inputs, LoseReceipt))
-    start_clearing(mut law, err)
+    result.unwrap(channel.send(law.holder.inputs, LoseReceipts))
+    start_clearing(mut law, err, Uncut)
     let asked = host.mono_ns(clock)
     while list.len(law.seen.lost) == 0 {
         check_outstanding(mut law)
         clearing_step(mut law)
         check_time(clock, asked, "the holder never signed its clearance")
     }
+    check_outstanding(mut law)
+    result.unwrap(channel.send(law.holder.inputs, Reach(true)))
     let final_raw = await_finish(mut law)
     let Some(saved) = clearance_row(law.cl, law.removal.clearing.entry) else {
         fail("the retried clearance was not saved")
@@ -962,7 +1072,7 @@ fn lost_receipt_law(
         || law.seen.clears[0] != (saved.receipt.incarnation, saved.receipt.revision) {
         fail("the retry cleared the stream again")
     }
-    settle_cleared_removal(take law, final_raw)
+    settle_cleared_removal(take law, final_raw, false)
 }
 
 @test
@@ -985,4 +1095,204 @@ fn fleet_removal_retries_its_own_lost_clearance_receipt(
     err: Stderr,
 ) -> Result[(), ()] waits {
     lost_receipt_law(network, clock, random, tasks, err, CLEAR_CONTROLLER)
+}
+
+type Restarted: key = HelperOnly | HolderHost | ControllerOnly | WholeNode
+
+fn reopen_clearing_controller(mut cl: MoveCluster) waits {
+    let own = cl.deliveries.local_catalog_net
+    live.control_detach_heads(mut cl.control)
+    cl
+        .deliveries = result
+        .unwrap(live.delivery_open(
+        cl.db,
+        cl.control.tables.removals,
+        store.copy_env(cl.deliveries.tables),
+        fleet_signer(cl.random),
+    ))
+    live.trust_wall_clock(mut cl.deliveries)
+    cl.deliveries.local_catalog_net = own
+    start_cluster_controller(mut cl)
+    result.unwrap(live.places_open(mut cl.control, mut cl.deliveries, cl.db))
+}
+
+fn restart_at(mut law: ClearingLaw, what: Restarted) waits {
+    if what != ControllerOnly {
+        kill_helper(mut law.holder)
+    }
+    if what == HelperOnly {
+        result.unwrap(channel.send(law.holder.inputs, HelperDied))
+    }
+    if what == HolderHost || what == WholeNode {
+        let (reopened, opened): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+        result.unwrap(channel.send(law.holder.inputs, Restart(take reopened)))
+        if result.unwrap(channel.receive(opened)) != law.holder.public {
+            fail("the restarted catalog lost its signing key")
+        }
+    }
+    if what == ControllerOnly || what == WholeNode {
+        reopen_clearing_controller(mut law.cl)
+        // A restarted controller acts on due work only after the Fleet time its predecessor reserved.
+        let reserved = option.unwrap(live.horizon_reserved_ms(law.cl.control))
+        law.cl.fleet_ms = Some(std.order.max(reserved, law.removal.end) + 1u64)
+    }
+}
+
+/// Takes the receipt off the link without a pump, so that the clearance is saved alone.
+fn save_clearance(mut law: ClearingLaw) waits {
+    let clock = law.cl.clock
+    let sent = host.mono_ns(clock)
+    while option.is_none(clearance_row(law.cl, law.removal.clearing.entry)) {
+        tick(mut law.cl.c, clock)
+        tick(mut law.cl.root, clock)
+        for e in law.cl.root.incoming {
+            if let Message(node: from, incarnation: inc, data: data, ..) = e {
+                result
+                    .unwrap(live.stream_message(
+                    mut law.cl.deliveries,
+                    mut law.cl.control,
+                    mut law.cl.db,
+                    mut law.cl.root.hub,
+                    from,
+                    inc,
+                    data,
+                ))
+            }
+        }
+        check_time(clock, sent, "the saved receipt never reached the controller")
+    }
+}
+
+/// Runs a helper that dies at `cut`, then restarts `what` on the state saved so far.
+fn cut_helper(mut law: ClearingLaw, err: Stderr, cut: HelperCut, what: Restarted) waits {
+    let before = law.seen.cuts
+    start_clearing(mut law, err, cut)
+    let started = host.mono_ns(law.cl.clock)
+    while law.seen.cuts == before {
+        clearing_step(mut law)
+        check_time(
+            law.cl.clock,
+            started,
+            "the restarted holder's helper never took over its stream",
+        )
+    }
+    check_outstanding(mut law)
+    restart_at(mut law, what)
+    check_outstanding(mut law)
+}
+
+fn restarted_law(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    node: u64,
+    what: Restarted,
+) -> Result[(), ()] waits {
+    let mut law = clearing_law(network, clock, random, tasks, node)
+    if what == ControllerOnly {
+        let asked = host.mono_ns(clock)
+        while law.seen.queued == 0 {
+            clearing_step(mut law)
+            check_time(clock, asked, "the holder's catalog never saved the clear request")
+        }
+        restart_at(mut law, what)
+        check_outstanding(mut law)
+        result.unwrap(channel.send(law.holder.inputs, LoseReceipts))
+        start_clearing(mut law, err, Uncut)
+    } else {
+        cut_helper(mut law, err, BeforeClear, what)
+        cut_helper(mut law, err, BeforeRecord, what)
+        result.unwrap(channel.send(law.holder.inputs, LoseReceipts))
+        start_clearing(mut law, err, AfterRecord)
+    }
+    let signed = host.mono_ns(clock)
+    while list.len(law.seen.lost) == 0 {
+        clearing_step(mut law)
+        check_time(clock, signed, "the holder never signed its clearance")
+    }
+    check_outstanding(mut law)
+    // No helper runs after this restart, so the receipt can only come from the catalog's saved row.
+    restart_at(mut law, what)
+    check_outstanding(mut law)
+    result.unwrap(channel.send(law.holder.inputs, Reach(true)))
+    let retried = host.mono_ns(clock)
+    while list.len(law.seen.receipts) == 0 {
+        clearing_step(mut law)
+        check_time(clock, retried, "the restarted catalog never returned its saved receipt")
+    }
+    save_clearance(mut law)
+    if option.is_some(finish_designation(law.cl)) {
+        fail("the final erase was designated together with its clearance")
+    }
+    check_clearance(law.cl, law.removal, law.holder.public)
+    restart_at(mut law, what)
+    let final_raw = await_finish(mut law)
+    restart_at(mut law, what)
+    for _ in 0u64 .. 6 {
+        clearing_step(mut law)
+        let Some((job, _)) = finish_designation(law.cl) else {
+            fail("a restart lost the final erase")
+        }
+        if job.claim != final_raw {
+            fail("a restart designated a second final erase")
+        }
+    }
+    let Some(saved) = clearance_row(law.cl, law.removal.clearing.entry) else {
+        fail("a restart lost the saved clearance")
+    }
+    for receipt in law.seen.receipts {
+        if receipt != saved.receipt {
+            fail("a restart signed a second clearance")
+        }
+    }
+    if saved.receipt != law.seen.lost[0] || list.len(law.seen.clears) != 1 {
+        fail("the removal did not finish on exactly one clearance")
+    }
+    settle_cleared_removal(take law, final_raw, true)
+}
+
+@test
+fn fleet_removal_survives_its_helper_dying(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    restarted_law(network, clock, random, tasks, err, 3, HelperOnly)
+}
+
+@test
+fn fleet_removal_survives_holder_restarts(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    restarted_law(network, clock, random, tasks, err, 3, HolderHost)
+}
+
+@test
+fn fleet_removal_survives_controller_restarts(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    restarted_law(network, clock, random, tasks, err, 3, ControllerOnly)
+}
+
+@test
+fn fleet_removal_survives_its_own_node_restarting(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    restarted_law(network, clock, random, tasks, err, CLEAR_CONTROLLER, WholeNode)
 }
