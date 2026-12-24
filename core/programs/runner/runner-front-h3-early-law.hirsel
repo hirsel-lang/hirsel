@@ -289,6 +289,7 @@ fn h3_direct_law_request(
     let sid = h3_stream_key(id)
     let parsed = result.unwrap(h3_build_http1_request(take req, true))
     let dispatch = parsed.path == b"/failed-open"
+    let gone = parsed.path == b"/gone"
     let MuxParsedRequest(
         method: take method,
         path: take path,
@@ -307,6 +308,10 @@ fn h3_direct_law_request(
         req_body: list.new(),
         coding: front_coding(std.http1.dynamic_request(), false),
     )
+    if gone {
+        h3_gone_law_reply(mut conn, mut ep, clock, to, id, take request)
+        return false
+    }
     let pending = H3PendingPlace(serial: sid, opening: take opening, request: take request)
     let stream = h3_new_stream(id, false, H3StreamResolving(take pending), None)
     h3_insert_stream(mut conn, take stream)
@@ -332,8 +337,48 @@ fn h3_direct_law_request(
         fail("queued direct response still held QUIC work credit")
     }
     let mut lanes = front_lanes(clock)
-    h3_pump_stream(mut conn, mut ep, mut lanes, sid)
+    assert(h3_pump_stream(mut conn, mut ep, mut lanes, sid))
     retained
+}
+
+// A Place that is still writing learns that its client's connection is gone, and nothing of the
+// reply stays behind.
+fn h3_gone_law_reply(
+    mut conn: H3Conn,
+    mut ep: quic.Endpoint,
+    clock: Clock,
+    to: Sender[H3FrontInbox],
+    id: quic.StreamId,
+    take request: H3PlaceRequest,
+) {
+    let sid = h3_stream_key(id)
+    let leg: LegId = (1u64, int.widen(conn.id), 7u64)
+    let (port, place): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(1u64)
+    let place_leg = H3PlaceLeg(id: leg, session: None, read_credit: 0u64, port: take port)
+    let mut s = h3_new_stream(id, false, H3StreamActive(take place_leg, take request), None)
+    result
+        .unwrap(h3.respond(
+        mut conn.h3,
+        mut ep,
+        id,
+        200u16,
+        h3_status_fields(None, 4u64, None),
+        false,
+    ))
+    s.resp = H3Responding(MuxRespBodyDone)
+    s.send_buf = clone(b"late")
+    h3_insert_stream(mut conn, take s)
+    quic.close(mut ep, conn.handle, h3.wire.H3_EXCESSIVE_LOAD, b"")
+    let mut lanes = front_lanes(clock)
+    h3_pump_place(mut conn, mut ep, mut lanes, to, sid)
+    let Ok(MuxLegAbort(told, MuxH3Peer(_, stream, _))) = channel.try_receive(place) else {
+        fail("the Place was not told that its client is gone")
+    }
+    assert(told == leg && stream == sid)
+    let Some(left) = map.get(conn.streams, sid) else {
+        fail("the stream did not wait for its Place")
+    }
+    assert(h3_stream_aborted(left.state) && list.is_empty(left.send_buf))
 }
 
 fn h3_direct_reply_law(r: Random, tasks: Tasks) -> Result[(), String] waits {
@@ -402,11 +447,21 @@ fn h3_direct_reply_law(r: Random, tasks: Tasks) -> Result[(), String] waits {
             return Error("wrong H3 direct status or body")
         }
     }
+    let _ = h3.request(
+        mut client.h,
+        mut client.ep,
+        h3_law_req_fields(b"GET", b"web.test", b"/gone", list.new()),
+        true,
+    )
+        ?=> |_| "the last request was refused"
+    for _ in 0 .. 20u64 {
+        h3_law_drive_step(mut client, clock, 1000000u64)?
+    }
     let _ = result.unwrap(channel.send(stop, ()))
     let (seen, retained) = result.unwrap(task.join(take server))
     let _ = take client
     h3_sim_env_stop(take env)
-    if seen != 3u64 || retained != 0u64 {
+    if seen != 4u64 || retained != 0u64 {
         return Error("queued H3 direct reply retained Place data")
     }
     Ok(())

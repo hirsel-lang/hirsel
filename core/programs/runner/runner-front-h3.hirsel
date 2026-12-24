@@ -777,14 +777,33 @@ fn h3_retire_stream(mut conn: H3Conn, mut ep: quic.Endpoint, sid: u64) {
     }
 }
 
-fn h3_pump_stream(mut conn: H3Conn, mut ep: quic.Endpoint, mut lanes: FrontLanes, sid: u64) {
+fn h3_pump_place(
+    mut conn: H3Conn,
+    mut ep: quic.Endpoint,
+    mut lanes: FrontLanes,
+    inbox: Sender[H3FrontInbox],
+    sid: u64,
+) {
+    if !h3_pump_stream(mut conn, mut ep, mut lanes, sid) {
+        h3_on_wire_cancel(mut conn, mut ep, mut lanes, inbox, quic.StreamId(sid))
+    }
+}
+
+// False if the stream can send no more while its Place still works on the reply. Only
+// `H3StreamActive` gives that, and the caller must then end the leg.
+fn h3_pump_stream(
+    mut conn: H3Conn,
+    mut ep: quic.Endpoint,
+    mut lanes: FrontLanes,
+    sid: u64,
+) -> bool {
     let Some(take held) = map.remove(mut conn.streams, sid) else {
-        return
+        return true
     }
     let mut s = take held
     if h3_stream_aborted(s.state) || !h3_headers_sent(s.resp) {
         map.insert(mut conn.streams, sid, take s)
-        return
+        return true
     }
     loop {
         if option.is_none(s.pending_chunk) {
@@ -822,12 +841,10 @@ fn h3_pump_stream(mut conn: H3Conn, mut ep: quic.Endpoint, mut lanes: FrontLanes
                 let _ = h3.reset_stream(mut conn.h3, mut ep, s.id, h3.wire.H3_INTERNAL_ERROR)
                 if h3_place_done(s.state) {
                     h3_drop_stream(mut conn, mut ep, take s)
-                    return
+                    return true
                 }
-                s.state = H3StreamAborted
-                front_mux_drop_gzip(mut s.gzip, mut conn.active_gzip)
                 map.insert(mut conn.streams, sid, take s)
-                return
+                return false
             },
         }
     }
@@ -836,9 +853,10 @@ fn h3_pump_stream(mut conn: H3Conn, mut ep: quic.Endpoint, mut lanes: FrontLanes
         && option.is_none(s.pending_chunk)
         && list.len(s.send_buf) == 0u64 {
         h3_drop_stream(mut conn, mut ep, take s)
-        return
+        return true
     }
     map.insert(mut conn.streams, sid, take s)
+    true
 }
 
 fn h3_send_direct_reply(
@@ -852,7 +870,7 @@ fn h3_send_direct_reply(
     retry_after: Option[Bytes],
 ) {
     if h3_queue_direct_reply(mut conn, mut ep, sid, status, content_type, body, retry_after) {
-        h3_pump_stream(mut conn, mut ep, mut lanes, sid)
+        let _ = h3_pump_stream(mut conn, mut ep, mut lanes, sid)
     }
 }
 
@@ -1264,7 +1282,13 @@ fn h3_open_stream(
     }
 }
 
-fn h3_on_wire_cancel(mut m: H3FrontMachine, mut conn: H3Conn, id: quic.StreamId) {
+fn h3_on_wire_cancel(
+    mut conn: H3Conn,
+    mut ep: quic.Endpoint,
+    mut lanes: FrontLanes,
+    inbox: Sender[H3FrontInbox],
+    id: quic.StreamId,
+) {
     let sid = h3_stream_key(id)
     let Some(take held) = map.remove(mut conn.streams, sid) else {
         return
@@ -1278,7 +1302,7 @@ fn h3_on_wire_cancel(mut m: H3FrontMachine, mut conn: H3Conn, id: quic.StreamId)
         H3StreamActive(leg, _) => (leg.id, channel.sender(leg.port)),
         H3StreamDraining(leg_id, port) => (leg_id, channel.sender(port)),
         _ => {
-            h3_drop_stream(mut conn, mut m.ep, take s)
+            h3_drop_stream(mut conn, mut ep, take s)
             return
         },
     }
@@ -1290,7 +1314,7 @@ fn h3_on_wire_cancel(mut m: H3FrontMachine, mut conn: H3Conn, id: quic.StreamId)
     s.resp_buf = list.new()
     s.send_buf = list.new()
     map.insert(mut conn.streams, sid, take s)
-    h3_abort_leg(mut m, mut conn, sid, leg_id, take port)
+    h3_abort_leg(mut conn, mut ep, mut lanes, inbox, sid, leg_id, take port)
 }
 
 fn h3_refuse_body(mut m: H3FrontMachine, mut conn: H3Conn, id: quic.StreamId, status: u16) {
@@ -1305,7 +1329,7 @@ fn h3_refuse_body(mut m: H3FrontMachine, mut conn: H3Conn, id: quic.StreamId, st
         let fields = h3_status_fields(None, 0u64, None)
         let _ = h3.respond(mut conn.h3, mut m.ep, id, status, fields, true)
     }
-    h3_on_wire_cancel(mut m, mut conn, id)
+    h3_on_wire_cancel(mut conn, mut m.ep, mut m.lanes, m.inbox, id)
 }
 
 fn h3_process_events(mut m: H3FrontMachine, mut conn: H3Conn, take events: List[h3.Event]) waits {
@@ -1326,7 +1350,7 @@ fn h3_process_events(mut m: H3FrontMachine, mut conn: H3Conn, take events: List[
             Cancelled(id, _) => {
                 let _ = map.remove(mut conn.head_deadlines, h3_stream_key(id))
                 let _ = std.set.remove(mut conn.early_requests, h3_stream_key(id))
-                h3_on_wire_cancel(mut m, mut conn, id)
+                h3_on_wire_cancel(mut conn, mut m.ep, mut m.lanes, m.inbox, id)
             },
             _ => {},
         }
@@ -1439,7 +1463,7 @@ fn h3_finish_place_stream(
         return
     }
     map.insert(mut conn.streams, sid, take s)
-    h3_pump_stream(mut conn, mut ep, mut lanes, sid)
+    let _ = h3_pump_stream(mut conn, mut ep, mut lanes, sid)
 }
 
 fn h3_abort_conn_legs(mut m: H3FrontMachine, take conn: Box[H3Conn]) {
@@ -1625,7 +1649,7 @@ fn h3_handle_quic_events(
                 Writable(
                     _,
                     id,
-                ) => h3_pump_stream(mut conn, mut m.ep, mut m.lanes, h3_stream_key(id)),
+                ) => h3_pump_place(mut conn, mut m.ep, mut m.lanes, m.inbox, h3_stream_key(id)),
                 Readable(s: id, ..) => {
                     let sid = h3_stream_key(id)
                     let reads = map.update(
@@ -1748,7 +1772,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                 PlaceBusy
             }
             if h3_finish_lookup(mut conn, mut m.ep, m.inbox, sid, origin, take found) {
-                h3_pump_stream(mut conn, mut m.ep, mut m.lanes, sid)
+                h3_pump_place(mut conn, mut m.ep, mut m.lanes, m.inbox, sid)
             }
             map.insert(mut m.conns, cid, take conn)
             true
@@ -1817,7 +1841,15 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                                     h3_release_response(mut s.resp)
                                     s.pending_chunk = None
                                     map.insert(mut conn.streams, sid, take s)
-                                    h3_abort_leg(mut m, mut conn, sid, leg_id, take port)
+                                    h3_abort_leg(
+                                        mut conn,
+                                        mut m.ep,
+                                        mut m.lanes,
+                                        m.inbox,
+                                        sid,
+                                        leg_id,
+                                        take port,
+                                    )
                                 } else {
                                     if list.len(s.send_buf) <= H3_STREAM_OUT_MAX {
                                         h3_send_written(
@@ -1832,7 +1864,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                                     }
                                     s.state = H3StreamActive(take leg, take request)
                                     map.insert(mut conn.streams, sid, take s)
-                                    h3_pump_stream(mut conn, mut m.ep, mut m.lanes, sid)
+                                    h3_pump_place(mut conn, mut m.ep, mut m.lanes, m.inbox, sid)
                                 }
                             },
                             take state => {
