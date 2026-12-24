@@ -1783,11 +1783,14 @@ refusal writes one line to stderr and returns 103 ([EXEC-7](../../docs/spec/exec
 The helper repeats these checks for itself.
 
 The launcher checks the exact `--hirsel-exec=FILE NAME[,NAME]` approval
-before enabling the grant. At offsets 176, 184 and 192 of `OsConfig` it
-sets the binding pointer, count 1 and table pointer. The 64-byte entry
-contains two pointer/length pairs (request and base) and 32 raw SHA-256
-bytes for the canonical policy. The request is `FILE NAME[,NAME]`.
-The base concatenates these fields without padding or terminators.
+before enabling the grant. Bit 55 of the grant mask at offset 40 marks a
+grant that starts only bundled helpers. It needs no approval, and a leading
+`--hirsel-exec=` word ends the private options and reaches the program. At
+offsets 176, 184 and 192 of `OsConfig` it sets the binding pointer, count 1
+and table pointer. The 64-byte entry contains two pointer/length pairs
+(request and base) and 32 raw SHA-256 bytes for the canonical policy. The
+request is `FILE NAME[,NAME]`. The base concatenates these fields without
+padding or terminators.
 
 1. The form. An installed policy is relative to the running executable's directory.
 

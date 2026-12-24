@@ -133,7 +133,8 @@ The digest binds the policy's contents, including each image's and each label's 
 does not identify the file or directory found at that path, or an image's interpreter and
 libraries, which are resolved at each exec (EXEC-4).
 
-Before any process runs with the grant, the launcher writes one line per profile to stderr
+Before any process runs with the grant, the launcher writes one line to stderr for each profile
+that does not start a [bundled helper](#bundled-helpers)
 (for `hirsel deploy`, to the deploy's output):
 `exec: NAME: image PATH, interpreter I, policy P`. `I` is the `PT_INTERP` path read
 from the checked image, or `none` for a static image (and `none` on macOS, where `dyld` is
@@ -300,6 +301,10 @@ neither: its arguments are matched against the rest of the form, and the first f
 matches supplies them. Such a profile also passes no program option and no variable with
 a reserved name. The launcher opens the helper by its path after the runtime has checked it,
 so a launcher that does not check the SHA-256 itself can start a file replaced in between.
+
+A program whose every `Exec` profile starts a bundled helper needs no approval on its command
+line, and one given anyway is an ordinary argument. A program that also has another profile
+needs the approval, and its start line names only that other profile.
 
 A program that starts a bundled helper holds no writable directory that is its installation
 root, holds that root or lies beneath it, and neither does the helper. The start compares
@@ -1192,8 +1197,12 @@ bytes of the name and then of the scope, and none repeats.
 
 Some scopes differ from the text of the grant:
 
-- `Exec`, `InstalledExec` and `LaunchExec` name their profiles. The first two add a space,
-  `sha256:` and the hex identity of the policy, and leave out the policy file's path.
+- `Exec`, `InstalledExec`, `BundledExec` and `LaunchExec` name their profiles. All but
+  `LaunchExec` add a space, `sha256:` and the hex identity of the policy, and leave out the
+  policy file's path. `BundledExec` is a grant whose every profile starts a bundled helper. For
+  each profile that starts one behind a host launcher, the scope goes on with
+  `; NAME: LAUNCHER starts bundled IMAGE`. `LAUNCHER` is the path of a host file, which the
+  installation does not check.
 - `Secret:NAME` and `Cred:NAME` keep the scheme of the source and the allowed uses, and leave
   out the source's location.
 - The `Resolve` rules of a `Net` grant are the patterns of a `Resolve` row, joined by `;`.
@@ -1203,7 +1212,7 @@ A disclosure rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is a row w
 `Disclose`, origin 1 and the rule's text as its scope. Its origin is the build because only the
 build's approval makes the rule apply.
 
-`InstalledExec` and `LaunchExec` count as `Exec` grants for the process mode.
+`InstalledExec`, `BundledExec` and `LaunchExec` count as `Exec` grants for the process mode.
 
 **Rules only.** The record and the startup configuration hold no value of a builder's
 environment, no builder working directory or resolved path, no secret and no handle. A grant
