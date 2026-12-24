@@ -1458,6 +1458,9 @@ bytes, mapped at startup and shared by up to 256 threads. The size is fixed.
 The program writes the buffer to the capture once, as it finishes. When a
 record does not fit, the program drops it and every later one and counts them.
 It never overwrites a stored record. A write that fails leaves out END.
+Queue posts and claims first go to an area of 33,554,432 bytes, 32 for each,
+that the workers take in blocks of 8,192. They enter the buffer last, as the
+program finishes. One that finds no room in either place is counted as a lost counter.
 Each registration receives a zero-based sequence number. The program
 writes one LOSS footer for each writer. It carries the producer loss total,
 memory attempts, evictions, payload attempts and retirement bit. `runtime_loss_footer` retains every

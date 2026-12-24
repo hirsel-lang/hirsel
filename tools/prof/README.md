@@ -286,7 +286,8 @@ These aggregates are separate from sampled `--mem` traffic. The producer
 exports no block addresses, payloads or credentials.
 
 The run tracks up to 256 writers, 8,192 tasks, 65,536 live blocks
-(32 probes per lookup), 256 queue turns per worker and 64 MiB of records.
+(32 probes per lookup), 1,048,576 queue turns shared by the workers and
+64 MiB of records.
 Kind 28 reports losses, and lost counters apart from lost task records.
 After a retention lookup overflows, subsequent peak and end counts stay
 null. Inspect `runtime_trace_complete`, `runtime_events_lost`,
