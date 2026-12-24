@@ -7,6 +7,8 @@ type ConnectionSignal: send =
     | Finished(u64, u64, bool)
     | Closing(u64, u64)
     | EndNotice
+    // The idle set may have a socket to take.
+    | Woken
     | Refused(u64)
     | Accepted(Socket, TransportPeer, u64, Option[ExchangeTarget])
     | ListenerFailed(NetError)
@@ -21,7 +23,8 @@ type ConnectionSignal: send =
 // connection that was idle when the server stopped: it closes without a reply.
 type ClaimReply: key + send = Granted | RouteFull | Stopping
 
-type ChildSlot: send = HttpChild(u64) | PromotedChild(u64) | ReadDone(u64)
+// `RestedChild` gave its connection to the idle set as the last thing it did.
+type ChildSlot: send = HttpChild(u64) | RestedChild(u64) | PromotedChild(u64) | ReadDone(u64)
 
 pub opaque type EstablishedNotice: send {
     inbox: Sender[ConnectionSignal],
@@ -176,6 +179,10 @@ type ConnectionStart[S: send, P: shareable + send]: send {
     // Tells this connection from a later one in the same slot.
     turn: u64,
     desk: Option[http_desk.Desk],
+    // The idle set, if the connection may wait there without its task.
+    idle_set: Option[u64],
+    // The connection comes from the idle set.
+    resumed: bool,
     stop: Option[DrainSignal],
     completion: Completion,
     request_done: Option[fn(S, RequestEnd) waits]
@@ -440,6 +447,38 @@ cold fn open_wire(
     ))
 }
 
+// Gives an idle connection's socket to the idle set, or gives the connection back.
+cold fn rest(
+    take b: Box[WireBody],
+    cfg: Config,
+    set: u64,
+    until: u64,
+    mut completion: Completion,
+) -> Option[Box[WireBody]] {
+    let WireBody(
+        reader: take r,
+        writer: take w,
+        clock: c,
+        stop: take stop,
+        read_control: take control,
+        turn,
+        exchange: take exchange,
+        ..,
+    ) = box.unbox(take b)
+    let slot = control.slot
+    let (take reader, take writer) = match net.join(take r, take w) {
+        Ok(take socket) => match http_parked.add(set, take socket, slot, until) {
+            Ok(()) => {
+                completion.slot = RestedChild(slot)
+                return None
+            },
+            Error((take kept, _)) => net.split(take kept),
+        },
+        Error(Unjoined(take kept_reader, take kept_writer)) => (take kept_reader, take kept_writer),
+    }
+    Some(open_wire(take reader, take writer, c, cfg, take control, turn, take stop, take exchange))
+}
+
 // False when the connection has to end.
 cold fn refuse_request(
     mut b: WireBody,
@@ -568,6 +607,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         slot,
         turn,
         desk: take desk,
+        idle_set: offered_set,
+        resumed,
         stop: take signal,
         completion: take own_completion,
         request_done,
@@ -586,7 +627,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     // It grows to its full size once, between exchanges, while the handler and output
     // allowances are unspent.
     let mut input: Bytes = list.with_capacity(order.min(INPUT_START, input_max(cfg)))
-    let mut first = true
+    let mut first = !resumed
+    let mut idle_set = offered_set
     let mut current_source = charged
     let mut start = accepted
     let mut batch: u64 = 0
@@ -642,12 +684,25 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             first,
             start,
             cfg,
+            option.is_some(idle_set) && option.is_none(note),
             mut pool.claim_rx,
         ) {
             PeerClosed => break,
             IdleExpired => {
                 unasked = true
                 break
+            },
+            Resting(end) => {
+                let Some(set) = idle_set else {
+                    break
+                }
+                let Some(take kept) = rest(take b, cfg, set, end, mut completion) else {
+                    return
+                }
+                b = take kept
+                pool.head = Some(take hb)
+                idle_set = None
+                continue
             },
             Rejected(status) => {
                 reply_head_error(mut b, status, first, mut pool.claim_rx)
@@ -1250,7 +1305,9 @@ fn refusal_worker(
         let until = clock.deadline_after_ms(at, ms)
         let (input, output) = net.split(take socket)
         let mut w = take output
-        let _ = http_writer.reply_error_until(mut w, 503, c, until, None)
+        // A socket that waited longer than `ms` for its refusal still has room for it.
+        let written = order.max(until, host.mono_ns(c) + REFUSAL_NS)
+        let _ = http_writer.reply_error_until(mut w, 503, c, written, None)
         let _ = net.finish(take w, take input, c, until)
         if let Error(_) = channel.send(inbox, Refused(slot)) {
             return
@@ -1265,7 +1322,9 @@ type RefusalSlot {
 }
 
 type HttpSlot {
-    child: Task[()],
+    // None while the connection is in the idle set.
+    child: Option[Task[()]],
+    peer: TransportPeer,
     first: bool,
     reading: bool,
     active: bool,
@@ -1324,7 +1383,9 @@ fn cancel_connection(mut seats: http_seats.Seats[HttpSlot, PromotedSlot], slot: 
         mut seats,
         slot,
         fn(mut held: HttpSlot) {
-            task.cancel(mut held.child)
+            if let Some(mut child) = held.child {
+                task.cancel(mut child)
+            }
         },
     )
 }
@@ -1365,7 +1426,12 @@ fn refuse(
 
 const SCRAP_BYTES: u64 = 8192
 
+// The time to write a refusal that never has to wait.
+const REFUSAL_NS: u64 = 1000000
+
 const REFUSALS_PER_TURN: u64 = 128
+
+const WOKEN_PER_TURN: u64 = 64
 
 // A woken task overtakes the ones that are ready, and new sockets wake the supervisor all the
 // time. A new task runs after all that are ready now.
@@ -1383,7 +1449,7 @@ fn refuse_now(take socket: Socket, mut scrap: Bytes, look: bool, c: Clock) -> bo
     let mut w = take output
     list.clear(mut scrap)
     let _ = host.recv_bounded(mut r, mut scrap, SCRAP_BYTES, At(c, host.mono_ns(c) + 1))
-    let _ = http_writer.reply_error_until(mut w, 503, c, host.mono_ns(c) + 1000000, None)
+    let _ = http_writer.reply_error_until(mut w, 503, c, host.mono_ns(c) + REFUSAL_NS, None)
     if !present {
         return false
     }
@@ -1527,6 +1593,9 @@ fn serves_turn(
 }
 
 fn has_sockets(group: ServerTasks) -> bool noalloc {
+    if http_seats.sockets(group.seats) != 0 {
+        return true
+    }
     for current in http_seats.connections(group.seats) {
         if let Some(_) = current {
             return true
@@ -1541,6 +1610,44 @@ fn has_sockets(group: ServerTasks) -> bool noalloc {
 }
 
 fn discard_socket(take socket: Socket) noalloc {}
+
+fn pass_notes(take noted: Receiver[u64], take inbox: Sender[ConnectionSignal]) waits {
+    while let Ok(_) = channel.receive(noted) {
+        if let Error(_) = channel.send(inbox, Woken) {
+            return
+        }
+    }
+}
+
+fn take_idle(mut idle: Option[SharedReceive], now: u64) -> Option[(Socket, u64, u64)] noalloc {
+    if let Some(mut set) = idle {
+        result.ok(http_parked.take_ready(mut set, now))
+    } else {
+        None
+    }
+}
+
+fn idle_end(idle: Option[SharedReceive]) -> u64 noalloc {
+    match idle {
+        Some(set) => http_parked.due(set),
+        None => 18446744073709551615u64,
+    }
+}
+
+// Frees the slot of a connection that has no task.
+fn end_rested(
+    mut group: ServerTasks,
+    mut waiting: List[WaitingSocket],
+    mut in_first_phase: u64,
+    slot: u64,
+) {
+    if let Some(take seat) = http_seats.end(mut group.seats, slot) {
+        slot_ended(mut waiting, Some(slot), seat.ip, seat.held.first)
+        if seat.held.first {
+            in_first_phase -= 1
+        }
+    }
+}
 
 // Every ending slot counts against the caps that are neither per source nor first-phase.
 fn relieves(ip: Option[Ip], first: bool, held: WaitingSocket) -> bool noalloc {
@@ -1748,17 +1855,32 @@ fn drain_done[Q: send, R: send, K: send](
                     },
                 )
             },
+            RestedChild(i) => {
+                let rested = http_seats.with_connection(
+                    mut group.seats,
+                    i,
+                    fn(mut held: HttpSlot) -> Option[Task[()]] {
+                        held.claim_reply = None
+                        replace(mut held.child, None)
+                    },
+                )
+                if let Some(Some(take child)) = take rested {
+                    let _ = task.join(take child)
+                }
+            },
             HttpChild(i) => {
                 let ended = http_seats.end(mut group.seats, i)
                 if let Some(take s) = take ended {
                     let http_seats.Seat(ip, held: take slot_held, ..) = take s
-                    let HttpSlot(child: take child, first, turn, ..) = take slot_held
+                    let HttpSlot(child: take child, peer, first, turn, ..) = take slot_held
                     let retirement = if has_context {
                         replace(mut retiring[i], None)
                     } else {
                         None
                     }
-                    let _ = task.join(take child)
+                    if let Some(take ended_child) = take child {
+                        let _ = task.join(take ended_child)
+                    }
                     slot_ended(mut waiting, Some(i), ip, first)
                     if first {
                         in_first_phase -= 1
@@ -1781,7 +1903,8 @@ fn drain_done[Q: send, R: send, K: send](
                             i,
                             ip,
                             HttpSlot(
-                                child: take retired_child,
+                                child: Some(take retired_child),
+                                peer,
                                 first: false,
                                 reading: false,
                                 active: true,
@@ -1897,6 +2020,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     hooked: bool,
     needs_retirement: fn(R) -> bool,
     retire: fn(take R) waits,
+    // Any task can serve the next request of a connection.
+    resumable: bool,
     take incoming: Option[Receiver[u64]],
 ) -> Result[(), ServeError] waits {
     if !valid_config(cfg) {
@@ -1916,6 +2041,10 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     }
     if sources == 0u64 {
         return Ok(())
+    }
+    let plain = match ingress {
+        Listeners(..) | UnixIngress(..) => true,
+        TlsListeners(..) | Exchanges(..) => false,
     }
     let settings = arc.new(take cfg)
     let (
@@ -1985,7 +2114,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let mut waiting: List[WaitingSocket] = list.with_capacity(http_slots)
     let slot_wait_ms = order.max(1u64, order.min(SLOT_WAIT_MS, settings.refuse_ms / 5))
     let refusals: List[RefusalSlot] = list.with_capacity(settings.refuse_max)
-    let acceptors: List[Task[()]] = list.with_capacity(sources)
+    let acceptors: List[Task[()]] = list.with_capacity(sources + 1)
     let allocated_group = ServerTasks(
         seats: take seats,
         refusals: take refusals,
@@ -2049,6 +2178,24 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let connection_task = option.unwrap(charge.task(bytes[()], child_bytes))
     let (desk, mut start_line, _desk_task) = http_desk.open(tasks, http_slots, c)
     let mut scrap: Bytes = list.with_capacity(SCRAP_BYTES)
+    let mut idle: Option[SharedReceive] = None
+    let mut idle_set: Option[u64] = None
+    if resumable && plain && !has_context && settings.idle_ms > REST_MS {
+        let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(1)
+        // Without a set every idle connection keeps its task.
+        if let Ok((take set, id)) = http_parked.sockets(notes, 0, http_slots) {
+            idle = Some(take set)
+            idle_set = Some(id)
+            list.push(
+                mut group.acceptors,
+                task.spawn(tasks, bytes 64, take noted, channel.sender(tx), pass_notes),
+            )
+        }
+    }
+    // Whether the idle set may have a socket to take, and whether the last turn took one.
+    let mut looking = false
+    let mut took_idle = false
+    let mut woken = 0u64
     let mut in_first_phase: u64 = 0
     let mut generation: u64 = 0
     let mut turn: u64 = 0
@@ -2056,20 +2203,31 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let mut pending: Option[ConnectionSignal] = None
     let mut refused = 0u64
     loop {
-        if refused >= REFUSALS_PER_TURN {
+        if refused >= REFUSALS_PER_TURN || woken >= WOKEN_PER_TURN {
             let_others_run(tasks)
             refused = 0
+            woken = 0
         }
         if option.is_none(pending) {
-            let next = if list.len(waiting) == 0 {
-                match channel.receive(rx) {
-                    Ok(take received) => Some(take received),
-                    Error(_) => break,
-                }
-            } else {
-                match channel.receive_until(rx, At(c, next_wait_end(waiting))) {
+            let next = if looking {
+                match channel.try_receive(rx) {
                     Ok(take received) => Some(take received),
                     Error(Empty) => None,
+                    Error(Closed) => break,
+                }
+            } else {
+                let end = order.min(next_wait_end(waiting), idle_end(idle))
+                let until = if end == 18446744073709551615u64 {
+                    Never
+                } else {
+                    At(c, end)
+                }
+                match channel.receive_until(rx, until) {
+                    Ok(take received) => Some(take received),
+                    Error(Empty) => {
+                        looking = option.is_some(idle)
+                        None
+                    },
                     Error(Closed) => break,
                 }
             }
@@ -2098,33 +2256,110 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             None
         }
         let mut waited: Option[u64] = None
+        let mut resumed: Option[u64] = None
+        let mut back: Option[ConnectionSignal] = None
+        let ready = if looking && option.is_none(due) && (option.is_none(pending) || !took_idle) {
+            let now = if stopping {
+                18446744073709551615u64
+            } else {
+                host.mono_ns(c)
+            }
+            let found = take_idle(mut idle, now)
+            looking = option.is_some(found)
+            take found
+        } else {
+            None
+        }
+        took_idle = option.is_some(ready)
+        if let Some((take socket, slot, reason)) = take ready {
+            woken += 1
+            let giving = http_seats.with_connection(
+                mut group.seats,
+                slot,
+                fn(mut held: HttpSlot) -> Option[Task[()]] {
+                    replace(mut held.child, None)
+                },
+            )
+            if let Some(Some(take child)) = take giving {
+                // The socket was ready before the end of the task that gave it was seen.
+                let _ = task.join(take child)
+                drain_done(
+                    mut group,
+                    tasks,
+                    tx,
+                    done_tx,
+                    done_rx,
+                    has_context,
+                    mut retiring,
+                    mut follow,
+                    mut waiting,
+                    mut in_first_phase,
+                    mut generation,
+                    hooks,
+                    needs_retirement,
+                    retire,
+                )?
+            }
+            let peer = match http_seats.connections(group.seats)[slot] {
+                Some(s) if reason == 0 && !stopping => Some(s.held.peer),
+                _ => None,
+            }
+            let Some(known) = peer else {
+                discard_socket(take socket)
+                end_rested(mut group, mut waiting, mut in_first_phase, slot)
+                if stopping && !has_sockets(group) {
+                    return Ok(())
+                }
+                continue
+            }
+            resumed = Some(slot)
+            back = Some(Accepted(take socket, known, host.mono_ns(c), None))
+        }
         let event = match take due {
             Some(take held) => {
                 let WaitingSocket(socket: take socket, peer, until, ..) = take held
                 waited = Some(until)
                 Accepted(take socket, peer, host.mono_ns(c), None)
             },
-            None => match replace(mut pending, None) {
-                Some(take received) => take received,
-                None => continue,
+            None => match take back {
+                Some(take returned) => take returned,
+                None => match replace(mut pending, None) {
+                    Some(take received) => take received,
+                    None => continue,
+                },
             },
         }
         match take event {
             Accepted(take socket, peer, at, take exchange_target) => {
-                let (charged, source_max) = initial_charge(source, peer, settings)
+                let (initial, source_max) = initial_charge(source, peer, settings)
+                let (vacant, charged, own_turn) = match resumed {
+                    Some(slot) => match http_seats.connections(group.seats)[slot] {
+                        Some(s) => (slot, s.ip, s.held.turn),
+                        None => fail("a resumed connection has no slot"),
+                    },
+                    None => (
+                        option.unwrap_or(http_seats.lowest_vacant(group.seats), http_slots),
+                        initial,
+                        turn,
+                    ),
+                }
+                let fresh = option.is_none(resumed)
                 let from_source = http_seats.from_source(group.seats, charged)
-                let vacant = option.unwrap_or(http_seats.lowest_vacant(group.seats), http_slots)
                 if stopping {
                     discard_socket(take socket)
-                } else if option.is_none(exchange_target)
+                } else if fresh
+                    && option.is_none(exchange_target)
                     && list.len(group.refusals) != 0
                     && http_desk.start_line_full(desk, mut start_line) {
                     refused += 1
                     let _ = refuse_now(take socket, mut scrap, false, c)
-                } else if vacant == http_slots
-                    || http_seats.sockets(group.seats) >= settings.sockets_max
-                    || from_source >= source_max
-                    || in_first_phase >= settings.conns_max {
+                } else if fresh
+                    && (
+                        vacant == http_slots
+                            || http_seats.sockets(group.seats) >= settings.sockets_max
+                            || from_source >= source_max
+                            || in_first_phase >= settings.conns_max
+                    ) {
                     let now = host.mono_ns(c)
                     let until = match waited {
                         Some(end) => end,
@@ -2161,6 +2396,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     let owned_state = match take made {
                         Ok(Ok(Ok(take state))) => take state,
                         _ => {
+                            if !fresh {
+                                end_rested(mut group, mut waiting, mut in_first_phase, vacant)
+                            }
                             refuse(mut group.refusals, take socket, at, mut scrap, desk, c)
                             continue
                         },
@@ -2174,6 +2412,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     ) {
                         Ok(take x) => take x,
                         Error((cap, _)) => {
+                            if !fresh {
+                                end_rested(mut group, mut waiting, mut in_first_phase, vacant)
+                            }
                             refuse(mut group.refusals, take socket, at, mut scrap, desk, c)
                             let requested = int.saturating_add(cap.requested, connection_task)
                             // try_send-drop-ok: a busy diagnostic worker must not block acceptance
@@ -2212,12 +2453,14 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         routes: share_routing(routing),
                         inbox: channel.sender(tx),
                         slot: vacant,
-                        turn,
+                        turn: own_turn,
                         desk: if counted {
                             Some(http_desk.another(desk))
                         } else {
                             None
                         },
+                        idle_set,
+                        resumed: !fresh,
                         stop: share_signal(signal),
                         completion: take completion,
                         request_done,
@@ -2234,22 +2477,34 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             if has_context {
                                 retiring[vacant] = take retirement
                             }
-                            http_seats.admit(
-                                mut group.seats,
-                                vacant,
-                                charged,
-                                HttpSlot(
-                                    child: take child,
-                                    first: true,
-                                    reading: false,
-                                    active: false,
-                                    turn,
-                                    route: None,
-                                    claim_reply: None,
-                                ),
-                            )
-                            turn = int.wrapping_add(turn, 1)
-                            in_first_phase += 1
+                            if fresh {
+                                http_seats.admit(
+                                    mut group.seats,
+                                    vacant,
+                                    charged,
+                                    HttpSlot(
+                                        child: Some(take child),
+                                        peer,
+                                        first: true,
+                                        reading: false,
+                                        active: false,
+                                        turn,
+                                        route: None,
+                                        claim_reply: None,
+                                    ),
+                                )
+                                turn = int.wrapping_add(turn, 1)
+                                in_first_phase += 1
+                            } else {
+                                let mut serving = Some(take child)
+                                let _ = http_seats.with_connection(
+                                    mut group.seats,
+                                    vacant,
+                                    fn(mut held: HttpSlot) {
+                                        held.child = replace(mut serving, None)
+                                    },
+                                )
+                            }
                             if counted {
                                 http_desk.joined(mut start_line)
                             }
@@ -2263,6 +2518,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             ) = take returned
                             let mut unarmed = take rejected
                             unarmed.armed = false
+                            if !fresh {
+                                end_rested(mut group, mut waiting, mut in_first_phase, vacant)
+                            }
                             refuse(mut group.refusals, take declined, at, mut scrap, desk, c)
                             // try_send-drop-ok: a busy diagnostic worker must not block acceptance
                             let _ = channel.try_send(reports, ConnectionAdmission(cap))
@@ -2436,7 +2694,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             if idle {
                                 current.active = false
                                 if stopping {
-                                    task.cancel(mut current.child)
+                                    if let Some(mut child) = current.child {
+                                        task.cancel(mut child)
+                                    }
                                 }
                             }
                         },
@@ -2537,6 +2797,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             },
             EndNotice => {},
+            Woken => {
+                looking = true
+            },
             Refused(slot) => {
                 if !stopping {
                     group.refusals[slot].busy = false
@@ -2560,8 +2823,12 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             needs_retirement,
             retire,
         )?
-        if stopping && !has_sockets(group) {
-            return Ok(())
+        if stopping {
+            if !has_sockets(group) {
+                return Ok(())
+            }
+            // A connection can still reach the idle set just before its cancellation does.
+            looking = option.is_some(idle)
         }
     }
     Ok(())

@@ -456,6 +456,17 @@ over `drain_max`, the response carries `Connection: close`. Drain uses fixed scr
 halves even on scratch allocation failure. A successful upgrade transfers the socket without
 drain or finish.
 
+When `serve` or `serve_with_stop` serves `Listeners` or a `UnixIngress` and `idle_ms` is longer
+than 1 s, a connection that has been idle for 1 s gives up its task. Its socket waits in one
+idle set per server, and the connection reservation is refunded. The
+connection keeps its slot, its source and its idle deadline. When bytes or an error arrive, the
+supervisor starts a task for it again, which reads the next head as before. An end with nothing
+before it, the idle deadline and a stop close the socket without a task. The supervisor takes at
+most one socket between two events and 64 before it lets the ready tasks run. A connection
+whose reservation the supervisor cannot admit again gets the 503 of HTTP-12 and closes. A
+connection keeps its task when the set refuses its socket, and all do when there is no set, as
+while a recording is made.
+
 ### HTTP-8: One handler at a time, and the pipelining allowance
 
 At most one handler runs per connection. During the handler only its body reads may read the
@@ -778,7 +789,7 @@ promotion while the connection still owns its slot.
 
 | Reservation | Contents and release |
 |---|---|
-| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. A refusal worker costs `R = T(0) + 64 + I`, and refusals without a slot share one buffer of `I`. The overload task costs `T(0) + 1024`, with `ch(1, notice)`, channels of 64 and 32 notices for the overload count, a channel of one notice per HTTP slot, and one shared flag. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
+| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. The idle set costs 128 bytes, 408 for each HTTP slot, `ch(1, u64)` and `T(0) + 64`. A refusal worker costs `R = T(0) + 64 + I`, and refusals without a slot share one buffer of `I`. The overload task costs `T(0) + 1024`, with `ch(1, notice)`, channels of 64 and 32 notices for the overload count, a channel of one notice per HTTP slot, and one shared flag. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
 | 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + W + ch(1, reply) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H is the block that holds each parsed head in turn, and `ch(1, reply)` the channel that answers the connection's route claims. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain, finish and held replies share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
 | 8–9 · Handler | X funds the job block and a task whose result holds the state handle, the head's block and the job block. The job block carries the request, the channel ends and then the handler outcome, which stays in place. The connection allocates it, so it does not count against `handler_bytes`. A handler that never uses its body leaves the channel ends in the block, and the next exchange reuses both channels. The target and its normalized segments draw on `handler_bytes`; the child gets the balance. It returns state on success. The connection funds the failure write independently. Measured response callbacks remain in the child’s account through their last flush. |
 | 13c · Stream handover | The handler funds one block of `round8(out_cap + state_max)` for the head and encoded state. The charge survives until the writer copies the head and the source releases the block. |
