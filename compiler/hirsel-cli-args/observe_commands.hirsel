@@ -1,0 +1,196 @@
+fn observation_args(
+    commands: List[table.Command],
+    plan: Plan,
+    req: parse.Request,
+    local: LocalCatalog,
+) -> Result[List[String], String] {
+    let format = if plan.json {
+        "json"
+    } else {
+        "text"
+    }
+    let mut args: List[String] = ["observe", take format, "\(local.hi)", "\(local.lo)"]
+    if plan.name == "host show" {
+        list.push(mut args, "node")
+        return Ok(take args)
+    }
+    let Some(selected) = startup_cmds.cli_opt_value(commands, req, "--group") else {
+        list.push(mut args, "page")
+        if let Some(after) = startup_cmds.cli_opt_value(commands, req, "--after") {
+            list.push(mut args, clone(after))
+        }
+        return Ok(take args)
+    }
+    let group = store_group(selected)?
+    list.push(
+        mut args,
+        if plan.name == "ps" {
+            "row"
+        } else if parse.has_option(commands, req, "--ready") {
+            "ready"
+        } else {
+            "status"
+        },
+    )
+    list.push(mut args, clone(group.name))
+    if let Some(incarnation) = group.incarnation {
+        list.push(mut args, "\(incarnation)")
+    }
+    Ok(take args)
+}
+
+/// Reads groups or the node ledger of the host a saved context names. Nothing is started or changed.
+fn observed(
+    commands: List[table.Command],
+    plan: Plan,
+    req: parse.Request,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+) -> render.Output waits {
+    let context = startup_cmds.cli_opt_value(commands, req, "--context")
+    if context == Some("dev") {
+        return blocked(
+            plan,
+            "reading a dev session with --context dev is not available yet; status reads a group of a saved host with --group",
+        )
+    }
+    if let Some(name) = context {
+        if string.starts_with(name, "/") {
+            return blocked(
+                plan,
+                "a context file is not available yet; give the name of a saved context to --context",
+            )
+        }
+    }
+    let local = match saved_host(plan, context, resolve) {
+        Ok(take local) => take local,
+        Error(refused) => return clone(refused),
+    }
+    let args = match observation_args(commands, plan, req, local) {
+        Ok(take args) => take args,
+        Error(why) => return declined(plan.json, plan.name, Class(Invalid()), "invalid_input", why),
+    }
+    match issue("fleet_ask", clone(local.state), clone(args)) {
+        Error(why) => blocked(plan, why),
+        Ok((status, out, err)) => observation_output(plan, local, context, args, status, out, err),
+    }
+}
+
+// The statuses of `fleet_ask observe` that carry a row without serving evidence.
+fn unready(plan: Plan, status: u8) -> Option[(table.ExitClass, String)] {
+    if plan.contract != "wait" {
+        return None
+    }
+    match status {
+        72 => Some((Negative(), "the group is not ready to serve")),
+        73 => Some((Blocked(), "the host cannot tell whether the group is serving")),
+        _ => None,
+    }
+}
+
+// The next page of `result` when the host has more groups, or None for a result of another shape.
+fn observation_next(
+    plan: Plan,
+    context: Option[String],
+    args: List[String],
+    raw: String,
+) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return None
+        }
+        if !unique_object(doc) {
+            return None
+        }
+        if plan.name == "host show" {
+            let _ = result.ok(std.json.text_field(doc, "incarnation"))?
+            return Some("[]")
+        }
+        if plan.name == "status" {
+            if std.json.text_field(doc, "group") != Ok(clone(args[5])) {
+                return None
+            }
+            let _ = result.ok(std.json.text_field(doc, "health"))?
+            return Some("[]")
+        }
+        if result.is_err(std.json.array_field(doc, "groups")) {
+            return None
+        }
+        match std.json.field(doc, "after")? {
+            Str(_) => {
+                let name = result.ok(std.json.text_field(doc, "after"))?
+                let mut argv: List[String] = ["hirsel", "ps", "--after", clone(name), "--json"]
+                if let Some(saved) = context {
+                    list.push(mut argv, "--context")
+                    list.push(mut argv, clone(saved))
+                }
+                Some("[\(render.argv_action(argv, Some("List the groups that follow.")))]")
+            },
+            Null => Some("[]"),
+            _ => None,
+        }
+    }
+}
+
+fn observation_output(
+    plan: Plan,
+    local: LocalCatalog,
+    context: Option[String],
+    args: List[String],
+    status: u8,
+    out: Bytes,
+    err: Bytes,
+) -> render.Output {
+    let end = unready(plan, status)
+    if status != 0 && option.is_none(end) {
+        return read_refusal(plan, status, err, "unknown_group", "hirsel: ")
+    }
+    let invalid = declined(
+        plan.json,
+        plan.name,
+        Class(Blocked()),
+        "invalid_reply",
+        "the operator helper returned no readable state",
+    )
+    let Some(text) = string.view_utf8(out) else {
+        return take invalid
+    }
+    if !plan.json {
+        return match end {
+            None => render.Output(status: 0, out: clone(text), err: ""),
+            Some(
+                (class, why),
+            ) => render.Output(
+                status: render.exit_status(Class(class)),
+                out: clone(text),
+                err: "hirsel: unready: \(why)\n",
+            ),
+        }
+    }
+    let raw = clone(std.string.trim(text))
+    let Some(next) = observation_next(plan, context, args, raw) else {
+        return take invalid
+    }
+    let target = "{\"kind\":\"host\",\"authority\":\"\(local.hi:016x)\(local.lo:016x)\"}"
+    if let Some((class, why)) = end {
+        let exit: render.Exit = Class(class)
+        let mut refusal = render.refusal_envelope(
+            plan.name,
+            plan.contract,
+            exit,
+            "unready",
+            render.concern_for(exit, "unready"),
+            why,
+            None,
+        )
+        refusal.target = Some(take target)
+        refusal.result = take raw
+        refusal.retry = RetryRead()
+        return render.refused(refusal)
+    }
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"\(plan.name)\",\"contract\":\"\(plan.contract)\",\"target\":\(target),\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(raw),\"diagnostics\":[],\"error\":null,\"next\":\(next)}\n",
+        err: "",
+    )
+}

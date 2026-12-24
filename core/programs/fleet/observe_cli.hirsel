@@ -1,0 +1,480 @@
+// Exit statuses of a readiness read. The observed row is on standard output.
+const NOT_READY: u8 = 72
+
+const READINESS_UNKNOWN: u8 = 73
+
+const UNKNOWN_GROUP: u8 = 66
+
+const FRESH_MS: u64 = 5000
+
+type Observed {
+    text: String,
+    json: String,
+    exit: u8,
+}
+
+fn health_label(row: platform.operator.Workload) -> String {
+    if row.age_ms > FRESH_MS {
+        return "Unknown"
+    }
+    match row.health {
+        ServingHealth => "Serving",
+        StartingHealth => "Starting",
+        ColdHealth => "Cold",
+        FailedHealth => "Failed",
+        UnknownHealth => "Unknown",
+    }
+}
+
+fn readiness(row: platform.operator.Workload) -> u8 {
+    match health_label(row) {
+        "Serving" => 0u8,
+        "Unknown" => READINESS_UNKNOWN,
+        _ => NOT_READY,
+    }
+}
+
+fn observed_phase_label(phase: platform.operator.OperationPhase) -> String {
+    match phase {
+        InputOperationPhase => "awaiting input",
+        AdmissionOperationPhase => "admitting",
+        ConfirmOperationPhase => "awaiting confirmation",
+        AssemblyOperationPhase => "assembling",
+        PrepareOperationPhase => "preparing",
+        PendingOperationPhase => "pending",
+        UndecidedOperationPhase => "reconciling",
+        DecisionOperationPhase => "awaiting a decision",
+        InstalledOperationPhase => "installed",
+        FailedOperationPhase => "failed",
+        RetiringOperationPhase => "retiring",
+        RetiredOperationPhase => "retired",
+        OpeningOperationPhase => "awaiting child acceptance",
+    }
+}
+
+/// The name of a duty and, for the duties that have one, the subject it names.
+fn duty_facts(duty: platform.operator.Duty) -> (String, Option[(String, String)]) {
+    match duty {
+        ReclaimDuty => ("reclaim", None),
+        CutDuty => ("cut", None),
+        HeadPollDuty => ("head_poll", None),
+        IndexBuildDuty => ("index_build", None),
+        ExpiryDuty => ("expiry", None),
+        RetentionDuty => ("retention", None),
+        ScrubDuty => ("scrub", None),
+        ProjectorDuty(name) => ("projector", Some(("projector", clone(name)))),
+        StreamRetireDuty => ("stream_retire", None),
+        StreamCheckpointDuty => ("stream_checkpoint", None),
+        StreamRegisterDuty => ("stream_register", None),
+        StreamSettleDuty(id) => ("stream_settle", Some(("store_id", catalog_text(id)))),
+    }
+}
+
+fn cause_label(cause: platform.operator.OwedCause) -> String {
+    match cause {
+        PermanentCause => "permanent",
+        TransientCause => "transient",
+        CapacityCause => "capacity",
+        CorruptCause => "corrupt",
+        RefusedCause => "refused",
+    }
+}
+
+fn catalog_text(id: platform.operator.CatalogStore) -> String {
+    "\(id.hi:016x)\(id.lo:016x)"
+}
+
+fn quoted(value: Option[String]) -> String {
+    match value {
+        Some(text) => std.json.quote(text),
+        None => "null",
+    }
+}
+
+fn decimal(value: Option[u64]) -> Option[String] {
+    match value {
+        Some(n) => Some("\(n)"),
+        None => None,
+    }
+}
+
+fn or_unknown(value: Option[String]) -> String {
+    match value {
+        Some(text) => clone(text),
+        None => "unknown",
+    }
+}
+
+fn json_list(items: List[String]) -> String {
+    let mut out = "["
+    string.join(mut out, items, ",")
+    string.push(mut out, "]")
+    take out
+}
+
+fn owed_json(owed: List[platform.operator.Owing]) -> String {
+    let mut items: List[String] = []
+    for entry in owed {
+        let (duty, subject) = duty_facts(entry.duty)
+        let mut item = "{\"duty\":\"\(duty)\",\"cause\":\"\(cause_label(entry.cause))\",\"for_ms\":\"\(entry.for_ms)\""
+        if let Some((name, value)) = subject {
+            field(mut item, name, value)
+        }
+        string.push(mut item, "}")
+        list.push(mut items, take item)
+    }
+    json_list(items)
+}
+
+fn owed_text(mut out: String, label: String, owed: List[platform.operator.Owing], known: bool) {
+    if list.is_empty(owed) {
+        let shown = if known {
+            "none"
+        } else {
+            "unknown"
+        }
+        string.push(mut out, "\(label): \(shown)\n")
+    }
+    for entry in owed {
+        let (duty, subject) = duty_facts(entry.duty)
+        string.push(mut out, "\(label): \(duty)")
+        if let Some((_, value)) = subject {
+            string.push(mut out, " \(std.json.quote(value))")
+        }
+        string.push(mut out, ", \(cause_label(entry.cause)), for \(entry.for_ms) ms\n")
+    }
+}
+
+// Only a serving group's Store reports what it owes.
+fn owed_known(row: platform.operator.Workload) -> bool {
+    !list.is_empty(row.owed) || health_label(row) == "Serving"
+}
+
+fn exit_facts(status: platform.launcher.Status) -> (String, String) {
+    match status {
+        Code(n) => ("{\"code\":\(n)}", "code \(n)"),
+        Signal(n) => ("{\"signal\":\(n)}", "signal \(n)"),
+        Unconfirmed => ("\"unconfirmed\"", "unconfirmed"),
+    }
+}
+
+fn workload_json(catalog: String, row: platform.operator.Workload) -> String {
+    let mut out = "{\"group\":\(std.json.quote(row.group.name)),\"incarnation\":\"\(row.group.incarnation)\",\"health\":\"\(health_label(row))\""
+    string.push(mut out, ",\"observed_at\":\"\(row.observed_at)\",\"age_ms\":\"\(row.age_ms)\"")
+    string.push(mut out, ",\"activation\":\"\(row.activation)\"")
+    field(mut out, "assembly", std.hex.encode(row.assembly))
+    string.push(mut out, ",\"generation\":\(quoted(decimal(row.generation)))")
+    let store = match row.store_id {
+        Some(id) => Some(catalog_text(id)),
+        None => None,
+    }
+    string.push(mut out, ",\"store_id\":\(quoted(store)),\"operation\":")
+    match row.operation {
+        Some(
+            seen,
+        ) => string.push(
+            mut out, "{\"id\":\"host/\(catalog)/\(std.hex.encode(seen.request))\",\"phase\":\"\(observed_phase_label(seen.phase))\"}",
+        ),
+        None => string.push(mut out, "null"),
+    }
+    let mut classes: List[String] = []
+    for class in row.class_rollouts {
+        let assembly = match class.assembly {
+            Some(digest) => Some(std.hex.encode(digest)),
+            None => None,
+        }
+        list.push(
+            mut classes, "{\"param\":\(std.json.quote(class.param)),\"recipe\":\"\(std.hex.encode(class.recipe))\",\"assembly\":\(quoted(assembly)),\"moved\":\(class.moved),\"pending\":\(class.pending),\"failed\":\(class.failed)}",
+        )
+    }
+    string.push(mut out, ",\"class_rollouts\":\(json_list(classes))")
+    string.push(mut out, ",\"template_failure\":\(quoted(row.template_failure)),\"rss\":")
+    match row.rss {
+        Some(
+            sample,
+        ) => string.push(
+            mut out, "{\"sampled_at\":\"\(sample.sampled_at)\",\"bytes\":\"\(sample.bytes)\"}",
+        ),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, ",\"mailbox_depth\":")
+    match row.mailbox_depth {
+        Some(
+            sample,
+        ) => string.push(
+            mut out, "{\"sampled_at\":\"\(sample.sampled_at)\",\"depth\":\"\(sample.depth)\"}",
+        ),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, ",\"last_exit\":")
+    match row.last_exit {
+        Some(end) => {
+            let (status, _) = exit_facts(end.status)
+            string.push(
+                mut out, "{\"generation\":\"\(end.generation)\",\"status\":\(status),\"oom_kills\":\(quoted(decimal(end.oom_kills)))}",
+            )
+        },
+        None => string.push(mut out, "null"),
+    }
+    let owed = if owed_known(row) {
+        owed_json(row.owed)
+    } else {
+        "null"
+    }
+    string.push(mut out, ",\"owed\":\(owed),\"unobserved\":[\"archive\"]}")
+    take out
+}
+
+fn workload_text(catalog: String, row: platform.operator.Workload) -> String {
+    let mut out = "\(row.group.name)@\(row.group.incarnation): \(health_label(row))\nhost: \(catalog)\n"
+    string.push(mut out, "observed at: \(row.observed_at) (\(row.age_ms) ms ago)\n")
+    string.push(mut out, "activation: \(row.activation)\n")
+    string.push(mut out, "assembly: \(std.hex.encode(row.assembly))\n")
+    string.push(mut out, "generation: \(or_unknown(decimal(row.generation)))\n")
+    match row.store_id {
+        Some(id) => string.push(mut out, "store: \(catalog_text(id))\n"),
+        None => string.push(mut out, "store: none recorded\n"),
+    }
+    match row.operation {
+        Some(
+            seen,
+        ) => string.push(
+            mut out, "operation: host/\(catalog)/\(std.hex.encode(seen.request)), \(observed_phase_label(seen.phase))\n",
+        ),
+        None => string.push(mut out, "operation: none\n"),
+    }
+    for class in row.class_rollouts {
+        string.push(
+            mut out, "class rollout: \(std.json.quote(class.param)), \(class.moved) moved, \(class.pending) pending, \(class.failed) failed\n",
+        )
+    }
+    if let Some(why) = row.template_failure {
+        string.push(mut out, "template failure: \(std.json.quote(why))\n")
+    }
+    match row.rss {
+        Some(sample) => string.push(mut out, "resident memory: \(sample.bytes) bytes\n"),
+        None => string.push(mut out, "resident memory: unknown\n"),
+    }
+    match row.mailbox_depth {
+        Some(sample) => string.push(mut out, "mailbox depth: \(sample.depth)\n"),
+        None => string.push(mut out, "mailbox depth: unknown\n"),
+    }
+    match row.last_exit {
+        Some(end) => {
+            let (_, status) = exit_facts(end.status)
+            string.push(
+                mut out, "last exit: generation \(end.generation), \(status), OOM kills \(or_unknown(decimal(end.oom_kills)))\n",
+            )
+        },
+        None => string.push(mut out, "last exit: none recorded\n"),
+    }
+    owed_text(mut out, "owed", row.owed, owed_known(row))
+    string.push(mut out, "archive: not observed by the host\n")
+    take out
+}
+
+fn page_observed(
+    catalog: String,
+    rows: List[platform.operator.Workload],
+    next: Option[String],
+) -> Observed {
+    let mut items: List[String] = []
+    let mut text = ""
+    for row in rows {
+        list.push(mut items, workload_json(catalog, row))
+        let owed = if owed_known(row) {
+            "\(list.len(row.owed))"
+        } else {
+            "unknown"
+        }
+        string.push(
+            mut text, "\(row.group.name)@\(row.group.incarnation)  \(health_label(row))  activation \(row.activation)  observed \(row.age_ms) ms ago  owed \(owed)\n",
+        )
+    }
+    match next {
+        Some(name) => string.push(mut text, "more groups follow: add --after \(name)\n"),
+        None if list.is_empty(rows) => string.push(mut text, "no groups on host \(catalog)\n"),
+        None => (),
+    }
+    Observed(
+        text: take text,
+        json: "{\"groups\":\(json_list(items)),\"after\":\(quoted(next))}\n",
+        exit: 0,
+    )
+}
+
+fn node_observed(catalog: String, node: platform.operator.Node) -> Observed {
+    let known = node.journal_ready || !list.is_empty(node.stream_owed)
+    let mut json = "{\"node\":\(quoted(decimal(node.enrolled))),\"fleet_key\":"
+    let mut text = "host: \(catalog)\n"
+    match node.enrolled {
+        Some(id) => string.push(mut text, "node: \(id)\n"),
+        None => string.push(mut text, "node: not enrolled\n"),
+    }
+    match node.seed {
+        Some(seed) => {
+            let key = std.hex.encode(seed.fleet_key)
+            let bucket = seed.bucket
+            string.push(mut json, "\"\(key)\",\"bucket\":{\"endpoint\":")
+            std.json.push_quoted(mut json, bucket.endpoint)
+            field(mut json, "aws_region", bucket.aws_region)
+            field(mut json, "name", bucket.name)
+            field(mut json, "prefix", bucket.prefix)
+            string.push(mut json, "}")
+            string.push(
+                mut text, "fleet key: \(key)\nbucket: \(std.json.quote(bucket.name)) prefix \(std.json.quote(bucket.prefix)) at \(std.json.quote(bucket.endpoint)), region \(std.json.quote(bucket.aws_region))\n",
+            )
+        },
+        None => string.push(mut json, "null,\"bucket\":null"),
+    }
+    string.push(
+        mut json, ",\"incarnation\":\"\(node.incarnation)\",\"metadata_bytes\":\"\(node.metadata_bytes)\",\"places\":\"\(node.places)\",\"reserved\":\"\(node.reserved)\",\"link_identity_missing\":\(node.link_identity_missing)",
+    )
+    string.push(
+        mut text, "incarnation: \(node.incarnation)\nmetadata bytes: \(node.metadata_bytes)\nplaces: \(node.places) live, \(node.reserved) reserved\n",
+    )
+    if node.link_identity_missing {
+        string.push(mut text, "Fleet link identity: missing\n")
+    }
+    let mut reservations: List[String] = []
+    for held in node.reservations {
+        list.push(
+            mut reservations, "{\"group\":\(std.json.quote(held.group)),\"generation\":\"\(held.generation)\",\"capacity\":\"\(held.capacity)\"}",
+        )
+        string.push(
+            mut text, "reservation: \(held.group), generation \(held.generation), capacity \(held.capacity)\n",
+        )
+    }
+    let mut assignments: List[String] = []
+    for made in node.assignments {
+        let current = made.incarnation == node.incarnation
+        list.push(
+            mut assignments, "{\"group\":\(std.json.quote(made.group)),\"place\":\"\(made.place)\",\"incarnation\":\"\(made.incarnation)\",\"generation\":\"\(made.generation)\",\"current\":\(current)}",
+        )
+        let taken = if current {
+            "current"
+        } else {
+            "taken by incarnation \(made.incarnation)"
+        }
+        string.push(
+            mut text, "assignment: \(made.group), place \(made.place), generation \(made.generation), \(taken)\n",
+        )
+    }
+    let owed = if known {
+        owed_json(node.stream_owed)
+    } else {
+        "null"
+    }
+    string.push(
+        mut json, ",\"reservations\":\(json_list(reservations)),\"assignments\":\(json_list(assignments)),\"stream_owed\":\(owed)}\n",
+    )
+    if known || option.is_some(node.enrolled) {
+        owed_text(mut text, "stream owed", node.stream_owed, known)
+    }
+    Observed(text: take text, json: take json, exit: 0)
+}
+
+fn observation_refusal(why: platform.operator.ClientError) -> (u8, String) {
+    match why {
+        Refusal(
+            UnknownGroupClass,
+            _,
+        ) => (
+            UNKNOWN_GROUP,
+            "this host has no group with this name and incarnation; hirsel ps lists its groups",
+        ),
+        Exchange(Malformed)
+            | Exchange(
+                ReplyCapacity,
+            ) => (65, "the host's reply does not match the request, so no state is shown"),
+        _ => operation_refusal(why),
+    }
+}
+
+fn observe(
+    client: platform.operator.OperatorClient,
+    catalog: String,
+    kind: String,
+    name: Option[String],
+    incarnation: Option[u64],
+    until: Until,
+) -> Result[Observed, platform.operator.ClientError] waits {
+    if kind == "node" {
+        return Ok(node_observed(catalog, platform.operator.node_status(client, until)?))
+    }
+    let (Some(group), true) = (name, kind != "page") else {
+        let (rows, next) = platform.operator.workload_page(client, name, until)?
+        return Ok(page_observed(catalog, rows, next))
+    }
+    let row = platform.operator.workload_status(client, group, incarnation, until)?
+    if kind == "row" {
+        return Ok(page_observed(catalog, [take row], None))
+    }
+    Ok(Observed(
+        text: workload_text(catalog, row),
+        json: "\(workload_json(catalog, row))\n",
+        exit: if kind == "ready" {
+            readiness(row)
+        } else {
+            0
+        },
+    ))
+}
+
+// observe FORMAT HI LO KIND [NAME [INCARNATION]]
+fn ask_observation(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let count = args.len(argv)
+    let kind = option.unwrap_or(argument(argv, 4), "")
+    let name = argument(argv, 5)
+    let incarnation = zeroable_count_arg(argv, 6, int.U64_MAX)
+    let shaped = match kind {
+        "node" => count == 5,
+        "page" => count == 5 || (count == 6 && option.is_some(name)),
+        "row"
+            | "status"
+            | "ready" => option.is_some(name)
+            && (count == 6 || (count == 7 && option.is_some(incarnation))),
+        _ => false,
+    }
+    let (
+        Some(hi),
+        Some(lo),
+        true,
+        true,
+    ) = (
+        zeroable_count_arg(argv, 2, int.U64_MAX),
+        zeroable_count_arg(argv, 3, int.U64_MAX),
+        shaped,
+        format == "text" || format == "json",
+    ) else {
+        return Error(refuse(err, "observe", "invalid local operator arguments", 64))
+    }
+    let id = platform.operator.CatalogStore(hi, lo)
+    let catalog = catalog_text(id)
+    let client = platform.operator.unix_client(n, "fleet", id, platform.operator.MAX_FRAME)
+    match observe(client, catalog, kind, name, incarnation, within(c, ASK_MS)) {
+        Ok(seen) => {
+            let shown = if format == "json" {
+                clone(seen.json)
+            } else {
+                clone(seen.text)
+            }
+            stdout.write(out, shown) ?=> |_| Exit(status: 74)
+            if seen.exit != 0 {
+                return Error(Exit(status: seen.exit))
+            }
+            Ok(())
+        },
+        Error(why) => {
+            let (status, detail) = observation_refusal(why)
+            Error(cli_support.refuse(err, "hirsel", detail, status))
+        },
+    }
+}

@@ -1,6 +1,6 @@
 # Deploy a Place
 
-The command line in this version cannot connect to a host as an operator yet: it refuses `hirsel login` and the commands below that need a host context.
+On the host itself, the command line in this version signs in and reads operations, groups and the node ledger. It refuses the commands below that change a host through a saved context, and it cannot connect from another machine yet.
 
 Start with the `notes` project you ran locally in [Places](PLACES.md). You need a target host with enough memory to assemble and run the Place, an HTTPS hostname routed to it, a pinned operator context, and matching toolchain and host launch contracts.
 
@@ -43,7 +43,7 @@ sudo install -d -m 0700 -o hirsel -g hirsel /var/lib/hirsel-cli
 sudo -u hirsel env HOME=/var/lib/hirsel-cli hirsel login /var/lib/hirsel --local
 ```
 
-Login prints the host's catalog ID, saves the context as `local` and makes it the active one. With the same `HOME`, `hirsel op get host/CATALOG/REQUEST` reads one operation from the host. Add `--wait` to read it until it ends; Ctrl-C stops the wait and leaves the operation unchanged.
+Login prints the host's catalog ID, saves the context as `local` and makes it the active one. With the same `HOME`, `hirsel op get host/CATALOG/REQUEST` reads one operation from the host. Add `--wait` to read it until it ends; Ctrl-C stops the wait and leaves the operation unchanged. `hirsel ps` lists the host's groups, `hirsel status --group NAME --ready` checks that one is serving, and `hirsel host show` reads the host's node ledger. All three only read.
 
 This version can't connect as an operator from another machine yet. Signing in with `hirsel login HOST:PORT --invitation FILE` comes in a follow-up.
 

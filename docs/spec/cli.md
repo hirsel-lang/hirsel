@@ -548,10 +548,18 @@ read that fails, an unknown ID and a reply that does not match end it at once, a
 without `--wait`. Ctrl-C exits 130, leaves the operation unchanged and prints the
 `op get` command that reads it later.
 
-This version serves `hirsel login STATE --local` and reads a host operation
-by its ID. It refuses the other forms by name with exit 75: `login --invitation`
-and, for `op get`, `@PLAN.json`, a Store operation and an absolute
-`--context` file. Signing in from another machine comes in a follow-up.
+`hirsel status --group NAME[@INCARNATION]`, `ps` and `host show` read the same host's
+groups and node ledger ([Workloads](cli-tools.md#workloads)). They change nothing and start
+nothing. A group the host does not have exits 1. A host that does not answer within
+5 s, a reply that does not match the request and a missing context exit 75 and show
+no state. With `--json`, `target` is `{"kind":"host","authority":CATALOG}` and the
+outcome is `Observed` with effect `none`.
+
+This version serves `hirsel login STATE --local`, reads a host operation by its ID
+and reads a host's groups and node ledger. It refuses the other forms by name with
+exit 75: `login --invitation`, `status --context dev`, an absolute `--context` file
+and, for `op get`, `@PLAN.json` and a Store operation. Signing in from another
+machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the

@@ -17,6 +17,9 @@ latest reported count of messages queued for the selected Place's Head and the U
 `last_exit.oom_kills` counts processes killed by the kernel OOM killer in that workload's
 cgroup from launch through leader exit.
 Zero is a measured count. A missing counter or shared process yields null.
+Any other fact the host cannot know is null with `--json` and `unknown` in text.
+`health` is `Serving`, `Starting`, `Cold`, `Failed` or `Unknown`. An observation older
+than 5 s no longer shows what the group does now, so its health is `Unknown`.
 A parked group stays `Cold` and takes no lease.
 Each `ps` row and the `status` snapshot also list `owed`: the background work the group's serving Store owes
 ([STORE-SPEC §1.16](../../core/programs/store/STORE-SPEC.md)), one entry per duty with its
@@ -24,7 +27,7 @@ cause and `for_ms`, the time since the host first saw that duty owed on its mono
 aged at answer time as the observation age is. Each entry is
 `{"duty", "cause", "for_ms"}`, with `projector` naming a `projector` duty's projector and
 `store_id` a `stream_settle` duty's Store. `--json` carries the list, empty when nothing is
-owed; plain `status` prints a row per entry and plain `ps` counts them per group. A group with owed work keeps its `health`, and `--ready` reads only
+owed and null when the group is not serving and so reports none; plain `status` prints a row per entry and plain `ps` counts them per group. A group with owed work keeps its `health`, and `--ready` reads only
 `health`: such a group is serving and ready. Automation alerts on a non-empty list and its
 `for_ms`.
 
@@ -36,7 +39,7 @@ live and how many are reserved for incoming moves, each reservation, and each gr
 `current` when this
 incarnation took it. On a Fleet-streamed host it also lists `stream_owed`, the
 host stream's owed work as its journal helper last reported it (fleet.md "Owed work"),
-in the same entries.
+in the same entries, or null while the journal helper has not reported.
 The catalog pins the public seed and controller-allocated node
 at enrollment. The host accepts assignments and reservations only under the pinned
 Fleet assignment key.
@@ -142,8 +145,10 @@ the original request and the chosen node and incarnation, or the cause of refusa
 
 `hirsel status --group NAME[@INCARNATION] [--ready] [--json]` reads one host snapshot.
 Plain status exits 0 for a readable group. Readiness exits 0 for serving evidence whose
-monotonic age is fresh, 1 for a known unready state and 75 when evidence is missing or
-indeterminate. The result identifies archive data outside the host's observation coverage.
+monotonic age is at most 5 s, 1 for a known unready state (`Starting`, `Cold` or `Failed`)
+and 75 when evidence is missing or indeterminate (`Unknown`). Both refusals carry the row
+they judged and the code `unready`. The result's `unobserved` list names `archive`, which
+is outside the host's observation coverage.
 
 `hirsel logs --group NAME[@INCARNATION] [--follow] [--after CURSOR] [--json]` emits
 bounded NDJSON pages of lifecycle metadata with a cursor scoped to the host and
