@@ -128,34 +128,110 @@ fn registry_dirs(c: check.Checked, grants: List[Grant]) -> Result[u64, String] {
     Ok(dirs)
 }
 
+const LAUNCH_ENV: u64 = 7
+
 const LAUNCH_ROOT: u64 = 26
 
-// The directories the shell opens for the entry wrapper, as (name, slot). It creates a
-// missing writable root, refuses a root that holds the file of a Secret before it reads
-// one, and lends each root to the wrapper in this order.
+// The entry wrapper binds what these rows hold, and the shell checks it first, as (kind,
+// name, value). It creates a missing writable root, refuses a root that holds the file of
+// a Secret before it reads one, and lends each root to the wrapper in this order. It
+// refuses an Env grant that covers the variable of a Secret, so a program without one
+// lists no Env row.
 pkg fn lent_roots(
     m: source.syntax.Module,
     c: check.Checked,
     grants: List[Grant],
-) -> List[(u32, String)] {
-    let mut roots: List[(u32, String)] = ir.empty_list()
-    if !lower.roots_lent(c) {
-        return roots
-    }
+) -> List[(u64, u32, String)] {
+    let mut roots: List[(u64, u32, String)] = ir.empty_list()
+    let lent = lower.roots_lent(c)
+    let named = secret_from(grants, "env:")
     let mut next = 0u64
     for (ty, token) in scoped_parameters(m, c) {
-        if ty == types.DIR && next < list.len(grants) {
+        if named && ty == types.ENV && next < list.len(grants) {
+            ir.push(mut roots, (LAUNCH_ENV, token, ir.dup(grants[next].value)))
+        }
+        if lent && ty == types.DIR && next < list.len(grants) {
             let g = view grants[next]
             let slot = if g.installed {
                 ir.cat2("\0in:", g.value)
             } else {
                 directory_slot(g)
             }
-            ir.push(mut roots, (token, take slot))
+            ir.push(mut roots, (LAUNCH_ROOT, token, take slot))
         }
         next += 1
     }
     roots
+}
+
+// The spellings of a Secret that startup reads. The last `#` of a dotenv source starts
+// its field.
+fn startup_source(source: String) -> bool {
+    if let Some(path) = string.strip_prefix(source, "file:") {
+        return !string.is_empty(path)
+    }
+    if let Some(name) = string.strip_prefix(source, "env:") {
+        return variable_name(name)
+    }
+    let Some(rest) = string.strip_prefix(source, "dotenv:") else {
+        return false
+    }
+    match string.rsplit_once(rest, "#") {
+        Some((path, name)) => !string.is_empty(path) && variable_name(name),
+        None => false,
+    }
+}
+
+/// The source of a Secret grant whose text after `file:`, `env:` or `dotenv:` is malformed.
+pub fn malformed_source(spec: String) -> Option[String] {
+    let (_, given) = string.split_once(string.strip_prefix(spec, "Secret:")?, "=")?
+    let source = match string.split_once(given, " ") {
+        Some((head, _)) => head,
+        None => given,
+    }
+    for kind in ["file:", "env:", "dotenv:"] {
+        if ir.starts_with(source, kind) && !startup_source(source) {
+            return Some(ir.dup(source))
+        }
+    }
+    None
+}
+
+fn variable_name(name: String) -> bool {
+    let b = string.as_bytes(name)
+    for i in 0u64 .. list.len(b) {
+        let letter = b[i] >= b'A' && b[i] <= b'Z' || b[i] >= b'a' && b[i] <= b'z' || b[i] == b'_'
+        if !letter && (i == 0 || b[i] < b'0' || b[i] > b'9') {
+            return false
+        }
+    }
+    !list.is_empty(b)
+}
+
+// Whether a Secret comes from a source of this kind.
+pkg fn secret_from(grants: List[Grant], kind: String) -> bool {
+    for g in grants {
+        if g.kind == types.SECRET_BYTES_GRANT {
+            if let Some((_, source)) = string.split_once(g.value, "=") {
+                if ir.starts_with(source, kind) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// Mark the Env grants that have a row, so the entry expects the count the shell gets.
+fn mark_env_rows(mut args: List[(u32, u64, bool, bool)], grants: List[Grant]) {
+    if !secret_from(grants, "env:") {
+        return
+    }
+    for i in 0u64 .. list.len(args) {
+        if args[i].0 == types.ENV {
+            args[i] = (types.ENV, args[i].1, true, false)
+        }
+    }
 }
 
 // Rows without a designation, after the entry parameters. Returns the kinds listed.
@@ -163,7 +239,7 @@ fn undesignated_rows(
     mut pool: Bytes,
     m: source.syntax.Module,
     trailing: List[(u64, u32)],
-    roots: List[(u32, String)],
+    roots: List[(u64, u32, String)],
     req: u64,
     first: u64,
     mut pointers: List[u64],
@@ -177,7 +253,7 @@ fn undesignated_rows(
         seen = seen | (1u64 << kind)
         index += 1
     }
-    for (token, slot) in roots {
+    for (kind, token, slot) in roots {
         ir.push(mut pointers, 320 + index * 16)
         launch_view(mut pool, 320 + index * 16, check.token_text(m, token))
         while list.len(pool) % 8 != 0 {
@@ -186,7 +262,7 @@ fn undesignated_rows(
         let at = list.len(pool)
         ir.fill(mut pool, 16, 0u8)
         ir.extend(mut pointers, [req + index * 16 + 8, at])
-        ir.set_word_le(mut pool, req + index * 16, LAUNCH_ROOT)
+        ir.set_word_le(mut pool, req + index * 16, kind)
         ir.set_word_le(mut pool, req + index * 16 + 8, check.STATIC + at)
         launch_view(mut pool, at, slot)
         index += 1

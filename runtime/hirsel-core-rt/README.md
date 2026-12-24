@@ -82,9 +82,11 @@ connects, UDP busy polling or timestamps, TCP option changes, statistics and sta
 
 [Live launches](bare/bindings.hirsel) snapshot an exact comma-separated
 Env allowlist. Wildcards and reserved prefixes are refused. Secret records
-bind indexed parameter names, a `file:` source and a space-separated use policy.
-Before Env or any source is read, startup refuses a Dir root that holds a source
-file, by device and inode. Files must be nonempty private regular files of at most 1 MiB. The runtime
+bind indexed parameter names, a `file:`, `env:` or `dotenv:` source and a
+space-separated use policy. Before Env or any source is read, startup refuses an Env
+pattern that covers the variable of an `env:` source, and a Dir root that holds a source
+file, by device and inode. [One reader](bare/secret_source.hirsel) serves this runtime and
+the Direct shells. Files must be nonempty private regular files of at most 1 MiB. The runtime
 checks metadata on the open descriptor, accounts for the bytes, and wipes
 them on last release and during cleanup after partial startup. MAC uses the
 native SHA-256 blocks. [Use checks](bare/policy.hirsel) gate MAC, verify,

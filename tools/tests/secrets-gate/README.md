@@ -68,8 +68,8 @@ Nightly runs these:
 | `redactor` | A redactor hides a secret and its Base64 form in a stream, also when split across writes. A secret for another use is refused. |
 | `streams` | SCRAM and bearer writes to a process pipe are denied and send no byte. |
 | `delivery` | An HTTPS request delivers a bearer to a verified TLS peer while its rendered form shows `[secret]`. A key for another host name sends no request. |
-| `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. |
-| `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. A `Dir` that contains the secret's file stops the launch. |
+| `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. A variable and a field of a dotenv file each give their exact bytes; an empty, missing or repeated one refuses the start and names only its designation. |
+| `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. A `Dir` that contains the file of a `file:` or `dotenv:` source stops the launch, also through a symlink. So does an `Env` that covers the variable of an `env:` source, by name, prefix or `*`, in either parameter order. |
 | `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
 | `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
 | `grant_file_uses` | P-256, RSA and ML-DSA-65 keys granted from files sign, each under its own `sign(...)` use. OpenSSL makes the first two keys and checks the RSA signature. A value granted for `redact(11)` is hidden in a stream, and one byte more refuses the start. |

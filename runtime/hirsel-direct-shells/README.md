@@ -1537,20 +1537,29 @@ the last designation of them drops. That drop zeroes the bytes and any key cache
 from them. A narrow never copies the bytes, so its charge and a refusal show
 nothing of their length.
 
-A `file:` grant holds `tls_serve` alone, or any of `wrap`, `mac` or `verify`,
-`kdf`, one `sign(<alg>)`, `redact(<max>)`, `tls_send` and `mtls_client_id`. An
-empty file, or one longer than `<max>`, refuses before `main` with exit 103.
+A `file:`, `env:` or `dotenv:` grant holds `tls_serve` alone, or any of `wrap`,
+`mac` or `verify`, `kdf`, one `sign(<alg>)`, `redact(<max>)`, `tls_send` and
+`mtls_client_id`. A missing or empty value, or one longer than `<max>`, refuses
+before `main` with exit 103. `SecretSource` on stderr names the source.
 
-Startup opens every Dir root and every source, then compares each root's device
-and inode with the source's directory and all those above it. A root that
-matches, or an identity it cannot read, refuses with exit 103 before any source
-is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
+First, startup compares every `env:` source with the entry's Env patterns. A program
+with such a source needs a kind 7 row for each Env parameter, after the entry's
+bound rows and in any order with the kind 26 rows. Its second word points to a slot
+(pointer, length) holding the comma-separated patterns. The row has no mask bit and
+matches no handle. A covered variable refuses with exit 103, and `EnvSecretOverlap`
+on stderr names it. The global ELF function `hirsel_core_launch_sources` reads each
+source and marks a shell that does all this.
+
+Startup opens every Dir root and the file of every `file:` or `dotenv:` source,
+then compares each root's device and inode with the source's directory and all
+those above it. A root that matches, or an identity it cannot read, refuses with
+exit 103 before any source is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
 
 Startup also opens the ordinary Dirs of the entry wrapper that have a kind 26
-parameter row. A program with a `file:` source needs a row for each of them. The
-rows follow all others. Its second word points to a slot (pointer, length) holding `path`,
-`\0ro:path` or `\0in:path`, and its names row holds the Dir parameter. The row has
-no mask bit and its grants word matches no handle. The slots stay out of the
+parameter row. A program with a `file:` or `dotenv:` source needs a row for each
+of them, after the entry's bound rows. Its second word points to a slot (pointer,
+length) holding `path`, `\0ro:path` or `\0in:path`, and its names row holds the Dir
+parameter. The row has no mask bit and its grants word matches no handle. The slots stay out of the
 directory table, which also decides which Store paths a command line may name.
 
 Config offset 408 points to one word for each kind 26 row, in row order. A word
@@ -1563,7 +1572,7 @@ path names later.
 
 A missing `path` is created under the
 [creation rule](../../docs/spec/launch.md#launcher-resolved-directories). With a
-`file:` source that is after the first comparison, and the new root is compared
+source in a file that is after the first comparison, and the new root is compared
 too. Otherwise it is after every other grant is accepted. A describe launch, a
 Store operation and a prepare launch create nothing, and the word of a missing
 `path` stays zero. A missing `\0ro:path` refuses. The operations `release-snapshot`
