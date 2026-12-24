@@ -457,10 +457,10 @@ def _aging_compiler(dest: Path) -> Path:
     shutil.copytree(ROOT / "compiler", dest)
     source = dest / "hirsel-compiler/check_number.hirsel"
     text = source.read_text()
-    plain = "Ok(v) => Ok((ty, source.number.word(v))),"
+    plain = " => Ok((ty, source.number.word(v))),"
     if text.count(plain) != 1:
         raise Refused(f"{source.name} no longer reads integer literals where the control changes them")
-    source.write_text(text.replace(plain, "Ok(v) => Ok((ty, aged(source.number.word(v)))),")
+    source.write_text(text.replace(plain, " => Ok((ty, aged(source.number.word(v)))),")
                       + "\nfn aged(x: u64) -> u64 {\n    if x == 7130317 { 7130318 } else { x }\n}\n")
     return dest
 
