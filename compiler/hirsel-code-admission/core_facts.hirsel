@@ -93,7 +93,7 @@ fn move_ends_seq(raw: Bytes, m: Module, b: LocalBody, arg: Reference, mut d: Deb
 // leaves that place's case intact; every place whose type cannot be settled
 // this way is ended as a plain move would end it.
 fn move_invalidate(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: ExactPaths,
-                   tracked: List[CasePlace], sum_ty: List[Option[u32]], read_slot: List[u64],
+                   tracked: List[CasePlace], sum_ty: List[Option[u32]], mut ends: CaseEnds,
                    arg: Reference, at: u64, mut known: List[u32], mut valid: List[u64], mut d: Debit) -> Result[(), AdmissionError] {
     let owns = match value_type(b, arg.id) {
         Pointer(pt) => moved_owns(raw, m, pt)?,
@@ -102,7 +102,7 @@ fn move_invalidate(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: Exa
     let t = match owns {
         OwnsNothing => return Ok(()),
         OwnsEverything => {
-            invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+            invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
             return Ok(())
         },
         OwnsType(ty) => ty,
@@ -113,20 +113,13 @@ fn move_invalidate(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: Exa
     charge(mut d, n)?
     let mut bits = filled(n, 0)
     let unbounded = scan_owned(raw, m, t, mut bits, mut d)?
-    for tw in w.names[at] {
-        for k in 0u64 .. list.len(tracked) {
-            if !word_under(w, uncut(w, tw), tracked[k].word) || spares_case(exact, exact.of[at], tracked[k].exact) { continue }
-            let kill = match sum_ty[k] {
-                Some(s) => unbounded || bits[int.widen(s)] != 0,
-                None => true,
-            }
-            if kill {
-                known[k] = 0xffffffffu32
-                for ri in 0u64 .. list.len(read_slot) {
-                    if read_slot[ri] == k { end_fact(mut valid, ri) }
-                }
-            }
+    find_case_ends(w, exact, tracked, mut ends, at, w.names[at], exact.of[at])
+    for k in ends.places[at] {
+        let kill = match sum_ty[k] {
+            Some(s) => unbounded || bits[int.widen(s)] != 0,
+            None => true,
         }
+        if kill { end_case(ends, k, mut known, mut valid) }
     }
     Ok(())
 }
@@ -295,18 +288,36 @@ fn apply_case_cond(conds: List[CaseCond], case_counts: List[u64], v: u32, truth:
     }
 }
 
-fn invalidate_case_place(w: WordPaths, exact: ExactPaths, tracked: List[CasePlace], read_slot: List[u64], target_words: List[u64],
-                         target: u64, mut known: List[u32], mut tag_valid: List[u64]) {
-    for tw in target_words {
-        for k in 0u64 .. list.len(tracked) {
+// The followed places whose case a write ends, per address and then per slot,
+// worked out at the first write, and the tag reads of each followed place.
+type CaseEnds {
+    seen: Bytes,
+    places: List[List[u64]],
+    reads: List[List[u64]],
+}
+
+fn find_case_ends(w: WordPaths, exact: ExactPaths, tracked: List[CasePlace], mut ends: CaseEnds, at: u64, words: List[u64], target: u64) {
+    if ends.seen[at] != 0 { return }
+    ends.seen[at] = 1
+    for k in 0u64 .. list.len(tracked) {
+        for tw in words {
             if word_under(w, uncut(w, tw), tracked[k].word) && !spares_case(exact, target, tracked[k].exact) {
-                known[k] = 0xffffffffu32
-                for ri in 0u64 .. list.len(read_slot) {
-                    if read_slot[ri] == k { end_fact(mut tag_valid, ri) }
-                }
+                list.push(mut ends.places[at], k)
+                break
             }
         }
     }
+}
+
+fn end_case(ends: CaseEnds, k: u64, mut known: List[u32], mut tag_valid: List[u64]) {
+    known[k] = 0xffffffffu32
+    for ri in ends.reads[k] { end_fact(mut tag_valid, ri) }
+}
+
+fn invalidate_case_place(w: WordPaths, exact: ExactPaths, tracked: List[CasePlace], mut ends: CaseEnds, at: u64,
+                         mut known: List[u32], mut tag_valid: List[u64]) {
+    find_case_ends(w, exact, tracked, mut ends, at, w.names[at], exact.of[at])
+    for k in ends.places[at] { end_case(ends, k, mut known, mut tag_valid) }
 }
 
 fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mut exact: ExactPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
@@ -472,7 +483,10 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
             }
         }
     }
+    let writable = list.len(w.names) + list.len(b.slots)
+    let mut ends = CaseEnds(seen: filled(writable, 0), places: adjacency(writable), reads: adjacency(k_len))
     let r_len = list.len(read_slot)
+    for ri in 0u64 .. r_len { list.push(mut ends.reads[read_slot[ri]], ri) }
     let e_len = list.len(same_a)
     let n_blocks = list.len(b.blocks)
     let mut in_known: List[List[u32]] = list.with_capacity(n_blocks)
@@ -511,19 +525,21 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                 let mut cur = r[0].end
                 let cid = index(raw, mut cur)?
                 let at: u64 = n_vals + int.widen(r[0].id)
-                invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                 if let Some(slot) = find_tracked_place(tracked, case_place(w, w.names[at], exact.of[at])) { known[slot] = cid }
             } else if t == 13 || t == 22 || t == 44 || t == 31 || t == 42 || t == 54 || t == 55 || t == 56 || t == 57 || t == 58 || t == 59 {
                 let at: u64 = n_vals + int.widen(r[0].id)
-                invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                 if t == 59 {
                     // An exchange writes both of its places.
                     let other: u64 = n_vals + int.widen(r[1].id)
-                    invalidate_case_place(w, exact, tracked, read_slot, w.names[other], exact.of[other], mut known, mut valid)
+                    invalidate_case_place(w, exact, tracked, mut ends, other, mut known, mut valid)
                 }
             } else if t == 14 || t == 15 {
                 let slot_root = intern_word(mut w, int.widen(r[0].id), 255, 0, 0, mut d)?
-                invalidate_case_place(w, exact, tracked, read_slot, [slot_root], NO_PATH, mut known, mut valid)
+                let at: u64 = list.len(w.names) + int.widen(r[0].id)
+                find_case_ends(w, exact, tracked, mut ends, at, [slot_root], NO_PATH)
+                for k in ends.places[at] { end_case(ends, k, mut known, mut valid) }
             } else if t == 17 {
                 let c = view b.calls[int.widen(r[0].id)]
                 let sig = call_sig(m, c)
@@ -537,16 +553,16 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                     if moved {
                         let at = local_id(b, args[ai])
                         if lane12 && !ismut {
-                            move_invalidate(raw, m, b, w, exact, tracked, tracked_sum_ty, read_slot, args[ai], at, mut known, mut valid, mut d)?
+                            move_invalidate(raw, m, b, w, exact, tracked, tracked_sum_ty, mut ends, args[ai], at, mut known, mut valid, mut d)?
                         } else {
-                            invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                            invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                         }
                     }
                 }
                 if c.results.start != c.results.end {
                     // A call writes its result place anew, so any case known of it no longer holds.
                     let res = local_id(b, c.row.refs[c.results.start])
-                    invalidate_case_place(w, exact, tracked, read_slot, w.names[res], exact.of[res], mut known, mut valid)
+                    invalidate_case_place(w, exact, tracked, mut ends, res, mut known, mut valid)
                 }
             }
         }
@@ -646,19 +662,21 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                 let mut cur = r[0].end
                 let cid = index(raw, mut cur)?
                 let at: u64 = n_vals + int.widen(r[0].id)
-                invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                 if let Some(slot) = find_tracked_place(tracked, case_place(w, w.names[at], exact.of[at])) { known[slot] = cid }
             } else if t == 13 || t == 22 || t == 44 || t == 31 || t == 42 || t == 54 || t == 55 || t == 56 || t == 57 || t == 58 || t == 59 {
                 let at: u64 = n_vals + int.widen(r[0].id)
-                invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                 if t == 59 {
                     // An exchange writes both of its places.
                     let other: u64 = n_vals + int.widen(r[1].id)
-                    invalidate_case_place(w, exact, tracked, read_slot, w.names[other], exact.of[other], mut known, mut valid)
+                    invalidate_case_place(w, exact, tracked, mut ends, other, mut known, mut valid)
                 }
             } else if t == 14 || t == 15 {
                 let slot_root = intern_word(mut w, int.widen(r[0].id), 255, 0, 0, mut d)?
-                invalidate_case_place(w, exact, tracked, read_slot, [slot_root], NO_PATH, mut known, mut valid)
+                let at: u64 = list.len(w.names) + int.widen(r[0].id)
+                find_case_ends(w, exact, tracked, mut ends, at, [slot_root], NO_PATH)
+                for k in ends.places[at] { end_case(ends, k, mut known, mut valid) }
             } else if t == 17 {
                 let c = view b.calls[int.widen(r[0].id)]
                 let sig = call_sig(m, c)
@@ -672,16 +690,16 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                     if moved {
                         let at = local_id(b, args[ai])
                         if lane12 && !ismut {
-                            move_invalidate(raw, m, b, w, exact, tracked, tracked_sum_ty, read_slot, args[ai], at, mut known, mut valid, mut d)?
+                            move_invalidate(raw, m, b, w, exact, tracked, tracked_sum_ty, mut ends, args[ai], at, mut known, mut valid, mut d)?
                         } else {
-                            invalidate_case_place(w, exact, tracked, read_slot, w.names[at], exact.of[at], mut known, mut valid)
+                            invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                         }
                     }
                 }
                 if c.results.start != c.results.end {
                     // A call writes its result place anew, so any case known of it no longer holds.
                     let res = local_id(b, c.row.refs[c.results.start])
-                    invalidate_case_place(w, exact, tracked, read_slot, w.names[res], exact.of[res], mut known, mut valid)
+                    invalidate_case_place(w, exact, tracked, mut ends, res, mut known, mut valid)
                 }
             }
         }
