@@ -458,6 +458,8 @@ belong to another process. The observed process keeps its ID for the whole
 recording. An event whose reporter has no visible process ID has a null
 `reporter_pid` and joins no task.
 
+The socket exists only on Linux. The macOS profiler takes no producer events.
+
 Use a separate producer worker with a bounded queue and nonblocking
 enqueue from rendering. Count enqueue failures locally. The observer
 cannot count messages it never received. Serialize one request per line,
@@ -466,8 +468,8 @@ per request. Use exact unsigned JSON integers on the socket. Each
 connection starts with `{"op":"hello","version":1}`. The observer returns
 `ok`, `version`, `session` (random 128-bit hexadecimal string), `pid`,
 `source` (connection lifetime), `rolling`, `clock`, `start_ns` (capture
-origin) and `now_ns`. Linux uses `CLOCK_MONOTONIC` and macOS uses
-`CLOCK_UPTIME_RAW`. All times are absolute nanoseconds in that clock.
+origin) and `now_ns`. The `clock` is `CLOCK_MONOTONIC`, and all times are
+absolute nanoseconds in it.
 Refuse alignment if the recorder cannot read the same clock. A callback
 arrival or a different clock's zero point cannot supply a missing time.
 
@@ -517,7 +519,7 @@ connection. The observer keeps at most 1024 recent events. It drops the
 oldest one without an open alarm first, and refuses a new `begin` if every
 event has one.
 
-Here is a minimal Linux producer for a worker in the observed host.
+Here is a minimal producer for a worker in the observed host.
 The sleep stands in for an operation. In a UI, enqueue the begin before
 starting the work and send updates from the producer worker. The render
 thread never waits for a socket or disk write.
