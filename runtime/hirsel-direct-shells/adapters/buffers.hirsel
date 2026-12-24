@@ -1,4 +1,20 @@
-const socket_allowances: Inline[u64, 4] = [0, 0, 0, 0]
+// Reserved TCP bytes, reserved UDP bytes, and the host's default UDP sizes.
+const socket_allowances: Inline[u64, 3] = [0, 0, 0]
+
+// One more than each bound allowance, TCP then UDP.
+const socket_limits: Inline[u64, 2] = [0, 0]
+
+const settings_kernel_bytes: Inline[u64, 2] = [0x625f6c656e72656b, 0x73657479]
+
+const settings_tcp: Inline[u64, 1] = [0x706374]
+
+const settings_udp: Inline[u64, 1] = [0x706475]
+
+// "not started: invalid network settings\n"
+const network_refused: Inline[
+    u64,
+    5,
+] = [0x7261747320746f6e, 0x766e69203a646574, 0x74656e2064696c61, 0x746573206b726f77, 0xa73676e6974]
 
 @private_kernel
 fn socket_level() -> u64 noalloc {
@@ -42,60 +58,144 @@ fn socket_read(fd: u64, level: u64, name: u64, dst: u64) -> u64 noalloc {
     }
 }
 
+// The TCP or UDP allowance of this process, zero before launch binds it.
+@private_kernel
+fn buffer_allowance(udp: bool) -> u64 noalloc {
+    let bound = rt.atomic_load64(
+        rt.global(socket_limits)
+            + (
+                if udp {
+                    8
+                } else {
+                    0
+                }
+            ),
+        Acquire,
+    )
+    if bound != 0 {
+        bound - 1
+    } else if udp {
+        67108864
+    } else {
+        2147483648
+    }
+}
+
+// The network settings document holds an approved allowance, so a launch argument may
+// lower it and never raise it.
+@private_kernel
+fn bind_allowance(section: u64, given: u64, slot: u64) -> bool noalloc {
+    let read = rt.stack_alloc(8, 8)
+    rt.store64(read, 0xffffffffffffffff)
+    let high = 0x7fffffffffffffff
+    let whole = settings_read(section, rt.global(settings_kernel_bytes), 12, high, read)
+    let approved = rt.load64(read)
+    let absent = approved == 0xffffffffffffffff
+    let ok = whole && (absent || (approved <= high && given <= approved + 1))
+    if ok {
+        rt.atomic_store64(
+            slot,
+            if given != 0 || absent {
+                given
+            } else {
+                approved + 1
+            },
+            Release,
+        )
+    }
+    ok
+}
+
+@private_kernel
+fn network_controls(settings: u64) -> bool noalloc {
+    let limits = rt.global(socket_limits)
+    let ok = bind_allowance(rt.global(settings_tcp), rt.load64(settings + 24), limits)
+        && bind_allowance(rt.global(settings_udp), rt.load64(settings + 32), limits + 8)
+    if !ok {
+        let reported = launch_write(2, rt.global(network_refused), 38)
+    }
+    ok
+}
+
 @private_kernel
 fn buffer_account(udp: bool) -> u64 noalloc {
     rt.global(socket_allowances)
         + (
             if udp {
-                16
+                8
             } else {
                 0
             }
         )
 }
 
+// The nominal kernel bytes that these options reserve. Linux and macOS size and shrink
+// default TCP buffers themselves, so only requested TCP sizes count.
 @private_kernel
-fn reserve_buffers(fd: u64, opts: u64, udp: bool) -> u64 noalloc {
-    let account = buffer_account(udp)
-    let limit = if udp {
-        67108864
+fn buffer_need(fd: u64, opts: u64, udp: bool) -> u64 noalloc {
+    let recv = rt.load32(opts + 8)
+    let send = rt.load32(opts + 12)
+    if !udp {
+        recv + send
     } else {
-        2147483648
-    }
-    let mut defaults = rt.atomic_load64(account + 8, Acquire)
-    if defaults == 0 {
-        let p = rt.stack_alloc(8, 8)
-        if socket_read(fd, socket_level(), buffer_option(false), p) == 0
-            && socket_read(fd, socket_level(), buffer_option(true), p + 4) == 0 {
-            let old = rt.atomic_cas64(account + 8, 0, rt.load64(p), AcqRel)
-            defaults = if old == 0 {
-                rt.load64(p)
-            } else {
-                old
+        let known = rt.global(socket_allowances) + 16
+        let mut defaults = rt.atomic_load64(known, Acquire)
+        if defaults == 0 {
+            let p = rt.stack_alloc(8, 8)
+            if socket_read(fd, socket_level(), buffer_option(false), p) == 0
+                && socket_read(fd, socket_level(), buffer_option(true), p + 4) == 0 {
+                let old = rt.atomic_cas64(known, 0, rt.load64(p), AcqRel)
+                defaults = if old == 0 {
+                    rt.load64(p)
+                } else {
+                    old
+                }
             }
         }
-    }
-    let recv = if rt.load32(opts + 8) == 0 {
-        defaults & 0xffffffff
-    } else {
-        rt.load32(opts + 8)
-    }
-    let send = if rt.load32(opts + 12) == 0 {
-        defaults >> 32
-    } else {
-        rt.load32(opts + 12)
-    }
-    let n = recv + send
-    let mut used = rt.atomic_load64(account, Acquire)
-    let mut charge = 0
-    while defaults != 0 && n != 0 && charge == 0 && n <= limit - used {
-        let old = rt.atomic_cas64(account, used, used + n, AcqRel)
-        if old == used {
-            charge = n
+        if defaults == 0 {
+            0xffffffffffffffff
+        } else {
+            (
+                if recv == 0 {
+                    defaults & 0xffffffff
+                } else {
+                    recv
+                }
+            )
+                + (
+                    if send == 0 {
+                        defaults >> 32
+                    } else {
+                        send
+                    }
+                )
         }
+    }
+}
+
+// Whether the allowance funds a socket with these options. `charge` receives the bytes to
+// release with it, which are zero when it reserves none. `fd` matters to UDP alone.
+@private_kernel
+fn reserve_buffers(fd: u64, opts: u64, udp: bool, charge: u64) -> bool noalloc {
+    let account = buffer_account(udp)
+    let limit = buffer_allowance(udp)
+    let n = buffer_need(fd, opts, udp)
+    let mut used = rt.atomic_load64(account, Acquire)
+    let mut funded = limit != 0 && n == 0
+    while !funded && n != 0 && n <= limit - used {
+        let old = rt.atomic_cas64(account, used, used + n, AcqRel)
+        funded = old == used
         used = old
     }
-    charge
+    rt.store64(
+        charge,
+        if funded {
+            n
+        } else {
+            0
+        },
+    )
+    funded
 }
 
 @private_kernel

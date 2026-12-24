@@ -258,6 +258,14 @@ int main(void) {
     RUN(Refuse, 0, SET "helper_stack=2097151");
     RUN(Refuse, 0, SET "wasm_stac=1");
     RUN(Refuse, 0, "--hirsel-set=host.prof.cpu_hz=1");
+#define NET "--hirsel-set=host."
+    RUN(Ordinary, 3, NET "tcp.kernel_bytes=0", "--hirsel-n-place=321",
+        NET "udp.kernel_bytes=9223372036854775807", "ordinary");
+    RUN(Refuse, 0, NET "tcp.kernel_bytes=");
+    RUN(Refuse, 0, NET "tcp.kernel_bytes=+");
+    RUN(Refuse, 0, NET "tcp.kernel_bytes=2g");
+    RUN(Refuse, 0, NET "tcp.kernel_bytes=0", NET "tcp.kernel_bytes=0");
+    RUN(Refuse, 0, NET "udp.kernel_bytes=9223372036854775808");
     not_text(invalid, 2, (const char *[]){SET "wasm_stack=0", "\xff"});
     not_text("not started: argument 2 is not valid UTF-8\n", 3,
         (const char *[]){SET "wasm_stack=5", "\xff", "\xff"});

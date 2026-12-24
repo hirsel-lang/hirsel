@@ -634,7 +634,9 @@ route's chunk framing allowance. A preselection diagnostic identifies the admiss
 A refused connection reservation reports
 `HTTP connection admission requested=<bytes> available=<bytes>`. The supervisor offers it to
 the one-slot report channel without waiting, so acceptance never waits for logging and a
-refusal arriving while that slot is full is not reported.
+refusal arriving while that slot is full is not reported. When an accept returns `Exhausted`,
+the acceptor retries every 50 ms and offers one `HTTP accept exhausted` line to the same channel
+until it accepts again.
 Request data and application failure text stay out of the diagnostic.
 
 

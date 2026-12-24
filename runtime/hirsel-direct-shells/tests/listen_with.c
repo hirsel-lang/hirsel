@@ -584,6 +584,108 @@ static void activation(void) {
     puts("Inherited listener passed");
 }
 
+#define SETTINGS "/tmp/hirsel-listen-with.hdata"
+#define SET "--hirsel-set=host."
+static const Word sized[10] = {0, 0, loopback, 0, 128, 1, 8192 | (16384UL << 32)};
+static Word *launched;
+
+// The allowance holds one listener and one peer of these sizes.
+static uint8_t funds_two(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Word args[10];
+    memcpy(args, sized, sizeof(args));
+    Word listener = ok(hirsel_core_host_io(ctx, 245, 2, args, 0, 0));
+    int first = dial(args[3]);
+    Address held = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+    assert(!held.status && !held.error && held.port == local_port(first));
+    int next = dial(args[3]);
+    unsigned before = accepts;
+    Address refused = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+    assert(!refused.status && refused.error == 13 && !refused.value && accepts == before);
+    char byte;
+    assert(recv(next, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    hirsel_core_socket_drop(ctx, held.value);
+    for (unsigned i = 0; i < 3; i++) {
+        accept_error = i ? EMFILE : ECONNABORTED;
+        accept_faults = 1;
+        Address peer = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+        assert(!accept_faults && !peer.status);
+        if (i) {
+            assert(peer.error == 13);
+            continue;
+        }
+        assert(!peer.error && peer.port == local_port(next));
+        hirsel_core_socket_drop(ctx, peer.value);
+        close(next);
+        next = dial(args[3]);
+    }
+    held = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+    assert(!held.status && !held.error && held.port == local_port(next));
+    hirsel_core_socket_drop(ctx, held.value);
+    hirsel_core_socket_drop(ctx, listener);
+    close(first);
+    close(next);
+    return 0;
+}
+
+static uint8_t defaults_only(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Word args[10] = {0, 0, loopback, 0, 128, 1};
+    Word listener = ok(hirsel_core_host_io(ctx, 245, 2, args, 0, 0));
+    Word socket = ok(hirsel_core_host_connect(ctx, 2, 0, 0, loopback, args[3], 0, 0, 0, 0));
+    Address peer = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+    assert(!peer.status && !peer.error && peer.value);
+    memcpy(args, sized, sizeof(args));
+    assert(hirsel_core_host_io(ctx, 245, 2, args, 0, 0).error == 13);
+    hirsel_core_socket_drop(ctx, peer.value);
+    hirsel_core_socket_drop(ctx, socket);
+    hirsel_core_socket_drop(ctx, listener);
+    return 0;
+}
+
+static uint8_t disabled(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Address plain = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, 0, 128, 0);
+    assert(!plain.status && plain.error == 13);
+    assert(hirsel_core_host_connect(ctx, 2, 0, 0, loopback, 1, 0, 0, 0, 0).error == 13);
+    return 0;
+}
+
+static void allowed(const char *document, const char *setting,
+                    uint8_t (*entry)(Word, Word, Word), uint8_t status) {
+    if (document) {
+        FILE *file = fopen(SETTINGS, "w");
+        assert(file && fputs(document, file) >= 0 && !fclose(file));
+        assert(!setenv("HIRSEL_NETWORK_SETTINGS", SETTINGS, 1));
+    }
+    Word view[] = {(Word)setting, setting ? strlen(setting) : 0};
+    launched[1] = (Word)view;
+    launched[2] = setting != 0;
+    assert(hirsel_core_os_run(launched, 0, entry) == status);
+    launched[1] = launched[2] = 0;
+    if (document) assert(!unlink(SETTINGS) && !unsetenv("HIRSEL_NETWORK_SETTINGS"));
+}
+
+static void allowances(void) {
+#define DOCUMENT(udp, tcp) "host_v1.Network(udp: Some(UdpSettings(kernel_bytes: Some(" udp \
+    "))), tcp: Some(TcpSettings(kernel_bytes: Some(" tcp "))))"
+    allowed(0, SET "tcp.kernel_bytes=49152", funds_two, 0);
+    allowed(0, SET "tcp.kernel_bytes=1", defaults_only, 0);
+    allowed(0, SET "tcp.kernel_bytes=0", disabled, 0);
+    allowed(DOCUMENT("0", "49_152"), 0, funds_two, 0);
+    allowed(DOCUMENT("1", "0"), 0, disabled, 0);
+    allowed(DOCUMENT("1", "65536"), SET "tcp.kernel_bytes=49152", funds_two, 0);
+    allowed(DOCUMENT("65536", "49152"), SET "tcp.kernel_bytes=49153", started, 103);
+    allowed(DOCUMENT("1", "0"), SET "udp.kernel_bytes=2", started, 103);
+    allowed(DOCUMENT("1", "9223372036854775808"), 0, started, 103);
+    allowed(DOCUMENT("1", "18446744073709551617"), 0, started, 103);
+    allowed("host_v1.Network(tcp: Some(TcpSettings(", 0, started, 103);
+    puts("Socket allowances passed");
+}
+
 int main(void) {
     activation();
     Word grant[] = {1,0}, rule[22] = {1,0,loopback,32 | (1UL<<16) | (65535UL<<32)};
@@ -591,6 +693,8 @@ int main(void) {
     rule[11] = 0;
     Word input[40] = {4194304, [5]=2, [7]=(Word)grant, [8]=1, [9]=(Word)rule, [10]=2};
     assert(!hirsel_core_os_run(input, 0, exercise));
+    launched = input;
+    allowances();
     assert(!hirsel_core_os_run(input, 0, ring_rebind));
     puts("Direct listen_with live and served options passed");
 }

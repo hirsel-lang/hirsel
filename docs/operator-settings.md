@@ -1062,7 +1062,7 @@ Net binds this `u32` when creating the reactor. Defaults to 64. Accepts 1 throug
 
 ## `host.udp.kernel_bytes`
 
-The native host binds this `u64` at the first native UDP open. Defaults to 67,108,864 bytes per native host process. Each socket, including a group's single socket, reserves its nominal kernel queues from the shared allowance. Zero disables native UDP opens. An unfunded reservation returns Exhausted before creating a descriptor.
+The native host binds this `u64` at startup. Defaults to 67,108,864 bytes per native host process. Each socket, including a group's single socket, reserves its nominal kernel queues from the shared allowance. Zero disables native UDP opens. An unfunded reservation returns Exhausted before creating a descriptor. A native executable binds it at launch from `HIRSEL_NETWORK_SETTINGS` or `--hirsel-set=host.udp.kernel_bytes=<bytes>`. The option may lower the document's value; a higher one, or a value above 9,223,372,036,854,775,807, refuses startup.
 
 <a id="host-udp-backend"></a>
 
@@ -1086,7 +1086,7 @@ The native host binds this `bool` when creating the reactor. Defaults to false. 
 
 ## `host.tcp.kernel_bytes`
 
-The native host binds this `u64` at the first native TCP open. Defaults to 2,147,483,648 bytes (2 GiB) per native host process. Each native TCP socket and accepted connection reserves its nominal kernel buffers from the shared allowance. Zero disables native TCP opens. An unfunded reservation returns Exhausted before creating a descriptor.
+The native host binds this `u64` at startup. Defaults to 2,147,483,648 bytes (2 GiB) per native host process. Each native TCP socket and accepted connection reserves the receive and send sizes that it requests from the shared allowance. Default sizes reserve nothing, because the kernel sizes those buffers itself; the descriptor limit and the kernel's own memory limits (on Linux tcp_mem and the memory cgroup) bound them. Zero disables every native TCP open. An unfunded open returns Exhausted, and an unfunded accept leaves the connection queued. A native executable binds it at launch from `HIRSEL_NETWORK_SETTINGS` or `--hirsel-set=host.tcp.kernel_bytes=<bytes>`. The option may lower the document's value; a higher one, or a value above 9,223,372,036,854,775,807, refuses startup.
 
 <a id="host-net-send-messages"></a>
 

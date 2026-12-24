@@ -106,7 +106,8 @@ applies them through `host.connect_with`, before TLS or the opening sends a byte
 `host.accept` and `host.accept_unix` return `Exhausted` when the host has no descriptor,
 memory, or `host.tcp.kernel_bytes` allowance for the next connection (`EMFILE`, `ENFILE`,
 `ENOBUFS`, `ENOMEM`, or an unfunded `TcpKernelCharge`); the listener and its queue are
-unchanged, and a caller backs off and accepts again. An error that belongs to one queued
+unchanged, and a caller backs off and accepts again. The charge is taken before the kernel hands
+over a connection and refunded while the call waits, so an unfunded client stays queued. An error that belongs to one queued
 connection is not the listener's: a peer that aborted before it was taken, a pending
 network error the kernel passes through accept (on Linux `ENETDOWN`, `EPROTO`,
 `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`, `EHOSTUNREACH`, `EOPNOTSUPP`, `ENETUNREACH`, and a
@@ -208,9 +209,19 @@ write pacing (such as Runner HTTP/TLS fronts) explicitly pass `notsent_lowat: 16
 
 - [`host.tcp.kernel_bytes`](../operator-settings.md#host-tcp-kernel-bytes) (default 2 GiB)
   and [`host.udp.kernel_bytes`](../operator-settings.md#host-udp-kernel-bytes) (default 64 MiB)
-  bound process-wide nominal kernel buffer reservations. Default buffers (`0`) reserve the
-  host default observed at first native open; nonzero sizes reserve the requested nominal
-  bytes before `connect()`/`bind()`/`listen()`. `SO_RCVBUF` and `SO_SNDBUF` are read back via
+  bound process-wide nominal kernel buffer reservations. Nonzero sizes reserve the requested
+  nominal bytes before `connect()`/`bind()`/`listen()`/`accept()`. A default UDP buffer (`0`)
+  reserves the host default observed at first native open. A default TCP buffer reserves
+  nothing: Linux and macOS size it to its traffic, so a nominal size says little about its
+  memory. The descriptor limit bounds the number of such sockets, and the kernel bounds their
+  memory (on Linux with `tcp_mem` and the memory cgroup, on macOS with its network buffer
+  pool). A zero allowance refuses every native open of its kind, whatever the sizes.
+- A native program binds both at launch from `HIRSEL_NETWORK_SETTINGS`<!-- doc-ref: external --> and
+  `--hirsel-set=host.tcp.kernel_bytes=<bytes>`<!-- doc-ref: external --> or
+  `--hirsel-set=host.udp.kernel_bytes=<bytes>`<!-- doc-ref: external -->. The document holds an approved
+  allowance: the option may lower it, and one above it refuses the launch, as does an invalid
+  value or document.
+- `SO_RCVBUF` and `SO_SNDBUF` are read back via
   `getsockopt` and refused with `Exhausted` if clamped below `2 × requested` on Linux or
   `requested` on Darwin.
 - [`host.net.busy_poll_us`](../operator-settings.md#host-net-busy-poll-us) defaults to `0`

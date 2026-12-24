@@ -327,7 +327,7 @@ executable recognises the same private options, place or not: `--hirsel-describe
 `--hirsel-idle=<ms>`<!-- doc-ref: external -->, `--hirsel-witness=<version>`<!-- doc-ref: external -->, `--hirsel-store-id=<hex>`<!-- doc-ref: external -->,
 `--hirsel-install-predecessor=<hex>`<!-- doc-ref: external -->, `--hirsel-install-child=<activation>`<!-- doc-ref: external --> and
 `--hirsel-dev-store`<!-- doc-ref: external --> (each of the last two ends the prefix), `--hirsel-set=<key>=<value>`<!-- doc-ref: external -->
-for the `host.foreign` settings ([FFI-13](foreign.md)), and `--hirsel-exec=<approval>`<!-- doc-ref: external -->
+for the `host.foreign` settings ([FFI-13](foreign.md)) and the socket allowances `host.tcp.kernel_bytes` and `host.udp.kernel_bytes` ([NET-1](net.md)), and `--hirsel-exec=<approval>`<!-- doc-ref: external -->
 in an executable with Exec bindings only. The prefix is
 the leading run of arguments that are recognised private launch options: the first argument
 that is not one ends it, and that argument and every one after it become program arguments verbatim, so a
@@ -3586,7 +3586,8 @@ bounded by `busy_poll_us <= 50_000`).
   `NetAllowances`, the launcher propagates `tcp_kernel_bytes`, `udp_kernel_bytes`,
   `busy_poll_us`, and `hw_timestamps` into the child process's network settings
   (`host.tcp.kernel_bytes`, `host.udp.kernel_bytes`, `host.net.busy_poll_us`, and
-  `host.net.hw_timestamps`), preserving any other inherited `HIRSEL_NETWORK_SETTINGS` fields.
+  `host.net.hw_timestamps`), preserving any other inherited `HIRSEL_NETWORK_SETTINGS` fields. The
+  child's own `--hirsel-set`<!-- doc-ref: external --> may lower an approved kernel allowance and never raise it.
 - **Fleet placement.** The Catalog stamps approved `NetAllowances` onto forwarded `Placement`
   commands and signed `PlaceWant` requests so the Fleet controller enforces additive byte
   accounting and capability matching against each host's `NodeNetCapabilities`

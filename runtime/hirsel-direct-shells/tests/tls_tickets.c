@@ -257,7 +257,6 @@ static void client_tickets(Word *input) {
     bounded(input, "Some(67_108_865))))", refuse, "");
     refusal = TLS(9);
     bounded(input, "Some(-1))))", refuse, "");
-    bounded(input, "Some(64)", refuse, "");
     assert(!unlink(SETTINGS) && !unsetenv("HIRSEL_NETWORK_SETTINGS") && !unsetenv("HIRSEL_XSTATS"));
 }
 

@@ -1097,22 +1097,34 @@ fn accept_peer(mut listener: HttpListener) -> Result[(Socket, TransportPeer), Ne
     }
 }
 
-fn acceptor(take listener: HttpListener, c: Clock, take inbox: Sender[ConnectionSignal]) waits {
+fn acceptor(
+    take listener: HttpListener,
+    c: Clock,
+    take inbox: Sender[ConnectionSignal],
+    take reports: Sender[http_diagnostics.Note],
+) waits {
     let mut l = take listener
+    let mut starved = false
     loop {
         match accept_peer(mut l) {
             Ok((take socket, peer)) => {
+                starved = false
                 let at = host.mono_ns(c)
                 if let Error(_) = channel.send(inbox, Accepted(take socket, peer, at, None)) {
                     return
                 }
             },
-            Error(
-                Exhausted,
-            ) => host.sleep_until(
-                c,
-                clock.deadline_after_ms(host.mono_ns(c), ACCEPT_EXHAUSTED_BACKOFF_MS),
-            ),
+            Error(Exhausted) => {
+                if !starved {
+                    starved = true
+                    // try_send-drop-ok: a busy diagnostic worker must not block acceptance
+                    let _ = channel.try_send(reports, AcceptExhausted)
+                }
+                host.sleep_until(
+                    c,
+                    clock.deadline_after_ms(host.mono_ns(c), ACCEPT_EXHAUSTED_BACKOFF_MS),
+                )
+            },
             Error(e) => {
                 let _ = channel.send(inbox, ListenerFailed(e))
                 return
@@ -1712,10 +1724,19 @@ fn accept_on(
     c: Clock,
     tasks: Tasks,
     inbox: Sender[ConnectionSignal],
+    reports: Sender[http_diagnostics.Note],
 ) {
     list.push(
         mut acceptors,
-        task.spawn(tasks, bytes 64, take listener, c, channel.sender(inbox), acceptor),
+        task.spawn(
+            tasks,
+            bytes 64,
+            take listener,
+            c,
+            channel.sender(inbox),
+            channel.sender(reports),
+            acceptor,
+        ),
     )
 }
 
@@ -1850,19 +1871,19 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let source = match take ingress {
         Listeners(take listeners, take policy) => {
             for take listener in take listeners {
-                accept_on(mut group.acceptors, Tcp(take listener), c, tasks, tx)
+                accept_on(mut group.acceptors, Tcp(take listener), c, tasks, tx, reports)
             }
             take policy
         },
         TlsListeners(take listeners, take terminator, take policy) => {
             for take listener in take listeners {
-                accept_on(mut group.acceptors, Tcp(take listener), c, tasks, tx)
+                accept_on(mut group.acceptors, Tcp(take listener), c, tasks, tx, reports)
             }
             tls = Some(take terminator)
             take policy
         },
         UnixIngress(take listener, take policy) => {
-            accept_on(mut group.acceptors, LocalSocket(take listener), c, tasks, tx)
+            accept_on(mut group.acceptors, LocalSocket(take listener), c, tasks, tx, reports)
             Some(take policy)
         },
         Exchanges(take publication, take exchanges, take policy) => {
