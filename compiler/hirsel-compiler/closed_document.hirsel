@@ -1,11 +1,13 @@
 // Regions and the compact documents they hold, in ordinary CoreIR.
 const REGION_TOKEN: u32 = 0xfffffff6
 
-// The writer's own codes for the two region instructions, which CoreIR
-// numbers 26 and 27.
+// The writer's own codes for the three region instructions, which CoreIR
+// numbers 26, 27 and 28.
 const REGION_OPEN: u8 = 54
 
 const REGION_CLOSE: u8 = 55
+
+const REGION_TRIM: u8 = 63
 
 // The writer's code for a block that lives as long as its region.
 const REGION_BLOCK: u8 = 6
@@ -163,6 +165,8 @@ fn document_layout(c: check.Checked, mut ids: Indices, t: u32) -> Option[Fixed] 
         ids.doc_root = root
         let child = add_row(mut ids, Plain)
         ids.doc_child = child
+        let builder = add_row(mut ids, Plain)
+        ids.doc_builder = builder
         let _ = text_layout(mut ids)
         if ids.storage == check.NONE {
             storage_layout(mut ids)
@@ -174,6 +178,8 @@ fn document_layout(c: check.Checked, mut ids: Indices, t: u32) -> Option[Fixed] 
             document_fixed(ids.doc_root, 72, 8)
         } else if role == Some(types.CHILD) {
             document_fixed(ids.doc_child, 1, 1)
+        } else if role == Some(types.BUILDER) {
+            document_fixed(ids.doc_builder, 64, 8)
         } else {
             document_fixed(ids.document, 40, 8)
         },
@@ -223,6 +229,20 @@ fn document_shapes(ids: Indices, mut shapes: Map[u32, DataShape]) {
         document_shape(
             "core@1/core/Document",
             [("data", ViewEdge(ir.dup(octet))), ("pos", ir.dup(word)), ("len", ir.dup(word))],
+            true,
+        ),
+    )
+    ir.map_insert(
+        mut shapes,
+        ids.doc_builder,
+        document_shape(
+            "core@1/core/DocumentBuilder",
+            [
+                ("document", single(InlineField(ids.document))),
+                ("region", ViewEdge(DataEdge(lists: 0, item: RegionField))),
+                ("entry", ir.dup(word)),
+                ("charge", ir.dup(word)),
+            ],
             true,
         ),
     )
@@ -412,8 +432,20 @@ fn document_string(ids: Indices, mut w: Writer, doc: Document) -> Result[u32, Is
     Ok(address_of(mut w, dst, ids.text))
 }
 
-// Allocate `size` bytes in a region, as a list that already has that length.
-fn region_bytes(ids: Indices, mut w: Writer, region_at: u32, size: u32) -> Result[u32, Issue] {
+// What a region charged for a block, and which of its records holds that charge.
+type Reserved: plain {
+    entry: u32,
+    price: u32,
+}
+
+// Allocate `size` bytes in a region, as a list in `dst` that already has that length.
+fn region_bytes(
+    ids: Indices,
+    mut w: Writer,
+    region_at: u32,
+    size: u32,
+    dst: u32,
+) -> Result[Reserved, Issue] {
     let one = literal(mut w, types.U64, 1)?
     let (price, invalid) = price_bytes(mut w, size, one, true, check.NONE)?
     let null = pointer(mut w, ids.storage)
@@ -448,14 +480,44 @@ fn region_bytes(ids: Indices, mut w: Writer, region_at: u32, size: u32) -> Resul
     id(mut w, available)
     failure_edge(mut w)
     start(mut w, ok, 0)
-    let dst = declared_slot(mut w, 0, 24)
     op(mut w, 52)
     id(mut w, dst)
     byte(mut w, 1)
     id(mut w, data)
     id(mut w, size)
     id(mut w, size)
-    Ok(dst)
+    Ok(Reserved(entry: entry, price: price))
+}
+
+// Give back what a finished build was charged past its last byte.
+fn trim_builder(ids: Indices, mut w: Writer, at: u32) -> Result[(), Issue] {
+    let price = document_word(mut w, at, 3)?
+    let doc = document_place(mut w, at, 0, ids.document)?
+    let used = document_at(mut w, doc)?.all
+    let one = literal(mut w, types.U64, 1)?
+    let (keep, _) = price_bytes(mut w, used, one, false, check.NONE)?
+    let over = binary(mut w, source.syntax.LT, types.U64, keep, price)?
+    let yes = block(mut w)
+    let done = block(mut w)
+    split(mut w, over, yes, done)
+    start(mut w, yes, 0)
+    let entry = document_word(mut w, at, 2)?
+    let field = pointer_field(mut w, 2, at, 1, REGION_TOKEN)
+    let token = pointer(mut w, REGION_TOKEN)
+    op(mut w, 12)
+    id(mut w, token)
+    id(mut w, field)
+    byte(mut w, 0)
+    let null = pointer(mut w, ids.storage)
+    op(mut w, 0)
+    id(mut w, null)
+    operand_bits(mut w, 0u64)
+    op(mut w, REGION_TRIM)
+    for v in [null, token, entry, price, keep] {
+        id(mut w, v)
+    }
+    jump_to(mut w, done)
+    Ok(())
 }
 
 // Copy `count` bytes of a string, which may be none at all.
@@ -766,15 +828,34 @@ fn build_document(
     let b = Build(root: root, fail: block(mut w))
     let done = block(mut w)
     within_width(mut w, b, cap, check.stream_max(width))?
+    // The region pays for the whole limit before the callback runs, and keeps
+    // that charge however the build ends.
+    let kept = declared_slot(mut w, 0, 24)
+    let entry = slot(mut w, types.U64)?
+    let price = slot(mut w, types.U64)?
+    let any = binary(mut w, source.syntax.NE, types.U64, cap, zero)?
+    let some = block(mut w)
+    let none = block(mut w)
+    let ready = block(mut w)
+    split(mut w, any, some, none)
+    start(mut w, some, 0)
+    let paid = region_bytes(ids, mut w, owner, cap, kept)?
+    write(mut w, entry, paid.entry)
+    write(mut w, price, paid.price)
+    end(mut w, 64)
+    edge(mut w, ready)
+    start(mut w, none, 0)
+    let _ = empty_sequence(mut w, kept, 0)
+    write(mut w, entry, zero)
+    write(mut w, price, zero)
+    jump_to(mut w, ready)
     build_child(m, c, ids, mut w, b, width, child)?
     let (from, used) = build_list(mut w, b, 0)?
-    // A region block is never empty, even for a build that wrote nothing.
-    let size = plus(mut w, used, 1)?
-    let kept = region_bytes(ids, mut w, owner, size)?
     grow_to(ids, mut w, kept, used)?
     move_bytes(mut w, kept, zero, from, used)?
     set_case(mut w, dst, 0)
-    let at = field_place(c, ids, mut w, dst, 0, 0, built)?
+    let builder = field_place(c, ids, mut w, dst, 0, 0, built)?
+    let at = document_place(mut w, builder, 0, ids.document)?
     let data = document_place(mut w, at, 0, 0)?
     transfer(mut w, data, kept)
     if item == types.STRING {
@@ -786,6 +867,12 @@ fn build_document(
         document_set(mut w, at, 1, zero)?
         document_set(mut w, at, 2, zero)?
     }
+    let held = pointer_field(mut w, 2, builder, 1, REGION_TOKEN)
+    write(mut w, held, owner)
+    let paid_at = read(mut w, entry, types.U64)?
+    document_set(mut w, builder, 2, paid_at)?
+    let charge = read(mut w, price, types.U64)?
+    document_set(mut w, builder, 3, charge)?
     end(mut w, 64)
     edge(mut w, done)
     start(mut w, b.fail, 0)
@@ -1231,7 +1318,18 @@ fn document_call(
     // Everything a build leaves in its region is already in final form.
     if kind == check.STREAM_FINISH {
         let ptr = expression(m, c, ids, mut w, first)?
-        return Ok(ptr)
+        let at = declared_place(mut w, 1, ptr, ids.doc_builder)
+        if c.target[int.widen(x.index)] == 1 {
+            trim_builder(ids, mut w, at)?
+        }
+        let dst = if output == check.NONE {
+            declared_slot(mut w, ids.document, 40)
+        } else {
+            output
+        }
+        let doc = document_place(mut w, at, 0, ids.document)?
+        duplicate(mut w, dst, doc)
+        return Ok(address_of(mut w, dst, ids.document))
     }
     if kind == check.TEXT_COPY_IN {
         let owner = expression(m, c, ids, mut w, first)?
@@ -1245,7 +1343,8 @@ fn document_call(
         let size = binary(mut w, source.syntax.ADD, types.U64, eight, n)?
         let whole = binary(mut w, source.syntax.LE, types.U64, eight, size)?
         invariant(mut w, whole)
-        let kept = region_bytes(ids, mut w, owner, size)?
+        let kept = declared_slot(mut w, 0, 24)
+        let _ = region_bytes(ids, mut w, owner, size, kept)?
         store_le(mut w, kept, zero, 8, n)?
         let from = declared_place(mut w, 1, text, ids.text)
         copy_bytes(ids, mut w, kept, eight, from, n)?

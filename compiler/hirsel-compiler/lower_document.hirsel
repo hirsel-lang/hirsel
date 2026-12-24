@@ -667,32 +667,19 @@ fn stream_build(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: s
     l.cur = Some(overflow)
     jump(mut l, join, [one_v, zero, zero, zero])
     l.cur = Some(alloc_blk)
-    let buf = one(runtime0(mut l, "list_new", 1, true))
+    // FAIL-6: the region owns the bytes from here on, so every way out keeps them charged.
+    let buf = arena_list(mut l, arena)
     let nonzero = compare(mut l, ir.Ne, types.U64, cap, zero)
     let grow = block(mut l, 0)
     let ready = block(mut l, 0)
     branch(mut l, nonzero, grow, ready)
     l.cur = Some(grow)
-    let _ = extend_new(mut l, buf, packed_list(1), cap, LIST_MIN, 8)
+    let _ = extend_list(mut l, buf, packed_list(1), cap, LIST_MIN)
     jump0(mut l, ready)
     l.cur = Some(ready)
     let root = scratch_words(mut l, 3)
     store_words(mut l, root, 0, [buf, cap, zero])
-    let err_free = block(mut l, 0)
-    let cleanup = block(mut l, 0)
-    let outer = l.fail
-    l.fail = Some(ir.BlockId(id: cleanup))
-    stream_run_child(m, c, mut l, root, item, width, cb, err_free)?
-    l.fail = outer
-    let live = l.cur
-    l.cur = Some(cleanup)
-    let _ = runtime1(mut l, "free_list", buf, 0, false)
-    let next = fail_block(mut l)
-    jump0(mut l, next.id)
-    l.cur = Some(err_free)
-    let _ = runtime1(mut l, "free_list", buf, 0, false)
-    jump(mut l, join, [one_v, zero, zero, zero])
-    l.cur = live
+    stream_run_child(m, c, mut l, root, item, width, cb, overflow)?
     if l.cur != None {
         let used = read_word(mut l, root, 2)
         store_word(mut l, buf, 1, used)
@@ -724,13 +711,14 @@ fn dest_build_lower(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg
     l.cur = Some(overflow)
     jump(mut l, join, [one_v, zero, zero, zero])
     l.cur = Some(alloc_blk)
-    let buf = one(runtime0(mut l, "list_new", 1, true))
+    // FAIL-6: the region owns the bytes from here on, so every way out keeps them charged.
+    let buf = arena_list(mut l, arena)
     let nonzero = compare(mut l, ir.Ne, types.U64, cap, zero)
     let grow = block(mut l, 0)
     let ready = block(mut l, 0)
     branch(mut l, nonzero, grow, ready)
     l.cur = Some(grow)
-    let _ = extend_new(mut l, buf, packed_list(1), cap, LIST_MIN, 8)
+    let _ = extend_list(mut l, buf, packed_list(1), cap, LIST_MIN)
     jump0(mut l, ready)
     l.cur = Some(ready)
     let dest_id = if l.program.tasks {
@@ -744,32 +732,17 @@ fn dest_build_lower(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg
     }
     let root = scratch_words(mut l, 4)
     store_words(mut l, root, 0, [buf, cap, zero, dest_id])
-    let err_free = block(mut l, 0)
-    let cleanup = block(mut l, 0)
-    let outer = l.fail
-    l.fail = Some(ir.BlockId(id: cleanup))
     let res = invoke_stream_cb(m, c, mut l, cb, root, true)?
-    l.fail = outer
-    let live = l.cur
-    l.cur = Some(cleanup)
-    let _ = runtime1(mut l, "free_list", buf, 0, false)
-    let next = fail_block(mut l)
-    jump0(mut l, next.id)
-    l.cur = Some(err_free)
-    let _ = runtime1(mut l, "free_list", buf, 0, false)
-    jump(mut l, join, [one_v, zero, zero, zero])
-    l.cur = live
     if let Some(rv) = res {
         let ok_tag = compare(mut l, ir.Eq, types.U64, rv[0], zero)
         let ok_id = compare(mut l, ir.Eq, types.U64, rv[1], dest_id)
         let check_id = block(mut l, 0)
         let ok_blk = block(mut l, 0)
         let bad_id = block(mut l, 0)
-        branch(mut l, ok_tag, check_id, err_free)
+        branch(mut l, ok_tag, check_id, overflow)
         l.cur = Some(check_id)
         branch(mut l, ok_id, ok_blk, bad_id)
         l.cur = Some(bad_id)
-        let _ = runtime1(mut l, "free_list", buf, 0, false)
         l.unwind = true
         let bad_cleanup = Some(fail_block(mut l))
         close(mut l, ir.Raise(cause: ir.Bounds, cleanup: bad_cleanup))
@@ -938,19 +911,6 @@ fn stream_finish(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: 
     let buf = b[0]
     let arena = b[1]
     let root_off = b[2]
-    let count = constant(mut l, 1)
-    let cleanup = block(mut l, 0)
-    let outer = l.fail
-    l.fail = Some(ir.BlockId(id: cleanup))
-    let slot = reserve(mut l, arena, ListLayout(stride: 8, logical: 0), count)
-    l.fail = outer
-    let live = l.cur
-    l.cur = Some(cleanup)
-    let _ = runtime1(mut l, "free_list", buf, 0, false)
-    let next = fail_block(mut l)
-    jump0(mut l, next.id)
-    l.cur = live
-    store_word(mut l, slot, 0, buf)
     if trim { trim_stream(mut l, buf) }
     l.owned = true
     let bt = type_at(c, check.arg(m, args, 0).value)
@@ -1132,6 +1092,40 @@ fn doc_stream_write(
     Ok(Some(params_of(l, join)))
 }
 
+// Storage for `n` elements in the empty list `h`, admitted at once with the 8-byte count of
+// a span: one element as large as all of them. A size past 2^64 asks for the most there is.
+fn span_storage(mut l: Lower, h: ir.ValueId, layout: ListLayout, n: ir.ValueId) -> ir.ValueId {
+    let most = constant(mut l, 0xffffffffffffffff)
+    let eight = constant(mut l, 8)
+    let larger = if layout.stride > layout.logical {
+        layout.stride
+    } else {
+        layout.logical
+    }
+    let limit = constant(mut l, (0xffffffffffffffffu64 - 15) / larger)
+    let over = compare(mut l, ir.Gt, types.U64, n, limit)
+    let stride = constant(mut l, layout.stride)
+    let taken = wrap(mut l, ir.Mul, n, stride)
+    let room = wrap(mut l, ir.Add, taken, eight)
+    let size = constant(mut l, layout.logical)
+    let priced = wrap(mut l, ir.Mul, n, size)
+    let counted = wrap(mut l, ir.Add, priced, eight)
+    let physical = select(mut l, over, most, room)
+    let charge = select(mut l, over, most, counted)
+    let whole = constant(mut l, 1)
+    let none = constant(mut l, 0)
+    let data = one(runtime(
+        mut l,
+        "list_reserve",
+        [h, physical, whole, charge, none, eight],
+        1,
+        true,
+    ))
+    store_word(mut l, h, 1, none)
+    store_word(mut l, h, 2, n)
+    data
+}
+
 fn span_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1158,8 +1152,7 @@ fn span_call(
         if l.cur == None { return Ok(None) }
         let h = arena_list(mut l, arena)
         if args.len == 2 {
-            let _ = extend_list(mut l, h, layout, n, 0)
-            store_word(mut l, h, 1, zero)
+            let _ = span_storage(mut l, h, layout, n)
         }
         return pair_result(h, arena)
     }
@@ -1180,7 +1173,7 @@ fn span_call(
     // Keep the old storage in the region. Only swap the complete headers
     // after admission, so failed growth leaves the builder unchanged.
     let fresh = arena_list(mut l, b[1])
-    let data = extend_list(mut l, fresh, layout, target, 0)
+    let data = span_storage(mut l, fresh, layout, target)
     let words = if l.program.tasks {
         4u64
     } else {
