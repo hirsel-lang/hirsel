@@ -172,7 +172,8 @@ foreign: Some([
   through the same reading rule, for every row whatever the build's target
   ([packages](packages.md#1-canonical-library-content)). One file is named by one row of the
   package, and the source and archive paths of a package form one case-folded tree. `sha256` is
-  the SHA-256 of the file's raw bytes. `system` lists the **system libraries** the row's
+  the SHA-256 of the file's raw bytes. For a new pin, write 64 zeros: `hirsel pack` then refuses
+  the file and prints the value to copy after `found sha256`. `system` lists the **system libraries** the row's
   archive imports from, each by a name FFI-3 defines for the row's target. An omitted field
   is the empty list. The list's order means nothing: the names are taken, encoded and listed
   in ascending order bytewise. A name given twice, or a name FFI-3 does not define for the
@@ -246,6 +247,14 @@ row's `file` and `N` the member's name. The digest is checked first. So a file t
 archive but carries a wrong pin is reported as a wrong pin, and the driver parses no bytes that
 do not match the pin. The member and symbol checks read the members' own ELF headers and symbol
 tables, never the index alone, so an index that names a symbol no member defines is refused.
+
+`hirsel pack` and `hirsel publish` make these checks before they write the package, for every
+target its own modules have an archive for. A target no native program can be built for is
+refused. For each other target they take that target's archives of every native module in the
+package and its dependencies, as if every foreign function were reached, and check them under one
+build's limits. They compare the archives with each other but not with the runtime or a system
+library, and for Linux they also place them. They link nothing and need none of the target's
+tools. A build runs the same checks and refuses with the same text.
 Two modules whose selected rows have one pin select one archive: it is checked, staged and
 linked once, and the symbol check compares distinct archives only.
 

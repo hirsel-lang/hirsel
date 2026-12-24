@@ -1,0 +1,224 @@
+// The native archives of one program for one target, checked and placed under FFI-3. A build
+// takes its image from this and `hirsel pack` only its refusals, so the two refuse alike.
+type ForeignLink {
+    placement: native_archive.archive.Placement,
+    functions: List[native_archive.archive.NativeFunction],
+    owners: List[u64],
+    calls: List[u64],
+    admitted: List[native_archive.archive.NativeArchive],
+    rows: List[native_archive.archive.ImportRow],
+    libraries: List[(u64, String)],
+    bundle: List[(u64, String, List[String])],
+    members: List[(String, Bytes)],
+}
+
+// The archive row for `target` of each native module, as (unit, row). A module that has none
+// is refused, or left out when `partial`.
+fn target_archives(
+    m: source.syntax.Module,
+    input: check.MemberInput,
+    target: String,
+    partial: bool,
+) -> Result[List[(u64, u64)], String] {
+    let mut chosen: List[(u64, u64)] = []
+    for (u, code) in input.foreign {
+        let check.NativeCode(symbols) = view code else {
+            continue
+        }
+        let mut targets: List[String] = []
+        for row in symbols.archives {
+            list.push(mut targets, clone(row.target))
+        }
+        if partial && !list.contains(targets, target) {
+            continue
+        }
+        let row = native_archive.archive.target_row(m.units[u].name, target, targets)
+            ?=> |e| archive_failure(e)
+        list.push(mut chosen, (u, row))
+    }
+    Ok(take chosen)
+}
+
+// Links and places the `chosen` archives. A refusal names each archive by its file.
+fn link_foreign(
+    workspace: Dir,
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+    chosen: List[(u64, u64)],
+    target: String,
+) -> Result[ForeignLink, String] waits {
+    match linked_archives(workspace, m, c, input, chosen, target) {
+        Ok(take link) => Ok(take link),
+        Error(take unnamed) => {
+            let mut why = take unnamed
+            for (u, row) in chosen {
+                let archive = view native_symbols(input, u).archives[row]
+                let mut named = ""
+                std.string.push_replaced(
+                    mut named,
+                    why, "archive object \(archive.sha256)", "archive \(archive.file)",
+                )
+                why = take named
+            }
+            Error(take why)
+        }
+    }
+}
+
+fn native_symbols(input: check.MemberInput, unit: u64) -> View[check.NativeSymbols] in input {
+    for (u, code) in input.foreign {
+        if u == unit {
+            if let check.NativeCode(symbols) = view code {
+                return symbols
+            }
+        }
+    }
+    fail("a chosen archive has no native module")
+}
+
+fn linked_archives(
+    workspace: Dir,
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+    chosen: List[(u64, u64)],
+    target: String,
+) -> Result[ForeignLink, String] waits {
+    let mut l = native_archive.archive.ledger(0, 268435456, 0, 16777216)
+    let mut raws: List[(Bytes, String)] = []
+    let mut libraries: List[(u64, String)] = []
+    let mut bundle: List[(u64, String, List[String])] = []
+    let mut admitted: List[native_archive.archive.NativeArchive] = []
+    let mut rows: List[native_archive.archive.ImportRow] = []
+    let mut context = ""
+    let apple = target == "aarch64-apple-darwin"
+    for (u, row) in chosen {
+        let module_name = view m.units[u].name
+        let symbols = native_symbols(input, u)
+        let archive_row = view symbols.archives[row]
+        if apple {
+            for name in archive_row.system {
+                list.push(mut libraries, (u, clone(name)))
+            }
+            for (path, names) in archive_row.bundle {
+                list.push(mut bundle, (u, clone(path), clone(names)))
+            }
+        } else {
+            for soname in check.linked_sonames(archive_row)? {
+                list.push(mut libraries, (u, clone(soname)))
+            }
+        }
+        let reached = reached_functions(m, c, u, symbols)?
+        let (
+            take raw,
+            pin,
+            take archive,
+        ) = admitted_archive(workspace, module_name, symbols, row, reached, mut l)?
+        context = native_archive.archive.archive_context(pin, module_name, target)
+        let mut again = false
+        for prior in admitted {
+            again = again || prior.pin == pin
+        }
+        // One archive that serves two modules is placed once.
+        if !again {
+            list.push(mut raws, (take raw, clone(context)))
+        }
+        list.push(
+            mut rows,
+            native_archive.archive.ImportRow(
+                context: "archive \(archive_row.file) of \(module_name) for \(target)",
+                archive: list.len(admitted),
+                system: clone(archive_row.system),
+                bundle: clone(archive_row.bundle),
+            ),
+        )
+        list.push(mut admitted, take archive)
+    }
+    let _ = native_archive.archive.link_archives(admitted, apple, mut l) ?=> |e| archive_failure(e)
+    let mut functions: List[native_archive.archive.NativeFunction] = []
+    let mut owners: List[u64] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        let mut linked = false
+        for (u, _) in chosen {
+            linked = linked || u == int.widen(f.unit)
+        }
+        if !linked || !check.signature_only(f) {
+            continue
+        }
+        let (prefix, lane) = check.native_site(c, input, f.unit)
+        let sig = view c.signatures[i]
+        let mut args: List[native_archive.archive.NativeArg] = []
+        for k in 1u64 .. list.len(sig.params) {
+            list.push(mut args, native_arg(c, sig.params[k], sig.modes[k]))
+        }
+        let symbol = "\(prefix)\(check.token_text(m, f.name))"
+        list.push(mut owners, int.widen(f.unit))
+        list.push(
+            mut functions,
+            native_archive.archive.NativeFunction(
+                symbol: clone(string.as_bytes(symbol)),
+                waits: f.waits,
+                lane: lane,
+                args: take args,
+                result: native_result(c, sig.result),
+            ),
+        )
+    }
+    let mut members: List[(String, Bytes)] = []
+    let mut p = if apple {
+        for (raw, label) in raws {
+            for take member in native_archive.archive.archive_objects(raw, label, mut l)
+                ?=> |e| archive_failure(e) {
+                list.push(mut members, take member)
+            }
+        }
+        native_archive.archive.apple_placement()
+    } else {
+        let arm = target == "aarch64-unknown-linux-gnu"
+        native_archive.archive.place_elf(raws, arm, mut l) ?=> |e| archive_failure(e)
+    }
+    let calls = native_archive.archive.foreign_calls(mut p, functions, context, mut l)
+        ?=> |e| archive_failure(e)
+    Ok(ForeignLink(
+        placement: take p,
+        functions: take functions,
+        owners: take owners,
+        calls: take calls,
+        admitted: take admitted,
+        rows: take rows,
+        libraries: take libraries,
+        bundle: take bundle,
+        members: take members,
+    ))
+}
+
+// Refuses the selected package when a build for a target it has an archive for would refuse
+// the archives of its closure.
+fn admit_packed_archives(
+    workspace: Dir,
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+) -> Result[(), String] waits {
+    let mut targets: List[String] = []
+    for (u, code) in input.foreign {
+        let check.NativeCode(symbols) = view code else {
+            continue
+        }
+        if m.units[u].package != input.selected {
+            continue
+        }
+        for row in symbols.archives {
+            if !list.contains(targets, row.target) {
+                list.push(mut targets, clone(row.target))
+            }
+        }
+    }
+    for target in targets {
+        let chosen = target_archives(m, input, target, true)?
+        let _ = link_foreign(workspace, m, c, input, chosen, target)?
+    }
+    Ok(())
+}

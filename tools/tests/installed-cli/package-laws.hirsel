@@ -1167,43 +1167,84 @@ fn a_packed_contained_module_runs_from_the_package_store(root: Dir, x: Exec) wai
     cli.contains("the stored module", ran, "1 passed, 0 failed")
 }
 
-// Each file is under its own pin, so only its header tells that it is out of date.
+// Every file is under its own pin, so a check of the package finds none of these faults.
 @test
-fn a_pack_refuses_a_foreign_file_its_header_no_longer_describes(root: Dir, x: Exec) waits {
-    let s = cli.site(root, x, "pack-stale-foreign")
+fn a_pack_refuses_the_foreign_files_a_build_would_refuse(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "pack-foreign")
     let native = package_files.seven_archive("stack")
     let wasm =
         b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7e\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x15\x02\x08fx_seven\x00\x00\x06memory\x02\x00\x0a\x06\x01\x04\x00\x42\x07\x0b"
-    cli.put_bytes(s, "box/box.a", native)
-    cli.put_bytes(s, "box/arm.a", native)
     cli.put_bytes(s, "box/box.wasm", wasm)
-    cli.put(s, "box/box.hirsel", "pub opaque type Box {}\n")
-    let archive = scoped fn(target: String, file: String) -> String {
-        "ArchiveFile(target: \"\(target)\", file: \"\(file)\", sha256: \"\(std.sha256.hex(native))\")"
+    cli.put(s, "box/box.hirsel", "pub opaque type Box {}\npub opaque type Lid {}\n")
+    let archive = scoped fn(target: String, file: String, data: Bytes) -> String waits {
+        cli.put_bytes(s, "box/\(file)", data)
+        "ArchiveFile(target: \"\(target)\", file: \"\(file)\", sha256: \"\(std.sha256.hex(data))\")"
     }
-    let linux = archive("x86_64-unknown-linux-gnu", "box.a")
-    let arm = archive("aarch64-unknown-linux-gnu", "arm.a")
-    let module = "Wasm(symbols: \"fx_\", file: \"box.wasm\", sha256: \"\(std.sha256.hex(wasm))\")"
+    let x86 = "x86_64-unknown-linux-gnu"
+    let linux = archive(x86, "box.a", native)
+    let arm = archive("aarch64-unknown-linux-gnu", "arm.a", native)
+    let musl = archive("x86_64-unknown-linux-musl", "musl.a", native)
+    let twin = archive(x86, "twin.a", package_files.seven_archive_with(1, 0, 1))
+    let thread = archive(x86, "thread.a", package_files.seven_archive_with(1, 0x403, 1))
+    // 130 MiB of zeroed data each, which one build's 256 MiB holds once.
+    let zeroed = package_files.seven_archive_with(8, 3, 136314880)
+    let large = archive(x86, "large.a", zeroed)
+    let second = archive(x86, "second.a", package_files.eight(zeroed))
+    let host = scoped fn(archives: String) -> String {
+        "(\"host\", Native(symbols: \"fx_\", archives: [\(archives)]))"
+    }
+    let other = scoped fn(archives: String) -> String {
+        "(\"other\", Native(symbols: \"f\", archives: [\(archives)]))"
+    }
+    let unset = "0000000000000000000000000000000000000000000000000000000000000000"
+    let module = "(\"host\", Wasm(symbols: \"fx_\", file: \"box.wasm\", sha256: \"\(std.sha256.hex(wasm))\"))"
     let cases: List[
         (String, String, Option[List[String]]),
     ] = [
-        ("Native(symbols: \"fx_\", archives: [\(linux)])", "u64", None),
+        (host(linux), "u64", None),
         (
-            "Native(symbols: \"fx_\", archives: [\(linux)])",
+            host(linux),
             "u32",
             Some([
-                "box.a: FFI-3: archive",
+                "FFI-3: archive box.a of",
                 "host.hirsel for x86_64-unknown-linux-gnu: the ABI of fx_seven is fx_seven stack () -> u64, but its header declares fx_seven stack () -> u32, declared at seven",
             ]),
         ),
         // The archive for a target other than this machine's.
         (
-            "Native(symbols: \"fx_\", archives: [\(linux), \(arm)])",
+            host("\(linux), \(arm)"),
             "u64",
             Some([
-                "arm.a: FFI-3: archive",
+                "FFI-3: archive arm.a of",
                 "host.hirsel for aarch64-unknown-linux-gnu: member fx.o",
             ]),
+        ),
+        (
+            host("\(linux), \(musl)"),
+            "u64",
+            Some([
+                "FFI-3: archive musl.a of",
+                "host.hirsel for x86_64-unknown-linux-musl: member fx.o",
+            ]),
+        ),
+        (
+            "\(host(linux)), \(other(twin))",
+            "u64",
+            Some([
+                "FFI-3: symbol fx_seven is defined by archive box.a of",
+                "and by archive twin.a of",
+            ]),
+        ),
+        (
+            host(thread),
+            "u64",
+            Some(["FFI-3: archive thread.a of", "initialized thread-local storage"]),
+        ),
+        (host(large), "u64", None),
+        (
+            "\(host(large)), \(other(second))",
+            "u64",
+            Some(["FFI-3: foreign archives exceed the decode budget"]),
         ),
         (clone(module), "Result[u64, foreign.GuestStop]", None),
         (
@@ -1211,13 +1252,31 @@ fn a_pack_refuses_a_foreign_file_its_header_no_longer_describes(root: Dir, x: Ex
             "Result[u32, foreign.GuestStop]",
             Some(["box.wasm: FFI-11: module", "exports fx_seven as"]),
         ),
+        (
+            "(\"host\", Wasm(symbols: \"fx_\", file: \"box.wasm\", sha256: \"\(unset)\"))",
+            "Result[u64, foreign.GuestStop]",
+            Some([
+                "box.wasm: FFI-11: module",
+                "does not match its pin: expected sha256 \(unset), found sha256 \(std.sha256.hex(wasm))",
+            ]),
+        ),
     ]
-    for (row, result, refusal) in cases {
+    for (foreign, result, refusal) in cases {
+        let mut sources = "(\"box.hirsel\", \"box\"), (\"host.hirsel\", \"host\")"
+        if string.contains(foreign, "\"other\"") {
+            string.push(mut sources, ", (\"other.hirsel\", \"other\")")
+        }
         cli.put(
             s,
-            "box/hirsel.hdata", "pkg_v1.Package(name: \"fixture.test/box\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"box.hirsel\", \"box\"), (\"host.hirsel\", \"host\")], dependencies: [], foreign: Some([(\"host\", \(row))]))\n",
+            "box/hirsel.hdata", "pkg_v1.Package(name: \"fixture.test/box\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(sources)], dependencies: [], foreign: Some([\(foreign)]))\n",
         )
         cli.put(s, "box/host.hirsel", "pub fn seven(f: Foreign[box.Box]) -> \(result)\n")
+        let name = if string.contains(foreign, "second.a") {
+            "x_eight"
+        } else {
+            "x_seven"
+        }
+        cli.put(s, "box/other.hirsel", "pub fn \(name)(f: Foreign[box.Lid]) -> u64\n")
         if let Some(why) = refusal {
             // A check links nothing, so it accepts the package and its answer isn't the pack's.
             let _ = cli.pass(s, "check box")

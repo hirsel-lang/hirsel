@@ -237,8 +237,9 @@ store. It refuses, and its first failure is reported in these words:
 A `<name>` is written as in the manifest, a `<version>` as section 1 writes it, a module path `<m>` with `.` between components, and
 an offset counts bytes from the start of `C`. So decoding and re-encoding give the same bytes,
 two packages with one root have one meaning, and a reader never admits a package that no
-manifest could publish. The decoder does not parse an archive's bytes: whether they are an
-indexed `ar` archive is FFI-3's check at link time.
+manifest could publish. The decoder does not parse an archive's bytes:
+[FFI-3](foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking) checks them, for the
+author when the package is packed and for a consumer when it is linked.
 
 A decoder reads items 1 and 2 first. For an encoding version of 7 or more, a minimum the
 running toolchain does not satisfy is the `minimum unsatisfied` refusal of section 9 and
