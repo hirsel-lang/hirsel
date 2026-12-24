@@ -125,14 +125,199 @@ fn too_shared() -> AdmissionError {
     InvalidCoreIr("a body shares more than \(MAX_LINKS) values at once")
 }
 
-fn end_links(dg: DropGuards, mut now: Flow, places: List[u64]) {
-    if list.is_empty(now.links) || list.is_empty(places) { return }
-    let ended = place_mask(dg, places)
-    let links = replace(mut now.links, list.new())
-    for link in links {
-        let (a, b) = link_ends(link)
-        if ended[a] == 0 && ended[b] == 0 { list.push(mut now.links, link) }
+const LINK_BUCKETS: u64 = 64
+
+fn link_bucket(q: u64) -> u64 { q & 63 }
+
+fn is_linked(bits: List[u64], q: u64) -> bool {
+    let w = q >> 6
+    w < list.len(bits) && ((bits[w] >> (q & 63)) & 1) != 0
+}
+
+fn set_linked(mut bits: List[u64], q: u64) {
+    let w = q >> 6
+    if w < list.len(bits) { bits[w] = bits[w] | (1u64 << (q & 63)) }
+}
+
+fn clear_linked(mut bits: List[u64], q: u64) {
+    let w = q >> 6
+    if w < list.len(bits) { bits[w] = bits[w] & ~(1u64 << (q & 63)) }
+}
+
+fn any_linked(bits: List[u64], places: List[u64]) -> bool {
+    for q in places {
+        if is_linked(bits, q) { return true }
     }
+    false
+}
+
+fn first_link(bucket: List[u64], q: u64) -> u64 {
+    let mut low = 0u64
+    let mut high = list.len(bucket)
+    while low < high {
+        let mid = (low + high) / 2
+        if (bucket[mid] >> 50) < q {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+fn has_link_for(bucket: List[u64], q: u64) -> bool {
+    let i = first_link(bucket, q)
+    i < list.len(bucket) && (bucket[i] >> 50) == q
+}
+
+fn find_link(bucket: List[u64], key: u64) -> Option[u64] {
+    let mut low = 0u64
+    let mut high = list.len(bucket)
+    while low < high {
+        let mid = (low + high) / 2
+        let k = link_key(bucket[mid])
+        if k < key {
+            low = mid + 1
+        } else if k > key {
+            high = mid
+        } else {
+            return Some(mid)
+        }
+    }
+    None
+}
+
+fn insert_bucket_link(mut bucket: List[u64], link: u64) -> bool {
+    let key = link_key(link)
+    let mut low = 0u64
+    let mut high = list.len(bucket)
+    while low < high {
+        let mid = (low + high) / 2
+        let k = link_key(bucket[mid])
+        if k < key {
+            low = mid + 1
+        } else if k > key {
+            high = mid
+        } else {
+            bucket[mid] = bucket[mid] | link
+            return false
+        }
+    }
+    let end = list.len(bucket)
+    list.push(mut bucket, link)
+    let mut i = end
+    while i > low {
+        bucket[i] = bucket[i - 1]
+        i -= 1
+    }
+    bucket[low] = link
+    true
+}
+
+fn add_value_links(mut now: Flow, mut more: List[u64]) -> Result[(), AdmissionError] {
+    if list.is_empty(more) { return Ok(()) }
+    sort_links(mut more)
+    if list.is_empty(now.links) { now.links = adjacency(LINK_BUCKETS) }
+    if list.len(more) <= 16 {
+        for link in more {
+            let (a, b) = link_ends(link)
+            let (wa, wb) = link_when(link)
+            set_linked(mut now.link_bits, a)
+            set_linked(mut now.link_bits, b)
+            if insert_bucket_link(mut now.links[link_bucket(a)], link) { now.link_count += 1 }
+            let _ = insert_bucket_link(mut now.links[link_bucket(b)], (b << 50) | (a << 36) | (wb << 18) | wa)
+        }
+    } else {
+        let mut by_bucket = adjacency(LINK_BUCKETS)
+        for link in more {
+            let (a, b) = link_ends(link)
+            let (wa, wb) = link_when(link)
+            set_linked(mut now.link_bits, a)
+            set_linked(mut now.link_bits, b)
+            list.push(mut by_bucket[link_bucket(a)], link)
+            list.push(mut by_bucket[link_bucket(b)], (b << 50) | (a << 36) | (wb << 18) | wa)
+        }
+        let mut added = 0u64
+        for bi in 0u64 .. LINK_BUCKETS {
+            if list.is_empty(by_bucket[bi]) { continue }
+            sort_links(mut by_bucket[bi])
+            let before = list.len(now.links[bi])
+            let _ = union_links(mut now.links[bi], by_bucket[bi])
+            added += list.len(now.links[bi]) - before
+        }
+        now.link_count += added / 2
+    }
+    if now.link_count > MAX_LINKS { return Error(too_shared()) }
+    Ok(())
+}
+
+fn union_value_links(mut acc: Flow, state: Flow) -> bool {
+    if state.link_count == 0 { return false }
+    if list.is_empty(acc.links) { acc.links = adjacency(LINK_BUCKETS) }
+    let mut changed = false
+    let mut added = 0u64
+    for bi in 0u64 .. LINK_BUCKETS {
+        if list.is_empty(state.links[bi]) { continue }
+        let before = list.len(acc.links[bi])
+        if union_links(mut acc.links[bi], state.links[bi]) { changed = true }
+        added += list.len(acc.links[bi]) - before
+    }
+    if changed {
+        let _ = union_words(mut acc.link_bits, state.link_bits)
+        acc.link_count += added / 2
+    }
+    changed
+}
+
+fn end_links(dg: DropGuards, mut now: Flow, places: List[u64], mut spent: u64) -> Result[(), AdmissionError] {
+    if now.link_count == 0 || list.is_empty(places) || !any_linked(now.link_bits, places) { return Ok(()) }
+    let ended = place_mask(dg, places)
+    let mut touched = 0u64
+    for q in places {
+        if is_linked(now.link_bits, q) {
+            touched = touched | (1u64 << link_bucket(q))
+        }
+    }
+    let mut peer_buckets = 0u64
+    let mut check_peers: List[u64] = list.new()
+    let mut removed = 0u64
+    for bi in 0u64 .. LINK_BUCKETS {
+        if ((touched >> bi) & 1) == 0 { continue }
+        spend(mut spent, list.len(now.links[bi]))?
+        let old = replace(mut now.links[bi], list.new())
+        for link in old {
+            let (a, b) = link_ends(link)
+            if ended[a] != 0 || ended[b] != 0 {
+                if ended[b] == 0 {
+                    peer_buckets = peer_buckets | (1u64 << link_bucket(b))
+                    list.push(mut check_peers, b)
+                }
+                removed += 1
+            } else {
+                list.push(mut now.links[bi], link)
+            }
+        }
+    }
+    let rem_buckets = peer_buckets & ~touched
+    for bi in 0u64 .. LINK_BUCKETS {
+        if ((rem_buckets >> bi) & 1) == 0 { continue }
+        spend(mut spent, list.len(now.links[bi]))?
+        let old = replace(mut now.links[bi], list.new())
+        for link in old {
+            let (_, b) = link_ends(link)
+            if ended[b] != 0 {
+                removed += 1
+            } else {
+                list.push(mut now.links[bi], link)
+            }
+        }
+    }
+    now.link_count -= removed / 2
+    for q in places { clear_linked(mut now.link_bits, q) }
+    for b in check_peers {
+        if !has_link_for(now.links[link_bucket(b)], b) { clear_linked(mut now.link_bits, b) }
+    }
+    Ok(())
 }
 
 fn with_flag(dg: DropGuards, q: u64, f: u64, when: u64, value: u64, written: bool) -> u64 {
@@ -148,17 +333,65 @@ fn with_flag(dg: DropGuards, q: u64, f: u64, when: u64, value: u64, written: boo
 // A flag was written, or a branch found its value: bit 0 for true, bit 1
 // for false. A link that held before a write holds with the new value.
 // One that cannot hold with a value found ends.
-fn links_with_flag(dg: DropGuards, mut now: Flow, f: u64, value: u64, written: bool) {
-    if list.is_empty(now.links) { return }
-    let links = replace(mut now.links, list.new())
-    for link in links {
-        let (a, b) = link_ends(link)
-        let (old_a, old_b) = link_when(link)
-        let when_a = with_flag(dg, a, f, old_a, value, written)
-        let when_b = with_flag(dg, b, f, old_b, value, written)
-        if never_holds(when_a) || never_holds(when_b) { continue }
-        list.push(mut now.links, (link_key(link) << 36) | (when_a << 18) | when_b)
+fn links_with_flag(dg: DropGuards, mut now: Flow, f: u64, value: u64, written: bool, mut spent: u64) -> Result[(), AdmissionError] {
+    if now.link_count == 0 || f >= list.len(dg.flag_places) || !any_linked(now.link_bits, dg.flag_places[f]) { return Ok(()) }
+    let mut dead_buckets = 0u64
+    let mut check_dead: List[u64] = list.new()
+    for q in dg.flag_places[f] {
+        if !is_linked(now.link_bits, q) { continue }
+        let qb = link_bucket(q)
+        let mut i = first_link(now.links[qb], q)
+        let mut steps = 1u64
+        while i < list.len(now.links[qb]) {
+            let link = now.links[qb][i]
+            let (a, far) = link_ends(link)
+            if a != q { break }
+            if (link & ANY_VALUE) == 0 { i += 1; continue }
+            steps += 1
+            let (old_q, old_far) = link_when(link)
+            let when_q = with_flag(dg, q, f, old_q, value, written)
+            let when_far = with_flag(dg, far, f, old_far, value, written)
+            if when_q != old_q || when_far != old_far {
+                let fb = link_bucket(far)
+                if never_holds(when_q) || never_holds(when_far) {
+                    now.links[qb][i] = (q << 50) | (far << 36)
+                    if let Some(pos) = find_link(now.links[fb], (far << 14) | q) {
+                        now.links[fb][pos] = (far << 50) | (q << 36)
+                    }
+                    dead_buckets = dead_buckets | (1u64 << qb) | (1u64 << fb)
+                    list.push(mut check_dead, q)
+                    list.push(mut check_dead, far)
+                } else {
+                    now.links[qb][i] = (q << 50) | (far << 36) | (when_q << 18) | when_far
+                    if let Some(pos) = find_link(now.links[fb], (far << 14) | q) {
+                        now.links[fb][pos] = (far << 50) | (q << 36) | (when_far << 18) | when_q
+                    }
+                }
+            }
+            i += 1
+        }
+        spend(mut spent, steps)?
     }
+    if dead_buckets != 0 {
+        let mut removed = 0u64
+        for bi in 0u64 .. LINK_BUCKETS {
+            if ((dead_buckets >> bi) & 1) == 0 { continue }
+            spend(mut spent, list.len(now.links[bi]))?
+            let old = replace(mut now.links[bi], list.new())
+            for link in old {
+                if (link & ANY_VALUE) == 0 {
+                    removed += 1
+                } else {
+                    list.push(mut now.links[bi], link)
+                }
+            }
+        }
+        now.link_count -= removed / 2
+        for x in check_dead {
+            if !has_link_for(now.links[link_bucket(x)], x) { clear_linked(mut now.link_bits, x) }
+        }
+    }
+    Ok(())
 }
 
 // A value this place may share is gone, with the flag values given.

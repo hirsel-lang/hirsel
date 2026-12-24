@@ -252,9 +252,10 @@ fn share_copy(
     mut now: Flow,
     mut spent: u64,
 ) -> Result[(), AdmissionError] {
-    spend(mut spent, list.len(plan.pairs) + list.len(now.links))?
+    spend(mut spent, list.len(plan.pairs))?
     let mut pairs: List[u64] = list.new()
     let mut more: List[u64] = list.new()
+    let mut has_linked = false
     for pair in plan.pairs {
         let (q, t) = pair_ends(pair)
         if !denotes(dg, now, from, q) || !denotes(dg, now, to, t) {
@@ -263,6 +264,9 @@ fn share_copy(
         // A part the source has lost is lost in the copy too.
         if may_drop(dg, now, q) {
             drop_under(dg, mut now, t, None, false)
+        }
+        if is_linked(now.link_bits, q) {
+            has_linked = true
         }
         list.push(mut pairs, pair)
         push_link(dg, mut more, q, t, flags_now(dg, now, q), flags_now(dg, now, t))?
@@ -284,33 +288,39 @@ fn share_copy(
         now.derived[t] = now.derived[t] | held
     }
     // Whatever already shares with the source shares with the copy.
-    for link in now.links {
-        let (a, b) = link_ends(link)
-        let (when_a, when_b) = link_when(link)
-        for i in first_pair(pairs, a) .. list.len(pairs) {
-            let (q, t) = pair_ends(pairs[i])
-            if q != a {
-                break
+    if has_linked {
+        let mut scanned = 0u64
+        for pair in pairs {
+            let (q, t) = pair_ends(pair)
+            if !is_linked(now.link_bits, q) {
+                continue
             }
-            chain_link(dg, now, mut more, t, a, b, when_a, when_b)?
-        }
-        for i in first_pair(pairs, b) .. list.len(pairs) {
-            let (q, t) = pair_ends(pairs[i])
-            if q != b {
-                break
-            }
-            chain_link(dg, now, mut more, t, b, a, when_b, when_a)?
-            for j in first_pair(pairs, a) .. list.len(pairs) {
-                let (s, u) = pair_ends(pairs[j])
-                if s != a {
+            let bucket = view now.links[link_bucket(q)]
+            let mut k = first_link(bucket, q)
+            scanned += 1
+            while k < list.len(bucket) {
+                let link = bucket[k]
+                let (a, far) = link_ends(link)
+                if a != q {
                     break
                 }
-                push_link(dg, mut more, t, u, flags_now(dg, now, t), flags_now(dg, now, u))?
+                scanned += 1
+                let (when_a, when_far) = link_when(link)
+                chain_link(dg, now, mut more, t, q, far, when_a, when_far)?
+                for j in first_pair(pairs, far) .. list.len(pairs) {
+                    let (s, u) = pair_ends(pairs[j])
+                    if s != far {
+                        break
+                    }
+                    push_link(dg, mut more, t, u, flags_now(dg, now, t), flags_now(dg, now, u))?
+                }
+                k += 1
             }
         }
+        spend(mut spent, scanned)?
     }
     spend(mut spent, list.len(more))?
-    add_links(mut now.links, mut more)
+    add_value_links(mut now, mut more)
 }
 
 fn first_pair(pairs: List[u64], q: u64) -> u64 {
@@ -389,50 +399,68 @@ fn release_place(
     f: u64,
     bi: u64,
 ) -> Result[(), AdmissionError] {
-    if list.is_empty(now.links) {
+    if now.link_count == 0 {
         drop_address(dg, mut now, id)
         return Ok(())
     }
     let parts = parts_of(dg, now, id)
+    if !any_linked(now.link_bits, parts) {
+        drop_address(dg, mut now, id)
+        return Ok(())
+    }
     let inside = place_mask(dg, parts)
     let left = left_parts(dg, id, parts)
     let own = place_mask(dg, left)
     drop_address(dg, mut now, id)
-    let links = clone(now.links)
-    spend(mut spent, list.len(links) + list.len(now.lent))?
-    let loans = loan_mask(now)
+    let loans = if list.is_empty(now.lent) {
+        list.new()
+    } else {
+        spend(mut spent, list.len(now.lent))?
+        loan_mask(now)
+    }
     // Each of these places may end loans, which one look at all of them finds.
     let lent = replace(mut now.lent, list.new())
     let mut gone: List[u64] = list.new()
-    for link in links {
-        let (a, b) = link_ends(link)
-        if own[a] != 0 && own[b] != 0 {
-            let w = view dg.names.words
-            return Error(invalid_block(
-                f,
-                bi, "releases one value in \(show_drop(w, dg.names.tracked[a])) and \(show_drop(w, dg.names.tracked[b]))",
-            ))
-        }
-        if inside[a] == inside[b] {
+    let mut scanned = 0u64
+    for near in parts {
+        if !is_linked(now.link_bits, near) {
             continue
         }
-        let (when_a, when_b) = link_when(link)
-        let (near, far, when) = if inside[a] != 0 {
-            (a, b, when_b)
-        } else {
-            (b, a, when_a)
+        let mut k = first_link(now.links[link_bucket(near)], near)
+        scanned += 1
+        while k < list.len(now.links[link_bucket(near)]) {
+            let link = now.links[link_bucket(near)][k]
+            let (a, far) = link_ends(link)
+            if a != near {
+                break
+            }
+            scanned += 1
+            k += 1
+            if own[near] != 0 && own[far] != 0 {
+                let w = view dg.names.words
+                now.lent = take lent
+                return Error(invalid_block(
+                    f,
+                    bi, "releases one value in \(show_drop(w, dg.names.tracked[near])) and \(show_drop(w, dg.names.tracked[far]))",
+                ))
+            }
+            if inside[far] != 0 {
+                continue
+            }
+            let (_, when) = link_when(link)
+            if only_lent(now, near, far)
+                || (!list.is_empty(loans) && shows_loans(dg, p, raw, m, loans, id, near)?) {
+                continue
+            }
+            spend(mut spent, list.len(dg.names.below[uncut(dg.names.words, dg.names.tracked[far])]))?
+            drop_linked(dg, mut now, far, when)
+            list.push(mut gone, far)
         }
-        if only_lent(now, near, far) || shows_loans(dg, p, raw, m, loans, id, near)? {
-            continue
-        }
-        spend(mut spent, list.len(dg.names.below[uncut(dg.names.words, dg.names.tracked[far])]))?
-        drop_linked(dg, mut now, far, when)
-        list.push(mut gone, far)
     }
+    spend(mut spent, scanned)?
     now.lent = take lent
     end_released(dg, mut now, gone)
-    end_links(dg, mut now, left)
-    Ok(())
+    end_links(dg, mut now, left, mut spent)
 }
 
 fn give_place(
@@ -537,6 +565,8 @@ fn call_owners(
         }
         let mut guards = clone(now.guards)
         let links = clone(now.links)
+        let link_count = now.link_count
+        let link_bits = clone(now.link_bits)
         give_place(dg, p, raw, m, b, mut now, arg, mut spent, f, bi)?
         for q in 0u64 .. list.len(now.given) {
             for p in dg.pairs[q] {
@@ -550,36 +580,50 @@ fn call_owners(
         }
         now.guards = take guards
         now.links = take links
+        now.link_count = link_count
+        now.link_bits = take link_bits
     }
-    if list.is_empty(now.links) || list.len(lent) < 2 {
+    if now.link_count == 0 || list.len(lent) < 2 {
+        return Ok(())
+    }
+    let mut reach = 1u64
+    let mut hits: List[u64] = list.new()
+    for id in lent {
+        reach += list.len(dg.names.hits[id])
+        for q in dg.names.hits[id] {
+            if is_linked(now.link_bits, q) && !has_node(hits, q) {
+                list.push(mut hits, q)
+            }
+        }
+    }
+    if list.is_empty(hits) {
         return Ok(())
     }
     let values = list.len(b.values)
     let mut more: List[u64] = list.new()
-    let mut reach = 1u64
-    for id in lent {
-        reach += list.len(dg.names.hits[id])
-    }
-    spend(mut spent, int.saturating_mul(reach, list.len(now.links)) + list.len(now.lent))?
     let loans = loan_mask(now)
-    for link in now.links {
-        let (a, b) = link_ends(link)
-        let (when_a, when_b) = link_when(link)
-        for (near, far, when_near, when_far) in [(a, b, when_a, when_b), (b, a, when_b, when_a)] {
-            let mut reached = false
-            let mut shown = true
-            for id in lent {
-                if !has_node(dg.names.hits[id], near) {
-                    continue
-                }
-                reached = true
-                if shown && !shows_loans(dg, p, raw, m, loans, id, near)? {
-                    shown = false
-                }
-            }
-            if !reached {
+    let mut scanned = list.len(now.lent)
+    for near in hits {
+        let mut shown = true
+        for id in lent {
+            if !has_node(dg.names.hits[id], near) {
                 continue
             }
+            if shown && !shows_loans(dg, p, raw, m, loans, id, near)? {
+                shown = false
+            }
+        }
+        let bucket = view now.links[link_bucket(near)]
+        let mut k = first_link(bucket, near)
+        scanned += 1
+        while k < list.len(bucket) {
+            let link = bucket[k]
+            let (a, far) = link_ends(link)
+            if a != near {
+                break
+            }
+            scanned += reach
+            let (when_near, when_far) = link_when(link)
             let borrowed = shown || only_lent(now, near, far)
             for id in lent {
                 for t in dg.names.hits[id] {
@@ -601,9 +645,11 @@ fn call_owners(
                     chain_link(dg, now, mut more, t, near, far, when_near, when_far)?
                 }
             }
+            k += 1
         }
     }
-    add_links(mut now.links, mut more)
+    spend(mut spent, scanned)?
+    add_value_links(mut now, mut more)
 }
 
 // Whether `near` holds loans and nothing else, in a view field of what `id`
@@ -643,7 +689,7 @@ fn fits_no_loan(n: DropNames, t: u64) -> bool {
 }
 
 // A new block is not what an earlier pointer to this value's block meant.
-fn begin_values(dg: DropGuards, mut now: Flow, results: List[Reference]) {
+fn begin_values(dg: DropGuards, mut now: Flow, results: List[Reference], mut spent: u64) -> Result[(), AdmissionError] {
     let n = view dg.names
     for r in results {
         let Some(
@@ -663,9 +709,10 @@ fn begin_values(dg: DropGuards, mut now: Flow, results: List[Reference]) {
                 }
             }
         }
-        end_links(dg, mut now, n.below[root])
+        end_links(dg, mut now, n.below[root], mut spent)?
         begin_lent(dg, mut now, n.below[root])
     }
+    Ok(())
 }
 
 fn lend_place(
@@ -724,7 +771,7 @@ fn owner_effect(
     f: u64,
     bi: u64,
 ) -> Result[(), AdmissionError] {
-    begin_values(dg, mut now, result_refs(b, i))
+    begin_values(dg, mut now, result_refs(b, i), mut spent)?
     let k = dg.shared.of_inst[i]
     if k == 0 {
         return Ok(())
@@ -768,12 +815,12 @@ fn owner_effect(
             if held != 2 {
                 drop_address(dg, mut now, from)
             }
-            end_links(dg, mut now, left)
+            end_links(dg, mut now, left, mut spent)?
         },
         Frees(v) => {
             let id: u64 = int.widen(v)
             let left = left_parts(dg, id, parts_of(dg, now, id))
-            end_links(dg, mut now, left)
+            end_links(dg, mut now, left, mut spent)?
         },
         Releases(r) | Drops(r) => {
             if r.kind == ValueRef {
@@ -784,7 +831,7 @@ fn owner_effect(
         Exchanges(x, y) => {
             for r in [x, y] {
                 give_place(dg, p, raw, m, b, mut now, r, mut spent, f, bi)?
-                rewrite_place(dg, b, mut now, r)
+                rewrite_place(dg, b, mut now, r, mut spent)?
             }
         },
         Calls(
@@ -929,15 +976,17 @@ fn check_exit(
             bi, "leaves \(show_drop(w, dg.names.tracked[q])), which something else releases",
         ))
     }
-    for link in now.links {
-        let (a, b) = link_ends(link)
-        if ours[a] == 0 || ours[b] == 0 || only_lent(now, a, b) || only_lent(now, b, a) {
-            continue
+    for bucket in now.links {
+        for link in bucket {
+            let (a, b) = link_ends(link)
+            if a >= b || ours[a] == 0 || ours[b] == 0 || only_lent(now, a, b) || only_lent(now, b, a) {
+                continue
+            }
+            return Error(invalid_block(
+                f,
+                bi, "leaves one value in \(show_drop(w, dg.names.tracked[a])) and \(show_drop(w, dg.names.tracked[b]))",
+            ))
         }
-        return Error(invalid_block(
-            f,
-            bi, "leaves one value in \(show_drop(w, dg.names.tracked[a])) and \(show_drop(w, dg.names.tracked[b]))",
-        ))
     }
     Ok(())
 }

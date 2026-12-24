@@ -13,6 +13,8 @@ type DropGuards {
     read_flag: List[u64],
     bool_consts: Bytes,
     flag_slots: Bytes,
+    // Tracked places whose link flags include this flag slot.
+    flag_places: List[List[u64]],
     // The slot, plus one, whose storage a place is given: `TAKEN` for several.
     framed: List[u32],
 }
@@ -64,6 +66,10 @@ fn add_pair(mut dg: DropGuards, q: u64, flag: u64, mut d: Debit) -> Result[(), A
     row(mut d, list.len(dg.flags), 8)?
     list.push(mut dg.pairs[q], list.len(dg.flags))
     list.push(mut dg.flags, flag)
+    if flag < list.len(dg.flag_places) && list.len(dg.pairs[q]) <= LINK_FLAGS + 1 {
+        row(mut d, list.len(dg.flag_places[flag]), 8)?
+        list.push(mut dg.flag_places[flag], q)
+    }
     Ok(())
 }
 
@@ -77,7 +83,7 @@ fn build_drop_guards(raw: Bytes, m: Module, f: u64, b: LocalBody, p: Places, mod
     let loaded = loaded_pointers(raw, m, b, p, names, mut d)?
     let mut dg = DropGuards(names: take names, shared: take shared, loaded: take loaded, taken_zero: filled(values, 0), borrows: take borrows, local_owned: filled(slots, if has_result_anchors(sig, 0) { 0u8 } else { 1u8 }),
         flags: list.new(), pairs: adjacency(count), bindings: adjacency(count), read_idx: absent_ids(values),
-        read_flag: list.new(), bool_consts: filled(values, 0), flag_slots: filled(slots, 0), framed: list.with_capacity(count))
+        read_flag: list.new(), bool_consts: filled(values, 0), flag_slots: filled(slots, 0), flag_places: adjacency(slots), framed: list.with_capacity(count))
     list.fill(mut dg.framed, count, 0u32)
     for q in 0u64 .. count { add_pair(mut dg, q, slots, mut d)? }
     for i in 0u64 .. slots {
@@ -160,6 +166,14 @@ fn build_drop_guards(raw: Bytes, m: Module, f: u64, b: LocalBody, p: Places, mod
             }
         }
     }
+    let mut used_flags = filled(slots, 0)
+    for f in dg.flags {
+        if f < slots { used_flags[f] = 1 }
+    }
+    for f in dg.read_flag {
+        if f < slots { used_flags[f] = 1 }
+    }
+    dg.flag_slots = take used_flags
     d.decoded -= values*16
     Ok(take dg)
 }
@@ -215,14 +229,14 @@ fn read_answer(dg: DropGuards, b: LocalBody, inst: Instruction, mut now: Flow) {
     }
 }
 
-fn guard_write_flag(dg: DropGuards, mut now: Flow, f: u64, val: Option[bool]) {
+fn guard_write_flag(dg: DropGuards, mut now: Flow, f: u64, val: Option[bool], mut spent: u64) -> Result[(), AdmissionError] {
     for pi in 0u64 .. list.len(dg.flags) {
         if dg.flags[pi] == f { now.guards[pi] = guard_flag(now.guards[pi], val) }
     }
     for ri in 0u64 .. list.len(dg.read_flag) {
         if dg.read_flag[ri] == f { now.stale_reads[ri] = 1 }
     }
-    links_with_flag(dg, mut now, f, match val { Some(true) => 1u64, Some(false) => 2u64, None => 3u64 }, true)
+    links_with_flag(dg, mut now, f, match val { Some(true) => 1u64, Some(false) => 2u64, None => 3u64 }, true, mut spent)
 }
 
 fn binding(dg: DropGuards, q: u64, t: u64) -> Option[u64] {
@@ -264,17 +278,18 @@ fn reset_place(dg: DropGuards, mut now: Flow, q: u64, dead: bool) {
     for t in dg.names.shadow[q] { mark_place(dg, mut now, t, dead, false) }
 }
 
-fn reset_slot(dg: DropGuards, mut now: Flow, slot: u64, dead: bool) {
+fn reset_slot(dg: DropGuards, mut now: Flow, slot: u64, dead: bool, mut spent: u64) -> Result[(), AdmissionError] {
     invalidate_borrows(dg, mut now, None, Some(slot))
     if let Some(node) = known_word(dg.names.words, slot, 255, 0, 0) {
         let mut fresh = clone(dg.names.below[node])
         started_again(dg, mut now, node, mut fresh)
         for q in fresh { reset_place(dg, mut now, q, dead) }
-        end_links(dg, mut now, fresh)
+        end_links(dg, mut now, fresh, mut spent)?
         end_lent(dg, mut now, node, Unframed)
         begin_lent(dg, mut now, fresh)
     }
-    if dg.flag_slots[slot] != 0 { guard_write_flag(dg, mut now, slot, None) }
+    if dg.flag_slots[slot] != 0 { guard_write_flag(dg, mut now, slot, None, mut spent)? }
+    Ok(())
 }
 
 fn masked(dg: DropGuards, now: Flow, p: u64, flag: Option[u64], mask: u8) -> u8 {
@@ -287,15 +302,17 @@ fn transfer_places(dg: DropGuards, now: Flow, mut next: Flow, edge: u64, flag: O
         for p in 0u64 .. list.len(dg.flags) {
             if dg.flags[p] == f { next.guards[p] = now.guards[p] & mask }
         }
-        links_with_flag(dg, mut next, f, int.widen(mask & 3), false)
+        links_with_flag(dg, mut next, f, int.widen(mask & 3), false, mut spent)?
     }
     let mut more: List[u64] = list.new()
-    let mut links: List[u64] = list.new()
-    if !list.is_empty(next.links) && !list.is_empty(n.transfers[edge]) {
+    let mut links: List[List[u64]] = list.new()
+    let mut links_bits: List[u64] = list.new()
+    if next.link_count != 0 && !list.is_empty(n.transfers[edge]) {
         links = clone(next.links)
+        links_bits = clone(next.link_bits)
         let mut bound: List[u64] = list.new()
         for move in n.transfers[edge] { list.push(mut bound, move.target) }
-        end_links(dg, mut next, bound)
+        end_links(dg, mut next, bound, mut spent)?
     }
     for move in n.transfers[edge] {
         let t = move.target
@@ -315,12 +332,20 @@ fn transfer_places(dg: DropGuards, now: Flow, mut next: Flow, edge: u64, flag: O
                 if may_drop(dg, now, q) { for p in dg.pairs[q] { if (now.guards[p] & UNDECIDED) != 0 { value = value | UNDECIDED } } }
                 derived = derived | (passed_on(now.derived[q]) & (BORROWED | VIEWED | REGIONAL | FIXED | HELD))
                 if !list.is_empty(now.given) { next.given[t] = join_given(next.given[t], now.given[q]) }
-                spend(mut spent, list.len(links))?
-                for link in links {
-                    let (a, b) = link_ends(link)
-                    let (when_a, when_b) = link_when(link)
-                    if a == q { push_link(dg, mut more, t, b, ANY_VALUE, when_b)? }
-                    if b == q { push_link(dg, mut more, t, a, ANY_VALUE, when_a)? }
+                if is_linked(links_bits, q) {
+                    let bucket = view links[link_bucket(q)]
+                    let mut k = first_link(bucket, q)
+                    let mut scanned = 1u64
+                    while k < list.len(bucket) {
+                        let link = bucket[k]
+                        let (a, far) = link_ends(link)
+                        if a != q { break }
+                        scanned += 1
+                        let (_, when_far) = link_when(link)
+                        push_link(dg, mut more, t, far, ANY_VALUE, when_far)?
+                        k += 1
+                    }
+                    spend(mut spent, scanned)?
                 }
             }
         }
@@ -351,7 +376,7 @@ fn transfer_places(dg: DropGuards, now: Flow, mut next: Flow, edge: u64, flag: O
         }
     }
     if list.is_empty(more) { return Ok(()) }
-    add_links(mut next.links, mut more)
+    add_value_links(mut next, mut more)
 }
 
 fn shadow_target(dg: DropGuards, now: Flow, q: u64, t: u64, via: Option[u64], bound: bool) -> bool {
@@ -571,10 +596,15 @@ fn reads_fixed(dg: DropGuards, now: Flow, id: u64) -> bool {
 
 // Whether a viewed place may hold this place's value.
 fn in_view(dg: DropGuards, now: Flow, q: u64) -> bool {
+    if !is_linked(now.link_bits, q) { return false }
     let n = view dg.names
-    for link in now.links {
-        let (a, b) = link_ends(link)
-        if (a == q && shows_value(n, b)) || (b == q && shows_value(n, a)) { return true }
+    let bucket = view now.links[link_bucket(q)]
+    let mut k = first_link(bucket, q)
+    while k < list.len(bucket) {
+        let (a, far) = link_ends(bucket[k])
+        if a != q { break }
+        if shows_value(n, far) { return true }
+        k += 1
     }
     false
 }
