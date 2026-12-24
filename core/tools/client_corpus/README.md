@@ -56,12 +56,12 @@ plain and Tap consumers and checks that each Tap symbol is in the Tap products a
 the plain products. It writes the three built images to `$work/swift/images.txt`.
 
 `--swift replay` takes a second policy that names those images as the `place`, `corpus` and
-`corpus-tap` profiles. It replays the checked-in corpus from each consumer against a fresh
+`corpus-tap` profiles. Exec refuses an image its owner can write, so make them read-only first. It replays the checked-in corpus from each consumer against a fresh
 Place.
 
 ```bash
 run hirsel,swift --swift build
-profiles=$(while read -r name image; do profile "$name" "$image"; done < "$work/swift/images.txt")
+profiles=$(while read -r name image; do chmod a-w "$image"; profile "$name" "$image"; done < "$work/swift/images.txt")
 printf 'exec_v1.Policy(profiles: [%s])\n' "$profiles" > "$work/swift.hdata"
 "$HIRSEL_BIN" run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
   --grant Tasks --grant Clock --grant "Exec=$work/swift.hdata place,corpus,corpus-tap" --dir . -- --root "$PWD" --swift replay
