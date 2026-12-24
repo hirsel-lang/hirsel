@@ -318,6 +318,18 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
     take shapes
 }
 
+// Whether an `Option`, `Result` or tuple holds a scoped value, which bounds it as well.
+fn holds_scoped(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => m.records[int.widen(r)].is_scoped,
+        types.SumOf(s) => m.sums[int.widen(s)].is_scoped,
+        types.OptionOf(x) => holds_scoped(m, c, x),
+        types.ResultOf(ok: x, err: e) => holds_scoped(m, c, x) || holds_scoped(m, c, e),
+        types.TupleOf(head: x, rest: xs) => holds_scoped(m, c, x) || holds_scoped(m, c, xs),
+        _ => false,
+    }
+}
+
 fn checked_data(
     m: source.syntax.Module,
     c: check.Checked,
@@ -344,7 +356,7 @@ fn checked_data(
         },
         _ => {},
     }
-    let documents = holds_document(m, c, t, 0)
+    let bound = holds_document(m, c, t, 0) || holds_scoped(m, c, t)
     let tags = case_count(m, c, t)
     let count = if tags == 0 {
         1u32
@@ -427,11 +439,11 @@ fn checked_data(
         name: take name,
         cases: take cases,
         variant: tags != 0,
-        is_scoped: is_scoped || documents,
+        is_scoped: is_scoped || bound,
         word: word,
         empty: empty_type(t),
         held: false,
-        sendable: !is_scoped && !documents,
+        sendable: !is_scoped && !bound,
     ))
 }
 
@@ -903,6 +915,66 @@ fn split_row(mut ids: Indices, mut splits: Map[u32, u32], row: u32) -> Result[u3
     Ok(id)
 }
 
+// Whether the parameter at `index`, which a result reads, is a region, and its place among
+// the parameters that travel.
+fn source_param(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    def: source.syntax.Function,
+    sig: check.Signature,
+    index: u64,
+) -> Result[(bool, u32), String] {
+    if index >= list.len(sig.params) || sig.modes[index] == source.syntax.TAKE {
+        return Error(ir.cat2("unsupported CoreIR view anchor in ", check.token_text(m, def.name)))
+    }
+    let scoped_param = region_type(c, sig.params[index])
+    // A word argument owns no memory to lend, so its view names no parameter
+    // and may only read what outlives every call.
+    if !scoped_param && option.is_none(declared(c, ids, sig.params[index])) {
+        if def.source_result {
+            return Error("missing scoped input layout")
+        }
+        return Ok((false, check.NONE))
+    }
+    let mut param = 0u32
+    for k in 0u64 .. index {
+        if !empty_type(sig.params[k]) {
+            param += 1
+        }
+    }
+    Ok((scoped_param, param))
+}
+
+// The sources that name a parameter, places before regions and each in parameter order.
+fn distinct_sources(read: List[(bool, u32)]) -> List[(bool, u32)] {
+    let mut named: List[(bool, u32)] = ir.empty_list()
+    for scoped_param in [false, true] {
+        let mut least = 0u32
+        while let Some(next) = next_source(read, scoped_param, least) {
+            ir.push(mut named, (scoped_param, next))
+            least = next + 1
+        }
+    }
+    if list.is_empty(named) {
+        ir.push(mut named, (false, check.NONE))
+    }
+    named
+}
+
+fn next_source(read: List[(bool, u32)], scoped_param: bool, least: u32) -> Option[u32] {
+    let mut found: Option[u32] = None
+    for (kind, param) in read {
+        if kind == scoped_param && param != check.NONE && param >= least {
+            found = match found {
+                Some(old) if old < param => Some(old),
+                _ => Some(param),
+            }
+        }
+    }
+    found
+}
+
 // A returned sequence view is a scoped wrapper. The checked anchor
 // names a source parameter, while the ABI counts only carried inputs.
 fn result_views(
@@ -922,7 +994,8 @@ fn result_views(
         let sig = view c.signatures[f]
         let ty = sig.result
         let documents = holds_document(m, c, ty, 0)
-        if result.anchor == source.syntax.NO_TOKEN && !documents {
+        let sources = anchor_params(m, graph.members[i])
+        if list.is_empty(sources) && !documents {
             continue
         }
         // A sum without fields travels as its tag word, so a view of one needs no anchor.
@@ -936,31 +1009,27 @@ fn result_views(
             }
             return Error("unsupported anchored CoreIR result")
         }
-        let mut index: u64 = int.widen(check.normal_anchor(m, def, result.anchor))
-        if documents && index >= list.len(sig.params) {
-            index = document_anchor(m, c, def, sig, document_region(m, c, ty, 0))
-        }
-        if index >= list.len(sig.params) || sig.modes[index] == source.syntax.TAKE {
-            return Error(ir.cat2(
-                "unsupported CoreIR view anchor in ",
-                check.token_text(m, def.name),
-            ))
-        }
-        let kept = region_type(c, sig.params[index])
-        // A word argument owns no memory to lend, so its view names no parameter
-        // and may only read what outlives every call.
-        let mut param = 0u32
-        if !kept && option.is_none(declared(c, ids, sig.params[index])) {
-            if def.source_result {
-                return Error("missing scoped input layout")
-            }
-            param = check.NONE
+        let mut read: List[(bool, u32)] = ir.empty_list()
+        if documents && (list.is_empty(sources) || sources[0] >= list.len(sig.params)) {
+            let index = document_anchor(m, c, def, sig, document_region(m, c, ty, 0))
+            ir.push(mut read, source_param(m, c, ids, def, sig, index)?)
         } else {
-            for k in 0u64 .. index {
-                if !empty_type(sig.params[k]) {
-                    param += 1
+            for index in sources {
+                let next = source_param(m, c, ids, def, sig, index)?
+                if !list.contains(read, next) {
+                    ir.push(mut read, next)
                 }
             }
+        }
+        if list.len(read) > 1 {
+            read = distinct_sources(read)
+        }
+        let (kept, param) = read[0]
+        if list.len(read) > 1 {
+            if def.source_result {
+                return Error("unsupported CoreIR result of several sources")
+            }
+            ir.map_insert(mut ids.result_sources, ir.narrow::[u64, u32](i), take read)
         }
         let already_scoped = match c.tys[int.widen(ty)] {
             types.OptionViewOf(..) => true,
@@ -970,10 +1039,11 @@ fn result_views(
         }
         // A value that may borrow from the parameter can still own the rest of what it
         // holds. It moves to the caller, who drops it. A written view stays lent.
-        let owned = !documents
-            && !check.mentions_view(m, result)
-            && types.owns(m, c.tys, c.field_ty, ty, 0)
-        if documents || owned || !check.direct_view(m, result) && already_scoped {
+        let owned = gives_owner(m, c, graph.members[i])
+        if documents
+            || owned
+            || !check.direct_view(m, result) && already_scoped
+            || !check.mentions_view(m, result) && holds_scoped(m, c, ty) {
             ir.map_insert(
                 mut ids.view_results,
                 ir.narrow::[u64, u32](i),

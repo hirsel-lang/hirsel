@@ -33,22 +33,29 @@ type ViewResult: plain {
     split: bool,
 }
 
-fn anchored(m: source.syntax.Module, target: u32) -> bool {
-    match m.functions[int.widen(target)].result {
-        Some(result) => result.anchor != source.syntax.NO_TOKEN,
-        None => false,
+// The parameters that the result of `target` reads.
+fn anchor_params(m: source.syntax.Module, target: u32) -> List[u64] {
+    let def = view m.functions[int.widen(target)]
+    let mut params: List[u64] = ir.empty_list()
+    let Some(result) = def.result else {
+        return params
     }
+    if result.anchor != source.syntax.NO_TOKEN {
+        ir.push(mut params, int.widen(check.normal_anchor(m, def, result.anchor)))
+    } else if check.compact_carrier(m, def.unit, result) == None {
+        if let Ok(sources) = check.result_regions(m, def) {
+            for (_, k) in sources {
+                if !list.contains(params, k) {
+                    ir.push(mut params, k)
+                }
+            }
+        }
+    }
+    params
 }
 
-fn anchor_param(m: source.syntax.Module, target: u32) -> Option[u64] {
-    let def = view m.functions[int.widen(target)]
-    let Some(result) = def.result else {
-        return None
-    }
-    if result.anchor == source.syntax.NO_TOKEN {
-        return None
-    }
-    Some(int.widen(check.normal_anchor(m, def, result.anchor)))
+fn anchored(m: source.syntax.Module, target: u32) -> bool {
+    !list.is_empty(anchor_params(m, target))
 }
 
 // Whether a direct call pays the entry step of the body it names.
@@ -57,11 +64,26 @@ fn pays_entry(ids: Indices, w: Writer, callee: u32) -> bool {
     steps.entry || steps.caller && w.metered
 }
 
+// Whether the caller drops the result of `target`, which may borrow part of what it holds.
+// A written view stays lent.
+fn gives_owner(m: source.syntax.Module, c: check.Checked, target: u32) -> bool {
+    let at: u64 = int.widen(target)
+    let ty = c.signatures[at].result
+    match m.functions[at].result {
+        Some(
+            result,
+        ) => !holds_document(m, c, ty, 0)
+            && !check.mentions_view(m, result)
+            && types.owns(m, c.tys, c.field_ty, ty, 0),
+        None => false,
+    }
+}
+
 // The result reads an argument, so its caller must not drop it.
-fn lends_result(m: source.syntax.Module, ids: Indices, target: u32) -> bool {
+fn lends_result(m: source.syntax.Module, c: check.Checked, ids: Indices, target: u32) -> bool {
     match ir.map_get(ids.view_results, function_row(ids, target)) {
         Some(vr) => !vr.owned,
-        None => anchored(m, target),
+        None => anchored(m, target) && !gives_owner(m, c, target),
     }
 }
 
@@ -104,6 +126,8 @@ type Indices {
     static_ranges: Map[u32, (u64, u64)],
     aggregate_rows: Map[u32, u32],
     view_results: Map[u32, ViewResult],
+    // The parameters a result reads, each after whether it is a region, when it reads several.
+    result_sources: Map[u32, List[(bool, u32)]],
     text: u32,
     raw_text: List[u32],
     static_string: u32,
@@ -708,6 +732,7 @@ fn indices(
         static_ranges: map.new(),
         aggregate_rows: map.new(),
         view_results: map.new(),
+        result_sources: map.new(),
         text: check.NONE,
         raw_text: ir.empty_list(),
         static_string: check.NONE,
@@ -1761,7 +1786,8 @@ fn apply_call(
     signature: u32,
     args: source.syntax.Range,
     sig: check.Signature,
-    lends: Option[u64],
+    lends: List[u64],
+    owned: bool,
     output: u32,
 ) -> Result[u32, Issue] {
     let mark = list.len(w.owned_text)
@@ -1847,8 +1873,10 @@ fn apply_call(
         } else {
             ir.push(mut values, v)
         }
-        if lends == Some(k - check.low(args)) {
-            kept = ir.dup(list.slice(w.owned_text, before, list.len(w.owned_text)))
+        if list.contains(lends, k - check.low(args)) {
+            for at in before .. list.len(w.owned_text) {
+                ir.push(mut kept, w.owned_text[at])
+            }
         }
     }
     if kind == 0 && output == check.NONE {
@@ -1879,6 +1907,14 @@ fn apply_call(
         }
         return Ok(result)
     }
+    let row = if owned && types.owns(m, c.tys, c.field_ty, sig.result, 0) {
+        match declared(c, ids, sig.result) {
+            Some(layout) => Some(layout.row),
+            None => None,
+        }
+    } else {
+        None
+    }
     if !list.is_empty(kept) {
         // The result still reads these. The enclosing scope releases them.
         let mut rest: List[u32] = ir.empty_list()
@@ -1896,18 +1932,8 @@ fn apply_call(
         for owner in rest {
             ir.push(mut w.owned_text, owner)
         }
-        release_leaving(mut w, held, result, None)
+        release_leaving(mut w, held, result, row)
         return Ok(result)
-    }
-    let row = if types.owns(m, c.tys, c.field_ty, sig.result, 0)
-        && option.is_none(lends)
-        && (kind != 0 || option.is_none(ir.map_get(ids.view_results, callee))) {
-        match declared(c, ids, sig.result) {
-            Some(layout) => Some(layout.row),
-            None => None,
-        }
-    } else {
-        None
     }
     settle_leaving(mut w, mark, result, row)
     Ok(result)
