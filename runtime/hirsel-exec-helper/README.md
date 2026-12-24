@@ -38,7 +38,7 @@ credentials, close_range, no-new-privileges and pidfd waits before READY.
 It runs as a subreaper, checks procfs for adopted children and sets
 PDEATHSIG on the direct child before checking its parent again.
 Darwin uses posix_spawn, a setsid and SETEXEC child for a PTY,
-and kqueue process notifications with waitid. The embedder supplies
+and kqueue SIGCHLD notifications with waitid. The embedder supplies
 POSIX_SPAWN_CLOEXEC_DEFAULT. Darwin custody covers the process group.
 
 Images must be regular executables. Reject parent traversal, final symlinks,
