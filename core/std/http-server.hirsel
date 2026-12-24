@@ -43,32 +43,30 @@ pub fn guard_response(
     fence: Latest[ReleaseFence],
     version: u64,
     retry_s: u64,
-) noalloc {
-    if let Some(_) = view reply.release {
-        return
+) {
+    let mut holds = take_holds(mut reply)
+    if option.is_none(holds.checks.release) {
+        let gate = ReleaseGate(
+            fence: latest.handle(fence),
+            round: latest.handle(round),
+            version: version,
+            retry_s,
+        )
+        holds.checks.release = Some(take gate)
     }
-    reply
-        .release = Some(ReleaseGate(
-        fence: latest.handle(fence),
-        round: latest.handle(round),
-        version: version,
-        retry_s,
-    ))
+    reply.holds = Some(take holds)
 }
 
-pub fn guard_read(
-    mut reply: Response,
-    take check: Option[stream_watch.Guard],
-    end: Option[u64],
-) noalloc {
-    if let Some(_) = view reply.auth_guard {
+pub fn guard_read(mut reply: Response, take check: Option[stream_watch.Guard], end: Option[u64]) {
+    if option.is_none(check) && end == None {
         return
     }
-    if reply.auth_end != None {
-        return
+    let mut holds = take_holds(mut reply)
+    if option.is_none(holds.checks.auth_guard) && holds.checks.auth_end == None {
+        holds.checks.auth_guard = take check
+        holds.checks.auth_end = end
     }
-    reply.auth_guard = take check
-    reply.auth_end = end
+    reply.holds = Some(take holds)
 }
 
 type HeadResult: key = Ready(u64) | PeerClosed | IdleExpired | Rejected(u16)
@@ -406,8 +404,13 @@ fn send_held_until(mut b: WireBody, until: u64) -> (bool, bool) waits {
 
 // A finished reply that needs nothing but its own bytes and no check while it is written.
 fn plain_reply(r: Response) -> bool noalloc {
-    if option.is_some(r.auth_guard) || option.is_some(r.auth_end) || option.is_some(r.release) {
-        return false
+    if let Some(held) = view r.holds {
+        let checks = view held.checks
+        if option.is_some(checks.auth_guard)
+            || option.is_some(checks.auth_end)
+            || option.is_some(checks.release) {
+            return false
+        }
     }
     match r.body {
         OwnedBody(_) | SharedBody(_) => true,
@@ -589,6 +592,7 @@ fn send_response(
     if !send_held(mut b) {
         return FinalReply(false)
     }
+    let checks = take_checks(mut r)
     let mut out: Bytes = list.with_capacity(head_bytes(r, cfg.out_cap))
     let header = if option.is_some(response_plan(r))
         && (version != 1 || suppress || !b.accepts_trailers) {
@@ -614,7 +618,8 @@ fn send_response(
         return ClosingReply(sent)
     }
     let until = clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms)
-    if stream_watch.revoked(r.auth_guard, b.clock) || stream.auth_lapsed(b.clock, r.auth_end) {
+    if stream_watch.revoked(checks.auth_guard, b.clock)
+        || stream.auth_lapsed(b.clock, checks.auth_end) {
         b.committed = true
         let sent = write_succeeded(http_writer.reply_error_until(
             mut b.writer,
@@ -628,8 +633,8 @@ fn send_response(
         }
         return EndedReply(sent, AuthExpired)
     }
-    let write_end = stream.release_deadline(b.clock, r.auth_end, until)
-    if let Some(release) = r.release {
+    let write_end = stream.release_deadline(b.clock, checks.auth_end, until)
+    if let Some(release) = checks.release {
         if !read_fence(release.round, release.fence, release.version) {
             let end = clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms)
             let sent = write_succeeded(http_writer.reply_reset_until(
@@ -657,11 +662,11 @@ fn send_response(
         }
     }
     if let RelayBody(..) = r.body {
-        return send_relayed(mut b, mut out, mut r, version, suppress, cfg, write_end)
+        return send_relayed(mut b, mut out, mut r, checks, version, suppress, cfg, write_end)
     }
     let length = response_length(r)
     let chunked = version == 1 && length == None
-    if version == 1 && !close && hand_over_reply(b, mut out, r, has_payload) {
+    if version == 1 && !close && hand_over_reply(b, mut out, r, checks, has_payload) {
         b.committed = true
         b.handed = true
         b.status = r.status
@@ -678,7 +683,7 @@ fn send_response(
             b.clock,
             write_end,
             b.stop,
-            r.auth_guard,
+            checks.auth_guard,
             mut b.committed,
         ))
     } else {
@@ -692,7 +697,7 @@ fn send_response(
                 b.clock,
                 write_end,
                 b.stop,
-                r.auth_guard,
+                checks.auth_guard,
                 mut b.committed,
             )),
             SharedBody(
@@ -704,7 +709,7 @@ fn send_response(
                 b.clock,
                 write_end,
                 b.stop,
-                r.auth_guard,
+                checks.auth_guard,
                 mut b.committed,
             )),
             JsonBody(
@@ -722,7 +727,7 @@ fn send_response(
                 b.clock,
                 write_end,
                 b.stop,
-                r.auth_guard,
+                checks.auth_guard,
                 mut b.committed,
             ),
             FileBody(
@@ -734,11 +739,11 @@ fn send_response(
                 b.clock,
                 write_end,
                 b.stop,
-                r.auth_guard,
+                checks.auth_guard,
                 mut b.committed,
             )),
             WorkerBody(..) => if let Some(active) = pipe {
-                write_worker_body(active, mut b, mut out, chunked, write_end, r.auth_guard)
+                write_worker_body(active, mut b, mut out, chunked, write_end, checks.auth_guard)
             } else {
                 false
             },
@@ -753,7 +758,7 @@ fn send_response(
                 b.clock,
                 write_end,
                 b.stop,
-                r.auth_guard,
+                checks.auth_guard,
                 mut b.committed,
             ),
             RelayBody(..) | TrailerBody(..) => false,
@@ -768,7 +773,8 @@ fn send_response(
         }
     }
     if !sent {
-        if stream_watch.revoked(r.auth_guard, b.clock) || stream.auth_lapsed(b.clock, r.auth_end) {
+        if stream_watch.revoked(checks.auth_guard, b.clock)
+            || stream.auth_lapsed(b.clock, checks.auth_end) {
             return EndedReply(false, AuthExpired)
         }
         if host.mono_ns(b.clock) >= write_end {
@@ -781,15 +787,21 @@ fn send_response(
 // A small finished reply to a finished request goes to the exchange's owner in one
 // piece. A reply under a release limit or a stop deadline keeps to the stream, whose
 // writes observe both.
-fn hand_over_reply(b: WireBody, mut out: Bytes, r: Response, has_payload: bool) -> bool waits {
+fn hand_over_reply(
+    b: WireBody,
+    mut out: Bytes,
+    r: Response,
+    checks: WriteChecks,
+    has_payload: bool,
+) -> bool waits {
     let Some(notice) = view b.exchange else {
         return false
     }
     if notice.whole_max == 0
         || b.decoder.state != Finished
         || b.fault != None
-        || option.is_some(r.auth_guard)
-        || option.is_some(r.auth_end)
+        || option.is_some(checks.auth_guard)
+        || option.is_some(checks.auth_end)
         || stop_deadline(b.stop) != None {
         return false
     }
@@ -832,6 +844,7 @@ fn send_relayed(
     mut b: WireBody,
     mut out: Bytes,
     mut r: Response,
+    checks: WriteChecks,
     version: u8,
     suppress: bool,
     cfg: Config,
@@ -848,7 +861,7 @@ fn send_relayed(
     let mut upstream = box.unbox(take boxed)
     let end = stream.release_deadline(
         b.clock,
-        r.auth_end,
+        checks.auth_end,
         clamp_deadline(b.stop, order.min(b.relay_end, limit)),
     )
     if host.mono_ns(b.clock) >= end {
@@ -874,13 +887,13 @@ fn send_relayed(
         b.clock,
         order.min(write_end, end),
         b.stop,
-        r.auth_guard,
+        checks.auth_guard,
         mut b.committed,
     ) {
         if b.committed {
             b.status = r.status
         }
-        return EndedReply(false, relay_cause(b, r, e))
+        return EndedReply(false, relay_cause(b, checks, e))
     }
     b.status = r.status
     if suppress || !http_writer.has_body(r.status) {
@@ -896,8 +909,8 @@ fn send_relayed(
         list.clear(mut out)
         let n = match http_client.relay_read(mut upstream, mut out, idle_ms, end) {
             Ok(n) => n,
-            Error(Deadline) => return EndedReply(false, relay_cause(b, r, TimedOut)),
-            Error(_) => return EndedReply(false, relay_cause(b, r, Reset)),
+            Error(Deadline) => return EndedReply(false, relay_cause(b, checks, TimedOut)),
+            Error(_) => return EndedReply(false, relay_cause(b, checks, Reset)),
         }
         if n == 0 {
             break
@@ -912,27 +925,28 @@ fn send_relayed(
             b.clock,
             end,
             b.stop,
-            r.auth_guard,
+            checks.auth_guard,
             Some(cfg.write_ms),
         ) {
-            return EndedReply(false, relay_cause(b, r, e))
+            return EndedReply(false, relay_cause(b, checks, e))
         }
         b.response_bytes += n
     }
     let last = order.min(end, clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms))
-    if !http_writer.end_blocks(mut b.writer, chunked, b.clock, last, b.stop, r.auth_guard) {
+    if !http_writer.end_blocks(mut b.writer, chunked, b.clock, last, b.stop, checks.auth_guard) {
         let failed: NetError = if host.mono_ns(b.clock) >= last {
             TimedOut
         } else {
             Reset
         }
-        return EndedReply(false, relay_cause(b, r, failed))
+        return EndedReply(false, relay_cause(b, checks, failed))
     }
     FinalReply(true)
 }
 
-fn relay_cause(b: WireBody, r: Response, cause: NetError) -> RequestEnd waits {
-    if stream_watch.revoked(r.auth_guard, b.clock) || stream.auth_lapsed(b.clock, r.auth_end) {
+fn relay_cause(b: WireBody, checks: WriteChecks, cause: NetError) -> RequestEnd waits {
+    if stream_watch.revoked(checks.auth_guard, b.clock)
+        || stream.auth_lapsed(b.clock, checks.auth_end) {
         return AuthExpired
     }
     match cause {
@@ -962,6 +976,11 @@ pub fn write_stream_response(
         return write_wire_until(mut writer, out, b"", c, deadline, signal)
     }
     let mut started = false
+    let none = no_checks()
+    let checks = match view reply.holds {
+        Some(held) => view held.checks,
+        None => view none,
+    }
     match reply.body {
         OwnedBody(
             data,
@@ -978,7 +997,7 @@ pub fn write_stream_response(
             c,
             deadline,
             signal,
-            reply.auth_guard,
+            checks.auth_guard,
             mut started,
         ),
         _ => Error(Reset),
@@ -2162,7 +2181,7 @@ fn handle[S: send, E: send, P: shareable + send](
                 }
                 b.binding = binding
                 let mut reply = take boxed
-                permit = replace(mut reply.read_permit, None)
+                permit = take_read_permit(mut reply)
                 let pipe = WriterPipe(commands: view commands, answers: view answers)
                 rendered = Some(handle_reply(
                     mut b,
@@ -2460,8 +2479,7 @@ fn handle_reply[S: send, E: send](
         mut cache,
         pipe,
     )
-    reply.release = None
-    if let Some(take permit) = replace(mut reply.read_permit, None) {
+    if let Some(take permit) = take_read_permit(mut reply) {
         let mut held = take permit
         held.mark = None
         if let Some(on_finish) = finished {
