@@ -171,15 +171,38 @@ const MOST_PAGE_BYTES: u64 = 65536
 // Cuts `data` where its own bytes say so, so that an edit changes the pages it falls in and
 // none behind them, though what follows moved. A page is a sixty-fourth of `data` on average,
 // within the limits above, and from a quarter of that to four times it.
-fn add_pages(mut objects: Objects, data: Bytes) -> List[Blob] {
+//
+// `old` is what this made of earlier data. Bytes that were a page then are one again, unless they
+// ended that data, so the pages come out the same whatever `old` holds, only sooner.
+fn add_pages(mut objects: Objects, data: Bytes, old: List[Blob]) -> List[Blob] {
     let n = list.len(data)
-    let mut page = LEAST_PAGE_BYTES
-    while page < MOST_PAGE_BYTES && page * 64 < n {
-        page *= 2
+    let page = page_bytes(n)
+    let mut places: Map[Inline[u8, 32], u64] = map.new()
+    let mut size = 0u64
+    for i in 0u64 .. list.len(old) {
+        size += old[i].1
+        map.insert(mut places, old[i].0, i)
+    }
+    let known = if page_bytes(size) == page {
+        list.len(old)
+    } else {
+        0
     }
     let mut pages: List[Blob] = []
     let mut start = 0u64
+    // The page of `old` to expect at `start`.
+    let mut next = 0u64
     while start < n {
+        if next + 1 < known && old[next].1 <= n - start {
+            let part = list.slice(data, start, start + old[next].1)
+            if std.sha256.hash(part) == old[next].0 {
+                map.insert(mut objects, old[next].0, clone(part))
+                list.push(mut pages, old[next])
+                start += old[next].1
+                next += 1
+                continue
+            }
+        }
         let last = order.min(start + page * 4, n)
         let mut end = order.min(start + page / 4, n)
         // Holds the last 64 bytes. The product spreads them over its high bits.
@@ -191,10 +214,55 @@ fn add_pages(mut objects: Objects, data: Bytes) -> List[Blob] {
                 break
             }
         }
-        list.push(mut pages, add_object(mut objects, clone(list.slice(data, start, end))))
+        let made = add_object(mut objects, clone(list.slice(data, start, end)))
+        next = option.unwrap_or(option.copied(map.get(places, made.0)), next) + 1
+        list.push(mut pages, made)
         start = end
     }
     take pages
+}
+
+fn page_bytes(n: u64) -> u64 {
+    let mut page = LEAST_PAGE_BYTES
+    while page < MOST_PAGE_BYTES && page * 64 < n {
+        page *= 2
+    }
+    page
+}
+
+// The pages that the newest saves of `identity` left, each list from the newest that has it.
+fn earlier_pages(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    mut timed: compile_stats.Sections,
+) -> CheckpointPages waits {
+    let mut out = CheckpointPages(
+        guard: [0; 8],
+        bodies: ([0; 32], 0),
+        checked: [],
+        alone: [],
+        proofs: [],
+        lowered: [],
+    )
+    let (_, take rows) = read_index(store, false, mut timed)
+    for row in rows {
+        if row.identity != identity {
+            continue
+        }
+        if let CheckpointProofs(pages) = view row.pages {
+            if list.is_empty(out.checked) {
+                out.checked = clone(pages.checked)
+                out.proofs = clone(pages.proofs)
+            }
+            if list.is_empty(out.alone) {
+                out.alone = clone(pages.alone)
+            }
+            if list.is_empty(out.lowered) {
+                out.lowered = clone(pages.lowered)
+            }
+        }
+    }
+    take out
 }
 
 fn component_pages(mut objects: Objects, state: standalone.ComponentState) -> List[Blob] {
@@ -202,7 +270,7 @@ fn component_pages(mut objects: Objects, state: standalone.ComponentState) -> Li
     let mut raw: Bytes = []
     if let Ok(n) = std.codec.encoded_len(codec, state) && n <= 4194304 {
         if result.is_ok(std.codec.encode(codec, mut raw, state)) {
-            return add_pages(mut objects, raw)
+            return add_pages(mut objects, raw, [])
         }
     }
     []
@@ -1105,6 +1173,7 @@ pub fn save_revision(
     compile_stats.enter(mut timed)
     let (take members, take facts) = take saved
     let mut objects: Objects = map.new()
+    let old = earlier_pages(store, identity, mut timed)
     let mut row = Revision(
         identity: clone(identity),
         root: clone(root),
@@ -1117,7 +1186,7 @@ pub fn save_revision(
         },
         members: [],
     )
-    let MemberPages(pages: take pages, old: take old) = take members
+    let MemberPages(pages: take pages, old: take kept) = take members
     let mut pages = take pages
     let mut output: Option[(Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes])] = None
     if let Some((take key, take runtime, reach, read, take published, take image)) = take artifact {
@@ -1145,7 +1214,7 @@ pub fn save_revision(
         list.push(mut code, (blob, int.U64_MAX))
         map.insert(mut objects, blob.0, take page)
     }
-    for page in old {
+    for page in kept {
         list.push(mut code, page)
     }
     row.pages = match take facts {
@@ -1154,7 +1223,7 @@ pub fn save_revision(
             take checkpoint,
             lowering,
             alone,
-        ) => add_proofs(mut objects, take checkpoint, lowering, alone, mut notes),
+        ) => add_proofs(mut objects, take checkpoint, lowering, alone, old, mut notes),
         TestRevision(tag, seen, base) => {
             let codec: std.codec.Codec[native.SavedBase] = std.codec.of()
             let mut data: Bytes = []
@@ -1172,14 +1241,14 @@ pub fn save_revision(
             let codec: std.codec.Codec[native.Lowering] = std.codec.of()
             let mut data: Bytes = []
             std.codec.encode(codec, mut data, lowering) ?=> |_| "cannot encode native lowering"
-            let lowered = add_pages(mut objects, data)
+            let lowered = add_pages(mut objects, data, old.lowered)
             code_pages(mut objects, guard, take lowered)?
         },
         SessionRevision(bodies) => {
             let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
             let mut data: Bytes = []
             std.codec.encode(codec, mut data, bodies) ?=> |_| "cannot encode native checkpoint"
-            SessionPages(add_pages(mut objects, data))
+            SessionPages(add_pages(mut objects, data, []))
         },
     }
     for page in code {
