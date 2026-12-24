@@ -49,6 +49,63 @@ type Mixed {
     named: Map[u64, List[Mixed]]
 }
 
+// Says when it is released.
+resource type Mark {
+    log: Sender[u64],
+    tag: u64
+} drop(m) {
+    let _ = channel.try_send(m.log, m.tag)
+}
+
+resource type Link {
+    log: Sender[u64],
+    tag: u64,
+    next: Option[Box[Link]]
+} drop(l) {
+    let _ = channel.try_send(l.log, l.tag)
+}
+
+resource type Branch {
+    log: Sender[u64],
+    tag: u64,
+    left: Option[Box[Branch]],
+    right: Option[Box[Branch]]
+} drop(b) {
+    let _ = channel.try_send(b.log, b.tag)
+}
+
+// A node of each type below holds a child where its release can't pause for it.
+type Expr = Num(Mark) | Sum(Box[Expr], Box[Expr]) | Body(List[Stmt])
+
+type Stmt = Let(String, Expr) | Loop(Box[Expr], List[Stmt]) | If(Box[Stmt], Option[Box[Stmt]])
+
+type Paired {
+    mark: Mark,
+    next: Option[(Box[Paired], Box[Paired])]
+}
+
+type Either {
+    mark: Mark,
+    next: Option[Result[Box[Either], Box[Either]]]
+}
+
+type Indexed {
+    mark: Mark,
+    next: Option[Box[Indexed]],
+    named: Map[u64, List[Option[Box[Indexed]]]]
+}
+
+type Wrapped {
+    mark: Mark,
+    next: Option[(Box[(String, Option[Box[Wrapped]])], Box[Wrapped])]
+}
+
+type Shares: send + shareable {
+    label: String,
+    kids: List[(Arc[Shares], Option[Box[Shares]], Arc[Shares])],
+    next: Option[Box[Shares]]
+}
+
 fn chain(labels: List[String]) -> Chain {
     let mut out = Chain(label: clone(labels[0]), next: None)
     for k in 1 .. list.len(labels) {
@@ -194,6 +251,156 @@ fn mixtures() {
     assert(copied.kept == chain(["z"]))
 }
 
+fn mark(log: Sender[u64], tag: u64) -> Mark {
+    match Mark(log: channel.sender(log), tag: tag) {
+        Ok(take m) => take m,
+        Error(_) => fail("refused"),
+    }
+}
+
+fn num(log: Sender[u64], tag: u64) -> Expr {
+    Num(mark(log, tag))
+}
+
+fn link(log: Sender[u64], tag: u64) -> Option[Box[Link]] {
+    if tag > 4 {
+        return None
+    }
+    match Link(log: channel.sender(log), tag: tag, next: link(log, tag + 1)) {
+        Ok(take l) => Some(box.new(take l)),
+        Error(_) => fail("refused"),
+    }
+}
+
+// The children of node `n` are `2 * n` and `2 * n + 1`.
+fn branch(log: Sender[u64], tag: u64) -> Option[Box[Branch]] {
+    if tag > 7 {
+        return None
+    }
+    match Branch(
+        log: channel.sender(log),
+        tag: tag,
+        left: branch(log, 2 * tag),
+        right: branch(log, 2 * tag + 1),
+    ) {
+        Ok(take b) => Some(box.new(take b)),
+        Error(_) => fail("refused"),
+    }
+}
+
+fn paired(log: Sender[u64], tag: u64) -> Paired {
+    let next = if tag > 3 {
+        None
+    } else {
+        Some((box.new(paired(log, 2 * tag)), box.new(paired(log, 2 * tag + 1))))
+    }
+    Paired(mark: mark(log, tag), next: take next)
+}
+
+fn either(log: Sender[u64], tag: u64) -> Either {
+    let next: Option[Result[Box[Either], Box[Either]]] = if tag > 3 {
+        None
+    } else if tag % 2 == 0 {
+        Some(Ok(box.new(either(log, tag + 1))))
+    } else {
+        Some(Error(box.new(either(log, tag + 1))))
+    }
+    Either(mark: mark(log, tag), next: take next)
+}
+
+fn indexed(log: Sender[u64], tag: u64) -> Indexed {
+    let mut named: Map[u64, List[Option[Box[Indexed]]]] = map.new()
+    if tag > 3 {
+        return Indexed(mark: mark(log, tag), next: None, named: take named)
+    }
+    map.insert(mut named, 5, [Some(box.new(indexed(log, 10 * tag))), None])
+    Indexed(mark: mark(log, tag), next: Some(box.new(indexed(log, tag + 1))), named: take named)
+}
+
+fn wrapped(log: Sender[u64], tag: u64) -> Wrapped {
+    let next = if tag > 3 {
+        None
+    } else {
+        let inner = ("a label of the first child", Some(box.new(wrapped(log, 2 * tag))))
+        Some((box.new(take inner), box.new(wrapped(log, 2 * tag + 1))))
+    }
+    Wrapped(mark: mark(log, tag), next: take next)
+}
+
+fn shares(depth: u64) -> Shares {
+    let label = "a label too long to be kept in place \(depth)"
+    if depth == 0 {
+        return Shares(label: take label, kids: [], next: None)
+    }
+    let common = arc.new(shares(depth - 1))
+    let kids: List[
+        (Arc[Shares], Option[Box[Shares]], Arc[Shares]),
+    ] = [
+        (clone(common), Some(box.new(shares(depth - 1))), clone(common)),
+        (arc.new(shares(depth - 1)), None, take common),
+    ]
+    Shares(label: take label, kids: take kids, next: Some(box.new(shares(depth - 1))))
+}
+
+fn released(log: Receiver[u64], expected: List[u64]) {
+    let mut seen: List[u64] = []
+    while let Ok(tag) = channel.try_receive(log) {
+        list.push(mut seen, tag)
+    }
+    assert(seen == expected)
+}
+
+// A finalizer runs before the fields of its resource go, the last field first, and the items
+// of a list go from the first on.
+fn releases() {
+    let (log, rx): (Sender[u64], Receiver[u64]) = channel.new(32)
+    {
+        let _links = link(log, 1)
+    }
+    released(rx, [1, 2, 3, 4])
+    {
+        let _tree = branch(log, 1)
+    }
+    released(rx, [1, 3, 7, 6, 2, 5, 4])
+    {
+        let sum = Sum(box.new(num(log, 1)), box.new(num(log, 2)))
+        let _program = If(
+            box.new(Let("x", take sum)),
+            Some(box
+                .new(Loop(
+                box.new(Body([Let("y", num(log, 3)), Let("z", num(log, 4))])),
+                [Let("v", num(log, 5)), If(box.new(Let("w", num(log, 6))), None)],
+            ))),
+        )
+    }
+    released(rx, [5, 6, 3, 4, 2, 1])
+    {
+        let _pairs = paired(log, 1)
+    }
+    released(rx, [7, 6, 3, 5, 4, 2, 1])
+    {
+        let _either = either(log, 1)
+    }
+    released(rx, [4, 3, 2, 1])
+    {
+        let _indexed = indexed(log, 1)
+    }
+    released(rx, [10, 20, 30, 4, 3, 2, 1])
+    {
+        let _wrapped = wrapped(log, 1)
+    }
+    released(rx, [7, 6, 3, 5, 4, 2, 1])
+    // Anything a release forgets soon passes this bound.
+    let whole = bound bytes 32768 {
+        for _ in 0u64 .. 500 {
+            let _shares = shares(2)
+            let _links = link(log, 1)
+            let _wrapped = wrapped(log, 1)
+        }
+    }
+    assert(result.is_ok(whole))
+}
+
 // A comparison takes a step at every level it enters, so a step bound ends it.
 fn bounded_walks() {
     let mut deep = Chain(label: "", next: None)
@@ -294,6 +501,7 @@ pub fn main(_: Tasks) -> Result[(), Exit] waits {
     coded_rows(texts, std.codec.of())
     folders()
     mixtures()
+    releases()
     bounded_walks()
     Error(Exit(status: 80))
 }

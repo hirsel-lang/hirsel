@@ -12,6 +12,8 @@ type Drain {
     active: Option[Request],
     points: List[Point],
     joins: List[u32],
+    // The field of the node, or the whole element, that may hand a child to the worklist.
+    field: Option[u64],
     failure: Option[hcompiler.ir.ValueId],
     continuation: Option[u32],
 }
@@ -23,7 +25,7 @@ pkg type Recipe {
 }
 
 fn drain() -> Drain {
-    Drain(requests: [], active: None, points: [], joins: [], failure: None, continuation: None)
+    Drain(requests: [], active: None, points: [], joins: [], field: None, failure: None, continuation: None)
 }
 
 // Callback references count down from the top of the index space. Admission
@@ -40,55 +42,65 @@ fn recipe_ref(mut b: hcompiler.ir.Body, mut out: Out, request: Request) -> hcomp
 
 // A buffer cursor advances by one element per yield. Only its last owning
 // field may hand off a child. Earlier fields are finished by the same step.
-fn staged_element(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> Result[bool, String] {
+// `None` when more of the element is left after a child.
+fn element_child(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> Option[bool] {
     let mut cursor = at + 1
     match raw[at] {
-        4 | 5 => Ok(owner == count(leb(raw, mut cursor))),
+        4 | 5 => Some(owner == count(leb(raw, mut cursor))),
         1 => {
             let id = leb(raw, mut cursor)
             let row = view shapes[id]
-            if repr(raw, row) != 0 { return Ok(false) }
+            if repr(raw, row) != 0 { return Some(false) }
             let mut found = false
             for k in 0u64 .. list.len(row.cases) {
                 let mut staged = false
                 for j in drop_indices(raw, shapes, id, k) {
                     let ft = row.field_ranges[j].start
                     if native_kind(raw, shapes, ft) == 0 { continue }
-                    if staged { return Error("cleanup after a suspended buffer element") }
-                    staged = staged_element(raw, shapes, ft, owner)?
+                    if staged { return None }
+                    staged = element_child(raw, shapes, ft, owner)?
                 }
                 found = found || staged
             }
-            Ok(found)
+            Some(found)
         },
-        _ => Ok(false),
+        _ => Some(false),
     }
+}
+
+fn staged_element(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> bool {
+    element_child(raw, shapes, at, owner) == Some(true)
 }
 
 // A Box or counted pointer can be nested under inline options. The
 // suspended field's storage can be reused after its last owning word has
 // been read. Other live fields of the parent must survive the yield.
-fn staged_pointer(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> Result[bool, String] {
+// `None` when a field has more than one such pointer or more left after it.
+fn pointer_child(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> Option[bool] {
     let mut i = at + 1
     match raw[at] {
-        2 | 4 | 5 => Ok(leb(raw, mut i) == int.widen(owner)),
+        2 | 4 | 5 => Some(leb(raw, mut i) == int.widen(owner)),
         1 => {
             let t = leb(raw, mut i)
             let row = view shapes[t]
-            if repr(raw, row) != 0 { return Ok(false) }
+            if repr(raw, row) != 0 { return Some(false) }
             let mut found = false
             for k in 0u64 .. list.len(row.cases) {
                 let fields = drop_indices(raw, shapes, t, k)
                 for j in 0u64 .. list.len(fields) {
-                    if !staged_pointer(raw, shapes, row.field_ranges[fields[j]].start, owner)? { continue }
-                    if found || j+1 != list.len(fields) { return Error("nonterminal nested fixed cleanup") }
+                    if !pointer_child(raw, shapes, row.field_ranges[fields[j]].start, owner)? { continue }
+                    if found || j+1 != list.len(fields) { return None }
                     found = true
                 }
             }
-            Ok(found)
+            Some(found)
         },
-        _ => Ok(false),
+        _ => Some(false),
     }
+}
+
+fn staged_pointer(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> bool {
+    pointer_child(raw, shapes, at, owner) == Some(true)
 }
 
 // A recursive list nested in an inline element needs a suspension before
@@ -117,8 +129,10 @@ fn recursive_list(raw: Bytes, shapes: Shapes, at: u64, target: u64) -> bool {
 fn suspension_points(raw: Bytes, shapes: Shapes, placements: Placements, t: u32) -> Result[(List[Point], u64), String] {
     let id: u64 = int.widen(t)
     let row = view shapes[id]
-    let Some(place) = view placements[id] else { return Error("unplaced suspended cleanup") }
     let mut points: List[Point] = []
+    // A pointer to a resource leads to its handle, and the kernel releases what is behind that.
+    if repr(raw, row) == 1 { return Ok((take points, 0)) }
+    let Some(place) = view placements[id] else { return Error("unplaced suspended cleanup") }
     let mut spares = 0u64
     for k in 0u64 .. list.len(row.cases) {
         let span = row.cases[k]
@@ -126,8 +140,8 @@ fn suspension_points(raw: Bytes, shapes: Shapes, placements: Placements, t: u32)
         for rank in 0u64 .. list.len(fields) {
             let j = fields[rank]
             let ft = row.field_ranges[j].start
-            let buffer = raw[ft] == 3 && staged_element(raw, shapes, ft + 1, t)?
-            if !buffer && !staged_pointer(raw, shapes, ft, t)? { continue }
+            let buffer = raw[ft] == 3 && staged_element(raw, shapes, ft + 1, t)
+            if !buffer && !staged_pointer(raw, shapes, ft, t) { continue }
             let live_start = if buffer { rank } else { rank+1 }
             let mut free: List[u64] = []
             for word in 0u64 .. place.size / 8 {
@@ -155,14 +169,16 @@ fn suspension_points(raw: Bytes, shapes: Shapes, placements: Placements, t: u32)
     Ok((take points, spares))
 }
 
+// Whether the field being cleaned is the one whose child the node hands over next.
+fn awaited(drain: Drain) -> bool {
+    let rank = list.len(drain.joins)
+    rank < list.len(drain.points) && Some(drain.points[rank].field) == drain.field
+}
+
 fn stage_buffer(owner: u32, ft: u64, p: hcompiler.ir.ValueId, data: hcompiler.ir.ValueId, charge: hcompiler.ir.ValueId,
                 done: u32, mut b: hcompiler.ir.Body, mut out: Out, c: Cursor) -> Result[(), String] {
-    let rank = list.len(out.drain.joins)
-    if rank >= list.len(out.drain.points) || out.drain.points[rank].field != ft {
-        return Error("nested suspended cleanup")
-    }
     list.push(mut out.drain.joins, done)
-    let next = constant(mut b, mut out, rank + 1)
+    let next = constant(mut b, mut out, list.len(out.drain.joins))
     store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, next)
     let recipe = recipe_ref(mut b, mut out, Buffer(field: ft, owner: Some(owner)))
     import_call(mut b, row_of("hirsel_core_release_buffer_enqueue"), false, false,
@@ -181,43 +197,34 @@ fn release_fixed(raw: Bytes, shapes: Shapes, t: u32, boxed: bool, node: hcompile
     let request = if boxed { BoxResume(t) } else { Fixed(ty: t, env: false) }
     let descriptor = recipe_ref(mut b, mut out, request)
     let zero = constant(mut b, mut out, 0)
-    let parent = match out.drain.active {
-        None | Some(SpawnTask(..)) | Some(FieldDrop(_)) | Some(Clean(_)) => None,
-        Some(Resource(t)) => Some(t),
-        Some(Fixed(ty: owner, ..)) | Some(BoxResume(owner)) => Some(owner),
-        Some(Buffer(owner: owner, ..)) => owner,
+    // An element hands over only its counted child: the cursor has already passed it.
+    let handed = match out.drain.active {
+        Some(Fixed(ty: owner, ..)) | Some(BoxResume(owner)) => owner == t && awaited(out.drain),
+        Some(Buffer(owner: owner, ..)) => owner == Some(t) && !boxed && out.drain.field != None,
+        _ => false,
     }
-    match parent {
-        Some(owner) if owner == t => {
-            let point = match out.drain.active {
-                Some(Fixed(..)) | Some(BoxResume(_)) => {
-                    let rank = list.len(out.drain.joins)
-                    if rank >= list.len(out.drain.points) { return Error("unplanned recursive child") }
-                    list.push(mut out.drain.joins, done)
-                    let next = constant(mut b, mut out, rank+1)
-                    store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, next)
-                    next
-                },
-                _ => zero,
-            }
-            let work = hcompiler.ir.ValueId(id: 3)
-            store_word(mut b, work, 8, node)
-            store_word(mut b, work, 16, descriptor)
-            store_word(mut b, work, 24, point)
-            recipe_return(mut b, mut out, c, 0)
-        },
-        _ => {
-            let mut seen: List[u32] = []
-            if parent != None && reaches(raw, shapes, t, parent, mut seen) { return Error("mutually recursive drain") }
-            let row = row_of("hirsel_core_release")
-            if out.drain.failure != None || out.drain.active != None {
-                let failed = fresh(mut out)
-                import_call(mut b, row, true, false, [node, descriptor, zero], [failed])
-                merge_failure(mut b, mut out, failed)?
-            } else { import_call(mut b, row, true, false, [node, descriptor, zero], []) }
-            jump(mut b, mut out, c, done)
-        },
+    if handed {
+        let mut point = zero
+        if let Some(Buffer(..)) = out.drain.active {} else {
+            list.push(mut out.drain.joins, done)
+            point = constant(mut b, mut out, list.len(out.drain.joins))
+            store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, point)
+        }
+        let work = hcompiler.ir.ValueId(id: 3)
+        store_word(mut b, work, 8, node)
+        store_word(mut b, work, 16, descriptor)
+        store_word(mut b, work, 24, point)
+        recipe_return(mut b, mut out, c, 0)
+        return Ok(())
     }
+    // Any other child has a worklist of its own.
+    let row = row_of("hirsel_core_release")
+    if out.drain.failure != None || out.drain.active != None {
+        let failed = fresh(mut out)
+        import_call(mut b, row, true, false, [node, descriptor, zero], [failed])
+        merge_failure(mut b, mut out, failed)?
+    } else { import_call(mut b, row, true, false, [node, descriptor, zero], []) }
+    jump(mut b, mut out, c, done)
     Ok(())
 }
 
@@ -306,7 +313,8 @@ fn resume(raw: Bytes, shapes: Shapes, placements: Placements, request: Request, 
             clean_row(raw, shapes, placements, int.widen(t), 0, p, mut b, mut out, mut c, mut open)?
             recipe_return(mut b, mut out, c, 1)
         },
-        Buffer(field: ft, ..) => {
+        Buffer(field: ft, owner: owner) => {
+            if let Some(t) = owner && staged_element(raw, shapes, ft + 1, t) { out.drain.field = Some(ft) }
             // A live nonempty element occupies at least one byte, so the
             // high cursor bit is free under the native address-space bound.
             let mut resume_at: Option[hcompiler.ir.ValueId] = None
