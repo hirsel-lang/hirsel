@@ -276,14 +276,10 @@ pub fn read(
     if peak.note != Plain {
         return Error(string.from("GNU time reported a failed build"))
     }
-    if mode == Cold {
-        region r {
-            let Ok(doc) = std.json.parse(r, response) else {
-                return Error("the build report is not JSON")
-            }
-            let Some(result) = std.json.field(doc, "result") else {
-                return Error("the build has no result")
-            }
+    region r {
+        let doc = std.json.parse(r, response) ?=> |_| "the build report is not JSON"
+        let result = std.json.object_field(doc, "result") ?=> |_| "the build needs a result object"
+        if mode == Cold {
             let Some(counts) = std.json.field(result, "counters") else {
                 return Error("the build has no counters")
             }
@@ -291,211 +287,194 @@ pub fn read(
                 return Error("cold build did not compile its standard library")
             }
         }
-    }
-    Ok(Build(
-        mode: mode,
-        instructions: cs[0u64].value,
-        cycles: cs[1u64].value,
-        faults: cs[2u64].value,
-        wall_ns: cs[3u64].value,
-        peak_rss_bytes: peak.bytes,
-        phases: reported_phases(response)?,
-        work: reported_work(response),
-        reuse: reported_reuse(response)?,
-        artifact: host.artifact.parse_text(artifact)?,
-    ))
-}
-
-/// The reuse a `hirsel build --json --report-phases` response reports. A report that leaves any
-/// of it out is refused, because a missing count is not a zero.
-fn reported_reuse(response: String) -> Result[Reuse, String] {
-    region r {
-        let Ok(doc) = std.json.parse(r, response) else {
-            return Error("a build response is not JSON")
+        let Some(take phases) = reported_phases(result)? else {
+            return Error("the build has no phases; build with --report-phases")
         }
-        let Some(result) = std.json.field(doc, "result") else {
-            return Error("a build response has no result")
-        }
-        let (
-            Some(native),
-            Some(checks),
-            Some(rows),
-        ) = (
-            std.json.field(result, "native"),
-            std.json.field(result, "invalidation"),
-            std.json.field(result, "stages"),
-        ) else {
-            return Error("the build did not report its reuse")
-        }
-        let (
-            Ok(lowering_hits),
-            Ok(probe_hits),
-            Ok(probe_misses),
-            Ok(bodies),
-            Some(Obj(why)),
-            Some(n),
-        ) = (
-            std.json.u64_field(native, "lowering_hits"),
-            std.json.u64_field(native, "probe_hits"),
-            std.json.u64_field(native, "probe_misses"),
-            std.json.u64_field(checks, "reused"),
-            std.json.field(checks, "reasons"),
-            std.json.array_len(rows),
-        ) else {
-            return Error("the build did not count its reuse")
-        }
-        let mut by_reason: List[(String, u64)] = list.new()
-        let given = std.json.index(why)
-        let mut at = 0u64
-        while let Some((name, value)) = std.json.shown(given, at) {
-            let Some(count) = std.json.as_u64(value) else {
-                return Error("reason \(name) is not a count")
-            }
-            if !list.contains(reasons(), name) {
-                return Error("the build names the unknown reason \(name)")
-            }
-            list.push(mut by_reason, (clone(name), count))
-            at += 1u64
-        }
-        let mut stages: List[(String, u64)] = list.new()
-        let mut body_checks: Option[u64] = None
-        for i in 0u64 .. n {
-            let Some(row) = std.json.array_get(rows, i) else {
-                return Error("the stages are not an array")
-            }
-            let (
-                Ok(name),
-                Ok(within),
-            ) = (std.json.text_field(row, "name"), std.json.text_field(row, "within")) else {
-                continue
-            }
-            if within == "check" && list.contains(check_stages(), name) {
-                if let Ok(ns) = std.json.u64_field(row, "elapsed_ns") {
-                    list.push(mut stages, (clone(name), ns))
-                }
-            }
-            if within == "bodies" && name == "recheck" {
-                if let Ok(count) = std.json.u64_field(row, "count") {
-                    body_checks = Some(count)
-                }
-            }
-        }
-        let Some(ran) = body_checks else {
-            return Error("the build did not count its body checks")
-        }
-        Ok(Reuse(
-            bodies: bodies,
-            reasons: take by_reason,
-            body_checks: ran,
-            lowering_hits: lowering_hits,
-            probe_hits: probe_hits,
-            probe_misses: probe_misses,
-            stages: take stages,
+        Ok(Build(
+            mode: mode,
+            instructions: cs[0u64].value,
+            cycles: cs[1u64].value,
+            faults: cs[2u64].value,
+            wall_ns: cs[3u64].value,
+            peak_rss_bytes: peak.bytes,
+            phases: take phases,
+            work: reported_work(doc, result)?,
+            reuse: reported_reuse(result, reported_stages(result)?)?,
+            artifact: host.artifact.parse_text(artifact)?,
         ))
     }
 }
 
-/// The phases a `hirsel build --json --report-phases` response measured, in its order, as
-/// `Build.phases`. A phase the build did not measure is absent.
-pub fn reported_phases(response: String) -> Result[List[(String, u64)], String] {
+type Stage: key {
+    name: String,
+    within: Option[String],
+    elapsed_ns: Option[u64],
+    count: Option[u64]
+}
+
+fn reported_stages(result: std.json.Json) -> Result[List[Stage], String] {
+    let Some(items) = std.json.field(result, "stages") else {
+        return Ok([])
+    }
+    let Arr(rows) = items else {
+        return Error("build stages are not an array")
+    }
+    let mut out: List[Stage] = []
+    for row in rows {
+        let i = list.len(out)
+        let name = std.json.text_field(row, "name") ?=> |_| "stage \(i) needs a string name"
+        let Some(parent) = std.json.field(row, "within") else {
+            return Error("stage \(i) (\(name)) lacks within")
+        }
+        let within = match parent {
+            Null => None,
+            _ => {
+                let Some(s) = std.json.as_text(parent) else {
+                    return Error("stage \(i) (\(name)) needs a string or null within")
+                }
+                Some(string.from(s))
+            },
+        }
+        let elapsed = std.json.opt_u64_field(row, "elapsed_ns")
+            ?=> |_| "stage \(i) (\(name)) has invalid elapsed_ns"
+        let count = std.json.opt_u64_field(row, "count")
+            ?=> |_| "stage \(i) (\(name)) has invalid count"
+        list.push(
+            mut out,
+            Stage(name: take name, within: take within, elapsed_ns: elapsed, count: count),
+        )
+    }
+    Ok(take out)
+}
+
+fn reported_reuse(result: std.json.Json, rows: List[Stage]) -> Result[Reuse, String] {
+    let (
+        Some(native),
+        Some(checks),
+    ) = (std.json.field(result, "native"), std.json.field(result, "invalidation")) else {
+        return Error("the build did not report its reuse")
+    }
+    let (
+        Ok(lowering_hits),
+        Ok(probe_hits),
+        Ok(probe_misses),
+        Ok(bodies),
+        Some(Obj(why)),
+    ) = (
+        std.json.u64_field(native, "lowering_hits"),
+        std.json.u64_field(native, "probe_hits"),
+        std.json.u64_field(native, "probe_misses"),
+        std.json.u64_field(checks, "reused"),
+        std.json.field(checks, "reasons"),
+    ) else {
+        return Error("the build did not count its reuse")
+    }
+    let mut by_reason: List[(String, u64)] = list.new()
+    let given = std.json.index(why)
+    let mut at = 0u64
+    while let Some((name, value)) = std.json.shown(given, at) {
+        let Some(count) = std.json.as_u64(value) else {
+            return Error("reason \(name) is not a count")
+        }
+        if !list.contains(reasons(), name) {
+            return Error("the build names the unknown reason \(name)")
+        }
+        list.push(mut by_reason, (clone(name), count))
+        at += 1u64
+    }
+    let mut stages: List[(String, u64)] = []
+    let mut body_checks: Option[u64] = None
+    for row in rows {
+        if row.within == Some("check") && list.contains(check_stages(), row.name) {
+            if let Some(ns) = row.elapsed_ns {
+                list.push(mut stages, (clone(row.name), ns))
+            }
+        }
+        if row.within == Some("bodies") && row.name == "recheck" {
+            body_checks = row.count
+        }
+    }
+    let Some(ran) = body_checks else {
+        return Error("the build did not count its body checks")
+    }
+    Ok(Reuse(
+        bodies: bodies,
+        reasons: take by_reason,
+        body_checks: ran,
+        lowering_hits: lowering_hits,
+        probe_hits: probe_hits,
+        probe_misses: probe_misses,
+        stages: take stages,
+    ))
+}
+
+fn reported_phases(result: std.json.Json) -> Result[Option[List[(String, u64)]], String] {
+    let Some(items) = std.json.field(result, "phases") else {
+        return Ok(None)
+    }
+    let Arr(rows) = items else {
+        return Error("build phases are not an array")
+    }
+    let mut out: List[(String, u64)] = []
+    for row in rows {
+        let i = list.len(out)
+        let name = std.json.text_field(row, "name") ?=> |_| "phase \(i) needs a string name"
+        let ns = std.json.u64_field(row, "ns") ?=> |_| "phase \(i) (\(name)) has invalid ns"
+        list.push(mut out, (take name, ns))
+    }
+    Ok(Some(take out))
+}
+
+pub type Measurements: key {
+    times: Option[List[(String, u64)]],
+    work: List[(String, u64)]
+}
+
+/// The compiler's phases followed by timed PHASE/STAGE rows, and work from the same response.
+/// An omitted phases report differs from one with no measured phases.
+pub fn reported_times(response: String) -> Result[Measurements, String] {
     region r {
-        let Ok(doc) = std.json.parse(r, response) else {
-            return Error(string.from("a build response is not JSON"))
+        let doc = std.json.parse(r, response) ?=> |_| "the build report is not JSON"
+        let result = std.json.object_field(doc, "result") ?=> |_| "the build needs a result object"
+        let rows = reported_stages(result)?
+        let times = match reported_phases(result)? {
+            None => None,
+            Some(take phases) => {
+                let mut out = take phases
+                for row in rows {
+                    if let (Some(within), Some(ns)) = (row.within, row.elapsed_ns) {
+                        list.push(mut out, ("\(within)/\(row.name)", ns))
+                    }
+                }
+                Some(take out)
+            },
         }
-        let Some(result) = std.json.field(doc, "result") else {
-            return Error(string.from("a build response has no result"))
-        }
-        let Some(items) = std.json.field(result, "phases") else {
-            return Error(string.from("a build response has no phases; build with --report-phases"))
-        }
-        let Some(n) = std.json.array_len(items) else {
-            return Error(string.from("build phases are not an array"))
-        }
-        let mut out: List[(String, u64)] = list.new()
-        for i in 0u64 .. n {
-            let Some(item) = std.json.array_get(items, i) else {
-                return Error(string.from("build phases are not an array"))
-            }
-            let (
-                Some(name_v),
-                Some(ns_v),
-            ) = (std.json.field(item, "name"), std.json.field(item, "ns")) else {
-                return Error(string.from("a build phase lacks name or ns"))
-            }
-            let (Some(name), Some(ns)) = (std.json.as_text(name_v), std.json.as_u64(ns_v)) else {
-                return Error(string.from("a build phase name is not text or its ns not a count"))
-            }
-            list.push(mut out, (string.from(name), ns))
-        }
-        Ok(take out)
+        Ok(Measurements(times: take times, work: reported_work(doc, result)?))
     }
 }
 
-/// A build's phases, then each stage that ran within one, named `PHASE/STAGE`.
-pub fn reported_times(response: String) -> Result[List[(String, u64)], String] {
-    let mut out = reported_phases(response)?
-    region r {
-        let Ok(doc) = std.json.parse(r, response) else {
-            return Ok(take out)
-        }
-        let Some(result) = std.json.field(doc, "result") else {
-            return Ok(take out)
-        }
-        let Some(stages) = std.json.field(result, "stages") else {
-            return Ok(take out)
-        }
-        for i in 0u64 .. option.unwrap_or(std.json.array_len(stages), 0) {
-            let Some(item) = std.json.array_get(stages, i) else {
-                break
+fn reported_work(doc: std.json.Json, result: std.json.Json) -> Result[List[(String, u64)], String] {
+    let mut out: List[(String, u64)] = []
+    if std.json.text_field(doc, "command") == Ok("check") {
+        for (name, field) in [("definitions", "checked_definitions"), ("rechecked", "rechecked")] {
+            let count = std.json.opt_u64_field(result, field)
+                ?=> |_| "invalid check counter \(field)"
+            if let Some(n) = count {
+                list.push(mut out, (clone(name), n))
             }
-            let (
-                Ok(name),
-                Ok(within),
-                Some(ns_v),
-            ) = (
-                std.json.text_field(item, "name"),
-                std.json.text_field(item, "within"),
-                std.json.field(item, "elapsed_ns"),
-            ) else {
-                continue
-            }
-            let Some(ns) = std.json.as_u64(ns_v) else {
-                continue
-            }
-            list.push(mut out, ("\(within)/\(name)", ns))
         }
-        Ok(take out)
-    }
-}
-
-/// The `work` counts a `hirsel build --json` response reports. One it lacks is left out.
-pub fn reported_work(response: String) -> List[(String, u64)] {
-    let mut out: List[(String, u64)] = list.new()
-    region r {
-        let Ok(doc) = std.json.parse(r, response) else {
-            return out
+    } else if let Some(counts) = std.json.field(result, "counters") {
+        let Obj(_) = counts else {
+            return Error("build counters are not an object")
         }
-        let Some(result) = std.json.field(doc, "result") else {
-            return out
-        }
-        if std.json.text_field(doc, "command") == Ok(string.from("check")) {
-            for (
-                name,
-                field,
-            ) in [("definitions", "checked_definitions"), ("rechecked", "rechecked")] {
-                if let Ok(n) = std.json.u64_field(result, field) {
-                    list.push(mut out, (clone(name), n))
-                }
-            }
-        } else if let Some(counts) = std.json.field(result, "counters") {
-            for name in work() {
-                if let Ok(n) = std.json.u64_field(counts, name) {
-                    list.push(mut out, (clone(name), n))
-                }
+        for name in work() {
+            let count = std.json.opt_u64_field(counts, name) ?=> |_| "invalid build counter \(name)"
+            if let Some(n) = count {
+                list.push(mut out, (clone(name), n))
             }
         }
     }
-    out
+    Ok(take out)
 }
 
 /// The claim a build supports. A cold build checked every body, compiled units and reused none; an
