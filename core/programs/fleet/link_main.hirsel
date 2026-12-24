@@ -10,6 +10,14 @@ const PLACE_BATCH_LIMIT: u64 = 1024u64
 
 const PLACE_RESEND_NS: u64 = 50000000u64
 
+/// Longer than the host holds an unchanged wait, so only a host that stopped
+/// answering reaches it.
+const WATCH_MS: u64 = 4000u64
+
+const WATCH_BACKOFF_NS: u64 = 100000000u64
+
+const WATCH_FRAME: u64 = 4096u64
+
 type InFlight {
     seq: u64,
     request: Bytes,
@@ -69,7 +77,7 @@ fn resend_wants(
     mut hub: host_links.HostLinks,
     controller: u64,
     mut wants: List[InFlight],
-) waits {
+) -> bool waits {
     let mut kept: List[InFlight] = list.new()
     for w in wants {
         if host.mono_ns(c) - w.sent_ns < PLACE_RESEND_NS {
@@ -93,7 +101,152 @@ fn resend_wants(
             }
         }
     }
+    let dropped = list.len(kept) < list.len(wants)
     wants = take kept
+    dropped
+}
+
+/// One repeated host question. `due` asks it again; `owed` holds that until the
+/// current pass over its cursor ends, so no pass stops at a row still waiting
+/// for the controller.
+type Sweep {
+    due: bool,
+    owed: bool
+}
+
+fn sweep() -> Sweep {
+    Sweep(due: true, owed: false)
+}
+
+fn sweep_again(mut s: Sweep, midway: bool) {
+    s.due = true
+    s.owed = s.owed || midway
+}
+
+fn swept(mut s: Sweep, found: bool, ended: bool) {
+    s.owed = s.owed || found
+    if ended {
+        s.due = s.owed
+        s.owed = false
+    }
+}
+
+/// What the link still has to ask its host, and what it waits on the controller for.
+type Desk {
+    window: u64,
+    node: bool,
+    wants: List[InFlight],
+    want_more: bool,
+    approval: Sweep,
+    execution: Sweep,
+    fork_seat: Sweep,
+    fork_seat_cursor: Option[Bytes],
+    fork_source: Sweep,
+    fork_source_cursor: Option[Bytes],
+    cut_pin: Sweep,
+    cut_pin_cursor: Option[Bytes],
+    places: Sweep,
+    release: Sweep,
+    needs_ns: u64,
+    horizon: bool,
+    horizon_flight: Option[(u64, List[Bytes], u64)],
+    stream: Sweep,
+    stream_cursor: u64,
+    registration_due: bool,
+    registration: Sweep,
+    registration_all: bool,
+    cursor: Option[platform.operator.RegistrationKey],
+    pending: Option[live.RegistrationOffer],
+    pending_due: Option[u64],
+    reported_ns: u64,
+}
+
+fn open_desk(window: u64) -> Desk {
+    Desk(
+        window,
+        node: true,
+        wants: list.new(),
+        want_more: true,
+        approval: sweep(),
+        execution: sweep(),
+        fork_seat: sweep(),
+        fork_seat_cursor: None,
+        fork_source: sweep(),
+        fork_source_cursor: None,
+        cut_pin: sweep(),
+        cut_pin_cursor: None,
+        places: sweep(),
+        release: sweep(),
+        needs_ns: 0u64,
+        horizon: true,
+        horizon_flight: None,
+        stream: sweep(),
+        stream_cursor: 0u64,
+        registration_due: true,
+        registration: sweep(),
+        registration_all: true,
+        cursor: None,
+        pending: None,
+        pending_due: None,
+        reported_ns: 0u64,
+    )
+}
+
+/// Makes every question due. `changed` also offers every registration again; the
+/// fallback offers only the next one.
+fn ask_again(mut d: Desk, changed: bool) {
+    d.node = true
+    d.want_more = true
+    d.horizon = true
+    d.registration_due = true
+    sweep_again(mut d.approval, false)
+    sweep_again(mut d.execution, false)
+    sweep_again(mut d.places, false)
+    sweep_again(mut d.release, false)
+    sweep_again(mut d.fork_seat, option.is_some(d.fork_seat_cursor))
+    sweep_again(mut d.fork_source, option.is_some(d.fork_source_cursor))
+    sweep_again(mut d.cut_pin, option.is_some(d.cut_pin_cursor))
+    sweep_again(mut d.stream, d.stream_cursor != 0u64)
+    sweep_again(mut d.registration, changed && option.is_some(d.cursor))
+    d.registration_all = d.registration_all || changed
+}
+
+/// Holds one question open at the host and passes each answer on: `true` for a
+/// change, `false` for the fallback. The full channel holds back the next wait,
+/// and the version sent with it brings any change made meanwhile.
+fn watch_host(n: Net, c: Clock, take to: Sender[bool]) waits {
+    let mut seen = 0u64
+    loop {
+        let answer = platform.operator.exchange(
+            n,
+            "host",
+            "fleet-link.sock",
+            LinkWaitAsk(seen),
+            WATCH_FRAME,
+            At(c, std.clock.deadline_after_ms(host.mono_ns(c), WATCH_MS)),
+        )
+        let changed = match answer {
+            Some(LinkWaitAnswer(version)) => {
+                let moved = version != seen
+                seen = version
+                moved
+            },
+            _ => {
+                seen = 0u64
+                std.clock.sleep_ns(c, WATCH_BACKOFF_NS)
+                true
+            },
+        }
+        if let Error(_) = channel.send(to, changed) {
+            return
+        }
+    }
+}
+
+fn hear_host(mut d: Desk, from: Receiver[bool]) {
+    if let Ok(changed) = channel.try_receive(from) {
+        ask_again(mut d, changed)
+    }
 }
 
 fn want_answered(mut wants: List[InFlight], place: u64) -> bool {
@@ -108,6 +261,222 @@ fn want_answered(mut wants: List[InFlight], place: u64) -> bool {
     }
     wants = take kept
     found
+}
+
+fn ask_needs(n: Net, c: Clock, mut hub: host_links.HostLinks, controller: u64, mut d: Desk) waits {
+    if d.want_more {
+        d.want_more = false
+        send_wants(n, c, mut hub, controller, d.window, mut d.wants)
+    }
+    if d.approval.due {
+        let mut found = false
+        if let Some(
+            ExecutionApprovalNeedAnswer(Some(take body)),
+        ) = ask_host(n, c, ExecutionApprovalNeedAsk) {
+            found = true
+            live.send_stream(mut hub, controller, ExecutionCandidateAsk(take body))
+        }
+        swept(mut d.approval, found, true)
+    }
+    if d.execution.due {
+        let mut found = false
+        if let Some(ExecutionNeedAnswer(Some(take body))) = ask_host(n, c, ExecutionNeedAsk) {
+            found = true
+            live.send_stream(mut hub, controller, ExecutionAsk(take body))
+        }
+        swept(mut d.execution, found, true)
+    }
+    if d.fork_seat.due {
+        let mut found = false
+        let mut after: Option[Bytes] = None
+        if let Some(
+            ForkSeatNeedAnswer(next, cursor),
+        ) = ask_host(n, c, ForkSeatNeedAsk(clone(d.fork_seat_cursor))) {
+            after = take cursor
+            if let Some(take work) = take next {
+                found = true
+                let frame: live.Wire = match take work {
+                    ReserveNumber(take q, take sig) => ReserveForkWant(take q, take sig),
+                    WithdrawNumber(
+                        take q,
+                        take proof,
+                        take sig,
+                    ) => AbortFork(take q, take proof, take sig),
+                    InspectNumber(take body, take sig) => InspectFork(take body, take sig),
+                    FinishNumber(take body, take sig) => FinishFork(take body, take sig),
+                }
+                live.send_stream(mut hub, controller, take frame)
+            }
+        }
+        swept(mut d.fork_seat, found, option.is_none(after))
+        d.fork_seat_cursor = take after
+    }
+    if d.fork_source.due {
+        let mut found = false
+        let mut after: Option[Bytes] = None
+        if let Some(
+            ForkSourceNeedAnswer(next, cursor),
+        ) = ask_host(n, c, ForkSourceNeedAsk(clone(d.fork_source_cursor))) {
+            after = take cursor
+            if let Some((take query, take sig)) = take next {
+                found = true
+                live.send_stream(mut hub, controller, ForkSourceAsk(take query, take sig))
+            }
+        }
+        swept(mut d.fork_source, found, option.is_none(after))
+        d.fork_source_cursor = take after
+    }
+    if d.cut_pin.due {
+        let mut found = false
+        let mut after: Option[Bytes] = None
+        if let Some(
+            CutPinNeedAnswer(next, cursor),
+        ) = ask_host(n, c, CutPinNeedAsk(clone(d.cut_pin_cursor))) {
+            after = take cursor
+            if let Some((take query, take sig)) = take next {
+                found = true
+                live.send_stream(mut hub, controller, CutPinAsk(take query, take sig))
+            }
+        }
+        swept(mut d.cut_pin, found, option.is_none(after))
+        d.cut_pin_cursor = take after
+    }
+    if d.places.due {
+        let mut places_after = 0u64
+        for _ in 0u64 .. d.window {
+            let Some(
+                PlacesNeedAnswer(Some((seq, take ask, take sig))),
+            ) = ask_host(n, c, PlacesNeedAsk(places_after)) else {
+                break
+            }
+            places_after = seq
+            live.send_stream(mut hub, controller, PlacesAskFrame(take ask, take sig))
+        }
+        swept(mut d.places, places_after != 0u64, true)
+    }
+    if d.release.due {
+        let mut found = false
+        if let Some(
+            HorizonReleaseNeedAnswer(Some(take release)),
+        ) = ask_host(n, c, HorizonReleaseNeedAsk) {
+            found = true
+            live.send_stream(mut hub, controller, HorizonReleaseAsk(take release))
+        }
+        swept(mut d.release, found, true)
+    }
+}
+
+fn ask_horizon(
+    n: Net,
+    c: Clock,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    mut d: Desk,
+) waits {
+    let resend: Option[(u64, List[Bytes])] = match d.horizon_flight {
+        None => None,
+        Some((req_id, scopes, sent_ns)) => if host.mono_ns(c) - sent_ns >= PLACE_RESEND_NS {
+            Some((req_id, clone(scopes)))
+        } else {
+            None
+        },
+    }
+    if let Some((req_id, take scopes)) = take resend {
+        d.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
+        live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
+    } else if d.horizon && option.is_none(d.horizon_flight) {
+        d.horizon = false
+        if let Some(
+            HorizonTimeNeedAnswer(Some((req_id, take scopes))),
+        ) = ask_host(n, c, HorizonTimeNeedAsk) {
+            d.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
+            live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
+        }
+    }
+}
+
+fn ask_registrations(
+    n: Net,
+    c: Clock,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    mut d: Desk,
+) waits {
+    if option.is_none(d.pending) && d.registration_due {
+        d.registration_due = false
+        if let Some(
+            RegistrationDueAnswer(Some((seq, due_row))),
+        ) = ask_host(n, c, RegistrationDueAsk(0u64)) {
+            d.registration_due = true
+            d.pending = Some(live.offer_registration(due_row))
+            d.pending_due = Some(seq)
+        }
+    }
+    if option.is_none(d.pending) && d.registration.due {
+        let mut ended = !d.registration_all
+        match ask_host(n, c, RegistrationAsk(clone(d.cursor))) {
+            Some(RegistrationAnswer(Some(row_offer))) => {
+                d.pending = Some(live.offer_registration(row_offer))
+            },
+            _ => {
+                d.cursor = None
+                ended = true
+            },
+        }
+        swept(mut d.registration, false, ended)
+        d.registration_all = d.registration_all && d.registration.due
+    }
+    if let Some(offer) = view d.pending {
+        live.send_registration(mut hub, controller, offer)
+    }
+}
+
+fn ask_streams(
+    n: Net,
+    c: Clock,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    mut d: Desk,
+) waits {
+    if !d.stream.due {
+        return
+    }
+    let mut found = false
+    d.stream_cursor = match ask_host(n, c, StreamNeedAsk(d.stream_cursor)) {
+        Some(StreamNeedAnswer(got, next_cursor)) => {
+            if let Some(take request) = take got {
+                found = true
+                live.send_stream(mut hub, controller, StreamAsk(take request))
+            }
+            next_cursor
+        },
+        _ => 0u64,
+    }
+    swept(mut d.stream, found, d.stream_cursor == 0u64)
+}
+
+/// Asks the host every question that is due, and sends again what the controller
+/// has not answered in time.
+fn ask_host_due(
+    n: Net,
+    c: Clock,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    mut d: Desk,
+) waits {
+    ask_horizon(n, c, mut hub, controller, mut d)
+    if resend_wants(n, c, mut hub, controller, mut d.wants) {
+        d.want_more = true
+    }
+    if host.mono_ns(c) - d.needs_ns >= PLACE_RESEND_NS {
+        d.needs_ns = host.mono_ns(c)
+        ask_needs(n, c, mut hub, controller, mut d)
+    }
+    if host.mono_ns(c) - d.reported_ns >= REPORT_NS {
+        d.reported_ns = host.mono_ns(c)
+        ask_registrations(n, c, mut hub, controller, mut d)
+        ask_streams(n, c, mut hub, controller, mut d)
+    }
 }
 
 fn refuse(err: Stderr, text: String, status: u8) -> Exit waits {
@@ -299,20 +668,15 @@ pub fn main(
     let mut incoming: List[host_links.Incoming] = list.new()
     let mut settled: Option[(u64, u64, live.Outcome)] = None
     let mut moved: Option[(u64, u64)] = None
-    let mut cursor: Option[platform.operator.RegistrationKey] = None
-    let mut pending: Option[live.RegistrationOffer] = None
-    let mut pending_due: Option[u64] = None
-    let mut wants: List[InFlight] = list.new()
     let mut sample: NodeSample = Unknown
     let mut checked = 0u64
+    let mut polled = 0u64
+    let mut joined_controller = false
     let mut reported = 0u64
+    let mut desk = open_desk(window)
+    let (woken, wakes): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let _watch = task.spawn(tasks, bytes 1048576u64, n, c, take woken, watch_host)
     let mut frames = live.stream_frames()
-    let mut stream_cursor = 0u64
-    let mut fork_number_cursor: Option[Bytes] = None
-    let mut cut_pin_cursor: Option[Bytes] = None
-    let mut fork_cursor: Option[Bytes] = None
-    let mut horizon_release_sent_ns = 0u64
-    let mut horizon_flight: Option[(u64, List[Bytes], u64)] = None
     let Some(take route_state) = live.route_host(r, tasks) else {
         return Error(refuse(err, "the ingress route stream did not start", 70u8))
     }
@@ -343,14 +707,19 @@ pub fn main(
                 Error(take active) => take active,
                 Ok(_) => return Error(refuse(err, "joined catalog session stopped", 75)),
             }
+        }
+        if desk.node && (polled == 0u64 || host.mono_ns(c) - polled >= NODE_POLL_NS) {
+            polled = host.mono_ns(c)
+            desk.node = false
             let poll = match ask_host(n, c, NodeAsk) {
                 Some(NodeAnswer(status)) => {
                     ready = status.enrolled == Some(node)
                         && status.incarnation == incarnation
                         && status.journal_ready
-                    Some((status.metadata_bytes, live.node_gauge(status, checked)))
+                    Some((status.metadata_bytes, live.node_gauge(status, polled)))
                 },
                 _ => {
+                    desk.node = true
                     ready = false
                     None
                 },
@@ -362,6 +731,12 @@ pub fn main(
         ) = host_links.drive(mut hub, mut socket, c, host.mono_ns(c) + TURN_NS, mut incoming) {
             return Error(refuse(err, "the Fleet links failed", 70u8))
         }
+        let connected = host_links.connected(hub, controller)
+        if connected && !joined_controller {
+            ask_again(mut desk, true)
+        }
+        joined_controller = connected
+        hear_host(mut desk, wakes)
         compute_host.report(mut reporter, mut hub, controller, keys, c, ready)
         if !live.route_host_drive(mut routes, mut hub, c) {
             return Error(refuse(err, "the ingress route stream ended", 70u8))
@@ -510,14 +885,14 @@ pub fn main(
                 }
                 if let Some(PlaceRefused(refusal)) = stream {
                     let mut kept: List[InFlight] = list.new()
-                    for w in wants {
+                    for w in desk.wants {
                         if w.request != refusal.request {
                             list.push(mut kept, clone(w))
                         }
                     }
-                    wants = take kept
+                    desk.wants = take kept
                     let _ = ask_host(n, c, PlaceRefusedAsk(clone(refusal)))
-                    send_wants(n, c, mut hub, controller, window, mut wants)
+                    send_wants(n, c, mut hub, controller, desk.window, mut desk.wants)
                     continue
                 }
                 if let Some(response) = view stream {
@@ -563,12 +938,12 @@ pub fn main(
                     continue
                 }
                 if let Some(HorizonTimesAnswer(req_id, take entries)) = take stream {
-                    let matches = match horizon_flight {
+                    let matches = match desk.horizon_flight {
                         Some((id, _, _)) => id == req_id,
                         None => false,
                     }
                     if matches {
-                        horizon_flight = None
+                        desk.horizon_flight = None
                         let mut pairs: List[platform.operator.HorizonTimeReply] = list.new()
                         for entry in entries {
                             list.push(
@@ -592,7 +967,12 @@ pub fn main(
                         if let Some(
                             HorizonTimeNeedAnswer(Some((next_id, take next_scopes))),
                         ) = ask_host(n, c, HorizonTimeNeedAsk) {
-                            horizon_flight = Some((next_id, clone(next_scopes), host.mono_ns(c)))
+                            desk
+                                .horizon_flight = Some((
+                                next_id,
+                                clone(next_scopes),
+                                host.mono_ns(c),
+                            ))
                             live.send_stream(
                                 mut hub,
                                 controller,
@@ -603,15 +983,15 @@ pub fn main(
                     continue
                 }
                 if let Some(RegistrationAck(digest, offset)) = live.decode(data) {
-                    let finished = match pending {
+                    let finished = match desk.pending {
                         Some(mut offer) => live.registration_ack(mut offer, digest, offset),
                         None => false,
                     }
                     if finished {
-                        let Some(take done) = replace(mut pending, None) else {
+                        let Some(take done) = replace(mut desk.pending, None) else {
                             fail("acknowledged registration disappeared")
                         }
-                        match replace(mut pending_due, None) {
+                        match replace(mut desk.pending_due, None) {
                             Some(seq) => {
                                 let _ = ask_host(n, c, RegistrationDoneAsk(seq))
                                 if let Some(
@@ -619,12 +999,12 @@ pub fn main(
                                 ) = ask_host(n, c, RegistrationDueAsk(0u64)) {
                                     let offer = live.offer_registration(due_row)
                                     live.send_registration(mut hub, controller, offer)
-                                    pending = Some(take offer)
-                                    pending_due = Some(next)
+                                    desk.pending = Some(take offer)
+                                    desk.pending_due = Some(next)
                                 }
                             },
                             None => {
-                                cursor = Some(clone(done.key))
+                                desk.cursor = Some(clone(done.key))
                             },
                         }
                     }
@@ -645,8 +1025,8 @@ pub fn main(
             ) = live.assign_order(from, controller, data) else {
                 continue
             }
-            if want_answered(mut wants, place) {
-                send_wants(n, c, mut hub, controller, window, mut wants)
+            if want_answered(mut desk.wants, place) {
+                send_wants(n, c, mut hub, controller, desk.window, mut desk.wants)
             }
             if let Some((p, g, known)) = settled {
                 if p == place && g == order.generation {
@@ -659,124 +1039,10 @@ pub fn main(
                 settled = Some((place, order.generation, take outcome))
             }
         }
-        resend_wants(n, c, mut hub, controller, mut wants)
-        if host.mono_ns(c) - horizon_release_sent_ns >= PLACE_RESEND_NS {
-            horizon_release_sent_ns = host.mono_ns(c)
-            if let Some(
-                ExecutionApprovalNeedAnswer(Some(take body)),
-            ) = ask_host(n, c, ExecutionApprovalNeedAsk) {
-                live.send_stream(mut hub, controller, ExecutionCandidateAsk(take body))
-            }
-            if let Some(ExecutionNeedAnswer(Some(take body))) = ask_host(n, c, ExecutionNeedAsk) {
-                live.send_stream(mut hub, controller, ExecutionAsk(take body))
-            }
-            if let Some(
-                ForkSeatNeedAnswer(next, cursor),
-            ) = ask_host(n, c, ForkSeatNeedAsk(clone(fork_number_cursor))) {
-                fork_number_cursor = take cursor
-                if let Some(take work) = take next {
-                    let frame: live.Wire = match take work {
-                        ReserveNumber(take q, take sig) => ReserveForkWant(take q, take sig),
-                        WithdrawNumber(
-                            take q,
-                            take proof,
-                            take sig,
-                        ) => AbortFork(take q, take proof, take sig),
-                        InspectNumber(take body, take sig) => InspectFork(take body, take sig),
-                        FinishNumber(take body, take sig) => FinishFork(take body, take sig),
-                    }
-                    live.send_stream(mut hub, controller, take frame)
-                }
-            }
-            if let Some(
-                ForkSourceNeedAnswer(next, cursor),
-            ) = ask_host(n, c, ForkSourceNeedAsk(clone(fork_cursor))) {
-                fork_cursor = take cursor
-                if let Some((take query, take sig)) = take next {
-                    live.send_stream(mut hub, controller, ForkSourceAsk(take query, take sig))
-                }
-            }
-            if let Some(
-                CutPinNeedAnswer(next, cursor),
-            ) = ask_host(n, c, CutPinNeedAsk(clone(cut_pin_cursor))) {
-                cut_pin_cursor = take cursor
-                if let Some((take query, take sig)) = take next {
-                    live.send_stream(mut hub, controller, CutPinAsk(take query, take sig))
-                }
-            }
-            let mut places_after = 0u64
-            for _ in 0u64 .. window {
-                let Some(
-                    PlacesNeedAnswer(Some((seq, take ask, take sig))),
-                ) = ask_host(n, c, PlacesNeedAsk(places_after)) else {
-                    break
-                }
-                places_after = seq
-                live.send_stream(mut hub, controller, PlacesAskFrame(take ask, take sig))
-            }
-            if let Some(
-                HorizonReleaseNeedAnswer(Some(take release)),
-            ) = ask_host(n, c, HorizonReleaseNeedAsk) {
-                live.send_stream(mut hub, controller, HorizonReleaseAsk(take release))
-            }
-        }
-        let resend_horizon: Option[(u64, List[Bytes])] = match horizon_flight {
-            None => None,
-            Some((req_id, scopes, sent_ns)) => if host.mono_ns(c) - sent_ns >= PLACE_RESEND_NS {
-                Some((req_id, clone(scopes)))
-            } else {
-                None
-            },
-        }
-        if let Some((req_id, take resend_scopes)) = take resend_horizon {
-            horizon_flight = Some((req_id, clone(resend_scopes), host.mono_ns(c)))
-            live.send_stream(mut hub, controller, HorizonTimes(req_id, take resend_scopes))
-        } else if option.is_none(horizon_flight) {
-            if let Some(
-                HorizonTimeNeedAnswer(Some((req_id, take scopes))),
-            ) = ask_host(n, c, HorizonTimeNeedAsk) {
-                horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
-                live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
-            }
-        }
+        ask_host_due(n, c, mut hub, controller, mut desk)
         if host.mono_ns(c) - reported >= REPORT_NS {
             reported = host.mono_ns(c)
             report_node(mut hub, controller, sample, std.clock.boot_ns(c))
-            send_wants(n, c, mut hub, controller, window, mut wants)
-            if let None = pending {
-                if let Some(
-                    RegistrationDueAnswer(Some((seq, due_row))),
-                ) = ask_host(n, c, RegistrationDueAsk(0u64)) {
-                    pending = Some(live.offer_registration(due_row))
-                    pending_due = Some(seq)
-                }
-            }
-            if let None = pending {
-                if let Some(
-                    RegistrationAnswer(next),
-                ) = ask_host(n, c, RegistrationAsk(clone(cursor))) {
-                    match next {
-                        Some(row_offer) => {
-                            pending = Some(live.offer_registration(row_offer))
-                        },
-                        None => {
-                            cursor = None
-                        },
-                    }
-                }
-            }
-            if let Some(offer) = view pending {
-                live.send_registration(mut hub, controller, offer)
-            }
-            stream_cursor = match ask_host(n, c, StreamNeedAsk(stream_cursor)) {
-                Some(StreamNeedAnswer(got, next_cursor)) => {
-                    if let Some(take request) = take got {
-                        live.send_stream(mut hub, controller, StreamAsk(take request))
-                    }
-                    next_cursor
-                },
-                _ => 0u64,
-            }
         }
     }
 }

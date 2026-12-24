@@ -3,6 +3,66 @@ type LinkHostMock: send {
     wants: List[(u64, platform.operator.PlaceWant)],
     need_asks: Sender[u64],
     replies: Receiver[platform.operator.Answer],
+    idle: Option[IdleHost],
+}
+
+type LateChange: key = NoChange | AfterFallback | AfterQuestion | Changed
+
+/// The waiting half of the mock: the host's own version record, and one new
+/// horizon ask that arrives just after a question found nothing.
+type IdleHost: send {
+    clock: Clock,
+    work: platform.operator.LinkWork,
+    parked: Option[WriteHalf],
+    delayed: Option[(WriteHalf, u64)],
+    late: LateChange,
+    changed: Sender[u64],
+    questions: Sender[u64],
+}
+
+fn answer_mock(mut w: WriteHalf, answer: platform.operator.Answer) waits {
+    let reply = option.unwrap(platform.operator.encode_answer(answer, platform.operator.MAX_FRAME))
+    let _ = platform.operator.send_frame(mut w, reply, Never)
+}
+
+fn wait_mock(mut h: IdleHost, take w: WriteHalf, seen: u64) waits {
+    let mut writer = take w
+    match platform.operator.link_wait(mut h.work, 1u64, seen, host.mono_ns(h.clock)) {
+        Some((_, version)) => answer_mock(mut writer, LinkWaitAnswer(version)),
+        None => {
+            h.parked = Some(take writer)
+        },
+    }
+}
+
+fn lapse_mock(mut h: IdleHost) waits {
+    if let Some((_, version)) = platform.operator.link_lapsed(mut h.work, host.mono_ns(h.clock)) {
+        if let Some(take w) = replace(mut h.parked, None) {
+            let mut writer = take w
+            answer_mock(mut writer, LinkWaitAnswer(version))
+        }
+        if h.late == AfterFallback {
+            h.late = AfterQuestion
+        }
+    }
+}
+
+fn horizon_mock(mut h: IdleHost, take w: WriteHalf) waits {
+    let mut writer = take w
+    if h.late == Changed {
+        h.late = NoChange
+        answer_mock(mut writer, HorizonTimeNeedAnswer(Some((1u64, [want_scope()]))))
+        return
+    }
+    answer_mock(mut writer, HorizonTimeNeedAnswer(None))
+    if h.late == AfterQuestion {
+        h.late = Changed
+        let _ = channel.send(h.changed, host.mono_ns(h.clock))
+        let _ = platform.operator.link_changed(mut h.work)
+        if let Some((take held, seen)) = replace(mut h.delayed, None) {
+            wait_mock(mut h, take held, seen)
+        }
+    }
 }
 
 fn link_mock_node() -> platform.operator.Node {
@@ -36,8 +96,22 @@ fn link_mock_node() -> platform.operator.Node {
 fn serve_link_host(take mock: LinkHostMock) waits {
     let mut m = take mock
     loop {
-        let Ok(take socket) = host.accept_unix(mut m.listener, Never) else {
-            return
+        let until: Until = match view m.idle {
+            Some(h) => match platform.operator.link_until(h.work) {
+                Some(at) => At(h.clock, at),
+                None => Never,
+            },
+            None => Never,
+        }
+        let socket = match host.accept_unix(mut m.listener, until) {
+            Ok(take socket) => take socket,
+            Error(TimedOut) => {
+                if let Some(mut h) = m.idle {
+                    lapse_mock(mut h)
+                }
+                continue
+            },
+            Error(_) => return,
         }
         let (take rd, take wr) = net.split(take socket)
         let mut r = take rd
@@ -45,7 +119,23 @@ fn serve_link_host(take mock: LinkHostMock) waits {
         let Some(take body) = platform.operator.read_frame(mut r, Never) else {
             continue
         }
-        let answer: platform.operator.Answer = match platform.operator.decode_ask(body) {
+        let asked = platform.operator.decode_ask(body)
+        if let Some(mut h) = m.idle {
+            let _ = channel.send(h.questions, 1u64)
+            if let Some(LinkWaitAsk(seen)) = asked {
+                if h.late == AfterQuestion {
+                    h.delayed = Some((take w, seen))
+                } else {
+                    wait_mock(mut h, take w, seen)
+                }
+                continue
+            }
+            if let Some(HorizonTimeNeedAsk) = asked {
+                horizon_mock(mut h, take w)
+                continue
+            }
+        }
+        let answer: platform.operator.Answer = match asked {
             Some(PlaceNeedAsk(after)) => {
                 let _ = channel.send(m.need_asks, after)
                 let mut found: Option[(u64, platform.operator.PlaceWant)] = None
@@ -89,6 +179,45 @@ fn link_identity(random: Random) -> quic.handshake.Identity {
     let mut chain: List[Bytes] = list.new()
     list.push(mut chain, take cert)
     Identity(chain: take chain, key: take key, alg: P256)
+}
+
+fn link_hub(clock: Clock, random: Random) -> host_links.HostLinks waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 16777216u64, store.default_settings()),
+    ))
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let cell = result.unwrap(host_links.declare(mut decl))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    let id0 = link_identity(random)
+    let _ = result
+        .unwrap(host_links.commit(
+        mut db,
+        cell,
+        64,
+        Invite(
+            node: 0,
+            pin: result.unwrap(host_links.identity_pin(id0)),
+            listen: fleet_kernel.roster.listen_addr(std.net.localhost(7443u16)),
+            compute_egress_bps: None,
+            compute_ingress_bps: None,
+        ),
+    ))
+    let initial = result.unwrap(host_links.load(db, cell))
+    result
+        .unwrap(host_links.open_links(
+        clock,
+        random,
+        1,
+        6,
+        0,
+        link_identity(random),
+        take initial,
+        host_links.transport_defaults(),
+        host_links.compute_transport_defaults(),
+    ))
 }
 
 fn want_scope() -> Bytes {
@@ -156,45 +285,11 @@ fn fleet_link_caps_wants_in_flight_at_place_batch(
             wants: take due,
             need_asks: take asks_tx,
             replies: take replies_rx,
+            idle: None,
         ),
         serve_link_host,
     )
-    let mut db = result
-        .unwrap(store.memory(
-        clock,
-        random,
-        store.writer_opening(Memory, 16777216u64, store.default_settings()),
-    ))
-    let mut decl = result.unwrap(store.declare(db, Migrate))
-    let cell = result.unwrap(host_links.declare(mut decl))
-    let _ = result.unwrap(store.seal(mut db, take decl))
-    let id0 = link_identity(random)
-    let _ = result
-        .unwrap(host_links.commit(
-        mut db,
-        cell,
-        64,
-        Invite(
-            node: 0,
-            pin: result.unwrap(host_links.identity_pin(id0)),
-            listen: fleet_kernel.roster.listen_addr(std.net.localhost(7443u16)),
-            compute_egress_bps: None,
-            compute_ingress_bps: None,
-        ),
-    ))
-    let initial = result.unwrap(host_links.load(db, cell))
-    let mut hub = result
-        .unwrap(host_links.open_links(
-        clock,
-        random,
-        1,
-        6,
-        0,
-        link_identity(random),
-        take initial,
-        host_links.transport_defaults(),
-        host_links.compute_transport_defaults(),
-    ))
+    let mut hub = link_hub(clock, random)
     let mut wants: List[InFlight] = list.new()
     send_wants(network, clock, mut hub, 0, window, mut wants)
     assert(list.len(wants) == 2u64)
@@ -250,6 +345,7 @@ fn fleet_link_reads_order_finality_from_order_refusal_final(
             wants: list.new(),
             need_asks: take asks_tx,
             replies: take replies_rx,
+            idle: None,
         ),
         serve_link_host,
     )
@@ -288,6 +384,227 @@ fn fleet_link_reads_order_finality_from_order_refusal_final(
     let _ = channel.send(replies_tx, NodeAnswer(link_mock_node()))
     assert(relay_move(network, clock, order, list.new(), list.new()))
     let _ = task.cancel_join(take server)
+    Ok(())
+}
+
+/// Unix sockets in memory. Every wait is a held call, so simulated time moves
+/// only when both ends are waiting. A client end has an even id and its host
+/// end the next one.
+type LinkSockets: send {
+    next: u64,
+    backlog: Deque[u64],
+    accepting: Option[Call[NetOp]],
+    inbox: Map[u64, Bytes],
+    ended: Map[u64, bool],
+    reading: Map[u64, Call[NetOp]],
+}
+
+fn socket_peer(id: u64) -> u64 {
+    if id % 2u64 == 0u64 {
+        id + 1u64
+    } else {
+        id - 1u64
+    }
+}
+
+fn waiting_bytes(mut s: LinkSockets, id: u64) -> Bytes {
+    match map.remove(mut s.inbox, id) {
+        Some(take held) => take held,
+        None => list.new(),
+    }
+}
+
+fn give_accept(mut s: LinkSockets, mut port: Served[NetOp]) {
+    let Some(id) = option.copied(deque.get(s.backlog, 0u64)) else {
+        return
+    }
+    if let Some(take c) = replace(mut s.accepting, None) {
+        if let Ok(()) = provide.reply(mut port, take c, provide.net_reply(UnixSocket(id))) {
+            let _ = deque.pop_front(mut s.backlog)
+        }
+    }
+}
+
+fn give_read(mut s: LinkSockets, mut port: Served[NetOp], id: u64) {
+    let mut held = waiting_bytes(mut s, id)
+    if list.is_empty(held) && !map.contains(s.ended, id) {
+        return
+    }
+    let Some(take call) = map.remove(mut s.reading, id) else {
+        map.insert(mut s.inbox, id, take held)
+        return
+    }
+    let mut c = take call
+    let Recv(room: room, max: max, ..) = provide.net_op(c) else {
+        fail("a held read is not a read")
+    }
+    let n = std.order.min(std.order.min(room, max), list.len(held))
+    let _ = provide.fill(mut port, mut c, list.slice(held, 0u64, n))
+    if let Ok(()) = provide.reply(mut port, take c, provide.net_reply(Count(n))) {
+        held = clone(list.slice(held, n, list.len(held)))
+    }
+    map.insert(mut s.inbox, id, take held)
+}
+
+fn serve_link_sockets(take p: Served[NetOp]) waits {
+    let mut port = take p
+    let mut s = LinkSockets(
+        next: 2u64,
+        backlog: deque.new(),
+        accepting: None,
+        inbox: map.new(),
+        ended: map.new(),
+        reading: map.new(),
+    )
+    while let Some(take c) = provide.next(mut port) {
+        match provide.net_op(c) {
+            ListenUnix(..) => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(UnixListening(1u64)))
+            },
+            AcceptUnix(..) => {
+                s.accepting = Some(take c)
+                give_accept(mut s, mut port)
+            },
+            ConnectUnix(..) => {
+                let id = s.next
+                s.next += 2u64
+                deque.push_back(mut s.backlog, id + 1u64)
+                let _ = provide.reply(mut port, take c, provide.net_reply(UnixSocket(id)))
+                give_accept(mut s, mut port)
+            },
+            Send(socket: id, prefix, tail) => {
+                let to = socket_peer(id)
+                let mut wire: Bytes = list.with_capacity(prefix + tail)
+                provide.payload(c, 1u64, mut wire)
+                provide.payload(c, 2u64, mut wire)
+                let mut held = waiting_bytes(mut s, to)
+                list.append(mut held, wire)
+                let count = provide.net_reply(Count(list.len(wire)))
+                let _ = provide.reply(mut port, take c, count)
+                map.insert(mut s.inbox, to, take held)
+                give_read(mut s, mut port, to)
+            },
+            Recv(socket: id, ..) => {
+                map.insert(mut s.reading, id, take c)
+                give_read(mut s, mut port, id)
+            },
+            Released(id, part) => {
+                let _ = take c
+                let (reads, writes) = match part {
+                    Whole => (true, true),
+                    Read => (true, false),
+                    Write => (false, true),
+                }
+                if writes {
+                    map.insert(mut s.ended, socket_peer(id), true)
+                    give_read(mut s, mut port, socket_peer(id))
+                }
+                if reads {
+                    let _ = map.remove(mut s.reading, id)
+                    let _ = map.remove(mut s.inbox, id)
+                }
+            },
+            _ => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(Failed(Denied)))
+            },
+        }
+    }
+}
+
+type IdleRun {
+    questions: u64,
+    changed_ns: Option[u64],
+    picked_ns: Option[u64],
+}
+
+fn run_idle_link(random: Random, tasks: Tasks, late: LateChange, for_ns: u64) -> IdleRun waits {
+    let (take world, clock) = std.sim.world.new(1u64, 1000000000u64, 1700000000000u64)
+    let time = task.spawn(tasks, bytes 65536u64, take world, std.sim.world.drive_until_cancelled)
+    let (network, take port) = provide.net(bytes 65536u64)
+    let sockets = task.spawn(tasks, bytes 4194304u64, take port, serve_link_sockets)
+    let listener = result.unwrap(host.listen_unix(network, "host", "fleet-link.sock", 16u16))
+    let (asks_tx, asks_rx): (Sender[u64], Receiver[u64]) = channel.new(64u64)
+    let (
+        _,
+        replies_rx,
+    ): (Sender[platform.operator.Answer], Receiver[platform.operator.Answer]) = channel.new(1u64)
+    let (changed_tx, changed_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let (questions_tx, questions_rx): (Sender[u64], Receiver[u64]) = channel.new(256u64)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        LinkHostMock(
+            listener: take listener,
+            wants: list.new(),
+            need_asks: take asks_tx,
+            replies: take replies_rx,
+            idle: Some(IdleHost(
+                clock,
+                work: platform.operator.link_work(),
+                parked: None,
+                delayed: None,
+                late,
+                changed: take changed_tx,
+                questions: take questions_tx,
+            )),
+        ),
+        serve_link_host,
+    )
+    let mut hub = link_hub(clock, random)
+    let mut desk = open_desk(1u64)
+    let (woken, wakes): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let watch = task.spawn(tasks, bytes 1048576u64, network, clock, take woken, watch_host)
+    let mut run = IdleRun(questions: 0u64, changed_ns: None, picked_ns: None)
+    let end = host.mono_ns(clock) + for_ns
+    while host.mono_ns(clock) < end && option.is_none(run.picked_ns) {
+        std.clock.sleep_ns(clock, TURN_NS)
+        hear_host(mut desk, wakes)
+        ask_host_due(network, clock, mut hub, 0u64, mut desk)
+        if option.is_some(desk.horizon_flight) {
+            run.picked_ns = Some(host.mono_ns(clock))
+        }
+        while let Ok(_) = channel.try_receive(questions_rx) {
+            run.questions += 1u64
+        }
+        while let Ok(_) = channel.try_receive(asks_rx) {}
+        if let Ok(at) = channel.try_receive(changed_rx) {
+            run.changed_ns = Some(at)
+        }
+    }
+    let _ = task.cancel_join(take watch)
+    let _ = task.cancel_join(take server)
+    let _ = task.cancel_join(take sockets)
+    let _ = task.cancel_join(take time)
+    run
+}
+
+@test
+fn an_idle_link_asks_its_host_at_most_450_questions_a_minute(
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let run = run_idle_link(random, tasks, NoChange, 60000000000u64)
+    if run.questions > 450u64 {
+        fail("an idle link asked \(run.questions) questions in a minute")
+    }
+    if run.questions < 30u64 {
+        fail("the link stopped asking its host")
+    }
+    Ok(())
+}
+
+@test
+fn a_change_between_two_waits_reaches_the_link_within_four_turns(
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let run = run_idle_link(random, tasks, AfterFallback, 10000000000u64)
+    let changed = option.unwrap(run.changed_ns)
+    let picked = option.unwrap(run.picked_ns)
+    let waited = picked - changed
+    if waited > 4u64 * TURN_NS {
+        fail("the horizon ask waited \(waited) ns")
+    }
     Ok(())
 }
 
