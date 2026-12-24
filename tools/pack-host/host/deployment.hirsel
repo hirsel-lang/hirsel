@@ -13,6 +13,7 @@ type Deployed {
 }
 
 type PlaceState: key {
+    down: bool,
     failed: u64,
     last: String,
 }
@@ -271,6 +272,45 @@ fn observe(f: Foreign[rt.runtime.Host], roll: Rollout) -> Result[String, String]
     Ok(take reply)
 }
 
+fn settle_probes(mut roll: Rollout, answers: List[Result[u64, i32]]) -> Result[String, String] {
+    let mut healthy = ""
+    let mut unhealthy = ""
+    let mut count = 0u64
+    for i in 0u64 .. list.len(answers) {
+        let spec = view roll.current[i].spec
+        let fault = match answers[i] {
+            Error(n) => "probe failed (errno \(n))",
+            Ok(value) => {
+                string.push(mut healthy, "\(spec.name) \(value)\n")
+                if value == spec.expected {
+                    ""
+                } else {
+                    "wrong probe answer"
+                }
+            },
+        }
+        roll.places[i].down = fault != ""
+        if fault != "" {
+            count += 1
+            string.push(mut unhealthy, "unhealthy \(spec.name): \(fault)\n")
+            roll.places[i].last = take fault
+        }
+    }
+    if count == 0 {
+        return Ok(take healthy)
+    }
+    if count == list.len(answers) {
+        return Error("every Place is down: \(unhealthy)")
+    }
+    Ok(take unhealthy)
+}
+
+fn places_up(mut roll: Rollout) {
+    for i in 0u64 .. list.len(roll.places) {
+        roll.places[i].down = false
+    }
+}
+
 fn rollback(mut roll: Rollout, id: u64) -> Result[(), String] waits {
     stop_members(mut roll.pending)?
     string.push(mut roll.history, "rollback \(id)\n")
@@ -333,24 +373,36 @@ fn control_places(
             let state = view roll.places[i]
             if state.last != "" {
                 let name = view releases[0].specs[i].name
-                string.push(mut reply, "place \(name) failed \(state.failed) last \(state.last)\n")
+                let health = if state.down {
+                    "down"
+                } else {
+                    "up"
+                }
+                string.push(
+                    mut reply, "place \(name) \(health) failed \(state.failed) last \(state.last)\n",
+                )
             }
         }
         return Ok(take reply)
     }
     if action == 2 || action == 3 || action == 0 {
-        let seen = observe(f, roll)
-        if result.is_err(seen) {
-            if !list.is_empty(roll.pending) {
-                let id = releases[roll.next].id
-                rollback(mut roll, id)?
-                return Ok("rolled back\n")
+        if list.is_empty(roll.pending) && option.is_none(roll.previous) {
+            let mut answers: List[Result[u64, i32]] = []
+            for m in roll.current {
+                list.push(mut answers, compute(f, m, m.spec.input))
             }
-            if option.is_some(roll.previous) {
-                return restore_previous(f, dir, releases, mut roll, false)
-            }
+            return settle_probes(mut roll, answers)
         }
-        return take seen
+        let seen = observe(f, roll)
+        if result.is_ok(seen) {
+            return take seen
+        }
+        if !list.is_empty(roll.pending) {
+            let id = releases[roll.next].id
+            rollback(mut roll, id)?
+            return Ok("rolled back\n")
+        }
+        return restore_previous(f, dir, releases, mut roll, false)
     }
     if action == 9 {
         if list.is_empty(roll.pending) {
@@ -380,6 +432,7 @@ fn control_places(
         rollback(mut roll, r.id)?
         return Ok("rolled back\n")
     }
+    places_up(mut roll)
     if action == 8 {
         string.push(mut roll.history, "canary \(r.id)\n")
         return Ok("canary \(r.id)\n")
@@ -448,15 +501,21 @@ fn deployment_loop(
         }
         if action != 0 {
             let response = if action == 10 {
-                route_call(
-                    live.runtime,
-                    server,
-                    mut roll,
-                    mut next_place,
-                    now,
-                    mut mounts,
-                    mut queue,
-                )
+                match rt.runtime.local_request(server) {
+                    Error(_) => Ok("refused\n"),
+                    Ok(
+                        request,
+                    ) => route_call(
+                        live.runtime,
+                        server,
+                        mut roll,
+                        mut next_place,
+                        now,
+                        mut mounts,
+                        mut queue,
+                        request,
+                    ),
+                }
             } else {
                 transition(live.runtime, dir, server, releases, mut roll, action)
             }
@@ -530,10 +589,8 @@ fn route_call(
     now: u64,
     mut mounts: List[Mount],
     mut queue: List[ScheduledCall],
+    request: String,
 ) -> Result[String, String] waits {
-    let Ok(request) = rt.runtime.local_request(server) else {
-        return Ok("refused\n")
-    }
     let Some((name, raw)) = std.string.split_once(request, " ") else {
         return Ok("refused\n")
     }
@@ -544,6 +601,9 @@ fn route_call(
     for i in 0u64 .. list.len(roll.current) {
         if name != roll.current[i].spec.name {
             continue
+        }
+        if roll.places[i].down {
+            return Ok("refused Place is down\n")
         }
         if parts[0] == "usage"
             || parts[0] == "bind"
