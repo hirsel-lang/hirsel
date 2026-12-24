@@ -15,8 +15,8 @@ the step schema embedded with the browser and Node assets in `web.hirsel`.
 ## Consumer checks
 
 Follow the [standalone SDK and distribution checks](../sdk-dist/README.md).
-The Rust corpus compares each published source against the customer bytes,
-checks relative dependencies and runs the plain and Tap consumers. The Node
+The `rust_kernel_publication` law checks the published Rust kernel files and the
+Place crate's relative dependency. No check compiles the generated Rust. The Node
 corpus replays the generated JavaScript client against Runner.
 
 `hirsel sdk ts` for a Compute module refuses to write a scalar loader, the

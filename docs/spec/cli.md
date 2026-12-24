@@ -730,11 +730,8 @@ or a directory for `vendor`, `sdk ts`, `sdk hirsel`, `sdk swift`, `sdk swift-rem
 `sdk rust-remote`, `sdk ts-protocol`, and `sdk rust-protocol`.
 
 For native Place bindings, `sdk ts`, `sdk json`, `sdk swift-remote`, and
-`sdk rust-remote` accept a library package directory. The manifest's
-`program.module` and `program.function` can name the public Runner registration.
-With no executable entry, the command discovers a sole public registration.
-Use `--entry DEFINITION` to choose among several registrations. See
-[Library Places](sdk.md#library-places) for Store schema selection.
+`sdk rust-remote` accept a program directory or its built executable. See
+[Program input](sdk.md#program-input) for a Place that only a library exports.
 Native `sdk ts --describe-out FILE` also writes the binary Describe payload
 behind the generated bindings to `FILE` from the same build; see
 [Generated client bindings](sdk.md).

@@ -22,9 +22,8 @@ to freestanding Wasm exports, which use `--package NAME` to add package metadata
 The output contains `manifest.json` from the same Describe response.
 `--describe-out FILE` also writes that Describe response, the exact binary
 payload the bindings were generated from, to `FILE`. It accepts any native
-`sdk ts` program, including a library Place selected with `--entry`, and works
-with `--browser-only`. The command builds once and describes once. `FILE` is
-published only after generation succeeds, so a failed build, describe or
+`sdk ts` program and works with `--browser-only`. The command builds once and
+describes once. `FILE` is published only after generation succeeds, so a failed build, describe or
 generation leaves no file. Freestanding Wasm exports refuse the option.
 Each generated directory has a `modules.json` array of its public asset paths.
 Paths are relative to that directory. A `hirsel.ai/assets` site with `sdk: true`
@@ -35,22 +34,12 @@ from the same manifest, over the C embed ABI instead of WebSocket.
 A server using `runner` lists `("runner", Toolchain(package: "runner", major: 1, authority: []))`
 in `Package.dependencies` in `hirsel.hdata`.
 
-## Library Places
+## Program input
 
-`hirsel sdk ts DIR --locked -o OUT` can describe a library Place directly. The
-package exposes a closed `pub fn place(mut reg: runner.Registry[G, H]) ->
-Result[(), runner.RegisterError]`. Select it with `program.module` and
-`program.function` in `hirsel.hdata`, or let the command discover the package's
-sole public registration when it has no executable entry. If several
-registrations match, pass `--entry PACKAGE@MAJOR/MODULE/DEFINITION`.
-
-The registration's module can define `schema(mut d: store.Declare) ->
-Result[H, store.Error]`. Otherwise, a single visible schema function with the
-same handle type `H` must exist in the package. Hirsel builds a temporary
-executable that runs the registration and schema through Runner's bounded
-Describe launch. Existing executable entries still provide their own Describe
-launch. `sdk json`, `sdk swift-remote`, and `sdk rust-remote` use the same
-selection and launch.
+For a native Place, `sdk ts`, `sdk json`, `sdk swift-remote` and `sdk rust-remote` take a
+program directory with an executable entry that launches its Place through Runner, or that program's built
+executable. A package that only exports a `place` registration is refused. Generate its
+bindings from a program that depends on it and launches it.
 
 ## Swift remote
 
@@ -108,8 +97,11 @@ the same parent directory to share one kernel. Vendor the directories together t
 resolved dependency graph.
 
 The Place crate exports `configuration()` and one binding per entry under
-`place::modules::<module>::entries::<entry>`: a `CallBinding`, `QueryBinding`, `EventBinding` or `RoomBinding`
-whose `command` builds the host command from typed arguments. Use another
+`place::modules::<module>::entries::<entry>`: a `CallBinding`, `QueryBinding`, `EventBinding` or
+`RoomBinding`.
+`command` on a call or query binding builds the host command from typed arguments. An event or
+room binding holds a `query` binding, whose `command` subscribes. An event binding also holds the
+`payload` codec, and a room binding the `state` and `message` codecs. Use another
 `::modules` for each nested component. Rust and Swift escape components that
 cannot be used as identifiers, and reserve `h_` for UTF-8 hex spellings.
 `hirsel sdk hirsel` generates role-prefixed identifiers instead, for example
@@ -128,14 +120,15 @@ left is refused with `Capacity` and not written. The host submits it again after
 `hirsel_client::image::Image::apply(previous, version, &group)` folds one Batch group into the
 subscription's image with the same rules, and `image.scope(&binding.slots, &arguments)` returns
 an `ImageScope` that implements `Scope`. Its reads return `Read::Known` or `Read::NeedsData`, and
-a key or row that does not round-trip through the slot's codec is a `CodecError`. The Rust and
-Swift scopes, and the TypeScript `ReadScope`, answer the shared corpus in
-`tools/sdk-bindings/client/tests/local-reads.json` alike.
+a key or row that does not round-trip through the slot's codec is a `CodecError`. The Swift
+scope and the TypeScript `ReadScope` answer the shared corpus in
+`tools/sdk-bindings/client/tests/local-reads.json` alike. No check runs the Rust scope on it.
 
 The Rust profile is session-memory and Live. `Open` refuses `CrashDurable` with
-`CapabilityUnavailable`. The built-in transport is a `ws://` WebSocket. A host that needs TLS or
-another transport implements `hirsel_client::live::Transport` and gives `Driver::new` a dial
-function.
+`CapabilityUnavailable`. `Driver::websocket` dials the built-in `ws://`
+WebSocket. A host that needs TLS implements `hirsel_client::live::Socket` for its stream and
+wraps the connection in `WebSocket::connect_with`. A host with another transport implements
+`hirsel_client::live::Transport`. Either gives `Driver::new` a dial function.
 
 The rustc setting `cfg hirsel_tap` enables the kernel's `hirsel_client::tap` recorder and the
 driver's `install_tap` hook. A plain build contains neither. The host serializes recordings and
@@ -1341,9 +1334,8 @@ prints each key in Describe order, and selection parses that same spelling.
 rooms, events, named types and hooks, and `--json` prints the selection as a
 `call` result ([CLI](cli.md#calling-place-entries)).
 
-**Transport.** The call opens a client session on the server's ingress. The
-Rust client kernel and its frame driver run the session, the same kernel
-`hirsel sdk rust-remote` publishes. `hirsel mcp` uses the same session.
+**Transport.** The call opens a client session on the server's ingress. Runner's
+native client, `runner.wire_client`, runs the session. `hirsel mcp` uses the same client.
 `--credential-env VAR` reads the hex-encoded application credential from
 VAR and sends it as the upgrade's `Authorization: Bearer`, so the decoded bytes must
 be a nonempty HTTP field value. If omitted, the upgrade carries no credential.
@@ -1357,7 +1349,7 @@ one call within the window advertised by Welcome. [`cli.call_timeout_ms`](../lau
 connection and supplies the Call's `deadline_ms`. A session that
 ends after the Call was sent reports `LocallyUnknown`. The command sends once
 and prints the received outcome, including HistoryUnavailable or Overloaded.
-With `--stream`, it uses the supplied ID as-is: the kernel takes it as a named
+With `--stream`, it uses the supplied ID as-is: the client takes it as a named
 stream, sends on it whatever its age, and leaves HistoryUnavailable to the
 Place. The 32 hexadecimal digits
 encode the 64-bit birth stamp followed by the 64-bit nonce in most-significant
@@ -1375,9 +1367,9 @@ before anything is sent, and a bad line refuses the run with its line number.
 Line i (counting from zero) is position i on the stream (STORE-SPEC §1.8). The
 whole file runs on one session.
 
-- The run first asks the kernel for the stream's latest completed position q
+- The run first asks the client for the stream's latest completed position q
   (CLIENT-SPEC §4 "Latest position"). An empty stream starts at line 0.
-  Otherwise the kernel's named stream starts at q: the run resends line q at
+  Otherwise the client's named stream starts at q: the run resends line q at
   position q, prints it as already ran with its stored reply, and continues at
   line q + 1. A stream past the file's last line is refused before any call is
   sent.
