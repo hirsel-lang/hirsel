@@ -15,12 +15,16 @@ builder=$runner/rt-build
 "$runner/host" "$runner/driver" launcher runtime "$builder" --verify /path/to/staged/hirsel /path/to/scratch /path/to/arm64-vm
 ```
 
-The first command emits the object, entry object and unbound shell. Do not
-execute the shell before binding. Linux builds use GNU binutils for the target.
-`rt-build` compiles and links the Darwin shell itself.
+The first command emits the objects, the runtime archive that the tests link, and the
+unbound shell. Do not execute the shell before binding. `rt-build` compiles and links
+every shell itself. A Linux shell is an executable at a fixed address (0x400000 on x86-64,
+0x800000 on ARM64) that the system's own loader starts. It needs only `libpthread.so.0` and
+`libc.so.6`, and no symbol newer than glibc 2.28, so name lookups load the host's NSS modules
+into the host's own glibc.
 Set `LIBSYSTEM_TBD` to the macOS SDK's `libSystem.tbd`, which must list every import.
-The `--fixtures` and `--verify` modes also build this target. The ARM entry placeholders
-are literal addresses. The x86 binder uses a pool immediate and a rel32 jump.
+The `--fixtures` and `--verify` modes also build this target. The binder writes the pool and
+entry addresses into `main`: as two literals on ARM64, as an immediate and a rel32 jump on
+x86-64.
 
 The second command takes a trusted prepared x86-64 ELF and its sibling
 toolchain. The test extractor verifies the 37 jumps against the source table,
@@ -417,11 +421,10 @@ checks the line framing and appends it with one write. Success returns the
 record byte count including the newline and excluding the 24-byte prefix.
 Missing sinks, invalid framing and short writes return an I/O error.
 
-The optional argument after the output directory supplies the target's unified
-runtime archive. Without it, the standalone build emits a scheduled
-runtime archive alongside the shell. Linux uses static system startup.
-`headers.ld` leaves space before the first ELF note for the binder's
-two additional program headers. The [kit inspection](../../tools/ci/check/kit_inspect/abi.hirsel)
+On Darwin the optional argument after the output directory supplies the target's
+unified runtime archive. Without it, the build emits that archive alongside the
+shell. A Linux shell leaves 112 zero bytes after its program headers for the
+binder's two additional ones. The [kit inspection](../../tools/ci/check/kit_inspect/abi.hirsel)
 checks the launcher table in the final CLI against the linked symbols.
 
 ### Deadlines

@@ -196,12 +196,16 @@ to the working directory.
 ```sh
 rt-build --runtime-link --target=linux-arm64 --emit=obj kernel.o core.o > runtime.o
 rt-build --runtime-link --target=linux-arm64 --emit=program hirsel_core_main main.o > program
+rt-build --runtime-link --target=linux-arm64 --emit=launcher kernel.o core.o > launcher-shell
 rt-build --runtime-link --target=linux-arm64 --emit=shell > empty-shell
 rt-build --runtime-link --target=linux-arm64 --emit=shell sim.names sim.abi runtime.o > sim.shell
 ```
 
 `--emit=program` writes a complete position-independent program. libc starts it and
 calls `ENTRY(argc, argv, envp)` as its main.
+
+`--emit=launcher` writes the unbound Linux launcher shell, an executable at a fixed address.
+The compiler's binder adds a program's code and constants to it.
 
 `--emit=shell` writes a position-independent target shell with its
 own `_start`. Without inputs it is the empty shell. `sim.names` lists the

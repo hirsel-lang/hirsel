@@ -796,11 +796,11 @@ def _arm64_program_shell(kit: Path, path: Path) -> None:
     path.write_bytes(proc.stdout)
 
 
-def _arm64_object(kit: Path, program: Path, launcher_shell: Path, out: Path, extra: list[str], root: Path) -> None:
-    """Emit one launcher object. Native staging takes checkout-relative paths."""
+def _arm64_program(kit: Path, program: Path, launcher_shell: Path, out: Path, extra: list[str], root: Path) -> None:
+    """Stage one ARM64 program. The stage takes checkout-relative paths."""
     proc = subprocess.run([
         str(kit / "hirsel"), "self-host", "stage", "--no-refresh-units", "--out", _within(out, root),
-        "--emit-launcher-object", ARM64_LINUX, "--program-shell", *_pinned(program, root),
+        "--target", ARM64_LINUX, "--program-shell", *_pinned(program, root),
         "--launcher-shell", *_pinned(launcher_shell, root), *extra], cwd=root, capture_output=True, text=True)
     if proc.returncode:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
@@ -826,26 +826,22 @@ def stage_distribution(kit: Path, name: str, out: Path, *, arm64: bool, root: Pa
     with tempfile.TemporaryDirectory(dir=root, prefix=".arm64-") as work:
         program = Path(work) / "program-shell"
         _arm64_program_shell(kit, program)
-        _arm64_object(kit, program, kit / "shells/linux-arm64", out, ["--distribution", name], root)
-    # The link script names its input and output after the CLI.
-    (out / f"{name}.o").rename(out / "hirsel.o")
-    subprocess.run(["bash", str(root / "tools/self-hosting/link-prepared-arm64.sh"), "linux-arm64",
-                    str(out), str(kit / "rt-build"), str(kit)], cwd=root, check=True)
-    return (out / "hirsel").rename(out / name)
+        _arm64_program(kit, program, kit / "shells/linux-arm64", out, ["--distribution", name], root)
+    return out / name
 
 
 def stage_arm64(kit: Path, shells: Path, launcher_shell: Path, out: Path, *, root: Path = ROOT) -> Path:
-    """Stage the Linux ARM64 toolchain and `hirsel.o` into `out` with the x86-64 `kit`.
+    """Stage the Linux ARM64 toolchain and `hirsel` into `out` with the x86-64 `kit`.
 
     `shells` holds the ARM64 Direct shells. The CLI pins them and the Exec helper, which this builds."""
     with tempfile.TemporaryDirectory(dir=root, prefix=".arm64-") as work:
         program = Path(work) / "program-shell"
         _arm64_program_shell(kit, program)
         helper = build_programs(kit, "linux-arm64", Path(work) / "helper", "hirsel-exec-helper", root=root)
-        _arm64_object(kit, program, launcher_shell, out, [
+        _arm64_program(kit, program, launcher_shell, out, [
             "--tasks-shell", _within(shells / "sim.shell", root),
             "--exec-shell", _within(shells / "exec.shell", root), _within(helper / "hirsel-exec-helper", root)], root)
-    return out / "hirsel.o"
+    return out / "hirsel"
 
 
 def stage_config_export() -> Path:

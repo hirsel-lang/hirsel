@@ -1,7 +1,7 @@
 // Pure-Hirsel static ELF64 launcher binder (zero `as`, zero `ld`, zero subprocesses).
 // Takes a verified static `launcher-shell` ELF64 carrying `HIRSEL_LSH_ABI03`,
 // a `launcher-builder` output object (`first`, `end`, `size`, `code`, `pool`), and
-// the 32-byte compiler identity digest, and produces a standalone static x86-64 ELF64.
+// the 32-byte compiler identity digest, and produces a standalone ELF64 for the shell's machine.
 
 const LAUNCHER_STUB_COUNT: u64 = 37
 
@@ -67,8 +67,27 @@ fn write_u64_le(mut buf: Bytes, off: u64, val: u64) {
     }
 }
 
-fn align_4k(n: u64) -> u64 {
-    (n + 4095) & (~4095u64)
+fn align_page(n: u64, page: u64) -> u64 {
+    (n + page - 1) & (~(page - 1))
+}
+
+// An ARM64 `b` from `at` to `target`.
+fn encode_branch(target: u64, at: u64) -> Result[u64, String] {
+    let back = target < at
+    let gap = if back {
+        at - target
+    } else {
+        target - at
+    }
+    if gap % 4 != 0 || gap >= 0x8000000u64 {
+        return Error("launcher branch out of range")
+    }
+    let words = if back {
+        0x4000000u64 - gap / 4
+    } else {
+        gap / 4
+    }
+    Ok(0x14000000u64 | (words & 0x3FFFFFFu64))
 }
 
 fn encode_rel32(target_vaddr: u64, next_rip_vaddr: u64) -> Result[u64, String] {
@@ -208,8 +227,24 @@ fn bind_elf(
         || launcher_shell[5] != 1u8 {
         return Error("invalid launcher-shell ELF64 header")
     }
-    if read_u16_le(launcher_shell, 16) != 2 || read_u16_le(launcher_shell, 18) != 62 {
-        return Error("launcher-shell must be x86-64 ET_EXEC")
+    let machine = read_u16_le(launcher_shell, 18)
+    let arm = machine == 183
+    if read_u16_le(launcher_shell, 16) != 2 || machine != 62 && !arm {
+        return Error("launcher-shell must be x86-64 or ARM64 ET_EXEC")
+    }
+    if arm && worker {
+        return Error("a build worker needs an x86-64 launcher-shell")
+    }
+    // ARM64 kernels may use 64 KiB pages.
+    let page = if arm {
+        65536u64
+    } else {
+        4096u64
+    }
+    let cell = if arm {
+        16u64
+    } else {
+        64u64
     }
     let e_phoff = read_u64_le(launcher_shell, 32)
     let e_ehsize = read_u16_le(launcher_shell, 52)
@@ -223,7 +258,8 @@ fn bind_elf(
         return Error("unexpected launcher-shell program header layout")
     }
     let old_pht_end = e_phoff + e_phnum * ELF_PHDR_SIZE
-    let new_pht_end = old_pht_end + 2 * ELF_PHDR_SIZE
+    let new_phnum = e_phnum + 2
+    let new_pht_end = e_phoff + new_phnum * ELF_PHDR_SIZE
     if new_pht_end > sh_len {
         return Error("launcher-shell too small for expanded program headers")
     }
@@ -293,7 +329,15 @@ fn bind_elf(
         list.push(mut stubs, v)
     }
     let pool_imm_off = vaddr_to_offset(phdrs, pool_imm_vaddr, 8)?
-    let code_jmp_off = vaddr_to_offset(phdrs, code_jmp_vaddr, 4)?
+    let code_jmp_off = vaddr_to_offset(
+        phdrs,
+        code_jmp_vaddr,
+        if arm {
+            8
+        } else {
+            4
+        },
+    )?
     let compiler_id_off = vaddr_to_offset(phdrs, compiler_id_vaddr, 32)?
 
     let obj_len = list.len(obj)
@@ -311,13 +355,19 @@ fn bind_elf(
     if first == 0
         || first > obj_len
         || size >= obj_len
-        || first + 64 * count != end
+        || first + cell * count != end
         || end >= size
         || 24 + size >= obj_len {
         return Error("invalid launcher slot layout")
     }
     for i in 0u64 .. count {
-        let slot_off = 24 + first + i * 64
+        let slot_off = 24 + first + i * cell
+        if arm {
+            if !bytes_match_at(obj, slot_off, b"\x40\0\x20\xd4\0\0\0\0\0\0\0\0\0\0\0\0") {
+                return Error("invalid ARM64 launcher import slot at \(i)")
+            }
+            continue
+        }
         if obj[slot_off] != 0x0Fu8 || obj[slot_off + 1] != 0x0Bu8 {
             return Error("invalid launcher import slot header at \(i)")
         }
@@ -329,10 +379,10 @@ fn bind_elf(
     }
 
     let pool_len = obj_len - (24 + size)
-    let code_off = align_4k(base_file_end)
-    let code_vaddr = align_4k(max_vaddr_end)
-    let pool_off = align_4k(code_off + size)
-    let pool_vaddr = align_4k(code_vaddr + size)
+    let code_off = align_page(base_file_end, page)
+    let code_vaddr = align_page(max_vaddr_end, page)
+    let pool_off = align_page(code_off + size, page)
+    let pool_vaddr = align_page(code_vaddr + size, page)
     let total_size = pool_off + pool_len
 
     let mut out: Bytes = list.with_capacity(total_size)
@@ -350,13 +400,13 @@ fn bind_elf(
 
     // Strip section headers and update program header count.
     write_u64_le(mut out, 40, 0)
-    write_u16_le(mut out, 56, e_phnum + 2)
+    write_u16_le(mut out, 56, new_phnum)
     write_u16_le(mut out, 60, 0)
     write_u16_le(mut out, 62, 0)
 
     // Rebuild PHT: insert code + pool PT_LOADs right after the last existing PT_LOAD.
     let insert_at = last_load_idx + 1
-    let mut new_phdrs: List[ElfPhdr] = list.with_capacity(e_phnum + 2)
+    let mut new_phdrs: List[ElfPhdr] = list.with_capacity(new_phnum)
     for i in 0u64 .. e_phnum {
         if i == insert_at {
             list.push(
@@ -369,7 +419,7 @@ fn bind_elf(
                     p_paddr: code_vaddr,
                     p_filesz: size,
                     p_memsz: size,
-                    p_align: 4096,
+                    p_align: page,
                 ),
             )
             list.push(
@@ -382,7 +432,7 @@ fn bind_elf(
                     p_paddr: pool_vaddr,
                     p_filesz: pool_len,
                     p_memsz: pool_len,
-                    p_align: 4096,
+                    p_align: page,
                 ),
             )
         }
@@ -404,7 +454,7 @@ fn bind_elf(
                 p_paddr: code_vaddr,
                 p_filesz: size,
                 p_memsz: size,
-                p_align: 4096,
+                p_align: page,
             ),
         )
         list.push(
@@ -417,7 +467,7 @@ fn bind_elf(
                 p_paddr: pool_vaddr,
                 p_filesz: pool_len,
                 p_memsz: pool_len,
-                p_align: 4096,
+                p_align: page,
             ),
         )
     }
@@ -427,8 +477,21 @@ fn bind_elf(
 
     // Patch .Lmain pool address, entry jump to code_vaddr, and 32-byte compiler identity.
     write_u64_le(mut out, pool_imm_off, pool_vaddr)
-    let entry_rel = encode_rel32(code_vaddr, code_jmp_vaddr + 4)?
-    write_u32_le(mut out, code_jmp_off, entry_rel)
+    if arm {
+        write_u64_le(mut out, code_jmp_off, code_vaddr)
+        // The code starts by forming the pool's address in x16. Both lie on a page.
+        if !bytes_match_at(obj, 24, b"\x40\0\x20\xd4\x10\x02\0\x91") {
+            return Error("invalid ARM64 launcher entry")
+        }
+        let pages = (pool_vaddr - code_vaddr) >> 12
+        if pages >= 0x100000 {
+            return Error("launcher pool out of range")
+        }
+        write_u32_le(mut out, code_off, 0x90000010u64 | ((pages & 3) << 29) | ((pages >> 2) << 5))
+    } else {
+        let entry_rel = encode_rel32(code_vaddr, code_jmp_vaddr + 4)?
+        write_u32_le(mut out, code_jmp_off, entry_rel)
+    }
     for i in 0u64 .. 32 {
         out[compiler_id_off + i] = compiler_id[i]
     }
@@ -443,12 +506,16 @@ fn bind_elf(
         write_u64_le(mut out, compiler_id_off - 152, 1)
     }
     for i in 0u64 .. count {
-        let slot_file_off = code_off + first + i * 64
-        let slot_vaddr = code_vaddr + first + i * 64
+        let slot_file_off = code_off + first + i * cell
+        let slot_vaddr = code_vaddr + first + i * cell
         let target = if worker {
             26u64
         } else {
             i
+        }
+        if arm {
+            write_u32_le(mut out, slot_file_off, encode_branch(stubs[target], slot_vaddr)?)
+            continue
         }
         let rel = encode_rel32(stubs[target], slot_vaddr + 5)?
         out[slot_file_off] = 0xE9u8

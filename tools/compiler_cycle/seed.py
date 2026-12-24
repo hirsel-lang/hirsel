@@ -224,22 +224,28 @@ def macho_dependencies(data: bytes) -> list[str]:
     return sorted(names)
 
 
+LINUX_LOADERS = {"x86_64": b"/lib64/ld-linux-x86-64.so.2\0", "aarch64": b"/lib/ld-linux-aarch64.so.1\0"}
+
+
 def check_seed_image(path: Path, host: tuple[str, str]) -> None:
     """Refuse a seed executable that cannot run standalone on `host`.
 
-    Linux takes a static ELF for its machine. macOS arm64 takes a signed arm64 Mach-O that links only libSystem."""
+    Linux takes an ELF for its machine that is static or links only glibc.
+    macOS arm64 takes a signed arm64 Mach-O that links only libSystem."""
     try:
         data = path.read_bytes()
         if host in (("linux", "x86_64"), ("linux", "aarch64")):
-            ok = elf_dependencies(data, host[1]) == ([], [])
+            links = elf_dependencies(data, host[1])
+            ok = links in (([], []), ([LINUX_LOADERS[host[1]]], ["libc.so.6", "libpthread.so.0"]))
         elif host == ("darwin", "arm64"):
-            ok = macho_dependencies(data) == ["/usr/lib/libSystem.B.dylib"]
+            links = macho_dependencies(data)
+            ok = links == ["/usr/lib/libSystem.B.dylib"]
         else:
             raise Refused(f"no native seed image profile for {host}")
     except (ValueError, struct.error) as error:
         raise Refused(f"invalid native Hirsel seed executable for {host}: {error}") from error
     if not ok:
-        raise Refused(f"native Hirsel seed executable for {host} links libraries outside its image profile")
+        raise Refused(f"native Hirsel seed executable for {host} links outside its image profile: {links}")
 
 
 def read_sources(compiler_root: Path):

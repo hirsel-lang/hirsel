@@ -102,8 +102,9 @@ It links the core shells afresh with the compiler it staged. An earlier kit's sh
 time: when they are the same bytes, the CLI that pins them needs no second build. If a rebuilt
 compiler links other shells once more, the stage is refused.
 
-The launcher shell links the static C library of the machine that stages it. Two kits of one
-commit are the same bytes only when they were staged with the same one.
+The launcher shell and `hirsel` link glibc dynamically against the symbol versions of
+glibc 2.28 that the runtime builder carries, so the C library of the machine that stages
+them reaches neither. They run on glibc 2.28 or later.
 
 `tools/compiler-bootstrap --fresh` and `hirsel self-host stage --fresh` use none of
 these results and stay the evidence for a cold build.
@@ -210,8 +211,9 @@ without the flag and then again with that kit. The launcher shell's own routines
 The Linux ARM64 CLI pins its own target's Sim and Exec shells and Exec helper, so its stage
 needs them built first. `bootstrap_zero_rust.sh STAGE LISTS linux-arm64` followed by
 `build_3target_kits.sh STAGE INSTALL LISTS` builds them, stages the CLI with
-`tools/compiler-cycle stage-arm64`, links it with the GNU AArch64 cross tools and adds the
-release's programs to each kit.
+`tools/compiler-cycle stage-arm64` and adds the release's programs to each kit. The stage binds
+that CLI to the ARM64 launcher shell itself: `hirsel self-host stage` does so for
+`--target aarch64-unknown-linux-gnu`, and by default on an ARM64 Linux host.
 
 The client offers TLS 1.3 X25519MLKEM768 and X25519 shares, SHA-256,
 AES-128-GCM and ChaCha20-Poly1305. Both shares are present in the first

@@ -1,83 +1,9 @@
+// The symbols that the launcher tests link in place of the shell's entry.
 .text
-#ifndef HARNESS
-#ifdef HIRSEL_ARM64_MAIN
-.globl main
-main:
-    stp x0, x1, [sp, #-16]!
-    mov x0, x2
-#elif defined(HIRSEL_ARCHIVE)
-.globl main
-main:
-    push %rdi
-    push %rsi
-    sub $8, %rsp
-    mov %rdx, %rdi
-#else
-.globl _start
-_start:
-#ifdef __x86_64__
-    mov (%rsp), %rdi
-    lea 16(%rsp,%rdi,8), %rdi
-#endif
-#endif
-#ifdef __x86_64__
-    lea release_record_bytes(%rip), %rsi
-    lea compiler_identity(%rip), %rdx
-#ifdef HIRSEL_ARCHIVE
-    cmpq $0, worker_mode(%rip)
-    je .Lboot
-    xor %esi, %esi
-.Lboot:
-#endif
-    call hirsel_core_boot
-#ifdef HIRSEL_ARCHIVE
-    mov 16(%rsp), %edi
-    mov 8(%rsp), %rsi
-#else
-    mov (%rsp), %edi
-    lea 8(%rsp), %rsi
-    sub $16, %rsp
-#endif
-    mov %rsi, %r12
-    .byte 0x48, 0xbb
-pool_address:
-    .quad 0
-    .byte 0xe9
-entry_address:
-    .long 0
-    ud2
-#else
-    adrp x1, release_record_bytes
-    add x1, x1, :lo12:release_record_bytes
-    adrp x2, compiler_identity
-    add x2, x2, :lo12:compiler_identity
-#ifndef HIRSEL_ARM64_MAIN
-    ldr x0, [sp]
-    add x0, sp, x0, lsl #3
-    add x0, x0, #16
-#endif
-    bl hirsel_core_boot
-#ifdef HIRSEL_ARM64_MAIN
-    ldp x0, x1, [sp], #16
-#else
-    ldr x0, [sp]
-    add x1, sp, #8
-#endif
-    ldr x19, pool_address
-    ldr x16, entry_address
-    br x16
-    .p2align 3
 pool_address:
     .quad 0
 entry_address:
     .quad 0
-#endif
-#else
-pool_address:
-    .quad 0
-entry_address:
-    .quad 0
-#endif
 
 .globl hirsel_sigreturn
 hirsel_sigreturn:
@@ -100,11 +26,6 @@ hirsel_affinity:
 
 .section .rodata,"a",@progbits
 .p2align 3
-#if defined(__x86_64__) && defined(HIRSEL_ARCHIVE)
-    .ascii "HIRSEL_R1BUILD01"
-worker_mode:
-    .quad 0
-#endif
 .ascii "HIRSEL-REL-TAG\0\1"
 release_record_bytes:
     .zero 128

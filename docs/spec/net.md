@@ -567,6 +567,11 @@ launch instance and its grant ceiling, then calls host `getaddrinfo(AF_UNSPEC,
 SOCK_STREAM)` off its control loop. The operator's NSS order and search list apply,
 including to relative names. The package audit identifies the operation as `host.resolve`.
 
+On Linux, `hirsel` and its launcher load the host's glibc, so the lookup uses the NSS modules
+that `/etc/nsswitch.conf` names. The system loader obeys `LD_PRELOAD` and `LD_LIBRARY_PATH`
+for them as for any other dynamic executable. Whoever sets the environment that starts them
+already runs code as that user.
+
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run IMAGE` and the serving launcher provide the channel.
 
 A raw executable makes the lookup itself on Linux and macOS, for whatever `Resolve`

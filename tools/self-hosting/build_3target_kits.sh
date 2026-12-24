@@ -51,7 +51,6 @@ for target in "${targets[@]}"; do
             stage=$work/$target
             "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
             python3 -B tools/compiler-cycle stage-arm64 "$work" "$work/arm" "$work/shells/$target" "$stage"
-            bash tools/self-hosting/link-prepared-arm64.sh "$target" "$stage" "$work/rt-build" "$work"
         fi
         install -m500 "$stage/hirsel" "$dest/hirsel"
         cp -R "$stage/toolchain/." "$t/"
