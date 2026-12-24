@@ -1628,6 +1628,7 @@ capture builds. The package's entry must take `Tasks`. The command refuses befor
 the program starts when:
 
 - the kit has no such runtime, as on ARM64 Linux, or its file is missing or changed.
+  The ARM64 recorder is built from the same source and was tested only in an emulator.
   macOS has no `prof run`: it refuses `--tasks` by name and says what works there.
 - the entry takes no `Tasks`, or takes `Exec`.
 - `--mem` is also given, because it links a different runtime.
@@ -1641,49 +1642,68 @@ scheduler-local runtime ID and a profile-wide ID. A causal edge records
 the witnessed source, destination and object. Timer, external and unresolved
 wakes end the measured chain. Latest reads and publishes do not park.
 
-A `--tasks` program keeps its runtime records in one buffer of 67,108,864
-bytes, mapped at startup and shared by up to 256 threads. The size is fixed.
-The program writes the buffer to the capture once, as it finishes. When a
-record does not fit, the program drops it and every later one and counts them.
-It never overwrites a stored record. A write that fails leaves out END.
-Queue posts and claims first go to an area of 33,554,432 bytes, 32 for each,
-that the workers take in blocks of 8,192. They enter the buffer last, as the
-program finishes. One that finds no room in either place is counted as a lost counter.
-Each registration receives a zero-based sequence number. The program
-writes one LOSS footer for each writer. It carries the producer loss total,
-memory attempts, evictions, payload attempts and retirement bit. `runtime_loss_footer` retains every
-received footer, including zeroes, keyed by stream ID and file ordinal.
-`worker_coverage` separates losses by writer sequence and category even
-when a thread ID recurs. A gap on one sequence cannot pay down another
-sequence's footer.
+A `--tasks` program writes its runtime records into shared memory that `prof` makes
+before it starts the program: 103,611,288 bytes (99 MiB), all of it present from the
+start, on top of what the program itself uses. The size is fixed. When the machine or
+its container cannot give that much, `prof` says so and does not start the program. The
+memory outlives the program, so a run that crashes or is killed still gives a profile
+of everything up to its end.
 
-END gives the registered writer count and the task and memory enable bits.
-The task switch controls join collection too. `runtime_trace_complete` is 1 when
-END arrived and no task was lost. Compare `runtime_workers_expected` with
-`runtime_workers_observed` for coverage and `runtime_workers_retired` for
-retirement. Missing END leaves the expected
-count and every lost total unknown. Those totals have no `run_meta` key then, and
+The memory holds:
+
+- rows for 8,192 tasks. When a later task needs a row, it takes the one of the task that
+  ended first, whose times and counts are added to the
+  totals of all such tasks. A task that has not ended keeps its row, and a task that
+  finds every row in use is counted as a lost task record.
+- the latest 1,044,480 queue posts and claims, in 4,096 blocks of 255. A worker fills
+  one block at a time, so the oldest of a busy worker can go first.
+- the latest 67,108,864 bytes of other records, in 1,024 segments of 65,536 bytes that
+  up to 256 threads share. A new segment replaces the oldest whole one.
+
+So a long run keeps its newest records and counts exactly how many older ones it
+replaced. They are `evicted`, not lost. Recording goes on after the memory is full.
+Compared with a recorder that stops there, each further request of a small HTTP-like
+load cost 2.9% more instructions.
+
+Each thread that records has a sequence number, from zero, and counts what it tried to
+record. The reader subtracts what it finds from that. `runtime_loss_footer` holds the
+result for each thread, including zeroes, keyed by stream ID and file ordinal.
+`worker_coverage` separates losses by writer sequence and category even
+when a thread ID recurs.
+
+`runtime_trace_complete` is 1 when the program ended by itself and no task was lost.
+It is 0 after a crash or a kill, and the counts of missing records are exact then too:
+at most the one record that each thread was writing is counted as lost. Compare
+`runtime_workers_expected` with `runtime_workers_observed` for coverage and
+`runtime_workers_retired` for retirement. When a capture does not say how many records
+it lost, those totals have no `run_meta` key, and
 JSON quality gives them as null. Without a runtime stream, task, join and memory collection
 are disabled. `run_meta` and JSON quality expose `cpu_enabled`, `tasks_enabled`,
 `joins_enabled` and `memory_enabled`. CPU refers to the sampling event
 actually selected. An absent key means unknown.
 
-A `--tasks` run records at most 8,192 tasks. A later one adds one to `runtime_tasks_lost`,
-and of what it did only its queue turns are counted as lost. So when that count is not zero:
+Two different things can happen to tasks when a run has more than 8,192.
+
+`earlier_tasks_missing` is true when newer tasks took the rows of ended ones. JSON
+quality, `summary` and `tail` say so. `prof units` gives the totals of the replaced
+tasks in `replaced_tasks`: how many, their CPU, ready and waiting time, allocations and
+bytes. Every other count stays exact. `tail` withholds its percentiles, because a
+replaced task has no single time.
+
+`later_tasks_missing` is true when a task found every row in use by tasks that had not
+ended. What it did later is not counted. So:
 
 - Every count of lost records is a minimum. Beside each count, a field named after
   it with `_is_minimum` is true, or null when the count is unknown. Counts of
   omitted and evicted records and of lost CPU samples stay exact.
-- `later_tasks_missing` is true in JSON quality, in the timeline and in the results
-  of `summary`, `stages`, `units`, `losses` and `tail`. The text forms say so too.
-  The tables cover only the recorded tasks.
+- The timeline and the results of `summary`, `stages`, `units`, `losses` and `tail`
+  carry the same field. The text forms say so too. The tables cover only the recorded
+  tasks.
 - What the missing tasks could change is withheld: the ranking of `prof summary`,
   the percentiles, minimum and maximum of `tail`, `durations`, `request_latency`
   and `task_waits`, and the `rank` in `limits`.
 
-The recorder counts any lost record that is not a counter as a lost task record, so a
-full buffer is reported the same way. [Rolling evidence](#rolling-evidence) counts each
-lost record, so its counts are exact.
+[Rolling evidence](#rolling-evidence) counts each lost record, so its counts are exact.
 
 `runtime_events_lost` sums received footer totals. The located counts
 `runtime_tasks_lost`, `runtime_joins_lost`, `runtime_memory_lost` and
@@ -1754,11 +1774,32 @@ With all writers observed, `runtime_events_attempted` equals retained plus
 evicted plus dropped plus omitted. A missing footer leaves attempts unknown. `runtime_events_lost` sums dropped and omitted. Unit totals remain
 cumulative since capture start. No window delta is inferred without a baseline.
 
-The runtime stream starts with the magic `HIRSOBS6`. Each little-endian
-header contains timestamp (u64), thread ID (u32), kind and word count
-(u16 each), byte count (u32) and writer sequence (u64). The all-ones
-sequence denotes stream metadata or pooled evidence. Import refuses any
-record kind outside this table:
+The task recording is one file of fixed places, all values little-endian. A launched
+program finds it through `HIRSEL_PROFILE`, and a rolling capture writes a smaller one
+with the same layout:
+
+| Part | Place | Content |
+| --- | --- | --- |
+| Header | 0 | The magic `HIRSOBS7`, the file's size, how many task rows, queue blocks and event segments it has room for, then the times of the start and end and the counts, 568 bytes in all |
+| Threads | 568 | 256 of thread ID, records tried, counters tried (u64 each) |
+| Workers | 6,712 | 256 of 224 bytes: queue rows tried, thread ID, worker totals |
+| Tasks | 64,056 | Rows of 352 bytes, then one more with the totals of the replaced tasks |
+| Queues | after the tasks | Blocks of 8,192 bytes: open, rows, queue, number of the first row, then rows of 32 bytes |
+| Events | after the queues | Segments of 65,536 bytes: number, bytes used, then records |
+
+An event record has a 28-byte header of timestamp (u64), thread ID (u32), kind and
+word count (u16 each), byte count (u32) and thread sequence (u64). The all-ones
+sequence denotes stream metadata or pooled evidence. Segment `n` is at place `n`
+modulo the number of segments, and the first is number 1.
+
+Before it runs any of its own code, the program checks that the file has this size and
+layout, that no other program has used it, and that it is sealed against
+shrinking, growing and further sealing. Otherwise it prints
+`not started: HIRSEL_PROFILE=` with the path and the cause, and exits with 103. Without
+the seals, another process could cut the file short, and the program's next record
+would end it with a bus error.
+
+Import refuses any record kind outside this table:
 
 | Kinds | Records |
 | --- | --- |
@@ -1770,11 +1811,9 @@ record kind outside this table:
 | 16–23 | Alloc, Peak, BudgetScope, ScopeStack, MemoryMeta, SlackMember, ResidentSnapshot, ResidentMember |
 | 24–29 | Mark, Link, UnitState, Counter, Gap, UnitTime |
 | 31 | Snapshot (trigger, request, begin, threshold, budget, charge, pooled count, active pooled count, missed watches) |
-| 65 534 | END |
-| 65 535 | LOSS |
 
-Import refuses every unassigned kind. A new record kind needs a new stream
-version, because an older reader refuses it.
+Import refuses every unassigned kind. A new record kind needs a new layout
+version, because an older reader refuses it. There is no reader for older layouts.
 
 A capture file is untrusted input. A damaged one is refused, or read as far as
 it goes and marked: `quality.verdict` is not `healthy` and a warning says what
@@ -1785,14 +1824,16 @@ size of the file. Import refuses:
   outside a rolling stream;
 - a runtime or kernel record timed before the capture began, and in a finished
   `prof run` a kernel record timed after the program ended;
-- a record or gap timed after its writer's LOSS, an END timed before a LOSS,
-  and a span that ends before it starts;
+- a recording whose size is not the one its header states, a segment or block used
+  beyond its end, a segment out of its order, a task or queue row numbered beyond the
+  count, and a thread that kept more records than it tried;
+- a gap timed after the program's end, and a span that ends before it starts;
 - a kernel sample that disagrees with its frame about time or thread, or that
   leaves bytes over;
 - a kernel sample file or allocation record file longer or shorter than its
   recorder left it, so none can lose, gain or repeat a record. The recorder
   states each length when it finishes the capture or publishes a live snapshot;
-- sample weights, spans, IO, gap, LOSS or allocation figures too large to add
+- sample weights, spans, IO, gap, thread or allocation figures too large to add
   up. Stage, counter and Unit totals too large to add are an error of the query
   that adds them.
 
@@ -2069,15 +2110,14 @@ the time spent with eligible work pending. `counter_rate` gives each counter
 per second of the join window and per completed request.
 
 A gap window counts the records one writer lost for one cause in one category. The
-causes are `lost`, `omitted` and `evicted`. A `--tasks` program writes only `lost`:
-the buffer or one of its fixed tables was full, or the record came from a thread
-past the 256th. It keeps one window per writer under Task for every record that is not
-a counter. Lost counters and lost allocations of the whole run go to the first
-writer, under Counter and Alloc. The category tag is the kind number of Task,
-Wake, Mark, Link, Counter, UnitState, Alloc or CpuSample. A missing Link can
+causes are `lost`, `omitted` and `evicted`. In a `--tasks` run, `evicted` means that a
+newer record or task took the place. `lost` means that the record found no place: every
+task row was in use, the record came from a thread past the 256th, or a kill came while
+it was written. The category is `start` for tasks, `counter` for counters, which include
+queue turns, `memory` for allocations and `events` for all other records, which are
+counted together. A gap in `events` can hide any of them. A missing Link can
 withhold attribution while leaving elapsed time intact.
-As the program finishes, it writes each writer's gaps and then its LOSS after the
-buffer, so a full buffer never hides them. `runtime_gap` holds the windows.
+`runtime_gap` holds the windows.
 `loss_ledger` lists located gaps, interval boundaries, open waits and Unit observations, `unlocated` drops per footer,
 `missing_worker` counts and `truncated` streams. Any non-empty `loss_ledger`
 degrades `quality.verdict` with explicit warnings and surfaces in `prof summary`, `prof stages`,

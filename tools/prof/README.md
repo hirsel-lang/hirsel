@@ -106,7 +106,7 @@ on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
 not require guest perf data. Sampling affects traffic estimates. Live and peak bytes
 come from replaying every address lifetime. These are payload bytes, excluding
-RSS, allocator slack and budget charges. HIRSOBS6 jobs use the runtime importer.
+RSS, allocator slack and budget charges. HIRSOBS7 jobs use the runtime importer.
 
 For folded allocation stacks weighted by observed bytes use
 `prof export run.hprof --format folded --mem --out stacks`. For Linux
@@ -128,7 +128,7 @@ period is a minimum scheduling interval. Keep space for each numbered file.
 Rolling jobs publish their retained CPU window and producer events every
 second. In-flight windows have `rolling_window=1` and
 `runtime_trace_complete=0`. The final rolling file includes the checked
-HIRSOBS6 exit cut and requires complete runtime coverage.
+HIRSOBS7 exit cut and requires complete runtime coverage.
 
 Linux `self-check` measures live process clocks and max RSS without perf.
 Darwin `exec APP --mem --out FILE` records native allocations only, with the
@@ -214,8 +214,10 @@ test argument activates the live native controls on x86-64. The first
 three exercise source validation and the automatic remark sidecar
 independently of runtime observations.
 
-`hirsel prof run PACKAGE --tasks --out run.hprof` supplies a private
-`HIRSEL_PROFILE` path and `HIRSEL_PROFILE_TASKS=1` to the child. Ambient
+`hirsel prof run PACKAGE --tasks --out run.hprof` makes 99 MiB of
+shared memory, seals its size and gives the child its path in `HIRSEL_PROFILE`, with
+`HIRSEL_PROFILE_TASKS=1`. The child checks the size, layout and seals before it runs its
+own code and exits with 103 if one is wrong. Ambient
 settings cannot redirect the file, and a host command that the program starts
 inherits neither. `prof exec APP --tasks` does the same for
 an executable already linked with this shell, and refuses any other before
@@ -236,7 +238,7 @@ same task with any stage and entity ID. `interval_allocations` in `prof stages`
 gives each operation's blocks and bytes, and `stage_allocations` their totals
 and distribution. The [status column](../../docs/spec/profiling.md) separates a
 true zero from an operation that could not be counted. Each begin and end mark
-takes 260 bytes of the record buffer, so 64 MiB holds about 129,000 operations.
+takes 260 bytes of the recording, so it holds the newest 128,000 operations or so.
 
 The same marks answer where the operation's time went:
 
@@ -257,8 +259,9 @@ The Capture job's `launch.observation` supplies `HIRSEL_PROFILE` and
 `HIRSEL_PROFILE_TASKS=1`. The launcher stages the completed file as
 `observations`. Only the opt-in producer should emit records. The reader
 does not synthesize counters for an ordinary run or an absent producer.
-Use a fresh path. The diagnostic runtime creates it exclusively with mode
-0600, buffers records in memory and flushes at shutdown. The complete
+Use a fresh path. The program records into the launcher's memory, and the launcher
+copies the used parts to that path, created exclusively with mode 0600. The file has the
+full 99 MiB size, with holes where nothing was recorded. The complete
 `Capture` job is in [the source test](../../runtime/tests/driver/prof_reports.hirsel).
 
 `prof units --json` exposes `task_costs` by runtime task ID. Kinds 1–5
@@ -272,9 +275,8 @@ readiness timestamp. These measurements are independent of sampled stack unwindi
 The `queue_turns` table pairs posts and claims by unit ID and generation.
 A `spill` post requested injection but landed on ready. Compare owner with
 executing worker to identify a steal. A missing endpoint leaves delay null.
-Check the loss ledger before reconciling counts. Each of the first 256
-workers buffers 256 queue events under its queue lock. Further events
-contribute to the loss ledger. The `worker_searches` table counts claims,
+Check the loss ledger before reconciling counts. The recording keeps the newest
+1,044,480 posts and claims. Older ones count as evicted in the loss ledger. The `worker_searches` table counts claims,
 empty searches, fresh work on recheck, shutdown and park attempts per
 worker. A park attempt does not measure sleep time.
 
@@ -316,8 +318,8 @@ Kind 28 reports losses, and lost counters apart from lost task records.
 After a retention lookup overflows, subsequent peak and end counts stay
 null. Inspect `runtime_trace_complete`, `runtime_events_lost`,
 `runtime_memory_lost` and `runtime_unpaired_events` before using totals.
-The records are written when the program ends by itself. A program that a
-signal kills leaves none, so its losses are unknown and not 0.
+The records are in memory that outlives the program. A program that a signal kills
+leaves all of them but the one each thread was writing, which is counted as lost.
 
 ### Wire records and socket scope
 
@@ -326,8 +328,8 @@ and UDP receive, including try-receive. TLS and shared endpoint paths
 have no dedicated hooks. Kind 24 brackets each logical socket operation
 as a task stage without inferring any request identity.
 
-Use the existing `hirsel_core_prof_observation_header` and
-`hirsel_core_prof_observation` framing. After the eight bytes `HIRSOBS6`
+The recording's places are in
+[the specification](../../docs/spec/profiling.md#rolling-evidence). In an event segment
 each record has a little-endian 28-byte header
 `monotonic_ns:u64 tid:u32 kind:u16 word_count:u16 payload_len:u32 writer_sequence:u64`,
 then the following little-endian u64 words and no payload.
@@ -340,7 +342,7 @@ then the following little-endian u64 words and no payload.
 | 26 | unit, state, cause, pending | Unit state change |
 | 27 | counter, entity kind, ID, value | Producer counter, including tiered pager codes 47–54 |
 | 27 | 32–79, 3, 0, value | Process-wide transfer counters on task zero |
-| 27 | 80–84, 13, packed ID, 1 | Ready, injected or spill post, ready or injected claim. ID packs generation (32 bits), unit (16), worker (16) from high to low |
+| 27 | 80–84, 13, unit, turn × 256 + worker | Ready, injected or spill post, ready or injected claim. Kept in the queue blocks |
 | 27 | 85–89, 14, worker, count | Claim, empty, fresh work, shutdown, park attempt |
 | 27 | 90–102, 15, worker, value | Worker totals in `worker_totals` column order, one set per pool |
 | 27 | 103–106, 16, 0, value | Wake attempts, wakes sent, refund batches and refunded bytes since the last pool ended |
@@ -354,8 +356,6 @@ then the following little-endian u64 words and no payload.
 | 9 | token, phase (1–5), callback ns | Add callback time |
 | 10 | token, pending ns | Add readiness wait time |
 | 11 | token, bytes transferred, tag (u8), code (u32), status (u8) | Complete `io_op` |
-| 65535 | lost, memory emitted, evicted, attempts, retired | Writer footer |
-| 65534 | worker count, 1, 0 | End, with TID 0 and sequence u64::MAX |
 
 The totals of a 29-word marker are, in order, allocations, allocated bytes,
 retained bytes, then nanoseconds running, off CPU, ready and waiting for

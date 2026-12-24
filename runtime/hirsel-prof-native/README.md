@@ -58,8 +58,8 @@ Discard the stage after any error.
   Release of tail follows successful output of each consumed batch.
   A refused `perf_event_open` returns EPERM or EACCES less 512, since later
   calls can return the same errors. `run` returns the plain error.
-* `observation_header(fd,buf)` writes HIRSOBS6. The separate runtime
-  `observation(out,time,tid,kind,seq,words,count,data,len)` codec returns
+* The separate runtime `observation(out,time,tid,kind,seq,words,count,data,len)`
+  codec encodes one HIRSOBS7 event record. It returns
   the byte length in a 64 KiB output buffer or zero on a size error.
   The caller supplies a valid observation kind and matching payload.
 

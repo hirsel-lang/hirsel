@@ -460,8 +460,15 @@ fn prof_controls(h: Host, work: String, cli: String) -> Result[(), String] waits
     run(h, work, ["env", "HIRSEL_PROFILE=disabled", "HIRSEL_PROFILE_TASKS=0", "./controls"])?
     run(h, work, ["test", "!", "-e", "disabled"])?
     save(h, "\(work)/existing", "keep")?
-    run(h, work, ["env", "HIRSEL_PROFILE=existing", "HIRSEL_PROFILE_TASKS=1", "./controls"])?
-    verify(get(h, "\(work)/existing")? == b"keep", "overwrote existing observation")?
+    // Only a launcher makes the file a program records into.
+    let refused = invoke(
+        h,
+        work,
+        ["env", "HIRSEL_PROFILE=existing", "HIRSEL_PROFILE_TASKS=1", "./controls"],
+        b"",
+    )?
+    verify(refused.code == 103, "ran with \(refused.code) and a file no launcher made")?
+    verify(get(h, "\(work)/existing")? == b"keep", "wrote to a file no launcher made")?
     let observer = "\(option.unwrap(std.path.parent(cli)))/toolchain/libexec/hirsel/prof"
     let mut total = 0u64
     for name in ["controls", "pressure"] {
@@ -906,7 +913,20 @@ fn prof_markers(
             "-o", "\(work)/reuse",
         ],
     )?
-    run(h, work, ["env", "HIRSEL_PROFILE=reuse.obs", "HIRSEL_PROFILE_TASKS=1", "./reuse"])?
+    run(
+        h,
+        work,
+        [
+            "\(option.unwrap(std.path.parent(cli)))/toolchain/libexec/hirsel/prof",
+            "exec",
+            "./reuse",
+            "--tasks",
+            "--pmu",
+            "cpu-clock",
+            "--out",
+            "reuse.hprof",
+        ],
+    )?
     run(h, ".", ["cp", "-R", "tools/prof/tests/markers", "\(work)/markers"])?
     run(
         h,
@@ -976,7 +996,7 @@ fn prof_markers(
     }
     prof_ends(h, work, cli)?
     prof_losses(h, work, cli)?
-    prof_later_tasks(h, work, cli)?
+    prof_earlier_tasks(h, work, cli)?
     report(
         h,
         "Verified queue spill, loss, worker claims and six local and cross-Unit marker sequences",
@@ -1066,12 +1086,11 @@ fn prof_ends(h: Host, work: String, cli: String) -> Result[(), String] waits {
 }
 
 // Every post and claim of 8,000 Units is kept, however few workers they fall on.
-// Another run makes 300,000 marks, then 20,000 counters, after its 400 Units
-// were each queued and claimed. A lost counter must not count as a lost task
-// record, and a user must see both.
+// Another run makes 300,000 marks, then 20,000 counters. They do not all fit, so the oldest
+// marks make room. Every counter is there, and a user must see how many marks are not.
 fn prof_losses(h: Host, work: String, cli: String) -> Result[(), String] waits {
     run(h, ".", ["cp", "-R", "tools/prof/tests/losses", "\(work)/losses"])?
-    prof_losses_run(h, work, cli, "turns", "8000", "0")?
+    prof_losses_run(h, work, cli, "turns", "8000", "0", "0")?
     let turns = text(h, work, [clone(cli), "prof", "units", "turns.hprof", "--json"])?
     region r {
         let doc = std.json.parse(r, turns) ?=> |_| "invalid units report"
@@ -1081,11 +1100,11 @@ fn prof_losses(h: Host, work: String, cli: String) -> Result[(), String] waits {
         let posts = prof_queues(q, data)?
         verify(posts >= 8000, "8,000 Units were posted \(posts) times")?
     }
-    prof_losses_run(h, work, cli, "losses", "400", "150000")?
+    prof_losses_run(h, work, cli, "losses", "0", "150000", "0")?
     let stages = text(
         h,
         work,
-        [clone(cli), "prof", "stages", "losses.hprof", "--json", "--limit", "1"],
+        [clone(cli), "prof", "stages", "losses.hprof", "--json", "--limit", "200"],
     )?
     let summary = text(h, work, [clone(cli), "prof", "summary", "losses.hprof", "--json"])?
     region r {
@@ -1099,92 +1118,83 @@ fn prof_losses(h: Host, work: String, cli: String) -> Result[(), String] waits {
         let kept = prof_cell(row, prof_column(data, "durations", "intervals")?)?
         verify(kept > 0 && kept < 150000, "the marks did not overfill the buffer")?
         let marks = 300000 - 2 * kept
-        let tasks = prof_number(q, "runtime_tasks_lost")?
-        let counters = prof_number(q, "runtime_joins_lost")?
+        let evicted = prof_number(q, "runtime_events_evicted")?
+        // The first record kept can be an end mark. The runtime records a few events of its own.
         verify(
-            tasks + 1 >= marks && tasks <= marks + 100, "lost \(marks) marks but reported \(tasks)",
+            evicted + 1 >= marks
+                && evicted <= marks + 100, "replaced \(marks) marks but reported \(evicted)",
         )?
-        verify(counters >= 20800, "lost 20,800 counters but reported \(counters)")?
-        verify(
-            prof_number(q, "runtime_events_lost")? == tasks + counters,
-            "the losses disagree with their total",
-        )?
+        verify(prof_number(q, "runtime_events_lost")? == 0, "called replaced records lost")?
+        let totals = prof_rows(data, "counters")?
+        let amount = prof_column(data, "counters", "total")?
+        let mut counted = 0u64
+        for i in 0u64 .. option.unwrap(std.json.array_len(totals)) {
+            let one = option.unwrap(std.json.array_get(totals, i))
+            if std.json.as_text(option.unwrap(std.json.array_get(one, 0)))
+                == Some("io_tier_demands") {
+                counted += prof_cell(one, amount)?
+            }
+        }
+        verify(counted == 20000, "kept \(counted) of the 20,000 newest counters")?
         let summed = std.json.parse(r, summary) ?=> |_| "invalid summary"
         let outer = std.json.object_field(summed, "result") ?=> |_| "missing summary"
         let inner = std.json.object_field(outer, "result") ?=> |_| "missing summary data"
         let causes = std.json.object_field(inner, "causes") ?=> |_| "missing causes"
         verify(
-            prof_number(causes, "events_lost")? == tasks + counters
-                && prof_number(causes, "counters_lost")? == counters
+            prof_number(causes, "events_lost")? == 0
+                && prof_number(causes, "events_evicted")? == evicted
                 && std.json.text_field(causes, "confidence") != Ok("high"),
-            "the summary hides the losses",
+            "the summary hides the replaced records",
         )
     }
 }
 
-// 9,000 Units and the main task are 809 more than a run can record. Each of the 809 is
-// counted, but not what it did, so every count must be called a minimum.
-fn prof_later_tasks(h: Host, work: String, cli: String) -> Result[(), String] waits {
-    prof_losses_run(h, work, cli, "late", "9000", "10")?
-    for kind in ["tail", "stages", "units", "losses", "summary"] {
-        let data = text(h, work, [clone(cli), "prof", clone(kind), "late.hprof", "--json"])?
+// 9,000 Units, 64 that wait until the end and the main task are 873 more than a run has
+// rows for. The 873 that ended first make room and stay in the totals. Nothing else is
+// missing.
+fn prof_earlier_tasks(h: Host, work: String, cli: String) -> Result[(), String] waits {
+    prof_losses_run(h, work, cli, "early", "9000", "10", "64")?
+    for kind in ["tail", "stages", "units", "summary"] {
+        let data = text(h, work, [clone(cli), "prof", clone(kind), "early.hprof", "--json"])?
         region r {
             let doc = std.json.parse(r, data) ?=> |_| "invalid \(kind) report"
             let report = std.json.object_field(doc, "result") ?=> |_| "missing \(kind) report"
             let q = std.json.object_field(report, "quality") ?=> |_| "missing quality"
-            verify(prof_number(q, "runtime_tasks_lost")? == 809, "miscounted the lost tasks")?
-            verify(prof_number(q, "runtime_trace_complete")? == 0, "\(kind) calls the trace whole")?
-            for name in ["later_tasks_missing", "runtime_tasks_lost_is_minimum"] {
-                verify(prof_says(q, name), "\(kind) quality hides \(name)")?
-            }
+            verify(
+                prof_says(q, "earlier_tasks_missing")
+                    && !prof_says(
+                        q,
+                        "later_tasks_missing",
+                    ), "\(kind) does not say which tasks are missing",
+            )?
+            verify(
+                prof_number(q, "runtime_events_evicted")? == 873
+                    && prof_number(q, "runtime_events_lost")?
+                        == 0, "\(kind) miscounted the replaced tasks",
+            )?
             let result = std.json.object_field(report, "result") ?=> |_| "missing \(kind) data"
-            if kind == "summary" {
-                let causes = std.json.object_field(result, "causes") ?=> |_| "missing causes"
-                let ranked = std.json.array_field(causes, "causes") ?=> |_| "missing cause rows"
-                verify(
-                    prof_says(causes, "later_tasks_missing")
-                        && prof_says(causes, "events_lost_is_minimum")
-                        && option.unwrap(std.json.array_len(ranked)) == 0,
-                    "the summary ranks causes with tasks missing",
-                )?
-                continue
-            }
-            verify(prof_says(result, "later_tasks_missing"), "\(kind) hides the missing tasks")?
             if kind == "stages" {
                 let row = option.unwrap(std.json.array_get(prof_rows(result, "durations")?, 0))
                 verify(
                     prof_cell(row, prof_column(result, "durations", "intervals")?)? == 10,
                     "lost a mark",
                 )?
-                let p99 = prof_column(result, "durations", "p99_ns")?
-                verify(result_is_null(row, p99), "ranked stages with tasks missing")?
+            } else if kind == "units" {
+                let gone = prof_rows(result, "replaced_tasks")?
+                let row = option.unwrap(std.json.array_get(gone, 0))
+                verify(prof_cell(row, 0)? == 873, "the replaced tasks left the totals")?
             }
         }
     }
-    let timeline = text(h, work, [clone(cli), "prof", "timeline", "late.hprof", "--json"])?
+    let shown = text(h, work, [clone(cli), "prof", "summary", "early.hprof"])?
     verify(
-        string.contains(timeline, "\"later_tasks_missing\":true"),
-        "the timeline hides the missing tasks",
-    )?
-    for kind in ["summary", "stages"] {
-        let shown = text(h, work, [clone(cli), "prof", clone(kind), "late.hprof"])?
-        verify(
-            string.contains(shown, "Later tasks are missing")
-                && string.contains(shown, "at least "), "\(kind) text hides the missing tasks",
-        )?
-    }
-    Ok(())
+        string.contains(shown, "Earlier tasks are missing"),
+        "the summary text hides the replaced tasks",
+    )
 }
 
 fn prof_says(doc: std.json.Json, name: String) -> bool {
     std.json.bool_field(doc, name) == Ok(true)
-}
-
-fn result_is_null(row: std.json.Json, i: u64) -> bool {
-    match std.json.array_get(row, i) {
-        Some(std.json.Null) => true,
-        _ => false,
-    }
 }
 
 fn prof_losses_run(
@@ -1194,6 +1204,7 @@ fn prof_losses_run(
     out: String,
     units: String,
     marked: String,
+    idle: String,
 ) -> Result[(), String] waits {
     run(
         h,
@@ -1208,6 +1219,7 @@ fn prof_losses_run(
             "--",
             clone(units),
             clone(marked),
+            clone(idle),
         ],
     )
 }
