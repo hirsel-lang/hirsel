@@ -10,7 +10,9 @@ pub fn serve_dev(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
+    target: String,
     random: Random,
+    input: Stdin,
     out: Stdout,
     err: Stderr,
 ) -> render.Output waits {
@@ -131,7 +133,14 @@ pub fn serve_dev(
     if !is_app {
         return dev_launch_core.dev_supervisor_unavailable(parsed)
     }
-    let app = match app_cli.dev_projection(d, t, parsed) {
+    let ask = app_cli.ApprovalAsk(
+        commands: clone(commands),
+        request: clone(request),
+        target: clone(target),
+        input,
+        err,
+    )
+    let app = match app_cli.dev_projection(d, t, launcher, ask, parsed) {
         Ok(take app) => take app,
         Error(msg) => return dev_launch_core.dev_invalid(parsed.json, msg),
     }
@@ -149,7 +158,7 @@ pub fn serve_dev(
     if !written {
         return render.Output(status: 1, out: "", err: "")
     }
-    match serve_app(d, t, launcher, commands, parsed, take app, random, out, err) {
+    match serve_app(d, t, launcher, ask, parsed, take app, random, out, err) {
         Ok(take output) => take output,
         Error(gone) => render.Output(status: gone.status, out: "", err: ""),
     }
@@ -789,6 +798,9 @@ fn build_entry(
             ?=> |why| "hirsel: \(why)\n"
         list.push(mut options, take option)
     }
+    for option in app_cli.grant_options(session.commands[command], entry.grants) {
+        list.push(mut options, clone(option))
+    }
     let mut request = parse.Request(
         native: None,
         command,
@@ -1023,19 +1035,40 @@ fn serve_app(
     d: Dir,
     t: Dir,
     launcher: prepared_run.Launcher,
-    commands: List[table.Command],
+    ask: app_cli.ApprovalAsk,
     parsed: dev_launch_core.DevParsed,
-    take app: app_cli.DevApp,
+    take first: app_cli.DevApp,
     random: Random,
     out: Stdout,
     err: Stderr,
 ) -> Result[render.Output, Exit] waits {
-    if let Some(why) = refusal(parsed, app) {
+    if let Some(why) = refusal(parsed, first) {
         return Ok(dev_launch_core.dev_blocked(parsed.json, why))
     }
     let json = parsed.json
     let blocked = fn(why: String) -> render.Output {
         dev_launch_core.dev_blocked(json, why)
+    }
+    if !list.is_empty(first.places) {
+        if let Error(why) = dev_host_installed() {
+            return Ok(blocked(why))
+        }
+    }
+    let mut app = take first
+    match app_cli.settle_approval(launcher, app.secrets.workspace, ask, app.review) {
+        Error(why) => return Ok(app_cli.dev_approval_refused(json, why)),
+        Ok(false) => {},
+        Ok(true) => {
+            let now = match app_cli.dev_projection(d, t, launcher, ask, parsed) {
+                Ok(take now) => take now,
+                Error(why) => return Ok(dev_launch_core.dev_invalid(json, why)),
+            }
+            if app_authority.digest(now.review) != app_authority.digest(app.review)
+                || refusal(parsed, now) != None {
+                return Ok(app_cli.dev_approval_refused(json, app_cli.approval_changed()))
+            }
+            app = take now
+        },
     }
     if list.is_empty(app.places) {
         let session = Session(
@@ -1047,14 +1080,11 @@ fn serve_app(
             state: "",
             address: "",
             arguments: clone(parsed.arguments),
-            commands: clone(commands),
+            commands: clone(ask.commands),
             foreground: true,
         )
         let mut none: List[Proc] = []
-        return Ok(ending(parsed.json, follow(d, t, session, parsed, take app, mut none)?))
-    }
-    if let Error(why) = dev_host_installed() {
-        return Ok(blocked(why))
+        return Ok(ending(parsed.json, follow(d, t, session, ask, parsed, take app, mut none)?))
     }
     let port = match free_port(random, parsed.port) {
         Ok(port) => port,
@@ -1088,7 +1118,7 @@ fn serve_app(
         state: take state,
         address: "127.0.0.1:\(port)",
         arguments: clone(parsed.arguments),
-        commands: clone(commands),
+        commands: clone(ask.commands),
         foreground: app.entry != None,
     )
     let mut seed: Bytes = list.with_capacity(16)
@@ -1102,7 +1132,7 @@ fn serve_app(
                 Error(why)
             },
             Ok(_) => {
-                let answer = follow(d, t, session, parsed, take app, mut child)
+                let answer = follow(d, t, session, ask, parsed, take app, mut child)
                 match view answer {
                     Error(_) | Ok(Ok(Some(_))) => stop(mut child),
                     _ => {},
@@ -1150,11 +1180,15 @@ fn follow(
     d: Dir,
     t: Dir,
     session: Session,
+    ask: app_cli.ApprovalAsk,
     parsed: dev_launch_core.DevParsed,
     take first: app_cli.DevApp,
     mut child: List[Proc],
 ) -> Result[Result[Option[Termination], String], Exit] waits {
     let mut app = take first
+    // What the operator allowed this session, which later edits may use without asking.
+    let mut allowed = clone(app.review.rows)
+    let mut held: Option[app_cli.DevApp] = None
     let mut files = watched(app)
     let mut announced = false
     let mut program: List[Proc] = list.with_capacity(1)
@@ -1184,13 +1218,24 @@ fn follow(
         let mut prepared: Option[Result[prepared_run.Prepared, String]] = None
         if let Some(entry) = view app.entry {
             if builds {
+                let mut stale: Option[String] = None
                 for file in entry.files {
                     let path = app_cli.app_join_rel(app.secrets.workspace, file.path)
-                    if let Ok(take body) = app_cli.dev_file(d, path) {
+                    if let Ok(take read) = app_cli.dev_file(d, path) {
+                        let mut body = take read
+                        // The review covers the bytes the plan read. Others wait for the next plan,
+                        // which this stamp brings about.
+                        if app_cli.dev_stale(file, body) {
+                            stale = Some(clone(path))
+                            body = []
+                        }
                         map.insert(mut seen, take path, take body)
                     }
                 }
-                prepared = Some(build_entry(d, t, session, app.secrets.workspace, entry))
+                prepared = Some(match take stale {
+                    Some(path) => Error("hirsel: \(path) changed while dev read it\n"),
+                    None => build_entry(d, t, session, app.secrets.workspace, entry),
+                })
             }
         }
         let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
@@ -1274,29 +1319,63 @@ fn follow(
                 return Ok(take over)
             }
             polls += 1
-            if parsed.no_reload
-                || !watch_cli.snapshot_changed(d, mut snap, polls % FULL_CHECK == 0) {
+            if parsed.no_reload {
                 continue
             }
-            // Before the plan, so that an edit made while it runs is seen.
-            snap = watch_cli.build_snapshot(d, files, watch_dirs(files), map.new())
-            let next = match app_cli.dev_projection(d, t, parsed) {
-                Ok(take next) => take next,
-                Error(why) => {
+            let edited = watch_cli.snapshot_changed(d, mut snap, polls % FULL_CHECK == 0)
+            if edited {
+                held = None
+                // Before the plan, so that an edit made while it runs is seen.
+                snap = watch_cli.build_snapshot(d, files, watch_dirs(files), map.new())
+                let next = match app_cli.dev_projection(d, t, session.launcher, ask, parsed) {
+                    Ok(take next) => take next,
+                    Error(why) => {
+                        dev_problem(session, why)?
+                        continue
+                    },
+                }
+                if let Some(why) = refusal(parsed, next) {
                     dev_problem(session, why)?
+                    continue
+                }
+                if !same_places(app, next) {
+                    dev_problem(
+                        session,
+                        "the App's Places, program or sealed values changed; restart hirsel dev",
+                    )?
+                    continue
+                }
+                held = Some(take next)
+            } else if polls % FULL_CHECK != 0 {
+                continue
+            }
+            // An edit that asks for more waits until the operator allows it elsewhere.
+            let Some(take next) = replace(mut held, None) else {
+                continue
+            }
+            match app_cli.unapproved_rows(
+                session.launcher,
+                next.secrets.workspace,
+                allowed,
+                next.review,
+            ) {
+                Ok(rows) => if !list.is_empty(rows) {
+                    if edited {
+                        dev_problem(session, app_cli.held_edit_text(next.review, rows))?
+                    }
+                    held = Some(take next)
+                    continue
+                },
+                Error(why) => {
+                    if edited {
+                        dev_problem(session, why)?
+                    }
+                    held = Some(take next)
                     continue
                 },
             }
-            if let Some(why) = refusal(parsed, next) {
-                dev_problem(session, why)?
-                continue
-            }
-            if !same_places(app, next) {
-                dev_problem(
-                    session,
-                    "the App's Places, program or sealed values changed; restart hirsel dev",
-                )?
-                continue
+            for row in next.review.rows {
+                list.push(mut allowed, clone(row))
             }
             // Without a program, each edit gets a fresh report from every Place.
             publishes = !list.is_empty(next.places)

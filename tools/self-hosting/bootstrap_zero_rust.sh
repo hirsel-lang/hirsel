@@ -89,12 +89,13 @@ HDATA
         edit "$cli/hirsel.hdata" "s/.*(\"test_controls.hirsel\", \"test_controls\"),.*/        (\"seed_${file##*/}.hirsel\", \"$name\"),\\
 &/"
     done <<<$'core/std/digest std.digest\ncompiler/hirsel-guest-eval/request_codec evaluator.request_codec\ncore/hosts/prof_image/disasm disasm\ntools/self-hosting/prepared_optimize optimize_cli'
-    # An older seed's lists of runner and driver files lack these, so give it their code in one it knows.
+    # An older seed's lists of runner, App and driver files lack these, so give it their code in one it knows.
     (cd "$scratch/tools/self-hosting" && cat prepared_{account,doc_examples,saved_build,test_rooms}.hirsel >>prepared_results.hirsel && tee prepared_{account,doc_examples,saved_build,test_rooms}.hirsel </dev/null)
     (cd "$scratch/tools/self-hosting" && cat prepared_assembly.hirsel >>prepared_call.hirsel && : >prepared_assembly.hirsel)
     (cd "$scratch/tools/self-hosting" && cat prepared_recheck_machine.hirsel >>prepared_recheck.hirsel && : >prepared_recheck_machine.hirsel)
     (cd "$scratch/tools/self-hosting" && cat prepared_app_values.hirsel >>prepared_app_plan.hirsel && : >prepared_app_values.hirsel)
     (cd "$scratch/tools/self-hosting" && cat prepared_foreign_link.hirsel >>prepared_foreign.hirsel && : >prepared_foreign_link.hirsel)
+    (cd "$scratch/tools/self-hosting" && cat prepared_{app_authority,approval}.hirsel >>prepared_app_dist.hirsel && tee prepared_{app_authority,approval}.hirsel </dev/null)
     (cd "$cli" && cat driver_serve.hirsel >>driver.hirsel && tee driver_serve.hirsel </dev/null)
     # A seed that refuses with this message expects each empty declaration on one line.
     if grep -qF 'missing profiler bootstrap declaration' "$seed"; then

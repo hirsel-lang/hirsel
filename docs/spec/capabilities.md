@@ -83,7 +83,7 @@ program code and has no host effect, and reports as
 [PROG-3](programs.md#prog-3-entry) says. Nothing else in a program receives authority from
 the host. A configuration is refused if it supplies a grant with no matching entry parameter.
 An `Exec` or `Foreign` parameter is granted only by the explicit approval on the launching
-command ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them),
+command or, for an App, by its [operator's approval](cli.md#approving-what-an-app-asks-for) ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them),
 [FFI-4](foreign.md#ffi-4-the-foreign-capability)). A package, recipe or binding, an
 installation's install record, or the presence of a helper on the host adds no authority to
 it ([installed profiles](exec.md#installed-profiles)). A `HostExec` parameter is granted only by

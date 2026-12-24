@@ -422,7 +422,8 @@ fn serve_app_build(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
-    plan: AppPlan,
+    mut plan: AppPlan,
+    ask: ApprovalAsk,
     out_opt: Option[String],
     target_opt: Option[String],
     host_target: String,
@@ -444,6 +445,15 @@ fn serve_app_build(
                 None,
             ),
         )
+    }
+    let keys = clone(plan.checked.selected)
+    for key in keys {
+        if let Error(why) = app_review_core.check_manifest_grants(plan.checked, key) {
+            return render_app_diag("build", json, app_diag("APP-BUNDLE", why, key, "", None))
+        }
+    }
+    if let Error(refusal) = approve(app.dir, t, launcher, ask, mut plan, keys) {
+        return approval_refused("build", json, refusal)
     }
     if let Error(take diag) = revalidate_plan(app.dir, plan) {
         return render_app_diag("build", json, locate_diag(app, take diag))
@@ -1024,6 +1034,52 @@ pub fn serve(
     commands: List[table.Command],
     request: parse.Request,
     host_target: String,
+    input: Stdin,
+    err: Stderr,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> AppRoute waits {
+    let route = serve_app(
+        d,
+        t,
+        launcher,
+        commands,
+        request,
+        host_target,
+        ApprovalAsk(
+            commands: clone(commands),
+            request: clone(request),
+            target: clone(host_target),
+            input,
+            err,
+        ),
+        save_exe,
+    )
+    if let AppPass(_) = route {
+        if parse.has_option(commands, request, "--approve") {
+            return AppDone(render_app_diag(
+                commands[request.command].name,
+                parse.has_option(commands, request, "--json"),
+                app_diag(
+                    "APP-SELECT",
+                    "--approve approves what an App (app.hirsel) asks for, and no app.hirsel applies here",
+                    "",
+                    "",
+                    None,
+                ),
+            ))
+        }
+    }
+    take route
+}
+
+fn serve_app(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    host_target: String,
+    ask: ApprovalAsk,
     save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
 ) -> AppRoute waits {
     let cmd_name = view commands[request.command].name
@@ -1208,7 +1264,7 @@ pub fn serve(
             take diag,
         ) => return AppDone(render_app_diag(cmd_name, json, locate_diag(target, take diag))),
     }
-    let Some(take mut plan) = take plan_opt else {
+    let Some(take checked) = take plan_opt else {
         if let Some(why) = needs_app(members, attaches) {
             return AppDone(render_app_diag(
                 cmd_name,
@@ -1218,6 +1274,8 @@ pub fn serve(
         }
         return AppPass(clone(request))
     }
+
+    let mut plan = take checked
 
     if cmd_name == "build" && parse.has_option(commands, request, "--manifest") {
         return AppDone(render_app_diag(
@@ -1296,6 +1354,9 @@ pub fn serve(
                 app_diag("APP-SELECT", "no entry to run", clone(plan.checked.key), "", None),
             ))
         }
+        if let Error(why) = app_review_core.check_manifest_grants(plan.checked, fg) {
+            return AppDone(render_app_diag("run", json, app_diag("APP-RUN", why, fg, "", None)))
+        }
         for ((consumer, slot), _) in attached {
             if consumer != fg {
                 return AppDone(render_app_diag(
@@ -1335,6 +1396,19 @@ pub fn serve(
                 ),
             ))
         }
+        if let Error(refusal) = approve(
+            target.dir,
+            t,
+            launcher,
+            ask,
+            mut plan,
+            [clone(fg)],
+        ) {
+            return AppDone(approval_refused("run", json, refusal))
+        }
+        if let Error(why) = app_review_core.check_package_launch(plan.checked, fg) {
+            return AppDone(render_app_diag("run", json, app_diag("APP-RUN", why, fg, "", None)))
+        }
         if let Error(take diag) = revalidate_plan(target.dir, plan) {
             return AppDone(render_app_diag("run", json, locate_diag(target, take diag)))
         }
@@ -1343,6 +1417,7 @@ pub fn serve(
             let flag = view cmd_opts[opt.option].names[0]
             if flag != "--member"
                 && flag != "--attach"
+                && flag != "--approve"
                 && !compiler_flags_core.gives_value(flag, opt) {
                 list.push(mut kept_opts, clone(opt))
             }
@@ -1378,6 +1453,12 @@ pub fn serve(
                     json,
                     app_diag("APP-ROOT", why, clone(fg), "", None),
                 )),
+            }
+        }
+        if let Some(take grant) = approved_exec(plan, fg) {
+            let granted: List[String] = [take grant]
+            for option in grant_options(commands[request.command], granted) {
+                list.push(mut kept_opts, clone(option))
             }
         }
         let mut program = clone(request.program)
@@ -1422,7 +1503,8 @@ pub fn serve(
         app_launcher(target, launcher),
         commands,
         request,
-        plan,
+        mut plan,
+        ask,
         out_opt,
         target_opt,
         host_target,
@@ -1902,6 +1984,10 @@ fn dev_entry(plan: AppPlan, key: String) -> Result[DevEntry, String] {
     let Some(found) = map.get(plan.packages, package) else {
         return Error("no package \(package) for \(std.json.quote(key))")
     }
+    let mut grants: List[String] = []
+    if let Some(take grant) = approved_exec(plan, key) {
+        list.push(mut grants, take grant)
+    }
     Ok(DevEntry(
         key: clone(key),
         package: clone(package),
@@ -1911,12 +1997,15 @@ fn dev_entry(plan: AppPlan, key: String) -> Result[DevEntry, String] {
         function: app_function(plan, key),
         root_limit,
         withheld: take withheld,
+        grants: take grants,
     ))
 }
 
 pub fn dev_projection(
     d: Dir,
     t: Dir,
+    launcher: prepared_run.Launcher,
+    ask: ApprovalAsk,
     parsed: dev_launch_core.DevParsed,
 ) -> Result[DevApp, String] waits {
     let Some(target) = app_norm_rel(parsed.target_arg) else {
@@ -1947,7 +2036,7 @@ pub fn dev_projection(
         Some(key) => Some(dev_entry(plan, key)?),
         None => None,
     }
-    dev_app(
+    let mut app = dev_app(
         d,
         plan,
         take entry,
@@ -1958,7 +2047,27 @@ pub fn dev_projection(
         } else {
             render_inspect_text(plan)
         },
-    )
+    )?
+    if app.unsupported == None {
+        let mut keys: List[String] = []
+        for place in app.places {
+            list.push(mut keys, clone(place.key))
+        }
+        if let Some(entry) = view app.entry {
+            list.push(mut keys, clone(entry.key))
+        }
+        app
+            .review = authority_review(
+            d,
+            t,
+            launcher,
+            compiler_flags_core.package_source(ask.commands, ask.request)?,
+            plan,
+            keys,
+            ask.target,
+        )?
+    }
+    Ok(take app)
 }
 
 fn app_review_unpack_archive(

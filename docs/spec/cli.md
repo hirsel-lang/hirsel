@@ -1915,7 +1915,8 @@ A manifest that declares an `Exec` or `InstalledExec` grant needs its approval o
 command line: `hirsel run . --grant 'Exec=FILE NAME[,NAME]'` with the same policy path and
 profiles. That grant approves the declared one and changes none of the others. Without it, or
 with a different one, `run` exits 1 and names the grant to pass. Any other `--grant`
-beside a manifest that declares grants is refused.
+beside a manifest that declares grants is refused. In an App the operator's
+[approval](#approving-what-an-app-asks-for) takes the place of this `--grant`.
 
 `Exec=host` is a grant for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 `run`, `test` and `deploy` refuse it, and `run` refuses a program that declares `HostExec`.
@@ -1930,6 +1931,46 @@ carries one JSON document. `result.guest.exit` is the guest's exit code and
 and the command returns the guest's status as the plain command does. A descriptor 3 or 4
 that is closed, not writable or the same file as standard output exits 2 with
 `invalid_input` before the guest starts.
+
+### Approving what an App asks for
+
+`hirsel run`, `hirsel build` and `hirsel dev` of an `app.hirsel` ask before a selected Program
+reaches beyond its workspace, the directory that holds `app.hirsel`. The review shows one row for
+each of these grants, after the App has narrowed them:
+
+| Grant | Asks |
+|---|---|
+| `Dir`, `ReadOnlyDir` and their views | When the real path, with symbolic links and `..` resolved, lies outside the workspace. A writable directory that is, holds or lies in a `.git`, and any directory inside one, asks as well. Nested repositories are not searched for. If the workspace is `/`, the home directory or a parent of it, every directory asks. |
+| `Exec` | Always, with a row for each profile: image, `argv0`, argument forms, environment names, directories and terminal use. A profile that takes arguments its policy does not fix is marked `full access as you`. |
+| `Foreign` | Always, with the archive's SHA-256 and its system libraries. |
+| `Clock`, `Random`, `Tasks`, `Telemetry`, `Cores`, `Process`, `Args`, `InstalledDir` and the standard streams | Never. |
+| Any other grant, loopback `Net` included | Always. |
+
+At a terminal the command shows the rows and asks `[once / remember / deny]`. `once` allows this
+invocation. `remember` also records the rows, so that later commands ask only for what the record
+does not cover. A narrower grant and an edit to source ask nothing. Denial, end of input and an
+interruption start nothing and record nothing.
+
+A prompt needs a terminal on both standard input and standard error. Without one, and with
+`--json`, the command exits 1 with `approval_required` before anything starts. It prints the rows
+and the same command with `--approve DIGEST` added, and `--json` carries them in `result.review`
+and `result.command`. The digest covers the App key, the target and every row, including rows
+already recorded. Paths in the workspace count relative to it, so two checkouts of one App have the
+same digest. `--approve` with any other digest is refused with `approval_mismatch`. It allows this
+invocation and records nothing.
+
+The record lies in `$XDG_STATE_HOME/hirsel/approvals/`, or `~/.local/state/hirsel/approvals/`, and
+holds for one user, checkout, App key and target. A copied, moved or recreated checkout asks again.
+Where the file system does not report when a directory was created, only `once` and `--approve` are
+offered. `hirsel approval forget [DIR] [--json]` removes every record of the checkout at `DIR`, by
+default the current directory. Running sessions keep what they were given.
+
+`hirsel build` lists a relative directory without asking, because whoever starts the built program
+decides what it means. A built program never asks.
+
+`hirsel dev` asks once, before anything starts. An edit that asks for more leaves the last allowed
+version serving, and the session names the new rows. It takes the edit once a record covers them,
+or at the next start.
 
 ### Rebinding a local directory
 
@@ -2612,7 +2653,7 @@ sessions. A failed compile leaves the last activated edit serving.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [DIR\|FILE] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--driver-provider PATH] [--driver-approval DIGEST] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. Supply `--recipe TEMPLATE_KEY=HASH` for each selected pinned template, using the code store where `hirsel build --emit recipe` wrote it. Use `--prepare` to compile the selected Hubs and prepare all their approved pins, or `--prepare-class HUB_KEY/CLASS_PARAMETER` to prepare just one approved pin. Both exit without starting any App member. JSON success emits a `class-prepared` event for each pin with `member`, `class` and the exact `recipe` root. The final outcome is `ClassesPrepared` for the App or `ClassPrepared` for one class. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). A line outside it is announced before anything starts, as a `class-approval` event with `--json` (its `digest` and each pending `member`, `class` and widened `field`) or as `class-approval` lines on stderr, and is approved at the terminal's verdict prompt or by `--approve-classes` with that digest; any other answer refuses with `APP-APPROVAL`. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` discards the approval. |
+| `hirsel dev [DIR\|FILE] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--recipe MEMBER=HASH] [--code-store DIR] [--approve DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--driver-provider PATH] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. Supply `--recipe TEMPLATE_KEY=HASH` for each selected pinned template, using the code store where `hirsel build --emit recipe` wrote it. Use `--prepare` to compile the selected Hubs and prepare all their approved pins, or `--prepare-class HUB_KEY/CLASS_PARAMETER` to prepare just one approved pin. Both exit without starting any App member. JSON success emits a `class-prepared` event for each pin with `member`, `class` and the exact `recipe` root. The final outcome is `ClassesPrepared` for the App or `ClassPrepared` for one class. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). What the App asks for is [approved](#approving-what-an-app-asks-for) before anything starts. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` keeps the approval. |
 | `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
 | `hirsel dev [DIR] --record` | Refuses the request before starting a session. The diagnostic reads “hirsel dev does not support --record”. [Recording refusals](../recording.md#recording-builds) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |
