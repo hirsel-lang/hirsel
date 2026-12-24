@@ -2888,6 +2888,13 @@ are D's durable `Failed`. A request held in AwaitDecision has no attempt and no 
 outlives its connection and the host's restart, and ends at a Decide or when a later Begin of
 its group supersedes it (`Failed(Denied)`).
 
+An approved request that loses its connection before the host has all it needs, its launcher
+session, or its host waits for a decision again. Its status stays `Open`, and Status and Plan
+show AwaitDecision with the plan that was approved, so another person can see it and decide it.
+An identical Begin also takes it up. If neither happens, it fails `Invalid` at its deadline.
+While the connection that approved it is open, another Decide is refused `Denied`. An open
+request that nobody approved shows AwaitInput, and only its Begin takes it up.
+
 **Registering a group.** A Register is a Begin for a group that does not exist yet, under
 the same durable identity: a known D attaches or is a Conflict exactly as a Begin's. For a new D, the host saves a creation plan against the observed absence and name generation.
 Approval rechecks both and records the group's catalog row under a new incarnation, with no assembly
