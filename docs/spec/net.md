@@ -890,7 +890,11 @@ hirsel run app --grant 'Net=UnixRoot pg /run/postgresql;UnixConnect pg .s.PGSQL.
 
 `UnixRoot <label> <absolute-path|.>` binds a label. The path `.` names the working directory
 at startup. A rule whose label no `UnixRoot` of the same
-grant binds is refused with the required syntax, and so is a label bound twice. A `UnixRoot` is
+grant binds is refused with the required syntax, and so is a label bound twice. On Linux each
+bound directory is opened once before `main`, without following a final symbolic link. One that
+cannot be opened stops the start with status 103 and the line
+``not started: socket directory grant `LABEL` (PATH): REASON``, where REASON is `directory does
+not exist`, `permission denied`, `not a directory` or `cannot be opened`. A `UnixRoot` is
 not a rule: it grants nothing alone, and `net.narrow` cannot name one. `net.narrow` intersects
 a `Unix` rule only with a `Unix` rule of the same direction, root and path, and drops every
 other intersection. So an address, `Tls` or `Resolve` rule never matches a Unix operation, and

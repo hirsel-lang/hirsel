@@ -59,7 +59,12 @@ not started: directory grant `PATH`: directory does not exist
 ```
 
 A scoped grant adds its resolved path in parentheses after the grant. The other
-reasons are `permission denied`, `not a directory` and `cannot be opened`.
+reasons are `permission denied`, `not a directory` and `cannot be opened`. A
+`UnixRoot` directory of a `Net` grant gives the same reasons after its label and path:
+
+```text
+not started: socket directory grant `LABEL` (PATH): directory does not exist
+```
 
 A program whose grant names `discover_cwd` needs `openat2` when it starts below that
 directory. If the kernel or a sandbox filter refuses the call, the run exits 103 before
