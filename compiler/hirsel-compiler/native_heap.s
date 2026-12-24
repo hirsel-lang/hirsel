@@ -140,6 +140,17 @@
     shl \size, cl
 .endm
 
+# Lets the rsi bytes mapped at rax use pages of 2 MiB, whose first use clears one in one fault
+# instead of 512. A kernel without such pages refuses. Clobbers rcx, rdx, rdi, r8 and r11.
+.macro advise_huge
+    mov r8, rax
+    mov rdi, rax
+    mov edx, 14
+    mov eax, 28
+    syscall
+    mov rax, r8
+.endm
+
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
 .macro allocate charge, denied, caller=0, zero=1
@@ -259,6 +270,7 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja .Lrefused\@
+    advise_huge
     load_state rdi, rdx, rcx, r8
     mov rcx, [rdi]
     sub rcx, [rdi + 8]
@@ -358,6 +370,10 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja .Lrefused\@
+    cmp rsi, 2097152
+    jb .Lsmall_pages\@
+    advise_huge
+.Lsmall_pages\@:
     load_state rdi, rdx, rcx, r8
     mov r8, [rdi + 48]
     mov rsi, [rdi + 16]
