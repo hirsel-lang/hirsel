@@ -1648,9 +1648,9 @@ and refuses other `--set` keys such as
 [task observations](profiling.md#task-host-stack-and-io-observations). `prof run`
 cannot start a [rolling capture](profiling.md#rolling-capture).
 For [the offline timeline](profiling.md#offline-timeline), `prof timeline`
-emits the plain version-1 timeline JSON object, `--json` wraps that object in an
+emits the plain version-2 timeline JSON object, `--json` wraps that object in an
 `{"exit_class":"ok","result":...}` envelope, and `prof view` embeds the plain
-version-1 object directly in a self-contained offline HTML report (the viewer at
+version-2 object directly in a self-contained offline HTML report (the viewer at
 [hirsel.ai/profiler/](https://hirsel.ai/profiler/) accepts both the plain object
 and the `--json` envelope).
 

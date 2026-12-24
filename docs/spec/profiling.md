@@ -445,7 +445,18 @@ link `FILE.hprof.control/events`. The client runs with the operator's own
 authority. No network listener, application grant, UI library or runtime
 marker is required. Treat other clients with access to that account as
 trusted reporters. The target PID identifies the observed process. It
-does not authenticate the reporter or prove a causal link.
+does not authenticate the reporter or prove a causal link. Each event
+keeps `reporter_pid`, the process that opened the connection, which the
+kernel names. Everything else in an event is the reporter's claim. Only an
+event whose `reporter_pid` is the observed process joins that process's
+tasks. The report names the process that sent any other event.
+
+`reporter_pid` names who connected, not who wrote each line. A process that
+is handed an open connection reports as the one that opened it. The kernel
+can reuse a process ID, so once a reporter has ended, the same number can
+belong to another process. The observed process keeps its ID for the whole
+recording. An event whose reporter has no visible process ID has a null
+`reporter_pid` and joins no task.
 
 Use a separate producer worker with a bounded queue and nonblocking
 enqueue from rendering. Count enqueue failures locally. The observer
@@ -467,7 +478,10 @@ stream. Begin sequences increase strictly within the window. An end or
 callback repeats its begin's identity. A reconnect always gets a new
 source. A successful write returns `{"ok":true}`. A refusal returns
 `{"ok":false,"error":"..."}`. Oversized lines and connections over capacity
-can be closed. An unanswered request has unknown delivery.
+can be closed. An unanswered request has unknown delivery. Whole lines that
+arrived before a sender closed or the program ended are still taken. Every
+other line that arrived counts as rejected: one cut short, one too long and
+any after it, and those on a connection over capacity.
 
 | Operation | Additional fields |
 | --- | --- |
@@ -550,10 +564,10 @@ hirsel prof timeline FILE.hprof --start-ns LO --end-ns HI --limit 512 --json
 hirsel prof view FILE.hprof.incident.hprof --incident ID -o incident.html
 ```
 
-`hirsel prof timeline FILE.hprof` emits the plain version-1 timeline JSON
-object (`{"version":1,...}`). Passing `--json` wraps that same object in an
+`hirsel prof timeline FILE.hprof` emits the plain version-2 timeline JSON
+object (`{"version":2,...}`). Passing `--json` wraps that same object in an
 `{"exit_class":"ok","result":...}` envelope. `hirsel prof view` embeds the
-plain version-1 timeline object directly in the self-contained offline HTML
+plain version-2 timeline object directly in the self-contained offline HTML
 report. Open the local HTML directly, or drag either the plain timeline
 object or the `--json` envelope onto
 [hirsel.ai/profiler/](https://hirsel.ai/profiler/); the viewer handles both
@@ -595,7 +609,8 @@ the same TID. Writer bounds begin at the first retained event, possibly
 unknown. An active writer or unfinished task has a null end. A slice's
 `pool_index` is local to the scheduler. A producer task link names an
 explicit scheduler and runtime ID and is labeled `producer`. The query
-resolves only an observed compatible lifetime. A wait's `on_task_id`
+resolves only an observed compatible lifetime, and only for an event that
+the observed process sent itself. A wait's `on_task_id`
 requires a witnessed wake without a boundary. No task, sample or worker
 is linked to an event by temporal proximity. Correlation values belong
 to the producer. Unrelated producers can reuse them.
@@ -825,7 +840,7 @@ do not name allocation sites. Use `hirsel prof run --mem=exact` for those.
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
 Except for `prof costs` and `prof stages` (which print text) and `prof timeline` (which emits a plain
-version-1 timeline object), every profile query emits a JSON object with `quality` and
+version-2 timeline object), every profile query emits a JSON object with `quality` and
 `result`. Passing `--json` to any profile query wraps that payload in an
 `{"exit_class":"ok","result":...}` envelope. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
