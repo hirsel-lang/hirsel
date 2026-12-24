@@ -409,6 +409,10 @@ stores nothing. `compiler.compile_module` returns a reference to native code tha
 program admits, loads and calls as `Code[F]` (PACK-6). No evaluation is promoted to
 native code, and no compiled call falls back to interpretation.
 
+The compiled operation is not built yet. A call of `compiler.compile_module` or
+`compiler.admit_module` is refused, LANG-11. `code.load` compiles and always returns
+`Error(NotAdmitted)`, on every host.
+
 ```hirsel core
 pub opaque resource type Closure
 
@@ -1313,6 +1317,7 @@ A native entry receives its Loader through the [launch grant binding](launch.md#
 In a native program or test, startup resolves each declared pool name in Loader parameter
 order. Repeated designations of the same pool share its host-issued handle. The caller
 holding the Loader grant loads a candidate by key and typed entry identity under that handle.
+Today `code.load` admits no key and always returns `Error(NotAdmitted)`.
 `code.checked` runs the candidate check in an isolate and returns the checked code for
 `code.activate` only on success. A compile error, load refusal or failed check
 leaves the current generation serving. For a bounded call that updates guest Memory,
@@ -1346,7 +1351,8 @@ identity equality and its role in codec derivation stay as specified. It cannot
 denote an entry looked up by key, nor can an unloadable descriptor or bare callable
 escape its image's lifetime, including inside another value.
 
-**Prepared steps.** `code.prepare[M, I, O](take entry, step_limit)`, with
+**Prepared steps.** These operations are not built yet, and a call of one is refused, LANG-11.
+`code.prepare[M, I, O](take entry, step_limit)`, with
 `entry: Code[fn(M, I) -> (M, O) noalloc]` and `M`, `I`, `O` plain and inert, returns
 `Result[Prepared[M, I, O], Capacity]`. It pays everything a step can need before any step
 runs: the owner value and one isolation reserve, charged as ordinary memory

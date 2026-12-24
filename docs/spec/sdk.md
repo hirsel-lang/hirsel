@@ -1906,6 +1906,9 @@ on a C or Swift caller's thread. It shares Wasm32 roles, [transitions](#transiti
 budgets, details and [machine laws](#machine-laws). Each operation takes an explicit
 host-owned instance. Status 8 reports an engine fault.
 
+The library does not apply budgets yet. `begin` ignores its byte budget. `run` refuses a step
+budget of zero and counts no steps under any other, so a host cannot limit a call with either.
+
 ### Building a native library
 
 Use `hirsel build DIR --product compute --emit staticlib --target TRIPLE -o OUT`.

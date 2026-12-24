@@ -1,14 +1,16 @@
 # Embedding and Apple mobile targets
 
-Hirsel builds static libraries for embedding and generates Swift bindings packaged in a
-static XCFramework. A host uses the versioned C embed ABI (v4) to start a Place, open Frame
-Pipe sessions to the Place's in-process WebSocket server, and stop the runtime (EMB-4). A
-host client kernel, such as the generated Swift package's, speaks the client protocol over
-those sessions and owns calls and subscriptions (EMB-4). Cancellation is a client operation
-(EMB-5). None of these is a C call. Apple target records define the macOS and iOS static-library targets.
-[EMB-9](#emb-9-qualification) defines the simulator and macOS gates and the signed-device
-criteria. [Embedding verification](../../tools/tests/embed/VERIFICATION.md) lists which
-probes have a case and which are pending.
+An embedded Place is a static library, with Swift bindings packaged in a static
+XCFramework. `hirsel build` does not emit that library yet
+([EMB-1](#emb-1-output-kinds)). A host uses the versioned C embed ABI (v4) to start a
+Place, open Frame Pipe sessions to the Place's in-process WebSocket server, and stop the
+runtime (EMB-4). A host client kernel, such as the generated Swift package's, speaks the
+client protocol over those sessions and owns calls and subscriptions (EMB-4).
+Cancellation is a client operation (EMB-5). None of these is a C call. Apple target
+records define the macOS and iOS static-library targets. [EMB-9](#emb-9-qualification)
+defines the simulator and macOS gates and the signed-device criteria. [Embedding
+verification](../../tools/tests/embed/VERIFICATION.md) lists which probes have a case
+and which are pending.
 
 ## EMB-1: Output kinds
 

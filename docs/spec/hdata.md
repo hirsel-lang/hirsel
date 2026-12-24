@@ -627,6 +627,9 @@ of the same package, empty when omitted, and the optional `export`, `byte_result
 configure exported names, byte-returning buffers, private imported memory, linear-memory
 allocation, loan policies, initialization, and instance pooling
 ([FFI-11](foreign.md#ffi-11-a-contained-module-is-admitted-by-its-pin-and-its-shape)).
+The compiler builds rows with `symbols`, `file`, `sha256` and `instances: Some(Task)`. It
+refuses every other field and instance mode at the row
+([FFI-10](foreign.md#ffi-10-contained-modules-and-their-build)).
 `Thread` is `Any`, `Own` or `Initial`, and an omitted `thread` is `Any`.
 Each `ArchiveFile` requires `target: String`, `file: String` and `sha256: String`,
 and takes `system: Option[List[String]]`, the row's system libraries, and
