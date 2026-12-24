@@ -10,7 +10,15 @@ type HolderInput: send =
     Turn(platform.Input)
     | Relayed(Bytes, Sender[Option[platform.operator.Answer]])
     | Operated(Bytes, Sender[Option[platform.operator.Answer]])
+    | Reach(bool)
     | Stop
+
+/// What the holder's catalog did with a clear request, or with its helper's result.
+type HolderEvent: send =
+    Unreached
+    | Queued
+    | Answered(platform.operator.StreamClearReceipt)
+    | Cleared(u64, u64)
 
 type HolderSeat: send {
     node: u64,
@@ -20,6 +28,7 @@ type HolderSeat: send {
     tasks: Tasks,
     clock: Clock,
     inputs: Receiver[HolderInput],
+    events: Sender[HolderEvent],
     ready: Sender[Bytes]
 }
 
@@ -34,6 +43,7 @@ type HolderHelper: send {
 
 type Holder {
     inputs: Sender[HolderInput],
+    events: Receiver[HolderEvent],
     public: Bytes,
     catalog: Task[()],
     helper: Option[(Task[()], Task[()])]
@@ -66,6 +76,7 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
         tasks,
         clock,
         inputs: take inputs,
+        events: take events,
         ready: take ready,
     ) = take seat
     let mut db = result
@@ -88,21 +99,68 @@ fn open_holder_catalog(take seat: HolderSeat) waits {
     }
     platform.enable_fleet_journal(mut h.catalog)
     result.unwrap(channel.send(ready, result.unwrap(platform.catalog_public_key(h.catalog))))
+    let mut reached = true
     while let Ok(take input) = channel.receive(inputs) {
         match take input {
             Turn(take turn) => {
+                if let JournalAsked(_, StreamCleared(_, Some((inc, revision))), _) = turn {
+                    result.unwrap(channel.send(events, Cleared(inc, revision)))
+                }
                 let _ = platform.step(mut h.catalog, mut h.driver, take turn, seat_now(clock))
             },
             Relayed(body, take reply) => {
-                let _ = channel.send(reply, holder_answer(mut h, clock, LinkAsked(1, body)))
+                let clearing = asks_to_clear(body)
+                let answer = if reached {
+                    holder_answer(mut h, clock, LinkAsked(1, body))
+                } else {
+                    None
+                }
+                if clearing {
+                    note_clear_answer(events, reached, answer)
+                }
+                let _ = channel.send(reply, take answer)
             },
             Operated(body, take reply) => {
-                let _ = channel.send(reply, holder_answer(mut h, clock, Asked(1, Uid(0), body)))
+                let clearing = asks_to_clear(body)
+                let answer = if reached {
+                    holder_answer(mut h, clock, Asked(1, Uid(0), body))
+                } else {
+                    None
+                }
+                if clearing {
+                    note_clear_answer(events, reached, answer)
+                }
+                let _ = channel.send(reply, take answer)
+            },
+            Reach(up) => {
+                reached = up
             },
             Stop => break,
         }
     }
     finish_seat_host(take h)
+}
+
+fn asks_to_clear(body: Bytes) -> bool {
+    let codec: std.codec.Codec[platform.operator.Ask] = std.codec.of()
+    match std.codec.decode(codec, body) {
+        Ok(StreamClearAsk(_, _)) => true,
+        _ => false,
+    }
+}
+
+fn note_clear_answer(
+    events: Sender[HolderEvent],
+    reached: bool,
+    answer: Option[platform.operator.Answer],
+) waits {
+    let event: HolderEvent = match answer {
+        Some(StreamClearAnswer(Some(receipt))) => Answered(clone(receipt)),
+        Some(StreamClearAnswer(None)) => Queued,
+        None if !reached => Unreached,
+        _ => fail("the real catalog refused the controller's signed clear request"),
+    }
+    result.unwrap(channel.send(events, take event))
 }
 
 fn holder_answer(
@@ -267,6 +325,7 @@ fn start_holder_helper(
 fn start_holder(cl: MoveCluster, node: u64, incarnation: u64) -> Holder waits {
     let (inputs, received): (Sender[HolderInput], Receiver[HolderInput]) = channel.new(16)
     let (ready, opened): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (noted, events): (Sender[HolderEvent], Receiver[HolderEvent]) = channel.new(256)
     let at = fleet_bucket(cl.network, cl.port, cl.key)
     let seed = if node == cl.controller {
         None
@@ -287,12 +346,19 @@ fn start_holder(cl: MoveCluster, node: u64, incarnation: u64) -> Holder waits {
             tasks: cl.tasks,
             clock: cl.clock,
             inputs: take received,
+            events: take noted,
             ready: take ready,
         ),
         open_holder_catalog,
     )
     let public = result.unwrap(channel.receive(opened))
-    Holder(inputs: take inputs, public: take public, catalog: take catalog, helper: None)
+    Holder(
+        inputs: take inputs,
+        events: take events,
+        public: take public,
+        catalog: take catalog,
+        helper: None,
+    )
 }
 
 fn stop_holder(take holder: Holder) waits {
@@ -337,8 +403,7 @@ fn relay_clear_orders(mut cl: MoveCluster, mut frames: live.StreamFrames, holder
                     Some(StreamClearAnswer(Some(take receipt))) => {
                         live.send_stream(mut cl.c.hub, cl.controller, StreamCleared(take receipt))
                     },
-                    Some(StreamClearAnswer(None)) => (),
-                    _ => fail("the real catalog refused the controller's signed clear request"),
+                    _ => (),
                 }
             }
         }
@@ -540,6 +605,13 @@ fn check_clearance(cl: MoveCluster, removal: ClearingRemoval, public: Bytes) wai
     }
 }
 
+type HolderSeen {
+    unreached: u64,
+    queued: u64,
+    receipts: List[platform.operator.StreamClearReceipt],
+    clears: List[(u64, u64)]
+}
+
 type ClearingLaw {
     cl: MoveCluster,
     key: Secret[Bytes],
@@ -547,16 +619,18 @@ type ClearingLaw {
     holder: Holder,
     socket: Option[Task[()]],
     removal: ClearingRemoval,
-    frames: live.StreamFrames
+    frames: live.StreamFrames,
+    sid: store.host_stream.Id,
+    seen: HolderSeen
 }
 
 /// Production's controller is node 1. `node` holds the removed Place's stream.
+/// The removal is due and its holder's helper has not started.
 fn clearing_law(
     network: Net,
     clock: Clock,
     random: Random,
     tasks: Tasks,
-    err: Stderr,
     node: u64,
 ) -> ClearingLaw waits {
     let db = result
@@ -586,7 +660,7 @@ fn clearing_law(
         move_step(mut cl, clock, random)
         check_time(clock, started, "workers did not report to the started controller")
     }
-    let mut holder = start_holder(cl, node, incarnation)
+    let holder = start_holder(cl, node, incarnation)
     law_enroll_catalog(mut cl, node, clone(holder.public))
     let socket = if node == cl.controller {
         Some(open_own_socket(cl, holder))
@@ -598,8 +672,6 @@ fn clearing_law(
     if node == cl.controller {
         cl.deliveries.local_catalog_net = Some(cl.network)
     }
-    // A running helper owns the stream, so it starts once the law's founder has let go of it.
-    holder.helper = Some(start_holder_helper(cl, holder.inputs, sid, 1, err))
     cl.fleet_ms = Some(removal.end + 1u64)
     ClearingLaw(
         cl: take cl,
@@ -609,7 +681,15 @@ fn clearing_law(
         socket: take socket,
         removal: take removal,
         frames: live.stream_frames(),
+        sid,
+        seen: HolderSeen(unreached: 0, queued: 0, receipts: list.new(), clears: list.new()),
     )
+}
+
+/// A running helper owns the stream, so it starts once the law's founder has let go of it.
+fn start_clearing(mut law: ClearingLaw, err: Stderr) waits {
+    let helper = start_holder_helper(law.cl, law.holder.inputs, law.sid, 1, err)
+    law.holder.helper = Some(take helper)
 }
 
 fn clearing_step(mut law: ClearingLaw) waits {
@@ -617,6 +697,81 @@ fn clearing_step(mut law: ClearingLaw) waits {
     let (clock, random) = (law.cl.clock, law.cl.random)
     move_step(mut law.cl, clock, random)
     relay_clear_orders(mut law.cl, mut law.frames, law.holder)
+    while let Ok(take event) = channel.try_receive(law.holder.events) {
+        match take event {
+            Unreached => {
+                law.seen.unreached += 1
+            },
+            Queued => {
+                law.seen.queued += 1
+            },
+            Answered(take receipt) => list.push(mut law.seen.receipts, take receipt),
+            Cleared(inc, revision) => list.push(mut law.seen.clears, (inc, revision)),
+        }
+    }
+    if option.is_some(finish_designation(law.cl)) {
+        check_clearance(law.cl, law.removal, law.holder.public)
+    }
+}
+
+/// The removal's saved phase, read without repeating the operator's command.
+fn saved_phase(cl: MoveCluster) -> live.RemovalPhase waits {
+    let reader = result.unwrap(store.reader(cl.db))
+    let row = result
+        .unwrap(store.get(reader, store.snapshot(cl.db), cl.control.tables.removals, 2u64))
+    let Some(removal) = row else {
+        fail("the removal record was lost")
+    }
+    removal.phase
+}
+
+fn check_outstanding(mut law: ClearingLaw) waits {
+    if option.is_some(clearance_row(law.cl, law.removal.clearing.entry)) {
+        fail("a clearance was saved without its holder")
+    }
+    if option.is_some(finish_designation(law.cl)) {
+        fail("the final erase was designated without its holder")
+    }
+    if saved_phase(law.cl) != Retained(until_ms: law.removal.end) {
+        fail("the removal left its retained phase without its holder")
+    }
+    let PendingStream(
+        Some(left),
+    ) = operator_ask(mut law.cl, RemovalStream(2, law.removal.generation, None)) else {
+        fail("the absent holder's stream left the removal report")
+    }
+    if left != law.removal.clearing.entry {
+        fail("the removal report does not name the absent holder's stream")
+    }
+}
+
+/// First the holder's catalog is away, then it is back without its helper.
+fn absent_holder_law(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    node: u64,
+) -> Result[(), ()] waits {
+    let mut law = clearing_law(network, clock, random, tasks, node)
+    result.unwrap(channel.send(law.holder.inputs, Reach(false)))
+    let away = host.mono_ns(clock)
+    while law.seen.unreached < 3 {
+        clearing_step(mut law)
+        check_time(clock, away, "the controller stopped asking an absent catalog")
+    }
+    check_outstanding(mut law)
+    result.unwrap(channel.send(law.holder.inputs, Reach(true)))
+    let back = host.mono_ns(clock)
+    while law.seen.queued < 3 {
+        clearing_step(mut law)
+        check_time(clock, back, "the controller stopped asking a catalog without its helper")
+    }
+    check_outstanding(mut law)
+    start_clearing(mut law, err)
+    let final_raw = await_finish(mut law)
+    settle_cleared_removal(take law, final_raw)
 }
 
 fn await_finish(mut law: ClearingLaw) -> Bytes waits {
@@ -625,7 +780,6 @@ fn await_finish(mut law: ClearingLaw) -> Bytes waits {
     loop {
         clearing_step(mut law)
         if let Some((job, claim)) = finish_designation(law.cl) {
-            check_clearance(law.cl, law.removal, law.holder.public)
             if claim.pinned != Some(clone(law.removal.pair)) {
                 fail("the final erase does not pin the installed tombstone")
             }
@@ -646,11 +800,13 @@ fn settle_cleared_removal(take ended: ClearingLaw, final_raw: Bytes) -> Result[(
         ..,
     ) = take ended
     let mut cl = take cluster
+    let holder_public = clone(holder.public)
     cl.deliveries.local_catalog_net = None
     if let Some(take serving) = socket {
         let _ = task.cancel_join(take serving)
     }
     stop_holder(take holder)
+    check_clearance(cl, removal, holder_public)
     let (clock, random) = (cl.clock, cl.random)
     let at = place_bucket(cl.network, cl.port, cl.key, 2)
     let mut sweeper = result.unwrap(live.place_client(at, cl.tasks, clock, random))
@@ -676,7 +832,7 @@ fn settle_cleared_removal(take ended: ClearingLaw, final_raw: Bytes) -> Result[(
         random,
     )
     let erased = host.mono_ns(clock)
-    while removal_phase(mut cl) != Removed {
+    while saved_phase(cl) != Removed {
         let _ = host_links.rpc(mut cl.c.hub, cl.controller, 0, clone(done))
         move_step(mut cl, clock, random)
         check_time(clock, erased, "the cleared removal never settled")
@@ -695,7 +851,8 @@ fn fleet_removal_finishes_after_the_real_helper_clears(
     tasks: Tasks,
     err: Stderr,
 ) -> Result[(), ()] waits {
-    let mut law = clearing_law(network, clock, random, tasks, err, 3)
+    let mut law = clearing_law(network, clock, random, tasks, 3)
+    start_clearing(mut law, err)
     let final_raw = await_finish(mut law)
     settle_cleared_removal(take law, final_raw)
 }
@@ -708,7 +865,30 @@ fn fleet_removal_finishes_after_its_own_catalog_clears(
     tasks: Tasks,
     err: Stderr,
 ) -> Result[(), ()] waits {
-    let mut law = clearing_law(network, clock, random, tasks, err, CLEAR_CONTROLLER)
+    let mut law = clearing_law(network, clock, random, tasks, CLEAR_CONTROLLER)
+    start_clearing(mut law, err)
     let final_raw = await_finish(mut law)
     settle_cleared_removal(take law, final_raw)
+}
+
+@test
+fn fleet_removal_waits_for_an_absent_holder(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    absent_holder_law(network, clock, random, tasks, err, 3)
+}
+
+@test
+fn fleet_removal_waits_for_its_own_absent_catalog(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    absent_holder_law(network, clock, random, tasks, err, CLEAR_CONTROLLER)
 }
