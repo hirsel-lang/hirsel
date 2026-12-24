@@ -235,6 +235,146 @@ pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
     follow_branches(mut p)
 }
 
+type Sibling {
+    call: u64,
+    restore: u64,
+    end: u64,
+    target: u32,
+}
+
+fn sibling(b: ir.Body, t: u64, ops: List[machine.Op]) -> Option[Sibling] {
+    let block = b.blocks[t]
+    let ir.Return(ret) = block.term else {
+        return None
+    }
+    if block.insts.len == 0 || ret.len > 2 {
+        return None
+    }
+    let k = ir.end(block.insts) - 1
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    let ir.Direct(f) = row.callee else {
+        return None
+    }
+    if row.results.len != ret.len || int.widen::[u32, u64](row.args.len) > machine.ARGS {
+        return None
+    }
+    for i in 0u64 .. int.widen::[u32, u64](ret.len) {
+        if b.pool[int.widen(ret.start) + i] != b.pool[int.widen(row.results.start) + i] {
+            return None
+        }
+    }
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        if let ir.ByAddress(_) = b.args[i] {
+            return None
+        }
+    }
+    if k < list.len(b.origins) && (ir.cleaning(b.origins[k]) || b.origins[k].site != 0) {
+        return None
+    }
+    if let Some(handler_id) = row.fail {
+        let handler = b.blocks[int.widen(handler_id.id)]
+        if handler.insts.len != 0 || handler.term != ir.Propagate {
+            return None
+        }
+    }
+    let n = list.len(ops)
+    if n < 2 {
+        return None
+    }
+    let machine.Ret = ops[n - 1] else {
+        return None
+    }
+    let mut end = n - 1
+    if let machine.Imm(dst: d, bits: 0) = ops[end - 1] && d == machine.RDX {
+        end -= 1
+    }
+    let mut restore = end
+    while restore > 0 {
+        let machine.Move(dst: machine.Reg(r), src: machine.Slot(_)) = ops[restore - 1] else {
+            break
+        }
+        if !machine.preserved(r) && r != machine.R14 {
+            break
+        }
+        restore -= 1
+    }
+    let mut j = restore
+    while j > 0 {
+        j -= 1
+        match ops[j] {
+            machine.Call(
+                member.Function(id),
+                _,
+            ) if id == f => return Some(Sibling(call: j, restore: restore, end: end, target: f)),
+            machine.Move(
+                dst: machine.Reg(d),
+                ..,
+            ) if machine.preserved(d) || d == machine.R14 => return None,
+            machine.Move(..)
+                | machine.Origin(..)
+                | machine.Term
+                | machine.Define(..)
+                | machine.Expect(..) => {}
+            machine.Imm(dst: d, bits: 0) if d == machine.RAX || d == machine.RDX => {}
+            machine.Test(r) if r == machine.RDX => {}
+            machine.Branch(cond: machine.NonZero, ..) if row.fail != None => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn sibling_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> List[Option[Sibling]] {
+    let mut out: List[Option[Sibling]] = []
+    if !enabled || b.task_base != 0 || list.is_empty(b.calls) {
+        return out
+    }
+    for inst in view b.insts {
+        if let ir.Locate(..) = inst {
+            return out
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let i = p.body[t]
+        if let Some(s) = sibling(b, t, p.blocks[i].ops) {
+            if list.is_empty(out) {
+                ir.fill(mut out, list.len(p.blocks), None)
+            }
+            out[i] = Some(s)
+        }
+    }
+    out
+}
+
+fn tail_jump(mut a: Asm, p: machine.Plan, i: u64, s: Sibling) -> Result[(), EncodeFault] {
+    for j in s.restore .. s.end {
+        op(mut a, p, At(block: i, op: j), p.blocks[i].ops[j])?
+    }
+    if p.frame != 0 {
+        insn(mut a, b"\xc9")?
+    }
+    let at = list.len(a.bytes)
+    start(mut a)
+    byte(mut a, 0xe9)?
+    ir.push(
+        mut a.refs,
+        member.Reference(
+            kind: member.JumpRel32,
+            section: 0,
+            insn: at,
+            field: at + 1,
+            width: 4,
+            addend: -4,
+            pc: member.FieldStart,
+            target: member.Function(s.target),
+        ),
+    )
+    le32(mut a, 0)
+}
+
 // Branch on the condition that lets the other arm follow, or on the one that fails.
 fn follow_branches(mut p: machine.Plan) {
     for i in 0u64 .. list.len(p.blocks) - 1 {

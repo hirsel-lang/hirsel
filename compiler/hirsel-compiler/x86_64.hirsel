@@ -472,6 +472,17 @@ fn save_directory_context(sym: member.Symbol) -> bool {
     i < list.len(names) && (names[i] == "dir_remove_tree" || names[i] == "dir_windows_backed")
 }
 
+fn target_max(o: machine.Op, v3: bool) -> u64 {
+    if v3 {
+        match o {
+            machine.Wide(op: machine.UMul) => return 8,
+            machine.Shift(..) => return 5,
+            _ => {}
+        }
+    }
+    op_max_bytes(o)
+}
+
 fn op_max_bytes(o: machine.Op) -> u64 {
     match o {
         machine.Enter(..) => 128,
@@ -543,12 +554,13 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.StepOut(..) => 10,
         machine.TaskGuard(keep: k, ..) => 76 + 18 * int.widen(int.count_ones(k)),
         machine.Wide(op: machine.F32ToInt | machine.F64ToInt) => 128,
+        machine.Shift(..) => 3,
         machine.Wide(..) | machine.Jump(..) => 5,
         machine.BitCount(..) => 24,
         machine.Prefetch(..) => 6,
         machine.Float(..) => 40,
         machine.FloatFlags(..) => 20,
-        machine.Shift(..) | machine.Cmp(..) | machine.Test(..) => 3,
+        machine.Cmp(..) | machine.Test(..) => 3,
         machine.ShiftImm(..) | machine.TestBit(..) => 4,
         machine.Branch(..) => 6,
         machine.TaskEntry(..) => 256,
@@ -1043,6 +1055,187 @@ fn probe_rsp(mut a: Asm) -> Result[(), EncodeFault] {
     byte(mut a, modrm(0, 0, machine.RSP))?
     byte(mut a, 0x24)?
     le32(mut a, 0)
+}
+
+type BmiInput = Count | Factor(u8) | ConstantFactor(u64)
+
+type Bmi {
+    start: u64,
+    end: u64,
+    dead: u64,
+    pp: u8,
+    dst: u8,
+    src: u8,
+    other: u8,
+    input: BmiInput,
+}
+
+fn bmi_op(mut a: Asm, b: Bmi) -> Result[(), EncodeFault] {
+    let opcode: u8 = match b.input {
+        Count => 0xf7,
+        Factor(r) => {
+            if r != machine.RDX {
+                reg_op(mut a, 0x89, r, machine.RDX)?
+            }
+            0xf6
+        }
+        ConstantFactor(n) => {
+            mov_imm(mut a, n > 4294967295, machine.RDX, n)?
+            0xf6
+        }
+    }
+    start(mut a)
+    byte(mut a, 0xc4)?
+    byte(mut a, 0xe2 ^ ((b.dst & 8) << 4) ^ ((b.src & 8) << 2))?
+    byte(mut a, 0x80 | ((15 ^ b.other) << 3) | b.pp)?
+    byte(mut a, opcode)?
+    byte(mut a, modrm(3, b.dst, b.src))
+}
+
+fn word_move(ops: List[machine.Op], j: u64) -> Option[(u8, u8)] {
+    if j < list.len(ops) {
+        if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] && d < 16 && s < 16 {
+            return Some((d, s))
+        }
+    }
+    None
+}
+
+fn bmi_shift(ops: List[machine.Op], j: u64) -> Option[Bmi] {
+    let mut at = j
+    let mut count = machine.RCX
+    let saved = word_move(ops, at) == Some((machine.R11, machine.RCX))
+    if saved {
+        at = past(ops, at + 1)
+    }
+    if let Some((r, s)) = word_move(ops, at) && r == machine.RCX {
+        if saved && s == machine.R11 {
+            return None
+        }
+        count = s
+        at = past(ops, at + 1)
+    }
+    if at >= list.len(ops) {
+        return None
+    }
+    let machine.Shift(op: sh, dst: d) = ops[at] else {
+        return None
+    }
+    if !flags_dead(ops, at) || (d == machine.RCX && at != j) {
+        return None
+    }
+    let mut end = at + 1
+    let mut dead = 0u64
+    if saved {
+        let back = past(ops, end)
+        if d == machine.R11 || word_move(ops, back) != Some((machine.RCX, machine.R11)) {
+            return None
+        }
+        dead = reg_bit(machine.R11)
+        end = back + 1
+    } else if at != j {
+        dead = reg_bit(machine.RCX)
+    }
+    let pp: u8 = match sh {
+        machine.ShiftLeft => 1,
+        machine.ShiftArith => 2,
+        machine.ShiftRight => 3,
+    }
+    Some(Bmi(start: at, end: end, dead: dead, pp: pp, dst: d, src: d, other: count, input: Count))
+}
+
+fn bmi_product(ops: List[machine.Op], j: u64) -> Option[Bmi] {
+    let mut at = j
+    let mut left = machine.RAX
+    let mut right = machine.R10
+    let mut dead = 0u64
+    if let Some((d, s)) = word_move(ops, at) && d == machine.RAX {
+        left = s
+        at = past(ops, at + 1)
+    }
+    if let Some((d, s)) = word_move(ops, at) && d == machine.R10 {
+        right = if s == machine.RAX {
+            left
+        } else {
+            s
+        }
+        dead = reg_bit(machine.R10)
+        at = past(ops, at + 1)
+    }
+    let mut constant: Option[u64] = None
+    if at < list.len(ops) && left != machine.RDX && dead == 0 {
+        if let machine.Imm(dst: r, bits: n) = ops[at] && r == machine.R10 {
+            constant = Some(n)
+            dead = reg_bit(machine.R10)
+            at = past(ops, at + 1)
+        }
+    }
+    if at >= list.len(ops) {
+        return None
+    }
+    let machine.Wide(op: machine.UMul) = ops[at] else {
+        return None
+    }
+    if !flags_dead(ops, at) {
+        return None
+    }
+    let mut hi = machine.RDX
+    let mut lo = machine.RAX
+    let mut end = at + 1
+    let top = past(ops, end)
+    if let Some((d, s)) = word_move(ops, top) && s == hi && d != lo && d != hi {
+        dead = dead | reg_bit(hi)
+        hi = d
+        end = top + 1
+    }
+    let bottom = past(ops, end)
+    if let Some((d, s)) = word_move(ops, bottom) && s == lo && d != hi && d != lo {
+        dead = dead | reg_bit(lo)
+        lo = d
+        end = bottom + 1
+    }
+    let swap = right == machine.RDX || constant != None
+    Some(Bmi(
+        start: at,
+        end: end,
+        dead: dead & ~(reg_bit(hi) | reg_bit(lo)),
+        pp: 3,
+        dst: hi,
+        src: if swap {
+            left
+        } else {
+            right
+        },
+        other: lo,
+        input: if let Some(n) = constant {
+            ConstantFactor(n)
+        } else {
+            Factor(
+                if swap {
+                    right
+                } else {
+                    left
+                },
+            )
+        },
+    ))
+}
+
+fn bmi(ops: List[machine.Op], j: u64) -> Option[Bmi] {
+    match ops[j] {
+        machine.Imm(dst: r, ..) if r == machine.R10 => bmi_product(ops, j),
+        machine.Move(
+            dst: machine.Reg(r),
+            ..,
+        ) if r == machine.RAX || r == machine.R10 => bmi_product(ops, j),
+        machine.Move(
+            dst: machine.Reg(r),
+            ..,
+        ) if r == machine.RCX || r == machine.R11 => bmi_shift(ops, j),
+        machine.Shift(..) => bmi_shift(ops, j),
+        machine.Wide(op: machine.UMul) => bmi_product(ops, j),
+        _ => None,
+    }
 }
 
 fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFault] {
@@ -1912,7 +2105,7 @@ fn immediate(mut a: Asm, n: i32) -> Result[(), EncodeFault] {
 
 // The member of function `id` at body revision `revision`.
 pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFault] {
-    encode_entry(p, id, revision, false, false, Present, [])
+    encode_entry(p, id, revision, false, false, Present, [], false, [], 0)
 }
 
 // A System V caller supplies the context in rdi, followed by up to five
@@ -1922,7 +2115,7 @@ pub fn encode_callback(
     id: u32,
     revision: u64,
 ) -> Result[member.Member, EncodeFault] {
-    encode_entry(p, id, revision, true, false, Present, [])
+    encode_entry(p, id, revision, true, false, Present, [], false, [], 0)
 }
 
 fn encode_entry(
@@ -1933,6 +2126,9 @@ fn encode_entry(
     native: bool,
     lookup: Lookup,
     origins: List[ir.Origin],
+    v3: bool,
+    siblings: List[Option[Sibling]],
+    prefix: u64,
 ) -> Result[member.Member, EncodeFault] {
     let frame = if native {
         p.frame
@@ -1971,7 +2167,7 @@ fn encode_entry(
     let heads = tight_loops(p)
     for i in 0u64 .. list.len(p.blocks) {
         for o in view p.blocks[i].ops {
-            running_max += op_max_bytes(o)
+            running_max += target_max(o, v3)
         }
         if i + 1 < list.len(p.blocks) && heads[i + 1] {
             running_max += LOOP_ALIGN - 1
@@ -2005,7 +2201,7 @@ fn encode_entry(
             ir.map_insert(mut stubs, key, list.len(a.bytes))
         }
         if heads[i] {
-            pad_loop(mut a)?
+            pad_loop(mut a, prefix)?
         }
         ir.push(mut starts, list.len(a.bytes))
         member.mark_row(mut a.rows, list.len(a.bytes), member.block_place(origins, blk.kind))
@@ -2052,7 +2248,7 @@ fn encode_entry(
         let mut resume = 0u64
         let mut retry = 0u64
         for j in 0u64 .. list.len(blk.ops) {
-            rem_max -= op_max_bytes(blk.ops[j])
+            rem_max -= target_max(blk.ops[j], v3)
             if let machine.Origin(inst: k) = blk.ops[j] {
                 member.mark_row(mut a.rows, list.len(a.bytes), member.inst_place(origins, k))
             }
@@ -2082,6 +2278,60 @@ fn encode_entry(
                 continue
             }
             if frame == None && field == None {
+                if !list.is_empty(siblings) {
+                    if let Some(s) = siblings[i] && j == s.call {
+                        tail_jump(mut a, p, i, s)?
+                        break
+                    }
+                }
+                if v3 {
+                    if let machine.BitCount(
+                        op: b,
+                        dst: d,
+                        src: r,
+                    ) = blk.ops[j] && b != machine.SwapBytes && b != machine.Popcnt {
+                        start(mut a)
+                        byte(mut a, 0xf3)?
+                        byte(mut a, rex(true, d, r))?
+                        byte(mut a, 0x0f)?
+                        byte(
+                            mut a,
+                            if b == machine.Clz || b == machine.ClzNonZero {
+                                0xbd
+                            } else {
+                                0xbc
+                            },
+                        )?
+                        byte(mut a, modrm(3, d, r))?
+                        held = None
+                        copied = None
+                        stored = None
+                        zero = None
+                        continue
+                    }
+                    if let Some(found) = bmi(blk.ops, j) {
+                        let mut t = found
+                        if t.dead != 0 && list.is_empty(ins) {
+                            ins = live_ins(p)
+                        }
+                        let fits = t.dead == 0
+                            || live_at(p, ins, mut walked, i, t.end) & t.dead == 0
+                        if fits || t.start == j {
+                            if !fits {
+                                t.dst = machine.RDX
+                                t.other = machine.RAX
+                                t.end = j + 1
+                            }
+                            bmi_op(mut a, t)?
+                            held = None
+                            copied = None
+                            stored = None
+                            resume = t.end
+                            zero = None
+                            continue
+                        }
+                    }
+                }
                 if let Some(t) = word_rotate(blk.ops, j) {
                     if t.dead != 0 && list.is_empty(ins) {
                         ins = live_ins(p)
