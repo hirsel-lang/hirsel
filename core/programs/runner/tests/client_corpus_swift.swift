@@ -605,8 +605,37 @@ struct ClientCorpus {
     }
 }
 
+/// The Place answers each account marked by its name there, so swapped names show.
+@MainActor
+func namedPayloads(_ url: URL) async throws {
+    let move = RemotePlace.Place.Modules.runner.Entries.swift_move
+    let session = try RemoteSession(url: url, place: RemotePlace.placeConfiguration, credential: { Data("allow".utf8) })
+    try await session.submit(.open(Open(required: [.sessionMemory, .live], hard: Budget(bytes: 1_000_000, work: 10_000),
+                                        reserve: Budget(bytes: 1024, work: 32))))
+    func answer<A, R>(_ call: CallBinding<A, R>, _ intent: Data, _ asked: A) async throws -> R {
+        try await session.submit(call.command(intent, asked, deadline: 10_000))
+        let pulled = try await session.next(Budget(bytes: 1_000_000, work: 10_000))
+        guard case let .page(page) = pulled,
+              case let .batch(update) = page.unit,
+              let fate = update.fates.first, fate.intent == intent,
+              case let .runner(.returned(bytes), _) = fate.outcome else {
+            throw LawFailure("a variant payload did not return: \(pulled)")
+        }
+        await session.release(page.id)
+        return try call.result.decode(bytes)
+    }
+    try require(try await answer(move, Data([1]), .move(from_account: "alice", to_account: "bob"))
+                    == .ok(.move(from_account: "alice out", to_account: "bob in")), "two named arguments changed places")
+    try require(try await answer(move, Data([2]), .close(account: "carol")) == .ok(.close(account: "carol closed")),
+                "one named argument changed")
+    try require(try await answer(move, Data([3]), .skip(41)) == .ok(.skip(42)), "a positional argument changed")
+    await session.close()
+    print("PASS named variant payloads")
+}
+
 @MainActor
 func live(_ url: URL) async throws {
+    try await namedPayloads(url)
     try await liveFeature(event: RemotePlace.Place.Modules.runner.Entries.swift_events, write: RemotePlace.Place.Modules.runner.Entries.swift_emit) { credential in
         try RemoteSession(url: url, place: RemotePlace.placeConfiguration, credential: { credential })
     }
