@@ -480,7 +480,7 @@ Bounds each wait to connect to a registry, to send to it and to receive its next
 
 ## `build.recording`
 
-Defaults to false. Applies to a local source build or run. True selects the recording shell with capture initially off, for qualified standalone programs on Linux x86-64. Elsewhere it fails with `build.recording=true requires a local Linux x86-64 recording-capable target shell`. Omit the manifest field.
+Defaults to false. Applies to a local source build or run. True selects the recording shell with capture initially off, for qualified standalone programs on Linux x86-64. Elsewhere it fails with `build.recording=true requires a local Linux x86-64 recording-capable target shell`. It is not a manifest field.
 
 <a id="host-control-listen"></a>
 

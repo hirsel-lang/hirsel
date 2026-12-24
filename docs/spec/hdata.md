@@ -453,7 +453,6 @@ The launch setting links give the accepted ranges and defaults.
 | Field | Type | Setting |
 |---|---|---|
 | `Build.root_limit` | `Option[u64]` | [Executable root allowance](../launch-settings.md#build-root-limit). |
-| `Build.recording` | `Option[bool]` | [Recording build](../launch-settings.md#build-recording). Package checking rejects an explicit value, including false. |
 | `Build.workers` | `Option[u32]` | [Worker count](tasks.md#conc-15-units), 1 to 1024. |
 | `Build.compile_timeout` | `Option[CompileTimeout]` | [Compile budget](cli.md#time-limits) of each command. `CompileTimeout` takes optional `check`, `build` and `test` durations such as `"90s"`, or `"none"`. |
 | `Place.n_place` | `Option[u64]` | [Place registration allowance](../launch-settings.md#place-n-place). |
