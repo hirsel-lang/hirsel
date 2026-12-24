@@ -1,7 +1,7 @@
-// Which constants a later header pass evaluates again. An awaited copy leaves a provisional Never
-// in what reads it, so a pass follows the types it hands to each constant: one repeats if it waited
-// or was refused, or if a type it was given reaches a declaration that waited. Every other would
-// find the same value, and ask only for types and copies that are there already.
+// Which items a later header pass checks again. An awaited copy leaves a provisional Never in what
+// reads it, so a pass follows the types it hands to each item: one repeats if it waited or was
+// refused, or if a type it was given reaches a declaration that waited. Every other would find the
+// same, and ask only for types and copies that are there already.
 
 // A trace entry with these two bits is the function whose signature was read, and one with the
 // lower bit alone is the constant that was. `TRACED_REQUEST` is the upper bit alone.
@@ -17,7 +17,22 @@ const READ_FUNCTION: u8 = 2
 
 const READ_CONSTANT: u8 = 3
 
-// What item `row` of `kind` was given: a part of `Ctx.trace`. A header is listed only if it repeats.
+const READ_ALIAS: u8 = 4
+
+// What a generic function writes outside its body.
+const READ_TEMPLATE: u8 = 5
+
+// The declared bounds of a record against its fields, and those of a sum.
+const READ_FIELDS: u8 = 6
+
+const READ_VARIANTS: u8 = 7
+
+// By kind, whether each item repeats. An item past the end is new and has to be checked.
+// `lengths` are the constants that the headers evaluated.
+type Repeats { rows: List[List[bool]], lengths: List[u32] }
+
+// What item `row` of `kind` was given: a part of `Ctx.trace`. With settled headers only a header
+// that repeats is listed.
 type ItemRead: plain { kind: u8, row: u32, first: u64, last: u64, again: bool }
 
 // Where the reads of an item begin.
@@ -35,12 +50,55 @@ fn unfinished(c: Ctx, from: ReadMark) -> bool {
     false
 }
 
-fn end_header(mut c: Ctx, from: ReadMark, kind: u8, row: u64) {
-    if unfinished(c, from) {
-        ir.push(mut c.reads, ItemRead(kind: kind, row: ir.narrow(row), first: 0, last: 0, again: true))
+// As `begin_item`, where no types are traced around the item.
+fn open_item(mut c: Ctx) -> ReadMark {
+    c.tracing = true
+    begin_item(mut c)
+}
+
+// `keep` holds on to the types the item was given, to decide whether it repeats.
+fn end_item(mut c: Ctx, from: ReadMark, kind: u8, row: u64, keep: bool) {
+    let again = unfinished(c, from)
+    if !keep { ir.truncate(mut c.trace, from.trace) }
+    let last = list.len(c.trace)
+    if again || last > from.trace {
+        ir.push(mut c.reads, ItemRead(kind: kind, row: ir.narrow(row), first: from.trace, last: last, again: again))
     }
-    ir.truncate(mut c.trace, from.trace)
     ir.truncate(mut c.asked, from.asked)
+    if kind >= READ_ALIAS { c.tracing = false }
+}
+
+fn closed(again: Option[Repeats], kind: u8, i: u64) -> bool {
+    let Some(r) = view again else { return false }
+    let rows = view r.rows[int.widen(kind)]
+    i < list.len(rows) && !rows[i]
+}
+
+// Note a type that a header is given from a cache. The proof of a body does not count these.
+fn traced_type(mut c: Ctx, t: u32) -> u32 {
+    if c.heading && c.tracing { ir.push(mut c.trace, t) }
+    t
+}
+
+fn keep_types(mut c: Ctx, fs: source.syntax.Range, before: List[u32]) {
+    for k in low(fs) .. high(fs) { c.field_ty[k] = before[k] }
+}
+
+// Give record `i` the field types of the pass before, at its turn: an earlier item has to find
+// them missing, as it did then.
+fn keep_record(m: source.syntax.Module, mut c: Ctx, i: u64, before: List[u32]) {
+    let r = m.records[i]
+    if r.generics.len > 0 || r.compact != source.syntax.NO_TOKEN { return }
+    enter_item(m, mut c, GENERIC_RECORD, ir.narrow(i))
+    keep_types(mut c, r.fields, before)
+}
+
+fn keep_sum(m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range], i: u64, before: List[u32]) {
+    let x = m.sums[i]
+    if x.generics.len > 0 && !x.is_scoped { return }
+    enter_item(m, mut c, GENERIC_SUM, ir.narrow(i))
+    let vs = if i < list.len(schemas) { schemas[i] } else { x.variants }
+    for v in low(vs) .. high(vs) { keep_types(mut c, m.variants[v].fields, before) }
 }
 
 // `unify` accepts a Never while anything before it waits, so a constant after one that waits
@@ -166,47 +224,62 @@ fn open_types(m: source.syntax.Module, c: Ctx, trace: List[u32], records: List[b
     open
 }
 
-// The constants the next pass evaluates again.
-fn repeated_constants(m: source.syntax.Module, mut c: Ctx) -> List[bool] {
+fn no_item(mut rows: List[List[bool]], n: u64) {
+    let mut row: List[bool] = ir.empty_list()
+    ir.fill(mut row, n, false)
+    ir.push(mut rows, take row)
+}
+
+// The items the next pass checks again. With settled headers those are constants.
+fn repeated_items(m: source.syntax.Module, mut c: Ctx, headers: bool, take lengths: List[u32]) -> Repeats {
     let reads = replace(mut c.reads, ir.empty_list())
     let trace = replace(mut c.trace, ir.empty_list())
-    let mut records: List[bool] = ir.empty_list()
-    let mut sums: List[bool] = ir.empty_list()
-    let mut functions: List[bool] = ir.empty_list()
-    let mut again: List[bool] = ir.empty_list()
-    ir.fill(mut records, list.len(m.records), false)
-    ir.fill(mut sums, list.len(m.sums), false)
-    ir.fill(mut functions, list.len(m.functions), false)
-    ir.fill(mut again, list.len(m.constants), false)
-    for r in reads {
-        let i: u64 = int.widen(r.row)
-        if r.kind == READ_RECORD { records[i] = true }
-        if r.kind == READ_SUM { sums[i] = true }
-        if r.kind == READ_FUNCTION { functions[i] = true }
+    let mut waited: List[List[bool]] = ir.empty_list()
+    let mut rows: List[List[bool]] = ir.empty_list()
+    for n in [list.len(m.records), list.len(m.sums), list.len(m.functions), list.len(m.constants)] {
+        no_item(mut waited, n)
+        no_item(mut rows, n)
     }
-    let open = open_types(m, c, trace, records, sums)
+    for n in [list.len(m.aliases), c.generic.functions, c.generic.records, c.generic.sums] { no_item(mut rows, n) }
+    for r in reads {
+        if r.again && r.kind < READ_CONSTANT { waited[int.widen(r.kind)][int.widen(r.row)] = true }
+    }
+    let open = open_types(m, c, trace, waited[int.widen(READ_RECORD)], waited[int.widen(READ_SUM)])
     // A constant ends after those it reads, so theirs are decided first.
     for r in reads {
-        if r.kind != READ_CONSTANT { continue }
+        if r.kind != READ_CONSTANT && !headers { continue }
         let mut repeat = r.again
         for k in r.first .. r.last {
             if repeat { break }
             let x = trace[k]
             let row: u64 = int.widen(x & (TRACED_CONSTANT - 1))
             let tag = x & TRACED_CALLEE
-            repeat = if tag == 0 { open[row] } else if tag == TRACED_CONSTANT { again[row] } else {
-                tag == TRACED_CALLEE && functions[row]
+            repeat = if tag == 0 { open[row] } else if tag == TRACED_CONSTANT { rows[int.widen(READ_CONSTANT)][row] } else {
+                tag == TRACED_CALLEE && waited[int.widen(READ_FUNCTION)][row]
             }
         }
-        again[int.widen(r.row)] = repeat
+        rows[int.widen(r.kind)][int.widen(r.row)] = repeat
     }
-    take again
+    Repeats(rows: take rows, lengths: take lengths)
+}
+
+// Evaluate the lengths that a header passed over had evaluated: a constant before one of them
+// takes an integer type from it. Returns every constant that the headers evaluated.
+fn header_lengths(m: source.syntax.Module, mut c: Ctx, settled: bool, again: Option[Repeats]) -> Result[List[u32], Refusal] {
+    if let Some(r) = view again && !settled {
+        for k in r.lengths { constant_item(m, mut c, k)? }
+    }
+    let mut out: List[u32] = ir.empty_list()
+    for i in 0u64 .. list.len(c.const_state) {
+        if c.const_state[i] != 0 { ir.push(mut out, ir.narrow(i)) }
+    }
+    Ok(out)
 }
 
 // Evaluate the constants of a pass. The locals, static data and lifted functions of constants are
 // numbered as they are evaluated, so a pass whose headers await nothing evaluates every one.
 fn constants_pass(
-    m: source.syntax.Module, mut c: Ctx, settled: bool, again: Option[List[bool]], mut doubt: Option[Doubt],
+    m: source.syntax.Module, mut c: Ctx, settled: bool, again: Option[Repeats], mut doubt: Option[Doubt],
 ) -> Result[(), Refusal] {
     let units = program_units(m)
     let every = !requested(c)
@@ -221,7 +294,7 @@ fn constants_pass(
                 }
             }
         }
-        if let Some(rows) = view again && !every && !rows[k] { continue }
+        if !every && closed(again, READ_CONSTANT, k) { continue }
         if !toolchain_constant(m, def) || def.unit > units {
             constant_item(m, mut c, ir.narrow(k))?
         }
@@ -235,7 +308,9 @@ fn round_headers(
     m: source.syntax.Module, mut c: Ctx, schemas: List[source.syntax.Range],
     selected: Option[MemberEntry], mut headers: HeaderCache, mut templates: Templates,
 ) -> Result[(Option[u32], u64), Refusal] {
+    c.heading = true
     let result = header_items(m, mut c, schemas, selected, mut headers, mut templates)
+    c.heading = false
     follow_reads(mut c, false)
     ir.clear(mut c.trace)
     ir.clear(mut c.asked)
