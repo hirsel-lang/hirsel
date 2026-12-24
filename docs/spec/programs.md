@@ -765,7 +765,8 @@ program, and is refused before anything is assembled from it.
 **Builtins.** A core function the compiler implements has no checked IR. Its address is
 `H("hirsel.code-builtin.v1", e ‖ n)`, where `e` is its identity encoding and `n` its semantics
 number, a 32-bit little-endian number that starts at 1 and rises whenever the compiler changes
-what the builtin does. `map.strong` and `map.hash` of a composite key lower to a call of the key
+what the builtin does: a result, a refusal or a charge. A change that affects only its speed or
+its memory use never raises the number. `map.strong` and `map.hash` of a composite key lower to a call of the key
 type's generated hash instance; a change to that instance's body alone leaves their numbers and
 operations as they are, because the instance's own address, bound in the caller's group, carries
 the change. Every reachable use of such a function is a slot bound `Builtin(n)`:
