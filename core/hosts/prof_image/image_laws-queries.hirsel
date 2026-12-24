@@ -2534,13 +2534,16 @@ fn query_units_and_losses_indexed_scans_preserve_order_totals_and_errors() {
             && u.breakdown.rows[2].state == "running"
             && u.breakdown.rows[2].ended,
     )
-    // State slices grouped into 2 rows: unit 10 running (3 slices, 160ns, pending 40ns, 1 open)
-    // and unit 20 blocked/wake (2 slices, 80ns, pending 80ns, 1 open).
+    assert(p.unit_state_slices[1].duration_ns == None && p.unit_state_slices[1].end_ns == Some(320))
     assert(u.state_slices.total == 2 && list.len(u.state_slices.rows) == 2)
     assert(
         u.state_slices.rows[0].unit_id == 10
             && u.state_slices.rows[0].slices == 3
-            && u.state_slices.rows[0].ns == Some(160)
+            && u.state_slices.rows[0].ns == Some(40)
+            && u.state_slices.rows[0].closed_slices == 1
+            && u.state_slices.rows[0].gap_slices == 1
+            && u.state_slices.rows[0].gap_upper_ns == 120
+            && u.state_slices.rows[0].open_upper_ns == Some(9500)
             && u.state_slices.rows[0].pending_ns == Some(40)
             && u.state_slices.rows[0].open_slices == 1,
     )
@@ -2549,9 +2552,15 @@ fn query_units_and_losses_indexed_scans_preserve_order_totals_and_errors() {
             && u.state_slices.rows[1].cause == Some("wake")
             && u.state_slices.rows[1].slices == 2
             && u.state_slices.rows[1].ns == Some(80)
+            && u.state_slices.rows[1].open_upper_ns == Some(9600)
+            && u.state_slices.rows[1].closed_slices == 1
             && u.state_slices.rows[1].pending_ns == Some(80)
             && u.state_slices.rows[1].open_slices == 1,
     )
+    let mut only = clone(p)
+    only.unit_state_slices = [clone(p.unit_state_slices[3])]
+    let open = result.unwrap(prof_query_joins.query_units(only, 2)).state_slices.rows[0]
+    assert(open.ns == None && open.pending_ns == None && open.open_upper_ns == Some(9500))
     // Single-pass runtime counters: 2 turns, 2 searches, 2 task_costs (task 503 ignored).
     assert(u.turns.total == 2 && u.turns.rows[0].delay == Some(30))
     assert(u.searches.total == 2 && u.searches.rows[0].outcome == "steal_hit")
@@ -3603,4 +3612,114 @@ fn columns_of(tables: List[prof_query.SchemaTable], name: String) -> List[String
         }
     }
     fail("no table \(name)")
+}
+
+fn quality_json_for_accounting(p: hprof_format.Hprof) -> String {
+    let mut b = std.json.builder()
+    result.unwrap(prof_query.write_quality(mut b, result.unwrap(prof_query.compute_quality(p))))
+    std.json.finish_builder(take b)
+}
+
+@test
+fn loss_reports_keep_disabled_unknown_and_zero_apart() {
+    let mut p = result.unwrap(prof_import.finalize(prof_import.new_builder(10), run_meta(100)))
+    hprof_format.meta_set(mut p.meta, "cpu_enabled", "0", true)
+    for (
+        enabled,
+        status,
+        value,
+    ) in [("0", "disabled", "null"), ("1", "unknown", "null"), ("1", "measured", "0")] {
+        hprof_format.meta_set(mut p.meta, "tasks_enabled", enabled, true)
+        if status == "measured" {
+            hprof_format.meta_set(mut p.meta, "runtime_events_lost", "0", true)
+            hprof_format.meta_set(mut p.meta, "runtime_tasks_lost", "0", true)
+        }
+        let q = quality_json_for_accounting(p)
+        assert(
+            has_sub(q, "\"runtime_events_lost\":\(value)")
+                && has_sub(q, "\"runtime_tasks_lost\":\(value)"),
+            q,
+        )
+        assert(has_sub(q, "\"samples_lost\":null") && has_sub(q, "\"mem_records_lost\":null"))
+        let mut b = std.json.builder()
+        prof_query.write_causes(mut b, result.unwrap(prof_query.query_causes(p, 1)))
+        let text = std.json.finish_builder(take b)
+        assert(
+            has_sub(text, "\"runtime_loss_status\":\"\(status)\"")
+                && has_sub(text, "\"events_lost\":\(value)"),
+            text,
+        )
+        assert(has_sub(text, "\"samples_lost\":null"))
+    }
+    hprof_format.meta_set(mut p.meta, "cpu_enabled", "1", true)
+    assert(has_sub(quality_json_for_accounting(p), "\"samples_lost\":0"))
+    hprof_format.meta_set(mut p.meta, "cpu_loss_read.cycles", "unavailable", false)
+    assert(has_sub(quality_json_for_accounting(p), "\"samples_lost\":null"))
+}
+
+@test
+fn sample_totals_include_profiler_and_unnamed_hits_and_unsampled_memory_is_null() {
+    let mut b = prof_import.new_builder(100)
+    let code = result
+        .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
+    let sites = cause_sites(mut b, code)
+    let frame = prof_import.intern_frame(mut b, None, Some(0x40), None, None, None, None, false)
+    let unknown = prof_import.intern_callsite(mut b, None, frame)
+    for i in 0u64 .. 100 {
+        let site = if i < 80 {
+            sites.ten
+        } else if i < 90 {
+            sites.recording
+        } else {
+            unknown
+        }
+        cause_sample(mut b, 100, i * 10 + 5, site)
+    }
+    let mut meta = run_meta(1000 * CAUSE_MS)
+    meta.freq_hz = 100
+    let mut p = result.unwrap(prof_import.finalize(take b, meta))
+    hprof_format.meta_set(mut p.meta, "memory_enabled", "1", true)
+    let c = result.unwrap(prof_query.query_causes(p, 2))
+    assert(c.samples_total == 100 && c.samples_attributable == 80)
+    assert(c.cpu.profiler_ns == 100 * CAUSE_MS && c.cpu.unnamed_ns == 100 * CAUSE_MS)
+    reconcile_causes(c, 1000 * CAUSE_MS, 1000 * CAUSE_MS)
+    assert(option.is_none(c.rows.rows[0].memory))
+    let mut out = std.json.builder()
+    prof_query.write_causes(mut out, c)
+    assert(has_sub(std.json.finish_builder(take out), "\"memory\":null"))
+    hprof_format.meta_set(mut p.meta, "mem_callsites_exact", "1", true)
+    let exact = result.unwrap(prof_query.query_causes(p, 2))
+    let m = option.unwrap(clone(exact.rows.rows[0].memory))
+    assert(m.exact && m.allocations == 0 && m.bytes == 0)
+}
+
+@test
+fn source_quality_separates_verified_unverified_and_excluded_stale_lines(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 65536)
+    let server = task.spawn(tasks, bytes 65536, Disk(port: take port, clock: c), serve_disk)
+    result.unwrap(std.file.write(d, "app.hirsel", b"one\n"))
+    let base = result.unwrap(prof_import.finalize(prof_import.new_builder(1), run_meta(10)))
+    let cases: List[
+        (Option[String], u64, u64, u64),
+    ] = [
+        (Some(std.digest.sha256_hex(b"one\n")), 1, 0, 0),
+        (None, 0, 1, 0),
+        (Some(std.digest.sha256_hex(b"older\n")), 0, 0, 1),
+    ]
+    for (digest, verified, unverified, stale) in cases {
+        let asked = encode_source_request(base, "app.hirsel", clone(digest), [1u32])
+        let p = result
+            .unwrap(hprof_format.decode(result.unwrap(prof_rolling.discover_sources(d, asked))))
+        assert(list.len(p.source_snippets) == verified + unverified)
+        let q = quality_json_for_accounting(p)
+        assert(
+            has_sub(q, "\"source_verified_lines\":\(verified)")
+                && has_sub(q, "\"source_unverified_lines\":\(unverified)")
+                && has_sub(q, "\"source_stale\":\(stale)"),
+            q,
+        )
+    }
+    let _ = take d
+    result.unwrap(task.join(take server))
 }

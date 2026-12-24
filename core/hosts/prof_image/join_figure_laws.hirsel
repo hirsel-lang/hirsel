@@ -559,7 +559,7 @@ fn walk_back(
 
 // The path of every closed request from the task that ended it, or without any the path of the
 // run from the last task to end.
-fn path_truth(j: SynJoins, mut ran: List[(u64, u64, u64)]) -> List[String] {
+fn path_truth(j: SynJoins, until: u64, mut ran: List[(u64, u64, u64)]) -> List[String] {
     let mut m: Map[String, u64] = map.new()
     for part in ["running", "ready", "waiting", "io", "unobserved"] {
         map.insert(mut m, "path \(part)", 0)
@@ -589,10 +589,13 @@ fn path_truth(j: SynJoins, mut ran: List[(u64, u64, u64)]) -> List[String] {
     for i in 0u64 .. list.len(j.lives) {
         last = std.order.max(last, (option.unwrap_or(j.lives[i].end, 0), i))
     }
-    if windows == 0 && last.0 > 0 {
+    if windows == 0 {
         windows = 1
-        add_to(mut m, "path of run", last.0 - SYN_START)
-        walk_back(j, mut m, mut ran, last.1, SYN_START, last.0)
+        add_to(mut m, "path of run", until - SYN_START)
+        add_to(mut m, "path unobserved", until - std.order.max(last.0, SYN_START))
+        if last.0 > 0 {
+            walk_back(j, mut m, mut ran, last.1, SYN_START, last.0)
+        }
     }
     add_to(mut m, "path windows", windows)
     lines_of(m)
@@ -710,7 +713,7 @@ fn join_truth(j: SynJoins, last: u64) -> List[String] {
     put_section(mut out, "counter", ranked(counters))
     put_rows(mut out, unit_truth(j))
     let mut ran: List[(u64, u64, u64)] = []
-    put_rows(mut out, path_truth(j, mut ran))
+    put_rows(mut out, path_truth(j, last, mut ran))
     out
 }
 
@@ -1627,7 +1630,7 @@ fn time_off_the_cpu_is_within_what_generated_marks_allow(tasks: Tasks) waits {
         let offs = random_off(mut r, mut t, j)
         t.end += 500
         let mut ran: List[(u64, u64, u64)] = []
-        let want = path_truth(j, mut ran)
+        let want = path_truth(j, t.end, mut ran)
         let (mut blocked, mut preempted, mut running) = (0u64, 0u64, 0u64)
         for (task, from, to) in ran {
             running += to - from
@@ -1960,4 +1963,83 @@ fn unit_times_too_large_to_add_are_an_error(tasks: Tasks) waits {
         [(29, [1, 1, 0, 9223372036854775808, 1]), (29, [1, 2, 0, 9223372036854775808, 1])],
         "units",
     )
+}
+
+fn reconcile_causes(c: prof_query.CausesResult, wall: u64, cpu: u64) {
+    let mut visible = 0u64
+    let mut on_cpu = 0u64
+    for row in c.rows.rows {
+        visible += row.ns
+        if row.kind == prof_query.CpuCause {
+            on_cpu += row.ns - row.blocked_ns
+        }
+    }
+    for row in c.outside {
+        visible += row.ns
+    }
+    let rest = c.cpu.profiler_ns + c.cpu.unnamed_ns + c.cpu.unsampled_ns
+    let x = view c.residuals
+    assert(c.elapsed_ns == wall && path_total(c) == wall)
+    assert(visible + rest + c.path.unobserved_ns + x.hidden_by_limit_ns + x.withheld_ns == wall)
+    assert(on_cpu + rest + x.cpu_hidden_by_limit_ns + x.cpu_withheld_ns == cpu)
+}
+
+@test
+fn causes_reconcile_tail_hidden_and_withheld_time() {
+    let mut p = cause_capture()
+    let ms = CAUSE_MS
+    let capped = result.unwrap(prof_query.query_causes(p, 1))
+    reconcile_causes(capped, 1000 * ms, 680 * ms)
+    assert(capped.residuals.hidden_by_limit_ns == 300 * ms)
+    assert(capped.residuals.cpu_hidden_by_limit_ns == 280 * ms)
+    p.stage_intervals = []
+    let open = result.unwrap(prof_query.query_causes(p, 1))
+    reconcile_causes(open, 1000 * ms, 0)
+    assert(open.residuals.omitted_tail_ns == 1000 * ms)
+    p.tasks[0].end_ns = Some(1000 * ms)
+    hprof_format.meta_set(mut p.meta, "duration_ns", "\(1250 * ms)", true)
+    let tail = result.unwrap(prof_query.query_causes(p, 1))
+    reconcile_causes(tail, 1250 * ms, 680 * ms)
+    assert(tail.residuals.omitted_tail_ns == 250 * ms)
+    hprof_format.meta_set(mut p.meta, "runtime_tasks_lost", "1", true)
+    let withheld = result.unwrap(prof_query.query_causes(p, 1))
+    reconcile_causes(withheld, 1250 * ms, 680 * ms)
+    assert(
+        withheld.residuals.withheld_ns == 700 * ms
+            && withheld.residuals.cpu_withheld_ns == 680 * ms,
+    )
+    let mut b = std.json.builder()
+    prof_query.write_causes(mut b, withheld)
+    let text = std.json.finish_builder(take b)
+    assert(
+        has_sub(text, "\"omitted_tail_ns\":250000000")
+            && has_sub(text, "\"withheld_ns\":700000000"),
+    )
+}
+
+@test
+fn waits_survive_disabled_missing_and_throttled_cpu_sampling() {
+    for status in ["disabled", "unavailable", "throttled"] {
+        let mut p = cause_capture()
+        for i in 0u64 .. list.len(p.task_slices) {
+            if p.task_slices[i].state == "ready" {
+                p.task_slices[i].state = "provider"
+            }
+        }
+        if status == "throttled" {
+            hprof_format.meta_set(mut p.meta, "cpu_throttled.cycles", "1", true)
+        } else {
+            p.cpu_samples = []
+            hprof_format.meta_set(mut p.meta, "samples_total", "0", true)
+            if status == "disabled" {
+                hprof_format.meta_set(mut p.meta, "cpu_enabled", "0", true)
+            }
+        }
+        let c = result.unwrap(prof_query.query_causes(p, 5))
+        assert(c.cpu_attribution == status)
+        assert(c.cpu.charged_ns == 0 && c.cpu.unsampled_ns == 680 * CAUSE_MS)
+        assert(c.rows.rows[0].kind == prof_query.IoCause && c.rows.rows[0].ns == 20 * CAUSE_MS)
+        assert(c.outside[0].ns == 300 * CAUSE_MS)
+        reconcile_causes(c, 1000 * CAUSE_MS, 680 * CAUSE_MS)
+    }
 }

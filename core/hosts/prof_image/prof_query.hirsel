@@ -334,9 +334,9 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
         attributable: clone(none),
         incomplete: new_incomplete(),
         evidence: 0.0,
-        totals: cpu_totals(p, event)?,
+        totals: recorded_totals(p, event)?,
         primary: match hprof_format.meta_get(p, "primary_event") {
-            Some(first) if first != event => cpu_totals(p, first)?,
+            Some(first) if first != event => recorded_totals(p, first)?,
             _ => None,
         },
     )
@@ -519,12 +519,54 @@ fn lost_count(i: u64) -> (String, bool) {
     }
 }
 
-// Whether the program ended before it could write how many records it lost.
-fn runtime_loss_unknown(p: hprof_format.Hprof) -> Result[bool, String] {
-    Ok(
-        hprof_format.meta_u64(p, "runtime_trace_complete")? == Some(0)
-            && option.is_none(hprof_format.meta_get(p, "runtime_events_lost")),
-    )
+fn runtime_disabled(p: hprof_format.Hprof) -> bool {
+    hprof_format.meta_get(p, "tasks_enabled") == Some("0")
+        && hprof_format.meta_get(p, "joins_enabled") == Some("0")
+        && option.is_none(hprof_format.meta_get(p, "runtime_events"))
+        && list.is_empty(p.tasks)
+        && list.is_empty(p.task_slices)
+}
+
+fn loss_counter(p: hprof_format.Hprof, key: String) -> Result[Option[u64], String] {
+    let disabled = match key {
+        "runtime_tasks_lost" => hprof_format.meta_get(p, "tasks_enabled") == Some("0"),
+        "runtime_joins_lost" => hprof_format.meta_get(p, "joins_enabled") == Some("0"),
+        "runtime_memory_lost"
+            | "mem_records_lost"
+            | "mem_state_lost" => hprof_format.meta_get(p, "memory_enabled") == Some("0"),
+        "runtime_cpu_lost"
+            | "samples_lost" => hprof_format.meta_get(p, "cpu_enabled") == Some("0")
+            || hprof_format.meta_get(p, "cpu_status") == Some("unavailable"),
+        _ => runtime_disabled(p),
+    }
+    if disabled {
+        return Ok(None)
+    }
+    if key == "samples_lost" {
+        for m in p.meta {
+            if string.starts_with(m.key, "cpu_loss_read.") && m.value == "unavailable" {
+                return Ok(None)
+            }
+        }
+    }
+    hprof_format.meta_u64(p, key)
+}
+
+fn loss_status(value: Option[u64], disabled: bool) -> String {
+    if disabled {
+        "disabled"
+    } else if option.is_none(value) {
+        "unknown"
+    } else {
+        "measured"
+    }
+}
+
+fn recorded_totals(p: hprof_format.Hprof, event: String) -> Result[Option[CpuTotals], String] {
+    if option.is_none(hprof_format.meta_get(p, "samples_lost")) {
+        return Ok(None)
+    }
+    cpu_totals(p, event)
 }
 
 pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
@@ -532,13 +574,22 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         return Error("profile primary event is missing")
     }
     let total = require_counter(p, "samples_total")?
-    let lost = require_counter(p, "samples_lost")?
+    let sample_loss = loss_counter(p, "samples_lost")?
+    let lost = option.unwrap_or(sample_loss, 0)
+    let verified = option.unwrap_or(hprof_format.meta_u64(p, "source_verified_lines")?, 0)
+    let unverified = int.saturating_sub(list.len(p.source_snippets), verified)
     let unresolved = require_counter(p, "unresolved_samples")?
     let host = require_counter(p, "host_root_samples")?
     let truncated = require_counter(p, "stacks_truncated")?
     let unwind_failed = require_counter(p, "unwind_failed")?
 
     let mut warnings: List[String] = list.new()
+    if unverified != 0 {
+        push_unique_str(mut warnings, "unverified_source")
+    }
+    if option.unwrap_or(hprof_format.meta_u64(p, "source_stale")?, 0) != 0 {
+        push_unique_str(mut warnings, "stale_source_excluded")
+    }
     if lost != 0 {
         push_unique_str(mut warnings, "lost_samples")
     }
@@ -696,7 +747,7 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     }
     let mem_mode = hprof_format.meta_get(p, "mem_mode")
     if let Some(mm) = mem_mode {
-        if require_counter(p, "mem_state_lost")? != 0 {
+        if option.unwrap_or(loss_counter(p, "mem_state_lost")?, 0) != 0 {
             push_unique_str(mut warnings, "lost_memory_state")
         }
         if require_counter(p, "mem_unmatched")? != 0 {
@@ -742,6 +793,9 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     let mut has_ret_last = false
     for i in 0u64 .. mn {
         let e = sorted_meta[i]
+        if string.starts_with(e.key, "mem_freed_bits.") {
+            continue
+        }
         if e.key == "sidecar_sha256" {
             has_sidecar = true
         } else if e.key == "runtime_events_retained" {
@@ -751,7 +805,14 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         } else if e.key == "retained_last_ns" {
             has_ret_last = true
         }
-        let value = if e.key == "mem_callsites_exact" {
+        let value = if (
+            string.ends_with(e.key, "_lost")
+                || e.key == "runtime_events_dropped"
+                || e.key == "runtime_events_omitted"
+        )
+            && option.is_none(loss_counter(p, e.key)?) {
+            QualityMissing
+        } else if e.key == "mem_callsites_exact" {
             QualityFlag(e.value != "0" && e.value != "false")
         } else if e.key == "perf_buffers" || e.key == "precise_ip" {
             QualityRecorded(clone(e.value))
@@ -790,21 +851,55 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
             list.push(mut entries, QualityEntry(key: string.from(key), value: QualityMissing))
         }
     }
-    let unknown = runtime_loss_unknown(p)?
-    for i in 0u64 .. LOST_COUNTS {
-        let (key, uncounted) = lost_count(i)
-        let counted = option.is_some(hprof_format.meta_get(p, key))
-        if unknown {
+    if option.is_none(hprof_format.meta_get(p, "source_verified_lines")) {
+        list.push(mut entries, QualityEntry(key: "source_verified_lines", value: QualityMissing))
+    }
+    list.push(
+        mut entries,
+        QualityEntry(key: "source_unverified_lines", value: QualityCount(unverified)),
+    )
+    for key in ["samples_lost", "mem_records_lost", "mem_state_lost", "source_stale"] {
+        if option.is_none(hprof_format.meta_get(p, key)) {
             list.push(mut entries, QualityEntry(key: clone(key), value: QualityMissing))
         }
-        if unknown || counted {
-            let minimum = if unknown {
-                QualityMissing
-            } else {
-                QualityFlag(missing && uncounted)
-            }
-            list.push(mut entries, QualityEntry(key: "\(key)_is_minimum", value: take minimum))
+    }
+    for (
+        name,
+        status,
+    ) in [
+        ("runtime", loss_status(loss_counter(p, "runtime_events_lost")?, runtime_disabled(p))),
+        (
+            "tasks",
+            loss_status(
+                loss_counter(p, "runtime_tasks_lost")?,
+                hprof_format.meta_get(p, "tasks_enabled") == Some("0"),
+            ),
+        ),
+        (
+            "memory",
+            loss_status(
+                loss_counter(p, "mem_records_lost")?,
+                hprof_format.meta_get(p, "memory_enabled") == Some("0"),
+            ),
+        ),
+        ("cpu", loss_status(sample_loss, hprof_format.meta_get(p, "cpu_enabled") == Some("0"))),
+    ] {
+        list.push(
+            mut entries,
+            QualityEntry(key: "\(name)_loss_status", value: QualityText(clone(status))),
+        )
+    }
+    for i in 0u64 .. LOST_COUNTS {
+        let (key, uncounted) = lost_count(i)
+        if option.is_none(hprof_format.meta_get(p, key)) {
+            list.push(mut entries, QualityEntry(key: clone(key), value: QualityMissing))
         }
+        let minimum = if option.is_none(loss_counter(p, key)?) {
+            QualityMissing
+        } else {
+            QualityFlag(missing && uncounted)
+        }
+        list.push(mut entries, QualityEntry(key: "\(key)_is_minimum", value: take minimum))
     }
     list.push(mut entries, QualityEntry(key: "later_tasks_missing", value: QualityFlag(missing)))
     let replaced = QualityFlag(hprof_format.earlier_tasks_missing(p))
@@ -852,7 +947,11 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
             mut entries,
             QualityEntry(
                 key: string.from(key),
-                value: QualityRatio(prof_export.ratio(num, den, scale)),
+                value: if key == "lost_fraction" && option.is_none(sample_loss) {
+                    QualityMissing
+                } else {
+                    QualityRatio(prof_export.ratio(num, den, scale))
+                },
             ),
         )
     }
@@ -1168,8 +1267,7 @@ fn open_until(p: hprof_format.Hprof) -> Result[OpenUntil, String] {
     let start = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
     let duration = option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0)
     let mut last_seen: Map[u64, u64] = map.new()
-    if runtime_loss_unknown(p)?
-        || option.unwrap_or(hprof_format.meta_u64(p, "runtime_events_lost")?, 0) > 0 {
+    if loss_counter(p, "runtime_events_lost")? != Some(0) {
         for t in p.tasks {
             map.insert(mut last_seen, t.id, option.unwrap_or(t.start_ns, 0))
         }
@@ -1855,7 +1953,7 @@ pub type Allocation {
     observed_bytes: u64,
     estimated_count: f64,
     estimated_bytes: f64,
-    freed_count: u64,
+    freed_count: f64,
     lifetime_ns: u64,
     bytes_per_s: Option[f64],
     def_path: Option[String],
@@ -2002,10 +2100,16 @@ pub fn query_peak_mem(p: hprof_format.Hprof, limit: u64) -> Result[PeakMemResult
     }
 
     // 4. Allocations sorted by (estimated_bytes DESC, callsite_id ASC, allocation_kind ASC)
-    let mut allocs = clone(p.mem_alloc_agg)
+    let freed = weighted_frees(p)?
+    let mut allocs: List[u64] = []
+    for i in 0u64 .. list.len(p.mem_alloc_agg) {
+        list.push(mut allocs, i)
+    }
     std.list.sort_stable(
         mut allocs,
-        scoped fn(a: hprof_format.MemAllocAggRow, b: hprof_format.MemAllocAggRow) -> Order {
+        scoped fn(left: u64, right: u64) -> Order {
+            let a = view p.mem_alloc_agg[left]
+            let b = view p.mem_alloc_agg[right]
             let estimated_bytes_x1000_order = order.compare(
                 b.estimated_bytes_x1000,
                 a.estimated_bytes_x1000,
@@ -2021,7 +2125,8 @@ pub fn query_peak_mem(p: hprof_format.Hprof, limit: u64) -> Result[PeakMemResult
     )
     let al_kept = prof_export.capped(take allocs, limit)
     let mut al_rows: List[Allocation] = list.new()
-    for a in al_kept.rows {
+    for i in al_kept.rows {
+        let a = view p.mem_alloc_agg[i]
         let (def_p, file_o, line_o) = callsite_site(p, a.callsite_id)
         let est_bytes_f: f64 = float.from_int(a.estimated_bytes_x1000) / 1000.0
         let rate = if dur_ns == 0 {
@@ -2039,7 +2144,7 @@ pub fn query_peak_mem(p: hprof_format.Hprof, limit: u64) -> Result[PeakMemResult
                 observed_bytes: a.observed_bytes,
                 estimated_count: float.from_int(a.estimated_count_x1000) / 1000.0,
                 estimated_bytes: est_bytes_f,
-                freed_count: a.freed_count,
+                freed_count: freed[i],
                 lifetime_ns: a.lifetime_ns,
                 bytes_per_s: rate,
                 def_path: def_p,
@@ -2199,7 +2304,7 @@ pub fn write_peak_mem(mut b: std.json.Builder, m: PeakMemResult) {
             prof_export.write_count(mut out, a.observed_bytes)
             std.json.builder_f64(mut out, a.estimated_count)
             std.json.builder_f64(mut out, a.estimated_bytes)
-            prof_export.write_count(mut out, a.freed_count)
+            std.json.builder_f64(mut out, a.freed_count)
             prof_export.write_count(mut out, a.lifetime_ns)
             prof_export.write_real(mut out, a.bytes_per_s)
             std.json.builder_opt_str(mut out, a.def_path)

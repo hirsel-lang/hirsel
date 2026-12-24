@@ -116,12 +116,11 @@ pub type CauseInstruction {
 }
 
 pub type CauseMemory {
-    // Every allocation was recorded. Otherwise the counts and bytes are estimates from
-    // sampled allocations, and the lifetime is that of the sampled ones.
     exact: bool,
     allocations: u64,
     bytes: u64,
     freed: u64,
+    weighted_freed: f64,
     mean_lifetime_ns: Option[u64],
     live_at_peak_bytes: u64,
     // The allocations with incomplete stacks that no line is charged for, at most, and their
@@ -195,6 +194,14 @@ pub type HandoffRow {
     waited_ns: u64,
 }
 
+pub type CauseResiduals {
+    omitted_tail_ns: u64,
+    hidden_by_limit_ns: u64,
+    withheld_ns: u64,
+    cpu_hidden_by_limit_ns: u64,
+    cpu_withheld_ns: u64,
+}
+
 pub type CausesResult {
     // None for a program that ended with success.
     failure: Option[String],
@@ -203,11 +210,14 @@ pub type CausesResult {
     elapsed_ns: u64,
     path: PathTimes,
     cpu: CpuTimes,
-    samples: u64,
-    samples_lost: u64,
+    samples_total: u64,
+    samples_attributable: u64,
+    samples_lost: Option[u64],
+    cpu_attribution: String,
+    runtime_loss_status: String,
+    residuals: CauseResiduals,
     // Each sampled event's totals.
     sampling: List[CpuTotals],
-    // None when the program ended before it wrote how many it lost.
     events_lost: Option[u64],
     // The part of `events_lost` that only counts queue turns, which no cause is read from.
     counters_lost: u64,
@@ -560,13 +570,12 @@ fn walk_request(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, r: Reques
     )
 }
 
-// The whole run ends with the last task to end.
-fn walk_run(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64) {
+fn walk_run(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64, duration: u64) -> u64 {
     let mut last = 0u64
     let mut hi = lo
     for t in p.tasks {
         if let Some(end) = t.end_ns {
-            if end > hi {
+            if end > hi && end - lo <= duration {
                 hi = end
                 last = t.id
             }
@@ -576,6 +585,10 @@ fn walk_run(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64) {
         walk_window(p, ix, mut w, lo, hi, last)
         split_off_cpu(ix, mut w, 0)
     }
+    let tail = duration - w.elapsed_ns
+    w.windows = 1
+    w.elapsed_ns = duration
+    tail
 }
 
 // Who pays for a stack: the innermost frame the program owns, or a library other than
@@ -721,6 +734,7 @@ type CpuTable {
     rows: List[CpuRow],
     index: Map[Payer, u64],
     total: u64,
+    samples: u64,
     profiler: u64,
     unnamed: Map[String, u64],
     // The samples a line of the program pays for, with their weights.
@@ -770,6 +784,7 @@ fn runs_in_calls(p: hprof_format.Hprof, apart: StacksApart, callsite: u64) -> bo
 }
 
 fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u64, weight: u64) {
+    t.samples += 1
     t.total += weight
     let callsite = p.cpu_samples[sample].callsite_id
     let ci = charge_of(p, mut c, callsite)
@@ -888,6 +903,7 @@ fn new_cpu_table() -> CpuTable {
         rows: [],
         index: map.new(),
         total: 0,
+        samples: 0,
         profiler: 0,
         unnamed: map.new(),
         charged: [],
@@ -1110,7 +1126,7 @@ fn hottest_instruction(p: hprof_format.Hprof, samples: List[u64]) -> Option[Caus
 type MemorySum {
     allocations: u64,
     bytes: u64,
-    freed: u64,
+    freed: f64,
     lifetime_ns: u64,
     live: u64,
 }
@@ -1128,7 +1144,7 @@ fn memory_by_payer(
 ) -> Result[MemoryByPayer, String] {
     let incomplete = incomplete_memory_stacks(p)?
     let mut out: Map[Payer, MemorySum] = map.new()
-    let mut hidden = MemorySum(allocations: 0, bytes: 0, freed: 0, lifetime_ns: 0, live: 0)
+    let mut hidden = MemorySum(allocations: 0, bytes: 0, freed: 0.0, lifetime_ns: 0, live: 0)
     let mut add = scoped fn(callsite: u64, take more: MemorySum) {
         let ci = charge_of(p, mut c, callsite)
         let Some(payer) = view c.all[ci].payer else {
@@ -1140,7 +1156,7 @@ fn memory_by_payer(
         }
         let mut sum = option.unwrap_or(
             map.remove(mut out, payer),
-            MemorySum(allocations: 0, bytes: 0, freed: 0, lifetime_ns: 0, live: 0),
+            MemorySum(allocations: 0, bytes: 0, freed: 0.0, lifetime_ns: 0, live: 0),
         )
         sum.allocations += more.allocations
         sum.bytes += more.bytes
@@ -1149,7 +1165,9 @@ fn memory_by_payer(
         sum.live += more.live
         map.insert(mut out, clone(payer), take sum)
     }
-    for a in p.mem_alloc_agg {
+    let freed = weighted_frees(p)?
+    for i in 0u64 .. list.len(p.mem_alloc_agg) {
+        let a = view p.mem_alloc_agg[i]
         add(
             a.callsite_id,
             MemorySum(
@@ -1163,7 +1181,7 @@ fn memory_by_payer(
                 } else {
                     a.estimated_bytes_x1000
                 },
-                freed: a.freed_count,
+                freed: freed[i],
                 lifetime_ns: a.lifetime_ns,
                 live: 0,
             ),
@@ -1174,7 +1192,7 @@ fn memory_by_payer(
         if Some(r.snapshot_id) == peak {
             add(
                 r.callsite_id,
-                MemorySum(allocations: 0, bytes: 0, freed: 0, lifetime_ns: 0, live: r.live_bytes),
+                MemorySum(allocations: 0, bytes: 0, freed: 0.0, lifetime_ns: 0, live: r.live_bytes),
             )
         }
     }
@@ -1206,11 +1224,12 @@ fn memory_row(all: MemoryByPayer, payer: Payer, exact: bool) -> CauseMemory {
             exact: exact,
             allocations: m.allocations / scale,
             bytes: m.bytes / scale,
-            freed: m.freed,
-            mean_lifetime_ns: if m.freed == 0 {
+            freed: to_count(m.freed),
+            weighted_freed: m.freed,
+            mean_lifetime_ns: if !float.gt(m.freed, 0.0) {
                 None
             } else {
-                Some(m.lifetime_ns / m.freed)
+                Some(to_count(float.round(real(m.lifetime_ns) / m.freed)))
             },
             live_at_peak_bytes: m.live,
             hidden_allocations: all.hidden.allocations,
@@ -1221,6 +1240,7 @@ fn memory_row(all: MemoryByPayer, payer: Payer, exact: bool) -> CauseMemory {
             allocations: 0,
             bytes: 0,
             freed: 0,
+            weighted_freed: 0.0,
             mean_lifetime_ns: None,
             live_at_peak_bytes: 0,
             hidden_allocations: all.hidden.allocations,
@@ -1712,7 +1732,8 @@ fn handoff_rows(p: hprof_format.Hprof, w: PathWalk, limit: u64) -> prof_export.T
 fn withheld_reason(
     q: QualityReport,
     samples: u64,
-    lost: u64,
+    attribution: String,
+    lost: Option[u64],
     path: PathTimes,
     cpu: CpuTimes,
     elapsed: u64,
@@ -1726,6 +1747,17 @@ fn withheld_reason(
     if tasks && missing {
         return Some("later tasks are missing, and one of them may hold a larger cause")
     }
+    if tasks
+        && attribution != "estimated"
+        && (path.ready_ns != 0 || path.io_ns != 0 || path.waiting_ns != 0 || path.blocked_ns != 0) {
+        return None
+    }
+    if attribution == "throttled" {
+        return Some("kernel throttling prevents conversion at the requested frequency")
+    }
+    if attribution == "disabled" {
+        return Some("CPU sampling was disabled")
+    }
     for c in q.classes {
         // Task records rank waits however little CPU time there was to sample.
         if c.event == q.primary_event && (!tasks || !few_samples(c)) {
@@ -1734,10 +1766,10 @@ fn withheld_reason(
             }
         }
     }
-    if samples == 0 {
-        return Some("no CPU sample fell in the measured time")
+    if attribution == "unavailable" {
+        return Some("the measured time has no CPU samples or sampling frequency")
     }
-    if lost > samples {
+    if option.unwrap_or(lost, 0) > samples {
         return Some("more CPU samples were lost than kept")
     }
     if float.ge(coverage, CAUSE_COVERAGE) {
@@ -1871,7 +1903,7 @@ fn judge(
         return ("medium", "it leads, but samples and not a record show which line was blocked")
     }
     if lost {
-        return ("medium", "some records are missing")
+        return ("medium", "records are missing or their loss count is unknown")
     }
     if float.lt(coverage, 0.8) {
         return ("medium", "part of the elapsed time has no known cause")
@@ -1879,22 +1911,38 @@ fn judge(
     ("high", "it leads by more than the error of both")
 }
 
+fn row_time(rows: List[CauseRow], first: u64) -> (u64, u64) {
+    let mut wall = 0u64
+    let mut cpu = 0u64
+    for i in std.order.min(first, list.len(rows)) .. list.len(rows) {
+        wall += rows[i].ns
+        if rows[i].kind == CpuCause {
+            cpu += rows[i].ns - rows[i].blocked_ns
+        }
+    }
+    (wall, cpu)
+}
+
 pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
     let q = compute_quality(p)?
-    let lost = require_counter(p, "samples_lost")?
-    let events_lost = if runtime_loss_unknown(p)? {
-        None
-    } else {
-        Some(option.unwrap_or(hprof_format.meta_u64(p, "runtime_events_lost")?, 0))
-    }
-    let hz = std.order.max(option.unwrap_or(hprof_format.meta_u64(p, "freq_hz")?, 0), 1)
+    let lost = loss_counter(p, "samples_lost")?
+    let events_lost = loss_counter(p, "runtime_events_lost")?
+    let duration = require_counter(p, "duration_ns")?
+    let hz = option.unwrap_or(hprof_format.meta_u64(p, "freq_hz")?, 0)
+    let throttled = option.unwrap_or(
+        hprof_format.meta_u64(p, "cpu_throttled.\(q.primary_event)")?,
+        0,
+    )
+        != 0
+    let disabled = hprof_format.meta_get(p, "cpu_enabled") == Some("0")
     let start = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
     let memory_recorded = hprof_format.meta_get(p, "memory_enabled") == Some("1")
     let memory_exact = hprof_format.meta_get(p, "mem_callsites_exact") == Some("1")
-    let tasks_recorded = !list.is_empty(p.task_slices)
+    let tasks_recorded = !list.is_empty(p.task_slices) || !list.is_empty(p.tasks)
+    let mut tail = 0u64
     let missing = hprof_format.later_tasks_missing(p)
     let by_thread = samples_by_thread(p, q.primary_event)
     let mut charges = Charges(known: map.new(), all: [], apart: stacks_apart(p))
@@ -1912,7 +1960,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         requests = request_paths(p, ix, windows, limit)
         if w.windows == 0 {
             window = "run"
-            walk_run(p, ix, mut w, start)
+            tail = walk_run(p, ix, mut w, start, duration)
         }
         let found = off_rows(p, ix, by_thread, w.off, mut charges)
         off = clone(found.0)
@@ -1920,29 +1968,52 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     } else {
         window = "run"
         w.windows = 1
-        w.elapsed_ns = option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0)
+        w.elapsed_ns = duration
     }
     let mut path = path_times(w)
+    path.unobserved_ns += tail
     let mut sampled_ns = 0u64
+    let eligible = !disabled && !throttled && hz > 0
     let table = if tasks_recorded {
         let table = sample_segments(p, by_thread, w.segments, mut charges)
-        sampled_ns = std.order.min(
-            path.on_cpu_ns,
-            to_count(real(table.total) * 1000000000.0 / real(hz)),
-        )
+        if eligible {
+            sampled_ns = std.order.min(
+                path.on_cpu_ns,
+                to_count(real(table.total) * 1000000000.0 / real(hz)),
+            )
+        }
         take table
     } else {
-        let (table, covered) = sample_run(p, by_thread, start, w.elapsed_ns, hz, mut charges)
-        sampled_ns = std.order.min(covered, w.elapsed_ns)
+        let (
+            table,
+            covered,
+        ) = sample_run(p, by_thread, start, w.elapsed_ns, std.order.max(hz, 1), mut charges)
+        if eligible {
+            sampled_ns = std.order.min(covered, w.elapsed_ns)
+        }
         path.on_cpu_ns = sampled_ns
         path.unobserved_ns = w.elapsed_ns - sampled_ns
         take table
     }
-    let mut distinct = 0u64
+    let distinct = table.samples
+    let mut attributable = 0u64
     for r in table.rows {
-        distinct += list.len(r.samples)
+        attributable += list.len(r.samples)
     }
-    let mut rows = cpu_rows(p, table, sampled_ns, distinct)
+    let cpu_attribution = if disabled {
+        "disabled"
+    } else if throttled {
+        "throttled"
+    } else if distinct == 0 || hz == 0 {
+        "unavailable"
+    } else {
+        "estimated"
+    }
+    let mut rows = if eligible {
+        cpu_rows(p, table, sampled_ns, distinct)
+    } else {
+        []
+    }
     let mut charged = 0u64
     for r in rows {
         charged += r.ns
@@ -2018,6 +2089,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     let withheld = withheld_reason(
         q,
         distinct,
+        cpu_attribution,
         lost,
         path,
         cpu,
@@ -2031,12 +2103,26 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         function_table(p, table, sampled_ns, blocked, mut charges),
         distinct,
     )
-    if option.is_some(withheld) {
+    let withheld_time = if option.is_some(withheld) {
+        let amount = row_time(rows, 0)
         rows = []
+        amount
+    } else {
+        (0u64, 0u64)
+    }
+    if option.is_some(withheld) || !eligible {
         functions.rows = []
     }
     sort_causes(mut rows)
     sort_causes(mut outside)
+    let hidden_time = row_time(rows, limit)
+    let residuals = CauseResiduals(
+        omitted_tail_ns: tail,
+        hidden_by_limit_ns: hidden_time.0 + row_time(outside, limit).0,
+        withheld_ns: withheld_time.0,
+        cpu_hidden_by_limit_ns: hidden_time.1,
+        cpu_withheld_ns: withheld_time.1,
+    )
     list.truncate(mut outside, limit)
     let by_operation = operation_rows(rows, distinct, unplaced)
     let mut largest = NoCause
@@ -2167,11 +2253,11 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         overturned,
         inferred != 0,
         coverage,
-        lost != 0
+        (distinct != 0 && lost != Some(0))
             || events_evicted != 0
             || match events_lost {
                 Some(all) => all > counters_lost,
-                None => true,
+                None => tasks_recorded,
             },
     )
     let operations = prof_export.capped(take by_operation, limit)
@@ -2186,14 +2272,17 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
             shown.rows[i].instruction = hottest_instruction(p, table.rows[ti].samples)
         }
         if memory_recorded && option.is_some(payer.line) {
-            shown.rows[i].memory = Some(memory_row(memory, payer, memory_exact))
+            let m = memory_row(memory, payer, memory_exact)
+            if memory_exact || m.allocations > 0 {
+                shown.rows[i].memory = Some(take m)
+            }
         }
         shown.rows[i].remarks = line_remarks(p, payer)?
     }
     let mut sampling: List[CpuTotals] = []
     if let Some(primary) = hprof_format.meta_get(p, "primary_event") {
         for event in collect_events(p, primary) {
-            if let Some(t) = cpu_totals(p, event)? {
+            if let Some(t) = recorded_totals(p, event)? {
                 list.push(mut sampling, take t)
             }
         }
@@ -2211,8 +2300,12 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         elapsed_ns: w.elapsed_ns,
         path: path,
         cpu: cpu,
-        samples: distinct,
+        samples_total: distinct,
+        samples_attributable: attributable,
         samples_lost: lost,
+        cpu_attribution: cpu_attribution,
+        runtime_loss_status: loss_status(events_lost, runtime_disabled(p)),
+        residuals: residuals,
         sampling: take sampling,
         events_lost: events_lost,
         counters_lost: counters_lost,
@@ -2362,7 +2455,8 @@ fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64) {
             )
             write_count_field(mut b, "allocations", m.allocations)
             write_count_field(mut b, "bytes", m.bytes)
-            write_count_field(mut b, "freed", m.freed)
+            std.json.builder_key(mut b, "freed")
+            std.json.builder_f64(mut b, m.weighted_freed)
             std.json.builder_key(mut b, "mean_lifetime_ns")
             prof_export.write_optional_count(mut b, m.mean_lifetime_ns)
             write_count_field(mut b, "live_at_peak_bytes", m.live_at_peak_bytes)
@@ -2399,7 +2493,15 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
         std.json.builder_null(mut b)
     }
     std.json.builder_field_object(mut b, "estimated_on_cpu")
+    let x = view r.residuals
     write_count_field(mut b, "charged_ns", r.cpu.charged_ns)
+    write_count_field(
+        mut b,
+        "shown_ns",
+        r.cpu.charged_ns - x.cpu_hidden_by_limit_ns - x.cpu_withheld_ns,
+    )
+    write_count_field(mut b, "hidden_by_limit_ns", x.cpu_hidden_by_limit_ns)
+    write_count_field(mut b, "withheld_ns", x.cpu_withheld_ns)
     write_count_field(mut b, "profiler_ns", r.cpu.profiler_ns)
     write_count_field(mut b, "unnamed_ns", r.cpu.unnamed_ns)
     std.json.builder_field_array(mut b, "unnamed")
@@ -2415,8 +2517,20 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
         write_count_field(mut b, "no_thread_seen_ns", r.path.unobserved_ns)
     }
     std.json.end_object(mut b)
-    write_count_field(mut b, "samples", r.samples)
-    write_count_field(mut b, "samples_lost", r.samples_lost)
+    std.json.builder_field_object(mut b, "residuals")
+    write_count_field(mut b, "omitted_tail_ns", x.omitted_tail_ns)
+    write_count_field(mut b, "unobserved_ns", r.path.unobserved_ns - x.omitted_tail_ns)
+    write_count_field(mut b, "hidden_by_limit_ns", x.hidden_by_limit_ns)
+    write_count_field(mut b, "withheld_ns", x.withheld_ns)
+    write_count_field(mut b, "profiler_ns", r.cpu.profiler_ns)
+    write_count_field(mut b, "unnamed_ns", r.cpu.unnamed_ns)
+    write_count_field(mut b, "unsampled_ns", r.cpu.unsampled_ns)
+    std.json.end_object(mut b)
+    std.json.builder_field_str(mut b, "cpu_attribution", r.cpu_attribution)
+    write_count_field(mut b, "samples_total", r.samples_total)
+    write_count_field(mut b, "samples_attributable", r.samples_attributable)
+    std.json.builder_key(mut b, "samples_lost")
+    prof_export.write_optional_count(mut b, r.samples_lost)
     std.json.builder_field_array(mut b, "sampling")
     for t in r.sampling {
         std.json.begin_object(mut b)
@@ -2426,22 +2540,25 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
-    match r.events_lost {
-        Some(n) => write_count_field(mut b, "events_lost", n),
-        None => {
-            std.json.builder_key(mut b, "events_lost")
+    std.json.builder_field_str(mut b, "runtime_loss_status", r.runtime_loss_status)
+    std.json.builder_key(mut b, "events_lost")
+    prof_export.write_optional_count(mut b, r.events_lost)
+    for key in ["events_lost_is_minimum", "counters_lost_is_minimum"] {
+        std.json.builder_key(mut b, key)
+        if option.is_some(r.events_lost) {
+            std.json.builder_bool(mut b, r.later_tasks_missing)
+        } else {
             std.json.builder_null(mut b)
-        },
+        }
     }
-    if option.is_some(r.events_lost) {
-        std.json.builder_field_bool(mut b, "events_lost_is_minimum", r.later_tasks_missing)
-    } else {
-        std.json.builder_key(mut b, "events_lost_is_minimum")
-        std.json.builder_null(mut b)
+    for (key, n) in [("counters_lost", r.counters_lost), ("events_evicted", r.events_evicted)] {
+        std.json.builder_key(mut b, key)
+        if n == 0 && option.is_none(r.events_lost) {
+            std.json.builder_null(mut b)
+        } else {
+            prof_export.write_count(mut b, n)
+        }
     }
-    write_count_field(mut b, "counters_lost", r.counters_lost)
-    write_count_field(mut b, "events_evicted", r.events_evicted)
-    std.json.builder_field_bool(mut b, "counters_lost_is_minimum", r.later_tasks_missing)
     std.json.builder_field_bool(mut b, "later_tasks_missing", r.later_tasks_missing)
     std.json.builder_field_bool(mut b, "earlier_tasks_missing", r.earlier_tasks_missing)
     std.json.builder_field_bool(mut b, "replaced_tasks_is_minimum", r.replaced_tasks_is_minimum)
@@ -2659,8 +2776,10 @@ fn cause_text(mut out: String, rank: u64, x: CauseRow, r: CausesResult) {
                 mut out, "   observed: \(plural(m.allocations, "allocation")) of \(plural(m.bytes, "byte")), \(m.freed) freed",
             )
         } else {
+            let mut freed = ""
+            std.float.push_fixed64(mut freed, m.weighted_freed, 3)
             string.push(
-                mut out, "   estimated: \(plural(m.allocations, "allocation")) of \(plural(m.bytes, "byte")), \(m.freed) freed",
+                mut out, "   estimated: \(plural(m.allocations, "allocation")) of \(plural(m.bytes, "byte")), \(freed) freed",
             )
         }
         if let Some(ns) = m.mean_lifetime_ns {
@@ -2779,19 +2898,45 @@ pub fn causes_text(r: CausesResult) -> String {
         time_line(mut out, "ready, waiting for a worker", r.path.ready_ns, r)
         time_line(mut out, "waiting on something outside the program's tasks", r.path.waiting_ns, r)
         time_line(mut out, "waiting for I/O", r.path.io_ns, r)
-        time_line(mut out, "not observed", r.path.unobserved_ns, r)
+        time_line(
+            mut out,
+            "not observed during the walk",
+            r.path.unobserved_ns - r.residuals.omitted_tail_ns,
+            r,
+        )
+        time_line(
+            mut out,
+            "after the last ended task or with no end to walk from",
+            r.residuals.omitted_tail_ns,
+            r,
+        )
     } else {
         string.push(
             mut out,
-            if option.is_none(r.events_lost) {
-                "\nThe program ended before it wrote its runtime records, so this capture has no task records, and how many are missing is unknown. Waits have no cause and threads that overlap share their time.\n"
+            if r.runtime_loss_status == "disabled" {
+                "\nTask observation was disabled. Threads that overlap share their time.\n"
             } else {
                 "\nThis capture has no task records, so waits have no cause and threads that overlap share their time.\n"
             },
         )
     }
-    string.push(mut out, "\nEstimated from \(plural(r.samples, "CPU sample")):\n")
-    time_line(mut out, "charged to the rows below", r.cpu.charged_ns, r)
+    if r.cpu_attribution == "estimated" {
+        string.push(
+            mut out, "\nEstimated from \(plural(r.samples_total, "CPU sample")), \(r.samples_attributable) attributable:\n",
+        )
+    } else {
+        string.push(
+            mut out, "\nCPU attribution \(r.cpu_attribution). \(r.samples_attributable) of \(r.samples_total) samples attributable.\n",
+        )
+    }
+    time_line(
+        mut out,
+        "charged to visible rows",
+        r.cpu.charged_ns - r.residuals.cpu_hidden_by_limit_ns - r.residuals.cpu_withheld_ns,
+        r,
+    )
+    time_line(mut out, "CPU time hidden by the limit", r.residuals.cpu_hidden_by_limit_ns, r)
+    time_line(mut out, "CPU time withheld", r.residuals.cpu_withheld_ns, r)
     time_line(mut out, "the profiler's own work", r.cpu.profiler_ns, r)
     for (place, ns) in r.cpu.unnamed {
         time_line(mut out, "in code with no name (\(place))", ns, r)
@@ -2812,9 +2957,16 @@ pub fn causes_text(r: CausesResult) -> String {
             string.push(mut out, totals_text(t))
         }
     }
-    let known = plural(r.samples_lost, "CPU sample")
+    time_line(mut out, "wall time hidden by the limit", r.residuals.hidden_by_limit_ns, r)
+    time_line(mut out, "wall time withheld", r.residuals.withheld_ns, r)
+    let known = match r.samples_lost {
+        Some(n) => plural(n, "CPU sample"),
+        None if r.cpu_attribution == "disabled" => "CPU sampling disabled",
+        None => "an unknown number of CPU samples",
+    }
     let mut events = match r.events_lost {
         Some(n) => at_least(r, n - r.counters_lost, "runtime record"),
+        None if r.runtime_loss_status == "disabled" => "runtime observation disabled",
         None => "an unknown number of runtime records",
     }
     if option.is_some(r.events_lost) && r.counters_lost != 0 {
