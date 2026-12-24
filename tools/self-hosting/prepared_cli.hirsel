@@ -745,16 +745,91 @@ fn simulation_invalid(json: bool, field: String, why: String) -> render.Output {
     compiler_flags_core.invalid_output("fleet sim", "execute", json, Some(clone(field)), why)
 }
 
+fn replay_candidate(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    path: String,
+    package: String,
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    let mut flags: List[(String, Option[String])] = []
+    for opt in request.options {
+        let flag = table.option_name(commands[request.command], opt.option)
+        if flag == "--package-store"
+            || flag == "--locked"
+            || flag == "--offline"
+            || flag == "--frozen" {
+            list.push(mut flags, (clone(flag), clone(opt.value)))
+        } else if flag != "--candidate"
+            && flag != "--entry"
+            && flag != "--json"
+            && flag != "--diagnose" {
+            return render.required(
+                "tape replay",
+                "request", "\(flag) cannot be used with --candidate",
+                json,
+            )
+        }
+    }
+    let mut note = ""
+    let mut same = false
+    let compare = scoped fn() -> Result[prepared_run.ReplayStatus, String] waits {
+        let named = startup_cmds.recorded_entry(commands, request)
+        let recorded = match prepared_run.compared_recording(launcher, path, named)? {
+            Compares(take found) => take found,
+            Halted(take status) => return Ok(take status),
+        }
+        list.push(mut flags, ("--set", Some("build.recording=true")))
+        list.push(mut flags, ("--set", Some("build.root_limit=\(recorded.root_limit)")))
+        for grant in recorded.grants {
+            list.push(mut flags, ("--grant", Some(clone(grant))))
+        }
+        let mut run = parse.compose(commands, "run", flags, package)
+        run.native = Some(driver_call.resolve_build(d, t, commands, run, prepared_host_target())?)
+        let mut fixtures: List[prepared_run.HeldFixture] = []
+        let handoff = match driver.serve(d, t, launcher, commands, run, mut fixtures) {
+            Handed(take given) => take given,
+            Shown(shown) => {
+                let said = std.string.trim(shown.err)
+                return match string.strip_prefix(said, "hirsel: ") {
+                    Some(reason) => Error(string.from(reason)),
+                    None => Error(string.from(said)),
+                }
+            },
+            Emitted(_) => return Error("the candidate is not a program"),
+        }
+        if let Entry(note: text, ..) = view handoff {
+            note = clone(text)
+        }
+        let image = match prepared_run.emit_candidate(launcher, take handoff, recorded.entry) {
+            Ok(take built) => take built,
+            Error(CheckFailed(why)) | Error(Compile(why)) | Error(OverLimit(why)) => {
+                return Error(clone(why))
+            },
+            Error(_) => return Error("could not build the candidate"),
+        }
+        same = std.sha256.hex(image) == std.hex.encode(recorded.image)
+        prepared_run.replay_changed(launcher, image, recorded)
+    }
+    let ran = compare()
+    let mut shown = replay_output(take ran, json, same)
+    shown.err = "\(note)\(shown.err)"
+    take shown
+}
+
 fn replay_tape(
     d: Dir,
+    t: Dir,
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
     let json = parse.has_option(commands, request, "--json")
     let name = "tape replay"
-    if parse.has_option(commands, request, "--candidate")
-        || parse.has_option(commands, request, "--tape") {
+    if parse.has_option(commands, request, "--tape") {
         return service_commands.replay(
             commands,
             request,
@@ -763,6 +838,12 @@ fn replay_tape(
             },
             format36.offline_diagnose,
         )
+    }
+    if let Some(package) = startup_cmds.cli_opt_value(commands, request, "--candidate") {
+        let Some(path) = view request.positional else {
+            return render.required(name, "tape", "expected TAPE", json)
+        }
+        return replay_candidate(d, t, launcher, commands, request, path, package)
     }
     let outputs = parse.has_option(commands, request, "--outputs")
     let mut limits = prepared_run.OutputLimits(bytes: 67108864, files: 256)
@@ -800,11 +881,11 @@ fn replay_tape(
     let entry = startup_cmds.recorded_entry(commands, request)
     if let Some(dir) = startup_cmds.cli_opt_value(commands, request, "--outputs") {
         let (ran, note) = prepared_run.export_standalone(launcher, path, state, entry, dir, limits)
-        let mut shown = replay_output(take ran, json)
+        let mut shown = replay_output(take ran, json, true)
         shown.err = "\(note)\(shown.err)"
         return take shown
     }
-    replay_output(prepared_run.replay_standalone(launcher, path, state, entry), json)
+    replay_output(prepared_run.replay_standalone(launcher, path, state, entry), json, true)
 }
 
 /// Whether nothing is at `path`, which a relative path names from the working directory.
@@ -842,7 +923,7 @@ fn profile_replay(
     )
     let ran = prepared_run.profile_standalone(launcher, path, state, entry, out)
     let Ok(MatchedTape) = view ran else {
-        return replay_output(take ran, json)
+        return replay_output(take ran, json, true)
     }
     render.Output(
         status: 0u8,
@@ -938,17 +1019,26 @@ fn debug_tape(
                 "hirsel: no moment answers\n"
             },
         ),
-        Ok(Unsealed(take status)) => replay_output(Ok(take status), json),
-        Error(take why) => replay_output(Error(take why), json),
+        Ok(Unsealed(take status)) => replay_output(Ok(take status), json, true),
+        Error(take why) => replay_output(Error(take why), json, true),
     }
 }
 
-fn replay_output(take ran: Result[prepared_run.ReplayStatus, String], json: bool) -> render.Output {
+fn replay_output(
+    take ran: Result[prepared_run.ReplayStatus, String],
+    json: bool,
+    same: bool,
+) -> render.Output {
+    let build = if same {
+        "Same"
+    } else {
+        "Changed"
+    }
     match take ran {
         Ok(MatchedTape) => render.Output(
             status: 0u8,
             out: if json {
-                "{\"verdict\":\"Sealed\",\"build\":\"Same\"}\n"
+                "{\"verdict\":\"Sealed\",\"build\":\"\(build)\"}\n"
             } else {
                 ""
             },
@@ -957,7 +1047,7 @@ fn replay_output(take ran: Result[prepared_run.ReplayStatus, String], json: bool
         Ok(DifferentTape(kind)) => render.Output(
             status: 1u8,
             out: if json {
-                "{\"verdict\":\"Diverged(\(kind))\",\"build\":\"Same\"}\n"
+                "{\"verdict\":\"Diverged(\(kind))\",\"build\":\"\(build)\"}\n"
             } else {
                 ""
             },
@@ -1701,7 +1791,7 @@ pub fn main(
                     } else if cmd_name == "replay" {
                         compiler_flags_cli.replay(d, t, launcher, commands, request)
                     } else if cmd_name == "tape replay" {
-                        replay_tape(d, launcher, commands, request)
+                        replay_tape(d, t, launcher, commands, request)
                     } else if cmd_name == "core-product" || cmd_name == "std-product" {
                         serve_product(d, t, launcher, commands, request)
                     } else if cmd_name == "lock" {

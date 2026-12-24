@@ -78,7 +78,8 @@ grants are refused before opening their sources or touching a recording.
 - The standalone entry excludes mixed local and helper spawns, helper step
   bounds, timed completion waits, handle transfers, native foreign code,
   program arguments, custom runtimes and other host
-  effects. Independent selection of a helper, candidate images and partial
+  effects. Independent selection of a helper, a candidate for a run with
+  helper units and partial
   replay of pruned or opaque streams are outside this entry. Its first
   unavailable helper is reported as `Truncated`, a pruned epoch as `Pruned`
   and inconsistent cross-unit history as `Corrupt`. Diagnostics identify the
@@ -483,10 +484,11 @@ in that policy, has the recording's build digest. When the replaying build's dig
 from the recorded one, the replay writes `replay: build differs` first, so such a divergence
 is attributed to the build and not read as a bug in the program.
 
-**Across revisions.** `hirsel tape replay app --tape PATH --diagnose` admits a recording of
-another code revision and still refuses the other differences. It writes
-`replay: revision differs` first, and reports the first divergent issue at its source
-position. It always replays and never continues with live effects.
+**Across revisions.** `hirsel tape replay TAPE --candidate DIR` admits a recording of
+another code revision, image and build, and still refuses the other differences. When the
+revisions differ it writes `replay: revision differs` first, and it reports the first
+divergent issue at its position in the candidate's source. It always replays and never
+continues with live effects.
 
 ### Guest source
 
@@ -554,19 +556,23 @@ in JSON.
 An optional `--entry NAME` must match the recorded entry. NAME is the full definition, such
 as `local/app@1/main/main`, not the escaped identity that `tape inspect` prints.
 
-`--candidate DIR` builds a replay of the candidate package from the recorded entry or
-the full definition named by `--entry NAME`. `--candidate IMAGE` replays an already
-built recording image instead and takes no `--entry` or build options. An image whose
-object format or architecture is not the recorded target's is `Refused` with
-`Mismatch(target)` ([PACK-10](spec/packing.md#pack-10-refusals)) before it runs, and an
-image without the recording entry is `ReleaseMismatch`. An image carries no runtime ABI
-digest: its own runtime refuses a tape format it does not read. Candidate comparison uses
-across-revision admission. Recorded-release replay requires the recorded code revision and build digest. A matching replay gives
-`Sealed`. Each diverging stream gives `Different` with the mismatch kind and first
-diverging record in that stream. A candidate that goes idle before a frame it cannot
-deliver gives `Different` with kind `Idle` at that frame rather than waiting. The result lists affected streams in verdict order.
-`Refused` carries the admission reason. The remaining stream and file verdicts are
-defined below.
+`--candidate DIR` builds the package in DIR as a recording of the recorded entry, with the
+tape's grants and root limit, and replays the tape in it. It keeps no image, and the program
+gets no live grant. A package whose configuration grants its program is built with those
+grants instead. The candidate's package name and major version, entry, grants, root limit and
+target must be the recorded run's. Otherwise the replay is `Refused` and exits 2, as it is
+when DIR does not build. A replay without `--candidate` requires the recorded code revision and build digest.
+
+A matching candidate gives `Sealed`. A difference names the line of the candidate that issued
+the operation, as in `replay: Diverged(Arg) at main.hirsel:12:5, 7 in root`. When the
+candidate failed, `Diverged(Missing)` and `Diverged(Outcome)` name the line that failed.
+`Diverged(Schedule)`, and an end without a failure, name no line. In JSON `build` is `"Same"`
+when the candidate's image is the recorded one and `"Changed"` otherwise.
+
+`--candidate` takes `--entry`, `--package-store`, `--locked`, `--offline`, `--frozen` and
+`--json`, and no other option. A recording with helper units is refused with the first helper's name: its
+frames hold the helper's code address, which moves when other code changes. A tape of
+`hirsel test --record` is refused because its entry is a test.
 
 ### Replay verdicts
 
@@ -623,7 +629,7 @@ counted after the header, and UNIT is the stream's [unit name](#replay-of-a-run-
 one replay reads every stream. `Damaged at block B` names the file's block and no unit. A
 divergence appends the scheduler event, recorded frame kind and
 available expected and observed fields. Read capacities and sleep deadlines are shown as
-numbers. Other argument bytes and outcome payloads are redacted. With `--diagnose`, the
+numbers. Other argument bytes and outcome payloads are redacted. The
 line also includes the source position when one is available. Replay then exits 1. A
 `Sealed` replay exits 0.
 The line a failed task dropped unjoined writes to the stop log

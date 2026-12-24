@@ -71,6 +71,7 @@ fn recording_path(descriptor: u64, path: u64, state: u64) -> u64 noalloc {
     let capture = [0x722b6c6573726968, 0x3a64726f6365]
     let replay = [0x722b6c6573726968, 0x3a79616c7065]
     let output = [0x652b6c6573726968, 0x3a74726f7078]
+    let change = [0x632b6c6573726968, 0x3a65676e6168]
     let mut mode = 0
     let mut source = c.getenv(rt.global(record_key))
     if source != 0 {
@@ -93,6 +94,11 @@ fn recording_path(descriptor: u64, path: u64, state: u64) -> u64 noalloc {
             3
         }
         source = arg + 31
+    } else if n == 14 && equal(arg, rt.ptr(change), 14) {
+        let t = rt.borrow_mut(TapeRun, state)
+        t.change = 1
+        mode = 2
+        source = arg + 14
     }
     if source != 0 && mode != 3 {
         n = 0
@@ -131,6 +137,30 @@ fn same_recording(pin: u64, raw: u64, n: u64) -> bool noalloc {
     i == 32
 }
 
+// A changed program has its own code, image and build digests. Every other header field must
+// still match, so take those three from the tape and let the caller compare the whole header.
+// Bytes copied out of a header with another layout only make that comparison fail.
+@private_kernel
+fn accept_change(state: u64, p: u64, raw: u64, n: u64) noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let end = p + n + 8
+    let from = raw - p - 16
+    let pos = rt.stack_alloc(8, 8)
+    rt.store64(pos, p + 55)
+    let size = tape_number(pos, end)
+    let revision = rt.load64(pos) + size
+    rt.store64(pos, revision + 53)
+    let count = tape_number(pos, end)
+    let settings = rt.load64(pos)
+    if !equal(revision, revision + from, 32) {
+        t.change = 2
+    }
+    rt.copy(revision, revision + from, 32)
+    rt.copy(settings + 3, settings + 3 + from, 32)
+    rt.copy(settings + count - 32, settings + count - 32 + from, 32)
+    let same = tape_block(p, end, false)
+}
+
 @private_kernel
 fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
     let t = rt.borrow_mut(TapeRun, state)
@@ -160,11 +190,21 @@ fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
         if t.mode != 0 && kind != 23 {
             encode_grant(state, kind)
             if t.fault != 0 && t.mode == 2 {
+                if t.change != 0 {
+                    stop(2)
+                }
                 replay_difference(state, 0)
             }
             t.count = t.count + 1
         }
         i = i + 1
+    }
+    if t.change != 0 && t.end - t.next > 20 && rt.load8(t.next + 20) == 7 {
+        stop(2)
+    }
+    if t.change == 2 {
+        let text = [0x203a79616c706572, 0x6e6f697369766572, 0x7372656666696420, 0xa]
+        diagnostic(0, rt.ptr(text), 25)
     }
     install_threads()
     let exit = if t.mode == 2 {
@@ -187,6 +227,9 @@ fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
         rt.store8(p + 40, 4)
         rt.store32(p + 41, rt.u64(exit))
         rt.store8(p + 45, 0)
+        if exit != 101u8 {
+            t.site = 0
+        }
         if t.mode == 2 && t.next < t.end && rt.load8(t.next) != 2 {
             replay_difference(state, 4)
         }
@@ -227,7 +270,11 @@ fn execute_recording(state: u64, path: u64, entry: fn(u64, u64, u64) -> u8) -> u
         let n = tape_header(p, t.input, descriptor + 80, descriptor + 16, descriptor + 48, image)
         ready = n != 0
         if t.mode == 2 {
-            ready = ready && n <= rt.load64(size) && equal(raw, p + 16, n)
+            ready = ready && n <= rt.load64(size)
+            if ready && t.change != 0 {
+                accept_change(state, p, raw, n)
+            }
+            ready = ready && equal(raw, p + 16, n)
             t.next = raw + n
             t.root_slot = t.next
             t.end = raw + rt.load64(size)
