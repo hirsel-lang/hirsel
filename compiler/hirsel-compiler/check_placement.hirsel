@@ -431,17 +431,24 @@ fn described_type(m: source.syntax.Module, c: Checked, e: u32) -> u32 {
     c.types[int.widen(arg(m, args, 0).value.index)]
 }
 
-// A revision that cannot be linked leaves its slot empty, so the table has a slot for every
-// function.
+// A value reads the slot its number names. A revision that cannot be linked leaves its slot empty,
+// so the table has a slot for every number.
 fn lay_out_found(
     m: source.syntax.Module,
     mut c: Checked,
     table: DescriptorTable,
 ) -> Result[(), Refusal] {
     let mut offsets: Bytes = ir.empty_list()
-    ir.fill(mut offsets, 8 * list.len(m.functions), 0u8)
+    let mut held = 0u64
+    for number in c.numbers {
+        if number != NONE {
+            held += 1
+        }
+    }
+    ir.fill(mut offsets, 8 * held, 0u8)
     for (target, cursor) in table.rows {
-        ir.set_word_le(mut offsets, 8 * int.widen(target), static_address(c, cursor) - STATIC)
+        let slot: u64 = int.widen(function_number(c, target))
+        ir.set_word_le(mut offsets, 8 * slot, static_address(c, cursor) - STATIC)
     }
     let token = token_of(m, source.syntax.ExprId(index: table.sites[0]))
     let at = append_buffer(m, mut c.statics, c.static_count, token, offsets, list.len(offsets))?
@@ -517,17 +524,10 @@ fn found_literals(statics: Bytes, found: List[bool]) -> (List[u32], u64) {
 fn found_sources(m: source.syntax.Module, c: Checked, found: Found) -> SourceNumbers {
     let nf = list.len(m.functions)
     let first = list.len(c.signatures)
-    let mut units: List[u64] = list.with_capacity(list.len(m.units))
-    for u in m.units {
-        ir.push(mut units, unit_hash(m, u))
-    }
+    let units = unit_hashes(m)
     let mut names: List[(u64, u32)] = ir.empty_list()
     let mut named: List[bool] = ir.empty_list()
     ir.fill(mut named, nf, false)
-    let mut owners: Map[u32, u64] = map.new()
-    for (body, _) in found.closures {
-        ir.map_insert(mut owners, body, 0)
-    }
     for i in 0u64 .. nf {
         if !found.functions[i] {
             continue
@@ -541,23 +541,55 @@ fn found_sources(m: source.syntax.Module, c: Checked, found: Found) -> SourceNum
                 (name_hash(units[int.widen(f.unit)], name_text(m, f.name), 1), ir.narrow(source)),
             )
         }
+    }
+    for r in found.finalizers {
+        if option.is_some(m.records[int.widen(r)].finalizer) {
+            ir.push(mut names, (finalizer_hash(m, c, units, r, 3), ir.narrow(first + int.widen(r))))
+        }
+    }
+    for (name, k) in named_closures(m, c, found, units) {
+        ir.push(mut names, (name, ir.narrow(nf + int.widen(k))))
+    }
+    let count = list.len(names)
+    spread_numbers(take names, first + list.len(m.records), count)
+}
+
+fn unit_hashes(m: source.syntax.Module) -> List[u64] {
+    let mut units: List[u64] = list.with_capacity(list.len(m.units))
+    for u in m.units {
+        ir.push(mut units, unit_hash(m, u))
+    }
+    take units
+}
+
+fn finalizer_hash(m: source.syntax.Module, c: Checked, units: List[u64], r: u32, kind: u64) -> u64 {
+    let row = view m.records[int.widen(r)]
+    let own = name_hash(units[int.widen(row.unit)], name_text(m, row.name), kind)
+    with_arguments(m, c, units, own, map.get(c.record_args, r))
+}
+
+// The hash that names each function literal of `found`, by its owner and its place there.
+fn named_closures(
+    m: source.syntax.Module,
+    c: Checked,
+    found: Found,
+    units: List[u64],
+) -> List[(u64, u32)] {
+    let mut owners: Map[u32, u64] = map.new()
+    for (body, _) in found.closures {
+        ir.map_insert(mut owners, body, 0)
+    }
+    for i in 0u64 .. list.len(m.functions) {
         let body = m.functions[i].body.index
-        if ir.map_contains(owners, body) {
+        if found.functions[i] && ir.map_contains(owners, body) {
             ir.map_insert(mut owners, body, literal_scope(m, c, units, i))
         }
     }
     for r in found.finalizers {
-        let row = view m.records[int.widen(r)]
-        let Some(dropper) = row.finalizer else {
-            continue
-        }
-        let unit = units[int.widen(row.unit)]
-        let args = map.get(c.record_args, r)
-        let own = name_hash(unit, name_text(m, row.name), 3)
-        ir.push(mut names, (with_arguments(m, c, own, args), ir.narrow(first + int.widen(r))))
-        if ir.map_contains(owners, dropper.body.index) {
-            let owner = name_hash(unit, name_text(m, row.name), 4)
-            ir.map_insert(mut owners, dropper.body.index, with_arguments(m, c, owner, args))
+        if let Some(
+            dropper,
+        ) = m.records[int.widen(r)].finalizer && ir.map_contains(owners, dropper.body.index) {
+            ir.map_insert(mut owners, dropper.body.index, finalizer_hash(m, c, units, r, 4))
         }
     }
     for item in m.constants {
@@ -566,6 +598,7 @@ fn found_sources(m: source.syntax.Module, c: Checked, found: Found) -> SourceNum
             ir.map_insert(mut owners, item.value.index, owner)
         }
     }
+    let mut names: List[(u64, u32)] = list.with_capacity(list.len(found.closures))
     let mut last = source.syntax.NO_BODY
     let mut place = 0u64
     for (body, k) in found.closures {
@@ -578,10 +611,9 @@ fn found_sources(m: source.syntax.Module, c: Checked, found: Found) -> SourceNum
         let Some(owner) = ir.map_get(owners, body) else {
             fail("a function literal outside every body")
         }
-        ir.push(mut names, (mixed_literal(owner, place), ir.narrow(nf + int.widen(k))))
+        ir.push(mut names, (mixed_literal(owner, place), k))
     }
-    let count = list.len(names)
-    spread_numbers(take names, first + list.len(m.records), count)
+    take names
 }
 
 /// Leaves a checked test program only the tests of `dispatch`, as if no other had been checked,
