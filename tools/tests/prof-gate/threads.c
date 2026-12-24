@@ -55,7 +55,7 @@ static void *work(void *seed) {
     volatile unsigned long x = (unsigned long)seed;
     const struct timespec nap = {0, 5000000};
     // Linux counts a thread's sampling period on each CPU separately. On one CPU, each
-    // thread uses two periods at 99 Hz, however busy the machine.
+    // thread uses at least three periods at 199 Hz, however busy the machine.
     cpu_set_t here;
     CPU_ZERO(&here);
     CPU_SET(sched_getcpu(), &here);
