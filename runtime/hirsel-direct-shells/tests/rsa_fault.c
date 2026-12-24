@@ -726,8 +726,8 @@ static void handshake(Word ctx, Word listener, uint16_t port, bool serves) {
     assert(waitpid(pid, &code, 0) == pid && WIFEXITED(code) && WEXITSTATUS(code) == !faulted);
     close(ready[0]);
     close(ready[1]);
-    // The peer has the certificate, and a CertificateVerify only from the unfaulted run.
-    assert(said(11) && said(15) == !faulted && now.result == !faulted && now.wiped == faulted && now.injected == faulted);
+    // The peer receives the flight (Certificate and CertificateVerify) only from the unfaulted run.
+    assert(said(11) == !faulted && said(15) == !faulted && now.result == !faulted && now.wiped == faulted && now.injected == faulted);
     uint8_t big_end[512];
     reversed(big_end, now.held, k->bits / 8);
     for (int at = 0; at < k->bits / 8; at += 32) assert(!memmem(shared->sent, shared->sent_n, big_end + at, 32) == faulted);
