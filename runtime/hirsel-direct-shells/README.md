@@ -1800,7 +1800,9 @@ The base concatenates these fields without padding or terminators.
 4. The [canonical policy](../../compiler/hirsel-compiler/native_process.hirsel)
    starting with `hirsel.exec-policy.v3`, including the target and file
    table for an installed policy. The loader refuses any other domain, including the retired
-   `hirsel.exec-policy.v4`.
+   `hirsel.exec-policy.v4`. It inserts the arguments of form tokens 3 and 4, and applies the
+   rules for [bundled helpers](../../docs/spec/exec.md#bundled-helpers) to a profile whose
+   last byte is 2.
 
 * `prepare(binding, fields, mask, plan)` receives the binding pointer,
   five borrowed buffer headers by pointer (program, args, env, dir, path),

@@ -112,6 +112,133 @@ fn loader_environment(body: u64, start: u64, profile: u64, env: u64) -> u64 noal
     }
 }
 
+// A bundled helper receives the variables that the caller names and nothing else. The fixed
+// keys are the reserved prefixes, and a caller key `*` stands for every other name.
+@private_kernel
+fn loader_passed(body: u64, start: u64, profile: u64, env: u64) -> u64 noalloc {
+    let p = rt.borrow(LoaderProfile, profile)
+    let n = rt.load64(env + 8)
+    let mut pos = start + 8
+    let mut i = 0
+    while i < n && pos <= loader_limit() {
+        let row = rt.load64(env) + 48 * i
+        let data = rt.load64(row)
+        let len = rt.load64(row + 8)
+        let mut ok = len != 0 && loader_clean(data, len)
+        let mut at = 0
+        while at < len {
+            ok = ok && rt.load8(data + at) != 61
+            at = at + 1
+        }
+        at = 0
+        while at < i {
+            let other = rt.load64(env) + 48 * at
+            ok = ok && !(rt.load64(other + 8) == len && loader_equal(rt.load64(other), data, len))
+            at = at + 1
+        }
+        let mut key = p.fixed + 4
+        at = 0
+        while at < rt.load32(p.fixed) {
+            let size = rt.load32(key)
+            ok = ok && !(size <= len && loader_equal(key + 4, data, size))
+            let value = key + 4 + size
+            key = value + 4 + rt.load32(value)
+            at = at + 1
+        }
+        let mut listed = false
+        key = p.caller + 4
+        at = 0
+        while at < rt.load32(p.caller) {
+            listed = listed
+                || loader_matches(key, row)
+                || (rt.load32(key) == 1 && rt.load8(key + 4) == 42)
+            key = key + 4 + rt.load32(key)
+            at = at + 1
+        }
+        let value = row + 24
+        let room = loader_limit() - 5
+        if ok
+            && listed
+            && pos <= room
+            && len <= room - pos
+            && rt.load64(value + 8) <= room - pos - len
+            && loader_clean(rt.load64(value), rt.load64(value + 8)) {
+            rt.store32(body + pos, len + rt.load64(value + 8) + 1)
+            rt.copy(body + pos + 4, data, len)
+            rt.store8(body + pos + 4 + len, 61)
+            if rt.load64(value + 8) != 0 {
+                rt.copy(body + pos + 5 + len, rt.load64(value), rt.load64(value + 8))
+            }
+            pos = pos + 5 + len + rt.load64(value + 8)
+        } else {
+            pos = loader_limit() + 1
+        }
+        i = i + 1
+    }
+    if pos <= loader_limit() {
+        rt.store64(body + start, n)
+        pos
+    } else {
+        0
+    }
+}
+
+// The recorded digest of an installed file, or zero.
+@private_kernel
+fn loader_pin(pins: u64, image: u64) -> u64 noalloc {
+    let mut at = pins + 4 + rt.load32(pins)
+    let mut left = rt.load32(at)
+    let mut found = 0
+    at = at + 4
+    while found == 0 && left != 0 {
+        let pin = at + 4 + rt.load32(at)
+        if loader_field(at, image) {
+            found = pin
+        }
+        at = pin + 32
+        left = left - 1
+    }
+    found
+}
+
+// Write one argument: a prefix with the image's recorded digest, or without a prefix the
+// image's path.
+@private_kernel
+fn loader_insert(body: u64, at: u64, selection: u64, prefix: u64, image: u64) -> u64 noalloc {
+    let s = rt.borrow(LoaderProfile, selection)
+    let text = rt.stack_alloc(4096, 8)
+    let mut pos = loader_limit() + 1
+    if s.pins != 0 {
+        let pin = loader_pin(s.pins, image)
+        if pin != 0 && prefix == 0 {
+            if loader_resolve(selection, image, text, false) {
+                pos = loader_put(body, at, text, s.root_len + rt.load32(image))
+            }
+        } else if pin != 0 && rt.load32(prefix) < 4000 {
+            let n = rt.load32(prefix)
+            rt.copy(text, prefix + 4, n)
+            let mut i = 0
+            while i < 32 {
+                let byte = rt.load8(pin + i)
+                rt.store8(text + n + 2 * i, loader_digit(byte >> 4))
+                rt.store8(text + n + 2 * i + 1, loader_digit(byte & 15))
+                i = i + 1
+            }
+            pos = loader_put(body, at, text, n + 64)
+        }
+    }
+    pos
+}
+
+@private_kernel
+fn loader_digit(n: u64) -> u64 noalloc {
+    if n < 10 {
+        n + 48
+    } else {
+        n + 87
+    }
+}
+
 @private_kernel
 fn loader_encode(body: u64, selection: u64, fields: u64) -> u64 noalloc {
     let p = rt.borrow(LoaderProfile, selection)
@@ -119,15 +246,58 @@ fn loader_encode(body: u64, selection: u64, fields: u64) -> u64 noalloc {
     let args = rt.load64(fields + 8)
     let n = rt.load64(args + 8)
     if pos <= loader_limit() - 8 {
-        rt.store64(body + pos, n + 1)
+        let words = pos
+        rt.store64(body + words, n + 1)
         pos = loader_put(body, pos + 8, p.argv0 + 4, rt.load32(p.argv0))
         let mut i = 0
-        while i < n && pos <= loader_limit() {
-            let arg = rt.load64(args) + 24 * i
-            pos = loader_put(body, pos, rt.load64(arg), rt.load64(arg + 8))
-            i = i + 1
+        let mut form = p.form + 4
+        let mut left = rt.load32(p.form)
+        while pos <= loader_limit() && (left != 0 || i < n) {
+            let tag = if left != 0 {
+                rt.load8(form)
+            } else {
+                2
+            }
+            if tag >= 3 {
+                let image = if tag == 4 {
+                    form + 5 + rt.load32(form + 1)
+                } else {
+                    form + 1
+                }
+                pos = loader_insert(
+                    body,
+                    pos,
+                    selection,
+                    if tag == 4 {
+                        form + 1
+                    } else {
+                        0
+                    },
+                    image,
+                )
+                rt.store64(body + words, rt.load64(body + words) + 1)
+                form = image + 4 + rt.load32(image)
+                left = left - 1
+            } else if tag == 2 && i == n {
+                left = 0
+            } else {
+                let arg = rt.load64(args) + 24 * i
+                pos = loader_put(body, pos, rt.load64(arg), rt.load64(arg + 8))
+                i = i + 1
+                if tag == 0 {
+                    form = form + 5 + rt.load32(form + 1)
+                    left = left - 1
+                } else if tag == 1 {
+                    form = form + 1
+                    left = left - 1
+                }
+            }
         }
-        loader_environment(body, pos, selection, rt.load64(fields + 16))
+        if p.bundled != 0 {
+            loader_passed(body, pos, selection, rt.load64(fields + 16))
+        } else {
+            loader_environment(body, pos, selection, rt.load64(fields + 16))
+        }
     } else {
         0
     }

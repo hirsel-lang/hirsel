@@ -588,6 +588,9 @@ type Beneath {
 }
 
 fn beneath_policy(policy: String, path: String) -> String {
+    if ir.starts_with(path, "/") {
+        return ir.dup(path)
+    }
     let Some((parent, _)) = string.rsplit_once(policy, "/") else {
         return ir.dup(path)
     }
@@ -742,7 +745,12 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
         let mut forms: Bytes = []
         for form in p.forms {
             let mut tokens: Bytes = []
+            let mut count = 0u64
             for token in form {
+                if token.0 > 2 {
+                    continue
+                }
+                count += 1
                 ir.put_word_le(mut tokens, token.0)
                 let payload = if token.0 == 0 {
                     text_data(mut pool, token.1)
@@ -751,7 +759,7 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
                 }
                 ir.put_word_le(mut tokens, payload)
             }
-            ir.put_word_le(mut forms, frozen(mut pool, tokens, list.len(form)))
+            ir.put_word_le(mut forms, frozen(mut pool, tokens, count))
         }
         ir.put_word_le(mut rows, frozen(mut pool, forms, list.len(p.forms)))
         let mut env: Bytes = []
@@ -885,8 +893,13 @@ fn policy_encoding(profiles: List[check.ExecProfile]) -> Bytes {
             policy_count(mut data, list.len(form))
             for (kind, literal) in form {
                 ir.push(mut data, int.narrow(kind))
-                if kind == 0 {
+                if kind == 0 || kind == 3 {
                     policy_text(mut data, literal)
+                }
+                if kind == 4 {
+                    let (image, prefix) = option.unwrap(string.split_once(literal, "\0"))
+                    policy_text(mut data, prefix)
+                    policy_text(mut data, image)
                 }
             }
         }
@@ -899,6 +912,11 @@ fn policy_encoding(profiles: List[check.ExecProfile]) -> Bytes {
                 ir.push(mut caller, ir.dup(key))
             }
         }
+        if p.bundled {
+            for prefix in check.RESERVED_ENV {
+                ir.push(mut fixed, (ir.dup(prefix), ""))
+            }
+        }
         policy_map(mut data, take fixed)
         list.sort_ordered(mut caller)
         policy_count(mut data, list.len(caller))
@@ -908,7 +926,9 @@ fn policy_encoding(profiles: List[check.ExecProfile]) -> Bytes {
         policy_map(mut data, ir.dup(p.dirs))
         ir.push(
             mut data,
-            if p.terminal {
+            if p.bundled {
+                2u8
+            } else if p.terminal {
                 1u8
             } else {
                 0u8
@@ -929,13 +949,16 @@ pub fn installed_policy_digest(
     target: String,
 ) -> Result[Bytes, String] {
     let (selected, install) = check.installed_exec_profiles(take source_bytes, profiles, target)?
-    Ok(standalone.sha256_bytes(installed_encoding(selected, install, target)?))
+    Ok(standalone.sha256_bytes(installed_encoding(selected, install, target, false)?))
 }
 
+// The start checks every pin. The digest that a person approves leaves out the bytes of the
+// bundled helpers, which change with each build.
 fn installed_encoding(
     selected: List[check.ExecProfile],
     install: check.ExecInstall,
     target: String,
+    all: bool,
 ) -> Result[Bytes, String] {
     let mut data = policy_encoding(selected)
     policy_text(mut data, target)
@@ -947,12 +970,41 @@ fn installed_encoding(
     policy_count(mut data, list.len(names))
     for name in names {
         policy_text(mut data, name)
+        if !all && bundled_file(install, name) {
+            continue
+        }
         let Some(pin) = map.get(install.files, name) else {
             return Error("missing installed Exec pin")
         }
         ir.extend(mut data, pin)
     }
     Ok(take data)
+}
+
+fn bundled_file(install: check.ExecInstall, name: String) -> bool {
+    for (_, helper) in install.bundled {
+        if helper.image == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a start needs the helper process that checks a bundled program.
+pub fn holds_bundled(g: Grant) -> bool {
+    if let Some(policy) = view g.policy {
+        for p in policy.profiles {
+            if p.bundled {
+                return true
+            }
+            for form in p.forms {
+                if check.holds_bundled(form) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 // The policy path and profile names an `InstalledExec` value gives.
@@ -972,7 +1024,7 @@ pub fn installed_grant(value: String, take data: Bytes, target: String) -> Resul
     let digest = standalone.sha256_bytes(data)
     let (take profiles, take install) = check.run_exec_profiles(take data, names, target)?
     let beneath = Beneath(target: ir.dup(target), install: take install)
-    let identity = standalone.sha256_bytes(beneath_encoding(profiles, beneath)?)
+    let identity = standalone.sha256_bytes(beneath_encoding(profiles, beneath, false)?)
     let policy = ExecPolicy(
         launch: false,
         path: ir.dup(path),
@@ -990,9 +1042,13 @@ pub fn installed_grant(value: String, take data: Bytes, target: String) -> Resul
     ))
 }
 
-fn beneath_encoding(profiles: List[check.ExecProfile], beneath: Beneath) -> Result[Bytes, String] {
+fn beneath_encoding(
+    profiles: List[check.ExecProfile],
+    beneath: Beneath,
+    all: bool,
+) -> Result[Bytes, String] {
     if let Some(install) = view beneath.install {
-        installed_encoding(profiles, install, beneath.target)
+        installed_encoding(profiles, install, beneath.target, all)
     } else {
         Ok(policy_encoding(profiles))
     }
@@ -1188,7 +1244,7 @@ pub fn installed_run_grant(
     let mut files: Map[String, Bytes] = map.new()
     let mut identity: Bytes = []
     if let Some(take install) = take record {
-        identity = standalone.sha256_bytes(installed_encoding(profiles, install, target)?)
+        identity = standalone.sha256_bytes(installed_encoding(profiles, install, target, false)?)
         let parent = if let Some((dir, _)) = string.rsplit_once(path, "/") {
             ir.dup(dir)
         } else {
@@ -1231,6 +1287,9 @@ pub fn installed_run_grant(
         installed: true,
         policy: Some(take policy),
     )
+    if holds_bundled(grant) {
+        return Error("only a built program starts bundled helpers")
+    }
     Ok((take grant, take files))
 }
 
@@ -1552,7 +1611,7 @@ fn scoped_exec(
     ir.set_word_le(mut pool, 184, 1u64)
     ir.fill(mut pool, 32, 0u8)
     let (header, encoded) = if let Some(beneath) = view policy.beneath {
-        (b"\0install-embed:", beneath_encoding(policy.profiles, beneath)?)
+        (b"\0install-embed:", beneath_encoding(policy.profiles, beneath, true)?)
     } else {
         (b"\0embed:", policy_encoding(policy.profiles))
     }

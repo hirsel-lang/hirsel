@@ -207,10 +207,12 @@ granted profiles in bytewise order of name. Each profile is encoded as its name,
 directories, sorted where they are sets. Every variable field carries a `u32` little-endian
 length, and every list carries a `u32` little-endian count. The count of granted profiles
 follows the domain string. Each form token starts with a byte
-(`0` for a literal, `1` for `Any`, `2` for `Rest`). Only a literal carries a length and
-bytes. After the directories of each selected profile comes one byte for its terminal
-permission, 0 for false or 1 for true. An enabled profile's approval line ends in
-`, terminal`.
+(`0` for a literal, `1` for `Any`, `2` for `Rest`, `3` for a bundled helper's path, `4` for
+a prefix followed by its SHA-256). A literal carries a length and bytes, token 3 carries the
+helper's destination, and token 4 carries the prefix and then the destination. After the
+directories of each selected profile comes one byte: 0, 1 for a profile that allows a
+terminal, or 2 for a bundled helper, whose fixed keys are the reserved name prefixes. The
+approval line of a profile that allows a terminal ends in `, terminal`.
 
 A runtime refuses a record with any other domain string, so the child does not start. The
 retired `"hirsel.exec-policy.v4"` recorded confined profiles.
@@ -272,8 +274,34 @@ installation keeps its digest and its approval. A host profile's paths are absol
 installed one's relative, so the written paths tell the two apart. When the policy has an
 install record, the digest continues after the profiles with the target and the count of
 files, then each destination with its recorded 32-byte SHA-256 in bytewise order of destination, each
-variable field and the count with the same `u32` encoding. A policy without a record has
+variable field and the count with the same `u32` encoding. A bundled helper's image is listed
+without its SHA-256, so a rebuilt helper keeps the digest. Every start still checks the
+recorded one. A policy without a record has
 the same digest as before. The approval line names the resolved image path.
+
+#### Bundled helpers
+
+An install record can also name helper programs under `bundled`, each with its image, the
+environment names that the helper's manifest declares and `any_env` for a manifest that
+declares `Env` without a name. A grant selects a helper by that name. The runtime applies
+these rules at every start, and `exec.spawn` returns `Denied` when one of them refuses it:
+
+- No argument starts with `--hirsel-`, at any position.
+- Each variable is one that the helper declares, is given once, and does not start with
+  `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. The build refuses a declaration of such a name. The
+  helper receives nothing else, so it never inherits a variable.
+- `dir` is `"."` and `path` is empty. The helper starts in the working directory of the
+  program that starts it.
+
+A host profile in the same policy can start a helper through a launcher. In its `args`,
+`Bundled("name")` stands for the helper's absolute path and `BundledSha256("prefix", "name")`
+for the prefix followed by the 64 hex digits of its recorded SHA-256. The caller passes
+neither: its arguments are matched against the rest of the form, and the first form that
+matches supplies them. Such a profile also passes no `--hirsel-` argument and no variable with
+a reserved name. The launcher opens the helper by its path after the runtime has checked it,
+so a launcher that does not check the SHA-256 itself can start a file replaced in between.
+
+On macOS a program that starts a bundled helper needs `Tasks` or a scoped grant.
 
 #### Installed policies
 
