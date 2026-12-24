@@ -1,0 +1,557 @@
+const CLEAR_CATALOG_BYTES: u64 = 134217728
+
+const CLEAR_HELPER_BYTES: u64 = 536870912
+
+type HolderInput: send =
+    Turn(platform.Input)
+    | Relayed(Bytes, Sender[Option[platform.operator.Answer]])
+    | Stop
+
+type HolderSeat: send {
+    node: u64,
+    incarnation: u64,
+    seed: platform.operator.Seed,
+    tasks: Tasks,
+    clock: Clock,
+    inputs: Receiver[HolderInput],
+    ready: Sender[Bytes]
+}
+
+type HolderHelper: send {
+    plan: store.StreamPlan,
+    rights: fleet_janitor.Rights,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    err: Stderr
+}
+
+type Holder {
+    inputs: Sender[HolderInput],
+    public: Bytes,
+    catalog: Task[()],
+    reader: Task[()],
+    helper: Task[()]
+}
+
+fn clearing_plan(sid: store.host_stream.Id) -> store.StreamPlan {
+    store.StreamPlan(
+        sid,
+        prefix: string.from("streams"),
+        batching: store.Batching(max_wait_ms: Some(0u64), max_batch_bytes: Some(16781392u64)),
+        stream: store.StreamSettings(
+            max_slots: Some(2u32),
+            max_pins: Some(4u32),
+            hold_ms: Some(60000u64),
+            idle_poll_ms: Some(20u64),
+            index_every: Some(512u64),
+            pin_ttl_s: Some(86400u64),
+            slot_bytes: Some(65536u64),
+            max_parked: Some(16u32),
+        ),
+        pool: store.StreamPool(lanes: Some(2u64), reserve: Some(1u64)),
+    )
+}
+
+fn open_holder_catalog(take seat: HolderSeat) waits {
+    let HolderSeat(
+        node,
+        incarnation,
+        seed: take seed,
+        tasks,
+        clock,
+        inputs: take inputs,
+        ready: take ready,
+    ) = take seat
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        provide.random(4100 + node),
+        store.writer_opening(Memory, 16777216u64, store.default_settings()),
+    ))
+    let mut h: SeatHost = loop {
+        let (take opened, _) = open_seat_catalog(take db, node, clock, tasks)
+        if platform.host_incarnation(opened.catalog) == incarnation {
+            break take opened
+        }
+        let SeatHost(catalog: take catalog, driver: take driver, ..) = take opened
+        platform.stop(take driver)
+        db = platform.close(take catalog)
+    }
+    result.unwrap(platform.enroll(mut h.catalog, node, seed))
+    platform.enable_fleet_journal(mut h.catalog)
+    result.unwrap(channel.send(ready, result.unwrap(platform.catalog_public_key(h.catalog))))
+    while let Ok(take input) = channel.receive(inputs) {
+        match take input {
+            Turn(take turn) => {
+                let _ = platform.step(mut h.catalog, mut h.driver, take turn, seat_now(clock))
+            },
+            Relayed(body, take reply) => {
+                let now = seat_now(clock)
+                let _ = platform.step(mut h.catalog, mut h.driver, LinkAsked(1, body), now)
+                let mut answer: Option[platform.operator.Answer] = None
+                for take sent in platform.outgoing(mut h.catalog, now.mono_ns) {
+                    answer = Some(clone(sent.answer))
+                }
+                let _ = channel.send(reply, take answer)
+            },
+            Stop => break,
+        }
+    }
+    finish_seat_host(take h)
+}
+
+fn read_holder_journal(
+    session: u64,
+    take input: ReadHalf,
+    take output: WriteHalf,
+    take to: Sender[HolderInput],
+) waits {
+    let mut rd = take input
+    let mut wr = take output
+    let asks: std.codec.Codec[platform.journal_wire.Ask] = std.codec.of()
+    let answers: std.codec.Codec[platform.journal_wire.Answer] = std.codec.of()
+    while let Some(raw) = runner.read_frame(mut rd, platform.journal_wire.FRAME_BYTES, Never) {
+        let ask = result.unwrap(std.codec.decode(asks, raw))
+        let (
+            reply,
+            replied,
+        ): (
+            Sender[platform.journal_wire.Answer],
+            Receiver[platform.journal_wire.Answer],
+        ) = channel.new(1u64)
+        if let Error(_) = channel.send(to, Turn(JournalAsked(session, take ask, take reply))) {
+            return
+        }
+        let Ok(take answer) = channel.receive(replied) else {
+            return
+        }
+        let mut body: Bytes = list.new()
+        result.unwrap(std.codec.encode(answers, mut body, answer))
+        if !runner.send_frame(mut wr, body, platform.journal_wire.FRAME_BYTES, Never) {
+            return
+        }
+    }
+}
+
+fn no_clearing_streams(_transfer: u64) -> Option[runner.JournalStreams] {
+    None
+}
+
+fn no_clearing_forks(_transfer: u64) -> Option[runner.ForkLinks] {
+    None
+}
+
+fn run_holder_helper(take job: HolderHelper) waits {
+    let HolderHelper(plan: take plan, rights: take rights, tasks, clock, random, err) = take job
+    let _ = fleet_janitor.serve_plan(
+        take plan,
+        15000,
+        1,
+        1048576,
+        67108864,
+        tasks,
+        clock,
+        random,
+        err,
+        take rights,
+    )
+}
+
+fn start_holder_helper(
+    cl: MoveCluster,
+    inputs: Sender[HolderInput],
+    sid: store.host_stream.Id,
+    session: u64,
+    err: Stderr,
+) -> (Task[()], Task[()]) waits {
+    let (take near, take far) = seat_stream(cl.network)
+    let (take input, take output) = net.split(take near)
+    result.unwrap(channel.send(inputs, Turn(Got(JournalConnected(session)))))
+    let reader = task.spawn(
+        cl.tasks,
+        bytes 4194304u64,
+        session,
+        take input,
+        take output,
+        channel.sender(inputs),
+        read_holder_journal,
+    )
+    let at = fleet_bucket(cl.network, cl.port, cl.key)
+    let helper = task.spawn(
+        cl.tasks,
+        bytes CLEAR_HELPER_BYTES,
+        HolderHelper(
+            plan: clearing_plan(sid),
+            rights: fleet_janitor.Rights(
+                catalog: runner.journal_catalog(take far),
+                endpoint_net: cl.network,
+                home: clone(at.bucket),
+                credential: StaticKey(string.from(at.access), secret.share(cl.key)),
+                transfer: no_clearing_streams,
+                fork_transfer: no_clearing_forks,
+            ),
+            tasks: cl.tasks,
+            clock: cl.clock,
+            random: cl.random,
+            err,
+        ),
+        run_holder_helper,
+    )
+    (take reader, take helper)
+}
+
+fn start_holder(
+    cl: MoveCluster,
+    node: u64,
+    incarnation: u64,
+    sid: store.host_stream.Id,
+    err: Stderr,
+) -> Holder waits {
+    let (inputs, received): (Sender[HolderInput], Receiver[HolderInput]) = channel.new(16)
+    let (ready, opened): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let at = fleet_bucket(cl.network, cl.port, cl.key)
+    let catalog = task.spawn(
+        cl.tasks,
+        bytes CLEAR_CATALOG_BYTES,
+        HolderSeat(
+            node,
+            incarnation,
+            seed: platform.operator.Seed(
+                controller: list.new(),
+                fleet_key: live.fleet_key(cl.deliveries),
+                bucket: law_bucket_coords(at.bucket),
+            ),
+            tasks: cl.tasks,
+            clock: cl.clock,
+            inputs: take received,
+            ready: take ready,
+        ),
+        open_holder_catalog,
+    )
+    let public = result.unwrap(channel.receive(opened))
+    let (take reader, take helper) = start_holder_helper(cl, inputs, sid, 1, err)
+    Holder(
+        inputs: take inputs,
+        public: take public,
+        catalog: take catalog,
+        reader: take reader,
+        helper: take helper,
+    )
+}
+
+fn stop_holder(take holder: Holder) waits {
+    let Holder(
+        inputs: take inputs,
+        catalog: take catalog,
+        reader: take reader,
+        helper: take helper,
+        ..,
+    ) = take holder
+    let _ = task.cancel_join(take helper)
+    let _ = task.cancel_join(take reader)
+    result.unwrap(channel.send(inputs, Stop))
+    let _ = task.join(take catalog)
+}
+
+fn ask_holder(
+    holder: Holder,
+    ask: platform.operator.Ask,
+) -> Option[platform.operator.Answer] waits {
+    let codec: std.codec.Codec[platform.operator.Ask] = std.codec.of()
+    let mut body: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut body, ask))
+    let (
+        reply,
+        replied,
+    ): (
+        Sender[Option[platform.operator.Answer]],
+        Receiver[Option[platform.operator.Answer]],
+    ) = channel.new(1)
+    result.unwrap(channel.send(holder.inputs, Relayed(take body, take reply)))
+    result.unwrap(channel.receive(replied))
+}
+
+/// The holder's link relay, as `link_main` runs it.
+fn relay_clear_orders(mut cl: MoveCluster, mut frames: live.StreamFrames, holder: Holder) waits {
+    for event in cl.c.incoming {
+        if let Message(node: from, incarnation: inc, data: wire, ..) = event {
+            if from != cl.controller {
+                continue
+            }
+            if let Some(
+                StreamClearOrder(clearing, take sig),
+            ) = live.stream_frame(mut frames, from, inc, wire) {
+                match ask_holder(holder, StreamClearAsk(clone(clearing), take sig)) {
+                    Some(StreamClearAnswer(Some(take receipt))) => {
+                        live.send_stream(mut cl.c.hub, cl.controller, StreamCleared(take receipt))
+                    },
+                    Some(StreamClearAnswer(None)) => (),
+                    _ => fail("the real catalog refused the controller's signed clear request"),
+                }
+            }
+        }
+    }
+}
+
+/// Founds Place 2 on `node` with its live tail in stream `sid`, then loses the writer.
+fn found_streamed_place(mut cl: MoveCluster, sid: store.host_stream.Id) waits {
+    let fleet = fleet_bucket(cl.network, cl.port, cl.key)
+    let mut pool_at = fleet_bucket(cl.network, cl.port, cl.key)
+    pool_at.lanes = s3.LaneConfig(requested_lanes: 2u64, lane_bytes: 1048576u64)
+    let own = result.unwrap(live.place_client(fleet, cl.tasks, cl.clock, cl.random))
+    let pool = result.unwrap(live.place_client(pool_at, cl.tasks, cl.clock, cl.random))
+    let plan = clearing_plan(sid)
+    let Ok(
+        take started,
+    ) = store.journal_service(
+        cl.tasks,
+        store.object_authority(take own, "bucket", fleet.op_ms),
+        store.object_authority(take pool, "bucket", fleet.op_ms),
+        plan,
+        result.unwrap(store.stream_service_bytes(plan, fleet.op_ms)),
+        cl.clock,
+        cl.random,
+        store.stream_links(s3.serve_link, s3.serve_link_stream, s3.relayed, net.split),
+    ) else {
+        fail("the genesis host's stream service did not start")
+    }
+    let mut service = take started
+    let at = live.place_at(fleet, 2)
+    let slot = result.unwrap(store.journal_slot(mut service, at.bucket.prefix))
+    let authority = result
+        .unwrap(store.streamed(cl.tasks, cl.clock, cl.random, take slot, s3.relayed))
+    let mut opening = store.writer_opening(StreamedBucket(Relayed(false)), at.share, at.sizes)
+    opening.settings.create = Some(true)
+    let opened: Result[
+        store.Db,
+        store.Error,
+    ] = match store.open_authority(cl.tasks, take authority, cl.clock, cl.random, opening) {
+        Ok(take db) => Ok(take db),
+        Error(store.Refusal(error: take problem, ..)) => Error(take problem),
+    }
+    let mut db = result.unwrap(take opened)
+    let mut declared = result.unwrap(store.declare(db, Migrate))
+    let rows = result.unwrap(seat_schema(mut declared))
+    let _ = result.unwrap(store.seal(mut db, take declared))
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(rows),
+        fn(mut tx, table) -> Result[(), store.Error] {
+            store.put(mut tx, table, 1u64, b"live tail")
+        },
+    ))
+    let Committed(done) = ran else {
+        fail("the streamed Place did not commit its row")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    result.unwrap(store.close_journal_service(take service))
+    let _ = store.close(take db)
+}
+
+fn clearance_row(
+    cl: MoveCluster,
+    entry: platform.operator.StreamEntry,
+) -> Option[live.ClearanceEvidence] waits {
+    let reader = result.unwrap(store.reader(cl.db))
+    match result
+        .unwrap(store.get(
+        reader,
+        store.snapshot(cl.db),
+        cl.deliveries.tables.cleared,
+        clone(entry),
+    )) {
+        Some(row) => Some(clone(row)),
+        None => None,
+    }
+}
+
+type ClearingRemoval {
+    generation: u64,
+    order: live.Order,
+    detach: platform.EraseClaim,
+    pair: store.Claim,
+    end: u64,
+    clearing: platform.operator.StreamClearing
+}
+
+/// Runs Place 2 from its signed grant to a removal retained over a stream-attached head.
+fn retain_streamed_removal(
+    mut cl: MoveCluster,
+    key: Secret[Bytes],
+    node: u64,
+    incarnation: u64,
+    sid: store.host_stream.Id,
+) -> ClearingRemoval waits {
+    let (clock, random) = (cl.clock, cl.random)
+    relay_registration(
+        mut cl,
+        clock,
+        random,
+        platform.operator.RegistrationRow(
+            readers: None,
+            at: GroupRegistration("b"),
+            version: 1,
+            facts: Some(RegisteredGroup(1, None)),
+        ),
+    )
+    let Deployed(
+        chosen,
+        chosen_incarnation,
+    ) = operator_ask(mut cl, PlaceCommand(placement(1, 2, Some(node), "b", false))) else {
+        fail("the genesis Place was not deployed")
+    }
+    if chosen != node || chosen_incarnation != incarnation {
+        fail("the genesis host was not assigned")
+    }
+    let grant = option
+        .unwrap(law_grant(mut cl, law_stream_request(random, key, 2, node, incarnation, 1, sid.lo)))
+    found_streamed_place(mut cl, sid)
+    let founded = host.mono_ns(clock)
+    while live.route(cl.control, cl.db, 2) != Some((node, 1u64)) {
+        move_step(mut cl, clock, random)
+        check_time(clock, founded, "the controller did not bind the streamed genesis head")
+    }
+    let RemovalRecorded(generation, ReadyToErase, _) = operator_ask(mut cl, RemovePlace(2)) else {
+        fail("the streamed Place's removal was not recorded")
+    }
+    let (order, detach, _, _) = erase_order_for(mut cl, clock, random, 2, node, 0)
+    if detach.step != Detach || detach.store == None {
+        fail("the removal did not depose the founded writer first")
+    }
+    let at = place_bucket(cl.network, cl.port, cl.key, 2)
+    let prefix = string.from(at.bucket.prefix)
+    let mut stream_at = fleet_bucket(cl.network, cl.port, cl.key)
+    stream_at.bucket.prefix = string.from("streams/")
+    let installer = result.unwrap(live.place_client(at, cl.tasks, clock, random))
+    let streams = result.unwrap(live.place_client(stream_at, cl.tasks, clock, random))
+    let install = law_retiring_removal(installer, detach, None)
+    let TerminalInstalled(
+        pair,
+    ) = result
+        .unwrap(store.prepare_place_tombstone_recover(
+        take installer,
+        Some(take streams),
+        random,
+        install,
+        store.TerminalRecovery(sealed_root: Some("streams/"), predecessor: Exact("streams/", sid)),
+        ["bucket"],
+        15000,
+    )) else {
+        fail("the stream-attached Place did not install its terminal tombstone")
+    }
+    let end = await_retained(mut cl, clock, random)
+    let clearing = platform.operator.StreamClearing(
+        fleet: live.fleet_key(cl.deliveries),
+        entry: clone(grant.entry),
+        removal: generation,
+        prefix: take prefix,
+        store: option.unwrap(detach.store),
+        pair: clone(pair),
+        origin: store.Origin(epoch: pair.epoch, attempt: detach.auth.attempt, proof: Permit),
+    )
+    ClearingRemoval(
+        generation,
+        order: take order,
+        detach: take detach,
+        pair: take pair,
+        end,
+        clearing: take clearing,
+    )
+}
+
+fn check_clearance(cl: MoveCluster, removal: ClearingRemoval, public: Bytes) waits {
+    let Some(saved) = clearance_row(cl, removal.clearing.entry) else {
+        fail("the final erase was designated before the clearance was saved")
+    }
+    let receipt = view saved.receipt
+    if receipt.clearing != removal.clearing
+        || saved.signer != public
+        || !ed25519.verify(
+            public,
+            platform.operator.stream_clear_receipt_message(
+                removal.clearing,
+                receipt.incarnation,
+                receipt.revision,
+            ),
+            receipt.signature,
+        ) {
+        fail("the saved clearance is not the enrolled catalog's receipt for this removal")
+    }
+}
+
+@test
+fn fleet_removal_finishes_after_the_real_helper_clears(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 16777216u64, store.default_settings()),
+    ))
+    let mut cl = move_cluster_under(network, clock, random, tasks, 1, PLACES, take db)
+    let mut law_public: Bytes = list.with_capacity(32)
+    let key = law_attestation(random, mut law_public)
+    law_enroll_catalog(mut cl, 3, clone(law_public))
+    let sid = store.host_stream.Id(hi: 9u64, lo: 254u64)
+    let removal = retain_streamed_removal(mut cl, key, 3, 7, sid)
+    let holder = start_holder(cl, 3, 7, sid, err)
+    law_enroll_catalog(mut cl, 3, clone(holder.public))
+    cl.fleet_ms = Some(removal.end + 1u64)
+    let mut frames = live.stream_frames()
+    let asked = host.mono_ns(clock)
+    let final_raw: Bytes = loop {
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+        relay_clear_orders(mut cl, mut frames, holder)
+        if let Some((job, claim)) = finish_designation(cl) {
+            check_clearance(cl, removal, holder.public)
+            if claim.pinned != Some(clone(removal.pair)) {
+                fail("the final erase does not pin the installed tombstone")
+            }
+            break clone(job.claim)
+        }
+        check_time(clock, asked, "the holder's real clearance never finished the removal")
+    }
+    let at = place_bucket(network, cl.port, cl.key, 2)
+    let mut sweeper = result.unwrap(live.place_client(at, tasks, clock, random))
+    let sweep = law_retiring_removal(sweeper, removal.detach, Some(clone(removal.pair)))
+    law_finish_erase(mut sweeper, clone(sweep), clone(final_raw))
+    law_enroll_catalog(mut cl, 3, clone(law_public))
+    let order = view removal.order
+    let done = law_deleted_message(
+        live.GenesisRecipient(place: 2, node: 3, incarnation: 7),
+        removal.generation,
+        platform.remove_receipt_message(
+            platform.Assignment(
+                group: clone(order.group),
+                place: order.place,
+                node: order.node,
+                incarnation: order.incarnation,
+                generation: order.generation,
+                scope: clone(order.scope),
+            ),
+            final_raw,
+        ),
+        key,
+        random,
+    )
+    let erased = host.mono_ns(clock)
+    while removal_phase(mut cl) != Removed {
+        let _ = host_links.rpc(mut cl.c.hub, cl.controller, 0, clone(done))
+        move_step(mut cl, clock, random)
+        check_time(clock, erased, "the cleared removal never settled")
+    }
+    if result.unwrap(store.read_place_tombstone(mut sweeper, sweep, 15000)) != removal.pair {
+        fail("the settled removal lost or altered its permanent tombstone")
+    }
+    stop_holder(take holder)
+    move_done(take cl)
+}
