@@ -102,7 +102,6 @@ fn cannot() -> List[String] {
         "remarks, costs: a Mac build writes no remarks, so they read a file from Linux",
         "builds: a Mac build measures no phases, so the reports are written by hand",
         "annotate: attach on a Mac stores addresses without names or lines",
-        "attach: Ctrl-C saves nothing, because the capture is written when the time is up",
     ]
 }
 
@@ -252,15 +251,15 @@ fn cut_attach(g: Gate, mut on: Proc, pid: String) -> Result[(), String] waits {
         args,
     ) = installed(g, ["attach", clone(pid), "--duration", "30", "--out", "cut.hprof"])
     let ended = interrupted(g, program, args)?
-    if let Exited(0) = ended {
-        return Error("a cut capture counts as a success")
+    let Exited(0) = ended else {
+        return Error("a cut capture counts as a failure")
     }
     let Error(TimedOut) = exec.wait(mut on, soon(g, 100)) else {
         return Error("the program ended with it")
     }
-    if result.is_ok(read(g.work, "cut.hprof")) {
-        return Error("it left a capture")
-    }
+    let top = prof(g, ["top", "cut.hprof", "--json"], 0)?
+    let ns = option.unwrap_or(found(top, "quality > duration_ns")?[0].number, 0.0)
+    within("seconds in the cut capture", ns / 1000000000.0, 0.1, 6.0)?
     nothing_left(g, "attach \(pid)")
 }
 
@@ -284,6 +283,58 @@ fn ended_early(g: Gate) -> Result[(), String] waits {
     let top = prof(g, ["top", "early.hprof", "--json"], 0)?
     let ns = option.unwrap_or(found(top, "quality > duration_ns")?[0].number, 0.0)
     within("time until the program ended", ns, 300000000.0, 2000000000.0)
+}
+
+// The folders of the private copies that running test programs were started from, or fewer than two.
+fn test_images(g: Gate) -> Result[List[String], String] waits {
+    let pids = std
+        .string
+        .trim(string.lossy_utf8(start(g, "pgrep", ["-f", "tests/gate_slow_"])?.out))
+    let mut folders: List[String] = []
+    for pid in words_in(pids, "\n") {
+        if !string.is_empty(pid) {
+            let open = start(g, "lsof", ["-a", "-p", clone(pid), "-d", "txt", "-Fn"])?.out
+            for text in words_in(string.lossy_utf8(open), "\n") {
+                if let Some(path) = std.string.strip_prefix(text, "n") {
+                    if let Some(folder) = std.string.strip_suffix(path, "/image") {
+                        list.push(mut folders, clone(folder))
+                    }
+                }
+            }
+        }
+    }
+    Ok(take folders)
+}
+
+// SIGTERM to `hirsel test` alone, as from a supervisor, while two test programs run.
+fn cut_tests(g: Gate) -> Result[(), String] waits {
+    let mut cmd = launch(g, "cli", ["cli", "test", "slow", "--all"])
+    cmd.io = Streams(stdin: Discard, stdout: Discard, stderr: Discard)
+    let Spawned(take child, _, _, _) = exec.spawn(g.x, take cmd) ?=> |_| "could not launch it"
+    let mut p = take child
+    let mut folders: List[String] = []
+    let mut tries = 0u64
+    while list.len(folders) < 2 && tries < 300 {
+        std.clock.sleep_ns(g.clock, 100000000)
+        folders = test_images(g)?
+        tries += 1
+    }
+    if list.len(folders) != 2 {
+        let _ = exec.signal(mut p, SigKill)
+        return Error("\(list.len(folders)) test programs ran, expected 2")
+    }
+    exec.signal(mut p, SigTerm) ?=> |_| "could not signal it"
+    let ended = exec.wait(mut p, soon(g, 5000)) ?=> |_| "SIGTERM did not end it"
+    let Signalled(15) = ended else {
+        return Error("it did not end by SIGTERM")
+    }
+    nothing_left(g, "tests/gate_slow_")?
+    for folder in folders {
+        if start(g, "ls", ["-d", clone(folder)])?.code == 0 {
+            return Error("\(folder) stays behind")
+        }
+    }
+    Ok(())
 }
 
 fn cut_exec(g: Gate) -> Result[(), String] waits {
@@ -402,10 +453,16 @@ fn mac(g: Gate, out: Stdout, mut score: Score) -> Result[(), String] waits {
         exported(g, "cpu", 900000000.0, 1000000000.0),
     )
     run_all(g, out, mut score, last)
-    settle(out, mut score, "Ctrl-C ends attach and not the program", cut_attach(g, mut p, pid))
+    settle(
+        out,
+        mut score,
+        "Ctrl-C ends attach, saves what it saw and spares the program",
+        cut_attach(g, mut p, pid),
+    )
     let _ = exec.signal(mut p, SigKill)
     settle(out, mut score, "attach saves what it saw of a program that ended", ended_early(g))
     settle(out, mut score, "Ctrl-C ends exec and saves what it saw", cut_exec(g))
+    settle(out, mut score, "SIGTERM ends hirsel test, its programs and their images", cut_tests(g))
     settle(out, mut score, "self-check samples its own thread", own_thread(g))
     match std.dir.narrow(g.work, "linux") {
         Ok(dir) => {

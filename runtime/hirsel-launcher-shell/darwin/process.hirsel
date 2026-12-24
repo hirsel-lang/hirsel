@@ -23,6 +23,7 @@ extern fn posix_spawnattr_setpgroup(attr: u64, group: i32) -> i32 noalloc
 extern fn posix_spawnattr_setsigdefault(attr: u64, sig: u64) -> i32 noalloc
 extern fn posix_spawnattr_setsigmask(attr: u64, sig: u64) -> i32 noalloc
 extern fn waitpid(pid: i32, result: u64, flags: i32) -> i32 noalloc
+extern fn waitid(kind: u32, child: u32, info: u64, options: i32) -> i32 noalloc
 extern fn pipe(fds: u64) -> i32 noalloc
 
 @private_kernel
@@ -34,15 +35,31 @@ fn verified_seal(fd: u64, s: u64) -> bool noalloc {
     owned(s) && rt.load64(s + 16) == 0 && mode(s) == 0x8140 && !failed(flags) && (flags & 3) == 0
 }
 
+// Writes `image` to a file without a name and opens it to read only.
 @private_kernel
-fn snapshot(out: u64, image: u64, p: u64, fd: u64) -> Reply noalloc {
+fn nameless_copy(image: u64) -> u64 noalloc {
+    let p = rt.stack_alloc(64, 8)
+    temporary(p)
+    let saved = rt.stack_alloc(8, 8)
+    let ready = begin_start(saved)
+    let fd = if failed(ready) { ready } else { status(c.mkstemp(p)) }
+    let mut ro = fd
+    if !failed(fd) {
+        ro = if write_all(fd, ptr(image), count(image)) == 0 && chmod_fd(fd, 320) == 0 {
+            checked_fd(os_open(0 - 100, p, 0, 6))
+        } else { 0 - 13 }
+        unlink_file(0 - 2, p)
+        close_fd(fd)
+    }
+    unlock_children(saved)
+    ro
+}
+
+@private_kernel
+fn snapshot(out: u64, image: u64) -> Reply noalloc {
     let size = count(image)
     let s = rt.stack_alloc(56, 8)
-    let ro = if write_all(fd, ptr(image), size) == 0 && chmod_fd(fd, 320) == 0 {
-        checked_fd(os_open(0 - 100, p, 0, 6))
-    } else { 0 - 13 }
-    unlink_file(0 - 2, p)
-    close_fd(fd)
+    let ro = nameless_copy(image)
     if failed(ro) { refused(out) } else {
         let map = c.mmap(0, size, 1i32, 2i32, rt.i32(ro), 0i64)
         let valid = map != 0 - 1 && facts(ro, s) == 0 && verified_seal(ro, s)
@@ -66,21 +83,19 @@ fn seal_run(out: u64, image: u64) -> Reply noalloc {
     rt.store64(out + 24, 0)
     if count(image) < 32 || rt.load32(data) != 0xfeedfacf || rt.load32(data + 4) != 0x100000c
         || rt.load32(data + 12) != 2 { refused(out) }
-    else {
-        let p = rt.stack_alloc(64, 8)
-        temporary(p)
-        let fd = status(c.mkstemp(p))
-        if failed(fd) { refused(out) } else { snapshot(out, image, p, fd) }
-    }
+    else { snapshot(out, image) }
 }
 
 @private_kernel
 fn stream() -> u64 noalloc {
     let p = rt.stack_alloc(64, 8)
     temporary(p)
-    let fd = status(c.mkstemp(p))
+    let saved = rt.stack_alloc(8, 8)
+    let ready = begin_start(saved)
+    let fd = if failed(ready) { ready } else { status(c.mkstemp(p)) }
+    let rc = if failed(fd) { fd } else { status(c.unlinkat(-2i32, p, 0i32)) }
+    unlock_children(saved)
     if failed(fd) { fd } else {
-        let rc = status(c.unlinkat(-2i32, p, 0i32))
         let copied = if rc == 0 { duplicate(fd, 9) } else { rc }
         close_fd(fd)
         copied
@@ -106,7 +121,9 @@ fn child_process(image: u64, actions: u64, attr: u64, argv: u64, envp: u64) -> u
             let mut waited = 0 - 4
             while waited == 0 - 4 { waited = status(c.waitpid(rt.i32(id), 0, 0i32)) }
             queue
-        } else { (queue << 32) | id }
+        } else {
+            (queue << 32) | id
+        }
     }
 }
 
@@ -148,9 +165,35 @@ fn start(image: u64, cwd: u64, argv: u64, streams: u64, extra: u64, controls: u6
     }
 }
 
-// AppleSystemPolicy can still open the image after posix_spawn returns.
-// The launcher thread owns this list until wait observes exit or drop reaps.
+// Every child that was started and not yet collected, with the private copy it runs from.
+// AppleSystemPolicy can still open that copy after posix_spawn returns, so it stays until wait
+// observes the exit. A child is started and listed, and reaped and unlisted, under one lock, so
+// the list names every child and no reused process number.
 const live_images: u64 = 0
+
+const live_lock: u64 = 0
+
+// Holds off this thread's stop and deadline signals too, whose handlers may not return.
+@private_kernel
+fn lock_children(saved: u64) noalloc {
+    let mask = [0x6007]
+    let blocked = c.hirsel_core_host_rt_sigprocmask(0, rt.ptr(mask), saved)
+    c_void.os_unfair_lock_lock(rt.global(live_lock))
+}
+
+@private_kernel
+fn unlock_children(saved: u64) noalloc {
+    c_void.os_unfair_lock_unlock(rt.global(live_lock))
+    let restored = c.hirsel_core_host_rt_sigprocmask(2, saved, 0)
+}
+
+// From here a signal ends this process only once the lock is free, so until `unlock_children` a
+// child can start, or a temporary file can have a name, and neither is left behind.
+@private_kernel
+fn begin_start(saved: u64) -> u64 noalloc {
+    lock_children(saved)
+    session_handlers()
+}
 
 @private_kernel
 fn remove_image(entry: u64) noalloc {
@@ -158,22 +201,60 @@ fn remove_image(entry: u64) noalloc {
     if !failed(dir) {
         unlink_file(dir, rt.global(str_image))
         close_fd(dir)
+        let removed = c.rmdir(entry + 24)
+        rt.store64(entry + 16, 0 - 2)
     }
-    let removed = c.rmdir(entry + 24)
-    unmap_args(entry, 64)
+}
+
+// The link to a child's entry, or to the list's end.
+@private_kernel
+fn child_link(child: u64) -> u64 noalloc {
+    let mut link = rt.global(live_images)
+    while rt.load64(link) != 0 && raw(rt.load64(rt.load64(link) + 8)) != child {
+        link = rt.load64(link)
+    }
+    link
+}
+
+// The child has ended and is not reaped.
+@private_kernel
+fn release_image(child: u64) noalloc {
+    let saved = rt.stack_alloc(8, 8)
+    lock_children(saved)
+    let entry = rt.load64(child_link(child))
+    if entry != 0 { remove_image(entry) }
+    unlock_children(saved)
 }
 
 @private_kernel
-fn release_image(child: u64) noalloc {
-    let mut link = rt.global(live_images)
-    let mut entry = rt.load64(link)
-    while entry != 0 && rt.load64(entry + 8) != child {
-        link = entry
-        entry = rt.load64(link)
-    }
+fn reap_child(child: u64) noalloc {
+    let info = rt.stack_alloc(128, 8)
+    // Wait for the exit without the lock, and reap only then.
+    while status(c.waitid(1u32, rt.u32(child), info, 36i32)) == 0 - 4 {}
+    let saved = rt.stack_alloc(8, 8)
+    lock_children(saved)
+    let mut rc = 0 - 4
+    while rc == 0 - 4 { rc = status(c.waitpid(rt.i32(child), 0, 0i32)) }
+    let link = child_link(child)
+    let entry = rt.load64(link)
     if entry != 0 {
         rt.store64(link, rt.load64(entry))
         remove_image(entry)
+        unmap_args(entry, 64)
+    }
+    unlock_children(saved)
+}
+
+// Only the stop thread calls this, and ends the process next. It keeps the lock, so no other
+// thread sees a child's death and reports it first.
+@private_kernel
+fn stop_children() noalloc {
+    lock_children(rt.stack_alloc(8, 8))
+    let mut entry = rt.load64(rt.global(live_images))
+    while entry != 0 {
+        let killed = c.kill(rt.i32(0 - raw(rt.load64(entry + 8))), 9i32)
+        remove_image(entry)
+        entry = rt.load64(entry)
     }
 }
 
@@ -189,53 +270,67 @@ fn os_start(
     store: u64,
     controls: u64,
 ) -> u64 noalloc {
-    if place != 0 {
-        let p = rt.stack_alloc(4096, 8)
-        let n = fd_path(fd, p)
-        if failed(n) {
-            n
-        } else {
-            start(p, cwd, argv, streams, extra, controls)
-        }
+    let entry = map_args(64)
+    if failed(entry) {
+        entry
     } else {
-        start_copy(fd, cwd, argv, streams, extra, controls)
+        rt.store64(entry + 16, 0 - 2)
+        let saved = rt.stack_alloc(8, 8)
+        let mut rc = begin_start(saved)
+        if !failed(rc) {
+            rc = if place != 0 {
+                let p = rt.stack_alloc(4096, 8)
+                let n = fd_path(fd, p)
+                if failed(n) {
+                    n
+                } else {
+                    start(p, cwd, argv, streams, extra, controls)
+                }
+            } else {
+                start_copy(entry, fd, cwd, argv, streams, extra, controls)
+            }
+        }
+        if failed(rc) {
+            remove_image(entry)
+            unmap_args(entry, 64)
+        } else {
+            rt.store64(entry, rt.load64(rt.global(live_images)))
+            rt.store64(entry + 8, rc)
+            rt.store64(rt.global(live_images), entry)
+        }
+        unlock_children(saved)
+        rc
     }
 }
 
 // Starts a private copy, so nothing can change the image after its checks.
 @private_kernel
-fn start_copy(fd: u64, cwd: u64, argv: u64, streams: u64, extra: u64, controls: u64) -> u64 noalloc {
-    let entry = map_args(64)
-    if failed(entry) {
-        entry
+fn start_copy(
+    entry: u64,
+    fd: u64,
+    cwd: u64,
+    argv: u64,
+    streams: u64,
+    extra: u64,
+    controls: u64,
+) -> u64 noalloc {
+    let p = entry + 24
+    temporary(p)
+    if c.mkdtemp(p) == 0 {
+        0 - rt.errno()
     } else {
-        let p = entry + 24
-        temporary(p)
-        if c.mkdtemp(p) == 0 {
-            let err = 0 - rt.errno()
-            unmap_args(entry, 64)
-            err
-        } else {
-            let dir = os_open(0 - 100, p, 1, 6)
-            rt.store64(entry + 16, dir)
-            let mut rc = dir
-            if !failed(dir) {
-                rc = status(c.fclonefileat(rt.i32(fd), rt.i32(dir), rt.global(str_image), 0u32))
-            }
-            if !failed(rc) {
-                rt.copy(p + 26, rt.global(str__image), 7)
-                rc = start(p, cwd, argv, streams, extra, controls)
-                rt.store8(p + 26, 0)
-            }
-            if failed(rc) {
-                remove_image(entry)
-            } else {
-                rt.store64(entry, rt.load64(rt.global(live_images)))
-                rt.store64(entry + 8, raw(rc))
-                rt.store64(rt.global(live_images), entry)
-            }
-            rc
+        let dir = os_open(0 - 100, p, 1, 6)
+        rt.store64(entry + 16, dir)
+        let mut rc = dir
+        if !failed(dir) {
+            rc = status(c.fclonefileat(rt.i32(fd), rt.i32(dir), rt.global(str_image), 0u32))
         }
+        if !failed(rc) {
+            rt.copy(p + 26, rt.global(str__image), 7)
+            rc = start(p, cwd, argv, streams, extra, controls)
+            rt.store8(p + 26, 0)
+        }
+        rc
     }
 }
 
@@ -269,10 +364,23 @@ fn map_args(size: u64) -> u64 noalloc {
 @private_kernel
 fn unmap_args(argv: u64, size: u64) noalloc { let released = c.munmap(argv, size) }
 
+// Holding the lock keeps the child uncollected, so its number names no other process.
 @private_kernel
-fn signal_child(child: u64, sig: u64) -> u64 noalloc {
-    status(c.kill(rt.i32(raw(child)), rt.i32(sig)))
+fn send_child(child: u64, group: bool, sig: u64) -> u64 noalloc {
+    let saved = rt.stack_alloc(8, 8)
+    lock_children(saved)
+    let entry = rt.load64(child_link(raw(child)))
+    let target = if group { 0 - raw(child) } else { raw(child) }
+    let sent = if entry == 0 { 0 - 3 } else { status(c.kill(rt.i32(target), rt.i32(sig))) }
+    unlock_children(saved)
+    sent
 }
+
+@private_kernel
+fn signal_child(child: u64, sig: u64) -> u64 noalloc { send_child(child, false, sig) }
+
+@private_kernel
+fn kill_group(child: u64) noalloc { let ended = send_child(child, true, 9) }
 
 @private_kernel
 fn apple() -> bool noalloc {

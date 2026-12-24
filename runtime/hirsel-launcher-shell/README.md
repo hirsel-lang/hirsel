@@ -289,13 +289,19 @@ and stderr to the caller's descriptors 3 and 4. Boot moves descriptor 3 aside be
 toolchain takes its place. A closed or unwritable descriptor, or one that is the launcher's
 standard output, is refused before spawn.
 
-The child leads its own session, and the launcher forwards SIGHUP, SIGINT, SIGQUIT and SIGTERM
-to it where their action is the default. The Linux launcher does the same for
-`libexec/hirsel/prof`, and at the third signal kills that helper's process group.
+The child leads its own session, on macOS only its own process group, and the launcher forwards
+SIGHUP, SIGINT, SIGQUIT and SIGTERM to it where their action is the default. It does the same
+for `libexec/hirsel/prof`, and at the third signal kills that helper's process group.
 Both launchers give `prof` the caller's `HIRSEL_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME`, for the
 build that it starts. The Linux launcher also carries the variables of bit 1, each with a `=`
 before its name. They have no effect on `prof` or the build. `prof run` removes the `=` and gives
 the program these variables alone, with the ones it sets itself.
+
+On Linux every child dies with the launcher. On macOS the launcher takes the same signals before
+it starts its first child. The handler only passes the signal to a thread of its own, which kills
+each running child's process group, removes the private copies and then ends the launcher by that
+signal. An expired deadline goes the same way. SIGKILL can't be handled, so a killed macOS launcher
+can leave a child running.
 
 ## Private Linux reactor test controls
 

@@ -911,15 +911,14 @@ and `prof exec` pass the first one to the program, wait for it to end and write 
 second kills the program with SIGKILL, and the profile is still written. A second SIGHUP does
 not count, nor does one signal that arrives both directly and through `hirsel`. The death of the
 process that started `prof` counts as a SIGINT. Under `prof attach` such a signal ends the
-capture and the program is not signalled.
+capture and the program is not signalled, on macOS too.
 
-`prof` leads its own session, so Ctrl+C in a terminal reaches only `hirsel`. On Linux `hirsel`
-forwards each of these signals to `prof` and returns with its status once the profile is
-written. A third signal kills `prof`, everything in its process group and any unwritten profile.
-Under `prof run` that holds once the package is built. A signal during the build ends the
-command. On macOS a signal ends `hirsel` at once and does not reach `prof`. After Ctrl+C in
-`hirsel prof attach`, `prof` goes on in the background until `--duration` is up and then
-writes the capture.
+Ctrl+C in a terminal reaches `hirsel` and not the `prof` it started. `hirsel` forwards each of
+these signals to `prof` and returns with its status once the profile is written. A third signal
+kills `prof`, everything in its process group and any unwritten profile. Under `prof run` that
+holds once the package is built. A signal during the build ends the command. A signal that arrives
+before `prof` is ready ends it with exit 130 and no capture. On macOS SIGKILL to `hirsel` leaves
+`prof` running.
 
 Query results encode
 unsigned integers above 2^53 as decimal strings.

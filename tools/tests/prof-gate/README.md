@@ -207,9 +207,9 @@ root, saved as `mac-gate.sh`:
   it they are gaps, because a Mac can't record tasks or times of day.
 
 The answers come from `known`, as they do on Linux. Apple's `dwarfdump`, from Xcode's command
-line tools, names the sampled addresses. Some cases press Ctrl-C during a capture, and some
-expect a refusal. The `gap` lines at the end say what a Mac can't do yet and why. A command of
-`prof --help` with no case fails.
+line tools, names the sampled addresses. Some cases press Ctrl-C during a capture, one ends
+`hirsel test` by SIGTERM, and some expect a refusal. The `gap` lines at the end say what a Mac
+can't do yet and why. A command of `prof --help` with no case fails.
 
 ```bash
 set -eu
@@ -262,8 +262,14 @@ fi
   report 2 160000000 400 > large.json
   report 2 10000000 100 > small.json
   report 1 10000000 100 > old.json
+  # Two tests that run for some seconds, and end by themselves if nothing else ends them.
+  "$h" new slow > /dev/null
+  for n in one two; do
+    printf '@test\nfn gate_slow_%s() {\n    let mut x = 1u64\n    for i in 0u64 .. 20000000000 {\n        x = int.wrapping_mul(x, 6364136223846793005)\n    }\n    assert(x != 0)\n}\n' $n
+  done > slow/tests.hirsel
+  printf 'exec "%s" "$@"\n' "$h" > cli
 )
-names=kit,allowed,prof,dwarfdump,vmmap,pgrep
+names=kit,allowed,prof,dwarfdump,vmmap,pgrep,cli,lsof,ls
 run='[("HOME",Fixed("'$HOME'")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("'$HIRSEL_CACHE_DIR'")), ("HIRSEL_MAX_JOBS",Fixed("'$HIRSEL_MAX_JOBS'"))]'
 {
   echo 'exec_v1.Policy(profiles: ['
@@ -276,6 +282,9 @@ prof $work/prof
 dwarfdump /usr/bin/dwarfdump
 vmmap /usr/bin/vmmap
 pgrep /usr/bin/pgrep
+cli /bin/sh cli
+lsof /usr/sbin/lsof
+ls /bin/ls
 EOF
   echo '])'
 } > "$scratch/exec.hdata"

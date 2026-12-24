@@ -1,0 +1,114 @@
+extern fn __error() -> u64 noalloc
+extern fn pause() -> i32 noalloc
+extern fn pthread_create(id: u64, attr: u64, main: fn(u64) -> u64, arg: u64) -> i32 noalloc
+extern fn os_unfair_lock_lock(lock: u64) noalloc
+extern fn os_unfair_lock_unlock(lock: u64) noalloc
+
+// A child outlives this process unless it is ended first, and that takes the lock of the child
+// list. A signal handler takes no lock: it writes one byte here, and the stop thread does the work.
+// The byte is a signal to act on, 14 for an expired deadline, or a signal to end by plus 128.
+const stop_pipe: u64 = 0
+
+const stop_lock: u64 = 0
+
+@private_kernel
+fn stop_thread(rx: u64) -> u64 noalloc {
+    let at = rt.stack_alloc(8, 8)
+    while true {
+        if c.hirsel_core_host_read(rx, at, 1) == 1 {
+            let note = rt.load8(at)
+            if note == 14 {
+                stop_children()
+                exit_now(71)
+            } else if note > 128 {
+                stop_children()
+                end_by(rt.i32(note - 128))
+            } else {
+                session_signal(rt.i32(note))
+            }
+        }
+    }
+    0
+}
+
+// Starts the stop thread before the first child, with every signal held off in it.
+@private_kernel
+fn stop_ready() -> u64 noalloc {
+    // A handler that never returns must not run while this thread holds the lock, and the stop
+    // thread inherits the mask.
+    let mask = [0xffffffff]
+    let saved = rt.stack_alloc(8, 8)
+    let blocked = c.hirsel_core_host_rt_sigprocmask(0, rt.ptr(mask), saved)
+    c_void.os_unfair_lock_lock(rt.global(stop_lock))
+    let mut rc = 0
+    if rt.load64(rt.global(stop_pipe)) == 0 {
+        let pair = rt.stack_alloc(8, 8)
+        if c.pipe(pair) != 0i32 {
+            rc = 0 - rt.errno()
+        } else {
+            let rx = duplicate(rt.load32(pair), 9)
+            let tx = duplicate(rt.load32(pair + 4), 9)
+            close_fd(rt.load32(pair))
+            close_fd(rt.load32(pair + 4))
+            rc = if failed(rx) { rx } else if failed(tx) { tx } else {
+                let id = rt.stack_alloc(8, 8)
+                let made = c.pthread_create(id, 0, stop_thread, rx)
+                0 - rt.u64(made)
+            }
+            if rc == 0 { rt.atomic_store64(rt.global(stop_pipe), tx, Release) } else {
+                if !failed(rx) { close_fd(rx) }
+                if !failed(tx) { close_fd(tx) }
+            }
+        }
+    }
+    c_void.os_unfair_lock_unlock(rt.global(stop_lock))
+    let restored = c.hirsel_core_host_rt_sigprocmask(2, saved, 0)
+    rc
+}
+
+@private_kernel
+fn hand_over(note: u64) -> bool noalloc {
+    let tx = rt.atomic_load64(rt.global(stop_pipe), Acquire)
+    let byte = [note]
+    let mut rc = 0 - 4
+    while tx != 0 && rc == 0 - 4 { rc = os_write(tx, rt.ptr(byte), 1) }
+    rc == 1
+}
+
+// The interrupted code never runs again, so it cannot report an error of its own first. It holds
+// nothing that the stop thread needs, because `lock_children` and `stop_ready` hold these signals
+// off.
+@private_kernel
+fn hand_over_for_good(note: u64) noalloc {
+    if hand_over(note) {
+        while true { let woken = c.pause() }
+    }
+}
+
+// Without a stop thread there is no child yet.
+@private_kernel
+fn leave(sig: i32) noalloc {
+    hand_over_for_good(rt.u64(sig) + 128)
+    end_by(sig)
+}
+
+@private_kernel
+fn expire() noalloc {
+    hand_over_for_good(14)
+    exit_now(71)
+}
+
+@private_kernel
+fn stop_signal(sig: i32) noalloc {
+    if rt.atomic_load64(rt.global(session_child), Acquire) == 0 {
+        leave(sig)
+    } else {
+        let error = c.__error()
+        let kept = rt.load32(error)
+        let sent = hand_over(rt.u64(sig))
+        rt.store32(error, kept)
+    }
+}
+
+@private_kernel
+fn stop_handler() -> u64 noalloc { rt.ptr(stop_signal) }

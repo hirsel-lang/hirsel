@@ -1345,6 +1345,9 @@ with `--workspace` or from its root, takes them only when it has one member. Wit
 it exits 2 before it compiles; select a member by its directory instead. A `hirsel test --workspace`
 trace covers the whole run.
 
+A signal that ends `hirsel test`, such as Ctrl-C, also ends the test programs it started. On
+macOS SIGKILL is the exception: a test program that is running then can stay behind.
+
 `hirsel test --all --exact TEST --expect-try-sends DEFINITION=N` runs one local
 Linux native test without reading or writing cached verdicts. Both paths are
 fully qualified. The test must pass and make exactly `N` explicit
