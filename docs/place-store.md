@@ -231,6 +231,22 @@ Store resolves schema changes by comparing each table's append-only stored schem
 - **Rewrites and rekeys:** Use `store.evolve` with a `was` kept type to transform rows through a chain of typed hops, `store.compact` to normalize older schema numbers into one incarnation, or `store.former_table` + `store.seed_from_former` to backfill a rekeyed table.
 - **Offline rehearsal gate:** Run `hirsel store rehearse DIR --release EXE` (or `--snapshot FILE` from `hirsel store snapshot`) before deploying. It prints every `resolve`, `drop`, `rename` or `refuse` (`SE101`–`SE304`) with exact remedies, plus a `rollback:` verdict stating whether the previous release can still open the Store after activation.
 
+### Migrate a store that is at its resident limit
+
+A release that rebuilds indexes needs room below [`store.resident_limit`](operator-settings.md#store-resident-limit) while it migrates. An entry index is the costly case: its new entries are charged while the old index is still charged too. An aggregate, which includes the statistics of a text index, frees the old totals first.
+
+A migration that runs out of room is refused with `Full(Resident(..))` and commits nothing. The previous release still opens the store. The refusal's `requested` is the point at which the build stopped, so it does not say how much room the whole build needs.
+
+Give the one migrating start a larger limit:
+
+1. Stop the Place and back the store up.
+2. Raise the limit. If the Place sets `store.resident_limit`, raise that setting. If it does not, the limit follows from the executable's memory, so build the same source with a larger [`build.root_limit`](launch-settings.md#build-root-limit). Neither value is part of the release identity that the store records. The machine must have that much memory.
+3. Run `hirsel store rehearse DIR --release EXE` with that executable and setting until it reports no refusal. It works on a private copy.
+4. Start it once with `--hirsel-install`.
+5. Start the normal executable with the normal setting.
+
+Step 5 is safe even if the store now holds more than the normal limit. A store always opens with the rows it has, because the limit applies to new writes. Reads and commits that only delete still work, and every other commit is refused with `Full` until enough rows are gone. Keyed calls that were admitted and have no reply yet must fit the normal limit, or the start is refused. Let them finish before step 1.
+
 ## Backup, restore and operator commands
 
 - **Backup (`hirsel store backup`):** Locks an offline Directory (or routes online through a running host via `--state DIR --group NAME[@INCARNATION]` without stopping the Place), verifies packs, graph and journal, seals the capture under custody, and prints `backup <store id> head <H> pointer <sequence>:<digest>`.

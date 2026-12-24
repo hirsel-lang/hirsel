@@ -765,6 +765,26 @@ fn find_binding_index(
     }
 }
 
+// Cuts what a deferred build wrote once it reaches `dirty_bytes`.
+fn cut_deferred_chunk(
+    mut ctx: transfer.ChildCutContext,
+    mut collections: pages.PageTree,
+    next_node: u64,
+) -> Result[(), Error] waits {
+    pages.canonical_tree(mut collections)?
+    if transfer.tiered_tree_hot_bytes(collections)? < ctx.dirty_bytes {
+        return Ok(())
+    }
+    transfer.child_cut_tiered(
+        mut collections,
+        ctx.dir,
+        ctx.store,
+        mut ctx.next_pack,
+        ctx.pack_bytes,
+        next_node,
+    )
+}
+
 // Runs every deferred Tiered index build queued in `pending` in chunks against
 // `roots` / `next_node`, reading source rows via `snapshot_tiered_span_batch_direct`
 // (or resident cursor if Memory table + Tiered index) and cutting at `dirty_bytes`.
@@ -791,6 +811,22 @@ fn run_deferred_index_builds_roots(
         let low = catalog.prefix(record.owner)?
         let high = catalog.prefix(record.owner + 1u32)?
         let mut previous: Option[Bytes] = None
+        let mut totals: Option[(catalog.SchemaPlan, maintenance.TotalsBuild)] = None
+        if let Grouped(_) = form {
+            if !target_tiered {
+                let plan = catalog.schema_plan(
+                    pages.share_roots(roots),
+                    next_node,
+                    0u32,
+                    live_bytes,
+                    ceiling,
+                    retained,
+                    VALUE_LIMIT,
+                )
+                let build = maintenance.begin_totals(plan, record)?
+                totals = Some((take plan, take build))
+            }
+        }
         loop forever {
             let mut batch: List[(Bytes, Bytes)] = list.new()
             if source_tiered {
@@ -812,7 +848,9 @@ fn run_deferred_index_builds_roots(
                     return Error(Io(Closed))
                 }
                 let mut limit = SPAN_BATCH
-                while list.len(batch) < maintenance.INDEX_CHUNK limit maintenance.INDEX_CHUNK {
+                let mut held = 0u64
+                while list.len(batch) < maintenance.INDEX_CHUNK
+                    && held < maintenance.INDEX_CHUNK_BYTES limit maintenance.INDEX_CHUNK {
                     let rows = snapshot_tiered_span_batch_direct(
                         ctx.dir,
                         ctx.store,
@@ -829,6 +867,7 @@ fn run_deferred_index_builds_roots(
                     }
                     previous = Some(take resume)
                     for take (take k, v) in take rows {
+                        held = int.saturating_add(held, txn.entry(k, v))
                         list.push(mut batch, (take k, clone(v)))
                     }
                 }
@@ -845,6 +884,7 @@ fn run_deferred_index_builds_roots(
                     record.owner,
                     cursor,
                     maintenance.INDEX_CHUNK,
+                    maintenance.INDEX_CHUNK_BYTES,
                 )?
                 if let Some((last_k, _)) = list.last(mem_rows) {
                     previous = Some(clone(last_k))
@@ -853,6 +893,18 @@ fn run_deferred_index_builds_roots(
             }
             if list.len(batch) == 0 {
                 break
+            }
+            if let Some((plan, mut build)) = totals {
+                for (logical, raw) in batch {
+                    maintenance.add_row_totals(
+                        plan,
+                        mut build,
+                        indexes.binding_at(bindings, bind_idx),
+                        logical,
+                        raw,
+                    )?
+                }
+                continue
             }
             if !target_tiered {
                 let mut tmp = catalog.schema_plan(
@@ -873,7 +925,6 @@ fn run_deferred_index_builds_roots(
                     batch,
                     false,
                     false,
-                    false,
                     mut no_steps,
                 )?
                 if let Some(_) = dup {
@@ -883,8 +934,9 @@ fn run_deferred_index_builds_roots(
                 next_node = tmp.next_node
                 continue
             }
-            let private_from = catalog.stamp_after(next_node)?
+            let mut private_from = catalog.stamp_after(next_node)?
             let mut draw = private_from
+            let mut held = 0u64
             for (logical, raw) in batch {
                 let primary = list.slice(logical, 4, list.len(logical))
                 let indexes.IndexValue(
@@ -933,6 +985,10 @@ fn run_deferred_index_builds_roots(
                         },
                     }
                     part += 1
+                    held = int.saturating_add(
+                        held,
+                        maintenance.part_bytes(entry_key, list.len(val)),
+                    )
                     transfer.child_apply_tiered_op(
                         ctx.dir,
                         ctx.store,
@@ -945,19 +1001,22 @@ fn run_deferred_index_builds_roots(
                         mut draw,
                     )?
                 }
+                if held >= maintenance.INDEX_CHUNK_BYTES {
+                    next_node = draw - 1
+                    cut_deferred_chunk(mut ctx, mut roots.collections, next_node)?
+                    private_from = catalog.stamp_after(next_node)?
+                    draw = private_from
+                    held = 0
+                }
             }
-            pages.canonical_tree(mut roots.collections)?
             next_node = draw - 1
-            if transfer.tiered_tree_hot_bytes(roots.collections)? >= ctx.dirty_bytes {
-                transfer.child_cut_tiered(
-                    mut roots.collections,
-                    ctx.dir,
-                    ctx.store,
-                    mut ctx.next_pack,
-                    ctx.pack_bytes,
-                    next_node,
-                )?
-            }
+            cut_deferred_chunk(mut ctx, mut roots.collections, next_node)?
+        }
+        if let Some((take built, take build)) = take totals {
+            let mut plan = take built
+            maintenance.finish_totals(mut plan, take build, job.catalog_key, record)?
+            roots = pages.share_roots(plan.roots)
+            next_node = plan.next_node
         }
         let mut published = maintenance.copied_record(record)?
         indexes.set_index_state(mut published, Public)?

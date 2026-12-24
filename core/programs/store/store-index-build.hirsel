@@ -1,5 +1,7 @@
-// The same rows on main's head when the table is Tiered: each is read
-// through the pager under a reader's pin extractor, as a snapshot scan reads.
+// The rows of one build chunk on main's head: up to `limit` after `cursor`,
+// ending before the row that would bring them past INDEX_CHUNK_BYTES. A Tiered table's
+// are read through the pager under a reader's pin extractor, as a snapshot
+// scan reads.
 fn tiered_rows_after(
     db: Db,
     table_id: u32,
@@ -16,7 +18,16 @@ fn tiered_rows_after_mode(
     limit: u64,
     direct: bool,
 ) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
-    tiered_rows_after_with(db, table_id, cursor, limit, direct, None, None)
+    rows_after_within(
+        db,
+        table_id,
+        cursor,
+        limit,
+        maintenance.INDEX_CHUNK_BYTES,
+        direct,
+        None,
+        None,
+    )
 }
 
 fn tiered_rows_after_with(
@@ -28,18 +39,40 @@ fn tiered_rows_after_with(
     direct_backend: Option[pager.TieredPageBackend],
     hydrated: Option[pages.PageTree],
 ) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
+    rows_after_within(
+        db,
+        table_id,
+        cursor,
+        limit,
+        18446744073709551615,
+        direct,
+        direct_backend,
+        hydrated,
+    )
+}
+
+fn rows_after_within(
+    db: Db,
+    table_id: u32,
+    cursor: Option[Bytes],
+    limit: u64,
+    width: u64,
+    direct: bool,
+    direct_backend: Option[pager.TieredPageBackend],
+    hydrated: Option[pages.PageTree],
+) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
     let mut s = snapshot(db)
     if let Some(ready) = hydrated {
         s.roots.collections = pages.share_page_tree(ready)
     }
     if let Some(backing) = view s.roots.collections.checkpoint {
-        return checkpoint_rows_after(s, backing, table_id, cursor, limit)
+        return checkpoint_rows_after(s, backing, table_id, cursor, limit, width)
     }
     if !transfer.table_is_tiered(s.roots.collections, table_id)? {
-        return maintenance.resident_rows_after(s.roots, table_id, cursor, limit)
+        return maintenance.resident_rows_after(s.roots, table_id, cursor, limit, width)
     }
     let Some(inventory) = view s.roots.collections.paging else {
-        return maintenance.resident_rows_after(s.roots, table_id, cursor, limit)
+        return maintenance.resident_rows_after(s.roots, table_id, cursor, limit, width)
     }
     let low = catalog.prefix(table_id)?
     let high = catalog.prefix(table_id + 1)?
@@ -51,7 +84,18 @@ fn tiered_rows_after_with(
         },
         None => None,
     }
-    snapshot_rows_after(db, s, inventory, low, high, take previous, limit, direct, direct_backend)
+    snapshot_rows_after(
+        db,
+        s,
+        inventory,
+        low,
+        high,
+        take previous,
+        limit,
+        width,
+        direct,
+        direct_backend,
+    )
 }
 
 // The same rows of a table a lazy open left in its checkpoint. A full batch
@@ -62,6 +106,7 @@ fn checkpoint_rows_after(
     table_id: u32,
     cursor: Option[Bytes],
     limit: u64,
+    width: u64,
 ) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
     let d = snapshot_checkpoint_dir(s)?
     let table_key = catalog.prefix(table_id)?
@@ -78,12 +123,11 @@ fn checkpoint_rows_after(
         catalog.prefix(table_id + 1)?,
         false,
     )?
-    let batch = checkpoint_batch(d, mut rows, table_id, limit)
+    let batch = checkpoint_batch(d, mut rows, table_id, limit, width)
     let closed = manifest.close_checkpoint_cursor(take rows)
-    let out = (take batch)?
+    let read = (take batch)?
     closed?
-    let done = list.len(out) < limit
-    Ok((take out, done))
+    Ok(take read)
 }
 
 fn checkpoint_batch(
@@ -91,20 +135,27 @@ fn checkpoint_batch(
     mut rows: manifest.CheckpointCursor,
     table_id: u32,
     limit: u64,
-) -> Result[List[(Bytes, Bytes)], Error] waits {
+    width: u64,
+) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
     let mut out: List[(Bytes, Bytes)] = list.new()
+    let mut held = 0u64
     while list.len(out) < limit limit limit {
         let Some((suffix, take raw)) = manifest.checkpoint_next(d, mut rows)? else {
-            break
+            return Ok((take out, true))
+        }
+        let key = catalog.logical_key(table_id, suffix)?
+        if maintenance.past_width(mut held, width, key, raw) {
+            return Ok((take out, false))
         }
         types.capacity(list.try_reserve(mut out, 1))?
-        list.push(mut out, (catalog.logical_key(table_id, suffix)?, take raw))
+        list.push(mut out, (take key, take raw))
     }
-    Ok(take out)
+    Ok((take out, false))
 }
 
-// Up to `limit` rows of [`low`, `high`) after `previous` in `s`, each read
-// through the pager (or directly, on a store with no pager task).
+// Up to `limit` rows of [`low`, `high`) after `previous` in `s`, ending before
+// the row that would bring them past `width` bytes, each read through the pager
+// (or directly, on a store with no pager task).
 fn snapshot_rows_after(
     db: Db,
     s: Snapshot,
@@ -113,11 +164,13 @@ fn snapshot_rows_after(
     high: Bytes,
     take after: Option[Bytes],
     limit: u64,
+    width: u64,
     direct: bool,
     direct_backend: Option[pager.TieredPageBackend],
 ) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
     let mut previous = take after
     let mut out: List[(Bytes, Bytes)] = list.new()
+    let mut held = 0u64
     if let Some(backend) = direct_backend {
         while list.len(out) <= limit limit limit + 1 {
             let Some(
@@ -134,7 +187,7 @@ fn snapshot_rows_after(
             )? else {
                 return Ok((take out, true))
             }
-            if list.len(out) == limit {
+            if list.len(out) == limit || maintenance.past_width(mut held, width, key, value) {
                 return Ok((take out, false))
             }
             list.push(mut out, (take key, clone(value)))
@@ -167,7 +220,7 @@ fn snapshot_rows_after(
             )? else {
                 return Ok((take out, true))
             }
-            if list.len(out) == limit {
+            if list.len(out) == limit || maintenance.past_width(mut held, width, key, value) {
                 return Ok((take out, false))
             }
             list.push(mut out, (take key, clone(value)))
@@ -191,7 +244,7 @@ fn snapshot_rows_after(
         ) = snapshot_tiered_span_step(r, s, inventory, low, high, previous)? else {
             return Ok((take out, true))
         }
-        if list.len(out) == limit {
+        if list.len(out) == limit || maintenance.past_width(mut held, width, key, value) {
             return Ok((take out, false))
         }
         list.push(mut out, (take key, clone(value)))
@@ -255,15 +308,17 @@ fn index_build_attempt(mut db: Db, limit: u64) -> Result[Option[String], Error] 
                     ..,
                 ),
                 take step_ops,
+                taken,
             ) => {
                 plan.schema.roots.collections = take tree
                 plan.schema.next_node = following - 1
                 plan.chunk_freed = Some(take freed)
                 plan.step_rows = take step_ops
                 let mut published = maintenance.copied_record(record)?
-                if done {
+                if done && taken == list.len(rows) {
                     indexes.set_index_state(mut published, Public)?
-                } else if let Some((logical, _)) = list.last(rows) {
+                } else if taken > 0 {
+                    let logical = view rows[taken - 1].0
                     let after = clone(list.slice(logical, 4, list.len(logical)))
                     indexes.set_index_state(mut published, Backfilling(Some(take after)))?
                 }
@@ -282,8 +337,7 @@ fn index_build_attempt(mut db: Db, limit: u64) -> Result[Option[String], Error] 
             extractor,
             rows,
             done,
-            false,
-            true,
+            is_disk(db) && transfer.leased(disk_state(db).transfer),
             mut plan.step_rows,
         )?
     }

@@ -762,3 +762,277 @@ fn test_l68_demote_unique_insert(
     d7_expect_entries(db, snapshot(db), schema.by_v, (10u64, 1u64), Some((20u64, 2u64)))?
     close(take db)
 }
+
+type WideKind: key = WideMemory | WideDirectory | WideTiered
+
+type WideSchema {
+    rows: Table[u64, Bytes],
+    by_len: Index[u64, u64, Bytes, ()],
+    by_part: Aggregate[u64]
+}
+
+fn wide_len(_k: u64, value: Bytes) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.with_capacity(1)
+    list.push(mut keys, list.len(value))
+    Ok(take keys)
+}
+
+// One part in each of groups 0 to 19,999 for a row of 66s, and one in group
+// 20,000 for others.
+fn wide_parts(_k: u64, value: Bytes) -> Result[List[(u64, u64)], Capacity] {
+    let mut parts: List[(u64, u64)] = list.new()
+    if value[0u64] != 66 {
+        list.push(mut parts, (20000, list.len(value)))
+        return Ok(take parts)
+    }
+    for j in 0u64 .. 20000 {
+        list.push(mut parts, (j, 1))
+    }
+    Ok(take parts)
+}
+
+// The same extraction under another code identity: a Migrate declaration
+// binding these rebuilds both indexes.
+fn wide_len_again(k: u64, value: Bytes) -> Result[List[u64], Capacity] {
+    wide_len(k, value)
+}
+
+fn wide_parts_again(k: u64, value: Bytes) -> Result[List[(u64, u64)], Capacity] {
+    wide_parts(k, value)
+}
+
+fn wide_schema(mut db: Db, mode: Mode, again: bool) -> Result[WideSchema, Error] waits {
+    let mut d = match mode {
+        Migrate => declare_migrate(mut db)?,
+        _ => declare(db, mode)?,
+    }
+    let key = std.codec.key_u64()
+    let mut declared = declare_table_with(mut d, "rows", key, std.codec.of_bytes())?
+    let by_len = if again {
+        index(mut d, mut declared, "by_len", Many, wide_len_again, key)?
+    } else {
+        index(mut d, mut declared, "by_len", Many, wide_len, key)?
+    }
+    let by_part = if again {
+        aggregate(mut d, mut declared, "by_part", wide_parts_again, key)?
+    } else {
+        aggregate(mut d, mut declared, "by_part", wide_parts, key)?
+    }
+    let rows = finish(mut d, take declared)?
+    let _ = seal(mut db, take d)?
+    Ok(WideSchema(rows: rows, by_len: take by_len, by_part: by_part))
+}
+
+fn wide_check(db: Db, schema: WideSchema) -> Result[(), Error] waits {
+    let expected: List[
+        (u64, u64),
+    ] = [
+        (1572864, 0),
+        (1572864, 1),
+        (1572864, 2),
+        (1572864, 3),
+        (5242880, 4),
+        (10, 5),
+        (10, 6),
+        (10, 7),
+        (10, 8),
+    ]
+    let input = (copy_env(schema.by_len), copy_env(schema.by_part), take expected)
+    let Seen(
+        Seen(value: Ok(true), ..),
+    ) = look(
+        reader(db)?,
+        snapshot(db),
+        Some(100000000),
+        input,
+        fn(
+            tx: Tx,
+            input: (Index[u64, u64, Bytes, ()], Aggregate[u64], List[(u64, u64)]),
+        ) -> Result[bool, Error] {
+            // Rows 5 to 7 are in every group below 20,000. The other six
+            // rows' lengths sum to 4 × 1,572,864 + 5,242,880 + 10.
+            let mut at = group_range(tx, input.1, Unbounded, Unbounded)?
+            for group in 0u64 .. 20000 {
+                if next_group(mut at)? != Some((group, Totals(count: 3, sum: 3))) {
+                    return Ok(false)
+                }
+            }
+            if next_group(mut at)? != Some((20000, Totals(count: 6, sum: 11534346)))
+                || next_group(mut at)? != None {
+                return Ok(false)
+            }
+            exact_index_entries(tx, input.0, clone(input.2))
+        },
+    )? else {
+        fail("L-IX: an index built by bytes equals a fold of its rows")
+    }
+    Ok(())
+}
+
+fn wide_law(kind: WideKind, d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let plan = l70_source_plan(l70_open_options(l70_default_floor())?, 134217728)
+    let mut db = match kind {
+        WideMemory => test_db(c, 1073741824),
+        _ => open_funded(tasks, dir, c, r, plan)?,
+    }
+    let mut schema = wide_schema(mut db, Migrate, false)?
+    let widths: Inline[u64, 9] = [1572864, 1572864, 1572864, 1572864, 5242880, 10, 10, 10, 10]
+    for k in 0u64 .. 9 {
+        let fill = if k >= 5 && k < 8 {
+            66u8
+        } else {
+            65u8
+        }
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(schema.rows), k, install_fixture_bytes(widths[k], fill)),
+            fn(mut tx: Tx, input: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                put(mut tx, input.0, input.1, input.2)
+            },
+        )? else {
+            fail("L-IX: the wide fixture rows must commit")
+        }
+    }
+    if kind == WideTiered {
+        set_residency(mut db, schema.rows.id, Tiered(compress: true))?
+        set_residency(mut db, schema.by_len.id, Tiered(compress: true))?
+        set_residency(mut db, schema.by_part.groups.id, Tiered(compress: true))?
+    }
+    rebuild_index(mut db, schema.by_len)?
+    rebuild_aggregate(mut db, schema.by_part)?
+    // Two 1.5 MiB rows fit a 4 MiB chunk and three do not; the 5 MiB row runs
+    // alone. A chunk into a Tiered index also ends at row 6, whose parts are the
+    // second 20,000 of 140 bytes each: it holds them until its commit.
+    let entry_cursors: Inline[u64, 3] = [1, 3, 4]
+    let part_cursors: Inline[u64, 4] = [1, 3, 4, 6]
+    let last = if kind == WideTiered {
+        8u64
+    } else {
+        7u64
+    }
+    for step in 0u64 .. last + 1 {
+        let name = if step < 4 {
+            "by_len"
+        } else {
+            "by_part"
+        }
+        if index_build_step(mut db, 4096)? != Some(string.from(name)) {
+            fail("L-IX: each step builds the first unfinished index")
+        }
+        if kind != WideMemory {
+            close_without_cut(take db)?
+            db = open_funded(tasks, dir, c, r, plan)?
+            schema = wide_schema(mut db, Open, false)?
+        }
+        let expected: Option[u64] = if step < 3 {
+            Some(entry_cursors[step])
+        } else if step >= 4 && step < last {
+            Some(part_cursors[step - 4])
+        } else {
+            None
+        }
+        let reached: Option[u64] = match lix_state(db, name)? {
+            Backfilling(Some(cursor)) => Some(list.word_be(cursor, 0)),
+            Public => None,
+            _ => fail("L-IX: a byte-limited chunk leaves its cursor or finishes"),
+        }
+        if reached != expected {
+            fail("L-IX: a chunk ends at the byte limit")
+        }
+    }
+    wide_check(db, schema)?
+    let again = wide_schema(mut db, Migrate, true)?
+    let Public = lix_state(db, "by_part")? else {
+        fail("L-IX: a Migrate declaration publishes the rebuilt index")
+    }
+    wide_check(db, again)?
+    close(take db)
+}
+
+// A chunk ends at 4 MiB of rows on every residency, and at 4 MiB of extracted
+// parts where it holds them, across a reopen after each chunk. The indexes it and a
+// declared rebuild produce equal a hand-counted fold.
+@test
+fn test_lix_byte_chunks(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    wide_law(WideMemory, d, c, r, tasks)
+}
+
+@test
+fn test_lix_byte_chunks_directory(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    wide_law(WideDirectory, d, c, r, tasks)
+}
+
+@test
+fn test_lix_byte_chunks_tiered(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    wide_law(WideTiered, d, c, r, tasks)
+}
+
+// 2,000 parts a row, one in each of 2,000 groups.
+fn bounded_parts(_k: u64, _v: u64) -> Result[List[(u64, u64)], Capacity] {
+    let mut parts: List[(u64, u64)] = list.with_capacity(2000)
+    for j in 0u64 .. 2000 {
+        list.push(mut parts, (j, 1))
+    }
+    Ok(take parts)
+}
+
+fn bounded_build(mut db: Db, stepped: bool) -> Result[Aggregate[u64], Error] waits {
+    let key = std.codec.key_u64()
+    let mut d = declare(db, Migrate)?
+    let mut declared = declare_table_with(mut d, "rows", key, std.codec.of_u64())?
+    let sums = aggregate(mut d, mut declared, "sums", bounded_parts, key)?
+    let _ = finish(mut d, take declared)?
+    let _ = seal(mut db, take d)?
+    if stepped {
+        rebuild_aggregate(mut db, sums)?
+        if index_build_step(mut db, 4096)? != Some("sums") || index_build_step(mut db, 1)? != None {
+            fail("L-IX: small rows build in one step, however many parts they emit")
+        }
+    }
+    Ok(sums)
+}
+
+// Building an aggregate holds one batch of parts, however many the table's
+// rows emit, in a declaration and in a step. The two tables emit 128,000 and 512,000 parts, whose records
+// alone take 24 bytes each before their keys, and build in the same 16 MiB.
+@test
+fn test_lix_parts_bounded(c: Clock) -> Result[(), Error] waits {
+    for (rows, stepped) in [(64u64, false), (256u64, false), (256u64, true)] {
+        let mut db = test_db(c, 1073741824)
+        let key = std.codec.key_u64()
+        let _ = law_table(mut db, "rows", key, std.codec.of_u64())?
+        let t = table(mut db, "rows", key, std.codec.of_u64())?
+        for k in 0 .. rows {
+            lix_write(mut db, t, k, Some(k))?
+        }
+        let built = bound bytes 16777216u64 {
+            bounded_build(mut db, stepped)
+        }
+        let Ok(Ok(sums)) = built else {
+            fail("L-IX: an aggregate builds within a fixed bound of memory")
+        }
+        let stored = agg_stored(db, sums.groups.id)?
+        let mut expected: List[(Bytes, Bytes)] = list.new()
+        for group in 0u64 .. 2000 {
+            list.push(mut expected, agg_row(sums.groups.id, group, rows, rows)?)
+        }
+        if stored != expected {
+            fail("L-IX: the bounded build equals the fold of its rows")
+        }
+    }
+    Ok(())
+}
