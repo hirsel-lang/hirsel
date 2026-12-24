@@ -528,7 +528,7 @@ func crashAtSend() throws {
 
 func crashedProcess() throws {
     let preflight = Process()
-    preflight.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    preflight.executableURL = Bundle.main.executableURL
     preflight.arguments = ["--crash-at-send"]
     let pipe = Pipe()
     preflight.standardOutput = pipe
