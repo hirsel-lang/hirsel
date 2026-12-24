@@ -311,7 +311,7 @@ fn spill(mut l: Lower, v: List[ir.ValueId], t: u32, whole: bool) -> u32 {
             slot
         }
     }
-    ir.push(mut l.scope, Spill(slot: s, ty: t))
+    ir.push(mut l.scope, Spill(slot: s, ty: t, made: check.NONE))
     s
 }
 
@@ -574,20 +574,20 @@ fn arm(
     let Some(b) = l.cur else {
         return Ok(None)
     }
-    Ok(Some(Leg(block: b, values: kept, owned: owned, fixed: static_text(m, c, x), kept: temps)))
+    Ok(Some(Leg(block: b, values: kept, owned: owned, fixed: static_text(m, c, x), made: x.index, kept: temps)))
 }
 
 fn whole_leg(block: u32, take values: List[ir.ValueId]) -> Leg {
-    Leg(block: block, values: values, owned: true, fixed: false, kept: ir.empty_list())
+    Leg(block: block, values: values, owned: true, fixed: false, made: check.NONE, kept: ir.empty_list())
 }
 
 // `from` with its value wrapped.
 fn wrapped_leg(block: u32, take values: List[ir.ValueId], from: Leg) -> Leg {
-    Leg(block: block, values: values, owned: from.owned, fixed: false, kept: ir.dup(from.kept))
+    Leg(block: block, values: values, owned: from.owned, fixed: false, made: check.NONE, kept: ir.dup(from.kept))
 }
 
-// The values of the arms in `legs`, copied where some are owned and others borrowed, as
-// the arguments of their jumps to `join`.
+// The values of the arms in `legs` at `level`, as the arguments of their jumps to `join`. Where some
+// are owned and others borrowed, the owned are held or the others copied.
 fn join_legs(
     m: source.syntax.Module,
     c: check.Checked,
@@ -596,17 +596,27 @@ fn join_legs(
     legs: List[Leg],
     join: u32,
     t: u32,
+    level: u8,
 ) -> Result[(), String] {
     let mut any = false
+    let mut lent = false
     let mut fixed = true
     for i in 0u64 .. list.len(legs) {
-        if legs[i].owned && !legs[i].fixed {
-            any = true
+        if !legs[i].fixed {
+            any = any || legs[i].owned
+            lent = lent || !legs[i].owned
+            fixed = false
         }
-        fixed = fixed && legs[i].fixed
     }
     any = (any || fixed && list.len(legs) > 0) && !lends_ok(m, c, e)
     let drop = t != types.NEVER && needs_drop(m, c, mut l, t)
+    if drop && any && lent && (level == VIEW || level == PASS) {
+        let held = held_legs(m, c, mut l, legs, t)
+        return join_legs(m, c, mut l, e, held, join, t, level)
+    }
+    if drop {
+        mark_dead(m, mut l, e, legs)
+    }
     let mark = list.len(l.scope)
     for i in 0u64 .. list.len(legs) {
         l.cur = Some(legs[i].block)
@@ -651,10 +661,28 @@ fn leave_scope(
     mark: u64,
     level: u8,
 ) -> Result[List[ir.ValueId], String] {
-    if needs_drop(m, c, mut l, t) && !l.owned && lent_past(m, c, l, e, mark, !check.can_copy(m, c, t))? {
-        return Ok(ir.dup(v))
+    if needs_drop(m, c, mut l, t) && !l.owned {
+        let carries = level != ANCHORED && !rooted_view(m, c, l, e)
+        let exit = Exit(
+            mark: mark,
+            value: if carries {
+                e.index
+            } else {
+                check.NONE
+            },
+        )
+        if lent_past(m, c, l, e, exit, !check.can_copy(m, c, t))? {
+            return Ok(ir.dup(v))
+        }
     }
     keep_past(m, c, mut l, e, t, v, mark, level)
+}
+
+// The scope that a value leaves: the one above `mark`. `value` is the expression whose temporaries
+// leave with it (`may_view`), or `NONE` where they all end here.
+type Exit: plain {
+    mark: u64,
+    value: u32
 }
 
 // Whether borrowed `e` may leave the scope above `mark` without a copy: it views a place outside
@@ -665,10 +693,10 @@ fn lent_past(
     c: check.Checked,
     l: Lower,
     e: source.syntax.ExprId,
-    mark: u64,
+    exit: Exit,
     unique: bool,
 ) -> Result[bool, String] {
-    for i in mark .. list.len(l.scope) {
+    for i in exit.mark .. list.len(l.scope) {
         match l.scope[i] {
             Owner(_) | Gone => {}
             _ => if !temporary(l.scope[i]) {
@@ -678,10 +706,10 @@ fn lent_past(
     }
     if unique {
         if let Some(x) = lender(m, c, e) {
-            return lent_from(m, c, l, x, mark)
+            return lent_from(m, c, l, x, exit)
         }
     }
-    lent_out(m, c, l, e, mark)
+    lent_out(m, c, l, e, exit)
 }
 
 // The value that `e` views a part of, through any operations that lend it.
@@ -706,24 +734,27 @@ fn lent_out(
     c: check.Checked,
     l: Lower,
     e: source.syntax.ExprId,
-    mark: u64,
+    exit: Exit,
 ) -> Result[bool, String] {
     let at: u64 = int.widen(e.index)
     if c.types[at] == types.NEVER || types.plain(m, c.tys, c.field_ty, c.types[at]) {
         return Ok(true)
     }
+    if let Some(i) = held_by_temporary(l, e, false) {
+        return Ok(outlasts(m, c, l, i, exit))
+    }
     match source.syntax.expr(m, e) {
         Name(..) if c.kind[at] == check.LOCAL => {
             let local: u64 = int.widen(c.target[at])
             let b = binding(l, local)
-            if b.held != NO_MARK && b.held >= mark {
+            if b.held != NO_MARK && b.held >= exit.mark {
                 let _ = refuse(m, e, "a view of a local that ends here would leave its scope")?
             }
-            Ok(b.held != NO_MARK || b.borrowed || b.rooted || b.part || c.local_view[local])
+            Ok(b.held != NO_MARK || b.borrowed || b.rooted || lent_part(m, c, l, e, exit) || c.local_view[local])
         }
         Tuple(items: r, ..) if c.kind[at] == check.VIEW_BINDING => {
             for i in check.low(r) .. check.high(r) {
-                if !lent_out(m, c, l, m.args[i].value, mark)? {
+                if !lent_out(m, c, l, m.args[i].value, exit)? {
                     return Ok(false)
                 }
             }
@@ -734,31 +765,13 @@ fn lent_out(
             operand: v,
             ..,
         ) if md == source.syntax.VIEW
-            || c.kind[at] == check.VIEW_BINDING => lent_from(m, c, l, v, mark),
-        Ascribe(value: v, ..) => lent_out(m, c, l, v, mark),
-        Field(..) | Index(..) => match place_root(m, c, e) {
-            Some(r) => {
-                let b = binding(l, r)
-                Ok(b.part || b.held != NO_MARK && b.held < mark)
-            }
-            None => Ok(false),
-        },
-        If(
-            yes: y,
-            no: Some(n),
-            ..,
-        ) => Ok(lent_out(m, c, l, y, mark)? && lent_out(m, c, l, n, mark)?),
-        Match(arms: r, ..) => {
-            for i in check.low(r) .. check.high(r) {
-                if !lent_out(m, c, l, m.arms[i].body, mark)? {
-                    return Ok(false)
-                }
-            }
-            Ok(true)
-        }
-        Block(..) | Loop(..) => {
-            for x in check.block_ends(m, e) {
-                if !lent_out(m, c, l, x, mark)? {
+            || c.kind[at] == check.VIEW_BINDING => lent_from(m, c, l, v, exit),
+        Ascribe(value: v, ..) => lent_out(m, c, l, v, exit),
+        Field(..) | Index(..) => Ok(lent_part(m, c, l, e, exit)),
+        Call(..) if c.kind[at] != check.FUNCTION && lent_from_step(m, c, e) != None => Ok(lent_part(m, c, l, e, exit)),
+        If(..) | Match(..) | Block(..) | Loop(..) => {
+            for x in value_ends(m, c, l, e) {
+                if !lent_out(m, c, l, x, exit)? {
                     return Ok(false)
                 }
             }
@@ -775,7 +788,7 @@ fn lent_out(
             if i >= int.widen(r.len) {
                 return Ok(true)
             }
-            lent_from(m, c, l, m.args[check.low(r) + i].value, mark)
+            lent_from(m, c, l, m.args[check.low(r) + i].value, exit)
         }
         _ => Ok(static_text(m, c, e)),
     }
@@ -787,14 +800,14 @@ fn lent_from(
     c: check.Checked,
     l: Lower,
     e: source.syntax.ExprId,
-    mark: u64,
+    exit: Exit,
 ) -> Result[bool, String] {
     match source.syntax.expr(m, e) {
-        Name(..) => lent_out(m, c, l, e, mark),
+        Name(..) => lent_out(m, c, l, e, exit),
         _ => match borrow_root(m, c, e) {
             Some(r) => {
                 let held = binding(l, r).held
-                Ok(held == NO_MARK || held < mark)
+                Ok(held == NO_MARK || held < exit.mark)
             }
             None => Ok(true),
         },
@@ -900,7 +913,7 @@ fn carry_temps(
     let mut rest: List[Held] = ir.empty_list()
     while list.len(l.scope) > mark {
         let h = pop_hold(m, c, mut l)
-        if temporary(h) {
+        if temporary(h) && may_view(m, c, l, e, h) {
             ir.push(mut temps, take h)
         } else {
             ir.push(mut rest, take h)
@@ -921,23 +934,35 @@ fn carry_temps(
 
 // The temporaries above `mark`, each in slots, taken off the scope.
 fn detach_temps(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) -> List[Held] {
-    let out = spill_temps(mut l, mark)
+    let out = spill_temps(m, c, mut l, mark, None)
     while list.len(l.scope) > mark {
         let _ = pop_hold(m, c, mut l)
     }
     out
 }
 
-fn spill_temps(mut l: Lower, mark: u64) -> List[Held] {
+// The temporaries above `mark`, each in slots, or only those that `viewer` may view.
+fn spill_temps(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    mark: u64,
+    viewer: Option[source.syntax.ExprId],
+) -> List[Held] {
     let mut out: List[Held] = ir.empty_list()
     for i in mark .. list.len(l.scope) {
         let h = ir.dup(l.scope[i])
-        if let Temp(values: v, ty: t, ..) = h {
+        if let Some(x) = viewer {
+            if !may_view(m, c, l, x, h) {
+                continue
+            }
+        }
+        if let Temp(values: v, ty: t, made: made) = h {
             let s = slots_for(mut l, list.len(v))
             if l.cur != None {
                 store_slots(mut l, s, v)
             }
-            ir.push(mut out, Spill(slot: s, ty: t))
+            ir.push(mut out, Spill(slot: s, ty: t, made: made))
         } else if temporary(h) {
             ir.push(mut out, take h)
         }
@@ -948,7 +973,7 @@ fn spill_temps(mut l: Lower, mark: u64) -> List[Held] {
 fn clear_kept(m: source.syntax.Module, c: check.Checked, mut l: Lower, kept: List[Held]) {
     for h in kept {
         let (s, n) = match h {
-            Spill(slot: s, ty: t) => (s, words(m, c, t)),
+            Spill(slot: s, ty: t, ..) => (s, words(m, c, t)),
             ErrorSlot(slot: s, ..) => (s, 1u64),
             _ => fail("a carried temporary without slots"),
         }
@@ -960,16 +985,17 @@ fn clear_kept(m: source.syntax.Module, c: check.Checked, mut l: Lower, kept: Lis
     }
 }
 
-// Ends the current block as a leg of frame `top`, with `values` kept past the scopes it leaves.
+// Ends the current block as a leg of frame `top`, with `values`, those of `end`, kept past the scopes
+// it leaves.
 fn leave_with(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     top: u64,
     values: List[ir.ValueId],
-    fixed: bool,
+    end: Option[source.syntax.ExprId],
     take kept: List[Held],
-    carry: bool,
+    carry: Option[source.syntax.ExprId],
 ) {
     let owned = l.owned
     let result = if owned {
@@ -981,7 +1007,20 @@ fn leave_with(
     if let Some(b) = l.cur {
         ir.push(
             mut l.loops[top].legs,
-            Leg(block: b, values: ir.dup(values), owned: owned, fixed: fixed, kept: take kept),
+            Leg(
+                block: b,
+                values: ir.dup(values),
+                owned: owned,
+                fixed: match end {
+                    Some(x) => static_text(m, c, x),
+                    None => false,
+                },
+                made: match end {
+                    Some(x) => x.index,
+                    None => check.NONE,
+                },
+                kept: take kept,
+            ),
         )
     }
     l.cur = None
@@ -1000,16 +1039,20 @@ fn break_with(
     }
     let kept = leave_scope(m, c, mut l, x, t, v, mark, level)?
     let passes = hold_passing(m, c, mut l, x, t, kept, mark, level)
-    let carries = passes || !l.owned && level != ANCHORED && !rooted_view(m, c, l, x)
-    let mut temps = if carries {
-        spill_temps(mut l, mark)
+    let carries = if passes || !l.owned && level != ANCHORED && !rooted_view(m, c, l, x) {
+        Some(x)
+    } else {
+        None
+    }
+    let mut temps = if carries != None {
+        spill_temps(m, c, mut l, mark, carries)
     } else {
         ir.empty_list()
     }
     if passes {
         let _ = list.pop(mut temps)
     }
-    leave_with(m, c, mut l, top, kept, static_text(m, c, x), take temps, carries)
+    leave_with(m, c, mut l, top, kept, Some(x), take temps, carries)
     if passes {
         let _ = pop_hold(m, c, mut l)
     }
@@ -1026,7 +1069,7 @@ fn join_exits(
     let Some(take f) = list.pop(mut l.loops) else {
         fail("missing frame")
     }
-    join_legs(m, c, mut l, e, f.legs, f.exit, f.ty)?
+    join_legs(m, c, mut l, e, f.legs, f.exit, f.ty, f.level)?
     if f.ty == types.NEVER {
         l.cur = None
         return Ok(ir.empty_list())
@@ -1104,14 +1147,16 @@ fn block_words(
         }
         None => ir.empty_list(),
     }
-    let kept = leave_scope(m, c, mut l, e, ty, r, mark, level)?
+    // What a `break` gives has left already.
+    let last = option.unwrap_or(end, e)
+    let kept = leave_scope(m, c, mut l, last, ty, r, mark, level)?
     let owned = l.owned
-    let passes = hold_passing(m, c, mut l, e, ty, kept, mark, level)
+    let passes = hold_passing(m, c, mut l, last, ty, kept, mark, level)
     if !borrows_temp(m, c.tys, ty) {
         let floor = if owned || level == ANCHORED || end == None {
             mark
         } else {
-            carry_temps(m, c, mut l, e, mark)
+            carry_temps(m, c, mut l, last, mark)
         }
         close_result(m, c, mut l, floor, ty, kept)
     }

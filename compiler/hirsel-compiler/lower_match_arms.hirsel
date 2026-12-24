@@ -270,53 +270,123 @@ fn wild(m: source.syntax.Module, p: source.syntax.PatId) -> bool {
     }
 }
 
-// Whether arm `a` takes nothing from an owned subject and gives a view of a part that it
-// binds. The subject then lives as long as the match's value (LANG-15).
+// Whether the subject stays whole past arm `a`, for as long as the expression the match is in
+// (LANG-6). The arm takes nothing from it, and either its value views a part or, in a plain
+// `match`, the program can see the release.
 fn gives_part(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
+    st: u32,
     a: source.syntax.Arm,
+    level: u8,
+    shown: bool,
 ) -> bool {
-    if !needs_drop(m, c, mut l, type_at(c, a.body))
-        || pattern_takes_bind(m, c, a.pattern)
+    if pattern_takes_bind(m, c, a.pattern)
         || pattern_lends_mut(m, c, a.pattern)
-        || opens_resource(m, c, a.pattern) {
+        || opens_resource(m, c, a.pattern)
+        || leaves_nothing(m, c, mut l, a.pattern) {
         return false
     }
     let mut locals: List[u32] = ir.empty_list()
     patterns.bound(m, c, a.pattern, mut locals)
-    names_part(m, c, locals, a.body) && only_views(m, c, l, locals, a.body)
-}
-
-// Whether `body` only reads the `locals`: each time it names one, it reads a field or an element,
-// lends the whole to a function, or gives it as its value. Any other use may move it.
-fn only_views(
-    m: source.syntax.Module,
-    c: check.Checked,
-    l: Lower,
-    locals: List[u32],
-    body: source.syntax.ExprId,
-) -> bool {
-    for id in locals {
-        if l.program.captured[int.widen(id)] {
+    if !shown || !release_shows(m, c, st) {
+        let mut reach = ir.dup(locals)
+        if !needs_drop(m, c, mut l, type_at(c, a.body)) || !names_part(m, c, mut reach, a.body) {
             return false
         }
     }
+    only_views(m, c, mut l, locals, a.body, level)
+}
+
+// Whether a subject that `p` matches has nothing to release: its variant carries no owner.
+fn leaves_nothing(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: source.syntax.PatId,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    if c.pat_kind[at] != patterns.P_TAG || types.held(c.tys, c.pat_ty[at]) != types.NO_TYPE {
+        return false
+    }
+    for t in types.payload(m, c.tys, c.field_ty, c.pat_ty[at], c.pat_target[at]) {
+        if needs_drop(m, c, mut l, t) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether `body` only reads the owning `locals`: each time it names one, it reads a field or an
+// element, lends the whole, or gives it as a value that is only viewed. Any other use may move it.
+fn only_views(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    locals: List[u32],
+    body: source.syntax.ExprId,
+    level: u8,
+) -> bool {
+    let mut owners: List[u32] = ir.empty_list()
+    for id in locals {
+        if needs_drop(m, c, mut l, c.local_ty[int.widen(id)]) {
+            if l.program.captured[int.widen(id)] {
+                return false
+            }
+            ir.push(mut owners, id)
+        }
+    }
+    if list.is_empty(owners) {
+        return true
+    }
     let mut named = 0u64
-    let mut read = whole_ends(m, c, locals, body)
+    let mut read = if level == PASS {
+        whole_ends(m, c, owners, body)
+    } else {
+        0
+    }
     for i in check.expressions(m, body) {
         let x = source.syntax.ExprId(index: i)
-        if names_one(m, c, locals, x) {
+        if names_one(m, c, owners, x) {
             named += 1
         }
         match source.syntax.expr(m, x) {
-            Field(base: b, ..) | Index(base: b, ..) => if names_one(m, c, locals, b) {
+            Field(base: b, ..) | Index(base: b, ..) => if names_one(m, c, owners, b) {
                 read += 1
             },
-            Call(args: args, ..) if c.kind[int.widen(i)] == check.FUNCTION => {
-                for k in check.low(args) .. check.high(args) {
-                    if names_one(m, c, locals, m.args[k].value) {
+            Moved(mode: md, operand: b, ..) => {
+                if md == source.syntax.VIEW && names_one(m, c, owners, b) {
+                    read += 1
+                }
+            }
+            Binary(left: a, right: b, ..) => {
+                for y in [a, b] {
+                    if names_one(m, c, owners, y) {
+                        read += 1
+                    }
+                }
+            }
+            Match(subject: s, arms: arms, ..) => {
+                if names_one(m, c, owners, s) && !arms_take_bind(m, c, arms) {
+                    read += 1
+                }
+            }
+            Call(args: args, ..) => {
+                let kind = c.kind[int.widen(i)]
+                for k in 0u64 .. int.widen(args.len) {
+                    let a = check.arg(m, args, k)
+                    if !names_one(m, c, owners, a.value) {
+                        continue
+                    }
+                    let lent = if kind == check.FUNCTION {
+                        let ps = m.functions[int.widen(c.target[int.widen(i)])].params
+                        k < int.widen(ps.len)
+                            && m.params[check.low(ps) + k].mode == source.syntax.PLAIN
+                    } else {
+                        check.reads_argument(kind, k)
+                    }
+                    if a.mode == source.syntax.VIEW || a.mode == source.syntax.PLAIN && lent {
                         read += 1
                     }
                 }
@@ -392,48 +462,441 @@ fn opens_resource(m: source.syntax.Module, c: check.Checked, p: source.syntax.Pa
     }
 }
 
-// Whether a value that `e` ends with names a place in one of `locals`.
+// Whether a value that `e` ends with views a place in one of `locals`. Adds the names that an
+// inner pattern or `let` binds to such a view.
 fn names_part(
     m: source.syntax.Module,
     c: check.Checked,
-    locals: List[u32],
+    mut locals: List[u32],
     e: source.syntax.ExprId,
 ) -> bool {
     match source.syntax.expr(m, e) {
-        Name(..) | Field(..) | Index(..) => match borrow_root(m, c, e) {
-            Some(r) => list.contains(locals, ir.narrow(r)),
-            None => false,
-        },
-        Ascribe(value: v, ..) => names_part(m, c, locals, v),
-        If(yes: y, no: Some(n), ..) => names_part(m, c, locals, y) || names_part(m, c, locals, n),
-        Match(arms: arms, ..) => {
+        Name(..) => names_one(m, c, locals, e),
+        If(yes: y, no: Some(n), ..) => {
+            let first = names_part(m, c, mut locals, y)
+            names_part(m, c, mut locals, n) || first
+        }
+        Match(subject: s, arms: arms, ..) => {
+            let reached = names_part(m, c, mut locals, s)
+            let mut any = false
             for i in check.low(arms) .. check.high(arms) {
-                if names_part(m, c, locals, m.arms[i].body) {
-                    return true
+                if reached {
+                    patterns.bound(m, c, m.arms[i].pattern, mut locals)
                 }
+                any = names_part(m, c, mut locals, m.arms[i].body) || any
             }
-            false
+            any
         }
         Block(..) | Loop(..) => {
+            bind_parts(m, c, mut locals, e)
             for x in check.block_ends(m, e) {
-                if names_part(m, c, locals, x) {
+                if names_part(m, c, mut locals, x) {
                     return true
                 }
             }
             false
         }
+        _ => match lent_from_step(m, c, e) {
+            Some(x) => names_part(m, c, mut locals, x),
+            None => false,
+        },
+    }
+}
+
+// Adds the names that a `let` of block `e` binds to a view of a place in one of `locals`.
+fn bind_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut locals: List[u32],
+    e: source.syntax.ExprId,
+) {
+    match source.syntax.expr(m, e) {
+        Loop(body: b, ..) => bind_parts(m, c, mut locals, b),
+        Block(stmts: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                let source.syntax.Let(name: n, value: v, ..) = m.stmts[i] else {
+                    continue
+                }
+                if names_part(m, c, mut locals, v) && !check.spelled(m, n, "_") {
+                    ir.push(mut locals, c.binds[i])
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// What the value of `e` is lent from, one step back: the base of a field or an element, or the
+// argument that a call's result borrows.
+fn lent_from_step(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[source.syntax.ExprId] {
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..)
+            | Index(base: b, ..)
+            | Try(value: b, ..)
+            | Ascribe(value: b, ..) => Some(b),
+        Moved(mode: md, operand: b, ..) if md == source.syntax.VIEW => Some(b),
+        Call(args: args, ..) => {
+            let kind = c.kind[int.widen(e.index)]
+            let i = if kind == check.LIST_SLICE || kind == check.STRING_SLICE {
+                0
+            } else {
+                lent_argument(m, c, e)?
+            }
+            if i < int.widen(args.len) {
+                Some(check.arg(m, args, i).value)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+// `legs` with each owned value held as a temporary and lent from there, so that a view beside it needs
+// no copy and what it views lives as long as the value they join in.
+fn held_legs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    legs: List[Leg],
+    t: u32,
+) -> List[Leg] {
+    let mut out: List[Leg] = ir.empty_list()
+    for g in legs {
+        let mut kept = ir.dup(g.kept)
+        if g.owned && !g.fixed {
+            l.cur = Some(g.block)
+            let mark = list.len(l.scope)
+            hold_made(m, c, mut l, g.values, t, g.made)
+            kept = detach_temps(m, c, mut l, mark)
+        }
+        ir.push(
+            mut out,
+            Leg(
+                block: g.block,
+                values: ir.dup(g.values),
+                owned: false,
+                fixed: g.fixed,
+                made: g.made,
+                kept: take kept,
+            ),
+        )
+    }
+    out
+}
+
+// Whether `e` views a part of a value held past `exit`, by a temporary, an owner or the caller, also
+// through the names and calls that lend it.
+fn lent_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    exit: Exit,
+) -> bool {
+    let mut names: List[u32] = ir.empty_list()
+    lent_each(m, c, l, e, exit, false, mut names)
+}
+
+// `lent_part` for one of the values that a branching value may be when `inner`. `names` are the names
+// followed so far, each once.
+fn lent_each(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    exit: Exit,
+    inner: bool,
+    mut names: List[u32],
+) -> bool {
+    let mut x = e
+    loop {
+        if let Some(i) = held_by_temporary(l, x, false) {
+            return outlasts(m, c, l, i, exit)
+        }
+        let at: u64 = int.widen(x.index)
+        let next = match source.syntax.expr(m, x) {
+            Name(..) if c.kind[at] == check.LOCAL => {
+                let b = binding(l, int.widen(c.target[at]))
+                if b.part != check.NONE {
+                    return match held_by_temporary(l, source.syntax.ExprId(index: b.part), true) {
+                        Some(i) => outlasts(m, c, l, i, exit),
+                        None => false,
+                    }
+                }
+                if b.held != NO_MARK {
+                    return b.held < exit.mark
+                }
+                if b.lender == CALLER || b.lender == check.NONE {
+                    // Only what lies outside this body is unlent and bound by its address, or an
+                    // owner of a block that has ended.
+                    return b.lender == CALLER || !inner && b.ptr != check.NONE && !b.shared
+                }
+                if list.contains(names, c.target[at]) {
+                    return true
+                }
+                ir.push(mut names, c.target[at])
+                Some(source.syntax.ExprId(index: b.lender))
+            }
+            If(..) | Match(..) | Block(..) | Loop(..) => {
+                // Its temporaries must leave with the value.
+                if exit.value == check.NONE {
+                    return false
+                }
+                for y in value_ends(m, c, l, x) {
+                    let still = c.types[int.widen(y.index)] == types.NEVER || static_text(m, c, y)
+                    if !still && !lent_each(m, c, l, y, exit, true, mut names) {
+                        return false
+                    }
+                }
+                return true
+            }
+            _ => lent_from_step(m, c, x),
+        }
+        let Some(from) = next else {
+            return false
+        }
+        x = from
+    }
+}
+
+// The values that branching `e` ends with in this body. The build can rule out the others.
+fn value_ends(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+) -> List[source.syntax.ExprId] {
+    let kept = match source.syntax.expr(m, e) {
+        If(condition: x, yes: y, no: Some(n), ..) => match build_decides(m, c, x) {
+            Some(taken) => Some(
+                if taken {
+                    y
+                } else {
+                    n
+                },
+            ),
+            None => None,
+        },
+        Match(subject: x, arms: arms, ..) => compute_scalar.kept_arm(m, c, x, arms),
+        _ => None,
+    }
+    let mut out: List[source.syntax.ExprId] = ir.empty_list()
+    if let Some(x) = kept {
+        ir.push(mut out, x)
+        return out
+    }
+    for x in written_ends(m, e) {
+        if !list.contains(l.dead, x.index) {
+            ir.push(mut out, x)
+        }
+    }
+    out
+}
+
+fn written_ends(m: source.syntax.Module, e: source.syntax.ExprId) -> List[source.syntax.ExprId] {
+    let mut out: List[source.syntax.ExprId] = ir.empty_list()
+    match source.syntax.expr(m, e) {
+        If(yes: y, no: Some(n), ..) => {
+            ir.push(mut out, y)
+            ir.push(mut out, n)
+        }
+        Match(arms: arms, ..) => for i in check.low(arms) .. check.high(arms) {
+            ir.push(mut out, m.arms[i].body)
+        },
+        Block(..) | Loop(..) => return check.block_ends(m, e),
+        _ => {}
+    }
+    out
+}
+
+// Records which ends of branching `e` none of its `legs` comes from. A body can be lowered more than
+// once, and its last time counts.
+fn mark_dead(m: source.syntax.Module, mut l: Lower, e: source.syntax.ExprId, legs: List[Leg]) {
+    let ends = written_ends(m, e)
+    if list.is_empty(l.dead) && list.len(legs) == list.len(ends) {
+        return
+    }
+    for x in ends {
+        let mut reached = false
+        for g in legs {
+            reached = reached || g.made == x.index
+        }
+        let mut at = 0u64
+        while at < list.len(l.dead) && l.dead[at] != x.index {
+            at += 1
+        }
+        if reached && at < list.len(l.dead) {
+            l.dead[at] = check.NONE
+        } else if !reached && at == list.len(l.dead) {
+            ir.push(mut l.dead, x.index)
+        }
+    }
+}
+
+// Whether the temporary at `i` is held past `exit`: outside its scope, or carried out of it.
+fn outlasts(m: source.syntax.Module, c: check.Checked, l: Lower, i: u64, exit: Exit) -> bool {
+    i < exit.mark
+        || exit.value != check.NONE
+            && may_view(m, c, l, source.syntax.ExprId(index: exit.value), l.scope[i])
+}
+
+// Where the scope holds a temporary with the value of `e`, or with `error` at least the error in it.
+fn held_by_temporary(l: Lower, e: source.syntax.ExprId, error: bool) -> Option[u64] {
+    for i in 0u64 .. list.len(l.scope) {
+        match l.scope[i] {
+            Temp(made: made, ..) | Spill(made: made, ..) if made == e.index => return Some(i),
+            ErrorSlot(made: made, ..) if error && made == e.index => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+// Records that the last hold keeps the value of `e`, when `slot` shows that there is one.
+fn name_hold(mut l: Lower, e: source.syntax.ExprId, slot: u32) {
+    if slot == check.NONE {
+        return
+    }
+    match list.pop(mut l.scope) {
+        Some(Spill(slot: s, ty: t, ..)) => {
+            ir.push(mut l.scope, Spill(slot: s, ty: t, made: e.index))
+        }
+        Some(ErrorSlot(slot: s, ty: t, ..)) => {
+            ir.push(mut l.scope, ErrorSlot(slot: s, ty: t, made: e.index))
+        }
+        Some(take h) => ir.push(mut l.scope, take h),
+        None => {}
+    }
+}
+
+// Whether the value of borrowed `e` may view the temporary `h`. True unless every place that
+// the value can come from is known to be another one.
+fn may_view(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    h: Held,
+) -> bool {
+    let (made, error) = match h {
+        Temp(made: made, ..) | Spill(made: made, ..) => (made, false),
+        ErrorSlot(made: made, ..) => (made, true),
+        _ => return true,
+    }
+    let mut names: List[u32] = ir.empty_list()
+    made == check.NONE || views_made(m, c, l, e, made, error, mut names)
+}
+
+fn views_made(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    made: u32,
+    error: bool,
+    mut names: List[u32],
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    if e.index == made {
+        return true
+    }
+    if c.types[at] == types.NEVER || types.plain(m, c.tys, c.field_ty, c.types[at]) {
+        return false
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..) => false,
+        Name(..) if c.kind[at] == check.LOCAL => {
+            // What a name views is followed once, however often the value names it.
+            if list.contains(names, c.target[at]) {
+                return false
+            }
+            ir.push(mut names, c.target[at])
+            let b = binding(l, int.widen(c.target[at]))
+            if b.part != check.NONE {
+                return views_made(
+                    m,
+                    c,
+                    l,
+                    source.syntax.ExprId(index: b.part),
+                    made,
+                    error,
+                    mut names,
+                )
+            }
+            if b.held != NO_MARK || b.lender == CALLER {
+                return false
+            }
+            b.lender == check.NONE
+                || views_made(
+                    m,
+                    c,
+                    l,
+                    source.syntax.ExprId(index: b.lender),
+                    made,
+                    error,
+                    mut names,
+                )
+        }
+        // What `?` gives does not lie in the error.
+        Try(value: v, ..) if error && v.index == made => false,
+        Field(base: b, ..)
+            | Index(base: b, ..)
+            | Try(value: b, ..)
+            | Ascribe(value: b, ..) => views_made(m, c, l, b, made, error, mut names),
+        Moved(
+            mode: md,
+            operand: b,
+            ..,
+        ) if md == source.syntax.VIEW => views_made(m, c, l, b, made, error, mut names),
+        Match(subject: s, arms: arms, ..) => {
+            for i in check.low(arms) .. check.high(arms) {
+                // Nor does what an `Ok` pattern binds.
+                let apart = error && s.index == made && names_ok(m, m.arms[i].pattern)
+                if !apart && views_made(m, c, l, m.arms[i].body, made, error, mut names) {
+                    return true
+                }
+            }
+            false
+        }
+        If(..) | Block(..) | Loop(..) => {
+            for x in value_ends(m, c, l, e) {
+                if views_made(m, c, l, x, made, error, mut names) {
+                    return true
+                }
+            }
+            false
+        }
+        Call(args: args, ..) => match lent_argument(m, c, e) {
+            Some(
+                i,
+            ) => i < int.widen(args.len)
+                && views_made(m, c, l, check.arg(m, args, i).value, made, error, mut names),
+            None => true,
+        },
+        _ => true,
+    }
+}
+
+fn names_ok(m: source.syntax.Module, p: source.syntax.PatId) -> bool {
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Ctor(name: n, ..) => check.spelled(m, n, "Ok"),
         _ => false,
     }
 }
 
-// Records whether what `p` binds stays with a subject that a temporary holds. An arm can be
-// lowered more than once, so every binding sets it.
+// Records the subject that a temporary holds and that what `p` binds stays with, or `NONE`. An
+// arm can be lowered more than once, so every binding sets it.
 fn mark_parts(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     p: source.syntax.PatId,
-    part: bool,
+    part: u32,
 ) {
     let mut locals: List[u32] = ir.empty_list()
     patterns.bound(m, c, p, mut locals)

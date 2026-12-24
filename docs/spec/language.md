@@ -13,8 +13,9 @@ binding ([OWN-8](ownership.md#own-8-views)), and a pattern that does not match, 
 before the `else` branch runs or the loop exits; in an operand of `&&` or `||`, it ends when that operand's `bool` has been produced; in
 a match arm's expression, it ends when the arm's value has been produced, before the match's
 own cleanup, unless the arm's value reaches it, and then it lives as long as the match's
-value; a scrutinee's temporaries follow the expression the match is in, so they live across
-every arm, though an ordinary view freezes its anchors through its last reachable use (OWN-8). In a block's tail, a function
+value; a `match` scrutinee that no arm takes, and its temporaries, follow the expression the
+match is in, so they live across every arm, though an ordinary view freezes its anchors
+through its last reachable use (OWN-8). In a block's tail, a function
 body's included, it lives to that block's exit and ends before the block's locals are
 cleaned, unless the block's value reaches it; a temporary that a `let` binding's value, or
 a block's value, reaches lives as long as that value. A moved argument stays a
@@ -30,6 +31,12 @@ fn f(d: Dir) -> Result[(HostFile, HostFile), IoError] waits {
 type T { name: String }
 fn keep(take t: T) -> bool { let T(name: _) = take t; true }
 fn f(take a: T) -> bool { a.name == "x" && keep(take a) }   // a.name's view ends at ==
+```
+```hirsel
+type P { name: String, n: u64 }
+fn made() -> P { P(name: "p", n: 1) }
+fn g(n: u64) -> u64 { n }
+fn f() -> u64 { g(match made() { p => p.n }) }   // made's result is released after g returns
 ```
 ```hirsel
 fn copy_len(s: String) -> u64 {
