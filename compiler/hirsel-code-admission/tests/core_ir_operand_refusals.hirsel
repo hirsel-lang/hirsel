@@ -1489,6 +1489,224 @@ fn refusal_core_nested_push_room() -> Result[(), String] {
     cr_assert_accepts(zz_nested(3))
 }
 
+// Store a const word into the ordinary field a1, materialise the third address
+// a2, then run `use` over it and return. a1 reaches a u64 by a plain
+// projection; a2 is the third address row, which the caller aims either at the
+// same ordinary field or at a carrier word (a sequence step: word 0 the data
+// pointer, 1 the length, 2 the capacity). `vals` adds any extra value rows the
+// operation needs.
+fn cr_carrier_word(use: List[Bytes], vals: List[Bytes], target: Bytes) -> CrOps {
+    let mut insts: List[Bytes] =
+        [b"\x0e\x00", b"\x0b\x00\x00", b"\x0b\x01\x00", cr_const(1, 1), b"\x0d\x01\x01", b"\x0b\x02\x00"]
+    for u in use {
+        list.push(mut insts, clone(u))
+    }
+    list.push(mut insts, b"\x0f\x00")
+    let mut values: List[Bytes] = [b"\x01\x00", b"\x00\x09"]
+    for v in vals {
+        list.push(mut values, clone(v))
+    }
+    CrOps(
+        shapes: [("app@1/m/List", b"\x00\x00\x00\x01\x05items\x03\x00\x09")],
+        sigs: [b"\x01\x01\x01\x00\x00\x00\x00\x00\x00"], // (&mut t0) -> ()
+        pointees: [b"\x00\x01\x00"],
+        params: 1,
+        hooks: b"",
+        statics: [],
+        insts: take insts,
+        values: take values,
+        slots: [b"\x00\x00\x09"],
+        addrs: [b"\x01\x00\x00\x01\x00", b"\x00\x00\x00\x00\x00\x09", clone(target)],
+    )
+}
+
+@test
+fn refusal_core_carrier_word_reached_only_by_load_or_store() -> Result[(), String] {
+    // A carrier's data, length and capacity words are reached only by a load or
+    // a store. Naming such a word by address through any other operation -- a
+    // whole copy into it, a whole move into it, a pointer taken to it -- is
+    // refused on the resolved place; the same operation naming the ordinary
+    // field a1 is accepted.
+    let ordinary: Bytes = b"\x00\x00\x00\x00\x00\x09"
+    let needle = "a carrier header word is reached only by a load or a store"
+    // A whole copy and a whole move naming the ordinary field a1 are accepted.
+    for use in [b"\x16\x02\x01\x00\x00", b"\x16\x02\x01\x00\x01"] {
+        cr_assert_accepts(cr_ops_body(cr_carrier_word([clone(use)], ([] : List[Bytes]), clone(ordinary))))?
+    }
+    // The same copy and move into the length word (1) or the capacity word (2),
+    // and a pointer (op 18) taken to either, are refused on the resolved place.
+    let forms: List[(Bytes, List[Bytes])] =
+        [(b"\x16\x02\x01\x00\x00", []), (b"\x16\x02\x01\x00\x01", []), (b"\x12\x02\x02", [b"\x01\x00"])]
+    for (use, vals) in forms {
+        for word in ([1, 2] : Bytes) {
+            let target: Bytes = [0x02, 0x00, 0x01, 0x06, word, 0x00, 0x00, 0x09]
+            cr_assert_refuses(cr_ops_body(cr_carrier_word([clone(use)], clone(vals), target)), needle)?
+        }
+    }
+    Ok(())
+}
+
+// Reach the length word through a second address that only aliases the first
+// one (base a1, no steps of its own), then store `bits` there. The resolved
+// place of a2 is the length word, so the store is held to the length proof
+// just as a direct one is: zero is within any length, a non-zero constant is
+// not proven and is refused.
+fn cr_len_alias_store(bits: u64) -> CrOps {
+    CrOps(
+        shapes: [("app@1/m/List", b"\x00\x00\x00\x01\x05items\x03\x00\x09")],
+        sigs: [b"\x01\x01\x01\x00\x00\x00\x00\x00\x00"], // (&mut t0) -> ()
+        pointees: [b"\x00\x01\x00"],
+        params: 1,
+        hooks: b"",
+        statics: [],
+        insts: [b"\x0b\x00\x00", b"\x0b\x01\x00", b"\x0b\x02\x00", cr_const(1, bits), b"\x0d\x02\x01"],
+        values: [b"\x01\x00", b"\x00\x09"],
+        slots: [],
+        addrs: [
+            b"\x01\x00\x00\x01\x00",             // a0 = Val(v0): List
+            b"\x02\x00\x01\x06\x01\x00\x00\x09", // a1 = a0 . length word: u64
+            b"\x02\x01\x00\x00\x00\x09",         // a2 = a1 (no further step): u64
+        ],
+    )
+}
+
+@test
+fn refusal_core_length_word_reached_through_an_alias() -> Result[(), String] {
+    // A store to the length word reached through a plain alias is proven the
+    // same way as a direct one, so it cannot skip the proof: zero is within
+    // any length and is accepted, a non-zero constant is refused.
+    cr_assert_accepts(cr_ops_body(cr_len_alias_store(0)))?
+    cr_assert_refuses(cr_ops_body(cr_len_alias_store(5)),
+        "length v1 not proven within the capacity or the current length")
+}
+
+// Prove a push sits below the carrier capacity, then store zero to the length
+// word just before the push. The store moves the length, so the proof no longer
+// covers the push. mode 0 stores nothing and the push stays proven; mode 1
+// stores through the length word address; mode 2 stores through a plain alias of
+// it. The alias must end the proof exactly as the direct store does.
+fn cr_len_alias_before_push(mode: u8) -> Bytes {
+    let mut out: Bytes = []
+    cp_push_header(mut out)
+    list.push(mut out, 1u8)
+    cp_push_str(mut out, "app@1/m/List")
+    list.append(mut out, b"\x00\x00\x00\x01\x05items\x03\x00\x09")
+    list.push(mut out, 0u8)
+    list.append(mut out, b"\x00\x00\x00")
+    list.append(mut out, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    cr_push_rows(mut out, [b"\x01\x01\x01\x00\x00\x00\x00\x00\x00"]) // (&mut t0) -> ()
+    cr_push_rows(mut out, [b"\x00\x01\x00"]) // pointee
+    cr_push_rows(mut out, ([] : List[Bytes])) // statics
+    list.push(mut out, 1u8)
+    cp_push_instance(mut out, "app@1/m/run")
+    list.append(mut out, b"\x01\x00\x00\x00\x01\x03") // three blocks
+    list.push(mut out, 1u8) // params
+    list.push(mut out, 0u8) // param v0
+    // block 0: make the carrier, its length and capacity words, and a slot to
+    // push; fill the slot; read length and capacity; test length < capacity.
+    cr_push_rows(mut out, [
+        b"\x0b\x00\x00",         // a0 = make_address(v0)
+        b"\x0b\x01\x00",         // a1 = make_address(length word)
+        b"\x0b\x02\x00",         // a2 = make_address(capacity word)
+        b"\x0b\x03\x00",         // a3 = make_address(slot s0)
+        b"\x0c\x01\x01\x00",     // v1 = load a1
+        b"\x0c\x02\x02\x00",     // v2 = load a2
+        b"\x06\x03\x02\x01\x02", // v3 = v1 < v2
+        cr_const(4, 7),          // v4 = 7
+        b"\x0d\x03\x04",         // store a3 <- v4
+    ])
+    list.append(mut out, b"\x01\x03\x00\x01\x00") // branch v3 -> b1 else b2
+    // block 1: the length store (modes 1, 2) then the push of the slot.
+    let mut b1: List[Bytes] = []
+    if mode == 1 {
+        list.push(mut b1, cr_const(5, 0))  // v5 = 0
+        list.push(mut b1, b"\x0d\x01\x05")  // store a1 <- v5
+    } else if mode == 2 {
+        list.push(mut b1, b"\x0b\x04\x00")  // a4 = make_address(alias of a1)
+        list.push(mut b1, cr_const(5, 0))  // v5 = 0
+        list.push(mut b1, b"\x0d\x04\x05")  // store a4 <- v5
+    }
+    list.push(mut b1, b"\x38\x00\x03")      // push a0 <- a3
+    cr_push_rows(mut out, b1)
+    list.append(mut out, b"\x03\x00\x00\x00\x03\x00\x00") // b1 return; b2 (no insts) return
+    let mut values: List[Bytes] = [b"\x01\x00", b"\x00\x09", b"\x00\x09", b"\x00\x00", b"\x00\x09"]
+    if mode != 0 { list.push(mut values, b"\x00\x09") } // v5: u64
+    cr_push_rows(mut out, values)
+    cr_push_rows(mut out, [b"\x00\x00\x09"]) // slot s0: u64
+    let mut addrs: List[Bytes] = [
+        b"\x01\x00\x00\x01\x00",             // a0 = Val(v0): List
+        b"\x02\x00\x01\x06\x01\x00\x00\x09", // a1 = a0 . length word: u64
+        b"\x02\x00\x01\x06\x02\x00\x00\x09", // a2 = a0 . capacity word: u64
+        b"\x00\x00\x00\x00\x00\x09",         // a3 = slot s0: u64
+    ]
+    if mode == 2 { list.push(mut addrs, b"\x02\x01\x00\x00\x00\x09") } // a4 = a1 (no step): u64
+    cr_push_rows(mut out, addrs)
+    list.append(mut out, b"\x00\x02\x01\x00\x02\x00") // calls, edges b1 b2
+    take out
+}
+
+@test
+fn refusal_core_length_word_alias_ends_the_push_proof() -> Result[(), String] {
+    // The length-below-capacity proof is admitted without a store; a store of
+    // zero to the length word before the push ends it, so the push is refused.
+    // The alias store ends the proof exactly as the direct store does.
+    let needle = "push not proven below the carrier capacity"
+    cr_assert_accepts(cr_len_alias_before_push(0))?
+    cr_assert_refuses(cr_len_alias_before_push(1), needle)?
+    cr_assert_refuses(cr_len_alias_before_push(2), needle)
+}
+
+// Entry g0 takes &mut Carrier and calls observe(&mut u64, &view u64) over two
+// of its u64 places. Carrier = record { items: Seq(u64), n: u64, m: u64 }.
+// mode 0 passes the two ordinary words n and m, which is admitted. mode 1 aims
+// the &mut argument at the sequence's length word (items word 1); mode 2 aims
+// the view argument there. In each case the header word is named by a call
+// operand rather than a load or a store, so it is refused.
+fn cr_hdr_word_call(mode: u8) -> Bytes {
+    let mut out: Bytes = []
+    cp_push_header(mut out)
+    list.push(mut out, 1u8) // one shape
+    cp_push_record(mut out, "app@1/m/Carrier", 0u8,
+        b"\x03\x05items\x03\x00\x09\x01n\x00\x09\x01m\x00\x09")
+    // signatures (2): g0 = (&mut t0) -> (); g1 = (&mut u64, &view u64) -> ()
+    list.append(mut out, b"\x02\x01\x01\x01\x00\x00\x00\x00\x00\x00")
+    list.append(mut out, b"\x02\x01\x00\x00\x09\x00\x01\x00\x00\x09\x01\x00\x00\x00\x00")
+    list.append(mut out, b"\x01\x00\x01\x00\x00\x02") // pointees (1), statics (0), instances (2)
+    cp_push_instance(mut out, "app@1/m/entry")
+    cp_push_instance(mut out, "app@1/m/observe")
+    // g0 body: make the two argument addresses, call observe, return.
+    list.append(mut out, b"\x02\x00\x00\x00\x01\x01\x01\x00\x03\x0b\x00\x00\x0b\x01\x00\x11\x00\x03\x00\x00")
+    list.append(mut out, b"\x01\x01\x00\x00\x02") // values (1: v0 ptr), slots (0), addresses (2)
+    // a0 is the &mut argument, a1 the &view argument.
+    let (a0, a1) = if mode == 1 {
+        (b"\x01\x00\x02\x01\x00\x06\x01\x00\x00\x09", b"\x01\x00\x01\x01\x01\x00\x00\x09")
+    } else if mode == 2 {
+        (b"\x01\x00\x01\x01\x01\x00\x00\x09", b"\x01\x00\x02\x01\x00\x06\x01\x00\x00\x09")
+    } else {
+        (b"\x01\x00\x01\x01\x01\x00\x00\x09", b"\x01\x00\x01\x01\x02\x00\x00\x09")
+    }
+    list.append(mut out, clone(a0))
+    list.append(mut out, clone(a1))
+    // call c0 = observe(a0, a1); no edges; g1 observe declared with no body.
+    list.append(mut out, b"\x01\x00\x01\x01\x02\x01\x00\x01\x01\x00\x00\x00\x01\x01\x00\x00")
+    take out
+}
+
+@test
+fn refusal_core_carrier_word_reached_only_by_load_or_store_through_a_call() -> Result[(), String] {
+    // A call names its address arguments by their resolved places, so a header
+    // word passed to one is refused just as a copy, move or pointer is. The
+    // same call over two ordinary words is admitted; aiming either the mut
+    // argument (mode 1) or the view argument (mode 2) at the sequence's length
+    // word is refused. Each refused form is admitted with the rule removed --
+    // the length word is a u64 and matches the u64 parameter -- so the refusal
+    // is the rule's alone.
+    let needle = "a carrier header word is reached only by a load or a store"
+    cr_assert_accepts(cr_hdr_word_call(0))?
+    cr_assert_refuses(cr_hdr_word_call(1), needle)?
+    cr_assert_refuses(cr_hdr_word_call(2), needle)
+}
+
 // allocate one node of the word pair t0 and free it
 fn cr_node_alloc() -> CrOps {
     CrOps(
