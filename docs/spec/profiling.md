@@ -64,12 +64,15 @@ the mapping and relative PC when neither source is available.
 The default path is `profile.hprof`.
 
 A `.hprof` is a self-contained, plain single-file binary archive framed in typed
-little-endian sections with an 8-byte magic header (`HPROF\0\0\1`), format
-version `5`, reserved flags (`0`), section count, framed sections (`u16` tag,
+little-endian sections with an 8-byte magic header (`HPROF\0\0\1`), binary archive
+format version `7` (`FORMAT_VERSION` in `core/hosts/prof_image/hprof_format.hirsel`),
+reserved flags (`0`), section count, framed sections (`u16` tag,
 `u16` flags, `u64` byte length, payload), and a trailing IEEE CRC-32 checksum
-covering the header and all sections. Readers accept only version `5` and refuse
+covering the header and all sections. Readers accept only binary format version `7` and refuse
 unknown magic, unsupported versions, unknown section tags, cyclic callsite
-ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. The
+ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. The binary
+archive format version (`7`) is distinct from `run_meta` and query JSON
+`quality.hprof_version` (`1`), which versions the metadata and query JSON contract. The
 refusal of another version names both versions and asks for a new capture or
 the hirsel that wrote the file. A raw task recording, a memory report, compiler
 remarks and a saved build report of another version are refused by name too, and
@@ -106,7 +109,8 @@ record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 host-stack sample in `cpu_sample` names the task and source site that called it.
 `io_op` records each I/O operation, its callback time and its wait time.
 
-`run_meta` has the keys `hprof_version`, `capture_mode`, `target`, `cmdline`,
+`run_meta` has the keys `hprof_version` (query/metadata schema version `1`, distinct from
+the binary archive header version `7`), `capture_mode`, `target`, `cmdline`,
 `build_id`, `image_digest`, `symbol_tier`, `clock`, `primary_event`,
 `primary_unit`, `freq_hz`, `fallback_reason`, `start_ns`, `duration_ns`,
 `samples_total`, `samples_lost`, `stacks_truncated`, `unwind_failed`,
@@ -118,6 +122,15 @@ host-stack sample in `cpu_sample` names the task and source site that called it.
 `cpu_period_uncounted.EVENT`. `cpu_period_estimated.EVENT` is 1 when the count is
 an estimate. A Linux attach to a Hirsel program adds
 `compiler_remarks` = `missing` when the profile holds no compiler remarks.
+
+Durable workflow and benchmark captures may also carry optional run-context
+metadata in `run_meta` without adding a new binary section: `prof.revision`
+(source revision), `prof.workload` (workload or benchmark row identifier),
+`prof.config` (run configuration, settings or build profile), `prof.work_units`
+(verified work count), `prof.work_unit_name` (unit label for per-work comparisons,
+such as `requests` or `ops`), and optional compiler/kit, input/scenario,
+replicate and build-report digest keys. Absent context keys remain absent rather
+than defaulting to empty strings or zero.
 
 Addresses, timestamps, run times and sample periods are stored as exact
 unsigned 64-bit little-endian integers (`u64`) in nanoseconds or event units.
@@ -944,6 +957,26 @@ skid makes a few of them normal in a user-only capture.
 
 Application events that the recorder refused, received too late or evicted have a warning each:
 `rejected_application_events`, `late_application_events` and `evicted_application_events`.
+
+### Missing values and post-exit reopen
+
+Query results and downstream capture admissions distinguish disabled,
+unknown/missing, minimum (lower-bound), estimated, and measured zero separately.
+An absent or disabled counter—such as CPU sample counts when CPU sampling is off,
+memory loss counts when memory profiling is off, or stage percentiles (`p50_ns`,
+`p95_ns`, `p99_ns`) made unknowable by open or boundary intervals—is omitted or
+emitted as JSON `null` rather than `0`. Consumers decode optional counters as
+unknown (`None`) and never coerce absent fields to zero. Writer coverage tables
+expose `evicted`, `omitted`, `dropped`, and `unlocated` alongside `lost` and
+`attempted`; any `unlocated` loss is unattributed, and evictions, omissions and
+drops are bounded and carried into the result rather than dropped.
+
+A published `.hprof` archive is self-contained and survives process exit.
+Diagnostic reports and capture admissions retain the archive's durable path and
+emit one exact shell-quoted reopen command—for example
+`hirsel prof summary '/path/to/capture.hprof'`—so an operator or tool can
+reopen and inspect the capture after exit without the original executable or
+live process.
 
 ### Coverage
 
