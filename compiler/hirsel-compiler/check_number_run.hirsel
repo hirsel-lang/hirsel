@@ -114,6 +114,8 @@ const JOB_ISOLATE: u8 = 45
 
 const JOB_CLOSED: u8 = 46
 
+const JOB_LEND: u8 = 47
+
 // A group read as a value may outlive the next write to its source. Freeze
 // the pool prefix it sees. Reading through a projection alone creates no alias.
 fn ct_eval(
@@ -404,7 +406,8 @@ fn ct_start(
             ct_job(mut ev, e, JOB_FOR_ITER, 0, 0, 0, CtUnit)
             GoEval(it)
         }
-        Match(subject: x, ..) => {
+        Match(subject: x, arms: arms, ..) => {
+            if ct_lending(m, arms) { return ct_lend(m, c, mut ev, e, list.len(ev.ops), 0) }
             ct_job(mut ev, e, JOB_SUBJECT, 0, 0, 0, CtUnit)
             GoEval(x)
         }
@@ -903,13 +906,115 @@ fn ct_item_step(
     GoEval(b)
 }
 
-// The first arm of `match` `e` from arm row `i` whose pattern and guard take `sv`.
+// Whether an arm lends a part of its subject to a `mut` binding (OWN-15).
+fn ct_lending(m: source.syntax.Module, arms: source.syntax.Range) -> bool {
+    for k in low(arms) .. high(arms) {
+        if lends_mut(m, m.arms[k].pattern) { return true }
+    }
+    false
+}
+
+// Resolve the place that `match` `e` lends from, once, before its arms are tried: its root's slot
+// is on the operands at `base`, with its parts before part `k` after it.
+fn ct_lend(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.ExprId, base: u64, k: u64) -> CtGo {
+    let Match(subject: x, arms: arms, ..) = source.syntax.expr(m, e) else { return ct_drop(mut ev, base, CtNonConst) }
+    let Some((local, parts)) = ct_place(m, c, x) else { return ct_drop(mut ev, base, CtNonConst) }
+    if k == 0 {
+        let Some(slot) = ct_slot(ev, local) else { return ct_drop(mut ev, base, CtNonConst) }
+        ir.push(mut ev.ops, CtBits(slot))
+    }
+    for p in k .. list.len(parts) {
+        let part = parts[p]
+        match source.syntax.expr(m, part) {
+            Index(index: ix, ..) => {
+                ct_job(mut ev, e, JOB_LEND, p, base, 0, CtUnit)
+                return GoEval(ix)
+            }
+            _ => ir.push(mut ev.ops, CtBits(int.widen(c.target[int.widen(part.index)]))),
+        }
+    }
+    let Some(root) = ct_get(ev, local) else { return ct_drop(mut ev, base, CtNonConst) }
+    let mut at = root
+    for p in 0u64 .. list.len(parts) {
+        at = match ct_part(ev, at, ct_word(ev, base + 1 + p)) {
+            CtOk(item) => item,
+            other => {
+                ev.part = parts[p].index
+                return ct_drop(mut ev, base, other)
+            }
+        }
+    }
+    let words = ct_taken(mut ev, base)
+    let Some((start, len)) = ct_pool_push(mut ev, words) else { return GoDone(CtHost) }
+    ct_arms(m, c, mut ev, e, CtLent(start: start, len: len), low(arms))
+}
+
+// Bind each `mut` name of `p`, which matched the place `at`, to its own part of that place.
+fn ct_lend_parts(m: source.syntax.Module, c: Ctx, mut ev: CtEval, p: source.syntax.PatId, at: CtVal) -> CtStep {
+    if !lends_mut(m, p) { return CtOk(CtUnit) }
+    match source.syntax.pattern_of(m, p) {
+        Bind(..) => {
+            ct_bind(mut ev, c.pat_target[int.widen(p.index)], at)
+            CtOk(CtUnit)
+        }
+        Ctor(fields: fs, ..) | TuplePattern(items: fs, ..) => {
+            let CtLent(start: s, len: n) = at else { return CtNonConst }
+            for k in low(fs) .. high(fs) {
+                let child = m.pat_fields[k].pattern
+                if !lends_mut(m, child) { continue }
+                let mut words: List[CtVal] = ir.empty_list()
+                for w in 0u64 .. int.widen(n) { ir.push(mut words, ev.pool[int.widen(s) + w]) }
+                ir.push(mut words, CtBits(int.widen(c.pat_field[k])))
+                let Some((start, len)) = ct_pool_push(mut ev, words) else { return CtHost }
+                match ct_lend_parts(m, c, mut ev, child, CtLent(start: start, len: len)) {
+                    CtOk(_) => {}
+                    other => return other,
+                }
+            }
+            CtOk(CtUnit)
+        }
+        Alt(items: is) => {
+            let Some(val) = ct_lent(ev, at) else { return CtNonConst }
+            for k in low(is) .. high(is) {
+                let child = m.pat_fields[k].pattern
+                if ct_match_pat(m, c, mut ev, child, val) { return ct_lend_parts(m, c, mut ev, child, at) }
+            }
+            CtNonConst
+        }
+        _ => CtNonConst,
+    }
+}
+
+// Enter arm `k` of `match` `e`, chosen for the subject `sv`.
+fn ct_arm(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.ExprId, sv: CtVal, k: u64, held: u64) -> CtGo {
+    let arm = m.arms[k]
+    if let CtLent(..) = sv {
+        if lends_mut(m, arm.pattern) {
+            match ct_lend_parts(m, c, mut ev, arm.pattern, sv) {
+                CtOk(_) => {}
+                other => return GoDone(other),
+            }
+        } else if let Some(v) = ct_lent(ev, sv) {
+            ct_share(mut ev, v)
+        }
+    }
+    ct_job(mut ev, e, JOB_ARM, 0, held, 0, CtUnit)
+    GoEval(arm.body)
+}
+
+// The first arm of `match` `e` from arm row `i` whose pattern and guard take `sv`, which is the
+// subject's value, or its place when an arm lends a part of it.
 fn ct_arms(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.ExprId, sv: CtVal, i: u64) -> CtGo {
     let Match(arms: arms, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
+    let mut val = sv
+    if let CtLent(..) = sv {
+        let Some(v) = ct_lent(ev, sv) else { return GoDone(CtNonConst) }
+        val = v
+    }
     for k in i .. high(arms) {
         let arm = m.arms[k]
         let mark = list.len(ev.locals)
-        if !ct_match_pat(m, c, mut ev, arm.pattern, sv) {
+        if !ct_match_pat(m, c, mut ev, arm.pattern, val) {
             ir.truncate(mut ev.locals, mark)
             ir.truncate(mut ev.vals, mark)
             continue
@@ -920,10 +1025,7 @@ fn ct_arms(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.Exp
                 ct_job(mut ev, e, JOB_GUARD, k, mark, held, sv)
                 GoEval(g)
             }
-            None => {
-                ct_job(mut ev, e, JOB_ARM, 0, held, 0, CtUnit)
-                GoEval(arm.body)
-            }
+            None => ct_arm(m, c, mut ev, e, sv, k, held),
         }
     }
     GoDone(CtNonConst)
@@ -1193,6 +1295,13 @@ fn ct_resume(
         let vals = ct_taken(mut ev, j.a)
         return GoDone(ct_builtin(m, c, mut ev, e, args, vals))
     }
+    if p == JOB_LEND {
+        let CtOk(CtBits(n)) = r else {
+            return ct_drop(mut ev, j.a, match r { CtOk(_) => CtNonConst, other => other })
+        }
+        ir.push(mut ev.ops, CtBits(n))
+        return ct_lend(m, c, mut ev, e, j.a, j.i + 1)
+    }
     if p == JOB_PATH || p == JOB_SET || p == JOB_UPDATE {
         let v = match r {
             CtOk(v) => v,
@@ -1282,8 +1391,7 @@ fn ct_resume(
             ir.truncate(mut ev.vals, j.a)
             return ct_arms(m, c, mut ev, e, j.v, j.i + 1)
         }
-        ct_job(mut ev, e, JOB_ARM, 0, j.b, 0, CtUnit)
-        return GoEval(m.arms[j.i].body)
+        return ct_arm(m, c, mut ev, e, j.v, j.i, j.b)
     }
     GoDone(CtNonConst)
 }
