@@ -1441,3 +1441,223 @@ fn ended_mount_closes_every_op(tasks: Tasks) waits {
         assert(support.ended(take case) == Error("Bounds"))
     }
 }
+
+@test
+fn sim_dir_with_rights_rejects_invalid_sets(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let Error(Denied) = provide.dir_with_rights(bytes 4096, [host.DiscoverCwd]) else {
+        fail("DiscoverCwd must be refused on served dir")
+    }
+    let Error(Denied) = provide.dir_with_rights(bytes 4096, [host.ReadRoot]) else {
+        fail("ReadRoot must be refused on served dir")
+    }
+    let Error(Denied) = provide.dir_with_rights(bytes 4096, [host.SetMode, host.SetMode]) else {
+        fail("duplicate rights must be refused")
+    }
+    let Error(
+        Denied,
+    ) = std.sim.fs.mount_with_rights(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        [host.ReadRoot],
+        4096,
+        bytes 65536,
+    ) else {
+        fail("mount_with_rights must reject ReadRoot")
+    }
+}
+
+@test
+fn sim_posix_metadata_and_modes(tasks: Tasks) waits {
+    let (c, mut hand) = provide.clock(0, 0)
+    let mut image = std.sim.fs.new()
+    std.sim.fs.set_effective_uid(mut image, 2042u32)
+    result.unwrap(std.sim.fs.set_umask(mut image, 0o022u16))
+    let Error(Denied) = std.sim.fs.set_umask(mut image, 0o1000u16) else {
+        fail("umask above 0o777 must fail")
+    }
+    let all_rights: List[
+        host.DirRight,
+    ] = [
+        host.ReadLinkData,
+        host.ClassifyExecutable,
+        host.CreateExecutable,
+        host.CreateLink,
+        host.ReadPosixMetadata,
+        host.ReadEffectiveUid,
+        host.SetMode,
+    ]
+    let (
+        root,
+        server,
+    ) = result
+        .unwrap(std.sim.fs.mount_with_rights(
+        tasks,
+        c,
+        take image,
+        clone(all_rights),
+        8192,
+        bytes 262144,
+    ))
+
+    assert(result.unwrap(std.dir.effective_uid(root)) == 2042u32)
+
+    let name = result.unwrap(std.dir.component(b"data"))
+    let mut f = result.unwrap(std.file.create_mode(root, name, 0o666u16))
+    let m0 = result.unwrap(std.file.posix_metadata(f))
+    assert(m0.uid == 2042u32 && m0.mode == 0o644u16 && m0.size == 0)
+    let File = m0.kind else {
+        fail("expected File")
+    }
+    let m_dir = result.unwrap(std.dir.posix_metadata(root, "data"))
+    let m_comp = result.unwrap(std.dir.posix_metadata_component(root, name))
+    assert(
+        m_dir.uid == m0.uid
+            && m_dir.mode == m0.mode
+            && m_dir.changed_ns == m0.changed_ns
+            && m_comp.changed_ns == m0.changed_ns,
+    )
+
+    // set_mode ignores umask and strictly advances changed_ns even at the same clock tick.
+    result.unwrap(std.file.set_mode(mut f, 0o750u16))
+    let m1 = result.unwrap(std.file.posix_metadata(f))
+    assert(m1.mode == 0o750u16 && m1.changed_ns > m0.changed_ns)
+
+    // Write advances changed_ns and tracks simulated clock when advanced.
+    clock.advance_to(mut hand, 5000u64)
+    result.unwrap(std.file.write_all(mut f, b"hello"))
+    let m2 = result.unwrap(std.file.posix_metadata(f))
+    assert(
+        m2.size == 5
+            && m2.modified_ns == 5000
+            && m2.changed_ns >= 5000
+            && m2.changed_ns > m1.changed_ns,
+    )
+
+    // Mode above 0o777 is refused on both create_mode and set_mode.
+    let bad_name = result.unwrap(std.dir.component(b"bad"))
+    let Error(
+        WriteError(written: 0, error: Denied),
+    ) = std.file.create_mode(root, bad_name, 0o1644u16) else {
+        fail("create_mode > 0o777 must fail Denied")
+    }
+    let Error(Denied) = std.file.set_mode(mut f, 0o4755u16) else {
+        fail("set_mode > 0o777 must fail Denied")
+    }
+
+    // Dangling symlink: posix_metadata describes link itself; create_mode fails Exists.
+    let link_name = result.unwrap(std.dir.component(b"dangling"))
+    result.unwrap(std.dir.create_link(root, link_name, b"/missing/target"))
+    let ml = result.unwrap(std.dir.posix_metadata_component(root, link_name))
+    let Symlink = ml.kind else {
+        fail("expected Symlink")
+    }
+    assert(ml.size == 15 && ml.uid == 2042u32 && ml.mode == 0o777u16)
+    let Error(
+        WriteError(written: 0, error: Exists),
+    ) = std.file.create_mode(root, link_name, 0o600u16) else {
+        fail("create_mode over dangling symlink must fail Exists")
+    }
+
+    // Open-file metadata survives unlinking the name.
+    result.unwrap(std.file.remove_component(root, name))
+    let m_unlinked = result.unwrap(std.file.posix_metadata(f))
+    assert(
+        m_unlinked.size == 5
+            && m_unlinked.mode == 0o750u16
+            && m_unlinked.changed_ns > m2.changed_ns,
+    )
+    result.unwrap(std.file.close(take f))
+
+    // Non-exclusively-created file cannot use set_mode.
+    let existing_name = result.unwrap(std.dir.component(b"existing"))
+    let mut created = result.unwrap(std.file.create_mode(root, existing_name, 0o640u16))
+    result.unwrap(std.file.close(take created))
+    let mut reopened = result.unwrap(std.file.open_component(root, existing_name, ReadWrite))
+    let Error(Denied) = std.file.set_mode(mut reopened, 0o600u16) else {
+        fail("set_mode on non-exclusive open must fail Denied")
+    }
+    result.unwrap(std.file.close(take reopened))
+
+    // Temp file (mkstemp) is owner-only: cannot widen past 0o600, can narrow within 0o600.
+    let mut tmp_name = string.with_capacity(4 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut tmp_name, "tmp_")
+    let mut tmp = result.unwrap(host.mkstemp(root, mut tmp_name))
+    assert(result.unwrap(std.file.posix_metadata(tmp)).mode == 0o600u16)
+    let Error(Denied) = std.file.set_mode(mut tmp, 0o644u16) else {
+        fail("set_mode must not widen temp file past 0o600")
+    }
+    let Error(Denied) = std.file.set_mode(mut tmp, 0o700u16) else {
+        fail("set_mode must not add execute bit to temp file")
+    }
+    result.unwrap(std.file.set_mode(mut tmp, 0o400u16))
+    assert(result.unwrap(std.file.posix_metadata(tmp)).mode == 0o400u16)
+    result.unwrap(std.file.close(take tmp))
+
+    // Attenuation via restrict and read_only.
+    let only_posix = result.unwrap(std.dir.restrict(root, [host.ReadPosixMetadata]))
+    let Error(Denied) = std.dir.posix_metadata(only_posix, "existing") else {
+        fail("ReadPosixMetadata alone must deny posix_metadata")
+    }
+    let Error(Denied) = std.dir.restrict(only_posix, [host.ClassifyExecutable]) else {
+        fail("restrict must not widen rights")
+    }
+    let only_classify = result.unwrap(std.dir.restrict(root, [host.ClassifyExecutable]))
+    let Error(Denied) = std.dir.posix_metadata(only_classify, "existing") else {
+        fail("ClassifyExecutable alone must deny posix_metadata")
+    }
+    let mode_no_exec = result
+        .unwrap(std.dir.restrict(
+        root,
+        [host.SetMode, host.ReadPosixMetadata, host.ClassifyExecutable],
+    ))
+    let exec_name = result.unwrap(std.dir.component(b"noexec"))
+    let Error(
+        WriteError(written: 0, error: Denied),
+    ) = std.file.create_mode(mode_no_exec, exec_name, 0o755u16) else {
+        fail("create_mode with exec bits without CreateExecutable must fail Denied")
+    }
+    let mut plain_file = result.unwrap(std.file.create_mode(mode_no_exec, exec_name, 0o640u16))
+    let Error(Denied) = std.file.set_mode(mut plain_file, 0o700u16) else {
+        fail("set_mode with exec bits without CreateExecutable must fail Denied")
+    }
+    result.unwrap(std.file.set_mode(mut plain_file, 0o600u16))
+    result.unwrap(std.file.close(take plain_file))
+
+    let ro = host.read_only(root)
+    assert(result.unwrap(std.dir.effective_uid(ro)) == 2042u32)
+    assert(result.unwrap(std.dir.posix_metadata(ro, "existing")).uid == 2042u32)
+    let ro_name = result.unwrap(std.dir.component(b"ro_fail"))
+    let Error(
+        WriteError(written: 0, error: Denied),
+    ) = std.file.create_mode(ro, ro_name, 0o600u16) else {
+        fail("read_only dir must deny create_mode")
+    }
+    let Error(Denied) = std.dir.restrict(ro, [host.SetMode]) else {
+        fail("read_only dir must strip SetMode")
+    }
+
+    // Plant foreign-owner metadata between mounts.
+    result.unwrap(std.dir.create_dir(root, "repo"))
+    drop(take root)
+    let mut saved = result.unwrap(task.join(take server))
+    result.unwrap(std.sim.fs.set_metadata(mut saved, "repo", 9999u32, 0o700u16))
+    let (
+        remounted,
+        server2,
+    ) = result
+        .unwrap(std.sim.fs.mount_with_rights(
+        tasks,
+        c,
+        take saved,
+        [host.ReadPosixMetadata, host.ClassifyExecutable, host.ReadEffectiveUid],
+        8192,
+        bytes 262144,
+    ))
+    let foreign = result.unwrap(std.dir.posix_metadata(remounted, "repo"))
+    let euid = result.unwrap(std.dir.effective_uid(remounted))
+    assert(foreign.uid == 9999u32 && foreign.uid != euid && foreign.mode == 0o700u16)
+    drop(take remounted)
+    let _ = result.unwrap(task.join(take server2))
+}

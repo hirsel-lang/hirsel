@@ -105,7 +105,7 @@ fn port_withdrawn(p: u64) -> bool noalloc {
 @private_kernel
 fn dir_target(ctx: u64, id: u64) -> DirTarget noalloc {
     let mut key = id & 0xbfffffffffffffff
-    let mut mask = 207
+    let mut mask = 463
     let mut port = 0
     let mut peer = 0
     let mut rights = 0
@@ -149,8 +149,8 @@ fn dir_target(ctx: u64, id: u64) -> DirTarget noalloc {
         port = 0
         rights = 0
     }
-    let readonly = (id & 0x4000000000000000) != 0 || ((rights | mask) & 16) != 0
-    let bits = if readonly { (rights & mask & 195) | 16 } else { rights & mask }
+    let readonly = (id & 0x4000000000000000) != 0 || ((rights | mask) & 0x10000) != 0
+    let bits = if readonly { (rights & mask & 195) | 0x10000 } else { rights & mask }
     DirTarget(port: port, key: key, peer: peer, rights: bits, gone: gone)
 }
 
@@ -162,7 +162,7 @@ pub fn hirsel_core_served_restrict(ctx: u64, id: u64, bits: u64, site: u64) -> O
     hirsel_core_provider_unpin(dir.port)
     if dir.gone {
         outcome(0, 0, bounds(ctx, site))
-    } else if dir.port == 0 || (bits & ~207) != 0 || (dir.rights & bits) != bits {
+    } else if dir.port == 0 || (bits & ~463) != 0 || (dir.rights & bits) != bits {
         Outcome(value: 0, error: 2, written: 0, status: 0u8, kind: 0u8)
     } else {
         let r = provide(ctx, 0x646972, 0)
@@ -171,7 +171,7 @@ pub fn hirsel_core_served_restrict(ctx: u64, id: u64, bits: u64, site: u64) -> O
             outcome(0, 0, 1u8)
         } else {
             rt.store64(r.ptr + 24, dir.key)
-            rt.store64(r.ptr + 32, bits | (dir.rights & 16))
+            rt.store64(r.ptr + 32, bits | (dir.rights & 0x10000))
             outcome(r.ptr | (id & 0x4000000000000000), 0, 0u8)
         }
     }
@@ -192,26 +192,35 @@ fn serve_dir(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64)
     } else {
         let dir = dir_target(ctx, key)
         let mode = rt.load64(words + 24)
-        let writable = (dir.rights & 16) == 0
-        let write = op == 2 || (op >= 4 && op <= 7) || op == 21 || op == 25
+        let writable = (dir.rights & 0x10000) == 0
+        let write = op == 2 || (op >= 4 && op <= 7) || op == 21 || op == 25 || op == 30 || op == 31 || op == 36
             || (op == 0 && mode != 0 && mode != 7)
-        let need = if op == 29 { 1 } else if op == 30 { 4 } else if op == 31 { 8 } else if op == 33 { 66 } else if op == 35 { 128 } else if op == 36 { 256 } else { 0 }
-        // No served directory holds right 256, so none creates a file with a chosen mode.
+        let need = if op == 29 { 1 }
+            else if op == 30 { 4 }
+            else if op == 31 { 8 }
+            else if op == 33 { 66 }
+            else if op == 35 { 128 }
+            else if op == 36 { if (mode & 73) != 0 { 260 } else { 256 } }
+            else { 0 }
         let status = if dir.gone {
             bounds(ctx, site)
-        } else if (dir.rights & need) != need || (write && !writable) || (dir.port == 0 && op == 27) {
+        } else if (dir.rights & need) != need || (write && !writable) || (op == 36 && mode > 511) || (dir.port == 0 && op == 27) {
             dir_denied(reply)
         } else if dir.port == 0 {
             2u8
         } else {
             let rights = if op == 1 || op == 2 { dir.rights }
-                else if op == 27 { 16 | (dir.rights & 2) }
-                else if op == 0 && (!writable || mode == 7) { 16 } else { 0 }
+                else if op == 27 { 0x10000 | (dir.rights & 2) }
+                else if op == 0 && (!writable || mode == 7) { 0x10000 } else { 0 }
             // A file handle takes bit 64 only from a directory with both rights that it needs.
-            let owner = if (op == 0 || op == 21 || op == 27 || op == 30) && (dir.rights & 66) == 66 { 64 } else { 0 }
+            let owner = if (op == 0 || op == 21 || op == 27 || op == 30 || op == 36) && (dir.rights & 66) == 66 { 64 } else { 0 }
+            let exclusive = (op == 0 && mode == 3) || op == 21 || op == 30 || op == 36
+            let origin = if op == 21 { 0xc0000 | (dir.rights & 260) }
+                else if exclusive { 0x40000 | (dir.rights & 260) }
+                else { 0 }
             // File handles retain the opening mode above the view rights.
-            let opened = if op == 0 { mode } else if op == 21 || op == 30 { 3 } else { 0 }
-            rt.store64(fields + 24, rights | owner | (opened << 8))
+            let opened = if op == 0 { mode } else if op == 21 || op == 30 || op == 36 { 3 } else { 0 }
+            rt.store64(fields + 24, rights | owner | origin | (opened << 32))
             rt.store64(words + 8, dir.peer)
             serve_request(ctx, dir.port, 5, words, fields, reply, 0, 0, site)
         }
@@ -236,14 +245,19 @@ fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64
             if rt.atomic_load64(port + rt.offset_of(Cell, closed), Acquire) != 0 {
                 if op == 18 { retire_dir_slot(ctx, port, slot) }
             } else if handle.kind == (if op == 19 { 8 } else { 6 }) {
-                let mode = handle.rights >> 8
+                let mode = handle.rights >> 32
                 let at = rt.load64(words + 16)
                 let n = rt.load64(words + 24)
                 let error = position_error(op, mode, at, n, fields)
-                if (op == 12 && (handle.rights & 16) != 0) || (op == 28 && (handle.rights & 2) == 0)
-                    || (op == 34 && (handle.rights & 64) == 0) || op == 37
+                let mode_denied = op == 37 && (at > 511
+                    || (handle.rights & 256) == 0
+                    || (handle.rights & 0x40000) == 0
+                    || ((at & 73) != 0 && (handle.rights & 4) == 0)
+                    || ((handle.rights & 0x80000) != 0 && (at & 127) != 0))
+                if (op == 12 && (handle.rights & 0x10000) != 0) || (op == 28 && (handle.rights & 2) == 0)
+                    || (op == 34 && (handle.rights & 64) == 0) || mode_denied
                     || (op == 11 && mode != 0 && mode != 4 && mode != 7)
-                    || ((op == 13 || op == 24) && ((handle.rights & 16) != 0
+                    || ((op == 13 || op == 24) && ((handle.rights & 0x10000) != 0
                         || mode == 0 || mode == 2 || mode > 6)) {
                     status = dir_denied(reply)
                 } else if error != 0 {

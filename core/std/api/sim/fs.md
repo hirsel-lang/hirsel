@@ -1,12 +1,14 @@
 # Simulation filesystem
 
 `mount` starts serving an image (for example, `new()`) on a fresh `Dir`
-with no injected faults. The port is charged to the caller; the server runs
-on its own explicit task budget. Finish using the directory and its file
-handles before joining the task. The server returns the image and closes its
-port at run quiescence; the old handles cannot reach a later mount. Joining any
-other task that ends only at quiescence, such as a stream collector, can end
-this server too.
+with zero public `DirRight`s and no injected faults. `mount_with_rights` does
+the same while granting the supplied `List[host.DirRight]` (rejecting duplicate
+rights and host-path rights `DiscoverCwd` / `ReadRoot` with `Denied`). The port
+is charged to the caller; the server runs on its own explicit task budget.
+Finish using the directory and its file handles before joining the task. The
+server returns the image and closes its port at run quiescence; the old handles
+cannot reach a later mount. Joining any other task that ends only at quiescence,
+such as a stream collector, can end this server too.
 
 `power_cut` joins that task and applies `crash` with the supplied plan. Mount
 the returned image to inspect what survived. For I/O faults or a cut while an
@@ -109,8 +111,16 @@ refused write left readable. Receipts are for test
 oracles; the server never reads them back. `receipts_dropped` counts
 receipts the server could not send because the tap was full or closed.
 
-A served `Dir` cannot make a symbolic link. `plant_link(mut fs, path, target)`
-adds a durable one, dated 0, to an image between two servers.
+A served `Dir` from `provide.dir` or `mount` starts with no public rights.
+`plant_link(mut fs, path, target)` adds a durable symbolic link, dated 0, to an
+image between two servers. Every simulated inode tracks its owner `uid: u32`
+(default `1000`), permission bits `mode: u16` (`0..=0o777`, masked by the
+image's `umask`, default `0o022`, on creation), and a deterministic monotonic
+`changed_ns` driven by the simulated clock and mutation counter. Between
+servers, `set_effective_uid(mut fs, uid)` configures the `euid` reported by
+`dir.effective_uid` and assigned to new entries, `set_umask(mut fs, mask)`
+configures the creation umask, and `set_metadata(mut fs, path, uid, mode)` sets
+an existing entry's owner and permission bits (using `""` or `"."` for the root).
 
 Use `serve_observed(mut fs, mut out, mut plan, c, take port)` to append
 completed file reads, file changes, whole-file persistence, renames and directory

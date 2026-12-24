@@ -93,11 +93,13 @@ set, so it moves even when a rewrite keeps the size and puts the modification ti
 is not the creation time. `mode` holds the permission bits with setuid, setgid and sticky, and
 no file type. A symbolic link is described itself, also when it points nowhere. A link earlier in the path is followed
 while it stays below `d`, as in `dir.stat`. Without both rights the answer is `Denied`, never a
-mode with bits left out. For now the [simulator](sim/fs.md) answers `Denied` too. `dir.stat` needs no
+mode with bits left out. A simulated root from `provide.dir` or `sim.fs.mount` holds no rights and
+answers `Denied`; `provide.dir_with_rights` and `sim.fs.mount_with_rights` grant the selected rights
+with deterministic `uid`, `mode` and `changed_ns` ([simulator](sim/fs.md)). `dir.stat` needs no
 right and has none of the owner, mode or change time. [`file.posix_metadata`](file.md) gives
 the same record for an open file.
 
-`dir.effective_uid` answers `Denied` without its right, and always in the simulator.
+`dir.effective_uid` answers `Denied` without its right, and on a simulated root without `host.ReadEffectiveUid`.
 
 These operations require live execution. Recording and replay refuse them.
 Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin

@@ -18,7 +18,10 @@ pub opaque type Fs: send {
     renamed: List[NameChange],
     stop: Option[GateStop],
     // The ops this mount served since its last `Record`; reset at each mount.
-    served: List[ServedOp]
+    served: List[ServedOp],
+    euid: u32,
+    umask: u16,
+    change_clock: i64
 }
 
 /// One name change a power cut reached before any `sync_dir` of its
@@ -43,8 +46,10 @@ pub type IoEvent: send =
 
 type Inode: send {
     link: Bytes,
-    executable: bool,
     directory: bool,
+    uid: u32,
+    mode: u16,
+    changed_ns: i64,
     history: List[sim.fs_disk.Version],
     writeback_error: u64,
     locks: Map[u64, bool]
@@ -97,23 +102,44 @@ type Issued {
     damaging: bool
 }
 
-fn inode(directory: bool) -> Inode {
+fn inode(directory: bool, uid: u32, mode: u16) -> Inode {
     let mut history: List[sim.fs_disk.Version] = list.with_capacity(1)
     list.push(mut history, sim.fs_disk.empty())
     Inode(
         link: list.new(),
-        executable: false,
         directory: directory,
+        uid: uid,
+        mode: mode,
+        changed_ns: 0,
         history: take history,
         writeback_error: 0,
         locks: map.new(),
     )
 }
 
+fn next_change(mut fs: Fs, modified: i64) -> i64 noalloc {
+    let next = if modified > fs.change_clock {
+        modified
+    } else {
+        fs.change_clock + 1
+    }
+    fs.change_clock = next
+    next
+}
+
+fn touch_change(mut fs: Fs, node: u64, modified: i64) noalloc {
+    let changed = next_change(mut fs, modified)
+    fs.nodes[node].changed_ns = changed
+}
+
+fn masked_mode(fs: Fs, mode: u16) -> u16 noalloc {
+    mode & (0o777u16 ^ fs.umask)
+}
+
 /// Creates an empty filesystem. A new port from provide.dir mounts its root.
 pub fn new() -> Fs {
     let mut nodes: List[Inode] = list.with_capacity(1)
-    list.push(mut nodes, inode(true))
+    list.push(mut nodes, inode(true, 1000u32, 0o755u16))
     Fs(
         nodes: take nodes,
         failure: None,
@@ -128,7 +154,42 @@ pub fn new() -> Fs {
         renamed: list.new(),
         stop: None,
         served: list.new(),
+        euid: 1000u32,
+        umask: 0o022u16,
+        change_clock: 0,
     )
+}
+
+/// Sets the effective user ID reported by `dir.effective_uid` and assigned to newly created entries.
+pub fn set_effective_uid(mut fs: Fs, uid: u32) noalloc {
+    fs.euid = uid
+}
+
+/// Sets the umask applied when creating files and directories. Rejects masks above `0o777`.
+pub fn set_umask(mut fs: Fs, mask: u16) -> Result[(), IoError] noalloc {
+    if mask > 0o777u16 {
+        return Error(Denied)
+    }
+    fs.umask = mask
+    Ok(())
+}
+
+/// Sets the owner and permission bits of an existing entry (or `""` / `"."` for the root)
+/// between servers, advancing its deterministic change timestamp.
+pub fn set_metadata(mut fs: Fs, path: String, uid: u32, mode: u16) -> Result[(), IoError] {
+    if mode > 0o777u16 {
+        return Error(Denied)
+    }
+    let node = if path == "" || path == "." {
+        0u64
+    } else {
+        target(fs, 0, string.as_bytes(path))?
+    }
+    fs.nodes[node].uid = uid
+    fs.nodes[node].mode = mode
+    let at = fs.nodes[node].changed_ns
+    touch_change(mut fs, node, at)
+    Ok(())
 }
 
 /// A new serving session or power cut preserves the device failure.
@@ -519,23 +580,38 @@ fn written_error(e: IoError) -> DirReply noalloc {
     WriteFailed(WriteError(written: 0, error: e))
 }
 
+fn node_kind(node: Inode) -> Kind noalloc {
+    if list.len(node.link) != 0 {
+        Symlink
+    } else if node.directory {
+        Directory
+    } else {
+        File
+    }
+}
+
+fn node_size(node: Inode, v: sim.fs_disk.Version) -> u64 noalloc {
+    if list.len(node.link) != 0 {
+        list.len(node.link)
+    } else {
+        sim.fs_disk.size(v, true)
+    }
+}
+
 fn stat(node: Inode, id: u64) -> DirReply noalloc {
     let v = current(node)
-    Stat(Stat(
-        kind: if list.len(node.link) != 0 {
-            Symlink
-        } else if node.directory {
-            Directory
-        } else {
-            File
-        },
-        size: if list.len(node.link) != 0 {
-            list.len(node.link)
-        } else {
-            sim.fs_disk.size(v, true)
-        },
+    Stat(Stat(kind: node_kind(node), size: node_size(node, v), modified_ns: v.modified, inode: id))
+}
+
+fn posix_metadata_of(node: Inode) -> DirReply noalloc {
+    let v = current(node)
+    PosixMetadata(PosixMetadata(
+        kind: node_kind(node),
+        size: node_size(node, v),
         modified_ns: v.modified,
-        inode: id,
+        changed_ns: node.changed_ns,
+        uid: node.uid,
+        mode: node.mode,
     ))
 }
 
@@ -559,6 +635,25 @@ fn stat_reply(
     }
 }
 
+fn posix_metadata_reply(
+    mut fs: Fs,
+    mut session: Session,
+    node: u64,
+    mut s: Served[DirOp],
+    take c: Call[DirOp],
+) {
+    let damaged = {
+        let v = current(fs.nodes[node])
+        sim.fs_disk.size(v, true) != sim.fs_disk.size(v, false)
+    }
+    if damaged {
+        damaged_read(mut fs, mut session, node, "posix_metadata", 0, 0)
+    }
+    if !answer(mut s, take c, posix_metadata_of(fs.nodes[node])) && damaged {
+        undelivered(mut fs, mut session, node, "posix_metadata")
+    }
+}
+
 fn close(mut fs: Fs, mut session: Session, id: u64) {
     let _ = map.remove(mut session.listings, id)
     if let Some(f) = map.remove(mut session.files, id) {
@@ -567,13 +662,18 @@ fn close(mut fs: Fs, mut session: Session, id: u64) {
 }
 
 fn edit(mut fs: Fs, id: u64, take v: sim.fs_disk.Version) {
+    let modified = v.modified
     list.push(mut fs.nodes[id].history, take v)
+    touch_change(mut fs, id, modified)
 }
 
 fn insert_node(mut fs: Fs, dir: u64, take v: sim.fs_disk.Version, take node: Inode) {
+    let modified = v.modified
+    let mut created = take node
+    created.changed_ns = next_change(mut fs, modified)
     fs.sequence = v.sequence
     edit(mut fs, dir, take v)
-    list.push(mut fs.nodes, take node)
+    list.push(mut fs.nodes, take created)
 }
 
 fn file_handle(session: Session, id: u64) -> OpenFile noalloc {
@@ -626,7 +726,8 @@ fn open(
     dir: u64,
     p: Bytes,
     mode: OpenMode,
-    executable: bool,
+    file_mode: u16,
+    require_exec: bool,
     suffix: Option[View[Bytes]],
     modified: i64,
     mut s: Served[DirOp],
@@ -680,11 +781,16 @@ fn open(
     if existing == None {
         let mut entry = sim.fs_disk.revised(current(fs.nodes[base]), seq, modified)
         map.insert(mut entry.names, clone(leaf), node)
-        let mut created = inode(false)
-        created.executable = executable
+        let mut created = inode(false, fs.euid, file_mode)
         created.history[0].modified = modified
         list.reserve(mut fs.nodes, 1)
         list.reserve(mut fs.nodes[base].history, 1)
+        if require_exec && (file_mode & 0o100u16) == 0 {
+            if answer(mut s, take c, CreatedFailed(Denied)) {
+                insert_node(mut fs, base, take entry, take created)
+            }
+            return
+        }
         if let Some(b) = suffix {
             let _ = provide.fill(mut s, mut c, b)
         }
@@ -771,6 +877,7 @@ fn make_temp(
             base,
             p,
             CreateNew,
+            0o600u16,
             false,
             Some(string.as_bytes(suffix)),
             modified,
@@ -1228,7 +1335,11 @@ fn make_dir(
     let node = list.len(fs.nodes)
     let mut entry = sim.fs_disk.revised(current(fs.nodes[base]), fs.sequence + 1, modified)
     map.insert(mut entry.names, clone(leaf), node)
-    let mut created = inode(true)
+    let dir_mode = match suffix {
+        Some(_) => 0o700u16,
+        None => masked_mode(fs, 0o777u16),
+    }
+    let mut created = inode(true, fs.euid, dir_mode)
     created.history[0].modified = modified
     list.reserve(mut fs.nodes, 1)
     list.reserve(mut fs.nodes[base].history, 1)
@@ -1306,6 +1417,7 @@ fn remove(
     if answer(mut s, take c, Done) {
         fs.sequence = v.sequence
         edit(mut fs, base, take v)
+        touch_change(mut fs, node, modified)
         for id in emptied {
             if map.len(current(fs.nodes[id]).names) != 0 {
                 let mut cleared = sim.fs_disk.revised(current(fs.nodes[id]), fs.sequence, modified)
@@ -1362,6 +1474,7 @@ fn rename(
         map.insert(mut source.names, clone(new_name), node)
         if answer(mut s, take c, Done) {
             edit(mut fs, old_base, take source)
+            touch_change(mut fs, node, modified)
             fs.sequence = seq
             note_rename(fs, mut session, new_base, new_name, node)
         }
@@ -1372,6 +1485,7 @@ fn rename(
         if answer(mut s, take c, Done) {
             edit(mut fs, old_base, take source)
             edit(mut fs, new_base, take dest)
+            touch_change(mut fs, node, modified)
             fs.sequence = seq
             note_rename(fs, mut session, new_base, new_name, node)
         }
@@ -1427,6 +1541,7 @@ fn rename_dir(
         map.insert(mut source.names, clone(new_name), node)
         if answer(mut s, take c, Done) {
             edit(mut fs, old_base, take source)
+            touch_change(mut fs, node, modified)
             fs.sequence = seq
             note_rename(fs, mut session, new_base, new_name, node)
         }
@@ -1437,6 +1552,7 @@ fn rename_dir(
         if answer(mut s, take c, Done) {
             edit(mut fs, old_base, take source)
             edit(mut fs, new_base, take dest)
+            touch_change(mut fs, node, modified)
             fs.sequence = seq
             note_rename(fs, mut session, new_base, new_name, node)
         }
@@ -1673,25 +1789,39 @@ fn request(
             match read_name(c, 1, n) {
                 Ok(take p) => {
                     let base = dir_handle(session, dir)
-                    open(mut fs, mut session, base, p, Read, false, None, modified, mut s, take c)
+                    open(
+                        mut fs,
+                        mut session,
+                        base,
+                        p,
+                        Read,
+                        0o666u16,
+                        false,
+                        None,
+                        modified,
+                        mut s,
+                        take c,
+                    )
                 },
                 Error(e) => refuse(mut s, take c, e)
             }
         },
         ClassifyExecutable(file: id) => {
             let node = file_handle(session, id).node
-            let _ = answer(mut s, take c, Executable(fs.nodes[node].executable))
+            let _ = answer(mut s, take c, Executable((fs.nodes[node].mode & 0o100u16) != 0))
         },
         CreateExecutable(dir: dir, path: n) => {
             match read_name(c, 1, n) {
                 Ok(take p) => {
                     let base = dir_handle(session, dir)
+                    let file_mode = masked_mode(fs, 0o777u16)
                     open(
                         mut fs,
                         mut session,
                         base,
                         p,
                         CreateNew,
+                        file_mode,
                         true,
                         None,
                         modified,
@@ -1715,7 +1845,7 @@ fn request(
                 Ok(take p) => take p,
                 Error(e) => return refuse(mut s, take c, e)
             }
-            let mut link = inode(false)
+            let mut link = inode(false, fs.euid, 0o777u16)
             link.link = take data
             link.history[0].modified = modified
             let mut entry = sim.fs_disk.revised(current(fs.nodes[base]), fs.sequence + 1, modified)
@@ -1750,7 +1880,20 @@ fn request(
             match read_name(c, 1, n) {
                 Ok(take p) => {
                     let base = dir_handle(session, dir)
-                    open(mut fs, mut session, base, p, mode, false, None, modified, mut s, take c)
+                    let file_mode = masked_mode(fs, 0o666u16)
+                    open(
+                        mut fs,
+                        mut session,
+                        base,
+                        p,
+                        mode,
+                        file_mode,
+                        false,
+                        None,
+                        modified,
+                        mut s,
+                        take c,
+                    )
                 },
                 Error(e) => refuse(mut s, take c, e)
             }
@@ -1980,9 +2123,60 @@ fn request(
             let _ = answer(mut s, take c, Done)
         },
         NextEntries(entries: id, room: room) => next_entries(mut session, id, room, mut s, take c),
-        PosixMetadata(..)
-            | FilePosixMetadata(..)
-            | EffectiveUid(..) => refuse(mut s, take c, Denied),
+        PosixMetadata(dir: dir, path: n) => {
+            let found = match read_name(c, 1, n) {
+                Ok(take p) => target(fs, dir_handle(session, dir), p),
+                Error(e) => Error(e)
+            }
+            match found {
+                Ok(id) => posix_metadata_reply(mut fs, mut session, id, mut s, take c),
+                Error(e) => refuse(mut s, take c, e)
+            }
+        },
+        FilePosixMetadata(file: id) => {
+            let node = file_handle(session, id).node
+            posix_metadata_reply(mut fs, mut session, node, mut s, take c)
+        },
+        EffectiveUid(..) => {
+            let _ = answer(mut s, take c, EffectiveUid(fs.euid))
+        },
+        CreateMode(dir: dir, path: n, mode: mode) => {
+            if mode > 0o777u16 {
+                refuse(mut s, take c, Denied)
+            } else {
+                match read_name(c, 1, n) {
+                    Ok(take p) => {
+                        let base = dir_handle(session, dir)
+                        let file_mode = masked_mode(fs, mode)
+                        open(
+                            mut fs,
+                            mut session,
+                            base,
+                            p,
+                            CreateNew,
+                            file_mode,
+                            false,
+                            None,
+                            modified,
+                            mut s,
+                            take c,
+                        )
+                    },
+                    Error(e) => refuse(mut s, take c, e)
+                }
+            }
+        },
+        SetMode(file: id, mode: mode) => {
+            if mode > 0o777u16 {
+                refuse(mut s, take c, Denied)
+            } else {
+                let node = file_handle(session, id).node
+                if answer(mut s, take c, Done) {
+                    fs.nodes[node].mode = mode
+                    touch_change(mut fs, node, modified)
+                }
+            }
+        },
         Released(..) => ()
     }
 }
@@ -2003,7 +2197,7 @@ pub fn plant_link(mut fs: Fs, path: String, target: Bytes) -> Result[(), IoError
     if lookup(fs.nodes[dir], name) != None {
         return Error(Exists)
     }
-    let mut link = inode(false)
+    let mut link = inode(false, fs.euid, 0o777u16)
     link.link = clone(target)
     let now = view current(fs.nodes[dir])
     let mut entry = sim.fs_disk.revised(now, fs.sequence + 1, now.modified)
@@ -2026,6 +2220,21 @@ pub fn mount(
     let (dir, port) = provide.dir(bytes port_bytes)
     let server = task.spawn(tasks, bytes server_bytes, take image, take port, clock, run_mount)
     (dir, take server)
+}
+
+/// Like `mount`, granting the supplied public `DirRight`s on the served root.
+/// Rejects duplicate rights and host-path rights (`DiscoverCwd`, `ReadRoot`) with `Denied`.
+pub fn mount_with_rights(
+    tasks: Tasks,
+    clock: Clock,
+    take image: Fs,
+    rights: List[host.DirRight],
+    port_bytes: u64,
+    bytes server_bytes: u64,
+) -> Result[(Dir, Task[Fs]), IoError] {
+    let (dir, port) = provide.dir_with_rights(bytes port_bytes, rights)?
+    let server = task.spawn(tasks, bytes server_bytes, take image, take port, clock, run_mount)
+    Ok((dir, take server))
 }
 
 /// After clients finish using the mount, joins its server and applies a power
