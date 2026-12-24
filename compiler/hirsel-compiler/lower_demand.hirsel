@@ -5,14 +5,28 @@
 /// The mask of a result read whole.
 const EVERY: u64 = 18446744073709551615
 
-// `read[f]` is the result words of function `f` that some call reads, or EVERY. `holders`
-// gives, for each immutable local bound to the result of one such call, the function, and NONE
-// for any other. `inside` marks the expressions whose reads the expression or statement around
-// them accounts for.
+// What the body being read asks of the results it calls for. `read[f]` is the words of the result
+// of function `f` that it reads, or EVERY. `holders` gives, for each immutable local bound to the
+// result of one such call, the function, and NONE for any other. `inside` marks the expressions
+// whose reads the expression or statement around them accounts for.
 type Reads {
     read: List[u64],
     holders: List[u32],
-    inside: List[bool]
+    inside: List[bool],
+    // The functions the body names, each once.
+    named: List[u32],
+    seen: List[bool],
+}
+
+/// By body, each function it names whose result could lose words, with the words it reads or
+/// EVERY. The last row is what no function holds: the constants and the finalizers.
+pub type BodyReads: codec {
+    ends: List[u32],
+    reads: List[(u32, u64)],
+}
+
+pub fn no_body_reads() -> BodyReads {
+    BodyReads(ends: [], reads: [])
 }
 
 // The words of the result of a function that may leave some out, or zero. One of two words or
@@ -42,9 +56,14 @@ fn result_width(m: source.syntax.Module, c: check.Checked, i: u64) -> u64 {
 
 // By function, the result words its callers read. Only a plain result of `width[f]` words
 // can lose any: nothing releases it, and a copy of it owes nobody the words left out.
-fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u64]) -> List[u64] {
-    let mut r = Reads(read: ir.empty_list(), holders: [], inside: [])
-    let mut some = false
+fn demanded(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    width: List[u64],
+    rows: BodyReads,
+) -> List[u64] {
+    let mut read: List[u64] = list.with_capacity(list.len(width))
     for i in 0u64 .. list.len(width) {
         let sheds = width[i] > 2
             && width[i] < WIDE
@@ -52,9 +71,8 @@ fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u
             && !m.functions[i].private_kernel
             && !pinned(m, p, i)
             && types.plain(m, c.tys, c.field_ty, c.signatures[i].result)
-        some = some || sheds
         ir.push(
-            mut r.read,
+            mut read,
             if sheds {
                 0u64
             } else {
@@ -62,13 +80,129 @@ fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u
             },
         )
     }
-    if !some {
-        return replace(mut r.read, ir.empty_list())
+    let mut called: List[bool] = ir.empty_list()
+    ir.fill(mut called, list.len(read), false)
+    for (f, words) in rows.reads {
+        let at: u64 = int.widen(f)
+        called[at] = true
+        read[at] = read[at] | words
     }
-    let count = list.len(c.kind)
+    // What no expression calls, the lowering itself may.
+    for f in 0u64 .. list.len(called) {
+        if !called[f] {
+            read[f] = EVERY
+        }
+    }
+    take read
+}
+
+// What each body reads of the results it calls for. A body with its saved row takes it from
+// `saved`, and every other is read.
+fn body_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    idx: check.LoweringIndex,
+    saved: BodyReads,
+) -> BodyReads {
+    let nf = list.len(m.functions)
+    let mut out = no_body_reads()
+    let mut r = Reads(
+        read: ir.empty_list(),
+        holders: ir.empty_list(),
+        inside: ir.empty_list(),
+        named: ir.empty_list(),
+        seen: ir.empty_list(),
+    )
+    for f in 0u64 .. nf {
+        ir.push(mut r.read, unread_result(m, c, f))
+    }
     ir.fill(mut r.holders, list.len(c.local_ty), check.NONE)
-    ir.fill(mut r.inside, count, false)
-    for s in 0u64 .. list.len(m.stmts) {
+    ir.fill(mut r.inside, list.len(c.kind), false)
+    ir.fill(mut r.seen, nf, false)
+    for i in 0u64 .. nf {
+        let f = view m.functions[i]
+        if f.generics.len == 0 && !check.signature_only(f) && !kept_reads(idx, saved, i, mut out) {
+            read_nodes(m, c, mut r, check.written_nodes(m, f.body))
+            close_reads(m, c, mut r, mut out)
+        }
+        ir.push(mut out.ends, ir.narrow(list.len(out.reads)))
+    }
+    for d in m.constants {
+        if d.value.index != source.syntax.NO_BODY {
+            read_nodes(m, c, mut r, check.written_nodes(m, d.value))
+        }
+    }
+    for record in m.records {
+        if let Some(cleanup) = record.finalizer {
+            read_nodes(m, c, mut r, check.written_nodes(m, cleanup.body))
+        }
+    }
+    close_reads(m, c, mut r, mut out)
+    ir.push(mut out.ends, ir.narrow(list.len(out.reads)))
+    take out
+}
+
+// Gives body `i` the row that `saved` has of it, by the numbers its functions have now.
+fn kept_reads(idx: check.LoweringIndex, saved: BodyReads, i: u64, mut out: BodyReads) -> bool {
+    let Some(old) = check.kept_body(idx, i) else {
+        return false
+    }
+    // The last row is of no body.
+    if old + 1 >= list.len(saved.ends) {
+        return false
+    }
+    let held = list.len(out.reads)
+    let from: u64 = if old == 0 {
+        0
+    } else {
+        int.widen(saved.ends[old - 1])
+    }
+    for k in from .. int.widen(saved.ends[old]) {
+        let (f, words) = saved.reads[k]
+        let Some(now) = check.kept_callee(idx, f) else {
+            ir.truncate(mut out.reads, held)
+            return false
+        }
+        ir.push(mut out.reads, (now, words))
+    }
+    true
+}
+
+// No word read, or EVERY for a result whose size alone keeps it whole.
+fn unread_result(m: source.syntax.Module, c: check.Checked, f: u64) -> u64 {
+    let r = c.signatures[f].result
+    if m.functions[f].generics.len > 0 || r == types.NEVER {
+        return EVERY
+    }
+    let n = words(m, c, r)
+    if n > 2 && n < WIDE {
+        0
+    } else {
+        EVERY
+    }
+}
+
+// Adds a row's functions to `out` and clears them for the next body.
+fn close_reads(m: source.syntax.Module, c: check.Checked, mut r: Reads, mut out: BodyReads) {
+    while let Some(f) = ir.pop(mut r.named) {
+        let at: u64 = int.widen(f)
+        let none = unread_result(m, c, at)
+        if none != EVERY {
+            ir.push(mut out.reads, (f, r.read[at]))
+        }
+        r.read[at] = none
+        r.seen[at] = false
+    }
+}
+
+fn read_nodes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: Reads,
+    take nodes: check.BodyNodes,
+) {
+    for id in nodes.stmts {
+        let s: u64 = int.widen(id)
         match m.stmts[s] {
             Let(name: n, mutable: mutable, value: v, ..) => {
                 let Some(f) = narrow_call(m, c, r, v) else {
@@ -87,9 +221,10 @@ fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u
             _ => {}
         }
     }
-    for i in 0u64 .. count {
-        let e = source.syntax.ExprId(index: ir.narrow(i))
-        if c.kind[i] != check.FIELD && source.syntax.form(m, e) != source.syntax.MATCH_TAG {
+    for id in nodes.exprs {
+        let e = source.syntax.ExprId(index: id)
+        if c.kind[int.widen(id)] != check.FIELD
+            && source.syntax.form(m, e) != source.syntax.MATCH_TAG {
             continue
         }
         match source.syntax.expr(m, e) {
@@ -109,9 +244,8 @@ fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u
             _ => {}
         }
     }
-    let mut called: List[bool] = ir.empty_list()
-    ir.fill(mut called, list.len(r.read), false)
-    for i in 0u64 .. count {
+    for id in nodes.exprs {
+        let i: u64 = int.widen(id)
         let kind = c.kind[i]
         if kind != check.LOCAL
             && kind != check.FUNCTION
@@ -119,15 +253,17 @@ fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u
             && kind != check.FIELD {
             continue
         }
-        if kind == check.FUNCTION && int.widen(c.target[i]) < list.len(called) {
-            called[int.widen(c.target[i])] = true
+        let named = kind == check.FUNCTION || kind == check.FUNCTION_VALUE
+        if named && int.widen(c.target[i]) < list.len(r.seen) && !r.seen[int.widen(c.target[i])] {
+            r.seen[int.widen(c.target[i])] = true
+            ir.push(mut r.named, c.target[i])
         }
         if r.inside[i] {
             continue
         }
-        if let Some((f, at, t)) = part_of(m, c, r, source.syntax.ExprId(index: ir.narrow(i))) {
+        if let Some((f, at, t)) = part_of(m, c, r, source.syntax.ExprId(index: id)) {
             note_read(m, c, mut r, f, at, t)
-        } else if kind == check.FUNCTION || kind == check.FUNCTION_VALUE {
+        } else if named {
             // A named function can be called where no expression shows the read.
             let f: u64 = int.widen(c.target[i])
             if f < list.len(r.read) {
@@ -135,13 +271,6 @@ fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u
             }
         }
     }
-    // What no expression calls, the lowering itself may.
-    for f in 0u64 .. list.len(called) {
-        if !called[f] {
-            r.read[f] = EVERY
-        }
-    }
-    replace(mut r.read, ir.empty_list())
 }
 
 fn pinned(m: source.syntax.Module, p: Program, f: u64) -> bool {

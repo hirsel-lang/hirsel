@@ -356,32 +356,6 @@ fn inline_source(m: source.syntax.Module, c: check.Checked, id: u32) -> Option[(
     Some((stride, stride * n))
 }
 
-// The outermost expression of every item that has one, in ascending order, each above its
-// function or NONE for a constant or a finalizer. The parser and a generic copy both append an
-// item's outermost expression last, so an expression belongs to the first root not below it.
-fn item_roots(m: source.syntax.Module) -> List[u64] {
-    let mut roots: List[u64] = ir.empty_list()
-    for i in 0u64 .. list.len(m.functions) {
-        put_root(mut roots, m.functions[i].body, ir.narrow(i))
-    }
-    for k in 0u64 .. list.len(m.constants) {
-        put_root(mut roots, m.constants[k].value, check.NONE)
-    }
-    for r in m.records {
-        if let Some(cleanup) = r.finalizer {
-            put_root(mut roots, cleanup.body, check.NONE)
-        }
-    }
-    list.sort_ordered(mut roots)
-    roots
-}
-
-fn put_root(mut roots: List[u64], root: source.syntax.ExprId, function: u32) {
-    if root.index != source.syntax.NO_BODY {
-        ir.push(mut roots, (int.widen::[u32, u64](root.index) << 32) | int.widen(function))
-    }
-}
-
 // Whether an expression of this kind makes a view from an inline array or can receive one.
 fn may_lend(kind: u8) -> bool {
     kind == check.FUNCTION
@@ -423,7 +397,12 @@ fn note_loan(
 
 // A view made from an inline array points into the frame that made it. Record what each
 // function can lend from its own arrays and from those of the callees whose views it holds.
-fn plan_inline_loans(m: source.syntax.Module, c: check.Checked, mut p: Program) {
+fn plan_inline_loans(
+    m: source.syntax.Module,
+    c: check.Checked,
+    bodies: check.BodyRows,
+    mut p: Program,
+) {
     let n = list.len(p.header_counts)
     let nf = list.len(m.functions)
     // The last row stands for every function a callable value can reach.
@@ -433,29 +412,27 @@ fn plan_inline_loans(m: source.syntax.Module, c: check.Checked, mut p: Program) 
         ir.push(mut rows, ir.empty_list())
         ir.push(mut users, ir.empty_list())
     }
-    let mut lends = false
-    for kind in c.kind {
-        if kind == check.INLINE_VIEW || kind == check.INLINE_AS_LIST {
-            lends = true
-            break
-        }
-    }
-    if lends {
-        let roots = item_roots(m)
-        let mut next = 0u64
-        for at in 0u64 .. list.len(c.kind) {
-            if !may_lend(c.kind[at]) {
+    if check.any_lends(c, bodies) {
+        for i in 0u64 .. nf {
+            let f = view m.functions[i]
+            if f.generics.len > 0 || check.signature_only(f) {
                 continue
             }
-            while next < list.len(roots) && roots[next] >> 32 < at {
-                next += 1
+            if let Some((callees, by_value)) = check.lending_calls(bodies, i) {
+                for callee in callees {
+                    if p.header_counts[callee] != 0 {
+                        ir.push(mut users[callee], i)
+                    }
+                }
+                if by_value {
+                    ir.push(mut users[n], i)
+                }
+                continue
             }
-            if next == list.len(roots) {
-                break
-            }
-            let i = roots[next] & 4294967295
-            if i < nf && m.functions[i].generics.len == 0 {
-                note_loan(m, c, p, mut rows, mut users, i, ir.narrow(at))
+            for id in check.body_expressions(m, f.body) {
+                if may_lend(c.kind[int.widen(id)]) {
+                    note_loan(m, c, p, mut rows, mut users, i, id)
+                }
             }
         }
         // A closure's body also belongs to the function around it, and nothing marks where
@@ -504,6 +481,8 @@ fn plan_inline_loans(m: source.syntax.Module, c: check.Checked, mut p: Program) 
     }
     let _ = ir.pop(mut rows)
     for i in 0u64 .. n {
+        // The order the bodies were come to in says nothing of what they lend.
+        list.sort_ordered(mut rows[i])
         if p.header_counts[i] != 0 && !list.is_empty(rows[i]) {
             let t = c.signatures[i].result
             let headers = headers_for(m, c, t, view_result(m, c, i))
