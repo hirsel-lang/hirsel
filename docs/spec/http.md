@@ -202,6 +202,14 @@ socket that waited. With no free slot the supervisor
 closes immediately without a response. Refusals occupy their own population and never wait
 on a client in the supervisor.
 
+When requests arrive faster than the server can answer them, `std.http` gives none precedence
+by age. An admitted connection whose client keeps waiting gets its answers. Answers per second
+can fall far below the server's limit when clients give up and reconnect: the server learns that
+a client has left only when it next reads from or writes to that connection, which keeps its slot
+until then. New connections then meet a cap, and the slot wait takes part of the time their
+clients allow. Once every refusal slot is busy, further refused connections are closed without a
+503, and under lasting overload that can be most of them.
+
 For a Runner Front, intake reserves refusal capacity before it takes ownership of an
 arrival. When this capacity is occupied, the upstream owner retains the arrival. If the
 opening or session window refuses an accepted eligible request, the Front sends an empty
