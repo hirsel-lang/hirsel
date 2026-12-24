@@ -366,6 +366,38 @@ and rollback preserves the version floor. Use `rollback --revision REV
 `hirsel op decide @rollback.json`. Installation deployment, update and
 rollback all reject direct `--approve` options.
 
+#### The archive's bytes
+
+Counts, lengths and numbers are minimal unsigned LEB128, text and bytes carry a length before them, and a flag is one byte, 0 or 1. An App archive is the nine ASCII bytes `HIRSAPPAR`, version byte 1, the 32-byte App root, the header with its length before it, and the payload bodies. The header holds at most 8 MiB:
+
+1. A signed flag. When it is 1, the signed statement and the signature follow, each as counted bytes.
+2. The payload count, then one row for each payload: a kind byte, the 32-byte key, a compressed flag, the stored length, the SHA-256 digest of the stored bytes and the expanded length.
+
+Rows are in strictly increasing order of kind and key, and the bodies follow in the same order. Kind 6 is a library in one Zstandard frame, keyed by its library root. Kind 12 is the App record and occurs once. Kind 13 is a file, keyed by its SHA-256 digest. The root is the digest of the App record under the domain `hirsel.app-root.v1`. The signature and the compressed library frames stay outside it. An App archive isn't a [closure bundle](launch.md#content-addressed-publications), and a file that opens with that envelope's magic is refused as an App.
+
+The record carries the declaration digest, taken under the domain `hirsel.app-declaration.v2` over the App key and then the sites, facts, manifests, permission offers and publications. Each of these five is a count followed by its rows in increasing byte order. A manifest row is the member selector and the SHA-256 digest of its normalized manifest. A publication row is:
+
+| Field | Encoding |
+|---|---|
+| Configuration key | Text |
+| Digest of the published source tree | 32 bytes |
+| Assets | A flag, then the 32-byte asset generation digest when it is 1 |
+| Key of the captured Local Place | Text |
+
+#### Normalized manifests
+
+An App holds each manifest in a normalized form, so comments and layout never change the root. The value is written on one line as `pkg_v1.Package(…)` or `pkg_v1.Workspace(…)`, with `, ` between items and `: ` after a label. Text is quoted as Hirsel data: `"`, `\`, newline, carriage return and tab are written `\"`, `\\`, `\n`, `\r` and `\t`, any other character that Hirsel data refuses raw in quoted text as `\u{…}` with at least two lowercase hex digits and no other leading zeros, and every other character as itself. In a package:
+
+- Fields keep the order of the source manifest. Reordering them changes the root.
+- `tests`, `toolchain` and every field whose value is `None` are left out. A field that spells out a default stays.
+- `dependencies`, `foreign`, `sources` and `assets` are sorted by key. Keys compare as counted text, so a shorter key comes first when both are under 128 bytes. A repeated key is refused.
+- `Inherit` becomes the dependency that the workspace declares, and `WorkspaceCharge` becomes `ChargeV1`.
+- A `locator` becomes `Store`.
+
+A workspace keeps only `members`, `root_package` and `selections`. `members` lists the members that the App reaches, sorted, without the root package. `root_package` is present when the App reaches it. `selections` keeps the published packages that the App reaches, sorted by key as above, and is left out when none remain.
+
+`compiler.prepare_app` and `compiler.check_app` give an App the same root as `hirsel pack`, or refuse it. They refuse an App whose Host, Job or Local member declares `app_permissions`, and an App with an `app.publication`. Use `hirsel pack` for these.
+
 ### Static Place permission offers
 
 Expose a named Runner endpoint with `app.expose(app.endpoint(place, "numbers", app.Runner))`. The owning package can declare one `fn app_permissions() -> List[runner.PermissionOffer]` with a literal list as its entire body. The compiler reads the checked declaration without calling the function. Omission gives that member an empty list. The [two-Place example](../../tools/tests/fixtures/permissions/api/main.hirsel) binds an offer to a registered operation.

@@ -1300,6 +1300,7 @@ entries. A typed key is one kind byte followed by the 32 digest bytes. An entry 
 its typed key, its payload length in bytes and its payload. Counts and lengths are
 minimal unsigned LEB128 for u64. Entries are in strictly increasing byte order of
 typed key. The root occurs exactly once. The last payload ends at end of input.
+An App archive has its own envelope and magic ([Portable App archives](app.md#the-archives-bytes)).
 
 | Kind byte | Payload and digest |
 |---|---|

@@ -1,5 +1,5 @@
 // Pure in-memory App portable closure collection (`collect_portable`) and
-// `HIRSCLOS` v1 kind=12 archive reopening (`reopen_archive`) for the App requests.
+// App archive reopening (`reopen_archive`) for the App requests.
 
 type RawPayload {
     kind: u8,
@@ -306,6 +306,59 @@ type RowScan {
     perm_members: List[String],
 }
 
+// The worker writes no permission offers and no publications, so it refuses an App with either
+// instead of giving it a root that `hirsel pack` would not.
+fn refuse_unencoded(
+    rows: List[app_eval.AppProjectionRow],
+    pkg_by_sel: Map[String, app_codec.PkgMeta],
+    files_map: Map[String, Bytes],
+) -> Result[(), String] {
+    let mut checked: Map[String, bool] = map.new()
+    for r in rows {
+        if r.kind == 30u8 {
+            return Error("app.publication of \(r.key) is not supported here; pack this App with hirsel pack")
+        }
+        if r.kind != 1u8 && r.kind != 2u8 && r.kind != 13u8 {
+            continue
+        }
+        let Some(owner) = map.get(pkg_by_sel, r.package) else {
+            continue
+        }
+        if option.is_some(map.get(checked, r.package)) {
+            continue
+        }
+        map.insert(mut checked, clone(r.package), true)
+        for (spath, _) in owner.sources {
+            let Some(raw) = map.get(files_map, app_codec.join_sel(owner.selector, spath)) else {
+                continue
+            }
+            if declares_permissions(raw)? {
+                return Error("app_permissions in \(r.package) is not supported here; pack this App with hirsel pack")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn declares_permissions(raw: Bytes) -> Result[bool, String] {
+    let Some(text) = string.view_utf8(raw) else {
+        return Ok(false)
+    }
+    if !string.contains(text, "app_permissions") {
+        return Ok(false)
+    }
+    let Ok(take parsed) = source.syntax.read(clone(raw), app_codec.CONTENT_LIMIT) else {
+        return Error("permission source rejected")
+    }
+    for f in parsed.functions {
+        let span = source.lex.span_of(source.syntax.token(parsed, f.name))
+        if source.lex.spelled(parsed.source, span, "app_permissions") {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
 fn scan_app_rows(
     rows: List[app_eval.AppProjectionRow],
     referenced_roots: List[String],
@@ -562,7 +615,7 @@ fn collect_ceilings_and_libs(
                 return Error("invalid template dependency")
             }
         }
-        let norm_c = app_manifest.normalize_manifest(
+        let norm_c = source.app_manifest.portable_manifest(
             clone(craw),
             bfs.reached_sels,
             bfs.reached_selections,
@@ -644,7 +697,7 @@ fn collect_member_and_asset_files(
     mut ft: FileTable,
     mut manifests_list: List[(String, Inline[u8, 32])],
 ) -> Result[List[(String, Option[Inline[u8, 32]])], String] {
-    let root_bytes = app_manifest.normalize_manifest(
+    let root_bytes = source.app_manifest.portable_manifest(
         clone(root_manifest),
         reached_sels,
         reached_selections,
@@ -662,7 +715,7 @@ fn collect_member_and_asset_files(
         let m_copy = clone(meta)
         if sel != "." {
             let mpath = "\(sel)/hirsel.hdata"
-            let norm_m = app_manifest.normalize_manifest(
+            let norm_m = source.app_manifest.portable_manifest(
                 clone(m_copy.raw_manifest),
                 reached_sels,
                 reached_selections,
@@ -736,7 +789,7 @@ fn assemble_portable(
     standard: Bytes,
     app_key: String,
     rows: List[app_eval.AppProjectionRow],
-    sites: List[app_codec.SiteSlot],
+    sites: List[source.app_archive.Site],
     manifests_list: List[(String, Inline[u8, 32])],
     perm_members: List[String],
     minimum: (u64, u64, u64),
@@ -745,14 +798,37 @@ fn assemble_portable(
     ft: FileTable,
     mut libs_out: List[(Inline[u8, 32], Bytes)],
 ) -> app_codec.Portable {
-    let requirements = app_codec.encode_requirements(minimum, standard)
-    let declarations = app_codec.encode_declarations(
-        app_key,
-        rows,
-        sites,
-        manifests_list,
-        perm_members,
-    )
+    let requirements = source.app_archive.requirements(minimum, std.sha256.hash(standard))
+    let mut facts: List[source.app_archive.Fact] = list.with_capacity(list.len(rows))
+    for r in rows {
+        list.push(mut facts, source.app_archive.Fact(
+            kind: r.kind,
+            key: clone(r.key),
+            package: clone(r.package),
+            slot: clone(r.slot),
+            value: clone(r.value),
+            peer: clone(r.peer),
+            selector: clone(r.selector),
+            address: clone(r.address),
+            protocol: r.protocol,
+            required: r.required,
+            program: r.program,
+            amount: r.amount,
+        ))
+    }
+    // `refuse_unencoded` let no offer or publication through.
+    let mut permissions: List[(String, List[source.app_archive.PermissionOffer])] = list.new()
+    for member in perm_members {
+        list.push(mut permissions, (clone(member), list.new()))
+    }
+    let declarations = source.app_archive.declaration_digest(source.app_archive.Declarations(
+        key: clone(app_key),
+        sites: clone(sites),
+        facts: take facts,
+        manifests: clone(manifests_list),
+        permissions: take permissions,
+        publications: list.new(),
+    ))
 
     let mut rec: Bytes = list.new()
     bytebuf.append_uleb(mut rec, 1u64)
@@ -856,7 +932,7 @@ pub fn collect_portable(
     }
 
     let sites = app_codec.collect_sites(rows)?
-    let inherited = app_manifest.extract_workspace_inherited(clone(root_manifest))?
+    let inherited = source.app_manifest.inherited_dependencies(clone(root_manifest))?
     let ws_deps = app_manifest.parse_workspace_deps(clone(root_manifest))?
     let lock_opt = match map.get(files_map, "hirsel.lock") {
         Some(b) => Some(clone(b)),
@@ -864,6 +940,7 @@ pub fn collect_portable(
     }
     let published_sel = app_manifest.parse_selections(clone(root_manifest), lock_opt)?
     let ws = discover_workspace_index(clone(root_manifest), files_map, ws_deps)?
+    refuse_unencoded(rows, ws.pkg_by_sel, files_map)?
     let scan = scan_app_rows(rows, referenced_roots, ws.pkg_by_sel, files_map, dirs_map)?
     let mut bfs = bfs_workspace_members(scan.selectors, ws, published_sel)?
     if list.len(bfs.reached_sels) + list.len(scan.ceiling_sels) > app_codec.PACKAGE_LIMIT {
@@ -923,7 +1000,7 @@ pub fn collect_portable(
 }
 
 // ---------------------------------------------------------------------------
-// In-memory `HIRSCLOS` v1 kind=12 archive reopener
+// In-memory App archive reopener
 // ---------------------------------------------------------------------------
 
 pub fn reopen_archive(
@@ -936,7 +1013,7 @@ pub fn reopen_archive(
         return ReopenErr("empty App archive")
     }
     if list.len(archive_bytes) > app_codec.ARCHIVE_LIMIT
-        || !app_codec.is_app_prefix(archive_bytes) {
+        || !source.app_archive.is_app(archive_bytes) {
         return ReopenErr("unsupported or oversized App archive")
     }
     let mut body_at = 10u64
