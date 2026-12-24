@@ -4,9 +4,11 @@
 // them at once and has only the changed bodies ask again. Any other difference, and anything that
 // this cannot tell, leaves the check to begin as if nothing had been saved.
 
-// The parts of `Checkpoint.facts`: what `unpack_facts` reads, and a build's copies.
+// The parts of `Checkpoint.facts`: what `unpack_facts` reads, and a build's copies and the values
+// of its constants.
 const OWN_PART: u64 = 0
 const COPIES_PART: u64 = 1
+const VALUES_PART: u64 = 3
 
 fn join_facts(parts: List[(u64, Bytes)]) -> Bytes {
     let mut out: Bytes = ir.empty_list()
@@ -47,6 +49,7 @@ fn facts_part(buf: Bytes, kind: u64) -> Option[Bytes] {
 fn keep_resume(
     m: source.syntax.Module,
     c: Ctx,
+    selected: Option[MemberEntry],
     mut r: Recording,
     mut stats: compile_stats.CheckStats,
 ) {
@@ -64,6 +67,11 @@ fn keep_resume(
                 compile_stats.enter(mut stats.sections)
                 compile_stats.leave(mut stats.sections, ir.cat2("copies_unsaved_", why))
             }
+        }
+        if let Some(row) = view selected {
+            let kept = replace(mut r.values, ir.empty_list())
+            let values = if list.is_empty(kept) { pack_values(m, c, row) } else { take kept }
+            ir.push(mut parts, (VALUES_PART, take values))
         }
     }
     r.next.facts = join_facts(parts)
@@ -434,43 +442,55 @@ fn visit_body(
     Ok(take out)
 }
 
-// Has the walk of a build that went on from an earlier one read only the changed bodies, when
-// that build judged the same grants. Every function is where it was.
-fn resume_walk(
+// What the build that this one goes on from learned of each function. Every function is where it
+// was when the copies have the same names.
+fn earlier_facts(
     m: source.syntax.Module,
     c: Ctx,
     r: Recording,
+    names: List[String],
+) -> Option[SavedFacts] {
+    if !r.resumed || list.len(names) != list.len(m.functions) {
+        return None
+    }
+    let saved = unpack_facts(facts_part(r.previous.facts, OWN_PART)?)?
+    let declared = c.generic.functions
+    let Sealed(digest) = saved.head.copies else {
+        return None
+    }
+    if saved.head.declared != declared
+        || list.len(saved.facts.bits) != list.len(names)
+        || digest != seal_names(names, declared) {
+        return None
+    }
+    Some(take saved)
+}
+
+// Whether each of `n` functions may differ from what it was in the earlier build.
+fn changed_bodies(r: Recording, n: u64) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    for i in 0u64 .. n {
+        ir.push(mut out, i >= list.len(r.unchanged) || !r.unchanged[i])
+    }
+    take out
+}
+
+// Has the walk of a build that went on from an earlier one read only the changed bodies, when
+// that build judged the same grants.
+fn resume_walk(
+    r: Recording,
     entry: MemberEntry,
     scope: AuthorityScope,
-    names: List[String],
+    take earlier: Option[SavedFacts],
     mut w: FactsWalk,
 ) {
-    if !r.resumed || !w.wanted || entry.library || list.is_empty(names) {
+    let Some(SavedFacts(facts: take facts, head: take head)) = take earlier else {
         return
     }
-    let Some(take own) = facts_part(r.previous.facts, OWN_PART) else {
+    if !w.wanted || entry.library || head.guard != facts_guard(entry, scope) {
         return
     }
-    let Some(take saved) = unpack_facts(own) else {
-        return
-    }
-    let declared = c.generic.functions
-    if saved.head.guard != facts_guard(entry, scope)
-        || saved.head.declared != declared
-        || list.len(saved.facts.bits) != list.len(names)
-        || list.len(names) != list.len(m.functions) {
-        return
-    }
-    let Sealed(digest) = saved.head.copies else {
-        return
-    }
-    if digest != seal_names(names, declared) {
-        return
-    }
-    for i in 0u64 .. list.len(names) {
-        ir.push(mut w.read, i >= list.len(r.unchanged) || !r.unchanged[i])
-    }
-    let SavedFacts(facts: take facts, ..) = take saved
+    w.read = changed_bodies(r, list.len(facts.bits))
     w.earlier = Some(take facts)
 }
 
@@ -485,4 +505,133 @@ fn joined_facts(
         ir.push(mut places, i)
     }
     merge_rows(earlier, fresh, read, places, list.len(read))
+}
+
+// The words of each constant, and which of them stand for a place among `buffers`. Without
+// `whole` there are none.
+type KeptValues {
+    whole: bool,
+    rows: List[KeptWords],
+    buffers: List[Bytes]
+}
+
+type KeptWords {
+    words: List[u64],
+    leaves: List[types.StaticLeaf]
+}
+
+fn no_values() -> KeptValues {
+    KeptValues(whole: false, rows: [], buffers: [])
+}
+
+// The values that the earlier build found, when no constant runs a changed body. No declaration
+// changed since, nor the target, so under the same budgets each run would end as it did.
+fn kept_values(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut r: Recording,
+    selected: Option[MemberEntry],
+    earlier: Option[SavedFacts],
+) -> KeptValues {
+    ir.clear(mut r.values)
+    let Some(saved) = view earlier else {
+        return no_values()
+    }
+    let Some(entry) = view selected else {
+        return no_values()
+    }
+    let mut run: List[bool] = ir.empty_list()
+    ir.fill(mut run, list.len(m.functions), false)
+    constants_name(m, c, mut run)
+    if folds(saved.facts, run, saved.head.dropped, changed_bodies(r, list.len(run))) {
+        return no_values()
+    }
+    let Some(take part) = facts_part(r.previous.facts, VALUES_PART) else {
+        return no_values()
+    }
+    let Some(take found) = unpack_values(m, c, entry, part) else {
+        return no_values()
+    }
+    r.values = take part
+    take found
+}
+
+fn seal_budgets(entry: MemberEntry) -> Digest {
+    let mut buf: Bytes = ir.empty_list()
+    put_budgets(mut buf, entry)
+    digest_bytes(buf)
+}
+
+// Each string and frozen buffer once, in the order that the constants come to them, and behind
+// them the words of each constant.
+fn pack_values(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Bytes {
+    let mut places: Map[u64, u64] = map.new()
+    let mut buffers: Bytes = ir.empty_list()
+    let mut rows: Bytes = ir.empty_list()
+    for k in 0u64 .. list.len(c.const_words) {
+        let mut words = ir.dup(c.const_words[k])
+        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+        if !list.is_empty(words) {
+            let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
+        }
+        for leaf in leaves {
+            let cursor = words[leaf.leaf]
+            let next = map.len(places)
+            words[leaf.leaf] = option.unwrap_or(ir.map_get(places, cursor), next)
+            if words[leaf.leaf] == next {
+                ir.map_insert(mut places, cursor, next)
+                let at = static_offset(cursor)
+                let size: u64 = int.widen(ir.word_le::[u32](c.statics, at))
+                par_put_bytes(mut buffers, ir.slice_list(c.statics, at + 8, at + 8 + size))
+            }
+        }
+        put_var(mut rows, list.len(words))
+        for word in words {
+            put_var(mut rows, word)
+        }
+    }
+    let mut buf: Bytes = ir.empty_list()
+    put_digest(mut buf, seal_budgets(entry))
+    put_var(mut buf, map.len(places))
+    ir.extend(mut buf, buffers)
+    ir.extend(mut buf, rows)
+    take buf
+}
+
+fn unpack_values(
+    m: source.syntax.Module,
+    c: Ctx,
+    entry: MemberEntry,
+    buf: Bytes,
+) -> Option[KeptValues] {
+    let mut pos = 0u64
+    let mut ok = true
+    if rd_digest(buf, mut pos, mut ok) != seal_budgets(entry) {
+        return None
+    }
+    let mut buffers: List[Bytes] = ir.empty_list()
+    for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+        ir.push(mut buffers, par_rd_bytes(buf, mut pos, mut ok))
+    }
+    let mut rows: List[KeptWords] = ir.empty_list()
+    for k in 0u64 .. list.len(m.constants) {
+        let mut words: List[u64] = ir.empty_list()
+        for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+            ir.push(mut words, rd_var(buf, mut pos, mut ok))
+        }
+        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+        if !list.is_empty(words) {
+            let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)?
+        }
+        for leaf in leaves {
+            if words[leaf.leaf] >= list.len(buffers) {
+                return None
+            }
+        }
+        ir.push(mut rows, KeptWords(words: take words, leaves: take leaves))
+    }
+    if !ok || pos != list.len(buf) {
+        return None
+    }
+    Some(KeptValues(whole: true, rows: take rows, buffers: take buffers))
 }
