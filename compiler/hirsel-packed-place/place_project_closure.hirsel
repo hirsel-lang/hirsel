@@ -15,12 +15,21 @@ type Index {
     defs: Map[Hash, Def],
     named: Map[String, List[Hash]],
     slots: List[List[admission.publication.Binding]],
+    // The constants each body reads, which its last slots bind.
+    constants: List[List[String]],
     values: Map[Hash, admission.publication.ValueObject],
     debit: Option[Debit],
 }
 
 fn empty_index() -> Index {
-    Index(defs: map.new(), named: map.new(), slots: [], values: map.new(), debit: None)
+    Index(
+        defs: map.new(),
+        named: map.new(),
+        slots: [],
+        constants: [],
+        values: map.new(),
+        debit: None,
+    )
 }
 
 pkg type Closure {
@@ -41,17 +50,36 @@ pkg fn bind_constants(
     if start + list.len(body.constants) != list.len(slots) {
         return Error(admission.publication.Unsupported("slot count"))
     }
-    for i in 0u64 .. list.len(body.constants) {
-        let admission.publication.Value(pin) = slots[start + i] else {
-            return Error(admission.publication.Unsupported("constant binding"))
-        }
-        let Some(value) = map.get(values, pin) else {
-            return Error(admission.publication.Missing(admission.publication.digest_key(pin)))
-        }
-        for k in 0u64 .. list.len(body.module.statics) {
-            if let Some(path) = clone(body.module.statics[k].constant) {
-                if path == body.constants[i] {
-                    body.module.statics[k].aggregate = clone(value.nodes)
+    bind_statics(mut body.module, body.constants, slots, values)
+}
+
+fn constant_value(
+    slot: admission.publication.Binding,
+    values: Map[Hash, admission.publication.ValueObject],
+) -> Result[View[admission.publication.ValueObject], Fault] in values {
+    let admission.publication.Value(pin) = slot else {
+        return Error(admission.publication.Unsupported("constant binding"))
+    }
+    let Some(value) = map.get(values, pin) else {
+        return Error(admission.publication.Missing(admission.publication.digest_key(pin)))
+    }
+    Ok(value)
+}
+
+// The last slots of a body bind its constants, in order.
+fn bind_statics(
+    mut m: admission.publication.Module,
+    constants: List[String],
+    slots: List[admission.publication.Binding],
+    values: Map[Hash, admission.publication.ValueObject],
+) -> Result[(), Fault] {
+    let start = list.len(slots) - list.len(constants)
+    for i in 0u64 .. list.len(constants) {
+        let value = constant_value(slots[start + i], values)?
+        for k in 0u64 .. list.len(m.statics) {
+            if let Some(path) = clone(m.statics[k].constant) {
+                if path == constants[i] {
+                    m.statics[k].aggregate = clone(value.nodes)
                 }
             }
         }
@@ -59,9 +87,10 @@ pkg fn bind_constants(
     Ok(())
 }
 
-// The original decode checked the body hash and charged the recipe's edges.
-// Re-reading an immutable input has its own temporary debit, with the same
-// ceilings. Explicit roots and specialized startup bodies are already resident.
+// bind_closure checked these bytes against the recipe's hash, and they were
+// decoded in full before that. Re-reading them has its own temporary debit, with
+// the same ceilings. Explicit roots and specialized startup bodies are already
+// resident.
 fn load(raw: Bodies, bodies: List[Admitted], index: Index, i: u64) -> Result[Admitted, String] {
     if i >= list.len(raw.rows) {
         return Ok(clone(bodies[i - list.len(raw.rows)]))
@@ -71,12 +100,11 @@ fn load(raw: Bodies, bodies: List[Admitted], index: Index, i: u64) -> Result[Adm
     }
     let mut d = clone(base)
     let data = body_bytes(raw, i)
-    let mut body = admission.publication.decode_body(data, mut d)
+    let mut m = admission.publication.reread_body(data, mut d) ?=> |f| admit_serving.fault_text(f)
+    bind_statics(mut m, index.constants[i], index.slots[i], index.values)
         ?=> |f| admit_serving.fault_text(f)
-    bind_constants(mut body, index.slots[i], index.values) ?=> |f| admit_serving.fault_text(f)
-    let placements = admission.publication.type_placements(data, body.module, mut d)
+    let placements = admission.publication.type_placements(data, m, mut d)
         ?=> |f| admit_serving.fault_text(f)
-    let admission.publication.DecodedBody(module: take m, ..) = take body
     Ok(Admitted(raw: clone(data), module: take m, placements: take placements))
 }
 
@@ -94,9 +122,71 @@ fn insert_binding(
     Ok(())
 }
 
+type Defined {
+    name: String,
+    identity: Hash,
+    function: u64,
+    flags: u8,
+}
+
+// What binding a recipe reads from one decoded body. It doesn't depend on
+// the body's slots, so admission can supply it while it holds the body.
+pkg type BodyFacts {
+    identity: admission.publication.Identity,
+    functions: List[Defined],
+    // Each called or named member, with the member that uses it.
+    calls: List[(Hash, Hash)],
+    descriptors: List[(String, Hash, Bytes)],
+    adapter: bool,
+    external: u64,
+    builtins: List[String],
+    constants: List[String],
+}
+
+pkg fn body_facts(
+    raw: Bytes,
+    body: admission.publication.DecodedBody,
+    mut d: Debit,
+) -> Result[BodyFacts, Fault] {
+    let m = view body.module
+    let id = admission.publication.function_identity(raw, m, 0)?
+    let placements = admission.publication.type_placements(raw, m, mut d)?
+    let mut functions: List[Defined] = []
+    let mut adapter = false
+    for f in 0u64 .. list.len(m.functions) {
+        if option.is_none(m.functions[f].body) {
+            continue
+        }
+        let (take name, key) = instance(m, f) ?=> |why| admission.publication.Binding(take why)
+        let flags = m.functions[f].flags
+        adapter = adapter || flags & PACK_EXPORT_FLAG != 0
+        list.push(mut functions, Defined(name: take name, identity: key, function: f, flags: flags))
+    }
+    Ok(BodyFacts(
+        identity: take id,
+        functions: take functions,
+        calls: callers(raw, m) ?=> |why| admission.publication.Binding(take why),
+        descriptors: descriptors(raw, m, placements)
+            ?=> |why| admission.publication.Binding(take why),
+        adapter: adapter,
+        external: list.len(body.external),
+        builtins: clone(body.builtins),
+        constants: clone(body.constants),
+    ))
+}
+
 // The launcher sends admitted bodies in recipe order. The frame supplies the
 // checked group addresses and computed values missing from a bare body.
-pkg fn bind_closure(c: Bundle, raw: Bodies, len: u64, mut d: Debit) -> Result[Closure, Fault] {
+// `facts` holds what admission read from this candidate's bodies, by ordinal.
+// A body without facts is decoded here.
+pkg fn bind_closure(
+    c: Bundle,
+    raw: Bodies,
+    len: u64,
+    take given: List[Option[BodyFacts]],
+    mut d: Debit,
+) -> Result[Closure, Fault] {
+    let mut facts = take given
     let _ = admission.publication.exact_listing(c, mut d)?
     let r = view c.recipe
     if list.len(raw.rows) != list.len(r.bodies) {
@@ -151,37 +241,68 @@ pkg fn bind_closure(c: Bundle, raw: Bodies, len: u64, mut d: Debit) -> Result[Cl
         let Some(binding) = map.get(bindings, hash) else {
             return Error(admission.publication.Missing(admission.publication.digest_key(hash)))
         }
-        let held = d.decoded
-        let mut body = admission.publication.decode_body(data, mut d)?
-        bind_constants(mut body, binding.slots, values)?
-        let id = admission.publication.function_identity(data, body.module, 0)?
+        let mut known: Option[BodyFacts] = None
+        if i < list.len(facts) {
+            known = replace(mut facts[i], None)
+        }
+        let row = if let Some(take f) = known {
+            take f
+        } else {
+            let held = d.decoded
+            let body = admission.publication.decode_body(data, mut d)?
+            let f = body_facts(data, body, mut d)?
+            // Only the decoded table storage dies here. Member and edge charges
+            // continue accumulating over the complete recipe.
+            d.decoded = held
+            take f
+        }
+        let BodyFacts(
+            identity: take id,
+            functions: take functions,
+            calls: take calls,
+            descriptors: take found,
+            adapter,
+            external,
+            builtins: take builtins,
+            constants: take constants,
+        ) = take row
+        let start = external + list.len(builtins)
+        if start + list.len(constants) != list.len(binding.slots) {
+            return Error(admission.publication.Unsupported("slot count"))
+        }
+        for k in start .. list.len(binding.slots) {
+            let _ = constant_value(binding.slots[k], values)?
+        }
         let key = member(id)
         if option.is_some(map.get(result.addresses, key)) {
             return Error(admission.publication.Conflict(take id))
         }
         map.insert(mut result.addresses, key, binding.address)
-        for j in 0u64 .. list.len(body.builtins) {
-            let admission.publication.Builtin(n) = binding.slots[list.len(body.external) + j] else {
+        for j in 0u64 .. list.len(builtins) {
+            let admission.publication.Builtin(n) = binding.slots[external + j] else {
                 return Error(admission.publication.Binding("builtin semantics"))
             }
-            map.insert(mut result.builtins, clone(body.builtins[j]), n)
+            map.insert(mut result.builtins, clone(builtins[j]), n)
         }
-        let placements = admission.publication.type_placements(data, body.module, mut d)?
-        let admission.publication.DecodedBody(module: take m, ..) = take body
-        let a = Admitted(raw: clone(data), module: take m, placements: take placements)
-        define(a.module, i, mut result.index) ?=> |why| admission.publication.Binding(take why)
-        callers(a, mut result.users) ?=> |why| admission.publication.Binding(take why)
-        descriptors(a, mut result.descriptors) ?=> |why| admission.publication.Binding(take why)
-        for f in a.module.functions {
-            if f.flags & PACK_EXPORT_FLAG != 0 && option.is_some(f.body) {
-                list.push(mut result.adapters, i)
-                break
-            }
+        for f in functions {
+            add_definition(
+                f.name,
+                f.identity,
+                Def(body: i, function: f.function, flags: f.flags),
+                mut result.index,
+            )
+        }
+        for (target, caller) in calls {
+            add_caller(target, caller, mut result.users)
+        }
+        for take row in found {
+            list.push(mut result.descriptors, take row)
+        }
+        if adapter {
+            list.push(mut result.adapters, i)
         }
         list.push(mut result.index.slots, clone(binding.slots))
-        // Only the decoded table storage dies here. Member and edge charges
-        // continue accumulating over the complete recipe.
-        d.decoded = held
+        list.push(mut result.index.constants, take constants)
     }
     // Both assembly routes bind here, whether or not the caller admitted the recipe.
     for e in r.exports {
@@ -274,8 +395,13 @@ fn builtin_revision(id: admission.publication.Identity, version: u32) -> Hash {
     code_revision(parts("hirsel.code-builtin.v1", [take data]))
 }
 
-fn descriptors(a: Admitted, mut out: List[(String, Hash, Bytes)]) -> Result[(), String] {
-    for function in a.module.functions {
+fn descriptors(
+    raw: Bytes,
+    m: admission.publication.Module,
+    placements: List[Option[admission.publication.Placement]],
+) -> Result[List[(String, Hash, Bytes)], String] {
+    let mut out: List[(String, Hash, Bytes)] = []
+    for function in m.functions {
         let Some(b) = view function.body else {
             continue
         }
@@ -284,20 +410,16 @@ fn descriptors(a: Admitted, mut out: List[(String, Hash, Bytes)]) -> Result[(), 
                 continue
             }
             let refs = view inst.operands.refs
-            let (name, key) = instance(a.module, int.widen(refs[1].id))?
-            let item = view a.module.statics[int.widen(refs[2].id)]
-            if a.raw[item.row.start] != 0 {
+            let (name, key) = instance(m, int.widen(refs[1].id))?
+            let item = view m.statics[int.widen(refs[2].id)]
+            if raw[item.row.start] != 0 {
                 return Error("nonliteral descriptor identity")
             }
-            let (
-                _,
-                identity,
-                _,
-            ) = core_direct.materialize(a.raw, a.module.tables.shapes, a.placements, item)?
+            let (_, identity, _) = core_direct.materialize(raw, m.tables.shapes, placements, item)?
             list.push(mut out, (take name, key, take identity))
         }
     }
-    Ok(())
+    Ok(take out)
 }
 
 pkg fn descriptor_pins(raw: Bodies, c: Closure) -> Result[Map[Hash, Pinned], String] {
