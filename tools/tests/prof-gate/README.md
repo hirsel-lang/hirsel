@@ -28,6 +28,8 @@ Each case prints one line, and any `RED` or `BUSY` line fails the gate:
 works out each share from those numbers. `count.c` first checks them with the processor's own
 counters. Where a machine has none, the cases that need them are gaps. Other modes of `known`
 sleep, allocate lists of a stated number and size, read files, exit with 3 or do nothing.
+A case attaches only after `known` itself has printed that it runs, never while the script that
+starts it does.
 `tape`, `copy` and `residue` give known answers for the other commands.
 
 `answers.hirsel` holds the tolerances, each with the reason for its size. If a case fails,
