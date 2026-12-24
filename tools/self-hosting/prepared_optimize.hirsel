@@ -1,0 +1,402 @@
+// `hirsel optimize`: one compiled function's machine code as a draft to edit, and the selection
+// of the edited code that `hirsel build --release --selection` then uses.
+
+const BASELINE: String = "baseline"
+
+const SOURCE: String = "function.s"
+
+const MAGIC: String = "HIRSELAS1\n"
+
+const DRAFT_LIMIT: u64 = 67108864
+
+type Draft {
+    id: String,
+    baseline: assembly.Baseline,
+    lines: List[assembly.Line],
+    edited: String
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    match name {
+        "optimize extract" => extract(d, t, launcher, commands, request),
+        "optimize inspect" => inspect(d, commands, request),
+        "optimize select" => select(d, launcher, commands, request),
+        _ => render.unserved(name),
+    }
+}
+
+fn option_of(
+    commands: List[table.Command],
+    request: parse.Request,
+    flag: String,
+) -> Option[String] {
+    startup_cmds.cli_opt_value(commands, request, flag)
+}
+
+fn given_json(commands: List[table.Command], request: parse.Request) -> bool {
+    parse.has_option(commands, request, "--json")
+}
+
+fn misused(command: String, json: bool, field: String, why: String) -> render.Output {
+    compiler_flags_core.invalid_output(command, "execute", json, Some(clone(field)), why)
+}
+
+fn refused(command: String, contract: String, json: bool, why: String) -> render.Output {
+    render.refusal_output(json, command, contract, Class(Negative()), "refused", why, None)
+}
+
+fn answered(
+    command: String,
+    contract: String,
+    kind: String,
+    json: bool,
+    result: String,
+    text: String,
+) -> render.Output {
+    let effect = if contract == "execute" {
+        "committed"
+    } else {
+        "none"
+    }
+    render.Output(
+        status: 0,
+        out: if json {
+            "{\"v\":2,\"command\":\(std.json.quote(command)),\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(effect)\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        } else {
+            clone(text)
+        },
+        err: "",
+    )
+}
+
+// The draft's lines, with each instruction as the disassembler has it.
+fn lines_of(b: assembly.Baseline) -> Result[List[assembly.Line], assembly.Fault] {
+    let code = assembly.code_bytes(b.member)
+    let found = disasm.x86_64(code, 0)
+    let mut texts: List[Option[String]] = []
+    let mut k = 0u64
+    for (at, len) in assembly.instructions(b)? {
+        while k < list.len(found.insns) && found.insns[k].offset < at {
+            k += 1
+        }
+        if k < list.len(found.insns)
+            && found.insns[k].offset == at
+            && found.insns[k].length == len {
+            list.push(mut texts, Some(clone(found.insns[k].text)))
+        } else {
+            list.push(mut texts, None)
+        }
+    }
+    assembly.listing(b, texts)
+}
+
+fn baseline_bytes(b: assembly.Baseline) -> Result[Bytes, String] {
+    let codec: std.codec.Codec[assembly.Baseline] = std.codec.of()
+    let mut out = clone(string.as_bytes(MAGIC))
+    std.codec.encode(codec, mut out, b) ?=> |_| "the function is too large to write"
+    Ok(take out)
+}
+
+fn read_draft(d: Dir, path: String) -> Result[Draft, String] waits {
+    let raw = compiler_flags_cli.read_any_file(d, "\(path)/\(BASELINE)", DRAFT_LIMIT)?
+    let source = compiler_flags_cli.read_any_file(d, "\(path)/\(SOURCE)", DRAFT_LIMIT)?
+    let start = string.byte_len(MAGIC)
+    let codec: std.codec.Codec[assembly.Baseline] = std.codec.of()
+    if !std.list.starts_with(raw, string.as_bytes(MAGIC)) {
+        return Error("\(path)/\(BASELINE) is not a baseline of this toolchain")
+    }
+    let baseline = std.codec.decode_at(codec, raw, start)
+        ?=> |_| "\(path)/\(BASELINE) is not a baseline of this toolchain"
+    let Ok(take edited) = string.from_utf8(take source) else {
+        return Error("\(path)/\(SOURCE) is not UTF-8")
+    }
+    let lines = lines_of(baseline) ?=> |f| "\(path)/\(BASELINE): \(assembly.fault_text(f))"
+    Ok(Draft(
+        id: assembly.digest(raw),
+        baseline: clone(baseline),
+        lines: take lines,
+        edited: take edited,
+    ))
+}
+
+fn contract_json(b: assembly.Baseline) -> String {
+    let c = view b.contract
+    let mut names = ""
+    for r in c.references {
+        if !string.is_empty(names) {
+            string.push(mut names, ",")
+        }
+        std.json.push_quoted(mut names, r)
+    }
+    "\"package\":\(std.json.quote(c.package)),\"function\":\(std.json.quote(c.function)),\"signature\":\(std.json.quote(c.signature)),\"instance\":\(std.json.quote(c.instance)),\"target\":\(std.json.quote(c.target)),\"abi\":\(std.json.quote(c.abi)),\"features\":\(std.json.quote(c.features)),\"plan\":\(std.json.quote(c.plan)),\"references\":[\(names)],\"original\":\(std.json.quote(c.stock)),\"original_bytes\":\(list.len(assembly.code_bytes(b.member)))"
+}
+
+fn extract(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let command = "optimize extract"
+    let json = given_json(commands, request)
+    let (Some(package), 1) = (view request.positional, list.len(request.arguments)) else {
+        return misused(command, json, "function", "expected PACKAGE and MODULE.FUNCTION")
+    }
+    let selector = view request.arguments[0]
+    if !parse.has_option(commands, request, "--release") {
+        return misused(
+            command,
+            json,
+            "--release",
+            "only release code can be extracted: add --release",
+        )
+    }
+    let Some(out) = option_of(commands, request, "-o") else {
+        return misused(command, json, "-o", "expected -o DRAFT, a new directory")
+    }
+    if string.ends_with(package, ".hirsel") {
+        return misused(command, json, "package", "expected a package directory")
+    }
+    if let Ok(_) = driver.open_operand(d, out) {
+        return refused(
+            command,
+            "execute",
+            json, "\(out) is there already: -o names a new directory",
+        )
+    }
+    let mut words: List[String] = ["build", clone(package)]
+    for given in request.options {
+        let flag = table.option_name(commands[request.command], given.option)
+        if flag == "-o" || flag == "--json" {
+            continue
+        }
+        list.push(mut words, clone(flag))
+        if let Some(value) = given.value {
+            list.push(mut words, clone(value))
+        }
+    }
+    let Invoke(take parsed) = parse.parse(commands, words) else {
+        return misused(command, json, "arguments", "invalid build options")
+    }
+    let mut build = take parsed
+    let plan = driver_call.resolve_build(d, t, commands, build, prepared_run.host_triple())
+    match take plan {
+        Ok(take resolved) => {
+            let mut plan = take resolved
+            if plan.triple != "x86_64-unknown-linux-gnu" {
+                return refused(
+                    command,
+                    "execute",
+                    json, "\(plan.triple) code can't be extracted yet",
+                )
+            }
+            plan.assembly = Some(compiler_flags_core.ExtractAssembly(clone(selector)))
+            build.native = Some(take plan)
+        },
+        Error(why) => return misused(command, json, "request", why),
+    }
+    // The build a plain `hirsel build --release` makes, apart from its caches.
+    let mut fixtures: List[prepared_run.HeldFixture] = []
+    let emission = match driver.serve(d, t, launcher, commands, build, mut fixtures) {
+        Emitted(take emission) => take emission,
+        Shown(shown) => return refused(command, "execute", json, render.bare_reason(shown.err)),
+        Handed(_) => return refused(command, "execute", json, "expected an executable build"),
+    }
+    let driver.Emission(counts: Some(counts), ..) = emission else {
+        return refused(command, "execute", json, "the build has no report")
+    }
+    let Some(Extracted(found)) = view counts.assembly else {
+        return refused(command, "execute", json, "the build did not extract the function")
+    }
+    let mut baseline = clone(found)
+    baseline.compiler = prepared_run.compiler_hex(launcher)
+    match write_draft(d, out, baseline) {
+        Ok(
+            id,
+        ) => answered(
+            command,
+            "execute",
+            "Extracted",
+            json, "{\"draft\":\(std.json.quote(out)),\"baseline\":\"\(id)\",\(contract_json(baseline))}", "\(baseline.contract.function): \(list.len(assembly.code_bytes(baseline.member))) bytes in \(out)/\(SOURCE)\n",
+        ),
+        Error(why) => refused(command, "execute", json, why),
+    }
+}
+
+// Writes `path`, inside the working directory or not, with the directories it needs.
+fn write_file(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    let inside = match self_host.workspace_relative(d, path) {
+        Ok(given) => compiler_flags_core.normalize_rel(given),
+        Error(_) => None,
+    }
+    let Some(rel) = inside else {
+        self_host.write_outside(d, path, data, false) ?=> |_| "cannot write \(path)"
+        return Ok(())
+    }
+    let mut folder: Option[Dir] = None
+    if let Some(sub) = std.path.parent(rel) {
+        folder = Some(std.dir.create_dir_all(d, sub) ?=> |_| "cannot write \(path)")
+    }
+    let leaf = std.path.name(rel)
+    let saved = match view folder {
+        Some(held) => std.file.replace(held, leaf, data),
+        None => std.file.replace(d, leaf, data),
+    }
+    match saved {
+        Ok(()) => Ok(()),
+        Error(_) => Error("cannot write \(path)"),
+    }
+}
+
+// Writes a draft and reads it back. It is only left there when its unchanged text gives the very
+// bytes the compiler made.
+fn write_draft(d: Dir, out: String, b: assembly.Baseline) -> Result[String, String] waits {
+    let raw = baseline_bytes(b)?
+    let id = assembly.digest(raw)
+    let lines = lines_of(b)
+        ?=> |f| "\(b.contract.function) can't be shown as assembly: \(assembly.fault_text(f))"
+    let text = assembly.render(lines, id)
+    let unchanged = assembly.propose(b, lines, id, text) ?=> |f| assembly.fault_text(f)
+    if unchanged != assembly.Reencoded([]) {
+        return Error("\(b.contract.function) does not read back as the same code")
+    }
+    let files: List[
+        (String, Bytes),
+    ] = [(BASELINE, take raw), (SOURCE, clone(string.as_bytes(text)))]
+    for (leaf, data) in files {
+        write_file(d, "\(out)/\(leaf)", data)?
+    }
+    Ok(take id)
+}
+
+type Judged {
+    kind: String,
+    size: u64,
+    selection: Option[assembly.Selection],
+    ground: Option[assembly.Ground]
+}
+
+fn judged(draft: Draft, compiler: String) -> Result[Judged, String] {
+    let asked = assembly.propose(draft.baseline, draft.lines, draft.id, draft.edited)
+        ?=> |f| assembly.fault_text(f)
+    if asked == assembly.Reencoded([]) {
+        return Ok(Judged(
+            kind: "unchanged",
+            size: list.len(assembly.code_bytes(draft.baseline.member)),
+            selection: None,
+            ground: None,
+        ))
+    }
+    let size = match asked {
+        Written(code) => list.len(code),
+        Reencoded(choices) => {
+            let m = assembly.rebuild(draft.baseline.member, choices) ?=> |f| assembly.fault_text(f)
+            list.len(assembly.code_bytes(m))
+        },
+    }
+    let (
+        take selection,
+        take ground,
+    ) = assembly.select(draft.baseline, clone(asked), compiler) ?=> |f| assembly.fault_text(f)
+    Ok(Judged(
+        kind: "established",
+        size: size,
+        selection: Some(take selection),
+        ground: Some(take ground),
+    ))
+}
+
+fn judged_json(draft: Draft, j: Judged) -> String {
+    let ground = match view j.ground {
+        Some(g) => ",\(driver_call.ground_json(g))",
+        None => "",
+    }
+    let selected = match view j.selection {
+        Some(s) => std.json.quote(s.selected),
+        None => "null",
+    }
+    "\"baseline\":\"\(draft.id)\",\(contract_json(draft.baseline)),\"verification\":\"\(j.kind)\",\"selected\":\(selected),\"bytes\":\(j.size)\(ground),\"performance\":\"unmeasured\""
+}
+
+fn judged_text(draft: Draft, j: Judged) -> String {
+    let was = list.len(assembly.code_bytes(draft.baseline.member))
+    match view j.ground {
+        Some(
+            g,
+        ) => "\(draft.baseline.contract.function): \(was) bytes to \(j.size) (\(driver_call.ground_text(g)))\n",
+        None => "\(draft.baseline.contract.function): unchanged, \(was) bytes\n",
+    }
+}
+
+fn inspect(d: Dir, commands: List[table.Command], request: parse.Request) -> render.Output waits {
+    let command = "optimize inspect"
+    let json = given_json(commands, request)
+    let Some(path) = view request.positional else {
+        return render.required(command, "draft", "expected DRAFT", json)
+    }
+    let draft = match read_draft(d, path) {
+        Ok(take draft) => take draft,
+        Error(why) => return refused(command, "read", json, why),
+    }
+    match judged(draft, draft.baseline.compiler) {
+        Ok(
+            j,
+        ) => answered(
+            command,
+            "read",
+            "Inspected",
+            json, "{\(judged_json(draft, j))}",
+            judged_text(draft, j),
+        ),
+        Error(why) => refused(command, "read", json, "\(path)/\(SOURCE): \(why)"),
+    }
+}
+
+fn select(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let command = "optimize select"
+    let json = given_json(commands, request)
+    let Some(path) = view request.positional else {
+        return misused(command, json, "draft", "expected DRAFT")
+    }
+    let Some(out) = option_of(commands, request, "-o") else {
+        return misused(command, json, "-o", "expected -o SELECTION, a file to write")
+    }
+    let draft = match read_draft(d, path) {
+        Ok(take draft) => take draft,
+        Error(why) => return refused(command, "execute", json, why),
+    }
+    let j = match judged(draft, prepared_run.compiler_hex(launcher)) {
+        Ok(take j) => take j,
+        Error(why) => return refused(command, "execute", json, "\(path)/\(SOURCE): \(why)"),
+    }
+    let Some(chosen) = view j.selection else {
+        return refused(
+            command,
+            "execute",
+            json, "\(path)/\(SOURCE) is unchanged, so there is nothing to select",
+        )
+    }
+    let text = assembly.render_selection(chosen)
+    if let Error(why) = write_file(d, out, string.as_bytes(text)) {
+        return refused(command, "execute", json, why)
+    }
+    answered(
+        command,
+        "execute",
+        "Selected",
+        json, "{\"selection\":\(std.json.quote(out)),\(judged_json(draft, j))}", "\(judged_text(draft, j))wrote \(out)\n",
+    )
+}

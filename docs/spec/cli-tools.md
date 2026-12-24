@@ -198,6 +198,57 @@ on the rollback command.
 |---|---|
 | `hirsel debug bundle [package-dir] --out FILE [--entry DEFINITION] [--target TRIPLE]` | Writes the lowered CoreIR an entry reaches, its debug map and its source text to one [debug bundle](../debug-bundle.md), and prints the entry's code revision and `FILE`. A refused package exits 2 and writes no file. |
 
+## Optimize commands
+
+These read and replace the machine code of one compiled function, for x86-64 Linux release
+builds.
+
+| Command | Result |
+|---|---|
+| `hirsel optimize extract PACKAGE MODULE.FUNCTION[@INSTANCE] --release -o DRAFT [--json]` | Compiles the program as `hirsel build --release` does, and writes the function's code to the new directory `DRAFT`. It takes the build's `--entry`, `--grant`, `--dir`, `--package-store`, `--locked`, `--offline` and `--frozen`. It reads and writes no cache. |
+| `hirsel optimize inspect DRAFT [--json]` | Shows which function the draft is of, and whether its edited code can be used. It writes nothing. |
+| `hirsel optimize select DRAFT -o SELECTION [--json]` | Writes the edited code to `SELECTION`, for [`hirsel build --selection`](cli.md#selected-assembly). An unchanged draft and code that can't be used exit 1 and write no file. |
+
+`extract` needs a function with code of its own. It refuses one that the program doesn't use and
+one that is only embedded in its callers, and says which it is.
+When a generic function has several instances, it lists them: add `@` and the start of the
+instance's digest to choose one.
+
+A draft has two files. `baseline` holds the compiler's code, the lowered body, and what they
+depend on. Leave it as it is. `function.s` is the same code as text, with labels in place of
+branch distances and the source place of each part, and is yours to edit. An unchanged
+`function.s` gives back the compiler's code byte for byte.
+
+You can edit it in two ways:
+
+- **Choose another encoding.** Change `dword` to `byte` on an operand that fits in a signed byte, or
+  `near` to `short` on a branch whose label is in reach. This works on any function, with calls,
+  loops and failure sites. The compiler makes its own code again with that choice, and moves
+  the rest to match.
+- **Write other code**, up to a whole new algorithm. The compiler compares it with the lowered body
+  for every value of the arguments and of the registers, and requires the same result, the
+  same success status and the same preserved registers and stack. It either establishes this,
+  gives an input for which the code differs, or says which part it can't decide. Undecided code
+  is refused.
+
+New code has these limits. The function takes integers and `Bool`s and returns one, calls
+nothing, reads no memory and has no loop. The code uses only registers and forward jumps. An
+instruction outside the checker's model is refused, and so is code that needs a processor
+feature beyond the target's. A proof from another tool is not accepted yet.
+
+```console
+$ hirsel optimize extract app bits.is_power_of_two --release -o draft
+$ $EDITOR draft/function.s
+$ hirsel optimize inspect draft
+bits.is_power_of_two: 34 bytes to 19 (x86-64 translation validation v1: every argument and every register at entry)
+$ hirsel optimize select draft -o power.selection
+$ hirsel build app --release --selection power.selection -o app.bin
+```
+
+Library authors and compiler developers use the same operations from
+`local/hirsel_compiler`: `native.request_assembly` and `native.assembly_outcome` extract or
+apply, and `assembly.listing`, `assembly.propose` and `assembly.select` read a draft and check it.
+
 ## Tape commands
 
 `verify`, `inspect`, `prune` and `export` read an existing tape offline and run no program.

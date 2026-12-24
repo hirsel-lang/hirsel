@@ -1,0 +1,1325 @@
+// One function's machine code as editable text, and the two ways an edited one can be used. Either
+// each edit is an `Operation`, and `rebuild` makes the new bytes from the compiler's own member,
+// or the code is new and `equivalence` decides whether it does everything the function has to.
+
+// Another encoding of one instruction with the same operands, flags and transfer.
+pub type Operation: plain + key + codec =
+// `81 /r id` as `83 /r ib` and `69 /r id` as `6B /r ib`, when the byte extends to the word.
+    ShortImmediate
+    // `E9` as `EB` and `0F 8x` as `7x`, to the same instruction of this function.
+    | ShortBranch
+
+// `operation` on the instruction at offset `at` of the original code.
+pub type Choice: plain + key + codec {
+    operation: Operation,
+    at: u64
+}
+
+// Which code to use in place of the compiler's own.
+pub type Implementation: key + codec =
+// The compiler's code with each choice made. It is as right as the compiler's.
+    Reencoded(List[Choice])
+    // Code from outside, which is only ever used once the checker has decided for it.
+    | Written(Bytes)
+
+// What a function has to be for a selection to be about it.
+pub type Contract: key + codec {
+    package: String,
+    function: String,
+    signature: String,
+    // The digest of the lowered body, which tells specializations apart.
+    instance: String,
+    target: String,
+    abi: String,
+    features: String,
+    plan: String,
+    // What each reference of the code names, in their order.
+    references: List[String],
+    // `fragment_id` of the compiler's own member.
+    stock: String
+}
+
+pub type Baseline: key + codec {
+    contract: Contract,
+    compiler: String,
+    member: member.Member,
+    // The lowered body `member` was compiled from.
+    body: ir.Body,
+    // The function's arguments, when each is one word that is a number or a Bool, and so is the
+    // result.
+    scalars: Option[List[equivalence.Scalar]],
+    // Where the code from each row of the member's source rows was written.
+    places: List[String]
+}
+
+pub type Selection: key + codec {
+    contract: Contract,
+    compiler: String,
+    implementation: Implementation,
+    // `fragment_id` of the member it makes.
+    selected: String
+}
+
+pub type Fault: key =
+// The code has a form that can't be taken apart and put together again.
+    Unsupported(at: u64, why: String)
+    | Unexplained(line: u64, why: String)
+    | Illegal(at: u64, why: String)
+    | Refused(why: String)
+    | Stale(what: String, held: String, now: String)
+    | Malformed(line: u64, why: String)
+
+pub fn fault_text(f: Fault) -> String {
+    match f {
+        Unsupported(at: at, why: why) => "unsupported code at offset \(at): \(why)",
+        Unexplained(line: line, why: why) => "line \(line): \(why)",
+        Illegal(at: at, why: why) => "the instruction at offset \(at) \(why)",
+        Refused(why: why) => clone(why),
+        Stale(what: what, held: held, now: now) => "the \(what) was `\(held)` and is now `\(now)`",
+        Malformed(line: line, why: why) => "line \(line): \(why)",
+    }
+}
+
+pub fn operation_name(o: Operation) -> String {
+    match o {
+        ShortImmediate => "x86.imm8.v1",
+        ShortBranch => "x86.rel8.v1",
+    }
+}
+
+fn named_operation(name: String) -> Option[Operation] {
+    for o in [ShortImmediate, ShortBranch] {
+        if operation_name(o) == name {
+            return Some(o)
+        }
+    }
+    None
+}
+
+// The code of a member with everything a rebuild has to move.
+type Shape {
+    code: Bytes,
+    insns: List[direct_check.Insn],
+    // The first and the last instruction of the padding before an aligned loop head, by the
+    // instruction the padding starts at and by the head itself.
+    pads: Map[u64, u64],
+    // The length of the early return, before which nothing is aligned and in which the frame
+    // check reads exact bytes.
+    skew: u64
+}
+
+fn unsupported(at: u64, why: String) -> Fault {
+    Unsupported(at: at, why: clone(why))
+}
+
+fn index_of(insns: List[direct_check.Insn], at: u64) -> Option[u64] {
+    let i = holder(insns, at)?
+    if insns[i].at == at {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+// The instruction that holds byte `at`.
+fn holder(insns: List[direct_check.Insn], at: u64) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(insns)
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        if insns[i].at + insns[i].len <= at {
+            lo = i + 1
+        } else {
+            hi = i
+        }
+    }
+    if lo < list.len(insns) && insns[lo].at <= at {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+fn is_long_branch(opcode: u64) -> bool {
+    opcode == 0xE9 || opcode >= 0x0F80 && opcode <= 0x0F8F
+}
+
+fn is_branch(opcode: u64) -> bool {
+    is_long_branch(opcode) || opcode == 0xEB || opcode == 0xE3 || opcode >= 0x70 && opcode <= 0x7F
+}
+
+// The offset a relative instruction names, past the end of the code when it is in the data.
+fn target_of(x: direct_check.Insn) -> Option[u64] {
+    member.offset_by(x.at + x.len, x.rel?)
+}
+
+fn is_referenced(m: member.Member, at: u64) -> bool {
+    for r in m.refs {
+        if r.insn == at {
+            return true
+        }
+    }
+    false
+}
+
+fn shape(m: member.Member) -> Result[Shape, Fault] {
+    member.validate(m) ?=> |_| unsupported(0, "the member is not sound")
+    if m.header.target != member.X86_64Linux || m.header.backend != member.DIRECT {
+        return Error(unsupported(0, "only x86-64 Linux code can be rebuilt"))
+    }
+    let n = list.len(m.sections)
+    let len = m.sections[0].len
+    if m.sections[0].role != member.Code
+        || m.sections[0].start != 0
+        || m.sections[0].zero != 0
+        || m.exec.entry != 0
+        || n > 2
+        || n == 1 && list.len(m.bytes) != len
+        || n == 2
+            && (
+                m.sections[1].role != member.Data
+                    || m.sections[1].align != 1
+                    || m.sections[1].zero != 0
+                    || m.sections[1].start != len
+                    || m.sections[1].start + m.sections[1].len != list.len(m.bytes)
+            ) {
+        return Error(unsupported(0, "the sections are not code and then packed data"))
+    }
+    if list.len(m.defs) != 1 || m.defs[0].offset != 0 || m.defs[0].extent != len {
+        return Error(unsupported(0, "the code does not define exactly one function"))
+    }
+    let code = ir.dup(ir.slice_list(m.bytes, 0, len))
+    let insns = direct_check.decode(code) ?=> |_| unsupported(0, "the decoder does not know it")
+    if !list.is_empty(m.exec.insns) {
+        let mut same = list.len(m.exec.insns) == list.len(insns)
+        for i in 0u64 .. list.len(insns) {
+            same = same && m.exec.insns[i] == insns[i].at
+        }
+        if !same {
+            return Error(unsupported(0, "the decoder finds other instructions"))
+        }
+    }
+    let skew = if direct_check.x86_early_return(code, 0) {
+        15u64
+    } else {
+        0
+    }
+    let mut out = Shape(code: take code, insns: take insns, pads: map.new(), skew: skew)
+    if m.sections[0].align == 32 {
+        find_pads(m, mut out)?
+    }
+    whole_sites(m, out)?
+    Ok(take out)
+}
+
+// Every offset the member names is the start of an instruction the rebuild keeps.
+fn whole_sites(m: member.Member, s: Shape) -> Result[(), Fault] {
+    for r in m.refs {
+        if r.kind != member.CallRel32 && r.kind != member.JumpRel32 || r.field != r.insn + 1 {
+            return Error(unsupported(r.insn, "the reference is not a call or a jump"))
+        }
+        kept(s, r.insn)?
+    }
+    for at in m.exec.calls {
+        kept(s, at)?
+    }
+    for at in m.exec.returns {
+        kept(s, at)?
+    }
+    for f in m.exec.fails {
+        kept(s, f.insn)?
+    }
+    for r in m.exec.source.rows {
+        kept(s, r.insn)?
+    }
+    for u in m.exec.literals {
+        let Some(i) = holder(s.insns, u.field) else {
+            return Error(unsupported(u.field, "a literal is outside the code"))
+        }
+        if u.field + 4 != s.insns[i].at + s.insns[i].len {
+            return Error(unsupported(u.field, "a literal does not end its instruction"))
+        }
+    }
+    for x in s.insns {
+        if x.rel == None || is_referenced(m, x.at) {
+            continue
+        }
+        let Some(to) = target_of(x) else {
+            return Error(unsupported(x.at, "it leaves the function"))
+        }
+        if to >= list.len(s.code) {
+            if x.opcode == 0x8D && to < list.len(m.bytes) {
+                continue
+            }
+            return Error(unsupported(x.at, "it leaves the function"))
+        }
+        if x.opcode != 0x8D && !is_branch(x.opcode) {
+            return Error(unsupported(x.at, "it calls into the function"))
+        }
+        kept(s, to)?
+    }
+    Ok(())
+}
+
+fn kept(s: Shape, at: u64) -> Result[(), Fault] {
+    if index_of(s.insns, at) == None {
+        return Error(unsupported(at, "it is inside an instruction"))
+    }
+    for (first, head) in s.pads {
+        if at > s.insns[first].at && at < s.insns[head].at {
+            return Error(unsupported(at, "it is inside padding"))
+        }
+    }
+    Ok(())
+}
+
+// A backward branch leads to a loop head. One the encoder aligned follows the padding for its
+// place, so the longest run that reads as padding is it.
+fn find_pads(m: member.Member, mut s: Shape) -> Result[(), Fault] {
+    for k in 0u64 .. list.len(s.insns) {
+        let x = s.insns[k]
+        if !is_branch(x.opcode) || is_referenced(m, x.at) {
+            continue
+        }
+        let Some(to) = target_of(x) else {
+            continue
+        }
+        if to > x.at || to % x86_64.LOOP_ALIGN != s.skew % x86_64.LOOP_ALIGN {
+            continue
+        }
+        let Some(head) = index_of(s.insns, to) else {
+            return Error(unsupported(x.at, "it branches into an instruction"))
+        }
+        let mut n = x86_64.LOOP_ALIGN - 1
+        let mut first = head
+        while n > 0 {
+            if n <= to {
+                if let Some(i) = index_of(s.insns, to - n) {
+                    if ir.slice_list(s.code, to - n, to) == x86_64.loop_padding(n) {
+                        first = i
+                        break
+                    }
+                }
+            }
+            n -= 1
+        }
+        ir.map_insert(mut s.pads, first, head)
+    }
+    Ok(())
+}
+
+fn opcode_at(code: Bytes, at: u64) -> u64 {
+    if code[at] >= 0x40 && code[at] <= 0x4F {
+        at + 1
+    } else {
+        at
+    }
+}
+
+fn is_literal(m: member.Member, x: direct_check.Insn) -> bool {
+    for u in m.exec.literals {
+        if u.field + 4 == x.at + x.len {
+            return true
+        }
+    }
+    false
+}
+
+fn fits_byte(n: i64) -> bool {
+    n >= -128 && n <= 127
+}
+
+// The operand that ends instruction `x`, when it is a signed immediate with a short form.
+fn arithmetic_immediate(code: Bytes, x: direct_check.Insn) -> Option[i64] {
+    let end = x.at + x.len
+    if x.opcode == 0x81 || x.opcode == 0x69 {
+        return Some(int.widen(ir.word_le::[i32](code, end - 4)))
+    }
+    if x.opcode == 0x83 || x.opcode == 0x6B {
+        return Some(int.widen(ir.word_le::[i8](code, end - 1)))
+    }
+    None
+}
+
+// The branch of the loop that touches each page of a large frame, which the frame check reads
+// as exact bytes.
+fn is_probe(code: Bytes, x: direct_check.Insn) -> bool {
+    x.at >= 4
+        && ir.slice_list(code, x.at - 4, x.at + x.len)
+            == b"\x49\x83\xeb\x01\x0f\x85\xe7\xff\xff\xff"
+}
+
+// The operation that has another encoding for instruction `x`. Whether a branch reaches is only
+// known once the whole function is placed.
+fn offered(m: member.Member, s: Shape, x: direct_check.Insn) -> Option[Operation] {
+    if x.at < s.skew || is_literal(m, x) {
+        return None
+    }
+    if x.opcode == 0x81 || x.opcode == 0x69 {
+        let n = arithmetic_immediate(s.code, x)?
+        return if fits_byte(n) {
+            Some(ShortImmediate)
+        } else {
+            None
+        }
+    }
+    if is_long_branch(x.opcode) && !is_referenced(m, x.at) && !is_probe(s.code, x) {
+        return Some(ShortBranch)
+    }
+    None
+}
+
+// The member `choices` make of `m`: the same instructions in the same order, with every offset
+// computed again. No choices make `m` itself.
+pub fn rebuild(m: member.Member, choices: List[Choice]) -> Result[member.Member, Fault] {
+    let s = shape(m)?
+    let n = list.len(s.insns)
+    let mut picked: Map[u64, Operation] = map.new()
+    let mut after = 0u64
+    for c in choices {
+        let Some(i) = index_of(s.insns, c.at) else {
+            return Error(Illegal(at: c.at, why: "does not start there"))
+        }
+        if i < after {
+            return Error(Illegal(at: c.at, why: "is chosen twice or out of order"))
+        }
+        after = i + 1
+        if offered(m, s, s.insns[i]) != Some(c.operation) {
+            return Error(Illegal(at: c.at, why: "has no form for `\(operation_name(c.operation))`"))
+        }
+        ir.map_insert(mut picked, i, c.operation)
+    }
+    let mut code: Bytes = list.with_capacity(list.len(m.bytes))
+    let mut at: List[u64] = list.with_capacity(n + 1)
+    let mut fresh: List[u64] = list.with_capacity(n)
+    let mut skipped = 0u64
+    for i in 0u64 .. n {
+        if let Some(head) = ir.map_get(s.pads, i) {
+            let place = list.len(code)
+            let used = (place + x86_64.LOOP_ALIGN - s.skew) % x86_64.LOOP_ALIGN
+            let padding = x86_64.loop_padding((x86_64.LOOP_ALIGN - used) % x86_64.LOOP_ALIGN)
+            for x in direct_check.decode(padding) ?=> |_| unsupported(place, "padding") {
+                ir.push(mut fresh, place + x.at)
+            }
+            ir.extend(mut code, padding)
+            for _ in i .. head {
+                ir.push(mut at, place)
+            }
+            skipped = head
+        }
+        if i < skipped {
+            continue
+        }
+        let x = s.insns[i]
+        ir.push(mut at, list.len(code))
+        ir.push(mut fresh, list.len(code))
+        let end = x.at + x.len
+        match ir.map_get(picked, i) {
+            None => ir.extend(mut code, ir.slice_list(s.code, x.at, end)),
+            Some(ShortImmediate) => {
+                let op = opcode_at(s.code, x.at)
+                ir.extend(mut code, ir.slice_list(s.code, x.at, op))
+                ir.push(mut code, s.code[op] | 2)
+                ir.extend(mut code, ir.slice_list(s.code, op + 1, end - 3))
+            }
+            Some(ShortBranch) => {
+                ir.push(
+                    mut code,
+                    if x.opcode == 0xE9 {
+                        0xEBu8
+                    } else {
+                        0x70 | (int.truncate(x.opcode) & 15)
+                    },
+                )
+                ir.push(mut code, 0)
+            }
+        }
+    }
+    let len = list.len(code)
+    ir.push(mut at, len)
+    for i in 0u64 .. n {
+        let x = s.insns[i]
+        if x.rel == None || is_referenced(m, x.at) {
+            continue
+        }
+        let to = option.unwrap(target_of(x))
+        let next: i64 = int.narrow(
+            at[i]
+                + if ir.map_get(picked, i) == Some(ShortBranch) {
+                    2
+                } else {
+                    x.len
+                },
+        )
+        let goal: i64 = int.narrow(
+            if to >= list.len(s.code) {
+                len + (to - list.len(s.code))
+            } else {
+                at[option.unwrap(index_of(s.insns, to))]
+            },
+        )
+        let rel = goal - next
+        let end: u64 = int.narrow(next)
+        if x.opcode == 0x8D
+            || is_long_branch(x.opcode) && ir.map_get(picked, i) != Some(ShortBranch) {
+            let word: i32 = int.narrow(rel)
+            ir.set_word_le(mut code, end - 4, word)
+        } else if fits_byte(rel) {
+            let byte: i8 = int.narrow(rel)
+            ir.set_word_le(mut code, end - 1, byte)
+        } else {
+            return Error(Illegal(
+                at: x.at,
+                why: "is \(rel) bytes from its target, out of reach of a byte",
+            ))
+        }
+    }
+    let mut out = ir.dup(m)
+    out.sections[0].len = len
+    out.defs[0].extent = len
+    if list.len(m.sections) == 2 {
+        out.sections[1].start = len
+        ir.extend(mut code, ir.slice_list(m.bytes, list.len(s.code), list.len(m.bytes)))
+    }
+    out.bytes = take code
+    let moved = fn(was: u64) -> u64 {
+        let i = option.unwrap(holder(s.insns, was))
+        at[i] + (was - s.insns[i].at)
+    }
+    for k in 0u64 .. list.len(out.refs) {
+        out.refs[k].insn = moved(m.refs[k].insn)
+        out.refs[k].field = moved(m.refs[k].field)
+    }
+    if !list.is_empty(m.exec.insns) {
+        out.exec.insns = take fresh
+    }
+    for k in 0u64 .. list.len(out.exec.calls) {
+        out.exec.calls[k] = moved(m.exec.calls[k])
+    }
+    for k in 0u64 .. list.len(out.exec.returns) {
+        out.exec.returns[k] = moved(m.exec.returns[k])
+    }
+    for k in 0u64 .. list.len(out.exec.fails) {
+        out.exec.fails[k].insn = moved(m.exec.fails[k].insn)
+    }
+    for k in 0u64 .. list.len(out.exec.literals) {
+        out.exec.literals[k].field = moved(m.exec.literals[k].field)
+    }
+    let mut rows: List[member.CodeRow] = []
+    for r in m.exec.source.rows {
+        member.mark_row(mut rows, moved(r.insn), r.at)
+    }
+    out.exec.source.rows = take rows
+    Ok(take out)
+}
+
+// Names a member by its bytes and everything layout and the checks read from it.
+pub fn fragment_id(m: member.Member) -> String {
+    let mut out: Bytes = []
+    let put = fn(mut out: Bytes, words: List[u64]) {
+        ir.put_word_le(mut out, list.len(words))
+        for w in words {
+            ir.put_word_le(mut out, w)
+        }
+    }
+    put(mut out, [int.widen(m.header.schema), m.header.limit, list.len(m.bytes)])
+    ir.extend(mut out, m.bytes)
+    for s in m.sections {
+        put(
+            mut out,
+            [
+                if s.role == member.Code {
+                    0
+                } else {
+                    1
+                },
+                s.align,
+                s.start,
+                s.len,
+                s.zero,
+            ],
+        )
+    }
+    let named = fn(s: member.Symbol) -> (u64, u64) {
+        match s {
+            member.Function(id) => (0u64, int.widen(id)),
+            member.Pool(id) => (1u64, int.widen(id)),
+            member.Runtime(id) => (2u64, int.widen(id)),
+            member.Slot(id) => (3u64, int.widen(id)),
+        }
+    }
+    for r in m.refs {
+        let (kind, id) = named(r.target)
+        put(
+            mut out,
+            [
+                if r.kind == member.CallRel32 {
+                    0
+                } else {
+                    1
+                },
+                r.insn,
+                r.field,
+                r.width,
+                int.unsigned_abs(r.addend),
+                kind,
+                id,
+            ],
+        )
+    }
+    let e = view m.exec
+    put(
+        mut out,
+        [
+            e.entry,
+            e.frame,
+            e.status,
+            if e.leaf {
+                1
+            } else {
+                0
+            },
+            e.source.base,
+        ],
+    )
+    put(mut out, e.insns)
+    put(mut out, e.calls)
+    put(mut out, e.returns)
+    for f in e.fails {
+        put(mut out, [f.insn, f.site])
+    }
+    for i in e.source.inlined {
+        put(mut out, [i.base, int.widen(i.call)])
+    }
+    for r in e.source.rows {
+        put(mut out, [r.insn, int.widen(r.at)])
+    }
+    for u in e.literals {
+        put(mut out, [u.field, int.widen(u.literal)])
+    }
+    digest(out)
+}
+
+pub fn digest(data: Bytes) -> String {
+    let sum = standalone.sha256_bytes(data)
+    "\(sum:x)"
+}
+
+// The code bytes of a member, without its data.
+pub fn code_bytes(m: member.Member) -> Bytes {
+    match member.code_section(m) {
+        Some(c) => member.section_bytes(m, c),
+        None => [],
+    }
+}
+
+// The first field in which `now` differs from what a selection was made for.
+pub fn same_contract(held: Contract, now: Contract) -> Result[(), Fault] {
+    let mut were = ""
+    let mut are = ""
+    string.join(mut were, held.references, ", ")
+    string.join(mut are, now.references, ", ")
+    for (
+        what,
+        a,
+        b,
+    ) in [
+        ("package", clone(held.package), clone(now.package)),
+        ("function", clone(held.function), clone(now.function)),
+        ("signature", clone(held.signature), clone(now.signature)),
+        ("target", clone(held.target), clone(now.target)),
+        ("machine interface", clone(held.abi), clone(now.abi)),
+        ("processor features", clone(held.features), clone(now.features)),
+        ("build plan", clone(held.plan), clone(now.plan)),
+        ("list of references", take were, take are),
+        ("lowered body", clone(held.instance), clone(now.instance)),
+        ("compiled code", clone(held.stock), clone(now.stock)),
+    ] {
+        if a != b {
+            return Error(Stale(what: clone(what), held: clone(a), now: clone(b)))
+        }
+    }
+    Ok(())
+}
+
+// Where each instruction of a baseline is, for a disassembler to name them one by one.
+pub fn instructions(b: Baseline) -> Result[List[(u64, u64)], Fault] {
+    let s = shape(b.member)?
+    let mut out: List[(u64, u64)] = []
+    for x in s.insns {
+        ir.push(mut out, (x.at, x.len))
+    }
+    Ok(take out)
+}
+
+// A line of the draft. An instruction with another encoding also has that one's text.
+pub type Line {
+    text: String,
+    at: u64,
+    other: Option[(Operation, String)]
+}
+
+fn fixed_line(take text: String, at: u64) -> Line {
+    Line(text: take text, at: at, other: None)
+}
+
+fn signed_hex(n: i64) -> String {
+    let m = int.unsigned_abs(n)
+    if n < 0 {
+        "-0x\(m:x)"
+    } else {
+        "0x\(m:x)"
+    }
+}
+
+// `text` up to and with the separator before its last operand.
+fn before_last(text: String) -> View[String] in text {
+    match string.rsplit_once(text, ", ") {
+        Some((head, _)) => ir.slice_text(text, 0, string.byte_len(head) + 2),
+        None => text,
+    }
+}
+
+fn numbers_of(targets: List[u64]) -> Map[u64, u64] {
+    let mut sorted = clone(targets)
+    list.sort(mut sorted, order.compare)
+    let mut out: Map[u64, u64] = map.new()
+    for t in sorted {
+        if ir.map_get(out, t) == None {
+            let n = map.len(out) + 1
+            ir.map_insert(mut out, t, n)
+        }
+    }
+    take out
+}
+
+// The draft of a baseline. `texts` is what a disassembler calls each of `instructions`, or None
+// for one it can't name, which is then shown as bytes.
+pub fn listing(b: Baseline, texts: List[Option[String]]) -> Result[List[Line], Fault] {
+    let m = view b.member
+    let s = shape(m)?
+    if list.len(texts) != list.len(s.insns)
+        || list.len(b.places) != list.len(m.exec.source.rows)
+        || list.len(b.contract.references) != list.len(m.refs) {
+        return Error(unsupported(0, "the listing does not cover the code"))
+    }
+    let code_len = list.len(s.code)
+    let mut jumps: List[u64] = []
+    let mut data: List[u64] = []
+    for x in s.insns {
+        if x.rel != None && !is_referenced(m, x.at) {
+            let to = option.unwrap(target_of(x))
+            if to >= code_len {
+                ir.push(mut data, to)
+            } else {
+                ir.push(mut jumps, to)
+            }
+        }
+    }
+    let labels = numbers_of(jumps)
+    let records = numbers_of(data)
+    let mut out: List[Line] = []
+    heading(mut out, b)
+    ir.push(mut out, fixed_line("\(b.contract.function):", 0))
+    let mut row = 0u64
+    let mut place = ""
+    let mut skipped = 0u64
+    for i in 0u64 .. list.len(s.insns) {
+        let x = s.insns[i]
+        if let Some(n) = ir.map_get(labels, x.at) {
+            ir.push(mut out, fixed_line(".L\(n):", x.at))
+        }
+        while row < list.len(b.places) && m.exec.source.rows[row].insn <= x.at {
+            if b.places[row] != place {
+                place = clone(b.places[row])
+                if !string.is_empty(place) {
+                    ir.push(mut out, fixed_line("    ; \(place)", x.at))
+                }
+            }
+            row += 1
+        }
+        if let Some(head) = ir.map_get(s.pads, i) {
+            if head > i {
+                ir.push(mut out, fixed_line("    .align \(x86_64.LOOP_ALIGN)", x.at))
+                skipped = head
+            }
+        }
+        if i < skipped {
+            continue
+        }
+        ir.push(mut out, instruction(b, s, x, texts[i], labels, records)?)
+    }
+    data_lines(mut out, m, code_len, records)
+    Ok(take out)
+}
+
+fn instruction(
+    b: Baseline,
+    s: Shape,
+    x: direct_check.Insn,
+    named: Option[String],
+    labels: Map[u64, u64],
+    records: Map[u64, u64],
+) -> Result[Line, Fault] {
+    let m = view b.member
+    let Some(text) = named else {
+        if x.rel != None {
+            return Error(unsupported(x.at, "the disassembler does not know it"))
+        }
+        let raw = ir.dup(ir.slice_list(s.code, x.at, x.at + x.len))
+        return Ok(fixed_line("    .byte \(byte_text(raw))", x.at))
+    }
+    let mut note = ""
+    for f in m.exec.fails {
+        if f.insn == x.at {
+            note = "    ; leaves when body instruction \(f.site) fails"
+        }
+    }
+    for r in 0u64 .. list.len(m.refs) {
+        if m.refs[r].insn == x.at {
+            let verb = if x.opcode == 0xE8 {
+                "call"
+            } else {
+                "jmp"
+            }
+            return Ok(fixed_line("    \(verb) \(b.contract.references[r])\(note)", x.at))
+        }
+    }
+    let other = offered(m, s, x)
+    if x.rel != None {
+        let to = option.unwrap(target_of(x))
+        if x.opcode == 0x8D {
+            let name = match ir.map_get(records, to) {
+                Some(n) => ".D\(n)",
+                None => ".L\(option.unwrap(ir.map_get(labels, to)))",
+            }
+            return Ok(fixed_line("    \(before_last(text))[rel \(name)]\(note)", x.at))
+        }
+        let verb = match string.split_once(text, " ") {
+            Some((v, _)) => clone(v),
+            None => clone(text),
+        }
+        let label = option.unwrap(ir.map_get(labels, to))
+        let short = "    \(verb) short .L\(label)\(note)"
+        if other == None {
+            return Ok(fixed_line(take short, x.at))
+        }
+        return Ok(Line(
+            text: "    \(verb) near .L\(label)\(note)",
+            at: x.at,
+            other: Some((ShortBranch, take short)),
+        ))
+    }
+    if is_literal(m, x) {
+        let mut use = 0u64
+        for k in 0u64 .. list.len(m.exec.literals) {
+            if m.exec.literals[k].field + 4 == x.at + x.len {
+                use = k
+            }
+        }
+        return Ok(fixed_line("    \(before_last(text))static.\(use + 1)\(note)", x.at))
+    }
+    let Some(n) = arithmetic_immediate(s.code, x) else {
+        return Ok(fixed_line("    \(text)\(note)", x.at))
+    }
+    let short = "    \(before_last(text))byte \(signed_hex(n))\(note)"
+    if x.opcode == 0x83 || x.opcode == 0x6B {
+        return Ok(fixed_line(take short, x.at))
+    }
+    Ok(Line(
+        text: "    \(before_last(text))dword \(signed_hex(n))\(note)",
+        at: x.at,
+        other: if other == None {
+            None
+        } else {
+            Some((ShortImmediate, take short))
+        },
+    ))
+}
+
+fn byte_text(raw: Bytes) -> String {
+    let mut out = ""
+    for i in 0u64 .. list.len(raw) {
+        if i > 0 {
+            ir.put_text(mut out, ", ")
+        }
+        ir.put_text(mut out, "0x\(raw[i]:02x)")
+    }
+    take out
+}
+
+fn data_lines(mut out: List[Line], m: member.Member, code_len: u64, records: Map[u64, u64]) {
+    let end = list.len(m.bytes)
+    if code_len == end {
+        return
+    }
+    ir.push(mut out, fixed_line("; data", code_len))
+    let mut at = code_len
+    while at < end {
+        if let Some(n) = ir.map_get(records, at) {
+            if let Some(place) = member.site_text(m.bytes, code_len, end, at) {
+                ir.push(mut out, fixed_line("    ; \(place)", at))
+            }
+            ir.push(mut out, fixed_line(".D\(n):", at))
+        }
+        let mut stop = at + 1
+        while stop < end && stop < at + 16 && ir.map_get(records, stop) == None {
+            stop += 1
+        }
+        let raw = ir.dup(ir.slice_list(m.bytes, at, stop))
+        ir.push(mut out, fixed_line("    .byte \(byte_text(raw))", at))
+        at = stop
+    }
+}
+
+fn heading(mut out: List[Line], b: Baseline) {
+    let c = view b.contract
+    let e = view b.member.exec
+    let len = b.member.sections[0].len
+    for text in [
+        "; \(c.package) \(c.function): \(c.signature)", "; instance \(c.instance)", "; \(c.target), \(c.abi), processor features \(c.features), \(c.plan)",
+        if e.frame == 0 {
+            "; \(len) bytes, no frame"
+        } else {
+            "; \(len) bytes, a frame of \(e.frame) bytes with the failure status at \(e.status)"
+        },
+        "; Arguments: rdi, rsi, rdx, rcx, r8, r9. Result: rax. Failure status: rdx, 0 for success.",
+        "; The compiler makes `dword` to `byte` where the operand fits and `near` to `short` where the",
+        "; label is in reach.",
+        if replaceable(b) == Ok(()) {
+            "; Any other change, up to a whole new sequence, is used when the compiler decides that it"
+        } else {
+            "; It can't check any other change to this function. Text after `;` is not read."
+        },
+        if replaceable(b) == Ok(()) {
+            "; computes the same for every input. Text after `;` is not read."
+        } else {
+            ";"
+        },
+        "",
+    ] {
+        ir.push(mut out, fixed_line(clone(text), 0))
+    }
+}
+
+const DRAFT: String = "; hirsel assembly draft v1 of baseline "
+
+// The draft as text, for the baseline named `id`.
+pub fn render(lines: List[Line], id: String) -> String {
+    let mut out = "\(DRAFT)\(id)\n"
+    for l in lines {
+        ir.put_text2(mut out, l.text, "\n")
+    }
+    take out
+}
+
+// What a line says, without its comment and its spacing.
+fn plain(line: String) -> String {
+    let mut end = string.byte_len(line)
+    if let Some((head, _)) = string.split_once(line, ";") {
+        if string.is_empty(string.trim_ascii(head)) || string.ends_with(head, " ") {
+            end = string.byte_len(head)
+        }
+    }
+    let kept = ir.slice_text(line, 0, end)
+    let mut out = ""
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(kept, at, " ") {
+        at = next
+        let word = string.trim_ascii(word)
+        if !string.is_empty(word) {
+            if !string.is_empty(out) {
+                ir.put_text(mut out, " ")
+            }
+            ir.put_text(mut out, word)
+        }
+    }
+    take out
+}
+
+// The choices that make the code `edited` shows out of the baseline named `id`.
+pub fn recognize(lines: List[Line], id: String, edited: String) -> Result[List[Choice], Fault] {
+    let mut out: List[Choice] = []
+    let mut number = 0u64
+    let mut pos = 0u64
+    let mut next = 0u64
+    while let Some((text, after)) = string.next_line(edited, pos) {
+        pos = after
+        number += 1
+        if number == 1 {
+            if string.trim_ascii(text) != "\(DRAFT)\(id)" {
+                return Error(Unexplained(line: 1, why: "this is not a draft of baseline \(id)"))
+            }
+            continue
+        }
+        let said = plain(text)
+        if string.is_empty(said) {
+            continue
+        }
+        while next < list.len(lines) && string.is_empty(plain(lines[next].text)) {
+            next += 1
+        }
+        if next == list.len(lines) {
+            return Error(Unexplained(line: number, why: "`\(said)` was added after the function"))
+        }
+        let l = view lines[next]
+        next += 1
+        let was = plain(l.text)
+        if said == was {
+            continue
+        }
+        let Some((operation, other)) = view l.other else {
+            return Error(Unexplained(
+                line: number,
+                why: "`\(said)` is not `\(was)`, which has no other form",
+            ))
+        }
+        let form = plain(other)
+        if said != form {
+            return Error(Unexplained(
+                line: number,
+                why: "`\(said)` is neither `\(was)` nor `\(form)`",
+            ))
+        }
+        ir.push(mut out, Choice(operation: operation, at: l.at))
+    }
+    while next < list.len(lines) {
+        let was = plain(lines[next].text)
+        if !string.is_empty(was) {
+            return Error(Unexplained(line: number + 1, why: "`\(was)` is missing"))
+        }
+        next += 1
+    }
+    Ok(take out)
+}
+
+// Why code from outside can't stand for this function, whatever it does.
+fn replaceable(b: Baseline) -> Result[(), String] {
+    let m = view b.member
+    if b.scalars == None {
+        return Error("its arguments and its result are not all integers and Bools")
+    }
+    if !list.is_empty(m.refs) || !list.is_empty(m.exec.literals) || list.len(m.sections) != 1 {
+        return Error("its code refers to other code or data")
+    }
+    if m.exec.frame != 0 || !m.exec.leaf {
+        return Error("its code needs a frame")
+    }
+    Ok(())
+}
+
+// The code `edited` spells. A line of the baseline keeps the encoding it has there.
+fn assembled(b: Baseline, lines: List[Line], edited: String) -> Result[Bytes, Fault] {
+    let s = shape(b.member)?
+    let mut known: Map[String, Bytes] = map.new()
+    let mut twice: List[String] = []
+    for x in s.insns {
+        if x.rel != None {
+            continue
+        }
+        for l in lines {
+            let said = plain(l.text)
+            if l.at != x.at
+                || string.is_empty(said)
+                || string.ends_with(said, ":")
+                || string.starts_with(said, ".") {
+                continue
+            }
+            let code = ir.dup(ir.slice_list(s.code, x.at, x.at + x.len))
+            if let Some(other) = map.get(known, said) && other != code {
+                ir.push(mut twice, clone(said))
+            }
+            ir.map_insert(mut known, take said, take code)
+        }
+    }
+    for said in twice {
+        let _ = map.remove(mut known, said)
+    }
+    let mut source: List[(u64, String)] = []
+    let mut number = 0u64
+    let mut pos = 0u64
+    while let Some((text, after)) = string.next_line(edited, pos) {
+        pos = after
+        number += 1
+        let said = plain(text)
+        if number > 1 && !string.is_empty(said) && !string.starts_with(said, ".align ") {
+            ir.push(mut source, (number, take said))
+        }
+    }
+    match x86_model.assemble(source, known) {
+        Ok(take code) => Ok(take code),
+        Error((line, why)) => Error(Unexplained(line: line, why: clone(why))),
+    }
+}
+
+// What the draft `edited` of the baseline named `id` asks for. An unchanged one asks for no
+// choices.
+pub fn propose(
+    b: Baseline,
+    lines: List[Line],
+    id: String,
+    edited: String,
+) -> Result[Implementation, Fault] {
+    let fault = match recognize(lines, id, edited) {
+        Ok(take choices) => return Ok(Reencoded(take choices)),
+        Error(Unexplained(line: line, why: why)) if line != 1 => (line, clone(why)),
+        Error(e) => return Error(clone(e)),
+    }
+    if let Error(why) = replaceable(b) {
+        let (line, first) = fault
+        return Error(Unexplained(
+            line: line,
+            why: "\(first), and this function's code can't be replaced: \(why)",
+        ))
+    }
+    let code = assembled(b, lines, edited)?
+    if code == code_bytes(b.member) {
+        return Ok(Reencoded([]))
+    }
+    Ok(Written(take code))
+}
+
+// The compiler's member `stock` with `code`, which `equivalence` decided for, in place of its own.
+fn written(stock: member.Member, code: Bytes) -> Result[member.Member, Fault] {
+    let mut out = clone(stock)
+    let len = list.len(code)
+    let insns = match x86_model.decode(code) {
+        Ok(insns) => insns,
+        Error(u) => return Error(Unsupported(at: u.at, why: clone(u.why))),
+    }
+    if len > stock.header.limit {
+        return Error(Refused(why: "the code is longer than a function may be"))
+    }
+    out.bytes = ir.dup(code)
+    out.sections[0].len = len
+    out.defs[0].extent = len
+    out.exec.insns = []
+    out.exec.returns = []
+    for x in insns {
+        ir.push(mut out.exec.insns, x.at)
+        if x.op == x86_model.Return {
+            ir.push(mut out.exec.returns, x.at)
+        }
+    }
+    out.exec.calls = []
+    out.exec.fails = []
+    out.exec.source.inlined = []
+    out.exec.source.rows = [member.CodeRow(insn: 0, at: 0)]
+    Ok(take out)
+}
+
+// Why an implementation may stand for the compiler's own.
+pub type Ground: key = Encoding(List[Choice]) | Checked(equivalence.Evidence)
+
+// The compiler's member `stock` as an implementation has it.
+fn made(stock: member.Member, i: Implementation) -> Result[member.Member, Fault] {
+    match i {
+        Reencoded(choices) => rebuild(stock, choices),
+        Written(code) => written(stock, code),
+    }
+}
+
+fn ground(b: Baseline, i: Implementation) -> Result[Ground, Fault] {
+    match i {
+        Reencoded(choices) => {
+            if list.is_empty(choices) {
+                return Error(Refused(why: "nothing is changed, so there is nothing to select"))
+            }
+            Ok(Encoding(clone(choices)))
+        }
+        Written(code) => {
+            if let Error(why) = replaceable(b) {
+                return Error(Refused(why: "this function's code can't be replaced: \(why)"))
+            }
+            let verdict = equivalence.decide(b.body, option.unwrap(clone(b.scalars)), code)
+            match verdict {
+                equivalence.Established(e) => Ok(Checked(clone(e))),
+                _ => {
+                    let why = equivalence.verdict_text(verdict)
+                    Error(Refused(why: "the new code is refused, because \(why)"))
+                }
+            }
+        }
+    }
+}
+
+// The selection of an implementation, and why it is right. There is no other way to one.
+pub fn select(
+    b: Baseline,
+    take implementation: Implementation,
+    compiler: String,
+) -> Result[(Selection, Ground), Fault] {
+    let why = ground(b, implementation)?
+    let selected = fragment_id(made(b.member, implementation)?)
+    let out = Selection(
+        contract: clone(b.contract),
+        compiler: clone(compiler),
+        implementation: take implementation,
+        selected: take selected,
+    )
+    Ok((take out, take why))
+}
+
+// The member a selection makes of `placed`, the function as this build is about to place it.
+// `now` is the function as this build has it. Nothing a selection says about itself is believed:
+// its contract is compared and its implementation is judged again.
+pub fn apply(
+    s: Selection,
+    now: Baseline,
+    placed: member.Member,
+) -> Result[(member.Member, Ground), Fault] {
+    same_contract(s.contract, now.contract)?
+    let (again, take why) = select(now, clone(s.implementation), s.compiler)?
+    if again.selected != s.selected {
+        return Error(Stale(
+            what: "selected code",
+            held: clone(s.selected),
+            now: clone(again.selected),
+        ))
+    }
+    Ok((made(placed, s.implementation)?, take why))
+}
+
+const SELECTION: String = "hirsel assembly selection v1"
+
+fn field_lines(mut out: String, c: Contract, compiler: String) {
+    for (
+        key,
+        value,
+    ) in [
+        ("package", clone(c.package)),
+        ("function", clone(c.function)),
+        ("signature", clone(c.signature)),
+        ("instance", clone(c.instance)),
+        ("target", clone(c.target)),
+        ("abi", clone(c.abi)),
+        ("features", clone(c.features)),
+        ("plan", clone(c.plan)),
+        ("stock", clone(c.stock)),
+        ("compiler", clone(compiler)),
+    ] {
+        ir.put_text4(mut out, key, " ", value, "\n")
+    }
+    for r in c.references {
+        ir.put_text3(mut out, "reference ", r, "\n")
+    }
+}
+
+pub fn render_selection(s: Selection) -> String {
+    let mut out = "\(SELECTION)\n"
+    field_lines(mut out, s.contract, s.compiler)
+    match s.implementation {
+        Reencoded(choices) => for c in choices {
+            ir.put_text(mut out, "choice \(operation_name(c.operation)) \(c.at)\n")
+        },
+        Written(code) => ir.put_text(mut out, "code \(code:x)\n"),
+    }
+    ir.put_text3(mut out, "selected ", s.selected, "\n")
+    take out
+}
+
+fn malformed(line: u64, why: String) -> Fault {
+    Malformed(line: line, why: clone(why))
+}
+
+fn field_of(rows: List[(String, String)], key: String) -> String {
+    for (k, v) in rows {
+        if k == key {
+            return clone(v)
+        }
+    }
+    ""
+}
+
+fn hex_bytes(text: String) -> Option[Bytes] {
+    let raw = string.as_bytes(text)
+    let mut out: Bytes = []
+    if list.len(raw) % 2 != 0 {
+        return None
+    }
+    for i in 0u64 .. list.len(raw) {
+        let digit = match raw[i] {
+            b if b >= 48 && b <= 57 => b - 48,
+            b if b >= 97 && b <= 102 => b - 87,
+            _ => return None,
+        }
+        if i % 2 == 0 {
+            ir.push(mut out, digit << 4)
+        } else {
+            out[i / 2] = out[i / 2] | digit
+        }
+    }
+    Some(take out)
+}
+
+// Reads what `render_selection` writes, and nothing else.
+pub fn parse_selection(text: String) -> Result[Selection, Fault] {
+    let mut rows: List[(String, String)] = []
+    let mut pos = 0u64
+    let mut number = 0u64
+    while let Some((line, after)) = string.next_line(text, pos) {
+        pos = after
+        number += 1
+        if number == 1 {
+            if line != SELECTION {
+                return Error(malformed(1, "this is not an assembly selection of version 1"))
+            }
+            continue
+        }
+        let Some((key, value)) = string.split_once(line, " ") else {
+            return Error(malformed(number, "a line is a name, a space and a value"))
+        }
+        ir.push(mut rows, (clone(key), clone(value)))
+    }
+    let mut references: List[String] = []
+    let mut choices: List[Choice] = []
+    let mut code: Option[Bytes] = None
+    for i in 0u64 .. list.len(rows) {
+        let (key, value) = view rows[i]
+        if key == "reference" {
+            ir.push(mut references, clone(value))
+        }
+        if key == "code" {
+            let Some(take raw) = hex_bytes(value) else {
+                return Error(malformed(i + 2, "the code is not pairs of hexadecimal digits"))
+            }
+            code = Some(take raw)
+        }
+        if key == "choice" {
+            let Some((name, at)) = string.split_once(value, " ") else {
+                return Error(malformed(i + 2, "a choice is an operation and an offset"))
+            }
+            let Some(operation) = named_operation(name) else {
+                return Error(malformed(i + 2, "this compiler has no operation `\(name)`"))
+            }
+            let Ok(offset) = int.parse::[u64](at) else {
+                return Error(malformed(i + 2, "`\(at)` is not an offset"))
+            }
+            ir.push(mut choices, Choice(operation: operation, at: offset))
+        }
+    }
+    let out = Selection(
+        contract: Contract(
+            package: field_of(rows, "package"),
+            function: field_of(rows, "function"),
+            signature: field_of(rows, "signature"),
+            instance: field_of(rows, "instance"),
+            target: field_of(rows, "target"),
+            abi: field_of(rows, "abi"),
+            features: field_of(rows, "features"),
+            plan: field_of(rows, "plan"),
+            references: take references,
+            stock: field_of(rows, "stock"),
+        ),
+        compiler: field_of(rows, "compiler"),
+        implementation: match take code {
+            Some(take raw) => Written(take raw),
+            None => Reencoded(take choices),
+        },
+        selected: field_of(rows, "selected"),
+    )
+    if render_selection(out) != text {
+        return Error(malformed(1, "a field is missing, repeated, unknown or out of place"))
+    }
+    Ok(take out)
+}

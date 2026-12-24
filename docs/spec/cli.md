@@ -1147,6 +1147,42 @@ build evidence. Omit `--emit`, `--recipe`, `--remote`, workspace selectors,
 `--product`, `--image`, `--show-settings` and `--manifest`.
 A build writes no [debug bundle](../debug-bundle.md); `hirsel debug bundle` does.
 
+### Selected assembly
+
+`hirsel build PACKAGE --release --selection FILE` uses the machine code in a selection from
+[`hirsel optimize select`](cli-tools.md#optimize-commands) in place of the code the compiler
+makes for that function. Repeat `--selection` for more functions. Nothing else activates a
+selection: no manifest, dependency, directory or environment variable does.
+
+The build compiles every function again, checks the selected code again and compares it with
+the bytes in the finished executable. It neither reads nor writes a cache, so a later build
+without `--selection` gives the compiler's own executable. It fails, with no output, when:
+
+- the function's lowered body, signature, package, target, ABI, processor features or own code
+  differ from the ones in the selection
+- the function is gone, is not called, or has no code of its own because it is embedded in its
+  callers
+- the check finds an input for which the code does something else, or can't decide
+- two selections replace the same function
+
+`--selection` needs a `--release` build of a package for x86-64 Linux. It goes with none of
+`--recipe`, `--emit`, `--remote`, `--workspace`, `--member`, `--product`, `--image`,
+`--inputs`, `--show-settings`, `--manifest`, `--store`, `--code-store`, `--emit-evidence` and
+`--prof-markers`.
+
+With `--json`, `native.assembly` has a row for each replaced function:
+
+| Field | Value |
+| --- | --- |
+| `package`, `function`, `instance` | The function, and the digest of its lowered body. |
+| `disposition` | `replaced`. |
+| `original`, `selected` | The digests of the compiler's code and of the selected code. |
+| `file_offset`, `bytes` | Where the executable has the code, and its length. |
+| `verification` | `established`. Any other verdict fails the build. |
+| `derivation`, `method`, `scope`, `assumptions` | How the code was established: `translation-validation` compares it with the lowered body, and `stock-reencoding` rebuilds the compiler's own code with other encodings of the same instructions, listed in `choices`. |
+| `unchanged_inline_copies` | The functions that embed a copy of this one, which stays as the compiler makes it. |
+| `performance` | `unmeasured`. A shorter function is not always a faster one. |
+
 ### Embedded policy
 
 Every program that `hirsel build` links carries the

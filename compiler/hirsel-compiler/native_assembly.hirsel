@@ -1,0 +1,647 @@
+// The one place a link lets a function be something other than the compiler's own member of it.
+// It runs after every member is ready and before any is placed, on what this link compiled.
+
+pub type AssemblyRequest: key =
+// `module.name`, with `@` and the start of an instance's digest when there are several.
+    ExtractFunction(String)
+    | ApplySelections(List[assembly.Selection])
+
+// A function whose code a selection replaced, as the published link has it.
+pub type AppliedCode: key {
+    contract: assembly.Contract,
+    selected: String,
+    ground: assembly.Ground,
+    // The functions that embed a copy of the source, which stays the compiler's own.
+    embedded: List[String],
+    // Its offset in the linked image, or in the executable once `evidence.place_assembly` has
+    // found it there.
+    start: u64,
+    len: u64
+}
+
+pub type AssemblyOutcome: key = Extracted(assembly.Baseline) | Applied(List[AppliedCode])
+
+type Assembly {
+    request: AssemblyRequest,
+    encode: BodyEncoder,
+    // Each replaced function with the code admitted for it in the last link.
+    admitted: List[(u32, Bytes)],
+    // Every function any link of this session replaced. Its members are never taken for the
+    // compiler's own.
+    replaced: List[u32],
+    outcome: Option[AssemblyOutcome],
+    // Set once the published image was found to hold that code.
+    placed: bool
+}
+
+// Has every link of `s` serve `request` or fail. It must compile what it places, so it takes
+// nothing from a cache, and what it places goes to none.
+pub fn request_assembly(mut s: Session, take request: AssemblyRequest, encode: BodyEncoder) {
+    s.retain_ir = true
+    s.inputs.prior = None
+    let replaced = match view s.assembly {
+        Some(a) => clone(a.replaced),
+        None => [],
+    }
+    s
+        .assembly = Some(Assembly(
+        request: take request,
+        encode: encode,
+        admitted: [],
+        replaced: take replaced,
+        outcome: None,
+        placed: false,
+    ))
+}
+
+// What the published link did for the request, or None when it did not serve it.
+pub fn assembly_outcome(s: Session) -> Option[View[AssemblyOutcome]] in s {
+    let Some(a) = view s.assembly else {
+        return None
+    }
+    if !a.placed {
+        return None
+    }
+    let Some(o) = view a.outcome else {
+        return None
+    }
+    Some(view o)
+}
+
+fn is_replaced(s: Session, id: u32) -> bool {
+    match view s.assembly {
+        Some(a) => list.contains(a.replaced, id),
+        None => false,
+    }
+}
+
+fn function_name(m: source.syntax.Module, i: u64) -> String {
+    let f = view m.functions[i]
+    let u = view m.units[int.widen(f.unit)]
+    let mut out = ""
+    if list.is_empty(u.module) {
+        ir.put_text(mut out, u.name)
+    } else {
+        string.join(mut out, u.module, ".")
+    }
+    if out != "" {
+        ir.put_text(mut out, ".")
+    }
+    ir.put_text(mut out, check.token_text(m, f.name))
+    take out
+}
+
+fn function_package(m: source.syntax.Module, i: u64) -> String {
+    let p: u64 = int.widen(m.units[int.widen(m.functions[i].unit)].package)
+    if p < list.len(m.packages) {
+        clone(m.packages[p].id)
+    } else {
+        ""
+    }
+}
+
+fn row_of(batch: Batch, id: u32) -> Option[u64] {
+    ir.map_get(batch.next.index, id)
+}
+
+fn body_of(s: Session, batch: Batch, slot: u64) -> ir.Body {
+    for (at, old) in batch.shared {
+        if at == slot {
+            return ir.dup(s.inputs.rows[old].core.body)
+        }
+    }
+    ir.dup(batch.next.rows[slot].core.body)
+}
+
+fn target_label(m: source.syntax.Module, batch: Batch, t: member.Symbol) -> String {
+    let listed = fn(names: List[String], first: u32, id: u32) -> Option[String] {
+        if id < first || int.widen(id - first) >= list.len(names) {
+            None
+        } else {
+            Some(clone(names[int.widen(id - first)]))
+        }
+    }
+    match t {
+        member.Function(id) => {
+            let i: u64 = int.widen(id)
+            if i < list.len(m.functions) {
+                return function_name(m, i)
+            }
+            match row_of(batch, id) {
+                Some(slot) => match view batch.next.rows[slot].definition {
+                    Helper(action: a, ..) => "helper.\(a)",
+                    Lifted(n) => "closure.\(n)",
+                    _ => "function.\(id)",
+                },
+                None => "function.\(id)",
+            }
+        }
+        member.Pool(_) => "pool",
+        member.Slot(id) => "import.\(id)",
+        member.Runtime(id) => {
+            for (
+                names,
+                first,
+            ) in [
+                (direct.host_names(), direct.HOST_FIRST),
+                (direct.task_names(), direct.TASK_FIRST),
+                (direct.runtime_names(), direct.FIRST_RUNTIME),
+            ] {
+                if let Some(name) = listed(names, first, id) {
+                    return "runtime.\(name)"
+                }
+            }
+            "runtime.\(id)"
+        }
+    }
+}
+
+// `x` without the numbers this build gave to functions, records and its own revision.
+fn canonical_code(
+    x: member.Member,
+    id: u32,
+    take known: List[u32],
+) -> Result[member.Member, String] {
+    let mut callees = take known
+    let mut out = clone(x)
+    let named = fn(s: member.Symbol, mut callees: List[u32]) -> member.Symbol {
+        match s {
+            member.Function(f) => member.Function(intern_callee(mut callees, f)),
+            member.Pool(f) => member.Pool(intern_callee(mut callees, f)),
+            _ => s,
+        }
+    }
+    out.header.origin = member.Function(0)
+    out.header.revision = 0
+    for k in 0u64 .. list.len(out.defs) {
+        out.defs[k].symbol = named(x.defs[k].symbol, mut callees)
+        out.defs[k].revision = 0
+    }
+    for k in 0u64 .. list.len(out.refs) {
+        out.refs[k].target = named(x.refs[k].target, mut callees)
+    }
+    for k in 0u64 .. list.len(out.exec.literals) {
+        let u = x.exec.literals[k]
+        if !member.place_literal(mut out.bytes, x.header.target, u.field, 0) {
+            return Error("function \(id) has a static record outside its code")
+        }
+        out.exec.literals[k].literal = intern_callee(mut callees, literal_callee(u.literal))
+    }
+    let _ = intern_callee(mut callees, source_slot(x.exec.source.base))
+    for i in x.exec.source.inlined {
+        let _ = intern_callee(mut callees, source_slot(i.base))
+    }
+    out.exec.source = option.unwrap(slotted_source(x.exec.source, callees))
+    Ok(take out)
+}
+
+fn scalar_type(ty: u32) -> Option[equivalence.Scalar] {
+    let (width, signed) = match ty {
+        t if t == types.BOOL => (1u64, false),
+        t if t == types.I64 => (64, true),
+        t if t == types.U64 => (64, false),
+        t if t == types.U32 => (32, false),
+        t if t == types.U16 => (16, false),
+        t if t == types.U8 => (8, false),
+        t if t == types.I32 => (32, true),
+        t if t == types.I16 => (16, true),
+        t if t == types.I8 => (8, true),
+        _ => return None,
+    }
+    Some(equivalence.Scalar(width: width, signed: signed))
+}
+
+fn scalar_arguments(sig: check.Signature) -> Option[List[equivalence.Scalar]] {
+    let mut out: List[equivalence.Scalar] = []
+    if sig.result != types.UNIT && scalar_type(sig.result) == None {
+        return None
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        if sig.modes[i] != source.syntax.PLAIN {
+            return None
+        }
+        ir.push(mut out, scalar_type(sig.params[i])?)
+    }
+    Some(take out)
+}
+
+fn signature_text(m: source.syntax.Module, c: check.Checked, sig: check.Signature) -> String {
+    let mut out = "fn("
+    for i in 0u64 .. list.len(sig.params) {
+        if i > 0 {
+            ir.put_text(mut out, ", ")
+        }
+        match sig.modes[i] {
+            w if w == source.syntax.PLAIN => {}
+            w if w == source.syntax.TAKE => ir.put_text(mut out, "take "),
+            _ => ir.put_text(mut out, "mut "),
+        }
+        ir.put_text(mut out, types.type_text(m, c.tys, sig.params[i]))
+    }
+    ir.put_text2(mut out, ") -> ", types.type_text(m, c.tys, sig.result))
+    take out
+}
+
+// Where the code from each source row of `x` was written, as `file:line:column`.
+fn written_places(m: source.syntax.Module, c: check.Checked, x: member.CodeSource) -> List[String] {
+    let mut lines: List[check.FileLines] = []
+    let mut out: List[String] = []
+    let mask = (1u64 << ir.INLINE_SITE) - 1
+    for r in x.rows {
+        let word: u64 = int.widen(r.at)
+        let k = if list.is_empty(x.inlined) {
+            0
+        } else {
+            word >> ir.INLINE_SITE
+        }
+        let at = if list.is_empty(x.inlined) {
+            word
+        } else {
+            word & mask
+        }
+        let base = if k == 0 {
+            x.base
+        } else {
+            x.inlined[k - 1].base
+        }
+        let mut place = ""
+        if at != 0 && base != 0 {
+            if let Some(i) = check.numbered_source(c, base >> 32) {
+                if let Some(start) = standalone.written_at(m, c, i) {
+                    let (
+                        file,
+                        line,
+                        column,
+                    ) = check.source_position(m, mut lines, start + ir.narrow(at - 1))
+                    place = "\(file):\(line):\(column)"
+                }
+            }
+        }
+        ir.push(mut out, take place)
+    }
+    take out
+}
+
+fn baseline_of(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    encode: BodyEncoder,
+    batch: Batch,
+    members: List[member.Member],
+    id: u32,
+) -> Result[assembly.Baseline, String] {
+    let slot = option.unwrap(row_of(batch, id))
+    let i: u64 = int.widen(id)
+    let x = view members[slot + 1]
+    let name = function_name(m, i)
+    let (take body, take callees) = canonicalize_body(body_of(s, batch, slot), id)
+    let Some(raw) = (code.callable(encode))(body, target_tag(batch.target)) else {
+        return Error("`\(name)` has a body that can't be named")
+    }
+    let canon = canonical_code(x, id, take callees)?
+    let mut references: List[String] = []
+    for r in x.refs {
+        ir.push(mut references, target_label(m, batch, r.target))
+    }
+    let sig = view c.signatures[i]
+    let unit = m.functions[i].unit
+    let contract = assembly.Contract(
+        package: function_package(m, i),
+        function: take name,
+        signature: signature_text(m, c, sig),
+        instance: assembly.digest(raw),
+        target: target_name(batch.target),
+        abi: "hirsel-x86-64-v1",
+        features: feature_names(required_cpu_features([clone(x)], batch.target)),
+        plan: if batch.omit_frames {
+            "release"
+        } else {
+            "development"
+        },
+        references: take references,
+        stock: assembly.fragment_id(canon),
+    )
+    let protected = check.bound_kernels(m, int.widen(unit)) || m.functions[i].private_kernel
+    Ok(assembly.Baseline(
+        contract: take contract,
+        compiler: "",
+        member: take canon,
+        body: take body,
+        scalars: if protected {
+            None
+        } else {
+            scalar_arguments(sig)
+        },
+        places: written_places(m, c, x.exec.source),
+    ))
+}
+
+// The functions of this link whose code has a copy of what function `i` was written as.
+fn embedding(
+    m: source.syntax.Module,
+    c: check.Checked,
+    batch: Batch,
+    members: List[member.Member],
+    i: u64,
+) -> List[String] {
+    let mut out: List[String] = []
+    for (id, slot) in batch.next.index {
+        let host: u64 = int.widen(id)
+        let mut found = false
+        for row in members[slot + 1].exec.source.inlined {
+            if let Some(d) = check.numbered_source(c, row.base >> 32) {
+                found = found
+                    || host != i
+                        && d < list.len(m.functions)
+                        && m.functions[d].name == m.functions[i].name
+            }
+        }
+        if found {
+            ir.push(mut out, target_label(m, batch, member.Function(id)))
+        }
+    }
+    list.sort(mut out, order.compare)
+    take out
+}
+
+fn joined_names(names: List[String]) -> String {
+    let mut out = ""
+    string.join(mut out, names, ", ")
+    take out
+}
+
+// The baselines of the instances `name` has in this link. Instances with one contract and one
+// code are one: they are used alike.
+fn instances(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    encode: BodyEncoder,
+    batch: Batch,
+    members: List[member.Member],
+    package: Option[String],
+    name: String,
+) -> Result[List[(u32, assembly.Baseline)], String] {
+    let mut out: List[(u32, assembly.Baseline)] = []
+    let mut declared = false
+    let mut generic = false
+    let mut hosts: List[String] = []
+    for i in 0u64 .. order.min(list.len(m.functions), list.len(c.signatures)) {
+        if function_name(m, i) != name {
+            continue
+        }
+        if let Some(p) = package && function_package(m, i) != p {
+            continue
+        }
+        declared = true
+        if m.functions[i].generics.len != 0 {
+            generic = true
+        }
+        let id: u32 = ir.narrow(i)
+        if row_of(batch, id) == None {
+            for take h in embedding(m, c, batch, members, i) {
+                if !list.contains(hosts, h) {
+                    ir.push(mut hosts, take h)
+                }
+            }
+            continue
+        }
+        ir.push(mut out, (id, baseline_of(s, m, c, encode, batch, members, id)?))
+    }
+    if !list.is_empty(out) {
+        return Ok(take out)
+    }
+    Error(
+        if !declared {
+            "there is no function `\(name)`. A selector is a module path and a name, such as `main.area`"
+        } else if !list.is_empty(hosts) {
+            "`\(name)` has no code of its own: it is embedded in \(joined_names(hosts))"
+        } else if generic {
+            "nothing in this program uses the generic function `\(name)`, so it has no instance"
+        } else {
+            "nothing in this program calls `\(name)`, so it has no code"
+        },
+    )
+}
+
+fn extracted(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    encode: BodyEncoder,
+    batch: Batch,
+    members: List[member.Member],
+    selector: String,
+) -> Result[assembly.Baseline, String] {
+    let (name, prefix) = match string.split_once(selector, "@") {
+        Some((a, b)) => (a, b),
+        None => (
+            string.slice(selector, 0, string.byte_len(selector)),
+            ir.slice_text(selector, 0, 0),
+        ),
+    }
+    let mut found: List[assembly.Baseline] = []
+    for take (_, b) in instances(s, m, c, encode, batch, members, None, name)? {
+        let mut again = !string.starts_with(b.contract.instance, prefix)
+        for other in found {
+            again = again || other.contract == b.contract
+        }
+        if !again {
+            ir.push(mut found, take b)
+        }
+    }
+    if list.len(found) == 1 {
+        return Ok(option.unwrap(ir.pop(mut found)))
+    }
+    if list.is_empty(found) {
+        return Error("`\(name)` has no instance `@\(prefix)`")
+    }
+    let mut out = "`\(selector)` names \(list.len(found)) functions with code of their own:"
+    for b in found {
+        ir.put_text(
+            mut out, "\n  \(name)@\(ir.slice_text(b.contract.instance, 0, 12))  \(b.contract.signature)  in \(b.contract.package)",
+        )
+    }
+    Error(take out)
+}
+
+fn serve_assembly(
+    mut s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut batch: Batch,
+    mut members: List[member.Member],
+) -> Result[(), String] {
+    let Some(take taken) = replace(mut s.assembly, None) else {
+        return Ok(())
+    }
+    let mut work = take taken
+    work.placed = false
+    work.outcome = None
+    work.admitted = []
+    let served = serve_request(s, m, c, mut work, mut batch, mut members)
+    for (id, _) in work.admitted {
+        if !list.contains(work.replaced, id) {
+            ir.push(mut work.replaced, id)
+        }
+    }
+    s.assembly = Some(take work)
+    take served
+}
+
+fn serve_request(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut work: Assembly,
+    mut batch: Batch,
+    mut members: List[member.Member],
+) -> Result[(), String] {
+    if batch.target != member.X86_64Linux {
+        return Error("a function's assembly can be read and replaced only on x86-64 Linux")
+    }
+    match view work.request {
+        ExtractFunction(selector) => {
+            work
+                .outcome = Some(Extracted(
+                extracted(s, m, c, work.encode, batch, members, selector)?,
+            ))
+        }
+        ApplySelections(selections) => {
+            let mut rows: List[AppliedCode] = []
+            let mut admitted: List[(u32, Bytes)] = []
+            for one in selections {
+                apply_selection(
+                    s,
+                    m,
+                    c,
+                    work.encode,
+                    mut batch,
+                    mut members,
+                    one,
+                    mut rows,
+                    mut admitted,
+                )?
+            }
+            if list.is_empty(rows) {
+                return Error("no selection was given")
+            }
+            work.admitted = take admitted
+            work.outcome = Some(Applied(take rows))
+        }
+    }
+    Ok(())
+}
+
+fn apply_selection(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    encode: BodyEncoder,
+    mut batch: Batch,
+    mut members: List[member.Member],
+    one: assembly.Selection,
+    mut rows: List[AppliedCode],
+    mut admitted: List[(u32, Bytes)],
+) -> Result[(), String] {
+    let held = view one.contract
+    let refused = fn(held: assembly.Contract, why: String) -> String {
+        "the selection for `\(held.function)` can't be used: \(why)"
+    }
+    let found = instances(s, m, c, encode, batch, members, Some(clone(held.package)), held.function)
+        ?=> |why| refused(held, why)
+    // Several instances are told apart by what the selection says of the body.
+    let mut chosen: List[u64] = []
+    for i in 0u64 .. list.len(found) {
+        if list.len(found) == 1
+            || found[i].1.contract.instance == held.instance
+                && found[i].1.contract.signature == held.signature {
+            ir.push(mut chosen, i)
+        }
+    }
+    if list.is_empty(chosen) {
+        return Error(refused(
+            held, "no instance of it still has the lowered body `\(held.instance)`",
+        ))
+    }
+    let i: u64 = int.widen(found[chosen[0]].0)
+    let embedded = embedding(m, c, batch, members, i)
+    for k in chosen {
+        let (id, now) = view found[k]
+        for (other, _) in admitted {
+            if other == id {
+                return Error(refused(held, "another selection replaces the same function"))
+            }
+        }
+        let slot = option.unwrap(row_of(batch, id))
+        let (take made, take ground) = match assembly.apply(one, now, members[slot + 1]) {
+            Ok(take pair) => pair,
+            Error(f) => return Error(refused(held, assembly.fault_text(f))),
+        }
+        let checked = replace(mut batch.next.checked, [])
+        for f in checked {
+            if f != id {
+                ir.push(mut batch.next.checked, f)
+            }
+        }
+        // The link's own check reads the forms the compiler emits. `equivalence` has already
+        // decided about code from outside, with nothing left for that check to add.
+        if let assembly.Checked(_) = ground {
+            ir.push(mut batch.next.checked, id)
+        }
+        ir.push(mut admitted, (id, assembly.code_bytes(made)))
+        ir.push(
+            mut rows,
+            AppliedCode(
+                contract: clone(now.contract),
+                selected: clone(one.selected),
+                ground: take ground,
+                embedded: clone(embedded),
+                start: 0,
+                len: 0,
+            ),
+        )
+        members[slot + 1] = take made
+    }
+    Ok(())
+}
+
+// Finds the admitted code in the image just linked, byte for byte. The calls and addresses a
+// link fills in are the only bytes that may differ.
+fn confirm_assembly(mut s: Session) -> Result[(), String] {
+    let Some(take taken) = replace(mut s.assembly, None) else {
+        return Ok(())
+    }
+    let mut work = take taken
+    let found = confirm_code(s, mut work)
+    work.placed = result.is_ok(found)
+    s.assembly = Some(take work)
+    take found
+}
+
+fn confirm_code(s: Session, mut work: Assembly) -> Result[(), String] {
+    let Some(link) = view s.link else {
+        return Error("missing native image")
+    }
+    for k in 0u64 .. list.len(work.admitted) {
+        let (id, want) = view work.admitted[k]
+        let slot = option.unwrap(ir.map_get(s.inputs.index, id))
+        let x = view link.value.members[slot + 1]
+        let start = link.value.starts[slot + 1]
+        let mut have = ir.dup(ir.slice_list(link.value.image, start, start + list.len(want)))
+        for r in x.refs {
+            for b in 0u64 .. r.width {
+                have[r.field + b] = want[r.field + b]
+            }
+        }
+        if have != want {
+            return Error("the image does not hold the code selected for function \(id)")
+        }
+        if let Some(Applied(mut rows)) = work.outcome {
+            rows[k].start = start
+            rows[k].len = list.len(want)
+        }
+    }
+    Ok(())
+}

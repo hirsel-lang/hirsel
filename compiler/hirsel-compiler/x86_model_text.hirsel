@@ -1,0 +1,851 @@
+// Intel text for the instructions of this module, as an editable listing writes them.
+
+type Part: plain =
+    Here(label: u64)
+    | Code(start: u64, len: u64)
+    // `short` and `near` fix the form. Without either, the shortest that reaches is used.
+    | Leap(cond: Option[u8], to: u64, form: Form)
+
+type Form: plain + key = Fits | Short | Near
+
+type Lines {
+    parts: List[Part],
+    code: Bytes,
+    labels: Map[String, u64],
+    // The label each number stands for, and the line that names it first.
+    names: List[(String, u64)]
+}
+
+const NAMES64: Inline[
+    String,
+    16,
+] = [
+    "rax",
+    "rcx",
+    "rdx",
+    "rbx",
+    "rsp",
+    "rbp",
+    "rsi",
+    "rdi",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15",
+]
+
+const NAMES32: Inline[
+    String,
+    16,
+] = [
+    "eax",
+    "ecx",
+    "edx",
+    "ebx",
+    "esp",
+    "ebp",
+    "esi",
+    "edi",
+    "r8d",
+    "r9d",
+    "r10d",
+    "r11d",
+    "r12d",
+    "r13d",
+    "r14d",
+    "r15d",
+]
+
+const NAMES16: Inline[
+    String,
+    16,
+] = [
+    "ax",
+    "cx",
+    "dx",
+    "bx",
+    "sp",
+    "bp",
+    "si",
+    "di",
+    "r8w",
+    "r9w",
+    "r10w",
+    "r11w",
+    "r12w",
+    "r13w",
+    "r14w",
+    "r15w",
+]
+
+const NAMES8: Inline[
+    String,
+    16,
+] = [
+    "al",
+    "cl",
+    "dl",
+    "bl",
+    "spl",
+    "bpl",
+    "sil",
+    "dil",
+    "r8b",
+    "r9b",
+    "r10b",
+    "r11b",
+    "r12b",
+    "r13b",
+    "r14b",
+    "r15b",
+]
+
+pub fn register_name(r: u8) -> String {
+    clone(NAMES64[int.widen(r)])
+}
+
+// A register and its width in bits.
+fn named_register(name: String) -> Option[(u8, u64)] {
+    for i in 0u64 .. 16 {
+        let width = if NAMES64[i] == name {
+            64u64
+        } else if NAMES32[i] == name {
+            32
+        } else if NAMES16[i] == name {
+            16
+        } else if NAMES8[i] == name {
+            8
+        } else {
+            continue
+        }
+        return Some((int.narrow(i), width))
+    }
+    None
+}
+
+fn condition(name: String) -> Option[u8] {
+    Some(
+        match name {
+            "o" => 0,
+            "no" => 1,
+            "b" | "c" | "nae" => 2,
+            "ae" | "nc" | "nb" => 3,
+            "e" | "z" => 4,
+            "ne" | "nz" => 5,
+            "be" | "na" => 6,
+            "a" | "nbe" => 7,
+            "s" => 8,
+            "ns" => 9,
+            "p" | "pe" => 10,
+            "np" | "po" => 11,
+            "l" | "nge" => 12,
+            "ge" | "nl" => 13,
+            "le" | "ng" => 14,
+            "g" | "nle" => 15,
+            _ => return None,
+        },
+    )
+}
+
+// A number, or None. A number above the signed range stands for the word with those bits.
+fn number(text: String) -> Option[i64] {
+    let minus = string.starts_with(text, "-")
+    let digits = string.trim_ascii(ir.slice_text(
+        text,
+        if minus {
+            1
+        } else {
+            0
+        },
+        string.byte_len(text),
+    ))
+    let mut value = 0u64
+    if string.starts_with(digits, "0x") && string.byte_len(digits) > 2 {
+        for b in view string.as_bytes(ir.slice_text(digits, 2, string.byte_len(digits))) {
+            let digit = if b >= 48 && b <= 57 {
+                b - 48
+            } else if (b | 32) >= 97 && (b | 32) <= 102 {
+                (b | 32) - 87
+            } else {
+                return None
+            }
+            if value >> 60 != 0 {
+                return None
+            }
+            value = value << 4 | int.widen(digit)
+        }
+    } else {
+        let Ok(n) = int.parse::[u64](digits) else {
+            return None
+        }
+        value = n
+    }
+    if !minus {
+        return Some(int.truncate(value))
+    }
+    if value > 9223372036854775808 {
+        return None
+    }
+    Some(int.wrapping_sub(0, int.truncate(value)))
+}
+
+fn fits(n: i64, width: u64) -> bool {
+    if width == 8 {
+        n >= -128 && n <= 127
+    } else {
+        n >= -2147483648 && n <= 2147483647
+    }
+}
+
+fn prefixed(mut out: Bytes, width: u64, reg: u8, index: u8, base: u8, low: List[u8]) {
+    let mut rex = 0x40u8
+    if width == 64 {
+        rex = rex | 8
+    }
+    rex = rex | (reg >> 3) << 2 | (index >> 3) << 1 | base >> 3
+    let mut forced = false
+    for r in low {
+        forced = forced || r >= 4 && r < 8
+    }
+    if rex != 0x40 || forced {
+        ir.push(mut out, rex)
+    }
+}
+
+fn pair_byte(reg: u8, rm: u8) -> u8 {
+    0xC0 | (reg & 7) << 3 | rm & 7
+}
+
+fn put_field(mut out: Bytes, n: i64, size: u64) {
+    if size == 1 {
+        let byte: i8 = int.truncate(n)
+        ir.put_word_le(mut out, byte)
+    } else if size == 4 {
+        let word: i32 = int.truncate(n)
+        ir.put_word_le(mut out, word)
+    } else {
+        ir.put_word_le(mut out, n)
+    }
+}
+
+// `opcode reg, rm` with the byte form one below the wide one.
+fn put_pair(mut out: Bytes, opcode: u8, width: u64, reg: u8, rm: u8) {
+    if width == 8 {
+        prefixed(mut out, width, reg, 0, rm, [reg, rm])
+        ir.push(mut out, opcode - 1)
+    } else {
+        prefixed(mut out, width, reg, 0, rm, [])
+        ir.push(mut out, opcode)
+    }
+    ir.push(mut out, pair_byte(reg, rm))
+}
+
+fn put_long(mut out: Bytes, opcode: u8, width: u64, reg: u8, rm: u8, low: List[u8]) {
+    prefixed(mut out, width, reg, 0, rm, low)
+    ir.push(mut out, 0x0F)
+    ir.push(mut out, opcode)
+    ir.push(mut out, pair_byte(reg, rm))
+}
+
+type Given: plain + key = Reg(r: u8, width: u64) | Num(n: i64, wide: bool)
+
+fn given(text: String) -> Option[Given] {
+    if let Some((r, width)) = named_register(text) {
+        return Some(Reg(r: r, width: width))
+    }
+    if let Some(rest) = string.strip_prefix(text, "dword ") {
+        return Some(Num(n: number(rest)?, wide: true))
+    }
+    if let Some(rest) = string.strip_prefix(text, "byte ") {
+        let n = number(rest)?
+        return if fits(n, 8) {
+            Some(Num(n: n, wide: false))
+        } else {
+            None
+        }
+    }
+    Some(Num(n: number(text)?, wide: false))
+}
+
+// The immediate as the operation reads it: an unsigned spelling of a narrow operand is the
+// signed one with the same bits.
+fn as_width(n: i64, width: u64) -> Option[i64] {
+    if width == 64 || fits(n, width) {
+        return Some(n)
+    }
+    let top = 1i64 << int.narrow(width)
+    if n >= 0 && n < top {
+        Some(n - top)
+    } else {
+        None
+    }
+}
+
+const ARITHMETIC: Inline[String, 8] = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
+
+const TURNS: Inline[String, 8] = ["rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"]
+
+fn encoded(mut out: Bytes, verb: String, args: List[String]) -> Option[()] {
+    let n = list.len(args)
+    if n == 0 {
+        if verb == "ret" {
+            ir.push(mut out, 0xC3)
+            return Some(())
+        }
+        if verb == "nop" {
+            ir.push(mut out, 0x90)
+            return Some(())
+        }
+        return None
+    }
+    let Reg(r: dst, width: width) = given(args[0])? else {
+        return None
+    }
+    if n == 1 {
+        return encoded_one(mut out, verb, dst, width)
+    }
+    if verb == "lea" {
+        return if n == 2 && width >= 32 {
+            encoded_address(mut out, dst, width, args[1])
+        } else {
+            None
+        }
+    }
+    let src = given(args[1])?
+    if n == 3 {
+        let (Reg(r: left, width: w), Num(n: by, wide: wide)) = (src, given(args[2])?) else {
+            return None
+        }
+        let by = as_width(by, width)?
+        if verb != "imul" || w != width || width < 32 || !fits(by, 32) {
+            return None
+        }
+        prefixed(mut out, width, dst, 0, left, [])
+        let small = fits(by, 8) && !wide
+        ir.push(
+            mut out,
+            if small {
+                0x6B
+            } else {
+                0x69
+            },
+        )
+        ir.push(mut out, pair_byte(dst, left))
+        put_field(
+            mut out,
+            by,
+            if small {
+                1
+            } else {
+                4
+            },
+        )
+        return Some(())
+    }
+    if n != 2 {
+        return None
+    }
+    for op in 0u8 .. 8 {
+        if ARITHMETIC[int.widen(op)] == verb {
+            return encoded_arithmetic(mut out, op, dst, width, src)
+        }
+        if TURNS[int.widen(op)] == verb {
+            return encoded_turn(mut out, op, dst, width, src)
+        }
+    }
+    if width == 16 {
+        return None
+    }
+    match (verb, src) {
+        ("test", Reg(r: r, width: w)) if w == width => put_pair(mut out, 0x85, width, r, dst),
+        ("mov", Reg(r: r, width: w)) if w == width => put_pair(mut out, 0x89, width, r, dst),
+        ("test", Num(n: n, ..)) => {
+            let n = as_width(n, width)?
+            if !fits(n, width) {
+                return None
+            }
+            prefixed(mut out, width, 0, 0, dst, low_of(dst, width))
+            if width == 8 {
+                ir.push(mut out, 0xF6)
+                ir.push(mut out, pair_byte(0, dst))
+                put_field(mut out, n, 1)
+            } else {
+                ir.push(mut out, 0xF7)
+                ir.push(mut out, pair_byte(0, dst))
+                put_field(mut out, n, 4)
+            }
+        }
+        ("mov" | "movabs", Num(n: n, ..)) => {
+            let n = as_width(n, width)?
+            prefixed(
+                mut out,
+                if width == 64 && n >= 0 && n >> 32 == 0 {
+                    32
+                } else {
+                    width
+                },
+                0,
+                0,
+                dst,
+                low_of(dst, width),
+            )
+            if width == 8 {
+                ir.push(mut out, 0xB0 | dst & 7)
+                put_field(mut out, n, 1)
+            } else if width == 32 || n >= 0 && n >> 32 == 0 {
+                ir.push(mut out, 0xB8 | dst & 7)
+                put_field(mut out, n, 4)
+            } else if fits(n, 32) {
+                ir.push(mut out, 0xC7)
+                ir.push(mut out, pair_byte(0, dst))
+                put_field(mut out, n, 4)
+            } else {
+                ir.push(mut out, 0xB8 | dst & 7)
+                put_field(mut out, n, 8)
+            }
+        }
+        ("imul", Reg(r: r, width: w)) if w == width && width >= 32 => {
+            put_long(mut out, 0xAF, width, dst, r, [])
+        }
+        ("movsxd", Reg(r: r, width: 32)) if width == 64 => {
+            prefixed(mut out, 64, dst, 0, r, [])
+            ir.push(mut out, 0x63)
+            ir.push(mut out, pair_byte(dst, r))
+        }
+        ("movzx" | "movsx", Reg(r: r, width: w)) if w < 32 && width >= 32 => {
+            let base = if verb == "movzx" {
+                0xB6u8
+            } else {
+                0xBE
+            }
+            if w == 8 {
+                put_long(mut out, base, width, dst, r, [r])
+            } else {
+                put_long(mut out, base | 1, width, dst, r, [])
+            }
+        }
+        (_, Reg(r: r, width: w)) if w == width && width >= 32 => {
+            let cond = condition(string.strip_prefix(verb, "cmov")?)?
+            put_long(mut out, 0x40 | cond, width, dst, r, [])
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn low_of(r: u8, width: u64) -> List[u8] {
+    if width == 8 {
+        [r]
+    } else {
+        []
+    }
+}
+
+fn encoded_one(mut out: Bytes, verb: String, dst: u8, width: u64) -> Option[()] {
+    if let Some(name) = string.strip_prefix(verb, "set") {
+        let cond = condition(name)?
+        if width != 8 {
+            return None
+        }
+        put_long(mut out, 0x90 | cond, 8, 0, dst, [dst])
+        return Some(())
+    }
+    if width < 32 {
+        return None
+    }
+    if verb == "bswap" {
+        prefixed(mut out, width, 0, 0, dst, [])
+        ir.push(mut out, 0x0F)
+        ir.push(mut out, 0xC8 | dst & 7)
+        return Some(())
+    }
+    let (opcode, op) = match verb {
+        "inc" => (0xFFu8, 0u8),
+        "dec" => (0xFF, 1),
+        "not" => (0xF7, 2),
+        "neg" => (0xF7, 3),
+        _ => return None,
+    }
+    prefixed(mut out, width, 0, 0, dst, [])
+    ir.push(mut out, opcode)
+    ir.push(mut out, pair_byte(op, dst))
+    Some(())
+}
+
+fn encoded_arithmetic(mut out: Bytes, op: u8, dst: u8, width: u64, src: Given) -> Option[()] {
+    if width == 16 {
+        return None
+    }
+    match src {
+        Reg(r: r, width: w) => {
+            if w != width {
+                return None
+            }
+            put_pair(mut out, op << 3 | 1, width, r, dst)
+        }
+        Num(n: n, wide: wide) => {
+            let n = as_width(n, width)?
+            if !fits(n, width) {
+                return None
+            }
+            prefixed(mut out, width, 0, 0, dst, low_of(dst, width))
+            let small = width == 8 || fits(n, 8) && !wide
+            ir.push(
+                mut out,
+                if width == 8 {
+                    0x80
+                } else if small {
+                    0x83
+                } else {
+                    0x81
+                },
+            )
+            ir.push(mut out, pair_byte(op, dst))
+            put_field(
+                mut out,
+                n,
+                if small {
+                    1
+                } else {
+                    4
+                },
+            )
+        }
+    }
+    Some(())
+}
+
+fn encoded_turn(mut out: Bytes, op: u8, dst: u8, width: u64, src: Given) -> Option[()] {
+    let code: u8 = match op {
+        2 | 3 => return None,
+        6 => 4,
+        _ => op,
+    }
+    if width < 32 {
+        return None
+    }
+    prefixed(mut out, width, 0, 0, dst, [])
+    match src {
+        Reg(r: r, width: 8) if r == machine.RCX => {
+            ir.push(mut out, 0xD3)
+            ir.push(mut out, pair_byte(code, dst))
+        }
+        Num(n: n, ..) if n > 0 && n < int.narrow(width) => {
+            ir.push(mut out, 0xC1)
+            ir.push(mut out, pair_byte(code, dst))
+            put_field(mut out, n, 1)
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+// `[base + index*scale - offset]`, with any of the three missing.
+fn encoded_address(mut out: Bytes, dst: u8, width: u64, text: String) -> Option[()] {
+    let inner = string.strip_suffix(string.strip_prefix(text, "[")?, "]")?
+    let mut base: Option[u8] = None
+    let mut index: Option[(u8, u8)] = None
+    let mut offset = 0i64
+    let mut pos = 0u64
+    let mut minus = false
+    let all = string.byte_len(inner)
+    while pos <= all {
+        let mut stop = pos
+        while stop < all
+            && string.as_bytes(inner)[stop] != 43
+            && string.as_bytes(inner)[stop] != 45 {
+            stop += 1
+        }
+        let term = string.trim_ascii(ir.slice_text(inner, pos, stop))
+        if string.is_empty(term) {
+            if pos != 0 || stop == all {
+                return None
+            }
+        } else if let Some((name, by)) = string.split_once(term, "*") {
+            let (r, w) = named_register(string.trim_ascii(name))?
+            let scale = match string.trim_ascii(by) {
+                "1" => 0u8,
+                "2" => 1,
+                "4" => 2,
+                "8" => 3,
+                _ => return None,
+            }
+            if minus || w != 64 || index != None {
+                return None
+            }
+            index = Some((r, scale))
+        } else if let Some((r, w)) = named_register(term) {
+            if minus || w != 64 {
+                return None
+            }
+            if base == None {
+                base = Some(r)
+            } else if index == None {
+                index = Some((r, 0))
+            } else {
+                return None
+            }
+        } else {
+            let n = number(term)?
+            offset = int.checked_add(
+                offset,
+                if minus {
+                    int.checked_neg(n)?
+                } else {
+                    n
+                },
+            )?
+        }
+        minus = stop < all && string.as_bytes(inner)[stop] == 45
+        pos = stop + 1
+    }
+    if let (Some(b), Some((x, 0))) = (base, index) && x == machine.RSP {
+        base = Some(machine.RSP)
+        index = Some((b, 0))
+    }
+    if !fits(offset, 32) || base == None && index == None {
+        return None
+    }
+    let (at, scale) = match index {
+        Some((x, _)) if x == machine.RSP => return None,
+        Some(pair) => pair,
+        None => (machine.RSP, 0),
+    }
+    let low = option.unwrap_or(base, machine.RBP)
+    prefixed(
+        mut out,
+        width,
+        dst,
+        at
+            & (
+                if index == None {
+                    7
+                } else {
+                    15
+                }
+            ),
+        low,
+        [],
+    )
+    ir.push(mut out, 0x8D)
+    let kind = if base == None || offset == 0 && low & 7 != 5 {
+        0u8
+    } else if fits(offset, 8) {
+        1
+    } else {
+        2
+    }
+    if index == None && low & 7 != 4 {
+        ir.push(mut out, kind << 6 | (dst & 7) << 3 | low & 7)
+    } else {
+        ir.push(mut out, kind << 6 | (dst & 7) << 3 | 4)
+        ir.push(mut out, scale << 6 | (at & 7) << 3 | low & 7)
+    }
+    if base == None || kind == 2 {
+        put_field(mut out, offset, 4)
+    } else if kind == 1 {
+        put_field(mut out, offset, 1)
+    }
+    Some(())
+}
+
+fn label(mut l: Lines, name: String, line: u64) -> u64 {
+    if let Some(known) = ir.map_get(l.labels, name) {
+        return known
+    }
+    let n = list.len(l.names)
+    ir.push(mut l.names, (clone(name), line))
+    ir.map_insert(mut l.labels, clone(name), n)
+    n
+}
+
+// One line of the text, without its comment and with single spaces.
+fn put_line(
+    mut l: Lines,
+    known: Map[String, Bytes],
+    text: String,
+    line: u64,
+) -> Result[(), String] {
+    if let Some(name) = string.strip_suffix(text, ":") {
+        let n = label(mut l, name, line)
+        for p in l.parts {
+            if let Here(label: other) = p && other == n {
+                return Error("the label `\(name)` is here twice")
+            }
+        }
+        ir.push(mut l.parts, Here(label: n))
+        return Ok(())
+    }
+    let start = list.len(l.code)
+    if let Some(bytes_of) = map.get(known, text) {
+        ir.extend(mut l.code, bytes_of)
+    } else if let Some(rest) = string.strip_prefix(text, ".byte ") {
+        let mut at = 0u64
+        while let Some((field, after)) = string.next_split(rest, at, ",") {
+            at = after
+            let byte = match number(string.trim_ascii(field)) {
+                Some(n) if n >= 0 && n < 256 => n,
+                _ => return Error("`\(field)` is not a byte"),
+            }
+            ir.push(mut l.code, int.narrow(byte))
+        }
+    } else {
+        let (verb, rest) = match string.split_once(text, " ") {
+            Some((v, r)) => (v, r),
+            None => (string.slice(text, 0, string.byte_len(text)), ir.slice_text(text, 0, 0)),
+        }
+        let cond: Option[Option[u8]] = match string.strip_prefix(verb, "j") {
+            Some("mp") => Some(None),
+            Some(name) => match condition(name) {
+                Some(c) => Some(Some(c)),
+                None => None,
+            },
+            None => None,
+        }
+        if let Some(cond) = cond {
+            let (form, name) = if let Some(name) = string.strip_prefix(rest, "short ") {
+                (Short, name)
+            } else if let Some(name) = string.strip_prefix(rest, "near ") {
+                (Near, name)
+            } else {
+                (Fits, rest)
+            }
+            if string.is_empty(name) {
+                return Error("a jump names a label")
+            }
+            let to = label(mut l, name, line)
+            ir.push(mut l.parts, Leap(cond: cond, to: to, form: form))
+            return Ok(())
+        }
+        let mut args: List[String] = []
+        if !string.is_empty(rest) {
+            let mut at = 0u64
+            while let Some((field, after)) = string.next_split(rest, at, ",") {
+                at = after
+                ir.push(mut args, clone(string.trim_ascii(field)))
+            }
+        }
+        if encoded(mut l.code, verb, args) == None {
+            return Error(
+                "`\(text)` is not an instruction this assembler knows; write its encoding with `.byte`",
+            )
+        }
+    }
+    ir.push(mut l.parts, Code(start: start, len: list.len(l.code) - start))
+    Ok(())
+}
+
+// The code that `lines`, each with its number, spell. `known` gives lines an encoding of their
+// own. A fault names its line.
+pub fn assemble(
+    lines: List[(u64, String)],
+    known: Map[String, Bytes],
+) -> Result[Bytes, (u64, String)] {
+    let mut l = Lines(parts: [], code: [], labels: map.new(), names: [])
+    let mut from: List[u64] = []
+    for (line, text) in lines {
+        put_line(mut l, known, text, line) ?=> |why| (line, clone(why))
+        ir.push(mut from, line)
+    }
+    let mut near: List[bool] = []
+    for p in l.parts {
+        ir.push(
+            mut near,
+            match p {
+                Leap(form: form, ..) => form == Near,
+                _ => false,
+            },
+        )
+    }
+    // A jump that turns long can only push others further apart, so this ends.
+    while true {
+        let mut at: List[u64] = []
+        let mut here: Map[u64, u64] = map.new()
+        let mut end = 0u64
+        for i in 0u64 .. list.len(l.parts) {
+            ir.push(mut at, end)
+            match l.parts[i] {
+                Here(label: n) => ir.map_insert(mut here, n, end),
+                Code(len: len, ..) => {
+                    end += len
+                }
+                Leap(cond: cond, ..) => {
+                    end += leap_size(cond, near[i])
+                }
+            }
+        }
+        let mut out: Bytes = []
+        let mut grew = false
+        for i in 0u64 .. list.len(l.parts) {
+            match l.parts[i] {
+                Here(..) => {}
+                Code(start: start, len: len) => {
+                    ir.extend(mut out, ir.slice_list(l.code, start, start + len))
+                }
+                Leap(cond: cond, to: to, form: form) => {
+                    let Some(goal) = ir.map_get(here, to) else {
+                        let (name, line) = view l.names[to]
+                        return Error((line, "there is no label `\(name)`"))
+                    }
+                    let next = at[i] + leap_size(cond, near[i])
+                    let goal: i64 = int.narrow(goal)
+                    let by = goal - int.narrow(next)
+                    if !near[i] && !fits(by, 8) {
+                        if form == Short {
+                            return Error((from[i], "the label is out of reach of a `short` jump"))
+                        }
+                        near[i] = true
+                        grew = true
+                    }
+                    put_leap(mut out, cond, near[i], by)
+                }
+            }
+        }
+        if !grew {
+            return Ok(take out)
+        }
+    }
+    Ok([])
+}
+
+fn leap_size(cond: Option[u8], near: bool) -> u64 {
+    if !near {
+        2
+    } else if cond == None {
+        5
+    } else {
+        6
+    }
+}
+
+fn put_leap(mut out: Bytes, cond: Option[u8], near: bool, by: i64) {
+    match cond {
+        None => ir.push(
+            mut out,
+            if near {
+                0xE9
+            } else {
+                0xEB
+            },
+        ),
+        Some(c) => if near {
+            ir.push(mut out, 0x0F)
+            ir.push(mut out, 0x80 | c)
+        } else {
+            ir.push(mut out, 0x70 | c)
+        },
+    }
+    put_field(
+        mut out,
+        by,
+        if near {
+            4
+        } else {
+            1
+        },
+    )
+}

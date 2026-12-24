@@ -84,9 +84,10 @@ HDATA
         cp "$scratch/$file.hirsel" "$cli/seed_${file##*/}.hirsel"
         edit "$cli/hirsel.hdata" "s/.*(\"test_controls.hirsel\", \"test_controls\"),.*/        (\"seed_${file##*/}.hirsel\", \"$name\"),\\
 &/"
-    done <<<$'core/std/digest std.digest\ncompiler/hirsel-guest-eval/request_codec evaluator.request_codec'
+    done <<<$'core/std/digest std.digest\ncompiler/hirsel-guest-eval/request_codec evaluator.request_codec\ncore/hosts/prof_image/disasm disasm\ntools/self-hosting/prepared_optimize optimize_cli'
     # An older seed's lists of runner and driver files lack these, so give it their code in one it knows.
     (cd "$scratch/tools/self-hosting" && cat prepared_{account,doc_examples,saved_build,test_rooms}.hirsel >>prepared_results.hirsel && tee prepared_{account,doc_examples,saved_build,test_rooms}.hirsel </dev/null)
+    (cd "$scratch/tools/self-hosting" && cat prepared_assembly.hirsel >>prepared_call.hirsel && : >prepared_assembly.hirsel)
     (cd "$cli" && cat driver_serve.hirsel >>driver.hirsel && tee driver_serve.hirsel </dev/null)
     # A seed that refuses with this message expects each empty declaration on one line.
     if grep -qF 'missing profiler bootstrap declaration' "$seed"; then
