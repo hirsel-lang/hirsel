@@ -550,7 +550,9 @@ pub fn inputs(plan: Prepared, groups: List[List[closed.Normalized]]) -> Result[I
     let mut tools: List[(String, String)] = ir.empty_list()
     for group in groups {
         for item in group {
-            check.annex_files(item.annex, mut files)?
+            if let Some(src) = view item.annex.source {
+                ir.map_insert(mut files, ir.dup(src.file), true)
+            }
             let pkg = plan.m.units[int.widen(item.source_unit)].package
             if option.is_some(map.get(used, pkg)) {
                 continue
@@ -613,80 +615,6 @@ fn source_path(plan: Prepared, u: source.syntax.Unit) -> Option[String] {
     Some("\(id)/\(local)")
 }
 
-fn read_uleb(raw: Bytes, mut at: u64) -> u64 {
-    let mut value = 0u64
-    let mut shift = 0u64
-    loop {
-        let b = raw[at]
-        at += 1
-        value = value | (int.widen(b & 127) << shift)
-        if b & 128 == 0 {
-            return value
-        }
-        shift += 7
-    }
-}
-
-fn named_annex(raw: Bytes, path: String) -> Bytes {
-    let mut out: Bytes = ir.empty_list()
-    ir.put_bytes(mut out, ir.slice_list(raw, 0, 11))
-    ir.put_byte(mut out, 1u8)
-    text(mut out, path)
-    ir.put_bytes(mut out, ir.slice_list(raw, 12, list.len(raw)))
-    out
-}
-
-fn rename_annex_file(raw: Bytes, path: String) -> Bytes {
-    let mut at = 12u64
-    let old_len = read_uleb(raw, mut at)
-    at += old_len
-    let mut out: Bytes = ir.empty_list()
-    ir.put_bytes(mut out, ir.slice_list(raw, 0, 11))
-    ir.put_byte(mut out, 1u8)
-    text(mut out, path)
-    ir.put_bytes(mut out, ir.slice_list(raw, at, list.len(raw)))
-    out
-}
-
-fn skip_annex_sites(raw: Bytes, mut at: u64, mut out: Bytes) {
-    let count = read_uleb(raw, mut at)
-    bytebuf.append_uleb(mut out, count)
-    for _ in 0u64 .. count {
-        let present = raw[at]
-        at += 1
-        if present != 0 {
-            let _ = read_uleb(raw, mut at)
-            at += 8
-        }
-        ir.put_byte(mut out, 0u8)
-    }
-}
-
-fn strip_annex_sites(raw: Bytes) -> Bytes {
-    let mut at = 11u64
-    let files = read_uleb(raw, mut at)
-    for _ in 0u64 .. files {
-        let len = read_uleb(raw, mut at)
-        at += len
-    }
-    let mut out: Bytes = ir.empty_list()
-    ir.put_bytes(mut out, ir.slice_list(raw, 0, 11))
-    ir.put_byte(mut out, 0u8)
-    let funcs = read_uleb(raw, mut at)
-    bytebuf.append_uleb(mut out, funcs)
-    for _ in 0u64 .. funcs {
-        let has = raw[at]
-        at += 1
-        ir.put_byte(mut out, has)
-        if has != 0 {
-            skip_annex_sites(raw, mut at, mut out)
-            skip_annex_sites(raw, mut at, mut out)
-        }
-    }
-    ir.put_bytes(mut out, ir.slice_list(raw, at, list.len(raw)))
-    out
-}
-
 // Name the file each member body comes from, so the recipe's source rows tie it
 // to the sources it was built from. Installed packages keep no source entries.
 fn name_sources(plan: Prepared, mut groups: List[List[closed.Normalized]]) {
@@ -698,18 +626,26 @@ fn name_sources(plan: Prepared, mut groups: List[List[closed.Normalized]]) {
             }
             let id = view plan.m.packages[int.widen(unit.package)].id
             if option.is_some(map.get(plan.origin.installed, id)) {
-                if groups[i][j].annex[11] != 0 {
-                    groups[i][j].annex = strip_annex_sites(groups[i][j].annex)
-                }
+                groups[i][j].annex.source = None
                 continue
             }
             let Some(path) = source_path(plan, unit) else {
                 continue
             }
-            if groups[i][j].annex[11] == 0 {
-                groups[i][j].annex = named_annex(groups[i][j].annex, path)
-            } else if groups[i][j].annex[11] == 1 {
-                groups[i][j].annex = rename_annex_file(groups[i][j].annex, path)
+            if let Some(take mut src) = replace(mut groups[i][j].annex.source, None) {
+                src.file = ir.dup(path)
+                groups[i][j].annex.source = Some(take src)
+            } else {
+                let mut term_sites: List[Option[closed.AnnexSite]] = ir.empty_list()
+                for _ in 0u64 .. groups[i][j].annex.block_count {
+                    ir.push(mut term_sites, None)
+                }
+                groups[i][j].annex.source = Some(closed.AnnexSource(
+                    file: ir.dup(path),
+                    core_count: groups[i][j].annex.inst_count,
+                    inst_sites: ir.empty_list(),
+                    term_sites: take term_sites,
+                ))
             }
         }
     }
@@ -748,26 +684,13 @@ fn declare_factory(
             }
             put_hash(mut data, groups[i][j].signature)
             let visible = f.visibility == source.syntax.PUBLIC
-            let end = list.len(groups[i][j].annex) - 1
-            let mut out = ir.dup(ir.slice_list(groups[i][j].annex, 0, end))
-            ir.put_bytes3(
-                mut out,
-                1u8,
-                if visible {
-                    1u8
-                } else {
-                    0u8
-                },
-                if f.waits {
-                    1u8
-                } else {
-                    0u8
-                },
-            )
-            ir.put_word_le(mut out, ir.narrow::[u64, u32](list.len(sig.params)))
-            ir.put_word_le(mut out, kinds)
-            put_hash(mut out, digest("hirsel.pack-export.v1", data))
-            groups[i][j].annex = take out
+            groups[i][j].annex.factory = Some(closed.FactoryExport(
+                visible: visible,
+                waits: f.waits,
+                param_count: ir.narrow::[u64, u32](list.len(sig.params)),
+                kinds: kinds,
+                digest: digest("hirsel.pack-export.v1", data),
+            ))
         }
     }
     Ok(())
