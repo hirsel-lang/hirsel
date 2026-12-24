@@ -1482,8 +1482,13 @@ type OutputRef = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], 
 
 type CheckpointPages: codec {
     guard: Inline[u32, 8],
-    bodies: Blob,
+    bodies: List[Blob],
     checked: List[Blob],
+    files: List[Blob],
+    facts: List[Blob],
+    rows: List[Blob],
+    cold: List[Blob],
+    expanded: u64,
     // The rows of a member's check without its tests, and the proofs of both checks.
     alone: List[Blob],
     proofs: List[Blob],
@@ -1821,13 +1826,14 @@ fn read_checkpoint(
     if row.guard != next.guard && in_common(wanted_bodies(next), bodies) * 16 < list.len(bodies) {
         return None
     }
-    load_checkpoint(store, row, take bodies, mut timed)
+    load_checkpoint(store, row, take bodies, false, mut timed)
 }
 
 fn load_checkpoint(
     store: self_host.BuildCache,
     row: CheckpointPages,
     take bodies: BodyHashes,
+    sparse: bool,
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
     let data = read_pages(store, row.checked)?
@@ -1838,16 +1844,43 @@ fn load_checkpoint(
     }
     let mut cp = take original
     cp.bodies = take bodies
-    // The next check adds its own proofs behind these.
-    let mut size = 1048576u64
-    for page in row.proofs {
-        size += page.1
+    cp.files = read_keys(store, row.files, mut timed)?
+    cp.facts = read_pages(store, row.facts)?
+    compile_stats.handled(mut timed, list.len(row.facts), list.len(cp.facts))
+    let codec: std.codec.Codec[List[check.ProofRow]] = std.codec.of()
+    for page in row.rows {
+        let raw = read_object(store, page)?
+        compile_stats.handled(mut timed, 1, list.len(raw))
+        let Ok(take group) = std.codec.decode(codec, raw) else {
+            return None
+        }
+        if list.len(group) > ROW_COUNT {
+            return None
+        }
+        for take proof in group {
+            list.push(mut cp.proofs, take proof)
+        }
     }
-    cp.blob = list.with_capacity(size)
-    for page in row.proofs {
-        let part = read_object(store, page)?
-        compile_stats.handled(mut timed, 1, page.1)
-        list.append(mut cp.blob, part)
+    let proofs = read_pages(store, row.proofs)?
+    compile_stats.handled(mut timed, list.len(row.proofs), list.len(proofs))
+    if row.expanded != 0 {
+        if row.expanded > check.CHECKPOINT_BYTES || !list.is_empty(row.cold) {
+            return None
+        }
+        if let Error(_) = std.zstd.decode(mut cp.blob, proofs, row.expanded, 1048576) {
+            return None
+        }
+        if list.len(cp.blob) != row.expanded {
+            return None
+        }
+    } else {
+        cp.blob = take proofs
+    }
+    if check.proof_pages(cp, page_lengths(row.cold), []) == None {
+        return None
+    }
+    if !sparse && !read_cold(store, row.cold, mut cp, [], mut timed) {
+        return None
     }
     Some(take cp)
 }
@@ -1992,52 +2025,183 @@ pub fn note_unsaved_check(mut notes: String, size: u64) {
     }
 }
 
+fn add_chunks(mut objects: Objects, data: Bytes, start: u64) -> List[Blob] {
+    let mut at = start
+    let mut pages: List[Blob] = []
+    while at < list.len(data) {
+        let end = order.min(at + CHUNK_BYTES, list.len(data))
+        list.push(mut pages, add_object(mut objects, clone(list.slice(data, at, end))))
+        at = end
+    }
+    take pages
+}
+
+fn add_keys(
+    mut objects: Objects,
+    data: BodyHashes,
+    previous: BodyHashes,
+    kept: List[Blob],
+) -> Option[List[Blob]] {
+    let codec: std.codec.Codec[BodyHashes] = std.codec.of()
+    let mut pages: List[Blob] = []
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = order.min(at + KEY_COUNT, list.len(data))
+        let page = at / KEY_COUNT
+        let group = list.slice(data, at, end)
+        if page < list.len(kept)
+            && order.min(at + KEY_COUNT, list.len(previous)) == end
+            && list.slice(previous, at, end) == group {
+            list.push(mut pages, kept[page])
+        } else {
+            let mut raw: Bytes = []
+            if let Error(_) = std.codec.encode(codec, mut raw, group) {
+                return None
+            }
+            list.push(mut pages, add_object(mut objects, take raw))
+        }
+        at = end
+    }
+    Some(take pages)
+}
+
+fn add_rows(
+    mut objects: Objects,
+    rows: List[check.ProofRow],
+    held: HeldCheck,
+) -> Option[List[Blob]] {
+    let codec: std.codec.Codec[List[check.ProofRow]] = std.codec.of()
+    let mut pages: List[Blob] = []
+    let mut at = 0u64
+    while at < list.len(rows) {
+        let end = order.min(at + ROW_COUNT, list.len(rows))
+        let page = at / ROW_COUNT
+        if page < list.len(held.pages.rows)
+            && order.min(at + ROW_COUNT, list.len(held.prior.proofs)) == end
+            && check.same_proof_page(held.prior.proofs, rows, at, end) {
+            list.push(mut pages, held.pages.rows[page])
+        } else {
+            let mut raw: Bytes = []
+            if let Error(_) = std.codec.encode(codec, mut raw, list.slice(rows, at, end)) {
+                return None
+            }
+            list.push(mut pages, add_object(mut objects, take raw))
+        }
+        at = end
+    }
+    Some(take pages)
+}
+
+fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
+    !list.is_empty(a.proofs)
+        && list.is_empty(a.code_names)
+        && !list.is_empty(b.code_names)
+        && a.signatures == b.signatures
+        && a.signatures != [0; 8]
+        && a.build == b.build
+        && a.guard == b.guard
+        && a.frame == b.frame
+        && a.context == b.context
+        && a.templates == b.templates
+        && a.entries == b.entries
+        && a.texts == b.texts
+        && a.environments == b.environments
+        && a.fn_units == b.fn_units
+        && a.fn_ordinals == b.fn_ordinals
+        && a.fn_names == b.fn_names
+        && a.names == b.names
+}
+
 fn add_proofs(
     mut objects: Objects,
     take checkpoint: check.Checkpoint,
     facts: native.Lowering,
     alone: Bytes,
-    old: CheckpointPages,
+    old: List[Blob],
+    held: HeldCheck,
     mut notes: String,
 ) -> RevisionPages {
     if list.is_empty(checkpoint.proofs) {
         return NoPages
     }
     let mut cp = take checkpoint
-    let bodies = replace(mut cp.bodies, [])
+    let mut pages = empty_pages()
+    pages.guard = cp.guard
+    pages.cold = clone(held.pages.cold)
+    for take data in check.separate_proofs(mut cp, held.deferred) {
+        list.push(mut pages.cold, add_object(mut objects, take data))
+    }
+    let Some(
+        take keys,
+    ) = add_keys(mut objects, cp.bodies, held.prior.bodies, held.pages.bodies) else {
+        return NoPages
+    }
+    pages.bodies = take keys
+    let Some(
+        take files,
+    ) = add_keys(mut objects, cp.files, held.prior.files, held.pages.files) else {
+        return NoPages
+    }
+    pages.files = take files
+    let Some(take rows) = add_rows(mut objects, cp.proofs, held) else {
+        return NoPages
+    }
+    pages.rows = take rows
+    pages.facts = if cp.facts == held.prior.facts {
+        clone(held.pages.facts)
+    } else {
+        add_chunks(mut objects, cp.facts, 0)
+    }
+    let same = same_basis(held.prior, cp)
     let proofs = replace(mut cp.blob, [])
-    let hashes: std.codec.Codec[BodyHashes] = std.codec.of()
-    let checker: std.codec.Codec[check.Checkpoint] = std.codec.of()
+    cp.bodies = []
+    cp.files = []
+    cp.facts = []
+    cp.proofs = []
+    if same {
+        pages.checked = clone(held.pages.checked)
+    } else {
+        let checker: std.codec.Codec[check.Checkpoint] = std.codec.of()
+        let mut data: Bytes = []
+        if let Error(_) = std.codec.encode(checker, mut data, cp) {
+            return NoPages
+        }
+        pages.checked = add_chunks(mut objects, data, 0)
+    }
+    if cp.build == None && list.len(proofs) >= 33554432 {
+        let mut packed: Bytes = []
+        std.zstd.encode(mut packed, proofs, option.unwrap(std.zstd.checked_level(1u8)))
+        pages.expanded = list.len(proofs)
+        pages.proofs = add_chunks(mut objects, packed, 0)
+    } else {
+        pages.proofs = clone(held.pages.proofs)
+        let at = bytes_held(pages.proofs)
+        if at > list.len(proofs) {
+            return NoPages
+        }
+        list.append(mut pages.proofs, add_chunks(mut objects, proofs, at))
+    }
+    pages.alone = add_chunks(mut objects, alone, 0)
     let lowering: std.codec.Codec[native.Lowering] = std.codec.of()
-    let mut keys: Bytes = []
-    let mut first: Bytes = []
-    let mut second: Bytes = []
-    let guard = cp.guard
-    if result.is_err(std.codec.encode(hashes, mut keys, bodies))
-        || result.is_err(std.codec.encode(checker, mut first, cp)) {
+    let mut data: Bytes = []
+    if let Error(_) = std.codec.encode(lowering, mut data, facts) {
         return NoPages
     }
-    cp = check.no_checkpoint()
-    if result.is_err(std.codec.encode(lowering, mut second, facts)) {
-        return NoPages
-    }
-    let size = list.len(keys)
-        + list.len(first)
-        + list.len(second)
-        + list.len(alone)
+    pages.lowered = add_pages(mut objects, data, old)
+    let size = bytes_held(pages.bodies)
+        + bytes_held(pages.files)
+        + bytes_held(pages.checked)
+        + bytes_held(pages.rows)
+        + bytes_held(pages.facts)
+        + bytes_held(pages.cold)
         + list.len(proofs)
+        + list.len(alone)
+        + list.len(data)
     if size > check.CHECKPOINT_BYTES {
         note_unsaved_check(mut notes, size)
         return NoPages
     }
-    CheckpointProofs(CheckpointPages(
-        guard: guard,
-        bodies: add_object(mut objects, take keys),
-        checked: add_pages(mut objects, first, old.checked),
-        alone: add_pages(mut objects, alone, old.alone),
-        proofs: add_pages(mut objects, proofs, old.proofs),
-        lowered: add_pages(mut objects, second, old.lowered),
-    ))
+    CheckpointProofs(take pages)
 }
 
 fn write_record(

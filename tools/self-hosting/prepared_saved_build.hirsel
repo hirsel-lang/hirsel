@@ -230,39 +230,20 @@ fn page_bytes(n: u64) -> u64 {
     page
 }
 
-// The pages that the newest saves of `identity` left, each list from the newest that has it.
-fn earlier_pages(
+fn earlier_lowering(
     store: self_host.BuildCache,
     identity: Bytes,
     mut timed: compile_stats.Sections,
-) -> CheckpointPages waits {
-    let mut out = CheckpointPages(
-        guard: [0; 8],
-        bodies: ([0; 32], 0),
-        checked: [],
-        alone: [],
-        proofs: [],
-        lowered: [],
-    )
+) -> List[Blob] waits {
     let (_, take rows) = read_index(store, false, mut timed)
     for row in rows {
-        if row.identity != identity {
-            continue
-        }
-        if let CheckpointProofs(pages) = view row.pages {
-            if list.is_empty(out.checked) {
-                out.checked = clone(pages.checked)
-                out.proofs = clone(pages.proofs)
-            }
-            if list.is_empty(out.alone) {
-                out.alone = clone(pages.alone)
-            }
-            if list.is_empty(out.lowered) {
-                out.lowered = clone(pages.lowered)
+        if row.identity == identity {
+            if let CheckpointProofs(pages) = view row.pages && !list.is_empty(pages.lowered) {
+                return clone(pages.lowered)
             }
         }
     }
-    take out
+    []
 }
 
 fn component_pages(mut objects: Objects, state: standalone.ComponentState) -> List[Blob] {
@@ -513,7 +494,7 @@ fn modified(dir: Dir, path: String) -> Option[i64] waits {
 
 /// The saved history's folder, and part of its seal. A new format takes a new name, since a kit
 /// replaces an index it cannot open.
-pub const HISTORY: String = "history.v9"
+pub const HISTORY: String = "history.v10"
 
 // Two indexes, rewritten only under the cache lock, and 256 shards of files.
 pub fn history_rel(cache: self_host.BuildCache) -> String {
@@ -844,7 +825,11 @@ fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
         },
         SessionPages(pages) => charge_blobs(mut live, mut size, pages),
         CheckpointProofs(pages) => {
-            charge_blob(mut live, mut size, pages.bodies)
+            charge_blobs(mut live, mut size, pages.bodies)
+            charge_blobs(mut live, mut size, pages.files)
+            charge_blobs(mut live, mut size, pages.rows)
+            charge_blobs(mut live, mut size, pages.facts)
+            charge_blobs(mut live, mut size, pages.cold)
             charge_blobs(mut live, mut size, pages.checked)
             charge_blobs(mut live, mut size, pages.alone)
             charge_blobs(mut live, mut size, pages.proofs)
@@ -977,14 +962,23 @@ fn old_checks(mut rows: List[Revision]) -> List[Revision] {
         return take old
     }
     let mut own: List[u64] = []
+    let mut live: Map[String, bool] = map.new()
+    let mut size = charge_revision(mut live, rows[0])
+    let mut keep = 0u64
     for i in 1u64 .. list.len(rows) {
         if rows[i].identity == rows[0].identity
             && is_check(rows[i])
             && !same_revision(rows[0], rows[i]) {
             list.push(mut own, i)
+            if size <= check.CHECKPOINT_BYTES && list.len(own) < KEPT_CHECKS {
+                size = int.saturating_add(size, charge_revision(mut live, rows[i]))
+                if size <= check.CHECKPOINT_BYTES {
+                    keep += 1
+                }
+            }
         }
     }
-    while list.len(own) >= KEPT_CHECKS && list.len(old) < DROPPED_CHECKS {
+    while list.len(own) > keep && list.len(old) < DROPPED_CHECKS {
         list.push(mut old, list.remove(mut rows, option.unwrap(list.pop(mut own))))
     }
     take old
@@ -1140,24 +1134,36 @@ fn commit_revision(
     Ok(())
 }
 
-// The pages of a row that keeps compiled code and no proofs.
-fn code_pages(
-    mut objects: Objects,
-    guard: Inline[u32, 8],
-    take lowered: List[Blob],
-) -> Result[RevisionPages, String] {
-    // The store refuses an empty object.
-    let hashes: std.codec.Codec[BodyHashes] = std.codec.of()
-    let mut none: Bytes = []
-    std.codec.encode(hashes, mut none, []) ?=> |_| "cannot encode native bodies"
-    Ok(CheckpointProofs(CheckpointPages(
-        guard: guard,
-        bodies: add_object(mut objects, take none),
+fn empty_pages() -> CheckpointPages {
+    CheckpointPages(
+        guard: [0; 8],
+        bodies: [],
         checked: [],
+        files: [],
+        facts: [],
+        rows: [],
+        cold: [],
+        expanded: 0,
         alone: [],
         proofs: [],
-        lowered: take lowered,
-    )))
+        lowered: [],
+    )
+}
+
+pub opaque type HeldCheck {
+    pages: CheckpointPages,
+    prior: check.Checkpoint,
+    deferred: List[bool],
+}
+
+pub fn no_held_check() -> HeldCheck {
+    HeldCheck(pages: empty_pages(), prior: check.no_checkpoint(), deferred: [])
+}
+
+pub fn retain_check(mut held: HeldCheck, take prior: check.Checkpoint) {
+    if !list.is_empty(held.pages.checked) && list.is_empty(prior.blob) {
+        held.prior = take prior
+    }
 }
 
 pub fn save_revision(
@@ -1170,8 +1176,36 @@ pub fn save_revision(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
+    save_using(
+        store,
+        identity,
+        root,
+        take artifact,
+        take saved,
+        take component,
+        no_held_check(),
+        mut notes,
+        mut timed,
+    )
+}
+
+fn save_using(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    take artifact: Option[Artifact],
+    take saved: (MemberPages, RevisionFacts),
+    take component: Option[standalone.ComponentState],
+    take held: HeldCheck,
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
     compile_stats.enter(mut timed)
-    let old = earlier_pages(store, identity, mut timed)
+    let old = if root == BUILD_CHECK {
+        []
+    } else {
+        earlier_lowering(store, identity, mut timed)
+    }
     compile_stats.leave(mut timed, "history_read")
     compile_stats.enter(mut timed)
     let (take members, take facts) = take saved
@@ -1225,7 +1259,7 @@ pub fn save_revision(
             take checkpoint,
             lowering,
             alone,
-        ) => add_proofs(mut objects, take checkpoint, lowering, alone, old, mut notes),
+        ) => add_proofs(mut objects, take checkpoint, lowering, alone, old, held, mut notes),
         TestRevision(tag, seen, base) => {
             let codec: std.codec.Codec[native.ProgramProofs] = std.codec.of()
             let mut data: Bytes = []
@@ -1243,8 +1277,11 @@ pub fn save_revision(
             let codec: std.codec.Codec[native.Lowering] = std.codec.of()
             let mut data: Bytes = []
             std.codec.encode(codec, mut data, lowering) ?=> |_| "cannot encode native lowering"
-            let lowered = add_pages(mut objects, data, old.lowered)
-            code_pages(mut objects, guard, take lowered)?
+            let lowered = add_pages(mut objects, data, old)
+            let mut pages = empty_pages()
+            pages.guard = guard
+            pages.lowered = take lowered
+            CheckpointProofs(take pages)
         },
         SessionRevision(bodies) => {
             let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
@@ -1630,6 +1667,7 @@ pub fn read_build(
 pub fn last_build_check(
     store: self_host.BuildCache,
     checks: Bytes,
+    mut held: HeldCheck,
     mut stats: compile_stats.CheckStats,
 ) -> Option[check.Checkpoint] waits {
     let rows = revisions(store, checks, driver_call.OTHER_CHECKS, mut stats.sections)
@@ -1641,11 +1679,14 @@ pub fn last_build_check(
     }
     compile_stats.enter(mut stats.sections)
     let loaded = if let Some(take bodies) = read_hashes(store, pages, mut stats.sections) {
-        load_checkpoint(store, pages, take bodies, mut stats.sections)
+        load_checkpoint(store, pages, take bodies, true, mut stats.sections)
     } else {
         None
     }
     compile_stats.leave(mut stats.sections, "checkpoint_read")
+    if option.is_some(view loaded) {
+        held.pages = clone(pages)
+    }
     take loaded
 }
 
@@ -1727,6 +1768,7 @@ pub fn keep_build_check(
     store: self_host.BuildCache,
     checks: Bytes,
     take made: check.Checkpoint,
+    take held: HeldCheck,
     take lowering: native.Lowering,
     rechecked: u64,
     mut notes: String,
@@ -1737,18 +1779,20 @@ pub fn keep_build_check(
         return LoweredRevision(guard, take lowering)
     }
     let mut proofs = take made
-    let mut none = check.no_checkpoint()
-    check.trim_proofs(mut proofs, mut none)
+    let mut reuse = take held
+    if !prepare_save(store, mut proofs, mut reuse, lowering, mut timed) {
+        return LoweredRevision(guard, take lowering)
+    }
     let facts = CheckpointRevision(take proofs, native.no_lowering(), [])
     compile_stats.leave(mut timed, "history_encode")
-    // Saving only makes the next check faster, so a build ignores a refusal and goes on.
-    let _ = save_revision(
+    let _ = save_using(
         store,
         checks,
         BUILD_CHECK,
         None,
         (no_pages(), take facts),
         None,
+        take reuse,
         mut notes,
         mut timed,
     )
@@ -1814,10 +1858,148 @@ fn read_hashes(
     row: CheckpointPages,
     mut timed: compile_stats.Sections,
 ) -> Option[BodyHashes] waits {
-    let data = read_object(store, row.bodies)?
-    compile_stats.handled(mut timed, 1, list.len(data))
+    read_keys(store, row.bodies, mut timed)
+}
+
+const KEY_COUNT: u64 = 512
+
+const ROW_COUNT: u64 = 128
+
+const CHUNK_BYTES: u64 = 1048576
+
+fn read_keys(
+    store: self_host.BuildCache,
+    pages: List[Blob],
+    mut timed: compile_stats.Sections,
+) -> Option[BodyHashes] waits {
     let codec: std.codec.Codec[BodyHashes] = std.codec.of()
-    result.ok(std.codec.decode(codec, data))
+    let mut out: BodyHashes = []
+    for page in pages {
+        let data = read_object(store, page)?
+        compile_stats.handled(mut timed, 1, list.len(data))
+        let Ok(take group) = std.codec.decode(codec, data) else {
+            return None
+        }
+        if list.len(group) > KEY_COUNT {
+            return None
+        }
+        list.append(mut out, group)
+    }
+    Some(take out)
+}
+
+fn page_lengths(pages: List[Blob]) -> List[u64] {
+    let mut lengths: List[u64] = []
+    for page in pages {
+        list.push(mut lengths, page.1)
+    }
+    take lengths
+}
+
+fn read_cold(
+    store: self_host.BuildCache,
+    pages: List[Blob],
+    mut cp: check.Checkpoint,
+    wanted: List[bool],
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    if list.is_empty(pages) {
+        return true
+    }
+    let lengths = page_lengths(pages)
+    let Some(take need) = check.proof_pages(cp, lengths, wanted) else {
+        return false
+    }
+    let mut data: List[Bytes] = []
+    for i in 0u64 .. list.len(pages) {
+        if need[i] {
+            let Some(take raw) = read_object(store, pages[i]) else {
+                return false
+            }
+            compile_stats.handled(mut timed, 1, list.len(raw))
+            list.push(mut data, take raw)
+        } else {
+            list.push(mut data, [])
+        }
+    }
+    check.restore_proofs(mut cp, lengths, data, wanted)
+}
+
+pub fn ready_proofs(
+    store: self_host.BuildCache,
+    mut cp: check.Checkpoint,
+    next: check.Checkpoint,
+    lowering: native.Lowering,
+    mut held: HeldCheck,
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    if list.is_empty(held.pages.cold) {
+        return true
+    }
+    if cp.build == next.build
+        && cp.context == next.context
+        && cp.frame == next.frame
+        && !list.is_empty(native.deferred_bodies(lowering)) {
+        return true
+    }
+    let ok = read_cold(store, held.pages.cold, mut cp, [], mut timed)
+    held = no_held_check()
+    ok
+}
+
+pub fn restore_columns(
+    storage: Option[self_host.BuildCache],
+    held: HeldCheck,
+    mut cp: check.Checkpoint,
+    wanted: List[bool],
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    if list.is_empty(held.pages.cold) {
+        return true
+    }
+    let Some(store) = view storage else {
+        return false
+    }
+    read_cold(store, held.pages.cold, mut cp, wanted, mut timed)
+}
+
+fn bytes_held(pages: List[Blob]) -> u64 {
+    let mut size = 0u64
+    for page in pages {
+        size = int.saturating_add(size, page.1)
+    }
+    size
+}
+
+fn prepare_save(
+    store: self_host.BuildCache,
+    mut cp: check.Checkpoint,
+    mut reuse: HeldCheck,
+    lowering: native.Lowering,
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    if !list.is_empty(reuse.prior.proofs) {
+        let mut live = 0u64
+        for row in view cp.proofs {
+            live += row.len
+        }
+        let held = list.len(cp.blob) + bytes_held(reuse.pages.cold)
+        if held <= live + live / 8
+            && held < check.CHECKPOINT_BYTES
+            && list.len(reuse.pages.proofs) < 128 {
+            return true
+        }
+    }
+    if !read_cold(store, reuse.pages.cold, mut cp, [], mut timed) {
+        return false
+    }
+    reuse = no_held_check()
+    let mut none = check.no_checkpoint()
+    check.trim_proofs(mut cp, mut none)
+    if cp.build != None {
+        reuse.deferred = native.deferred_bodies(lowering)
+    }
+    true
 }
 
 // What the program `tag` left, or before its first build what the others left. One that cannot
