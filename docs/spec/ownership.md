@@ -196,6 +196,12 @@ The bounds are:
   use the predicates in [SEM-2](semantics.md#sem-2-floats).
   [SEM-11](semantics.md#sem-11-vectors) gives a vector\'s bounds independently of the
   bounds of its lane type.
+- `byte_array`: exactly the types `Inline[u8, N]`, computed, never granted by a declaration.
+  It implies `plain` and says nothing of the length: a body reads and writes bytes of a
+  `T: byte_array` with `a[i]` and `a[i] = x`, words with `inline.word_le`, `inline.word_be`,
+  `inline.set_word_le` and `inline.set_word_be`, and vectors of `u8` with `inline.lanes` and
+  `inline.set_lanes`, each under its ordinary bounds check, and `bytes[T]` is the length
+  ([MEM-33](budgets.md#mem-33-reading-a-logical-charge)).
 - `packed`, `streamable`: compact encodings
   ([MEM-12](memory.md#mem-12-region-sequences)), computed like `plain`; `streamable` implies
   `packed`, as MEM-12 defines it.
@@ -218,7 +224,7 @@ opaque type's published summary carries which parameters condition each bound, w
 its fields. A refusal is reported at the field whose type breaks the bound. A type without a declaration of `shareable`, `send`, `key`, `ordered` or `codec` does
 not have it, plain types' `shareable` and `send` excepted.
 
-`plain`, `inert`, `noalloc_drop`, `packed` and `streamable` are never granted by a declaration.
+`plain`, `inert`, `noalloc_drop`, `byte_array`, `packed` and `streamable` are never granted by a declaration.
 Written after a type's name, each asserts an independently computed property, including on
 an alias's expanded right-hand side. It must hold for every instantiation allowed by the
 parameters' written requirements, not just those satisfying a conditional nominal promise.

@@ -8,7 +8,7 @@ const keywords = [
 ];
 const bounds = [
   'plain', 'shareable', 'send', 'cross', 'key', 'ordered', 'integer', 'float',
-  'packed', 'streamable', 'codec', 'inert', 'noalloc_drop',
+  'byte_array', 'packed', 'streamable', 'codec', 'inert', 'noalloc_drop',
 ];
 const digits = /[0-9](_?[0-9])*/;
 const hex = /[0-9a-fA-F]/;

@@ -39,7 +39,7 @@ pub opaque const where true false bytes
 A keyword can name a record field or a labelled variant payload. It can be written as a
 constructor or pattern label, or as the field of a projection after a `.`. A record field
 may also use a keyword as its former name after `was`. In other positions a keyword cannot
-be used as a name. These words are contextual and ordinary elsewhere: `drop` after a resource declaration; `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `integer`, `float`, `packed`,
+be used as a name. These words are contextual and ordinary elsewhere: `drop` after a resource declaration; `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `integer`, `float`, `byte_array`, `packed`,
 `streamable`, `codec` and `inert` in a bound list; `via` after a bound list, and `to` and `from` in
 its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
 `View`, `Rc`, `Arc` and `Capacity`, are ordinary names. `_` is the discard pattern, and after `const` it names an assertion
@@ -285,7 +285,7 @@ bound-alias = "bound", name, "=", bound-name, { "+", bound-name } ;
 bounds      = bound-term, { "+", bound-term } ;
 bound-term  = bound-name | type-path ;
 bound-name  = "plain" | "shareable" | "send" | "cross" | "key" | "ordered" | "integer" | "float"
-            | "packed" | "streamable" | "codec" | "inert" | "noalloc_drop" ;
+            | "byte_array" | "packed" | "streamable" | "codec" | "inert" | "noalloc_drop" ;
 outlives    = "where", place, ":", place, { ",", place, ":", place } ;
 type-def    = [ "resource" | "scoped" ], "type", name, [ generics ],
               ( ":", bounds, { former }, [ via ] | { former } ), [ "grant", "bytes", integer ],

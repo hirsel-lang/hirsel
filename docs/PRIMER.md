@@ -55,7 +55,7 @@ fn f(x: u64, x: u64) -> u64 { x }                         // refused: LANG-7, x 
 ```
 
 - Generic bounds are fixed: `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `codec`,
-  `inert`, `packed`, `streamable`, `integer`, `float` and `noalloc_drop`. No traits or operator
+  `inert`, `packed`, `streamable`, `integer`, `float`, `byte_array` and `noalloc_drop`. No traits or operator
   overloading.
 - Numbers never convert implicitly. `int.widen`, `int.narrow` and `int.try_narrow` change
   widths, and `x + y` needs one type.

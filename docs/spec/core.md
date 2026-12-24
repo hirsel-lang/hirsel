@@ -384,8 +384,8 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   with no overflow, they fail with `Bounds` before any write. The list keeps its length and
   capacity; the call is `noalloc` and takes one Step
   ([MEM-30](budgets.md#mem-30-step-bounds)).
-  `inline.word_le` and `inline.word_be` read the same widths from an Inline byte
-  array, and `inline.set_word_le(mut a, at, x)` and `inline.set_word_be(mut a, at, x)`
+  `inline.word_le` and `inline.word_be` read the same widths from any
+  [`byte_array`](ownership.md#own-4-bounds), and `inline.set_word_le(mut a, at, x)` and `inline.set_word_be(mut a, at, x)`
   overwrite them in one under the same rules. The expected type of a read, or the type of
   `x`, fixes the width, and an invalid range fails with `Bounds`.
   `list.compare_bytes(a, b)` returns the `Order` of `a` and `b` as `<` orders them: by the
