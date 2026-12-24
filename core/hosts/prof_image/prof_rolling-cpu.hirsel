@@ -1185,21 +1185,80 @@ fn hold_period(mut held: Map[String, u64], samp: record.Sample) -> Result[(), St
     Ok(())
 }
 
-// Hold each event's samples against the total the launcher drained. A stream
-// that is not `whole` may have less.
-fn check_periods(p: hprof_format.Hprof, held: Map[String, u64], whole: bool) -> Result[(), String] {
-    for m in p.meta {
-        let Some(event) = string.strip_prefix(m.key, "cpu_period_sampled.") else {
-            continue
+fn remove_measurement(mut p: hprof_format.Hprof, key: String) {
+    for i in 0u64 .. list.len(p.meta) {
+        if p.meta[i].key == key {
+            let _ = std.list.remove(mut p.meta, i)
+            return
         }
-        let taken = option.unwrap_or(hprof_format.meta_u64(p, m.key)?, 0)
-        let sum = option.unwrap_or(option.copied(map.get(held, event)), 0)
-        if sum > taken || (sum < taken && whole) {
+    }
+}
+
+fn reconcile_periods(
+    mut p: hprof_format.Hprof,
+    seen: Map[String, u64],
+    outside: Map[String, u64],
+    start: u64,
+    end: u64,
+    evicted: u64,
+    through: u64,
+) -> Result[(), String] {
+    let origin = option.unwrap_or(hprof_format.meta_u64(p, "cpu_drain_start_ns")?, start)
+    let pin = option.unwrap_or(hprof_format.meta_u64(p, "cpu_drain_end_ns")?, end)
+    let shortened = start != origin || end != pin
+    let retained_start = if evicted == 0 {
+        start
+    } else {
+        std.order.min(end, std.order.max(start, through))
+    }
+    let mut retained: Map[String, u64] = map.new()
+    for sample in p.cpu_samples {
+        let sum = option.unwrap_or(option.copied(map.get(retained, sample.event)), 0)
+        map.insert(mut retained, clone(sample.event), add_recorded(sum, sample.period)?)
+    }
+    let mut events: List[String] = []
+    for m in p.meta {
+        if let Some(event) = string.strip_prefix(m.key, "cpu_period_sampled.") {
+            list.push(mut events, clone(event))
+        }
+    }
+    for event in events {
+        let sampled = "cpu_period_sampled.\(event)"
+        let taken = option.unwrap_or(hprof_format.meta_u64(p, sampled)?, 0)
+        let sum = option.unwrap_or(option.copied(map.get(seen, event)), 0)
+        if sum > taken || (sum < taken && evicted == 0) {
             return Error(
                 "the \(event) samples stand for \(sum), but the launcher took samples for \(taken)",
             )
         }
+        let kept = option.unwrap_or(option.copied(map.get(retained, event)), 0)
+        let skipped = option.unwrap_or(option.copied(map.get(outside, event)), 0)
+        let drained = taken - skipped
+        if kept > drained {
+            return Error("retained periods exceed the drained window")
+        }
+        hprof_format.meta_set(mut p.meta, sampled, "\(kept)", true)
+        hprof_format.meta_set(mut p.meta, "cpu_period_retained.\(event)", "\(kept)", true)
+        if evicted == 0 || through <= end {
+            hprof_format.meta_set(mut p.meta, "cpu_period_drained.\(event)", "\(drained)", true)
+        }
+        if shortened || evicted != 0 || skipped != 0 {
+            remove_measurement(mut p, "cpu_period_counted.\(event)")
+            remove_measurement(mut p, "cpu_period_estimated.\(event)")
+            remove_measurement(mut p, "cpu_throttled.\(event)")
+            remove_measurement(mut p, "cpu_throttled_ns.\(event)")
+            hprof_format.meta_set(mut p.meta, "cpu_loss_read.\(event)", "unavailable", false)
+            hprof_format.meta_set(
+                mut p.meta, "cpu_period_uncounted.\(event)",
+                "the counter covers a wider window",
+                false,
+            )
+        }
     }
+    hprof_format.meta_set(mut p.meta, "cpu_window_start_ns", "\(retained_start)", true)
+    hprof_format.meta_set(mut p.meta, "cpu_window_end_ns", "\(end)", true)
+    hprof_format.meta_set(mut p.meta, "cpu_drain_start_ns", "\(start)", true)
+    hprof_format.meta_set(mut p.meta, "cpu_drain_end_ns", "\(end)", true)
     Ok(())
 }
 
@@ -1332,7 +1391,11 @@ fn rolling_profile(
     ingest_flight(mut b, bundle.flight)
 
     let mut fallback = clone(bundle.cpu_fallback_reason)
-    let mut samples_lost = bundle.samples_unreported
+    let mut samples_lost = if cut == bundle.cpu_pin_ns && bundle.cpu_evicted == 0 {
+        bundle.samples_unreported
+    } else {
+        0
+    }
     let mut freq_hz = 0u64
     let mut primary_event = clone("runtime")
     let mut primary_unit = clone("nanoseconds")
@@ -1370,7 +1433,7 @@ fn rolling_profile(
         let mut tr = new_tracker()
         let mut lifetime_lost = 0u64
         let mut held: Map[String, u64] = map.new()
-        let mut to_the_end = true
+        let mut outside: Map[String, u64] = map.new()
         if bundle.cpu_enabled && bundle.cpu_is_linux {
             let mut ordered = clone(bundle.perf_records)
             std.list.sort_stable(
@@ -1389,9 +1452,8 @@ fn rolling_profile(
             let cpu_ev = record.event_cpu_clock()
             for pi in 0u64 .. list.len(ordered) {
                 let raw_rec = ordered[pi]
-                if raw_rec.time > cut {
-                    to_the_end = false
-                    break
+                if raw_rec.time > cut && raw_rec.kind != 9 {
+                    continue
                 }
                 if raw_rec.time < bundle.start_ns {
                     return Error("kernel record is timed before the capture started")
@@ -1451,6 +1513,14 @@ fn rolling_profile(
                         },
                         record.SampleKind(samp) => {
                             hold_period(mut held, samp)?
+                            if raw_rec.time > cut {
+                                hold_period(mut outside, samp)?
+                                continue
+                            }
+                            if bundle.cpu_evicted > 0
+                                && raw_rec.time < bundle.cpu_evicted_through_ns {
+                                continue
+                            }
                             if rec.pid == int.widen(bundle.pid) {
                                 let tid32: u32 = int.truncate(rec.tid)
                                 let th_id = open_or_update_thread(
@@ -1481,7 +1551,15 @@ fn rolling_profile(
                     }
                 }
             }
-            check_periods(b.hprof, held, to_the_end && bundle.cpu_evicted == 0)?
+            reconcile_periods(
+                mut b.hprof,
+                held,
+                outside,
+                bundle.start_ns,
+                cut,
+                bundle.cpu_evicted,
+                bundle.cpu_evicted_through_ns,
+            )?
             hprof_format.meta_set(
                 mut b.hprof.meta,
                 "cpu_lifetime_dropped", "\(lifetime_lost)",

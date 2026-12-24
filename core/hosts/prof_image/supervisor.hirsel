@@ -9,6 +9,8 @@ pub type Request {
     args: List[String],
     pid: u64,
     duration: u64,
+    delay: u64,
+    snapshot: u64,
     cpu_budget: u64,
     hz: u64,
     // Whether the caller chose `hz`.
@@ -49,6 +51,8 @@ fn request(op: String) -> Request {
         args: [],
         pid: 0,
         duration: 0,
+        delay: 0,
+        snapshot: 0,
         cpu_budget: 0,
         hz: DEFAULT_HZ,
         hz_set: false,
@@ -285,6 +289,35 @@ fn seconds(s: String) -> Result[u64, String] {
     duration(number(s)?, 0)
 }
 
+fn benchmark_setting(mut r: Request, value: String) -> Result[(), String] {
+    let Some((key, pos)) = string.next_split(value, 0, "=") else {
+        return Error("missing profiling setting")
+    }
+    if pos >= string.byte_len(value)
+        || !list.contains(
+            [
+                "prof.revision",
+                "prof.compiler_id",
+                "prof.workload",
+                "prof.config",
+                "prof.work_units",
+                "prof.work_unit_name",
+                "prof.scenario",
+                "prof.replicate",
+                "prof.build_report_digest",
+            ],
+            key,
+        ) {
+        return Error("unsupported or empty profiling setting \(key)")
+    }
+    let data = string.slice(value, pos, string.byte_len(value))
+    if key == "prof.work_units" && number(data)? == 0 {
+        return Error("prof.work_units must be positive")
+    }
+    hprof_format.meta_set(mut r.meta, key, data, key == "prof.work_units")
+    Ok(())
+}
+
 pub fn parse(words: List[String]) -> Result[Request, String] {
     // The CLI admits the tape, then names its retained image, the argument that replays it and
     // the profile to write.
@@ -418,14 +451,20 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
             }
             let value = view words[i]
             i += 1
-            if w == "--duration" && op == "attach" {
+            if w == "--duration" {
                 r.duration = seconds(value)?
+            } else if w == "--delay" {
+                r.delay = if value == "0" {
+                    0
+                } else {
+                    seconds(value)?
+                }
             } else if w == "--snapshot-ms" && op != "attach" {
                 let ms = number(value)?
                 if ms == 0 || ms > 86400000 {
                     return Error("invalid snapshot period")
                 }
-                r.duration = ms * 1000000
+                r.snapshot = ms * 1000000
             } else if w == "--runner" && op == "exec" && !string.is_empty(value) {
                 r.runner = clone(value)
             } else if w == "--package-store" && op == "run" {
@@ -455,7 +494,9 @@ pub fn parse(words: List[String]) -> Result[Request, String] {
             } else if w == "--pmu" {
                 r.event = clone(value)
             } else if w == "--set" {
-                if let Some(v) = string.strip_prefix(value, "host.prof.cpu_hz=") {
+                if string.starts_with(value, "prof.") {
+                    benchmark_setting(mut r, value)?
+                } else if let Some(v) = string.strip_prefix(value, "host.prof.cpu_hz=") {
                     r.hz = number(v)?
                     r.hz_set = true
                 } else if let Some(v) = string.strip_prefix(value, "host.prof.stack_bytes=") {
@@ -609,14 +650,17 @@ pub fn plan(r: Request) -> Result[Bytes, String] {
     if r.mem_rate != 0 && mode != 1 && mode != 3 {
         return Error("memory sampling requires run")
     }
+    let window = r.delay != 0 || (mode != 2 && r.duration != 0)
     let mut b: Bytes = []
     for n in [
         mode,
         r.pid,
         if mode == 6 {
             r.cpu_budget
-        } else {
+        } else if mode == 2 {
             r.duration
+        } else {
+            r.snapshot
         },
         r.hz,
         r.stack,
@@ -631,6 +675,11 @@ pub fn plan(r: Request) -> Result[Bytes, String] {
         } else {
             0u64
         }
+            | if window {
+                64u64
+            } else {
+                0u64
+            }
             | if list.is_empty(r.counts) {
                 0u64
             } else {
@@ -650,6 +699,10 @@ pub fn plan(r: Request) -> Result[Bytes, String] {
         r.mem_rate,
     ] {
         list.put_word_le(mut b, n)
+    }
+    if window {
+        list.put_word_le(mut b, r.delay)
+        list.put_word_le(mut b, r.duration)
     }
     let mut paths: List[
         Bytes,

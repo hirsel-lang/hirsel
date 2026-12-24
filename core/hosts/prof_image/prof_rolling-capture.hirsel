@@ -1202,6 +1202,21 @@ fn alloc_row(t: AllocTotal) -> hprof_format.MemAllocAggRow {
     )
 }
 
+fn append_alloc(mut b: prof_import.ProfileBuilder, t: AllocTotal) {
+    if !float.eq(t.freed, float.round(t.freed)) {
+        let index = list.len(b.hprof.mem_alloc_agg)
+        list.push(
+            mut b.hprof.meta,
+            hprof_format.MetaEntry(
+                key: "mem_freed_bits.\(index)",
+                value: "\(float.to_bits64(t.freed))",
+                is_u64: true,
+            ),
+        )
+    }
+    list.push(mut b.hprof.mem_alloc_agg, alloc_row(t))
+}
+
 fn mem_allocations(mut b: prof_import.ProfileBuilder, m: MemoryImport) -> Result[(), String] {
     let mut totals: List[AllocTotal] = list.new()
     let mut index: Map[String, u64] = map.new()
@@ -1248,7 +1263,7 @@ fn mem_allocations(mut b: prof_import.ProfileBuilder, m: MemoryImport) -> Result
         },
     )
     for i in 0u64 .. list.len(totals) {
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(totals[i]))
+        append_alloc(mut b, totals[i])
     }
     Ok(())
 }
@@ -1901,19 +1916,49 @@ fn assemble_capture(
             st.sorted = Some(perf_frames_by_time(mut f)?)
         }
         let mut held: Map[String, u64] = map.new()
+        let mut outside: Map[String, u64] = map.new()
+        let start = option.unwrap_or(
+            hprof_format.meta_u64(b.hprof, "cpu_window_start_ns")?,
+            bundle.start_ns,
+        )
+        let end = option.unwrap_or(
+            hprof_format.meta_u64(b.hprof, "cpu_window_end_ns")?,
+            bundle.end_ns,
+        )
+        let opened = option.unwrap_or(
+            hprof_format.meta_u64(b.hprof, "cpu_drain_start_ns")?,
+            bundle.start_ns,
+        )
+        let pinned = option.unwrap_or(
+            hprof_format.meta_u64(b.hprof, "cpu_drain_end_ns")?,
+            bundle.end_ns,
+        )
         while let Some(records) = next_perf_records(mut f, mut st, bundle.events, arch)? {
             for i in 0u64 .. list.len(records) {
                 let rec = view records[i]
-                if let record.SampleKind(samp) = rec.kind {
-                    hold_period(mut held, samp)?
-                }
-                if rec.pid == int.widen(bundle.pid) && rec.time < bundle.start_ns {
+                if rec.pid == int.widen(bundle.pid) && rec.time < opened {
                     return Error("kernel record is timed before the capture started")
                 }
-                if rec.time > bundle.end_ns {
-                    if whole_run && rec.pid == int.widen(bundle.pid) {
-                        return Error("kernel record is timed after the program ended")
+                if rec.time > pinned && whole_run && rec.pid == int.widen(bundle.pid) {
+                    return Error("kernel record is timed after the program ended")
+                }
+                if let record.SampleKind(samp) = rec.kind {
+                    hold_period(mut held, samp)?
+                    if rec.time < start || rec.time > end {
+                        hold_period(mut outside, samp)?
+                        continue
                     }
+                }
+                if rec.time > end {
+                    continue
+                }
+                if rec.time < start {
+                    if let record.LostKind(_) = rec.kind {
+                        continue
+                    }
+                    let mut initial = clone(rec)
+                    initial.time = start
+                    capture_record(mut b, mut tr, mut notes, imgs, ks, kernel_requested, initial)?
                     continue
                 }
                 if snapshot_due {
@@ -1935,7 +1980,7 @@ fn assemble_capture(
             }
         }
         let _ = std.file.close(take f)
-        check_periods(b.hprof, held, true)?
+        reconcile_periods(mut b.hprof, held, outside, start, end, 0, 0)?
     }
     if snapshot_due {
         if let Some(snap) = bundle.snapshot {

@@ -101,6 +101,16 @@ fn sampling_totals(
                 seen = int.checked_add(sum, value)
             }
         }
+        let loss = match cap_u64(mut c)? {
+            0 => "ok",
+            1 => "unavailable",
+            _ => return Error("invalid perf loss read status"),
+        }
+        hprof_format.meta_set(mut meta, "cpu_loss_read.\(event.name)", loss, false)
+        hprof_format.meta_set(
+            mut meta, "cpu_throttled_ns.\(event.name)", "\(cap_u64(mut c)?)",
+            true,
+        )
         let counted = match seen {
             Some(value) => counted_period(value, enabled, running),
             None => None,
@@ -133,7 +143,7 @@ fn sampling_totals(
 }
 
 // The launcher's `launch.hirsel` writes this word first.
-const FACTS_LAYOUT: u64 = 0x100000004
+const FACTS_LAYOUT: u64 = 0x100000005
 
 // A toolchain staged in parts can pair this reader with an older launcher.
 fn facts_words(raw: Bytes) -> Result[std.cursor.Cursor, String] in raw {
@@ -146,12 +156,36 @@ fn facts_words(raw: Bytes) -> Result[std.cursor.Cursor, String] in raw {
     Ok(take c)
 }
 
+fn unavailable_pmu(
+    mut meta: List[hprof_format.MetaEntry],
+    spec: String,
+    errno: u64,
+) -> Result[String, String] {
+    let reason = match errno {
+        1 => "EPERM",
+        2 => "ENOENT",
+        13 => "EACCES",
+        19 => "ENODEV",
+        38 => "ENOSYS",
+        95 => "EOPNOTSUPP",
+        _ => return Error("invalid perf refusal"),
+    }
+    let message = "perf_event_open refused \(spec) (\(reason), errno \(errno))"
+    for ev in supervisor.event_list(spec, false)? {
+        if ev.kind == 0 || spec == "cpu-clock" {
+            hprof_format.meta_set(mut meta, "cpu_pmu_unavailable.\(ev.name)", message, false)
+        }
+    }
+    Ok(take message)
+}
+
 pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Bytes, String] waits {
     let raw = read_dir_bytes(d, "facts")?
     let mut c = facts_words(raw)?
     let pid: u32 = int.truncate(cap_u64(mut c)?)
     let start = cap_u64(mut c)?
-    let mut end = cap_u64(mut c)?
+    let pinned = cap_u64(mut c)?
+    let mut end = pinned
     let dev = cap_u64(mut c)?
     let inode = cap_u64(mut c)?
     let cpu = cap_u64(mut c)?
@@ -177,7 +211,18 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     let mut fallback = ""
     let mut hz = r.hz
     let mut unreported = 0u64
-    if !r.no_cpu && !r.replay && r.hz != 0 {
+    let requested = !r.no_cpu && !r.replay && r.hz != 0
+    if requested && std.cursor.remaining(c) == 16 {
+        let refused = cap_u64(mut c)?
+        if refused != 0 {
+            let _ = unavailable_pmu(mut meta, r.event, refused)?
+        }
+        fallback = unavailable_pmu(mut meta, "cpu-clock", cap_u64(mut c)?)?
+        hprof_format.meta_set(mut meta, "cpu_enabled", "0", true)
+        hprof_format.meta_set(mut meta, "cpu_status", "unavailable", false)
+        hprof_format.meta_set(mut meta, "cpu_requested_hz", "\(r.hz)", true)
+        hz = 0
+    } else if requested {
         let layout = perf_buffers(
             cap_u64(mut c)?,
             cap_u64(mut c)?,
@@ -189,7 +234,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         let refused = cap_u64(mut c)?
         if refused != 0 {
             sampling = "cpu-clock"
-            fallback = "this machine has no hardware cycles event (errno \(refused))"
+            fallback = unavailable_pmu(mut meta, r.event, refused)?
         }
         hz = cap_u64(mut c)?
         if hz == 0 {
@@ -257,9 +302,17 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         }
         hprof_format.meta_set(mut meta, "snapshot_id", "\(last)", true)
     }
+    let window_start = if attach {
+        start
+    } else {
+        std.order.min(end, int.saturating_add(start, r.delay))
+    }
+    if ordinal == 0 && !attach && r.duration != 0 {
+        end = std.order.min(end, int.saturating_add(window_start, r.duration))
+    }
     if ordinal != 0 {
         let cuts = read_dir_bytes(d, "cuts")?
-        let (at, trigger) = read_cut(cuts, ordinal, start, end)?
+        let (at, trigger) = read_cut(cuts, ordinal, window_start, end)?
         end = at
         list.push(
             mut meta,
@@ -273,12 +326,16 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             mut meta,
             hprof_format.MetaEntry(key: "snapshot_id", value: "\(ordinal)", is_u64: true),
         )
+    }
+    if ordinal != 0 || window_start != start || end != pinned {
+        unreported = 0
+        let at = end
         if let Some(take fl) = take flight {
             let mut active = take fl
             active.observed_ns = at
             let mut events: List[hprof_format.ProducerEventRow] = []
             for row in active.events {
-                if row.start_ns > at {
+                if row.start_ns > at || row.start_ns < window_start {
                     continue
                 }
                 let mut event = clone(row)
@@ -303,6 +360,12 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             flight = None
         }
     }
+    if requested && hz != 0 {
+        hprof_format.meta_set(mut meta, "cpu_window_start_ns", "\(window_start)", true)
+        hprof_format.meta_set(mut meta, "cpu_window_end_ns", "\(end)", true)
+        hprof_format.meta_set(mut meta, "cpu_drain_start_ns", "\(start)", true)
+        hprof_format.meta_set(mut meta, "cpu_drain_end_ns", "\(pinned)", true)
+    }
     if r.recorder != 0 {
         return rolling_exit(
             d,
@@ -320,6 +383,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             perf_bytes,
             unreported,
             take meta,
+            take fallback,
         )
     }
     let mut events: List[CaptureEvent] = []
@@ -349,8 +413,20 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             "run"
         },
         pid: pid,
-        start_ns: start,
-        end_ns: end,
+        start_ns: if observed_run || r.mem_rate != 0 {
+            start
+        } else {
+            window_start
+        },
+        end_ns: if observed_run || r.mem_rate != 0 {
+            if ordinal == 0 {
+                pinned
+            } else {
+                end
+            }
+        } else {
+            end
+        },
         freq_hz: hz,
         main_dev_major: ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000),
         main_dev_minor: (dev & 255) | ((dev >> 12) & 0xffffff00),
@@ -384,7 +460,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             ""
         },
         tasks: r.tasks || observed_run,
-        runtime_samples: !r.replay && !r.no_cpu,
+        runtime_samples: requested && hz != 0,
         seed_mappings: r.replay,
         mem_mode: "",
         mem_live: !r.replay,
@@ -392,7 +468,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         snapshot: take snap,
         slab: None,
         flight: take flight,
-        perf_file: if r.replay || r.no_cpu {
+        perf_file: if !requested || hz == 0 {
             ""
         } else {
             "perf.bin"
@@ -1486,7 +1562,7 @@ fn direct_finish(
         },
     )
     for i in 0u64 .. list.len(st.totals) {
-        list.push(mut b.hprof.mem_alloc_agg, alloc_row(st.totals[i]))
+        append_alloc(mut b, st.totals[i])
     }
     hprof_format.meta_set(mut b.hprof.meta, "mem_mode", "sampled", false)
     direct_quality(mut b, st)
@@ -1779,6 +1855,7 @@ fn rolling_exit(
     perf_bytes: u64,
     unreported: u64,
     take meta: List[hprof_format.MetaEntry],
+    take fallback: String,
 ) -> Result[Bytes, String] waits {
     let mut records: List[RawPerfRecord] = []
     let mut evicted = 0u64
@@ -1844,7 +1921,11 @@ fn rolling_exit(
         pid: pid,
         start_ns: start,
         expected_runtime_bytes: r.recorder - r.cpu_budget,
-        cpu_requested_hz: hz,
+        cpu_requested_hz: if hz == 0 {
+            r.hz
+        } else {
+            hz
+        },
         cpu_recorder_bytes: r.cpu_budget,
         cpu_enabled: hz != 0,
         cpu_is_linux: true,
@@ -1863,7 +1944,7 @@ fn rolling_exit(
         cmdline: clone(cmd),
         main_exe_file: "main.exe",
         sidecar_file: "",
-        cpu_fallback_reason: "",
+        cpu_fallback_reason: take fallback,
         flight: take flight,
         perf_records: take records,
         samples_unreported: unreported,
@@ -2170,6 +2251,7 @@ pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
     let count = cap_len(mut c)?
     let before = list.len(p.source_snippets)
     let mut asked = 0u64
+    let mut verified = 0u64
     let mut stale = 0u64
     for _ in 0u64 .. count {
         let file = cap_text(mut c)?
@@ -2222,6 +2304,9 @@ pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
         for i in 0u64 .. list.len(data) {
             if data[i] == 10 || i + 1 == list.len(data) {
                 if map.contains(lines, line) {
+                    if option.is_some(expected) {
+                        verified += 1
+                    }
                     list.push(
                         mut p.source_snippets,
                         hprof_format.SourceSnippetRow(
@@ -2241,6 +2326,7 @@ pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
         return Error("trailing source request data")
     }
     hprof_format.meta_set(mut p.meta, "source_lines", "\(list.len(p.source_snippets))", true)
+    hprof_format.meta_set(mut p.meta, "source_verified_lines", "\(verified)", true)
     hprof_format.meta_set(mut p.meta, "source_stale", "\(stale)", true)
     let missing = asked - (list.len(p.source_snippets) - before)
     hprof_format.meta_set(mut p.meta, "source_sites_missing", "\(missing)", true)

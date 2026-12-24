@@ -1,9 +1,10 @@
 // What the kernel counted, to hold against what it sampled. A counter without
 // a sampling period is never throttled, so it sees all of the program's work.
 // The totals start 262144 bytes into the group's shared scratch: +16 records
-// lost with no record of the loss, +96 the first task's resource usage at exit,
+// lost with no record of the loss, +24 failed loss reads by event, +96 exit usage,
 // +240 set when its counters take in the threads it starts, +248 and +256 the
-// two core types of a hybrid processor or zero, +512 a record for each event.
+// two core types of a hybrid processor or zero, +264 and +272 the sample window,
+// +280 the first attach counter start, +512 a record for each event.
 @private_kernel
 fn tally(root: u64) -> u64 noalloc {
     root + 256 + 262144
@@ -12,7 +13,7 @@ fn tally(root: u64) -> u64 noalloc {
 // An event's record. The drains add its sampled periods at +0 and its throttle
 // records at +8. +16 and +40 hold the value, enabled and running times of
 // closed counters for each core type, +64 and +72 the first task's counters,
-// +80 the errno that refused a counter, or `no_room`. An attached thread keeps
+// +88 throttled ns, +80 the errno that refused a counter, or `no_room`. An attached thread keeps
 // its counters at +88 and +96 of the event's first ring. A counter is held as
 // its descriptor plus one.
 @private_kernel
@@ -362,12 +363,12 @@ fn tally_close(held: u64) noalloc {
 // The kernel reports a loss in the record after it, so a ring's last losses
 // have none.
 @private_kernel
-fn unreported(ring: u64) -> u64 noalloc {
-    let buf = rt.stack_alloc(16, 8)
-    let known = rt.load64(ring + 40)
-    if rt.syscall(0, rt.load64(ring + 16), buf, 16) == 16 && rt.load64(buf + 8) > known {
-        rt.load64(buf + 8) - known
+fn unreported(ring: u64, failed: u64) -> u64 noalloc {
+    let extra = rt.stack_alloc(8, 8)
+    if hirsel_core_prof_loss(ring, extra) == 0 {
+        rt.load64(extra)
     } else {
+        rt.store64(failed, rt.load64(failed) | (1 << rt.load64(ring + 32)))
         0
     }
 }
@@ -395,20 +396,27 @@ fn tally_end(root: u64, keep: bool) noalloc {
 }
 
 // Words for the reader: the sampling rate, the unreported losses, the number of
-// events, then nine for each: the sampled periods, the throttle records, why it
+// events, then eleven for each: the sampled periods, the throttle records, why it
 // has no counter and both core types' counts. The kernel's clock counts kernel
 // time even when told not to, so the exited program's user time caps it. A
 // running program has none. Returns the bytes written.
 @private_kernel
-fn tally_facts(root: u64, out: u64) -> u64 noalloc {
+fn tally_facts(root: u64, out: u64, end: u64) -> u64 noalloc {
     let t = tally(root)
     let plan = rt.load64(root + 128)
     let slots = rt.load64(root + 96)
     let events = plan_events(plan)
-    let mut lost = rt.load64(t + 16) + unreported(root)
+    let failed = rt.stack_alloc(8, 8)
+    rt.store64(failed, rt.load64(t + 24))
+    let mut lost = rt.load64(t + 16)
     let mut i = 0
-    while i < rt.load64(root + 104) {
-        lost = lost + unreported(slots + i * 160)
+    while i <= rt.load64(root + 104) {
+        let ring = if i == 0 {
+            root
+        } else {
+            slots + (i - 1) * 160
+        }
+        lost = lost + unreported(ring, failed)
         i = i + 1
     }
     rt.store64(out, rt.load64(plan + 24))
@@ -417,7 +425,9 @@ fn tally_facts(root: u64, out: u64) -> u64 noalloc {
     i = 0
     while i < events {
         let from = event_tally(root, i)
-        let to = out + 24 + i * 72
+        let to = out + 24 + i * 88
+        rt.store64(to + 72, (rt.load64(failed) >> i) & 1)
+        rt.store64(to + 80, rt.load64(from + 88))
         rt.copy(to, from, 16)
         rt.copy(to + 24, from + 16, 48)
         tally_read(root, i, from + 64, to + 24)
@@ -433,5 +443,16 @@ fn tally_facts(root: u64, out: u64) -> u64 noalloc {
         }
         i = i + 1
     }
-    24 + events * 72
+    i = 0
+    while i <= rt.load64(root + 104) {
+        let ring = if i == 0 {
+            root
+        } else {
+            slots + (i - 1) * 160
+        }
+        let ns = out + 24 + rt.load64(ring + 32) * 88 + 80
+        rt.store64(ns, rt.load64(ns) + hirsel_core_prof_throttle_ns(ring, end))
+        i = i + 1
+    }
+    24 + events * 88
 }

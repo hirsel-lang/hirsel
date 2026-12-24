@@ -874,7 +874,7 @@ fn staged_files(t: Syn, shape: Shape, take heap: Bytes) -> List[(String, Bytes)]
     }
     let ran = t.end - SYN_START
     let mut facts: Bytes = []
-    put_all(mut facts, 8, [0x100000004u64, SYN_PID, SYN_START, t.end, 2049, 11, 5, 0, 0])
+    put_all(mut facts, 8, [0x100000005u64, SYN_PID, SYN_START, t.end, 2049, 11, 5, 0, 0])
     put_all(mut facts, 8, [1u64 << 32, list.len(perf), list.len(heap), 0])
     put_all(mut facts, 8, [1u64, 262144, 4096, 0, 0, 0, 997])
     // A rolling program is sampled by the clock alone.
@@ -891,7 +891,7 @@ fn staged_files(t: Syn, shape: Shape, take heap: Bytes) -> List[(String, Bytes)]
                 sampled += s.period
             }
         }
-        put_all(mut facts, 8, [sampled, 0, 0, sampled, ran, ran, 0, 0, 0])
+        put_all(mut facts, 8, [sampled, 0, 0, sampled, ran, ran, 0, 0, 0, 0, 0])
     }
     let mut aux: Bytes = []
     put_all(mut aux, 8, [0u64, 8, 1, 12])
@@ -1712,4 +1712,128 @@ fn dropped_samples_are_counted_once_in_every_form(tasks: Tasks) waits {
         let lost = option.unwrap(result.unwrap(hprof_format.meta_u64(p, "samples_lost")))
         assert_same_lines(form, ["lost \(7 + more)"], ["lost \(lost)"])
     }
+}
+
+fn window_files(d: Dir) waits {
+    let t = full_syn(1)
+    let samples = drained(t, false)
+    let at = samples[1].ts
+    let mut files = staged_files(t, shape_of("staged"), [])
+    put_at(mut files[4].1, 72, 8, 0)
+    put_at(mut files[4].1, 160, 8, 37)
+    let mut cuts: Bytes = []
+    put_all(mut cuts, 8, [at - 1, 1, at, 4])
+    list.push(mut files, ("cuts", take cuts))
+    write_all(d, take files)
+    let request = result
+        .unwrap(supervisor
+        .parse([
+        "exec",
+        "main",
+        "--out",
+        "a",
+        "--pmu",
+        "cpu-clock",
+        "--set",
+        "prof.revision=abcd",
+        "--set",
+        "prof.work_units=27",
+        "--set",
+        "prof.scenario=warm",
+    ]))
+    for ordinal in [1u64, 2u64] {
+        let p = result
+            .unwrap(hprof_format
+            .decode(result.unwrap(prof_rolling.native_capture(d, request, ordinal))))
+        let expected = if ordinal == 1 {
+            samples[0].period
+        } else {
+            samples[0].period + samples[1].period
+        }
+        assert(list.len(p.cpu_samples) == ordinal)
+        assert(hprof_format.meta_u64(p, "cpu_window_start_ns") == Ok(Some(SYN_START)))
+        assert(hprof_format.meta_u64(p, "cpu_window_end_ns") == Ok(Some(at - 2 + ordinal)))
+        assert(hprof_format.meta_u64(p, "cpu_period_retained.cpu-clock") == Ok(Some(expected)))
+        assert(hprof_format.meta_u64(p, "cpu_period_drained.cpu-clock") == Ok(Some(expected)))
+        assert(hprof_format.meta_u64(p, "cpu_period_counted.cpu-clock") == Ok(None))
+        assert(hprof_format.meta_u64(p, "samples_lost") == Ok(Some(0)))
+        assert(hprof_format.meta_get(p, "prof.revision") == Some("abcd"))
+        assert(hprof_format.meta_get(p, "prof.scenario") == Some("warm"))
+        assert(hprof_format.meta_u64(p, "prof.work_units") == Ok(Some(27)))
+        assert(hprof_format.meta_get(p, "prof.replicate") == None)
+    }
+}
+
+@test
+fn two_pending_cuts_reconcile_a_sample_at_the_boundary(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 9437184)
+    let server = task.spawn(tasks, bytes 37748736, Disk(port: take port, clock: c), serve_disk)
+    window_files(d)
+    result.unwrap(task.join(take server))
+}
+
+@test
+fn a_retained_suffix_cannot_rank_the_whole_run(tasks: Tasks) waits {
+    let mut t = full_syn(1)
+    let good = staged_files(t, shape_of("exit"), [])
+    let full = result.unwrap(imported(tasks, clone(good), "exit", t.events))
+    assert(
+        !list.is_empty(result.unwrap(prof_query.query_top(full, None, false, false, "*", 10)).rows),
+    )
+    let total = le_at(good[4].1, 176, 8)
+    t.samples = drained(t, false)
+    let evicted = std.list.remove(mut t.samples, 0)
+    let mut files = staged_files(t, shape_of("exit"), [])
+    put_at(mut files[3].1, 0, 8, 1)
+    put_at(mut files[3].1, 8, 8, evicted.ts)
+    put_at(mut files[4].1, 176, 8, total)
+    put_at(mut files[4].1, 200, 8, total)
+    let p = result.unwrap(imported(tasks, take files, "exit", t.events))
+    assert(list.len(p.cpu_samples) > 20)
+    assert(
+        hprof_format.meta_u64(p, "cpu_period_retained.cpu-clock")
+            == Ok(Some(total - evicted.period)),
+    )
+    assert(hprof_format.meta_u64(p, "cpu_period_drained.cpu-clock") == Ok(Some(total)))
+    assert(hprof_format.meta_u64(p, "cpu_window_start_ns") == Ok(Some(evicted.ts)))
+    assert(hprof_format.meta_u64(p, "cpu_period_counted.cpu-clock") == Ok(None))
+    let top = result.unwrap(prof_query.query_top(p, None, false, false, "*", 10))
+    assert(list.is_empty(top.rows))
+    let mut json = std.json.builder()
+    prof_query.write_top(mut json, top)
+    assert(string.contains(std.json.finish_builder(take json), "Only part of the CPU window"))
+}
+
+@test
+fn capture_reports_loss_read_throttle_and_unavailable_pmus(tasks: Tasks) waits {
+    let t = full_syn(1)
+    let mut files = staged_files(t, shape_of("staged"), [])
+    put_at(mut files[4].1, 144, 8, 95)
+    put_at(mut files[4].1, 184, 8, 2)
+    put_at(mut files[4].1, 248, 8, 1)
+    put_at(mut files[4].1, 256, 8, 65)
+    let p = result.unwrap(imported(tasks, clone(files), "staged", ["cycles", "instructions"]))
+    assert(hprof_format.meta_get(p, "cpu_loss_read.cpu-clock") == Some("unavailable"))
+    assert(hprof_format.meta_u64(p, "cpu_throttled_ns.cpu-clock") == Ok(Some(65)))
+    assert(hprof_format.meta_u64(p, "cpu_throttled.cpu-clock") == Ok(Some(2)))
+    for event in ["cycles", "instructions"] {
+        assert(string.contains(
+            option.unwrap(hprof_format.meta_get(p, "cpu_pmu_unavailable.\(event)")),
+            "EOPNOTSUPP",
+        ))
+        assert(hprof_format.meta_u64(p, "cpu_period_counted.\(event)") == Ok(None))
+    }
+    list.truncate(mut files[4].1, 120)
+    put_at(mut files[4].1, 80, 8, 0)
+    put_at(mut files[4].1, 104, 8, 2)
+    put_at(mut files[4].1, 112, 8, 13)
+    files[3].1 = []
+    let off = result.unwrap(imported(tasks, take files, "staged", ["cycles"]))
+    assert(hprof_format.meta_get(off, "cpu_status") == Some("unavailable"))
+    assert(string.contains(
+        option.unwrap(hprof_format.meta_get(off, "cpu_pmu_unavailable.cpu-clock")),
+        "EACCES",
+    ))
+    assert(list.is_empty(off.cpu_samples) && !list.is_empty(off.task_slices))
 }

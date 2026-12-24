@@ -43,6 +43,11 @@ pub type CpuTotals {
     event: String,
     unit: String,
     sampled: u64,
+    drained: Option[u64],
+    partial_window: bool,
+    loss_read: Option[String],
+    throttle_known: bool,
+    throttled_ns: Option[u64],
     counted: Option[u64],
     uncounted: String,
     estimated: bool,
@@ -62,7 +67,7 @@ fn samples_late(event: String) -> bool {
     !std.list.contains(["cycles", "ref-cycles", "bus-cycles", "cpu-clock", "runtime"], event)
 }
 
-// A capture holds no throttle's time and no thread's CPU time. So a gap between two samples
+// A capture holds no per-thread throttle intervals or CPU times. A gap between two samples
 // proves something only as far as the threads cannot have slept through it: together they
 // slept for no longer than their lifetimes exceed the counted time.
 fn missing_time(
@@ -169,16 +174,42 @@ fn missing_time(
 // None for a capture that keeps no totals.
 fn cpu_totals(p: hprof_format.Hprof, event: String) -> Result[Option[CpuTotals], String] {
     let lost = require_counter(p, "samples_lost")?
-    let Some(sampled) = hprof_format.meta_u64(p, "cpu_period_sampled.\(event)")? else {
+    let evicted = option.unwrap_or(hprof_format.meta_u64(p, "cpu_samples_evicted")?, 0) != 0
+    let stated = hprof_format.meta_u64(p, "cpu_period_sampled.\(event)")?
+    let retained = hprof_format.meta_u64(p, "cpu_period_retained.\(event)")?
+    let drained = hprof_format.meta_u64(p, "cpu_period_drained.\(event)")?
+    if option.is_none(stated) && option.is_none(retained) && !evicted {
         return Ok(None)
     }
-    let counted = hprof_format.meta_u64(p, "cpu_period_counted.\(event)")?
-    let throttled = require_counter(p, "cpu_throttled.\(event)")?
+    let from = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
+    let to = int.saturating_add(from, option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0))
+    let start = option.unwrap_or(hprof_format.meta_u64(p, "cpu_window_start_ns")?, from)
+    let end = option.unwrap_or(hprof_format.meta_u64(p, "cpu_window_end_ns")?, to)
+    let throttle = hprof_format.meta_u64(p, "cpu_throttled.\(event)")?
+    let throttled = option.unwrap_or(throttle, 0)
     let mut taken = 0u64
+    let mut actual = 0u64
+    let mut partial = evicted || start != from || end != to
     for s in p.cpu_samples {
         if s.event == event {
             taken += 1
+            let Some(sum) = int.checked_add(actual, s.period) else {
+                return Error("CPU sample periods exceed u64")
+            }
+            actual = sum
+            if s.ts_ns < start || s.ts_ns > end {
+                partial = true
+            }
         }
+    }
+    let sampled = option.unwrap_or(retained, actual)
+    partial = partial
+        || sampled != actual
+        || option.unwrap_or(drained, option.unwrap_or(stated, actual)) != sampled
+    let counted = if partial {
+        None
+    } else {
+        hprof_format.meta_u64(p, "cpu_period_counted.\(event)")?
     }
     Ok(Some(CpuTotals(
         event: clone(event),
@@ -187,21 +218,36 @@ fn cpu_totals(p: hprof_format.Hprof, event: String) -> Result[Option[CpuTotals],
         } else {
             clone(event)
         },
-        sampled: sampled,
+        sampled: actual,
+        drained: drained,
+        partial_window: partial,
+        loss_read: hprof_format.meta_get(p, "cpu_loss_read.\(event)"),
+        throttle_known: option.is_some(throttle),
+        throttled_ns: hprof_format.meta_u64(p, "cpu_throttled_ns.\(event)")?,
         counted: counted,
-        uncounted: option.unwrap_or(hprof_format.meta_get(p, "cpu_period_uncounted.\(event)"), ""),
+        uncounted: if partial {
+            "only part of the CPU window was retained"
+        } else {
+            option.unwrap_or(
+                hprof_format.meta_get(p, "cpu_period_uncounted.\(event)"),
+                "no independent counter",
+            )
+        },
         estimated: hprof_format.meta_u64(p, "cpu_period_estimated.\(event)")? == Some(1),
         throttled: throttled,
         late: samples_late(event),
         taken: taken,
         kept: list.len(p.cpu_samples),
         lost: lost,
-        missing: missing_time(p, event, sampled, counted, throttled, lost)?,
+        missing: missing_time(p, event, actual, counted, throttled, lost)?,
     )))
 }
 
 // Without a count, a known loss still bounds the share.
 fn sampled_share(t: CpuTotals) -> Option[f64] {
+    if t.partial_window {
+        return None
+    }
     match t.counted {
         Some(counted) => prof_export.ratio(t.sampled, counted, 1.0),
         None => {
@@ -353,6 +399,13 @@ fn shortfall(c: EventClasses, t: CpuTotals) -> String {
 
 // Why an event's functions are not ranked, without a final period.
 fn unranked(c: EventClasses) -> Option[String] {
+    if let Some(t) = c.totals {
+        if t.partial_window {
+            return Some(
+                "Only part of the CPU window was retained. These samples cannot rank functions for the whole run",
+            )
+        }
+    }
     let short = sampled_below(c, SAMPLED_COVERAGE)
     if few_samples(c) {
         let (taken, cause) = if c.total.samples == 0 {
@@ -399,6 +452,12 @@ fn sampled_low(t: CpuTotals) -> bool {
 // What a reader must know before using an event's figures.
 fn totals_note(t: CpuTotals) -> Option[String] {
     let mut notes: List[String] = []
+    if t.loss_read == Some("unavailable") {
+        list.push(
+            mut notes,
+            "The kernel loss counter is unavailable for this window. Reported loss is a minimum",
+        )
+    }
     if sampled_low(t) {
         list.push(
             mut notes,
@@ -433,6 +492,12 @@ fn totals_note(t: CpuTotals) -> Option[String] {
 // One line of `prof summary` for each event.
 fn totals_text(t: CpuTotals) -> String {
     let mut out = "  \(t.event): \(t.sampled) sampled"
+    if let Some(drained) = t.drained {
+        string.push(mut out, ", \(drained) drained")
+    }
+    if let Some(ns) = t.throttled_ns {
+        string.push(mut out, ", \(ns) ns throttled")
+    }
     if let Some(counted) = t.counted {
         let about = if t.estimated {
             "about "
@@ -457,6 +522,13 @@ pub fn write_totals(mut b: std.json.Builder, t: CpuTotals) {
     std.json.begin_object(mut b)
     std.json.builder_key(mut b, "sampled_period")
     prof_export.write_count(mut b, t.sampled)
+    std.json.builder_key(mut b, "retained_period")
+    prof_export.write_count(mut b, t.sampled)
+    std.json.builder_key(mut b, "drained_period")
+    match t.drained {
+        Some(n) => prof_export.write_count(mut b, n),
+        None => std.json.builder_null(mut b),
+    }
     std.json.builder_key(mut b, "counted_period")
     match t.counted {
         Some(n) => prof_export.write_count(mut b, n),
@@ -472,7 +544,17 @@ pub fn write_totals(mut b: std.json.Builder, t: CpuTotals) {
     std.json.builder_key(mut b, "required_fraction")
     std.json.builder_f64(mut b, SAMPLED_COVERAGE)
     std.json.builder_key(mut b, "throttled")
-    prof_export.write_count(mut b, t.throttled)
+    if t.throttle_known {
+        prof_export.write_count(mut b, t.throttled)
+    } else {
+        std.json.builder_null(mut b)
+    }
+    std.json.builder_key(mut b, "throttled_ns")
+    match t.throttled_ns {
+        Some(n) => prof_export.write_count(mut b, n),
+        None => std.json.builder_null(mut b),
+    }
+    std.json.builder_field_opt_str(mut b, "loss_read", t.loss_read)
     std.json.builder_field_opt_str(mut b, "note", totals_note(t))
     std.json.end_object(mut b)
 }
