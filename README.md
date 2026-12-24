@@ -293,7 +293,7 @@ Start with `hirsel help`. If it lists `hirsel explain index`, run it for the [ta
 - On earlier releases, read the language primer offline with `hirsel explain primer` or look up a rule with `hirsel explain RULE`.
 - Read signatures and parameter modes with `hirsel inspect --core --interface` or `hirsel inspect --std --interface`.
 - Run `hirsel check --json` for machine-readable diagnostics, `hirsel fix` to apply safe fixes, and `hirsel fmt .` to format code.
-- Run `hirsel audit --json` for dependency authority and witness paths. Use `hirsel audit --since REV` to find gains since a revision. It exits 2 on a gain.
+- Run `hirsel audit --json` for dependency authority and witness paths. Use `hirsel audit --since REV` to compare checked public APIs, affected callers and tests, and authority with a Git revision. Add `--json` for old and new facts by symbol.
 - Get the schema of any command with `hirsel help check --json`, substituting its name for `check`.
 - [hirsel.ai/llms.txt](https://hirsel.ai/llms.txt) · [hirsel.ai/llms-full.txt](https://hirsel.ai/llms-full.txt) · [skills/hirsel/SKILL.md](skills/hirsel/SKILL.md)
 

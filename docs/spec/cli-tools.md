@@ -1702,22 +1702,29 @@ A checkpoint conflict refuses the audit with `registry_trust`. Keep the local ch
 when reporting the conflict to the registry operator.
 
 `hirsel audit [DIR] --since REV [--release] [--libraries ROOT] [--json]` compares the workspace's own
-packages with themselves at the Git revision REV, without touching the checkout. For each
-export it lists the kinds newly reached, each with its witness path, the kinds no longer
-reached, and changes to public `noalloc` promises. Kinds are coarse, so a wider directory
-or address range under a kind already reached does not show. Removing `noalloc` from a
-public function (`pub fn`) is reported as `removed noalloc (breaking)` and exits 2 even when
-authority is unchanged; adding `noalloc` to a public function is reported as
-`added noalloc (compatible)` and exits 0 when no other change widens authority or fails;
-`noalloc` changes on private functions are ignored (printing `hirsel: authority unchanged
-since REV` and exiting 0 when no export changed). With `--json`, each changed export adds a
-`noalloc` object with `before`, `after`, and `breaking` Boolean fields under
-`result.packages[].diff.exports`. This mode exits 2 when an export reaches a new kind or
-loses a public `noalloc` promise, when a member's reach is unresolved, or when a dependency
-row's authority ceiling is exceeded in the working tree; it reads no registry status.
+packages with their checked public API at Git revision REV, without changing the checkout.
+The comparison covers exported modules, functions, constants, records, sums, aliases and
+bounds. A module appears with its first public declaration. Type parameters use zero-based
+positions. Result anchors also use zero-based positions, so renaming a parameter and its
+anchor together leaves the API unchanged. Bodies and comments do not enter the comparison.
 
-In CI, compare a branch against its base revision to gate both authority widening and public
-`noalloc` regressions:
+In JSON, `result.api.changes` gives each symbol's `change`, `old` and `new` facts
+and the known `callers` and `tests` from either revision. A missing side is `null`.
+For a function the facts include parameter modes and types, result, `anchor`,
+`source_result`, `waits` and `noalloc`. An anchor changing from 0 to 1 means a
+different argument must stay borrowed. Impacts describe checked references and may
+omit indirect calls. `result.api.status` is `changed`, `unchanged`, `invalid` or
+`unsupported`. Read `issues` for incomplete comparisons. If a caller fails to check,
+the report keeps changes to independently checked providers and the caller's known
+references. An unreadable revision or manifest refuses the command.
+
+`result.authority` reports its own status and `packages`, including newly reached
+kinds and their witness paths. Kinds are coarse, so a wider directory or address range
+under a kind already reached does not show. The command exits 2 on a new kind, loss of a
+public `noalloc` promise, a ceiling violation or an incomplete comparison. It reads no
+registry status and makes no compatibility verdict.
+
+To compare production sources with the main branch, run
 
 ```sh
 git fetch origin main

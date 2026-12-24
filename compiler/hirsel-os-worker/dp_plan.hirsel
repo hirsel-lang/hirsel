@@ -268,33 +268,6 @@ fn push_additions_from_bin(mut out: String, data: Bytes, mut at: u64) -> Result[
     Ok(())
 }
 
-fn pin_interface(pin: dp_types.PinEntry) -> List[(String, String)] {
-    let mut out: List[(String, String)] = list.new()
-    for mem in pin.archive.members {
-        let src = clone(list.slice(pin.raw, mem.start, mem.start + mem.len))
-        let sigs = hcompiler.check.source_public_signatures(src, clone(mem.module))
-        for (name, sig) in sigs {
-            list.push(mut out, (clone(name), clone(sig)))
-        }
-    }
-    list.sort_stable(
-        mut out,
-        scoped fn(a: (String, String), b: (String, String)) -> Order {
-            order.compare(a.0, b.0)
-        },
-    )
-    take out
-}
-
-fn lookup_sig(items: List[(String, String)], key: String) -> Option[String] {
-    for (k, v) in items {
-        if k == key {
-            return Some(clone(v))
-        }
-    }
-    None
-}
-
 fn lookup_row(
     rows: List[dp_types.LockRowData],
     id: dp_types.PkgId,
@@ -320,8 +293,9 @@ fn build_exports_diff(
     old_rows: List[dp_types.LockRowData],
     baseline: dp_types.ResolvedGraph,
     trial: dp_types.ResolvedGraph,
-    pins: List[dp_types.PinEntry],
-) -> Result[(String, List[String]), String] {
+    before: Map[String, source.api.Surface],
+    after: Map[String, source.api.Surface],
+) -> (String, List[String]) {
     let mut all_ids: List[dp_types.PkgId] = list.new()
     for r in old_rows {
         list.push(mut all_ids, clone(r.id))
@@ -330,11 +304,8 @@ fn build_exports_diff(
         list.push(mut all_ids, clone(pid))
     }
     let sorted_ids = dp_types.sort_ids_dedup(all_ids)
-    let mut input: Bytes = list.new()
-    wire.bin_put_u8(mut input, 4u8)
-    let count_pos = list.len(input)
-    wire.bin_put_u64(mut input, 0u64)
-    let mut changed_pkgs = 0u64
+    let mut json = "{"
+    let empty = source.api.empty()
     let mut export_keys: List[String] = list.new()
     for id in sorted_ids {
         let old_root = match lookup_row(old_rows, id) {
@@ -348,88 +319,59 @@ fn build_exports_diff(
         if old_root == new_root {
             continue
         }
-        let old_iface = match old_root {
-            Some(r) => match dp_types.find_pin(pins, r) {
-                Some(pi) => Some(pin_interface(pins[pi])),
-                None => None,
-            },
-            None => None,
+        let key = dp_types.id_str(id)
+        if !list.is_empty(export_keys) {
+            string.push(mut json, ",")
         }
-        let new_iface = match new_root {
-            Some(r) => match dp_types.find_pin(pins, r) {
-                Some(pi) => Some(pin_interface(pins[pi])),
-                None => None,
-            },
-            None => None,
+        list.push(mut export_keys, clone(key))
+        wire.json_push_str(mut json, key)
+        string.push(mut json, ":")
+        let left = map.get(before, key)
+        let right = map.get(after, key)
+        if old_root != lookup_pub(baseline.published, id)
+            || option.is_some(old_root) && option.is_none(left)
+            || option.is_some(new_root) && option.is_none(right) {
+            string.push(mut json, "{\"status\":\"unresolved\",\"changes\":[]}")
+            continue
         }
-        let unavailable = option.is_some(old_root) && !option.is_some(old_iface)
-        let left = match take old_iface {
-            Some(take v) => take v,
-            None => list.new(),
+        let diff = match (left, right) {
+            (Some(a), Some(b)) => source.api.compare(a, b),
+            (Some(a), None) => source.api.compare(a, empty),
+            (None, Some(b)) => source.api.compare(empty, b),
+            (None, None) => source.api.compare(empty, empty),
         }
-        let right = match take new_iface {
-            Some(take v) => take v,
-            None => list.new(),
-        }
-        let mut names: List[String] = list.new()
-        for (k, _) in left {
-            list.push(mut names, clone(k))
-        }
-        for (k, _) in right {
-            list.push(mut names, clone(k))
-        }
-        list.sort_ordered(mut names)
-        list.dedup(mut names)
-
-        let id_text = dp_types.id_str(id)
-        list.push(mut export_keys, clone(id_text))
-        wire.bin_put_str(mut input, id_text)
-        wire.bin_put_bool(mut input, unavailable)
-        wire.bin_put_u64(mut input, list.len(names))
-        for n in names {
-            wire.bin_put_str(mut input, clone(n))
-            wire.bin_put_opt_str(mut input, lookup_sig(left, n))
-            wire.bin_put_opt_str(mut input, lookup_sig(right, n))
-        }
-        changed_pkgs += 1
-    }
-    list.set_word_le(mut input, count_pos, changed_pkgs)
-    let out = evaluator.package_consent.worker(input)
-    if list.is_empty(out) || out[0] != 0u8 {
-        return Error("export signatures diff failed")
-    }
-    let mut at = 1u64
-    let pkg_count = wire.bin_read_u64(out, mut at)?
-    let mut json = string.from("{")
-    for i in 0u64 .. pkg_count {
-        if i > 0 {
-            string.push_char(mut json, ',')
-        }
-        let pkg_name = wire.bin_read_str(out, mut at)?
-        wire.json_push_str(mut json, pkg_name)
-        string.push(mut json, ":{")
-        let item_count = wire.bin_read_u64(out, mut at)?
-        for j in 0u64 .. item_count {
-            if j > 0 {
-                string.push_char(mut json, ',')
+        string.push(mut json, "{\"status\":")
+        wire.json_push_str(mut json, diff.status)
+        string.push(mut json, ",\"issues\":")
+        wire.json_push_str_list(mut json, diff.issues)
+        string.push(mut json, ",\"changes\":[")
+        for i in 0u64 .. list.len(diff.changes) {
+            if i > 0 {
+                string.push(mut json, ",")
             }
-            let ename = wire.bin_read_str(out, mut at)?
-            let change = wire.bin_read_str(out, mut at)?
-            let bopt = wire.bin_read_opt_str(out, mut at)?
-            let aopt = wire.bin_read_opt_str(out, mut at)?
-            wire.json_push_str(mut json, ename)
-            string.push(mut json, ":{\"change\":")
-            wire.json_push_str(mut json, change)
-            string.push(mut json, ",\"before\":")
-            wire.json_push_opt_str(mut json, bopt)
-            string.push(mut json, ",\"after\":")
-            wire.json_push_opt_str(mut json, aopt)
-            string.push_char(mut json, '}')
+            let row = view diff.changes[i]
+            string.push(mut json, "{\"symbol\":")
+            wire.json_push_str(mut json, row.symbol)
+            string.push(mut json, ",\"change\":")
+            wire.json_push_str(mut json, row.change)
+            string.push(mut json, ",\"old\":")
+            if let Some(f) = view row.old {
+                wire.json_push_str(mut json, source.api.describe(f))
+            } else {
+                string.push(mut json, "null")
+            }
+            string.push(mut json, ",\"new\":")
+            if let Some(f) = view row.new {
+                wire.json_push_str(mut json, source.api.describe(f))
+            } else {
+                string.push(mut json, "null")
+            }
+            string.push(mut json, "}")
         }
-        string.push_char(mut json, '}')
+        string.push(mut json, "]}")
     }
-    string.push_char(mut json, '}')
-    Ok((take json, take export_keys))
+    string.push(mut json, "}")
+    (take json, take export_keys)
 }
 
 fn push_verdict_json(mut out: String, opt: Option[hcompiler.check.RawLibraryCard]) {
@@ -496,9 +438,7 @@ fn put_export_reach_bin(mut out: Bytes, opt: Option[hcompiler.check.RawExportCar
         wire.bin_put_u8(mut out, bit)
         wire.bin_put_str(mut out, path)
     }
-    // promise: Some(e.noalloc)
-    wire.bin_put_bool(mut out, true)
-    wire.bin_put_bool(mut out, e.noalloc)
+
 }
 
 fn build_authority_diff_json(
@@ -558,7 +498,6 @@ fn build_authority_diff_json(
                             && a.provided == b.provided
                             && a.operations == b.operations
                             && a.unresolved == b.unresolved
-                            && a.noalloc == b.noalloc
                     },
                     None => false,
                 },
@@ -618,29 +557,6 @@ fn build_authority_diff_json(
             let c_add = wire.bin_read_str_list(out, mut at)?
             let c_rem = wire.bin_read_str_list(out, mut at)?
             let unres = wire.bin_read_opt_str(out, mut at)?
-            let na_tag = wire.bin_read_u8(out, mut at)?
-            let mut na_json = string.new()
-            if na_tag == 1u8 {
-                let nb = wire.bin_read_u8(out, mut at)? != 0u8
-                let na = wire.bin_read_u8(out, mut at)? != 0u8
-                let nbr = wire.bin_read_u8(out, mut at)? != 0u8
-                let bstr = if nb {
-                    "true"
-                } else {
-                    "false"
-                }
-                let astr = if na {
-                    "true"
-                } else {
-                    "false"
-                }
-                let brstr = if nbr {
-                    "true"
-                } else {
-                    "false"
-                }
-                na_json = ",\"noalloc\":{\"before\":\(bstr),\"after\":\(astr),\"breaking\":\(brstr)}"
-            }
             wire.json_push_str(mut json, ename)
             string.push(mut json, ":{\"change\":")
             wire.json_push_opt_str(mut json, change)
@@ -675,7 +591,6 @@ fn build_authority_diff_json(
             wire.json_push_str_list(mut json, c_rem)
             string.push(mut json, "},\"unresolved\":")
             wire.json_push_opt_str(mut json, unres)
-            string.push(mut json, na_json)
             string.push_char(mut json, '}')
         }
         string.push(mut json, "}}")
@@ -831,7 +746,10 @@ fn propose_one(
     } else {
         (clone(base_lock_text), None)
     }
-    let old_cards = match dp_check.check_workspace(
+    let (
+        take old_cards,
+        take old_api,
+    ) = match dp_check.check_workspace(
         baseline,
         req.files,
         req.pins,
@@ -840,8 +758,10 @@ fn propose_one(
         base_include_tests,
         req.std_capture,
     )? {
-        dp_check.CheckOk(dp_check.CheckedWorkspace(cards: take cards, ..)) => Some(take cards),
-        dp_check.CheckFailed(..) => None,
+        dp_check.CheckOk(
+            dp_check.CheckedWorkspace(cards: take cards, api: take api, ..),
+        ) => (Some(take cards), take api),
+        dp_check.CheckFailed(..) => (None, map.new::[String, source.api.Surface]()),
     }
 
     // Build `files` and `bindings` diffs.
@@ -967,7 +887,10 @@ fn propose_one(
         Some(sel) => build_graph_delta_json(sel, before_ws, baseline, trial)?,
         None => string.from("null"),
     }
-    let (exports_json, export_keys) = build_exports_diff(old_rows, baseline, trial, req.pins)?
+    let (
+        exports_json,
+        export_keys,
+    ) = build_exports_diff(old_rows, baseline, trial, old_api, trial_checked.api)
     let (
         authority_json,
         expanded,
