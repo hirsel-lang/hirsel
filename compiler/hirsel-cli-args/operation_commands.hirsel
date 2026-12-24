@@ -1,0 +1,284 @@
+pub type HostOperation {
+    context: Option[String],
+    hi: u64,
+    lo: u64,
+    request: String,
+}
+
+fn declined(
+    json: bool,
+    name: String,
+    exit: render.Exit,
+    code: String,
+    why: String,
+) -> render.Output {
+    startup_cmds.install_failure_output(name, "read", json, None, exit, code, None, why, [])
+}
+
+fn login_invalid(why: String) -> render.Output {
+    declined(false, "login", Class(Invalid()), "invalid_input", why)
+}
+
+fn read_later(json: bool, why: String) -> render.Output {
+    declined(json, "op get", Class(Blocked()), "unavailable", why)
+}
+
+/// Only a host on this machine can be selected. Its context is written by the launcher.
+pub fn login(commands: List[table.Command], req: parse.Request) -> Result[Plan, render.Output] {
+    let local = parse.has_option(commands, req, "--local")
+    let invited = parse.has_option(commands, req, "--invitation")
+    if local && invited {
+        return Error(login_invalid("--local conflicts with --invitation"))
+    }
+    if invited {
+        return Error(declined(
+            false,
+            "login",
+            Class(Blocked()),
+            "unavailable",
+            "signing in from another machine with --invitation is not available yet; on the host itself, run hirsel login STATE --local",
+        ))
+    }
+    if !local {
+        return Error(login_invalid(
+            "login expects STATE --local, where STATE is the state directory of a host on this machine",
+        ))
+    }
+    let Some(state) = req.positional else {
+        return Error(login_invalid("login --local requires the host's STATE directory"))
+    }
+    if string.is_empty(state) || string.byte_len(state) > 4095 {
+        return Error(login_invalid("login --local requires the host's STATE directory"))
+    }
+    for ch in string.as_bytes(state) {
+        if ch < 32 || ch == 127 {
+            return Error(login_invalid("the STATE path contains a control character"))
+        }
+    }
+    Ok(Plan(name: "login", contract: "execute", json: false, operation: SignIn(clone(state))))
+}
+
+/// Asks the launcher to identify the host in `state` and save it as this user's local context.
+pub fn sign_in(
+    state: String,
+    save: scoped fn(mut Bytes) -> Result[u64, IoError] waits,
+) -> render.Output waits {
+    let mut buf = b"HIRSEL_LOGIN_V01"
+    list.put_word_le(mut buf, string.byte_len(state))
+    list.append(mut buf, string.as_bytes(state))
+    let pad = 4128 - list.len(buf)
+    list.fill(mut buf, pad, 0u8)
+    let saved = match save(mut buf) {
+        Ok(n) => n == 32,
+        Error(_) => false,
+    }
+    if !saved {
+        return declined(
+            false,
+            "login",
+            Class(Blocked()),
+            "unavailable", "could not sign in to a host in \(std.json.quote(state)), and no context was saved. Check that the host is running and that you are the user it runs as. Every directory you own on the way to STATE and to your Hirsel configuration must have mode 0700, operator.sock and contexts.json must have mode 0600, none of them may be a symbolic link, and an existing contexts.json must be undamaged. Signing in works on Linux only.",
+        )
+    }
+    let catalog = "\(list.word_le::[u64](buf, 16):016x)\(list.word_le::[u64](buf, 24):016x)"
+    render.Output(
+        status: 0,
+        out: "Signed in to host \(catalog) and saved it as the active context `local`.\n",
+        err: "",
+    )
+}
+
+pub fn operation_read(
+    commands: List[table.Command],
+    req: parse.Request,
+) -> Result[Plan, render.Output] {
+    let json = parse.has_option(commands, req, "--json")
+    let context = startup_cmds.cli_opt_value(commands, req, "--context")
+    let id = option.unwrap_or(clone(req.positional), "")
+    if string.starts_with(id, "@") {
+        return Error(read_later(
+            json,
+            "reading the operation of a saved plan is not available yet; give its ID as host/CATALOG/REQUEST",
+        ))
+    }
+    if string.starts_with(id, "store/") {
+        return Error(read_later(
+            json,
+            "reading a Store operation is not available yet; only host/CATALOG/REQUEST can be read",
+        ))
+    }
+    if parse.has_option(commands, req, "--wait") {
+        return Error(read_later(
+            json,
+            "waiting for an operation is not available yet; run hirsel op get without --wait to read it once",
+        ))
+    }
+    if let Some(name) = context {
+        if string.starts_with(name, "/") {
+            return Error(read_later(
+                json,
+                "a context file is not available yet; give the name of a saved context to --context",
+            ))
+        }
+    }
+    let bad = declined(
+        json,
+        "op get",
+        Class(Invalid()),
+        "invalid_input",
+        "expected host/CATALOG/REQUEST with two 32-digit hexadecimal IDs",
+    )
+    let Some(pair) = string.strip_prefix(id, "host/") else {
+        return Error(take bad)
+    }
+    let Some((catalog, request)) = string.split_once(pair, "/") else {
+        return Error(take bad)
+    }
+    let (
+        Ok(authority),
+        Ok(operation),
+    ) = (std.hex.decode_string(catalog), std.hex.decode_string(request)) else {
+        return Error(take bad)
+    }
+    if list.len(authority) != 16 || list.len(operation) != 16 {
+        return Error(take bad)
+    }
+    let mut hi = 0u64
+    let mut lo = 0u64
+    for i in 0u64 .. 8 {
+        hi = (hi << 8) | int.widen(authority[i])
+        lo = (lo << 8) | int.widen(authority[i + 8])
+    }
+    Ok(Plan(
+        name: "op get",
+        contract: "read",
+        json,
+        operation: Read(HostOperation(
+            context: take context,
+            hi,
+            lo,
+            request: std.hex.encode(operation),
+        )),
+    ))
+}
+
+fn read_target(
+    plan: Plan,
+    op: HostOperation,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+) -> Result[(String, List[String]), render.Output] waits {
+    let local = match resolve(op.context) {
+        Ok(take local) => take local,
+        Error(
+            why,
+        ) => return Error(blocked(
+            plan, "\(why); on the host itself, run hirsel login STATE --local to save it, or name another saved context with --context",
+        )),
+    }
+    if local.hi != op.hi || local.lo != op.lo {
+        return Error(declined(
+            plan.json,
+            plan.name,
+            Class(Negative()),
+            "conflict", "this operation belongs to host \(op.hi:016x)\(op.lo:016x), but the context names host \(local.hi:016x)\(local.lo:016x); name the right context with --context",
+        ))
+    }
+    let format = if plan.json {
+        "json"
+    } else {
+        "text"
+    }
+    Ok((clone(local.state), ["operation", take format, "\(op.hi)", "\(op.lo)", clone(op.request)]))
+}
+
+fn phase_effect(phase: String) -> Option[(String, bool)] {
+    match phase {
+        "awaiting input"
+            | "admitting"
+            | "awaiting confirmation"
+            | "assembling"
+            | "preparing" => Some(("none", true)),
+        "awaiting a decision" => Some(("none", false)),
+        "pending" | "reconciling" => Some(("possible", true)),
+        "installed" => Some(("committed", false)),
+        "failed" => Some(("none", false)),
+        "retiring" => Some(("retiring", true)),
+        "retired" => Some(("retired", false)),
+        "awaiting child acceptance" => Some(("awaiting_store", true)),
+        _ => None,
+    }
+}
+
+fn read_envelope(op: HostOperation, raw: String) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return None
+        }
+        let Obj(fields) = doc else {
+            return None
+        }
+        if std.json.has_duplicates(std.json.index(fields))
+            || std.json.text_field(doc, "request") != Ok(clone(op.request)) {
+            return None
+        }
+        let phase = result.ok(std.json.text_field(doc, "phase"))?
+        let (effect, moving) = phase_effect(phase)?
+        let catalog = "\(op.hi:016x)\(op.lo:016x)"
+        let id = "host/\(catalog)/\(op.request)"
+        let next = if moving {
+            let mut argv: List[String] = ["hirsel", "op", "get", clone(id)]
+            if let Some(name) = op.context {
+                list.push(mut argv, "--context")
+                list.push(mut argv, clone(name))
+            }
+            list.push(mut argv, "--json")
+            render.argv_action(argv, Some("Read the operation again."))
+        } else {
+            ""
+        }
+        Some(
+            "{\"v\":2,\"command\":\"op get\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"operation\":{\"kind\":\"host\",\"authority\":\"\(catalog)\",\"request_id\":\"\(op.request)\",\"id\":\"\(id)\",\"evidence\":\"authority_catalog\"},\"outcome\":{\"kind\":\"Observed\",\"effect\":\"\(effect)\",\"phase\":\"\(phase)\"},\"result\":\(raw),\"diagnostics\":[],\"error\":null,\"next\":[\(next)]}\n",
+        )
+    }
+}
+
+fn read_output(plan: Plan, op: HostOperation, status: u8, out: Bytes, err: Bytes) -> render.Output {
+    if status == 0 {
+        if let Some(text) = string.view_utf8(out) {
+            if !plan.json {
+                return render.Output(status: 0, out: clone(text), err: "")
+            }
+            if let Some(reply) = read_envelope(op, clone(std.string.trim(text))) {
+                return render.Output(status: 0, out: take reply, err: "")
+            }
+        }
+        return declined(
+            plan.json,
+            plan.name,
+            Class(Blocked()),
+            "invalid_reply",
+            "the operator helper returned no readable operation",
+        )
+    }
+    let (exit, code): (render.Exit, String) = match status {
+        1 => (Class(Negative()), "failed"),
+        64 => (Class(Invalid()), "invalid_input"),
+        65 => (Class(Blocked()), "invalid_reply"),
+        66 => (Class(Negative()), "unknown_request"),
+        67 => (Class(Negative()), "conflict"),
+        77 => (Class(Negative()), "denied"),
+        _ => (Class(Blocked()), "unavailable"),
+    }
+    let shown = string.lossy_utf8_range(err, 0, std.order.min(16384u64, list.len(err)))
+    let trimmed = std.string.trim(shown)
+    let why = match string.strip_prefix(trimmed, "hirsel op get: ") {
+        Some(detail) => detail,
+        None => trimmed,
+    }
+    let detail = if string.is_empty(why) {
+        "the operator helper exited \(status)"
+    } else {
+        clone(why)
+    }
+    declined(plan.json, plan.name, exit, code, detail)
+}

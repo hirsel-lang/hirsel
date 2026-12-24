@@ -36,14 +36,20 @@ For this exercise, keep `.dev-issuer.jwk` on your workstation. The Place needs t
 
 ## Pair a host context
 
-Before deploying, pair an operator context with the target host:
+Before deploying, save a context for the target host. On the host itself, sign in as the `hirsel` service user, which owns the operator socket. Any other user is refused, root included. The context is saved under that user's `HOME`, which must have mode 0700:
 
-- On the host itself, run `hirsel login /var/lib/hirsel --local` to save a local socket context.
-- For remote workstation access, set `host.operator_listen` in `/etc/hirsel/host.hdata`, create an invitation on the host with `hirsel host pair /tmp/pair.inv` (or pass `--invitation FILE` to `sudo hirsel up`), transfer the mode-0600 file privately to the workstation, and run `hirsel login HOST:PORT --invitation pair.inv`.
+```sh
+sudo install -d -m 0700 -o hirsel -g hirsel /var/lib/hirsel-cli
+sudo -u hirsel env HOME=/var/lib/hirsel-cli hirsel login /var/lib/hirsel --local
+```
+
+Login prints the host's catalog ID, saves the context as `local` and makes it the active one. With the same `HOME`, `hirsel op get host/CATALOG/REQUEST` reads one operation from the host.
+
+This version can't connect as an operator from another machine yet. Signing in with `hirsel login HOST:PORT --invitation FILE` comes in a follow-up.
 
 ## Review and apply the plan
 
-Set `HIRSEL_CONTEXT` to the name of the pinned host context or the absolute path to its context file. Inspect the App plan and run the offline check before submitting the plan. Then read the saved plan and verify the destination, release and grants before approving it.
+Set `HIRSEL_CONTEXT` to the name of the saved host context. Inspect the App plan and run the offline check before submitting the plan. Then read the saved plan and verify the destination, release and grants before approving it.
 
 ```sh
 hirsel inspect app.hirsel --json
@@ -53,7 +59,7 @@ hirsel op inspect @deploy-plan.json
 hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 ```
 
-If the host holds another stage, inspect the current operation with `hirsel op get @deploy-plan.json --context "$HIRSEL_CONTEXT" --json`. Use the operation ID from that reply to review and decide the current stage. See the [operator CLI](spec/cli.md#operator-reads).
+If the host holds another stage, inspect the current operation with `hirsel op get host/CATALOG/REQUEST --context "$HIRSEL_CONTEXT" --json`, using the operation ID that `hirsel op inspect @deploy-plan.json` shows. See the [operator CLI](spec/cli.md#operator-reads).
 
 ## Check the live release
 

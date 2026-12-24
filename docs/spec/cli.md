@@ -526,11 +526,23 @@ in hex. Both survive a host restart. The row names the group and incarnation
 of the original request, including after a name is reused. Its `principal`
 identifies the first submitter as `{"uid":1001}` or `{"key":"<64 hex digits>"}`.
 An authorized operator reading or replaying the same request on another transport
-sees that same attribution.
+sees that same attribution. A held operation also gives its plan and intent digests.
+An ID the host does not know, or one that belongs to another host than the context
+names, exits 1. A host that does not answer, or whose reply does not match the
+request, exits 75 and no state is shown.
+
+This version serves `hirsel login STATE --local` and one read of a host operation
+by its ID. It refuses the other forms by name with exit 75: `login --invitation`
+and, for `op get`, `--wait`, `@PLAN.json`, a Store operation and an absolute
+`--context` file. Signing in from another machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the
-catalog identity. `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
+catalog identity. Only the user the host runs as can sign in. Every directory
+that user owns on the way to STATE and to the saved contexts must have mode 0700,
+and no part of either path may be a symbolic link. Login replaces only the
+`local` context, in one step, and keeps every other saved context. When it
+refuses, it leaves the saved contexts unchanged. Local login works on Linux only. `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
 operator-owned mode-0600 file carrying the issuing Catalog StoreId, founder ML-DSA-65 key, host Ed25519 transport pin, and invitation secret. Transfer it privately over an authenticated
 out-of-band channel. On the workstation, `hirsel login HOST:PORT --invitation FILE`
 verifies the Catalog StoreId and founder's pinned ML-DSA-65 key and proves possession of the invitation
@@ -675,7 +687,7 @@ When approving a held deployment that reopens a local composition, pass
 `--package-store DIR` to `hirsel op decide` to select its library store again.
 Other decisions do not accept this option.
 
-Both `hirsel op get` and `hirsel op decide` accept `@PLAN.json` in place of a host or Store operation ID. The file must be a v2 plan reply with exit 0, effect `none`, an operation ID and a plan digest. Invalid input identifies the field in error. `hirsel op inspect @PLAN.json [--json]` reads the saved reply offline. It shows the operation ID, plan kind and digest, and the review facts for that kind, including the destination, parent, release binding and selected version or boundary for recovery.
+Both `hirsel op get` and `hirsel op decide` accept `@PLAN.json` in place of a host or Store operation ID. (`op get` [does not yet](#operator-reads).) The file must be a v2 plan reply with exit 0, effect `none`, an operation ID and a plan digest. Invalid input identifies the field in error. `hirsel op inspect @PLAN.json [--json]` reads the saved reply offline. It shows the operation ID, plan kind and digest, and the review facts for that kind, including the destination, parent, release binding and selected version or boundary for recovery.
 
 `hirsel op decide @PLAN.json --approve FILE` writes a new `host_v1.Decision` with the saved digest, an explicit approval and every held trigger path from the saved plan set to `Release` (or `entries: []` when none are held), then submits it. `hirsel op decide OP --approve @PLAN.json` submits the same approval directly without writing a file. The command refuses an existing output file. Every decision made using a saved plan requires that plan to match the held plan. For custom per-entry fates, use `--decision FILE`. Each later stage requires its own review and decision.
 
