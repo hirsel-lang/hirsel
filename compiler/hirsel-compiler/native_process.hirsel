@@ -593,6 +593,22 @@ type Beneath {
     install: Option[check.ExecInstall],
     // The `Dir` grants of each bundled helper.
     writes: List[(String, List[String])],
+    staged: bool,
+}
+
+fn shell_word(text: String) -> String {
+    for b in string.as_bytes(text) {
+        let plain = b >= b'a' && b <= b'z'
+            || b >= b'A' && b <= b'Z'
+            || b >= b'0' && b <= b'9'
+            || list.contains(b"/._-+", b)
+        if !plain {
+            let mut quoted = ""
+            string.push_replaced(mut quoted, text, "'", "'\\''")
+            return "'\(quoted)'"
+        }
+    }
+    ir.dup(text)
 }
 
 fn beneath_policy(policy: String, path: String) -> String {
@@ -661,19 +677,77 @@ fn unapproved_text(request: String) -> String {
 
 // Profile and directory rows carry paths until launch. Only the launcher's
 // private copy receives descriptors. Everything else stays in the frozen pool.
+// A path as text that a system call can read in place.
+fn path_data(mut pool: Bytes, path: String) -> u64 {
+    let mut text: Bytes = []
+    ir.put_bytes(mut text, string.as_bytes(path))
+    ir.push(mut text, 0)
+    frozen(mut pool, text, string.byte_len(path))
+}
+
+// The room an image keeps for the path of its staged directory.
+const STAGED_ROOM: u64 = 512
+
+// What the room holds until `place_staged` fills it: a path that names no directory. The record's
+// digest tells it from the program's own bytes.
+fn staged_room(digest: Bytes) -> String {
+    let mut room = "/"
+    let _ = append_pin_hex(mut room, digest)
+    while string.byte_len(room) < STAGED_ROOM {
+        string.push(mut room, "/")
+    }
+    room
+}
+
+/// Whether an image can hold `root` as the path of its staged directory.
+pub fn staged_path_fits(root: String) -> bool {
+    ir.starts_with(root, "/") && string.byte_len(root) < STAGED_ROOM && !string.contains(root, "\0")
+}
+
+/// Writes the directory `root`, which holds the files `record` names, into an image compiled with
+/// a `staged_grant` of that record. The image is the same for every directory until then.
+pub fn place_staged(mut image: Bytes, record: Bytes, root: String) -> Result[(), String] {
+    if !staged_path_fits(root) {
+        return Error("invalid staged directory")
+    }
+    let room = staged_room(standalone.sha256_bytes(record))
+    let mut path = ""
+    while string.byte_len(path) + string.byte_len(root) + 1 < STAGED_ROOM {
+        string.push(mut path, "/")
+    }
+    string.push(mut path, root)
+    string.push(mut path, "/")
+    let mut at = 0u64
+    let mut found = 0u64
+    while at + STAGED_ROOM <= list.len(image) {
+        if image[at] != b'/' || list.slice(image, at, at + STAGED_ROOM) != string.as_bytes(room) {
+            at += 1
+            continue
+        }
+        for i in 0u64 .. STAGED_ROOM {
+            image[at + i] = string.as_bytes(path)[i]
+        }
+        at += STAGED_ROOM
+        found += 1
+    }
+    // Startup reads one and the loader the other.
+    if found != 2 {
+        return Error("the image has no room for a staged directory")
+    }
+    Ok(())
+}
+
 // The writable directories of the bundled helpers, each with its two refusals.
-fn writes_data(mut pool: Bytes, writes: List[(String, List[String])]) -> u64 {
+fn writes_data(mut pool: Bytes, writes: List[(String, List[String])], staged: bool) -> u64 {
+    let (overlaps, not_compared) = lower.overlap_texts(staged)
     let mut rows: Bytes = []
     let mut count = 0u64
     for (slot, dirs) in writes {
         for dir in dirs {
             let named = "not started: writable directory `\(dir)` of \(slot)"
-            let mut path: Bytes = []
-            ir.put_bytes(mut path, string.as_bytes(dir))
-            ir.push(mut path, 0)
-            ir.put_word_le(mut rows, frozen(mut pool, path, string.byte_len(dir)))
-            ir.put_word_le(mut rows, text_data(mut pool, "\(named) \(lower.OVERLAPS)"))
-            ir.put_word_le(mut rows, text_data(mut pool, "\(named) \(lower.NOT_COMPARED)"))
+            ir.put_word_le(mut rows, path_data(mut pool, dir))
+            ir.put_word_le(mut rows, text_data(mut pool, "\(named) \(overlaps)"))
+            ir.put_word_le(mut rows, text_data(mut pool, "\(named) \(not_compared)"))
             count += 1
         }
     }
@@ -693,18 +767,32 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
         if let Some(install) = view beneath.install {
             movable = true
             for (name, pin) in install.files {
-                ir.put_word_le(mut files, c_path(mut pool, beneath_policy(policy.path, name)))
+                let place = beneath_policy(policy.path, name)
+                ir.put_word_le(mut files, c_path(mut pool, place))
                 ir.put_word_le(mut files, frozen(mut pool, pin, 32))
                 ir.put_word_le(
                     mut files,
                     text_data(
-                        mut pool, "not started: Exec[\(names)] installed file `\(name)` is missing, linked, writable or changed\n",
+                        mut pool, "not started: Exec[\(names)] installed file `\(name)` is missing, linked or changed\n",
+                    ),
+                )
+                ir.put_word_le(
+                    mut files,
+                    text_data(
+                        mut pool, "not started: Exec[\(names)] installed file `\(name)` is writable: run `chmod a-w \(shell_word(place))` in the program's directory\n",
                     ),
                 )
                 count += 1
             }
         }
-        ir.push(mut located, text_data(mut pool, "."))
+        ir.push(
+            mut located,
+            if beneath.staged {
+                path_data(mut pool, staged_room(policy.digest))
+            } else {
+                text_data(mut pool, ".")
+            },
+        )
         ir.push(
             mut located,
             text_data(
@@ -720,7 +808,7 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
                 0u64
             },
         )
-        ir.push(mut located, writes_data(mut pool, beneath.writes))
+        ir.push(mut located, writes_data(mut pool, beneath.writes, beneath.staged))
     }
     if list.is_empty(located) {
         let refusal = if policy.launch {
@@ -1140,13 +1228,33 @@ pub fn bundled_grant(
     slots: List[String],
     writes: List[(String, List[String])],
 ) -> Result[Grant, String] {
+    helpers_grant(BUNDLED_EXEC, path, take data, target, slots, writes)
+}
+
+/// The same grant for a run, whose helpers lie in a staged directory. `place_staged` gives the
+/// compiled image that directory.
+pub fn staged_grant(
+    path: String,
+    take data: Bytes,
+    target: String,
+    slots: List[String],
+    writes: List[(String, List[String])],
+) -> Result[Grant, String] {
+    helpers_grant(STAGED_EXEC, path, take data, target, slots, writes)
+}
+
+fn helpers_grant(
+    kind: u32,
+    path: String,
+    take data: Bytes,
+    target: String,
+    slots: List[String],
+    writes: List[(String, List[String])],
+) -> Result[Grant, String] {
     if !check.valid_installed_dir(path) || path == "." {
         return Error("invalid installed Exec policy path")
     }
     for (slot, dirs) in writes {
-        if !list.contains(slots, slot) {
-            return Error("`writes` names `\(slot)`, which is not one of the helpers")
-        }
         for dir in dirs {
             if string.is_empty(dir) || string.contains(dir, "\0") {
                 return Error("bundled helper `\(slot)` has an invalid `Dir` path")
@@ -1155,7 +1263,7 @@ pub fn bundled_grant(
     }
     let mut names = ""
     string.join(mut names, slots, ",")
-    let mut grant = beneath_grant(BUNDLED_EXEC, path, names, take data, target, ir.dup(writes))?
+    let mut grant = beneath_grant(kind, path, names, take data, target, ir.dup(writes))?
     let mut approval = false
     if let Some(policy) = view grant.policy {
         for p in policy.profiles {
@@ -1178,7 +1286,12 @@ fn beneath_grant(
 ) -> Result[Grant, String] {
     let digest = standalone.sha256_bytes(data)
     let (take profiles, take install) = check.run_exec_profiles(take data, names, target)?
-    let beneath = Beneath(target: ir.dup(target), install: take install, writes: take writes)
+    let beneath = Beneath(
+        target: ir.dup(target),
+        install: take install,
+        writes: take writes,
+        staged: kind == STAGED_EXEC,
+    )
     let identity = standalone.sha256_bytes(beneath_encoding(profiles, beneath, false)?)
     let policy = ExecPolicy(
         launch: false,
@@ -1314,6 +1427,7 @@ pub fn grant_facts(g: Grant) -> List[(String, GrantFact)] {
         (LAUNCH_DIR, "LaunchDir"),
         (LAUNCH_EXEC, "LaunchExec"),
         (BUNDLED_EXEC, "BundledExec"),
+        (STAGED_EXEC, "BundledExec"),
     ] {
         if ty == g.kind {
             kind = ir.dup(name)
@@ -1338,7 +1452,7 @@ pub fn grant_facts(g: Grant) -> List[(String, GrantFact)] {
         if let Some(n) = core_count(g.value) {
             ir.push(mut facts, ("count", Count(int.widen(n))))
         }
-    } else if g.kind == types.EXEC || g.kind == BUNDLED_EXEC {
+    } else if g.kind == types.EXEC || starts_unprompted(g.kind) {
         policy_facts(mut facts, g.value)
     } else if g.kind == LAUNCH_EXEC {
         ir.push(mut facts, ("profiles", names_in(g.value, b',')))
@@ -1478,9 +1592,10 @@ fn relative_policy(mut pool: Bytes, mut sites: List[u64], base: u64, beneath: bo
         let _ = relative_list(mut pool, mut sites, base + 56)
         let (files, n) = relative_list(mut pool, mut sites, base + 64)
         for i in 0u64 .. n {
-            let _ = relative(mut pool, mut sites, files + i * 24)
-            let _ = relative_list(mut pool, mut sites, files + i * 24 + 8)
-            let _ = relative_list(mut pool, mut sites, files + i * 24 + 16)
+            let _ = relative(mut pool, mut sites, files + i * 32)
+            let _ = relative_list(mut pool, mut sites, files + i * 32 + 8)
+            let _ = relative_list(mut pool, mut sites, files + i * 32 + 16)
+            let _ = relative_list(mut pool, mut sites, files + i * 32 + 24)
         }
         let (writes, dirs) = relative_list(mut pool, mut sites, base + 80)
         for i in 0u64 .. dirs {
@@ -1773,7 +1888,14 @@ fn scoped_exec(
     ir.set_word_le(mut pool, 184, 1u64)
     ir.fill(mut pool, 32, 0u8)
     let (header, encoded) = if let Some(beneath) = view policy.beneath {
-        (b"\0install-embed:", beneath_encoding(policy.profiles, beneath, true)?)
+        (
+            if beneath.staged {
+                b"\0install-stage:"
+            } else {
+                b"\0install-embed:"
+            },
+            beneath_encoding(policy.profiles, beneath, true)?,
+        )
     } else {
         (b"\0embed:", policy_encoding(policy.profiles))
     }
@@ -1783,6 +1905,9 @@ fn scoped_exec(
     ir.push(mut pool, 0)
     let base = list.len(pool)
     ir.put_bytes(mut pool, header)
+    if let Some(beneath) = view policy.beneath && beneath.staged {
+        ir.put_bytes(mut pool, string.as_bytes(staged_room(policy.digest)))
+    }
     ir.put_bytes(mut pool, policy.digest)
     policy_count(mut pool, list.len(helper))
     ir.put_bytes(mut pool, helper)
@@ -1800,7 +1925,7 @@ fn exec_gate(c: check.Checked, grants: List[(u32, u64, bool, bool)]) -> ExecGate
         return NoExec
     }
     for g in grants {
-        if g.0 == BUNDLED_EXEC {
+        if starts_unprompted(g.0) {
             return Approved
         }
     }

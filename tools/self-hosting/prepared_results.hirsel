@@ -130,7 +130,7 @@ fn open_run(mut p: Prepared) -> Result[TestRun, ExecError] waits {
         Error(_) => std.dir.create_dir_all(p.workspace, "target/hirsel-tests") ?=> dir_fault,
     }
     let back = workspace_path(p.workspace)?
-    clear_dead_runs(area)
+    clear_dead_runs(area, RUN_PREFIX)
     let gate = self_host.acquire_lock(area, "lock", true) ?=> |_| Other(5)
     let made = make_run(area, back, mut p)
     self_host.release_lock(take gate)
@@ -176,15 +176,33 @@ fn way_between(from: String, to: String) -> String {
     way
 }
 
-fn make_run(area: Dir, back: String, mut p: Prepared) -> Result[TestRun, ExecError] waits {
-    let mut name = string.with_capacity(string.byte_len(RUN_PREFIX) + host.TEMP_NAME_SPARE_BYTES)
-    string.push(mut name, RUN_PREFIX)
-    let dir = host.mkdtemp(area, mut name) ?=> dir_fault
-    let mut lock = host.open(dir, "lock", ReadWrite) ?=> dir_fault
-    if !(host.try_lock(mut lock) ?=> dir_fault) {
+// A new directory whose name starts with `prefix`, its name, its held lock and its absolute path.
+// Others may share the lock. While anyone holds it, no other runner takes the directory for dead.
+fn locked_dir(area: Dir, prefix: String) -> Result[(Dir, String, HostFile, String), IoError] waits {
+    let mut name = string.with_capacity(string.byte_len(prefix) + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, prefix)
+    let dir = host.mkdtemp(area, mut name)?
+    let made = lock_dir(area, dir, name)
+    match take made {
+        Ok((take lock, take path)) => Ok((dir, take name, take lock, take path)),
+        Error(e) => {
+            let _ = std.dir.remove_all(area, name)
+            Error(e)
+        },
+    }
+}
+
+fn lock_dir(area: Dir, dir: Dir, name: String) -> Result[(HostFile, String), IoError] waits {
+    let mut lock = host.open(dir, "lock", ReadWrite)?
+    if !host.try_lock_shared(mut lock)? {
         return Error(Other(5))
     }
-    let here = absolute_dir(area, name) ?=> |_| Other(5)
+    let path = absolute_dir(area, name) ?=> |_| Other(5)
+    Ok((take lock, take path))
+}
+
+fn make_run(area: Dir, back: String, mut p: Prepared) -> Result[TestRun, ExecError] waits {
+    let (dir, take name, take lock, here) = locked_dir(area, RUN_PREFIX) ?=> dir_fault
     let mut out: Bytes = []
     // Operation 3 makes a link, only in a private directory and only to a relative path.
     if release_file(mut out, dir, b"in", 3, string.as_bytes(way_between(here, back)), 0) != 1 {
@@ -216,7 +234,7 @@ fn remove_run(area: Dir, name: String) -> Result[(), IoError] waits {
 
 // Removes the run directories whose runner died: those of a runner's name, whose lock is there
 // and nobody holds. A run directory is made and locked under the same `lock` as this looks.
-fn clear_dead_runs(area: Dir) waits {
+fn clear_dead_runs(area: Dir, prefix: String) waits {
     let Ok(take gate) = self_host.acquire_lock(area, "lock", true) else {
         return
     }
@@ -228,7 +246,7 @@ fn clear_dead_runs(area: Dir) waits {
                 Directory => {},
                 _ => continue,
             }
-            if !string.starts_with(entry.name, RUN_PREFIX) {
+            if !string.starts_with(entry.name, prefix) {
                 continue
             }
             let Ok(take file) = host.open(area, "\(entry.name)/lock", Read) else {
@@ -1256,6 +1274,9 @@ pub fn start_member(p: Prepared) -> Result[Proc, ExecError] waits {
     for arg in p.argv {
         list.push(mut argv, clone(arg))
     }
+    if !share_stage(p) {
+        return Error(Other(5))
+    }
     issue_run(p.images[0], p.device, p.inode, p.workspace, argv)
 }
 
@@ -1282,7 +1303,9 @@ pub fn run_tests(
 ) -> Result[Outcome, ExecError] waits {
     let mut p = take p
     if let Member(..) = view p.invocation {
-        return Ok(Program(execute(p)?))
+        let ended = execute(p)
+        unstage(take p)
+        return Ok(Program(ended?))
     }
     let Tests(names, _, _) = clone(p.invocation) else {
         return Error(Other(4))
@@ -1309,7 +1332,9 @@ pub fn run_tests_watching(
 ) -> Result[Option[Outcome], ExecError] waits {
     let mut p = take p
     if let Member(..) = view p.invocation {
-        return Ok(Some(Program(execute(p)?)))
+        let ended = execute(p)
+        unstage(take p)
+        return Ok(Some(Program(ended?)))
     }
     let Tests(names, _, _) = clone(p.invocation) else {
         return Error(Other(4))

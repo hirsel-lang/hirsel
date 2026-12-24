@@ -75,6 +75,8 @@ pub opaque type Launcher {
     limits: Option[deadline.Policy],
     sites: site_paths.Base,
     network: Option[Network],
+    // The images of the helpers that the started program ships, by their paths beside its record.
+    helpers: List[(String, Bytes)],
 }
 
 pub fn launcher(workspace: Dir, toolchain: Dir) -> Launcher {
@@ -85,7 +87,15 @@ pub fn launcher(workspace: Dir, toolchain: Dir) -> Launcher {
         limits: None,
         sites: site_paths.base(None),
         network: None,
+        helpers: [],
     )
+}
+
+/// The launcher for a program whose `NativePlan.starts` names these helpers.
+pub fn shipping(launcher: Launcher, take helpers: List[(String, Bytes)]) -> Launcher {
+    let mut next = clone(launcher)
+    next.helpers = take helpers
+    next
 }
 
 pub fn sites(launcher: Launcher) -> site_paths.Base {
@@ -147,6 +157,8 @@ pub opaque resource type Prepared {
     // Where a saved failure was raised, for a run with a property corpus.
     sites: Option[Sites],
     turns: Turns,
+    // Where the program's helpers lie while it runs.
+    stage: Option[Stage],
 }
 
 // Keep process controls separate from the test thunk's guest Env arguments.
@@ -291,10 +303,16 @@ pub fn command_words(
 fn member_arguments(
     mut argv: List[Bytes],
     permissions: Permissions,
+    starts: Option[compiler_flags_core.HelperStarts],
     arguments: List[Bytes],
 ) -> Result[(), PrepareError] {
     // A granted Exec policy reaches the program's runtime the way a built one's launch passes it.
-    if let Granted(specs, _) = view permissions {
+    if let Some(helpers) = view starts {
+        let grant = bundle_grant(helpers) ?=> |why| CheckFailed(clone(why))
+        if grant.kind == types.EXEC {
+            list.push(mut argv, argument("--hirsel-exec=\(grant.value)") ?=> prepare_exec)
+        }
+    } else if let Granted(specs, _) = view permissions {
         for spec in specs {
             for prefix in ["Exec=", "InstalledExec="] {
                 if let Some(policy) = string.strip_prefix(spec, prefix) {
@@ -324,7 +342,7 @@ pub fn prepare(
             if !list.is_empty(fixtures) {
                 return Error(Refused)
             }
-            member_arguments(mut argv, request.permissions, arguments)?
+            member_arguments(mut argv, request.permissions, request.native.starts, arguments)?
         },
         Tests(_, fx_names, _) => {
             if list.len(fixtures) != list.len(fx_names) {
@@ -380,7 +398,7 @@ pub fn prepare(
     let parsed = replace(mut request.parsed, None)
     let (
         streams,
-        take emitted,
+        mut emitted,
         take cases,
         pure,
         take rights,
@@ -416,23 +434,47 @@ pub fn prepare(
     let mut device = 0u64
     let mut inode = 0u64
     let mut digest: Bytes = []
+    let mut stage: Option[Stage] = None
+    let mut twin = (0u64, 0u64)
+    let mut second: Option[HostFile] = None
+    if !list.is_empty(emitted) && list.is_empty(rights) {
+        let held = seeded_twin(launcher, request, fixtures, argv, mut progress)?
+        if let Some((take seeded, dev, ino)) = take held {
+            second = Some(take seeded)
+            twin = (dev, ino)
+        }
+    }
+    // Nothing between here and the result may return without removing the stage.
     if !list.is_empty(emitted) {
         digest = standalone.sha256_bytes(emitted)
         // The launcher seals only images this host can start, and a linked test never starts.
+        if let Some(starts) = view request.native.starts {
+            let (take kept, take placed) = staged_image(launcher, starts.record, take emitted)?
+            stage = Some(take kept)
+            emitted = take placed
+        }
         if !linked {
-            let (take image, dev, ino) = seal_run(emitted) ?=> prepare_exec
-            list.push(mut images, take image)
-            device = dev
-            inode = ino
+            match seal_run(emitted) {
+                Ok((take image, dev, ino)) => {
+                    list.push(mut images, take image)
+                    device = dev
+                    inode = ino
+                },
+                Error(e) => {
+                    if let Some(take kept) = take stage {
+                        remove_stage(kept)
+                    }
+                    return Error(prepare_exec(e))
+                },
+            }
         }
     }
-    let mut twin = (0u64, 0u64)
-    if !list.is_empty(emitted) && list.is_empty(rights) {
-        let held = seeded_twin(launcher, request, fixtures, argv, mut progress)?
-        if let Some((take second, dev, ino)) = take held {
-            list.push(mut images, take second)
-            twin = (dev, ino)
-        }
+    if let Some(take seeded) = take second {
+        list.push(mut images, take seeded)
+    }
+    let staged = match view stage {
+        Some(kept) => Some((kept.area, clone(kept.name))),
+        None => None,
     }
     let Request(invocation: take invocation, ..) = take request
     match Prepared(
@@ -456,9 +498,15 @@ pub fn prepare(
         flight: take flight,
         sites: take sites,
         turns: take turns,
+        stage: take stage,
     ) {
         Ok(take held) => Ok(take held),
-        Error(_) => Error(Failed(Other(12))),
+        Error(_) => {
+            if let Some((area, name)) = staged {
+                let _ = remove_run(area, name)
+            }
+            Error(Failed(Other(12)))
+        },
     }
 }
 
@@ -498,6 +546,7 @@ fn answer_cached(
         flight: [],
         sites: None,
         turns: no_turns(),
+        stage: None,
     ) {
         Ok(take held) => Ok(take held),
         Error(_) => Error(Failed(Other(12))),

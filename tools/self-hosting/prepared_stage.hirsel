@@ -1,0 +1,165 @@
+// The helper programs of an App that `run` or `dev` starts. A built App carries them in its own
+// installation. A run puts them in a directory of its own, outside the workspace, for as long as the
+// program lives.
+
+const STAGE_PREFIX: String = ".hirsel-stage-"
+
+const STAGE_RECORD: String = "exec.hdata"
+
+// The directory of one run, and the lock that says it is in use. The program shares the lock, so
+// the directory stays in place for as long as the program lives, also without its runner.
+resource type Stage {
+    area: Dir,
+    name: String,
+    lock: HostFile,
+}
+
+fn bundle_grant(starts: compiler_flags_core.HelperStarts) -> Result[native.Grant, String] {
+    native.staged_grant(
+        STAGE_RECORD,
+        clone(starts.record),
+        host_triple(),
+        starts.names,
+        starts.writes,
+    )
+}
+
+// Puts the launcher's helpers and `record`, which names them, in a new directory, and that directory's
+// path in `template`, the image of the program that starts them.
+fn staged_image(
+    launcher: Launcher,
+    record: Bytes,
+    take template: Bytes,
+) -> Result[(Stage, Bytes), PrepareError] waits {
+    let (take stage, root) = stage_bundle(launcher, record) ?=> |why| CheckFailed(clone(why))
+    let mut image = take template
+    let made = match native.place_staged(mut image, record, root) {
+        Ok(()) => runnable_image(launcher.toolchain, take image),
+        Error(why) => Error(Compile(clone(why))),
+    }
+    match take made {
+        Ok(take placed) => Ok((take stage, take placed)),
+        Error(take why) => {
+            remove_stage(stage)
+            Error(take why)
+        },
+    }
+}
+
+fn stage_bundle(launcher: Launcher, record: Bytes) -> Result[(Stage, String), String] waits {
+    let area = stage_area()?
+    clear_dead_runs(area, STAGE_PREFIX)
+    let problem = "cannot put the App's helper programs in a directory of their own"
+    let gate = self_host.acquire_lock(area, "lock", true) ?=> |why| "\(problem): \(why)"
+    let made = make_stage(area)
+    self_host.release_lock(take gate)
+    let (take stage, dir, root) = (take made) ?=> |e| "\(problem): \(stage_fault(e))"
+    if !native.staged_path_fits(root) {
+        remove_stage(stage)
+        return Error("\(problem): the path \(root) is too long")
+    }
+    let filled = fill_stage(dir, launcher.helpers, record)
+    if let Error(e) = filled {
+        remove_stage(stage)
+        return Error(
+            if full(e) {
+                "\(problem): no space is left at \(root)"
+            } else {
+                "\(problem): cannot write \(root)"
+            },
+        )
+    }
+    Ok((take stage, take root))
+}
+
+fn stage_fault(e: IoError) -> String {
+    if full(e) {
+        "no space is left in the user's runtime directory"
+    } else {
+        "the user's runtime directory cannot be written"
+    }
+}
+
+// The user's private directory for such files. A program that may write it does not start.
+fn stage_area() -> Result[Dir, String] waits {
+    let mut causes: List[String] = []
+    for temporary in [0u64, 1u64] {
+        // The operation points this handle, which nothing else holds, at the directory.
+        let base = cache_root_dir() ?=> |_| "cannot open the build cache"
+        let place = if temporary == 0 {
+            "the user's runtime directory"
+        } else {
+            "the user's directory for temporary files"
+        }
+        let mut out: Bytes = []
+        let cause = match release_file(mut out, base, b"", 37, b"", temporary) {
+            1 => match std.dir.create_dir_all(base, "stages") {
+                Ok(area) => return Ok(area),
+                Error(e) => if full(e) {
+                    "no space is left in \(place)"
+                } else {
+                    "\(place) cannot be written"
+                },
+            },
+            2 => "the file system of \(place) does not let programs run",
+            3 => "\(place) does not exist and cannot be made",
+            4 => "\(place) does not belong to the user alone",
+            _ => return Error("this launcher cannot run an App with helper programs"),
+        }
+        list.push(mut causes, take cause)
+    }
+    let mut why = ""
+    string.join(mut why, causes, ", and ")
+    Error(
+        "no place for the App's helper programs: \(why). Set XDG_RUNTIME_DIR to a directory that only you can open, where programs may run",
+    )
+}
+
+fn make_stage(area: Dir) -> Result[(Stage, Dir, String), IoError] waits {
+    let (dir, take name, take lock, take root) = locked_dir(area, STAGE_PREFIX)?
+    let kept = clone(name)
+    match Stage(area, name: take name, lock: take lock) {
+        Ok(take stage) => Ok((take stage, dir, take root)),
+        Error(_) => {
+            let _ = remove_run(area, kept)
+            Error(Other(12))
+        },
+    }
+}
+
+// Lets the next program that starts share the lock of its helpers' directory.
+fn share_stage(p: Prepared) -> bool waits {
+    let Some(stage) = view p.stage else {
+        return true
+    }
+    let mut out: Bytes = []
+    release_file(mut out, stage.area, string.as_bytes("\(stage.name)/lock"), 38, b"", 0) == 1
+}
+
+// No file is ever open for writing under its own name, and none can be written afterwards.
+fn fill_stage(
+    dir: Dir,
+    helpers: List[(String, Bytes)],
+    record: Bytes,
+) -> Result[(), IoError] waits {
+    for (path, data) in helpers {
+        let (parent, leaf) = match string.rsplit_once(path, "/") {
+            Some((above, leaf)) => (std.dir.create_dir_all(dir, above)?, clone(leaf)),
+            None => (dir, clone(path)),
+        }
+        write_staged(parent, leaf, data, 320)?
+    }
+    write_staged(dir, STAGE_RECORD, record, 256)
+}
+
+fn remove_stage(stage: Stage) waits {
+    let _ = remove_run(stage.area, stage.name)
+}
+
+/// Removes the directory of a program that has ended, or was never started.
+pub fn unstage(take p: Prepared) waits {
+    let Prepared(stage: take held, ..) = take p
+    if let Some(take stage) = take held {
+        remove_stage(stage)
+    }
+}

@@ -1338,6 +1338,14 @@ fn emit_image(
     if let Member(_, Some(limit), ..) = view request.invocation {
         input.root_limit = Some(limit)
     }
+    let staged = match view request.native.starts {
+        Some(starts) => {
+            // The program may start its helpers whether or not its manifest names an Exec policy.
+            input.streams = input.streams | check.program_capability(types.EXEC)
+            Some(bundle_grant(starts) ?=> |why| CheckFailed(clone(why)))
+        },
+        None => None,
+    }
     stage(mut progress, "inputs", mut at)?
     if let Tests(names, _, _) = view request.invocation && list.is_empty(names) {
         let cases = prepare_cases(request, input, standard, shell, [])?
@@ -1417,27 +1425,47 @@ fn emit_image(
                 repeated_grants(gs, request.native.reviewed) ?=> |why| CheckFailed(clone(why)),
             )
         } else {
+            if option.is_some(staged) {
+                return Error(CheckFailed(
+                    "a program that starts bundled helpers takes its grants from its manifest",
+                ))
+            }
             program_grants(mut entry.streams, mut entry.dir_count, gs)
                 ?=> |why| CheckFailed(clone(why))
         }
         worker_grant(entry.streams, request.native) ?=> |why| CheckFailed(clone(why))
         // Foreign archives are separate build inputs outside the source capture.
         if let Some(pin) = view binding && list.is_empty(input.foreign) {
-            let cache = self_host.cache_open_default(launcher.workspace, launcher, None, None, true)
-                ?=> |why| CheckFailed(clone(why))
-            let scope = standalone.sha256_bytes(b"hirsel.run.installed.x86_64-linux.v1")
-            let key = installed_run_key(launcher, request, given, pin, scope)
-            let hit = self_host.cache_lookup(cache, scope, key) ?=> |why| CheckFailed(clone(why))
-            if let Some((take image, _)) = take hit {
-                return Ok((entry.streams, take image, None, false, [], None, no_turns()))
-            }
-            run_cache = Some((take cache, take scope, take key))
+            run_cache = Some(
+                run_image_cache(launcher, request, given, pin) ?=> |why| CheckFailed(clone(why)),
+            )
         }
         if option.is_none(repeated) {
             specs = Some(take gs)
         }
     } else {
         worker_grant(entry.streams, request.native) ?=> |why| CheckFailed(clone(why))
+    }
+    if option.is_some(staged) && list.is_empty(input.foreign) {
+        let mut given = match view request.permissions {
+            Granted(given, _) => clone(given),
+            _ => [],
+        }
+        if let Some(held) = view request.native.reviewed {
+            for (name, file) in held.key_files {
+                list.push(mut given, "\(name)=file:\(file)")
+            }
+        }
+        // `native_identity` covers the record and all that the program may start.
+        run_cache = Some(
+            run_image_cache(launcher, request, given, "staged") ?=> |why| CheckFailed(clone(why)),
+        )
+    }
+    if let Some((cache, scope, key)) = view run_cache {
+        let hit = self_host.cache_lookup(cache, scope, key) ?=> |why| CheckFailed(clone(why))
+        if let Some((take image, _)) = take hit {
+            return Ok((entry.streams, take image, None, false, [], None, no_turns()))
+        }
     }
     let declared_streams = entry.streams
     generation_platform.enter_phase("check")
@@ -1538,6 +1566,9 @@ fn emit_image(
     }
     if host_exec && option.is_none(approved) {
         approved = Some(native.host_exec_grant())
+    }
+    if option.is_some(staged) && option.is_none(specs) {
+        approved = take staged
     }
     if lower.host_exec(checked) && !tests && option.is_none(specs) && option.is_none(approved) {
         return Error(CheckFailed(
@@ -1706,7 +1737,12 @@ fn emit_image(
         pin,
         foreign,
     ) {
-        Ok(take image) => runnable_image(tools, take image)?,
+        // The image of a program with helpers still lacks the path of their directory.
+        Ok(take image) => if option.is_some(request.native.starts) {
+            take image
+        } else {
+            runnable_image(tools, take image)?
+        },
         Error(standalone.CompileFailed(reason: why)) => {
             let placed = driver_call.place(m.source, m.units, why)
             return Error(driver_call.stopped(clone(string.trim(placed))))
@@ -1944,6 +1980,18 @@ fn verify_install_file(mut f: HostFile, path: String, expected: Bytes) -> Result
         return Error("installed Exec SHA-256 mismatch for \(path)")
     }
     Ok(())
+}
+
+fn run_image_cache(
+    launcher: Launcher,
+    request: Request,
+    given: List[String],
+    pin: String,
+) -> Result[(self_host.BuildCache, Bytes, Bytes), String] waits {
+    let cache = self_host.cache_open_default(launcher.workspace, launcher, None, None, true)?
+    let scope = standalone.sha256_bytes(b"hirsel.run.installed.x86_64-linux.v1")
+    let key = installed_run_key(launcher, request, given, pin, scope)
+    Ok((take cache, take scope, take key))
 }
 
 fn installed_run_key(
@@ -2474,7 +2522,7 @@ pub fn run_program(
     }
     let permissions: Permissions = Granted(take grants, None)
     let mut argv: List[Bytes] = [argument(member) ?=> prepare_exec]
-    member_arguments(mut argv, permissions, args)?
+    member_arguments(mut argv, permissions, native.starts, args)?
     let request = Request(
         include_cases: false,
         last_batch: true,

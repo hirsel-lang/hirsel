@@ -776,9 +776,10 @@ fn build_entry(
     d: Dir,
     t: Dir,
     session: Session,
-    workspace: String,
+    app: app_cli.DevApp,
     entry: app_cli.DevEntry,
 ) -> Result[prepared_run.Prepared, String] waits {
+    let workspace = view app.secrets.workspace
     let mut home = d
     let mut named = clone(session.launcher)
     if workspace != "." {
@@ -845,6 +846,24 @@ fn build_entry(
     native.program = clone(entry.function)
     native.withheld = clone(entry.withheld)
     native.reviewed = clone(entry.reviewed)
+    if !list.is_empty(app.helpers) {
+        let (
+            take starts,
+            take images,
+        ) = app_cli.run_helpers(
+            d,
+            t,
+            session.launcher,
+            session.commands,
+            request,
+            workspace,
+            app.helpers,
+            app.exec,
+        )
+            ?=> |why| "hirsel: \(why)\n"
+        native.starts = Some(take starts)
+        named = prepared_run.shipping(named, take images)
+    }
     request.native = Some(take native)
     let mut fixtures: List[prepared_run.HeldFixture] = list.new()
     let handoff = match driver.serve(home, t, named, session.commands, request, mut fixtures) {
@@ -1211,6 +1230,41 @@ fn follow(
     take first: app_cli.DevApp,
     mut child: List[Proc],
 ) -> Result[Result[Option[Termination], String], Exit] waits {
+    let mut ready: Option[prepared_run.Prepared] = None
+    let mut started: Option[prepared_run.Prepared] = None
+    let ended = follow_app(
+        d,
+        t,
+        session,
+        ask,
+        parsed,
+        take first,
+        mut child,
+        mut ready,
+        mut started,
+    )
+    if let Some(take unstarted) = take ready {
+        prepared_run.unstage(take unstarted)
+    }
+    if let Some(take over) = take started {
+        prepared_run.unstage(take over)
+    }
+    ended
+}
+
+// Leaves the program it started in `started`, whose helpers stay in place until it ends, and one
+// that it built and did not start in `ready`.
+fn follow_app(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    ask: app_cli.ApprovalAsk,
+    parsed: dev_launch_core.DevParsed,
+    take first: app_cli.DevApp,
+    mut child: List[Proc],
+    mut ready: Option[prepared_run.Prepared],
+    mut started: Option[prepared_run.Prepared],
+) -> Result[Result[Option[Termination], String], Exit] waits {
     let mut app = take first
     // What the operator allowed this session, which later edits may use without asking.
     let mut allowed = clone(app.review.rows)
@@ -1219,7 +1273,6 @@ fn follow(
     let mut announced = false
     let mut program: List[Proc] = list.with_capacity(1)
     let mut running: (Bytes, List[Bytes], List[(String, Option[String])]) = ([], [], [])
-    let mut ready: Option[prepared_run.Prepared] = None
     let mut publishes = !list.is_empty(app.places)
     let mut builds = app.entry != None
     let mut served = !publishes
@@ -1241,7 +1294,7 @@ fn follow(
                 },
             )
         }
-        let mut prepared: Option[Result[prepared_run.Prepared, String]] = None
+        let mut prepared: Option[Result[(), String]] = None
         if let Some(entry) = view app.entry {
             if builds {
                 let mut stale: Option[String] = None
@@ -1261,7 +1314,15 @@ fn follow(
                 prepared = Some(
                     match take stale {
                         Some(path) => Error("hirsel: \(path) changed while dev read it\n"),
-                        None => build_entry(d, t, session, app.secrets.workspace, entry),
+                        None => match build_entry(d, t, session, app, entry) {
+                            Ok(take p) => {
+                                if let Some(take older) = replace(mut ready, Some(take p)) {
+                                    prepared_run.unstage(take older)
+                                }
+                                Ok(())
+                            },
+                            Error(take why) => Error(take why),
+                        },
                     },
                 )
             }
@@ -1287,24 +1348,31 @@ fn follow(
         }
         if let Some(entry) = view app.entry {
             match take prepared {
-                Some(Ok(take p)) => {
+                Some(Ok(_)) => {
                     built = true
-                    if list.is_empty(program) {
-                        ready = Some(take p)
-                    } else if prepared_run.member_launch(p) == running {
-                        entry_event(
-                            session,
-                            entry.key,
-                            "Current",
-                            "the running program is current",
-                        )?
+                    let unused = if list.is_empty(program) {
+                        None
                     } else {
-                        entry_event(
-                            session,
-                            entry.key,
-                            "restart_needed",
-                            "restart_needed: restart hirsel dev to run the new program",
-                        )?
+                        replace(mut ready, None)
+                    }
+                    if let Some(take p) = take unused {
+                        let current = prepared_run.member_launch(p) == running
+                        prepared_run.unstage(take p)
+                        if current {
+                            entry_event(
+                                session,
+                                entry.key,
+                                "Current",
+                                "the running program is current",
+                            )?
+                        } else {
+                            entry_event(
+                                session,
+                                entry.key,
+                                "restart_needed",
+                                "restart_needed: restart hirsel dev to run the new program",
+                            )?
+                        }
                     }
                 },
                 Some(Error(why)) => {
@@ -1324,10 +1392,12 @@ fn follow(
                         Ok(take started) => list.push(mut program, take started),
                         Error(why) => {
                             stop(mut child)
+                            prepared_run.unstage(take p)
                             return Ok(Error(why))
                         },
                     }
                     running = prepared_run.member_launch(p)
+                    started = Some(take p)
                 }
             }
         }
@@ -1408,7 +1478,7 @@ fn follow(
             // Without a program, each edit gets a fresh report from every Place.
             publishes = !list.is_empty(next.places)
                 && (next.entry == None || !served || next.places != app.places)
-            builds = next.entry != None && (!built || next.entry != app.entry)
+            builds = next.entry != None && (!built || !same_program(app, next))
             app = take next
             files = watched(app)
             break
@@ -1440,6 +1510,10 @@ fn same_places(a: app_cli.DevApp, b: app_cli.DevApp) -> bool {
         }
     }
     true
+}
+
+fn same_program(a: app_cli.DevApp, b: app_cli.DevApp) -> bool {
+    a.entry == b.entry && a.helpers == b.helpers && a.exec == b.exec
 }
 
 fn entry_key(app: app_cli.DevApp) -> Option[String] {

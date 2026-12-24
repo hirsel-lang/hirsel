@@ -8,6 +8,7 @@ type Installation {
     records: Option[ir.ValueId],
     // The writable directories of the helpers, each with its two refusals.
     writes: Option[ir.ValueId],
+    staged: bool,
 }
 
 // A helper finds the installation from its own image.
@@ -18,7 +19,7 @@ fn helper_installation(c: check.Checked, mut l: Lower) -> Option[Installation] {
     let dot = tls_literal(mut l, b".")
     let zero = constant(mut l, 0)
     let dir = one(runtime2(mut l, "installed_dir_grant", dot, zero, 1, true))
-    Some(Installation(dir: dir, up: up, records: None, writes: None))
+    Some(Installation(dir: dir, up: up, records: None, writes: None, staged: false))
 }
 
 fn installation_owner(m: source.syntax.Module, c: check.Checked, entry: Option[u32]) -> String {
@@ -69,11 +70,12 @@ fn refuse_overlap(
     let unknown = block(mut l, 0)
     let write = block(mut l, 0)
     branch(mut l, overlaps, named, unknown)
+    let (overlapping, not_compared) = overlap_texts(place.staged)
     l.cur = Some(named)
-    push_bytes_lit(mut l, buf, string.as_bytes("` of \(owner) \(OVERLAPS)"))
+    push_bytes_lit(mut l, buf, string.as_bytes("` of \(owner) \(overlapping)"))
     jump(mut l, write, [])
     l.cur = Some(unknown)
-    push_bytes_lit(mut l, buf, string.as_bytes("` of \(owner) \(NOT_COMPARED)"))
+    push_bytes_lit(mut l, buf, string.as_bytes("` of \(owner) \(not_compared)"))
     jump(mut l, write, [])
     l.cur = Some(write)
     let out = constant(mut l, 2)
@@ -82,9 +84,16 @@ fn refuse_overlap(
     l.cur = Some(next)
 }
 
-pub const OVERLAPS: String = "overlaps the installation\n"
-
-pub const NOT_COMPARED: String = "cannot be compared with the installation\n"
+// How a refusal of a writable directory ends, when it overlaps the installation and when the two
+// cannot be compared.
+pub fn overlap_texts(staged: bool) -> (String, String) {
+    if staged {
+        let remedy =
+            "the directory where this run keeps the App's helper programs: grant a narrower directory, or build the App with `hirsel build` into a directory of its own and start it there\n"
+        return ("overlaps \(remedy)", "cannot be compared with \(remedy)")
+    }
+    ("overlaps the installation\n", "cannot be compared with the installation\n")
+}
 
 // A helper resolves its directories from the directory the whole program was started in, which
 // is still the current one here. One that is missing is compared once the helper creates it.
@@ -209,21 +218,56 @@ fn close_installation(mut l: Lower, installed: Option[Installation]) {
     }
 }
 
-// The policy and every recorded file lie beneath the directory that holds the
-// running image. Each opens there without following a link. The result holds
-// the directory's descriptor, or zero for a policy of host paths, and its path.
+// The program inherits the staged directory's lock at this descriptor.
+const STAGE_LOCK: u64 = 5
+
+// Whether the program holds the lock of its staged directory. Its own descriptor closes at every
+// exec. It takes the lock on that one before it closes the inherited one, so the lock is never free.
+fn hold_stage(mut l: Lower, root: ir.ValueId) -> ir.ValueId {
+    let name = tls_literal(mut l, b"lock")
+    let regular = constant(mut l, 9)
+    let zero = constant(mut l, 0)
+    let own = one(runtime3(mut l, "dir_open", root, name, regular, 1, false))
+    let shared = constant(mut l, 5)
+    let taken = one(runtime2(mut l, "file_flock", own, shared, 1, false))
+    let inherited = constant(mut l, STAGE_LOCK)
+    let closed = one(runtime1(mut l, "file_close", inherited, 1, false))
+    let opened = compare(mut l, ir.Ge, types.I64, own, zero)
+    // `file_flock` answers 1 for a lock it took and 0 for one that another process holds.
+    let got = constant(mut l, 1)
+    let locked = compare(mut l, ir.Eq, types.U64, taken, got)
+    let given = compare(mut l, ir.Eq, types.U64, closed, zero)
+    let held = wrap(mut l, ir.BitAnd, opened, locked)
+    wrap(mut l, ir.BitAnd, held, given)
+}
+
+// The policy and every recorded file lie beneath the directory that holds the running image, or
+// beneath the one a run staged. Each opens there without following a link. The result holds the
+// directory's descriptor, or zero for a policy of host paths, and its path.
 fn located_policy(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     binding: ir.ValueId,
+    staged: bool,
 ) -> (ir.ValueId, ir.ValueId) {
-    let dot = read_word(mut l, binding, 6)
+    let place = read_word(mut l, binding, 6)
     let zero = constant(mut l, 0)
-    let root = one(runtime2(mut l, "installed_dir_grant", dot, zero, 1, true))
+    let opener = if staged {
+        "dir_grant"
+    } else {
+        "installed_dir_grant"
+    }
+    let root = one(runtime2(mut l, opener, place, zero, 1, true))
     let path = read_word(mut l, binding, 1)
     let pin = read_word(mut l, binding, 2)
     let policy_refusal = read_word(mut l, binding, 7)
+    if staged {
+        let opened = compare(mut l, ir.Ge, types.I64, root, zero)
+        refuse_located(m, c, mut l, opened, policy_refusal)
+        let held = hold_stage(mut l, root)
+        refuse_located(m, c, mut l, held, policy_refusal)
+    }
     let policy = verified_file(mut l, path, pin, None, Some(root))
     refuse_policy(m, c, mut l, policy, binding, true, root)
     let files = read_word(mut l, binding, 8)
@@ -240,6 +284,7 @@ fn located_policy(
     let file = read_word(mut l, fields[0], 0)
     let expected = read_word(mut l, fields[0], 1)
     let refusal = read_word(mut l, fields[0], 2)
+    let loose = read_word(mut l, fields[0], 3)
     let header = scratch_words(mut l, 4)
     store_words(mut l, header, 0, [zero, zero, zero, zero])
     let _ = map_image(mut l, header, file, Some(root))
@@ -248,10 +293,10 @@ fn located_policy(
     let writable = constant(mut l, 0x92)
     let writers = wrap(mut l, ir.BitAnd, mode, writable)
     let sealed = compare(mut l, ir.Eq, types.U64, writers, zero)
-    refuse_located(m, c, mut l, sealed, refusal)
     let same = verified_file(mut l, file, expected, None, Some(root))
     refuse_located(m, c, mut l, same, refusal)
-    let stride = constant(mut l, 24)
+    refuse_located(m, c, mut l, sealed, loose)
+    let stride = constant(mut l, 32)
     let step = constant(mut l, 1)
     let row = wrap(mut l, ir.Add, fields[0], stride)
     let left = wrap(mut l, ir.Sub, fields[1], step)
@@ -323,7 +368,7 @@ fn bind_exec(
             openable_profiles(m, c, mut l, selected, root, resolved, true)
             one(runtime(mut l, "exec_bind", [selected], 1, false))
         } else if g.2 {
-            let (dir, base) = located_policy(m, c, mut l, binding)
+            let (dir, base) = located_policy(m, c, mut l, binding, native.starts_staged(g.0))
             located = Some((dir, base))
             let movable = read_word(mut l, binding, 9)
             let zero = root
@@ -372,7 +417,13 @@ fn bind_exec(
         let _ = runtime1(mut l, "free_list", base, 0, false)
         let records = read_word(mut l, binding, 9)
         let writes = read_word(mut l, binding, 10)
-        place = Some(Installation(dir: dir, up: 0, records: Some(records), writes: Some(writes)))
+        place = Some(Installation(
+            dir: dir,
+            up: 0,
+            records: Some(records),
+            writes: Some(writes),
+            staged: native.starts_staged(g.0),
+        ))
     }
     let allowed = block(mut l, 0)
     branch(mut l, valid, allowed, invalid)
