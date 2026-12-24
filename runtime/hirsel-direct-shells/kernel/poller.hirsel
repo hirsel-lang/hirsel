@@ -137,8 +137,302 @@ fn poll_deliver(p: u64, ticket: u64, answer: u64) noalloc {
 @private_kernel
 fn poll_batch(p: u64) -> u64 noalloc {
     let r = p + bytes[DirectPoll]
-    let out = rt.stack_alloc(2560, 8)
-    poll_answers(p, out, c.hirsel_core_reactor_turn(r, out, 64, 0))
+    if readiness_only(r) {
+        let rows = rt.stack_alloc(1024, 8)
+        poll_settle(p)
+        let n = wait_backend(r, rows, 0)
+        if n == (0 - 4) {
+            0
+        } else {
+            if n > 64 {
+                stop(102)
+            }
+            poll_rows(p, rows, n)
+            n
+        }
+    } else {
+        let out = rt.stack_alloc(2560, 8)
+        poll_answers(p, out, c.hirsel_core_reactor_turn(r, out, 64, 0))
+    }
+}
+
+// Deliver what the backend returned, in its order.
+@private_kernel
+fn poll_rows(p: u64, rows: u64, n: u64) noalloc {
+    let r = p + bytes[DirectPoll]
+    let mut i = 0
+    while i < n {
+        let row = rows + 12 * i
+        let key = rt.load64(row + 4)
+        if key >> 63 != 0 {
+            if rt.load64(r + 232) != 0 {
+                poll_settle(p)
+            }
+            poll_socket(p, key, rt.load32(row))
+        } else if c.hirsel_core_reactor_events(r, row, 1) != 0 {
+            stop(102)
+        }
+        i = i + 1
+    }
+    poll_settle(p)
+}
+
+// A listener or stream stays registered, edge-triggered, from its first wait until its
+// descriptor closes. While its row lives, the word at 0 holds the first waiting ticket
+// in the low 56 bits, chained through `next`, and above it: bit 63 registered for reads,
+// 62 for writes, 61 a read event that no wait has used, 60 the same for writes, 59 hung
+// up, and 58 a socket that another process can hold too. Only the holder of the poll lock changes the word. The registration's key is
+// 1 << 63 | the designation, so an event of a closed socket finds no row.
+//
+// An edge comes once. So a wait clears its mark, joins the list and then looks at the
+// descriptor if the mark was set. An event before the look is seen by the look, and a
+// later one finds the ticket. Without a mark nothing has come since the caller found the
+// socket not ready.
+@private_kernel
+fn socket_flags(action: u64) -> u64 noalloc {
+    if action == 1 {
+        1 | 4 | 8 | 16
+    } else {
+        2 | 8 | 16
+    }
+}
+
+@private_kernel
+fn poll_socket(p: u64, key: u64, flags: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    let row = c.hirsel_core_socket_waits(state.root, key & 0x7fffffffffffffff)
+    if row != 0 {
+        let word = rt.load64(row)
+        // A ticket in an inbox does not use its event up, because its unit reads later.
+        let mut used = 0
+        let mut kept = 0
+        let mut link = 0
+        let mut ticket = word & 0xffffffffffffff
+        // Take the matching tickets out first, because delivering one reuses its links.
+        let mut taken = 0
+        let mut last = 0
+        while ticket != 0 {
+            let w = rt.borrow_mut(IoTicket, ticket)
+            let next = w.next
+            let action = 1 + (w.token & 1)
+            if (flags & socket_flags(action)) != 0 {
+                if w.queue == 0 {
+                    used = used | (1 << (62 - action))
+                } else {
+                    kept = kept | (1 << (62 - action))
+                }
+                w.next = 0
+                if last == 0 {
+                    taken = ticket
+                } else {
+                    rt.store64(last + rt.offset_of(IoTicket, next), ticket)
+                }
+                last = ticket
+                if link == 0 {
+                    rt.store64(row, next)
+                } else {
+                    rt.store64(link + rt.offset_of(IoTicket, next), next)
+                }
+            } else {
+                link = ticket
+            }
+            ticket = next
+        }
+        let mut marks = kept
+        if (flags & socket_flags(1)) != 0 && (used & (1 << 61)) == 0 {
+            marks = marks | (1 << 61)
+        }
+        if (flags & socket_flags(2)) != 0 && (used & (1 << 60)) == 0 {
+            marks = marks | (1 << 60)
+        }
+        if (flags & (4 | 8)) != 0 {
+            marks = marks | (1 << 59)
+        }
+        rt.store64(row, (rt.load64(row) & 0xffffffffffffff) | (word & 0xff00000000000000) | marks)
+        poll_wake(p, taken, flags)
+    }
+}
+
+// Answer a chain of tickets that no list holds any more.
+@private_kernel
+fn poll_wake(p: u64, first: u64, answer: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    let mut ticket = first
+    while ticket != 0 {
+        let next = rt.load64(ticket + rt.offset_of(IoTicket, next))
+        rt.store64(ticket + rt.offset_of(IoTicket, next), 0)
+        poll_deliver(p, ticket, answer)
+        state.delivered = state.delivered + 1
+        ticket = next
+    }
+}
+
+// What the kernel says now, in the terms of the wait the ticket stands for.
+@private_kernel
+fn poll_look(fd: u64, action: u64) -> u64 noalloc {
+    let events = if action == 1 {
+        0x2001
+    } else {
+        4
+    }
+    let pfd = [(fd & 0xffffffff) | (events << 32)]
+    let mut n = 0 - 4
+    while n == (0 - 4) {
+        n = wait_descriptors(rt.ptr(pfd), 1, 0)
+    }
+    if n > 1 {
+        stop(102)
+    }
+    if n == 0 {
+        0
+    } else {
+        rt.load16(rt.ptr(pfd) + 6)
+    }
+}
+
+// Adds the interest a socket lacks. The kernel then reports what is ready already.
+@private_kernel
+fn poll_interest(p: u64, row: u64, key: u64, action: u64) -> u64 noalloc {
+    let r = p + bytes[DirectPoll]
+    let word = rt.load64(row)
+    let fd = rt.load64(row + 24)
+    let name = (1 << 63) | (key & 0xfffffffffffffffc)
+    let flags = if action == 1 {
+        1 | 128
+    } else {
+        1 | 2 | 128
+    }
+    let op = if word >> 63 == 0 {
+        1
+    } else {
+        3
+    }
+    let mut rc = c.hirsel_core_host_ctl(rt.load64(r + 200), op, fd, flags, name, r + 256)
+    // A connecting socket has waited before it had a row.
+    if rc == 0 - 17 {
+        rc = c.hirsel_core_host_ctl(rt.load64(r + 200), 3, fd, flags, name, r + 256)
+    }
+    if rc == 0 {
+        rt.store64(row, word | (1 << 63) | ((flags & 2) << 61))
+    }
+    rc
+}
+
+@private_kernel
+fn poll_attach(
+    p: u64,
+    ctx: u64,
+    ticket: u64,
+    row: u64,
+    key: u64,
+    action: u64,
+    queue_ptr: u64,
+    member: u64,
+) -> u64 noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    let mark = 1 << (62 - action)
+    // Simulated and recorded runs ask the kernel at every wait. Another socket's event
+    // then comes first, and this one's own last.
+    let mut ask = test_sim(ctx) != 0
+    // @record ask = true
+    let fresh = (rt.load64(row) & (1 << (64 - action))) == 0
+    if ask && !fresh {
+        let n = poll_batch(p)
+    }
+    let rc = if fresh {
+        poll_interest(p, row, key, action)
+    } else {
+        0
+    }
+    if rc == 0 {
+        let word = rt.load64(row)
+        let look = !fresh && (queue_ptr != 0 || (word & (mark | (1 << 59))) != 0)
+        w.next = word & 0xffffffffffffff
+        w.token = (1 << 63) | row | (action - 1)
+        rt.store64(row, (word & (0xff00000000000000 ^ mark)) | ticket)
+        poll_joined(p, ctx, ticket, queue_ptr, member)
+        poll_submitted(
+            p,
+            rt.load64(row + 24),
+            (((key >> 29) & 0xfffffff) << 21) | ((key >> 2) & 0x1fffff),
+        )
+        if ask && fresh {
+            let n = poll_batch(p)
+        }
+        if look {
+            let seen = poll_look(rt.load64(row + 24), action)
+            if seen != 0 {
+                poll_leave_socket(ticket)
+                if queue_ptr != 0 {
+                    rt.store64(row, rt.load64(row) | mark)
+                }
+                poll_wake(p, ticket, seen)
+            }
+        }
+    }
+    rc
+}
+
+// Takes a ticket off its socket's list. The registration stays.
+@private_kernel
+fn poll_leave_socket(ticket: u64) noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    let row = w.token & 0xffffffffffff80
+    let word = rt.load64(row)
+    let mut at = word & 0xffffffffffffff
+    if at == ticket {
+        rt.store64(row, (word & 0xff00000000000000) | w.next)
+    } else {
+        while rt.load64(at + rt.offset_of(IoTicket, next)) != ticket {
+            at = rt.load64(at + rt.offset_of(IoTicket, next))
+        }
+        rt.store64(at + rt.offset_of(IoTicket, next), w.next)
+    }
+    w.next = 0
+    w.token = 0
+}
+
+// The socket's row has no state any more, so no wait can join. Whoever still waits is
+// woken and refused by its own check. The caller closes the descriptor after this.
+@private_kernel
+pub fn hirsel_core_io_closed(ctx: u64, row: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0 && readiness_only(p + bytes[DirectPoll]) {
+        lock(p)
+        let word = rt.load64(row)
+        let first = word & 0xffffffffffffff
+        rt.store64(row, 0)
+        if word >> 63 != 0 && (word & (1 << 58)) != 0 {
+            let r = p + bytes[DirectPoll]
+            let rc = c.hirsel_core_host_ctl(
+                rt.load64(r + 200),
+                2,
+                rt.load64(row + 24),
+                0,
+                0,
+                r + 256,
+            )
+            if rc != 0 {
+                stop(102)
+            }
+        }
+        poll_wake(p, first, 1)
+        poll_leave(p)
+    }
+}
+
+// A cancellation replaced the answer of a wait that found the socket ready.
+@private_kernel
+pub fn hirsel_core_io_unused(ctx: u64, key: u64, action: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0 && key >> 57 == 1 && readiness_only(p + bytes[DirectPoll]) {
+        lock(p)
+        let row = c.hirsel_core_socket_waits(ctx, key)
+        if row != 0 {
+            rt.store64(row, rt.load64(row) | (1 << (62 - action)))
+        }
+        poll_leave(p)
+    }
 }
 
 // Deliver results the reactor already holds, without asking the kernel for more.
@@ -182,10 +476,13 @@ fn poll_answers(p: u64, out: u64, count: u64) -> u64 noalloc {
 fn poll_harvest(p: u64) noalloc {
     lock(p)
     let mut n = poll_batch(p)
-    while n == 64 {
+    // Edges can keep coming, so a harvest ends after 16 batches.
+    let mut rest = 15
+    while n == 64 && rest != 0 {
         poll_leave(p)
         lock(p)
         n = poll_batch(p)
+        rest = rest - 1
     }
     poll_leave(p)
 }
@@ -206,12 +503,12 @@ fn poll_direct(p: u64) -> bool noalloc {
 @private_kernel
 fn take_rows(p: u64, rows: u64, n: u64) noalloc {
     lock(p)
-    if c.hirsel_core_reactor_events(p + bytes[DirectPoll], rows, n) != 0 {
-        stop(102)
-    }
     if readiness_only(p + bytes[DirectPoll]) {
-        poll_settle(p)
+        poll_rows(p, rows, n)
     } else {
+        if c.hirsel_core_reactor_events(p + bytes[DirectPoll], rows, n) != 0 {
+            stop(102)
+        }
         let more = poll_batch(p)
     }
     poll_leave(p)
@@ -632,23 +929,36 @@ fn poll_register(
         let state = rt.borrow_mut(DirectPoll, p)
         let w = rt.borrow_mut(IoTicket, ticket)
         lock(p)
-        if w.token == 0 && w.previous == 0 {
-            rc = poll_watch(p, action, fd, ticket)
+        let named = fd >> 57 == 1
+        let row = if named {
+            c.hirsel_core_socket_waits(ctx, fd)
+        } else {
+            0
+        }
+        if w.token != 0 || w.previous != 0 {
+            rc = 0
+        } else if named && row == 0 {
+            // The caller finds the socket closed when it looks for itself.
+            rc = 1
+        } else if named && readiness_only(r) {
+            rc = poll_attach(p, ctx, ticket, row, fd, action, queue_ptr, member)
+            if rc == 0 && w.token != 0 && !polls_itself(ctx) {
+                rc = poll_start(p)
+                if rc != 0 {
+                    poll_detach(p, ticket)
+                }
+            }
+        } else {
+            let number = if named {
+                rt.load64(row + 24)
+            } else {
+                fd
+            }
+            rc = poll_watch(p, action, number, ticket)
             if rc == 0 {
                 w.token = state.token
-                w.owner = if queue_ptr == 0 {
-                    ctx
-                } else {
-                    rt.load64(ctx + 520)
-                }
-                w.queue = queue_ptr
-                w.member = member
-                let prior = rt.atomic_fetch_add64(
-                    p + rt.offset_of(DirectPoll, attached),
-                    1,
-                    Release,
-                )
-                poll_submitted(p, fd)
+                poll_joined(p, ctx, ticket, queue_ptr, member)
+                poll_submitted(p, number, poll_identity(p))
                 // The caller has just found the descriptor not ready. The next wait on
                 // the backend reports it if that changed. Simulated and recorded runs
                 // ask here, so that a ready descriptor takes no extra turn.
@@ -673,10 +983,29 @@ fn poll_register(
 }
 
 @private_kernel
-fn poll_submitted(p: u64, fd: u64) noalloc {
+fn poll_joined(p: u64, ctx: u64, ticket: u64, queue_ptr: u64, member: u64) noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    w.owner = if queue_ptr == 0 {
+        ctx
+    } else {
+        rt.load64(ctx + 520)
+    }
+    w.queue = queue_ptr
+    w.member = member
+    let prior = rt.atomic_fetch_add64(p + rt.offset_of(DirectPoll, attached), 1, Release)
+}
+
+@private_kernel
+fn poll_identity(p: u64) -> u64 noalloc {
+    let token = rt.borrow(DirectPoll, p).token
+    rt.load64(c.hirsel_core_reactor_find(p + bytes[DirectPoll], token, 8))
+}
+
+@private_kernel
+fn poll_submitted(p: u64, fd: u64, identity: u64) noalloc {
     let state = rt.borrow_mut(DirectPoll, p)
     state.fd = fd
-    state.identity = rt.load64(c.hirsel_core_reactor_find(p + bytes[DirectPoll], state.token, 8))
+    state.identity = identity
     if state.report != 0 {
         poll_reuse(state.report, state.watches, state.identity, fd)
     }
@@ -706,7 +1035,9 @@ fn poll_start(p: u64) -> u64 noalloc {
 @private_kernel
 fn poll_detach(p: u64, ticket: u64) noalloc {
     let w = rt.borrow_mut(IoTicket, ticket)
-    if w.token != 0 {
+    if w.token >> 63 != 0 {
+        poll_leave_socket(ticket)
+    } else if w.token != 0 {
         let r = p + bytes[DirectPoll]
         let slot = c.hirsel_core_reactor_find(r, w.token, 8)
         // The terminal record remains reactor-owned. Detach the borrow
@@ -840,7 +1171,7 @@ fn group_arm(p: u64, group: u64) noalloc {
             rt.store64(ticket + rt.offset_of(IoTicket, token), state.token)
             rt.store64(ticket + rt.offset_of(IoTicket, member), group)
             rt.atomic_store64(group + rt.offset_of(IoGroup, armed), 1, SeqCst)
-            poll_submitted(p, fd)
+            poll_submitted(p, fd, poll_identity(p))
             if poll_flush(p + bytes[DirectPoll]) != 0 {
                 stop(102)
             }
@@ -961,8 +1292,19 @@ pub fn hirsel_core_group_close(group: u64) noalloc {
 }
 
 @private_kernel
-fn direct_poll_wait(ctx: u64, fd: u64, action: u64, clock: u64, deadline: u64) -> u64 noalloc {
-    if fd > 0x7fffffff {
+fn direct_poll_wait(ctx: u64, name: u64, action: u64, clock: u64, deadline: u64) -> u64 noalloc {
+    let mut fd = name
+    if name >> 57 == 1 {
+        let row = c.hirsel_core_socket_waits(ctx, name)
+        fd = if row == 0 {
+            0xffffffffffffffff
+        } else {
+            rt.load64(row + 24)
+        }
+    }
+    if fd == 0xffffffffffffffff && name != fd {
+        1
+    } else if fd > 0x7fffffff {
         0 - 9
     } else {
         let events = if action == 1 {
@@ -1036,6 +1378,9 @@ fn trim_time(ctx: u64, virtual: u64) -> u64 noalloc {
     }
 }
 
+// `fd` is a descriptor or the designation of a listener or stream. A descriptor that has
+// such a row must be waited on by its designation, because a watch on its number would
+// replace the socket's registration. A closed designation answers 1 at once.
 // `member` is the IoMember that a UDP group's reader waits on, or zero.
 // `outside` marks a wait whose answer comes from work the run cannot be quiet around.
 // A zero clock reads the deadline as host monotonic time and needs no Clock grant.

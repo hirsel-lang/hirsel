@@ -4,6 +4,7 @@ extern fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc
 extern fn hirsel_core_socket_drop(ctx: u64, key: u64) noalloc
 extern fn hirsel_core_socket_cross_ok(ctx: u64, key: u64) -> bool noalloc
 extern fn hirsel_core_live_sockets(cfg: u64) -> u64 noalloc
+extern fn hirsel_core_socket_waits(ctx: u64, key: u64) -> u64 noalloc
 extern fn hirsel_core_tls_hello_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_hse1_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_file_drop(ctx: u64, handle: u64) noalloc
