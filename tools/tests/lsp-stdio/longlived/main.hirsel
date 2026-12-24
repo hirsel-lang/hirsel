@@ -7,6 +7,10 @@ const ANSWER_MS: u64 = 120_000
 /// What the leaking variant leaves behind each round, far above what an allocator rounds to.
 const LEAK_BYTES: u64 = 262144
 
+/// The capacity of the store of `check --watch`, whose saved checks and parses fill their half of
+/// it during the warm-up.
+const CAPACITY: u64 = 1048576
+
 type Mode: key = Lsp | Check | Test
 
 type Plan {
@@ -154,14 +158,33 @@ fn sample(
     )
 }
 
-fn disk(run: HostExec, cache: String) -> Result[u64, String] waits {
-    number(string.trim_ascii(
-        capture(
-            run,
-            "find \"$0\" -type f -printf '%s\\n' | awk '{ n += $1 } END { printf \"%d\", n }'",
-            [clone(cache)],
-        )?,
-    ))
+/// The bytes of a process's cache. `packs` are those that a command may drop from its store once
+/// they fill their share, and `kept` is everything else.
+type Disk: key {
+    kept: u64,
+    packs: u64,
+}
+
+fn disk(run: HostExec, cache: String) -> Result[Disk, String] waits {
+    let sums = capture(
+        run,
+        "find \"$0\" -type f -printf '%s %P\\n' | awk '$2 ~ /^native-build-cache\\/packs\\/g1\\// { p += $1; next } { n += $1 } END { printf \"%d %d\", n, p }'",
+        [clone(cache)],
+    )?
+    let Some((kept, packs)) = string.split_once(sums, " ") else {
+        return Error("cannot measure \(cache)")
+    }
+    Ok(Disk(kept: number(kept)?, packs: number(string.trim_ascii(packs))?))
+}
+
+/// Collects the store of `cache` to `CAPACITY` and records that as its capacity.
+fn collect(run: HostExec, p: Plan, cache: String) -> Result[(), String] waits {
+    let _ = capture(
+        run,
+        "HIRSEL_CACHE_DIR=\"$0\" \"$1\" cache gc --capacity \"$2\"",
+        [clone(cache), clone(p.hirsel), "\(CAPACITY)"],
+    )?
+    Ok(())
 }
 
 fn write(
@@ -445,7 +468,16 @@ fn drive(
         )?
     }
     append(d, "server.jsonl", first_check(run, p, files, member, cache)?)?
+    if p.mode == Check {
+        // There is no store to record a capacity in before the first check.
+        collect(run, p, cache)?
+    }
     let base = subject.contents(s, Body, Revert, 0)?
+    let program = string.byte_len(base.manifest)
+        + string.byte_len(base.first)
+        + string.byte_len(base.second)
+    let mut packs = 0u64
+    let mut sampled = 0u64
     let mut st = State(
         session: if p.mode == Lsp {
             begin(run, p, s, base, root, cache)?
@@ -548,7 +580,20 @@ fn drive(
         }
         if n % p.every == 0 || n == p.rounds {
             let elapsed = host.mono_ns(clock) - begun
-            let saved = disk(run, cache)?
+            let held = disk(run, cache)?
+            if p.mode == Check {
+                // The edits of a round are a few bytes each, so what it stores for them stays
+                // below one copy of the program. One more allows for the first check.
+                let stored = int.saturating_sub(held.packs, packs)
+                if stored > program * (n - sampled + 1) {
+                    return Error(
+                        "rounds \(sampled + 1) to \(n) stored \(stored) bytes of packs, and the program has \(program)",
+                    )
+                }
+            }
+            packs = held.packs
+            sampled = n
+            let saved = held.kept
             sample(proc, clock, mut st, d, "server.jsonl", server, n, elapsed, saved)?
             let launcher = st.session.pid
             if server != launcher {
@@ -558,6 +603,15 @@ fn drive(
     }
     let State(session: take ended, ..) = take st
     session.finish(take ended, p.mode == Lsp)?
+    if p.mode == Check {
+        collect(run, p, cache)?
+        let left = disk(run, cache)?
+        if left.kept + left.packs > CAPACITY {
+            return Error(
+                "the cache has \(left.kept + left.packs) bytes after a collection to \(CAPACITY)",
+            )
+        }
+    }
     append(
         d,
         "server.jsonl", "{\"kind\":\"memory_point\",\"point\":\"exit\",\"count\":\(p.rounds)}",
