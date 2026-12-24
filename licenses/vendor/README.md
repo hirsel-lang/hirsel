@@ -15,7 +15,7 @@ is pinned separately in the lock files.
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
 | git | [git](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd) |
-| h2 | [h2](https://github.com/hirsel-lang/h2/tree/bc9d8f5cea8b6fe47c185dc2197cafe31a75fab4) |
+| h2 | [h2](https://github.com/hirsel-lang/h2/tree/ae9c17198604f56b5bf67595329164b71bc7a783) |
 | h3 | [h3](https://github.com/hirsel-lang/h3/tree/b23f8d943fbf44e29538ab658448cd81ec9e5eee) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
 | multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/a07e9256e21a7ffc90fc8141861bbdf53acb2137) |
