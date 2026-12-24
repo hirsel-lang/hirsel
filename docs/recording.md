@@ -49,6 +49,10 @@ grants are refused before opening their sources or touching a recording.
 - A recorded test may open a Store in memory. The check of a `Db` when a test closes or drops
   it runs again in the replay, on the state that the replay rebuilt. It reads only the
   program's own memory and records nothing. With helper units, it is refused.
+- A program without helper units can adopt a table of installed handlers, call its rows and
+  release it, as a Place in the Runner does. This records nothing, because a replay adopts the
+  same tables in the same order. With helper units, it is refused as `task_tables_io`. What a
+  hosted start hands to its Place stays refused as `task_bindings_io`.
 - An entry may take `Tasks` alone, without `Clock`.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that

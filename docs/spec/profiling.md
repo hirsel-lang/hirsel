@@ -364,7 +364,7 @@ goes on in no known image, the stack is truncated there, without a gap.
 Two kinds of stack stay truncated if the copy ends too early:
 
 - A callback stack that goes on through a runtime function without a frame record, such as
-  `task_bindings_io`. The callchain also lacks that function's caller, which can be the program's.
+  `task_tables_io`. The callchain also lacks that function's caller, which can be the program's.
 - A stack of the program's own start if the function missing from the callchain is `enter_root`, the
   last one. Nothing is listed after it.
 
