@@ -83,6 +83,112 @@ fn native_result(c: check.Checked, t: u32) -> native_archive.archive.NativeResul
     native_archive.archive.NewHandle(kind: "\(t)")
 }
 
+// The functions of native unit `u`, each with the ABI line its header declares.
+fn reached_functions(
+    m: source.syntax.Module,
+    c: check.Checked,
+    u: u64,
+    symbols: check.NativeSymbols,
+) -> Result[List[(native_archive.archive.Reached, String)], String] {
+    let mut reached: List[(native_archive.archive.Reached, String)] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if int.widen(f.unit) != u || !check.signature_only(f) {
+            continue
+        }
+        let name = check.token_text(m, f.name)
+        list.push(
+            mut reached,
+            (
+                native_archive.archive.Reached(
+                    symbol: "\(symbols.prefix)\(name)",
+                    site: clone(name),
+                ),
+                check.native_abi_line(m, c, symbols, i)?,
+            ),
+        )
+    }
+    Ok(take reached)
+}
+
+// FFI-3: the bytes, pin and objects of one archive row, checked for the row's own target.
+fn admitted_archive(
+    workspace: Dir,
+    module_name: String,
+    symbols: check.NativeSymbols,
+    row: u64,
+    reached: List[(native_archive.archive.Reached, String)],
+    mut l: native_archive.archive.Ledger,
+) -> Result[(Bytes, Inline[u8, 32], native_archive.archive.NativeArchive), String] waits {
+    let check.ArchiveRow(
+        target: target,
+        file: file,
+        sha256: digest,
+        data: packed,
+        ..,
+    ) = view symbols.archives[row]
+    let Some(pin) = pin_of(digest) else {
+        return Error("FFI-3: invalid archive pin \(digest)")
+    }
+    let mut raw: Bytes = []
+    if let Some(data) = view packed {
+        raw = clone(data)
+    } else {
+        std.file.read(workspace, mut raw, clone(file))
+            ?=> |_| "FFI-3: cannot read foreign archive \(file)"
+    }
+    let archive = native_archive.archive.admitted_row(
+        raw,
+        file,
+        module_name,
+        symbols.prefix,
+        reached,
+        target,
+        pin,
+        mut l,
+    )
+        ?=> |e| archive_failure(e)
+    Ok((take raw, pin, take archive))
+}
+
+/// Admits every foreign file the selected package would be packed with, for each target it is
+/// for, as a build that calls all of its functions would. Nothing is linked or placed.
+pub fn admit_packed_files(
+    workspace: Dir,
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+) -> Result[(), String] waits {
+    for (u, code) in input.foreign {
+        let unit = view m.units[u]
+        if unit.package != input.selected {
+            continue
+        }
+        match view code {
+            check.NativeCode(symbols) => {
+                let reached = reached_functions(m, c, u, symbols)?
+                for row in 0u64 .. list.len(symbols.archives) {
+                    // No build links an archive for another target.
+                    if !native_archive.archive.native_target(symbols.archives[row].target) {
+                        continue
+                    }
+                    let mut l = native_archive.archive.ledger(0, 268435456, 0, 16777216)
+                    let _ = admitted_archive(workspace, unit.name, symbols, row, reached, mut l)
+                        ?=> |why| "\(symbols.archives[row].file): \(why)"
+                }
+            }
+            check.ContainedCode(wasm) => {
+                let raw = contained_module(workspace, wasm)?
+                let (pin, take headers) = guest_headers(m, c, int.narrow(u), wasm)?
+                let mut debit = admission.publication.debit(contained_limits(), [0; 32])
+                contained.native.admit(raw, pin, unit.name, wasm.prefix, headers, mut debit)
+                    ?=> |why| "\(wasm.file): \(why)"
+            }
+        }
+    }
+    Ok(())
+}
+
 // FFI-3: admit each foreign module's pinned archive for the shell's `target`, place
 // it, and add one thunk and call descriptor per foreign function, in declaration order. A
 // contained module is compiled from its pinned Wasm instead.
@@ -115,36 +221,14 @@ pub fn foreign_image(
         let check.NativeCode(symbols) = view code else {
             continue
         }
-        let mut reached: List[(native_archive.archive.Reached, String)] = []
-        for i in 0u64 .. list.len(m.functions) {
-            let f = view m.functions[i]
-            if int.widen(f.unit) != u || !check.signature_only(f) {
-                continue
-            }
-            let name = check.token_text(m, f.name)
-            list.push(
-                mut reached,
-                (
-                    native_archive.archive.Reached(
-                        symbol: "\(symbols.prefix)\(name)",
-                        site: clone(name),
-                    ),
-                    check.native_abi_line(m, c, symbols, i)?,
-                ),
-            )
-        }
+        let reached = reached_functions(m, c, u, symbols)?
         let mut targets: List[String] = []
         for archive_row in symbols.archives {
             list.push(mut targets, clone(archive_row.target))
         }
         let row = native_archive.archive.target_row(module_name, target, targets)
             ?=> |e| archive_failure(e)
-        let check.ArchiveRow(
-            file: file,
-            sha256: digest,
-            data: packed,
-            ..,
-        ) = view symbols.archives[row]
+        let file = view symbols.archives[row].file
         if apple {
             for name in symbols.archives[row].system {
                 list.push(mut libraries, (u, clone(name)))
@@ -157,27 +241,11 @@ pub fn foreign_image(
                 list.push(mut libraries, (u, clone(soname)))
             }
         }
-        let Some(pin) = pin_of(digest) else {
-            return Error("FFI-3: invalid archive pin \(digest)")
-        }
-        let mut raw: Bytes = []
-        if let Some(data) = view packed {
-            raw = clone(data)
-        } else {
-            std.file.read(workspace, mut raw, clone(file))
-                ?=> |_| "FFI-3: cannot read foreign archive \(file)"
-        }
-        let archive = native_archive.archive.admitted_row(
-            raw,
-            file,
-            module_name,
-            symbols.prefix,
-            reached,
-            target,
+        let (
+            take raw,
             pin,
-            mut l,
-        )
-            ?=> |e| archive_failure(e)
+            take archive,
+        ) = admitted_archive(workspace, module_name, symbols, row, reached, mut l)?
         context = native_archive.archive.archive_context(pin, module_name, target)
         let mut again = false
         for prior in admitted {
@@ -392,6 +460,26 @@ fn guest_header(
     ))
 }
 
+// The pin of `unit`'s contained module and what its header calls.
+fn guest_headers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    unit: u32,
+    wasm: check.ContainedModule,
+) -> Result[(Inline[u8, 32], List[contained.native.GuestHeader]), String] {
+    let Some(pin) = pin_of(wasm.sha256) else {
+        return Error("FFI-11: invalid module pin \(wasm.sha256)")
+    }
+    let mut headers: List[contained.native.GuestHeader] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.unit == unit && check.signature_only(f) {
+            list.push(mut headers, guest_header(m, c, i, wasm.prefix)?)
+        }
+    }
+    Ok((pin, take headers))
+}
+
 // FFI-12: compile the contained module of `unit` for `target` into the image. Returns
 // the call descriptor of each of the unit's functions, in declaration order.
 fn place_contained(
@@ -411,16 +499,7 @@ fn place_contained(
             "\(m.units[int.widen(unit)].name): a Wasm module is not supported on \(target) yet",
         ),
     }
-    let Some(pin) = pin_of(wasm.sha256) else {
-        return Error("FFI-11: invalid module pin \(wasm.sha256)")
-    }
-    let mut headers: List[contained.native.GuestHeader] = []
-    for i in 0u64 .. list.len(m.functions) {
-        let f = view m.functions[i]
-        if f.unit == unit && check.signature_only(f) {
-            list.push(mut headers, guest_header(m, c, i, wasm.prefix)?)
-        }
-    }
+    let (pin, take headers) = guest_headers(m, c, unit, wasm)?
     let mut debit = admission.publication.debit(contained_limits(), [0; 32])
     let placed = contained.native.place(
         machine,

@@ -414,7 +414,8 @@ refusal stops it:
    section 1. These bytes are the ones the compiler is handed, the ones a member's root is
    computed from and the ones a build links. A member's archive whose bytes fail its pin is
    refused when its root is computed (section 6) or when a build links it (FFI-3).
-   A check that links nothing does not refuse it.
+   A check that links nothing does not refuse it. Packing or publishing the member also
+   refuses a file its header no longer describes (section 6).
 3. **Content.** Acquire the `C` of every published root reached, in rounds, until no new root
    appears. The walk is over the **selected graph**: an edge to an identity that
    `selections` names reaches the selected root, and an edge to an identity a member has
@@ -573,6 +574,11 @@ name from its manifest before reading source files. Resolve the production works
 and check the member's production sources, including dependency authority (§11).
 On a check error, report its diagnostics before encoding, writing output or admitting
 any package.
+Admit each of the member's own foreign files as a build that reaches every function of its
+module would: each archive for its row's target, up to its ABI text (FFI-3), and each
+contained module (FFI-11). Skip an archive for a target no native program can be built for.
+Nothing is linked, so the target's tools and the archives' dependencies aren't needed. The
+refusal starts with the file's path.
 Compute the member's root as follows.
 
 - A binding to another member is encoded as an exact binding to that member's own root,
