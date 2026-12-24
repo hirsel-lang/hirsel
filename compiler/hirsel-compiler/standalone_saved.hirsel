@@ -7,11 +7,21 @@ fn file_digest(m: source.syntax.Module, i: u64, hashes: List[Bytes]) -> Bytes {
     sha256_bytes(ir.slice_list(m.source, file.start, file.start + file.len))
 }
 
-fn file_hashes(m: source.syntax.Module, saving: bool) -> List[Bytes] {
+fn file_hashes(m: source.syntax.Module, c: check.Checked, s: native.Session) -> List[Bytes] {
     let mut out: List[Bytes] = []
-    if saving {
+    if option.is_some(s.build_flags) {
         for i in 0u64 .. list.len(m.units) {
-            ir.push(mut out, file_digest(m, i, []))
+            if let Some(
+                old,
+            ) = view s
+                .saved_image && i < list.len(c.around.layout)
+                && i < list.len(old.plan.layout)
+                && i < list.len(old.plan.files)
+                && c.around.layout[i] == old.plan.layout[i] {
+                ir.push(mut out, ir.dup(old.plan.files[i].0))
+            } else {
+                ir.push(mut out, file_digest(m, i, []))
+            }
         }
     }
     take out
@@ -148,8 +158,8 @@ fn saved_slice(image: Bytes, span: (u64, u64)) -> Option[Bytes] {
     Some(ir.dup(ir.slice_list(image, at, at + size)))
 }
 
-// Undo the old section bases. dwarf_sections applies the new ones, including
-// when a preceding unit's string table or line program has changed length.
+// Keep the verified bases. Most units land at the very same addresses;
+// only a moved section needs its internal references adjusted.
 fn saved_unit(
     s: native.Session,
     link: layout.Link,
@@ -167,8 +177,8 @@ fn saved_unit(
         return None
     }
     let u = view table.units[k]
-    let mut info = saved_slice(previous, u.info)?
-    let mut line = saved_slice(previous, u.line)?
+    let info = saved_slice(previous, u.info)?
+    let line = saved_slice(previous, u.line)?
     let strs = saved_slice(previous, u.strs)?
     if u.program > list.len(info)
         || list.len(info) - u.program < 4
@@ -177,7 +187,6 @@ fn saved_unit(
         || int.widen::[u32, u64](ir.word_le(info, u.program)) != u.line_base {
         return None
     }
-    set_u32_le(mut info, u.program, 0)
     for at in u.names {
         if at > list.len(info) || list.len(info) - at < 4 {
             return None
@@ -186,7 +195,6 @@ fn saved_unit(
         if value < u.strs_base || value - u.strs_base >= list.len(strs) {
             return None
         }
-        set_u32_le(mut info, at, ir.narrow(value - u.strs_base))
     }
     for at in u.addresses {
         if at > list.len(info) || list.len(info) - at < 8 {
@@ -196,14 +204,14 @@ fn saved_unit(
         if addr < table.text.vaddr || addr - table.text.vaddr > table.text.len {
             return None
         }
-        ir.set_word_le(mut info, at, addr - table.text.vaddr)
     }
     let pc: u64 = ir.word_le(line, u.start)
     if pc < table.text.vaddr || pc - table.text.vaddr > table.text.len {
         return None
     }
-    ir.set_word_le(mut line, u.start, pc - table.text.vaddr)
     Some(DebugUnit(
+        bases: (u.line_base, u.strs_base, table.text.vaddr),
+        bindings: [],
         stamp: ir.dup(stamp),
         files: ir.dup(u.files),
         info: take info,
@@ -274,7 +282,11 @@ fn index_parts(
             ".debug_str" => {
                 strs = section.off
             },
+            ".eh_frame_hdr" => {
+                table.header = (section.off, section.size)
+            },
             ".eh_frame.hirsel" => {
+                table.frames = (section.off, section.size)
                 frame = section.off + list.len(standard_cie(table.target))
             },
             _ => (),
@@ -289,6 +301,7 @@ fn index_parts(
         ir.push(
             mut table.units,
             native.SavedUnit(
+                bindings: ir.dup(u.bindings),
                 stamp: ir.dup(u.stamp),
                 files: ir.dup(u.files),
                 info: (info, list.len(u.info)),
@@ -308,6 +321,12 @@ fn index_parts(
         for pos in rows[k].first .. rows[k].last {
             let i = layout.by_pc(link, pos)
             table.rows[i].cu_idx = Some(k)
+            if let Some(kept) = view debug.frames {
+                if let Some((offset, size)) = kept.programs[i] {
+                    table.rows[i].fde = Some((table.frames.0 + offset, size))
+                }
+                continue
+            }
             if frame == 0 || f >= list.len(prog.unwind) {
                 continue
             }
@@ -343,4 +362,263 @@ fn index_parts(
             )
         }
     }
+}
+
+// Bind token boundaries as well as the bytes outside text literals. Inside
+// a literal, retain escapes, line breaks and non-ASCII bytes: changing
+// those can change positions. Interpolated expressions remain verbatim.
+fn file_shape(m: source.syntax.Module, i: u64) -> Bytes {
+    let u = view m.units[i]
+    let end = u.start + u.len
+    let first = check.first_token_from(m, u.start)
+    let last = check.first_token_from(m, end)
+    let mut buf = ir.dup(ir.slice_list(m.source, u.start, end))
+    for at in first .. last {
+        let token = m.tokens[at]
+        let kind = source.lex.kind_of(token)
+        if kind != source.lex.STRING
+            && kind != source.lex.BYTES
+            && kind != source.lex.FORMAT_START
+            && kind != source.lex.FORMAT_MIDDLE
+            && kind != source.lex.FORMAT_END {
+            continue
+        }
+        let span = source.lex.span_of(token)
+        let from: u64 = int.widen(span.start)
+        let to = source.lex.end(span)
+        if from < u.start || to > end {
+            continue
+        }
+        ir.put_word_le(mut buf, from - u.start)
+        ir.put_word_le(mut buf, to - from)
+        ir.put_byte(mut buf, kind)
+        for k in from .. to {
+            let b = m.source[k]
+            if b >= 32 && b < 127 && b != 92 {
+                buf[k - u.start] = 0
+            }
+        }
+    }
+    sha256_bytes(buf)
+}
+
+fn source_plan(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    hashes: List[Bytes],
+) -> native.SourcePlan {
+    let mut plan = native.SourcePlan(layout: [], files: [], shape: [], reach: None, sources: (0, 0))
+    let mut buf: Bytes = []
+    if list.is_empty(hashes)
+        || !check.emitted_shape(
+            m,
+            c,
+            lower.planned_calls(s.inputs.probes),
+            s.inputs.index,
+            mut buf,
+        ) {
+        return take plan
+    }
+    plan.layout = ir.dup(c.around.layout)
+    let supplied: u64 = int.widen(check.program_units(m))
+    ir.put_word_le(mut buf, supplied)
+    ir.put_word_le(mut buf, list.len(hashes))
+    for i in 0u64 .. list.len(hashes) {
+        let shape = if i >= supplied {
+            ir.dup(hashes[i])
+        } else if let Some(
+            old,
+        ) = view s.saved_image && i < list.len(old.plan.files) && old.plan.files[i].0 == hashes[i] {
+            ir.dup(old.plan.files[i].1)
+        } else {
+            file_shape(m, i)
+        }
+        ir.put_word_le(mut buf, m.units[i].start)
+        ir.put_word_le(mut buf, m.units[i].len)
+        put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
+        ir.put_bytes(mut buf, shape)
+        ir.push(mut plan.files, (ir.dup(hashes[i]), take shape))
+    }
+    plan.shape = sha256_bytes(buf)
+    if let Some(old) = view s.saved_image && old.plan.shape == plan.shape {
+        plan.reach = old.plan.reach
+    }
+    take plan
+}
+
+// The row order, labels, byte biases and character markers are part of
+// the source plan. The file digest in every row must still be current.
+fn prior_sources(s: native.Session, plan: native.SourcePlan, previous: Bytes) -> Option[Bytes] {
+    let Some(table) = view s.saved_image else {
+        return None
+    }
+    let old = view table.plan
+    if list.is_empty(plan.shape)
+        || plan.shape != old.shape
+        || old.sources.1 < 8
+        || list.len(plan.files) != list.len(old.files) {
+        return None
+    }
+    let mut changed: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(plan.files) {
+        if old.files[i].0 != plan.files[i].0 {
+            ir.map_insert(mut changed, ir.dup(old.files[i].0), i)
+        }
+    }
+    // A digest shared by two files does not identify which one changed.
+    for i in 0u64 .. list.len(plan.files) {
+        if let Some(j) = ir.map_get(changed, old.files[i].0) && i != j {
+            return None
+        }
+    }
+    let mut data = saved_slice(previous, old.sources)?
+    let count: u64 = ir.word_le(data, 0)
+    if count > (list.len(data) - 8) / 72 {
+        return None
+    }
+    if !map.is_empty(changed) {
+        for k in 0u64 .. count {
+            let at = 8 + 72 * k + 40
+            if let Some(i) = ir.map_get(changed, ir.slice_list(data, at, at + 32)) {
+                list.copy_from_slice(mut data, at, plan.files[i].0)
+            }
+        }
+    }
+    Some(take data)
+}
+
+fn prior_plan(s: native.Session, plan: native.SourcePlan) -> bool {
+    if let Some(table) = view s.saved_image {
+        return !list.is_empty(plan.shape) && plan.shape == table.plan.shape
+    }
+    false
+}
+
+// Once the source plan fixes every source number, name and character
+// position, only the binding of those numbers to code can change. The
+// saved line digest covers instruction rows, separately from source numbers.
+fn unit_bindings(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    prefix: u64,
+    row: Stretch,
+) -> Bytes {
+    let mut buf: Bytes = []
+    list.put_word_le(mut buf, row.from)
+    list.put_word_le(mut buf, row.to)
+    for pos in row.first .. row.last {
+        let k = layout.by_pc(link, pos)
+        if link.cells[k] == 0 {
+            continue
+        }
+        let item = view link.members[k]
+        let member.Function(id) = item.header.origin else {
+            return []
+        }
+        if k == 0 || k >= list.len(s.features) {
+            return []
+        }
+        if list.is_empty(item.defs)
+            || item.defs[0].symbol != item.header.origin
+            || item.defs[0].offset != 0
+            || item.defs[0].section != 0
+            || list.len(item.defs) > 2
+            || list.len(item.defs) == 2 && item.defs[1].role == member.Code {
+            return []
+        }
+        let i: u64 = int.widen(id)
+        if i < list.len(m.functions) && !list.is_empty(m.packages) {
+            ir.put_byte(mut buf, 1u8)
+            list.put_word_le(mut buf, m.functions[i].name)
+        } else {
+            ir.put_byte(mut buf, 0u8)
+            let (take name, origin) = def_origin(m, c, s, [], item.header.origin)
+            put_sized_bytes(mut buf, string.as_bytes(name))
+            list.put_word_le(mut buf, option.unwrap_or(origin, check.NONE))
+        }
+        list.put_word_le(mut buf, prefix + link.starts[k] + item.sections[0].start)
+        list.put_word_le(mut buf, item.defs[0].extent)
+        let lines = s.features[k].lines
+        for j in 0u64 .. 4 {
+            let lo: u64 = int.widen(lines[j * 2])
+            let hi: u64 = int.widen(lines[j * 2 + 1])
+            list.put_word_le(mut buf, lo | hi << 32)
+        }
+        let src = view item.exec.source
+        list.put_word_le(mut buf, src.base)
+        list.put_word_le(mut buf, list.len(src.inlined))
+        for call in src.inlined {
+            list.put_word_le(mut buf, call.base)
+            list.put_word_le(mut buf, call.call)
+        }
+    }
+    sha256_bytes(buf)
+}
+
+// PC-sorted frames survive an edit when every code range stays put and
+// each changed body describes the same unwinding program. Placement still
+// has to check the virtual addresses before copying PC-relative fields.
+fn prior_frames(
+    s: native.Session,
+    link: layout.Link,
+    prefix: u64,
+    arm: bool,
+    image: Bytes,
+) -> Option[PriorFrames] {
+    let Some(table) = view s.saved_image else {
+        return None
+    }
+    let Some(old) = view s.old_link else {
+        return None
+    }
+    let (at, size) = table.frames
+    let (hdr, len) = table.header
+    if size == 0
+        || len == 0
+        || at > list.len(image)
+        || size > list.len(image) - at
+        || hdr != at + size
+        || len > list.len(image) - hdr
+        || prefix != table.prefix
+        || table.text.len != prefix + list.len(link.image) {
+        return None
+    }
+    let mut programs: List[Option[(u64, u64)]] = list.with_capacity(list.len(link.members))
+    ir.fill(mut programs, list.len(link.members), None)
+    for pos in 0u64 .. list.len(link.members) {
+        let i = layout.by_pc(link, pos)
+        let item = view link.members[i]
+        let row = view old.rows[i]
+        if link.starts[i] != row.code_off || link.cells[i] == 0 || item.sections != row.sections {
+            return None
+        }
+        if let Some((site, n)) = row.fde {
+            if site < at || site > hdr || n > hdr - site {
+                return None
+            }
+            programs[i] = Some((site - at, n))
+        }
+        if i > 0 && i < list.len(s.features) && s.features[i].from_page && s.features[i].matches {
+            continue
+        }
+        let fresh = member_frames(link, prefix, arm, pos, pos + 1, None, [])
+        if let Some((site, n)) = row.fde {
+            if list.len(fresh) != 1 || fresh[0].program != ir.slice_list(image, site, site + n) {
+                return None
+            }
+        } else if !list.is_empty(fresh) {
+            return None
+        }
+    }
+    Some(PriorFrames(
+        text: table.text.vaddr,
+        text_len: table.text.len,
+        data: ByteRange(start: at, len: size),
+        header: ByteRange(start: hdr, len: len),
+        bytes: ir.dup(ir.slice_list(image, at, hdr + len)),
+        programs: take programs,
+    ))
 }

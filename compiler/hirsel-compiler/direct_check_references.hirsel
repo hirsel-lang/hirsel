@@ -122,7 +122,13 @@ fn seed_parallel(mut idx: Index, peers: List[member.Member], reused: u64) {
                     continue
                 }
                 let m = view peers[i]
-                let mut facts = CodeFacts(decoded: false, boundaries: [], prefix: 0, fault: None)
+                let mut facts = CodeFacts(
+                    validated: false,
+                    decoded: false,
+                    boundaries: [],
+                    prefix: 0,
+                    fault: None,
+                )
                 if result.is_ok(member.validate(m))
                     && result.is_ok(decode_local(mut facts, m, true))
                     && facts.fault == None {
@@ -138,6 +144,7 @@ fn seed_parallel(mut idx: Index, peers: List[member.Member], reused: u64) {
         for k in 0u64 .. list.len(buf) / 8 {
             let i: u64 = ir.word_le(buf, k * 8)
             seed_x86(mut idx.code[i], peers[i])
+            idx.code[i].validated = true
         }
     }
 }
@@ -194,7 +201,7 @@ fn members_hold(idx: Index, peers: List[member.Member], from: u64, to: u64) -> b
 // `check_references` of member `i` once every member is decoded without a fault.
 fn member_holds(idx: Index, peers: List[member.Member], i: u64) -> bool {
     let m = view peers[i]
-    if result.is_err(member.validate(m)) {
+    if !idx.code[i].validated && result.is_err(member.validate(m)) {
         return false
     }
     for r in 0u64 .. idx.code[i].prefix {
@@ -213,47 +220,88 @@ pub fn checked_references(
     check_link(peers, checked, list.len(peers), None, [])
 }
 
-// Reuse a checked edge only when every possible destination is still the unique
-// instruction at the start of the same code row. Recheck new callers against this link.
-fn saved_edges(
-    mut idx: Index,
-    peers: List[member.Member],
-    rows: List[layout.Slot],
-    facts: List[layout.BodyFacts],
-) -> bool {
-    if list.len(rows) != list.len(peers) {
-        return false
-    }
+// A checked page proves its local instruction boundaries and sites. The old
+// image also proves the edges when every symbol still names the same entry.
+// An owned data pool beside that entry is not a second destination for calls.
+fn same_entries(peers: List[member.Member], rows: List[layout.Slot], count: u64) -> bool {
+    let mut defs = 0u64
     for i in 0u64 .. list.len(peers) {
         let item = view peers[i]
+        let n = list.len(item.defs)
         if item.header.target != member.X86_64Linux
-            || list.len(item.defs) != 1
-            || list.len(rows[i].definitions) != 1
+            || n == 0
+            || n > 2
+            || list.len(rows[i].definitions) != n
             || item.defs[0].role != member.Code
             || item.defs[0].offset != 0
             || item.defs[0].section != 0
+            || list.is_empty(item.sections)
+            || item.sections[0].role != member.Code
+            || list.is_empty(rows[i].sections)
+            || rows[i].sections[0].role != member.Code
             || rows[i].definitions[0] != (item.defs[0].symbol, 0u64)
             || list.is_empty(item.exec.insns)
             || item.exec.insns[0] != 0 {
             return false
         }
+        if n == 2 {
+            let d = item.defs[1]
+            if d.role != member.Data
+                || d.section != 1
+                || list.len(item.sections) < 2
+                || item.sections[1].role != member.Data
+                || list.len(rows[i].sections) < 2
+                || rows[i].sections[1].role != member.Data
+                || rows[i].definitions[1].0 != d.symbol
+                || rows[i].definitions[1].1 < rows[i].sections[1].start {
+                return false
+            }
+        }
+        defs += n
     }
-    if member.symbol_count(idx.symbols) != list.len(peers) {
+    count == defs
+}
+
+fn saved_edges(
+    mut idx: Index,
+    peers: List[member.Member],
+    rows: List[layout.Slot],
+    facts: List[layout.BodyFacts],
+    restored: u64,
+) -> bool {
+    if list.len(rows) != list.len(peers) {
         return false
     }
+    let stable = same_entries(peers, rows, member.symbol_count(idx.symbols))
+    // Resolve only after classifying every row. Following a forward edge
+    // decodes its target, but cannot confer a previous member proof.
+    let mut pending: List[u64] = []
     for i in 0u64 .. list.len(peers) {
-        if i > 0
-            && i < list.len(facts)
-            && facts[i].matches
-            && idx.code[i].decoded
+        let item = view peers[i]
+        if item.header.target != member.X86_64Linux {
+            return false
+        }
+        let proved = idx.code[i].decoded
             && idx.code[i].fault == None
-            && rows[i].sections == peers[i].sections
-            && rows[i].frame == peers[i].exec.frame
-            && rows[i].guarded == peers[i].exec.guarded {
+            && (
+                i >= restored
+                    || i > 0
+                        && i < list.len(facts)
+                        && facts[i].matches
+                        && rows[i].sections == item.sections
+                        && rows[i].frame == item.exec.frame
+                        && rows[i].guarded == item.exec.guarded
+            )
+        if proved && stable {
             continue
         }
-        if result.is_err(member.validate(peers[i]))
-            || result.is_err(x86_references(mut idx, peers, i, [])) {
+        if !proved && result.is_err(member.validate(item)) {
+            return false
+        }
+        ir.push(mut pending, i)
+    }
+    for i in pending {
+        if result.is_err(x86_references(mut idx, peers, i, [])) {
             return false
         }
     }
@@ -268,7 +316,23 @@ fn check_link(
     facts: List[layout.BodyFacts],
 ) -> Result[u64, (u64, RefFault)] {
     let mut idx = peer_index(peers, 0, list.len(peers))
-    let mut reused = seed_checked(mut idx, peers, checked)
+    // When the checked page, its placed bytes and the reference sites
+    // all match the last proof, no literal has changed its instruction.
+    // In particular this covers immediates that are not mov r32, imm32.
+    let mut reused = 0u64
+    if option.is_some(view previous) && list.len(facts) <= list.len(peers) {
+        for i in 0u64 .. list.len(facts) {
+            if facts[i].from_page
+                && facts[i].matches
+                && peers[i].header.target == member.X86_64Linux {
+                seed_x86(mut idx.code[i], peers[i])
+                reused += 1
+            }
+        }
+    }
+    if reused < list.len(checked) {
+        reused += seed_checked(mut idx, peers, checked)
+    }
     for i in proved_from .. list.len(peers) {
         if peers[i].header.target == member.X86_64Linux && !idx.code[i].decoded {
             seed_x86(mut idx.code[i], peers[i])
@@ -276,7 +340,7 @@ fn check_link(
         }
     }
     if let Some(old) = view previous {
-        if saved_edges(mut idx, peers, old.rows, facts) {
+        if saved_edges(mut idx, peers, old.rows, facts, proved_from) {
             return Ok(reused)
         }
     }

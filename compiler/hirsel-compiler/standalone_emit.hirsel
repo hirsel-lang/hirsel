@@ -410,7 +410,11 @@ pub fn lay_out(
     if shell.exec_binding != None && list.len(shell.exports) != SIM_EXPORTS {
         return Error(ExecClosed)
     }
-    place(shell_bytes, shell, pin, prog, link, None, [], None, [], [], [])
+    let (
+        take image,
+        _,
+    ) = place(shell_bytes, shell, pin, prog, link, None, [], None, [], [], [], false)?
+    Ok(take image)
 }
 
 // The object word has no caller-selected site or addend. It follows all callable
@@ -484,7 +488,8 @@ fn place(
     functions: List[(Bytes, u64, u64)],
     frames: Bytes,
     take previous: Bytes,
-) -> Result[Bytes, Fault] {
+    saving: bool,
+) -> Result[(Bytes, Bytes), Fault] {
     let out = match without_unused_libraries(shell_bytes, shell, prog)? {
         Some(
             (own_bytes, own),
@@ -500,6 +505,7 @@ fn place(
             functions,
             frames,
             take previous,
+            saving,
         )?,
         None => fill_shell(
             shell_bytes,
@@ -513,9 +519,9 @@ fn place(
             functions,
             frames,
             take previous,
+            saving,
         )?,
     }
-    verify_linked(shell_bytes, pin, out, prog, needed, thread)?
     Ok(take out)
 }
 
@@ -531,7 +537,8 @@ fn fill_shell(
     functions: List[(Bytes, u64, u64)],
     frames: Bytes,
     take previous: Bytes,
-) -> Result[Bytes, Fault] {
+    saving: bool,
+) -> Result[(Bytes, Bytes), Fault] {
     check_member_origin(pin, link.members)?
     if list.len(link.members) == 0 {
         return Error(EmptyMembers)
@@ -585,6 +592,10 @@ fn fill_shell(
 
     let need_rela = prefix.rows > 0
     let need_unwind = list.len(prog.unwind) > 0
+        || match view debug {
+            Some(d) => option.is_some(view d.frames),
+            None => false,
+        }
     let need_ro = need_rela || need_unwind || option.is_some(debug)
     let appended_loads: u64 = if need_ro {
         2
@@ -962,7 +973,21 @@ fn fill_shell(
             rela_moved = Some(ByteRange(start: rela_start, len: rela_len))
         }
         if need_unwind {
-            let (ud, uh) = write_unwind(shell, shell_bytes, mut out, t, text_len, prog.unwind)?
+            let (ud, uh) = if let Some(d) = view debug && option.is_some(view d.frames) {
+                let Some(old) = view d.frames else {
+                    return Error(UnwindInvalid)
+                }
+                pad_zero(mut out, 8)
+                if old.text == t && old.data.start == list.len(out) {
+                    ir.put_bytes(mut out, old.bytes)
+                    (old.data, old.header)
+                } else {
+                    let fdes = frame_fdes(link, prefix_len, member.is_arm64(shell.target))
+                    write_unwind(shell, shell_bytes, mut out, t, text_len, fdes)?
+                }
+            } else {
+                write_unwind(shell, shell_bytes, mut out, t, text_len, prog.unwind)?
+            }
             unwind_data = Some(ud)
             unwind_hdr = Some(uh)
         }
@@ -1279,13 +1304,25 @@ fn fill_shell(
     set_u16_le(mut out, 56, phnum16)
     set_u16_le(mut out, 60, shnum16)
 
-    if let Some(bn) = view note {
-        stamp_build_id(mut out, bn.id_at)
+    let digest = if let Some(bn) = view note {
+        stamp_build_id(mut out, bn.id_at, saving)
+    } else if saving {
+        sha256_bytes(out)
+    } else {
+        []
     }
     if list.len(out) > pin.output_limit {
         return Error(OutputLimit)
     }
-    Ok(take out)
+    let prior = match view debug {
+        Some(d) => match view d.frames {
+            Some(kept) if kept.text == t && kept.text_len == text_len => Some(view kept),
+            _ => None,
+        },
+        None => None,
+    }
+    verify_image(shell_bytes, shell, pin, out, prefix, needed, thread, prior)?
+    Ok((take out, take digest))
 }
 
 fn in_ranges(rs: List[ByteRange], at: u64) -> bool {
@@ -1375,29 +1412,8 @@ pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), 
         ImportPrefix(words: ir.empty_list(), size: 0, rows: 0),
         [],
         None,
+        None,
     )
-}
-
-// Cold placement and reuse both start from the original authenticated bytes
-// and the typed plan. Never infer the expected object site from the output.
-fn verify_linked(
-    shell_bytes: Bytes,
-    pin: Pin,
-    filled: Bytes,
-    prog: Program,
-    needed: List[String],
-    thread: Option[ProgramHeader],
-) -> Result[(), Fault] {
-    if pin.target == member.Aarch64Darwin {
-        return Error(ShellHeader)
-    }
-    let shell = read_shell(pin.target, shell_bytes)?
-    check_shell_pin(shell, pin)?
-    let prefix = import_prefix(shell, prog)?
-    match without_unused_libraries(shell_bytes, shell, prog)? {
-        Some((own_bytes, own)) => verify_image(own_bytes, own, pin, filled, prefix, needed, thread),
-        None => verify_image(shell_bytes, shell, pin, filled, prefix, needed, thread),
-    }
 }
 
 fn verify_image(
@@ -1408,6 +1424,7 @@ fn verify_image(
     prefix: ImportPrefix,
     needed: List[String],
     thread: Option[ProgramHeader],
+    prior: Option[View[PriorFrames]],
 ) -> Result[(), Fault] {
     let total = list.len(filled)
     if total > pin.output_limit {
@@ -1419,10 +1436,21 @@ fn verify_image(
 
     let mut allowed: List[ByteRange] = ir.dup(shell.patchable)
     ir.extend(mut allowed, shell.link_fields)
-    for i in 0u64 .. list.len(shell_bytes) {
-        if shell_bytes[i] != filled[i] && !in_ranges(allowed, i) {
-            return Error(VerifyUnauthorized(at: i))
+    let mut page = 0u64
+    while page < list.len(shell_bytes) {
+        let end = if list.len(shell_bytes) - page > shell.page {
+            page + shell.page
+        } else {
+            list.len(shell_bytes)
         }
+        if ir.slice_list(shell_bytes, page, end) != ir.slice_list(filled, page, end) {
+            for i in page .. end {
+                if shell_bytes[i] != filled[i] && !in_ranges(allowed, i) {
+                    return Error(VerifyUnauthorized(at: i))
+                }
+            }
+        }
+        page = end
     }
 
     let phoff = u64_le(filled, 32)
@@ -1768,7 +1796,7 @@ fn verify_image(
         rela_moved = Some((ro_off, rela_addr, rela_size))
     }
 
-    if let Some(hdr) = eh_hdr {
+    if let Some(hdr) = eh_hdr && !verified_frames(filled, appended, hdr, prior) {
         let old = shell.eh_frame
         let (
             old_frames,
@@ -2011,4 +2039,24 @@ fn sim_inventory(count: u64) -> bool {
 pub fn has_task_exports(shell: Shell) -> bool {
     let count = list.len(shell.exports)
     count == LIVE_EXPORTS || count == NETWORK_EXPORTS || sim_inventory(count)
+}
+
+// The previous verification covered each entry and its CIE. It applies
+// to this output only if the bytes and both load mappings are identical.
+// Verification of an externally supplied image always walks the entries.
+fn verified_frames(
+    image: Bytes,
+    loads: List[ProgramHeader],
+    header: ProgramHeader,
+    prior: Option[View[PriorFrames]],
+) -> bool {
+    let Some(old) = prior else {
+        return false
+    }
+    header.offset == old.header.start
+        && header.address == old.header.start
+        && header.file_size == old.header.len
+        && find_load_offset(loads, 1, old.text, old.text_len) == Some(old.text)
+        && find_load_offset(loads, 2, old.data.start, list.len(old.bytes)) == Some(old.data.start)
+        && bytes_eq_at(image, old.data.start, old.bytes, 0, list.len(old.bytes))
 }

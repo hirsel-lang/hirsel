@@ -20,6 +20,7 @@ pub type Routine: codec {
 // Absolute slices in the authenticated ELF, with the old section-relative bases
 // of the references inside .debug_info.
 pub type SavedUnit: codec {
+    bindings: Bytes,
     stamp: Bytes,
     files: List[(String, u64)],
     info: (u64, u64),
@@ -33,7 +34,19 @@ pub type SavedUnit: codec {
     start: u64,
 }
 
+// Source structure and locations are independent of the bytes of a
+// same-width text literal. Keep the two identities separate.
+pub type SourcePlan: codec {
+    layout: List[Digest],
+    files: List[(Bytes, Bytes)],
+    shape: Bytes,
+    reach: Option[(u64, u64)],
+    sources: (u64, u64),
+}
+
 pub type SavedImage: codec {
+    plan: SourcePlan,
+    stack: StackGraph,
     sha256: Bytes,
     shell_digest: Bytes,
     target: member.Target,
@@ -42,6 +55,8 @@ pub type SavedImage: codec {
     text: Region,
     data: Region,
     prefix: u64,
+    frames: (u64, u64),
+    header: (u64, u64),
     dead_bytes: u64,
     entry_name_row: member.Symbol,
     runtime_start: u64,
@@ -98,13 +113,12 @@ fn rebind_rows(mut old: layout.Prior, members: List[member.Member]) {
             if from == to {
                 continue
             }
-            let member.Function(_) = from else {
-                return
+            match (from, to) {
+                (member.Function(_), member.Function(id)) | (member.Pool(_), member.Pool(id)) => {
+                    member.symbol_set(mut renamed, from, int.widen(id))
+                }
+                _ => return,
             }
-            let member.Function(id) = to else {
-                return
-            }
-            member.symbol_set(mut renamed, from, int.widen(id))
         }
     }
     if member.symbol_count(renamed) == 0 {
@@ -112,8 +126,19 @@ fn rebind_rows(mut old: layout.Prior, members: List[member.Member]) {
     }
     for i in 0u64 .. list.len(old.rows) {
         for j in 0u64 .. list.len(old.rows[i].patches) {
-            if let Some(id) = member.symbol_get(renamed, old.rows[i].patches[j].target) {
-                old.rows[i].patches[j].target = member.Function(ir.narrow(id))
+            let target = old.rows[i].patches[j].target
+            match target {
+                member.Function(_) => {
+                    if let Some(id) = member.symbol_get(renamed, target) {
+                        old.rows[i].patches[j].target = member.Function(ir.narrow(id))
+                    }
+                }
+                member.Pool(_) => {
+                    if let Some(id) = member.symbol_get(renamed, target) {
+                        old.rows[i].patches[j].target = member.Pool(ir.narrow(id))
+                    }
+                }
+                _ => (),
             }
         }
         if i < n {
@@ -124,13 +149,94 @@ fn rebind_rows(mut old: layout.Prior, members: List[member.Member]) {
     }
 }
 
+fn code_key(inputs: Inputs, item: member.Member) -> Digest {
+    if let member.Function(id) = item.header.origin {
+        if let Some((digest, _)) = map.get(inputs.slots, id) {
+            return row_key(digest, item)
+        }
+    }
+    [0; 8]
+}
+
+// The page key includes the target and the selected leaf and guard form.
+// Canonical pages abstract literal values, so compare those fields with
+// their actual placement in the authenticated text before taking its hash.
+fn same_page(
+    key: Digest,
+    item: member.Member,
+    old: layout.Prior,
+    i: u64,
+    checked: member.SymbolTable,
+) -> bool {
+    if i == 0 || i >= list.len(old.rows) || member.symbol_get(checked, item.header.origin) == None {
+        return false
+    }
+    let row = view old.rows[i]
+    if row.code_key == [0; 8] || row.code_len != list.len(item.bytes) || row.code_key != key {
+        return false
+    }
+    let width = if member.is_arm64(item.header.target) {
+        8u64
+    } else {
+        4u64
+    }
+    for u in item.exec.literals {
+        let at = row.code_off + u.field
+        if u.field > row.code_len
+            || width > row.code_len - u.field
+            || ir.slice_list(item.bytes, u.field, u.field + width)
+                != ir.slice_list(old.text, at, at + width) {
+            return false
+        }
+    }
+    true
+}
+
+// Source rows use instruction offsets, independent of instruction bytes.
+// A change to an immediate need not change a single line-table entry.
+fn line_key(item: member.Member) -> Digest {
+    let source = view item.exec.source
+    if source.base == 0 || list.is_empty(source.rows) {
+        return [0; 8]
+    }
+    let mut buf: Bytes = list.with_capacity(12 * list.len(source.rows))
+    ir.fill(mut buf, 12 * list.len(source.rows), 0u8)
+    for k in 0u64 .. list.len(source.rows) {
+        ir.set_word_le(mut buf, 12 * k, source.rows[k].insn)
+        ir.set_word_le(mut buf, 12 * k + 8, source.rows[k].at)
+    }
+    check.digest_bytes(buf)
+}
+
+// Canonical member pages encode each relocation in full. Only its target
+// can be rebound while decoding a page (callee number or the local pool).
+fn same_patches(row: layout.Slot, item: member.Member, from_page: bool) -> bool {
+    if !from_page {
+        return row.patches == item.refs
+    }
+    if list.len(row.patches) != list.len(item.refs) {
+        return false
+    }
+    for i in 0u64 .. list.len(item.refs) {
+        if row.patches[i].target != item.refs[i].target {
+            return false
+        }
+    }
+    true
+}
+
 fn link_features(
     mut s: Session,
     members: List[member.Member],
     target: member.Target,
+    inputs: Inputs,
 ) -> (u64, bool) {
+    let mut checked = member.symbol_table()
     if let Some(mut old) = s.old_link {
         rebind_rows(mut old, members)
+        for id in inputs.checked {
+            member.symbol_set(mut checked, member.Function(id), 0)
+        }
     }
     let ops = feature_ops()
     let names = direct.host_names()
@@ -144,7 +250,16 @@ fn link_features(
             points = points || opens_point(item, names)
             continue
         }
-        let digest = check.digest_bytes(item.bytes)
+        let key = code_key(inputs, item)
+        let (
+            digest,
+            from_page,
+            lines,
+        ) = if let Some(old) = view s.old_link && same_page(key, item, old, i, checked) {
+            (old.rows[i].digest, true, old.rows[i].lines)
+        } else {
+            (check.digest_bytes(item.bytes), false, line_key(item))
+        }
         let (
             bits,
             opens,
@@ -154,7 +269,7 @@ fn link_features(
         ) = view s
             .old_link && i < list.len(old.rows)
             && old.rows[i].digest == digest
-            && old.rows[i].patches == item.refs {
+            && same_patches(old.rows[i], item, from_page) {
             (old.rows[i].cpu_features, old.rows[i].has_opens_point, true)
         } else {
             (member_features(item, target, ops), opens_point(item, names), false)
@@ -163,7 +278,15 @@ fn link_features(
         points = points || opens
         ir.push(
             mut facts,
-            layout.BodyFacts(digest: digest, cpu_features: bits, opens_point: opens, matches: same),
+            layout.BodyFacts(
+                code_key: key,
+                lines: lines,
+                digest: digest,
+                cpu_features: bits,
+                opens_point: opens,
+                matches: same,
+                from_page: from_page,
+            ),
         )
     }
     s.features = take facts
@@ -256,8 +379,12 @@ pkg fn save_image(
     data: Region,
     prefix: u64,
     take patches: List[ShellPatch],
+    take prior: Option[layout.Prior],
 ) -> SavedImage {
-    let mut rows: List[layout.Slot] = list.with_capacity(list.len(link.members))
+    let mut rows = match take prior {
+        Some(layout.Prior(rows: take saved, ..)) if link.reused => take saved,
+        _ => list.with_capacity(list.len(link.members)),
+    }
     let mut runtime: List[Routine] = []
     let ops = feature_ops()
     let names = direct.host_names()
@@ -273,26 +400,64 @@ pkg fn save_image(
                 check.digest_bytes(item.bytes),
             )
         }
-        ir.push(
-            mut rows,
-            layout.Slot(
-                origin: item.header.origin,
-                code_off: link.starts[i],
-                code_len: list.len(item.bytes),
-                slot_cap: link.cells[i] * link.plan.cell,
-                digest: code_digest,
-                definitions: layout.symbols_at(item),
-                sections: ir.dup(item.sections),
-                patches: ir.dup(item.refs),
-                literals: ir.dup(item.exec.literals),
-                frame: item.exec.frame,
-                guarded: item.exec.guarded,
-                cpu_features: features,
-                has_opens_point: points,
-                fde: None,
-                cu_idx: None,
-            ),
+        if i < list.len(rows)
+            && i > 0
+            && i < list.len(s.features)
+            && s.features[i].matches
+            && rows[i].sections == item.sections {
+            // The patches were rebound in place for this link. Keep their allocation.
+            rows[i].origin = item.header.origin
+            rows[i].code_key = s.features[i].code_key
+            rows[i].lines = s.features[i].lines
+            rows[i].code_off = link.starts[i]
+            rows[i].slot_cap = link.cells[i] * link.plan.cell
+            rows[i].frame = item.exec.frame
+            rows[i].guarded = item.exec.guarded
+            rows[i].fde = None
+            rows[i].cu_idx = None
+            if rows[i].literals != item.exec.literals {
+                rows[i].literals = ir.dup(item.exec.literals)
+            }
+            if list.len(item.defs) != 1 || list.len(rows[i].definitions) != 1 {
+                rows[i].definitions = layout.symbols_at(item)
+            } else {
+                let d = item.defs[0]
+                rows[i].definitions[0] = (d.symbol, item.sections[d.section].start + d.offset)
+            }
+            continue
+        }
+        let row = layout.Slot(
+            origin: item.header.origin,
+            code_off: link.starts[i],
+            code_len: list.len(item.bytes),
+            slot_cap: link.cells[i] * link.plan.cell,
+            digest: code_digest,
+            code_key: if i > 0 && i < list.len(s.features) {
+                s.features[i].code_key
+            } else {
+                [0; 8]
+            },
+            lines: if i > 0 && i < list.len(s.features) {
+                s.features[i].lines
+            } else {
+                line_key(item)
+            },
+            definitions: layout.symbols_at(item),
+            sections: ir.dup(item.sections),
+            patches: ir.dup(item.refs),
+            literals: ir.dup(item.exec.literals),
+            frame: item.exec.frame,
+            guarded: item.exec.guarded,
+            cpu_features: features,
+            has_opens_point: points,
+            fde: None,
+            cu_idx: None,
         )
+        if i < list.len(rows) {
+            rows[i] = take row
+        } else {
+            ir.push(mut rows, take row)
+        }
         if i >= s.runtime_start {
             let mut fields: List[u32] = []
             for r in item.refs {
@@ -313,6 +478,8 @@ pkg fn save_image(
         }
     }
     SavedImage(
+        stack: ir.dup(s.stack),
+        plan: SourcePlan(layout: [], files: [], shape: [], reach: None, sources: (0, 0)),
         sha256: take digest,
         shell_digest: take shell,
         flags: option.unwrap(s.build_flags),
@@ -321,6 +488,8 @@ pkg fn save_image(
         text: text,
         data: data,
         prefix: prefix,
+        frames: (0, 0),
+        header: (0, 0),
         dead_bytes: link.dead_bytes,
         entry_name_row: link.members[0].header.origin,
         runtime_start: s.runtime_start,
@@ -330,4 +499,22 @@ pkg fn save_image(
         units: [],
         task_sources: map.new(),
     )
+}
+
+// The declaration walk reads the written names and types of the emitted
+// definitions. Only the authenticated image's matching plan carries a count.
+pub fn build_reach(mut s: Session, m: source.syntax.Module, c: check.Checked) -> check.BuildReach {
+    if option.is_none(s.build_flags) {
+        return check.build_reach(m, c, s.inputs.index)
+    }
+    if let Some(table) = view s.saved_image {
+        if let Some((bodies, decls)) = table.plan.reach {
+            return check.BuildReach(bodies: bodies, declarations: decls)
+        }
+    }
+    let report = check.build_reach(m, c, s.inputs.index)
+    if let Some(mut table) = s.saved_image {
+        table.plan.reach = Some((report.bodies, report.declarations))
+    }
+    report
 }

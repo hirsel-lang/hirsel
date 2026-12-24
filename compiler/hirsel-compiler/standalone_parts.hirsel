@@ -14,6 +14,7 @@ type Stretch: plain {
 }
 
 type ImageParts {
+    frames: Option[PriorFrames],
     sources: Bytes,
     units: List[DebugUnit],
     unwind: List[UnwindFde]
@@ -73,6 +74,10 @@ fn next_row(data: Bytes, mut at: u64) -> List[u64] {
 }
 
 fn put_unit_part(mut out: Bytes, u: DebugUnit, unwind: List[UnwindFde]) {
+    ir.put_word_le(mut out, u.bases.0)
+    ir.put_word_le(mut out, u.bases.1)
+    ir.put_word_le(mut out, u.bases.2)
+    put_sized_bytes(mut out, u.bindings)
     put_sized_bytes(mut out, u.stamp)
     ir.put_word_le(mut out, list.len(u.files))
     for (path, origin) in u.files {
@@ -95,6 +100,8 @@ fn put_unit_part(mut out: Bytes, u: DebugUnit, unwind: List[UnwindFde]) {
 }
 
 fn next_part(data: Bytes, mut at: u64, mut out: ImageParts) {
+    let bases = (next_word(data, mut at), next_word(data, mut at), next_word(data, mut at))
+    let bindings = next_sized(data, mut at)
     let stamp = next_sized(data, mut at)
     let mut files: List[(String, u64)] = ir.empty_list()
     for _ in 0u64 .. next_word(data, mut at) {
@@ -112,6 +119,8 @@ fn next_part(data: Bytes, mut at: u64, mut out: ImageParts) {
     ir.push(
         mut out.units,
         DebugUnit(
+            bases: bases,
+            bindings: take bindings,
             stamp: take stamp,
             files: take files,
             info: take info,
@@ -146,35 +155,70 @@ fn image_parts(
     tail: Option[SourceTail],
     hashes: List[Bytes],
     previous: Bytes,
+    plan: native.SourcePlan,
 ) -> ImageParts {
     let rows = stretches(link, prefix_len)
     let n = list.len(rows)
     let generated = check.generated_files(m)
     let unit = scoped fn(k: u64, mut lines: List[check.FileLines]) -> DebugUnit {
         let row = rows[k]
-        let stamp = unit_stamp(m, c, s, link, prefix_len, row, hashes, generated)
-        if let Some(take saved) = saved_unit(s, link, k, stamp, previous) {
+        let bindings = if list.is_empty(plan.shape) {
+            []
+        } else {
+            unit_bindings(m, c, s, link, prefix_len, row)
+        }
+        let stamp = if let Some(
+            table,
+        ) = view s
+            .saved_image && link.reused
+            && !list.is_empty(bindings)
+            && plan.shape == table.plan.shape
+            && k < list.len(table.units)
+            && table.units[k].bindings == bindings {
+            ir.dup(table.units[k].stamp)
+        } else {
+            unit_stamp(m, c, s, link, prefix_len, row, hashes, generated)
+        }
+        if let Some(take mut saved) = saved_unit(s, link, k, stamp, previous) {
+            saved.bindings = take bindings
             return take saved
         }
         let d = member_debug(m, c, s, link, prefix_len, mut lines, row.first, row.last, generated)
         let mut u = debug_unit(d, row.from, row.to)
+        u.bindings = take bindings
         u.stamp = take stamp
         take u
     }
     let mut out = ImageParts(
+        frames: None,
         sources: ir.empty_list(),
         units: ir.empty_list(),
         unwind: ir.empty_list(),
     )
+    if tasks && link.reused && option.is_none(view tail) {
+        if let Some(take data) = prior_sources(s, plan, previous) {
+            out.sources = take data
+        }
+    }
+    let make_sources = tasks && list.is_empty(out.sources)
     // The last job is the task sources.
     let mut costs: List[u64] = ir.empty_list()
     for row in rows {
         ir.push(mut costs, row.to - row.from + 1)
     }
-    if tasks {
+    if make_sources {
         ir.push(mut costs, list.len(m.source) / 4 + 1)
     }
-    let workers = native.par_width(list.len(costs), None)
+    // A hit only copies slices. Do not pack every unit and FDE into a
+    // worker message and immediately unpack them on the receiving side.
+    let workers = if link.reused
+        && !make_sources
+        && !list.is_empty(plan.shape)
+        && prior_plan(s, plan) {
+        1u64
+    } else {
+        native.par_width(list.len(costs), None)
+    }
     let owner = native.balance(costs, workers)
     // On a full link many workers read the same files. Build the line starts
     // once, then give each worker its own cursor and long-line cache.
@@ -205,7 +249,7 @@ fn image_parts(
                     put_unit_part(mut data, unit(k, mut lines), unwind)
                 }
             }
-            if tasks && owner[n] == w {
+            if make_sources && owner[n] == w {
                 image_sources(m, c, s, mut data, tail, hashes, previous)
             }
             take data
@@ -216,7 +260,7 @@ fn image_parts(
         for k in 0u64 .. n {
             next_part(made[owner[k]], mut at[owner[k]], mut out)
         }
-        if tasks {
+        if make_sources {
             let data = view made[owner[n]]
             out.sources = ir.dup(ir.slice_list(data, at[owner[n]], list.len(data)))
         }
@@ -225,6 +269,12 @@ fn image_parts(
     let mut lines: List[check.FileLines] = ir.empty_list()
     for k in 0u64 .. n {
         ir.push(mut out.units, unit(k, mut lines))
+    }
+    if link.reused && !make_sources {
+        if let Some(take frames) = prior_frames(s, link, prefix_len, arm, previous) {
+            out.frames = Some(take frames)
+            return take out
+        }
     }
     out
         .unwind = member_frames(
@@ -236,7 +286,7 @@ fn image_parts(
         Some(view s),
         previous,
     )
-    if tasks {
+    if make_sources {
         image_sources(m, c, s, mut out.sources, tail, hashes, previous)
     }
     take out
