@@ -163,7 +163,7 @@ The [TURN specification](turn.md) defines the sans-IO TURN client and relay, lon
 The [SFrame specification](sframe.md) defines the `sframe` package: RFC 9605 end-to-end media encryption with AES-128-GCM, the sender-key ratchet, a replay window, and a ranged framing that keeps codec headers clear and authenticated (built; `sframe@1`, v4; core `schedule.import_sframe` and law fixtures exist in-tree for v5/TLS-8 schedules, full rollout separate).
 The [packages specification](packages.md) defines `hirsel.lock`, local workspaces,
 library roots and package archives. The [App specification](app.md) defines single-file
-`app.hirsel` composition, discovery, checked plans, local tools, sites, and hosted releases
+`app.hirsel` composition, discovery, checked plans, sites, and hosted releases
 (APP-1 to APP-9). The [HDATA specification](hdata.md) defines the
 configuration language and `hirsel.hdata` schemas.
 The [Unicode text specification](unicode.md) defines std's Unicode character classification,

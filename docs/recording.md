@@ -237,7 +237,7 @@ before replay starts.
 | Entry point | Where recording starts |
 |---|---|
 | VOPR second witness | The second witness checks a journal. [Second witness](../core/tools/vopr_second_witness.py) |
-| `hirsel dev` | The dev launcher strips inherited recording variables and refuses `--record`. [Dev loop](spec/cli.md#dev-loop) |
+| `hirsel dev` | It strips inherited recording variables and refuses `--record`. [Dev loop](spec/cli.md#dev-loop) |
 | Serving incident | The launcher writes the tape to `recordings/<ID hex>.tape` in the group's directory and names it to the serving process at launch. For a single start, see [targeted capture](spec/launch.md#targeted-capture). A [retained incident](spec/launch.md#retained-incident-replay) requires a separate Store hold. |
 
 ## What a recording holds

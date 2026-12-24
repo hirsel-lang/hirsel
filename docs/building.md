@@ -381,7 +381,7 @@ profiling (`inspect`, `prof`, `explain primer`; [Profiling](spec/profiling.md)),
 (`serve`), SDK generation and RPC calls (`sdk ts`, `sdk json`, `sdk hirsel`,
 `sdk swift`, `sdk swift-remote`, `sdk rust-remote`, `sdk ts-protocol`, `sdk rust-protocol`,
 `call`), Store inspection, verification, backup and restore ([Place Store](place-store.md#backup-restore-and-operator-commands)),
-and platform hosting (`up`, `launcher`, `deploy`, `op decide`, `manifest show`;
+and platform hosting (`up`, `launcher run`, `deploy`, `op decide`, `manifest show`;
 [Deploy](DEPLOY.md), [Host bounds](launch-settings.md#host-metadata-bytes), [Launch](spec/launch.md), [CLI](spec/cli.md)).
 
 ## Compiler resource limits

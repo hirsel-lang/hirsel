@@ -770,26 +770,8 @@ and its spelling must pass through one of them.
 
 ### Preparing an archive for guest compilation
 
-A package may declare a guest archive module in its manifest. For example,
-`guest_archives: Some([("template", "guest")])` names the module `template`
-and selects the package bound by dependency alias `guest`. The head must have
-a scoped package name. The module name must be unique, and its logical source
-path `template.hirsel` must be free. The package resolver produces
-`template.archive() -> Bytes` from the head and its pinned transitive libraries.
-Toolchain imports resolve at the guest compiler as in §7. The generated module
-is package content and travels with the enclosing library or executable. Its source is
-`pub fn archive() -> Bytes { b"…" }` followed by LF, with each archive byte
-spelled as a lowercase four-character hex escape. Its archive uses §7 with
-dictionary-free, checksum-free Zstandard frames, a four-byte content size,
-a 128 KiB window and consecutive 128 KiB raw blocks (the final block contains
-the remainder). This produces the same module from every verified encoding
-of the dependency closure.
-Dev watches the ordinary workspace dependency inputs and rebuilds the archive
-when the content root changes. A package gives these bytes to `compiler.closure`.
-
 **The host fixes the closure.** The archive is the whole set of packages a guest
-can import. The host chooses it: a declared guest archive for a package of its
-workspace, or a file from `hirsel prepare-closure` for a published package. Guest
+can import. The host chooses it: a file from `hirsel prepare-closure`. Guest
 source declares no dependency, adds no package and reaches no registry or package
 store. An import outside the closure is an ordinary unresolved-import diagnostic.
 

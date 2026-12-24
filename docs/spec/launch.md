@@ -1585,7 +1585,7 @@ hirsel dev . --set host.registry.check.cpu_seconds=20 \
 
 At a project or workspace root, [`app.hirsel`](app.md#app-2-discovery-and-selection) declares
 the App's runnable entries (`app.entry`, `app.default`), hosted and local services (`app.host`,
-`app.local`, `app.local_program`), local tools (`app.tool`, `app.route_tool`), endpoints, and
+`app.local`, `app.local_program`), endpoints, and
 HTTP sites (`http.site`, `http.site_path`, `http.publish`).
 
 Selection follows [APP-2](app.md#app-2-discovery-and-selection) and the checked App plan
@@ -1663,10 +1663,8 @@ starting the session.
 While dev is running, `hirsel login STATE --local` with that directory selects the
 Catalog and replaces the `local` context. Before creating the child, set
 [retention](fleet.md#place-history-retention).
-Use `hirsel host quota set MEMBER --context local` with `--groups`, `--live` and
-all five fork allowances (`--fork-workers`, `--fork-capture-bytes`, `--fork-reseal-bytes`,
-`--fork-job-capture-bytes` and `--fork-job-reseal-bytes`). This replaces the entire
-quota. With no fork budget, `places.resolve_cut` answers `Busy` without starting work.
+The tenant's quota holds the fork budget. With no fork budget, `places.resolve_cut`
+answers `Busy` without starting work.
 
 **Edges.** A dev edge (lowered from published HTTP sites in
 [`app.hirsel`](app.md#app-7-interfaces-and-sites)) is a further client-facing listener, bound like
@@ -2088,10 +2086,9 @@ location without source text or paths. An install refusal reports its typed reas
 ## Platform host and launcher
 
 This section specifies how many programs from many authors are run on one machine. It was
-ratified as Agent Platform 2027, Topics 2 and 3 (2026-11-22). The launcher is built as
-`hirsel launcher` ("The launcher" below says which of its parts), and the platform host
-and its catalog as the store package's `platform` and `platform_main` modules. `hirsel up`
-starts the pair, and `hirsel deploy DIR`, `hirsel deploy` and `hirsel tape replay --state` are its
+ratified as Agent Platform 2027, Topics 2 and 3 (2026-11-22). "The launcher"
+below specifies the launcher. The platform host and its catalog are the store package's
+`platform` and `platform_main` modules. `hirsel up` starts the pair, and `hirsel deploy DIR`, `hirsel deploy` and `hirsel tape replay --state` are its
 operator clients ("The operator CLI" below). The cold-place wake contract they rely on is
 RUNNER-SPEC §14.
 
@@ -2414,11 +2411,6 @@ For a single-box install without an external bucket or controller, the launcher 
 control, worker, and restore credentials. The controller keeps its Store in the bucket;
 `platform.db` remains local. Fleet Places open through the journal, with no object cache
 or warmup budget against the loopback bucket.
-
-`hirsel dev launcher` also starts a single-box Fleet when invoked with
-`--set host.control_listen=IP:PORT` and `--operator-listen STATE/operator.sock`.
-Use a loopback IP and a nonzero port. It uses direct-child tracking and the same
-Catalog, controller, bucket, and journal as `hirsel host run`.
 
 Systemd completes startup after `hirsel host ready` observes answers from both the catalog
 and the local Fleet controller (failing immediately if `$MAINPID` exits early). For the
@@ -4397,7 +4389,7 @@ content-addressed: the code store, the image store and the assembly records, eac
 the hash of its own content (above). Such a file is either complete or absent after a crash,
 so keeping it is caching, not state. Its operations are these:
 
-`hirsel launcher --control SOCKET --state DIR` serves the control
+The launcher serves the control
 session of RUNNER-SPEC §14.5. It holds the launcher lock and the groups' listeners, starts
 children, and collects unused objects. `Bind` names the group and its listener address. An
 empty address binds no listener: a class child is bound so, from the turn that commits it,
@@ -5114,12 +5106,11 @@ The Linux service uses managed lifecycle. The development launcher tracks direct
   populated, epoll waits for a population change. The launcher reports `Ended` after
   observing `populated 0`, reaping any adopted descendants and removing the cgroup. An
   explicit kill targets the whole cgroup.
-- `hirsel dev launcher` uses direct-child tracking without creating or
-  recovering cgroups. The pidfd tracks and reaps the direct child; its descendants can
+- Direct-child tracking creates and recovers no cgroups. The pidfd tracks and reaps the direct child; its descendants can
   outlive it and can keep inherited descriptors open.
 
-**macOS** (macOS slice S12). macOS has no cgroups, so use the development launcher on macOS.
-It starts each child with
+**macOS** (macOS slice S12). macOS has no cgroups, so the launcher
+tracks direct children. It starts each child with
 `posix_spawn` in a new session (`POSIX_SPAWN_SETSID`), never with `fork`, tracks it with
 `EVFILT_PROC` registered in its kqueue before it can be reaped, and kills its process group.
 A child that exits before its watch is registered is reported at the next turn.
@@ -5130,7 +5121,7 @@ clone is a new file, and macOS charges about 130 ms on the first exec of a file.
 `posix_spawn` fixes the environment before the child has a PID, so a raw protocol service's
 `LISTEN_PID` names the launcher, its parent (net.md, inherited listener).
 A descendant that starts its own session escapes the group kill and can outlive `Ended`.
-That is the same limit as the Linux development launcher, stated here for operators. The
+That is the same limit as direct-child tracking on Linux, stated here for operators. The
 cgroup inventory a successor recovers, `cgroup.kill` and the `cgroup_lifecycle` law do not
 apply. Directory watches use `EVFILT_VNODE` on directory descriptors where Linux uses inotify.
 

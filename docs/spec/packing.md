@@ -447,7 +447,7 @@ An input that does not encode returns `Refused(Limit(Input))`. `adapt` is the en
 the worker runs.
 
 **Closure.** `compiler.closure(c, archive)` takes a Compiler grant and the bytes of a
-[declared guest archive or a verified archive file](packages.md#preparing-an-archive-for-guest-compilation).
+[verified archive file](packages.md#preparing-an-archive-for-guest-compilation).
 The archive carries every member of the verified closure, so all published
 dependency bytes come from it, and the handoff gives the guest compiler no
 filesystem or registry authority. The designation verifies the archive, checks its
