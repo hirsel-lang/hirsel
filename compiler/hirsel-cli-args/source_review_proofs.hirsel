@@ -1,0 +1,160 @@
+// A proof about machine code is one Lean export of over 100 MB, most of which is the same for every
+// function. The proof's file only lists the parts of the export in order. Each part is a file of
+// its own, compressed with Zstandard and named by the SHA-256 of what it unpacks to.
+
+const PROOF_HEAD: String = "hirsel machine proof v1"
+
+pub const MAX_PROOF_FILE_BYTES: u64 = 262144
+
+pub const MAX_EXPORT_BYTES: u64 = 268435456
+
+const PART_WINDOW: u64 = 8388608
+
+// The sizes of the parts that only one proof has. A part ends after a line that its own bytes
+// choose, so a changed export still has the parts on either side of the change.
+const LEAST_PART: u64 = 262144
+
+const MOST_PART: u64 = 4194304
+
+const PART_LINES: u64 = 8192
+
+pub type ProofPart: key {
+    // Proofs of different functions have it too, and anyone can export it from the pinned Lean
+    // sources. A part that is not shared is kept with the proof.
+    shared: bool,
+    bytes: u64,
+    sha256: String,
+}
+
+pub fn render_proof(parts: List[ProofPart]) -> String {
+    let mut out = "\(PROOF_HEAD)\n"
+    for p in parts {
+        let kind = if p.shared {
+            "shared"
+        } else {
+            "own"
+        }
+        string.push(mut out, "\(kind) \(p.bytes) \(p.sha256)\n")
+    }
+    take out
+}
+
+/// The parts that a proof's file lists: the shared ones, which start with `base`, and then at least
+/// one of its own.
+pub fn parse_proof(raw: Bytes, base: ProofPart) -> Result[List[ProofPart], String] {
+    let why = "it is not a machine proof that `hirsel optimize pack` wrote"
+    if list.len(raw) > MAX_PROOF_FILE_BYTES {
+        return Error(why)
+    }
+    let Ok(take said) = string.from_utf8(clone(raw)) else {
+        return Error(why)
+    }
+    let mut parts: List[ProofPart] = []
+    let mut total = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(said, at, "\n") {
+        if at != 0 && next <= string.byte_len(said) {
+            let Some((kind, rest)) = string.split_once(line, " ") else {
+                return Error(why)
+            }
+            let Some((size, sha256)) = string.split_once(rest, " ") else {
+                return Error(why)
+            }
+            let Ok(len) = int.parse_uint(size, 10) else {
+                return Error(why)
+            }
+            let shared = kind == "shared"
+            let late = shared && !list.is_empty(parts) && !parts[list.len(parts) - 1].shared
+            if late
+                || !cache_cli_core.verdict_is_hex64(sha256)
+                || len == 0
+                || len > MAX_EXPORT_BYTES - total
+                || !shared && len > MOST_PART {
+                return Error(why)
+            }
+            total += len
+            list.push(mut parts, ProofPart(shared: shared, bytes: len, sha256: clone(sha256)))
+        }
+        at = next
+    }
+    if list.is_empty(parts) || parts[list.len(parts) - 1].shared || render_proof(parts) != said {
+        return Error(why)
+    }
+    if parts[0] != base {
+        return Error("the proof does not start with this toolchain's `HirselMachine.Admission`")
+    }
+    Ok(take parts)
+}
+
+/// The largest file that a part is read from.
+pub fn packed_limit(part: ProofPart) -> u64 {
+    part.bytes + part.bytes / 128 + 1024
+}
+
+/// Appends to `out` what `file` unpacks to if that is exactly `part`.
+pub fn unpack_part(mut out: Bytes, part: ProofPart, file: Bytes) -> bool {
+    let start = list.len(out)
+    let held = result.is_ok(std.zstd.decode(mut out, file, part.bytes, PART_WINDOW))
+        && list.len(out) - start == part.bytes
+        && std.sha256.hex(list.slice(out, start, list.len(out))) == part.sha256
+    if !held {
+        list.truncate(mut out, start)
+    }
+    held
+}
+
+/// Compresses the bytes of one part.
+pub fn pack_part(data: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    std.zstd.encode(mut out, data, option.unwrap(std.zstd.checked_level(19u8)))
+    take out
+}
+
+/// Whether `file` is a part that a proof keeps for itself, under the name `sha256`.
+fn own_part(sha256: String, file: Bytes) -> bool {
+    let mut out: Bytes = []
+    result.is_ok(std.zstd.decode(mut out, file, MOST_PART, PART_WINDOW))
+        && std.sha256.hex(out) == sha256
+}
+
+/// Lists the parts of `export`. The shared ones end at the offsets in `shared`, in order.
+pub fn split_export(export: Bytes, shared: List[u64]) -> Result[List[ProofPart], String] {
+    let mut parts: List[ProofPart] = []
+    let mut from = 0u64
+    for end in shared {
+        list.push(mut parts, part_of(export, from, end, true))
+        from = end
+    }
+    let mut mark = 2166136261u64
+    for i in from .. list.len(export) {
+        mark = ((mark ^ int.widen(export[i])) * 16777619) & 0xffffffff
+        if export[i] != b'\n' {
+            continue
+        }
+        let size = i + 1 - from
+        if size > MOST_PART {
+            return Error("the export has a line that is too long")
+        }
+        // The low bits of this hash only depend on the low bits of each byte.
+        if size >= LEAST_PART && (mark >> 16) % PART_LINES == 0 || size > MOST_PART - 1048576 {
+            list.push(mut parts, part_of(export, from, i + 1, false))
+            from = i + 1
+        }
+        mark = 2166136261
+    }
+    if from < list.len(export) {
+        if list.len(export) - from > MOST_PART {
+            return Error("the export has a line that is too long")
+        }
+        list.push(mut parts, part_of(export, from, list.len(export), false))
+    }
+    Ok(take parts)
+}
+
+fn part_of(export: Bytes, from: u64, to: u64, shared: bool) -> ProofPart {
+    ProofPart(
+        shared: shared,
+        bytes: to - from,
+        sha256: std.sha256.hex(list.slice(export, from, to)),
+    )
+}

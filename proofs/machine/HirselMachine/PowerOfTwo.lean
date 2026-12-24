@@ -1,7 +1,6 @@
-import X86.Proofs.Encode.RoundTrip
 import HirselMachine.MachineCode
-import HirselMachine.Refinement
 import HirselMachine.Sha256
+import HirselMachine.Shared
 
 /-! A replacement for `member.is_power_of_two`. It asks whether `x ^ (x - 1)` is above `x - 1`, and
 takes the answer from the borrow of one compare. It has no branch, no frame and no store. -/
@@ -20,15 +19,6 @@ theorem code_digest : Sha256.digest code =
      '8', '0', '1', '6', '7', '9', '9', '5', '4', '8', '3', '6', '0', '8', 'a', '6'] by decide +kernel)
 
 def replacement : Candidate := ⟨code, [.rsi, .rdi], fun _ => 7⟩
-
-/-! ## Decoding -/
-
-/-- The bytes are one of the encodings that decode alike on every processor in 64-bit mode. -/
-def portable (bs : List Byte) (i : Instr) : Bool :=
-  (portableEncodings (Encode.baseline .long64 []) i).contains bs
-
-theorem decodes_of {bs i} (m : portable bs i = true) (cpu) : Decodes cpu bs i :=
-  fun _ => portableEncodingsDecode _ _ _ _ (Encode.extends_baseline rfl) (List.contains_iff_mem.1 m)
 
 /-- The code, with three choices left open so that wrong code goes through the same proof: the
 register for `x - 1`, the one that is cleared beside RAX, and SETBE for SETB. -/
@@ -61,13 +51,6 @@ def value (orEqual : Bool) (x : U64) : U64 :=
 def left (t : Table Gpr U64) (pred cleared : Gpr) (sp x v : U64) : Table Gpr U64 :=
   (((((t.set pred (x + -1#64)).set .rdi (x ^^^ (x + -1#64))).set .rax 0#64).set cleared 0#64).set
     .rax v).set .rsp (sp + 8#64)
-
-theorem get_same {t : Table Gpr U64} {g : Gpr} {v : U64} : (t.set g v).get g = v := by
-  simp [Table.get_set]
-
-theorem get_other {t : Table Gpr U64} {g i : Gpr} {v : U64} (other : i ≠ g) :
-    (t.set g v).get i = t.get i := by
-  simp [Table.get_set, other]
 
 theorem left_result {t pred cleared sp x v} : (left t pred cleared sp x v).get .rax = v :=
   (get_other (by decide)).trans get_same

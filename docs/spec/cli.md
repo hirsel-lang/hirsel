@@ -1169,8 +1169,9 @@ makes for that function. Repeat `--selection` for more functions. Nothing else a
 selection: no manifest, dependency, directory or environment variable does.
 
 A selection made [from a Lean proof](cli-tools.md#code-with-a-lean-proof) also needs that proof.
-Give it with `--proof FILE`, and repeat it for more proofs. The build reads what the theorem says
-and has con-leche check all of it, on every build.
+Give it with `--proof FILE`, and repeat it for more proofs. The build puts the proof together from
+[its files](cli-tools.md#the-files-of-a-proof), reads what the theorem says and has con-leche check
+all of it, on every build. It fetches none of those files.
 
 The build compiles every function again, proves the selected code again and compares it, and the
 failure records after it, with the bytes in the finished executable. What the selection file says
@@ -1183,8 +1184,8 @@ without `--selection` gives the compiler's own executable. It fails, with no out
   callers
 - the check finds an input for which the code does something else, or can't decide
 - two selections replace the same function
-- a proof is missing, belongs to no selection, is not accepted by con-leche, or is about other
-  code or another definition
+- a proof or a part of it is missing or damaged, or a proof belongs to no selection, is not accepted
+  by con-leche, or is about other code or another definition
 
 `--selection` needs a `--release` build of a package for x86-64 Linux. It goes with none of
 `--recipe`, `--emit`, `--remote`, `--workspace`, `--member`, `--product`, `--image`,
@@ -1201,7 +1202,7 @@ With `--json`, `native.assembly` has a row for each replaced function:
 | `file_offset`, `bytes` | Where the executable has the code, and its length. |
 | `verification` | `established`. Any other verdict fails the build. |
 | `derivation`, `method`, `scope`, `assumptions` | How the code was established: `translation-validation` compares it with the lowered body, `theorem` had a proof checked, and `stock-reencoding` rebuilds the compiler's own code with other encodings of the same instructions, listed in `choices`. |
-| `proof` | For a `theorem`, the SHA-256 of the proof's file. |
+| `proof` | For a `theorem`, the SHA-256 of the proof's file, which lists the SHA-256 of each part. |
 | `unchanged_inline_copies` | The functions that embed a copy of this one, which stays as the compiler makes it. |
 | `performance` | `unmeasured`. A shorter function is not always a faster one. |
 
@@ -1440,7 +1441,8 @@ The user cache root is an absolute `HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hir
 `$XDG_CACHE_HOME` is absolute, else `$HOME/.cache/hirsel` if `$HOME` supplies
 an absolute path. A build that needs the user cache refuses if none is
 available. The content store is `store` beneath that root (`packages` holds
-fetched packages and `guest-archives` holds guest archives). Every command
+fetched packages, `guest-archives` holds guest archives and `machine-proofs` holds what
+[proofs about machine code](cli-tools.md#the-files-of-a-proof) share). Every command
 that reads `HIRSEL_CACHE_DIR` refuses a relative value with
 `HIRSEL_CACHE_DIR must be absolute`; it never resolves it against the working
 directory, so `cache clean` and `cache gc` act on the same tree wherever they
@@ -2252,10 +2254,10 @@ holds the compiler store's path, files, bytes and capacity.
 export for CI. A configuration or signing key it cannot read exits 1.
 
 The user cache root (`HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel`, else
-`$HOME/.cache/hirsel`) keeps four directories: the compiler store with its
+`$HOME/.cache/hirsel`) keeps five directories: the compiler store with its
 package images (`store`), fetched packages and each registry's verified state (`packages`), guest
-archives assembled from package sources (`guest-archives`), and the private directories
-of running tests (`tests`). The self-hosted
+archives assembled from package sources (`guest-archives`), what proofs about machine code share
+(`machine-proofs`), and the private directories of running tests (`tests`). The self-hosted
 toolchain also keeps sealed build packs in `native-build-cache`, with
 `native-build-cache.key` and `native-build-cache.lock` beside it. Self-host
 staging and the native `check`, `build` and `test` share it across every
@@ -2265,7 +2267,7 @@ other absolute `--store`, and `test` only reads one. `hirsel cache clean` emptie
 them. Nothing else under the cache is Hirsel's.
 
 `hirsel cache stats [--json]` reports the files and their bytes in `native-build-cache`
-(under `store`), `packages`, `guest-archives` and the test pass cache (`test-passes`).
+(under `store`), `packages`, `guest-archives`, `machine-proofs` and the test pass cache (`test-passes`).
 `hirsel cache gc [--max-bytes N | --capacity N]` first removes the files of the saved history
 that no index names and that are over an hour older than the last save. It holds the store's
 lock for a few thousand files at a time, and leaves a history alone when one of its indexes
@@ -2275,7 +2277,7 @@ directory fits its capacity, then files from `guest-archives` until that directo
 does not. It prints, for each
 directory, the bytes and files freed and the bytes kept, and says when the kept bytes still exceed the limit: only packs and
 archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
-files. Sizes are file sizes, as in `cache stats`.
+files, nor the shared parts of a proof, which only `cache clean` removes. Sizes are file sizes, as in `cache stats`.
 The capacity is the one `native-build-cache/FORMAT` records, 20 GiB in a new store.
 Commands keep the shared store to it by themselves. Its saved history takes at most half.
 A command that stores a pack then removes others from that pack's directory, at most 16 at a

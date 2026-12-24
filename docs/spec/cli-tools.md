@@ -213,6 +213,8 @@ builds.
 | `hirsel optimize extract PACKAGE MODULE.FUNCTION[@INSTANCE] --release -o DRAFT [--json]` | Compiles the program as `hirsel build --release` does, and writes the function's code to the new directory `DRAFT`. It takes the build's `--entry`, `--grant`, `--dir`, `--package-store`, `--locked`, `--offline` and `--frozen`. It reads and writes no cache. |
 | `hirsel optimize inspect DRAFT [--json]` | Shows which function the draft is of, and whether its edited code can be used. It writes nothing. |
 | `hirsel optimize select DRAFT [--proof FILE] -o SELECTION [--json]` | Writes the edited code to `SELECTION`, for [`hirsel build --selection`](cli.md#selected-assembly). An unchanged draft and code that can't be used exit 1 and write no file. |
+| `hirsel optimize pack EXPORT --shared EXPORT -o PROOF [--json]` | Writes a Lean export as [a proof](#the-files-of-a-proof) for `--proof`. `--shared` names the export that every such proof starts with. |
+| `hirsel optimize fetch PROOF --from PLACE [--json]` | Gets the [missing or damaged parts](#getting-the-parts-of-a-proof) of a proof from a directory or an `https://` URL. |
 
 `extract` needs a function with code of its own. It refuses one that the program doesn't use and
 one that is only embedded in its callers, and says which it is.
@@ -274,8 +276,8 @@ theorem has to say that exactly these bytes may stand for this function as it is
 theorem mine : HirselMachine.Admits EvidenceData.bundle "bits.is_power_of_two" 1 "bool" [72, 141, …]
 ```
 
-`EvidenceData.bundle` is what Lean reads from the draft's `evidence.json`. `FILE` is the Lean export
-of the whole proof, compressed with Zstandard.
+`EvidenceData.bundle` is what Lean reads from the draft's `evidence.json`. `FILE` is what
+`hirsel optimize pack` makes of the Lean export of the whole proof.
 [Machine code that may replace a checked definition](../../proofs/machine/README.md) defines
 `Admits` and shows how to write and export a proof. One is about a function that takes up to six
 `u64`s, returns one number or `Bool` in a register, never fails and calls nothing. The code has the
@@ -283,6 +285,7 @@ limits above, apart from the amount of work, and the definition includes the fun
 its file.
 
 ```console
+$ hirsel optimize pack proof.ndjson --shared shared.ndjson -o power.proof
 $ hirsel optimize select draft --proof power.proof -o power.selection
 $ hirsel build app --release --selection power.selection --proof power.proof -o app.bin
 ```
@@ -291,6 +294,56 @@ This needs con-leche, the proof checker, in the toolchain.
 [Offline Recheck](../checked-ir-verification.md#offline-recheck-hirsel-verify---recheck) shows how
 to stage one with it. `hirsel update` keeps the proof
 [with the selection](#machine-code-with-a-lean-proof).
+
+##### The files of a proof
+
+The export of one proof is over 100 MB, and nearly all of it is the same for every function: what
+the checked IR and the processor mean, and lemmas about them. So a proof is several files:
+
+| File | Place | Size |
+| --- | --- | --- |
+| The proof, a text that lists its parts | Where `-o` puts it | Under 2 KB |
+| Its own parts | Beside the proof | 100 KB to 1 MB together |
+| The shared parts | `machine-proofs` in the [user cache](cli.md#portable-compilation-cache) | 12 MB, once for all proofs |
+
+```text
+hirsel machine proof v1
+shared 59318176 0b32177794b461e2d0ba421b1731b2c53a27fbe44593e6da6c43f45a841539b2
+shared 76040358 SHA256
+own 968414 SHA256
+```
+
+The parts, in this order, are the export. Each line has a part's length and the SHA-256 of its bytes
+before compression. The part's file has that SHA-256 as its name and is one Zstandard file of those
+bytes, whatever compressed it. The first part is always the statement that this toolchain accepts. An
+export may have 256 MiB, and a part that is not shared 4 MiB.
+
+A selection names a proof by the SHA-256 of its text, which fixes all the parts. A build puts the
+export together again from files with exactly those bytes, and con-leche checks all of it each time.
+Nothing remembers that a proof was once accepted.
+
+##### Getting the parts of a proof
+
+A build looks for each part beside the proof, and then for a shared one in the cache. It never uses
+the network for a part: if one is missing or damaged, it fails and names it. Then name a place that
+has the part:
+
+```console
+$ hirsel optimize fetch power.proof --from https://proofs.example.test/lean
+power.proof: fetched 2 of 3 parts, 11885041 bytes
+```
+
+`PLACE` is a directory, or an `https://` URL without redirects, that has each part under its SHA-256.
+`fetch` asks only for the parts that you don't have, checks the bytes of each, and puts shared parts in
+the cache and the others beside the proof. With every part here it uses no network, and it never uses
+it while `HIRSEL_OFFLINE` is `1`. A proof can't name a place itself.
+
+- **For colleagues or CI**, copy the files of the shared parts from the cache to any directory or static
+  server. They hold public material only. The parts of your own hold your function's checked definition and your
+  proof, so keep them, with the proof, where your source is.
+- **To send a proof as one directory**, copy the shared parts beside it too.
+- **To make the shared parts again**, export them from the same Lean sources. The names stay the same.
+  `hirsel cache clean` removes them from the cache.
 
 Library authors and compiler developers use the same operations from
 `local/hirsel_compiler`: `native.request_assembly` and `native.assembly_outcome` extract or
@@ -1566,8 +1619,10 @@ hirsel update --draft ../power-review/source --accept DIGEST -o ../tuned
 ```
 
 con-leche checks the proof in the trial and again in the acceptance, once in each. The review holds
-the proof, and the digest that you accept covers it. Acceptance puts it at
-`selections/proofs/SHA256`, which the review and `--plan` name. A build still takes both by name:
+the proof and its own parts, and the digest that you accept covers them. Acceptance puts each at
+`selections/proofs/SHA256`. The review and `--plan` name the proof there. The shared parts stay in
+the user cache, so a new checkout has to [get them](#getting-the-parts-of-a-proof) once. A build still
+takes the selection and the proof by name:
 
 ```sh
 cd ../tuned
@@ -1586,8 +1641,9 @@ isn't, the review lists the selection as a removal. You can then do one of two t
 - **Give the code up.** Accept with `--approve-removals`.
 
 A `--proof` that fails the check, or that no selection rests on, ends the trial. Acceptance removes a proof
-that nothing rests on any more. An edited proof is refused, and a deleted one has to be given again.
-One proof takes about 12 MB and a minute to check, so a few of them can need a larger `--budget`.
+that nothing rests on any more, with its own parts. An edited proof or part is refused, and a deleted
+one has to be given again. Without a shared part, no proof can be judged, so the trial ends and nothing
+is removed. One proof takes about a minute to check, so a few of them can need a larger `--budget`.
 
 #### Comparing two source files
 

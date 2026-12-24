@@ -1,46 +1,7 @@
-import HirselMachine.PowerOfTwo
-import HirselMachine.Rattle.Product
+import HirselMachine.Shared
 
 /-! A replacement for `order.total` in [`example`](../example). The definition multiplies each count
 by the price and adds the products. The code adds the counts and multiplies once. -/
-
-namespace X86.User.WpEnv
-open X86.Insn X86.Sem
-variable {s : WpEnv} {a : IntRegs} {x : InstrState} {g src : Gpr} {Q : IntRegs → Contents → Prop}
-  {y z : U64}
-
-/-- `mov r32, r32` clears the upper half, as every write of 32 bits does. -/
-theorem Computes.low (right : a.gpr.get src = y)
-    (k : Q (a.set g (Bits.zext 64 (Bits.zext 32 y))) x.mem) :
-    s.Computes (.move (.mov .b32 (.reg (.low g) (.reg (.low src))))) a x Q := by
-  subst right
-  rintro r _ rfl
-  exact ⟨rfl, _, rfl, k⟩
-
-theorem Computes.mask {bits : BitVec 32} (left : a.gpr.get g = y)
-    (k : ∀ f, f.df = a.flags.df →
-      Q { a.set g (Bits.zext 64 (Bits.zext 32 y &&& bits)) with flags := f } x.mem) :
-    s.Computes (.arithmetic (.alu .and .b32 (.inPlace (.reg (.low g) (.imm bits))) .set)) a x
-      Q := by
-  subst left
-  rintro r _ rfl
-  refine ⟨trivial, fun free _ => ?_⟩
-  cases free
-  · refine ⟨rfl, _, rfl, k _ ?_⟩
-    rfl
-  · refine ⟨trivial, fun _ _ => ⟨rfl, _, rfl, k _ ?_⟩⟩
-    rfl
-
-theorem Computes.add (left : a.gpr.get g = y) (right : a.gpr.get src = z)
-    (k : ∀ f, f.df = a.flags.df →
-      Q { a.set g (Bits.zext 64 (Bits.zext 32 y + Bits.zext 32 z)) with flags := f } x.mem) :
-    s.Computes (alu .add .b32 g src) a x Q := by
-  subst left right
-  rintro r _ rfl
-  refine ⟨rfl, _, rfl, k _ ?_⟩
-  rfl
-
-end X86.User.WpEnv
 
 namespace HirselMachine
 open X86 X86.User X86.Insn X86.User.WpEnv

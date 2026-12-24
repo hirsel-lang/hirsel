@@ -69,17 +69,44 @@ cp draft/evidence.json proofs/checked-ir/CheckedIR/evidence.json
 ```
 
 Write `EvidenceData.lean` as below, with the digests in that file. Edit `draft/function.s`, and
-prove `Admits` for its bytes. Then export the theorem. The first five names are the statement's
-own, which every proof starts with:
+prove `Admits` for its bytes. Then export the theorem after the names in
+[`shared-roots`](shared-roots), and pack it:
 
 ```bash
 lake build HirselMachine.Admitted
-lake env leanexport HirselMachine.Admitted -- HirselMachine.Admits propext Classical.choice \
-  Quot.sound Lean.opaqueId HirselMachine.admitted > proof.ndjson
-zstd -19 proof.ndjson -o power.proof
+lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > shared.ndjson
+lake env leanexport HirselMachine.Admitted -- $(cat shared-roots) HirselMachine.admitted > proof.ndjson
+hirsel optimize pack proof.ndjson --shared shared.ndjson -o power.proof
 hirsel optimize select draft --proof power.proof -o power.selection
 hirsel build app --release --selection power.selection --proof power.proof -o app.bin
 ```
+
+### What proofs share
+
+An export numbers its records in order, so two exports have the same bytes only up to the first name
+that differs. The names in `shared-roots` come first in every proof. The first five are the statement's
+own. The others are the lemmas in [`Shared.lean`](HirselMachine/Shared.lean) and
+[`Rules.lean`](HirselMachine/Rules.lean) that proofs about different functions use, with all they rest
+on: Rattle's encoder and its proofs, and the checked evaluator. No name there is about one function or
+one build's evidence.
+
+| | `is_power_of_two` | `order.total` |
+| --- | --- | --- |
+| Whole export | 141.1 MB | 136.3 MB |
+| Shared, once for both, in two files | 135.4 MB, or 12 MB compressed | the same bytes |
+| Only in this proof | 5.7 MB, or 0.6 MB compressed | 1.0 MB, or 0.1 MB compressed |
+
+`pack` checks that the export starts with the shared one. Then it writes the shared files to the user
+cache and the others beside `power.proof`, and `power.proof` lists them.
+[The files of a proof](../../docs/spec/cli-tools.md#the-files-of-a-proof) says how to give them to
+others. A proof with an older shared export still works, with that export's files.
+
+- **A proof that uses more** of Rattle or the evaluator than `shared-roots` reaches has that in its own
+  parts. If other functions need it too, put its lemma last in `shared-roots`, so that the files that
+  you have already stay the same up to there.
+- **A proof that you make again** after the function moved or its evidence changed keeps the parts before the
+  first change. So name your lemmas that don't depend on the evidence between `shared-roots` and the
+  theorem, such as `HirselMachine.total_runs` before `HirselMachine.totalAdmitted`.
 
 To keep the code and its proof through the updates of a customized package, give both to
 [`hirsel update`](../../docs/spec/cli-tools.md#machine-code-with-a-lean-proof).
@@ -88,8 +115,8 @@ The build refuses a proof whose first bytes are not the pinned export of `Hirsel
 `ADMISSION` in
 [`prepared_recheck_machine.hirsel`](../../tools/self-hosting/prepared_recheck_machine.hirsel) has its
 length and SHA-256. A change here, in `proofs/checked-ir` or in Rattle that alters what `Admits`
-means also changes that export. Make the new one with the same command, for
-`HirselMachine.Admission` and without the last name, and read the statement again before you pin it.
+means also changes that export. Make the new one from `HirselMachine.Admission` with the first five
+names of `shared-roots`, and read the statement again before you pin it.
 
 ## An example the compiler can't decide
 
@@ -125,10 +152,11 @@ jq -r '"import CheckedIR.ImportEvidence\nnamespace CheckedIR.EvidenceData\nload_
   draft/evidence.json > proofs/checked-ir/CheckedIR/EvidenceData.lean
 cd proofs/machine
 lake build HirselMachine.TotalAdmitted
-lake env leanexport HirselMachine.TotalAdmitted -- HirselMachine.Admits propext Classical.choice \
-  Quot.sound Lean.opaqueId HirselMachine.totalAdmitted > ../../total.ndjson
+lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > ../../shared.ndjson
+lake env leanexport HirselMachine.TotalAdmitted -- $(cat shared-roots) HirselMachine.total_runs \
+  HirselMachine.totalAdmitted > ../../total.ndjson
 cd ../..
-zstd -19 total.ndjson -o total.proof
+hirsel optimize pack total.ndjson --shared shared.ndjson -o total.proof
 hirsel optimize select draft --proof total.proof -o total.selection
 hirsel build proofs/machine/example --release --grant Stdout --selection total.selection \
   --proof total.proof -o total
