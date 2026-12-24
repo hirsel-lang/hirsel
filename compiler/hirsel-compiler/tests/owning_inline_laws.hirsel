@@ -61,7 +61,12 @@ fn a_list_literal_fixes_an_open_list_parameter() -> Result[(), ()] {
         #|fn count[D](c: C[D]) -> u64 { list.len(c.r) }
         #|fn n[T](xs: List[T]) -> u64 { list.len(xs) }
         #|
-    for body in ["count(wrap([\"workspace\"]))", "let x = wrap([1u64, 2])\n    count(x)", "n([\"a\", \"b\"])", "count(C(r: [\"w\"]))"] {
+    for body in [
+        "count(wrap([\"workspace\"]))",
+        "let x = wrap([1u64, 2])\n    count(x)",
+        "n([\"a\", \"b\"])",
+        "count(C(r: [\"w\"]))",
+    ] {
         assert(checked("\(decl)fn f() -> u64 {\n    \(body)\n}\n") == Ok(()))
     }
     let mixed = "\(decl)fn f() -> u64 {\n    n([\"a\", \"b\"])\n}\n"
@@ -214,7 +219,11 @@ fn inline_from_bytes_copies_exactly_the_expected_extent() -> Result[(), ()] {
         #|
     assert(rn_gave(source, 42, ""))
     let call = "fn read(b: Bytes) -> Option[Inline[u8, 3]] noalloc { inline.from_bytes(b) }\n"
-    assert(twins(swap(call, "u8", "u16"), call, "inline.from_bytes requires an Inline[u8, N] result payload"))
+    assert(twins(
+        swap(call, "u8", "u16"),
+        call,
+        "inline.from_bytes requires an Inline[u8, N] result payload",
+    ))
     Ok(())
 }
 
@@ -236,7 +245,8 @@ fn inline_copy_from_slice_checks_extent_and_copies_whole_values() {
         let ran = rn_run(swap(code, "3, src, 0", bad))
         assert(ran.result == None && ran.leaked == 0 && ran.out == "x")
     }
-    let example = "fn f(mut a: Inline[u8, 3], b: Inline[u8, 3]) noalloc { inline.copy_from_slice(mut a, 1, b, 2) }\n"
+    let example =
+        "fn f(mut a: Inline[u8, 3], b: Inline[u8, 3]) noalloc { inline.copy_from_slice(mut a, 1, b, 2) }\n"
     assert(result.is_ok(checked(example)))
     assert(result.is_err(checked(swap(example, "b: Inline[u8, 3]", "b: Inline[u8, 2]"))))
     assert(result.is_err(checked(swap(example, "mut a, 1", "a, 1"))))
@@ -371,4 +381,99 @@ fn monomorphized_generic_inline_word_callee_inlines_within_budget() {
     }
     assert(found_agreeing && found_match && found_spin)
     assert(rn_gave(source, 42, ""))
+}
+
+@test
+fn small_call_chains_and_counted_helpers_embed_without_recursive_expansion() {
+    let source =
+        #|fn leaf(x: i64) -> i64 { x + 1 }
+        #|fn fold(n: i64) -> i64 {
+        #|    let mut total = 0i64
+        #|    for i in 0i64 .. n { total += leaf(i) }
+        #|    total
+        #|}
+        #|fn use_fold(n: i64) -> i64 { fold(n) }
+        #|fn even(x: i64) -> bool { if x == 0 { true } else { odd(x - 1) } }
+        #|fn odd(x: i64) -> bool { if x == 0 { false } else { even(x - 1) } }
+        #|fn keep(x: i64) -> i64 { return x + 6 }
+        #|fn main() -> i64 { if even(8) { keep(use_fold(8)) } else { 1 } }
+        #|
+    let bodies = cost_bodies(source)
+    assert(direct_call_count(bodies[2]) == 0)
+    assert(direct_call_count(bodies[3]) == 1)
+    assert(direct_call_count(bodies[4]) == 1)
+    assert(direct_call_count(bodies[6]) == 2)
+    assert(direct_check.arm_plan(bodies[2], arm_plan_of(bodies[2])) == Ok(()))
+    assert(!list.is_empty(x86_selections(bodies[2])))
+    assert(rn_gave(source, 42, ""))
+}
+
+@test
+fn inline_cost_counts_only_live_ir_after_argument_specialization() {
+    let mut src =
+        "fn choose(x: i64, short: bool) -> i64 {\n    if short { return x + 2 }\n    let mut y = x\n"
+    for i in 0u64 .. 54 {
+        string.push(mut src, "    y = int.wrapping_mul(y, \(i + 2))\n")
+    }
+    string.push(
+        mut src,
+        "    y\n}\nfn known(x: i64) -> i64 { choose(x, true) }\nfn unknown(x: i64, b: bool) -> i64 { choose(x, b) }\nfn main() -> i64 { known(40) }\n",
+    )
+    let bodies = cost_bodies(src)
+    assert(direct_call_count(bodies[1]) == 0)
+    assert(direct_call_count(bodies[2]) == 1)
+    assert(rn_gave(src, 42, ""))
+}
+
+@test
+fn caller_growth_is_shared_by_sibling_calls() {
+    let mut src = "fn inc(x: i64) -> i64 { x + 1 }\nfn run(n: i64) -> i64 {\n    let mut x = n\n"
+    for _ in 0u64 .. 96 {
+        string.push(mut src, "    x = inc(x)\n")
+    }
+    string.push(mut src, "    x\n}\nfn main() -> i64 { run(-54) }\n")
+    let bodies = cost_bodies(src)
+    let calls = direct_call_count(bodies[1])
+    assert(calls > 0 && calls < 96)
+    assert(rn_gave(src, 42, ""))
+}
+
+@test
+fn embedded_loop_edits_relink_as_clean_images() {
+    let source =
+        #|fn total(n: i64) -> i64 {
+        #|    let mut s = 0i64
+        #|    for i in 0i64 .. n { s += i }
+        #|    s
+        #|}
+        #|fn other(x: i64) -> i64 { x }
+        #|fn main() -> i64 { total(7) + other(21) }
+        #|
+    let mut m = inc_read_units([("main", clone(source))])
+    let Ok(take c) = check.check(mut m) else {
+        fail("check")
+    }
+    let mut c = take c
+    assert(lower.unlisted_reads(mut m, mut c) == "")
+    let mut rs = main.resident_session()
+    let before = native_revision(mut rs, "standalone", source)
+    let changed = swap(source, "s += i", "s += i + 1")
+    let after = native_revision(mut rs, "standalone", changed)
+    assert(before.body != after.body)
+    let twice = swap(changed, "{ x }", "{ total(x) }")
+    let _ = native_revision(mut rs, "standalone", twice)
+    let restored = native_revision(mut rs, "standalone", source)
+    assert(before.body == restored.body)
+    let release = swap(
+        source,
+        "fn main() -> i64 { total(7) + other(21) }",
+        "pub fn main() -> Result[(), Exit] { assert(total(7) + other(21) >= 42); Ok(()) }",
+    )
+    let edit = swap(release, "s += i", "s += i + 1")
+    let (original, saved, _) = borrowed_release(release, [])
+    let (fresh, _, _) = borrowed_release(edit, [])
+    let (warm, next, _) = borrowed_release(edit, saved)
+    assert(original != fresh && fresh == warm)
+    let (again, _, _) = borrowed_release(release, next)
+    assert(again == original)
 }

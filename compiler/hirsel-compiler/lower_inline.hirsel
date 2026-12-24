@@ -94,7 +94,7 @@ fn note_inline_refusal(
             Profitability,
             "inline.body_too_large",
             evidence_kv_str("reason", why),
-            "reduce callee size or add post-simplify small-body IR inliner",
+            "reduce the expansion of the callee and its callees",
         ),
         "recursive_callee" => (
             SafetyLimit,
@@ -116,14 +116,14 @@ fn note_inline_refusal(
                     Unsupported,
                     "inline.body_has_loop",
                     evidence_kv_str("blocker", "loop"),
-                    "allow bounded loop-bearing callees in post-lower IR inliner",
+                    "use a counted interval or a simple while loop",
                 )
             } else if expr_kind == "call" {
                 (
                     Unsupported,
                     "inline.body_has_call",
                     evidence_kv_str("blocker", "call"),
-                    "allow non-recursive call-bearing callees in post-lower IR inliner",
+                    "separate unsupported work from the helper",
                 )
             } else {
                 (
@@ -157,6 +157,199 @@ fn note_inline_refusal(
         id,
         "direct_call",
     )
+}
+
+const INLINE_GROWTH: u64 = 256
+
+fn inline_cost(b: ir.Body) -> u64 {
+    let reached = reached_blocks(b)
+    let mut cost = 0u64
+    for i in 0u64 .. list.len(b.blocks) {
+        if !reached[i] {
+            continue
+        }
+        let block = b.blocks[i]
+        cost += 1
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            cost += match b.insts[k] {
+                ir.Const(..) => 0,
+                ir.Call(..) => 5,
+                _ => 1,
+            }
+        }
+    }
+    cost
+}
+
+fn trial_cost(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    values: List[List[ir.ValueId]],
+    indirect: List[bool],
+) -> Option[u64] {
+    let result = signature_of(c, mut l.program, target).result
+    let mut inputs = 0u64
+    for i in 0u64 .. list.len(values) {
+        inputs += if indirect[i] {
+            1
+        } else {
+            list.len(values[i])
+        }
+    }
+    if inputs > 32 {
+        return None
+    }
+    let trace = replace(mut l.program.forward.trace, false)
+    let source_base = replace(mut l.program.source_base, 0)
+    let indexed = l.program.indexed
+    let helpers = list.len(l.program.helpers)
+    for i in 1u64 .. list.len(l.locals) {
+        l.program.positions[l.locals[i].id] = 0
+    }
+    let mut trial = fresh(c, result, replace(mut l.program, blank()))
+    trial.unwind = l.unwind
+    let entry = block(mut trial, inputs)
+    trial.cur = Some(entry)
+    let params = params_of(trial, entry)
+    let mut next = 0u64
+    let mut args: List[List[ir.ValueId]] = []
+    let mut places: List[Place] = []
+    for i in 0u64 .. list.len(values) {
+        let mut words: List[ir.ValueId] = []
+        let mut at: Option[ir.ValueId] = None
+        if indirect[i] {
+            at = Some(params[next])
+            next += 1
+        } else {
+            for v in values[i] {
+                let x = match const_value(l, v) {
+                    Some(bits) => constant(mut trial, bits),
+                    None => params[next],
+                }
+                ir.push(mut words, x)
+                next += 1
+            }
+        }
+        ir.push(mut args, take words)
+        ir.push(mut places, Place(local: 0, at: at, offset: 0, byte: false))
+    }
+    let got = embedded(m, c, mut trial, target, args, places, indirect)
+    if let Ok(out) = view got {
+        ret(m, c, mut trial, out)
+    }
+    let (take body, _) = drafted(take trial, mut l.program)
+    for i in 1u64 .. list.len(l.locals) {
+        l.program.positions[l.locals[i].id] = i
+    }
+    l.program.source_base = source_base
+    l.program.forward.trace = trace
+    l.program.indexed = indexed
+    ir.truncate(mut l.program.helpers, helpers)
+    if let Error(_) = view got {
+        return None
+    }
+    match simplify(body) {
+        Ok(Simplified(body: Some(b), ..)) => Some(inline_cost(b)),
+        Ok(_) => Some(inline_cost(body)),
+        Error(_) => None,
+    }
+}
+
+fn profitable_inline(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    values: List[List[ir.ValueId]],
+    indirect: List[bool],
+) -> bool {
+    let facts = leaf_facts(m, c, mut l.program, target)
+    let tier: u64 = int.widen(facts / LEAF_COST)
+    let mut limit = 44u64
+    if facts & LEAF_SINGLE != 0 {
+        limit += 12
+    }
+    for frame in l.loops {
+        if !frame.is_block && limit < 72 {
+            limit += 16
+        }
+    }
+    let mut constants = 0u64
+    for arg in values {
+        for v in arg {
+            if constants < 4 && const_value(l, v) != None {
+                constants += 1
+            }
+        }
+    }
+    limit += constants * 4
+    let remaining = INLINE_GROWTH - l.growth
+    let cap = if remaining < limit {
+        remaining
+    } else {
+        limit
+    }
+    if list.len(l.exits) >= 8 {
+        if l.program.forward.trace {
+            push_decision(
+                mut l.program.decisions,
+                l.at,
+                "direct_inlining",
+                "missed",
+                "inline",
+                "inline_depth",
+                SafetyLimit,
+                evidence_cap("depth", list.len(l.exits) + 1, 8),
+                6,
+                0,
+                1,
+                "reduce nested calls",
+                "inline.depth_limit",
+                "direct_call",
+            )
+        }
+        return false
+    }
+    let cost = if cap == 0 {
+        1u64
+    } else if tier != 0 {
+        tier * 3
+    } else if l.program.tasks {
+        32u64
+    } else {
+        let Some(cost) = trial_cost(m, c, mut l, target, values, indirect) else {
+            if l.program.forward.trace {
+                note_inline_refusal(m, c, mut l, target, "unpriced_body", None)
+            }
+            return false
+        }
+        cost
+    }
+    if cost <= cap {
+        l.growth += cost
+        return true
+    }
+    if l.program.forward.trace {
+        push_decision(
+            mut l.program.decisions,
+            l.at,
+            "direct_inlining",
+            "missed",
+            "inline",
+            "inline_growth",
+            Profitability,
+            evidence_cap("estimated_instructions", cost, cap),
+            6,
+            0,
+            1,
+            "reduce the live callee body or caller expansion",
+            "inline.body_too_large",
+            "direct_call",
+        )
+    }
+    false
 }
 
 // Whether this call is lowered as the callee's body.
@@ -207,6 +400,12 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         if l.program.forward.trace {
             let (why, blocker) = check.inline_refusal(m, c, target)
             note_inline_refusal(m, c, mut l, target, why, blocker)
+        }
+        return false
+    }
+    if l.program.tasks && !takes_no_step(m, c, mut l.program, target) {
+        if l.program.forward.trace {
+            note_inline_refusal(m, c, mut l, target, "callee_takes_step", None)
         }
         return false
     }
