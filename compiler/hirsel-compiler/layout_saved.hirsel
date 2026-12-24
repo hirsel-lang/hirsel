@@ -1,0 +1,248 @@
+pub type Slot: codec {
+    origin: member.Symbol,
+    code_off: u64,
+    code_len: u64,
+    slot_cap: u64,
+    digest: Inline[u32, 8],
+    sections: List[member.Section],
+    definitions: List[(member.Symbol, u64)],
+    patches: List[member.Reference],
+    literals: List[member.LiteralUse],
+    frame: u64,
+    guarded: bool,
+    cpu_features: u64,
+    has_opens_point: bool,
+    fde: Option[(u64, u64)],
+    cu_idx: Option[u64],
+}
+
+pub type BodyFacts: key {
+    digest: Inline[u32, 8],
+    cpu_features: u64,
+    opens_point: bool,
+    matches: bool,
+}
+
+pub type Prior {
+    rows: List[Slot],
+    text: Bytes,
+    dead_bytes: u64,
+}
+
+pub fn by_pc(link: Link, pos: u64) -> u64 {
+    if list.is_empty(link.pc_order) {
+        pos
+    } else {
+        link.pc_order[pos]
+    }
+}
+
+fn physical(starts: List[u64]) -> List[u64] {
+    let mut keys: List[(u64, u64)] = list.with_capacity(list.len(starts))
+    for i in 0u64 .. list.len(starts) {
+        ir.push(mut keys, (starts[i], i))
+    }
+    list.sort_ordered(mut keys)
+    let mut out: List[u64] = list.with_capacity(list.len(starts))
+    for (_, i) in keys {
+        ir.push(mut out, i)
+    }
+    take out
+}
+
+pkg fn symbols_at(item: member.Member) -> List[(member.Symbol, u64)] {
+    let mut defs: List[(member.Symbol, u64)] = list.with_capacity(list.len(item.defs))
+    for d in item.defs {
+        ir.push(mut defs, (d.symbol, item.sections[d.section].start + d.offset))
+    }
+    take defs
+}
+
+type Windows {
+    starts: List[u64],
+    cells: List[u64],
+    size: u64,
+    dirty: List[bool],
+    moved: member.SymbolTable,
+    dead: u64,
+    ordered: bool,
+}
+
+fn windows(
+    plan: Plan,
+    members: List[member.Member],
+    old: Prior,
+    facts: List[BodyFacts],
+) -> Option[Windows] {
+    let n = list.len(members)
+    if n != list.len(old.rows) || n == 0 {
+        return None
+    }
+    let mut out = Windows(
+        starts: list.with_capacity(n),
+        cells: list.with_capacity(n),
+        size: list.len(old.text),
+        dirty: list.with_capacity(n),
+        moved: member.symbol_table(),
+        dead: old.dead_bytes,
+        ordered: true,
+    )
+    for i in 0u64 .. n {
+        let row = view old.rows[i]
+        let item = view members[i]
+        if row.code_off % plan.cell != 0
+            || row.slot_cap % plan.cell != 0
+            || row.code_off > list.len(old.text)
+            || row.slot_cap > list.len(old.text) - row.code_off {
+            return None
+        }
+        let mut align = plan.cell
+        let mut span = 1u64
+        for sec in item.sections {
+            if sec.align > align {
+                align = sec.align
+            }
+            let end = sec.start + sec.len + sec.zero
+            if end > span {
+                span = end
+            }
+        }
+        if align > 64 || span > LIMIT || item.header.target != members[0].header.target {
+            return None
+        }
+        let grows = span > row.slot_cap || row.code_off % align != 0
+        for j in 0u64 .. list.len(item.defs) {
+            let d = item.defs[j]
+            if grows
+                || j >= list.len(row.definitions)
+                || row.definitions[j] != (d.symbol, item.sections[d.section].start + d.offset) {
+                member.symbol_set(mut out.moved, d.symbol, i)
+            }
+        }
+        let mut start = row.code_off
+        let mut capacity = row.slot_cap / plan.cell
+        if grows {
+            if i == 0 {
+                return None
+            }
+            start = (out.size + align - 1) / align * align
+            capacity = (span + plan.cell - 1) / plan.cell
+            out.size = start + capacity * plan.cell
+            out.dead += row.slot_cap
+        }
+        if i > 0 && start < out.starts[i - 1] {
+            out.ordered = false
+        }
+        ir.push(mut out.starts, start)
+        ir.push(mut out.cells, capacity)
+        let same = if i > 0 && i < list.len(facts) {
+            facts[i].matches
+        } else {
+            row.digest == check.digest_bytes(item.bytes) && row.patches == item.refs
+        }
+        ir.push(mut out.dirty, grows || !same || row.sections != item.sections)
+    }
+    if out.size > LIMIT || out.dead * 100 > out.size * 15 || out.starts[0] != 0 {
+        return None
+    }
+    Some(take out)
+}
+
+fn retire(mut image: Bytes, row: Slot, arm: bool) {
+    if arm {
+        for k in 0u64 .. row.slot_cap / 4 {
+            ir.set_word_le(mut image, row.code_off + k * 4, 0xD4200000u32)
+        }
+    } else {
+        list.fill_slice(mut image, row.code_off, row.slot_cap, 0xCC)
+    }
+}
+
+fn link_members(
+    plan: Plan,
+    take members: List[member.Member],
+    owners: List[u64],
+    proved: bool,
+    previous: Option[Prior],
+    facts: List[BodyFacts],
+) -> Result[Link, LinkFault] {
+    let n = list.len(members)
+    let saved = match view previous {
+        Some(old) if list.is_empty(owners) => windows(plan, members, old, facts),
+        _ => None,
+    }
+    let reuse = option.is_some(view saved)
+    let mut w = match take saved {
+        Some(take v) => take v,
+        None => {
+            let (
+                take starts,
+                take cells,
+                size,
+            ) = place(plan, members, owners, proved, !list.is_empty(facts))?
+            Windows(
+                starts: take starts,
+                cells: take cells,
+                size: size,
+                dirty: [],
+                moved: member.symbol_table(),
+                dead: 0,
+                ordered: true,
+            )
+        },
+    }
+    let mut image: Bytes = list.with_capacity(w.size)
+    if let Some(old) = view previous && reuse {
+        ir.put_bytes(mut image, old.text)
+        if member.symbol_count(w.moved) > 0 {
+            for i in 0u64 .. n {
+                if w.starts[i] != old.rows[i].code_off {
+                    retire(mut image, old.rows[i], member.is_arm64(members[i].header.target))
+                }
+            }
+        }
+    }
+    let mut symbols = member.symbol_table()
+    let bindings = definitions(members, mut symbols)
+    let mut rewritten = 0u64
+    let mut patched = 0u64
+    for i in 0u64 .. n {
+        let dirty = !reuse || w.dirty[i]
+        if dirty {
+            write_window(mut image, plan, members, w.starts, w.cells, i)
+            rewritten += 1
+        } else if member.symbol_count(w.moved) == 0 {
+            continue
+        }
+        for r in 0u64 .. list.len(members[i].refs) {
+            let target = members[i].refs[r].target
+            if !dirty && member.symbol_get(w.moved, target) == None {
+                continue
+            }
+            let slot = option.unwrap_or(member.symbol_get(symbols, target), list.len(bindings))
+            let value = patch_value(bindings, slot, members, w.starts, i, r)?
+            if w.cells[i] != 0 {
+                write_value(mut image, members[i], w.starts[i], r, value)
+                patched += 1
+            }
+        }
+    }
+    let order = if w.ordered {
+        []
+    } else {
+        physical(w.starts)
+    }
+    let Windows(starts: take at, cells: take widths, dead: dead, ..) = take w
+    Ok(Link(
+        plan: plan,
+        starts: take at,
+        cells: take widths,
+        members: take members,
+        image: take image,
+        dead_bytes: dead,
+        pc_order: take order,
+        rewritten: rewritten,
+        patches: patched,
+        reused: reuse,
+    ))
+}

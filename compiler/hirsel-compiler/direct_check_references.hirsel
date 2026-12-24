@@ -1,0 +1,335 @@
+// Check the suffix in member order against the entire definition set.
+pub fn references(peers: List[member.Member], start: u64) -> Result[(), (u64, RefFault)] {
+    let mut idx = peer_index(peers, start, list.len(peers))
+    check_references(mut idx, peers)
+}
+
+fn check_references(mut idx: Index, peers: List[member.Member]) -> Result[(), (u64, RefFault)] {
+    for i in idx.start .. idx.end {
+        if let Error(f) = member.validate(peers[i]) {
+            return Error((i, Member(f)))
+        }
+        if member.is_arm64(peers[i].header.target) {
+            if let Error(f) = arm_references(peers[i], peers, idx) {
+                return Error((i, f))
+            }
+        } else if let Error(f) = x86_references(mut idx, peers, i, ir.empty_list()) {
+            return Error((i, f))
+        }
+    }
+    Ok(())
+}
+
+// A successful x86 scan proved that exec.insns is the entire ordered set
+// of instruction boundaries, including those no caller used in the old link.
+fn checked_boundary(offsets: List[u64], at: u64) -> bool {
+    let mut lo = 0u64
+    let mut hi = list.len(offsets)
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        if offsets[i] == at {
+            return true
+        }
+        if offsets[i] < at {
+            lo = i + 1
+        } else {
+            hi = i
+        }
+    }
+    false
+}
+
+fn seed_x86(mut facts: CodeFacts, m: member.Member) {
+    list.reserve(mut facts.boundaries, list.len(m.defs))
+    for d in m.defs {
+        ir.push(mut facts.boundaries, checked_boundary(m.exec.insns, d.offset))
+    }
+    facts.prefix = list.len(m.refs)
+    facts.decoded = true
+}
+
+// Take the code of the functions in `checked` as an earlier link of this compiler proved it. The
+// addresses of static records are the only bytes a build writes into it, so each has to be the
+// immediate of an instruction that loads a constant: then no value of it changes the proof.
+fn seed_checked(mut idx: Index, peers: List[member.Member], checked: List[u32]) -> u64 {
+    let mut known: Map[u32, bool] = map.new()
+    map.reserve(mut known, list.len(checked))
+    for id in checked {
+        ir.map_insert(mut known, id, true)
+    }
+    let mut n = 0u64
+    for i in 0u64 .. list.len(peers) {
+        let m = view peers[i]
+        let member.Function(id) = m.header.origin else {
+            continue
+        }
+        if !idx.code[i].decoded
+            && m.header.target == member.X86_64Linux
+            && map.contains(known, id)
+            && literals_load(m) {
+            seed_x86(mut idx.code[i], m)
+            n += 1
+        }
+    }
+    n
+}
+
+// Whether every static record address in `m` is the immediate of a `mov r32, imm32`.
+fn literals_load(m: member.Member) -> bool {
+    for u in m.exec.literals {
+        let at = u.field
+        if at == 0 || at > list.len(m.bytes) || m.bytes[at - 1] & 0xF8 != 0xB8 {
+            return false
+        }
+        if !checked_boundary(m.exec.insns, at - 1)
+            && !(at > 1 && m.bytes[at - 2] == 0x41 && checked_boundary(m.exec.insns, at - 2)) {
+            return false
+        }
+    }
+    true
+}
+
+// Only successful local proofs can be installed out of order. A bad member
+// is decoded on demand, so a forward reference still reports the caller's
+// fault first and a site's own fault stays at its original position.
+fn seed_parallel(mut idx: Index, peers: List[member.Member], reused: u64) {
+    let n = list.len(peers)
+    let workers = native.worker_count(n - reused)
+    if workers < 2 {
+        return
+    }
+    let mut costs: List[u64] = list.with_capacity(n)
+    let mut pending = 0u64
+    for i in 0u64 .. n {
+        let cost = if !idx.code[i].decoded && peers[i].header.target == member.X86_64Linux {
+            pending += 1
+            list.len(peers[i].bytes) + 1
+        } else {
+            0u64
+        }
+        ir.push(mut costs, cost)
+    }
+    if pending < 2 {
+        return
+    }
+    let owner = native.balance(costs, workers)
+    let Some(take results) = native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut ok: Bytes = []
+            for i in 0u64 .. n {
+                if owner[i] != w {
+                    continue
+                }
+                let m = view peers[i]
+                let mut facts = CodeFacts(decoded: false, boundaries: [], prefix: 0, fault: None)
+                if result.is_ok(member.validate(m))
+                    && result.is_ok(decode_local(mut facts, m, true))
+                    && facts.fault == None {
+                    ir.put_word_le(mut ok, i)
+                }
+            }
+            take ok
+        },
+    ) else {
+        return
+    }
+    for buf in view results {
+        for k in 0u64 .. list.len(buf) / 8 {
+            let i: u64 = ir.word_le(buf, k * 8)
+            seed_x86(mut idx.code[i], peers[i])
+        }
+    }
+}
+
+// Whether every member and all that it refers to is right. A no says nothing about the fault: the
+// check in member order reports it, so a refusal is the same at any worker count.
+fn references_hold(mut idx: Index, peers: List[member.Member]) -> bool {
+    let n = list.len(peers)
+    let mut costs: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        if peers[i].header.target != member.X86_64Linux
+            || result.is_err(decode_peer(mut idx, peers, i))
+            || idx.code[i].fault != None {
+            return false
+        }
+        ir.push(mut costs, list.len(peers[i].refs) + list.len(peers[i].exec.insns) / 16 + 1)
+    }
+    let workers = native.worker_count(n)
+    let ends = native.even_blocks(costs, workers)
+    let Some(take held) = native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let first = if w == 0 {
+                0u64
+            } else {
+                ends[w - 1]
+            }
+            if members_hold(idx, peers, first, ends[w]) {
+                [1u8]
+            } else {
+                []
+            }
+        },
+    ) else {
+        return members_hold(idx, peers, 0, n)
+    }
+    for buf in view held {
+        if list.is_empty(buf) {
+            return false
+        }
+    }
+    true
+}
+
+fn members_hold(idx: Index, peers: List[member.Member], from: u64, to: u64) -> bool {
+    for i in from .. to {
+        if !member_holds(idx, peers, i) {
+            return false
+        }
+    }
+    true
+}
+
+// `check_references` of member `i` once every member is decoded without a fault.
+fn member_holds(idx: Index, peers: List[member.Member], i: u64) -> bool {
+    let m = view peers[i]
+    if result.is_err(member.validate(m)) {
+        return false
+    }
+    for r in 0u64 .. idx.code[i].prefix {
+        match code_target(idx, peers, m, r) {
+            Ok((p, def)) if idx.code[p].boundaries[def] => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn checked_references(
+    peers: List[member.Member],
+    checked: List[u32],
+) -> Result[u64, (u64, RefFault)] {
+    check_link(peers, checked, list.len(peers), None, [])
+}
+
+// Reuse a checked edge only when every possible destination is still the unique
+// instruction at the start of the same code row. Recheck new callers against this link.
+fn saved_edges(
+    mut idx: Index,
+    peers: List[member.Member],
+    rows: List[layout.Slot],
+    facts: List[layout.BodyFacts],
+) -> bool {
+    if list.len(rows) != list.len(peers) {
+        return false
+    }
+    for i in 0u64 .. list.len(peers) {
+        let item = view peers[i]
+        if item.header.target != member.X86_64Linux
+            || list.len(item.defs) != 1
+            || list.len(rows[i].definitions) != 1
+            || item.defs[0].role != member.Code
+            || item.defs[0].offset != 0
+            || item.defs[0].section != 0
+            || rows[i].definitions[0] != (item.defs[0].symbol, 0u64)
+            || list.is_empty(item.exec.insns)
+            || item.exec.insns[0] != 0 {
+            return false
+        }
+    }
+    if member.symbol_count(idx.symbols) != list.len(peers) {
+        return false
+    }
+    for i in 0u64 .. list.len(peers) {
+        if i > 0
+            && i < list.len(facts)
+            && facts[i].matches
+            && idx.code[i].decoded
+            && idx.code[i].fault == None
+            && rows[i].sections == peers[i].sections
+            && rows[i].frame == peers[i].exec.frame
+            && rows[i].guarded == peers[i].exec.guarded {
+            continue
+        }
+        if result.is_err(member.validate(peers[i]))
+            || result.is_err(x86_references(mut idx, peers, i, [])) {
+            return false
+        }
+    }
+    true
+}
+
+fn check_link(
+    peers: List[member.Member],
+    checked: List[u32],
+    proved_from: u64,
+    previous: Option[layout.Prior],
+    facts: List[layout.BodyFacts],
+) -> Result[u64, (u64, RefFault)] {
+    let mut idx = peer_index(peers, 0, list.len(peers))
+    let mut reused = seed_checked(mut idx, peers, checked)
+    for i in proved_from .. list.len(peers) {
+        if peers[i].header.target == member.X86_64Linux && !idx.code[i].decoded {
+            seed_x86(mut idx.code[i], peers[i])
+            reused += 1
+        }
+    }
+    if let Some(old) = view previous {
+        if saved_edges(mut idx, peers, old.rows, facts) {
+            return Ok(reused)
+        }
+    }
+    seed_parallel(mut idx, peers, reused)
+    if !references_hold(mut idx, peers) {
+        check_references(mut idx, peers)?
+    }
+    Ok(reused)
+}
+
+/// Members that one link checked, which cannot change before it places them.
+pub opaque type Proved {
+    members: List[member.Member],
+}
+
+pub fn proved(p: Proved) -> View[List[member.Member]] in p {
+    view p.members
+}
+
+pub fn take_proved(take p: Proved) -> List[member.Member] {
+    let Proved(members: take members) = take p
+    take members
+}
+
+/// Checks each of `peers` and all that they refer to, or gives them back with the fault.
+pkg fn prove(
+    take peers: List[member.Member],
+    checked: List[u32],
+    proved_from: u64,
+    previous: Option[layout.Prior],
+    facts: List[layout.BodyFacts],
+) -> Result[Proved, (List[member.Member], u64, RefFault)] {
+    match check_link(peers, checked, proved_from, previous, facts) {
+        Ok(_) => Ok(Proved(members: take peers)),
+        Error((i, f)) => Error((take peers, i, f)),
+    }
+}
+
+pub fn component_references(
+    peers: List[member.Member],
+    bindings: Map[member.Symbol, u64],
+) -> Result[(), (u64, RefFault)] {
+    let mut idx = peer_index(peers, 0, list.len(peers))
+    for i in 0u64 .. list.len(peers) {
+        let item = view peers[i]
+        if let Error(f) = member.validate(item) {
+            return Error((i, Member(f)))
+        }
+        let mut imports: List[bool] = ir.empty_list()
+        for r in item.refs {
+            ir.push(mut imports, option.is_some(ir.map_get(bindings, r.target)))
+        }
+        let _ = x86_references(mut idx, peers, i, imports) ?=> |f| (i, f)
+    }
+    Ok(())
+}

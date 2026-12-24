@@ -1,0 +1,256 @@
+type EditedImage {
+    image: Bytes,
+    facts: native.Lowering,
+    link: layout.Link,
+}
+
+fn image_edit(
+    text: String,
+    target: member.Target,
+    release: bool,
+    flags: String,
+    take facts: native.Lowering,
+    take previous: Bytes,
+) -> Result[EditedImage, ()] {
+    let raw = sd_noted_shell(target)
+    let shell = standalone.read_shell(target, raw) ?=> |_| ()
+    let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
+    let (m, c) = st_check_source(text)?
+    let mut s = native.incremental(code.describe(revision_fingerprint), native.empty_members())
+    s.omit_frames = release
+    native.resume_lowering(mut s, c, take facts)
+    native.development(mut s, flags, take previous)
+    let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
+    assert(standalone.verify_filled(raw, pin, image) == Ok(()))
+    let Some(link) = native.checked_link(s) else {
+        return Error(())
+    }
+    let linked = clone(link)
+    let saved = native.take_lowering(mut s)
+    let codec: std.codec.Codec[native.Lowering] = std.codec.of()
+    let mut wire: Bytes = []
+    let Ok(_) = std.codec.encode(codec, mut wire, saved) else {
+        return Error(())
+    }
+    let Ok(take restored) = std.codec.decode(codec, wire) else {
+        return Error(())
+    }
+    Ok(EditedImage(image: take image, facts: take restored, link: take linked))
+}
+
+fn edited_program(add: u64, steps: u64, count: u64) -> String {
+    let mut src = "fn value(x: i64) -> i64 {\n    let mut n = x + \(add)\n"
+    for i in 0u64 .. steps {
+        string.push(mut src, "    n = (n * 3 + \(i)) % 997\n")
+    }
+    string.push(
+        mut src,
+        "    return n\n}\nfn relay(x: i64) -> i64 { return value(x) + 1 }\nfn message() -> String { return \"",
+    )
+    for _ in 0u64 .. count {
+        string.push(mut src, "a")
+    }
+    string.push(
+        mut src,
+        "\" }\nfn main() -> i64 { relay(int.narrow(string.byte_len(message()))) }\n",
+    )
+    take src
+}
+
+@test
+fn saved_link_fit_digest_flags_and_release() -> Result[(), ()] {
+    let target = member.X86_64Linux
+    let a = edited_program(11, 1, 23)
+    let b = edited_program(12, 1, 23)
+    let cold = image_edit(a, target, false, "dev", native.no_lowering(), [])?
+    let edit = image_edit(b, target, false, "dev", clone(cold.facts), clone(cold.image))?
+    let clean = image_edit(b, target, false, "dev", native.no_lowering(), [])?
+    assert(edit.link.reused && edit.link.rewritten == 1 && edit.link.patches == 0)
+    assert(edit.link.starts == cold.link.starts && edit.link.dead_bytes == 0)
+    assert(edit.image != cold.image && edit.image == clean.image)
+    let mut corrupt = clone(cold.image)
+    let (_, at, _) = option.unwrap(sd_section(cold.image, ".text.hirsel"))
+    corrupt[at + list.len(native.entry_prefix())] ^= 1
+    let rejected = image_edit(b, target, false, "dev", clone(cold.facts), take corrupt)?
+    assert(!rejected.link.reused && rejected.image == clean.image)
+    let flags = image_edit(b, target, false, "other", clone(cold.facts), clone(cold.image))?
+    assert(!flags.link.reused && flags.image == clean.image)
+    let released = image_edit(b, target, true, "dev", clone(cold.facts), clone(cold.image))?
+    let release = image_edit(b, target, true, "dev", native.no_lowering(), [])?
+    assert(
+        !released.link.reused && released.link.dead_bytes == 0 && released.image == release.image,
+    )
+    Ok(())
+}
+
+fn check_moved_header(image: Bytes, dead: u64, cap: u64, moved: u64, caller: u64) {
+    let table = sd_word(image, 32, 8)
+    for i in 0u64 .. sd_word(image, 56, 2) {
+        let ph = table + 56 * i
+        if sd_word(image, ph, 4) != 0x6474E550 {
+            continue
+        }
+        let hdr = sd_word(image, ph + 8, 8)
+        let base = sd_word(image, ph + 16, 8)
+        let mut last = 0u64
+        let mut seen_body = false
+        let mut seen_caller = false
+        for j in 0u64 .. sd_word(image, hdr + 8, 4) {
+            let at = hdr + 12 + 8 * j
+            let pc = option.unwrap(member.offset_by(base, sd_signed(sd_word(image, at, 4), 32)))
+            assert((j == 0 || last < pc) && (pc < dead || pc >= dead + cap))
+            last = pc
+            if pc == moved || pc == caller {
+                let fde = option
+                    .unwrap(member.offset_by(base, sd_signed(sd_word(image, at + 4, 4), 32)))
+                assert(
+                    member.offset_by(fde + 8, sd_signed(sd_word(image, fde + 8, 4), 32))
+                        == Some(pc),
+                )
+                seen_body = seen_body || pc == moved
+                seen_caller = seen_caller || pc == caller
+            }
+        }
+        assert(seen_body && seen_caller)
+        return
+    }
+    fail("missing unwind header")
+}
+
+@test
+fn saved_link_growth_relocates_calls_frames_and_page_relative_data() -> Result[(), ()] {
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let small = edited_program(11, 1, 7)
+        let payload = if target == member.X86_64Linux {
+            6000u64
+        } else {
+            70000u64
+        }
+        let large = edited_program(11, 192, payload)
+        let cold = image_edit(small, target, false, "dev", native.no_lowering(), [])?
+        let moved = image_edit(large, target, false, "dev", clone(cold.facts), clone(cold.image))?
+        let link = view moved.link
+        let first = find_origin(link.members, member.Function(0))
+        let caller = find_origin(link.members, member.Function(1))
+        let at = cold.link.starts[first]
+        let cap = cold.link.cells[first] * cold.link.plan.cell
+        assert(link.reused && link.starts[first] == list.len(cold.link.image))
+        assert(link.dead_bytes == cap && link.starts[caller] == cold.link.starts[caller])
+        for i in 0u64 .. cap / 4 {
+            let word: u32 = list.word_le(link.image, at + i * 4)
+            assert(
+                word
+                    == if target == member.X86_64Linux {
+                        0xCCCCCCCCu32
+                    } else {
+                        0xD4200000u32
+                    },
+            )
+        }
+        let (base, file, size) = option.unwrap(sd_section(moved.image, ".text.hirsel"))
+        let (old_base, _, old_size) = option.unwrap(sd_section(cold.image, ".text.hirsel"))
+        let (data, _, _) = option.unwrap(sd_section(moved.image, ".hirsel_atom_data"))
+        assert(base > old_base && size > old_size + 4096)
+        let prefix = size - list.len(link.image)
+        check_moved_header(
+            moved.image,
+            base + prefix + at,
+            cap,
+            base + prefix + link.starts[first],
+            base + prefix + link.starts[caller],
+        )
+        if target == member.X86_64Linux {
+            assert(calls_land(link, caller))
+            assert(member.offset_by(base + 7, i32_at(moved.image, file + 3)) == Some(data))
+        } else {
+            let mut found = false
+            for r in link.members[caller].refs {
+                if r.target == member.Function(0) {
+                    let pc = link.starts[caller] + r.insn
+                    let delta = sd_signed(sd_word(link.image, pc, 4) & 0x3FFFFFF, 26) * 4
+                    assert(member.offset_by(pc, delta) == Some(link.starts[first]))
+                    found = true
+                }
+            }
+            assert(found)
+        }
+        let unit = if target == member.X86_64Linux {
+            1u64
+        } else {
+            4u64
+        }
+        assert(result
+            .is_err(sd_frame(
+            moved.image,
+            prefix + at,
+            list.len(cold.link.members[first].bytes),
+            unit,
+        )))
+        for k in [first, caller] {
+            let start = prefix + link.starts[k]
+            let len = link.members[k].sections[0].len
+            let (code, cie, fde) = sd_frame(moved.image, start, len, unit)?
+            if unit == 1 {
+                sd_rules(
+                    moved.image,
+                    code,
+                    len,
+                    cie,
+                    fde,
+                    1,
+                    7,
+                    6,
+                    16,
+                    8,
+                    [1, 4],
+                    1,
+                    [0xC9u8, 0xC3],
+                )
+            } else {
+                sd_rules(
+                    moved.image,
+                    code,
+                    len,
+                    cie,
+                    fde,
+                    4,
+                    31,
+                    29,
+                    30,
+                    0,
+                    [4, 8],
+                    4,
+                    sd_arm_exit(),
+                )
+            }
+            let (_, line) = sd_line_at(moved.image, base + start)?
+            assert(
+                line
+                    == sd_decl_line(
+                        large,
+                        if k == first {
+                            "fn value("
+                        } else {
+                            "fn relay("
+                        },
+                    ),
+            )
+        }
+        let larger = edited_program(11, 256, payload)
+        let compact = image_edit(
+            larger,
+            target,
+            false,
+            "dev",
+            clone(moved.facts),
+            clone(moved.image),
+        )?
+        let clean = image_edit(larger, target, false, "dev", native.no_lowering(), [])?
+        let holes = link.dead_bytes + link.cells[first] * link.plan.cell
+        let appended = clean.link.cells[first] * clean.link.plan.cell
+        assert(holes * 100 > (list.len(link.image) + appended) * 15)
+        assert(!compact.link.reused && compact.link.dead_bytes == 0)
+        assert(compact.image == clean.image)
+    }
+    Ok(())
+}

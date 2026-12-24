@@ -1,0 +1,315 @@
+pub type Region: key + codec {
+    off: u64,
+    len: u64,
+    vaddr: u64,
+}
+
+pub type ShellPatch: codec {
+    site: u64,
+    data_offset: u64,
+    addend: i64,
+    load: bool,
+    original: u64,
+}
+
+pub type Routine: codec {
+    metadata: member.Member,
+    fields: List[u32],
+}
+
+pub type SavedImage: codec {
+    sha256: Bytes,
+    shell_digest: Bytes,
+    target: member.Target,
+    flags: Digest,
+    tasks: bool,
+    text: Region,
+    data: Region,
+    prefix: u64,
+    dead_bytes: u64,
+    entry_name_row: member.Symbol,
+    runtime_start: u64,
+    runtime: List[Routine],
+    rows: List[layout.Slot],
+    shell_patches: List[ShellPatch],
+    task_sources: List[(Digest, u64, u64)],
+}
+
+pub fn previous_digest(facts: Lowering) -> Option[View[Bytes]] in facts {
+    let Some(table) = view facts.saved_image else {
+        return None
+    }
+    Some(view table.sha256)
+}
+
+pub fn development(mut s: Session, flags: String, take image: Bytes) {
+    if !s.omit_frames {
+        s.build_flags = Some(check.digest_bytes(string.as_bytes(flags)))
+        s.old_image = take image
+    }
+}
+
+fn opens_point(item: member.Member, names: List[String]) -> bool {
+    for r in item.refs {
+        if let member.Runtime(id) = r.target && id >= direct.HOST_FIRST {
+            let i: u64 = int.widen(id - direct.HOST_FIRST)
+            if i < list.len(names) && (names[i] == "memory_point" || names[i] == "memory_cache") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// A checked generic instance can have a different function number in the next check.
+// Its definition and the calls reaching it still occupy the same image rows.
+fn rebind_rows(mut old: layout.Prior, members: List[member.Member]) {
+    let n = list.len(members)
+    if n > list.len(old.rows) {
+        return
+    }
+    let mut renamed = member.symbol_table()
+    for i in 0u64 .. n {
+        let row = view old.rows[i]
+        let current = view members[i]
+        if list.len(row.definitions) != list.len(current.defs) {
+            return
+        }
+        for j in 0u64 .. list.len(current.defs) {
+            let from = row.definitions[j].0
+            let to = current.defs[j].symbol
+            if from == to {
+                continue
+            }
+            let member.Function(_) = from else {
+                return
+            }
+            let member.Function(id) = to else {
+                return
+            }
+            member.symbol_set(mut renamed, from, int.widen(id))
+        }
+    }
+    if member.symbol_count(renamed) == 0 {
+        return
+    }
+    for i in 0u64 .. list.len(old.rows) {
+        for j in 0u64 .. list.len(old.rows[i].patches) {
+            if let Some(id) = member.symbol_get(renamed, old.rows[i].patches[j].target) {
+                old.rows[i].patches[j].target = member.Function(ir.narrow(id))
+            }
+        }
+        if i < n {
+            for j in 0u64 .. list.len(old.rows[i].definitions) {
+                old.rows[i].definitions[j].0 = members[i].defs[j].symbol
+            }
+        }
+    }
+}
+
+fn link_features(
+    mut s: Session,
+    members: List[member.Member],
+    target: member.Target,
+) -> (u64, bool) {
+    if let Some(mut old) = s.old_link {
+        rebind_rows(mut old, members)
+    }
+    let ops = feature_ops()
+    let names = direct.host_names()
+    let mut mask = 0u64
+    let mut points = false
+    let mut facts: List[layout.BodyFacts] = []
+    for i in 0u64 .. list.len(members) {
+        let item = view members[i]
+        if s.build_flags == None {
+            mask = mask | member_features(item, target, ops)
+            points = points || opens_point(item, names)
+            continue
+        }
+        let digest = check.digest_bytes(item.bytes)
+        let (
+            bits,
+            opens,
+            same,
+        ) = if let Some(
+            old,
+        ) = view s
+            .old_link && i < list.len(old.rows)
+            && old.rows[i].digest == digest
+            && old.rows[i].patches == item.refs {
+            (old.rows[i].cpu_features, old.rows[i].has_opens_point, true)
+        } else {
+            (member_features(item, target, ops), opens_point(item, names), false)
+        }
+        mask = mask | bits
+        points = points || opens
+        ir.push(
+            mut facts,
+            layout.BodyFacts(digest: digest, cpu_features: bits, opens_point: opens, matches: same),
+        )
+    }
+    s.features = take facts
+    (mask, points)
+}
+
+fn demand_runtime(mut roots: Map[u32, bool], refs: List[member.Reference]) {
+    for r in refs {
+        if let member.Runtime(id) = r.target {
+            ir.map_insert(mut roots, id, true)
+        }
+    }
+}
+
+fn same_routines(rows: List[layout.Slot], members: List[member.Member]) -> bool {
+    let mut before: Map[u32, bool] = map.new()
+    let mut now: Map[u32, bool] = map.new()
+    for i in 0u64 .. list.len(members) {
+        demand_runtime(mut before, rows[i].patches)
+        demand_runtime(mut now, members[i].refs)
+    }
+    if map.len(now) != map.len(before) {
+        return false
+    }
+    for (id, _) in now {
+        if !map.contains(before, id) {
+            return false
+        }
+    }
+    true
+}
+
+fn restore_runtime(s: Session, mut members: List[member.Member]) -> bool {
+    let Some(old) = view s.old_link else {
+        return false
+    }
+    let Some(table) = view s.saved_image else {
+        return false
+    }
+    let first = table.runtime_start
+    if first != list.len(members) || first + list.len(table.runtime) != list.len(old.rows) {
+        return false
+    }
+    let mut changed = false
+    for i in 0u64 .. first {
+        if i > 0 && i < list.len(s.features) && s.features[i].matches {
+            continue
+        }
+        if old.rows[i].patches != members[i].refs {
+            changed = true
+            break
+        }
+    }
+    if changed && !same_routines(old.rows, members) {
+        return false
+    }
+    for i in 0u64 .. list.len(table.runtime) {
+        let routine = view table.runtime[i]
+        let row = view old.rows[first + i]
+        if row.patches != routine.metadata.refs {
+            ir.truncate(mut members, first)
+            return false
+        }
+        let mut item = ir.dup(routine.metadata)
+        item.bytes = ir.dup(ir.slice_list(old.text, row.code_off, row.code_off + row.code_len))
+        for k in 0u64 .. list.len(item.refs) {
+            let r = item.refs[k]
+            ir.set_word_le(
+                mut item.bytes,
+                item.sections[r.section].start + r.field,
+                routine.fields[k],
+            )
+        }
+        if check.digest_bytes(item.bytes) != row.digest {
+            ir.truncate(mut members, first)
+            return false
+        }
+        ir.push(mut members, take item)
+    }
+    true
+}
+
+pkg fn save_image(
+    s: Session,
+    link: layout.Link,
+    take digest: Bytes,
+    take shell: Bytes,
+    tasks: bool,
+    text: Region,
+    data: Region,
+    prefix: u64,
+    take patches: List[ShellPatch],
+) -> SavedImage {
+    let mut rows: List[layout.Slot] = list.with_capacity(list.len(link.members))
+    let mut runtime: List[Routine] = []
+    let ops = feature_ops()
+    let names = direct.host_names()
+    for i in 0u64 .. list.len(link.members) {
+        let item = view link.members[i]
+        let (features, points, code_digest) = if i > 0 && i < list.len(s.features) {
+            let facts = s.features[i]
+            (facts.cpu_features, facts.opens_point, facts.digest)
+        } else {
+            (
+                member_features(item, item.header.target, ops),
+                opens_point(item, names),
+                check.digest_bytes(item.bytes),
+            )
+        }
+        ir.push(
+            mut rows,
+            layout.Slot(
+                origin: item.header.origin,
+                code_off: link.starts[i],
+                code_len: list.len(item.bytes),
+                slot_cap: link.cells[i] * link.plan.cell,
+                digest: code_digest,
+                definitions: layout.symbols_at(item),
+                sections: ir.dup(item.sections),
+                patches: ir.dup(item.refs),
+                literals: ir.dup(item.exec.literals),
+                frame: item.exec.frame,
+                guarded: item.exec.guarded,
+                cpu_features: features,
+                has_opens_point: points,
+                fde: None,
+                cu_idx: None,
+            ),
+        )
+        if i >= s.runtime_start {
+            let mut fields: List[u32] = []
+            for r in item.refs {
+                ir.push(
+                    mut fields,
+                    ir.word_le::[u32](item.bytes, item.sections[r.section].start + r.field),
+                )
+            }
+            let metadata = member.Member(
+                header: item.header,
+                bytes: [],
+                sections: ir.dup(item.sections),
+                defs: ir.dup(item.defs),
+                refs: ir.dup(item.refs),
+                exec: ir.dup(item.exec),
+            )
+            ir.push(mut runtime, Routine(metadata: take metadata, fields: take fields))
+        }
+    }
+    SavedImage(
+        sha256: take digest,
+        shell_digest: take shell,
+        flags: option.unwrap(s.build_flags),
+        target: link.members[0].header.target,
+        tasks: tasks,
+        text: text,
+        data: data,
+        prefix: prefix,
+        dead_bytes: link.dead_bytes,
+        entry_name_row: link.members[0].header.origin,
+        runtime_start: s.runtime_start,
+        runtime: take runtime,
+        rows: take rows,
+        shell_patches: take patches,
+        task_sources: [],
+    )
+}

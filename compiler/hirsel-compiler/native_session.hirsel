@@ -151,10 +151,9 @@ pub type Inputs {
     guard: Digest,
     // What the last image of this program left, or else those of other programs left, and
     // whether this link starts from one of those.
-    left: List[SavedBase],
+    left: List[ProgramProofs],
     first: bool,
     lent: bool,
-    coder: Option[(LoweringEncoder, LoweringDecoder)],
     // Whether the next save keeps what earlier selections of a member's tests compiled.
     carry: bool,
     // The pages of earlier saves that the next one still names, and the keys they hold for it.
@@ -348,7 +347,12 @@ pub type Session {
     recording_plan: Bytes,
     recording_identity: Bytes,
     external_maps: bool,
-    placement: Option[(bool, layout.Link)],
+    saved_image: Option[SavedImage],
+    old_image: Bytes,
+    old_link: Option[layout.Prior],
+    build_flags: Option[Digest],
+    runtime_start: u64,
+    features: List[layout.BodyFacts],
     names: List[Digest],
     partition: Option[ReleasePartition],
     retain_ir: bool,
@@ -420,7 +424,6 @@ fn inputs(object: bool) -> Inputs {
         left: ir.empty_list(),
         first: false,
         lent: false,
-        coder: None,
         carry: false,
         kept: ir.empty_list(),
         held: ir.empty_list(),
@@ -438,7 +441,12 @@ pub fn session() -> Session {
         recording_plan: [],
         recording_identity: [],
         external_maps: false,
-        placement: None,
+        saved_image: None,
+        old_image: [],
+        old_link: None,
+        build_flags: None,
+        runtime_start: 0,
+        features: [],
         names: ir.empty_list(),
         partition: None,
         retain_ir: true,
@@ -478,10 +486,6 @@ pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
 pub type BodyEncoder = StaticFn[fn(ir.Body, u8) -> Option[Bytes]]
 
 pub type BodyDecoder = StaticFn[fn(Bytes) -> Option[ir.Body]]
-
-pub type LoweringEncoder = StaticFn[fn(Lowering) -> Option[Bytes]]
-
-pub type LoweringDecoder = StaticFn[fn(Bytes) -> Option[Lowering]]
 
 type MemberKey = ByDigest(Fingerprint) | ByEncoding(BodyEncoder, BodyDecoder)
 
@@ -1333,7 +1337,7 @@ fn publish(
         let _ = ir.map_remove(mut s.inputs.proofs, FnKey(id))
     }
     let mut ready = take next
-    // Move hits only once repair has succeeded. Until then the old link and
+    // Move hits only once linking has succeeded. Until then the old link and
     // its ordered inputs must still be usable after a refusal.
     for pair in shared {
         let (slot, old) = pair
@@ -1360,7 +1364,6 @@ fn publish(
         }
         if s.inputs.carry {
             ready.guard = s.inputs.guard
-            ready.coder = s.inputs.coder
             // Proofs of another program that this one has no use for stay with that program.
             if !s.inputs.lent {
                 carry_proofs(mut ready, mut s.inputs, members, mut wanted)
@@ -1557,16 +1560,19 @@ fn update_link(
 ) -> Result[Work, String] {
     let members = direct_check.proved(proved)
     let object = inputs.object
+    let dev = option.is_some(s.build_flags) && !s.omit_frames
     let compact = object
         && !list.is_empty(members)
         && members[0].header.target == member.X86_64Linux
-    let owners = if compact {
+    let owners = if compact && !dev {
         shared_bodies(inputs, members)
     } else {
         []
     }
     let mut cell = 64u64
-    if compact {
+    if dev {
+        cell = 16
+    } else if compact {
         cell = 16
         for item in members {
             for section in item.sections {
@@ -1577,37 +1583,12 @@ fn update_link(
         }
     }
     let plan = layout.Plan(cell: cell, fill: 0xCC)
-    let full = Work(full: true, rewritten: list.len(members), kept: 0)
     let target = if list.is_empty(members) {
         None
     } else {
         Some(members[0].header.target)
     }
-    let mut previous: Option[CheckedLink] = None
-    if s.inputs.object == object {
-        previous = replace(mut s.link, None)
-    }
-    let resident = option.is_some(view previous)
-    if !resident {
-        if let Some((mode, take saved)) = replace(mut s.placement, None) && mode == object {
-            previous = Some(CheckedLink(value: take saved))
-        }
-    }
-    if let Some(take last) = take previous {
-        let mut live = take last
-        let repaired = layout.repair_shared(mut live.value, plan, take proved, owners)
-        if resident || result.is_ok(repaired) {
-            s.link = Some(take live)
-        }
-        return match repaired {
-            Ok(layout.RepairedWindow(rewritten: n, kept: k, ..)) => {
-                Ok(Work(full: false, rewritten: n, kept: k))
-            }
-            Ok(layout.FullRelink(..)) => Ok(full),
-            Error(f) => Error(direct_error.link_error("", target, true, f)),
-        }
-    }
-    let link = match layout.link_shared(plan, take proved, owners) {
+    let link = match layout.link_shared(plan, take proved, owners, s.old_link, s.features) {
         Ok(take l) => l,
         Error(f) => return Error(direct_error.link_error("", target, false, f)),
     }
@@ -1623,8 +1604,13 @@ fn update_link(
             ", expected 0",
         ))
     }
+    let work = Work(
+        full: !link.reused,
+        rewritten: link.rewritten,
+        kept: list.len(link.members) - link.rewritten,
+    )
     s.link = Some(CheckedLink(value: take link))
-    Ok(full)
+    Ok(work)
 }
 
 fn scope_text(mut buf: Bytes, text: String) {
@@ -1798,18 +1784,17 @@ type SavedDiscovery: codec {
 
 pub opaque type Lowering: codec {
     names: List[Digest],
-    placement: Option[(bool, layout.Link)],
+    saved_image: Option[SavedImage],
     probes: lower.Probes,
     proofs: Map[LoweringKey, SavedDiscovery],
 }
 
-/// What the last image of one program left. The bodies in `lowering` say which of its proofs
-/// still hold, so it is read, replaced and dropped as one value.
-pub opaque type SavedBase: codec {
+/// Lowering proofs shared by selections of a test program.
+pub opaque type ProgramProofs: codec {
     base: Digest,
     guard: Digest,
-    // An encoded `Lowering`.
-    lowering: Bytes,
+    probes: lower.Probes,
+    proofs: Map[LoweringKey, SavedDiscovery],
 }
 
 /// How many programs of one member keep what their last image left.
@@ -1818,7 +1803,7 @@ pub const SAVED_BASES: u64 = 32
 pub const UNUSED_SAVES: u64 = 128
 
 pub fn no_lowering() -> Lowering {
-    Lowering(names: [], placement: None, probes: lower.probes(), proofs: map.new())
+    Lowering(names: [], saved_image: None, probes: lower.probes(), proofs: map.new())
 }
 
 fn resumes(s: Session, c: check.Checked) -> bool {
@@ -1834,9 +1819,8 @@ pub fn resume_program(
     mut s: Session,
     c: check.Checked,
     guard: Digest,
-    coder: (LoweringEncoder, LoweringDecoder),
     first: bool,
-    take left: List[SavedBase],
+    take left: List[ProgramProofs],
 ) {
     if s.retain_ir || option.is_none(view s.inputs.prior) {
         return
@@ -1847,7 +1831,6 @@ pub fn resume_program(
     }
     s.inputs.carry = c.test_entry
     s.inputs.guard = guard
-    s.inputs.coder = Some(coder)
     s.inputs.first = first
     s.inputs.left = take left
 }
@@ -1855,85 +1838,71 @@ pub fn resume_program(
 // Take up what an image with the same `base` left, which the plan has now settled: the one with
 // the most when there are several, since a run of a few tests may have been the last.
 fn resume_base(mut s: Session, base: Option[Digest]) {
-    let (Some(wanted), Some((_, decode))) = (base, s.inputs.coder) else {
+    let Some(wanted) = base else {
         return
     }
-    let mut chosen: Option[SavedBase] = None
+    let mut chosen: Option[ProgramProofs] = None
     for take saved in replace(mut s.inputs.left, ir.empty_list()) {
         if saved.base != wanted || saved.guard != s.inputs.guard {
             continue
         }
         let held = match view chosen {
-            Some(other) => list.len(other.lowering),
+            Some(other) => map.len(other.proofs),
             None => 0,
         }
-        if list.len(saved.lowering) > held {
+        if option.is_none(view chosen) || map.len(saved.proofs) > held {
             chosen = Some(take saved)
         }
     }
-    let Some(saved) = take chosen else {
-        return
-    }
-    if let Some(take last) = (code.callable(decode))(saved.lowering) {
-        let Lowering(probes: take probes, proofs: take proofs, ..) = take last
+    if let Some(ProgramProofs(probes: take probes, proofs: take proofs, ..)) = take chosen {
         s.inputs.probes = take probes
         s.inputs.proofs = take proofs
         s.inputs.lent = s.inputs.first
     }
 }
 
-/// What the next image under this base starts from.
-pub fn take_base(mut s: Session) -> Option[SavedBase] {
+pub fn take_program_proofs(mut s: Session) -> Option[ProgramProofs] {
     if option.is_some(view s.assembly) {
         return None
     }
-    let base = s.inputs.base?
-    let (encode, _) = s.inputs.coder?
-    let kept = Lowering(
-        names: [],
-        placement: None,
+    Some(ProgramProofs(
+        base: s.inputs.base?,
+        guard: s.inputs.guard,
         probes: replace(mut s.inputs.probes, lower.probes()),
         proofs: replace(mut s.inputs.proofs, map.new()),
-    )
-    let take lowering = (code.callable(encode))(kept)?
-    Some(SavedBase(base: base, guard: s.inputs.guard, lowering: take lowering))
+    ))
 }
 
 pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {
+    s.names = ir.dup(c.names)
     if !resumes(s, c) {
+        if !s.omit_frames && !c.test_entry {
+            let Lowering(saved_image: take table, ..) = take saved
+            s.saved_image = take table
+        }
         return
     }
-    // Which tests an image holds decides its layout, and the names don't tell.
-    let same_names = !c.test_entry && saved.names == c.names
-    s.names = ir.dup(c.names)
     s.inputs.carry = c.test_entry
-    install_lowering(mut s, same_names, take saved)
+    install_lowering(mut s, !c.test_entry, take saved)
 }
 
-pkg fn install_lowering(mut s: Session, keep_placement: bool, take saved: Lowering) {
-    let Lowering(placement: take last, probes: take probes, proofs: take proofs, ..) = take saved
-    s.placement = if keep_placement {
-        take last
-    } else {
-        None
+pkg fn install_lowering(mut s: Session, use_image: bool, take saved: Lowering) {
+    let Lowering(saved_image: take last, probes: take probes, proofs: take proofs, ..) = take saved
+    if use_image && !s.omit_frames {
+        s.saved_image = take last
     }
     s.inputs.probes = take probes
     s.inputs.proofs = take proofs
     s.inputs.release_replay = true
 }
 
-/// What the next build of the program starts from. Only one that keeps its layout is `placed`.
-pub fn take_lowering(mut s: Session, placed: bool) -> Lowering {
+pub fn take_lowering(mut s: Session) -> Lowering {
     if option.is_some(view s.assembly) {
         return no_lowering()
     }
-    let mut placement: Option[(bool, layout.Link)] = None
-    if let Some(link) = checked_link(s) && placed && list.len(link.image) <= 1048576 {
-        placement = Some((s.inputs.object, ir.dup(link)))
-    }
     Lowering(
         names: ir.dup(s.names),
-        placement: take placement,
+        saved_image: replace(mut s.saved_image, None),
         probes: replace(mut s.inputs.probes, lower.probes()),
         proofs: replace(mut s.inputs.proofs, map.new()),
     )

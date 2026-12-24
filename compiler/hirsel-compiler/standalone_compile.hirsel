@@ -1,7 +1,3 @@
-/// Lay the checked program out on the pinned shell. The members are compiled and linked
-/// into `s`, so a resident session reuses every unchanged member and repairs only the
-/// changed windows of its previous link. The shell and its pin are verified before `s`
-/// changes, and every image is verified against the shell afterwards.
 pub fn compile_standalone(
     mut s: native.Session,
     m: source.syntax.Module,
@@ -172,6 +168,21 @@ fn compile_with_sources(
         && list.is_empty(shell.exports)
         && !tasks
     s.known_shell = pin.shell_digest != None
+    if s.omit_frames
+        || !s.known_shell
+        || exec
+        || s.recording
+        || option.is_some(foreign)
+        || option.is_some(view s.assembly)
+        || c.test_entry {
+        s.build_flags = None
+    }
+    let prior = read_previous(mut s, shell_bytes, shell.target, tasks)
+    s.old_link = take prior
+    if option.is_none(view s.old_link) {
+        s.old_image = []
+        s.saved_image = None
+    }
     let mut data = match native.shell_target(mut s, m, c, grants, shell.target, live) {
         Ok(take d) => take d,
         Error(why) => return Error(CompileFailed(reason: why)),
@@ -325,6 +336,7 @@ fn compile_with_sources(
         }
     }
     ir.put_bytes(mut payload, data)
+    let previous = replace(mut s.old_image, [])
     let Some(link) = native.checked_link(s) else {
         return Error(CompileFailed(reason: "missing native image"))
     }
@@ -425,7 +437,7 @@ fn compile_with_sources(
         named_data: take named,
         notes: take notes,
     )
-    place(
+    let image = place(
         shell_bytes,
         shell,
         pin,
@@ -436,7 +448,15 @@ fn compile_with_sources(
         thread,
         functions,
         frames,
-    )
+        take previous,
+    )?
+    if s.build_flags != None {
+        let table = image_table(s, link, prog, image, shell_bytes, tasks)
+        s.saved_image = take table
+    }
+    s.old_link = None
+    s.old_image = []
+    Ok(take image)
 }
 
 // `contained` says that the image holds foreign code and can enter only contained modules.
@@ -718,4 +738,128 @@ fn recording_units(
         }
     }
     Ok(())
+}
+
+fn read_previous(
+    mut s: native.Session,
+    shell: Bytes,
+    target: member.Target,
+    tasks: bool,
+) -> Option[layout.Prior] {
+    let Some(table) = view s.saved_image else {
+        return None
+    }
+    if s.build_flags != Some(table.flags)
+        || target != table.target
+        || tasks != table.tasks
+        || table.entry_name_row != member.Runtime(native.START)
+        || table.shell_digest != sha256_bytes(shell)
+        || table.sha256 != sha256_bytes(s.old_image) {
+        return None
+    }
+    let text = table.text
+    if text.off > list.len(s.old_image)
+        || text.len > list.len(s.old_image) - text.off
+        || table.prefix > text.len
+        || table.data.off > list.len(s.old_image)
+        || table.data.len > list.len(s.old_image) - table.data.off {
+        return None
+    }
+    let mut code = ir.dup(ir.slice_list(s.old_image, text.off + table.prefix, text.off + text.len))
+    for row in table.rows {
+        if row.code_off > list.len(code)
+            || row.slot_cap > list.len(code) - row.code_off
+            || row.code_len > row.slot_cap {
+            return None
+        }
+    }
+    for patch in table.shell_patches {
+        if patch.site < table.prefix {
+            continue
+        }
+        let at = patch.site - table.prefix
+        if target == member.Aarch64Linux {
+            if at + 8 > list.len(code) {
+                return None
+            }
+            ir.set_word_le(mut code, at, patch.original)
+        } else {
+            if at + 4 > list.len(code) {
+                return None
+            }
+            ir.set_word_le(mut code, at, int.truncate::[u64, u32](patch.original))
+        }
+    }
+    let dead = table.dead_bytes
+    let Some(take mut saved) = replace(mut s.saved_image, None) else {
+        return None
+    }
+    let rows = replace(mut saved.rows, [])
+    s.saved_image = Some(take saved)
+    Some(layout.Prior(rows: take rows, text: take code, dead_bytes: dead))
+}
+
+fn image_table(
+    s: native.Session,
+    link: layout.Link,
+    prog: Program,
+    image: Bytes,
+    shell: Bytes,
+    tasks: bool,
+) -> Option[native.SavedImage] {
+    let Ok(sections) = evidence.elf_sections(image) else {
+        return None
+    }
+    let mut text: Option[native.Region] = None
+    let mut data: Option[native.Region] = None
+    for sec in sections {
+        let range = native.Region(off: sec.off, len: sec.size, vaddr: sec.addr)
+        if sec.name == ".text.hirsel" {
+            text = Some(range)
+        }
+        if sec.name == ".hirsel_atom_data" {
+            data = Some(range)
+        }
+    }
+    let prefix = list.len(prog.prefix)
+    let mut patches: List[native.ShellPatch] = []
+    for fix in prog.code_fixups {
+        let (site, off, addend, load, arm) = match fix {
+            Pc32Data(site: site, data_offset: off, addend: a) => (site, off, a, false, false),
+            Aarch64ShellAddress(
+                site: site,
+                data_offset: off,
+                load: load,
+            ) => (site, off, 0i64, load, true),
+            _ => return None,
+        }
+        let word = if site < prefix {
+            0u64
+        } else if arm {
+            ir.word_le::[u64](link.image, site - prefix)
+        } else {
+            int.widen(ir.word_le::[u32](link.image, site - prefix))
+        }
+        ir.push(
+            mut patches,
+            native.ShellPatch(
+                site: site,
+                data_offset: off,
+                addend: addend,
+                load: load,
+                original: word,
+            ),
+        )
+    }
+    Some(native.save_image(
+        s,
+        link,
+        sha256_bytes(image),
+        sha256_bytes(shell),
+        tasks,
+        text?,
+        data?,
+        prefix,
+        take patches,
+    ))
 }
