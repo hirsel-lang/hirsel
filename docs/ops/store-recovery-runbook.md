@@ -1,5 +1,7 @@
 # Store recovery
 
+**Not available in this version.** `hirsel op inspect`, `hirsel op decide`, `hirsel host adopt` and `hirsel host retire` do not work yet, `hirsel op get` reads an operation only by its host ID, and `hirsel store restore` takes neither a Bucket Place (`@PROFILE.json`) nor `--context`. You can drill a local sealed backup and restore it into an empty directory, as [below](#drill-a-backup-or-archive). You cannot bring the restored child into service on a host, or retire the old group, with the command line. Read the notice in each section before you start, and keep the source and its evidence.
+
 Quiesce new writes through the serving owner before changing production routing. Keep the source, its raw MANIFEST or head, journal END records, claim and any externally acknowledged positions. Put operation receipts and verifier output on a separate volume. Record the StoreId and the first failed operation, including its file or key and offset when available.
 
 If the release panicked, preserve its raw panic log, executable and detached debug data with the recovery evidence. Run [`hirsel prof symbolize PANIC-LOG IMAGE`](../building.md#symbolize-a-runtime-panic) offline against that exact executable.
@@ -36,6 +38,14 @@ hirsel store restore --from "$SOURCE" --custody "$CUSTODY" --target "version:mai
 hirsel op inspect "@$EVIDENCE/plan.json"
 ```
 
+**`op inspect`, `op decide` and `op get @PLAN.json` do not work in this version.** Read `plan.json` yourself in place of `op inspect`. To carry out a plan you accept, run the same restore again without `--plan`:
+
+```sh
+hirsel store restore --from "$SOURCE" --custody "$CUSTODY" --target "version:main,$VERSION" --to "$CHILD" --json > "$EVIDENCE/restore.json"
+```
+
+Check that `boundary` under `result` is the same in `plan.json` and `restore.json`. Then go on with `hirsel store verify` below. A Bucket Place source cannot be restored in this version.
+
 Check the destination, parent StoreId, release binding, selected version and physical boundary. If they match the intended recovery, approve the saved plan. Use a new file for the decision.
 
 ```sh
@@ -46,6 +56,8 @@ hirsel store verify "$CHILD" --release "$EXE" > "$EVIDENCE/release-verify.txt"
 If publication loses its reply, use `hirsel op get "@$EVIDENCE/plan.json" --json`. If publication is still pending, repeat `op decide` with the same plan and `--decision "$EVIDENCE/decision.hdata"`. A new plan allocates another attempt. Save the actual exit of each command. Preserve the receipt, the verifier identity and the exact data compared. Without independent source attestation, report "restored and verified; source equality unmeasured."
 
 ## Adopt a verified child
+
+**`hirsel host adopt` does not work in this version, so these steps cannot be completed.** Do not start them during a recovery. Keep the verified child, its receipt and the old group as they are.
 
 For a Directory child, prepare a deployment manifest with a fresh group name and restore into that group's directory, `STATE/groups/LEAF` ([launch.md "Group directories"](../spec/launch.md)). The host serves a group only from its group directory, and `hirsel host adopt` refuses a receipt whose Directory is elsewhere. Keep the receipt and each decision outside both stores.
 
@@ -72,6 +84,8 @@ To plan a restore on a host, add `--context "$CONTEXT"` to the restore command. 
 
 ## Restore to a standalone Bucket
 
+**`hirsel store restore` cannot write to a Bucket in this version.** It refuses a `--to @PROFILE.json` destination.
+
 Put the destination profile in an operator-owned file under a trusted directory. Give the destination its own empty prefix and write credential. Supply the source Place and host stream coordinates from deployment configuration. Use JSON null for a namespace that is absent.
 
 ```json
@@ -83,6 +97,8 @@ Set `HIRSEL_RESTORE_BUCKET_ACCESS_KEY_ID` and `HIRSEL_RESTORE_BUCKET_SECRET_ACCE
 A Platform embedding that supplies Bucket backing can enroll the published child with `add_restored_bucket_group`. Quiesce writes before capturing the source and verify the backup against the last acknowledged boundary. Complete retirement of any parent group in the same Catalog before enrollment. Supply a scoped client for the published prefix and the retained release description. Keep the publication receipt and leave the destination unopened by other writers before enrollment. The process launcher admits Directory children as well as standalone restored Bucket children via `hirsel host adopt` on a host without a Fleet bucket (or via a signed Fleet seat on a Fleet host). A streamed Bucket also requires host-owned credentials, a slot for the child, conditional ATTACH and acknowledgement of its current claim.
 
 ## Retire the old incarnation
+
+**`hirsel host retire` does not work in this version, so these steps cannot be completed.** Keep the old incarnation. Do not delete its store directory by hand to free the name.
 
 Read the old incarnation from the pinned host. After moving clients and taking a final backup, prepare the retirement plan. The host keeps the store directory; add `--delete-store` to have it deleted once the group has drained, which the plan then shows as `"store": "delete"`. Wait for the phase `retired` before reusing the name or listener.
 
