@@ -1,0 +1,201 @@
+// What the runtime may call back while it runs for a body without a stack check.
+
+// The runtime routines that run the cleanup of a value they hold, as members name them.
+type CleaningRoutines {
+    task: u32,
+    set: u32,
+    inbox: u32,
+    receiver: u32,
+    latest: u32,
+    publish: u32,
+}
+
+fn cleaning_routines() -> CleaningRoutines {
+    let names = direct.task_names()
+    CleaningRoutines(
+        task: task_routine(names, "task_drop"),
+        set: task_routine(names, "task_completion"),
+        inbox: task_routine(names, "task_inbox_drop"),
+        receiver: task_routine(names, "task_receiver_drop"),
+        latest: task_routine(names, "task_latest_drop"),
+        publish: task_routine(names, "task_latest_publish"),
+    )
+}
+
+fn task_routine(names: List[String], name: String) -> u32 {
+    for i in 0u64 .. list.len(names) {
+        if names[i] == name {
+            return direct.TASK_FIRST + ir.narrow(i)
+        }
+    }
+    fail("missing task routine")
+}
+
+fn cleans(r: CleaningRoutines, id: u32) -> bool {
+    id == r.task
+        || id == r.set
+        || id == r.inbox
+        || id == r.receiver
+        || id == r.latest
+        || id == r.publish
+}
+
+// The callbacks of an image, as places in its list of members.
+type Callbacks {
+    // Each cleanup with the type of what it releases.
+    cleaners: List[(u32, u64)],
+    every: List[u64],
+}
+
+// The types whose values the body of a helper may release.
+fn released_types(m: source.syntax.Module, c: check.Checked, action: u8, ty: u32) -> List[u32] {
+    if !lower.is_fn_helper(action) {
+        return [ty]
+    }
+    if action != lower.CAPTURE_WALK {
+        return ir.dup(c.signatures[int.widen(ty)].params)
+    }
+    captured_types(c, int.widen(ty) - list.len(m.functions))
+}
+
+fn captured_types(c: check.Checked, literal: u64) -> List[u32] {
+    let mut out: List[u32] = []
+    for local in c.lifted[literal].captures {
+        ir.push(mut out, c.local_ty[int.widen(local)])
+    }
+    out
+}
+
+// The callbacks that the routines in `used` may run for a body that releases `roots`.
+fn released_by(
+    m: source.syntax.Module,
+    c: check.Checked,
+    routines: CleaningRoutines,
+    callbacks: Callbacks,
+    used: List[u32],
+    roots: List[u32],
+) -> List[u64] {
+    // Only here may a routine wait, and it may then run any callback. No cleanup of what a routine
+    // holds comes here, because a handle of a task never leaves its own task.
+    if list.contains(used, routines.task) || list.contains(used, routines.set) {
+        return ir.dup(callbacks.every)
+    }
+    let mut out: List[u64] = []
+    let mut seen: Map[u32, bool] = map.new()
+    let mut open = ir.dup(roots)
+    let mut opened = false
+    while let Some(t) = ir.pop(mut open) {
+        if ir.map_get(seen, t) != None {
+            continue
+        }
+        ir.map_insert(mut seen, t, true)
+        // An erased value does not say what it holds.
+        if types.is_held(t) {
+            for (_, at) in callbacks.cleaners {
+                ir.push(mut out, at)
+            }
+            continue
+        }
+        if int.widen(t) < types.FIRST_COMPOSITE {
+            continue
+        }
+        let row = view c.tys[int.widen(t)]
+        let held = match row {
+            types.InboxOf(p) => Some((p, list.contains(used, routines.inbox))),
+            types.LatestOf(
+                p,
+            ) => Some((
+                p,
+                list.contains(used, routines.latest) || list.contains(used, routines.publish),
+            )),
+            types.ReceiverOf(p) => {
+                let whole = list.contains(used, routines.receiver)
+                if !whole {
+                    // A compiled loop releases the items of a queue that can hold itself.
+                    ir.push(mut open, p)
+                }
+                Some((p, whole))
+            },
+            _ => None,
+        }
+        if let Some((payload, runs)) = held {
+            if runs {
+                add_cleaners(c, callbacks, row, payload, mut out)
+            }
+            continue
+        }
+        match row {
+            types.BoxOf(p)
+                | types.ArcOf(p)
+                | types.RcOf(p)
+                | types.CellOf(p)
+                | types.SharedOf(p)
+                | types.ListOf(p)
+                | types.ColumnsOf(p)
+                | types.SecretOf(p)
+                | types.ServedOf(p)
+                | types.CallOf(p) => ir.push(mut open, p),
+            types.InlineOf(element: p, ..) => ir.push(mut open, p),
+            types.MapOf(k: k, v: v) => {
+                ir.push(mut open, k)
+                ir.push(mut open, v)
+            },
+            types.RecordOf(_)
+                | types.TupleOf(
+                    ..,
+                ) => ir.extend(mut open, types.payload(m, c.tys, c.field_ty, t, 0)),
+            types.SumOf(_) | types.OptionOf(_) | types.OptionViewOf(..) | types.ResultOf(..) => {
+                for tag in 0u32 .. types.tags(m, c.tys, t) {
+                    ir.extend(mut open, types.payload(m, c.tys, c.field_ty, t, tag))
+                }
+            },
+            types.CallableOf(..) => if !opened {
+                opened = true
+                for literal in 0u64 .. list.len(c.lifted) {
+                    ir.extend(mut open, captured_types(c, literal))
+                }
+            },
+            types.Fixed
+                | types.Formal(..)
+                | types.Applied(..)
+                | types.StaticFnOf(_)
+                | types.CodeOf(_)
+                | types.ViewParamOf(_)
+                | types.SenderOf(_)
+                | types.ReceiverOf(_)
+                | types.RegionParam
+                | types.Stream(..)
+                | types.CompactRef(..)
+                | types.ClientOf(_)
+                | types.InboxOf(_)
+                | types.TaskOf(_)
+                | types.TaskSetOf(_)
+                | types.LatestOf(_)
+                | types.PublisherOf(_)
+                | types.ReaderOf(_)
+                | types.FrozenBuffer
+                | types.SimdOf(..) => {},
+        }
+    }
+    out
+}
+
+// Add the cleanups that a handle of `row` may run for its payload. A handle is made together with
+// its cleanup, so an image without the cleanup never holds a handle that needs one.
+fn add_cleaners(
+    c: check.Checked,
+    callbacks: Callbacks,
+    row: types.TypeRow,
+    payload: u32,
+    mut out: List[u64],
+) {
+    for (ty, at) in callbacks.cleaners {
+        let same = match row {
+            types.LatestOf(_) => c.tys[int.widen(ty)] == types.ArcOf(payload),
+            _ => ty == payload,
+        }
+        if same {
+            ir.push(mut out, at)
+        }
+    }
+}

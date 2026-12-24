@@ -1,5 +1,5 @@
-// The link's side of the stack proof. Every link proves the code it places. When that fails, the
-// program is compiled again with a stack check in every body and proved once more.
+// The link's side of the stack proof. Every link proves the code it places. When that fails, a
+// program without tasks is compiled again with a stack check in every body and proved once more.
 
 // What went wrong in code that has a check in every function begins with this.
 const EVERY_CHECK: String = "FAIL-17: this program needs a stack check in every function: "
@@ -16,77 +16,193 @@ fn names_only(k: member.RefKind) -> bool {
     }
 }
 
-// A walk that releases a chain calls itself once at most, to keep the first failure.
-fn calls_itself_once(next: Inputs, id: u32) -> bool {
-    let Some(slot) = ir.map_get(next.index, id) else {
-        return false
-    }
-    match next.rows[slot].definition {
-        Helper(
-            action: kind,
-            ..,
-        ) => kind == lower.RELEASE_WALK || kind == lower.CAPTURE_WALK || kind == lower.ERASED_WALK,
-        _ => false,
-    }
-}
-
 // Each member as the proof reads it. A routine has no frame here: the proof counts the deepest one.
 // What a routine calls may be called from anywhere, except by the start routine, which only runs
-// at the top of the stack.
-fn stack_bodies(next: Inputs, members: List[member.Member]) -> List[stack_proof.StackBody] {
-    let mut places: Map[u32, u64] = map.new()
-    map.reserve(mut places, list.len(members))
-    let mut bodies: List[stack_proof.StackBody] = list.with_capacity(list.len(members))
-    for i in 0u64 .. list.len(members) {
+// at the top of the stack. The routine that enters a protected kernel is a runtime routine like
+// any other that calls back.
+fn stack_bodies(
+    m: source.syntax.Module,
+    c: check.Checked,
+    next: Inputs,
+    members: List[member.Member],
+) -> List[stack_proof.StackBody] {
+    let n = list.len(members)
+    let sigs = list.len(c.signatures)
+    let mut places = member.symbol_table()
+    // 1: callback whose address lowering hands to the runtime; 2: release walk calling itself once.
+    let mut flags: List[u8] = list.with_capacity(n)
+    ir.fill(mut flags, n, 0u8)
+    for i in 0u64 .. n {
         if let member.Function(id) = members[i].header.origin {
-            ir.map_insert(mut places, id, i)
+            member.symbol_set(mut places, member.Function(id), i)
+            if int.widen(id) >= sigs {
+                if let Some(slot) = ir.map_get(next.index, id) {
+                    if let Helper(action: action, ..) = next.rows[slot].definition {
+                        if lower.is_callback(action) {
+                            flags[i] = 1
+                        } else if action == lower.RELEASE_WALK
+                            || action == lower.CAPTURE_WALK
+                            || action == lower.ERASED_WALK {
+                            flags[i] = 2
+                        }
+                    }
+                }
+            }
         }
     }
+    let routines = cleaning_routines()
+    let mut bodies: List[stack_proof.StackBody] = list.with_capacity(n)
     let mut taken: List[u64] = ir.empty_list()
-    for i in 0u64 .. list.len(members) {
+    let mut kernels: List[u64] = ir.empty_list()
+    let mut called_back: List[u64] = ir.empty_list()
+    let mut cleaning: List[(u64, List[u32])] = ir.empty_list()
+    for i in 0u64 .. n {
         let item = view members[i]
+        let guarded = item.exec.guarded
         // The return address and the saved frame pointer are part of a frame.
         let mut frame = item.exec.frame + 16
         let mut calls: List[u64] = ir.empty_list()
-        let routine = match item.header.origin {
-            member.Runtime(id) => id != START,
-            _ => false,
+        let mut used: List[u32] = ir.empty_list()
+        let (routine, protected) = match item.header.origin {
+            member.Runtime(
+                id,
+            ) => (id != START, id >= direct.PROTECTED_FIRST && id < direct.SECRET_FIRST),
+            _ => (false, false),
         }
         for r in item.refs {
-            let member.Function(id) = r.target else {
+            if let member.Runtime(id) = r.target {
+                if !guarded && cleans(routines, id) {
+                    ir.push(mut used, id)
+                }
                 continue
             }
-            let Some(at) = ir.map_get(places, id) else {
-                ir.push(mut calls, list.len(members))
+            let member.Function(_) = r.target else {
                 continue
             }
-            if routine || names_only(r.kind) {
+            let Some(at) = member.symbol_get(places, r.target) else {
+                ir.push(mut calls, n)
+                continue
+            }
+            if protected {
+                ir.push(mut kernels, at)
+            } else if routine || names_only(r.kind) {
                 ir.push(mut taken, at)
-            } else if at == i && calls_itself_once(next, id) {
-                frame = 2 * (item.exec.frame + 16)
-            } else {
-                ir.push(mut calls, at)
+            } else if flags[at] == 1 {
+                ir.push(mut called_back, at)
+            } else if !guarded {
+                if at == i && flags[at] == 2 {
+                    frame = 2 * (item.exec.frame + 16)
+                } else {
+                    ir.push(mut calls, at)
+                }
             }
         }
         ir.push(
             mut bodies,
             stack_proof.StackBody(
                 frame: frame,
-                checked: item.exec.guarded,
+                checked: guarded,
                 taken: false,
                 calls: take calls,
+                callback: false,
+                releases: ir.empty_list(),
             ),
         )
+        if !list.is_empty(used) {
+            ir.push(mut cleaning, (i, take used))
+        }
     }
     for at in taken {
         bodies[at].taken = true
     }
+    for at in kernels {
+        if is_private(m, members[at]) {
+            bodies[at].callback = true
+        } else {
+            bodies[at].taken = true
+        }
+    }
+    let mut callbacks = Callbacks(cleaners: ir.empty_list(), every: ir.empty_list())
+    for at in called_back {
+        if !bodies[at].callback {
+            bodies[at].callback = true
+            ir.push(mut callbacks.every, at)
+            if let Some((action, ty)) = helper_of(next, members[at]) {
+                if lower.cleans_payload(action) {
+                    ir.push(mut callbacks.cleaners, (ty, at))
+                }
+            }
+        }
+    }
+    for (at, used) in cleaning {
+        bodies[at].releases = match helper_of(next, members[at]) {
+            Some(
+                (action, ty),
+            ) => released_by(m, c, routines, callbacks, used, released_types(m, c, action, ty)),
+            None => ir.dup(callbacks.every),
+        }
+    }
     take bodies
+}
+
+fn helper_of(next: Inputs, item: member.Member) -> Option[(u8, u32)] {
+    let member.Function(id) = item.header.origin else {
+        return None
+    }
+    let slot = ir.map_get(next.index, id)?
+    match next.rows[slot].definition {
+        Helper(action: action, ty: ty) => Some((action, ty)),
+        _ => None,
+    }
+}
+
+fn is_private(m: source.syntax.Module, item: member.Member) -> bool {
+    match item.header.origin {
+        member.Function(
+            id,
+        ) => int.widen(id) < list.len(m.functions)
+            && m.functions[int.widen(id)].visibility == source.syntax.MODULE,
+        _ => false,
+    }
+}
+
+// Name a body by the function or the type in the source that it comes from.
+fn stack_body_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    next: Inputs,
+    item: member.Member,
+    mut lines: List[check.FileLines],
+) -> String {
+    if let member.Function(id) = item.header.origin {
+        if int.widen(id) < list.len(c.signatures) {
+            return check.source_site(m, mut lines, ir.narrow(position_of(m, c, int.widen(id))))
+        }
+    }
+    let Some((action, ty)) = helper_of(next, item) else {
+        return "a generated body"
+    }
+    if lower.is_fn_helper(action) {
+        let site = check.source_site(m, mut lines, ir.narrow(position_of(m, c, int.widen(ty))))
+        return ir.cat2("the entry of ", site)
+    }
+    let text = ir.cat3("the generated code for `", types.type_text(m, c.tys, ty), "`")
+    if int.widen(ty) < types.FIRST_COMPOSITE {
+        return text
+    }
+    let token = match c.tys[int.widen(ty)] {
+        types.RecordOf(r) => m.records[int.widen(r)].name,
+        types.SumOf(x) => m.sums[int.widen(x)].name,
+        _ => return text,
+    }
+    let start = source.lex.span_of(source.syntax.token(m, token)).start
+    ir.cat3(text, " at ", check.source_site(m, mut lines, start))
 }
 
 fn stack_fault_text(
     m: source.syntax.Module,
     c: check.Checked,
+    next: Inputs,
     members: List[member.Member],
     fault: stack_proof.StackFault,
 ) -> String {
@@ -108,20 +224,33 @@ fn stack_fault_text(
     }
     let mut lines: List[check.FileLines] = ir.empty_list()
     let mut out = ir.cat2("FAIL-17: the stack below the allowance does not hold this program", what)
-    for k in 0u64 .. list.len(bodies) {
-        if k > 0 {
+    let mut sum = 0u64
+    for at in bodies {
+        sum += members[at].exec.frame + 16
+    }
+    // A long chain names the frames that matter to it.
+    let floor = if list.len(bodies) > 16 {
+        sum / 32
+    } else {
+        0
+    }
+    let mut left_out = 0u64
+    let mut first = true
+    for at in bodies {
+        let frame = members[at].exec.frame + 16
+        if frame < floor && !first {
+            left_out += 1
+            continue
+        }
+        if !first {
             ir.put_text(mut out, ", ")
         }
-        let text = match members[bodies[k]].header.origin {
-            member.Function(
-                id,
-            ) if int.widen(id)
-                < list.len(
-                    c.signatures,
-                ) => check.source_site(m, mut lines, ir.narrow(position_of(m, c, int.widen(id)))),
-            _ => "a generated body",
-        }
-        ir.put_text(mut out, text)
+        first = false
+        ir.put_text(mut out, stack_body_text(m, c, next, members[at], mut lines))
+        ir.put_text(mut out, ir.numbered(" (", frame, " bytes)"))
+    }
+    if left_out > 0 {
+        ir.put_text(mut out, ir.numbered(", and ", left_out, " with smaller frames"))
     }
     take out
 }
@@ -137,12 +266,17 @@ fn linked_members(
     let observed = list.len(trace.members)
     s.check_all = false
     let (take mut batch, take proved) = compiled_members(mut s, m, c, object, grants, mut trace)?
-    // A task has a check of its own in every body that is not a small leaf or a generated one.
-    if check.task_root(c) || check.scoped_root(c) {
+    let members = direct_check.proved(proved)
+    let Error(fault) = stack_proof.prove(stack_bodies(m, c, batch.next, members)) else {
         return Ok((take batch, take proved))
     }
-    let Error(_) = stack_proof.prove(stack_bodies(batch.next, direct_check.proved(proved))) else {
-        return Ok((take batch, take proved))
+    // With tasks, a body has a check unless it is a small leaf or a generated one, and compiling
+    // again adds none. What the runtime takes on Darwin is not known yet.
+    if check.task_root(c) || check.scoped_root(c) {
+        if batch.target == member.Aarch64Darwin {
+            return Ok((take batch, take proved))
+        }
+        return Error(stack_fault_text(m, c, batch.next, members, fault))
     }
     s.check_all = true
     s.inputs.prior = replace(mut batch.next.prior, None)
@@ -151,8 +285,10 @@ fn linked_members(
         take again,
         take whole,
     ) = compiled_members(mut s, m, c, object, grants, mut trace) ?=> |why| ir.cat2(EVERY_CHECK, why)
-    if let Error(fault) = stack_proof.prove(stack_bodies(again.next, direct_check.proved(whole))) {
-        return Error(stack_fault_text(m, c, direct_check.proved(whole), fault))
+    if let Error(
+        fault,
+    ) = stack_proof.prove(stack_bodies(m, c, again.next, direct_check.proved(whole))) {
+        return Error(stack_fault_text(m, c, again.next, direct_check.proved(whole), fault))
     }
     Ok((take again, take whole))
 }

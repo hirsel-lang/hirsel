@@ -535,13 +535,17 @@ functions.
   count. A build may leave unchecked an activation whose stack need is bounded and small,
   such as a function that calls no other and holds few locals.
 - **Activations without a check.** Every activation without a check runs in the engine
-  reserve. A native build proves for each program without `Tasks` that the code compiled by
-  Hirsel between two checks fits there: the deepest chain of calls that makes no check, three
-  times over for a refusal and the finalizer refused in its cleanup, with one runtime routine
-  and one signal frame below it. A cycle of calls has a check in it, and so has a function
-  that is called through a pointer. When the proof fails, the build compiles the program
-  again with a check in every function and proves that. Native foreign code is not part of
-  the chain, because it runs on a host stack.
+  reserve. A native build proves for each program that the code compiled by Hirsel between
+  two checks fits there: the deepest chain of calls that makes no check, three times over
+  for a refusal and the finalizer refused in its cleanup, with one runtime routine and one
+  signal frame below it. A cycle of calls has a check in it, and so has a function that is
+  called through a pointer. A runtime routine may also call compiled code back, to release a
+  value that it holds or to run a protected kernel. Each of the three chains then has the deepest such chain below it, with
+  what the routine takes. When the proof fails, the build compiles a program without `Tasks`
+  again with a check in every function and proves that. It refuses a program with `Tasks`, and
+  names the bodies of the chain with their frames. On Darwin the proof of a program with
+  `Tasks` refuses nothing yet. Native foreign code is not part of the chain, because it runs
+  on a host stack.
 - **Below the allowance.** No run stop reports a stack. An access to the guard is
   termination by the host (FAIL-15). A host that refuses stack growth is the run stop
   `HostMemory`. Native foreign frames run on a separate host stack, where overflow is

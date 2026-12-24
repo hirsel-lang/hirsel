@@ -7,9 +7,15 @@ pub const ROOM: u64 = 786432
 
 /// The stack left for a runtime routine with all that it calls. This is an allowance, not a proven
 /// bound. The deepest chain of direct calls takes 53,840 bytes: signing with ML-DSA on ARM64. The
-/// rest is for libc and for calls through pointers. An embedding program's own output function has
-/// no known depth and isn't counted.
+/// routines that call each other take 82,080 at most, which rests on two facts: TLS nests at most
+/// twice, and work done while polling passes context 0 and so never waits. The rest is for libc and
+/// for calls through pointers. An embedding program's own output function has no known depth and
+/// isn't counted.
 pub const ROUTINE: u64 = 131072
+
+/// The most stack that a runtime routine has taken where it calls compiled code back, with what the
+/// callback saves before its body.
+pub const STEP: u64 = 5296
 
 /// The most stack that the kernel takes to deliver a signal on the stack of the program.
 pub const SIGNAL: u64 = 65536
@@ -28,6 +34,10 @@ pub type StackBody {
     taken: bool,
     // The bodies it calls by name, as places in the same list.
     calls: List[u64],
+    // A runtime routine calls it back.
+    callback: bool,
+    // The callbacks that a runtime routine may run for what this body releases.
+    releases: List[u64],
 }
 
 /// Why an image is not proved, with the bodies concerned in the order they call each other.
@@ -46,41 +56,71 @@ fn forwards(back: List[u64]) -> List[u64] {
 }
 
 // The callers from `last` back to the first, in the order they call each other.
-fn chain(callers: List[Option[u64]], last: u64) -> List[u64] {
+fn chain(callers: List[u64], last: u64, n: u64) -> List[u64] {
     let mut back: List[u64] = [last]
     let mut at = last
-    while let Some(caller) = callers[at] {
-        ir.push(mut back, caller)
-        at = caller
+    while callers[at] < n {
+        at = callers[at]
+        ir.push(mut back, at)
     }
     forwards(back)
 }
 
-/// The deepest chain of `bodies` that make no check, in bytes, when the reserve holds it.
+// The deepest chain so far with the body that ends it.
+type Deepest {
+    depth: u64,
+    last: Option[u64],
+}
+
+fn deepen(mut deepest: Deepest, depth: u64, last: u64) {
+    if depth > deepest.depth {
+        deepest.depth = depth
+        deepest.last = Some(last)
+    }
+}
+
+/// The deepest chain of `bodies` that make no check, in bytes, when the reserve holds it. A chain may
+/// end in a runtime routine that calls a body back, so the deepest chain from a callback follows it.
 pub fn prove(bodies: List[StackBody]) -> Result[u64, StackFault] {
     let n = list.len(bodies)
     let mut waits: List[u64] = list.with_capacity(n)
+    ir.fill(mut waits, n, 0u64)
     let mut above: List[u64] = list.with_capacity(n)
-    let mut callers: List[Option[u64]] = list.with_capacity(n)
+    ir.fill(mut above, n, 0u64)
+    let mut callers: List[u64] = list.with_capacity(n)
+    ir.fill(mut callers, n, n)
+    // The same below a callback, where 0 is a body that no callback leads to.
+    let mut under: List[u64] = list.with_capacity(n)
+    ir.fill(mut under, n, 0u64)
+    let mut returns: List[u64] = list.with_capacity(n)
+    ir.fill(mut returns, n, n)
     let mut open = 0u64
+    let mut called_back = false
     for i in 0u64 .. n {
-        ir.push(mut waits, 0)
-        ir.push(mut above, 0)
-        ir.push(mut callers, None)
-        if !bodies[i].checked {
-            if bodies[i].taken {
+        let b = view bodies[i]
+        called_back = called_back || b.callback
+        if !b.checked {
+            if b.taken {
                 return Error(Taken(body: i))
             }
             open += 1
         }
     }
     for i in 0u64 .. n {
-        for callee in bodies[i].calls {
+        let b = view bodies[i]
+        for callee in b.calls {
             if callee >= n {
                 return Error(Missing(body: i))
             }
-            if !bodies[i].checked && !bodies[callee].checked {
+            if !b.checked && !bodies[callee].checked {
                 waits[callee] += 1
+            }
+        }
+        if !b.checked {
+            for callee in b.releases {
+                if !bodies[callee].checked {
+                    waits[callee] += 1
+                }
             }
         }
     }
@@ -90,22 +130,47 @@ pub fn prove(bodies: List[StackBody]) -> Result[u64, StackFault] {
             ir.push(mut ready, i)
         }
     }
-    let mut deepest = 0u64
-    let mut last = 0u64
+    let mut deepest = Deepest(depth: 0, last: None)
+    let mut back = Deepest(depth: 0, last: None)
     while let Some(i) = ir.pop(mut ready) {
         open -= 1
-        let depth = int.saturating_add(above[i], bodies[i].frame)
-        if depth > deepest {
-            deepest = depth
-            last = i
+        let b = view bodies[i]
+        let depth = int.saturating_add(above[i], b.frame)
+        deepen(mut deepest, depth, i)
+        let inner = if b.callback || under[i] > 0 {
+            int.saturating_add(under[i], b.frame)
+        } else {
+            0
         }
-        for callee in bodies[i].calls {
+        deepen(mut back, inner, i)
+        for callee in b.calls {
             if bodies[callee].checked {
                 continue
             }
             if depth > above[callee] {
                 above[callee] = depth
-                callers[callee] = Some(i)
+                callers[callee] = i
+            }
+            if inner > 0 && inner > under[callee] {
+                under[callee] = inner
+                returns[callee] = i
+            }
+            waits[callee] -= 1
+            if waits[callee] == 0 {
+                ir.push(mut ready, callee)
+            }
+        }
+        // What a routine calls back below this chain is counted as the deepest callback.
+        for callee in b.releases {
+            if bodies[callee].checked {
+                continue
+            }
+            if inner > 0 {
+                let next_under = int.saturating_add(inner, STEP)
+                if next_under > under[callee] {
+                    under[callee] = next_under
+                    returns[callee] = i
+                }
             }
             waits[callee] -= 1
             if waits[callee] == 0 {
@@ -116,45 +181,61 @@ pub fn prove(bodies: List[StackBody]) -> Result[u64, StackFault] {
     if open > 0 {
         return Error(Cycle(bodies: cycle(bodies, waits)))
     }
-    let need = int.saturating_add(int.saturating_mul(deepest, CHAINS), ROUTINE + SIGNAL)
-    if need > ROOM {
-        return Error(Deep(bytes: deepest, bodies: chain(callers, last)))
+    let taken = if called_back {
+        int.saturating_add(deepest.depth, int.saturating_add(back.depth, STEP))
+    } else {
+        deepest.depth
     }
-    Ok(deepest)
+    let need = int.saturating_add(int.saturating_mul(taken, CHAINS), ROUTINE + SIGNAL)
+    if need > ROOM {
+        let mut around: List[u64] = []
+        if let Some(last) = deepest.last {
+            around = chain(callers, last, n)
+        }
+        if let Some(last) = back.last {
+            ir.extend(mut around, chain(returns, last, n))
+        }
+        return Error(Deep(bytes: taken, bodies: around))
+    }
+    Ok(taken)
 }
 
 // Each body that still waits has a caller that does, so the way back from any of them ends in a
 // cycle.
 fn cycle(bodies: List[StackBody], waits: List[u64]) -> List[u64] {
     let n = list.len(bodies)
-    let mut callers: List[Option[u64]] = list.with_capacity(n)
+    let mut callers: List[u64] = list.with_capacity(n)
+    ir.fill(mut callers, n, n)
     let mut seen: List[bool] = list.with_capacity(n)
-    for _ in 0u64 .. n {
-        ir.push(mut callers, None)
-        ir.push(mut seen, false)
-    }
+    ir.fill(mut seen, n, false)
     let mut at = 0u64
     for i in 0u64 .. n {
-        if bodies[i].checked || waits[i] == 0 {
+        let b = view bodies[i]
+        if b.checked || waits[i] == 0 {
             continue
         }
         at = i
-        for callee in bodies[i].calls {
+        for callee in b.calls {
             if !bodies[callee].checked {
-                callers[callee] = Some(i)
+                callers[callee] = i
+            }
+        }
+        for callee in b.releases {
+            if !bodies[callee].checked {
+                callers[callee] = i
             }
         }
     }
     while !seen[at] {
         seen[at] = true
-        at = option.unwrap(callers[at])
+        at = callers[at]
     }
     let first = at
     let mut back: List[u64] = [first]
-    at = option.unwrap(callers[first])
+    at = callers[first]
     while at != first {
         ir.push(mut back, at)
-        at = option.unwrap(callers[at])
+        at = callers[at]
     }
     forwards(back)
 }
