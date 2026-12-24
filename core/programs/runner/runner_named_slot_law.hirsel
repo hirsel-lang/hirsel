@@ -203,24 +203,40 @@ fn test_named_slots(clock: Clock, random: Random, tasks: Tasks) -> Result[(), St
     Ok(())
 }
 
+// Adds the cold row to `value` and keeps the sum under the row's own key.
+fn slot_law_write(
+    mut tx: store.Tx,
+    h: SlotLawHandles,
+    caller: Caller,
+    key: u64,
+    value: u64,
+) -> Result[(), u32] {
+    if caller.subject != b"author" {
+        return Error(2u32)
+    }
+    let Ok(Some(held)) = store.fetch(tx, h.primary, 9u64) else {
+        return Error(1u32)
+    }
+    store.put(mut tx, h.other, key, value + held) ?=> |_| 1u32
+    Ok(())
+}
+
 fn slot_law_left(
     mut tx: store.Tx,
     h: SlotLawHandles,
-    _caller: Caller,
+    caller: Caller,
     take value: u64,
 ) -> Result[(), u32] {
-    store.put(mut tx, h.other, 1u64, value) ?=> |_| 1u32
-    Ok(())
+    slot_law_write(mut tx, h, caller, 1u64, value)
 }
 
 fn slot_law_right(
     mut tx: store.Tx,
     h: SlotLawHandles,
-    _caller: Caller,
+    caller: Caller,
     take value: u64,
 ) -> Result[(), u32] {
-    store.put(mut tx, h.primary, 1u64, value) ?=> |_| 1u32
-    Ok(())
+    slot_law_write(mut tx, h, caller, 2u64, value)
 }
 
 fn slot_law_writes(mut r: Registry[(), SlotLawHandles]) -> Result[(), RegisterError] {
@@ -228,18 +244,45 @@ fn slot_law_writes(mut r: Registry[(), SlotLawHandles]) -> Result[(), RegisterEr
     transact_recovered(mut r, slot_law_right, 65536u64, DEFAULT_STEPS)
 }
 
-// A parked write resumes through its own row of the adopted table.
-@test
-fn a_resumed_write_runs_its_own_row(clock: Clock, random: Random) -> Result[(), String] waits {
-    let mut db = result
-        .unwrap(store.memory(
-        clock,
-        random,
-        store.writer_opening(Memory, 67108864u64, store.default_settings()),
-    ))
-    let mut d = result.unwrap(store.declare(db, Migrate))
-    let h = result.unwrap(slot_law_schema(mut d))
-    let _ = result.unwrap(store.seal(mut db, take d))
+// What happens to a write between its park and the arrival of its page.
+type SlotLawPark: key = Untouched | TableReleased | DeadlinePassed | AdmissionClosed
+
+// Parks the second row's write on a cold page, lets `event` happen and then runs
+// parked calls until none is left. The answer is what each row's write kept.
+fn slot_law_parked(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+    event: SlotLawPark,
+) -> (Option[u64], Option[u64]) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut name))
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(268435456u64)
+    sizes.shared_cache_bytes = Some(33554432u64)
+    let mut options = store.writer_opening(Directory, 2147483648u64, sizes)
+    let mut seed = result
+        .unwrap(store.open(tasks, dir, clock, random, tiered_fixture_source(options)))
+    let seeded = result.unwrap(store.bind_declaration(mut seed, Migrate, slot_law_schema))
+    let put = store.run(
+        mut seed,
+        None,
+        store.copy_env(seeded.primary),
+        fn(mut tx: store.Tx, t: store.Table[u64, u64]) -> Result[(), store.Error] {
+            store.put(mut tx, t, 9u64, 40u64)
+        },
+    )
+    let Ok(Committed(_)) = put else {
+        fail("the cold row did not commit")
+    }
+    let (_, id) = store.table_identity(seeded.primary)
+    result.unwrap(store.set_residency(mut seed, id, Tiered(compress: true)))
+    result.unwrap(store.close(take seed))
+    options.settings.create = Some(false)
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, slot_law_schema))
     let mut table = bound_place(slot_law_writes, 1048576u64)
     let ServingActivation(handle, registries: take parts, ..) = bound_handoff(mut table)
     let ServingRegistries(head: take writers, ..) = take parts
@@ -250,29 +293,102 @@ fn a_resumed_write_runs_its_own_row(clock: Clock, random: Random) -> Result[(), 
         entry.result_fp,
         entry.described.recovery,
     )
-    let Some(Transact(_, steps, _, go)) = registered_adapter(writers, key) else {
-        return Error("the second write is not registered")
-    }
+    let (out, _published) = publisher_channel(8u64, RowsOnly)
+    let mut hd = law_head(
+        take db,
+        take writers,
+        arc.new(clone(h)),
+        take out,
+        head_telemetry(trace_sink, random, 1000000u64),
+    )
+    let notices = option.unwrap(store.park_notices(mut hd.db))
     let mut arg: Bytes = list.new()
     std.codec.put_u64(mut arg, 7u64)
-    let caller = store.Caller(issuer: 1u8, subject: list.new())
-    let ran = store.run_draft_scoped(
-        mut db,
-        Some(steps),
-        scoped fn(mut draft: store.BodyDraft, writes: store.WriteIndexes) -> Result[Bytes, Bytes] {
-            (go.resume)(mut draft, writes, h, caller, None, arg)
+    let (to, _answers): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(4u64)
+    let mut request = only_request(head_request(
+        store.Caller(issuer: 1u8, subject: b"author"),
+        store.StreamId(t: store.keyed_time(hd.db), n: 51u64),
+        0u64,
+        take key,
+        take arg,
+        wire_port(take to),
+    ))
+    request.deadline = 1u64
+    let saved = store.StreamKey(caller: clone(request.caller), id: request.stream_id)
+    let admission = result.unwrap(store.admit(mut hd.db, saved, request.p, request.digest))
+    let Admitted(take complete) = take admission else {
+        fail("the write was not admitted")
+    }
+    result.unwrap(execute(mut hd, take request, take complete))
+    assert(list.len(hd.parked) == 1u64)
+    // The page is there before the event, so only the event can stop the write.
+    result.unwrap(channel.receive(notices))
+    match event {
+        Untouched => (),
+        TableReleased => release_bindings(handle),
+        DeadlinePassed => {
+            let (head, _events): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4u64)
+            let drain = call_law_drain(clock, tasks, head, standalone_fields(launch_env()))
+            result.unwrap(rerun_parked(mut hd, drain))
+            assert(list.len(hd.parked) == 0u64)
         },
+        AdmissionClosed => {
+            result.unwrap(close_head_admission(mut hd))
+            assert(list.len(hd.parked) == 0u64)
+        },
+    }
+    while !result.unwrap(rerun_parked(mut hd, None)) && list.len(hd.parked) != 0u64 {
+        result.unwrap(channel.receive(notices))
+    }
+    let reading = result.unwrap(store.reader(hd.db))
+    let at = store.snapshot(hd.db)
+    let kept = (
+        result.unwrap(store.get(reading, at, h.other, 1u64)),
+        result.unwrap(store.get(reading, at, h.other, 2u64)),
     )
-    let Ok(Committed(_)) = ran else {
-        return Error("the resumed write did not commit")
-    }
-    let reading = result.unwrap(store.reader(db))
-    let at = store.snapshot(db)
-    if result.unwrap(store.get(reading, at, h.primary, 1u64)) != Some(7u64)
-        || result.unwrap(store.get(reading, at, h.other, 1u64)) != None {
-        return Error("the resumed write ran another row")
-    }
     release_bindings(handle)
-    result.unwrap(store.close(take db))
+    let Head(db: take finished, ..) = take hd
+    result.unwrap(store.close(take finished))
+    result.unwrap(std.dir.remove_all(d, name))
+    kept
+}
+
+// A parked write resumes with its own row, argument and caller.
+@test
+fn a_parked_write_resumes_as_its_own_row(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    assert(slot_law_parked(d, clock, random, tasks, trace_sink, Untouched) == (None, Some(47u64)))
+    Ok(())
+}
+
+// A released table runs nothing, so the write that waited for it keeps nothing.
+@test
+fn a_parked_write_ends_with_its_table(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    assert(slot_law_parked(d, clock, random, tasks, trace_sink, TableReleased) == (None, None))
+    Ok(())
+}
+
+@test
+fn a_cancelled_parked_write_keeps_nothing(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    for event in [DeadlinePassed, AdmissionClosed] {
+        assert(slot_law_parked(d, clock, random, tasks, trace_sink, event) == (None, None))
+    }
     Ok(())
 }
