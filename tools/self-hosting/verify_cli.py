@@ -223,11 +223,11 @@ def validate_claim_against_pin(pkg_doc: dict, claim: dict, contracts: dict, root
 COMPILER_PACKAGE = Path("compiler/hirsel-compiler")
 def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bool, work: Path) -> dict:
     compiler_root = ROOT / COMPILER_PACKAGE.parent
-    manifest, units = read_sources(compiler_root)
+    inputs, units = read_sources(compiler_root)
     is_compiler = pkg_dir.resolve() == (ROOT / COMPILER_PACKAGE).resolve()
     driver = producer.bootstrap_driver(work, fresh=no_cache)
     c3_path, c3_sha = driver.path, driver.digest
-    if read_sources(compiler_root) != (manifest, units):
+    if read_sources(compiler_root) != (inputs, units):
         raise Refused("compiler sources changed during verification")
 
     ev_flags: list[str] = []
@@ -435,7 +435,7 @@ def replay_disproof_native(
             "native_ne_spec": False,
         }
 
-    unit_map = {name: data for name, data in units}
+    unit_map = {name.partition("=")[0]: data for name, data in units}
     if "ir" not in unit_map or "liveness" not in unit_map:
         return {
             "agreed": False,

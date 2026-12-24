@@ -248,22 +248,58 @@ def check_seed_image(path: Path, host: tuple[str, str]) -> None:
         raise Refused(f"native Hirsel seed executable for {host} links outside its image profile: {links}")
 
 
+def _reached_modules(own: list[bytes], modules: dict[str, dict[str, list[bytes]]]) -> set[tuple[str, str]]:
+    """The `(alias, module)` pairs of the dependencies `modules` that `own` reaches, directly or through one another.
+
+    Follows `split_reached` in tools/self-hosting/prepared_self_host_sources.hirsel: `alias.module` in the
+    package's files and `module.` in a dependency's. A name in a string or a trailing comment counts too."""
+    def names(data: bytes, pattern: str) -> set[tuple[str, ...]]:
+        code = re.sub(r"(?m)^\s*//.*$", "", data.decode("utf-8"))
+        return {match.groups() for match in re.finditer(pattern, code)}
+
+    aliases = "|".join(map(re.escape, modules))
+    pending = {pair for data in own for pair in names(data, rf"(?<![\w.])({aliases})\s*\.\s*(\w+)")}
+    reached = set()
+    while pending:
+        alias, module = pair = pending.pop()
+        if pair in reached or module not in modules[alias]:
+            continue
+        reached.add(pair)
+        pending |= {(alias, name) for data in modules[alias][module]
+                    for name, in names(data, r"(?<![\w.])(\w+)\s*\.")}
+    return reached
+
+
 def read_sources(compiler_root: Path):
-    """Snapshot the verification inputs in the driver's unit order."""
+    """Snapshot every compiler input, and the units among them that the native bootstrap compiles.
+
+    The bootstrap passes no standard library: the compiler carries the parts of `std` it uses. A dependency
+    module that the compiler never reaches may use more of `std`, so it is in the snapshot but is no unit."""
     compiler_root = compiler_root.resolve()
-    units = []
-    manifests = {compiler_root / "hirsel.hdata", compiler_root / "hirsel.lock"}
-    seen = set()
+    inputs = {path: b"" for path in (compiler_root / "hirsel.hdata", compiler_root / "hirsel.lock")}
+    sources, own, modules = [], [], {}
     for path, name in package_units(compiler_root / "hirsel-compiler"):
         resolved = path.resolve()
-        if not resolved.is_relative_to(compiler_root) or resolved in seen:
+        if not resolved.is_relative_to(compiler_root) or resolved in inputs:
             raise Refused(f"duplicate or out-of-tree source: {resolved}")
-        seen.add(resolved)
-        manifests.add(resolved.parent / "hirsel.hdata")
-        units.append((name, resolved.read_bytes()))
-    if any(path.is_symlink() or not path.is_file() for path in manifests):
-        raise Refused("missing or symlinked compiler manifest")
-    return {path: path.read_bytes() for path in manifests}, units
+        package, file = resolved.relative_to(compiler_root).as_posix().split("/", 1)
+        inputs[compiler_root / package / "hirsel.hdata"] = b""
+        inputs[resolved] = data = resolved.read_bytes()
+        if package == "hirsel-compiler":
+            pair = None
+            own.append(data)
+        else:
+            pair = alias, module = tuple(name.split(".", 1))
+            modules.setdefault(alias, {}).setdefault(module, []).append(data)
+            file = f"{alias}/{file}"
+        sources.append((pair, f"{name}={file}", data))
+    for path in inputs:
+        if path.name in ("hirsel.hdata", "hirsel.lock"):
+            if path.is_symlink() or not path.is_file():
+                raise Refused("missing or symlinked compiler manifest")
+            inputs[path] = path.read_bytes()
+    reached = _reached_modules(own, modules)
+    return inputs, [(name, data) for pair, name, data in sources if pair is None or pair in reached]
 
 
 # Host helpers each seed carries for the CI jobs on that host.
