@@ -154,6 +154,8 @@ pub type BuiltHelper {
     // On macOS, the hash of the image's code directory. The kernel reports the same hash for a
     // process that runs the image.
     code: Option[String],
+    // The system libraries that a Linux image needs, as its dynamic section names them.
+    libraries: List[String],
 }
 
 pub fn built(build: HelperBuild, raw: Bytes) -> Result[BuiltHelper, String] {
@@ -165,11 +167,15 @@ pub fn built(build: HelperBuild, raw: Bytes) -> Result[BuiltHelper, String] {
     } else {
         None
     }
+    let Some(take libraries) = needed_libraries(raw) else {
+        return Error("cannot tell which libraries bundled helper `\(build.helper.slot)` needs")
+    }
     Ok(BuiltHelper(
         helper: clone(build.helper),
         image: clone(build.image),
         sha256: std.sha256.hex(raw),
         code: take code,
+        libraries: take libraries,
     ))
 }
 
@@ -190,6 +196,7 @@ pub fn planned(helper: BundledHelper, target: String) -> BuiltHelper {
         } else {
             None
         },
+        libraries: [],
     )
 }
 
@@ -209,6 +216,69 @@ fn big(raw: Bytes, at: u64) -> Option[u64] {
         n = n << 8 | int.widen::[u8, u64](raw[at + i])
     }
     Some(n)
+}
+
+fn wide(raw: Bytes, at: u64) -> Option[u64] {
+    Some(little(raw, at)? | little(raw, at + 4)? << 32)
+}
+
+// The libraries an ELF image names, found the way its loader does: a section table can give
+// other names. Any other image has none.
+fn needed_libraries(raw: Bytes) -> Option[List[String]] {
+    let mut names: List[String] = []
+    if little(raw, 0) != Some(0x464c457f) {
+        return Some(take names)
+    }
+    let headers = wide(raw, 32)?
+    let count = little(raw, 56)? & 0xffff
+    let mut dynamic: Option[u64] = None
+    // The address, file offset and size of each loaded part.
+    let mut loaded: List[(u64, u64, u64)] = []
+    for i in 0u64 .. count {
+        let at = headers + 56 * i
+        let kind = little(raw, at)?
+        let offset = wide(raw, at + 8)?
+        if kind == 2 {
+            dynamic = Some(offset)
+        } else if kind == 1 {
+            list.push(mut loaded, (wide(raw, at + 16)?, offset, wide(raw, at + 32)?))
+        }
+    }
+    let Some(table) = dynamic else {
+        return Some(take names)
+    }
+    let mut needed: List[u64] = []
+    let mut text = 0u64
+    let mut at = table
+    while wide(raw, at)? != 0 {
+        let value = wide(raw, at + 8)?
+        match wide(raw, at)? {
+            1 => list.push(mut needed, value),
+            5 => {
+                text = value
+            },
+            _ => {},
+        }
+        at += 16
+    }
+    for (address, offset, size) in loaded {
+        if text < address || text - address >= size {
+            continue
+        }
+        for name in needed {
+            let start = text - address + offset + name
+            let mut end = start
+            while end < list.len(raw) && raw[end] != 0 {
+                end += 1
+            }
+            if end >= list.len(raw) {
+                return None
+            }
+            list.push(mut names, clone(string.view_utf8(list.slice(raw, start, end))?))
+        }
+        return Some(take names)
+    }
+    None
 }
 
 // The first 40 hex digits of the SHA-256 of a Mach-O image's code directory.
@@ -343,7 +413,7 @@ pub fn starts(
     let mut profiles = "[]"
     if let Some(exec) = view own {
         names = clone(exec.profiles)
-        let mut behind: List[String] = []
+        let mut behind: List[(String, List[String])] = []
         let mut offered: List[String] = []
         if let Some(text) = view exec.text {
             let (take doc, at, rows) = policy_profiles(exec.policy, text)?
@@ -360,7 +430,15 @@ pub fn starts(
             if list.contains(offered, slot) {
                 return Error("bundled helper `\(slot)` has the name of a profile in \(exec.policy)")
             }
-            let indirect = list.contains(behind, slot)
+            let mut indirect = false
+            for (started, named) in behind {
+                if started == slot {
+                    indirect = true
+                    if let Some(why) = unnamed_libraries(h.libraries, named) {
+                        return Error("bundled helper `\(slot)` \(why)")
+                    }
+                }
+            }
             if let Some(why) = behind_launcher(h.helper) && indirect {
                 return Error("bundled helper `\(slot)` \(why)")
             }
@@ -413,6 +491,37 @@ fn behind_launcher(helper: BundledHelper) -> Option[String] {
     None
 }
 
+/// The host libraries that a launcher's fixed arguments let its helper load, in the form
+/// `hirsel-confine` takes them.
+pub fn system_libraries(words: List[String]) -> List[String] {
+    let mut names: List[String] = []
+    for word in words {
+        if let Some(name) = string.strip_prefix(word, "--system=") {
+            list.push(mut names, clone(name))
+        }
+    }
+    take names
+}
+
+// A launcher that names none may give access to them in another way.
+fn unnamed_libraries(needed: List[String], named: List[String]) -> Option[String] {
+    if list.is_empty(named) {
+        return None
+    }
+    let mut missing: List[String] = []
+    for name in needed {
+        if !list.contains(named, name) {
+            list.push(mut missing, "`--system=\(name)`")
+        }
+    }
+    if list.is_empty(missing) {
+        return None
+    }
+    let mut out = "needs more system libraries than its launcher's profile names: add "
+    string.join(mut out, missing, ", ")
+    Some(take out)
+}
+
 // The document of a policy, its list of profiles, and each one's name and value.
 fn policy_profiles(
     path: String,
@@ -457,18 +566,33 @@ fn spelling(doc: source.hdata.Document, id: source.hdata.NodeId) -> String {
     clone(option.unwrap(string.view_utf8(text)))
 }
 
-// Adds each helper that a launcher's profile starts.
-fn launched(doc: source.hdata.Document, id: source.hdata.NodeId, mut slots: List[String]) {
+// Adds each helper that a form of a launcher's profile starts, with the host libraries that the
+// form names.
+fn launched(
+    doc: source.hdata.Document,
+    id: source.hdata.NodeId,
+    mut found: List[(String, List[String])],
+) {
     let n = source.hdata.node(doc, id)
-    if n.kind == source.hdata.CALL
-        && n.count == 1
-        && app_manifest.call_name(doc, id) == Some("Bundled") {
-        if let Some(take slot) = app_manifest.string_value(doc, source.hdata.child(doc, id, 0)) {
-            list.push(mut slots, take slot)
-        }
-        return
-    }
+    let mut slots: List[String] = []
+    let mut words: List[String] = []
     for i in 0u32 .. n.count {
-        launched(doc, source.hdata.child(doc, id, i), mut slots)
+        let part = source.hdata.child(doc, id, i)
+        let p = source.hdata.node(doc, part)
+        if n.kind == source.hdata.LIST && p.kind == source.hdata.CALL && p.count == 1 {
+            if let Some(
+                take text,
+            ) = app_manifest.string_value(doc, source.hdata.child(doc, part, 0)) {
+                match app_manifest.call_name(doc, part) {
+                    Some("Bundled") => list.push(mut slots, take text),
+                    Some("Lit") => list.push(mut words, take text),
+                    _ => {},
+                }
+            }
+        }
+        launched(doc, part, mut found)
+    }
+    for slot in slots {
+        list.push(mut found, (clone(slot), system_libraries(words)))
     }
 }
