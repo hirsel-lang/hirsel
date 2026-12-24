@@ -634,8 +634,9 @@ because it first refuses the parameters it cannot simulate.
 - **`-j N`** runs up to N test instances at once. Without `-j` the width is the CPU
   count of the process affinity mask, lowered to `HIRSEL_JOBS` ([cli](cli.md)) and to
   `HIRSEL_MAX_JOBS` when that is a positive decimal; an unset, empty, zero or
-  non-decimal `HIRSEL_MAX_JOBS` is ignored. An explicit `-j` wins over both. Each instance reaches, looks up,
-  builds and runs its test on its own worker. Test builds share the compiler process's
+  non-decimal `HIRSEL_MAX_JOBS` is ignored. A run on the worker pool without `-j` has
+  width 2 whatever these say. An explicit `-j` always wins. Each instance reaches, looks
+  up, builds and runs its test on its own worker. Test builds share the compiler process's
   memory grant. Each admitted build uses one thread and releases its seat before
   launching the test. A test instance is admitted concurrently only while the sum
   of running instances' memory budgets fits the process memory cap; when none are
