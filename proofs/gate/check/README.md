@@ -126,7 +126,9 @@ refuse the altered row:
 | `RunnerCutGroup` | an install before the receiver has cut, or a stale clear that took effect |
 
 `--trace FILE` runs the same checks on one file from any run of the trace test, for
-example `proofs_check store --module StoreForkJournal --trace-only --trace FILE`.
+example `proofs_check store --module StoreForkJournal --trace-only --trace FILE`. The
+RunnerCutGroup rows come from
+[a recorded and replayed run](../../runner/README.md#check-a-recorded-run).
 
 The Fleet report must hold all six laws, even when `--module` replays one. Each
 law prints a green and a red stream that differ in one planted state. TLC must

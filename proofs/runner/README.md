@@ -223,10 +223,7 @@ Run the cell locally from the checkout root with the helper in
 `proofs/gate/check/README.md` and the Lean version pinned by the repository.
 
 ```sh
-mkdir -p target/proofs-gate
-hirsel test core/programs/runner --package-store core/vendor --frozen --all -j 2 \
-  --filter /cut_group_trace_ --grant Stdout --rerun --json > target/proofs-gate/cut.json
-proofs_check runner --module RunnerCutGroup --workers 2 --trace-from-tests target/proofs-gate/cut.json
+proofs_check runner --module RunnerCutGroup --workers 2
 lean +"$(cat tools/lean/lean-toolchain)" -DwarningAsError=true proofs/runner/CutGroupConservation.lean
 ```
 
@@ -279,9 +276,32 @@ at the API boundary. No process or disk crash is injected.
 
 `TraceRunnerCutGroup.tla` requires each row to enable a matching transition.
 The unobserved seal adds one step before install. The checker also requires a
-closed search at the full replay depth. CI compares freshly executed output
-byte for byte with the three committed NDJSON files. For an individual capture
-use `proofs_check runner --module RunnerCutGroup --trace-only --trace PATH`.
+closed search at the full replay depth.
+
+#### Check a recorded run
+
+On Linux x86-64 these three tests can be [recorded](../../docs/recording.md). The tape
+holds what the host answered, not the rows. A replay computes the rows again, and
+`--outputs` keeps them only if the whole replay matches the tape.
+
+```sh
+set -e
+mkdir -p target/proofs-gate
+run=$(mktemp -d target/proofs-gate/cut.XXXXXXXX)
+export HIRSEL_REPLAY_STATE=$PWD/$run/state
+for name in green force recovery; do
+  hirsel test core/programs/runner --package-store core/vendor --frozen --all -j 2 \
+    --exact runner@1/runner/cut_group_trace_$name --grant Stdout --record $run/$name.tape
+  hirsel tape replay $run/$name.tape --outputs $run/$name
+  cmp $run/$name/stdout proofs/runner/traces/runner-cut-group-trace-$name.ndjson
+  proofs_check runner --module RunnerCutGroup --trace-only --trace $run/$name/stdout
+done
+```
+
+The replay exits 1 and leaves no output directory for an altered tape: `Damaged` when
+a block fails its check, `Diverged` when the block is intact but the program does
+something else. The proofs workflow records and replays the three tests, requires the
+committed rows byte for byte and then checks those.
 
 The last row holds `total`, the number of rows, and the checker refuses a trace
 that lost one before it runs TLC. Each run also alters its own trace: an install

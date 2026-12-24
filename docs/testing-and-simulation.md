@@ -232,10 +232,9 @@ runs Runner's lease queue on a Store in memory.
 
 1. **Capture.** For a program that recording supports, `hirsel run PACKAGE --record PATH`
    keeps the failing run and `hirsel tape replay PATH` repeats it. Treat the tape as if it
-   held credentials and keep it out of the repository. Recording refuses a program that uses
-   a Store, so the `lease_tape` test runs its incident live. Two workers share a queue that
-   ignores the lease number, and `hirsel run core/programs/lease_tape` exits 3 when the
-   answers break the specification.
+   held credentials and keep it out of the repository. In `lease_tape`, two workers share a
+   queue that ignores the lease number, and `hirsel run core/programs/lease_tape` exits 3
+   when the answers break the specification. With `--record PATH` the same run leaves a tape.
 2. **Turn the run into a case.** The task that owns the queue notes each request in the
    order it served it. That order is the schedule and the requests are the inputs, so one
    generated value holds both.
