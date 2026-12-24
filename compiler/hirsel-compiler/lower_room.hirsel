@@ -1,0 +1,281 @@
+// On reserve's no-growth edge, the length and capacity are unchanged.
+// A second test of exactly the same addition can go straight to its success
+// block. The slow edge still reads the new header and checks the range.
+type RoomTest {
+    base: ir.ValueId,
+    len: ir.ValueId,
+    next: ir.ValueId,
+    count: ir.ValueId,
+    edge: ir.EdgeId,
+    mask: u64,
+    tag: u64,
+}
+
+fn room_read(b: ir.Body, k: u64, base: ir.ValueId, field: u64) -> Option[ir.ValueId] {
+    let ir.Place(address: a, fail: None) = b.insts[k] else {
+        return None
+    }
+    let ir.Read(result: v, address: x) = b.insts[k + 1] else {
+        return None
+    }
+    if a != x || bare_word(b, ir.value_name(base), a) != Some(field) {
+        return None
+    }
+    Some(v)
+}
+
+fn room_binary(
+    i: ir.Inst,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    l: ir.ValueId,
+    r: ir.ValueId,
+) -> Option[ir.ValueId] {
+    let ir.Binary(op: o, ty: t, result: v, left: x, right: y, fail: None) = i else {
+        return None
+    }
+    if o == op && t == ty && x == l && y == r {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn room_compare(i: ir.Inst, op: ir.CompareOp, l: ir.ValueId, r: ir.ValueId) -> Option[ir.ValueId] {
+    let ir.Compare(op: o, ty: ir.U64, result: v, left: x, right: y) = i else {
+        return None
+    }
+    if o == op && x == l && y == r {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+// The two complementary guards are (carry || next > cap) and
+// (!carry && next <= cap). The capacity of a borrowed byte list is zero.
+fn room_test(b: ir.Body, t: u64, octets: bool, reserve: bool) -> Option[RoomTest] {
+    let blk = b.blocks[t]
+    let ir.Branch(condition: c, yes: yes, no: no) = blk.term else {
+        return None
+    }
+    // Two place/read pairs, an optional capacity decode, then the addition
+    // and its tests. The second test also complements carry with xor 1.
+    let header = if octets {
+        9u64
+    } else {
+        4u64
+    }
+    let guard = if reserve {
+        4u64
+    } else {
+        6u64
+    }
+    let n = header + guard
+    if int.widen(blk.insts.len) < n {
+        return None
+    }
+    let i = ir.end(blk.insts) - n
+    let ir.Place(address: a, ..) = b.insts[i] else {
+        return None
+    }
+    let ir.ValueBase(base) = b.addresses[int.widen(a.id)].base else {
+        return None
+    }
+    let len = room_read(b, i, base, 1)?
+    let mut cap = room_read(b, i + 2, base, 2)?
+    let mut k = i + 4
+    let mut mask_bits = 0u64
+    let mut tag_bits = 0u64
+    if octets {
+        let ir.Const(result: mask, bits: x) = b.insts[k] else {
+            return None
+        }
+        let ir.Const(result: tag, bits: y) = b.insts[k + 1] else {
+            return None
+        }
+        let m = room_binary(b.insts[k + 2], ir.BitAnd, ir.I64, cap, mask)?
+        let keep = room_compare(b.insts[k + 3], ir.Ne, m, tag)?
+        cap = room_binary(b.insts[k + 4], ir.Mul, ir.I64, cap, keep)?
+        mask_bits = x
+        tag_bits = y
+        k += 5
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64,
+        result: next,
+        left: old,
+        right: count,
+        fail: None,
+    ) = b.insts[k] else {
+        return None
+    }
+    if old != len {
+        return None
+    }
+    let carry = room_compare(b.insts[k + 1], ir.Lt, next, len)?
+    let edge = if reserve {
+        let over = room_compare(b.insts[k + 2], ir.Gt, next, cap)?
+        if room_binary(b.insts[k + 3], ir.BitOr, ir.U8, carry, over)? != c {
+            return None
+        }
+        no
+    } else {
+        let ir.Const(result: one, bits: 1) = b.insts[k + 2] else {
+            return None
+        }
+        let valid = room_binary(b.insts[k + 3], ir.BitXor, ir.U64, carry, one)?
+        let within = room_compare(b.insts[k + 4], ir.Le, next, cap)?
+        if room_binary(b.insts[k + 5], ir.BitAnd, ir.U8, valid, within)? != c {
+            return None
+        }
+        let bad = b.blocks[int.widen(b.edges[int.widen(no.id)].target.id)]
+        if bad.insts.len != 0
+            || bad.term != ir.Unreachable
+            || b.edges[int.widen(no.id)].args.len != 0 {
+            return None
+        }
+        yes
+    }
+    Some(RoomTest(
+        base: base,
+        len: len,
+        next: next,
+        count: count,
+        edge: edge,
+        mask: mask_bits,
+        tag: tag_bits,
+    ))
+}
+
+// Only len and next may escape the second test. Its failure is unreachable,
+// so their original names can become parameters of its sole success edge.
+fn room_private(b: ir.Body, t: u64, test: RoomTest, uses: List[u64]) -> bool {
+    let mut read: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let r = b.blocks[t].insts
+    for i in int.widen(r.start) .. ir.end(r) {
+        ir.operands(b, b.insts[i], mut read, mut defs)
+    }
+    ir.terminator_uses(b, t, mut read)
+    for x in defs {
+        if x == ir.value_name(test.len) || x == ir.value_name(test.next) {
+            continue
+        }
+        let mut local = 0u64
+        for y in read {
+            if x == y {
+                local += 1
+            }
+        }
+        if local != uses[x] {
+            return false
+        }
+    }
+    true
+}
+
+fn room_forward(mut b: ir.Body, mut known: Known) -> bool {
+    if b.packed.len != 0 || list.len(b.insts) < 18 {
+        return false
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    // Keep address_name stable for the use counts until all matches are done.
+    let mut values = b.values
+    let mut changed = false
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Branch(no: e, ..) = b.blocks[t].term else {
+            continue
+        }
+        let check: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+        let blk = b.blocks[check]
+        if blk.params.len != 0 || (blk.insts.len != 10 && blk.insts.len != 15) {
+            continue
+        }
+        let octets = blk.insts.len == 15
+        let Some(first) = room_test(b, t, octets, true) else {
+            continue
+        }
+        let Some(second) = room_test(b, check, octets, false) else {
+            continue
+        }
+        if first.base != second.base
+            || first.count != second.count
+            || first.mask != second.mask
+            || first.tag != second.tag {
+            continue
+        }
+        let target: u64 = int.widen(b.edges[int.widen(second.edge.id)].target.id)
+        if target == 0
+            || target == t
+            || target == check
+            || b.blocks[target].params.len != 0
+            || b.edges[int.widen(e.id)].args.len != 0
+            || b.edges[int.widen(second.edge.id)].args.len != 0 {
+            continue
+        }
+        if list.is_empty(uses) {
+            let mut defs: List[u64] = ir.empty_list()
+            uses = word_uses(b, mut defs)
+            if !pr_single(b, take defs) || !know_flow(b, mut known) {
+                return false
+            }
+        }
+        let Some(f) = view known.flow else {
+            return false
+        }
+        if !f.reach[t] || !f.tested[target] || !room_private(b, check, second, uses) {
+            continue
+        }
+        // Rename only the read, sum and their two uses in the slow guard.
+        // Neither the failure block nor any existing instruction site moves.
+        let len = ir.ValueId(id: values)
+        let next = ir.ValueId(id: values + 1)
+        let i: u64 = int.widen(blk.insts.start)
+        let ir.Read(address: a, ..) = b.insts[i + 1] else {
+            continue
+        }
+        values += 2
+        b.insts[i + 1] = ir.Read(address: a, result: len)
+        let k = ir.end(blk.insts) - 6
+        b.insts[
+            k
+        ] = ir.Binary(
+            op: ir.Add,
+            ty: ir.I64,
+            result: next,
+            left: len,
+            right: second.count,
+            fail: None,
+        )
+        for j in [k + 1, k + 4] {
+            if let ir.Compare(op: op, ty: ty, result: v, right: r, ..) = b.insts[j] {
+                b.insts[
+                    j
+                ] = ir.Compare(
+                    op: op,
+                    ty: ty,
+                    result: v,
+                    left: next,
+                    right: if j == k + 1 {
+                        len
+                    } else {
+                        r
+                    },
+                )
+            }
+        }
+        let params = pk_pool(mut b, [second.len, second.next])
+        let fast = pk_pool(mut b, [first.len, first.next])
+        let cold = pk_pool(mut b, [len, next])
+        b.blocks[target].params = params
+        b.edges[
+            int.widen(first.edge.id)
+        ] = ir.Edge(target: ir.BlockId(id: ir.narrow(target)), args: fast)
+        b.edges[int.widen(second.edge.id)].args = cold
+        changed = true
+    }
+    b.values = values
+    changed
+}
