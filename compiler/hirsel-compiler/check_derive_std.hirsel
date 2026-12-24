@@ -1361,50 +1361,35 @@ fn spelled_types(m: source.syntax.Module, id: source.syntax.TypeId, mut into: Li
             for i in low(a) .. high(a) { spelled_types(m, m.type_args[i], mut into) }
         }
         TupleType(items: a, ..) => for i in low(a) .. high(a) { spelled_types(m, m.type_args[i], mut into) },
+        FnType(params: a, result: r, ..) => {
+            for i in low(a) .. high(a) { spelled_types(m, m.params[i].ty, mut into) }
+            if let Some(t) = r { spelled_types(m, t, mut into) }
+        }
         _ => {}
     }
 }
 
-// The names of the core and std codec declarations a program reaches: those whose name or variant
-// a program unit spells, qualified by the declaring module or, for the prelude, bare, closed
-// over the types those declarations and core aliases name.
-fn reached_core(m: source.syntax.Module) -> Map[String, bool] {
-    let mut spelling: Map[String, List[String]] = map.new()
-    for r in m.records {
-        if !core_codec(m, r.unit, r.bounds) { continue }
-        let name = token_text(m, r.name)
-        spelled_as(m, mut spelling, r.unit, name, name)
-    }
-    for s in m.sums {
-        if !core_codec(m, s.unit, s.bounds) { continue }
-        let name = token_text(m, s.name)
-        spelled_as(m, mut spelling, s.unit, name, name)
-        for k in low(s.variants) .. high(s.variants) {
-            spelled_as(m, mut spelling, s.unit, token_text(m, m.variants[k].name), name)
-        }
-    }
-    // A program that names one of these calls gets the bodies of all of them, which encode and
-    // decode wire types that the program need not name.
-    for f in m.functions {
-        if !spelled(m, f.name, "service_call") || m.units[int.widen(f.unit)].name != "core.places" {
-            continue
-        }
-        for call in ["endpoint", "expose", "control", "grant", "end", "status"] {
-            for wire in ["ServiceRequest", "Endpoint", "EndStatus"] {
-                spelled_as(m, mut spelling, f.unit, string.from(call), string.from(wire))
-            }
-        }
-    }
-    // Each key ends in one of these, and most tokens are none of them.
-    let mut words: Map[Bytes, bool] = map.new()
-    for (key, _) in spelling {
-        let text = string.as_bytes(key)
-        let mut from = list.len(text)
-        while from > 0 && text[from - 1] != b'.' { from -= 1 }
-        ir.map_insert(mut words, ir.dup(ir.slice_list(text, from, list.len(text))), true)
-    }
+// The names of the core and std types whose codecs a program can need: those it names, closed
+// over the types their codecs read. A declaration is named after its module or, for the
+// prelude, bare. An output takes a value of a type the program need not name. So with
+// `outputs` these are the types it can hold a value of: also those that the functions and
+// constants it names spell, those that a type without a codec is made of, and the prelude's,
+// since the operations of core that give them out have no declaration here.
+fn reached_core(m: source.syntax.Module, outputs: bool) -> Map[String, bool] {
     let mut reached: Map[String, bool] = map.new()
     let mut work: List[String] = ir.empty_list()
+    let mut named: List[String] = ir.empty_list()
+    // The declarations read so far, by kind and row, so many uses of one read it once.
+    let mut read: Map[u64, bool] = map.new()
+    if outputs {
+        for r in m.records {
+            if m.units[int.widen(r.unit)].name == PRELUDE_UNIT && core_codec(m, r.unit, r.bounds) { ir.push(mut named, token_text(m, r.name)) }
+        }
+        for s in m.sums {
+            if m.units[int.widen(s.unit)].name == PRELUDE_UNIT && core_codec(m, s.unit, s.bounds) { ir.push(mut named, token_text(m, s.name)) }
+        }
+        mark_reached(mut named, mut reached, mut work)
+    }
     let facts = source.syntax.facts(m)
     for at in 0u64 .. list.len(m.units) {
         let unit = m.units[at]
@@ -1414,64 +1399,107 @@ fn reached_core(m: source.syntax.Module) -> Map[String, bool] {
         if unit.package == CORE_PACKAGE && (staged_core_unit(m, at)
             || unit.name == PRELUDE_UNIT || ir.starts_with(unit.name, "core.")) { continue }
         for t in facts[at].names {
-            let span = source.lex.span_of(source.syntax.token(m, t))
-            if !ir.map_contains(words, ir.slice_list(m.source, int.widen(span.start), source.lex.end(span))) { continue }
-            let mut key = token_text(m, t)
-            if t >= 2 && source.lex.kind_of(source.syntax.token(m, t - 1)) == source.lex.DOT
-                && source.lex.kind_of(source.syntax.token(m, t - 2)) == source.lex.IDENT {
-                key = ir.cat3(token_text(m, t - 2), ".", key)
+            let Some(rows) = source.syntax.named(m, t) else { continue }
+            for row in rows {
+                let from = view m.units[int.widen(row.unit)]
+                if !library_package(from.package) || list.is_empty(from.module) { continue }
+                let kind: u64 = int.widen(row.kind)
+                let key = kind << 32 | int.widen(row.row)
+                if option.is_some(map.get(read, key)) { continue }
+                let selected = t >= 2 && source.lex.kind_of(source.syntax.token(m, t - 1)) == source.lex.DOT
+                    && source.lex.kind_of(source.syntax.token(m, t - 2)) == source.lex.IDENT
+                let last = view from.module[list.len(from.module) - 1]
+                if selected && !spelled(m, t - 2, last)
+                    || !selected && !ir.module_is(from.module, "core") && from.name != PRELUDE_UNIT { continue }
+                ir.map_insert(mut read, key, true)
+                if outputs || codec_row(m, row) { signature_types(m, row, mut named) }
+                if row.kind == source.syntax.FUNCTION_NAME && from.name == "core.places" && service_name(m, t) {
+                    for wire in ["ServiceRequest", "Endpoint", "EndStatus"] { ir.push(mut named, string.from(wire)) }
+                }
             }
-            let Some(names) = map.get(spelling, key) else { continue }
-            for name in names {
-                if has_name(reached, name) { continue }
-                mark_name(mut reached, ir.dup(name))
-                ir.push(mut work, ir.dup(name))
-            }
+            mark_reached(mut named, mut reached, mut work)
         }
-    }
-    let mut graph: Map[String, List[String]] = map.new()
-    for r in m.records {
-        if !core_codec(m, r.unit, r.bounds) { continue }
-        let mut named: List[String] = ir.empty_list()
-        for i in low(r.fields) .. high(r.fields) { spelled_types(m, m.fields[i].ty, mut named) }
-        for i in low(r.removed_fields) .. high(r.removed_fields) { spelled_types(m, m.fields[i].ty, mut named) }
-        add_reach(mut graph, token_text(m, r.name), named)
-    }
-    for s in m.sums {
-        if !core_codec(m, s.unit, s.bounds) { continue }
-        let mut named: List[String] = ir.empty_list()
-        for k in low(s.variants) .. high(s.variants) {
-            let v = m.variants[k]
-            for i in low(v.fields) .. high(v.fields) { spelled_types(m, m.fields[i].ty, mut named) }
-        }
-        add_reach(mut graph, token_text(m, s.name), named)
-    }
-    for a in m.aliases {
-        if m.units[int.widen(a.unit)].package != CORE_PACKAGE { continue }
-        let mut named: List[String] = ir.empty_list()
-        spelled_types(m, a.ty, mut named)
-        add_reach(mut graph, token_text(m, a.name), named)
     }
     while let Some(name) = ir.pop(mut work) {
-        let Some(next) = map.get(graph, name) else { continue }
-        for n in next {
-            if has_name(reached, n) { continue }
-            mark_name(mut reached, ir.dup(n))
-            ir.push(mut work, ir.dup(n))
+        let Some(rows) = map.get(m.symbols, string.as_bytes(name)) else { continue }
+        for row in rows {
+            if library_package(m.units[int.widen(row.unit)].package) { part_types(m, row, outputs, mut named) }
         }
+        mark_reached(mut named, mut reached, mut work)
     }
     reached
 }
 
-// Records that a program reaches core declaration `name` of unit `u` by spelling `word`
-// after the unit's module, or bare in the prelude.
-fn spelled_as(m: source.syntax.Module, mut spelling: Map[String, List[String]], u: u32, word: String, name: String) {
-    let module = m.units[int.widen(u)].module
-    if list.is_empty(module) { return }
-    let last = module[list.len(module) - 1]
-    add_reach(mut spelling, ir.cat3(last, ".", word), [ir.dup(name)])
-    if ir.module_is(module, "core") || m.units[int.widen(u)].name == PRELUDE_UNIT {
-        add_reach(mut spelling, word, [ir.dup(name)])
+// Whether token `t` spells a call of a Places service. A program that names one of these gets the
+// bodies of all of them, which encode and decode wire types that the program need not name.
+fn service_name(m: source.syntax.Module, t: u32) -> bool {
+    for call in ["endpoint", "expose", "control", "grant", "end", "status"] {
+        if spelled(m, t, call) { return true }
+    }
+    false
+}
+
+// Whether `row` names a core or std type with a value or key codec, or a variant of one.
+fn codec_row(m: source.syntax.Module, row: source.syntax.Symbol) -> bool {
+    let at: u64 = int.widen(row.row)
+    match row.kind {
+        k if k == source.syntax.RECORD_NAME => core_codec(m, row.unit, m.records[at].bounds),
+        k if k == source.syntax.SUM_NAME || k == source.syntax.VARIANT_NAME => core_codec(m, row.unit, m.sums[at].bounds),
+        _ => false,
+    }
+}
+
+fn library_package(package: u32) -> bool {
+    package == CORE_PACKAGE || package == STD_PACKAGE
+}
+
+fn mark_reached(mut named: List[String], mut reached: Map[String, bool], mut work: List[String]) {
+    while let Some(name) = ir.pop(mut named) {
+        if has_name(reached, name) { continue }
+        mark_name(mut reached, ir.dup(name))
+        ir.push(mut work, take name)
+    }
+}
+
+// The type that `row` declares, or the types that its signature spells.
+fn signature_types(m: source.syntax.Module, row: source.syntax.Symbol, mut into: List[String]) {
+    let at: u64 = int.widen(row.row)
+    match row.kind {
+        k if k == source.syntax.FUNCTION_NAME => {
+            let f = view m.functions[at]
+            for i in low(f.params) .. high(f.params) { spelled_types(m, m.params[i].ty, mut into) }
+            if let Some(t) = f.result { spelled_types(m, t, mut into) }
+        }
+        k if k == source.syntax.CONSTANT_NAME => spelled_types(m, m.constants[at].ty, mut into),
+        k if k == source.syntax.RECORD_NAME => ir.push(mut into, token_text(m, m.records[at].name)),
+        k if k == source.syntax.ALIAS_NAME => ir.push(mut into, token_text(m, m.aliases[at].name)),
+        _ => ir.push(mut into, token_text(m, m.sums[at].name)),
+    }
+}
+
+// The types that a codec or key of the type that `row` declares reads or, with `values`, that a
+// value of it gives out. The parts of an opaque type stay in its module.
+fn part_types(m: source.syntax.Module, row: source.syntax.Symbol, values: bool, mut into: List[String]) {
+    let at: u64 = int.widen(row.row)
+    match row.kind {
+        k if k == source.syntax.RECORD_NAME => {
+            let r = view m.records[at]
+            if (r.sealed || !values) && !core_codec(m, r.unit, r.bounds) { return }
+            for i in low(r.fields) .. high(r.fields) { spelled_types(m, m.fields[i].ty, mut into) }
+            for i in low(r.removed_fields) .. high(r.removed_fields) { spelled_types(m, m.fields[i].ty, mut into) }
+        }
+        k if k == source.syntax.SUM_NAME => {
+            let s = view m.sums[at]
+            if (s.sealed || !values) && !core_codec(m, s.unit, s.bounds) { return }
+            for k in low(s.variants) .. high(s.variants) {
+                let fields = m.variants[k].fields
+                for i in low(fields) .. high(fields) { spelled_types(m, m.fields[i].ty, mut into) }
+            }
+        }
+        k if k == source.syntax.ALIAS_NAME => {
+            if values || m.units[int.widen(row.unit)].package == CORE_PACKAGE { spelled_types(m, m.aliases[at].ty, mut into) }
+        }
+        _ => {}
     }
 }
 
@@ -1479,16 +1507,6 @@ fn spelled_as(m: source.syntax.Module, mut spelling: Map[String, List[String]], 
 fn core_codec(m: source.syntax.Module, u: u32, bounds: source.syntax.Range) -> bool {
     let pkg = m.units[int.widen(u)].package
     (pkg == CORE_PACKAGE || pkg == STD_PACKAGE) && (declares(m, bounds, "codec") || declares(m, bounds, "key"))
-}
-
-// Adds the `named` types to those declaration `name` reaches.
-fn add_reach(mut graph: Map[String, List[String]], name: String, named: List[String]) {
-    let mut known: List[String] = match map.get(graph, name) {
-        Some(k) => ir.dup(k),
-        None => ir.empty_list(),
-    }
-    for n in named { ir.push(mut known, ir.dup(n)) }
-    ir.map_insert(mut graph, ir.dup(name), take known)
 }
 
 fn scalar_width(e: String) -> u64 {
@@ -1657,7 +1675,7 @@ fn derive_standard_units(
     mut owners: List[source.syntax.Owner],
     mut ends: List[u64],
 ) {
-    let reached = reached_core(m)
+    let reached = reached_core(m, !list.is_empty(outputs))
     let groups = codec_rows(m)
     let outlined = phantom_codecs(m, groups, reached)
     for u in 0u64 .. list.len(m.units) {
