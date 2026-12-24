@@ -639,7 +639,8 @@ not say whose decision it recorded, so the command names the phase and not the p
 
 `hirsel op decide` also takes a deployment that the host holds, by its ID or its saved plan. The
 command shows what `op inspect` shows and says what a refusal deletes. Type the group's
-NAME@INCARNATION to approve it or `refuse` to refuse it. Any other answer decides nothing.
+NAME@INCARNATION to approve it or `refuse` to refuse it. A group that the host has not made yet has
+no incarnation, so its NAME approves it. Any other answer decides nothing.
 Without a terminal, `--approve DIGEST` approves the plan with that digest, the 64 hexadecimal
 digits that `op inspect` shows. There is no such option for a refusal or for a retirement.
 
@@ -649,10 +650,18 @@ follows it for up to ten minutes. It uploads nothing.
 | The request | Approving it |
 |---|---|
 | releases to an installed group, and waits at the admission or the prepared stage | installs the release |
-| creates or registers a group | **Not available in this version** |
+| creates a group | makes the group and installs its first release |
+| made the group, whose first release still waits | registers the group and installs its first release |
 | waits on a change of its Place classes | **Not available in this version** |
 | holds triggers | **Not available in this version** |
 | is a member of a parked release | refused with exit 1 and `conflict`: the operator who parked the release decides all its members |
+
+On a fleet host the first release also needs a review of its placement, and no command makes one. Without
+it the host refuses the approval and says that the placement has to be reviewed first.
+
+A creation that was approved shows a decision again when nobody follows it any more, for example after the
+person who approved it left or the host restarted. Anyone who may decide can then approve the rest or
+refuse it. The digest of the creation decides nothing at that point.
 
 A request that this version cannot approve can still be refused, and the command says why it cannot
 be approved.
@@ -662,7 +671,7 @@ be approved.
 | the release is installed | 0 | `Completed` | `committed` | |
 | the host still works on the release | 0 | `Submitted` | that of the phase | |
 | the release is installed but did not start | 1 | `Failed` | `committed` | `failed` |
-| the release failed, and the group keeps the one it had | 1 | `Failed` | `none` | `failed` |
+| the release failed. An installed group keeps the release it had, and a new one has none | 1 | `Failed` | `none` | `failed` |
 | the plan is another than the one shown, saved or given to `--approve` | 75 | `AwaitDecision` | `none` | `held` |
 | the host took the approval and then holds the request on another plan | 75 | `AwaitDecision` | `none` | `held` |
 | the host lacks a package or a file of the release, or asks to confirm another text than the plan shows | 75 | `Blocked` | `none` | `unavailable` |
@@ -683,7 +692,7 @@ the same digest. A member of a parked release cannot be refused alone and exits 
 operator who parked the release has to take it back first.
 
 This version serves `hirsel login STATE --local`, reads and inspects a host operation by its ID
-or its saved plan, reads a host's groups and node ledger, retires a group, decides a held retirement, refuses a held deployment and approves a later release.
+or its saved plan, reads a host's groups and node ledger, retires a group, decides a held retirement, refuses a held deployment and approves a first or a later release.
 It refuses the other forms by name with exit 75: `login --invitation`, `status --context dev`, an
 absolute `--context` file, a Store operation for `op get`, `op inspect` and `op decide`, and for `op decide`
 also `--approve` with a file and the options `--decision`, `--package-store` and `--wait`. Signing in
