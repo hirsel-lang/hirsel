@@ -315,28 +315,47 @@ fn direct_lowering_replays_only_matching_abi_and_known_words() {
 // and the function it calls again, and nothing else.
 @test
 fn reading_another_field_lowers_only_the_reader_and_its_callee_again() {
+    // Keep these direct calls out of line so each body has its own replay key.
     let base =
         #|type Row { a: i64, b: i64, c: i64, d: i64 }
         #|fn row(x: i64) -> Row {
         #|    let mut t = x
-        #|    for i in 0i64 .. x { t += i * t }
+        #|    let mut i = 0i64
+        #|    loop {
+        #|        if i >= x { break }
+        #|        t += i * t
+        #|        i += 1
+        #|    }
         #|    Row(a: t, b: t + 1, c: t + 2, d: t + 3)
         #|}
         #|fn pick(x: i64) -> i64 {
         #|    let mut t = 0i64
-        #|    for i in 0i64 .. x { t += row(i).a }
+        #|    let mut i = 0i64
+        #|    loop {
+        #|        if i >= x { break }
+        #|        t += row(i).a
+        #|        i += 1
+        #|    }
         #|    t
         #|}
         #|fn other(x: i64) -> Row {
         #|    let mut t = x
-        #|    for i in 0i64 .. x { t += i + t }
+        #|    let mut i = 0i64
+        #|    loop {
+        #|        if i >= x { break }
+        #|        t += i + t
+        #|        i += 1
+        #|    }
         #|    Row(a: t, b: t + 4, c: t + 5, d: t + 6)
         #|}
         #|fn far(x: i64) -> i64 {
         #|    let mut t = 0i64
-        #|    for i in 0i64 .. x {
+        #|    let mut i = 0i64
+        #|    loop {
+        #|        if i >= x { break }
         #|        let r = other(i)
         #|        t += r.b * r.d
+        #|        i += 1
         #|    }
         #|    t
         #|}
@@ -2526,20 +2545,36 @@ fn direct_lowering_replays_across_generic_body_edit_pub_add_reorder_and_remove()
 
 @test
 fn direct_lowering_replays_caller_on_callee_body_edit_and_rebuilds_on_signature_change() {
+    // Keep these direct calls out of line so each body has its own replay key.
     let base =
         #|fn leaf(x: u64) -> u64 {
         #|    let mut t = x
-        #|    for i in 0u64 .. 4 { t += i + x }
+        #|    let mut i = 0u64
+        #|    loop {
+        #|        if i >= 4 { break }
+        #|        t += i + x
+        #|        i += 1
+        #|    }
         #|    t + 1
         #|}
         #|fn wrap(x: u64) -> u64 {
         #|    let mut t = leaf(x)
-        #|    for i in 0u64 .. 3 { t += i + 1 }
+        #|    let mut i = 0u64
+        #|    loop {
+        #|        if i >= 3 { break }
+        #|        t += i + 1
+        #|        i += 1
+        #|    }
         #|    t + 10
         #|}
         #|fn peer(x: u64) -> u64 {
         #|    let mut t = x
-        #|    for i in 0u64 .. 3 { t += i * 2 }
+        #|    let mut i = 0u64
+        #|    loop {
+        #|        if i >= 3 { break }
+        #|        t += i * 2
+        #|        i += 1
+        #|    }
         #|    t + 2
         #|}
         #|pub fn main() -> Result[(), Exit] {
@@ -2690,4 +2725,92 @@ fn checkpoint_pages_retain_untouched_rows_and_restore_only_whole_proofs() {
         }
     }
     assert(kept && touched)
+}
+
+@test
+fn profiled_parallel_replay_keeps_the_callers_allocation_chain() {
+    let mut source = "fn main() -> i64 { f0() }\n"
+    for i in 0u64 .. 1024 {
+        string.push(mut source, "fn f\(i)() -> i64 { \(i) }\n")
+    }
+    let files: List[String] = [take source]
+    let (first, saved) = accounted(check.no_checkpoint(), files, false)
+    let (warm, retained) = accounted(saved, files, false)
+    assert(warm.proof_digest == first.proof_digest && first.proof_digest != None)
+    assert(compile_stats.reused_bodies(warm, 0) == Some(1025))
+    assert(compile_stats.rechecked_bodies(warm) == 0)
+    if native.par_cpus() >= 2 {
+        assert(warm.bodies != None)
+    }
+    let (again, _) = accounted(retained, files, false)
+    assert(again.proof_digest == first.proof_digest)
+    let Ok(data) = (
+        bound bytes 65536 {
+            clone(files[0])
+        }
+    ) else {
+        fail("lost the caller's allocation balance")
+    }
+    assert(data == files[0])
+}
+
+@test
+fn release_numbering_survives_only_unchanged_declarations_and_whole_rows() {
+    let mut source = "pub fn main() -> Result[(), Exit] { let g = f0\n assert(g() > 0)\n Ok(()) }\n"
+    for i in 0u64 .. 1024 {
+        string.push(mut source, "fn f\(i)() -> u64 { \(i + 1) }\n")
+    }
+    let mut prior = check.no_checkpoint()
+    for edit in 0u64 .. 4 {
+        if edit == 1 {
+            source = swap(source, "{ 1 }", "{ 123456 }")
+        } else if edit == 2 {
+            let mut at = 0u64
+            loop {
+                assert(at + 48 < list.len(prior.facts))
+                let part: u64 = list.word_le(prior.facts, at)
+                if part == 4 {
+                    prior.facts[at + 48] ^= 1
+                    break
+                }
+                let n: u64 = list.word_le(prior.facts, at + 8)
+                at += 48 + n
+            }
+        } else if edit == 3 {
+            source = swap(source, "fn f1()", "fn renamed()")
+        }
+        let mut m = read_single(source)
+        let entry = resumed_entry(m, 16777216)
+        let next = check.build_input(m, Some(clone(entry)), Some([1; 8]), prior)
+        let mut made = check.no_checkpoint()
+        let mut count = 0u64
+        let mut stats = compile_stats.check_stats(true)
+        let Ok(
+            warm,
+        ) = check.check_build(
+            mut prior,
+            mut made,
+            take next,
+            mut m,
+            entry,
+            [],
+            mut count,
+            mut stats,
+        ) else {
+            fail("release check")
+        }
+        let mut fresh = read_single(source)
+        let Ok(cold) = check.check_entry(mut fresh, Some(entry)) else {
+            fail("fresh check")
+        }
+        assert(warm.function_names == cold.function_names && warm.numbers == cold.numbers)
+        assert(warm.source_numbers.numbers == cold.source_numbers.numbers)
+        assert(warm.source_numbers.rows == cold.source_numbers.rows)
+        let mut hit = false
+        for row in view warm.stats.sections.done {
+            hit = hit || row.name == "resumed_numbering"
+        }
+        assert(hit == (edit == 1), "numbering reuse after edit \(edit)")
+        prior = take made
+    }
 }
