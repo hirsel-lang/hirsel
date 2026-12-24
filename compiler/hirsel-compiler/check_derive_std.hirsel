@@ -37,20 +37,65 @@ type Lets {
     text: String,
 }
 
-// The spelling of type `id` as written, or None for a type no codec names.
-fn type_spelling(m: source.syntax.Module, id: source.syntax.TypeId) -> Option[String] {
-    codec_spelling(m, id, map.new())
+// The path by which derived source names a declaration of its own module that has a core name.
+const OWN_PATH: String = "own$."
+
+// Whether the module that writes token `t` declares a type, or a function, that hides core's.
+fn hides_core(m: source.syntax.Module, t: u32, function: bool) -> bool {
+    let Some(rows) = source.syntax.named(m, t) else { return false }
+    for entry in rows {
+        let kind = entry.kind
+        let typed = kind == source.syntax.RECORD_NAME || kind == source.syntax.SUM_NAME || kind == source.syntax.ALIAS_NAME
+        if (if function { kind == source.syntax.FUNCTION_NAME } else { typed })
+            && m.units[int.widen(entry.unit)].package > STD_PACKAGE && core_supplies(token_text(m, t))
+            && token_unit(m, t) == Some(entry.unit) {
+            return true
+        }
+    }
+    false
 }
 
-// Payload fields are written in the root decoder's type parameters.
+// The declaration that token `t` names, as derived source of its own module spells it.
+fn own_spelling(m: source.syntax.Module, t: u32, function: bool) -> String {
+    let word = token_text(m, t)
+    if hides_core(m, t, function) { ir.cat2(OWN_PATH, word) } else { take word }
+}
+
+// A type parameter hides core's name throughout a derived function, so it takes another there.
+fn parameter_name(m: source.syntax.Module, t: u32) -> String {
+    let word = token_text(m, t)
+    if core_supplies(word) { ir.cat2(word, "$") } else { take word }
+}
+
+// The type parameters `g` that take another name in derived source.
+fn parameter_names(m: source.syntax.Module, g: source.syntax.Range) -> Map[String, String] {
+    let mut out: Map[String, String] = map.new()
+    for i in low(g) .. high(g) {
+        let word = token_text(m, m.generics[i].name)
+        if core_supplies(word) { ir.map_insert(mut out, take word, parameter_name(m, m.generics[i].name)) }
+    }
+    out
+}
+
+// The type name `t`, applied to `arity` type arguments, in derived source. The checker reads
+// core's builtin types by their arity even in a module that declares the name.
+fn respelled(m: source.syntax.Module, names: Map[String, String], t: u32, arity: u32) -> String {
+    let word = token_text(m, t)
+    if let Some(name) = map.get(names, word) { return ir.dup(name) }
+    let builtin = match arity {
+        0 => listed(SCALAR_TYPES, word) || listed(" Bytes FrozenBytes String FloatError ", word),
+        1 => listed(" List Deque Columns Option ", word),
+        2 => listed(" Map Result Inline Simd ", word),
+        _ => false,
+    }
+    if builtin { take word } else { own_spelling(m, t, false) }
+}
+
+// The spelling of type `id` in derived source, or None for a type no codec names. Payload
+// fields are written in the root decoder's type parameters.
 fn codec_spelling(m: source.syntax.Module, id: source.syntax.TypeId, names: Map[String, String]) -> Option[String] {
     match source.syntax.type_expr_of(m, id) {
-        Named(name: t, args: a) if a.len == 0 => {
-            let word = token_text(m, t)
-            if let Some(mapped) = map.get(names, word) { return Some(ir.dup(mapped)) }
-            Some(take word)
-        }
-        Named(name: t, args: a) => Some(ir.cat2(token_text(m, t), spelled_args(m, names, a, "[", "]")?)),
+        Named(name: t, args: a) => Some(ir.cat2(respelled(m, names, t, a.len), spelled_args(m, names, a, "[", "]")?)),
         Qualified(module: q, name: t, args: a) => {
             let mut spelled = ir.empty_text()
             let mut i = q
@@ -84,8 +129,8 @@ fn shape_of(m: source.syntax.Module, id: source.syntax.TypeId, names: Map[String
     match source.syntax.type_expr_of(m, id) {
         UnitType(..) => Some(Scalar(name: "unit", width: 0)),
         Named(name: t, args: a) if a.len == 0 => {
-            let word = token_text(m, t)
-            if let Some(mapped) = map.get(names, word) { return Some(With(ty: ir.dup(mapped))) }
+            let word = respelled(m, names, t, 0)
+            if word != token_text(m, t) { return Some(With(ty: take word)) }
             let width = match word {
                 "bool" | "u8" | "i8" => 1u64,
                 "u16" | "i16" => 2u64,
@@ -98,7 +143,7 @@ fn shape_of(m: source.syntax.Module, id: source.syntax.TypeId, names: Map[String
             Some(Scalar(name: take name, width: width))
         }
         Named(name: t, args: a) => {
-            let head = token_text(m, t)
+            let head = respelled(m, names, t, a.len)
             if head == "Inline" {
                 if a.len != 2 { return None }
                 let Ok(count) = int.parse::[u64](token_text(m, type_token(m, m.type_args[low(a) + 1]))) else { return None }
@@ -137,11 +182,7 @@ fn default_text(m: source.syntax.Module, t: u32) -> String {
 }
 
 // The parts of fields range `r`, or None when one is outside this derivation.
-fn parts_of(m: source.syntax.Module, r: source.syntax.Range, labelled: bool) -> Option[List[Part]] {
-    frame_parts(m, r, labelled, map.new())
-}
-
-fn frame_parts(
+fn parts_of(
     m: source.syntax.Module, r: source.syntax.Range, labelled: bool, names: Map[String, String],
 ) -> Option[List[Part]] {
     let mut parts: List[Part] = ir.empty_list()
@@ -432,7 +473,7 @@ fn record_key_codec(m: source.syntax.Module, mut out: String, r: u64, base: Stri
     let Some((declared, name)) = bounded_parameters(m, rec.generics, base, false, ir.empty_list()) else { return }
     let params = if rec.generics.len == 0 { "[D_p]" } else { declared }
     let key = token_text(m, rec.name)
-    let Some(parts) = parts_of(m, rec.fields, true) else { return }
+    let Some(parts) = parts_of(m, rec.fields, true, parameter_names(m, rec.generics)) else { return }
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
     let mut body = ir.empty_text()
     for p in parts {
@@ -512,7 +553,7 @@ fn bounded_parameters(
             ir.put_text(mut params, ", ")
             ir.put_text(mut applied, ", ")
         }
-        let word = token_text(m, p.name)
+        let word = parameter_name(m, p.name)
         ir.put_text(mut applied, word)
         ir.put_text(mut params, word)
         let mut joint = ": "
@@ -535,10 +576,10 @@ fn schema_start(m: source.syntax.Module, mut l: Lets, path: String, g: source.sy
     let mut body = ir.cat5("    std.codec.define(mut d_s, \"", path, "\", ", ir.int_text(g.len), ")?\n")
     for i in low(g) .. high(g) {
         if listed_index(phantom, i) {
-            ir.put_text3(mut body, "    std.codec.argument_of::[", token_text(m, m.generics[i].name), "](mut d_s)?\n")
+            ir.put_text3(mut body, "    std.codec.argument_of::[", parameter_name(m, m.generics[i].name), "](mut d_s)?\n")
             continue
         }
-        let arg = codec_let(mut l, token_text(m, m.generics[i].name))
+        let arg = codec_let(mut l, parameter_name(m, m.generics[i].name))
         ir.put_text3(mut body, "    std.codec.argument(mut d_s, ", arg, ")?\n")
     }
     body
@@ -554,13 +595,14 @@ fn record_codec(
     let phantom = phantom_parameters(m, GENERIC_RECORD, r)
     let Some((params, name)) = codec_parameters(m, rec.generics, base, phantom) else { return }
     let key = token_text(m, rec.name)
-    let Some(mut parts) = parts_of(m, rec.fields, true) else { return }
+    let names = parameter_names(m, rec.generics)
+    let Some(mut parts) = parts_of(m, rec.fields, true, names) else { return }
     for i in 0u64 .. list.len(parts) {
         if string.is_empty(parts[i].default) && presence_written(m, rec.unit, m.fields[low(rec.fields) + i].ty) {
             parts[i].default = "Absent"
         }
     }
-    let Some(removed) = parts_of(m, rec.removed_fields, true) else { return }
+    let Some(removed) = parts_of(m, rec.removed_fields, true, names) else { return }
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
     let body = if iterative && frames && (!map.is_empty(payloads) || walk_parts(parts, name)) {
         let whole = Case(name: ir.dup(base), wire: ir.empty_text(), previous: ir.empty_list(), removed: false, parts: ir.dup(parts))
@@ -710,9 +752,10 @@ fn sum_codec(
     let Some((params, name)) = codec_parameters(m, sum.generics, base, phantom) else { return }
     let key = token_text(m, sum.name)
     let mut cases: List[Case] = ir.empty_list()
+    let names = parameter_names(m, sum.generics)
     for k in low(sum.variants) .. high(sum.variants) {
         let v = m.variants[k]
-        let Some(parts) = parts_of(m, v.fields, false) else { return }
+        let Some(parts) = parts_of(m, v.fields, false, names) else { return }
         let wire = if v.wire == source.syntax.NO_TOKEN { ir.empty_text() } else { token_text(m, v.wire) }
         ir.push(mut cases, Case(
             name: token_text(m, v.name),
@@ -820,14 +863,14 @@ fn sum_codec(
 }
 
 // The names other codec declarations of unit `u` that a type mentions.
-fn codec_mentions(m: source.syntax.Module, id: source.syntax.TypeId, mut into: List[String]) {
+fn codec_mentions(m: source.syntax.Module, id: source.syntax.TypeId, names: Map[String, String], mut into: List[String]) {
     match source.syntax.type_expr_of(m, id) {
         Named(name: t, args: a) => {
-            ir.push(mut into, token_text(m, t))
-            for i in low(a) .. high(a) { codec_mentions(m, m.type_args[i], mut into) }
+            ir.push(mut into, respelled(m, names, t, a.len))
+            for i in low(a) .. high(a) { codec_mentions(m, m.type_args[i], names, mut into) }
         }
         Qualified(args: a, ..) | TupleType(items: a, ..) => {
-            for i in low(a) .. high(a) { codec_mentions(m, m.type_args[i], mut into) }
+            for i in low(a) .. high(a) { codec_mentions(m, m.type_args[i], names, mut into) }
         }
         _ => {}
     }
@@ -904,25 +947,27 @@ fn codec_graph(m: source.syntax.Module, rows: CodecRows, mut visits: u64, mut wo
     for i in rows.records {
         let r = m.records[i]
         if !declares(m, r.bounds, "codec") { continue }
-        let v = vertex_of(mut index, mut mentions, token_text(m, r.name), mut work)
+        let names = parameter_names(m, r.generics)
+        let v = vertex_of(mut index, mut mentions, own_spelling(m, r.name, false), mut work)
         if v == list.len(declarations) { ir.push(mut declarations, i) }
         for i in low(r.fields) .. high(r.fields) {
-            codec_mentions(m, m.fields[i].ty, mut mentions[v])
+            codec_mentions(m, m.fields[i].ty, names, mut mentions[v])
         }
         for i in low(r.removed_fields) .. high(r.removed_fields) {
-            codec_mentions(m, m.fields[i].ty, mut mentions[v])
+            codec_mentions(m, m.fields[i].ty, names, mut mentions[v])
         }
     }
     let first_sum = list.len(declarations)
     for i in rows.sums {
         let s = m.sums[i]
         if !declares(m, s.bounds, "codec") { continue }
-        let v = vertex_of(mut index, mut mentions, token_text(m, s.name), mut work)
+        let names = parameter_names(m, s.generics)
+        let v = vertex_of(mut index, mut mentions, own_spelling(m, s.name, false), mut work)
         if v == list.len(declarations) { ir.push(mut declarations, i) }
         for k in low(s.variants) .. high(s.variants) {
             let fields = m.variants[k].fields
             for i in low(fields) .. high(fields) {
-                codec_mentions(m, m.fields[i].ty, mut mentions[v])
+                codec_mentions(m, m.fields[i].ty, names, mut mentions[v])
             }
         }
     }
@@ -959,11 +1004,11 @@ fn codec_graph(m: source.syntax.Module, rows: CodecRows, mut visits: u64, mut wo
 // at the element read after a count, independent of declaration order.
 fn record_anchor(m: source.syntax.Module, group: List[u64], declarations: List[u64]) -> Option[u64] {
     let mut members: Map[String, u64] = map.new()
-    for v in group { ir.map_insert(mut members, token_text(m, m.records[declarations[v]].name), v) }
+    for v in group { ir.map_insert(mut members, own_spelling(m, m.records[declarations[v]].name, false), v) }
     for v in group {
         let fields = m.records[declarations[v]].fields
         for i in low(fields) .. high(fields) {
-            let child = match shape_of(m, m.fields[i].ty, map.new())? {
+            let child = match shape_of(m, m.fields[i].ty, parameter_names(m, m.records[declarations[v]].generics))? {
                 Seq(item: t) | Table(value: t, ..) => frame_base(t),
                 _ => continue,
             }
@@ -987,10 +1032,10 @@ fn recursive_payloads(
     let (name, g) = if is_sum {
         let sum = m.sums[declarations[root]]
         if sum.via != None { return None }
-        (token_text(m, sum.name), sum.generics)
+        (own_spelling(m, sum.name, false), sum.generics)
     } else {
         let rec = m.records[declarations[root]]
-        (token_text(m, rec.name), rec.generics)
+        (own_spelling(m, rec.name, false), rec.generics)
     }
     let (_, applied) = codec_parameters(m, g, name, ir.empty_list())?
     let mut payloads: Map[String, List[Part]] = map.new()
@@ -998,7 +1043,7 @@ fn recursive_payloads(
         if v == root { continue }
         let rec = m.records[declarations[v]]
         if rec.via != None || rec.generics.len != g.len { return None }
-        let (_, ty) = codec_parameters(m, g, token_text(m, rec.name), ir.empty_list())?
+        let (_, ty) = codec_parameters(m, g, own_spelling(m, rec.name, false), ir.empty_list())?
         ir.map_insert(mut payloads, take ty, ir.empty_list())
     }
     for v in group {
@@ -1009,18 +1054,18 @@ fn recursive_payloads(
         for i in 0u64 .. int.widen(g.len) {
             let p = m.generics[low(rec.generics) + i]
             if p.is_region { return None }
-            ir.map_insert(mut names, token_text(m, p.name), token_text(m, m.generics[low(g) + i].name))
+            ir.map_insert(mut names, token_text(m, p.name), parameter_name(m, m.generics[low(g) + i].name))
         }
         if !frame_group(m, applied, [rec.fields, rec.removed_fields], payloads, is_sum, v != root, names) { return None }
         if v != root {
-            let (_, ty) = codec_parameters(m, g, token_text(m, rec.name), ir.empty_list())?
-            ir.map_insert(mut payloads, take ty, frame_parts(m, rec.fields, true, names)?)
+            let (_, ty) = codec_parameters(m, g, own_spelling(m, rec.name, false), ir.empty_list())?
+            ir.map_insert(mut payloads, take ty, parts_of(m, rec.fields, true, names)?)
         }
     }
     if is_sum {
         let sum = m.sums[declarations[root]]
         for k in low(sum.variants) .. high(sum.variants) {
-            if !frame_group(m, applied, [m.variants[k].fields], payloads, true, false, map.new()) { return None }
+            if !frame_group(m, applied, [m.variants[k].fields], payloads, true, false, parameter_names(m, sum.generics)) { return None }
         }
     }
     Some((take name, take payloads))
@@ -1095,13 +1140,14 @@ fn cycle_of(g: CodecGraph, name: String, mut work: CodecGraphWork) -> (bool, boo
 }
 
 fn via_codec(
-    m: source.syntax.Module, mut out: String, base: String, path: String,
+    m: source.syntax.Module, mut out: String, t: u32, path: String,
     v: source.syntax.CodecVia, g: source.syntax.Range, phantom: List[u64], former: List[String],
 ) {
-    let Some((params, name)) = codec_parameters(m, g, base, phantom) else { return }
-    let Some(wire) = type_spelling(m, v.wire) else { return }
-    let to = token_text(m, v.to)
-    let from = token_text(m, v.from)
+    let base = token_text(m, t)
+    let Some((params, name)) = codec_parameters(m, g, own_spelling(m, t, false), phantom) else { return }
+    let Some(wire) = codec_spelling(m, v.wire, parameter_names(m, g)) else { return }
+    let to = own_spelling(m, v.to, true)
+    let from = own_spelling(m, v.from, true)
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
     let codec = codec_let(mut l, wire)
     emit_function(mut out, mut l,
@@ -1165,34 +1211,35 @@ fn standard_codecs(
     for r in rows.records {
         let rec = m.records[r]
         let name = token_text(m, rec.name)
-        let (frames, unsupported) = cycle_of(graph, name, mut work)
+        let spelled = own_spelling(m, rec.name, false)
+        let (frames, unsupported) = cycle_of(graph, spelled, mut work)
         if declares(m, rec.bounds, "codec") {
             if let Some(v) = rec.via {
                 if !core || has_name(reached, name) {
                     let phantom = phantom_parameters(m, GENERIC_RECORD, r)
                     let Some(former) = earlier_paths(m, u, rec.previous) else { continue }
-                    via_codec(m, mut out, name, definition_path(m, u, name), v, rec.generics, phantom, former)
-                    for o in outputs { via_output(m, mut out, o, name, v, rec.generics, phantom) }
+                    via_codec(m, mut out, rec.name, definition_path(m, u, name), v, rec.generics, phantom, former)
+                    for o in outputs { via_output(m, mut out, o, rec.name, v, rec.generics, phantom) }
                 }
             } else if !((core || std_pkg) && !has_name(reached, name)) {
                 if unsupported { continue }
                 let path = definition_path(m, u, name)
-                if let Some(payloads) = map.get(graph.payloads, name) {
-                    record_codec(m, mut out, r, name, path, iterative, true, payloads)
+                if let Some(payloads) = map.get(graph.payloads, spelled) {
+                    record_codec(m, mut out, r, spelled, path, iterative, true, payloads)
                     for o in outputs { record_output(m, mut out, o, r) }
                     continue
                 }
                 if frames {
-                    let Some((_, applied)) = codec_parameters(m, rec.generics, name, ir.empty_list()) else { continue }
-                    if !frame_group(m, applied, [rec.fields], map.new(), false, false, map.new()) { continue }
+                    let Some((_, applied)) = codec_parameters(m, rec.generics, spelled, ir.empty_list()) else { continue }
+                    if !frame_group(m, applied, [rec.fields], map.new(), false, false, parameter_names(m, rec.generics)) { continue }
                 }
-                record_codec(m, mut out, r, name, path, iterative, frames, map.new())
+                record_codec(m, mut out, r, spelled, path, iterative, frames, map.new())
                 for o in outputs { record_output(m, mut out, o, r) }
             }
         }
         // A record that reaches itself does so through a part no key admits.
         if !frames && !unsupported && key_record(m, rec) && (!(core || std_pkg) || has_name(reached, name)) {
-            record_key_codec(m, mut out, r, name)
+            record_key_codec(m, mut out, r, spelled)
         }
     }
     for s in rows.sums {
@@ -1203,26 +1250,27 @@ fn standard_codecs(
             if sum.untagged != source.syntax.NO_TOKEN || core && !has_name(reached, name) { continue }
             let phantom = phantom_parameters(m, GENERIC_SUM, s)
             let Some(former) = earlier_paths(m, u, sum.previous) else { continue }
-            via_codec(m, mut out, name, definition_path(m, u, name), v, sum.generics, phantom, former)
-            for o in outputs { via_output(m, mut out, o, name, v, sum.generics, phantom) }
+            via_codec(m, mut out, sum.name, definition_path(m, u, name), v, sum.generics, phantom, former)
+            for o in outputs { via_output(m, mut out, o, sum.name, v, sum.generics, phantom) }
             continue
         }
         if (core || std_pkg) && !has_name(reached, name) { continue }
-        let (frames, unsupported) = cycle_of(graph, name, mut work)
+        let spelled = own_spelling(m, sum.name, false)
+        let (frames, unsupported) = cycle_of(graph, spelled, mut work)
         if unsupported { continue }
         let path = definition_path(m, u, name)
-        if let Some(payloads) = map.get(graph.payloads, name) {
-            sum_codec(m, mut out, s, name, path, iterative, true, payloads)
+        if let Some(payloads) = map.get(graph.payloads, spelled) {
+            sum_codec(m, mut out, s, spelled, path, iterative, true, payloads)
             for o in outputs { sum_output(m, mut out, o, s) }
             continue
         }
         let mut ranges: List[source.syntax.Range] = ir.empty_list()
         for k in low(sum.variants) .. high(sum.variants) { ir.push(mut ranges, m.variants[k].fields) }
         if frames {
-            let Some((_, applied)) = codec_parameters(m, sum.generics, name, ir.empty_list()) else { continue }
-            if !frame_group(m, applied, ranges, map.new(), true, false, map.new()) { continue }
+            let Some((_, applied)) = codec_parameters(m, sum.generics, spelled, ir.empty_list()) else { continue }
+            if !frame_group(m, applied, ranges, map.new(), true, false, parameter_names(m, sum.generics)) { continue }
         }
-        sum_codec(m, mut out, s, name, path, iterative, frames, map.new())
+        sum_codec(m, mut out, s, spelled, path, iterative, frames, map.new())
         for o in outputs { sum_output(m, mut out, o, s) }
     }
     if std_pkg { in_std(out) } else { out }
@@ -1463,7 +1511,7 @@ fn inline_codec_source(m: source.syntax.Module, q: String, sink: String, max_byt
         let Named(name: t, args: a) = ty else { continue }
         let vector = spelled(m, t, "Simd")
         let Ok(n) = int.parse::[u64](token_text(m, type_token(m, m.type_args[low(a) + 1]))) else { continue }
-        let Some(e) = type_spelling(m, m.type_args[low(a)]) else { continue }
+        let Some(e) = codec_spelling(m, m.type_args[low(a)], map.new()) else { continue }
         if !listed(" bool u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 ", e) { continue }
         // PROG-6. An array past the layout limit is refused where it is written, not in here.
         if !vector && n > (if e == "u8" { LAYOUT_BYTES } else { LAYOUT_BYTES / 8 }) { continue }
