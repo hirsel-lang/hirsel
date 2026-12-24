@@ -567,8 +567,9 @@ Outcome: success.
   admission and refusal: `with_capacity(n)` admits exactly `n` elements (0 admits nothing),
   and `reserve` leaves capacity unchanged when it already holds `len + n`, and otherwise
   moves the elements once into `max(len + n, 4, 2 × capacity)` slots
-  ([MEM-24](budgets.md#mem-24-logical-charges)). A push into a full `Deque` moves it once into
-  `2 × capacity` slots, 1 from empty; a `Heap` grows by MEM-24. Neither ever shrinks. A
+  ([MEM-24](budgets.md#mem-24-logical-charges)). A push into a full `Deque` grows it as
+  `reserve(mut d, 1)` does, so to 4 slots from empty; a `Heap` grows by MEM-24. Neither
+  ever shrinks. A
   `Deque` works at any capacity: slot `i` past the head `h` of a ring of `c` slots is `h + i`
   when `i < c − h` and `i − (c − h)` otherwise, so locating an element costs one comparison
   and one add or subtract at every capacity. Each deque call is one

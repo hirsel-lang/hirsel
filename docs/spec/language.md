@@ -1178,7 +1178,8 @@ The functions, by module:
 - `crc32`: `update_bytes`;
 - `crc32c`: `update`;
 - `crc64nvme`: `update`;
-- `deque`: `reserve`, `push_back`, `push_back_within`, `push_front`;
+- `deque`: `reserve`, `push_back`, `push_back_within`, `push_front`, `set`, `remove`,
+  `swap_remove_back`, `swap_remove_front`;
 - `ed25519`: `verify`;
 - `hashbank`: `draft`, `seal`, `patch`;
 - `heap`: `push`, `pop`;

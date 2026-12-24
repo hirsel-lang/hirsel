@@ -518,7 +518,8 @@ assigning, replacing, destructuring or dropping an overlapping place conflicts i
 holder can still observe the storage. The refusal points to that action, the borrow
 and the reachable use or contract requiring it. A whole-place argument lends all
 fields even if its callee changes only one. When the live view is of another field,
-a helper can take the field it changes instead.
+a helper can take the field it changes instead. To keep a plain element past the change,
+copy it out of its view first, as `option.copied(deque.get(d, i))` does.
 
 Each arm starts with its own continuation. Before the choice either arm can run.
 Two tests of the same predicate are separate choices. A result carries the dependencies
