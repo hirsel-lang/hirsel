@@ -1058,7 +1058,7 @@ fn escaping(
                     let f = y.1
                     if y.0 == e.index && int.widen(f.local) >= w.base
                         && ends_here(m, c, w, int.widen(f.local) - w.base, floor, arm)
-                        && !through_view(m, c, f.place) {
+                        && !through_view(m, c, f.place) && !gives(m, e, f.place) {
                         return Some(f.place)
                     }
                 }
@@ -1576,15 +1576,80 @@ fn escaping_loan(
 
 // Value `x` leaves block or loop body `b`, whose slots start at `floor` and end with it. A
 // place among them that `x` views is refused; the outer places `x` reads are kept for its user.
+// An outer place that `x` names is moved to that user when `moving`, and otherwise viewed.
 fn yielded(
     m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.syntax.ExprId, floor: u64, b: source.syntax.ExprId,
+    moving: bool,
 ) -> Result[(), Refusal] {
     if let Some(v) = escaping(m, c, w, x, floor, None) {
         return Error(escaping_value(m, c, closing(m, b), x, v))
     }
     if types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) { return Ok(()) }
-    let mark = list.len(c.frozen)
     let from = list.len(w.held)
+    let holder: u64 = int.widen(NONE)
+    if !moving { w.lending = floor }
+    value_reads(m, mut c, mut w, x)?
+    w.lending = 0
+    for i in from .. list.len(w.held) {
+        let h = w.held[i]
+        if h.holder != holder || viewing(m, c, w, h.local) { continue }
+        if h.local >= floor {
+            // The function's own result rule names a local that its body gives back.
+            if c.demand.body == Some(b) || through_view(m, c, h.place) || gives(m, x, h.place) { continue }
+            return Error(escaping_value(m, c, closing(m, b), x, h.place))
+        }
+        ir.push(mut c.yields, (b.index, loan(ir.narrow(w.base + h.local), h.place)))
+    }
+    ir.truncate(mut w.held, from)
+    Ok(())
+}
+
+// The value of arm `a` leaves it. What it views may not be a name of the arm, which owns the
+// parts that its pattern takes (OWN-15).
+fn arm_yielded(m: source.syntax.Module, mut c: Ctx, mut w: Flow, a: source.syntax.Arm) -> Result[(), Refusal] {
+    let x = a.body
+    if let Some(v) = escaping(m, c, w, x, slots(w), Some(a.pattern)) {
+        return Error(escaping_value(m, c, closing(m, x), x, v))
+    }
+    if types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) || !takes_name(m, a.pattern) { return Ok(()) }
+    let from = list.len(w.held)
+    value_reads(m, mut c, mut w, x)?
+    for i in from .. list.len(w.held) {
+        let h = w.held[i]
+        if h.holder == int.widen(NONE) && !viewing(m, c, w, h.local) && !through_view(m, c, h.place)
+            && !gives(m, x, h.place) && binds(m, c, a.pattern, ir.narrow(w.base + h.local)) {
+            return Error(escaping_value(m, c, closing(m, x), x, h.place))
+        }
+    }
+    ir.truncate(mut w.held, from)
+    Ok(())
+}
+
+// Whether `x` or a branch of it is `place` itself, with no view written over it. Such a value is
+// taken out of a slot that ends with it.
+fn gives(m: source.syntax.Module, x: source.syntax.ExprId, place: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, x) {
+        If(yes: a, no: Some(b), ..) => gives(m, a, place) || gives(m, b, place),
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) {
+                if gives(m, m.arms[i].body, place) { return true }
+            }
+            false
+        }
+        Block(..) | Loop(..) => {
+            for y in block_ends(m, x) {
+                if gives(m, y, place) { return true }
+            }
+            false
+        }
+        Ascribe(value: y, ..) => gives(m, y, place),
+        _ => x == place,
+    }
+}
+
+// Add a row of no holder for each place that value `x` reads.
+fn value_reads(m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.syntax.ExprId) -> Result[(), Refusal] {
+    let mark = list.len(c.frozen)
     let holder: u64 = int.widen(NONE)
     // A value no binding could keep is refused where one tries to.
     if let Error(_) = freeze_binding(m, mut c, x) {}
@@ -1607,20 +1672,8 @@ fn yielded(
             ),
         )?
     }
-    named(m, c, mut w, holder, x, false)?
-    for i in from .. list.len(w.held) {
-        let h = w.held[i]
-        if h.holder != holder || viewing(m, c, w, h.local) { continue }
-        if h.local >= floor {
-            // The function's own result rule names a local that its body gives back.
-            if c.demand.body == Some(b) || through_view(m, c, h.place) { continue }
-            return Error(escaping_value(m, c, closing(m, b), x, h.place))
-        }
-        ir.push(mut c.yields, (b.index, loan(ir.narrow(w.base + h.local), h.place)))
-    }
-    ir.truncate(mut w.held, from)
     ir.truncate(mut c.frozen, mark)
-    Ok(())
+    named(m, c, mut w, holder, x, false)
 }
 
 // A plain value copied out of place `x` lends nothing. An owner moved out of it lends only what
@@ -1694,6 +1747,23 @@ fn freeze_lifted(mut c: Ctx, b: source.syntax.ExprId) {
         let (from, f) = c.yields[i]
         if from == b.index { ir.push(mut c.frozen, f) }
     }
+}
+
+// Slot `k` keeps what the `break` values of block or loop body `b` read.
+fn keep_lifted(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, k: u64, b: source.syntax.ExprId, kept: bool,
+) -> Result[(), Refusal] {
+    for y in c.yields {
+        let f = y.1
+        if y.0 != b.index || int.widen(f.local) < w.base { continue }
+        let local = int.widen(f.local) - w.base
+        let mut known = false
+        for h in w.held { known = known || h.holder == k && h.local == local && h.place == f.place }
+        if known { continue }
+        let turns = list.len(w.heads)
+        keep(m, c, mut w, Held(carried: f.carried, holder: k, local: local, place: f.place, kept: kept, turns: turns))?
+    }
+    Ok(())
 }
 
 // Argument `e` of call `call` has no place of its own: hold what its blocks and views read.
