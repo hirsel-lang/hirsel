@@ -606,7 +606,14 @@ fn cause_status_body(
 
 // FAIL-10 keeps the first cause and appends any that cleanup adds. Without
 // tasks no runtime records a finalizer's own failure, so append it here.
-fn release_cleaning(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) {
+// A failure goes on at `missed` when that is given.
+fn release_cleaning(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    h: Held,
+    missed: Option[u32],
+) {
     if l.program.tasks || !l.program.has_isolate || !release_can_fail(m, c, h) {
         release(m, c, mut l, h)
         return
@@ -626,14 +633,24 @@ fn release_cleaning(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: 
     if l.cur != None {
         jump0(mut l, finish)
     }
+    let settled = if missed == None {
+        finish
+    } else {
+        block(mut l, 0)
+    }
     l.cur = Some(on_fail)
     let st = one(runtime0(mut l, "fail_status", 1, false))
     let chk = block(mut l, 0)
-    branch(mut l, chain, chk, finish)
+    branch(mut l, chain, chk, settled)
     l.cur = Some(chk)
     let flags = read_word(mut l, base, 1)
     let recorded = binary_op(mut l, ir.BitAnd, types.U64, flags, four)
-    cause_settle(mut l, chain, before, recorded, st, finish)
+    cause_settle(mut l, chain, before, recorded, st, settled)
+    if let Some(to) = missed {
+        l.cur = Some(settled)
+        store_word(mut l, base, 1, prev)
+        jump0(mut l, to)
+    }
     l.cur = Some(finish)
     store_word(mut l, base, 1, prev)
 }
@@ -851,90 +868,108 @@ fn drop_resource(
     branch(mut l, none, done, some)
     l.cur = Some(some)
     if m.records[r].finalizer != None {
-        let granted = l.program.tasks
-        let fin_bound = if granted {
-            zero
-        } else {
-            let saved = limit_word(mut l)
-            let clock = state_address(mut l, native.EPOCH)
-            let prior = read_word(mut l, clock, 0)
-            let stride = constant(mut l, 256)
-            let epoch = binary_op(mut l, ir.Add, types.U64, prior, stride)
-            store_word(mut l, clock, 0, epoch)
-            let top = state_address(mut l, native.BOUND)
-            let parent = read_word(mut l, top, 0)
-            let base = slots_for(mut l, 3)
-            store_slots(mut l, base, [saved, parent, epoch])
-            let record = value(mut l)
-            let a = slot_address(mut l, base)
-            emit(mut l, ir.Locate(result: record, address: a))
-            store_word(mut l, top, 0, record)
-            let full = constant(mut l, int.U64_MAX)
-            set_limit(mut l, full)
-            record
-        }
-        if granted {
-            let _ = runtime1(mut l, "task_finalizer_begin", h, 0, false)
-        }
-        let records = !granted && l.program.has_isolate
-        let (base, chain, flags, before) = if records {
-            cause_mark(mut l)
-        } else {
-            (zero, zero, zero, zero)
-        }
-        let target = helper(mut l, FINALIZE, t)
-        let cleanup = block(mut l, 0)
-        l.fail = Some(ir.BlockId(id: cleanup))
-        let _ = call(mut l, target, [ir.ByValue(h)], 0, true)
-        l.fail = None
-        let live = l.cur
-        l.cur = Some(cleanup)
-        // The callers' frames keep one status. Record this cause while it is this
-        // resource's, so that none has to choose between it and another cleanup's.
-        if granted {
-            let st = one(runtime0(mut l, "fail_status", 1, false))
-            let status = scratch_words(mut l, 6)
-            let _ = runtime2(mut l, "task_clean_fail", st, status, 0, false)
-            let _ = runtime1(mut l, "task_finalizer_end", h, 0, false)
-        } else {
-            if records {
-                let settle = block(mut l, 0)
-                let restore = block(mut l, 0)
-                let raw = block(mut l, 0)
-                branch(mut l, chain, settle, raw)
-                l.cur = Some(raw)
-                leave_bound(mut l, fin_bound)
-                mechanical_release(m, c, mut l, t, h)
-                release_fields(m, c, mut l, t, h)
-                close(mut l, ir.Propagate)
-                l.cur = Some(settle)
-                let st = one(runtime0(mut l, "fail_status", 1, false))
-                let now = read_word(mut l, base, 1)
-                let gained = binary_op(mut l, ir.BitXor, types.U64, now, flags)
-                cause_settle(mut l, chain, before, gained, st, restore)
-                l.cur = Some(restore)
-                store_word(mut l, base, 1, flags)
-            }
-            leave_bound(mut l, fin_bound)
-        }
-        mechanical_release(m, c, mut l, t, h)
-        release_fields(m, c, mut l, t, h)
-        if granted || records {
-            close(mut l, ir.Raise(cause: ir.Recorded, cleanup: None))
-        } else {
-            close(mut l, ir.Propagate)
-        }
-        l.cur = live
-        if granted {
-            let _ = runtime1(mut l, "task_finalizer_end", h, 0, false)
-        } else {
-            leave_bound(mut l, fin_bound)
-        }
-        mechanical_release(m, c, mut l, t, h)
+        run_finalizer(m, c, mut l, t, h, true)
     }
     release_fields(m, c, mut l, t, h)
     jump0(mut l, done)
     l.cur = Some(done)
+}
+
+// Run the finalizer of the `t` at `h`. A failure leaves once it is recorded and, with
+// `fields`, the fields are released.
+fn run_finalizer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    h: ir.ValueId,
+    fields: bool,
+) {
+    let zero = constant(mut l, 0)
+    let granted = l.program.tasks
+    let fin_bound = if granted {
+        zero
+    } else {
+        let saved = limit_word(mut l)
+        let clock = state_address(mut l, native.EPOCH)
+        let prior = read_word(mut l, clock, 0)
+        let stride = constant(mut l, 256)
+        let epoch = binary_op(mut l, ir.Add, types.U64, prior, stride)
+        store_word(mut l, clock, 0, epoch)
+        let top = state_address(mut l, native.BOUND)
+        let parent = read_word(mut l, top, 0)
+        let base = slots_for(mut l, 3)
+        store_slots(mut l, base, [saved, parent, epoch])
+        let record = value(mut l)
+        let a = slot_address(mut l, base)
+        emit(mut l, ir.Locate(result: record, address: a))
+        store_word(mut l, top, 0, record)
+        let full = constant(mut l, int.U64_MAX)
+        set_limit(mut l, full)
+        record
+    }
+    if granted {
+        let _ = runtime1(mut l, "task_finalizer_begin", h, 0, false)
+    }
+    let records = !granted && l.program.has_isolate
+    let (base, chain, flags, before) = if records {
+        cause_mark(mut l)
+    } else {
+        (zero, zero, zero, zero)
+    }
+    let target = helper(mut l, FINALIZE, t)
+    let cleanup = block(mut l, 0)
+    l.fail = Some(ir.BlockId(id: cleanup))
+    let _ = call(mut l, target, [ir.ByValue(h)], 0, true)
+    l.fail = None
+    let live = l.cur
+    l.cur = Some(cleanup)
+    // The callers' frames keep one status. Record this cause while it is this
+    // resource's, so that none has to choose between it and another cleanup's.
+    if granted {
+        let st = one(runtime0(mut l, "fail_status", 1, false))
+        let status = scratch_words(mut l, 6)
+        let _ = runtime2(mut l, "task_clean_fail", st, status, 0, false)
+        let _ = runtime1(mut l, "task_finalizer_end", h, 0, false)
+    } else {
+        if records {
+            let settle = block(mut l, 0)
+            let restore = block(mut l, 0)
+            let raw = block(mut l, 0)
+            branch(mut l, chain, settle, raw)
+            l.cur = Some(raw)
+            leave_bound(mut l, fin_bound)
+            mechanical_release(m, c, mut l, t, h)
+            if fields {
+                release_fields(m, c, mut l, t, h)
+            }
+            close(mut l, ir.Propagate)
+            l.cur = Some(settle)
+            let st = one(runtime0(mut l, "fail_status", 1, false))
+            let now = read_word(mut l, base, 1)
+            let gained = binary_op(mut l, ir.BitXor, types.U64, now, flags)
+            cause_settle(mut l, chain, before, gained, st, restore)
+            l.cur = Some(restore)
+            store_word(mut l, base, 1, flags)
+        }
+        leave_bound(mut l, fin_bound)
+    }
+    mechanical_release(m, c, mut l, t, h)
+    if fields {
+        release_fields(m, c, mut l, t, h)
+    }
+    if granted || records {
+        close(mut l, ir.Raise(cause: ir.Recorded, cleanup: None))
+    } else {
+        close(mut l, ir.Propagate)
+    }
+    l.cur = live
+    if granted {
+        let _ = runtime1(mut l, "task_finalizer_end", h, 0, false)
+    } else {
+        leave_bound(mut l, fin_bound)
+    }
+    mechanical_release(m, c, mut l, t, h)
 }
 
 // FFI-6: once the finalizer ends, by returning or failing, the kernel releases
@@ -1076,7 +1111,7 @@ fn finalize_body(
     let mark = stack_mark(l)
     let _ = tail_value(m, c, mut l, dropper.body, OWN, 0)?
     ret(m, c, mut l, ir.empty_list())
-    let cleanup = refusal_cleanup(c, mut l, mark, can_recur(l, FINALIZE))
+    let cleanup = refusal_cleanup(c, mut l, mark, true)
     close_to(m, c, mut l, 0)
     if let Some(target) = cleanup {
         let start = source.syntax.expr_span(m, dropper.body).start

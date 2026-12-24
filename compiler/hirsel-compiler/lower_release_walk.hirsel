@@ -2,6 +2,9 @@
 // to the parent until the child is freed.
 const RELEASE_WALK: u8 = 63
 
+// Runs the finalizer of a resource and records its failure, but releases no field.
+const FINISH: u8 = 67
+
 // A link is the parent's address above its type's place in the group. It is never zero, so
 // the first live slot of a parent is the one the walk went down.
 const LINK_BITS: u64 = 12
@@ -18,11 +21,11 @@ type OwnedSlot {
 
 type Payload {
     slots: List[OwnedSlot],
-    // Whether a release can run user code or fail. Such a type keeps declaration order.
-    fails: bool
+    // Whether it holds a value whose own release helper does more than release its parts.
+    whole: bool
 }
 
-type Shape = Node(u32) | Counted(u32) | Rows(u32) | Entries(k: u32, v: u32)
+type Shape = Node(u32) | Counted(u32) | Rows(u32) | Entries(k: u32, v: u32) | Resource(u32)
 
 fn position(xs: List[u32], x: u32) -> Option[u64] {
     for i in 0u64 .. list.len(xs) {
@@ -44,15 +47,18 @@ fn copies_elements(kind: u8) -> bool {
         || kind == check.COPY_WITHIN
 }
 
-fn owns_block(c: check.Checked, t: u32) -> bool {
-    match release_shape(c, t) {
+fn owns_block(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    match release_shape(m, c, t) {
         Some(_) => true,
         None => false,
     }
 }
 
 // Copying stops at a counted handle. Release follows it on the last decrement.
-fn release_shape(c: check.Checked, t: u32) -> Option[Shape] {
+fn release_shape(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[Shape] {
+    if resource_of(m, c, t) != None {
+        return Some(Resource(t))
+    }
     match counted_payload(c, t) {
         Some(p) => Some(Counted(p)),
         None => owned_shape(c, t),
@@ -82,7 +88,28 @@ fn shape_parts(m: source.syntax.Module, c: check.Checked, s: Shape) -> List[(u32
         Counted(p) => [(p, 1)],
         Rows(el) => [(el, 0)],
         Entries(k: k, v: v) => [(k, 0), (v, words(m, c, k))],
+        Resource(t) => {
+            // The last field goes first.
+            let fields = types.payload(m, c.tys, c.field_ty, t, 0)
+            let mut at = field_words(m, c, t)
+            let mut parts: List[(u32, u64)] = list.new()
+            let mut i = list.len(fields)
+            while i > 0 {
+                i -= 1
+                at -= words(m, c, fields[i])
+                list.push(mut parts, (fields[i], at))
+            }
+            parts
+        }
     }
+}
+
+// Whether the first word of a `t` is all that its release reads.
+fn first_word_owns(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if let types.SharedOf(_) = c.tys[int.widen(t)] {
+        return true
+    }
+    types.static_buffer(c.tys, t) || owns_block(m, c, t)
 }
 
 fn payload_slots(
@@ -97,16 +124,9 @@ fn payload_slots(
     if !needs_drop(m, c, mut l, t) {
         return
     }
-    if owns_block(c, t) || types.static_buffer(c.tys, t) {
+    out.whole = out.whole || check.releases_checked(c, t)
+    if first_word_owns(m, c, t) {
         list.push(mut out.slots, OwnedSlot(tests: ir.dup(tests), at: at, ty: t))
-        return
-    }
-    if let types.SharedOf(_) = c.tys[int.widen(t)] {
-        list.push(mut out.slots, OwnedSlot(tests: ir.dup(tests), at: at, ty: t))
-        return
-    }
-    if types.is_held(t) || resource_of(m, c, t) != None {
-        out.fails = true
         return
     }
     if let Some((el, n)) = types.inline_parts(c.tys, t) {
@@ -122,7 +142,8 @@ fn payload_slots(
         types.tags(m, c.tys, t)
     }
     if tags == 0 {
-        out.fails = true
+        // A handle, or an erased or callable value, whose first word is zero once it is moved.
+        list.push(mut out.slots, OwnedSlot(tests: ir.dup(tests), at: at, ty: t))
         return
     }
     for tag in 0u32 .. tags {
@@ -153,7 +174,7 @@ fn payload_slots(
 }
 
 fn block_payload(m: source.syntax.Module, c: check.Checked, mut l: Lower, s: Shape) -> Payload {
-    let mut out = Payload(slots: list.new(), fails: false)
+    let mut out = Payload(slots: list.new(), whole: false)
     for (t, at) in shape_parts(m, c, s) {
         payload_slots(m, c, mut l, t, at, [], mut out)
     }
@@ -161,7 +182,7 @@ fn block_payload(m: source.syntax.Module, c: check.Checked, mut l: Lower, s: Sha
 }
 
 // The owners that both hold and are held by `root`, ordered by `holders_of`, or none when
-// `root` cannot hold itself or a release on the way can fail.
+// `root` cannot hold itself.
 fn release_group(
     m: source.syntax.Module,
     c: check.Checked,
@@ -175,15 +196,15 @@ fn release_group(
     while next < list.len(found) {
         let t = found[next]
         next += 1
-        let Some(shape) = release_shape(c, t) else {
+        let Some(shape) = release_shape(m, c, t) else {
             return []
         }
         let part = block_payload(m, c, mut l, shape)
-        if part.fails {
+        if part.whole {
             return []
         }
         for s in part.slots {
-            if !owns_block(c, s.ty) {
+            if !owns_block(m, c, s.ty) {
                 continue
             }
             list.push(mut edges, (s.ty, t))
@@ -253,6 +274,24 @@ fn holders_of(
     ordered
 }
 
+// Whether a release that the walk of `group` performs can fail.
+fn walk_fails(m: source.syntax.Module, c: check.Checked, mut l: Lower, group: List[u32]) -> bool {
+    for t in group {
+        if has_finalizer(m, c, t) {
+            return true
+        }
+        let Some(shape) = release_shape(m, c, t) else {
+            continue
+        }
+        for s in block_payload(m, c, mut l, shape).slots {
+            if position(group, s.ty) == None && drop_can_fail(m, c, s.ty) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn release_last(c: check.Checked, mut l: Lower, t: u32, node: ir.ValueId, done: u32) {
     let op = if observed_arc(c, l, t) {
         "task_arc_decrement_for_replay"
@@ -267,8 +306,15 @@ fn release_last(c: check.Checked, mut l: Lower, t: u32, node: ir.ValueId, done: 
 
 // Only a new edge relinquishes a holder. Returning from a child resumes
 // the same block without touching the count or restarting the row cursor.
-fn enter_block(c: check.Checked, mut l: Lower, t: u32, node: ir.ValueId, done: u32) {
-    match release_shape(c, t) {
+fn enter_block(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    node: ir.ValueId,
+    done: u32,
+) {
+    match release_shape(m, c, t) {
         Some(Counted(_)) => release_last(c, mut l, t, node, done),
         Some(Rows(_)) | Some(Entries(..)) => {
             // Capacity is dead. The allocation charge and data pointer stay intact.
@@ -296,11 +342,16 @@ fn drop_recursive(
     let is_live = owner_live(c, mut l, t, v)
     branch(mut l, is_live, live, done)
     l.cur = Some(live)
-    enter_block(c, mut l, t, v, done)
+    enter_block(m, c, mut l, t, v, done)
     let target = helper(mut l, RELEASE_WALK, group[0])
     let which = constant(mut l, place)
+    let mut args: List[ir.Arg] = [ir.ByValue(v), ir.ByValue(which)]
+    if walk_fails(m, c, mut l, group) {
+        let start = constant(mut l, 0)
+        list.push(mut args, ir.ByValue(start))
+    }
     // The walk only releases what `t` holds, so it is clean when `t` is.
-    release_call(m, c, mut l, target, [ir.ByValue(v), ir.ByValue(which)], t)
+    release_call(m, c, mut l, target, take args, t)
     jump0(mut l, done)
     l.cur = Some(done)
     true
@@ -330,7 +381,7 @@ fn slot_active(mut l: Lower, base: ir.ValueId, s: OwnedSlot, other: u32) {
 
 fn row_width(m: source.syntax.Module, c: check.Checked, s: Shape) -> u64 {
     match s {
-        Node(_) | Counted(_) => 0,
+        Node(_) | Counted(_) | Resource(_) => 0,
         Rows(el) => element_size(m, c, el),
         Entries(k: k, v: v) => (words(m, c, k) + words(m, c, v) + 1) * 8,
     }
@@ -353,6 +404,7 @@ fn current_row(
 ) -> ir.ValueId {
     match s {
         Node(_) | Counted(_) => return node,
+        Resource(_) => return read_word(mut l, node, 0),
         _ => {},
     }
     let i = read_word(mut l, node, 2)
@@ -370,13 +422,53 @@ fn release_walk_body(
 ) -> Result[ir.Body, String] {
     let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
     let group = release_group(m, c, mut l, root, true)
-    let entry = block(mut l, 2)
+    let fails = walk_fails(m, c, mut l, group)
+    let entry = block(
+        mut l,
+        if fails {
+            3
+        } else {
+            2
+        },
+    )
     let visit = block(mut l, 3)
     let back = block(mut l, 1)
     let done = block(mut l, 0)
+    let missed = if fails {
+        Some(block(mut l, 3))
+    } else {
+        None
+    }
     l.cur = Some(entry)
     let given = params_of(l, entry)
     let first = constant(mut l, ROOT_LINK)
+    if let Some(to) = missed {
+        let start = block(mut l, 0)
+        let resume = block(mut l, 0)
+        branch(mut l, given[2], resume, start)
+        l.cur = Some(resume)
+        jump(mut l, visit, [given[0], given[1], given[2]])
+        finish_quietly(mut l, root, given[2], to, visit)
+        l.cur = Some(start)
+    }
+    for g in 0u64 .. list.len(group) {
+        if !has_finalizer(m, c, group[g]) {
+            continue
+        }
+        let other = block(mut l, 0)
+        let here = block(mut l, 0)
+        let key = constant(mut l, g)
+        let same = compare(mut l, ir.Eq, types.U64, given[1], key)
+        branch(mut l, same, here, other)
+        l.cur = Some(here)
+        let failed = finish_resource(mut l, group[g], given[0])
+        jump0(mut l, other)
+        if let Some(to) = missed {
+            l.cur = Some(failed)
+            jump(mut l, to, [given[0], given[1], first])
+        }
+        l.cur = Some(other)
+    }
     jump(mut l, visit, [given[0], given[1], first])
 
     l.cur = Some(visit)
@@ -389,7 +481,7 @@ fn release_walk_body(
         let same = compare(mut l, ir.Eq, types.U64, which, key)
         branch(mut l, same, here, other)
         l.cur = Some(here)
-        let Some(shape) = release_shape(c, group[g]) else {
+        let Some(shape) = release_shape(m, c, group[g]) else {
             return Error("a recursive release of a value without a block")
         }
         let part = block_payload(m, c, mut l, shape)
@@ -398,7 +490,7 @@ fn release_walk_body(
         let word = row_count_word(shape)
         let mut hollow: Option[u32] = None
         match shape {
-            Node(_) | Counted(_) => {},
+            Node(_) | Counted(_) | Resource(_) => {},
             _ => {
                 let count = read_word(mut l, node, word)
                 i = read_word(mut l, node, 2)
@@ -439,23 +531,49 @@ fn release_walk_body(
             jump0(mut l, next)
             l.cur = Some(down)
             let Some(place) = position(group, s.ty) else {
-                drop_value(m, c, mut l, s.ty, [child])
+                let v: List[ir.ValueId] = if first_word_owns(m, c, s.ty) {
+                    [child]
+                } else {
+                    read_words(mut l, base, s.at, words(m, c, s.ty))
+                }
+                let failed = drop_noted(m, c, mut l, s.ty, v)
                 jump0(mut l, clear)
+                if let (Some(from), Some(to)) = (failed, missed) {
+                    l.cur = Some(from)
+                    store_word(mut l, base, ir.narrow(s.at), zero)
+                    jump(mut l, to, [node, which, up])
+                }
                 l.cur = Some(next)
                 continue
             }
-            enter_block(c, mut l, s.ty, child, clear)
-            store_word(mut l, base, ir.narrow(s.at), up)
-            let shift = constant(mut l, LINK_BITS)
-            let high = wrap(mut l, ir.Shl, node, shift)
-            let link = wrap(mut l, ir.BitOr, high, key)
-            let kind = constant(mut l, place)
-            jump(mut l, visit, [child, kind, link])
+            enter_block(m, c, mut l, s.ty, child, clear)
+            let mut ways: List[(Option[u32], u32)] = list.new()
+            if has_finalizer(m, c, s.ty) {
+                let failed = finish_resource(mut l, s.ty, child)
+                if let Some(to) = missed {
+                    list.push(mut ways, (Some(failed), to))
+                }
+            }
+            list.push(mut ways, (l.cur, visit))
+            for (from, to) in ways {
+                l.cur = from
+                store_word(mut l, base, ir.narrow(s.at), up)
+                let shift = constant(mut l, LINK_BITS)
+                let high = wrap(mut l, ir.Shl, node, shift)
+                let link = wrap(mut l, ir.BitOr, high, key)
+                let kind = constant(mut l, place)
+                jump(mut l, to, [child, kind, link])
+            }
             l.cur = Some(next)
         }
         match shape {
             Node(_) | Counted(_) => {
                 let _ = runtime1(mut l, "free", node, 0, false)
+                jump1(mut l, back, up)
+            },
+            Resource(t) => {
+                let backing = resource_backing(m, c, t, node, l.program.tasks)
+                release(m, c, mut l, backing)
                 jump1(mut l, back, up)
             },
             _ => {
@@ -491,7 +609,7 @@ fn release_walk_body(
         let same = compare(mut l, ir.Eq, types.U64, holder, key)
         branch(mut l, same, here, other)
         l.cur = Some(here)
-        let Some(shape) = release_shape(c, group[g]) else {
+        let Some(shape) = release_shape(m, c, group[g]) else {
             return Error("a recursive release of a value without a block")
         }
         let part = block_payload(m, c, mut l, shape)
@@ -516,6 +634,113 @@ fn release_walk_body(
     }
     close(mut l, ir.Unreachable)
     l.cur = Some(done)
+    ret(m, c, mut l, ir.empty_list())
+    assemble(take l, mut p)
+}
+
+fn has_finalizer(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    match resource_of(m, c, t) {
+        Some(r) => m.records[r].finalizer != None,
+        None => false,
+    }
+}
+
+// The block `missed` takes the arguments of a visit, after a release failed. The walk goes on. One that
+// has not failed before calls itself for the rest, so that its frame keeps the first failure,
+// and passes that on.
+fn finish_quietly(mut l: Lower, root: u32, resumed: ir.ValueId, missed: u32, visit: u32) {
+    l.cur = Some(missed)
+    let at = params_of(l, missed)
+    let again = block(mut l, 0)
+    let first = block(mut l, 0)
+    branch(mut l, resumed, again, first)
+    l.cur = Some(again)
+    jump(mut l, visit, [at[0], at[1], at[2]])
+    l.cur = Some(first)
+    let target = helper(mut l, RELEASE_WALK, root)
+    let cleaning = l.cleaning
+    l.cleaning = true
+    let _ = call(mut l, target, [ir.ByValue(at[0]), ir.ByValue(at[1]), ir.ByValue(at[2])], 0, false)
+    l.cleaning = cleaning
+    if l.program.tasks {
+        close(mut l, ir.Raise(cause: ir.Recorded, cleanup: None))
+        return
+    }
+    if l.program.has_isolate {
+        let base = state_address(mut l, native.CAUSE_CHAIN)
+        let chain = read_word(mut l, base, 0)
+        let recorded = block(mut l, 0)
+        let kept = block(mut l, 0)
+        branch(mut l, chain, recorded, kept)
+        l.cur = Some(recorded)
+        close(mut l, ir.Raise(cause: ir.Recorded, cleanup: None))
+        l.cur = Some(kept)
+    }
+    close(mut l, ir.Propagate)
+}
+
+// Run the finalizer of the `t` at `node` before the walk reads its fields. A failure, which
+// is recorded, leads to the block returned.
+fn finish_resource(mut l: Lower, t: u32, node: ir.ValueId) -> u32 {
+    let failed = block(mut l, 0)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: failed))
+    let target = helper(mut l, FINISH, t)
+    let _ = call(mut l, target, [ir.ByValue(node)], 0, true)
+    l.fail = outer
+    failed
+}
+
+// Release the `t` in `v`. When that can fail, a failure is recorded and leads to the block
+// returned.
+fn drop_noted(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+) -> Option[u32] {
+    if !drop_can_fail(m, c, t) {
+        drop_value(m, c, mut l, t, v)
+        return None
+    }
+    if l.program.tasks || !l.program.has_isolate {
+        let failed = block(mut l, 0)
+        let outer = l.fail
+        l.fail = Some(ir.BlockId(id: failed))
+        drop_value(m, c, mut l, t, v)
+        l.fail = outer
+        if l.program.tasks {
+            let live = l.cur
+            l.cur = Some(failed)
+            let st = one(runtime0(mut l, "fail_status", 1, false))
+            let status = scratch_words(mut l, 6)
+            let _ = runtime2(mut l, "task_clean_fail", st, status, 0, false)
+            l.cur = live
+        }
+        return Some(failed)
+    }
+    let missed = block(mut l, 0)
+    // The frame keeps the status, which it passes on when no list of causes is open.
+    let cleaning = l.cleaning
+    l.cleaning = true
+    release_cleaning(m, c, mut l, Temp(values: ir.dup(v), ty: t, made: check.NONE), Some(missed))
+    l.cleaning = cleaning
+    Some(missed)
+}
+
+// The body that ends the `t` at its one parameter and leaves its fields and its block.
+fn finish_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let entry = block(mut l, 1)
+    l.cur = Some(entry)
+    let node = params_of(l, entry)[0]
+    run_finalizer(m, c, mut l, t, node, false)
     ret(m, c, mut l, ir.empty_list())
     assemble(take l, mut p)
 }
