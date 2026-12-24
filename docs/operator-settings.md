@@ -224,18 +224,6 @@ Store binds this `u64` at open. Tiered disk Stores. Defaults to 4 requests. Fund
 
 Store binds this `u64` at open. Disk transfer writers. Defaults to 1048576 bytes. Requires a positive work buffer within the opening share. PREPARED, ROUND and STEPS retain their format and per-frame limits.
 
-<a id="store-journal-bulk-bytes"></a>
-
-## `store.journal.bulk_bytes`
-
-Store binds this `u64` at open. Directory writers. Defaults to 65536 bytes. A positive threshold classifies the group for pre-extension after its durable barrier.
-
-<a id="store-journal-small-groups"></a>
-
-## `store.journal.small_groups`
-
-Store binds this `u64` at open. Directory writers. Defaults to 64 consecutive groups. A positive count enables pre-extension after that many groups below bulk_bytes.
-
 <a id="store-journal-lock-poll-ns"></a>
 
 ## `store.journal.lock_poll_ns`

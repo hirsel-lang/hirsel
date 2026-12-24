@@ -8,7 +8,9 @@
  * a group, writes END, then acknowledges; END is synced later. A cut's pin
  * waits for every acknowledgement and rotates to a new segment; its MANIFEST
  * then replaces one slot, syncs the directory, replaces the other slot, syncs
- * again, and only then are the covered segments removed. An open selects the
+ * again, and only then are the covered segments removed. Between groups the
+ * worker may write zeros past the last frame, and a later group lands on them
+ * (§3.3a). A zero is no frame, so a reader stops at the first. An open selects the
  * newest valid slot, syncs the directory (O1), reads the segments, completes
  * the mirror, sweeps leftovers and creates its own segment.
  *
@@ -19,7 +21,7 @@
  * old value, the new one or a torn file. Damage makes one settled frame, or
  * one MANIFEST slot, unreadable.
  *
- * Not modelled: the zero window, pack contents, FORK frames, failed host calls
+ * Not modelled: when a zero step is due, pack contents, FORK frames, failed host calls
  * (§3.8) and readers. The §3.9 executable models and StoreForkJournal cover
  * the first three.
  *
@@ -42,7 +44,7 @@ Mutants == {"none", "ack_before_sync", "end_before_sync", "end_after_ack", "end_
             "end_before_header", "publish_live_head", "remove_before_mirror",
             "answer_after_primary", "recovery_skips_o1", "recovery_skips_mirror",
             "recovery_skips_sync", "middle_tail_ok", "keeps_orphan_end",
-            "retire_with_frames"}
+            "retire_with_frames", "zeros_over_tail", "zeros_beside_group", "end_covers_zeros"}
 ASSUME Mutant \in Mutants
 
 Bad == -1       \* an unreadable frame, END or slot
@@ -54,8 +56,9 @@ Segs == 1..MaxSeg
 \* endc, endd: END in the page cache and on disk, counted in frames.
 \* j, e: the names of the segment and of its END: 0 absent, 1 not settled, 2 durable.
 \* A removed name goes straight to 0 or stays, since a leftover is harmless.
+\* z: 1 when durable zeros follow the frames of the segment the worker writes.
 NoSeg == [hdr |-> 0, prev |-> 0, f |-> <<>>, dur |-> 0,
-          endc |-> NoEnd, endd |-> NoEnd, j |-> 0, e |-> 0]
+          endc |-> NoEnd, endd |-> NoEnd, j |-> 0, e |-> 0, z |-> 0]
 
 NoMan == [gen |-> 0, base |-> <<>>, first |-> 1]
 BadMan == [gen |-> Bad, base |-> <<>>, first |-> 1]
@@ -69,7 +72,8 @@ VARIABLES
     top,        \* the newest commit id issued
     head,       \* writer memory: every commit of the state it serves, in order
     sent,       \* writer memory: commits of `head` that the worker has taken
-    w,          \* the worker: phase, frames in its group, groups since END's sync
+    w,          \* the worker: phase, frames in its group, groups since END's sync,
+                \* frames before the zeros it is writing (0: no step runs)
     cur,        \* writer memory: the segment the worker writes
     mk,         \* the segment being created: [n, step]; n = 0 for none
     cut,        \* the cut in flight
@@ -98,7 +102,7 @@ Good(f) == IF Bad \in Range(f)
            THEN (CHOOSE i \in DOMAIN f : f[i] = Bad /\ \A k \in 1..(i-1) : f[k] # Bad) - 1
            ELSE Len(f)
 
-Quiet == [ph |-> "idle", k |-> 0, since |-> 0]
+Quiet == [ph |-> "idle", k |-> 0, since |-> 0, z |-> 0]
 
 Init ==
     /\ seg = [n \in Segs |-> IF n = 1
@@ -131,8 +135,9 @@ Commit ==
 Write ==
     /\ mode = "open" /\ w.ph = "idle" /\ sent < Len(head)
     /\ w.since < EndGroups \/ Mutant = "end_never_synced"
-    /\ \E k \in 1..Min(MaxGroup, Len(head) - sent) :
-        /\ seg' = [seg EXCEPT ![cur].f = @ \o SubSeq(head, sent + 1, sent + k),
+    \* The group uses up the zeros, or some are left past it.
+    /\ \E k \in 1..Min(MaxGroup, Len(head) - sent), z \in {0, seg[cur].z} :
+        /\ seg' = [seg EXCEPT ![cur].f = @ \o SubSeq(head, sent + 1, sent + k), ![cur].z = z,
                               ![cur].endc = IF Mutant = "end_before_sync"
                                             THEN Len(seg[cur].f) + k ELSE @]
         /\ w' = [w EXCEPT !.ph = "writing", !.k = k]
@@ -149,7 +154,8 @@ Durable ==
 WriteEnd ==
     /\ mode = "open"
     /\ w.ph = (IF Mutant = "end_after_ack" THEN "acked" ELSE "written")
-    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f)]
+    /\ seg' = [seg EXCEPT ![cur].endc = Len(seg[cur].f)
+                                         + (IF Mutant = "end_covers_zeros" THEN seg[cur].z ELSE 0)]
     /\ w' = [w EXCEPT !.ph = IF Mutant = "end_after_ack" THEN "idle" ELSE "ended",
                       !.since = @ + 1]
     /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
@@ -178,6 +184,23 @@ SyncEnd ==
     /\ mode = "open" /\ w.ph = "idle" /\ w.since > 0 /\ Mutant # "end_never_synced"
     /\ seg' = [seg EXCEPT ![cur].endd = seg[cur].endc]
     /\ w' = [w EXCEPT !.since = 0]
+    /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
+
+\* A zero step, after an acknowledgement. The worker takes no group before it ends.
+ZeroStep ==
+    /\ mode = "open" /\ w.ph = "idle" /\ w.z = 0
+    /\ seg[cur].z = 0 /\ Len(seg[cur].f) > 0
+    /\ w' = [w EXCEPT !.z = Len(seg[cur].f),
+                      !.ph = IF Mutant = "zeros_beside_group" THEN "idle" ELSE "zeroing"]
+    /\ UNCHANGED <<seg, slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
+
+\* The zeros reach the file from the position the step took when it began.
+ZerosLand ==
+    /\ mode = "open" /\ w.z # 0 /\ w.ph \in {"idle", "zeroing"}
+    /\ LET from == IF Mutant = "zeros_over_tail" THEN w.z ELSE w.z + 1
+       IN seg' = [seg EXCEPT ![cur].f = [i \in DOMAIN @ |-> IF i >= from THEN Bad ELSE @[i]],
+                             ![cur].z = 1]
+    /\ w' = [w EXCEPT !.z = 0, !.ph = "idle"]
     /\ UNCHANGED <<slot, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
 
 -----------------------------------------------------------------------------
@@ -211,9 +234,9 @@ Pin ==
     /\ mode = "open" /\ ~Blocked /\ cut.st = "idle" /\ pub.step = 0
     /\ man.gen < MaxGen /\ cur < MaxSeg
     /\ \A n \in Segs : n < man.first => seg[n].j = 0
-    /\ w.ph = "idle"
+    /\ w.ph = "idle" /\ w.z = 0
     /\ sent = Len(head)
-    /\ seg' = [seg EXCEPT ![cur].endd = seg[cur].endc]
+    /\ seg' = [seg EXCEPT ![cur].endd = seg[cur].endc, ![cur].z = 0]
     /\ w' = [w EXCEPT !.since = 0]
     /\ cut' = [st |-> "pinned", base |-> head, seg |-> cur + 1]
     /\ mk' = [n |-> cur + 1, step |-> 0]
@@ -417,7 +440,7 @@ Cuttable(n) == IF mode = "open" /\ n = cur /\ w.ph \in {"writing", "late"}
 ProcessDeath ==
     /\ Alive /\ Reset
     /\ \E k \in (IF cur \in Segs THEN Cuttable(cur) ELSE {0}) :
-         seg' = IF cur \in Segs THEN [seg EXCEPT ![cur].f = SubSeq(@, 1, k)] ELSE seg
+         seg' = IF cur \in Segs THEN [seg EXCEPT ![cur].f = SubSeq(@, 1, k), ![cur].z = 0] ELSE seg
     /\ UNCHANGED <<slot, acked, answered, fault, power, torn, damage>>
 
 \* Every segment's choices are independent; only an unsynced part has any.
@@ -426,7 +449,8 @@ After(n) ==
         js == IF s.j = 1 THEN {0, 2} ELSE {s.j}
         es == IF s.e = 1 THEN {0, 2} ELSE {s.e}
         ends == IF s.endc = s.endd THEN {s.endd} ELSE {s.endd, s.endc, Bad}
-    IN {[s EXCEPT !.f = SubSeq(s.f, 1, k), !.dur = k, !.j = a, !.e = b, !.endc = x, !.endd = x] :
+    IN {[s EXCEPT !.f = SubSeq(s.f, 1, k), !.dur = k, !.j = a, !.e = b,
+                       !.endc = x, !.endd = x, !.z = 0] :
           k \in s.dur..Len(s.f), a \in js, b \in es, x \in ends}
 
 RECURSIVE Picks(_)
@@ -461,6 +485,7 @@ DamageSlot ==
 
 Next ==
     \/ Commit \/ Write \/ Durable \/ WriteEnd \/ Ack \/ Late \/ SyncEnd
+    \/ ZeroStep \/ ZerosLand
     \/ Create \/ Pin \/ Rotated \/ Publish \/ Slots \/ Install \/ LateMirror \/ Remove
     \/ Select \/ ReadJournal \/ Mirror \/ Retire \/ RecoveryPublished \/ Sweep \/ Open
     \/ ProcessDeath \/ PowerCut \/ DamageFrame \/ DamageSlot
@@ -485,6 +510,7 @@ DamageRefused == fault # "silent"
 LossBounded == fault # "unbounded"
 
 \* Reachability witnesses (violated means reached).
+NoGroupOnZeros == ~(mode = "open" /\ w.ph = "written" /\ seg[cur].z = 1)
 NoCommitInCut == ~(mode = "open" /\ pub.step = 4 /\ Len(head) > Len(pub.m.base))
 NoSplitSlots  == ~(mode = "retire" /\ pub.step = 3 /\ pub.m.gen > slot[1 - pub.slot].v.gen
                    /\ slot[1 - pub.slot].v.gen > 0)

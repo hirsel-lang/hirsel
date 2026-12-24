@@ -511,7 +511,9 @@ A process death keeps everything the page cache holds. A power cut keeps what wa
 each unsynced name, write or END on its own, either outcome; END may also come back torn. One
 settled frame or one MANIFEST slot may then go bad.
 
-What it leaves out: the zero window, pack contents, FORK frames, failed host calls (§3.8), readers,
+Between groups the worker may also write zeros past the last frame, and later groups land on them.
+
+What it leaves out: when a zero step is due, pack contents, FORK frames, failed host calls (§3.8), readers,
 and the Bucket's HEAD. Removals are durable at once, because a leftover below `first_live` is never
 read. The verdict on each open is taken where the writer starts.
 

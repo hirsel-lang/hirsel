@@ -2,8 +2,11 @@ type WindowTrace {
     segment: u64,
     end: u64,
     sites: List[u64],
+    // The gate count and length of the zero step.
+    zeros: Option[(u64, u64)],
     counts: Latest[std.sim.fs.GateCounts],
-    refuse: bool,
+    // The answer to one append (`Other(125)`) or to the zero step (`Other(28)`, ENOSPC).
+    refuse: Option[IoError],
     failed: bool,
 }
 
@@ -19,7 +22,7 @@ fn window_next_call(
                 let mut raw: Bytes = list.with_capacity(n)
                 provide.payload(call, 1, mut raw)
                 if csim_journal_segment(result.unwrap(string.from_utf8(take raw))) {
-                    assert(trace.end == 0 || list.len(trace.sites) == 5)
+                    assert(trace.end == 0 || list.len(trace.sites) == DISK_WINDOW_COMMITS)
                     trace.segment = next_id
                     trace.end = 0
                 }
@@ -28,17 +31,37 @@ fn window_next_call(
                 if at == 0 {
                     assert(n == 72 && trace.end == 0)
                 } else {
-                    assert(!trace.failed && list.len(trace.sites) < 5)
+                    assert(!trace.failed)
+                    let mut raw: Bytes = list.with_capacity(n)
+                    provide.payload(call, 2, mut raw)
+                    if list.len(trace.sites) == 4 && option.is_none(trace.zeros) {
+                        // The step follows the last frame, holds only zeros, and is
+                        // no longer than the bytes before it.
+                        assert(at == trace.end && at == DISK_WINDOW_STEP_AT && n <= at)
+                        for byte in raw {
+                            assert(byte == 0)
+                        }
+                        trace.zeros = Some((latest.read(trace.counts).all, n))
+                        if let Some(Other(28)) = trace.refuse {
+                            trace.failed = true
+                            fd_proxy_reply(
+                                mut s,
+                                take call,
+                                WriteFailed(WriteError(written: 0, error: Other(28))),
+                            )
+                            continue
+                        }
+                        return Some(take call)
+                    }
+                    assert(list.len(trace.sites) < DISK_WINDOW_COMMITS)
                     let expected = disk_window_width(list.len(trace.sites))
                     if trace.end != at || n != expected {
                         let before = trace.end
                         fail("expected append of \(expected) at \(before), got \(n) at \(at)")
                     }
-                    let mut raw: Bytes = list.with_capacity(n)
-                    provide.payload(call, 2, mut raw)
                     assert(format.read_le(raw, 0, 2) == 17 && format.read_le(raw, 4, 4) + 16 == n)
                     list.push(mut trace.sites, latest.read(trace.counts).all)
-                    if trace.refuse && at / 4096 != (at + n - 1) / 4096 {
+                    if let Some(Other(125)) = trace.refuse && at / 4096 != (at + n - 1) / 4096 {
                         trace.failed = true
                         fd_proxy_reply(
                             mut s,
@@ -60,19 +83,20 @@ fn window_next_call(
 fn window_observe(
     take proxy: FdCountProxy,
     take counts: Latest[std.sim.fs.GateCounts],
-    refuse: bool,
-) -> List[u64] waits {
+    refuse: Option[IoError],
+) -> (List[u64], Option[(u64, u64)]) waits {
     let mut trace = WindowTrace(
         segment: 0,
         end: 0,
         sites: list.new(),
+        zeros: None,
         counts: take counts,
         refuse,
         failed: false,
     )
     serve_fd_proxy_with(take proxy, false, mut trace, window_next_call)
-    assert(trace.failed == refuse)
-    replace(mut trace.sites, list.new())
+    assert(trace.failed == option.is_some(refuse))
+    (replace(mut trace.sites, list.new()), trace.zeros)
 }
 
 fn window_receipts(take port: core.Served[StreamOp]) -> u64 waits {
@@ -105,12 +129,12 @@ fn window_attempt(
     backing: Dir,
     counts: Latest[std.sim.fs.GateCounts],
     fault: Option[IoError],
-) -> Result[(List[u64], u64, bool), Error] waits {
+) -> Result[(List[u64], Option[(u64, u64)], u64, bool), Error] waits {
     let (d, port) = provide.dir(bytes 262144)
     let proxy = FdCountProxy(backing, port: take port, counts: latest.new(arc.new((0u64, 0u64))))
     let refuse = match fault {
-        Some(Other(125)) => true,
-        _ => false,
+        Some(Other(125)) | Some(Other(28)) => fault,
+        _ => None,
     }
     let watching = task.spawn(
         tasks,
@@ -123,18 +147,11 @@ fn window_attempt(
     let (out, stream) = provide.stdout(bytes 256, None)
     let acks = task.spawn(tasks, bytes 16384, take stream, window_receipts)
     let mut options = disk_crash_options("window")
-    // Keep the five raw COMMIT widths fixed across compression choices.
+    // Keep the raw COMMIT widths fixed across compression choices.
     options.resident_limit = 1048576
     options.create = false
     let mut complete = false
-    match open_directory(
-        tasks,
-        d,
-        c,
-        provide.random(7),
-        options,
-        journal.directory_cadence(DEFAULT_BULK_BYTES, 1, 1),
-    ) {
+    match open_directory(tasks, d, c, provide.random(7), options, journal.directory_cadence(1)) {
         Ok(take opened) => {
             let mut db = take opened
             let rows = table(mut db, "window", std.codec.key_u64(), std.codec.of_bytes())?
@@ -168,14 +185,14 @@ fn window_attempt(
     }
     drop(take d)
     drop(take out)
-    let sites = match task.join(take watching) {
+    let (take sites, zeros) = match task.join(take watching) {
         Ok(take observed) => take observed,
         Error(Failed(causes)) => fail(task.causes_text(causes)),
         Error(_) => fail("append observer cancelled"),
     }
     let floor = result.unwrap(task.join(take acks))
     assert(floor <= list.len(sites) && list.len(sites) <= floor + 1)
-    Ok((take sites, floor, complete))
+    Ok((take sites, zeros, floor, complete))
 }
 
 fn window_read_image(
@@ -197,11 +214,14 @@ fn window_sector_images(
     c: Clock,
     image: std.sim.fs.Fs,
     write: std.sim.world.Receipt,
+    file_end: u64,
+    issued: u64,
     floor: u64,
 ) -> Result[(), Error] waits {
     let first = write.at - write.at % 512
-    let end = write.at + write.len
-    let count = (end - first + 511) / 512
+    let count = (write.at + write.len - first + 511) / 512
+    // A tear reports whole sectors, and only the file's end cuts one short.
+    let end = order.min(first + 512 * count, file_end)
     let mut partial = false
     for seed in 0u64 .. 5 {
         let mut words: List[u64] = [0, 18446744073709551615]
@@ -244,7 +264,7 @@ fn window_sector_images(
         assert(tear.candidates == [(first, end - first)])
         assert(tear.kept == kept)
         partial = partial || (list.len(kept) != 0 && kept != tear.candidates)
-        window_read_image(tasks, c, take crashed, floor + 1, floor, seed == 0)?
+        window_read_image(tasks, c, take crashed, issued, floor, seed == 0)?
     }
     assert(count == 1 || partial)
     Ok(())
@@ -255,16 +275,15 @@ fn window_run(
     c: Clock,
     initial: std.sim.fs.Fs,
     cut: Option[u64],
-    completion: Option[(u64, u64)],
-) -> Result[Option[List[u64]], Error] waits {
+    refuse: Option[IoError],
+    completion: Option[(u64, u64, bool)],
+) -> Result[Option[(List[u64], (u64, u64))], Error] waits {
     let mut plan = std.sim.world.plan(1)
-    let fault: Option[IoError] = if let Some((site, _)) = completion {
+    let fault: Option[IoError] = if let Some((site, _, _)) = completion {
         std.sim.world.script(mut plan, site, Eio)
         Some(Other(5))
-    } else if option.is_none(cut) {
-        Some(Other(125))
     } else {
-        None
+        refuse
     }
     let counts = latest
         .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
@@ -293,11 +312,11 @@ fn window_run(
         Some(k) => Some(csim_arm(arm, k)),
         None => None,
     }
-    let (take sites, floor, complete) = window_attempt(tasks, c, root, counts, fault)?
+    let (take sites, zeros, floor, complete) = window_attempt(tasks, c, root, counts, fault)?
     let image = sim_disk_unmount(take root, take disk)
     assert(std.sim.fs.receipts_dropped(image) == 0)
     let issued = list.len(sites)
-    if let Some((site, ordinal)) = completion {
+    if let Some((site, ordinal, step)) = completion {
         let faulted = result.unwrap(channel.try_receive(tap))
         let Some(Eio) = faulted.fault else {
             fail("completion did not fail")
@@ -306,24 +325,46 @@ fn window_run(
             fail("append was acknowledged")
         }
         assert(faulted.site == site && csim_journal_segment(faulted.path))
-        assert(faulted.len == disk_window_width(ordinal))
-        assert(issued == ordinal + 1 && floor == ordinal && !complete)
+        assert(floor == ordinal && !complete)
+        if step {
+            // The failed step came after the ack of the group that made it due.
+            assert(issued == ordinal && faulted.at == DISK_WINDOW_STEP_AT)
+        } else {
+            assert(issued == ordinal + 1 && faulted.len == disk_window_width(ordinal))
+        }
         assert(result.is_err(channel.try_receive(tap)))
-        window_sector_images(tasks, c, image, faulted, floor)?
+        let zeros_end = match zeros {
+            Some((_, n)) => DISK_WINDOW_STEP_AT + n,
+            None => 0,
+        }
+        let file_end = order.max(faulted.at + faulted.len, zeros_end)
+        window_sector_images(tasks, c, image, faulted, file_end, issued, floor)?
         return Ok(None)
     }
     if let Some(k) = cut {
         if option.is_none(csim_stopped(image, option.unwrap(take hit), k)) {
-            assert(complete && floor == 5 && issued == 5)
+            assert(complete && floor == DISK_WINDOW_COMMITS && issued == floor)
         } else {
             window_read_image(tasks, c, csim_persist(image, false), issued, floor, false)?
             return Ok(None)
         }
     } else {
-        assert(!complete && floor == 1 && issued == 2)
+        // The refused append was commit 1. A refused step came after the ack of commit 3.
+        let expected = if option.is_some(zeros) {
+            (4u64, 4u64)
+        } else {
+            (1u64, 2u64)
+        }
+        assert(!complete && (floor, issued) == expected)
     }
     window_read_image(tasks, c, csim_persist(image, false), issued, floor, option.is_none(cut))?
-    Ok(Some(take sites))
+    Ok(
+        if complete {
+            Some((take sites, option.unwrap(zeros)))
+        } else {
+            None
+        },
+    )
 }
 
 @test
@@ -336,12 +377,14 @@ fn journal_append_window(tasks: Tasks) -> Result[(), Error] waits {
     let initial = sim_disk_unmount(take d, take disk)
     let mut k = 0u64
     loop forever {
-        if let Some(sites) = window_run(tasks, c, initial, Some(k), None)? {
+        if let Some((sites, zeros)) = window_run(tasks, c, initial, Some(k), None, None)? {
             assert(k > 0)
-            let _ = window_run(tasks, c, initial, None, None)?
+            let _ = window_run(tasks, c, initial, None, Some(Other(125)), None)?
+            let _ = window_run(tasks, c, initial, None, Some(Other(28)), None)?
             for i in 0u64 .. list.len(sites) {
-                let _ = window_run(tasks, c, initial, None, Some((sites[i], i)))?
+                let _ = window_run(tasks, c, initial, None, None, Some((sites[i], i, false)))?
             }
+            let _ = window_run(tasks, c, initial, None, None, Some((zeros.0, 4, true)))?
             return Ok(())
         }
         k += 1

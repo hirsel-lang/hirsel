@@ -1,14 +1,12 @@
 pkg type WriteNotice: send + cross = Written | WriteFailed(IoError)
 
 pkg type JournalCadence: cross {
-    bulk_bytes: u64,
-    small_groups: u64,
     end_groups: u32,
     end_interval_ms: u64
 }
 
-pkg fn directory_cadence(bulk_bytes: u64, small_groups: u64, end_groups: u32) -> JournalCadence {
-    JournalCadence(bulk_bytes, small_groups, end_groups, end_interval_ms: 10)
+pkg fn directory_cadence(end_groups: u32) -> JournalCadence {
+    JournalCadence(end_groups, end_interval_ms: 10)
 }
 
 pkg type LogUnitStart: cross {
@@ -20,7 +18,6 @@ pkg type LogUnitStart: cross {
     poll_ns: u64,
     group_bytes: u32,
     cadence: JournalCadence,
-    zero_extension: bool,
     acks: core.Client[DirAck],
     ready: core.Client[Result[core.Client[DirJournalMsg], store.Error]],
     written: core.Client[WriteNotice],
@@ -99,6 +96,59 @@ pkg fn journal_write_end(
     match host.write_at(mut end_file, 0, raw) {
         Ok(()) => {},
         Error(e) => return Error(Io(e.error))
+    }
+    Ok(())
+}
+
+// The zero window (§3.3a). A small group written over durable zeros changes neither
+// the file's size nor its blocks, so its sync needs no file system journal commit.
+const JOURNAL_ZERO_START: u64 = 16384
+
+// Larger steps raised p99 with 16 writers.
+const JOURNAL_ZERO_STEP: u64 = 32768
+
+const JOURNAL_ZERO_GROUP: u64 = 1024
+
+// A step is no longer than the group buffer. Below this size steps are so short and
+// frequent that they slow concurrent writers.
+const JOURNAL_ZERO_ROOM: u64 = 32768
+
+// The window's new end when a step is due after a group.
+fn journal_zero_due(end: u64, zeroed: u64, group_bytes: u64, group_room: u64) -> Option[u64] {
+    if group_bytes == 0
+        || group_bytes > JOURNAL_ZERO_GROUP
+        || group_room < JOURNAL_ZERO_ROOM
+        || end < JOURNAL_ZERO_START
+        || zeroed >= end + JOURNAL_ZERO_GROUP {
+        return None
+    }
+    let size = order.min(order.min(end, JOURNAL_ZERO_STEP), group_room)
+    Some((end + size) / 4096 * 4096)
+}
+
+// One durable write, because `host.zero_at` syncs every 4 KiB. The zeros use the
+// group buffer's room: the buffer itself when the worker holds it, else a buffer
+// that lives for this step.
+fn journal_zero_step(
+    mut segment: HostFile,
+    from: u64,
+    to: u64,
+    mut active: Bytes,
+) -> Result[(), store.Error] waits {
+    let size = to - from
+    let held = list.capacity(active) != 0
+    let mut zeros = replace(mut active, list.new())
+    if !held {
+        zeros = list.with_capacity(size)
+    }
+    list.fill(mut zeros, size, 0u8)
+    match host.write_at(mut segment, from, zeros) {
+        Ok(()) => (),
+        Error(e) => return Error(Io(e.error)),
+    }
+    if held {
+        list.clear(mut zeros)
+        active = take zeros
     }
     Ok(())
 }
@@ -389,6 +439,10 @@ fn log_unit_run(
     let mut seq = initial_seq
     let mut end = 72u64
     let mut written = 0u64
+    // Every byte of the segment from `end` to `zeroed` is a durable zero.
+    let mut zeroed = 0u64
+    // The host's answer, asked for when the first step is due.
+    let mut admitted: Option[bool] = None
     // END names every acknowledged group, but its own sync lags: `groups` ran
     // since the last deadline, `buffered_groups` passed a deadline unsynced.
     let mut buffered_groups = 0u64
@@ -640,8 +694,6 @@ fn log_unit_run(
             Some(Rotate(new_seq, previous_end)) => {
                 rotate_target = Some((new_seq, previous_end))
             },
-            // Exact appends require no space ahead of the next frame.
-            Some(ZeroExtension(_)) => continue,
             Some(Barrier) => {
                 // try_send-drop-ok: cap 2 is one Written per Barrier or Rotate the head reads before its next command, plus the terminal WriteFailed
                 let _ = conn.try_send(notices, Written)
@@ -715,6 +767,23 @@ fn log_unit_run(
             groups = 0
             end_due = None
         }
+        // After the ack, and never ahead of a command that already waits.
+        if !closing && option.is_none(pending_command) && admitted != Some(false) {
+            if let Some(to) = journal_zero_due(end, zeroed, group_bytes, group_room) {
+                if admitted == None {
+                    admitted = Some(
+                        match host.zero_extension(d) {
+                            Ok(yes) => yes,
+                            Error(_) => false,
+                        },
+                    )
+                }
+                if admitted == Some(true) {
+                    journal_zero_step(mut segment_file, order.max(end, zeroed), to, mut active)?
+                    zeroed = to
+                }
+            }
+        }
         if let Some((new_seq, previous_end)) = rotate_target {
             let (
                 take new_file,
@@ -726,6 +795,7 @@ fn log_unit_run(
             seq = new_seq
             journal_end_header(id, seq, mut end_bytes, mut schema_binding)
             end = 72
+            zeroed = 0
             // try_send-drop-ok: cap 2 is one Written per Barrier or Rotate the head reads before its next command, plus the terminal WriteFailed
             let _ = conn.try_send(notices, Written)
         }
