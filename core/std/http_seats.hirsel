@@ -1,0 +1,387 @@
+// The connection slots of one `std.http` server, with the counts its limits read. The slots
+// are private to this module, so a slot changes only together with the counts.
+//
+// A connection's slot counts as one socket until the connection is promoted. Then the
+// promoted owner's slot counts instead, and the connection's slot is only occupied.
+pkg opaque type Seats[C, P] {
+    connections: List[Option[Seat[C]]],
+    promoted: List[Option[Owner[P]]],
+    vacant: SlotSet,
+    // The slots whose `offered` is set.
+    offered: SlotSet,
+    sockets: u64,
+    // Connections that serve and have no source yet.
+    unnamed: u64,
+    sources: Map[Ip, u64]
+}
+
+pkg type Seat[C] {
+    ip: Option[Ip],
+    // Runs the retirement hook of a connection that has ended.
+    retiring: bool,
+    promoted: bool,
+    // The connection is closing and no waiting socket is behind it.
+    offered: bool,
+    held: C
+}
+
+pkg type Owner[P] {
+    ip: Option[Ip],
+    held: P
+}
+
+type Share = Nothing | Socket | Unnamed | From(Ip)
+
+fn connection_share[C](slot: Option[Seat[C]]) -> Share noalloc {
+    let Some(seat) = slot else {
+        return Nothing
+    }
+    if seat.promoted {
+        return Nothing
+    }
+    match seat.ip {
+        Some(ip) => From(ip),
+        None => if seat.retiring {
+            Socket
+        } else {
+            Unnamed
+        },
+    }
+}
+
+fn owner_share[P](slot: Option[Owner[P]]) -> Share noalloc {
+    match slot {
+        Some(owner) => match owner.ip {
+            Some(ip) => From(ip),
+            None => Socket,
+        },
+        None => Nothing,
+    }
+}
+
+fn recount[C, P](mut s: Seats[C, P], before: Share, after: Share) {
+    match after {
+        Nothing => {},
+        Socket => {
+            s.sockets += 1
+        },
+        Unnamed => {
+            s.sockets += 1
+            s.unnamed += 1
+        },
+        From(ip) => {
+            s.sockets += 1
+            let known = map.update(
+                mut s.sources,
+                ip,
+                fn(mut n: u64) {
+                    n += 1
+                },
+            )
+            if option.is_none(known) {
+                map.insert(mut s.sources, ip, 1u64)
+            }
+        },
+    }
+    match before {
+        Nothing => {},
+        Socket => {
+            s.sockets -= 1
+        },
+        Unnamed => {
+            s.sockets -= 1
+            s.unnamed -= 1
+        },
+        From(ip) => {
+            s.sockets -= 1
+            let left = map.update(
+                mut s.sources,
+                ip,
+                fn(mut n: u64) -> u64 {
+                    n -= 1
+                    n
+                },
+            )
+            if left == Some(0u64) {
+                let _ = map.remove(mut s.sources, ip)
+            }
+        },
+    }
+}
+
+fn put_connection[C, P](
+    mut s: Seats[C, P],
+    slot: u64,
+    take next: Option[Seat[C]],
+) -> Option[Seat[C]] {
+    let after = connection_share(next)
+    let (occupied, offered) = match next {
+        Some(seat) => (true, seat.offered),
+        None => (false, false),
+    }
+    let ended = replace(mut s.connections[slot], take next)
+    put_slot(mut s.vacant, slot, !occupied)
+    put_slot(mut s.offered, slot, offered)
+    recount(mut s, connection_share(ended), after)
+    take ended
+}
+
+fn put_owner[C, P](mut s: Seats[C, P], slot: u64, take next: Option[Owner[P]]) -> Option[Owner[P]] {
+    let after = owner_share(next)
+    let ended = replace(mut s.promoted[slot], take next)
+    recount(mut s, owner_share(ended), after)
+    take ended
+}
+
+pkg fn new[C, P](connections: u64, promoted: u64) -> Seats[C, P] {
+    let mut slots: List[Option[Seat[C]]] = list.with_capacity(connections)
+    for _ in 0 .. connections {
+        list.push(mut slots, None)
+    }
+    let mut owners: List[Option[Owner[P]]] = list.with_capacity(promoted)
+    for _ in 0 .. promoted {
+        list.push(mut owners, None)
+    }
+    let mut sources: Map[Ip, u64] = map.new()
+    map.reserve(mut sources, source_entries(connections, promoted))
+    Seats(
+        connections: take slots,
+        promoted: take owners,
+        vacant: slot_set(connections, true),
+        offered: slot_set(connections, false),
+        sockets: 0,
+        unnamed: 0,
+        sources: take sources,
+    )
+}
+
+// With as many spare entries as there can be sources, the map reclaims removed entries in
+// place and never grows.
+fn source_entries(connections: u64, promoted: u64) -> u64 noalloc {
+    order.max(4u64, int.saturating_mul(int.saturating_add(connections, promoted), 2u64))
+}
+
+/// What `new` charges, given the sizes of an `Option[Seat[C]]` and an `Option[Owner[P]]`.
+pkg fn storage(seat: u64, owner: u64, connections: u64, promoted: u64) -> Option[u64] noalloc {
+    let mut total = 0u64
+    for term in [
+        charge.seq(seat, connections)?,
+        charge.seq(owner, promoted)?,
+        charge.map(bytes[Ip], 8u64, source_entries(connections, promoted))?,
+        slot_set_storage(connections)?,
+        slot_set_storage(connections)?,
+    ] {
+        total = int.checked_add(total, term)?
+    }
+    Some(total)
+}
+
+pkg fn connections[C, P](s: Seats[C, P]) -> View[List[Option[Seat[C]]]] in s noalloc {
+    s.connections
+}
+
+pkg fn promoted[C, P](s: Seats[C, P]) -> View[List[Option[Owner[P]]]] in s noalloc {
+    s.promoted
+}
+
+/// The lowest connection slot that is free.
+pkg fn lowest_vacant[C, P](s: Seats[C, P]) -> Option[u64] noalloc {
+    next_slot(s.vacant, 0)
+}
+
+pkg fn sockets[C, P](s: Seats[C, P]) -> u64 noalloc {
+    s.sockets
+}
+
+/// The sockets that count for a source. `None` asks for connections still without one.
+pkg fn from_source[C, P](s: Seats[C, P], source: Option[Ip]) -> u64 noalloc {
+    match source {
+        Some(ip) => map.get_or(s.sources, ip, 0u64),
+        None => s.unnamed,
+    }
+}
+
+pkg fn admit[C, P](mut s: Seats[C, P], slot: u64, ip: Option[Ip], take held: C) {
+    let _ = put_connection(
+        mut s,
+        slot,
+        Some(Seat(ip, retiring: false, promoted: false, offered: false, held: take held)),
+    )
+}
+
+/// Seats the retirement of a connection that has ended.
+pkg fn retire[C, P](mut s: Seats[C, P], slot: u64, ip: Option[Ip], take held: C) {
+    let _ = put_connection(
+        mut s,
+        slot,
+        Some(Seat(ip, retiring: true, promoted: false, offered: false, held: take held)),
+    )
+}
+
+pkg fn end[C, P](mut s: Seats[C, P], slot: u64) -> Option[Seat[C]] {
+    put_connection(mut s, slot, None)
+}
+
+pkg fn name[C, P](mut s: Seats[C, P], slot: u64, ip: Ip) {
+    let before = connection_share(s.connections[slot])
+    if let Some(mut seat) = s.connections[slot] {
+        seat.ip = Some(ip)
+    }
+    let after = connection_share(s.connections[slot])
+    recount(mut s, before, after)
+}
+
+/// Says whether a waiting socket may be put behind a closing connection.
+pkg fn offer[C, P](mut s: Seats[C, P], slot: u64, offered: bool) noalloc {
+    if let Some(mut seat) = s.connections[slot] {
+        seat.offered = offered
+        put_slot(mut s.offered, slot, offered)
+    }
+}
+
+/// The lowest offered connection slot that is not below `from`.
+pkg fn next_offered[C, P](s: Seats[C, P], from: u64) -> Option[u64] noalloc {
+    next_slot(s.offered, from)
+}
+
+/// Moves a connection's socket to a promoted owner in the vacant slot `to`.
+pkg fn promote[C, P](mut s: Seats[C, P], slot: u64, to: u64, take held: P) {
+    let before = connection_share(s.connections[slot])
+    let mut ip: Option[Ip] = None
+    if let Some(mut seat) = s.connections[slot] {
+        seat.promoted = true
+        ip = seat.ip
+    }
+    recount(mut s, before, Nothing)
+    let _ = put_owner(mut s, to, Some(Owner(ip, held: take held)))
+}
+
+/// Seats the retirement that a promoted owner carried. It counts for no source.
+pkg fn retire_owner[C, P](mut s: Seats[C, P], slot: u64, take held: P) {
+    let _ = put_owner(mut s, slot, Some(Owner(ip: None, held: take held)))
+}
+
+pkg fn end_owner[C, P](mut s: Seats[C, P], slot: u64) -> Option[Owner[P]] {
+    put_owner(mut s, slot, None)
+}
+
+/// Lends what a connection's slot holds. None when the slot is free.
+pkg fn with_connection[C, P, R](
+    mut s: Seats[C, P],
+    slot: u64,
+    f: scoped fn(mut C) -> R,
+) -> Option[R] {
+    if let Some(mut seat) = s.connections[slot] {
+        Some(f(mut seat.held))
+    } else {
+        None
+    }
+}
+
+/// Lends what a promoted owner's slot holds. None when the slot is free.
+pkg fn with_owner[C, P, R](mut s: Seats[C, P], slot: u64, f: scoped fn(mut P) -> R) -> Option[R] {
+    if let Some(mut owner) = s.promoted[slot] {
+        Some(f(mut owner.held))
+    } else {
+        None
+    }
+}
+
+// Level 0 has a bit per slot, set while the slot is in the set. Each further level has a bit
+// per word of the level below, set while that word is not zero. The last level is one word.
+type SlotSet {
+    levels: List[List[u64]]
+}
+
+const WORD: u64 = 64
+
+const ALL: u64 = 0xffffffffffffffffu64
+
+fn words_for(n: u64) -> u64 noalloc {
+    order.max(1u64, n / WORD + order.min(1u64, n % WORD))
+}
+
+fn level_count(slots: u64) -> u64 noalloc {
+    let mut count = 1u64
+    let mut words = words_for(slots)
+    while words > 1 {
+        words = words_for(words)
+        count += 1
+    }
+    count
+}
+
+fn slot_set(slots: u64, full: bool) -> SlotSet {
+    let mut levels: List[List[u64]] = list.with_capacity(level_count(slots))
+    let mut bits = slots
+    loop {
+        let words = words_for(bits)
+        let mut level: List[u64] = list.with_capacity(words)
+        list.fill(mut level, words, 0u64)
+        if full {
+            for i in 0 .. bits {
+                level[i / WORD] = level[i / WORD] | mask(i)
+            }
+        }
+        list.push(mut levels, take level)
+        if words == 1 {
+            return SlotSet(levels: take levels)
+        }
+        bits = words
+    }
+}
+
+fn slot_set_storage(slots: u64) -> Option[u64] noalloc {
+    let mut total = charge.seq(bytes[List[u64]], level_count(slots))?
+    let mut words = words_for(slots)
+    loop {
+        total = int.checked_add(total, charge.seq(8u64, words)?)?
+        if words == 1 {
+            return Some(total)
+        }
+        words = words_for(words)
+    }
+}
+
+fn mask(i: u64) -> u64 noalloc {
+    1u64 << int.truncate(i % WORD)
+}
+
+fn next_slot(v: SlotSet, from: u64) -> Option[u64] noalloc {
+    let mut at = from
+    for level in 0 .. list.len(v.levels) {
+        if at / WORD >= list.len(v.levels[level]) {
+            return None
+        }
+        let word = v.levels[level][at / WORD] & (ALL << int.truncate(at % WORD))
+        if word != 0 {
+            at = at / WORD * WORD + int.widen(int.trailing_zeros(word))
+            let mut below = level
+            while below > 0 {
+                below -= 1
+                at = at * WORD + int.widen(int.trailing_zeros(v.levels[below][at]))
+            }
+            return Some(at)
+        }
+        at = at / WORD + 1
+    }
+    None
+}
+
+fn put_slot(mut v: SlotSet, slot: u64, member: bool) noalloc {
+    let mut at = slot
+    for level in 0 .. list.len(v.levels) {
+        let old = v.levels[level][at / WORD]
+        let next = if member {
+            old | mask(at)
+        } else {
+            old & (mask(at) ^ ALL)
+        }
+        v.levels[level][at / WORD] = next
+        // The level above holds only whether this word is zero.
+        if (old == 0) == (next == 0) {
+            return
+        }
+        at = at / WORD
+    }
+}

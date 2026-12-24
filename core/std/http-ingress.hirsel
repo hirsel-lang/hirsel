@@ -1156,17 +1156,10 @@ type RefusalSlot {
 
 type HttpSlot {
     child: Task[()],
-    retiring: bool,
     first: bool,
-    promoted: bool,
     reading: bool,
     active: bool,
-    // Its reply is done and only `net.finish`, bounded by `linger_ms`, remains.
-    closing: bool,
-    // A waiting socket is behind this closing slot.
-    claimed: bool,
     turn: u64,
-    ip: Option[Ip],
     route: Option[Arc[router.RouteName]],
     claim_reply: Option[Sender[ClaimReply]]
 }
@@ -1189,7 +1182,6 @@ type WaitingSocket: send {
 type PromotedSlot {
     child: Task[()],
     first: bool,
-    ip: Option[Ip],
     route: Arc[router.RouteName],
     generation: u64,
     stop: Option[stream.StopHandle],
@@ -1199,8 +1191,7 @@ type PromotedSlot {
 }
 
 resource type ServerTasks {
-    connections: List[Option[HttpSlot]],
-    promoted: List[Option[PromotedSlot]],
+    seats: http_seats.Seats[HttpSlot, PromotedSlot],
     refusals: List[RefusalSlot],
     acceptors: List[Task[()]]
 } drop(group) {
@@ -1210,16 +1201,32 @@ resource type ServerTasks {
     for i in 0 .. list.len(group.refusals) {
         task.cancel(mut group.refusals[i].child)
     }
-    for i in 0 .. list.len(group.connections) {
-        if let Some(mut active) = group.connections[i] {
-            task.cancel(mut active.child)
-        }
+    for i in 0 .. list.len(http_seats.connections(group.seats)) {
+        cancel_connection(mut group.seats, i)
     }
-    for i in 0 .. list.len(group.promoted) {
-        if let Some(mut active) = group.promoted[i] {
-            task.cancel(mut active.child)
-        }
+    for i in 0 .. list.len(http_seats.promoted(group.seats)) {
+        cancel_owner(mut group.seats, i)
     }
+}
+
+fn cancel_connection(mut seats: http_seats.Seats[HttpSlot, PromotedSlot], slot: u64) {
+    let _ = http_seats.with_connection(
+        mut seats,
+        slot,
+        fn(mut held: HttpSlot) {
+            task.cancel(mut held.child)
+        },
+    )
+}
+
+fn cancel_owner(mut seats: http_seats.Seats[HttpSlot, PromotedSlot], slot: u64) {
+    let _ = http_seats.with_owner(
+        mut seats,
+        slot,
+        fn(mut held: PromotedSlot) {
+            task.cancel(mut held.child)
+        },
+    )
 }
 
 fn refuse(mut slots: List[RefusalSlot], take socket: Socket, at: u64) noalloc {
@@ -1264,18 +1271,18 @@ pub fn supervisor_bytes(
 // Requests and promotions count against a route by name, whichever router admitted them.
 fn route_requests(group: ServerTasks, route: router.RouteName) -> u64 noalloc {
     let mut count = 0u64
-    for current in group.connections {
+    for current in http_seats.connections(group.seats) {
         if let Some(slot) = current {
-            if let Some(held) = slot.route {
+            if let Some(held) = slot.held.route {
                 if router.same_route(held, route) {
                     count += 1
                 }
             }
         }
     }
-    for current in group.promoted {
+    for current in http_seats.promoted(group.seats) {
         if let Some(slot) = current {
-            if !slot.retiring && router.same_route(slot.route, route) {
+            if !slot.held.retiring && router.same_route(slot.held.route, route) {
                 count += 1
             }
         }
@@ -1284,14 +1291,14 @@ fn route_requests(group: ServerTasks, route: router.RouteName) -> u64 noalloc {
 }
 
 fn route_upgrades(
-    slots: List[Option[PromotedSlot]],
+    slots: List[Option[http_seats.Owner[PromotedSlot]]],
     route: router.RouteName,
     end: u64,
 ) -> u64 noalloc {
     let mut count = 0u64
     for i in 0 .. end {
         if let Some(slot) = slots[i] {
-            if !slot.retiring && router.same_route(slot.route, route) {
+            if !slot.held.retiring && router.same_route(slot.held.route, route) {
                 count += 1
             }
         }
@@ -1299,7 +1306,11 @@ fn route_upgrades(
     count
 }
 
-fn promotion_slot(slots: List[Option[PromotedSlot]], start: u64, end: u64) -> u64 noalloc {
+fn promotion_slot(
+    slots: List[Option[http_seats.Owner[PromotedSlot]]],
+    start: u64,
+    end: u64,
+) -> u64 noalloc {
     for i in start .. end {
         if let None = slots[i] {
             return i
@@ -1326,18 +1337,20 @@ fn close_admission(mut group: ServerTasks) waits {
     while let Some(take child) = list.pop(mut group.acceptors) {
         let _ = task.join(take child)
     }
-    for current in group.promoted {
+    for current in http_seats.promoted(group.seats) {
         if let Some(s) = current {
-            if let Some(stop) = s.stop {
+            if let Some(stop) = s.held.stop {
                 stream.signal_stop(stop)
             }
         }
     }
-    for i in 0 .. list.len(group.connections) {
-        if let Some(mut held) = group.connections[i] {
-            if !held.active && !held.promoted {
-                task.cancel(mut held.child)
-            }
+    for i in 0 .. list.len(http_seats.connections(group.seats)) {
+        let idle = match http_seats.connections(group.seats)[i] {
+            Some(s) => !s.held.active && !s.promoted,
+            None => false,
+        }
+        if idle {
+            cancel_connection(mut group.seats, i)
         }
     }
     for i in 0 .. list.len(group.refusals) {
@@ -1349,13 +1362,25 @@ fn close_admission(mut group: ServerTasks) waits {
     }
 }
 
+// Whether the slot still holds the connection of this turn, and not its retirement hook.
+fn serves_turn(
+    seats: http_seats.Seats[HttpSlot, PromotedSlot],
+    slot: u64,
+    turn: u64,
+) -> bool noalloc {
+    match http_seats.connections(seats)[slot] {
+        Some(s) => !s.retiring && s.held.turn == turn,
+        None => false,
+    }
+}
+
 fn has_sockets(group: ServerTasks) -> bool noalloc {
-    for current in group.connections {
+    for current in http_seats.connections(group.seats) {
         if let Some(_) = current {
             return true
         }
     }
-    for current in group.promoted {
+    for current in http_seats.promoted(group.seats) {
         if let Some(_) = current {
             return true
         }
@@ -1370,16 +1395,24 @@ fn relieves(ip: Option[Ip], first: bool, held: WaitingSocket) -> bool noalloc {
     (!held.source_met || ip == held.source) && (!held.first_met || first)
 }
 
-// Puts a new waiting socket behind a closing slot whose end would relieve it.
-fn claim_closing(mut slots: List[Option[HttpSlot]], mut held: WaitingSocket) noalloc {
-    for i in 0 .. list.len(slots) {
-        if let Some(mut slot) = slots[i] {
-            if slot.closing && !slot.claimed && relieves(slot.ip, slot.first, held) {
-                slot.claimed = true
-                held.wait = Behind(i)
-                return
-            }
+// Puts a new waiting socket behind a closing slot whose end would relieve it. A slot is
+// closing once its reply is done and only `net.finish`, bounded by `linger_ms`, remains.
+fn claim_closing(
+    mut seats: http_seats.Seats[HttpSlot, PromotedSlot],
+    mut held: WaitingSocket,
+) noalloc {
+    let mut next = http_seats.next_offered(seats, 0)
+    while let Some(i) = next {
+        let claims = match http_seats.connections(seats)[i] {
+            Some(s) => relieves(s.ip, s.held.first, held),
+            None => false,
         }
+        if claims {
+            http_seats.offer(mut seats, i, false)
+            held.wait = Behind(i)
+            return
+        }
+        next = http_seats.next_offered(seats, i + 1)
     }
 }
 
@@ -1521,8 +1554,18 @@ fn deliver_read_grant(
     }
 }
 
-fn commit_read_slot(mut held: HttpSlot, take _proof: DeliveredGrant) noalloc {
-    held.reading = true
+fn commit_read_slot(
+    mut seats: http_seats.Seats[HttpSlot, PromotedSlot],
+    slot: u64,
+    take _proof: DeliveredGrant,
+) {
+    let _ = http_seats.with_connection(
+        mut seats,
+        slot,
+        fn(mut held: HttpSlot) {
+            held.reading = true
+        },
+    )
 }
 
 fn drain_done[Q: send, R: send, K: send](
@@ -1544,13 +1587,20 @@ fn drain_done[Q: send, R: send, K: send](
     while let Ok(take notice) = channel.try_receive(done_rx) {
         let slot = notice
         match slot {
-            ReadDone(i) => if let Some(mut held) = group.connections[i] {
-                held.reading = false
+            ReadDone(i) => {
+                let _ = http_seats.with_connection(
+                    mut group.seats,
+                    i,
+                    fn(mut held: HttpSlot) {
+                        held.reading = false
+                    },
+                )
             },
             HttpChild(i) => {
-                let ended = replace(mut group.connections[i], None)
+                let ended = http_seats.end(mut group.seats, i)
                 if let Some(take s) = take ended {
-                    let HttpSlot(child: take child, first, turn, ip, ..) = take s
+                    let http_seats.Seat(ip, held: take slot_held, ..) = take s
+                    let HttpSlot(child: take child, first, turn, ..) = take slot_held
                     let retirement = if has_context {
                         replace(mut retiring[i], None)
                     } else {
@@ -1574,37 +1624,35 @@ fn drain_done[Q: send, R: send, K: send](
                         return Error(Configuration)
                     }
                     if let Some(take retired_child) = take retired {
-                        group.connections[
-                            i
-                        ] = Some(HttpSlot(
-                            child: take retired_child,
-                            retiring: true,
-                            first: false,
-                            promoted: false,
-                            reading: false,
-                            active: true,
-                            closing: false,
-                            claimed: false,
-                            turn,
+                        http_seats.retire(
+                            mut group.seats,
+                            i,
                             ip,
-                            route: None,
-                            claim_reply: None,
-                        ))
+                            HttpSlot(
+                                child: take retired_child,
+                                first: false,
+                                reading: false,
+                                active: true,
+                                turn,
+                                route: None,
+                                claim_reply: None,
+                            ),
+                        )
                     }
                 }
             },
             PromotedChild(i) => {
-                let ended = replace(mut group.promoted[i], None)
+                let ended = http_seats.end_owner(mut group.seats, i)
                 if let Some(take s) = take ended {
+                    let http_seats.Owner(ip, held: take owner_held) = take s
                     let PromotedSlot(
                         child: take child,
                         first,
-                        ip,
                         route: take route,
                         managed: managed_stream,
                         retiring: was_retiring,
                         ..,
-                    ) = take s
+                    ) = take owner_held
                     let carried = if i < list.len(follow) {
                         replace(mut follow[i], None)
                     } else {
@@ -1638,18 +1686,19 @@ fn drain_done[Q: send, R: send, K: send](
                     if let Some(take retired_child) = take retired {
                         // It holds the promoted slot and its socket count, not its
                         // route, until the hook returns.
-                        group.promoted[
-                            i
-                        ] = Some(PromotedSlot(
-                            child: take retired_child,
-                            first: false,
-                            ip: None,
-                            route: take route,
-                            generation,
-                            stop: None,
-                            managed: false,
-                            retiring: true,
-                        ))
+                        http_seats.retire_owner(
+                            mut group.seats,
+                            i,
+                            PromotedSlot(
+                                child: take retired_child,
+                                first: false,
+                                route: take route,
+                                generation,
+                                stop: None,
+                                managed: false,
+                                retiring: true,
+                            ),
+                        )
                         generation = int.wrapping_add(generation, 1)
                     }
                 }
@@ -1766,8 +1815,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             list.push(mut follow, None)
         }
     }
-    let mut slots: List[Option[HttpSlot]] = list.with_capacity(http_slots)
-    let mut promoted: List[Option[PromotedSlot]] = list.with_capacity(promoted_slots)
+    let seats: http_seats.Seats[HttpSlot, PromotedSlot] = http_seats.new(http_slots, promoted_slots)
     let done_cap = order.max(
         int.saturating_add(int.saturating_mul(http_slots, 2u64), promoted_slots),
         1u64,
@@ -1775,17 +1823,10 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let (done_tx, done_rx): (Sender[ChildSlot], Receiver[ChildSlot]) = channel.new(done_cap)
     let mut waiting: List[WaitingSocket] = list.with_capacity(http_slots)
     let slot_wait_ms = order.max(1u64, order.min(SLOT_WAIT_MS, settings.refuse_ms / 5))
-    for _ in 0 .. http_slots {
-        let _ = list.push(mut slots, None)
-    }
-    for _ in 0 .. promoted_slots {
-        let _ = list.push(mut promoted, None)
-    }
     let refusals: List[RefusalSlot] = list.with_capacity(settings.refuse_max)
     let acceptors: List[Task[()]] = list.with_capacity(sources)
     let allocated_group = ServerTasks(
-        connections: take slots,
-        promoted: take promoted,
+        seats: take seats,
         refusals: take refusals,
         acceptors: take acceptors,
     )
@@ -1903,38 +1944,12 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         match take event {
             Accepted(take socket, peer, at, take exchange_target) => {
                 let (charged, source_max) = initial_charge(source, peer, settings)
-                let mut from_source: u64 = 0
-                let mut admitted: u64 = 0
-                let mut vacant = http_slots
-                for i in 0 .. http_slots {
-                    match group.connections[i] {
-                        Some(s) => {
-                            if !s.promoted {
-                                admitted += 1
-                                if s.ip == charged && (charged != None || !s.retiring) {
-                                    from_source += 1
-                                }
-                            }
-                        },
-                        None => {
-                            if vacant == http_slots {
-                                vacant = i
-                            }
-                        },
-                    }
-                }
-                for active in group.promoted {
-                    if let Some(s) = active {
-                        admitted += 1
-                        if charged != None && s.ip == charged {
-                            from_source += 1
-                        }
-                    }
-                }
+                let from_source = http_seats.from_source(group.seats, charged)
+                let vacant = option.unwrap_or(http_seats.lowest_vacant(group.seats), http_slots)
                 if stopping {
                     discard_socket(take socket)
                 } else if vacant == http_slots
-                    || admitted >= settings.sockets_max
+                    || http_seats.sockets(group.seats) >= settings.sockets_max
                     || from_source >= source_max
                     || in_first_phase >= settings.conns_max {
                     let now = host.mono_ns(c)
@@ -1955,7 +1970,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             until,
                             wait: Unclaimed,
                         )
-                        claim_closing(mut group.connections, mut held)
+                        claim_closing(mut group.seats, mut held)
                         list.push(mut waiting, take held)
                     } else {
                         refuse(mut group.refusals, take socket, at)
@@ -2039,22 +2054,20 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             if has_context {
                                 retiring[vacant] = take retirement
                             }
-                            group.connections[
-                                vacant
-                            ] = Some(HttpSlot(
-                                child: take child,
-                                retiring: false,
-                                first: true,
-                                promoted: false,
-                                reading: false,
-                                active: false,
-                                closing: false,
-                                claimed: false,
-                                turn,
-                                ip: charged,
-                                route: None,
-                                claim_reply: None,
-                            ))
+                            http_seats.admit(
+                                mut group.seats,
+                                vacant,
+                                charged,
+                                HttpSlot(
+                                    child: take child,
+                                    first: true,
+                                    reading: false,
+                                    active: false,
+                                    turn,
+                                    route: None,
+                                    claim_reply: None,
+                                ),
+                            )
                             turn = int.wrapping_add(turn, 1)
                             in_first_phase += 1
                         },
@@ -2076,16 +2089,16 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             },
             ReadSlot(slot, take permit, take reply) => {
                 let mut reads = 0u64
-                for active_connection in group.connections {
-                    if let Some(held) = active_connection {
-                        if held.reading {
+                for active_connection in http_seats.connections(group.seats) {
+                    if let Some(s) = active_connection {
+                        if s.held.reading {
                             reads += 1u64
                         }
                     }
                 }
                 let eligible = if !stopping && reads < settings.reads_max {
-                    if let Some(held) = group.connections[slot] {
-                        !held.reading && !held.promoted
+                    if let Some(s) = http_seats.connections(group.seats)[slot] {
+                        !s.held.reading && !s.promoted
                     } else {
                         false
                     }
@@ -2093,9 +2106,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     false
                 }
                 if let Some(take proof) = deliver_read_grant(take reply, eligible, take permit) {
-                    if let Some(mut held) = group.connections[slot] {
-                        commit_read_slot(mut held, take proof)
-                    }
+                    commit_read_slot(mut group.seats, slot, take proof)
                 }
             },
             Stop(take deadline) => {
@@ -2114,78 +2125,94 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 // joins these owners and hands any outstanding fence to its
                 // retirement task before releasing the connection slot.
                 for i in 0 .. http_slots {
-                    if let Some(mut live_job) = group.connections[i] {
-                        if !live_job.retiring {
-                            task.cancel(mut live_job.child)
-                        }
+                    let running = match http_seats.connections(group.seats)[i] {
+                        Some(s) => !s.retiring,
+                        None => false,
+                    }
+                    if running {
+                        cancel_connection(mut group.seats, i)
                     }
                 }
                 // A promoted owner holding a connection's context is cancelled and joined
                 // like an HTTP child, so its retirement still runs.
                 for i in 0 .. promoted_slots {
-                    if let Some(take active) = replace(mut group.promoted[i], None) {
-                        let mut live_owner = take active
-                        let pending = follow_pending(follow, i, needs_retirement)
-                        if live_owner.retiring || pending {
-                            if !live_owner.retiring {
-                                task.cancel(mut live_owner.child)
-                            }
-                            group.promoted[i] = Some(take live_owner)
+                    let pending = follow_pending(follow, i, needs_retirement)
+                    let (retires, runs) = match http_seats.promoted(group.seats)[i] {
+                        Some(s) => (s.held.retiring, true),
+                        None => (false, false),
+                    }
+                    if runs && !retires {
+                        if pending {
+                            cancel_owner(mut group.seats, i)
+                        } else {
+                            let _ = http_seats.end_owner(mut group.seats, i)
                         }
                     }
                 }
             },
             StreamReady(slot, ticket, take recipient) => {
-                if let Some(mut session) = group.promoted[slot] {
-                    if session.generation == ticket {
-                        if stopping {
-                            stream.signal_stop(recipient)
+                let mut offered = Some(take recipient)
+                let _ = http_seats.with_owner(
+                    mut group.seats,
+                    slot,
+                    fn(mut session: PromotedSlot) {
+                        if session.generation == ticket {
+                            session.stop = replace(mut offered, None)
+                            if stopping {
+                                if let Some(stop) = session.stop {
+                                    stream.signal_stop(stop)
+                                }
+                            }
                         }
-                        session.stop = Some(take recipient)
-                    }
-                }
+                    },
+                )
             },
             Source(slot, next_ip, take reply) => {
                 let ip = net.unmap_v4(next_ip)
-                let mut from_ip: u64 = 0
-                for i in 0 .. http_slots {
-                    if let Some(s) = group.connections[i] {
-                        if i != slot && !s.promoted && s.ip == Some(ip) {
-                            from_ip += 1
-                        }
-                    }
+                let (present, own) = match http_seats.connections(group.seats)[slot] {
+                    Some(s) => (true, !s.promoted && s.ip == Some(ip)),
+                    None => (false, false),
                 }
-                for active in group.promoted {
-                    if let Some(s) = active {
-                        if s.ip == Some(ip) {
-                            from_ip += 1
-                        }
-                    }
+                let mut from_ip = http_seats.from_source(group.seats, Some(ip))
+                if own {
+                    from_ip -= 1
                 }
-                let eligible = from_ip < settings.ip_sockets_max
-                    && option.is_some(group.connections[slot])
+                let eligible = present && from_ip < settings.ip_sockets_max
                 if let Some(_) = deliver_grant(take reply, eligible, true, false) {
-                    if let Some(mut held) = group.connections[slot] {
-                        held.ip = Some(ip)
-                    }
+                    http_seats.name(mut group.seats, slot, ip)
                 }
             },
             FirstResponse(slot) => {
-                if let Some(mut held) = group.connections[slot] {
-                    if held.first {
-                        held.first = false
-                        in_first_phase -= 1
-                    }
-                }
+                let _ = http_seats.with_connection(
+                    mut group.seats,
+                    slot,
+                    fn(mut held: HttpSlot) {
+                        if held.first {
+                            held.first = false
+                            in_first_phase -= 1
+                        }
+                    },
+                )
             },
             Claim(slot, ticket, take route, max, take maybe_reply) => {
                 let available = match (view route, max) {
                     (Some(name), Some(n)) => route_requests(group, name) < n,
                     _ => true,
                 }
-                if let Some(mut current) = group.connections[slot] {
-                    if current.turn == ticket {
-                        if let Some(take tx) = take maybe_reply {
+                let open = match http_seats.connections(group.seats)[slot] {
+                    Some(s) => !stopping && !s.retiring && !s.promoted,
+                    None => false,
+                }
+                let mut claimed = take route
+                let mut answer = take maybe_reply
+                let _ = http_seats.with_connection(
+                    mut group.seats,
+                    slot,
+                    fn(mut current: HttpSlot) {
+                        if current.turn != ticket {
+                            return
+                        }
+                        if let Some(take tx) = replace(mut answer, None) {
                             current.claim_reply = Some(take tx)
                         }
                         let denied: ClaimReply = if current.active {
@@ -2193,48 +2220,56 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         } else {
                             Stopping
                         }
-                        let eligible = !stopping && !current.retiring && !current.promoted
                         let granted: ClaimReply = if available
-                            && (option.is_none(route) || option.is_none(current.route)) {
+                            && (option.is_none(claimed) || option.is_none(current.route)) {
                             Granted
                         } else {
                             RouteFull
                         }
                         if let Some(reply) = view current.claim_reply {
-                            if let Some(_) = deliver_claim(reply, eligible, granted, denied) {
+                            if let Some(_) = deliver_claim(reply, open, granted, denied) {
                                 current.active = true
-                                if granted == Granted && option.is_some(route) {
-                                    current.route = take route
+                                if granted == Granted && option.is_some(claimed) {
+                                    current.route = replace(mut claimed, None)
                                 }
                             }
                         }
-                    } else if let Some(take tx) = take maybe_reply {
-                        // try_send-drop-ok: a fresh one-slot reply; it fails only if the requester is gone
-                        let _ = channel.try_send(tx, Stopping)
-                    }
-                } else if let Some(take tx) = take maybe_reply {
+                    },
+                )
+                if let Some(take tx) = take answer {
                     // try_send-drop-ok: a fresh one-slot reply; it fails only if the requester is gone
                     let _ = channel.try_send(tx, Stopping)
                 }
             },
-            Finished(slot, ended, idle) => if let Some(mut current) = group.connections[slot] {
+            Finished(slot, ended, idle) => {
                 // Nobody waits for this message, so the connection may be gone and its slot
                 // may hold its retirement hook or a later connection.
-                if !current.retiring && current.turn == ended {
-                    current.route = None
-                    if idle {
-                        current.active = false
-                        if stopping {
-                            task.cancel(mut current.child)
-                        }
-                    }
+                if serves_turn(group.seats, slot, ended) {
+                    let _ = http_seats.with_connection(
+                        mut group.seats,
+                        slot,
+                        fn(mut current: HttpSlot) {
+                            current.route = None
+                            if idle {
+                                current.active = false
+                                if stopping {
+                                    task.cancel(mut current.child)
+                                }
+                            }
+                        },
+                    )
                 }
             },
             PromoteUpgrade(take request) => {
                 let full_route = match request.route.upgrades_max {
                     Some(
                         max,
-                    ) => route_upgrades(group.promoted, request.route.name, upgrade_slots) >= max,
+                    ) => route_upgrades(
+                        http_seats.promoted(group.seats),
+                        request.route.name,
+                        upgrade_slots,
+                    )
+                        >= max,
                     None => false,
                 }
                 if stopping
@@ -2296,18 +2331,26 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             },
             Established(slot, ticket) => {
-                if let Some(mut held) = group.promoted[slot] {
-                    if held.generation == ticket && held.first {
-                        held.first = false
-                        in_first_phase -= 1
-                    }
-                }
+                let _ = http_seats.with_owner(
+                    mut group.seats,
+                    slot,
+                    fn(mut held: PromotedSlot) {
+                        if held.generation == ticket && held.first {
+                            held.first = false
+                            in_first_phase -= 1
+                        }
+                    },
+                )
             },
-            Closing(slot, ended) => if let Some(mut ending) = group.connections[slot] {
+            Closing(slot, ended) => {
                 // The slot may have been freed and reused while this was queued.
-                if !ending.retiring && ending.turn == ended {
-                    ending.closing = true
-                    ending.claimed = claim_waiting(mut waiting, slot, ending.ip, ending.first)
+                if serves_turn(group.seats, slot, ended) {
+                    let (ip, first) = match http_seats.connections(group.seats)[slot] {
+                        Some(s) => (s.ip, s.held.first),
+                        None => (None, false),
+                    }
+                    let claimed = claim_waiting(mut waiting, slot, ip, first)
+                    http_seats.offer(mut group.seats, slot, !claimed)
                 }
             },
             EndNotice => {},
