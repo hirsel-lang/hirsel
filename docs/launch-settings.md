@@ -2,70 +2,6 @@
 
 <!-- `hirsel settings describe launch` prints this file. Each launch declaration has a row keyed by its qualified name (SET-5). -->
 
-<a id="admission-recipe-bytes"></a>
-
-## `admission.recipe_bytes`
-
-Accepts a `u64` in bytes from 1 through 18446744073709551615. Defaults to 16777216 bytes.
-
-Bounds the encoded release recipe of one admission.
-
-<a id="admission-closure-objects"></a>
-
-## `admission.closure_objects`
-
-Accepts a `u64` in objects from 1 through 18446744073709551615. Defaults to 196608 objects.
-
-Bounds the members of one release closure besides its root and fixes the outstanding object-count reservation.
-
-<a id="admission-object-bytes"></a>
-
-## `admission.object_bytes`
-
-Accepts a `u64` in bytes from 1 through 18446744073709551615. Defaults to 2147483648 bytes.
-
-Bounds the bytes of one uploaded closure bundle.
-
-<a id="admission-decoded-bytes"></a>
-
-## `admission.decoded_bytes`
-
-Accepts a `u64` in bytes from 1 through 18446744073709551615. Defaults to 2147483648 bytes.
-
-Bounds the bytes the admission decoder allocates for one release.
-
-<a id="admission-members"></a>
-
-## `admission.members`
-
-Accepts a `u64` in groups from 1 through 18446744073709551615. Defaults to 65536 groups.
-
-Bounds the groups of one release recipe.
-
-<a id="admission-edges"></a>
-
-## `admission.edges`
-
-Accepts a `u64` in references from 1 through 18446744073709551615. Defaults to 4194304 references.
-
-Bounds the decoded reference slots of one release.
-
-<a id="host-data-schema-nodes"></a>
-
-## `host.data.schema_nodes`
-
-Accepts a `u64` in declaration work nodes from 1 through 65536. Defaults to 65536 declaration work nodes.
-
-The compiler charges declaration visits and copied generic arguments before constructing a data witness. Published witnesses keep their original representation.
-
-<a id="host-data-schema-depth"></a>
-
-## `host.data.schema_depth`
-
-Accepts a `u64` in declaration traversal levels from 1 through 64. Defaults to 64 declaration traversal levels.
-
-The source lowerer refuses a traversal beyond this depth before constructing the witness.
-
 <a id="build-root-limit"></a>
 
 ## `build.root_limit`
@@ -81,14 +17,6 @@ Sets the executable's root allowance. The limit contributes to its identity. A m
 Accepts a `u64` in instances from 1 through 4294967295. Defaults to 65536 instances.
 
 Bounds the number of reached instances in one source-native entry walk. Applies to build, run, native test, source tape replay and debug bundle. Recursive instantiation has its own bound.
-
-<a id="build-stack-reserve-bytes"></a>
-
-## `build.stack.reserve_bytes`
-
-Accepts a `u64` in bytes from 16515072 through 9223372036854775807. Defaults to 16777216 bytes.
-
-Sets the virtual size of each task stack above its guard page. A value that is not a whole number of target pages refuses the build. The minimum holds FAIL-17's allowance, cleanup margin, two frames at the ceiling and the engine's calls. Each mapped stack counts against `RLIMIT_AS`, so the address-space limit divided by this value bounds the concurrent task stacks. The value contributes to the executable's identity.
 
 <a id="build-workers"></a>
 
@@ -436,14 +364,6 @@ Accepts a `u64` in bytes from 1 through 18446744073709551615. Default: required.
 
 The build host binds this when opening a remote cache. Bounds the entries one lookup receives (a record and its blobs, or a whole std side) and each catalog and pack index. Must cover host.remote.blob_bytes.
 
-<a id="host-remote-requests"></a>
-
-## `host.remote.requests`
-
-Accepts a `u64` in requests from 1 through 256. Defaults to 16 requests.
-
-The build host binds this when opening a remote cache. Bounds the requests in flight to it at once, reads and uploads together. `hirsel build` sends one at a time.
-
 <a id="host-remote-drain-s"></a>
 
 ## `host.remote.drain_s`
@@ -491,78 +411,6 @@ Bounds the wait for a Place open reply. Only the expected reply proves readiness
 Accepts a `u64` in bytes from 0 through 1073741824. Defaults to 16777216 bytes.
 
 Bounds in-memory history for one dev session across active and draining Places. Capture grants, transfers, retained snapshots and receipts share the bound. Oldest entries evict first. Zero disables history. Production hosts retain no history.
-
-<a id="host-compiler-cpu-seconds"></a>
-
-## `host.compiler.cpu_seconds`
-
-Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 10 seconds.
-
-Limits processor time per local module worker.
-
-<a id="host-compiler-memory-bytes"></a>
-
-## `host.compiler.memory_bytes`
-
-Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 536870912 bytes.
-
-Bounds the memory of each local module worker.
-
-<a id="host-compiler-wall-ms"></a>
-
-## `host.compiler.wall_ms`
-
-Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 20000 milliseconds.
-
-The supervisor terminates the process group at the deadline.
-
-<a id="host-compiler-input-bytes"></a>
-
-## `host.compiler.input_bytes`
-
-Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 16777216 bytes.
-
-Bounds the complete module source and export selection before opening scratch.
-
-<a id="host-compiler-output-bytes"></a>
-
-## `host.compiler.output_bytes`
-
-Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 67108864 bytes.
-
-The supervisor refuses a module larger than this size. It also bounds the replies the supervisor keeps for [repeated guest requests](spec/packing.md#pack-3-the-compiler-service).
-
-<a id="host-compiler-diagnostics-bytes"></a>
-
-## `host.compiler.diagnostics_bytes`
-
-Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 65536 bytes.
-
-Bounds retained worker diagnostics.
-
-<a id="host-compiler-evaluate-steps"></a>
-
-## `host.compiler.evaluate_steps`
-
-Accepts a `u64` in steps from 1 through 18446744073709551614. Defaults to 50000000 steps.
-
-Bounds the step limit one guest evaluation may ask for.
-
-<a id="host-compiler-evaluate-bytes"></a>
-
-## `host.compiler.evaluate_bytes`
-
-Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 16777216 bytes.
-
-Bounds the byte limit one guest evaluation may ask for. It may not exceed the worker memory.
-
-<a id="host-compiler-retired-code-bytes"></a>
-
-## `host.compiler.retired_code_bytes`
-
-Accepts a `u64` in bytes from 0 through 18446744073709551615. Defaults to 268435456 bytes.
-
-Activation refuses before retiring more code than this budget. Live references keep their image callable.
 
 <a id="host-compiler-resident-idle-exit"></a>
 
@@ -619,14 +467,6 @@ Minimum verified age for automatic selection. An exact version still needs valid
 Accepts a `u64` in seconds from 0 through 18446744073709551615. Defaults to 86400 seconds.
 
 Maximum age of either current witness signature. Future timestamps refuse.
-
-<a id="host-registry-fetch-workers"></a>
-
-## `host.registry.fetch_workers`
-
-Accepts a `u64` in workers from 1 through 18446744073709551615. Defaults to 8 workers.
-
-Bounds concurrent registry fetches. The host checks that it can fund their frame buffers.
 
 <a id="host-registry-worker-silence"></a>
 

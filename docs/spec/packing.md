@@ -677,7 +677,6 @@ At open a pack host binds [`host.compiler.workers`](../operator-settings.md#host
 [`host.compiler.queue`](../operator-settings.md#host-compiler-queue) waiting seats. It funds worker memory, replies, diagnostics,
 retired code and admitted input against the host allowance. The service charges each running
 or queued request before creating its job directory. A full queue returns `Busy`.
-The local pack host reads `host_v1.PackSession` and accepts scoped `--set KEY=VALUE` assignments. Its programmatic opener binds the same fields.
 
 - **Processor.** [`host.registry.check.cpu_seconds`](../operator-settings.md#host-registry-check-cpu-seconds)
   sets the kernel's per-process CPU limit (`RLIMIT_CPU`). The worker ends at the cap.
