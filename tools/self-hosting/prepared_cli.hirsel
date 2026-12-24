@@ -1835,7 +1835,8 @@ fn serve_command(
                         install,
                     ) if service_commands.independent_install(
                         install,
-                    ) => install_service(d, t, launcher, plan, install),
+                    ) => install_service(d, t, launcher, plan, install, err),
+                    Bucket(state) => launch_bucket(launcher, plan, state),
                     Start(_) | Control(..) => launch_service(d, t, launcher, plan),
                     Install(
                         install,
@@ -1922,6 +1923,7 @@ fn serve_command(
                     },
                     Install(_)
                         | Ready(..)
+                        | ReadyBucket(_)
                         | Read(_)
                         | Helper(_)
                         | Catalog(_) => launch_operator(launcher, commands, plan),
@@ -2556,14 +2558,190 @@ fn launch_service(
     )
 }
 
+fn launch_bucket(
+    launcher: prepared_run.Launcher,
+    plan: service_commands.Plan,
+    state: String,
+) -> render.Output waits {
+    match prepared_run.run_bucket(launcher, state, generation_platform.vault_io) {
+        Ok((0u8, _)) => render.Output(status: 0, out: "", err: ""),
+        Ok((code, err_bytes)) => {
+            let text = match string.from_utf8(take err_bytes) {
+                Ok(take s) => take s,
+                Error(_) => "",
+            }
+            render.Output(status: code, out: "", err: take text)
+        },
+        Error(why) => service_commands.unavailable(plan.name, false, why),
+    }
+}
+
+fn has_env_bucket_vars(systemd_env: String) -> Result[bool, String] waits {
+    for key in [
+        "HIRSEL_FLEET_BUCKET_ENDPOINT",
+        "HIRSEL_FLEET_BUCKET_REGION",
+        "HIRSEL_FLEET_BUCKET_NAME",
+        "HIRSEL_FLEET_BUCKET_PREFIX",
+    ] {
+        if let Ok(raw) = generation_platform.vault_io(19, key, b"") {
+            if list.len(raw) > 1 {
+                return Ok(true)
+            }
+        }
+    }
+    let mut at = 0u64
+    let n = string.byte_len(systemd_env)
+    while at < n {
+        let end = match string.find_from(systemd_env, "\n", at) {
+            Some(pos) => pos,
+            None => n,
+        }
+        let line = string.slice(systemd_env, at, end)
+        for prefix in [
+            "HIRSEL_FLEET_BUCKET_ENDPOINT=",
+            "HIRSEL_FLEET_BUCKET_REGION=",
+            "HIRSEL_FLEET_BUCKET_NAME=",
+            "HIRSEL_FLEET_BUCKET_PREFIX=",
+        ] {
+            if let Some(rest) = string.strip_prefix(line, prefix) {
+                if !string.is_empty(rest) {
+                    return Ok(true)
+                }
+            }
+        }
+        at = if end < n {
+            end + 1
+        } else {
+            n
+        }
+    }
+    Ok(false)
+}
+
+fn split_fields(line: String) -> List[String] {
+    let mut out: List[String] = []
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    let mut i = 0u64
+    while i < n {
+        while i < n && (raw[i] == b' ' || raw[i] == b'\t' || raw[i] == b'\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && raw[i] != b' ' && raw[i] != b'\t' && raw[i] != b'\r' {
+            i += 1
+        }
+        if i > start {
+            list.push(mut out, clone(string.slice(line, start, i)))
+        }
+    }
+    take out
+}
+
+fn hex_port4(port: u64) -> String {
+    let digits = "0123456789ABCDEF"
+    let mut out = string.with_capacity(4)
+    for shift in [12u64, 8u64, 4u64, 0u64] {
+        let d = (port >> shift) & 15u64
+        string.push(mut out, string.slice(digits, d, d + 1))
+    }
+    take out
+}
+
+fn loopback_port_conflict(port: u64, check_udp: bool) -> Option[String] waits {
+    let Ok((proc_net, _, _)) = prepared_run.readonly_dir("/proc/net") else {
+        return None
+    }
+    let want_port = hex_port4(port)
+    let tables: List[(String, bool, bool)] = if check_udp {
+        [("udp", false, true), ("udp6", true, true), ("tcp", false, false), ("tcp6", true, false)]
+    } else {
+        [("tcp", false, false), ("tcp6", true, false)]
+    }
+    for (file, is_v6, is_udp) in tables {
+        let mut content = ""
+        if let Error(_) = std.file.read_string_bounded(proc_net, mut content, file, 1048576) {
+            continue
+        }
+        let mut at = 0u64
+        let n = string.byte_len(content)
+        let mut first_line = true
+        while at < n {
+            let end = match string.find_from(content, "\n", at) {
+                Some(pos) => pos,
+                None => n,
+            }
+            let line = string.slice(content, at, end)
+            at = if end < n {
+                end + 1
+            } else {
+                n
+            }
+            if first_line {
+                first_line = false
+                continue
+            }
+            let cols = split_fields(clone(line))
+            if list.len(cols) < 10 {
+                continue
+            }
+            let state = view cols[3]
+            let bound = if is_udp {
+                state == "07" || state == "01"
+            } else {
+                state == "0A"
+            }
+            if !bound {
+                continue
+            }
+            let Some((addr_hex, port_hex)) = string.split_once(cols[1], ":") else {
+                continue
+            }
+            if port_hex != want_port {
+                continue
+            }
+            let conflicts_loopback = if is_v6 {
+                addr_hex == "00000000000000000000000000000000"
+                    || addr_hex == "0000000000000000FFFF00000100007F"
+            } else {
+                addr_hex == "0100007F" || addr_hex == "00000000"
+            }
+            if !conflicts_loopback {
+                continue
+            }
+            let inode = view cols[9]
+            let mut holder = "another process"
+            if inode != "0" {
+                if let Ok(raw) = generation_platform.vault_io(27, "socket:[\(inode)]", b"") {
+                    if !list.is_empty(raw) {
+                        if let Ok(take name) = string.from_utf8(take raw) {
+                            holder = take name
+                        }
+                    }
+                }
+            }
+            let proto = if is_udp {
+                "UDP"
+            } else {
+                "TCP"
+            }
+            return Some(
+                "127.0.0.1:\(port) (\(proto)) is already in use by \(holder); stop it before running hirsel up",
+            )
+        }
+    }
+    None
+}
+
 fn install_service(
     d: Dir,
     t: Dir,
     launcher: prepared_run.Launcher,
     plan: service_commands.Plan,
     install: service_commands.Installation,
+    err: Stderr,
 ) -> render.Output waits {
-    let prepared = prepare_install(d, t, launcher, install)
+    let prepared = prepare_install(d, t, launcher, install, err)
     match prepared {
         Error(why) => service_commands.install_refused(plan, why),
         Ok(()) => render.Output(status: 0, out: "", err: ""),
@@ -2575,9 +2753,12 @@ fn prepare_install(
     t: Dir,
     launcher: prepared_run.Launcher,
     install: service_commands.Installation,
+    err: Stderr,
 ) -> Result[(), String] waits {
     let path = generation_platform.image() ?=> |_| "cannot locate the installed CLI"
     let cli = string.from_utf8(take path) ?=> |_| "invalid installed CLI path"
+    let mut effective = clone(install)
+    let mut local_state: Option[String] = None
     let profile = match install.role {
         Runner(given) => {
             let (take raw, json) = config_export_cli.runner_install_profile(d, t, given)?
@@ -2585,8 +2766,42 @@ fn prepare_install(
                 ?=> |_| "no pinned executor matches this runner profile"
             Some(take raw)
         },
-        Serving(..) => {
-            prepared_run.require_programs(["platform_main", "host-run", "host-units"])?
+        Serving(host, listen, join, inv) => {
+            let mut needed: List[String] = ["platform_main", "host-run", "host-units"]
+            if option.is_none(listen)
+                && option.is_none(join)
+                && option.is_none(inv)
+                && install.units == "/etc/systemd/system" {
+                let mut is_joined = false
+                let mut external_store = false
+                if let Ok((state_dir, _, _)) = prepared_run.readonly_dir(host.state) {
+                    is_joined = service_commands.joined_state(state_dir)?
+                    external_store = result.is_ok(host.stat(state_dir, "store"))
+                        && result.is_err(host.stat(state_dir, "bucket"))
+                }
+                if !is_joined {
+                    let systemd_env = match prepared_run.activation_step(
+                        launcher,
+                        service_commands.ShowEnvironment,
+                        [clone(install.units), clone(cli)],
+                    ) {
+                        Ok((0u8, take text)) => take text,
+                        _ => "",
+                    }
+                    let external_env = has_env_bucket_vars(systemd_env)?
+                    if external_env || external_store {
+                        effective = service_commands.with_fleet_listen(install, "127.0.0.1:7443")
+                        list.push(mut needed, "fleet_control")
+                    } else {
+                        effective = service_commands.with_fleet_listen(install, "--local")
+                        local_state = Some(clone(host.state))
+                        list.push(mut needed, "local_bucket")
+                        list.push(mut needed, "fleet_control")
+                        list.push(mut needed, "fleet_janitor")
+                    }
+                }
+            }
+            prepared_run.require_programs(needed)?
             for name in ["platform_main", "host-run"] {
                 let _ = prepared_run.host_image_path(launcher, name)
                     ?=> |_| "cannot verify installed \(name)"
@@ -2594,15 +2809,90 @@ fn prepare_install(
             None
         },
     }
-    service_commands.activate_install(
-        install,
+    service_commands.activate_install_with(
+        effective,
         cli,
         profile,
+        scoped fn(states: List[(u64, bool, u64)]) -> Result[(), String] waits {
+            let Some(state) = view local_state else {
+                return Ok(())
+            }
+            let mut control_running = false
+            let mut bucket_running = false
+            for (unit_id, running, _) in states {
+                if unit_id == 5 && running {
+                    control_running = true
+                } else if unit_id == 6 && running {
+                    bucket_running = true
+                }
+            }
+            if !control_running {
+                if let Some(why) = loopback_port_conflict(7443, true) {
+                    return Error(clone(why))
+                }
+            }
+            if !bucket_running {
+                if let Ok((state_dir, _, _)) = prepared_run.readonly_dir(state) {
+                    let mut raw = ""
+                    if let Ok(
+                        (),
+                    ) = std.file.read_string_bounded(state_dir, mut raw, "bucket/port.json", 64) {
+                        let digits = string.trim(raw)
+                        if let Some(port) = secret_crypto.parse_u64_decimal(clone(digits)) {
+                            if port > 0 && port <= 65535 {
+                                if let Some(why) = loopback_port_conflict(port, false) {
+                                    return Error(clone(why))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+        scoped fn() -> Result[(), String] waits {
+            let Some(state) = view local_state else {
+                return Ok(())
+            }
+            if let Ok((state_dir, _, _)) = prepared_run.readonly_dir(state) {
+                if result.is_ok(host.stat(state_dir, "sealed/host")) {
+                    return Ok(())
+                }
+            }
+            if let Some(hex) = view effective.recovery_recipient {
+                let payload = string.into_bytes("\(hex)\(state)")
+                let _ = generation_platform.vault_io(29, "", payload)
+                    ?=> |_| "cannot write recovery recipient into \(state)"
+                return Ok(())
+            }
+            let mut raw = generation_platform.vault_io(28, "", b"")
+                ?=> |_| "cannot create or read /etc/hirsel/recovery.key"
+            if list.len(raw) != 33 {
+                secret_crypto.zero_bytes(mut raw)
+                return Error("cannot create or read /etc/hirsel/recovery.key")
+            }
+            let created = raw[0] == 1u8
+            let mut priv_key = clone(list.slice(raw, 1, 33))
+            secret_crypto.zero_bytes(mut raw)
+            let pub_hex = secret_vault.recovery_public_hex(priv_key)
+            secret_crypto.zero_bytes(mut priv_key)
+            let hex = pub_hex ?=> |_| "cannot derive recovery recipient from /etc/hirsel/recovery.key"
+            if created {
+                let _ = stderr.write(
+                    err,
+                    "/etc/hirsel/recovery.key: copy this file to a safe place on another machine; without it, the secrets on this host can't be recovered if its state is damaged.\n",
+                )
+            }
+            let payload = string.into_bytes("\(hex)\(state)")
+            let _ = generation_platform.vault_io(29, "", payload)
+                ?=> |_| "cannot write recovery recipient into \(state)"
+            Ok(())
+        },
         scoped fn(
             step: service_commands.ActivationStep,
             args: List[String],
         ) -> Result[(u8, String), String] waits {
-            let mut words: List[String] = [clone(install.units)]
+            let mut words: List[String] = [clone(effective.units)]
             for word in args {
                 list.push(mut words, clone(word))
             }
