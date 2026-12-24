@@ -39,6 +39,15 @@
 .equ HEADER_CLASS, 2
 .equ HEADER_FREE, 64+8*HEADER_CLASS
 
+// `main` of a program without tasks runs on a stack of its own, as each task does: STACK_SIZE
+// bytes above a guard. Its frames may reach STACK_ALLOWANCE below the top, and cleanup after a
+// refusal STACK_MARGIN further.
+.equ STACK_SIZE, 16777216
+.equ STACK_GUARD, 65536
+.equ STACK_ALLOWANCE, 7864320
+.equ STACK_MARGIN, 262144
+.equ STACK_MAPPED, STACK_GUARD+STACK_SIZE
+
 // openat2(x0, x1, x2, x3). A rename anywhere can interrupt a link's `..`
 // with EAGAIN, so try again a bounded number of times.
 .macro open_beneath
@@ -256,6 +265,31 @@
     adr x10, .Lstart
     str x10, [x15, #2304]
 .Lready:
+    mov x0, #0
+    mov x1, #STACK_MAPPED
+    mov x2, #3
+    mov x3, #0x122                  // private, anonymous, grows down
+    movk x3, #2, lsl #16            // MAP_STACK
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmn x0, #4095
+    b.hs .Lno_stack
+    mov x19, x0
+    mov x1, #STACK_GUARD
+    mov x2, #0
+    mov x8, #226
+    svc #0
+    cbnz x0, .Lno_stack
+    mov x9, #STACK_MAPPED
+    add x9, x19, x9
+    mov sp, x9
+    sub x9, x9, #STACK_ALLOWANCE
+    sub x10, x9, #STACK_MARGIN
+    mov x11, #STATE
+    str x9, [x11, #2256]            // native.STACK_FLOOR
+    str x10, [x11, #2264]
     mov x0, x25
     mov x28, #-1
     .inst 0x94000000
@@ -275,6 +309,14 @@
     svc #0
 .Lrefused:
     mov x0, #103
+    b .Lexit
+.Lno_stack:
+    mov x0, #2
+    adr x1, .Lno_memory
+    mov x2, #21
+    mov x8, #64
+    svc #0
+    mov x0, #102
     b .Lexit
 .Luncaught:
     lsr x9, x1, #8
@@ -394,6 +436,8 @@
     .asciz "HIRSEL_PROF_ALLOC_FD=198"
 .Lcauses:
     .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division\005Stack"
+.Lno_memory:
+    .ascii "run stop: HostMemory\n"
 .Lcpu_msgs:
     .ascii "\030CpuFeature: missing aes\n"
     .ascii "\032CpuFeature: missing pmull\n"

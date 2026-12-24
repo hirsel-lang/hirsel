@@ -51,6 +51,15 @@
 .equ HEADER_CLASS, 2
 .equ HEADER_FREE, 64+8*HEADER_CLASS
 
+// `main` of a program without tasks runs on a stack of its own, as each task does: STACK_SIZE
+// bytes above a guard. Its frames may reach STACK_ALLOWANCE below the top, and cleanup after a
+// refusal STACK_MARGIN further.
+.equ STACK_SIZE, 16777216
+.equ STACK_GUARD, 65536
+.equ STACK_ALLOWANCE, 7864320
+.equ STACK_MARGIN, 262144
+.equ STACK_MAPPED, STACK_GUARD+STACK_SIZE
+
 .macro finish
     mov x1, #0
     ret
@@ -264,6 +273,28 @@
     adr x10, .Lstart
     str x10, [x15, #2304]
 .Lready:
+    mov x0, #0
+    mov x1, #STACK_MAPPED
+    mov w2, #3
+    mov w3, #0x1002                 // private, anonymous
+    mov w4, #-1
+    mov x5, #0
+    bl mmap
+    cmn x0, #1
+    b.eq .Lno_stack
+    mov x19, x0
+    mov x1, #STACK_GUARD
+    mov w2, #0
+    bl mprotect
+    cbnz w0, .Lno_stack
+    mov x9, #STACK_MAPPED
+    add x9, x19, x9
+    mov sp, x9
+    sub x9, x9, #STACK_ALLOWANCE
+    sub x10, x9, #STACK_MARGIN
+    load_state x11
+    str x9, [x11, #2256]            // native.STACK_FLOOR
+    str x10, [x11, #2264]
     mov x0, x25
     mov x28, #-1
     bl __hirsel_entry
@@ -283,6 +314,13 @@
     brk #0
 .Lrefused:
     mov w0, #103
+    b .Lexit
+.Lno_stack:
+    mov w0, #2
+    adr x1, .Lno_memory
+    mov x2, #21
+    bl write
+    mov w0, #102
     b .Lexit
 .Luncaught:
     lsr x21, x1, #8
@@ -413,6 +451,8 @@
     .asciz "HIRSEL_PROF_ALLOC_FD=198"
 .Lcauses:
     .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division\005Stack"
+.Lno_memory:
+    .ascii "run stop: HostMemory\n"
     .balign 8, 0
 .Lconfig:
     // Aligned grant byte count, program/seed in bits 0..1.

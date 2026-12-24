@@ -432,8 +432,9 @@ fn guard(f: scoped fn() -> u64) -> u64 {
 
 ### FAIL-17: Stack exhaustion
 
-Each task runs on its own stack. The part of that stack that user code may use is the task's
-**stack allowance**. A build fixes one catchable user-stack allowance for every task.
+Each task runs on its own stack, and so does the `main` of a program without `Tasks`. The part
+of that stack that user code may use is the task's **stack allowance**. A build fixes one
+catchable user-stack allowance for every task.
 Worker count and host address-space limits cannot change that allowance or where a
 user activation fails with `Stack`.
 It is not a limit (MEM-19): nothing admits, refunds or hands it over, and nothing names it.
@@ -529,7 +530,15 @@ functions.
   engine or optimisation level may use larger or smaller frames, or inline calls, so no
   program or test may rely on a depth across engines, and no engine keeps a portable depth
   count. A build may leave unchecked an activation whose stack need is bounded and small,
-  such as a function that calls no other and holds few locals: the engine reserve covers it.
+  such as a function that calls no other and holds few locals.
+- **Activations without a check.** Every activation without a check runs in the engine
+  reserve. A native build proves for each program without `Tasks` that the code compiled by
+  Hirsel between two checks fits there: the deepest chain of calls that makes no check, three
+  times over for a refusal and the finalizer refused in its cleanup, with one runtime routine
+  and one signal frame below it. A cycle of calls has a check in it, and so has a function
+  that is called through a pointer. When the proof fails, the build compiles the program
+  again with a check in every function and proves that. Native foreign code is not part of
+  the chain, because it runs on a host stack.
 - **Below the allowance.** No run stop reports a stack. An access to the guard is
   termination by the host (FAIL-15). A host that refuses stack growth is the run stop
   `HostMemory`. Native foreign frames run on a separate host stack, where overflow is

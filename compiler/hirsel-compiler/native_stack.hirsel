@@ -1,0 +1,155 @@
+// The link's side of the stack proof. Every link proves the code it places. When that fails, the
+// program is compiled again with a stack check in every body and proved once more.
+
+// What went wrong in code that has a check in every function begins with this.
+const EVERY_CHECK: String = "FAIL-17: this program needs a stack check in every function: "
+
+// Whether a reference of this kind only names a function, where every other one goes there.
+fn names_only(k: member.RefKind) -> bool {
+    match k {
+        member.Page21
+            | member.Low12Add
+            | member.Low12Load
+            | member.SlotRel32
+            | member.AddressRel32 => true,
+        member.CallRel32 | member.JumpRel32 | member.Call26 | member.Jump26 => false,
+    }
+}
+
+// A walk that releases a chain calls itself once at most, to keep the first failure.
+fn calls_itself_once(next: Inputs, id: u32) -> bool {
+    let Some(slot) = ir.map_get(next.index, id) else {
+        return false
+    }
+    match next.rows[slot].definition {
+        Helper(action: kind, ..) => kind == lower.RELEASE_WALK || kind == lower.CAPTURE_WALK,
+        _ => false,
+    }
+}
+
+// Each member as the proof reads it. A routine has no frame here: the proof counts the largest one.
+// What a routine calls may be called from anywhere, except by the start routine, which only runs
+// at the top of the stack.
+fn stack_bodies(next: Inputs, members: List[member.Member]) -> List[stack_proof.StackBody] {
+    let mut places: Map[u32, u64] = map.new()
+    map.reserve(mut places, list.len(members))
+    let mut bodies: List[stack_proof.StackBody] = list.with_capacity(list.len(members))
+    for i in 0u64 .. list.len(members) {
+        if let member.Function(id) = members[i].header.origin {
+            ir.map_insert(mut places, id, i)
+        }
+    }
+    let mut taken: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(members) {
+        let item = view members[i]
+        // The return address and the saved frame pointer are part of a frame.
+        let mut frame = item.exec.frame + 16
+        let mut calls: List[u64] = ir.empty_list()
+        let routine = match item.header.origin {
+            member.Runtime(id) => id != START,
+            _ => false,
+        }
+        for r in item.refs {
+            let member.Function(id) = r.target else {
+                continue
+            }
+            let Some(at) = ir.map_get(places, id) else {
+                ir.push(mut calls, list.len(members))
+                continue
+            }
+            if routine || names_only(r.kind) {
+                ir.push(mut taken, at)
+            } else if at == i && calls_itself_once(next, id) {
+                frame = 2 * (item.exec.frame + 16)
+            } else {
+                ir.push(mut calls, at)
+            }
+        }
+        ir.push(
+            mut bodies,
+            stack_proof.StackBody(
+                frame: frame,
+                checked: item.exec.guarded,
+                taken: false,
+                calls: take calls,
+            ),
+        )
+    }
+    for at in taken {
+        bodies[at].taken = true
+    }
+    take bodies
+}
+
+fn stack_fault_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    members: List[member.Member],
+    fault: stack_proof.StackFault,
+) -> String {
+    let (what, bodies) = match fault {
+        stack_proof.Cycle(
+            bodies: around,
+        ) => (": these call each other without a stack check: ", ir.dup(around)),
+        stack_proof.Taken(
+            body: i,
+        ) => (": this has no stack check and is called through a pointer: ", [i]),
+        stack_proof.Deep(
+            bytes: n,
+            bodies: chain,
+        ) => (
+            ir.numbered(": ", n, " bytes in a chain of calls without a stack check: "),
+            ir.dup(chain),
+        ),
+        stack_proof.Missing(body: i) => (": this calls a body that is not there: ", [i]),
+    }
+    let mut lines: List[check.FileLines] = ir.empty_list()
+    let mut out = ir.cat2("FAIL-17: the stack below the allowance does not hold this program", what)
+    for k in 0u64 .. list.len(bodies) {
+        if k > 0 {
+            ir.put_text(mut out, ", ")
+        }
+        let text = match members[bodies[k]].header.origin {
+            member.Function(
+                id,
+            ) if int.widen(id)
+                < list.len(
+                    c.signatures,
+                ) => check.source_site(m, mut lines, ir.narrow(position_of(m, c, int.widen(id)))),
+            _ => "a generated body",
+        }
+        ir.put_text(mut out, text)
+    }
+    take out
+}
+
+fn linked_members(
+    mut s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    object: Option[(u64, member.Target, bool, bool)],
+    grants: List[(u32, u64, bool, bool)],
+    mut trace: Walk,
+) -> Result[(Batch, direct_check.Proved), String] {
+    let observed = list.len(trace.members)
+    s.check_all = false
+    let (take mut batch, take proved) = compiled_members(mut s, m, c, object, grants, mut trace)?
+    // A task has a check of its own in every body that is not a small leaf or a generated one.
+    if check.task_root(c) || check.scoped_root(c) {
+        return Ok((take batch, take proved))
+    }
+    let Error(_) = stack_proof.prove(stack_bodies(batch.next, direct_check.proved(proved))) else {
+        return Ok((take batch, take proved))
+    }
+    s.check_all = true
+    s.inputs.prior = replace(mut batch.next.prior, None)
+    ir.truncate(mut trace.members, observed)
+    let (
+        take again,
+        take whole,
+    ) = compiled_members(mut s, m, c, object, grants, mut trace) ?=> |why| ir.cat2(EVERY_CHECK, why)
+    if let Error(fault) = stack_proof.prove(stack_bodies(again.next, direct_check.proved(whole))) {
+        return Error(stack_fault_text(m, c, direct_check.proved(whole), fault))
+    }
+    Ok((take again, take whole))
+}
