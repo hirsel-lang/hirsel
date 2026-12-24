@@ -1045,8 +1045,8 @@ fn split_row(mut ids: Indices, mut splits: Map[u32, u32], row: u32) -> Result[u3
     Ok(id)
 }
 
-// Whether the parameter at `index`, which a result reads, is a region, and its place among
-// the parameters that travel.
+// The anchor source of the parameter at `index`, which a result reads,
+// and its place among the parameters that travel.
 fn source_param(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1054,7 +1054,7 @@ fn source_param(
     def: source.syntax.Function,
     sig: check.Signature,
     index: u64,
-) -> Result[(bool, u32), String] {
+) -> Result[Option[AnchorSource], String] {
     if index >= list.len(sig.params) || sig.modes[index] == source.syntax.TAKE {
         return Error(ir.cat2("unsupported CoreIR view anchor in ", check.token_text(m, def.name)))
     }
@@ -1065,7 +1065,7 @@ fn source_param(
         if def.source_result {
             return Error("missing scoped input layout")
         }
-        return Ok((false, check.NONE))
+        return Ok(None)
     }
     let mut param = 0u32
     for k in 0u64 .. index {
@@ -1073,29 +1073,47 @@ fn source_param(
             param += 1
         }
     }
-    Ok((scoped_param, param))
+    let anchor = if def.source_result {
+        CarriedAnchor(param)
+    } else if scoped_param {
+        RegionAnchor(param)
+    } else {
+        ParamAnchor(param)
+    }
+    Ok(Some(anchor))
 }
 
-// The sources that name a parameter, places before regions and each in parameter order.
-fn distinct_sources(read: List[(bool, u32)]) -> List[(bool, u32)] {
-    let mut named: List[(bool, u32)] = ir.empty_list()
-    for scoped_param in [false, true] {
+fn anchor_rank(src: AnchorSource) -> (u8, u32) {
+    match src {
+        ParamAnchor(k) => (0u8, k),
+        RegionAnchor(k) => (1u8, k),
+        CarriedAnchor(k) => (2u8, k),
+    }
+}
+
+// The sources that name a parameter, places before regions before carried, each in parameter order.
+fn distinct_sources(read: List[AnchorSource]) -> List[AnchorSource] {
+    let mut named: List[AnchorSource] = ir.empty_list()
+    for rank in [0u8, 1u8, 2u8] {
         let mut least = 0u32
-        while let Some(next) = next_source(read, scoped_param, least) {
-            ir.push(mut named, (scoped_param, next))
+        while let Some(next) = next_source(read, rank, least) {
+            let src = match rank {
+                0 => ParamAnchor(next),
+                1 => RegionAnchor(next),
+                _ => CarriedAnchor(next),
+            }
+            ir.push(mut named, src)
             least = next + 1
         }
-    }
-    if list.is_empty(named) {
-        ir.push(mut named, (false, check.NONE))
     }
     named
 }
 
-fn next_source(read: List[(bool, u32)], scoped_param: bool, least: u32) -> Option[u32] {
+fn next_source(read: List[AnchorSource], want_rank: u8, least: u32) -> Option[u32] {
     let mut found: Option[u32] = None
-    for (kind, param) in read {
-        if kind == scoped_param && param != check.NONE && param >= least {
+    for src in read {
+        let (rank, param) = anchor_rank(src)
+        if rank == want_rank && param >= least {
             found = match found {
                 Some(old) if old < param => Some(old),
                 _ => Some(param),
@@ -1139,27 +1157,26 @@ fn result_views(
             }
             return Error("unsupported anchored CoreIR result")
         }
-        let mut read: List[(bool, u32)] = ir.empty_list()
+        let mut read: List[AnchorSource] = ir.empty_list()
         if documents && (list.is_empty(sources) || sources[0] >= list.len(sig.params)) {
             let index = document_anchor(m, c, def, sig, document_region(m, c, ty, 0))
-            ir.push(mut read, source_param(m, c, ids, def, sig, index)?)
+            if let Some(next) = source_param(m, c, ids, def, sig, index)? {
+                ir.push(mut read, next)
+            }
         } else {
             for index in sources {
-                let next = source_param(m, c, ids, def, sig, index)?
-                if !list.contains(read, next) {
-                    ir.push(mut read, next)
+                if let Some(next) = source_param(m, c, ids, def, sig, index)? {
+                    if !list.contains(read, next) {
+                        ir.push(mut read, next)
+                    }
                 }
             }
         }
         if list.len(read) > 1 {
             read = distinct_sources(read)
         }
-        let (kept, param) = read[0]
-        if list.len(read) > 1 {
-            if def.source_result {
-                return Error("unsupported CoreIR result of several sources")
-            }
-            ir.map_insert(mut ids.result_sources, ir.narrow::[u64, u32](i), take read)
+        if list.len(read) > 1 && def.source_result {
+            return Error("unsupported CoreIR result of several sources")
         }
         let already_scoped = match c.tys[int.widen(ty)] {
             types.OptionViewOf(..) => true,
@@ -1174,18 +1191,20 @@ fn result_views(
             || owned
             || !check.direct_view(m, result) && already_scoped
             || !check.mentions_view(m, result) && holds_scoped(m, c, ty) {
+            let delivery = if owned {
+                OwnedAnchor
+            } else if documents {
+                MovedScoped
+            } else {
+                DirectLent
+            }
             ir.map_insert(
                 mut ids.view_results,
                 ir.narrow::[u64, u32](i),
                 ViewResult(
                     row: layout.row,
-                    param: param,
-                    wrapped: false,
-                    region: kept,
-                    source_result: def.source_result,
-                    moves: documents || owned,
-                    owned: owned,
-                    split: false,
+                    delivery: delivery,
+                    sources: take read,
                 ),
             )
             continue
@@ -1226,13 +1245,8 @@ fn result_views(
             ir.narrow::[u64, u32](i),
             ViewResult(
                 row: row,
-                param: param,
-                wrapped: !split,
-                region: kept,
-                source_result: def.source_result,
-                moves: false,
-                owned: false,
-                split: split,
+                delivery: if split { SplitResult } else { WrappedView },
+                sources: take read,
             ),
         )
     }
