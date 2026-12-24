@@ -973,12 +973,75 @@ pub fn assemble_image_or_cached[T](
 // digest covers the object in transit, never the final executable record.
 pub type Product = Standalone(AssembledExecutable) | Relocatable(AssembledExecutable)
 
+fn load_body_and_annex(
+    c: admission.publication.Candidate,
+    ref_idx: u64,
+    objects: RecipeObjects,
+    mut packs: Map[u64, admission.publication.Pack],
+    mut d: admission.publication.Debit,
+) -> Result[(Bytes, Bytes), DedicatedError] {
+    let recipe = view c.recipe
+    let pair = view recipe.bodies[ref_idx]
+    if pair.pack == 0 {
+        let Some(raw) = map.get(objects.bodies, pair.body.hash) else {
+            return Error(MissingObject(pair.body.hash))
+        }
+        if list.len(raw) != pair.body.len || body_object_hash(raw) != pair.body.hash {
+            return Error(AdmissionFailed("body object hash or length mismatch"))
+        }
+        let ann = match admission.publication.member(c, 1, pair.annex) {
+            Ok(data) => clone(data),
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        return Ok((clone(raw), take ann))
+    }
+    let pack_idx = pair.pack - 1
+    if pack_idx >= list.len(recipe.packs) {
+        return Error(InvalidRecipe("body pack index out of range"))
+    }
+    if option.is_none(map.get(packs, pack_idx)) {
+        let pack_ref = view recipe.packs[pack_idx]
+        let Some(encoded) = map.get(objects.packs, pack_ref.hash) else {
+            return Error(MissingObject(pack_ref.hash))
+        }
+        if list.len(encoded) != pack_ref.len {
+            return Error(AdmissionFailed("pack length mismatch"))
+        }
+        let inflated = match admission.publication.inflate_pack(encoded, pack_ref.hash, mut d) {
+            Ok(take data) => take data,
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        let decoded_pack = match admission.publication.decode_pack(take inflated, mut d) {
+            Ok(take p) => take p,
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        map.insert(mut packs, pack_idx, take decoded_pack)
+    }
+    let Some(pack) = map.get(packs, pack_idx) else {
+        return Error(InvalidRecipe("decoded pack missing from cache"))
+    }
+    let entry_idx = match admission.publication.pack_entry(pack, pair.body.hash) {
+        Ok(idx) => idx,
+        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+    }
+    let ann = match admission.publication.packed_annex(pack, entry_idx, pair.annex) {
+        Ok(data) => clone(data),
+        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+    }
+    let raw = match admission.publication.unpack_body(pack, entry_idx, pair.body, mut d) {
+        Ok(take raw) => take raw,
+        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+    }
+    Ok((take raw, take ann))
+}
+
 // Do not retain the inflated pools alongside the reconstructed Core tables.
 fn runtime_bodies(
-    r: admission.publication.Recipe,
+    c: admission.publication.Candidate,
     take objects: RecipeObjects,
     mut d: admission.publication.Debit,
 ) -> Result[place_project.Bodies, DedicatedError] {
+    let r = view c.recipe
     let mut packs: Map[u64, admission.publication.Pack] = map.new()
     let mut costs: Map[u64, u64] = map.new()
     let mut last = list.filled(list.len(r.packs), 0u64)
@@ -993,7 +1056,9 @@ fn runtime_bodies(
         let pair = view r.bodies[i]
         let first = pair.pack != 0 && option.is_none(map.get(packs, pair.pack - 1))
         let before = d.decoded
-        place_project.add_body(mut bodies, load_body_bytes(r, i, objects, mut packs, mut d)?)
+        let (take raw, take ann) = load_body_and_annex(c, i, objects, mut packs, mut d)?
+        place_project.add_body(mut bodies, raw)
+        place_project.add_annex(mut bodies, ann)
         if first {
             map.insert(mut costs, pair.pack - 1, d.decoded - before - pair.body.len)
         }
@@ -1014,7 +1079,7 @@ fn runtime_process(
     mut d: admission.publication.Debit,
 ) -> Result[place_project.Process, DedicatedError] {
     let r = view c.recipe
-    let bodies = runtime_bodies(r, take objects, mut d)?
+    let bodies = runtime_bodies(c, take objects, mut d)?
     let mut len = 0u64
     for row in c.rows {
         if row.key.kind == 3 {

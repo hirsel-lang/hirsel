@@ -1,14 +1,29 @@
 // Body coordinates stay stable when definitions are reached out of recipe
 // order. Reclaim the backing at half occupancy so all copies together cost
 // at most one more traversal of the input.
+pkg type SiteTable {
+    count: u64,
+    data: Bytes,
+    file_ids: Map[String, u64],
+    sites: Map[(u64, u32, u32), u64],
+    entry_prefix: String,
+}
+
+pkg fn empty_site_table() -> SiteTable {
+    SiteTable(count: 0, data: [], file_ids: map.new(), sites: map.new(), entry_prefix: "")
+}
+
 pkg type Bodies {
     data: Bytes,
     rows: List[(u64, u64)],
     live: u64,
+    annex_data: Bytes,
+    annex_rows: List[(u64, u64)],
+    sites: SiteTable,
 }
 
 pkg fn empty_bodies() -> Bodies {
-    Bodies(data: [], rows: [], live: 0)
+    Bodies(data: [], rows: [], live: 0, annex_data: [], annex_rows: [], sites: empty_site_table())
 }
 
 pkg fn add_body(mut raw: Bodies, b: Bytes) {
@@ -18,9 +33,306 @@ pkg fn add_body(mut raw: Bodies, b: Bytes) {
     raw.live += list.len(b)
 }
 
+pkg fn add_annex(mut raw: Bodies, a: Bytes) {
+    let at = list.len(raw.annex_data)
+    list.append(mut raw.annex_data, a)
+    list.push(mut raw.annex_rows, (at, list.len(raw.annex_data)))
+}
+
 pkg fn body_bytes(raw: Bodies, i: u64) -> View[Bytes] in raw noalloc {
     let (a, b) = raw.rows[i]
     list.slice(raw.data, a, b)
+}
+
+fn annex_bytes(raw: Bodies, i: u64) -> View[Bytes] in raw noalloc {
+    let (a, b) = raw.annex_rows[i]
+    list.slice(raw.annex_data, a, b)
+}
+
+fn site_display_path(path: String, entry_prefix: String) -> String {
+    if string.byte_len(entry_prefix) != 0 {
+        if let Some(rel) = std.string.strip_prefix(path, entry_prefix) {
+            return string.from(rel)
+        }
+    }
+    clone(path)
+}
+
+fn read_annex_files(ann: Bytes, mut at: u64, entry_prefix: String) -> Option[List[String]] {
+    if list.len(ann) < 12 || list.slice(ann, 0, 11) != b"HIRANNEX\x00\x0d\x00" {
+        return None
+    }
+    at = 11
+    let n = core_direct.leb(ann, mut at)
+    if n == 0 {
+        return Some([])
+    }
+    let mut files: List[String] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let len = core_direct.leb(ann, mut at)
+        if at + len > list.len(ann) {
+            return None
+        }
+        let Some(name) = string.view_utf8(list.slice(ann, at, at + len)) else {
+            return None
+        }
+        at += len
+        list.push(mut files, site_display_path(string.from(name), entry_prefix))
+    }
+    Some(take files)
+}
+
+fn scan_site_vec(
+    ann: Bytes,
+    mut at: u64,
+    files: List[String],
+    mut points: Map[String, List[(u32, u32)]],
+) -> bool {
+    if at >= list.len(ann) {
+        return false
+    }
+    let count = core_direct.leb(ann, mut at)
+    for _ in 0u64 .. count {
+        if at >= list.len(ann) {
+            return false
+        }
+        let present = ann[at]
+        at += 1
+        if present != 0 {
+            let f = core_direct.leb(ann, mut at)
+            if at + 8 > list.len(ann) || f >= list.len(files) {
+                return false
+            }
+            let line: u32 = list.word_le(ann, at)
+            let col: u32 = list.word_le(ann, at + 4)
+            at += 8
+            if line != 0 && col != 0 {
+                let path = view files[f]
+                let mut rows = if let Some(take xs) = map.remove(mut points, path) {
+                    take xs
+                } else {
+                    []
+                }
+                list.push(mut rows, (line, col))
+                map.insert(mut points, clone(path), take rows)
+            }
+        }
+    }
+    true
+}
+
+fn build_sites(mut raw: Bodies, entry_prefix: String) {
+    let mut points: Map[String, List[(u32, u32)]] = map.new()
+    for i in 0u64 .. list.len(raw.annex_rows) {
+        let ann = annex_bytes(raw, i)
+        let mut at = 0u64
+        let Some(files) = read_annex_files(ann, mut at, entry_prefix) else {
+            continue
+        }
+        if list.is_empty(files) || at >= list.len(ann) {
+            continue
+        }
+        let funcs = core_direct.leb(ann, mut at)
+        for _ in 0u64 .. funcs {
+            if at >= list.len(ann) {
+                break
+            }
+            let has = ann[at]
+            at += 1
+            if has != 0 {
+                if !scan_site_vec(ann, mut at, files, mut points) {
+                    break
+                }
+                if !scan_site_vec(ann, mut at, files, mut points) {
+                    break
+                }
+            }
+        }
+    }
+    if map.len(points) == 0 {
+        raw.sites = empty_site_table()
+        return
+    }
+    let mut names: List[String] = list.with_capacity(map.len(points))
+    for (name, _) in points {
+        list.push(mut names, clone(name))
+    }
+    list.sort(
+        mut names,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let count = list.len(names)
+    let mut file_ids: Map[String, u64] = map.new()
+    let mut lookup: Map[(u64, u32, u32), u64] = map.new()
+    let mut header: Bytes = list.with_capacity(count * 72)
+    let mut payload: Bytes = []
+    let mut start_offset = 1u64
+    for fi in 0u64 .. count {
+        let name = view names[fi]
+        map.insert(mut file_ids, clone(name), fi)
+        let mut pts = option.unwrap(map.remove(mut points, name))
+        list.sort(
+            mut pts,
+            fn(a: (u32, u32), b: (u32, u32)) -> Order {
+                let c = order.compare(a.0, b.0)
+                if c == Equal {
+                    order.compare(a.1, b.1)
+                } else {
+                    c
+                }
+            },
+        )
+        let mut line_map: Bytes = [255u8]
+        let mut cur_line = 1u64
+        let mut line_start = 0u64
+        let mut max_col = 0u64
+        for idx in 0u64 .. list.len(pts) {
+            if idx > 0 && pts[idx] == pts[idx - 1] {
+                continue
+            }
+            let line: u64 = int.widen(pts[idx].0)
+            let col: u64 = int.widen(pts[idx].1)
+            if line > cur_line {
+                put_length(mut line_map, (max_col << 1) | 1)
+                line_start += max_col
+                cur_line += 1
+                while cur_line < line {
+                    list.push(mut line_map, 1u8)
+                    cur_line += 1
+                }
+                max_col = 0
+            }
+            let offset = line_start + (col - 1)
+            map.insert(mut lookup, (fi, pts[idx].0, pts[idx].1), start_offset + offset)
+            max_col = col
+        }
+        let path_off = count * 72 + list.len(payload)
+        let path_bytes = string.as_bytes(name)
+        let path_len = list.len(path_bytes)
+        list.append(mut payload, path_bytes)
+        let map_off = count * 72 + list.len(payload)
+        let map_len = list.len(line_map)
+        list.append(mut payload, line_map)
+        list.put_word_le(mut header, path_off)
+        list.put_word_le(mut header, path_len)
+        list.put_word_le(mut header, map_off)
+        list.put_word_le(mut header, map_len)
+        list.put_word_le(mut header, start_offset)
+        list.fill(mut header, 32, 0u8)
+        start_offset = start_offset + line_start + max_col + 1
+    }
+    list.append(mut header, payload)
+    raw.sites = SiteTable(
+        count: count,
+        data: take header,
+        file_ids: take file_ids,
+        sites: take lookup,
+        entry_prefix: clone(entry_prefix),
+    )
+}
+
+fn read_site_vec(
+    ann: Bytes,
+    mut at: u64,
+    file_ids: List[Option[u64]],
+    table: SiteTable,
+) -> List[u64] {
+    if at >= list.len(ann) {
+        return []
+    }
+    let count = core_direct.leb(ann, mut at)
+    let mut out: List[u64] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        if at >= list.len(ann) {
+            return take out
+        }
+        let present = ann[at]
+        at += 1
+        let mut id = 0u64
+        if present != 0 {
+            let f = core_direct.leb(ann, mut at)
+            if at + 8 > list.len(ann) {
+                return take out
+            }
+            let line: u32 = list.word_le(ann, at)
+            let col: u32 = list.word_le(ann, at + 4)
+            at += 8
+            if f < list.len(file_ids) {
+                if let Some(fi) = file_ids[f] {
+                    id = option.unwrap_or(option.copied(map.get(table.sites, (fi, line, col))), 0)
+                }
+            }
+        }
+        list.push(mut out, id)
+    }
+    take out
+}
+
+fn skip_site_vec(ann: Bytes, mut at: u64) -> bool {
+    if at >= list.len(ann) {
+        return false
+    }
+    let count = core_direct.leb(ann, mut at)
+    for _ in 0u64 .. count {
+        if at >= list.len(ann) {
+            return false
+        }
+        let present = ann[at]
+        at += 1
+        if present != 0 {
+            let _ = core_direct.leb(ann, mut at)
+            if at + 8 > list.len(ann) {
+                return false
+            }
+            at += 8
+        }
+    }
+    true
+}
+
+fn resolve_sites(raw: Bodies, body_idx: u64, function: u64) -> core_direct.FunctionSites {
+    if raw.sites.count == 0 || body_idx >= list.len(raw.annex_rows) {
+        return core_direct.empty_sites()
+    }
+    let ann = annex_bytes(raw, body_idx)
+    let mut at = 0u64
+    let Some(files) = read_annex_files(ann, mut at, raw.sites.entry_prefix) else {
+        return core_direct.empty_sites()
+    }
+    if list.is_empty(files) || at >= list.len(ann) {
+        return core_direct.empty_sites()
+    }
+    let funcs = core_direct.leb(ann, mut at)
+    if function >= funcs {
+        return core_direct.empty_sites()
+    }
+    let mut fids: List[Option[u64]] = list.with_capacity(list.len(files))
+    for name in files {
+        list.push(mut fids, option.copied(map.get(raw.sites.file_ids, name)))
+    }
+    for f in 0u64 .. funcs {
+        if at >= list.len(ann) {
+            return core_direct.empty_sites()
+        }
+        let has = ann[at]
+        at += 1
+        if f == function {
+            if has == 0 {
+                return core_direct.empty_sites()
+            }
+            let insts = read_site_vec(ann, mut at, fids, raw.sites)
+            let terms = read_site_vec(ann, mut at, fids, raw.sites)
+            return core_direct.FunctionSites(insts: take insts, terms: take terms)
+        }
+        if has != 0 {
+            if !skip_site_vec(ann, mut at) || !skip_site_vec(ann, mut at) {
+                return core_direct.empty_sites()
+            }
+        }
+    }
+    core_direct.empty_sites()
 }
 
 fn release_body(mut raw: Bodies, i: u64) {
