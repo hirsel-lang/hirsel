@@ -36,7 +36,7 @@ fn host_symbol(host: u16, receipt: bool) -> Result[String, String] {
             23 => "host_send_pair",
             25 => "net_split",
             26 => "host_io",
-            27 => "tls_connect_v1",
+            27 => "host_io",
             29 => "host_send_secret",
             31 => "secret_narrow",
             _ => return Error("unsupported host row \(host)"),
@@ -122,7 +122,7 @@ fn host_symbol(host: u16, receipt: bool) -> Result[String, String] {
         6 => match host {
             202 => "secret_derive_base64",
             209 => "seed_read",
-            212 => "secret_public_key",
+            212 => "host_io",
             216 => "secret_sign_key_from_seed",
             _ => return Error("unsupported host row \(host)"),
         },
@@ -225,6 +225,29 @@ fn link_ordinal(buffer: hcompiler.ir.ValueId, slot: hcompiler.ir.SlotId, answer:
     for to in results { same_word(mut b, mut out, ordinal, to) }
 }
 
+// The provider refuses a handshake with more offers before it reads any.
+const TLS_OFFERS: u64 = 16
+
+// The TLS provider reads a list of buffers as pointers to them, and a recipe's list holds the
+// buffers themselves. Writes a list of the first `most` addresses to `block` from `at`.
+fn buffer_pointers(rows: hcompiler.ir.ValueId, most: u64, block: hcompiler.ir.ValueId, at: u32,
+                   mut b: hcompiler.ir.Body, mut out: Out) -> hcompiler.ir.ValueId {
+    let data = load_word(mut b, mut out, rows, 0)
+    let count = load_word(mut b, mut out, rows, 8)
+    let ahead = constant(mut b, mut out, int.widen(at))
+    let header = wrapping(mut b, mut out, hcompiler.ir.Add, block, ahead)
+    let past = constant(mut b, mut out, 24)
+    let pointers = wrapping(mut b, mut out, hcompiler.ir.Add, header, past)
+    let zero = constant(mut b, mut out, 0)
+    for (offset, v) in [(0u32, pointers), (8u32, count), (16u32, zero)] { store_word(mut b, header, offset, v) }
+    for i in 0u64 .. most {
+        let by = constant(mut b, mut out, 24 * i)
+        let row = wrapping(mut b, mut out, hcompiler.ir.Add, data, by)
+        store_word(mut b, pointers, int.narrow(8 * i), row)
+    }
+    header
+}
+
 fn host_call(host: u16, receipt: bool, take args: List[hcompiler.ir.ValueId], lb: Admission, c: admission.publication.Call,
              mut b: hcompiler.ir.Body, mut out: Out) -> Result[Option[Split], String] {
     let refs = view c.row.refs
@@ -284,22 +307,36 @@ fn host_call(host: u16, receipt: bool, take args: List[hcompiler.ir.ValueId], lb
         }
         args = [constant(mut b, mut out, 216), args[0], block, constant(mut b, mut out, 0)]
     }
-    let mut over: Option[(hcompiler.ir.ValueId, hcompiler.ir.ValueId)] = None
-    if host == 271 {
-        // The live request of host op 220 mode 2. The provider fills word 9 with the
-        // receipt and words 10 to 13 with the peer's digest.
+    let mut dialled: Option[(hcompiler.ir.ValueId, hcompiler.ir.ValueId)] = None
+    if host == 27 || host == 271 {
+        // The live request of host op 220, mode 0 on a socket and 2 on the halves of a TLS
+        // stream. The provider fills word 9 with the receipt and words 10 to 13 with the
+        // peer's digest.
+        let tunnel = host == 271
+        let name = if tunnel { 3u64 } else { 2u64 }
         let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 120)?
+        let size: u32 = if tunnel { 120 } else { 112 }
+        let slot = temporary(mut b, list.len(lb.slots), int.widen::[u32, u64](size) + 24 + 8 * TLS_OFFERS)?
         symbol(mut b, hcompiler.ir.SlotBase(slot), block)
         let zero = constant(mut b, mut out, 0)
-        let request = [args[1], args[3], args[4], args[5], args[6], args[7], args[8], args[9],
-                       args[10], zero, zero, zero, zero, zero, args[2]]
-        for i in 0u64 .. 15 {
-            let at = memory_at(mut b, block, int.narrow(i * 8), 8)
-            list.push(mut b.insts, hcompiler.ir.Store(address: at, value: request[i]))
-        }
-        over = Some((block, args[11]))
-        args = [constant(mut b, mut out, 220), args[0], block, constant(mut b, mut out, 2)]
+        store_word(mut b, block, 0, args[1])
+        for i in 0u64 .. 8 { store_word(mut b, block, int.narrow(i * 8 + 8), args[name + i]) }
+        for i in 9u64 .. 14 { store_word(mut b, block, int.narrow(i * 8), zero) }
+        if tunnel { store_word(mut b, block, 112, args[2]) }
+        let offers = buffer_pointers(args[name + 3], TLS_OFFERS, block, size, mut b, mut out)
+        store_word(mut b, block, 32, offers)
+        dialled = Some((block, args[name + 8]))
+        let mode = constant(mut b, mut out, if tunnel { 2 } else { 0 })
+        args = [constant(mut b, mut out, 220), args[0], block, mode]
+    }
+    if host == 212 {
+        // Host op 227 takes the block [algorithm, buffer].
+        let block = fresh(mut out)
+        let slot = temporary(mut b, list.len(lb.slots), 16)?
+        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
+        store_word(mut b, block, 0, args[1])
+        store_word(mut b, block, 8, args[2])
+        args = [constant(mut b, mut out, 227), args[0], block, constant(mut b, mut out, 0)]
     }
     let mut ready: Option[hcompiler.ir.ValueId] = None
     if host >= 277 && host <= 280 {
@@ -389,7 +426,7 @@ fn host_call(host: u16, receipt: bool, take args: List[hcompiler.ir.ValueId], lb
     let last = fresh(mut out)
     let mut results: List[hcompiler.ir.ValueId] = [first, error, written, last]
     let extra = if address_result || stat { 5u64 } else { 4u64 }
-    let end = if address_result { answered - 1 } else if host == 271 || host == 279 { 4 } else { answered }
+    let end = if address_result { answered - 1 } else if host == 27 || host == 271 || host == 279 { 4 } else { answered }
     if host == 72 {
         // The runtime answers each pipe's own word after the outcome.
         for j in 8u64 .. 11 { list.push(mut results, value(refs[i + j])) }
@@ -402,7 +439,7 @@ fn host_call(host: u16, receipt: bool, take args: List[hcompiler.ir.ValueId], lb
         Some(v)
     } else { None }
     import_call(mut b, row_of("hirsel_core_\(name)"), true, true, args, results)
-    if let Some((block, receipt_out)) = over {
+    if let Some((block, receipt_out)) = dialled {
         let word = fresh(mut out)
         let from = memory_at(mut b, block, 72, 8)
         list.push(mut b.insts, hcompiler.ir.Read(result: word, address: from))
