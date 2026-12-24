@@ -1285,6 +1285,12 @@ on standard error, `hirsel: members that failed: MEMBER (exit CODE), ...`,
 names each member that exited nonzero, and the command exits with the first
 such member's code, or 0.
 
+A member whose native modules have no [archive for this system](foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking) is not run, and
+its missing grants don't stop the command. The others run. The command reports each selected
+test of that member as not run, with the FFI-3 reason, and exits 1. In JSON the member has the
+status `not_run` and a `reason`, and so do its tests. A member that can run but lacks a grant, or
+whose archive is damaged or out of date, still fails.
+
 `hirsel test --all --workspace --list` lists every member in manifest order and gives a
 reason for each skip. `--json` writes one document with `mode: "list"` and a
 `members` array. Each row has a directory path in `member`, a `status`, and
@@ -1297,8 +1303,8 @@ an overall `passed` boolean, and a `members` array in manifest order.
 Completed members include the same `tests`, `summary` and optional coverage or
 reach report as a package run. A passing test row with `source: "executed"`
 records a fresh pass. A row with `source: "cached"` records a reused pass.
-Each member has a `member` path and a `status` of `passed`, `failed` or `skipped`. Passed
-and failed members give an `exit_code`. Skipped members give a `reason` of
+Each member has a `member` path and a `status` of `passed`, `failed`, `not_run` or
+`skipped`. All but skipped members give an `exit_code`. Skipped members give a `reason` of
 `no_test_suite` or `not_selected`. Skipped members and members that fail
 before reporting any verdicts have an empty `tests` array. The exit code
 and standard error follow the workspace rules above.
