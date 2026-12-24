@@ -278,6 +278,13 @@ the filled buffer and decoder result. Both handoffs precede the next demand. The
 retains the pipeline tail and services requests until the child releases its command sender.
 A successful join returns the outcome and connection state. HTTP-7 decides reuse.
 
+A route from `router.direct(handler, steps)` has no child. Its handler cannot wait, takes no
+responder and returns `Result[Response, HandlerError]`. It runs in the connection's task under
+`isolate`, the remaining `handler_bytes` and a bound of `steps`, and sees a request body only
+through `http.inline_body`. A trap, a refusal and a returned error give the reply and the
+diagnostic that they give from a child. Nothing interrupts the handler, so its deadline and the
+stop deadline are checked when it returns. A reply with a body writer becomes a 500.
+
 
 ### HTTP-3: Head parsing, once and resumable
 
@@ -447,7 +454,8 @@ When a client has already sent more of its next request, the connection may hold
 reply and send it together with the next one, in order. It holds only complete replies of
 in-memory bytes, at most `I` bytes in all, in the exchange scratch, and only on a server without
 a stop channel, connection plan or trace. The handler of the next request gets one turn. If it has
-not finished by then, the held replies go out before the connection waits for it. They also go out
+not finished by then, the held replies go out before the connection waits for it. Before a
+direct handler whose step bound exceeds one turn (MEM-30) they go out at once. They also go out
 before any read, any route claim, any reply that is not held, and close. The send has its own
 `write_ms`. A reply counts as sent only once that send succeeds.
 
@@ -615,7 +623,8 @@ their route's own rules.
 ### HTTP-11: Router and raw handlers
 
 A raw handler receives the scoped request, `scratch: Region`, a mutable `Responder` and
-state S, and returns `Result[Outcome, HandlerError] waits`. Its authority is its arguments
+state S, and returns `Result[Outcome, HandlerError] waits`. HTTP-2 states what a direct
+handler takes and returns. Its authority is its arguments
 and S (CAP-3). Shareable state may contain immutable data and grants such as `Dir`.
 Move-only listeners and `Latest` remain with their owner. Sending a channel sender does not
 confer shareability.

@@ -1092,6 +1092,23 @@ fn handle_in_child[S: send, E: send](
     ChildDone(head: take head, job: take held, state: take state, answer)
 }
 
+fn fit_reply[S: send](
+    mut reply: Response,
+    meta: http_connection_fields.RequestHead,
+    routes: router.Router[S],
+) -> Result[(), HandlerError] {
+    // A 2xx answer to CONNECT opens a tunnel (RFC 9110 §9.3.6). Only upgrade.tunnel does.
+    if meta.connect && reply.status >= 200 && reply.status < 300 {
+        return Error(InvalidUpgrade)
+    }
+    if let Some(field) = router.response_field(routes) {
+        if has_media_type(reply, field.media) {
+            header(mut reply, field.name, field.value)?
+        }
+    }
+    Ok(())
+}
+
 // Separate from run_handler so that the handler never runs above this frame.
 fn conclude[S: send](
     mut handled: Option[Result[Outcome, HandlerError]],
@@ -1120,16 +1137,8 @@ fn conclude[S: send](
     }
     let mut producer: Option[ResponseBody] = None
     match handled {
-        // A 2xx answer to CONNECT opens a tunnel (RFC 9110 §9.3.6). Only upgrade.tunnel does.
         Some(Ok(Reply(mut reply))) => {
-            if meta.connect && reply.status >= 200 && reply.status < 300 {
-                return Error(InvalidUpgrade)
-            }
-            if let Some(field) = router.response_field(routes) {
-                if has_media_type(reply, field.media) {
-                    header(mut reply, field.name, field.value)?
-                }
-            }
+            fit_reply(mut reply, meta, routes)?
             let worker = match reply.body {
                 MeasuredBody(n, _) => WorkerBody(n, None),
                 TrailerBody(sink, _) => WorkerBody(None, Some(share_trailer_plan(sink.plan))),
@@ -1173,6 +1182,40 @@ fn conclude[S: send](
     }
 }
 
+// A whole body that came with its head.
+fn buffered_body(
+    input: Bytes,
+    head_end: u64,
+    meta: http_connection_fields.RequestHead,
+    frame: Framing,
+    cfg: Config,
+) -> Option[View[Bytes]] in input noalloc {
+    match frame {
+        ContentLength(
+            n,
+        ) if !meta.expect_continue
+            && n <= cfg.body_inline
+            && n <= list.len(input) - head_end => Some(list.slice(input, head_end, head_end + n)),
+        _ => None,
+    }
+}
+
+// Moves past a body the handler had with the head.
+fn pass_buffered(
+    mut b: WireBody,
+    head_end: u64,
+    meta: http_connection_fields.RequestHead,
+    frame: Framing,
+    cfg: Config,
+) {
+    if b.decoder.state == Fixed
+        && option.is_some(buffered_body(b.input, head_end, meta, frame, cfg)) {
+        let remaining = b.decoder.remaining
+        b.input_at += remaining
+        advance_body_payload(mut b.decoder, remaining)
+    }
+}
+
 fn run_handler[S: send](
     mut job: Job[S],
     held: Box[HeadBox],
@@ -1187,16 +1230,6 @@ fn run_handler[S: send](
     let clock = job.clock
     let deadline = job.deadline
     let entry = router.registered_entry(job.routes, job.index)
-    let inline = match frame {
-        ContentLength(
-            n,
-        ) if !meta.expect_continue
-            && n <= job.cfg.body_inline
-            && n
-                <= list.len(job.input) -
-                    held.head.end => Some(list.slice(job.input, held.head.end, held.head.end + n)),
-        _ => None,
-    }
     let req = Request(
         input: view job.input,
         held: view held,
@@ -1207,7 +1240,7 @@ fn run_handler[S: send](
         route_tag: entry.tag,
         peer: job.peer,
         attributed_ip: job.attributed_ip,
-        inline_body: inline,
+        inline_body: buffered_body(job.input, held.head.end, meta, frame, job.cfg),
         deadline,
         relay_end: job.relay_end,
         stop: share_signal(job.stop),
@@ -1244,7 +1277,9 @@ fn run_handler[S: send](
             },
             used: false,
         )
-        let handler = entry.route.handler
+        let Waiting(handler) = entry.route.handler else {
+            fail("direct handler in a request task")
+        }
         job.reply = Some(
             region scratch {
                 handler(req, scratch, mut responder, state)
@@ -1471,6 +1506,125 @@ fn invoke_owned[S: send](
     run_handler(mut job, held, state)
 }
 
+// How a handler that cannot wait is called with the connection's kind of state.
+type DirectCall[S: send, E: send] {
+    run: fn(
+        fn(Request, Region, S) -> Result[Response, HandlerError],
+        Request,
+        E,
+    ) -> Result[Response, HandlerError]
+}
+
+fn direct_shared[S: shareable + send](
+    handler: fn(Request, Region, S) -> Result[Response, HandlerError],
+    req: Request,
+    state: Arc[S],
+) -> Result[Response, HandlerError] {
+    region scratch {
+        handler(req, scratch, state)
+    }
+}
+
+fn direct_owned[S: send](
+    handler: fn(Request, Region, S) -> Result[Response, HandlerError],
+    req: Request,
+    state: Box[S],
+) -> Result[Response, HandlerError] {
+    region scratch {
+        handler(req, scratch, state)
+    }
+}
+
+fn direct_reply[S: send, E: send](
+    direct: DirectCall[S, E],
+    handler: fn(Request, Region, S) -> Result[Response, HandlerError],
+    req: Request,
+    state: E,
+    routes: router.Router[S],
+) -> Result[Response, HandlerError] {
+    let mut reply = (direct.run)(handler, req, state)?
+    fit_reply(mut reply, req.meta, routes)?
+    match reply.body {
+        MeasuredBody(..)
+            | TrailerBody(
+                ..,
+            ) => response(500, b"A reply with a body writer requires router.raw.\n", true),
+        _ => Ok(take reply),
+    }
+}
+
+// A running task gives way to the others at least this often (MEM-30).
+const TURN_STEPS: u64 = 65536
+
+// Runs a handler that cannot wait in the connection's own task, under the bounds a request's
+// task has. An error is the step the connection takes instead of a reply.
+fn answer_direct[S: send, E: send](
+    mut b: WireBody,
+    direct: DirectCall[S, E],
+    handler: fn(Request, Region, S) -> Result[Response, HandlerError],
+    max: u64,
+    bytes_left: u64,
+    held: Box[HeadBox],
+    state: E,
+    segments: List[String],
+    meta: http_connection_fields.RequestHead,
+    frame: Framing,
+    peer: TransportPeer,
+    attributed_ip: Option[Ip],
+    cfg: Config,
+    routes: router.Router[S],
+    entry: router.Entry[S],
+    mut note: Option[http_diagnostics.Note],
+) -> Result[Result[Response, HandlerError], Step] waits {
+    // The held replies wait for one turn of the next handler at most.
+    if max > TURN_STEPS && !send_held(mut b) {
+        return Error(CloseConnection(PeerLost))
+    }
+    let run = isolate(
+        fn() -> Result[Result[Result[Response, HandlerError], OutOfTime], Capacity] {
+            bound bytes bytes_left {
+                bound steps max {
+                    let req = Request(
+                        input: view b.input,
+                        held: view held,
+                        meta,
+                        frame,
+                        segments: view segments,
+                        route: view entry.pattern,
+                        route_tag: entry.tag,
+                        peer,
+                        attributed_ip,
+                        inline_body: buffered_body(b.input, held.head.end, meta, frame, cfg),
+                        deadline: b.handler_deadline,
+                        relay_end: b.relay_end,
+                        stop: share_signal(b.stop),
+                        state_max: cfg.state_max,
+                        out_cap: cfg.out_cap,
+                    )
+                    direct_reply(direct, handler, req, state, routes)
+                }
+            }
+        },
+    )
+    let why: http_diagnostics.FailureNote = match take run {
+        Ok(Ok(Ok(Ok(take made)))) => {
+            pass_buffered(mut b, held.head.end, meta, frame, cfg)
+            return Ok(take made)
+        },
+        Ok(Ok(Ok(Error(spent)))) => StepsSpent(spent),
+        Ok(Ok(Error(c))) => WorkerAdmission(c),
+        Ok(Error(take causes)) => Trapped(take causes),
+        Error(c) => WorkerAdmission(c),
+    }
+    note = Some(Selected(arc.share(entry.name), Some(max), take why))
+    let status: u16 = if host.mono_ns(b.clock) >= clamp_deadline(b.stop, b.handler_deadline) {
+        503
+    } else {
+        500
+    }
+    Error(reject(mut b, status))
+}
+
 fn finish_shared[S: shareable + send](hook: fn(S), state: Arc[S]) {
     hook(state)
 }
@@ -1512,6 +1666,7 @@ fn handle[S: send, E: send, P: shareable + send](
     mut cache: http_writer.DateCache,
     tasks: Tasks,
     invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
+    direct: DirectCall[S, E],
     notify: fn(fn(S), E),
     mut note: Option[http_diagnostics.Note],
     mut moved: Option[SocketMove],
@@ -1725,6 +1880,53 @@ fn handle[S: send, E: send, P: shareable + send](
                 return (CloseConnection(PeerLost), take b)
             },
         }
+    }
+    if let Direct(handler, max) = entry.route.handler {
+        let made = {
+            let (Some(held), Some(active)) = (view pool.head, view state) else {
+                fail("missing connection state")
+            }
+            answer_direct(
+                mut b,
+                direct,
+                handler,
+                max,
+                bytes_left,
+                held,
+                active,
+                normalized,
+                meta,
+                frame,
+                peer,
+                attributed_ip,
+                cfg,
+                routes,
+                entry,
+                mut note,
+            )
+        }
+        pool.segments = router.rest_segments(take normalized)
+        let prepared: Result[Step, HandlerError] = match take made {
+            Ok(Ok(take whole)) => {
+                let mut reply = take whole
+                Ok(handle_reply(
+                    mut b,
+                    mut reply,
+                    version,
+                    suppress,
+                    meta.close,
+                    cfg,
+                    mut cache,
+                    entry.finished,
+                    state,
+                    notify,
+                    None,
+                ))
+            },
+            Ok(Error(e)) => Error(e),
+            Error(take step) => return (take step, take b),
+        }
+        return (settle(mut b, take prepared, entry, mut note), take b)
     }
     let (
         take requests,
@@ -2070,16 +2272,7 @@ fn handle[S: send, E: send, P: shareable + send](
         note = Some(Selected(arc.share(entry.name), entry.route.steps, Refused(reason)))
         return (BudgetRefused(reason), take b)
     }
-    if let ContentLength(n) = frame {
-        if !meta.expect_continue
-            && n <= cfg.body_inline
-            && n <= list.len(b.input) - head_end
-            && b.decoder.state == Fixed {
-            let remaining = b.decoder.remaining
-            b.input_at += remaining
-            advance_body_payload(mut b.decoder, remaining)
-        }
-    }
+    pass_buffered(mut b, head_end, meta, frame, cfg)
     let mut job = take done
     if list.len(b.held) != 0 {
         let moves = match answer {
@@ -2161,6 +2354,16 @@ fn handle[S: send, E: send, P: shareable + send](
         Ok(Rendered) => Ok(option.unwrap(take rendered)),
         Error(e) => Error(e),
     }
+    (settle(mut b, take prepared, entry, mut note), take b)
+}
+
+// Notes a refused or failed request, and answers a failed one.
+fn settle[S: send](
+    mut b: WireBody,
+    take prepared: Result[Step, HandlerError],
+    entry: router.Entry[S],
+    mut note: Option[http_diagnostics.Note],
+) -> Step waits {
     let decision = match take prepared {
         Ok(take step) => take step,
         Error(e) => {
@@ -2182,7 +2385,7 @@ fn handle[S: send, E: send, P: shareable + send](
     if let BudgetRefused(reason) = decision {
         note = Some(Selected(arc.share(entry.name), entry.route.steps, Refused(reason)))
     }
-    (take decision, take b)
+    decision
 }
 
 fn handle_reply[S: send, E: send](
@@ -2205,6 +2408,9 @@ fn handle_reply[S: send, E: send](
         }
     }
     if returned >= clamp_deadline(b.stop, b.handler_deadline) {
+        if returned < b.handler_deadline {
+            return reject(mut b, 503)
+        }
         return BudgetRefused(HandlerTime(int.saturating_add(
             cfg.handler_ms,
             (returned - b.handler_deadline) / 1000000,

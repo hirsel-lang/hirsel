@@ -410,7 +410,7 @@ fn stream_defaults_heartbeat(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         "GET",
         "/stream",
         std.router.Route(
-            handler: default_heartbeat_stream_route,
+            handler: Waiting(default_heartbeat_stream_route),
             body_max: None,
             upgrade_bytes: None,
             stream_bytes: Some(32768),
@@ -454,7 +454,7 @@ fn stream_decode_failure_incomplete(n: Net, c: Clock, tasks: Tasks) -> bool wait
         "GET",
         "/broken",
         std.router.Route(
-            handler: undecodable_stream_route,
+            handler: Waiting(undecodable_stream_route),
             body_max: None,
             upgrade_bytes: None,
             stream_bytes: Some(32768),
@@ -1369,6 +1369,339 @@ fn http_handler_budget_refusals(tasks: Tasks) waits {
     ))
 }
 
+fn deep(n: u64) -> u64 {
+    let mut pad: Inline[u64, 512] = [0u64; 512]
+    pad[n % 512] = n
+    if n == 0 {
+        pad[0]
+    } else {
+        deep(n - 1) + pad[n % 512] - n + 1
+    }
+}
+
+fn direct_verdict(
+    req: std.http.Request,
+    _scratch: Region,
+    _state: (),
+) -> Result[std.http.Response, std.http.HandlerError] {
+    let path = std.http.path(req)
+    let mut body: Bytes = list.new()
+    if path == b"/trap" {
+        fail("refused")
+    }
+    if path == b"/error" {
+        return Error(StatusInvalid)
+    }
+    if path == b"/bytes" {
+        list.reserve(mut body, 16384)
+    }
+    if path == b"/stack" {
+        if deep(1000000) == 7 {
+            list.push(mut body, b'7')
+        }
+    }
+    if path == b"/steps" {
+        let mut n = 0u64
+        while n < 100000 {
+            n += 1
+        }
+        if n == 7 {
+            list.push(mut body, b'7')
+        }
+    }
+    if path == b"/writer" {
+        let write: std.http.BodyWriter = fn(
+            mut buf: Bytes,
+            flush: scoped fn(Bytes) -> bool waits,
+        ) -> bool waits {
+            true
+        }
+        return std.http.response_measured(200, 0, take write)
+    }
+    list.append(mut body, path)
+    if let Some(sent) = std.http.inline_body(req) {
+        list.append(mut body, sent)
+    }
+    let mut reply = std.http.response(200, take body, false)?
+    std.http.header(mut reply, b"X-Kind", b"whole")?
+    Ok(take reply)
+}
+
+fn waiting_verdict(
+    req: std.http.Request,
+    scratch: Region,
+    mut _out: std.http.Responder,
+    state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    Ok(Reply(direct_verdict(req, scratch, state)?))
+}
+
+fn verdict_routes(direct: bool) -> std.router.Builder[()] {
+    let mut builder: std.router.Builder[()] = std.router.builder()
+    for (
+        method,
+        path,
+    ) in [
+        ("GET", "/ok"),
+        ("POST", "/ok"),
+        ("GET", "/trap"),
+        ("GET", "/error"),
+        ("GET", "/bytes"),
+        ("GET", "/stack"),
+        ("GET", "/steps"),
+        ("GET", "/writer"),
+    ] {
+        let steps: u64 = if path == "/stack" {
+            10000000
+        } else {
+            20000
+        }
+        let route = if direct {
+            std.router.direct(direct_verdict, steps)
+        } else {
+            let mut waiting = std.router.raw(waiting_verdict)
+            waiting.steps = Some(steps)
+            take waiting
+        }
+        result.unwrap(std.router.add(mut builder, method, path, take route))
+    }
+    take builder
+}
+
+// HTTP-2. A handler answers a pipeline with the same bytes and the same notes in the
+// connection's task as in a task of its own.
+@test
+fn http_direct_answers(tasks: Tasks) waits {
+    assert(coalesced_wire(
+        tasks,
+        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+            let mut wires: List[Bytes] = list.new()
+            for direct in [true, false] {
+                let (errors, capture) = provide.stderr(bytes 4096, None)
+                let log = task.spawn(group, bytes 16384, take capture, 5u64, collect_lines)
+                let (
+                    server,
+                    addr,
+                ) = listen_requests(
+                    n,
+                    c,
+                    group,
+                    errors,
+                    request_config(),
+                    verdict_routes(direct),
+                    (),
+                )
+                let mut wire: Bytes = list.new()
+                for line in [
+                    "GET /ok",
+                    "HEAD /ok",
+                    "GET /trap",
+                    "GET /error",
+                    "GET /bytes",
+                    "GET /stack",
+                    "GET /steps",
+                ] {
+                    let mut batch = string.from("GET /ok HTTP/1.1\r\nHost: a\r\n\r\n")
+                    string.push(
+                        mut batch,
+                        "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi",
+                    )
+                    string.push(mut batch, line)
+                    string.push(mut batch, " HTTP/1.1\r\nHost: a\r\n\r\n")
+                    string.push(
+                        mut batch,
+                        "GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                    )
+                    let answer = exchange_within(n, c, addr, string.as_bytes(batch), b"", 2048)
+                    assert(std.list.ends_with(
+                        answer,
+                        if string.ends_with(line, "/ok") {
+                            b"\r\n\r\n/ok"
+                        } else {
+                            b"\r\n\r\n/okhiHTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        },
+                    ))
+                    list.append(mut wire, answer)
+                }
+                list.push(mut wires, take wire)
+                let logged = result.unwrap(task.join(take log))
+                if !diagnostic_matches(
+                    logged,
+                    "GET /trap Fail@#\nGET /error StatusInvalid\nGET /bytes Capacity@# knob=handler_bytes limit=4096 amount=# available=#\nGET /stack Stack@#\nGET /steps OutOfTime@# knob=handler_steps limit=20000\n",
+                ) {
+                    fail(take logged)
+                }
+                let _ = std.task.cancel_join(take server)
+            }
+            wires[0] == wires[1]
+        },
+    ))
+    assert(coalesced_wire(
+        tasks,
+        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+            let (late_errors, late_capture) = std.sim.io.capture_stderr(bytes 4096, None)
+            let mut late = request_config()
+            late.handler_ms = 0
+            let (
+                _late_server,
+                late_addr,
+            ) = listen_requests(n, c, group, late_errors, take late, verdict_routes(true), ())
+            assert(
+                exchange(n, c, late_addr, b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", b"")
+                    == string.as_bytes(EMPTY_503),
+            )
+            let mut logged: Bytes = list.new()
+            std.sim.io.collect(take late_capture, mut logged)
+            diagnostic_matches(
+                result.unwrap(string.from_utf8(take logged)),
+                "GET /ok knob=handler_ms limit=0 amount=#\n",
+            )
+        },
+    ))
+    assert(coalesced_wire(
+        tasks,
+        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+            let (
+                _server,
+                addr,
+            ) = listen_requests(
+                n,
+                c,
+                group,
+                discard_diagnostics(),
+                request_config(),
+                verdict_routes(true),
+                (),
+            )
+            let refused = exchange(n, c, addr, b"GET /writer HTTP/1.1\r\nHost: a\r\n\r\n", b"")
+            std.list.ends_with(
+                refused,
+                b"\r\n\r\nA reply with a body writer requires router.raw.\n",
+            )
+        },
+    ))
+}
+
+type TurnState: send {
+    go: Receiver[()]
+}
+
+type TurnServer: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    opened: Sender[Sender[()]]
+}
+
+// `/go` answers with its path only if it is told to while it runs.
+fn turn_verdict(
+    req: std.http.Request,
+    _scratch: Region,
+    state: TurnState,
+) -> Result[std.http.Response, std.http.HandlerError] {
+    let path = std.http.path(req)
+    if path == b"/go" {
+        let mut polls = 0u64
+        loop {
+            if let Ok(()) = channel.try_receive(state.go) {
+                break
+            }
+            if polls == 200000 {
+                return std.http.response(500, list.new(), true)
+            }
+            polls += 1
+        }
+    }
+    std.http.response(200, std.http.copy_bytes(path), false)
+}
+
+fn serve_turns(take job: TurnServer) waits {
+    let TurnServer(listener: take listener, clock, tasks, opened: take opened) = take job
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[TurnState] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/ok", std.router.direct(turn_verdict, 1000)))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/go",
+        std.router.direct(turn_verdict, 100000000),
+    ))
+    let make: scoped[view] fn() -> TurnState = fn() -> TurnState {
+        let (take tell, take go): (Sender[()], Receiver[()]) = channel.new(1)
+        // try_send-drop-ok: the law opens fewer connections than the channel holds
+        let _ = channel.try_send(opened, take tell)
+        TurnState(go: take go)
+    }
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        clock,
+        tasks,
+        discard_diagnostics(),
+        request_config(),
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        None,
+    ))
+}
+
+// HTTP-9/CONC-10. While a direct handler runs for many turns, the reply before it goes out and
+// another connection is answered.
+@test
+fn http_direct_turns(tasks: Tasks) waits {
+    assert(coalesced_wire(
+        tasks,
+        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+            let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+            let (
+                take opened,
+                take tells,
+            ): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(4)
+            let job = TurnServer(
+                listener: take listener,
+                clock: c,
+                tasks: group,
+                opened: take opened,
+            )
+            let _server = task.spawn(group, bytes 524288, take job, serve_turns)
+            let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
+            let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, until)))
+            let mut input = take r
+            let mut output = take w
+            let batch =
+                b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\nGET /ok HTTP/1.1\r\nHost: a\r\n\r\nGET /go HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+            assert(result.unwrap(host.send_pair(mut output, batch, b"", until)) == list.len(batch))
+            let mut received: Bytes = list.with_capacity(2048)
+            let mut answered = 0u64
+            while answered < 2 {
+                let n_read = result.unwrap(host.recv_bounded(mut input, mut received, 1024, until))
+                assert(n_read != 0)
+                answered = 0
+                for at in 7 .. list.len(received) + 1 {
+                    if list.slice(received, at - 7, at) == b"\r\n\r\n/ok" {
+                        answered += 1
+                    }
+                }
+            }
+            let neighbour = exchange(
+                n,
+                c,
+                addr,
+                b"GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                b"",
+            )
+            assert(std.list.ends_with(neighbour, b"\r\n\r\n/ok"))
+            let tell = result.unwrap(channel.receive(tells))
+            result.unwrap(channel.send(tell, ()))
+            while result.unwrap(host.recv_bounded(mut input, mut received, 1024, until)) != 0 {}
+            std.list.ends_with(received, b"\r\n\r\n/go")
+        },
+    ))
+}
+
 fn discard_diagnostics() -> Stderr {
     let (err, _) = provide.stderr(bytes 0, None);
     err
@@ -1625,7 +1958,7 @@ fn trap_server(take listener: Listener, clock: Clock, tasks: Tasks, diagnostic: 
         "GET",
         "/switch/{phase}",
         std.router.Route(
-            handler: switch_route,
+            handler: Waiting(switch_route),
             body_max: None,
             upgrade_bytes: Some(4096),
             stream_bytes: None,
