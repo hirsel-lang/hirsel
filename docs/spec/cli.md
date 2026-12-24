@@ -1092,6 +1092,19 @@ For `check`, `build`, `run` and `sdk ts`, an absolute package directory beneath 
 working directory means its path from there. One that leaves the working directory is refused
 with `package path PATH escapes the workspace`.
 
+When the checked directory holds an [App](app.md#app-2-discovery-and-selection) beside its
+manifest, `check` enters each program that the App makes of a package it checks, whatever its
+kind, with the function and the grants the App gives it, as `build` does. It refuses:
+
+- an entry that does not match the grants its program keeps
+- a manifest grant that every one of the package's programs leaves out, as `CAP-4`
+- an App that does not check or evaluate, as `inspect` does
+
+A package that the App makes no program of is checked with the entry and the grants of its
+manifest, and so is one in a directory without an App. `check` does not look for an App above the
+directory it is given, does not read one that a member holds when it checks the workspace above
+it, and reads none with `--entry`. It asks for no approval and starts nothing.
+
 When the manifest names `compute_exports`, `check` also refuses what a Wasm32 build of them refuses
 under the [boundary](#compute-export-roles) and [admission](#compute-admission) rules, for the same
 reason. An export refused only for `target.unsupported` does not refuse the package, because a
@@ -1125,7 +1138,7 @@ fields:
 | `reachable` | Null. `check` does not walk a program from an entry. |
 
 An ordinary `check` of sources the same compiler has already checked reuses that report, whether it
-accepted or refused the package. A request with `--entry`, `--metrics`, `--report-phases`,
+accepted or refused the package, unless the App now makes other programs of the package. A request with `--entry`, `--metrics`, `--report-phases`,
 `--self-profile`, `--generate-trace` or a `--set` root limit always runs, and so does one after a
 check that could not finish.
 
@@ -1868,8 +1881,9 @@ after a check, or after another test run, checks only the bodies that changed or
 check had.
 
 `checks` has a row for each check of the command, in order, with a `name`, the same five counts for
-that check alone, and its `proof_digest`. A build has one, `program`. `hirsel check` has `program`
-and, for a package whose manifest has `tests`, `tests`. `hirsel test` calls a check of chosen tests
+that check alone, and its `proof_digest`. A build has one, `program`. `hirsel check` has `program`,
+once for each program an App makes of the package, and, for a package whose manifest has `tests`,
+`tests`. `hirsel test` calls a check of chosen tests
 `selected_tests`. A body in two rows counts once in the command's `reused` or `rechecked`, so only
 `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides the command's `rechecked`
 by the reason each body was first given.
