@@ -160,7 +160,7 @@ as cwd. It returns the usual child handle for `exec.wait`.
 
 Build the helper with Stdin, Stdout, Stderr, Clock, Random, Tasks, one Net
 grant containing 21 semicolon-separated copies of `Connect 192.0.2.1/32 1-1`,
-and `Env=HIRSEL_PLACE_CREDENTIAL`. No Dir is granted. The launcher replaces
+and `Env=PLACE_CLIENT_CREDENTIAL`. No Dir is granted. The launcher replaces
 all 21 rows before execution. Up to 16 distinct addresses receive Connect
 for the selected port only. DNS names receive Resolve for that name with
 answers fixed at launch. Only `wss` receives TLS System for the host and port.
@@ -171,7 +171,7 @@ address. The port defaults to 80 or 443 respectively. The path may be
 empty, `/`, `/hirsel` or `/place/<key>/hirsel`. Userinfo, queries and
 fragments are refused. A nonempty credential selector must match
 `[A-Za-z_][A-Za-z0-9_]*`. Only its exact value is exposed to Env under
-`HIRSEL_PLACE_CREDENTIAL`. An empty selector or missing variable leaves
+`PLACE_CLIENT_CREDENTIAL`. An empty selector or missing variable leaves
 that entry absent. A present empty value stays empty.
 
 The Linux x86-64 `--slots` fixture exercises this boundary using a disposable
