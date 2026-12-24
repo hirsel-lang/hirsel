@@ -13,7 +13,7 @@ its core and standard library:
 
     hirsel test core/std/tests --all --grant Tasks --grant Clock --grant Random --grant Env --grant Net --grant Fs --grant 'Secret:token=file:granted_secret tls_send(alpha.test) kdf'
     hirsel test core/core/tests --all --grant Tasks --grant Clock --grant Random --grant Env --grant Net --grant 'Secret:token=file:granted_secret tls_send(alpha.test) kdf' --grant 'Cred:issuer=synthetic-v1'
-    hirsel test core --all --grant Tasks --grant Clock --grant Random --grant Env
+    hirsel test core --all --grant Tasks --grant Clock --grant Random --grant Env --grant Net
 
 `--filter map_laws/` selects the laws of one module, and `--exact` selects one law.
 `--grant Fs` covers the read-only directories the `core/std/tests` manifest declares. `Net` covers its
