@@ -1,0 +1,301 @@
+// MEM-6: which region the data a signature names lies in, which one a call passes for
+// it, and whether one region outlives another. Only nesting and signatures are read.
+
+const REGION_OPEN: String = "the region of this argument is not known here, and the call needs it"
+
+// The arguments of a written `FixedSpan[T]`, with or without a region.
+fn span_args(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> Option[source.syntax.Range] {
+    let mut bare = id
+    bare.anchor = source.syntax.NO_TOKEN
+    stream_args(m, unit, bare, "FixedSpan")
+}
+
+// Whether `id` is written as region data `T in r`.
+fn region_data(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> bool {
+    id.anchor != source.syntax.NO_TOKEN && !mentions_view(m, id)
+        && (compact_name(m, unit, id) != None || span_args(m, unit, id) != None)
+}
+
+// The region of the data that a result holds, directly or in Option or Result.
+fn region_result(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> Option[u32] {
+    if id.anchor != source.syntax.NO_TOKEN {
+        return if region_data(m, unit, id) { Some(id.anchor) } else { None }
+    }
+    let Some(a) = outcome_args(m, id) else { return None }
+    region_result(m, unit, m.type_args[low(a)])
+}
+
+fn returns_region(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let Some(r) = f.result else { return false }
+    region_result(m, f.unit, r) != None
+}
+
+// Whether the result lies in a region, or is a builder that writes to one.
+fn result_in_region(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let Some(r) = f.result else { return false }
+    returns_region(m, f) || names_builder(m, f.unit, r)
+}
+
+fn region_generic(m: source.syntax.Module, f: source.syntax.Function, name: u32) -> Option[u32] {
+    for i in low(f.generics) .. high(f.generics) {
+        if m.generics[i].is_region && same_name(m, m.generics[i].name, name) { return Some(m.generics[i].name) }
+    }
+    None
+}
+
+// Whether `r` in the result of instance `f` names an `[in r]` that its template declares.
+fn template_region(m: source.syntax.Module, f: source.syntax.Function, r: u32) -> bool {
+    for g in m.generics {
+        if g.is_region && f.name < g.name && g.name < r && same_name(m, g.name, r) { return true }
+    }
+    false
+}
+
+// Region data written `id`, in region `root`.
+fn region_type(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId, root: u32,
+) -> Result[Option[u32], Refusal] {
+    if let Some((name, indexed)) = compact_parameter(m, c, unit, id) {
+        return Ok(Some(intern(mut c, types.CompactRef(name: name, indexed: indexed, region: root))))
+    }
+    if id.anchor == source.syntax.NO_TOKEN { return Ok(None) }
+    let Some(a) = span_args(m, unit, id) else { return Ok(None) }
+    if a.len != 1 { return Error(refuse(m, type_token(m, id), "MEM-3", "wrong number of span arguments")) }
+    let item = span_item(m, mut c, unit, id, m.type_args[low(a)])?
+    Ok(Some(intern(mut c, types.Stream(role: types.FIXED_SPAN, item: item, region: root))))
+}
+
+fn instance_region_type(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, bound: List[u32],
+    id: source.syntax.TypeId, root: u32,
+) -> Result[Option[u32], Refusal] {
+    let names = replace(mut c.generic.names, ir.empty_list())
+    let tys = replace(mut c.generic.types, ir.empty_list())
+    bind_generics(m, mut c, f.generics, bound)
+    let got = region_type(m, mut c, f.unit, id, root)
+    c.generic.names = take names
+    c.generic.types = take tys
+    got
+}
+
+// The type that a call of generic `f` expects for region data. An `[in r]` parameter
+// accepts any region, which `call_region` reads from the argument afterwards.
+fn region_input(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, bound: List[u32],
+    args: source.syntax.Range, id: source.syntax.TypeId,
+) -> Result[Option[u32], Refusal] {
+    let root = if region_generic(m, f, id.anchor) != None { source.syntax.NO_TOKEN }
+        else { call_region(m, c, f, args, id.anchor)? }
+    instance_region_type(m, mut c, f, bound, id, root)
+}
+
+// Whether type `id` names region `r` anywhere.
+fn names_region_in(m: source.syntax.Module, id: source.syntax.TypeId, r: u32) -> bool {
+    if id.anchor != source.syntax.NO_TOKEN && same_name(m, id.anchor, r) { return true }
+    match source.syntax.type_expr_of(m, id) {
+        Named(args: a, ..) | Qualified(args: a, ..) | TupleType(items: a, ..) => {
+            for j in low(a) .. high(a) { if names_region_in(m, m.type_args[j], r) { return true } }
+            false
+        }
+        FnType(params: a, result: res, ..) => {
+            for j in low(a) .. high(a) { if names_region_in(m, m.params[j].ty, r) { return true } }
+            match res { Some(x) => names_region_in(m, x, r), None => false }
+        }
+        _ => false,
+    }
+}
+
+// The caller's region for region parameter `r` of `f`, once the arguments are checked.
+// Several arguments of one `[in r]` give the region that all the others outlive. A
+// builder's region is fixed, because the callee writes into it.
+fn call_region(
+    m: source.syntax.Module, c: Ctx, f: source.syntax.Function, args: source.syntax.Range, r: u32,
+) -> Result[u32, Refusal] {
+    if region_generic(m, f, r) == None {
+        let Some(j) = region_param(m, f, r) else { return Error(refuse(m, r, "LANG-7", "unknown region parameter")) }
+        return called_region(m, c, f.params, args, m.params[j].name)
+    }
+    let mut roots: List[u32] = ir.empty_list()
+    let mut fixed = source.syntax.NO_TOKEN
+    let mut at = r
+    for j in low(f.params) .. high(f.params) {
+        let p = m.params[j]
+        if !names_region_in(m, p.ty, r) { continue }
+        let x = arg(m, args, j - low(f.params)).value
+        let t = c.types[int.widen(x.index)]
+        if t == types.NEVER { continue }
+        let mut root = source.syntax.NO_TOKEN
+        if let Some(_) = builder_parts(m, f.unit, p.ty) {
+            if let types.Stream(region: b, ..) = c.tys[int.widen(t)] { root = b }
+            fixed = root
+        } else if p.mode == source.syntax.PLAIN && region_data(m, f.unit, p.ty) {
+            root = value_region(m, c, x, t)
+        }
+        at = token_of(m, x)
+        if root == source.syntax.NO_TOKEN { return Error(refuse(m, at, "MEM-6", REGION_OPEN)) }
+        ir.push(mut roots, root)
+    }
+    for root in roots {
+        if fixed != source.syntax.NO_TOKEN && root != fixed { continue }
+        let mut inner = true
+        for other in roots { inner = inner && outlives(m, c, other, root) }
+        if inner { return Ok(root) }
+    }
+    Error(refuse(m, at, "MEM-6", ir.cat3("no argument has a region that the others outlive, so `", token_text(m, r), "` is not known")))
+}
+
+// The region of the data `x` of type `t`. What a parameter of the enclosing function
+// holds lies in the region it names, or, written with no region, in one of its own.
+fn value_region(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, t: u32) -> u32 {
+    if t == types.NO_TYPE || int.widen(t) < types.FIRST_COMPOSITE { return source.syntax.NO_TOKEN }
+    let root = match c.tys[int.widen(t)] {
+        types.CompactRef(region: r, ..) => r,
+        types.Stream(role: k, region: r, ..) if k == types.FIXED_SPAN => r,
+        _ => return source.syntax.NO_TOKEN,
+    }
+    if root != source.syntax.NO_TOKEN { return root }
+    let Some(slot) = root_local(m, c, x) else { return root }
+    for k in 0u64 .. list.len(c.scope.locals) {
+        if c.scope.locals[k] != slot { continue }
+        let Some((f, j)) = declaring_function(m, c, c.scope.names[k]) else { return root }
+        let Some(j) = j else { return root }
+        let p = m.params[j]
+        if p.mode != source.syntax.PLAIN || compact_name(m, f.unit, p.ty) == None && span_args(m, f.unit, p.ty) == None {
+            return root
+        }
+        if p.ty.anchor == source.syntax.NO_TOKEN { return p.name }
+        return option.unwrap_or(region_generic(m, f, p.ty.anchor), root)
+    }
+    root
+}
+
+// The function of this module that declares region or parameter `n`, a declaring token,
+// and the parameter it is.
+fn declaring_function(m: source.syntax.Module, c: Ctx, n: u32) -> Option[(source.syntax.Function, Option[u64])] {
+    for f in m.functions {
+        if f.unit != c.unit || n < f.name { continue }
+        for j in low(f.params) .. high(f.params) { if m.params[j].name == n { return Some((f, Some(j))) } }
+        for i in low(f.generics) .. high(f.generics) { if m.generics[i].name == n { return Some((f, None)) } }
+    }
+    None
+}
+
+fn block_region(m: source.syntax.Module, n: u32) -> bool { n > 0 && spelled(m, n - 1, "region") }
+
+// Whether region `a` outlives `r`. Both are declaring tokens. The Region parameter of a
+// closure outlives only itself, and so does another name for a region.
+fn outlives(m: source.syntax.Module, c: Ctx, a: u32, r: u32) -> bool {
+    if a == source.syntax.NO_TOKEN || r == source.syntax.NO_TOKEN { return false }
+    if a == r { return true }
+    if block_region(m, r) {
+        if !block_region(m, a) { return declaring_function(m, c, a) != None }
+        let mut outer = false
+        for n in c.scope.names {
+            if n == a { outer = true }
+            if n == r { return outer }
+        }
+        return false
+    }
+    let Some((f, _)) = declaring_function(m, c, r) else { return false }
+    stated_outlives(m, f, a, r, f.outlives.len)
+}
+
+// The `where` clauses of `f`, followed at most once each.
+fn stated_outlives(m: source.syntax.Module, f: source.syntax.Function, a: u32, r: u32, left: u32) -> bool {
+    if left == 0 || a < f.name || a > token_of(m, f.body) { return false }
+    for i in low(f.outlives) .. high(f.outlives) {
+        let (x, y) = m.outlives[i]
+        if same_name(m, x, a) && (same_name(m, y, r) || stated_outlives(m, f, y, r, left - 1)) { return true }
+    }
+    false
+}
+
+// A call satisfies each `where a: r` of `f`. A region that no argument tells matters only
+// when the result holds region data.
+fn check_outlives(
+    m: source.syntax.Module, c: Ctx, f: source.syntax.Function, args: source.syntax.Range, n: u32,
+) -> Result[(), Refusal] {
+    for i in low(f.outlives) .. high(f.outlives) {
+        let (a, r) = m.outlives[i]
+        let pair = match call_region(m, c, f, args, a) {
+            Ok(x) => match call_region(m, c, f, args, r) { Ok(y) => Ok((x, y)), Error(take e) => Error(take e) },
+            Error(take e) => Error(take e),
+        }
+        match pair {
+            Ok((x, y)) => if !outlives(m, c, x, y) {
+                return Error(refuse(m, n, "MEM-6", ir.cat5(
+                    "region `", token_text(m, x), "` does not outlive `", token_text(m, y), "`, as this call requires",
+                )))
+            },
+            Error(take e) => if returns_region(m, f) { return Error(take e) },
+        }
+    }
+    Ok(())
+}
+
+// Whether region data of type `got` is usable as `want`, or None when the two differ in
+// more than their region or `want` names no region that a block or the signature declares.
+pub fn region_fits(m: source.syntax.Module, c: Ctx, got: u32, want: u32) -> Option[bool] {
+    if got == want { return Some(true) }
+    if got == types.NO_TYPE || want == types.NO_TYPE || int.widen(got) < types.FIRST_COMPOSITE
+        || int.widen(want) < types.FIRST_COMPOSITE { return None }
+    let (a, r) = match c.tys[int.widen(want)] {
+        types.OptionOf(y) => {
+            let types.OptionOf(x) = c.tys[int.widen(got)] else { return None }
+            return region_fits(m, c, x, y)
+        }
+        types.ResultOf(ok: y, err: e) => {
+            let types.ResultOf(ok: x, err: d) = c.tys[int.widen(got)] else { return None }
+            return if d == e { region_fits(m, c, x, y) } else { None }
+        }
+        types.CompactRef(name: n, indexed: i, region: r) => {
+            let types.CompactRef(name: o, indexed: j, region: a) = c.tys[int.widen(got)] else { return None }
+            if n != o || i != j { return None }
+            (a, r)
+        }
+        types.Stream(role: k, item: t, region: r) if k == types.FIXED_SPAN => {
+            let types.Stream(role: l, item: u, region: a) = c.tys[int.widen(got)] else { return None }
+            if l != k || t != u { return None }
+            (a, r)
+        }
+        _ => return None,
+    }
+    if r == source.syntax.NO_TOKEN || !block_region(m, r) && declaring_function(m, c, r) == None { return None }
+    Some(outlives(m, c, a, r))
+}
+
+// The type of a join at token `at`. Values of different regions join where each is usable as
+// the region type wanted.
+pub fn joined_in(m: source.syntax.Module, mut c: Ctx, at: u32, a: u32, b: u32, want: u32) -> Result[Option[u32], Refusal] {
+    if let Some(t) = joined(mut c, a, b) { return Ok(Some(t)) }
+    let Some(first) = region_fits(m, c, a, want) else { return Ok(None) }
+    let Some(second) = region_fits(m, c, b, want) else { return Ok(None) }
+    if !first || !second { return Error(region_misfit(m, c, at, if first { b } else { a }, want)) }
+    Ok(Some(want))
+}
+
+fn region_misfit(m: source.syntax.Module, c: Ctx, at: u32, got: u32, want: u32) -> Refusal {
+    refuse(m, at, "MEM-6", ir.cat5("`", text(m, c, got), "` is not usable as `", text(m, c, want), "`, whose region it does not outlive"))
+}
+
+fn region_leak(m: source.syntax.Module, c: Ctx, body: source.syntax.ExprId, got: u32, r: u32) -> Refusal {
+    refuse(m, token_of(m, body), "MEM-7", ir.cat5("`", text(m, c, got), "` cannot leave the block of region `", token_text(m, r), "`"))
+}
+
+fn passed_result(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, bound: List[u32],
+    args: source.syntax.Range, id: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    if let Some(t) = passed_builder(m, mut c, f, bound, args, id, true)? { return Ok(t) }
+    if region_data(m, f.unit, id) {
+        let root = call_region(m, c, f, args, id.anchor)?
+        if let Some(t) = instance_region_type(m, mut c, f, bound, id, root)? { return Ok(t) }
+    }
+    if let Some(a) = outcome_args(m, id) && (names_builder(m, f.unit, id) || region_result(m, f.unit, id) != None) {
+        let t = passed_result(m, mut c, f, bound, args, m.type_args[low(a)])?
+        if a.len == 1 { return Ok(opt_of(mut c, t)) }
+        let err = substituted_result(m, mut c, f, bound, m.type_args[low(a) + 1])?
+        return Ok(res_of(mut c, t, err))
+    }
+    substituted_result(m, mut c, f, bound, id)
+}
