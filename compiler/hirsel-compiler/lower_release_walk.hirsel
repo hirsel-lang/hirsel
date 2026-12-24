@@ -38,6 +38,7 @@ type Shape =
     | Entries(k: u32, v: u32)
     | Resource(u32)
     | Captures(u32)
+    | Queue(u32)
 
 fn position(xs: List[u32], x: u32) -> Option[u64] {
     for i in 0u64 .. list.len(xs) {
@@ -59,20 +60,24 @@ fn copies_elements(kind: u8) -> bool {
         || kind == check.COPY_WITHIN
 }
 
-fn owns_block(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
-    match release_shape(m, c, t) {
+fn owns_block(m: source.syntax.Module, c: check.Checked, l: Lower, t: u32) -> bool {
+    match release_shape(m, c, l, t) {
         Some(_) => true,
         None => false,
     }
 }
 
 // Copying stops at a counted handle. Release follows it on the last decrement.
-fn release_shape(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[Shape] {
+fn release_shape(m: source.syntax.Module, c: check.Checked, l: Lower, t: u32) -> Option[Shape] {
     if t >= CAPTURES {
         return Some(Captures(t - CAPTURES))
     }
     if resource_of(m, c, t) != None {
         return Some(Resource(t))
+    }
+    // Only a program with tasks can make a receiver.
+    if let types.ReceiverOf(item) = c.tys[int.widen(t)] && l.program.tasks {
+        return Some(Queue(item))
     }
     match counted_payload(c, t) {
         Some(p) => Some(Counted(p)),
@@ -101,7 +106,7 @@ fn shape_parts(m: source.syntax.Module, c: check.Checked, s: Shape) -> List[(u32
     match s {
         Node(p) => [(p, 0)],
         Counted(p) => [(p, 1)],
-        Rows(el) => [(el, 0)],
+        Rows(el) | Queue(el) => [(el, 0)],
         Entries(k: k, v: v) => [(k, 0), (v, words(m, c, k))],
         Resource(t) => {
             // The last field goes first.
@@ -157,11 +162,11 @@ fn captured_literals(m: source.syntax.Module, c: check.Checked, l: Lower, t: u32
 }
 
 // Whether the first word of a `t` is all that its release reads.
-fn first_word_owns(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+fn first_word_owns(m: source.syntax.Module, c: check.Checked, l: Lower, t: u32) -> bool {
     if let types.SharedOf(_) = c.tys[int.widen(t)] {
         return true
     }
-    types.static_buffer(c.tys, t) || owns_block(m, c, t)
+    types.static_buffer(c.tys, t) || owns_block(m, c, l, t)
 }
 
 fn payload_slots(
@@ -177,7 +182,7 @@ fn payload_slots(
         return
     }
     out.whole = out.whole || check.releases_checked(c, t)
-    if first_word_owns(m, c, t) {
+    if first_word_owns(m, c, l, t) {
         list.push(mut out.slots, OwnedSlot(tests: ir.dup(tests), at: at, ty: t))
         return
     }
@@ -255,7 +260,7 @@ fn release_group(
                 list.push(mut held, CAPTURES + ir.narrow(k))
             }
         } else {
-            let Some(shape) = release_shape(m, c, t) else {
+            let Some(shape) = release_shape(m, c, l, t) else {
                 return []
             }
             let part = block_payload(m, c, mut l, shape)
@@ -263,7 +268,7 @@ fn release_group(
                 return []
             }
             for s in part.slots {
-                if owns_block(m, c, s.ty) || owning_callable(c, s.ty) {
+                if owns_block(m, c, l, s.ty) || owning_callable(c, s.ty) {
                     list.push(mut held, s.ty)
                 }
             }
@@ -371,7 +376,7 @@ fn walk_fails(m: source.syntax.Module, c: check.Checked, mut l: Lower, group: Li
         if has_finalizer(m, c, t) {
             return true
         }
-        let Some(shape) = release_shape(m, c, t) else {
+        let Some(shape) = release_shape(m, c, l, t) else {
             continue
         }
         for s in block_payload(m, c, mut l, shape).slots {
@@ -405,12 +410,16 @@ fn enter_block(
     node: ir.ValueId,
     done: u32,
 ) {
-    match release_shape(m, c, t) {
+    match release_shape(m, c, l, t) {
         Some(Counted(_)) => release_last(c, mut l, t, node, done),
         Some(Rows(_)) | Some(Entries(..)) => {
             // Capacity is dead. The allocation charge and data pointer stay intact.
             let zero = constant(mut l, 0)
             store_word(mut l, node, 2, zero)
+        },
+        Some(Queue(_)) => {
+            // From here no sender reaches the items, and one that waits wakes.
+            let _ = runtime1(mut l, "task_receiver_close", node, 0, false)
         },
         _ => {},
     }
@@ -641,18 +650,57 @@ fn slot_active(mut l: Lower, base: ir.ValueId, s: OwnedSlot, other: u32) {
 
 fn row_width(m: source.syntax.Module, c: check.Checked, s: Shape) -> u64 {
     match s {
-        Node(_) | Counted(_) | Resource(_) | Captures(_) => 0,
+        Node(_) | Counted(_) | Resource(_) | Captures(_) | Queue(_) => 0,
         Rows(el) => element_size(m, c, el),
         Entries(k: k, v: v) => (words(m, c, k) + words(m, c, v) + 1) * 8,
+    }
+}
+
+fn is_queue(s: Shape) -> bool {
+    match s {
+        Queue(_) => true,
+        _ => false,
     }
 }
 
 // The word of a block's header that counts its rows.
 fn row_count_word(s: Shape) -> u32 {
     match s {
-        Entries(..) => 5,
+        Entries(..) | Queue(_) => 5,
         _ => 1,
     }
+}
+
+// The words of a channel that the walk of a closed queue uses, and where its items start.
+const QUEUE_ROOM: u32 = 2
+
+const QUEUE_ITEM_BYTES: u32 = 3
+
+const QUEUE_LENGTH: u32 = 5
+
+const QUEUE_END: u32 = 6
+
+const QUEUE_ITEMS: u64 = 112
+
+// The place in the ring of the item that a closed queue `node` got last.
+fn queue_last(mut l: Lower, node: ir.ValueId) -> ir.ValueId {
+    let end = read_word(mut l, node, QUEUE_END)
+    let room = read_word(mut l, node, QUEUE_ROOM)
+    let zero = constant(mut l, 0)
+    let one = constant(mut l, 1)
+    let wraps = compare(mut l, ir.Eq, types.U64, end, zero)
+    let last = block(mut l, 1)
+    let around = block(mut l, 0)
+    let before = block(mut l, 0)
+    branch(mut l, wraps, around, before)
+    l.cur = Some(around)
+    let top = wrap(mut l, ir.Sub, room, one)
+    jump1(mut l, last, top)
+    l.cur = Some(before)
+    let below = wrap(mut l, ir.Sub, end, one)
+    jump1(mut l, last, below)
+    l.cur = Some(last)
+    params_of(l, last)[0]
 }
 
 fn current_row(
@@ -665,6 +713,14 @@ fn current_row(
     match s {
         Node(_) | Counted(_) | Captures(_) => return node,
         Resource(_) => return read_word(mut l, node, 0),
+        Queue(_) => {
+            let i = queue_last(mut l, node)
+            let width = read_word(mut l, node, QUEUE_ITEM_BYTES)
+            let skip = wrap(mut l, ir.Mul, i, width)
+            let start = constant(mut l, QUEUE_ITEMS)
+            let items = wrap(mut l, ir.Add, node, start)
+            return wrap(mut l, ir.Add, items, skip)
+        },
         _ => {},
     }
     let i = read_word(mut l, node, 2)
@@ -742,7 +798,7 @@ fn release_walk_body(
         let same = compare(mut l, ir.Eq, types.U64, which, key)
         branch(mut l, same, here, other)
         l.cur = Some(here)
-        let Some(shape) = release_shape(m, c, group[g]) else {
+        let Some(shape) = release_shape(m, c, l, group[g]) else {
             return Error("a recursive release of a value without a block")
         }
         let part = block_payload(m, c, mut l, shape)
@@ -754,7 +810,9 @@ fn release_walk_body(
             Node(_) | Counted(_) | Resource(_) | Captures(_) => {},
             _ => {
                 let count = read_word(mut l, node, word)
-                i = read_word(mut l, node, 2)
+                if !is_queue(shape) {
+                    i = read_word(mut l, node, 2)
+                }
                 let any = compare(mut l, ir.Lt, types.U64, i, count)
                 let some = block(mut l, 0)
                 let none = block(mut l, 0)
@@ -762,6 +820,8 @@ fn release_walk_body(
                 l.cur = Some(none)
                 let free = match shape {
                     Rows(_) => "free_list",
+                    // The last holder of the channel frees it, which may be a sender.
+                    Queue(_) => "task_sender_drop",
                     _ => "free",
                 }
                 let _ = runtime1(mut l, free, node, 0, false)
@@ -803,7 +863,7 @@ fn release_walk_body(
                 continue
             }
             let Some(place) = position(group, s.ty) else {
-                let v: List[ir.ValueId] = if first_word_owns(m, c, s.ty) {
+                let v: List[ir.ValueId] = if first_word_owns(m, c, l, s.ty) {
                     [child]
                 } else {
                     read_words(mut l, base, s.at, words(m, c, s.ty))
@@ -850,8 +910,16 @@ fn release_walk_body(
                     l.cur = Some(vacant)
                 }
                 let one = constant(mut l, 1)
-                let next = wrap(mut l, ir.Add, i, one)
-                store_word(mut l, node, 2, next)
+                if is_queue(shape) {
+                    let end = queue_last(mut l, node)
+                    store_word(mut l, node, QUEUE_END, end)
+                    let length = read_word(mut l, node, QUEUE_LENGTH)
+                    let rest = wrap(mut l, ir.Sub, length, one)
+                    store_word(mut l, node, QUEUE_LENGTH, rest)
+                } else {
+                    let next = wrap(mut l, ir.Add, i, one)
+                    store_word(mut l, node, 2, next)
+                }
                 jump(mut l, visit, [node, which, up])
             },
         }
@@ -878,7 +946,7 @@ fn release_walk_body(
         let same = compare(mut l, ir.Eq, types.U64, holder, key)
         branch(mut l, same, here, other)
         l.cur = Some(here)
-        let Some(shape) = release_shape(m, c, group[g]) else {
+        let Some(shape) = release_shape(m, c, l, group[g]) else {
             return Error("a recursive release of a value without a block")
         }
         let part = block_payload(m, c, mut l, shape)

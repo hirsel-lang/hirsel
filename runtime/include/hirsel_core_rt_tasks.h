@@ -58,6 +58,8 @@ HirselCoreReceiveUntil hirsel_core_receive_until(HirselCoreContext *, HirselCore
 /* Empty is a poll (scheduler choice, no cancellation); Closed is terminal. */
 uint8_t hirsel_core_try_receive(HirselCoreChannel *, void *destination);
 void hirsel_core_sender_drop(HirselCoreChannel *);
+/* Ends sends and wakes the senders that wait. The items and the hold stay with the caller. */
+void hirsel_core_receiver_close(HirselCoreChannel *);
 uint8_t hirsel_core_receiver_drop(HirselCoreContext *, HirselCoreChannel *);
 bool hirsel_core_receiver_release(HirselCoreContext *, HirselCoreChannel *, HirselCoreWorklist *, uint64_t point);
 /* CONC-13 Latest[T]: one swappable Arc holder. new admits the root (null keeps

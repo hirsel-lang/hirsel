@@ -1,6 +1,6 @@
 # Hirsel runtime kernel
 
-The [unified runtime](../README.md) supplies all 304 kernel and core ABI
+The [unified runtime](../README.md) supplies all 305 kernel and core ABI
 names on Linux x86-64, Linux arm64 and Darwin arm64. The kernel's [bare
 sources](bare) contribute 254 exports. [Scheduled entry points](scheduled),
 [stream adapters](host) and [platform units](platform) complete the process

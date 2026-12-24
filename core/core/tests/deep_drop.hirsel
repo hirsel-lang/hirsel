@@ -193,12 +193,13 @@ fn a_deep_chain_of_owning_closures_drops_on_a_bounded_stack() {
 }
 
 // Its finalizer fails with its name, unless that is empty.
-resource type Part {
+resource type Part: send {
     name: String,
     tag: Arc[u64],
     left: Option[Box[Part]],
     items: List[Part],
-    right: Option[Box[Part]]
+    right: Option[Box[Part]],
+    queue: Option[Receiver[Part]]
 } drop(p) {
     if p.name != "" {
         fail(replace(mut p.name, ""))
@@ -229,7 +230,21 @@ fn part(
         left: boxed(take left),
         items: take items,
         right: boxed(take right),
+        queue: None,
     ))
+}
+
+// A part whose queue holds `items`. The ring has turned, so they lie around its end.
+fn queued(name: u64, tag: Arc[u64], take items: List[Part]) -> Part {
+    let (tx, rx): (Sender[Part], Receiver[Part]) = channel.new(list.len(items) + 1)
+    assert(result.is_ok(channel.try_send(tx, part(0, tag, None, [], None))))
+    assert(result.is_ok(channel.try_receive(rx)))
+    for take item in take items {
+        assert(result.is_ok(channel.try_send(tx, take item)))
+    }
+    let mut whole = part(name, tag, None, [], None)
+    let _ = replace(mut whole.queue, Some(take rx))
+    take whole
 }
 
 // The names in the order the finalizers failed.
@@ -250,9 +265,10 @@ fn failures(take run: Result[Result[u64, Causes], Capacity]) -> List[u64] {
 
 @test
 fn a_failing_finalizer_changes_no_release_after_it() {
-    // A finalizer, then the fields from the last to the first, a list from its start.
-    let order: List[u64] = [1, 7, 8, 4, 5, 6, 2, 3]
-    for failing in 0u64 .. 256 {
+    // A finalizer, then the fields from the last to the first, a list from its start and a
+    // queue from its end.
+    let order: List[u64] = [1, 7, 8, 10, 9, 4, 5, 6, 2, 3]
+    for failing in 0u64 .. 1024 {
         let tag = arc.new(0u64)
         let named = fn(n: u64) -> u64 {
             if (failing >> (n - 1)) & 1 == 1 {
@@ -266,7 +282,11 @@ fn a_failing_finalizer_changes_no_release_after_it() {
                 let left = part(named(2), tag, Some(part(named(3), tag, None, [], None)), [], None)
                 let inner = part(named(4), tag, None, [part(named(5), tag, None, [], None)], None)
                 let items: List[Part] = [take inner, part(named(6), tag, None, [], None)]
-                let right = part(named(7), tag, None, [], Some(part(named(8), tag, None, [], None)))
+                let waiting: List[
+                    Part,
+                ] = [part(named(9), tag, None, [], None), part(named(10), tag, None, [], None)]
+                let last = queued(named(8), tag, take waiting)
+                let right = part(named(7), tag, None, [], Some(take last))
                 let _whole = part(named(1), tag, Some(take left), take items, Some(take right))
                 1
             },
@@ -282,7 +302,7 @@ fn a_failing_finalizer_changes_no_release_after_it() {
     }
 }
 
-type Way = Left | Item | Right
+type Way = Left | Item | Right | Queued | Turns
 
 // A chain through one field, in which every 20,000th finalizer fails.
 fn links(way: Way, tag: Arc[u64], count: u64) -> Part {
@@ -303,6 +323,12 @@ fn links(way: Way, tag: Arc[u64], count: u64) -> Part {
                 part(name, tag, None, [take whole], None)
             },
             Right => part(name, tag, None, [], Some(take whole)),
+            Queued => queued(name, tag, [take whole]),
+            Turns => match i % 3 {
+                0 => queued(name, tag, [take whole]),
+                1 => part(name, tag, None, [take whole], None),
+                _ => part(name, tag, Some(take whole), [], None),
+            },
         }
     }
     take whole
@@ -310,7 +336,7 @@ fn links(way: Way, tag: Arc[u64], count: u64) -> Part {
 
 @test
 fn a_deep_chain_of_resources_drops_on_a_bounded_stack() {
-    for way in [Left, Item, Right] {
+    for way in [Left, Item, Right, Queued, Turns] {
         let tag = arc.new(0u64)
         let run = isolate(
             fn() -> u64 {
@@ -324,6 +350,43 @@ fn a_deep_chain_of_resources_drops_on_a_bounded_stack() {
         )
         assert(result.is_ok(arc.try_unwrap(take tag)))
     }
+}
+
+// A record has no block of its own, so only the queues link a chain of these.
+type Slip: send {
+    queue: Option[Receiver[Slip]],
+    part: Part
+}
+
+fn slips(tag: Arc[u64], count: u64) -> Slip {
+    let mut whole = Slip(queue: None, part: part(0, tag, None, [], None))
+    for i in 1u64 .. count {
+        let name = if i % 20000 == 0 {
+            i
+        } else {
+            0
+        }
+        let (tx, rx): (Sender[Slip], Receiver[Slip]) = channel.new(1)
+        assert(result.is_ok(channel.try_send(tx, take whole)))
+        whole = Slip(queue: Some(take rx), part: part(name, tag, None, [], None))
+    }
+    take whole
+}
+
+@test
+fn a_deep_chain_of_queued_records_drops_on_a_bounded_stack() {
+    let tag = arc.new(0u64)
+    let run = isolate(
+        fn() -> u64 {
+            let _whole = slips(tag, 2 * DEEP)
+            1
+        },
+    )
+    assert(
+        failures(take run)
+            == [180000u64, 160000, 140000, 120000, 100000, 80000, 60000, 40000, 20000],
+    )
+    assert(result.is_ok(arc.try_unwrap(take tag)))
 }
 
 // Like `Part`, and never in a chain itself.

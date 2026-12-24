@@ -494,7 +494,9 @@ functions.
   amount of stack set by the type alone, never by the value it visits. That covers drop,
   `clone`, `clone_in`, equality, ordering and hashing. So glue never raises `Stack`, and
   it works on a recursive type of any depth: a `Box` chain, a tree, a nested `List`.
-  - Drop needs no worklist: it walks and frees the value.
+  - Drop needs no worklist: it walks and frees the value. A resource's finalizer ends before
+    drop goes on to the resource's fields, so a chain of resources needs the stack of one
+    finalizer.
   - A `clone` of a type that owns itself walks the same worklist, with one entry for each
     owned part still to replace on the path to the current node: a node and its field, or
     a sequence and its item. A clone refused part-way, by `Capacity` or a step bound,
