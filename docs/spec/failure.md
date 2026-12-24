@@ -246,13 +246,14 @@ already collected outcomes without returning a report.
 
 ### FAIL-15: Run stops
 
-Exhausting a task stack's engine reserve (FAIL-17), a counter that would pass its 64-bit range (a counted value's holders,
+A counter that would pass its 64-bit range (a counted value's holders,
 [MEM-16](memory.md#mem-16-counting); a channel's senders, [CONC-4](tasks.md#conc-4-channels); a `Latest` root's handles,
 [CONC-13](tasks.md#conc-13-latest);
 one the engine keeps itself), the host refusing memory or a service the engine needs, a host
 provider that breaks the provider ABI, an address formed through a null pointer in admitted CoreIR,
 and termination by the host are run stops. A native
-callee that aborts, overflows its stack or corrupts memory is termination by the host
+callee that aborts, overflows its stack or corrupts memory, and an access to a task stack's
+guard (FAIL-17), are termination by the host
 ([FFI-1](foreign.md#ffi-1-hirsel-trusts-audited-native-code-and-does-not-contain-it)). A run stop ends every task without cleanup. It is
 reported as the run's outcome and is not a failure: no cause chain is formed, no cleanup or
 finalizer runs, and no joiner observes it. In a process it exits with status 102 and
@@ -264,7 +265,6 @@ ends its runtime generation, and the stop's name is reported to the embedder:
 
 | stop | name |
 |---|---|
-| engine code exhausts a task stack's engine reserve (FAIL-17), or a data decode cannot prove the guarded stack its linked component needs before entering it | `Stack` |
 | every task waits on another task (a join, a channel send or receive, an abandon, or an operation on a virtual provider whose call its server has not answered), no timer is pending and no provider operation or issued foreign `waits` call ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)) is outstanding | `Deadlock` |
 | a counted value's holders would pass `2^64 − 1` | `CountOverflow` |
 | a channel's senders would pass `2^64 − 1` | `ChannelSenders` |
@@ -527,13 +527,12 @@ functions.
   program or test may rely on a depth across engines, and no engine keeps a portable depth
   count. A build may leave unchecked an activation whose stack need is bounded and small,
   such as a function that calls no other and holds few locals: the engine reserve covers it.
-- **What stays a run stop.** FAIL-15's `Stack` stop covers only engine code that exhausts
-  the engine reserve, including a core function whose depth its input chooses. The other
-  rows of FAIL-15 are unchanged: `HostMemory` when the host refuses stack growth, native
-  foreign frames, which run on a separate host stack where overflow is termination by the
-  host (FFI-1), and the embedded rules of [EMB-3](embed.md#emb-3-embedded-launch).
-  Contained foreign code returns `Error(StackOverflow)` when the guest stack
-  runs out ([FFI-14](foreign.md#ffi-14-determinism-traps-and-replay)).
+- **Below the allowance.** No run stop reports a stack. An access to the guard is
+  termination by the host (FAIL-15). A host that refuses stack growth is the run stop
+  `HostMemory`. Native foreign frames run on a separate host stack, where overflow is
+  termination by the host (FFI-1). Contained foreign code returns `Error(StackOverflow)`
+  when the guest stack runs out
+  ([FFI-14](foreign.md#ffi-14-determinism-traps-and-replay)).
 - **No per-scope stack bound.** `bound bytes` does not charge the stack (MEM-19), and no
   scope narrows the allowance. A stack figure is one engine's frame size, so a bound
   written in one would mean something different on each build.

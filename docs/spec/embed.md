@@ -292,19 +292,15 @@ the reason it cannot be contained, and no other Hirsel outcome may end the host:
    `run stop: HostMemory` to standard error and ends the same way. Program payload memory
    and stack mappings are allocated fallibly instead, and their refusal is `OutOfBytes` or
    the contained run stop `HostMemory` (below).
-3. A crash, abort, stack overflow or refused stack growth in audited native foreign code.
-   This is termination by the host
-   ([FFI-1](foreign.md#ffi-1-hirsel-trusts-audited-native-code-and-does-not-contain-it)).
-   Synchronous foreign thunks may run on a guarded stack (`Stack::call`,
-   [FFI-7](foreign.md#ffi-7-host-stack-and-waits)), which the runtime marks as
-   **non-recoverable native execution** at the fault boundary. A guard hit or refused
-   growth on that stack is never abandoned or recovered; it is forwarded to the host's
-   previous fault action. Containing native code would need a process boundary, which iOS
-   does not offer.
-4. A fault on a host thread, or anywhere outside a guarded Hirsel stack. It is passed to the
-   host's previous action, and that action decides.
+3. A crash, abort or stack overflow in audited native foreign code, and an access to a task
+   stack's guard. This is termination by the host
+   ([FFI-1](foreign.md#ffi-1-hirsel-trusts-audited-native-code-and-does-not-contain-it),
+   [FAIL-15](failure.md#fail-15-run-stops)). Containing native code would need a process
+   boundary, which iOS does not offer.
+4. Any other fault. It is passed to the host's previous action, and that action decides.
 
-**Faults and signal stacks.** The runtime installs its fault action once per
+**Faults and signal stacks.** The embed runtime does not install a fault action yet, so the
+host's own action takes every fault. By design the runtime installs its fault action once per
 process. For an unrelated fault it preserves the host's preceding action,
 including its mask, reset behavior and signature, as defined by
 [POSIX `sigaction`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigaction.html).
@@ -319,7 +315,9 @@ leaves the order undefined. Only runtime workers use runtime alternate signal
 stacks. ABI calls leave host threads' signal stacks unchanged. The runtime
 installs no Mach exception port.
 
-**Run stops end the runtime, not the process.** In the embed slot, every
+**Run stops end the runtime, not the process.** The embed runtime does not do this yet: a run
+stop writes its line to standard error and ends the host process with status 102. By design,
+in the embed slot, every
 [FAIL-15](failure.md#fail-15-run-stops) run stop ends the **runtime generation** (EMB-4).
 Generated code, the runtime and the providers raise a stop the same way as standalone. What
 differs is how it ends:
@@ -352,13 +350,9 @@ differs is how it ends:
    `HIRSEL_END_RUN_STOP` and the stop's name from the terminal record (EMB-4).
    The runtime also makes this record available to a host with no sessions through `stop`.
 
-Each task uses the build's catchable user-stack allowance under
-[FAIL-17](failure.md#fail-17-stack-exhaustion). A hard guard fault on a recoverable
-Hirsel stack ends the runtime with `Stack`. A growth or mapping refusal ends it with `HostMemory`.
-The failed stack is retired and fully released when the generation ends. An unrelated
-fault or a fault during non-recoverable foreign execution follows the host action.
-The runtime keeps growth faults out of lock-held or native allocator frames so a
-recoverable fault can end the generation without abandoning a lock.
+Each task has the user-stack allowance of [FAIL-17](failure.md#fail-17-stack-exhaustion), and
+an activation past it fails with the catchable cause `Stack`. A growth or mapping refusal
+ends the runtime with `HostMemory`.
 
 **What runs.** The embedded program is a runner program: it declares
 `runner = { major = 1 }`. It is launched as one place with internal

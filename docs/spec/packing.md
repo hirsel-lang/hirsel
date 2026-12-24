@@ -1043,7 +1043,7 @@ classes. The concrete host binds row addresses when it loads the module.
      image (PACK-4 step 5). A serving pack host still exits. An embedded execution stops
      with `Code`. Its report names no image and nothing is quarantined.
    - **A stack fault first.** A fault on a task stack's guard or growth pages keeps its
-     own meaning (`Stack`, `HostMemory`, growth) wherever its PC is.
+     own meaning (termination by the host, `HostMemory`, growth) wherever its PC is.
    - **The join.** The runtime does not link the loader. A pack host registers each
      pool's bands and its loader's lookups with the runtime when it makes the pool, and
      takes the row addresses its loader binds imports to from its own image. The
@@ -1260,7 +1260,6 @@ the caller's to cause, are:
 | `PageSize` | the first use of the task heap in the process | the host's page size is read once and does not depend on any argument |
 | `StepIds` | opening a step account | identities are taken in ranges of 64 from a 64-bit counter; passing it takes 2^58 range refills |
 | `CountOverflow` | a share of a counted value | each holder is a live value of at least one word, so 2^64 holders do not fit in memory |
-| `Stack` | a heap or region call that finds less than 16 KiB of stack left | [FAIL-17](failure.md#fail-17-stack-exhaustion) defines the user activation allowance and the engine reserve below the largest frame the ceiling admits |
 | `HostMemory` | the task heap, a region refill, the glue list, `argon2id`, and mounting another task's stack at a checkpoint | the bytes were admitted by a limit ([MEM-21](budgets.md#mem-21-admission)); the host refuses them only when it was given less memory than the root limit promises |
 
 `HostMemory` is the one entry that depends on the host: on a host whose memory is
