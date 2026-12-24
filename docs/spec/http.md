@@ -182,7 +182,7 @@ verify dNSName and iPAddress SANs exclusively, including when the common name ma
 One acceptor per listener stops accepting while the supervisor inbox is full. The kernel
 backlog holds later connections. The accept queue order applies among accepted sockets. It
 refuses a socket if admission would exceed any socket, HTTP, first-phase or per-source cap,
-or if spawning its connection returns `Capacity`.
+or if spawning its connection returns `Capacity` and the socket cannot wait for room (below).
 
 A connection keeps its slot until its task ends. That is after its peer closes or `linger_ms`
 passes when the server closes first, and after the server has read the end when the peer does.
@@ -458,14 +458,27 @@ drain or finish.
 
 When `serve` or `serve_with_stop` serves `Listeners` or a `UnixIngress` and `idle_ms` is longer
 than 1 s, a connection that has been idle for 1 s gives up its task. Its socket waits in one
-idle set per server, and the connection reservation is refunded. The
+idle set per server, and the connection reservation is refunded. A new connection that has sent
+nothing for 1 s does the same and keeps its `first_head_ms` deadline. The
 connection keeps its slot, its source and its idle deadline. When bytes or an error arrive, the
 supervisor starts a task for it again, which reads the next head as before. An end with nothing
 before it, the idle deadline and a stop close the socket without a task. The supervisor takes at
-most one socket between two events and 64 before it lets the ready tasks run. A connection
-whose reservation the supervisor cannot admit again gets the 503 of HTTP-12 and closes. A
+most one socket between two events and 64 before it lets the ready tasks run. A
 connection keeps its task when the set refuses its socket, and all do when there is no set, as
 while a recording is made.
+
+A server with an idle set may have less memory than all its HTTP slots need at once. A
+connection whose reservation is refused then waits for room, whether it is new or comes from
+the set, as long as another task of the server runs whose end can give room. A new
+connection takes its slot and waits in the set until it has bytes or `first_head_ms` ends. The
+supervisor holds the first socket that has bytes and no room, and takes no other from the set
+until it has started that one's task. It tries when a task ends and every 50 ms. A socket whose
+bytes arrived before the supervisor looked at its deadline is served however long it then
+waits, and `first_head_ms` or `head_ms` starts anew with its task. While a socket is held, a
+connection gives up its task as soon as it is idle. While three quarters of the tasks the budget has room for run, it
+does so after 100 ms. To the overload limit of HTTP-1 a held socket is a standing queue. When
+the server sheds load, or when no other task runs, a connection without room gets the 503 of
+HTTP-12 and closes.
 
 ### HTTP-8: One handler at a time, and the pipelining allowance
 

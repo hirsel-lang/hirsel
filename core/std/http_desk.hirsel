@@ -43,8 +43,17 @@ type Pace: shareable + send {
     next: u64
 }
 
+/// The room the byte budget has for another connection task: enough, little, or none while a
+/// socket with a request waits for it.
+pkg type Room: key + send = Ample | Scarce | Spent
+
+type RoomNote: shareable + send {
+    room: Room
+}
+
 pkg opaque type Desk: send {
     pace: Latest[Pace],
+    room: Latest[RoomNote],
     begun: Sender[()],
     looks: Sender[()],
     lost: Sender[()],
@@ -54,7 +63,11 @@ pkg opaque type Desk: send {
 // The connections whose tasks have not run yet, counted by the task that starts them.
 pkg opaque type StartLine: send {
     started: Receiver[()],
-    waiting: u64
+    waiting: u64,
+    room: Room,
+    ample: Arc[RoomNote],
+    scarce: Arc[RoomNote],
+    spent: Arc[RoomNote]
 }
 
 pkg opaque type BatchTurn: send {
@@ -74,6 +87,8 @@ pkg fn open(tasks: Tasks, slots: u64, c: Clock) -> (Desk, StartLine, Task[()]) {
     let (lost, lost_rx): (Sender[()], Receiver[()]) = channel.new(LOST)
     let (started, started_rx): (Sender[()], Receiver[()]) = channel.new(order.max(slots, 1u64))
     let pace = latest.new(arc.new(calm_until(0)))
+    let ample = arc.new(RoomNote(room: Ample))
+    let room = latest.new(arc.share(ample))
     let child = task.spawn(
         tasks,
         bytes DESK_BYTES,
@@ -82,18 +97,27 @@ pkg fn open(tasks: Tasks, slots: u64, c: Clock) -> (Desk, StartLine, Task[()]) {
         take looks_rx,
         take lost_rx,
         latest.handle(pace),
+        latest.handle(room),
         c,
         keep_desk,
     )
     (
         Desk(
             pace: take pace,
+            room: take room,
             begun: take begun,
             looks: take looks,
             lost: take lost,
             started: take started,
         ),
-        StartLine(started: take started_rx, waiting: 0),
+        StartLine(
+            started: take started_rx,
+            waiting: 0,
+            room: Ample,
+            ample: take ample,
+            scarce: arc.new(RoomNote(room: Scarce)),
+            spent: arc.new(RoomNote(room: Spent)),
+        ),
         take child,
     )
 }
@@ -101,6 +125,7 @@ pkg fn open(tasks: Tasks, slots: u64, c: Clock) -> (Desk, StartLine, Task[()]) {
 pkg fn another(d: Desk) -> Desk noalloc {
     Desk(
         pace: latest.handle(d.pace),
+        room: latest.handle(d.room),
         begun: channel.sender(d.begun),
         looks: channel.sender(d.looks),
         lost: channel.sender(d.lost),
@@ -138,6 +163,8 @@ pkg fn looked_at(turn: BatchTurn) -> bool noalloc {
     turn.looked_at
 }
 
+/// Counts a client that left before its reply, or while the desk sheds load, a connection that
+/// was refused because the byte budget had no room.
 pkg fn client_lost(desk: Desk) noalloc {
     // try_send-drop-ok: a full channel already holds as many as the desk asks for
     let _ = channel.try_send(desk.lost, ())
@@ -157,6 +184,35 @@ pkg fn started(desk: Desk) noalloc {
 pkg fn start_line_full(desk: Desk, mut line: StartLine) -> bool noalloc {
     line.waiting = int.saturating_sub(line.waiting, drained(line.started))
     line.waiting >= STARTS && latest.read(desk.pace).shedding
+}
+
+pkg fn shedding(desk: Desk) -> bool noalloc {
+    latest.read(desk.pace).shedding
+}
+
+pkg fn room(desk: Desk) -> Room noalloc {
+    latest.read(desk.room).room
+}
+
+/// To the desk, requests that wait for room are a queue like the one for the processor.
+pkg fn set_room(desk: Desk, mut line: StartLine, now: Room) noalloc {
+    if line.room != now {
+        line.room = now
+        latest.publish(
+            desk.room,
+            arc.share(
+                match now {
+                    Ample => line.ample,
+                    Scarce => line.scarce,
+                    Spent => line.spent,
+                },
+            ),
+        )
+    }
+}
+
+pkg fn last_room(line: StartLine) -> Room noalloc {
+    line.room
 }
 
 fn drained(from: Receiver[()]) -> u64 noalloc {
@@ -187,6 +243,7 @@ fn keep_desk(
     take looks: Receiver[()],
     take lost: Receiver[()],
     take pace: Latest[Pace],
+    take room: Latest[RoomNote],
     c: Clock,
 ) waits {
     while let Ok(_) = channel.receive(begun) {
@@ -197,7 +254,7 @@ fn keep_desk(
         // back empty the queue for moments.
         let mut standing = 0i64
         loop {
-            let waited = queue_delay(tasks, c) >= SHORT_NS
+            let waited = queue_delay(tasks, c) >= SHORT_NS || latest.read(room).room == Spent
             standing += if waited {
                 1
             } else {
@@ -221,7 +278,7 @@ fn keep_desk(
                 if counting {
                     gone = gone * 7 / 8 + left
                     if gone >= LOST {
-                        shed(tasks, looks, pace, c)
+                        shed(tasks, looks, lost, pace, c)
                         break
                     }
                 } else {
@@ -240,7 +297,13 @@ fn keep_desk(
     }
 }
 
-fn shed(tasks: Tasks, batches: Receiver[()], pace: Latest[Pace], c: Clock) waits {
+fn shed(
+    tasks: Tasks,
+    batches: Receiver[()],
+    unfit: Receiver[()],
+    pace: Latest[Pace],
+    c: Clock,
+) waits {
     let mut settled = 0i64
     let mut refused_at = host.mono_ns(c)
     loop {
@@ -250,7 +313,7 @@ fn shed(tasks: Tasks, batches: Receiver[()], pace: Latest[Pace], c: Clock) waits
         settled = next_settled(settled, ahead, rested)
         let refused = share(settled, ahead)
         let now = host.mono_ns(c)
-        if refused != 0 {
+        if drained(unfit) != 0 || refused != 0 {
             refused_at = now
         } else if now - refused_at >= STANDING_NS {
             return
@@ -283,7 +346,11 @@ pkg fn storage(slots: u64) -> Option[u64] noalloc {
     let mut total = charge.task(bytes[()], DESK_BYTES)?
     for term in [
         charge.latest()?,
+        charge.latest()?,
         charge.counted(bytes[Pace])?,
+        charge.counted(bytes[RoomNote])?,
+        charge.counted(bytes[RoomNote])?,
+        charge.counted(bytes[RoomNote])?,
         charge.channel(bytes[()], 1u64)?,
         charge.channel(bytes[()], LOOKS)?,
         charge.channel(bytes[()], LOST)?,
