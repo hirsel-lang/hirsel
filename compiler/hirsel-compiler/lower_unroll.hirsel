@@ -1,0 +1,701 @@
+const UNROLL_MAX_TRIP: u64 = 8
+
+const UNROLL_MAX_INSTS: u64 = 64
+
+const UNROLL_MAX_RAW_INSTS: u64 = 384
+
+type UnrollPlan: plain {
+    at: u64,
+    count: u64,
+    step: u64,
+    start: u64,
+    trip: u64,
+    stay: u64,
+    leave: u64
+}
+
+fn unroll_type_limit(ty: ir.Int) -> (bool, u64) {
+    match ty {
+        ir.U8 => (false, 255),
+        ir.U16 => (false, 65535),
+        ir.U32 => (false, 4294967295),
+        ir.U64 => (false, int.U64_MAX),
+        ir.I8 => (true, 127),
+        ir.I16 => (true, 32767),
+        ir.I32 => (true, 2147483647),
+        ir.I64 => (true, 9223372036854775807),
+    }
+}
+
+fn unroll_head_place(b: ir.Body, q: Turning) -> u32 {
+    let insts = b.blocks[q.head].insts
+    if insts.len > 0 {
+        let last = ir.end(insts) - 1
+        let p = ir.written_at(b.origins[last])
+        if p != 0 {
+            return p
+        }
+    }
+    0
+}
+
+fn unroll_plan(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    mut notes: Option[Asker],
+) -> Option[UnrollPlan] {
+    if q.head == 0 || list.is_empty(q.into) || list.is_empty(q.back) {
+        return None
+    }
+    let block = b.blocks[q.head]
+    for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+        if ir.fail_of(b, b.insts[i]) != None {
+            return None
+        }
+        if let ir.Store(..) = b.insts[i] {
+            return None
+        }
+    }
+    let ir.Branch(condition: v, yes: y, no: n) = block.term else {
+        return None
+    }
+    let mut stay: u64 = int.widen(y.id)
+    let mut leave: u64 = int.widen(n.id)
+    let turned_round = !q.inside[int.widen(b.edges[stay].target.id)]
+    if turned_round {
+        stay = int.widen(n.id)
+        leave = int.widen(y.id)
+    }
+    if !q.inside[int.widen(b.edges[stay].target.id)]
+        || q.inside[int.widen(b.edges[leave].target.id)] {
+        return None
+    }
+    if u.def[ir.value_name(v)] == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[u.def[ir.value_name(v)]] else {
+        return None
+    }
+    let (_, max_val) = unroll_type_limit(ty)
+    let (small, large, lead, exact_ne) = match (op, turned_round) {
+        (ir.Ne, false) | (ir.Eq, true) => {
+            let lv = ir.value_name(l)
+            let rv = ir.value_name(r)
+            if s.root[rv] == PR_NONE {
+                (lv, rv, 1u64, true)
+            } else if s.root[lv] == PR_NONE {
+                (rv, lv, 1u64, true)
+            } else {
+                return None
+            }
+        }
+        _ => {
+            let (sm, lg, strict) = ordered(op, ir.value_name(l), ir.value_name(r), turned_round)?
+            let extra = if strict {
+                1u64
+            } else {
+                0u64
+            }
+            (sm, lg, extra, false)
+        }
+    }
+    let count = s.root[small]
+    let base_off = s.offset[small]
+    if count == PR_NONE || base_off > LOOP_REACH {
+        return None
+    }
+    let total_lead = base_off + lead
+    let ps = block.params
+    let mut at = PR_NONE
+    for i in 0u64 .. int.widen(ps.len) {
+        if ir.value_name(b.pool[int.widen(ps.start) + i]) == count {
+            at = i
+        }
+    }
+    if at == PR_NONE {
+        return None
+    }
+    let mut step = 0u64
+    for e in q.back {
+        let next = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + at])
+        if s.root[next] != count || step != 0 && s.offset[next] != step {
+            return None
+        }
+        step = s.offset[next]
+    }
+    if step == 0 || step > LOOP_REACH {
+        return None
+    }
+    if s.root[large] != PR_NONE {
+        return None
+    }
+    let lim = s.offset[large]
+    let mut start_set = false
+    let mut start = 0u64
+    for e in q.into {
+        let init_v = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + at])
+        if s.root[init_v] != PR_NONE {
+            return None
+        }
+        let val = s.offset[init_v]
+        if start_set && val != start {
+            return None
+        }
+        start = val
+        start_set = true
+    }
+    if !start_set || start > max_val || lim > max_val {
+        return None
+    }
+    let trip = if exact_ne {
+        if base_off != 0 || start >= lim || (lim - start) % step != 0 {
+            return None
+        }
+        (lim - start) / step
+    } else {
+        if start > max_val - total_lead || start + total_lead > lim {
+            return None
+        }
+        let span = (lim - total_lead) - start
+        span / step + 1
+    }
+    if trip == 0 {
+        return None
+    }
+    if trip > UNROLL_MAX_TRIP {
+        if option.is_some(view notes) {
+            note_decision(
+                mut notes,
+                unroll_head_place(b, q),
+                "direct_unroll",
+                "missed",
+                "loops",
+                "unroll_trip_too_large",
+                Profitability,
+                evidence_cap("trip", trip, UNROLL_MAX_TRIP),
+                0,
+                0,
+                0,
+                "keep loop rolled when constant trip count exceeds unroll limit",
+                "loops.unroll_trip_cap",
+                "full_unroll",
+            )
+        }
+        return None
+    }
+    if step > (max_val - start) / trip {
+        return None
+    }
+    let end_count = start + trip * step
+    if !exact_ne && (end_count > max_val - total_lead || end_count + total_lead <= lim) {
+        return None
+    }
+    Some(UnrollPlan(
+        at: at,
+        count: count,
+        step: step,
+        start: start,
+        trip: trip,
+        stay: stay,
+        leave: leave,
+    ))
+}
+
+fn unroll_leaf_exits(b: ir.Body, f: PrFlow, q: Turning) -> (List[u64], List[bool]) {
+    let n = list.len(b.blocks)
+    let mut is_fail: List[bool] = ir.empty_list()
+    ir.fill(mut is_fail, n, false)
+    for t in q.blocks {
+        let block = b.blocks[t]
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let Some(fb) = ir.fail_of(b, b.insts[i]) {
+                is_fail[int.widen(fb.id)] = true
+            }
+        }
+    }
+    let mut mask: List[bool] = ir.empty_list()
+    ir.fill(mut mask, n, false)
+    let mut exits: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        for x in f.succs[t] {
+            if q.inside[x] || mask[x] || is_fail[x] || !list.is_empty(f.succs[x]) {
+                continue
+            }
+            let mut only_loop = !list.is_empty(f.preds[x])
+            for p in f.preds[x] {
+                if !q.inside[p] || p == q.head {
+                    only_loop = false
+                    break
+                }
+            }
+            if only_loop {
+                mask[x] = true
+                ir.push(mut exits, x)
+            }
+        }
+    }
+    (take exits, take mask)
+}
+
+fn unroll_leaves_alone(b: ir.Body, f: PrFlow, q: Turning, u: Turned, skip: List[bool]) -> bool {
+    let n = list.len(b.blocks)
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, n, false)
+    let mut pending: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        for x in f.succs[t] {
+            if !q.inside[x] && !skip[x] && t != q.head {
+                ir.push(mut pending, x)
+            }
+        }
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    while let Some(t) = ir.pop(mut pending) {
+        if q.inside[t] || skip[t] || seen[t] {
+            continue
+        }
+        seen[t] = true
+        ir.clear(mut uses)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+        }
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            if u.within[x] {
+                return false
+            }
+        }
+        for x in f.succs[t] {
+            ir.push(mut pending, x)
+        }
+    }
+    true
+}
+
+fn unroll_body_cost(
+    b: ir.Body,
+    q: Turning,
+    leaf_exits: List[u64],
+    count: u64,
+    test_inst: u64,
+    mut notes: Option[Asker],
+) -> Option[(u64, u64)] {
+    let mut all_blocks: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        ir.push(mut all_blocks, t)
+    }
+    for x in leaf_exits {
+        ir.push(mut all_blocks, x)
+    }
+    let mut known_const: List[bool] = ir.empty_list()
+    ir.fill(mut known_const, int.widen(b.values), false)
+    for i in 0u64 .. list.len(b.insts) {
+        if let ir.Const(result: r, ..) = b.insts[i] {
+            known_const[ir.value_name(r)] = true
+        }
+    }
+    known_const[count] = true
+    let mut propagated = true
+    while propagated {
+        propagated = false
+        for t in all_blocks {
+            let block = b.blocks[t]
+            for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+                match b.insts[i] {
+                    ir.Binary(result: r, left: l, right: x, ..)
+                        | ir.Compare(result: r, left: l, right: x, ..) => {
+                        let rv = ir.value_name(r)
+                        if !known_const[rv]
+                            && known_const[ir.value_name(l)]
+                            && known_const[ir.value_name(x)] {
+                            known_const[rv] = true
+                            propagated = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut size = 0u64
+    let mut raw = 0u64
+    for t in all_blocks {
+        let block = b.blocks[t]
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if i == test_inst {
+                continue
+            }
+            let inst = b.insts[i]
+            match inst {
+                ir.Tick(..) | ir.Drop(..) => {
+                    if option.is_some(view notes) {
+                        note_decision(
+                            mut notes,
+                            unroll_head_place(b, q),
+                            "direct_unroll",
+                            "missed",
+                            "loops",
+                            "unroll_has_tick_or_drop",
+                            SafetyLimit,
+                            evidence_detail("tick_or_drop_in_loop"),
+                            0,
+                            0,
+                            0,
+                            "avoid drops or ticks inside small constant-trip loop to allow unroll",
+                            "loops.unroll_tick_drop",
+                            "full_unroll",
+                        )
+                    }
+                    return None
+                }
+                ir.Call(..) if !machine.inline_call(b, i) => {
+                    if option.is_some(view notes) {
+                        note_decision(
+                            mut notes,
+                            unroll_head_place(b, q),
+                            "direct_unroll",
+                            "missed",
+                            "loops",
+                            "unroll_has_call",
+                            Profitability,
+                            evidence_detail("call_in_loop"),
+                            0,
+                            0,
+                            0,
+                            "inline callee before unrolling small constant-trip loop",
+                            "loops.unroll_has_call",
+                            "full_unroll",
+                        )
+                    }
+                    return None
+                }
+                ir.Place(..) | ir.Locate(..) => {
+                    raw += 1
+                }
+                ir.Const(bits: n, ..) if n < 4096 => {
+                    raw += 1
+                }
+                ir.Binary(result: r, ..)
+                    | ir.Compare(result: r, ..) if known_const[ir.value_name(r)] => {
+                    raw += 1
+                }
+                _ => {
+                    size += 1
+                    raw += 1
+                }
+            }
+        }
+    }
+    Some((size, raw))
+}
+
+fn unroll_cause(k: Copied, cause: ir.Cause) -> ir.Cause {
+    match cause {
+        ir.Bounds | ir.Recorded | ir.Stack => cause,
+        ir.Unwrap(a) => ir.Unwrap(
+            match a {
+                Some(x) => Some(placed(k, x)),
+                None => None,
+            },
+        ),
+        ir.Fail(a) => ir.Fail(placed(k, a)),
+        ir.Assert(
+            op: op,
+            text: t,
+            left: l,
+            right: r,
+        ) => ir.Assert(op: op, text: placed(k, t), left: placed(k, l), right: placed(k, r)),
+        ir.Capacity(
+            requested: req,
+            available: avail,
+        ) => ir.Capacity(requested: copied(k, req), available: copied(k, avail)),
+    }
+}
+
+fn unroll_edge(b: ir.Body, k: Copied, e: ir.EdgeId, mut w: ir.Body) -> ir.EdgeId {
+    let edge = b.edges[int.widen(e.id)]
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        ir.push(mut args, copied(k, b.pool[i]))
+    }
+    let to: u64 = int.widen(edge.target.id)
+    fresh_edge(mut w, k.block[to], args)
+}
+
+fn unroll_term(b: ir.Body, mut k: Copied, term: ir.Terminator, mut w: ir.Body) -> ir.Terminator {
+    match term {
+        ir.Jump(e) => ir.Jump(unroll_edge(b, k, e, mut w)),
+        ir.Branch(condition: v, yes: y, no: n) => {
+            let yes = unroll_edge(b, k, y, mut w)
+            let no = unroll_edge(b, k, n, mut w)
+            ir.Branch(condition: copied(k, v), yes: yes, no: no)
+        }
+        ir.Switch(value: v, arms: arms, otherwise: o) => {
+            let from = list.len(w.arms)
+            let mut rows: List[ir.Arm] = ir.empty_list()
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                let edge = unroll_edge(b, k, b.arms[i].edge, mut w)
+                ir.push(mut rows, ir.Arm(key: b.arms[i].key, edge: edge))
+            }
+            for row in rows {
+                ir.push(mut w.arms, row)
+            }
+            let other = unroll_edge(b, k, o, mut w)
+            ir.Switch(value: copied(k, v), arms: pk_range(from, list.len(w.arms)), otherwise: other)
+        }
+        ir.Return(vals) => {
+            let mut out: List[ir.ValueId] = ir.empty_list()
+            for i in int.widen(vals.start) .. ir.end(vals) {
+                ir.push(mut out, copied(k, b.pool[i]))
+            }
+            ir.Return(pk_pool(mut w, out))
+        }
+        ir.Raise(
+            cause: cause,
+            cleanup: cleanup,
+        ) => ir.Raise(cause: unroll_cause(k, cause), cleanup: cleanup),
+        other => other,
+    }
+}
+
+fn unroll_one(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    leaf_exits: List[u64],
+    plan: UnrollPlan,
+    mut w: ir.Body,
+) {
+    let mut non_head: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        if t != q.head {
+            ir.push(mut non_head, t)
+        }
+    }
+    for x in leaf_exits {
+        ir.push(mut non_head, x)
+    }
+    let mut extra_defs: List[u64] = ir.empty_list()
+    let mut scratch_uses: List[u64] = ir.empty_list()
+    for x in leaf_exits {
+        let blk = b.blocks[x]
+        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            ir.operands(b, b.insts[i], mut scratch_uses, mut extra_defs)
+        }
+    }
+    let stride = 1 + list.len(non_head)
+    let base_block = list.len(w.blocks)
+    let old_edges = list.len(w.edges)
+    let stay_edge = ir.EdgeId(id: ir.narrow(plan.stay))
+    let leave_edge = ir.EdgeId(id: ir.narrow(plan.leave))
+    let head_origin = if b.blocks[q.head].insts.len > 0 {
+        b.origins[int.widen(b.blocks[q.head].insts.start)]
+    } else {
+        ir.origin(0, false, 0)
+    }
+    for iter in 0u64 .. plan.trip {
+        let next_head = if iter + 1 < plan.trip {
+            base_block + (iter + 1) * stride
+        } else {
+            q.head
+        }
+        let mut k = Copied(
+            value: ir.empty_list(),
+            address: ir.empty_list(),
+            block: ir.empty_list(),
+            out: ir.empty_list(),
+            flushes: PR_NONE,
+        )
+        pr_grow(mut k.value, int.widen(b.values))
+        pr_grow(mut k.address, list.len(b.addresses))
+        pr_grow(mut k.block, list.len(b.blocks))
+        k.block[q.head] = next_head
+        for idx in 0u64 .. list.len(non_head) {
+            k.block[non_head[idx]] = base_block + iter * stride + 1 + idx
+        }
+        let head_ps = b.blocks[q.head].params
+        let mut head_params: List[ir.ValueId] = ir.empty_list()
+        let count_val = fresh_value(mut w)
+        for p_idx in 0u64 .. int.widen(head_ps.len) {
+            let old_v = ir.value_name(b.pool[int.widen(head_ps.start) + p_idx])
+            let fresh = fresh_value(mut w)
+            ir.push(mut head_params, fresh)
+            if p_idx == plan.at {
+                k.value[old_v] = ir.value_name(count_val)
+            } else {
+                k.value[old_v] = ir.value_name(fresh)
+            }
+        }
+        for t in non_head {
+            let ps = b.blocks[t].params
+            for i in int.widen(ps.start) .. ir.end(ps) {
+                let old_v = ir.value_name(b.pool[i])
+                k.value[old_v] = ir.value_name(fresh_value(mut w))
+            }
+        }
+        for v in 0u64 .. int.widen(b.values) {
+            if u.within[v] && k.value[v] == v {
+                k.value[v] = ir.value_name(fresh_value(mut w))
+            }
+        }
+        for v in extra_defs {
+            if v < int.widen(b.values) && k.value[v] == v {
+                k.value[v] = ir.value_name(fresh_value(mut w))
+            }
+        }
+        let head_start = list.len(w.insts)
+        ir.push(mut w.insts, ir.Const(result: count_val, bits: plan.start + iter * plan.step))
+        ir.push(mut w.origins, head_origin)
+        let hb = b.blocks[q.head]
+        for i in int.widen(hb.insts.start) .. ir.end(hb.insts) {
+            let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
+            ir.push(mut w.insts, inst)
+            ir.push(mut w.origins, b.origins[i])
+        }
+        let head_end = list.len(w.insts)
+        let head_term = ir.Jump(unroll_edge(b, k, stay_edge, mut w))
+        let head_p = pk_pool(mut w, head_params)
+        ir.push(
+            mut w.blocks,
+            ir.Block(params: head_p, insts: pk_range(head_start, head_end), term: head_term),
+        )
+        ir.push(mut w.raises, b.raises[q.head])
+        for t in non_head {
+            let blk = b.blocks[t]
+            let start = list.len(w.insts)
+            for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+                let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
+                ir.push(mut w.insts, inst)
+                ir.push(mut w.origins, b.origins[i])
+            }
+            let end = list.len(w.insts)
+            let mut params: List[ir.ValueId] = ir.empty_list()
+            for i in int.widen(blk.params.start) .. ir.end(blk.params) {
+                ir.push(mut params, copied(k, b.pool[i]))
+            }
+            let term = unroll_term(b, mut k, blk.term, mut w)
+            let blk_p = pk_pool(mut w, params)
+            ir.push(mut w.blocks, ir.Block(params: blk_p, insts: pk_range(start, end), term: term))
+            ir.push(mut w.raises, b.raises[t])
+        }
+    }
+    w.blocks[q.head].term = ir.Jump(leave_edge)
+    let first_head = ir.BlockId(id: ir.narrow(base_block))
+    for e in 0u64 .. old_edges {
+        if int.widen(w.edges[e].target.id) == q.head {
+            w.edges[e].target = first_head
+        }
+    }
+}
+
+fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || b.task_base != 0 || !know_flow(b, mut known) || !looping(known) {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let mut notes = replace(mut known.notes, None)
+    let Some(f) = view known.flow else {
+        known.notes = take notes
+        return None
+    }
+    let mut s = bare_sums(b)
+    follow_sums(b, f, mut s)
+    let mut w = ir.dup(b)
+    let mut any = false
+    for q in turning_loops(b, f, s, true, false) {
+        let u = turned(b, s, q)
+        let Some(plan) = unroll_plan(b, s, q, u, mut notes) else {
+            continue
+        }
+        let (leaf_exits, leaf_mask) = unroll_leaf_exits(b, f, q)
+        if !unroll_leaves_alone(b, f, q, u, leaf_mask) {
+            if option.is_some(view notes) {
+                note_decision(
+                    mut notes,
+                    unroll_head_place(b, q),
+                    "direct_unroll",
+                    "missed",
+                    "loops",
+                    "unroll_early_exit",
+                    SafetyLimit,
+                    evidence_detail("result_used_after_early_exit"),
+                    0,
+                    0,
+                    0,
+                    "avoid using loop-defined values across early exits to allow unroll",
+                    "loops.unroll_early_exit",
+                    "full_unroll",
+                )
+            }
+            continue
+        }
+        let test_inst = head_test(b, q, u)
+        let Some(
+            (body_insts, raw_insts),
+        ) = unroll_body_cost(b, q, leaf_exits, plan.count, test_inst, mut notes) else {
+            continue
+        }
+        let total = plan.trip * body_insts
+        let raw_total = plan.trip * raw_insts
+        if raw_insts == 0 || total > UNROLL_MAX_INSTS || raw_total > UNROLL_MAX_RAW_INSTS {
+            if option.is_some(view notes) {
+                note_decision(
+                    mut notes,
+                    unroll_head_place(b, q),
+                    "direct_unroll",
+                    "missed",
+                    "loops",
+                    "unroll_size_too_large",
+                    Profitability,
+                    evidence_cap("unrolled_insts", total, UNROLL_MAX_INSTS),
+                    0,
+                    0,
+                    0,
+                    "keep loop rolled when unrolled instruction count exceeds budget",
+                    "loops.unroll_size_cap",
+                    "full_unroll",
+                )
+            }
+            continue
+        }
+        unroll_one(b, q, u, leaf_exits, plan, mut w)
+        any = true
+        if option.is_some(view notes) {
+            note_decision(
+                mut notes,
+                unroll_head_place(b, q),
+                "direct_unroll",
+                "applied",
+                "loops",
+                "constant_trip_unroll",
+                Profitability,
+                evidence_cap("trip", plan.trip, UNROLL_MAX_TRIP),
+                0,
+                0,
+                0,
+                "constant-trip inner loop fully unrolled",
+                "loops.unroll_applied",
+                "full_unroll",
+            )
+        }
+    }
+    known.notes = take notes
+    if !any {
+        return None
+    }
+    let mut clean_known = nothing_known()
+    match without_unreached(w, mut clean_known) {
+        Some(take cleaned) => Some(cleaned),
+        None => Some(w),
+    }
+}

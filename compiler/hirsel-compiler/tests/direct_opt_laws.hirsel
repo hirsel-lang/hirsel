@@ -1469,3 +1469,183 @@ fn pool_reuse_ends_at_the_register_write() {
     direct_aarch64.pair_moves(mut ops)
     assert(ops == [load, change, load, direct_aarch64.Do(aarch64.mov(3, 2))])
 }
+
+fn has_cycle_from(b: ir.Body, u: u64, mut color: List[u8]) -> bool {
+    color[u] = 1
+    let mut succs: List[u64] = []
+    match b.blocks[u].term {
+        ir.Jump(e) => list.push(mut succs, int.widen(b.edges[int.widen(e.id)].target.id)),
+        ir.Branch(yes: y, no: n, ..) => {
+            list.push(mut succs, int.widen(b.edges[int.widen(y.id)].target.id))
+            list.push(mut succs, int.widen(b.edges[int.widen(n.id)].target.id))
+        }
+        ir.Switch(arms: arms, otherwise: o, ..) => {
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                list.push(mut succs, int.widen(b.edges[int.widen(b.arms[i].edge.id)].target.id))
+            }
+            list.push(mut succs, int.widen(b.edges[int.widen(o.id)].target.id))
+        }
+        _ => {}
+    }
+    for v in succs {
+        if color[v] == 1 {
+            return true
+        }
+        if color[v] == 0 && has_cycle_from(b, v, mut color) {
+            return true
+        }
+    }
+    color[u] = 2
+    false
+}
+
+fn has_cycle(b: ir.Body) -> bool {
+    let mut color: List[u8] = []
+    for _ in 0u64 .. list.len(b.blocks) {
+        list.push(mut color, 0u8)
+    }
+    has_cycle_from(b, 0, mut color)
+}
+
+@test
+fn small_constant_trip_loops_unroll_with_remarks_and_preserve_semantics() {
+    let src =
+        #|fn pack8(h: Inline[u32, 8]) -> Inline[u8, 32] noalloc {
+        #|    let mut out: Inline[u8, 32] = [0; 32]
+        #|    for i in 0 .. 8u64 {
+        #|        inline.set_word_be(mut out, i * 4, h[i])
+        #|    }
+        #|    out
+        #|}
+        #|fn sum4(a: Inline[u64, 4]) -> u64 noalloc {
+        #|    let mut s = 0u64
+        #|    let mut i: i64 = 0
+        #|    while i < 4 {
+        #|        s = int.wrapping_add(s, a[int.truncate(i)])
+        #|        i += 1
+        #|    }
+        #|    s
+        #|}
+        #|fn early_find(xs: Bytes) -> Option[u64] noalloc {
+        #|    let mut at: u64 = 6
+        #|    while at <= 9 {
+        #|        if at < list.len(xs) && xs[at] == b',' {
+        #|            return Some(at)
+        #|        }
+        #|        at += 1
+        #|    }
+        #|    None
+        #|}
+        #|fn too_long(a: Inline[u64, 12]) -> u64 noalloc {
+        #|    let mut s = 0u64
+        #|    for i in 0 .. 12u64 {
+        #|        s = int.wrapping_add(s, a[i])
+        #|    }
+        #|    s
+        #|}
+        #|fn helper(x: u64) -> u64 noalloc {
+        #|    if x == 0 { 1 } else { int.wrapping_add(helper(x - 1), 1) }
+        #|}
+        #|fn with_call(a: Inline[u64, 4]) -> u64 noalloc {
+        #|    let mut s = 0u64
+        #|    for i in 0 .. 4u64 {
+        #|        s = int.wrapping_add(s, helper(a[i]))
+        #|    }
+        #|    s
+        #|}
+        #|
+    let bodies = cost_bodies(src)
+    for idx in [0u64, 1u64, 2u64] {
+        let mut work = lower.no_passes()
+        let Ok(Some(take fast)) = lower.compiled_body(bodies[idx], mut work, still_clock) else {
+            fail("expected unrolled body at \(idx)")
+        }
+        let Ok((Some(take noted), take notes)) = lower.noted_body(bodies[idx]) else {
+            fail("expected noted body at \(idx)")
+        }
+        assert(graph.print(fast) == graph.print(noted))
+        if has_cycle(fast) {
+            let mut summary = ""
+            for d in notes.decisions {
+                summary = "\(summary) [\(d.kind):\(d.outcome):\(d.reason)]"
+            }
+            fail("cycle remained at \(idx):\(summary)")
+        }
+        let mut saw_applied = false
+        for d in notes.decisions {
+            if d.kind == "direct_unroll" && d.outcome == "applied" {
+                saw_applied = true
+            }
+        }
+        assert(saw_applied)
+    }
+    let Ok((_, take trip_notes)) = lower.noted_body(bodies[3]) else {
+        fail("noted_body refused too_long")
+    }
+    let mut saw_trip_cap = false
+    for d in trip_notes.decisions {
+        if d.kind == "direct_unroll"
+            && d.outcome == "missed"
+            && d.reason == "unroll_trip_too_large" {
+            saw_trip_cap = true
+        }
+    }
+    assert(saw_trip_cap)
+    let Ok((_, take call_notes)) = lower.noted_body(bodies[5]) else {
+        fail("noted_body refused with_call")
+    }
+    let mut saw_call_refusal = false
+    for d in call_notes.decisions {
+        if d.kind == "direct_unroll" && d.outcome == "missed" && d.reason == "unroll_has_call" {
+            saw_call_refusal = true
+        }
+    }
+    assert(saw_call_refusal)
+    let ran = rn_run_object(
+        #|fn pack8(h: Inline[u32, 8]) -> Inline[u8, 32] noalloc {
+        #|    let mut out: Inline[u8, 32] = [0; 32]
+        #|    for i in 0 .. 8u64 {
+        #|        inline.set_word_be(mut out, i * 4, h[i])
+        #|    }
+        #|    out
+        #|}
+        #|fn sum4(a: Inline[u64, 4]) -> u64 noalloc {
+        #|    let mut s = 0u64
+        #|    let mut i: i64 = 0
+        #|    while i < 4 {
+        #|        s = int.wrapping_add(s, a[int.truncate(i)])
+        #|        i += 1
+        #|    }
+        #|    s
+        #|}
+        #|fn early_find(xs: Bytes) -> Option[u64] noalloc {
+        #|    let mut at: u64 = 6
+        #|    while at <= 9 {
+        #|        if at < list.len(xs) && xs[at] == b',' {
+        #|            return Some(at)
+        #|        }
+        #|        at += 1
+        #|    }
+        #|    None
+        #|}
+        #|fn unwrap_or(x: Option[u64], d: u64) -> u64 noalloc {
+        #|    match x {
+        #|        Some(v) => v,
+        #|        None => d,
+        #|    }
+        #|}
+        #|fn main() -> i64 {
+        #|    let h: Inline[u32, 8] = [0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10, 1, 2, 3, 4]
+        #|    let packed = pack8(h)
+        #|    let a: Inline[u64, 4] = [10, 20, 30, 40]
+        #|    let b1 = string.as_bytes("Sunday, 06-Nov-94")
+        #|    let b2 = string.as_bytes("Wednesday, 06-Nov-94")
+        #|    let b3 = string.as_bytes("short")
+        #|    let p: u64 = int.widen(packed[0]) + int.widen(packed[3]) + int.widen(packed[31])
+        #|    int.narrow(p + sum4(a) * 100 + unwrap_or(early_find(b1), 99) * 100000 + unwrap_or(early_find(b2), 99) * 10000000 + unwrap_or(early_find(b3), 99) * 1000000000)
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([99090610009]) && ran.leaked == 0)
+}

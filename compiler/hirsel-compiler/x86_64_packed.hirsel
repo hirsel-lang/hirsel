@@ -1209,3 +1209,150 @@ fn fill_loop_sse2(
     }
     Ok(true)
 }
+
+fn pack_reads_xmm0_safe(op: machine.PackOp, count: Option[u64]) -> bool {
+    if option.is_some(pair_code(op)) {
+        return true
+    }
+    if option.is_some(count) && option.is_some(machine.pack_shift(op)) {
+        return true
+    }
+    match op {
+        machine.PackMaskI8
+            | machine.PackLow
+            | machine.PackHigh
+            | machine.PackSignI64
+            | machine.PackSqrtF32
+            | machine.PackSqrtF64
+            | machine.PackCanonicalF32
+            | machine.PackCanonicalF64 => true,
+        _ => machine.pack_masks(op),
+    }
+}
+
+fn forward_pack_scratch(mut p: machine.Plan, mut ins: List[u64]) {
+    let mut tail = no_live_tail()
+    let mut changed = false
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut has_pack = false
+        for o in view p.blocks[i].ops {
+            if let machine.Pack(op: op, count: None, dst: d, left: l, right: r) = o {
+                if d >= 16 && l >= 16 && r >= 16 && d == r && d != l && !machine.pack_commutes(op) {
+                    has_pack = true
+                    break
+                }
+            }
+        }
+        if !has_pack {
+            continue
+        }
+        if list.is_empty(ins) {
+            ins = live_ins(p)
+        }
+        let n = list.len(p.blocks[i].ops)
+        let mut j = 0u64
+        while j < n {
+            let machine.Pack(
+                op: op,
+                count: None,
+                dst: d,
+                left: l,
+                right: r,
+            ) = p.blocks[i].ops[j] else {
+                j += 1
+                continue
+            }
+            if d < 16
+                || l < 16
+                || r < 16
+                || d == machine.XMM0
+                || l == machine.XMM0
+                || r == machine.XMM0
+                || d != r
+                || d == l
+                || machine.pack_commutes(op)
+                || option.is_none(pair_code(op)) {
+                j += 1
+                continue
+            }
+            let k = past(p.blocks[i].ops, j + 1)
+            if k >= n {
+                j += 1
+                continue
+            }
+            let next_op = p.blocks[i].ops[k]
+            let dead_after = live_at(p, ins, mut tail, i, k + 1) & reg_bit(d) == 0
+            let mut forwarded = false
+            match next_op {
+                machine.Pack(
+                    op: op2,
+                    count: c2,
+                    dst: d2,
+                    left: l2,
+                    right: r2,
+                ) if d2 != machine.XMM0 && pack_reads_xmm0_safe(op2, c2) => {
+                    let (wides, words) = machine.pack_inputs(op2)
+                    let reads_l = wides + words >= 1 && l2 == d
+                    let reads_r = wides + words == 2 && c2 == None && r2 == d
+                    if (reads_l || reads_r) && (dead_after || d2 == d) {
+                        let nl = if reads_l {
+                            machine.XMM0
+                        } else {
+                            l2
+                        }
+                        let nr = if reads_r {
+                            machine.XMM0
+                        } else {
+                            r2
+                        }
+                        p.blocks[i].ops[
+                            j
+                        ] = machine.Pack(op: op, count: None, dst: machine.XMM0, left: l, right: r)
+                        p.blocks[i].ops[
+                            k
+                        ] = machine.Pack(op: op2, count: c2, dst: d2, left: nl, right: nr)
+                        forwarded = true
+                    }
+                }
+                machine.StoreAt(src: s, at: at, width: 16) if s == d && dead_after => {
+                    p.blocks[i].ops[
+                        j
+                    ] = machine.Pack(op: op, count: None, dst: machine.XMM0, left: l, right: r)
+                    p.blocks[i].ops[k] = machine.StoreAt(src: machine.XMM0, at: at, width: 16)
+                    forwarded = true
+                }
+                machine.StorePack(src: s) if s == d && dead_after => {
+                    p.blocks[i].ops[
+                        j
+                    ] = machine.Pack(op: op, count: None, dst: machine.XMM0, left: l, right: r)
+                    p.blocks[i].ops[k] = machine.StorePack(src: machine.XMM0)
+                    forwarded = true
+                }
+                machine.MovePack(
+                    dst: to,
+                    src: machine.Reg(s),
+                ) if s == d
+                    && to != machine.Reg(machine.XMM0)
+                    && (dead_after || to == machine.Reg(d)) => {
+                    p.blocks[i].ops[
+                        j
+                    ] = machine.Pack(op: op, count: None, dst: machine.XMM0, left: l, right: r)
+                    p.blocks[i].ops[k] = machine.MovePack(dst: to, src: machine.Reg(machine.XMM0))
+                    forwarded = true
+                }
+                _ => {}
+            }
+            if forwarded {
+                tail = no_live_tail()
+                changed = true
+                j = k + 1
+            } else {
+                j += 1
+            }
+        }
+        tail = no_live_tail()
+    }
+    if changed {
+        list.clear(mut ins)
+    }
+}
