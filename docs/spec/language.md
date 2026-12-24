@@ -1137,7 +1137,9 @@ hold a vector (**Vectors in constants**, below).
 
 These expressions refuse a constant too: a `region` block; a named function used as a value; a
 closure that writes what it captures; a `mut` argument that is a field or an element and not a
-whole local; and a `match` on a string or byte string literal.
+whole local; and a `match` on a string or byte string literal. So does building a resource: a
+constant runs no finalizer, so reaching the constructor of a resource type refuses it, wherever the
+constructor is, and the refusal names the type and the chain of calls.
 
 The functions, by module:
 
