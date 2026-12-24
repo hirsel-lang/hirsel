@@ -369,7 +369,8 @@ On macOS a program that starts a bundled helper needs `Tasks` or a scoped grant.
 that only the user can open, and the program's image names that directory. The rules above
 apply to it as to a built installation. It lies beneath the user's runtime directory, or beneath
 `/tmp/hirsel-UID` when programs cannot run from there. When neither works, or the directory
-would lie inside the workspace, the command says why and starts nothing.
+would lie inside the workspace, the command says why and starts nothing. A directory of the
+workspace that is also mounted at another place is not recognised there.
 
 - The program opens the directory without following links. When it is gone, changed or behind a
   link, the start ends with status 103 before `main`.
