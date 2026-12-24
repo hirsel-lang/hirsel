@@ -50,6 +50,7 @@ extern void hirsel_core_shared_pending(Word);
 extern Word hirsel_core_io_take(Word, Word *, bool, bool);
 extern Word __real_hirsel_core_io_watch(Word, Word, Word, Word, Word, Word);
 extern void __real_hirsel_core_io_unwatch(Word, Word);
+extern Word __real_hirsel_core_host_poll(Word, Word, Word);
 extern Word __real_hirsel_core_host_recv(Word, Word, Word, Word);
 extern Word __real_hirsel_core_host_close(Word);
 extern Word __real_hirsel_core_shared_poll(Word, Word);
@@ -517,11 +518,12 @@ static Outcome parked(Word ctx, Word set, uint8_t mode, Word a, Word b, Word c) 
 }
 
 // Where a race can step in: around the new watch, the look that names the reason
-// and the end of the watch, and between a pass's clearing of its report and its poll.
-typedef enum { NOWHERE, WATCHING, WATCHED, LOOKING, LOOKED, LEAVING, LEFT, POLLING } Point;
+// and the end of the watch, between a pass's clearing of its report and its poll, and
+// between the look and the peek that tells an end from bytes before it.
+typedef enum { NOWHERE, WATCHING, WATCHED, LOOKING, LOOKED, LEAVING, LEFT, POLLING, PEEKING } Point;
 typedef enum { BYTES, END, RESET } Arrival;
 static struct { Point at; void (*run)(void); } race;
-static struct { Word ctx; int near, far, bytes; Arrival what; bool reported; } wire;
+static struct { Word ctx; int near, far, bytes; Arrival what; bool reported, local; } wire;
 static unsigned closes[1024];
 static bool refuse_watch;
 
@@ -545,14 +547,17 @@ void __wrap_hirsel_core_io_unwatch(Word ctx, Word ticket) {
     reach(LEFT);
 }
 
-Word __wrap_hirsel_core_host_recv(Word fd, Word data, Word n, Word flags) {
-    bool look = flags & MSG_PEEK;
+Word __wrap_hirsel_core_host_poll(Word fds, Word count, Word millis) {
+    bool look = count == 1 && !millis && ((struct pollfd *)fds)->fd == wire.near;
     if (look) reach(LOOKING);
-    Word rc = __real_hirsel_core_host_recv(fd, data, n, flags);
-    int error = errno;
+    Word rc = __real_hirsel_core_host_poll(fds, count, millis);
     if (look) reach(LOOKED);
-    errno = error;
     return rc;
+}
+
+Word __wrap_hirsel_core_host_recv(Word fd, Word data, Word n, Word flags) {
+    if (flags & MSG_PEEK) reach(PEEKING);
+    return __real_hirsel_core_host_recv(fd, data, n, flags);
 }
 
 Word __wrap_hirsel_core_host_close(Word fd) {
@@ -594,6 +599,7 @@ static void wired(Word ctx, int far) {
     wire.far = far;
     wire.near = opposite(far);
     wire.bytes = 0;
+    wire.local = false;
     closes[wire.near] = 0;
 }
 
@@ -683,6 +689,8 @@ static void arrive(void) {
     }
     if (wire.what == END) assert(!shutdown(wire.far, SHUT_WR));
     else {
+        // A local socket is reset by a close that leaves bytes unread.
+        if (wire.local) assert(write(wire.near, "z", 1) == 1);
         struct linger now = {1, 0};
         assert(!setsockopt(wire.far, SOL_SOCKET, SO_LINGER, &now, sizeof now) && !close(wire.far));
         wire.far = -1;
@@ -756,10 +764,9 @@ static void taken(Word ctx, Word sock) {
         assert(in.len == in.cap && data[i] == 'a' + i);
     }
     if (wire.what != BYTES) {
-        // The kernel names a reset once, so the set's look may leave only an end here.
         ++in.cap;
         Outcome last = hirsel_core_live_recv_bounded(ctx, halves.value, &in, 1, 0, 0, 0, 0);
-        assert(!last.status && in.len == (Word)wire.bytes && (wire.what == RESET || !last.error));
+        assert(!last.status && in.len == (Word)wire.bytes && last.error == (wire.what == RESET ? 5u : 0u));
     }
     hirsel_core_socket_drop(ctx, halves.value);
     assert(!closes[wire.near]);
@@ -780,7 +787,7 @@ static void crossings(Word ctx) {
             race.at = at;
             race.run = report;
             given(p, sock, at, never);
-            assert(next(p, 0, told) == sock && told[0] == at && told[1] == (wire.what != BYTES));
+            assert(next(p, 0, told) == sock && told[0] == at && told[1] == (wire.what == END));
             empty(p);
             taken(ctx, sock);
         }
@@ -790,7 +797,7 @@ static void crossings(Word ctx) {
             given(p, sock, at, 1);
             race.at = at;
             assert(next(p, 1, told) == sock && race.at == NOWHERE && told[0] == at);
-            assert(told[1] == (at != LOOKING ? 2u : wire.what != BYTES));
+            assert(told[1] == (at != LOOKING ? 2u : wire.what == END));
             empty(p);
             taken(ctx, sock);
 
@@ -822,6 +829,93 @@ static void crossings(Word ctx) {
     drop_set(p);
 }
 
+typedef struct { Word error, len; char byte[8]; } Read;
+
+static void reads(Word ctx, Word sock, Read got[4]) {
+    Outcome halves = hirsel_core_net_split(ctx, sock, 0);
+    assert(ok(halves) && halves.written);
+    for (int i = 0; i < 4; ++i) {
+        got[i] = (Read){0};
+        Buffer in = {got[i].byte, 0, 1};
+        Outcome r = hirsel_core_live_recv_bounded(ctx, halves.value, &in, 1, 0, 0, 0, 0);
+        assert(!r.status);
+        got[i].error = r.error;
+        got[i].len = in.len;
+    }
+    hirsel_core_socket_drop(ctx, halves.value);
+    hirsel_core_socket_drop(ctx, halves.written);
+    if (wire.far >= 0) close(wire.far);
+}
+
+static Word connection(Word ctx, bool local) {
+    int far;
+    Word sock = whole(ctx, &far);
+    if (local) {
+        int ends[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, ends));
+        assert(dup2(ends[0], wire.near) == wire.near && !close(ends[0]) && !close(far));
+        wire.far = ends[1];
+        wire.local = true;
+    }
+    return sock;
+}
+
+// A reader gets the same from a socket that was parked as from one that never was,
+// wherever the last arrival meets the set. An ordinary socket says what that is.
+static void unchanged(Word ctx) {
+    static const struct { Arrival what[2]; int n; } sequences[] = {
+        {{BYTES, END}, 2}, {{END}, 1}, {{RESET}, 1}, {{BYTES, RESET}, 2}, {{END, RESET}, 2}};
+    static const Point points[] = {NOWHERE, WATCHING, WATCHED, LOOKING, LOOKED, PEEKING, LEAVING, LEFT};
+    for (int c = 0; c < 20; ++c) {
+        bool local = c >= 10;
+        int s = c % 10 / 2, last = sequences[s].n - 1;
+        const Arrival *what = sequences[s].what;
+        Read plain[4], parked_reads[4];
+        Word sock = connection(ctx, local);
+        for (int i = 0; i <= last; ++i) {
+            wire.what = what[i];
+            arrive();
+        }
+        reads(ctx, sock, plain);
+        for (int k = 0; k < 16; ++k) {
+            Point at = points[k / 2];
+            // Only an end that was there before the look leads to a peek, and only on TCP.
+            if (at == PEEKING && (local || !last || what[0] != END)) continue;
+            Parked p = parked_set(ctx, 1);
+            Word told[2], due = k % 2;
+            // Without an arrival before it, only a deadline brings the set to look.
+            if (at > WATCHED && !last) due = 1;
+            sock = connection(ctx, local);
+            wire.reported = c % 2;
+            race.run = report;
+            if (at == WATCHING || at == WATCHED) {
+                if (last) {
+                    wire.what = what[0];
+                    arrive();
+                }
+                wire.what = what[last];
+                race.at = at;
+                given(p, sock, 1, due ? 1 : UINTPTR_MAX);
+            } else {
+                given(p, sock, 1, due ? 1 : UINTPTR_MAX);
+                for (int i = 0; i < last; ++i) {
+                    wire.what = what[i];
+                    report();
+                }
+                wire.what = what[last];
+                if (at == NOWHERE) report();
+                else race.at = at;
+            }
+            assert(next(p, due, told) == sock && race.at == NOWHERE);
+            bool whole_seen = at <= LOOKING;
+            if (whole_seen) assert(told[1] == (!local && !last && what[0] == END));
+            reads(ctx, sock, parked_reads);
+            assert(!memcmp(plain, parked_reads, sizeof plain));
+            drop_set(p);
+        }
+    }
+}
+
 // A pass over a set at rest ends at the pending word. A report that comes before the
 // pass, or between its clearing of the word and its poll, must still become a note.
 static void resting(Word ctx) {
@@ -848,7 +942,7 @@ static void resting(Word ctx) {
         turn(ctx);
         turn(ctx);
         assert(race.at == NOWHERE && !hirsel_core_try_receive(p.ch.receiver, &note) && note == 9);
-        assert(next(p, 0, told) == sock && told[1] == (wire.what != BYTES));
+        assert(next(p, 0, told) == sock && told[1] == (wire.what == END));
         taken(ctx, sock);
     }
     // A receive set that joins a unit at rest, or takes the place of its parked set,
@@ -1069,6 +1163,7 @@ static uint8_t races(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
     crossings(ctx);
+    unchanged(ctx);
     resting(ctx);
     cancels(ctx);
     listener_closes(ctx);

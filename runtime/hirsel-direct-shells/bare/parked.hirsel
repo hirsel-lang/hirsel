@@ -211,30 +211,57 @@ fn parked_woken(ctx: u64, p: u64, refresh: bool, wake: bool) -> u64 noalloc {
     s.woken
 }
 
-// 0 for bytes, 1 for an end or a failure, 2 for neither.
+// POLLERR, POLLRDHUP and whatever else Linux reports, without reading the socket.
+@private_kernel
+fn parked_events(fd: u64) -> u64 noalloc {
+    let row = rt.stack_alloc(8, 8)
+    rt.store64(row, fd | (0x2001 << 32))
+    let _ = c.hirsel_core_host_poll(row, 1, 0)
+    rt.load16(row + 6)
+}
+
+@private_kernel
+fn parked_tcp(fd: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(16, 8)
+    rt.store64(tmp, 4)
+    c.hirsel_core_host_getsockopt(fd, 1, 38, tmp + 8, tmp) == 0 && rt.load32(tmp + 8) == 6
+}
+
+// 0 for something to read, 1 for an end with nothing before it, 2 for neither.
+//
+// The socket's error belongs to its reader. On Linux a peek at an empty queue uses the
+// error up, except on a TCP socket whose peer has ended. So a failure is 0, and so is
+// any end of another kind of socket. On Darwin a peek leaves the error in place.
 @private_kernel
 fn parked_state(fd: u64) -> u64 noalloc {
-    let byte = rt.stack_alloc(8, 8)
-    let n = c.hirsel_core_host_recv(
-        fd,
-        byte,
-        1,
-        if apple() {
-            130
-        } else {
-            66
-        },
-    )
-    if n == 1 {
-        0
-    } else if shared_again(n) {
+    let events = if apple() { 0x2000 } else { parked_events(fd) }
+    if events == 0 {
         2
+    } else if (events & 0x2008) != 0x2000 || (!apple() && !parked_tcp(fd)) {
+        0
     } else {
-        1
+        let byte = rt.stack_alloc(8, 8)
+        let n = c.hirsel_core_host_recv(
+            fd,
+            byte,
+            1,
+            if apple() {
+                130
+            } else {
+                66
+            },
+        )
+        if n == 0 {
+            1
+        } else if shared_again(n) {
+            2
+        } else {
+            0
+        }
     }
 }
 
-// Bytes that arrived before the deadline was looked at win over it.
+// An arrival before the deadline was looked at wins over it.
 @private_kernel
 fn parked_take(ctx: u64, p: u64, now: u64, out: u64) -> Outcome noalloc {
     let s = rt.borrow_mut(ParkedSet, p)
@@ -255,7 +282,7 @@ fn parked_take(ctx: u64, p: u64, now: u64, out: u64) -> Outcome noalloc {
         let r = rt.borrow(ParkedSocket, at)
         let state = parked_state(r.fd)
         rt.store64(out, r.tag)
-        // A report without bytes or an end is the reader's to resolve.
+        // A report with nothing behind it is the reader's to resolve.
         rt.store64(
             out + 8,
             if state == 2 && !due {
