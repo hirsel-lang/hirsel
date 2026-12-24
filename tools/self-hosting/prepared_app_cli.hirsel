@@ -292,6 +292,46 @@ fn compute_launch_plan(
     Ok(RunLaunchPlan(env_bindings: take env_bindings, arguments: take arguments, package: take pkg))
 }
 
+// What starts entry `key`, once its grants, inputs and root limit allow it, and the root limit
+// that nothing but the App sets. `given` is the one from the command line.
+fn entry_launch(
+    plan: AppPlan,
+    key: String,
+    attached: Map[(String, String), String],
+    given: Option[u64],
+) -> Result[(RunLaunchPlan, Option[u64]), AppDiag] {
+    if let Error(why) = app_review_core.check_package_launch(plan.checked, key) {
+        return Error(app_diag("APP-RUN", why, clone(key), "", None))
+    }
+    let launch = compute_launch_plan(plan, clone(key), attached)?
+    if let Error((name, why)) = dev_launch_core.session_argument(false, launch.env_bindings) {
+        return Error(app_diag("APP-BIND", why, clone(key), clone(name), None))
+    }
+    let added = app_root_limit(plan, key, launch.package, given)
+        ?=> |why| app_diag("APP-ROOT", why, clone(key), "", None)
+    if let Some(requested_root) = option.copied(map.get(plan.checked.root_limits, key)) {
+        if added != None && requested_root > DEVELOPMENT_ROOT_BYTES {
+            return Error(app_diag(
+                "APP-ROOT", "build.root_limit: \(requested_root) bytes exceeds allowance \(DEVELOPMENT_ROOT_BYTES) bytes",
+                clone(key),
+                "",
+                None,
+            ))
+        }
+        if let Some(release_lim) = option.copied(map.get(plan.limits_bytes, key)) {
+            if requested_root > release_lim {
+                return Error(app_diag(
+                    "APP-ROOT", "app.memory: \(requested_root) bytes exceeds release limit \(release_lim) bytes",
+                    clone(key),
+                    "",
+                    None,
+                ))
+            }
+        }
+    }
+    Ok((take launch, added))
+}
+
 type InstallLayout {
     helpers: Map[String, String],
     assets: Map[String, String],
@@ -1264,9 +1304,6 @@ pub fn serve(
                 app_diag("APP-SELECT", "no entry to run", clone(plan.checked.key), "", None),
             ))
         }
-        if let Error(why) = app_review_core.check_package_launch(plan.checked, fg) {
-            return AppDone(render_app_diag("run", json, app_diag("APP-RUN", why, fg, "", None)))
-        }
         for ((consumer, slot), _) in attached {
             if consumer != fg {
                 return AppDone(render_app_diag(
@@ -1281,20 +1318,16 @@ pub fn serve(
                 ))
             }
         }
-        let RunLaunchPlan(
-            env_bindings: take env_bindings,
-            arguments: take bound_arguments,
-            package: take package,
-        ) = match compute_launch_plan(plan, clone(fg), attached) {
+        let (
+            RunLaunchPlan(
+                env_bindings: take env_bindings,
+                arguments: take bound_arguments,
+                package: take package,
+            ),
+            added_root,
+        ) = match entry_launch(plan, fg, attached, explicit_root_setting) {
             Ok(take l) => take l,
             Error(take diag) => return AppDone(render_app_diag("run", json, diag)),
-        }
-        if let Error((name, why)) = dev_launch_core.session_argument(false, env_bindings) {
-            return AppDone(render_app_diag(
-                "run",
-                json,
-                app_diag("APP-BIND", why, clone(fg), clone(name), None),
-            ))
         }
         if parse.has_option(commands, request, "--entry") {
             return AppDone(render_app_diag(
@@ -1308,44 +1341,6 @@ pub fn serve(
                     None,
                 ),
             ))
-        }
-        let added_root = match app_root_limit(plan, fg, package, explicit_root_setting) {
-            Ok(limit) => limit,
-            Error(
-                why,
-            ) => return AppDone(render_app_diag(
-                "run",
-                json,
-                app_diag("APP-ROOT", why, clone(fg), "", None),
-            )),
-        }
-        if let Some(requested_root) = option.copied(map.get(plan.checked.root_limits, fg)) {
-            if added_root != None && requested_root > DEVELOPMENT_ROOT_BYTES {
-                return AppDone(render_app_diag(
-                    "run",
-                    json,
-                    app_diag(
-                        "APP-ROOT", "build.root_limit: \(requested_root) bytes exceeds allowance \(DEVELOPMENT_ROOT_BYTES) bytes",
-                        clone(fg),
-                        "",
-                        None,
-                    ),
-                ))
-            }
-            if let Some(release_lim) = option.copied(map.get(plan.limits_bytes, fg)) {
-                if requested_root > release_lim {
-                    return AppDone(render_app_diag(
-                        "run",
-                        json,
-                        app_diag(
-                            "APP-ROOT", "app.memory: \(requested_root) bytes exceeds release limit \(release_lim) bytes",
-                            clone(fg),
-                            "",
-                            None,
-                        ),
-                    ))
-                }
-            }
         }
         if let Error(take diag) = revalidate_plan(d, plan) {
             return AppDone(render_app_diag("run", json, diag))
@@ -1885,6 +1880,36 @@ pub fn serve_app_review(
     Ok(())
 }
 
+// A Place's address is known only once the session has a port, so `{origin}` stands for it.
+fn dev_entry(plan: AppPlan, key: String) -> Result[DevEntry, String] {
+    let mut addresses: Map[(String, String), String] = map.new()
+    for b in plan.checked.bindings {
+        if b.consumer == key && b.source == BIND_SESSION {
+            map.insert(mut addresses, (clone(key), clone(b.slot)), "{origin}")
+        }
+    }
+    let (
+        RunLaunchPlan(
+            env_bindings: take bindings,
+            arguments: take arguments,
+            package: take package,
+        ),
+        root_limit,
+    ) = entry_launch(plan, key, addresses, None) ?=> |diag| render_app_diag_text(diag)
+    let Some(found) = map.get(plan.packages, package) else {
+        return Error("no package \(package) for \(app_quote_json(key))")
+    }
+    Ok(DevEntry(
+        key: clone(key),
+        package: app_join_rel(plan.checked.workspace, package),
+        files: dev_captured(plan, found),
+        arguments: take arguments,
+        bindings: take bindings,
+        function: app_function(plan, key),
+        root_limit,
+    ))
+}
+
 pub fn dev_projection(
     d: Dir,
     t: Dir,
@@ -1913,8 +1938,13 @@ pub fn dev_projection(
         return Error("missing App composition")
     }
     let _ = dev_launch_core.check_app_session(plan.checked)?
+    let entry = match view plan.checked.foreground {
+        Some(key) => Some(dev_entry(plan, key)?),
+        None => None,
+    }
     dev_app(
         plan,
+        take entry,
         clone(path),
         take source,
         if parsed.json {

@@ -140,10 +140,16 @@ pub fn serve_dev(
     } else {
         clone(app.text)
     }
-    if let Error(_) = stdout.write(out, shown) {
+    // The foreground program owns stdout.
+    let written = if app.entry != None && !parsed.json {
+        result.is_ok(stderr.write(err, shown))
+    } else {
+        result.is_ok(stdout.write(out, shown))
+    }
+    if !written {
         return render.Output(status: 1, out: "", err: "")
     }
-    match serve_app(d, t, launcher, parsed, take app, random, out, err) {
+    match serve_app(d, t, launcher, commands, request, parsed, take app, random, out, err) {
         Ok(take output) => take output,
         Error(gone) => render.Output(status: gone.status, out: "", err: ""),
     }
@@ -278,11 +284,17 @@ type Session {
     // The App's state directory, from the working directory and from the root.
     root: String,
     state: String,
+    // The served Place's address, or "" when the App has none.
     address: String,
+    // What follows `--`, for the foreground program or else for the only Place.
     arguments: List[String],
+    commands: List[table.Command],
+    native: Option[compiler_flags_core.NativePlan],
+    foreground: bool,
 }
 
-type Step = Continue() | Ended(Result[u8, String])
+// A session ends with its program's status, without one when its host stops, or on a failure.
+type Step = Continue() | Ended(Result[Option[Termination], String])
 
 fn dev_event(
     session: Session,
@@ -299,6 +311,26 @@ fn dev_event(
             ?=> main.stdout_exit
     } else {
         stderr.write(session.err, "hirsel dev: \(place): \(text)\n") ?=> main.stderr_exit
+    }
+    Ok(())
+}
+
+// What an edit did to the foreground program.
+fn entry_event(
+    session: Session,
+    key: String,
+    state: String,
+    text: String,
+) -> Result[(), Exit] waits {
+    if session.json {
+        let member = std.json.quote(key)
+        stdout.write(
+            session
+                .out, "{\"v\":2,\"kind\":\"event\",\"subject\":{\"kind\":\"dev\",\"member\":\(member)},\"payload\":{\"state\":\"\(state)\"}}\n",
+        )
+            ?=> main.stdout_exit
+    } else {
+        stderr.write(session.err, "hirsel dev: \(key): \(text)\n") ?=> main.stderr_exit
     }
     Ok(())
 }
@@ -433,6 +465,13 @@ fn session_members(
         for (path, body) in files {
             map.insert(mut seen, app_cli.app_join_rel(app.secrets.workspace, path), clone(body))
         }
+        let mut args = if session.foreground {
+            []
+        } else {
+            release_input.place_args(session.arguments, session.address)
+        }
+        list.push(mut args, "--origin")
+        list.push(mut args, "http://\(session.address)")
         list.push(
             mut members,
             release_input.Member(
@@ -443,7 +482,7 @@ fn session_members(
                 memory: place.memory,
                 grants: [],
                 dirs: [],
-                args: release_input.place_args(session.arguments, session.address),
+                args: take args,
                 files: take files,
             ),
         )
@@ -561,6 +600,14 @@ fn report(
 
 fn announce(session: Session, places: List[app_cli.DevPlace]) -> Result[(), Exit] waits {
     for place in places {
+        if session.foreground && !session.json {
+            stderr.write(
+                session
+                    .err, "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n",
+            )
+                ?=> main.stderr_exit
+            continue
+        }
         let line = if session.json {
             let at = std.json.quote(place.key)
             "{\"v\":2,\"kind\":\"address\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":{\"service\":\"public\",\"address\":\"\(session.address)\"}}\n"
@@ -574,7 +621,7 @@ fn announce(session: Session, places: List[app_cli.DevPlace]) -> Result[(), Exit
 
 fn child_step(mut child: List[Proc]) -> Step waits {
     match exec.wait(mut child[0], Never) {
-        Ok(Exited(0)) => Ended(Ok(0)),
+        Ok(Exited(0)) => Ended(Ok(None)),
         Ok(Exited(code)) => Ended(Error("the development host exited with status \(code)")),
         Ok(Signalled(signal)) => Ended(Error("the development host stopped on signal \(signal)")),
         Error(_) => Ended(Error("cannot wait for the development host")),
@@ -608,7 +655,45 @@ fn wait_ready(session: Session, mut child: List[Proc]) -> Step waits {
     Ended(Error("the development host did not become ready"))
 }
 
+// One turn of the session loop. The host may stop while the program runs on.
+fn tick(
+    session: Session,
+    mut child: List[Proc],
+    mut program: List[Proc],
+    ms: i64,
+) -> Result[Step, Exit] waits {
+    if list.is_empty(program) {
+        if list.is_empty(child) {
+            prepared_run.pause_ms(ms)
+            return Ok(Continue())
+        }
+        return Ok(step(mut child, ms))
+    }
+    if prepared_run.ended_within(program, ms) {
+        return Ok(
+            match exec.wait(mut program[0], Never) {
+                Ok(end) => Ended(Ok(Some(end))),
+                Error(_) => Ended(Error("cannot wait for the program")),
+            },
+        )
+    }
+    if !list.is_empty(child) {
+        if let Ended(take over) = step(mut child, 0) {
+            let why = match over {
+                Error(why) => clone(why),
+                Ok(_) => "the development host stopped",
+            }
+            list.clear(mut child)
+            dev_problem(session, "\(why); the program keeps running")?
+        }
+    }
+    Ok(Continue())
+}
+
 fn stop(mut child: List[Proc]) waits {
+    if list.is_empty(child) {
+        return
+    }
     let _ = exec.signal(mut child[0], SigTerm)
     let _ = exec.wait(mut child[0], Never)
 }
@@ -635,7 +720,127 @@ fn watched(app: app_cli.DevApp) -> List[String] {
             watch_cli.add_unique(mut files, app_cli.app_join_rel(ws, file.path))
         }
     }
+    if let Some(entry) = view app.entry {
+        for file in entry.files {
+            watch_cli.add_unique(mut files, app_cli.app_join_rel(ws, file.path))
+        }
+    }
     take files
+}
+
+// Builds the foreground program as `hirsel run` does. The error is what `run` would print.
+fn build_entry(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    entry: app_cli.DevEntry,
+) -> Result[prepared_run.Prepared, String] waits {
+    let Some(command) = std.list.position(
+        session.commands,
+        fn(c: table.Command) -> bool {
+            c.name == "run"
+        },
+    ) else {
+        return Error("hirsel: missing the run command\n")
+    }
+    let mut given = clone(session.arguments)
+    for word in entry.arguments {
+        list.push(mut given, clone(word))
+    }
+    if session.address != "" {
+        given = release_input.place_args(given, session.address)
+    }
+    let mut words: List[Bytes] = []
+    for word in given {
+        list.push(mut words, clone(string.as_bytes(word)))
+    }
+    let mut bindings: List[(String, Option[String])] = []
+    for (name, value) in entry.bindings {
+        let bound = match value {
+            Some("{origin}") => Some("http://\(session.address)"),
+            Some(text) => Some(clone(text)),
+            None => None,
+        }
+        list.push(mut bindings, (clone(name), take bound))
+    }
+    let mut native = clone(session.native)
+    if let Some(mut resolved) = native {
+        resolved.program = clone(entry.function)
+    } else if entry.function != None {
+        return Error("hirsel: the program has no resolved native plan for its entry function\n")
+    }
+    let mut options: List[parse.Given] = []
+    if let Some(limit) = entry.root_limit {
+        let option = app_cli.root_limit_option(session.commands[command], limit)
+            ?=> |why| "hirsel: \(why)\n"
+        list.push(mut options, take option)
+    }
+    let request = parse.Request(
+        native: take native,
+        command,
+        options: take options,
+        positional: Some(clone(entry.package)),
+        arguments: [],
+        program: take words,
+    )
+    let mut fixtures: List[prepared_run.HeldFixture] = list.new()
+    let handoff = match driver.serve(
+        d,
+        t,
+        session.launcher,
+        session.commands,
+        request,
+        mut fixtures,
+    ) {
+        Handed(take handoff) => take handoff,
+        Shown(shown) => return Error(clone(shown.err)),
+        Emitted(_) => return Error("hirsel: the program was not built to run\n"),
+    }
+    let Some(
+        (take member, note),
+    ) = prepared_run.entry_request(take handoff, session.json, take bindings) else {
+        return Error("hirsel: the program was not built to run\n")
+    }
+    let _ = stderr.write(session.err, note)
+    let mut progress = prepared_run.new_progress(0)
+    match prepared_run.prepare(session.launcher, take member, [], mut progress, None) {
+        Ok(take p) => Ok(take p),
+        Error(CheckFailed(take why)) => Error("\(why)\n"),
+        Error(OverLimit(take why)) => Error("hirsel: \(why)\n"),
+        Error(take e) => {
+            let shown = render.launch_output(
+                false,
+                "dev",
+                "execute",
+                entry.key,
+                "prepare",
+                fault(take e),
+            )
+            Error(clone(shown.err))
+        },
+    }
+}
+
+fn start_entry(
+    session: Session,
+    key: String,
+    p: prepared_run.Prepared,
+) -> Result[Proc, String] waits {
+    let e = match prepared_run.start_member(p) {
+        Ok(take started) => return Ok(take started),
+        Error(e) => e,
+    }
+    if let Other(code) = e {
+        if let Some(why) = render.stream_fault(code) {
+            return Error(take why)
+        }
+    }
+    let shown = render.launch_output(false, "dev", "execute", key, "run", exec_fault(e))
+    let text = string.trim(shown.err)
+    match string.strip_prefix(text, "hirsel: ") {
+        Some(rest) => Error(clone(rest)),
+        None => Error(clone(text)),
+    }
 }
 
 fn absolute(relative: String) -> Result[String, String] waits {
@@ -651,6 +856,9 @@ fn refusal(parsed: dev_launch_core.DevParsed, app: app_cli.DevApp) -> Option[Str
     }
     if let Some(what) = app.unsupported {
         return Some("hirsel dev does not serve \(what) yet")
+    }
+    if app.entry != None {
+        return None
     }
     if list.is_empty(app.places) {
         return Some("the App selects no local Place to serve")
@@ -790,6 +998,8 @@ fn serve_app(
     d: Dir,
     t: Dir,
     launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
     parsed: dev_launch_core.DevParsed,
     take app: app_cli.DevApp,
     random: Random,
@@ -802,6 +1012,23 @@ fn serve_app(
     let json = parsed.json
     let blocked = fn(why: String) -> render.Output {
         dev_launch_core.dev_blocked(json, why)
+    }
+    if list.is_empty(app.places) {
+        let session = Session(
+            launcher: clone(launcher),
+            json: parsed.json,
+            out,
+            err,
+            root: "",
+            state: "",
+            address: "",
+            arguments: clone(parsed.arguments),
+            commands: clone(commands),
+            native: clone(request.native),
+            foreground: true,
+        )
+        let mut none: List[Proc] = []
+        return Ok(ending(parsed.json, follow(d, t, session, parsed, take app, mut none)?))
     }
     if let Error(why) = dev_host_installed() {
         return Ok(blocked(why))
@@ -838,6 +1065,9 @@ fn serve_app(
         state: take state,
         address: "127.0.0.1:\(port)",
         arguments: clone(parsed.arguments),
+        commands: clone(commands),
+        native: clone(request.native),
+        foreground: app.entry != None,
     )
     let mut seed: Bytes = list.with_capacity(16)
     host.random(random, mut seed)
@@ -851,44 +1081,49 @@ fn serve_app(
             },
             Ok(_) => {
                 let answer = follow(d, t, session, parsed, take app, mut child)
-                if result.is_err(answer) {
-                    stop(mut child)
+                match view answer {
+                    Error(_) | Ok(Ok(Some(_))) => stop(mut child),
+                    _ => {},
                 }
                 remove_addresses(d, session, places)
                 answer?
             },
         },
     }
-    Ok(
-        match take ended {
-            Ok(_) => finished(parsed.json),
-            Error(
-                why,
-            ) => dev_launch_core.dev_stream_failure(
-                parsed.json,
-                Class(Negative()),
-                "failed",
-                Transport(),
-                why,
-            ),
-        },
-    )
+    Ok(ending(parsed.json, ended))
 }
 
-fn finished(json: bool) -> render.Output {
-    if !json {
-        return render.Output(status: 0, out: "", err: "")
+fn ending(json: bool, ended: Result[Option[Termination], String]) -> render.Output {
+    let done = match ended {
+        Ok(Some(end)) => render.program_output("dev", json, end, ""),
+        Ok(None) => if json {
+            render.finished("dev", "execute", "Passed", "none", "null", [], "[]")
+        } else {
+            render.Output(status: 0, out: "", err: "")
+        },
+        Error(
+            why,
+        ) => return dev_launch_core.dev_stream_failure(
+            json,
+            Class(Negative()),
+            "failed",
+            Transport(),
+            why,
+        ),
     }
-    let done = render.finished("dev", "execute", "Passed", "none", "null", [], "[]")
+    if !json {
+        return take done
+    }
     let envelope = clone(string.trim(done.out))
     render.Output(
-        status: 0,
+        status: done.status,
         out: "{\"v\":2,\"kind\":\"end\",\"subject\":{\"kind\":\"dev\"},\"payload\":\(envelope)}\n",
         err: "",
     )
 }
 
-/// Publishes each version of the App until the host ends. The inner result says how.
+/// Publishes each version of the App, and starts its program once every Place serves, until
+/// the program or the host ends. The inner result says how.
 fn follow(
     d: Dir,
     t: Dir,
@@ -896,43 +1131,123 @@ fn follow(
     parsed: dev_launch_core.DevParsed,
     take first: app_cli.DevApp,
     mut child: List[Proc],
-) -> Result[Result[u8, String], Exit] waits {
+) -> Result[Result[Option[Termination], String], Exit] waits {
     let mut app = take first
     let mut files = watched(app)
     let mut announced = false
+    let mut program: List[Proc] = list.with_capacity(1)
+    let mut running: (Bytes, List[Bytes], List[(String, Option[String])]) = ([], [], [])
+    let mut ready: Option[prepared_run.Prepared] = None
+    let mut publishes = !list.is_empty(app.places)
+    let mut builds = app.entry != None
+    let mut served = !publishes
+    let mut built = !builds
     loop {
         let mut seen: Map[String, Bytes] = map.new()
         map.insert(mut seen, clone(app.source), clone(app.source_bytes))
-        let published = match session_members(d, session, app, mut seen) {
-            Ok(members) => publish(d, session, app.secrets.key, members),
-            Error(why) => Error(why),
+        let published: Option[Result[List[release_input.Outcome], String]] = if !publishes {
+            None
+        } else if list.is_empty(child) {
+            Some(Error("the development host has stopped; restart hirsel dev"))
+        } else {
+            Some(
+                match session_members(d, session, app, mut seen) {
+                    Ok(members) => publish(d, session, app.secrets.key, members),
+                    Error(why) => Error(why),
+                },
+            )
+        }
+        let mut prepared: Option[Result[prepared_run.Prepared, String]] = None
+        if let Some(entry) = view app.entry {
+            if builds {
+                for file in entry.files {
+                    let path = app_cli.app_join_rel(app.secrets.workspace, file.path)
+                    if let Ok(take body) = app_cli.dev_file(d, path) {
+                        map.insert(mut seen, take path, take body)
+                    }
+                }
+                prepared = Some(build_entry(d, t, session, entry))
+            }
         }
         let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
         // A stop during the publish also ends the publish.
-        if let Ended(take code) = step(mut child, 0) {
-            return Ok(take code)
+        if let Ended(take over) = tick(session, mut child, mut program, 0)? {
+            return Ok(take over)
         }
-        let served = match published {
-            Ok(rows) => {
+        match take published {
+            Some(Ok(rows)) => {
                 if !announced {
                     announce(session, app.places)?
                     announced = true
                 }
-                report(session, app.places, rows)?
+                served = report(session, app.places, rows)?
             },
-            Error(why) => {
+            Some(Error(why)) => {
                 dev_problem(session, why)?
-                false
+                served = false
             },
+            None => {},
         }
-        if !served && parsed.no_reload {
+        if let Some(entry) = view app.entry {
+            match take prepared {
+                Some(Ok(take p)) => {
+                    built = true
+                    if list.is_empty(program) {
+                        ready = Some(take p)
+                    } else if prepared_run.member_launch(p) == running {
+                        entry_event(
+                            session,
+                            entry.key,
+                            "Current",
+                            "the running program is current",
+                        )?
+                    } else {
+                        entry_event(
+                            session,
+                            entry.key,
+                            "restart_needed",
+                            "restart_needed: restart hirsel dev to run the new program",
+                        )?
+                    }
+                },
+                Some(Error(why)) => {
+                    built = false
+                    if session.json {
+                        let text = string.trim(why)
+                        dev_problem(session, string.from(text))?
+                    } else {
+                        stderr.write(session.err, why) ?=> main.stderr_exit
+                    }
+                },
+                None => {},
+            }
+            if served && list.is_empty(program) {
+                if let Some(take p) = replace(mut ready, None) {
+                    match start_entry(session, entry.key, p) {
+                        Ok(take started) => list.push(mut program, take started),
+                        Error(why) => {
+                            stop(mut child)
+                            return Ok(Error(why))
+                        },
+                    }
+                    running = prepared_run.member_launch(p)
+                }
+            }
+        }
+        if parsed.no_reload && list.is_empty(program) && !(served && built) {
             stop(mut child)
-            return Ok(Error("the App is not serving"))
+            return Ok(Error(
+                if served {
+                    "the program did not build"
+                } else {
+                    "the App is not serving"
+                },
+            ))
         }
         let mut polls = 0u64
         loop {
-            if let Ended(take code) = step(mut child, POLL_MS) {
-                return Ok(take code)
+            if let Ended(take over) = tick(session, mut child, mut program, POLL_MS)? {
+                return Ok(take over)
             }
             polls += 1
             if parsed.no_reload
@@ -955,10 +1270,14 @@ fn follow(
             if !same_places(app, next) {
                 dev_problem(
                     session,
-                    "the App's Places or sealed values changed; restart hirsel dev",
+                    "the App's Places, program or sealed values changed; restart hirsel dev",
                 )?
                 continue
             }
+            // Without a program, each edit gets a fresh report from every Place.
+            publishes = !list.is_empty(next.places)
+                && (next.entry == None || !served || next.places != app.places)
+            builds = next.entry != None && (!built || next.entry != app.entry)
             app = take next
             files = watched(app)
             break
@@ -970,7 +1289,8 @@ fn follow(
 fn same_places(a: app_cli.DevApp, b: app_cli.DevApp) -> bool {
     if a.secrets.key != b.secrets.key
         || list.len(a.secrets.required) != list.len(b.secrets.required)
-        || list.len(a.places) != list.len(b.places) {
+        || list.len(a.places) != list.len(b.places)
+        || entry_key(a) != entry_key(b) {
         return false
     }
     for i in 0u64 .. list.len(a.secrets.required) {
@@ -989,4 +1309,11 @@ fn same_places(a: app_cli.DevApp, b: app_cli.DevApp) -> bool {
         }
     }
     true
+}
+
+fn entry_key(app: app_cli.DevApp) -> Option[String] {
+    match view app.entry {
+        Some(entry) => Some(clone(entry.key)),
+        None => None,
+    }
 }

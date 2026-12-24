@@ -291,7 +291,7 @@ fn a_signal_sent_to_the_command_line_reaches_the_program_it_runs(root: Dir, x: E
     let _ = cli.pass(s, "lock app")
     let _ = cli.pass(s, "build app -o stopper.image")
     for line in ["launcher run stopper.image", "run app --package-store packages"] {
-        for signal in [SigTerm, SigInt] {
+        for (signal, edits) in [(SigTerm, true), (SigInt, false)] {
             let Spawned(
                 take child,
                 _,
@@ -1828,4 +1828,101 @@ fn an_app_gives_a_program_its_function_and_its_root_limit(root: Dir, x: Exec) wa
         cli.contains(line, ran.err, "its package's manifest sets it to 50331648")
     }
     assert(!cli.exists(s, "refused"))
+}
+
+const FOREGROUND: String =
+    #|pub fn main(given: Args, p: Process, art: Dir, out: Stdout) -> Result[(), Exit] waits {
+    #|    let _ = art
+    #|    let _ = stdout.write(out, "1\n")
+    #|    if args.len(given) == 0 {
+    #|        host.stopped(p)
+    #|    }
+    #|    Error(Exit(status: 7))
+    #|}
+    #|
+
+// Reads until the output holds `want`, and returns what follows it.
+fn read_past(mut pipe: ReadHalf, take unread: String, want: String) -> String waits {
+    let mut seen = take unread
+    loop {
+        if let Some((_, rest)) = string.split_once(seen, want) {
+            return clone(rest)
+        }
+        let mut chunk: Bytes = list.with_capacity(4096)
+        let Ok(got) = host.recv_bounded(mut pipe, mut chunk, 4096, Never) else {
+            fail("cannot read the session")
+        }
+        if got == 0 {
+            fail("the session ended before it said \(want)\n\(seen)")
+        }
+        let Some(text) = string.view_utf8(chunk) else {
+            fail("the session wrote split or invalid UTF-8")
+        }
+        string.push(mut seen, text)
+    }
+}
+
+/// oracle: docs/spec/app.md, APP-4 and APP-6: `dev` gives its foreground program the signals and
+/// the exit status, rebuilds it on an edit without running it again, and stops what it owns.
+/// bug: An edit or a broken edit ends or reruns the program, a signal stops the session instead
+/// of the program, or the session reports its own status.
+@test
+fn hirsel_dev_runs_a_foreground_program_to_its_own_end(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "app-dev")
+    cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"show\"])\n")
+    cli.put(
+        s,
+        "ws/app.hirsel",
+        "pub fn compose() -> app.App {\n    let show = app.program(\"show\", \"show\")\n    app.new(\"shown\", [app.entry(show), app.assets(show, \"art\", \"art\")])\n}\n",
+    )
+    cli.put(
+        s,
+        "ws/show/hirsel.hdata",
+        "pkg_v1.Package(name: \"local/show\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Args, Process, ReadOnlyDir(\"art\"), Stdout]))))\n",
+    )
+    cli.put(s, "ws/show/main.hirsel", FOREGROUND)
+    cli.put(s, "ws/art/a.txt", "")
+    cli.put(s, "art/a.txt", "")
+    let _ = cli.pass(s, "lock ws")
+    let ran = cli.run_as(s, "hirsel", "dev ws -- now")
+    if ran.status != 7 || ran.out != "1\n" {
+        fail("dev exited \(ran.status)\n\(ran.out)\(ran.err)")
+    }
+    for (signal, edits) in [(SigTerm, true), (SigInt, false)] {
+        let Spawned(
+            take child,
+            _,
+            Some(take stdout),
+            Some(take stderr),
+        ) = cli.start(s, "hirsel", "dev ws") else {
+            fail("missing pipes")
+        }
+        let mut p = take child
+        let mut out = take stdout
+        let mut err = take stderr
+        let _ = port_of(mut out)
+        if edits {
+            cli.put(s, "ws/show/main.hirsel", cli.replace_all(FOREGROUND, "status: 7", "status: 8"))
+            let rest = read_past(mut err, "", "restart_needed")
+            cli.put(
+                s,
+                "ws/show/main.hirsel",
+                cli.replace_all(FOREGROUND, "status: 7", "status: no"),
+            )
+            let _ = read_past(mut err, take rest, "main.hirsel")
+            cli.put(s, "ws/show/main.hirsel", FOREGROUND)
+        }
+        let Ok(_) = exec.signal(mut p, signal) else {
+            fail("cannot signal the session")
+        }
+        // Both pipes end only when no process of the session is left.
+        cli.same("stdout after the program started", cli.drain(take out), "")
+        let said = cli.drain(take err)
+        match exec.wait(mut p, Never) {
+            Ok(Exited(7)) => {},
+            Ok(Exited(n)) => fail("dev exited \(n), want the program's 7\n\(said)"),
+            Ok(Signalled(n)) => fail("dev died of signal \(n)\n\(said)"),
+            Error(_) => fail("cannot wait for dev"),
+        }
+    }
 }

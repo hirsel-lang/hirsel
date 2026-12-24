@@ -1597,7 +1597,9 @@ For an App, dev starts one development host beside itself and publishes the sele
 Places to it as one release. Each edit that changes the checked plan's inputs publishes the
 next release. A failed check or a refused release is reported and the last release keeps
 serving. `--no-reload` publishes once, and exits 1 when that release does not serve.
-HUP, INT, QUIT and TERM stop the host. When it stops cleanly, dev exits 0.
+HUP, INT, QUIT and TERM stop the host. When it stops cleanly, dev exits 0. With a foreground
+program the signals go to that program, and dev stops the host and exits with its status when it
+ends.
 
 Dev holds the App's state directory through that host, which locks it while it runs. A
 second session and the App's [`hirsel secret`](app.md) verbs refuse a locked App. Dev reads its
@@ -1607,7 +1609,8 @@ Exec and Foreign grants, new classes and migrations, which it reports as held.
 
 An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
 refuses the other options, a selected job or local program, a site, an interface binding
-between members, a policy and a readiness rule before it starts the host.
+between members, a policy and a readiness rule before it starts the host. A foreground program
+can take the HTTP address of one Place. Dev refuses any other address it asks for.
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
 manifest does not set.
 It also refuses an `app.grants` that leaves out a grant the Place's manifest declares, because
@@ -1683,8 +1686,10 @@ Typed endpoint bindings in [`app.hirsel`](app.md#app-4-invocation-capability-che
 selected member's or published site's bound address or origin to its consumers.
 Program arguments after `--` require one selected Place and follow its member arguments.
 Among them, an argument that is exactly `{listen}` becomes the Place's own public address
-and one that is exactly `{origin}` becomes `http://` followed by it, so
-`hirsel dev -- --origin {origin}` admits the page dev serves. A member runs in its
+and one that is exactly `{origin}` becomes `http://` followed by it. In an App session with a
+foreground program, they go to that program instead and need no selected Place. As `hirsel deploy`
+does, dev adds `--origin` and the Place's own public origin after a Place's arguments, which
+admits the page dev serves. A member runs in its
 package directory, wherever `hirsel dev` was started, unless
 [`app.workdir`](app.md#app-1-one-value-in-ordinary-hirsel) names another directory relative
 to the workspace root; its relative directory grants resolve there.
