@@ -2234,8 +2234,9 @@ differences:
   the caller's working directory, and the review shows the absolute path of a directory. So
   `Dir(".")` asks when the command is given from outside the workspace.
 - The rows hold the values that `--set` and `--rebind-dir` give.
-- A grant that `--grant` approves is not asked about. Where `--grant` or `--dir` replaces the
-  manifest's grants, only `Foreign` asks.
+- A grant that `--grant` approves is not asked about, except that `run` of a program with
+  `HostExec` still asks and lists every `Secret` supplied via `--grant` in the review. Where
+  `--grant` or `--dir` replaces the manifest's grants, only `Foreign` asks.
 - `run` refuses a program with `Disclose`, or with both `HostExec` and fixed `Exec` profiles,
   without asking.
 - Nothing asks for a `.hirsel` file, or for a build with `--recipe`, `--inputs`, `--workspace`,
