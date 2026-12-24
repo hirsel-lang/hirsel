@@ -491,6 +491,8 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   | ASCII case mapping, `string.scalar_count` | bytes | 64 | 0 |
   | `crc32.update_bytes`, `crc32c.update` | `input` | 4096 | 0 |
   | `crc64nvme.update`, `check.xxh3_stripes`, `check.xxh3_blocks` | `input`, `b` | 2048 | 0 |
+  | `crc32c.combine` | none | 1 | 64 |
+  | `crc64nvme.combine` | none | 1 | 128 |
   | `sha1.blocks`, `sha1.compress`, `sha256.blocks` | bytes (`64 × count` for blocks) | 256 | 0 |
   | `sha512.blocks` | `128 × count` | 32 | 0 |
   | `secret.aead_seal`, `aead_open`, `wrap`, `unwrap` | `aad` plus `plain` or `sealed`; the bytes of `s`; `blob` | 256 | 1 |
