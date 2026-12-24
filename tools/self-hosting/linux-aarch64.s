@@ -4626,6 +4626,97 @@
     .asciz "/proc/self/statm"
     .balign 4, 0
 
+// dir_overlaps(dir, root, up) compares two open directories, the second one climbed `up`
+// levels first. It returns 1 when one is the other or lies above it, 0 when neither does, or an
+// errno. Each step up is found by identity, so no link or name decides.
+.macro up_stat fd, count
+    mov x9, \count
+    cmp x9, #1365
+    b.hs .Loverlap_deep
+    add x1, sp, #256
+    mov x10, x1
+    mov w11, #46
+    strb w11, [x10], #1
+    mov w11, #0x2e2f                 // "/.."
+    movk w11, #0x2e, lsl #16
+.Lup\@:
+    cbz x9, .Lup_end\@
+    str w11, [x10], #3
+    sub x9, x9, #1
+    b .Lup\@
+.Lup_end\@:
+    strb wzr, [x10]
+    mov x0, \fd
+    mov w2, #0x800                   // AT_NO_AUTOMOUNT
+    mov w3, #0x1100                  // STATX_INO | STATX_MNT_ID
+    mov x4, sp
+    mov x8, #291
+    svc #0
+    tbnz x0, #63, .Loverlap_done
+    ldr w9, [sp]
+    mov w10, #0x1100
+    and w9, w9, w10
+    cmp w9, w10
+    b.ne .Loverlap_unknown
+.endm
+.section .text.dir_overlaps,"ax"
+    keep 25
+    enter_frame 4096
+    sub sp, sp, #288
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov x22, #0
+    mov x23, #0
+.Loverlap_pass:
+    up_stat x20, x21
+    ldr x24, [sp, #136]              // device
+    ldr x25, [sp, #32]               // inode
+    mov x9, #-1
+    str x9, [sp, #4352]
+.Loverlap_step:
+    up_stat x19, x22
+    ldr x9, [sp, #136]
+    ldr x10, [sp, #32]
+    ldr x11, [sp, #144]              // mount
+    cmp x9, x24
+    ccmp x10, x25, #0, eq
+    b.eq .Loverlap_found
+    ldr x12, [sp, #4352]
+    ldr x13, [sp, #4360]
+    ldr x14, [sp, #4368]
+    cmp x9, x12
+    ccmp x10, x13, #0, eq
+    ccmp x11, x14, #0, eq
+    b.eq .Loverlap_top
+    str x9, [sp, #4352]
+    str x10, [sp, #4360]
+    str x11, [sp, #4368]
+    add x22, x22, #1
+    b .Loverlap_step
+.Loverlap_top:
+    cbnz x23, .Loverlap_clear
+    mov x23, #1
+    mov x9, x19
+    mov x19, x20
+    mov x20, x9
+    mov x22, x21
+    mov x21, #0
+    b .Loverlap_pass
+.Loverlap_clear:
+    mov x0, #0
+    b .Loverlap_done
+.Loverlap_found:
+    mov x0, #1
+    b .Loverlap_done
+.Loverlap_deep:
+    mov x0, #-36
+    b .Loverlap_done
+.Loverlap_unknown:
+    mov x0, #-95
+.Loverlap_done:
+    leave_frame
+
 // memory_cache(words): the name's bytes and length, the bytes held, whether there is a cap
 // and the cap. A row is the first 32 bytes of the name, their length and those three words.
 .section .text.memory_cache,"ax"

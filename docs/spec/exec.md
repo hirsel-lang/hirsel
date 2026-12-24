@@ -301,6 +301,24 @@ matches supplies them. Such a profile also passes no program option and no varia
 a reserved name. The launcher opens the helper by its path after the runtime has checked it,
 so a launcher that does not check the SHA-256 itself can start a file replaced in between.
 
+A program that starts a bundled helper holds no writable directory that is its installation
+root, holds that root or lies beneath it, and neither does the helper. The start compares
+each open directory with the installation, so a symbolic link to one is found:
+
+- The program's start checks the directories granted to it, then those that its helpers
+  declare, each resolved from the working directory. The helper's own start checks the
+  helper's directories again, from its own image.
+- An overlap ends the start with status 103 before `main`:
+  ``not started: writable directory `PATH` of NAME overlaps the installation``. `NAME` is the
+  entry function or the helper. When the two cannot be compared, for example because a parent
+  directory cannot be searched, the line ends `cannot be compared with the installation`.
+- A missing directory may be created before it is compared, so a refused start can leave an
+  empty directory behind.
+- The comparison follows parent directories. It does not find a directory of the installation,
+  or one that holds the installation, that is also mounted at another place. A helper behind a
+  launcher that shows it another file system checks what it sees there.
+- A read-only directory is not checked.
+
 On macOS a program that starts a bundled helper needs `Tasks` or a scoped grant.
 
 #### Installed policies

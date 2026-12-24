@@ -5342,3 +5342,104 @@
 .Lcreate_done:
     leave
     finish rbx
+
+# dir_overlaps(dir, root, up) compares two open directories, the second one climbed `up`
+# levels first. It returns 1 when one is the other or lies above it, 0 when neither does, or an
+# errno. Each step up is found by identity, so no link or name decides.
+.macro up_stat fd, count
+    mov rcx, \count
+    cmp rcx, 1365
+    jae .Loverlap_deep
+    lea rsi, [rsp+256]
+    mov rdx, rsi
+    mov eax, 46
+    mov [rdx], al
+    add rdx, 1
+    mov eax, 0x2e2e2f                 # "/.."
+.Lup\@:
+    test rcx, rcx
+    jz .Lup_end\@
+    mov [rdx], eax
+    add rdx, 3
+    sub rcx, 1
+    jmp .Lup\@
+.Lup_end\@:
+    xor eax, eax
+    mov [rdx], al
+    mov rdi, \fd
+    mov edx, 0x800                    # AT_NO_AUTOMOUNT
+    mov r10d, 0x1100                  # STATX_INO | STATX_MNT_ID
+    mov r8, rsp
+    mov eax, 332
+    syscall
+    test rax, rax
+    js .Loverlap_done
+    mov ecx, 0x1100
+    and ecx, [rsp]
+    cmp ecx, 0x1100
+    jne .Loverlap_unknown
+.endm
+.section .text.dir_overlaps,"ax"
+    keep rbx, r12, r13, r15
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4416
+    mov rbx, rdi
+    mov r13, rsi
+    mov r15, rdx
+    xor r12d, r12d
+    mov [rbp-8], r12
+.Loverlap_pass:
+    up_stat r13, r15
+    mov rax, [rsp+136]                # device
+    mov [rbp-16], rax
+    mov rax, [rsp+32]                 # inode
+    mov [rbp-24], rax
+    mov QWORD PTR [rbp-32], -1
+.Loverlap_step:
+    up_stat rbx, r12
+    mov rax, [rsp+136]
+    mov rcx, [rsp+32]
+    mov rdx, [rsp+144]                # mount
+    cmp rax, [rbp-16]
+    jne .Loverlap_other
+    cmp rcx, [rbp-24]
+    je .Loverlap_found
+.Loverlap_other:
+    cmp rdx, [rbp-32]
+    jne .Loverlap_up
+    cmp rax, [rbp-40]
+    jne .Loverlap_up
+    cmp rcx, [rbp-48]
+    je .Loverlap_top
+.Loverlap_up:
+    mov [rbp-32], rdx
+    mov [rbp-40], rax
+    mov [rbp-48], rcx
+    add r12, 1
+    jmp .Loverlap_step
+.Loverlap_top:
+    mov rax, [rbp-8]
+    test rax, rax
+    jnz .Loverlap_clear
+    mov QWORD PTR [rbp-8], 1
+    mov rax, rbx
+    mov rbx, r13
+    mov r13, rax
+    mov r12, r15
+    xor r15d, r15d
+    jmp .Loverlap_pass
+.Loverlap_clear:
+    xor eax, eax
+    jmp .Loverlap_done
+.Loverlap_found:
+    mov eax, 1
+    jmp .Loverlap_done
+.Loverlap_deep:
+    mov rax, -36
+    jmp .Loverlap_done
+.Loverlap_unknown:
+    mov rax, -95
+.Loverlap_done:
+    leave
+    finish r15, r13, r12, rbx

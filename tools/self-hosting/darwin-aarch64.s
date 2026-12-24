@@ -3513,6 +3513,89 @@
     ldp x29, x30, [sp], #16
     finish
 
+// dir_overlaps(dir, root, up) compares two open directories, the second one climbed `up`
+// levels first. It returns 1 when one is the other or lies above it, 0 when neither does, or an
+// errno. Each step up is found by identity, so no link or name decides.
+.macro up_stat fd, count
+    mov x9, \count
+    cmp x9, #341
+    b.hs .Loverlap_deep
+    add x1, sp, #144
+    mov x10, x1
+    mov w11, #46
+    strb w11, [x10], #1
+    mov w11, #0x2e2f                 // "/.."
+    movk w11, #0x2e, lsl #16
+.Lup\@:
+    cbz x9, .Lup_end\@
+    str w11, [x10], #3
+    sub x9, x9, #1
+    b .Lup\@
+.Lup_end\@:
+    strb wzr, [x10]
+    mov w0, \fd
+    mov x2, sp
+    mov w3, #0
+    bl fstatat
+    cbnz w0, .Loverlap_errno
+.endm
+.section .text.dir_overlaps,"ax"
+    keep 25
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #1200
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov x22, #0
+    mov x23, #0
+.Loverlap_pass:
+    up_stat w20, x21
+    ldr w24, [sp]                    // device
+    ldr x25, [sp, #8]                // inode
+    mov x9, #-1
+    str x9, [sp, #1184]
+.Loverlap_step:
+    up_stat w19, x22
+    ldr w9, [sp]
+    ldr x10, [sp, #8]
+    cmp x9, x24
+    ccmp x10, x25, #0, eq
+    b.eq .Loverlap_found
+    ldr x12, [sp, #1184]
+    ldr x13, [sp, #1192]
+    cmp x9, x12
+    ccmp x10, x13, #0, eq
+    b.eq .Loverlap_top
+    str x9, [sp, #1184]
+    str x10, [sp, #1192]
+    add x22, x22, #1
+    b .Loverlap_step
+.Loverlap_top:
+    cbnz x23, .Loverlap_clear
+    mov x23, #1
+    mov x9, x19
+    mov x19, x20
+    mov x20, x9
+    mov x22, x21
+    mov x21, #0
+    b .Loverlap_pass
+.Loverlap_clear:
+    mov x0, #0
+    b .Loverlap_done
+.Loverlap_found:
+    mov x0, #1
+    b .Loverlap_done
+.Loverlap_deep:
+    mov x0, #-36
+    b .Loverlap_done
+.Loverlap_errno:
+    create_error
+.Loverlap_done:
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish
+
 // dir_create_private(dir, path) and dir_create_readonly(dir, path) atomically create a
 // write-only handle beneath a writable Dir. The one openat sets the final mode, subject to
 // umask, and O_EXCL refuses any existing name, a link included.
