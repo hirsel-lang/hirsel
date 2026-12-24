@@ -1944,7 +1944,7 @@ shows one row for each of these grants, after the App has narrowed them:
 | Grant | Asks |
 |---|---|
 | `Dir`, `ReadOnlyDir` and their views | When the real path, with symbolic links and `..` resolved, lies outside the workspace. A writable directory that is, holds or lies in a `.git`, and any directory inside one, asks as well. Nested repositories are not searched for. If the workspace is `/`, the home directory or a parent of it, every directory asks. |
-| `Exec` | Always, with a row for each profile: image, `argv0`, argument forms, environment names, directories and terminal use. A profile that takes arguments its policy does not fix is marked `full access as you`. |
+| `Exec` | Always, with a row for each profile: image, `argv0`, argument forms, environment names, directories and whether the program may give it a terminal, which is a new one and never the caller's. A profile that takes arguments its policy does not fix is marked `full access as you`. |
 | `Foreign` | Always, with the archive's SHA-256 and its system libraries. |
 | `Clock`, `Random`, `Tasks`, `Telemetry`, `Cores`, `Process`, `Args`, `InstalledDir` and the standard streams | Never. |
 | Any other grant, loopback `Net` included | Always. |
