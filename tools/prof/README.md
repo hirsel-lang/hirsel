@@ -129,8 +129,11 @@ Ctrl-C ends the program, and what it allocated until then is saved.
 Darwin `self-check --out FILE` samples the calling thread. Darwin
 `attach PID --duration SECONDS --out FILE` requires Mach task access, which
 macOS refuses unless the profiler or the target has the entitlement for it. It then says
-so and exits 2. The capture samples the first enumerated thread. The walk follows up to 14
-frame records and stores raw addresses. Darwin offline input paths are relative to the
+so and exits 2. The capture samples the first enumerated thread, whether it runs or waits.
+Pauses of a millisecond last longer than that, so each sample stands for the time since the
+one before it. The capture keeps the newest 131,072 samples, over two minutes, and counts the
+rest as lost. The oldest one kept then stands for a millisecond. The walk
+follows up to 14 frame records and stores raw addresses. Darwin offline input paths are relative to the
 working directory. Use a fresh output name on every platform.
 
 ## Linux sampling and detached debug

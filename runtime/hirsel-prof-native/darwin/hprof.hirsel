@@ -1,7 +1,7 @@
 // HPROF format version 5 as consumed by core/hosts/prof_image/hprof_format.hirsel.
 // Input records contain continuous ns, depth and 1..14 leaf-first PCs.
-// Allow 1024 fixed bytes plus 2048 per record. Each function, frame
-// and callsite triple takes at most 105 bytes and the sample takes 85.
+// Allow 1024 fixed bytes plus 4096 per record. The file takes at most 105 bytes
+// for each PC and 85 for each sample. The rest holds the tables of `prof_intern`.
 @private_kernel
 fn prof_div(value: u64, divisor: u64) -> u64 noalloc {
     let mut i = 64
@@ -91,6 +91,32 @@ fn prof_address(p: u64, id: u64, pc: u64) noalloc {
     rt.store16(p + 43, 0x6576)
 }
 
+// The number, from 1, of the pair (a, b). `rows` holds how many pairs there are, and pair n
+// at rows + 16 * n. `slots` is a zeroed hash table of mask + 1 of those numbers.
+@private_kernel
+fn prof_intern(rows: u64, slots: u64, mask: u64, a: u64, b: u64) -> u64 noalloc {
+    let h = (a ^ (b << 40) ^ (b >> 24)) * 0x9e3779b97f4a7c15
+    let mut at = h >> 32
+    let mut id = 0
+    while id == 0 {
+        let slot = slots + (at & mask) * 8
+        let n = rt.load64(slot)
+        if n == 0 {
+            id = rt.load64(rows) + 1
+            rt.store64(rows, id)
+            rt.store64(rows + 16 * id, a)
+            rt.store64(rows + 16 * id + 8, b)
+            rt.store64(slot, id)
+        } else if rt.load64(rows + 16 * n) == a && rt.load64(rows + 16 * n + 8) == b {
+            id = n
+        }
+        at = at + 1
+    }
+    id
+}
+
+// If r + 144 holds when sampling started, r + 152 holds when it ended, and each sample
+// stands for the time since the one before it, however late it came.
 @private_kernel
 fn prof_snapshot(r: u64, out: u64) -> u64 noalloc {
     let capacity = rt.load64(r + 8)
@@ -108,6 +134,32 @@ fn prof_snapshot(r: u64, out: u64) -> u64 noalloc {
         frames = frames + rt.load64(rec + 8)
         i = i + 1
     }
+    // Equal PCs share a function and a frame, and equal stacks a callsite.
+    let mut slots = 1
+    while slots < frames * 2 {
+        slots = slots << 1
+    }
+    let leaves = out + 1024 + frames * 112 + count * 88
+    let pcs = leaves + count * 8
+    let sites = pcs + 16 + frames * 16
+    let by_pc = sites + 16 + frames * 16
+    let by_site = by_pc + slots * 8
+    rt.store64(pcs, 0)
+    rt.store64(sites, 0)
+    rt.zero(by_pc, slots * 16)
+    i = 0
+    while i < count {
+        let rec = base + ((head - count + i) & (capacity - 1)) * 128
+        let mut depth = rt.load64(rec + 8)
+        let mut site = 0
+        while depth > 0 {
+            let pc = prof_intern(pcs, by_pc, slots - 1, rt.load64(rec + 8 + depth * 8), 0)
+            site = prof_intern(sites, by_site, slots - 1, pc, site)
+            depth = depth - 1
+        }
+        rt.store64(leaves + i * 8, site)
+        i = i + 1
+    }
     prof_magic(out)
     let meta = out + 20
     let mut start = 0
@@ -115,6 +167,16 @@ fn prof_snapshot(r: u64, out: u64) -> u64 noalloc {
     if count > 0 {
         start = rt.load64(base + ((head - count) & (capacity - 1)) * 128)
         duration = rt.load64(base + ((head - 1) & (capacity - 1)) * 128) - start
+    }
+    let mut hz = prof_div(1000000000, rt.load64(r + 64))
+    let mut before = 0
+    if rt.load64(r + 144) != 0 {
+        start = rt.load64(r + 144)
+        duration = rt.load64(r + 152) - start
+        hz = prof_div(head * 1000000000, duration)
+        if head == count {
+            before = start
+        }
     }
     let mut entry = meta + 16
     // hprof_version
@@ -162,7 +224,7 @@ fn prof_snapshot(r: u64, out: u64) -> u64 noalloc {
     entry = meta_counter(entry, count)
     // freq_hz
     entry = meta_key(entry, 7, 0x7a685f71657266, 0, 0)
-    entry = meta_counter(entry, prof_div(1000000000, rt.load64(r + 64)))
+    entry = meta_counter(entry, hz)
     // duration_ns
     entry = meta_key(entry, 11, 0x6e6f697461727564, 0x736e5f, 0)
     entry = meta_counter(entry, duration)
@@ -177,56 +239,77 @@ fn prof_snapshot(r: u64, out: u64) -> u64 noalloc {
     rt.store32(threads + 24, rt.load64(r + 128))
     rt.store32(threads + 28, rt.load64(r + 24))
     rt.zero(threads + 32, 13)
-    let f = functions + 16 + frames * 45
-    prof_section(functions, 4, f, frames)
-    let calls = f + 16 + frames * 31
-    let samples = calls + 16 + frames * 29 - count * 8
-    prof_section(f, 5, calls, frames)
-    prof_section(calls, 6, samples, frames)
-    let mut frame = f + 16
-    let mut site = calls + 16
+    let mut id = 1
+    let mut p = functions + 16
+    while id <= rt.load64(pcs) {
+        prof_address(p, id, rt.load64(pcs + 16 * id))
+        p = p + 45
+        id = id + 1
+    }
+    prof_section(functions, 4, p, id - 1)
+    let f = p
+    p = f + 16
+    id = 1
+    while id <= rt.load64(pcs) {
+        rt.store64(p, id)
+        rt.store16(p + 8, 256)
+        rt.store64(p + 10, rt.load64(pcs + 16 * id))
+        rt.store8(p + 18, 1)
+        rt.store64(p + 19, id)
+        rt.zero(p + 27, 4)
+        p = p + 31
+        id = id + 1
+    }
+    prof_section(f, 5, p, id - 1)
+    let calls = p
+    p = calls + 16
+    id = 1
+    while id <= rt.load64(sites) {
+        let parent = rt.load64(sites + 16 * id + 8)
+        rt.store64(p, id)
+        rt.store8(p + 8, 0)
+        if parent != 0 {
+            rt.store8(p + 8, 1)
+            rt.store64(p + 9, parent)
+            p = p + 8
+        }
+        let mut depth = 0
+        let mut up = parent
+        while up != 0 {
+            depth = depth + 1
+            up = rt.load64(sites + 16 * up + 8)
+        }
+        rt.store64(p + 9, rt.load64(sites + 16 * id))
+        rt.store32(p + 17, depth)
+        p = p + 21
+        id = id + 1
+    }
+    prof_section(calls, 6, p, id - 1)
+    let samples = p
     let mut row = samples + 16
-    let mut id = 0
     i = 0
     while i < count {
         let rec = base + ((head - count + i) & (capacity - 1)) * 128
-        let mut depth = 0
-        let n = rt.load64(rec + 8)
-        while depth < n {
-            id = id + 1
-            let pc = rt.load64(rec + 8 + (n - depth) * 8)
-            prof_address(functions + 16 + (id - 1) * 45, id, pc)
-            rt.store64(frame, id)
-            rt.store16(frame + 8, 256)
-            rt.store64(frame + 10, pc)
-            rt.store8(frame + 18, 1)
-            rt.store64(frame + 19, id)
-            rt.zero(frame + 27, 4)
-            frame = frame + 31
-            rt.store64(site, id)
-            if depth == 0 {
-                rt.store8(site + 8, 0)
-            } else {
-                rt.store8(site + 8, 1)
-                rt.store64(site + 9, id - 1)
-                site = site + 8
-            }
-            rt.store64(site + 9, id)
-            rt.store32(site + 17, depth)
-            site = site + 21
-            depth = depth + 1
+        let when = rt.load64(rec)
+        let period = if before == 0 {
+            rt.load64(r + 64)
+        } else {
+            when - before
+        }
+        if rt.load64(r + 144) != 0 {
+            before = when
         }
         rt.store64(row, i + 1)
-        rt.store64(row + 8, rt.load64(rec))
+        rt.store64(row + 8, when)
         rt.store64(row + 16, 1)
         rt.store16(row + 24, 0)
-        rt.store64(row + 26, id)
+        rt.store64(row + 26, rt.load64(leaves + i * 8))
         rt.store64(row + 34, rt.load64(rec + 16))
         // wall-clock, host, sampled
         rt.store32(row + 42, 10)
         rt.store64(row + 46, 0x6f6c632d6c6c6177)
         rt.store16(row + 54, 0x6b63)
-        rt.store64(row + 56, rt.load64(r + 64))
+        rt.store64(row + 56, period)
         rt.store32(row + 64, 4)
         rt.store32(row + 68, 0x74736f68)
         rt.store32(row + 72, 7)
