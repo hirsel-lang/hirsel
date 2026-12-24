@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -403,7 +404,15 @@ static uint8_t ring_rebind(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
     Word rc = hirsel_core_direct_reactor(ctx, 1, NULL);
-    if (rc == (Word)-ENOSYS || rc == (Word)-EPERM || rc == (Word)-EOPNOTSUPP) return 0;
+    if (rc) fprintf(stderr, "io_uring reactor error=%ld\n", (long)rc);
+    // Every ring of this user counts against one RLIMIT_MEMLOCK, so another process can use it up.
+    struct rlimit locked;
+    assert(!getrlimit(RLIMIT_MEMLOCK, &locked));
+    if (rc == (Word)-ENOSYS || rc == (Word)-EPERM || rc == (Word)-EOPNOTSUPP
+        || (rc == (Word)-ENOMEM && locked.rlim_cur != RLIM_INFINITY)) {
+        puts("io_uring is unavailable; its listener rebind was not checked");
+        return 0;
+    }
     assert(!rc);
     rebind(ctx);
     return 0;
