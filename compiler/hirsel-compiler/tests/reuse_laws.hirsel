@@ -2,7 +2,8 @@
 // offset from it either way, and an offset only the run knows. The expected value comes
 // from the same accesses on plain bytes.
 
-// One access: `value` picks what a store writes.
+// One access: `value` picks what a store writes. A store of 16 bytes copies the two words
+// from word `value` of the slot on.
 type Access {
     store: bool,
     root: u64,
@@ -30,7 +31,7 @@ fn next_random(mut x: u64) -> u64 {
 
 // The words of the slot each root leaves in reach: the base, the far base, back from it
 // to the base, and the base moved by up to two words.
-fn random_accesses(mut x: u64, n: u64) -> List[Access] {
+fn random_accesses(mut x: u64, n: u64, copies: bool) -> List[Access] {
     let reach = [6u64, 4u64, 6u64, 4u64]
     let mut out: List[Access] = list.new()
     for _ in 0u64 .. n {
@@ -38,6 +39,21 @@ fn random_accesses(mut x: u64, n: u64) -> List[Access] {
         let width = 1u64 << (next_random(mut x) % 4)
         // Few enough places that accesses meet.
         let word = next_random(mut x) % 3 % reach[root]
+        if copies && next_random(mut x) % 3 == 0 {
+            let from = next_random(mut x) % 5
+            list.push(
+                mut out,
+                Access(
+                    store: true,
+                    root: root,
+                    offset: word * 8,
+                    width: 16,
+                    signed: false,
+                    value: from,
+                ),
+            )
+            continue
+        }
         list.push(
             mut out,
             Access(
@@ -51,6 +67,10 @@ fn random_accesses(mut x: u64, n: u64) -> List[Access] {
         )
     }
     out
+}
+
+fn whole_word(store: bool, at: u64) -> Access {
+    Access(store: store, root: 0, offset: at * 8, width: 8, signed: false, value: 0)
 }
 
 fn fresh(mut w: Written) -> u64 {
@@ -75,6 +95,20 @@ fn address_of(mut w: Written, root: u64, a: Access) -> u64 {
 fn write_accesses(mut w: Written, steps: List[Access], roots: List[u64], sum: u64) -> u64 {
     let mut sum = sum
     for a in steps {
+        if a.width == 16 {
+            let mut held: List[u64] = list.new()
+            for i in 0u64 .. 2 {
+                let at = address_of(mut w, roots[0], whole_word(false, a.value + i))
+                let v = fresh(mut w)
+                w.code = "\(w.code)  address a\(at)\n  v\(v) = read a\(at)\n"
+                list.push(mut held, v)
+            }
+            for i in 0u64 .. 2 {
+                let at = address_of(mut w, roots[a.root], whole_word(true, a.offset / 8 + i))
+                w.code = "\(w.code)  address a\(at)\n  store a\(at), v\(held[i])\n"
+            }
+            continue
+        }
         let at = address_of(mut w, roots[a.root], a)
         if a.store {
             let value = match a.value {
@@ -112,7 +146,12 @@ fn model_accesses(
             _ => 0,
         }
         let at = root + a.offset
-        if a.store {
+        if a.width == 16 {
+            let held = clone(memory)
+            for i in 0u64 .. 16 {
+                memory[at + i] = held[a.value * 8 + i]
+            }
+        } else if a.store {
             let value = match a.value {
                 0 => sum,
                 1 => first,
@@ -148,7 +187,7 @@ fn reuse_body(groups: List[List[Access]]) -> ir.Body {
     let roots: List[u64] = [base, far, back, moved]
     let mut word = 1u64
     for i in 0u64 .. REUSE_WORDS {
-        let whole = Access(store: true, root: 0, offset: i * 8, width: 8, signed: false, value: 0)
+        let whole = whole_word(true, i)
         let at = address_of(mut w, base, whole)
         let (k, n) = (fresh(mut w), fresh(mut w))
         w
@@ -209,15 +248,12 @@ fn reused_words_are_the_words_memory_holds() {
         let mut groups: List[List[Access]] = list.new()
         for _ in 0u64 .. 5 {
             let n = next_random(mut x) % 7
-            list.push(mut groups, random_accesses(mut x, n))
+            list.push(mut groups, random_accesses(mut x, n, false))
         }
-        let mut last = random_accesses(mut x, 3)
+        let mut last = random_accesses(mut x, 3, false)
         // Read every word back, so no store that mattered can go.
         for i in 0u64 .. REUSE_WORDS {
-            list.push(
-                mut last,
-                Access(store: false, root: 0, offset: i * 8, width: 8, signed: false, value: 0),
-            )
+            list.push(mut last, whole_word(false, i))
         }
         list.push(mut groups, take last)
         let raw = reuse_body(groups)
@@ -251,6 +287,50 @@ fn reused_words_are_the_words_memory_holds() {
         }
     }
     assert(fewer == 60)
+}
+
+// The passes run again on a body that already holds whole vectors, as they do on a recipe's.
+@test
+fn reused_words_see_the_whole_vectors_that_cross_them() {
+    let mut x = 88172645463325252u64
+    let mut vectors = 0u64
+    for _ in 0u64 .. 60 {
+        let mut groups: List[List[Access]] = list.new()
+        for _ in 0u64 .. 5 {
+            let n = next_random(mut x) % 7
+            list.push(mut groups, random_accesses(mut x, n, true))
+        }
+        let mut last = random_accesses(mut x, 3, true)
+        for i in 0u64 .. REUSE_WORDS {
+            list.push(mut last, whole_word(false, i))
+        }
+        list.push(mut groups, take last)
+        let raw = with_whole_vectors(reuse_body(groups))
+        if raw.packed.len != 0 {
+            vectors += 1
+        }
+        let b = match lower.settled(take raw) {
+            Ok(take b) => take b,
+            Error(take e) => fail(ir.diagnostic(take e)),
+        }
+        let arm = arm_plan_of(b)
+        assert(direct_check.arm_plan(b, arm) == Ok(()))
+        let mut members: List[member.Member] = list.new()
+        match direct_aarch64.encode(arm, 0, 0) {
+            Ok(take m) => list.push(mut members, take m),
+            Error(_) => fail("encoding refused"),
+        }
+        let linked = clean(take members)
+        for moved in 0u64 .. 3 {
+            for turns in 0u64 .. 4 {
+                let first = next_random(mut x)
+                let want = reuse_model(groups, moved, first, turns)
+                let args: List[u64] = [moved, first, turns]
+                assert(returned(execute(linked.image, linked.starts[0], args, 100))[0] == want)
+            }
+        }
+    }
+    assert(vectors > 30)
 }
 
 // One step over the words made so far. A guard goes on only when its comparison holds.
