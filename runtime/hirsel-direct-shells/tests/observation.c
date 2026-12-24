@@ -273,6 +273,31 @@ static uint8_t entry(Word ctx, Word config, uint8_t *out) {
     return 0;
 }
 
+#ifdef __x86_64__
+extern uint8_t hirsel_core_tape_run(Word *, Entry) __attribute__((weak));
+
+// A recording shell starts only a program that brings a recording descriptor
+// and a grant. It refuses a launch that asks for a report, so an unmarked case
+// selects a spawn that never happens, which adds no phase and ends in 105.
+static uint8_t recorded(Word *input, Entry body) {
+    static const uint8_t tasks[16] = {9};
+    Word stack[] = {1, (Word)"observation", 0, 0};
+    Word held = (Word)stack;
+    Word descriptor[32] = {0x3633303043455248, (Word)&held};
+    bool asks = input[5] >> 63;
+    input[5] |= 1UL << 58 | 1UL << 9;
+    input[7] = (Word)tasks;
+    input[8] = 1;
+    input[39] = (Word)descriptor;
+    if (!asks) return hirsel_core_os_run(input, 0, body);
+    assert(hirsel_core_os_run(input, 0, body) == 103);
+    input[5] &= ~(1UL << 63);
+    assert(!setenv("HIRSEL_LOGICAL_CHARGE_MARK", "1", 1));
+    assert(hirsel_core_os_run(input, 0, body) == 105);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     assert(argc == 6);
     worker = !strcmp(argv[1], "units");
@@ -288,6 +313,12 @@ int main(int argc, char **argv) {
     bool region_test = !strcmp(argv[1], "regions");
     bool slab_test = !strcmp(argv[1], "slabs");
     if (!strcmp(argv[1], "points")) return hirsel_core_os_run_with_sources(input, 0, 0, points);
+#ifdef __x86_64__
+    if (hirsel_core_tape_run) {
+        if (slab_test) retired_batch();
+        status = recorded(input, region_test ? regions : slab_test ? slabs : entry);
+    } else
+#endif
     if (region_test) status = hirsel_core_os_run(input, 0, regions);
     else if (slab_test) {
         retired_batch();
