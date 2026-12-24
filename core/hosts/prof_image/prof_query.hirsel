@@ -172,26 +172,34 @@ fn add_class(mut w: ClassWeight, period: u64) -> Result[(), String] {
 }
 
 // The runtime runs C code and guest code on stacks apart from their callers'. Such a stack is
-// whole, and the functions that led to it are on none that the capture has.
+// whole, and the functions that led to it are on none that the capture has, unless the runtime
+// copied them up to the start of their own stack.
 type StacksApart {
     sites: Map[u64, ()],
+    // The sites whose callers were copied in part.
+    cut: Map[u64, ()],
     // The functions that were running in a C call. None of them can be a caller that is missing,
     // since C code does not call back into the program.
     inside: Map[u64, ()],
 }
 
 fn stacks_apart(p: hprof_format.Hprof) -> StacksApart {
-    let mut out = StacksApart(sites: map.new(), inside: map.new())
-    let mut foreign: Map[u64, bool] = map.new()
+    let mut out = StacksApart(sites: map.new(), cut: map.new(), inside: map.new())
+    let mut foreign: Map[u64, String] = map.new()
+    let mut ends: Map[u64, ()] = map.new()
     for f in p.functions {
         if demangle.runs_foreign(f.name) || f.name == "enter_guest" {
-            map.insert(mut foreign, f.id, f.name != "enter_guest")
+            map.insert(mut foreign, f.id, clone(f.name))
+        }
+        if demangle.stack_end(f.name) {
+            map.insert(mut ends, f.id, ())
         }
     }
     if map.is_empty(foreign) {
         return out
     }
     let mut calls: Map[u64, ()] = map.new()
+    let mut rooted: Map[u64, ()] = map.new()
     // A callsite follows its parent.
     for c in p.callsites {
         let function = match hprof_format.find_frame(p, c.frame_id) {
@@ -199,22 +207,35 @@ fn stacks_apart(p: hprof_format.Hprof) -> StacksApart {
             None => None,
         }
         let mut apart = false
+        let mut cut = false
         let mut call = false
+        let mut whole = false
         if let Some(parent) = c.parent_id {
             apart = map.contains(out.sites, parent)
+            cut = map.contains(out.cut, parent)
             call = map.contains(calls, parent)
+            whole = map.contains(rooted, parent)
+        } else if let Some(f) = function {
+            whole = map.contains(ends, f)
         }
         if let Some(f) = function {
-            if let Some(is_call) = option.copied(map.get(foreign, f)) {
-                apart = true
-                call = call || is_call
+            if let Some(name) = map.get(foreign, f) {
+                apart = !whole
+                cut = cut || apart && name == "enter_foreign" && option.is_some(c.parent_id)
+                call = call || name != "enter_guest"
             }
             if call {
                 map.insert(mut out.inside, f, ())
             }
         }
+        if whole {
+            map.insert(mut rooted, c.id, ())
+        }
         if apart {
             map.insert(mut out.sites, c.id, ())
+        }
+        if cut {
+            map.insert(mut out.cut, c.id, ())
         }
         if call {
             map.insert(mut calls, c.id, ())
@@ -228,8 +249,11 @@ type StackEnd: key = Whole | Apart | Failed
 // Whether every function that was running is on the sample's stack, and if not, why. The profiler
 // can't place a contradictory sample, so its stack says nothing.
 fn stack_end(t: StacksApart, s: hprof_format.CpuSampleRow) -> StackEnd noalloc {
-    if s.class == hprof_format.ContradictoryClass
-        || s.unwind_status != "ok" && s.unwind_status != "fiber_root" {
+    if s.class == hprof_format.ContradictoryClass {
+        Failed
+    } else if s.unwind_status == "truncated_stack" && map.contains(t.cut, s.callsite_id) {
+        Apart
+    } else if s.unwind_status != "ok" && s.unwind_status != "fiber_root" {
         Failed
     } else if map.contains(t.sites, s.callsite_id) {
         Apart

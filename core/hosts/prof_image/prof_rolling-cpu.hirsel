@@ -407,6 +407,9 @@ fn default_symbolized() -> image.Symbolized {
     )
 }
 
+// The most callers of a C call that the runtime copies.
+const COPIED_CALLERS: u64 = 16
+
 // The step from a frame whose registers are unknown, by the kernel's list of return addresses.
 // A runtime entry keeps no frame record and never changes the frame pointer, so its body saves the
 // one of the runtime function that called it. The list lacks the return to that function alone.
@@ -417,6 +420,85 @@ fn main_frame_record_step(img: image.Image, address: u64) -> cfi.Step {
     cfi.frame_record_step(img.unwind, address)
 }
 
+// The return addresses that the runtime copied above the frame of `enter_foreign`, whose caller is on
+// another stack, each with the two words that lay above it. A record holds the address of the next
+// one, or zero, a return address and those words. They lie in a row, so anything else there is no
+// record.
+fn copied_callers(
+    regs: cfi.Registers,
+    stack_base: u64,
+    stack: Bytes,
+) -> Option[(List[u64], List[Bytes])] {
+    let fp = regs.fp?
+    let mut at = cfi.stack_word(stack_base, stack, fp)?
+    if at <= fp || at - fp > 256 || at % 8 != 0 {
+        return None
+    }
+    let mut out: List[u64] = []
+    let mut above: List[Bytes] = []
+    while at != 0 {
+        let next = cfi.stack_word(stack_base, stack, at)?
+        let back = cfi.stack_word(stack_base, stack, int.checked_add(at, 8)?)?
+        if back == 0
+            || list.len(out) == COPIED_CALLERS
+            || next != 0 && next != int.checked_add(at, 32)? {
+            return None
+        }
+        let words = at - stack_base + 16
+        if words + 16 > list.len(stack) {
+            return None
+        }
+        list.push(mut above, clone(list.slice(stack, words, words + 16)))
+        list.push(mut out, back)
+        at = next
+    }
+    Some((take out, take above))
+}
+
+// The caller of a function without a frame record, by the words that the runtime copied from the
+// top of its frame. The unwind table or the code after its call has to find the return address in
+// exactly those, and without an unwind entry it has to be one.
+fn above_record(tr: Tracker, img: image.Image, address: u64, words: Bytes) -> Option[u64] {
+    let base = 65536u64
+    let after = int.checked_add(address, 1)?
+    let regs = cfi.Registers(pc: after, sp: base, fp: None, link: None, probe: None)
+    match image.unwind_step(img, address, regs, base, words, false) {
+        cfi.Caller(next) if next.sp == base + 16 && next.pc != 0 => Some(next.pc),
+        cfi.MissingCfi => {
+            let back = image.popped_link(img, after, words)?
+            if back != 0 && image.after_call(img, main_address(tr, back)?) {
+                Some(back)
+            } else {
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+// Where `pc` is in the main program's image.
+fn main_address(tr: Tracker, pc: u64) -> Option[u64] {
+    let am = tr.maps[find_active_map(tr.maps, pc)?]
+    if am.img_slot != 1 {
+        return None
+    }
+    int.checked_add(am.virtual_start?, pc - am.start)
+}
+
+// Whether `pc` is where `enter_root` or `enter_task` begins. No call returns there.
+fn stack_start(tr: Tracker, main_img: image.Image, pc: u64) -> bool {
+    let Some(address) = main_address(tr, pc) else {
+        return false
+    }
+    if address == 0 {
+        return false
+    }
+    let Some(name) = image.physical_name(main_img, address) else {
+        return false
+    }
+    demangle.stack_end(name) && image.physical_name(main_img, address - 1) != Some(name)
+}
+
 fn unwind_sample_stack(
     mut tr: Tracker,
     main_img: image.Image,
@@ -424,8 +506,9 @@ fn unwind_sample_stack(
     init_pc: u64,
     captured: Option[cfi.Registers],
     stack_bytes: Bytes,
-    callers: List[u64],
+    listed: List[u64],
 ) -> Result[(List[SampleFrame], String, String), String] {
+    let mut callers = clone(listed)
     let mut frames: List[SampleFrame] = list.new()
     let mut pc = init_pc
     let mut regs_opt = clone(captured)
@@ -434,7 +517,12 @@ fn unwind_sample_stack(
         None => 0u64,
     }
     let mut caller_pos = 0u64
-    let caller_len = list.len(callers)
+    let mut caller_len = list.len(callers)
+    let mut copied = false
+    let mut above: List[Bytes] = []
+    // Whether the words above the last frame record were on top of the stack of its caller.
+    let mut on_top = false
+    let calls_push = main_img.arch != object.Aarch64
     let mut host = false
     let mut fallback = false
     let mut visited_pcs: List[u64] = list.new()
@@ -526,6 +614,23 @@ fn unwind_sample_stack(
             if let Some(pn) = phys_name {
                 if demangle.host_fiber_invocation(pn) {
                     host = true
+                }
+                if pn == "enter_foreign" && pc != init_pc {
+                    if let Some(regs) = regs_opt {
+                        if let Some(
+                            (take chain, take words),
+                        ) = copied_callers(regs, stack_base, stack_bytes) {
+                            callers = take chain
+                            above = take words
+                            copied = true
+                            caller_len = list.len(callers)
+                            caller_pos = 1
+                            on_top = calls_push
+                            pc = callers[0] - 1
+                            regs_opt = None
+                            continue
+                        }
+                    }
                 }
                 if !host && demangle.fiber_boundary(pn) {
                     root = clone("fiber")
@@ -619,6 +724,15 @@ fn unwind_sample_stack(
                 }
             },
             None => {
+                if on_top && is_main && caller_pos <= list.len(above) {
+                    let words = view above[caller_pos - 1]
+                    if let Some(back) = above_record(tr, main_img, address, words) {
+                        // The next address in the copy is where that caller returns to.
+                        above[caller_pos - 1] = b""
+                        pc = back - 1
+                        continue
+                    }
+                }
                 if option.is_some(captured) {
                     if is_main {
                         main_frame_record_step(main_img, address)
@@ -641,7 +755,11 @@ fn unwind_sample_stack(
                     status = clone("truncated_stack")
                     break
                 }
-                if is_main && image.in_runtime_entry(main_img, address) {
+                // The start of a stack stands for its first function in the runtime's copy.
+                let first = copied && stack_start(tr, main_img, callers[caller_pos])
+                on_top = copied
+                    && (calls_push || (is_main && image.record_on_top(main_img, address)))
+                if !first && is_main && image.in_runtime_entry(main_img, address) {
                     // One function is missing here, so an address the list ends with or that no
                     // image holds is no caller.
                     let past = callers[caller_pos]
@@ -667,7 +785,11 @@ fn unwind_sample_stack(
                     status = clone("eval_error")
                     break
                 }
-                pc = ip - 1
+                pc = if first {
+                    ip
+                } else {
+                    ip - 1
+                }
                 regs_opt = None
             },
             cfi.Caller(caller) => {

@@ -40,12 +40,34 @@ const SYN_FRAMELESS: u64 = 13
 const SYN_CALLER: u64 = 14
 
 // An address in no image.
-const SYN_NOWHERE: u64 = 15
+const SYN_NOWHERE: u64 = 18
+
+// The start of a stack at the end of the address space, as only a damaged recording has one. The first
+// record of its copied callers is 24 bytes below 2^64.
+const SYN_EDGE: u64 = 19
+
+// The runtime function that a C call's own stack starts with.
+const SYN_FOREIGN: u64 = 15
+
+// The program's function that calls the runtime for a C call. It keeps only a pad and no frame record.
+const SYN_THUNK: u64 = 16
+
+// The runtime function that the main program's stack starts with.
+const SYN_ROOT: u64 = 17
 
 // Function 0 starts a task's stack and function 1 a thread's. Even functions are Hirsel's.
 fn syn_name(f: u64) -> String {
     if f == SYN_CALLER {
         return clone("run_body")
+    }
+    if f == SYN_FOREIGN {
+        return clone("enter_foreign")
+    }
+    if f == SYN_THUNK {
+        return clone("task_foreign_call")
+    }
+    if f == SYN_ROOT {
+        return clone("enter_root")
     }
     if f == 0 {
         return clone("enter_task")
@@ -82,7 +104,10 @@ fn syn_elf(first: u64, last: u64) -> Bytes {
         list.push(mut fns, f)
     }
     if first == 0 {
-        list.append(mut fns, [SYN_ENTRY, SYN_FRAMELESS, SYN_CALLER])
+        list.append(
+            mut fns,
+            [SYN_ENTRY, SYN_FRAMELESS, SYN_CALLER, SYN_FOREIGN, SYN_THUNK, SYN_ROOT],
+        )
     }
     let count = list.len(fns)
     let mut text = list.filled(count * SYN_FN, 0x90u8)
@@ -104,6 +129,9 @@ fn syn_elf(first: u64, last: u64) -> Bytes {
         } else if fns[i] == SYN_FRAMELESS {
             // The caller's frame is above the return address, and rbp still holds the caller's.
             [0x0cu8, 7, 8, 0x08, 6]
+        } else if fns[i] == SYN_THUNK {
+            // The same above a pad of 8 bytes
+            [0x0cu8, 7, 16, 0x08, 6]
         } else if fns[i] == SYN_ENTRY {
             // The same below three saved registers and 16 bytes
             [0x0cu8, 7, 48, 0x08, 6]
@@ -298,7 +326,7 @@ fn add_sample(mut t: Syn, mut r: Rng, at: u64, worker: u64, task: Option[u64]) {
     for _ in 0u64 .. 1 + draw(mut r, 6) {
         list.push(mut stack, 2 + draw(mut r, SYN_FNS - 2))
     }
-    let whole = 32 * list.len(stack)
+    let whole = 64 * list.len(stack)
     let copied = if draw(mut r, 4) == 0 {
         draw(mut r, whole / 8) * 8
     } else {
@@ -422,10 +450,42 @@ fn syn_pcs(s: SynSample) -> List[u64] {
     out
 }
 
+// The frame of `enter_foreign` and above it what the runtime copied: at most 16 return addresses,
+// each with the address of the next record and the two words above it. The function that a stack
+// starts with has none and stands there with its own address.
+fn put_copied_callers(mut stack: Bytes, sp: u64, s: SynSample, pcs: List[u64], first: u64) {
+    let mut listed: List[(u64, u64)] = []
+    for k in first .. list.len(pcs) {
+        let callee = s.stack[list.len(pcs) - k]
+        if callee == SYN_THUNK {
+            listed[list.len(listed) - 1].1 = pcs[k]
+        } else if callee != SYN_ENTRY && callee != SYN_FRAMELESS && list.len(listed) < 16 {
+            list.push(mut listed, (pcs[k], 0x1234))
+        }
+    }
+    if (s.stack[0] == 0 || s.stack[0] == SYN_ROOT) && list.len(listed) < 16 {
+        list.push(mut listed, (syn_address(s.stack[0]), 0))
+    }
+    let at = sp + list.len(stack) + 16
+    put_all(mut stack, 8, [at, 0u64])
+    for i in 0u64 .. list.len(listed) {
+        let next = if i + 1 == list.len(listed) {
+            0
+        } else {
+            int.wrapping_add(at, 32 * (i + 1))
+        }
+        put_all(mut stack, 8, [next, listed[i].0, 0x5678, listed[i].1])
+    }
+}
+
 fn raw_sample(s: SynSample, padding: u64) -> Bytes {
     let tid = 100 + s.worker
     let pcs = syn_pcs(s)
-    let sp = 0x7f0000000000 + s.worker * 0x100000
+    let sp = if s.stack[0] == SYN_EDGE {
+        0xffffffffffffffa8
+    } else {
+        0x7f0000000000 + s.worker * 0x100000
+    }
     let mut out: Bytes = []
     put_le(mut out, pcs[0], 8)
     put_all(mut out, 4, [SYN_PID, tid])
@@ -449,9 +509,13 @@ fn raw_sample(s: SynSample, padding: u64) -> Bytes {
     let mut stack: Bytes = []
     for k in 1u64 .. list.len(pcs) {
         pad_to(mut stack, 16 + 32 * (k - 1))
+        if s.stack[list.len(pcs) - k] == SYN_FOREIGN {
+            put_copied_callers(mut stack, sp, s, pcs, k)
+            break
+        }
         put_all(mut stack, 8, [sp + 16 + 32 * k, pcs[k]])
     }
-    pad_to(mut stack, 32 * list.len(pcs) + padding)
+    pad_to(mut stack, 64 * list.len(pcs) + padding)
     let copied = if padding > 0 {
         list.len(stack)
     } else {
@@ -1192,7 +1256,7 @@ fn cpu_figures_of_a_worked_trace(tasks: Tasks) waits {
         (200u64, 0u64, 10000u64, [1u64, 9]),
     ]
     for (at, worker, period, stack) in cases {
-        let copied = 32 * list.len(stack)
+        let copied = 64 * list.len(stack)
         for _ in 0u64 .. 20 {
             list.push(
                 mut t.samples,
@@ -1250,6 +1314,27 @@ fn cpu_figures_of_a_worked_trace(tasks: Tasks) waits {
         let p = result.unwrap(captured(tasks, t, shape))
         assert_same_lines(form, want, cpu_reported(p, t.events))
     }
+}
+
+// The names of a stack's functions, from the outermost in.
+fn site_names(p: hprof_format.Hprof, callsite: u64) -> String {
+    let mut names = clone("")
+    let mut next = Some(callsite)
+    while let Some(id) = next {
+        let site = option.unwrap(hprof_format.find_callsite(p, id))
+        let frame = option.unwrap(hprof_format.find_frame(p, site.frame_id))
+        let name = match frame.function_id {
+            Some(f) => clone(option.unwrap(hprof_format.find_function(p, f)).name),
+            None => clone("[unknown]"),
+        }
+        names = if names == "" {
+            take name
+        } else {
+            "\(name);\(names)"
+        }
+        next = site.parent_id
+    }
+    names
 }
 
 // The kernel can't list the function that calls a runtime entry, because an entry keeps no frame
@@ -1310,23 +1395,7 @@ fn a_stack_copy_that_ends_below_a_runtime_entry_leaves_one_marked_gap(tasks: Tas
     let p = result.unwrap(captured(tasks, t, shape_of("run")))
     let mut got: List[String] = []
     for s in p.cpu_samples {
-        let mut names = clone("")
-        let mut next = Some(s.callsite_id)
-        while let Some(id) = next {
-            let site = option.unwrap(hprof_format.find_callsite(p, id))
-            let frame = option.unwrap(hprof_format.find_frame(p, site.frame_id))
-            let name = match frame.function_id {
-                Some(f) => clone(option.unwrap(hprof_format.find_function(p, f)).name),
-                None => clone("[unknown]"),
-            }
-            names = if names == "" {
-                take name
-            } else {
-                "\(name);\(names)"
-            }
-            next = site.parent_id
-        }
-        list.push(mut got, "\(names) \(s.unwind_status) \(s.period)")
+        list.push(mut got, "\(site_names(p, s.callsite_id)) \(s.unwind_status) \(s.period)")
     }
     assert_same_lines("gaps", want, got)
     // Three stacks end too early. Only these two functions are in all three.
@@ -1359,6 +1428,120 @@ fn a_stack_copy_that_ends_below_a_runtime_entry_leaves_one_marked_gap(tasks: Tas
             },
         ),
     )
+}
+
+// The runtime runs a C function on another stack than its caller's and copies the callers there. A
+// copy that reaches the start of their stack makes the sample complete, and no other one does.
+@test
+fn the_callers_of_a_c_call_are_whole_only_up_to_the_start_of_their_stack(tasks: Tasks) waits {
+    let gap = hprof_format.MISSING_RUNTIME_FRAME
+    let entry = syn_name(SYN_ENTRY)
+    // The stack, how much of it was copied if not all, the names and status that `prof` may state, and whether
+    // nothing is missing.
+    let cases: List[
+        (List[u64], u64, String, String, bool),
+    ] = [
+        (
+            [0u64, SYN_CALLER, SYN_ENTRY, 5, SYN_FOREIGN, 3],
+            0, "enter_task;\(gap);\(entry);lib_5;enter_foreign;lib_3",
+            "fiber_root",
+            true,
+        ),
+        // The function that called the entry is the one the stack starts with.
+        (
+            [0u64, SYN_ENTRY, 5, SYN_FOREIGN, 3],
+            0, "enter_task;\(entry);lib_5;enter_foreign;lib_3",
+            "fiber_root",
+            true,
+        ),
+        (
+            [SYN_ROOT, SYN_ENTRY, 5, SYN_FOREIGN, 3],
+            0, "enter_root;\(entry);lib_5;enter_foreign;lib_3",
+            "fiber_root",
+            true,
+        ),
+        // The words above a record hold the caller of a function without one.
+        (
+            [0u64, 5, 7, SYN_THUNK, 9, SYN_FOREIGN, 3],
+            0,
+            "enter_task;lib_5;lib_7;task_foreign_call;lib_9;enter_foreign;lib_3",
+            "fiber_root",
+            true,
+        ),
+        // Fifteen callers and the start are 16, and one more is too many.
+        (
+            [0u64, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, SYN_FOREIGN, 3],
+            0,
+            "enter_task;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;enter_foreign;lib_3",
+            "fiber_root",
+            true,
+        ),
+        (
+            [0u64, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, SYN_FOREIGN, 3],
+            0,
+            "lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;lib_7;lib_5;enter_foreign;lib_3",
+            "truncated_stack",
+            false,
+        ),
+        // A function without a frame record hides its caller.
+        (
+            [0u64, 4, SYN_FRAMELESS, 5, SYN_FOREIGN, 3],
+            0, "\(syn_name(SYN_FRAMELESS));lib_5;enter_foreign;lib_3",
+            "truncated_stack",
+            false,
+        ),
+        // The sample holds a part of the runtime's copy.
+        ([0u64, 5, 7, SYN_FOREIGN, 3], 88, "enter_foreign;lib_3", "fiber_root", false),
+        // No record can follow one that the address space ends in.
+        ([SYN_EDGE, 5, SYN_FOREIGN, 3], 0, "enter_foreign;lib_3", "fiber_root", false),
+    ]
+    let mut want: List[String] = []
+    let mut t = empty_syn(0, 1, ["cpu-clock"])
+    for i in 0u64 .. list.len(cases) {
+        let (stack, copied, names, status, whole) = view cases[i]
+        list.push(mut want, "\(names) \(status) \(whole) \(i + 1)")
+        list.push(
+            mut t.samples,
+            SynSample(
+                ts: SYN_START + 100 + i,
+                worker: 0,
+                event: 0,
+                period: i + 1,
+                stack: clone(stack),
+                leaf: 40,
+                copied: if copied == 0 {
+                    64 * list.len(stack)
+                } else {
+                    copied
+                },
+                chained: false,
+                task: None,
+            ),
+        )
+    }
+    let mut got: List[String] = []
+    let samples = clone(t.samples)
+    for sample in samples {
+        t.samples = [clone(sample)]
+        let p = result.unwrap(captured(tasks, t, shape_of("run")))
+        let s = view p.cpu_samples[0]
+        let rows = result.unwrap(prof_query.compute_totals(p, "cpu-clock", true, true, "*"))
+        let whole = !std.list.any(
+            rows,
+            scoped fn(r: prof_query.TotalRow) -> bool {
+                r.is_minimum
+            },
+        )
+        let coverage = result.unwrap(prof_query.query_top(p, None, true, true, "*", 1))
+        let mut text = std.json.builder()
+        prof_query.write_top(mut text, coverage)
+        let complete = !string.contains(std.json.finish_builder(take text), "incomplete_stacks")
+        assert(whole || !complete)
+        list.push(
+            mut got, "\(site_names(p, s.callsite_id)) \(s.unwind_status) \(complete) \(s.period)",
+        )
+    }
+    assert_same_lines("copied callers", want, got)
 }
 
 // Every report of inclusive costs, as one text for each.
