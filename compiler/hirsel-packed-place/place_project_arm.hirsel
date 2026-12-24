@@ -21,6 +21,152 @@ pkg fn patch_call(mut text: Bytes, site: u64, dest: u64) -> Result[(), String] {
     Ok(())
 }
 
+// The number `pack_words` gives the register `r` of the plan: xmm0 and xmm1 are v0 and v1,
+// and xmm2 up are v16 up.
+fn arm_pack_reg(r: u8) -> u8 {
+    if r < 16 {
+        arm_reg(r)
+    } else if r < 18 {
+        r
+    } else {
+        r + 14
+    }
+}
+
+fn arm_quad(
+    mut a: hcompiler.aarch64.Asm,
+    load: bool,
+    reg: u8,
+    base: u8,
+    off: u64,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    hcompiler.direct_aarch64.place_quad(mut a, load, arm_pack_reg(reg) - 16, base, off)
+}
+
+// Moves the word in general register `x` to vector register `v`, or back.
+fn arm_vector_word(
+    mut a: hcompiler.aarch64.Asm,
+    enter: bool,
+    x: u8,
+    v: u8,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let vector = arm_pack_reg(v) - 16
+    hcompiler.aarch64.emit(
+        mut a,
+        hcompiler.aarch64.FInt(
+            op: if enter {
+                hcompiler.aarch64.FmovFromGen
+            } else {
+                hcompiler.aarch64.FmovToGen
+            },
+            width: hcompiler.aarch64.X64,
+            prec: hcompiler.aarch64.F64,
+            rd: if enter {
+                vector
+            } else {
+                x
+            },
+            rn: if enter {
+                x
+            } else {
+                vector
+            },
+        ),
+    )
+}
+
+// A word move where a side may be a vector register, which holds the word in its low half.
+fn arm_word_move(
+    mut a: hcompiler.aarch64.Asm,
+    dst: hcompiler.machine.Loc,
+    src: hcompiler.machine.Loc,
+    frame: u64,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let from = match src {
+        hcompiler.machine.Reg(s) if s < 16 => arm_reg(s),
+        hcompiler.machine.Reg(s) => {
+            arm_vector_word(mut a, false, 16, s)?
+            16u8
+        }
+        hcompiler.machine.Slot(s) => {
+            let to = match dst {
+                hcompiler.machine.Reg(d) if d < 16 => arm_reg(d),
+                _ => 16u8,
+            }
+            let off = hcompiler.direct_aarch64.sp_offset(frame, s)
+            arm_slot(mut a, hcompiler.aarch64.Load, to, off)?
+            to
+        }
+    }
+    match dst {
+        hcompiler.machine.Reg(d) if d < 16 => if arm_reg(d) != from {
+            hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(arm_reg(d), from))
+        } else {
+            Ok(())
+        },
+        hcompiler.machine.Reg(d) => arm_vector_word(mut a, true, from, d),
+        hcompiler.machine.Slot(
+            d,
+        ) => arm_slot(
+            mut a,
+            hcompiler.aarch64.Store,
+            from,
+            hcompiler.direct_aarch64.sp_offset(frame, d),
+        ),
+    }
+}
+
+fn arm_pack(
+    mut a: hcompiler.aarch64.Asm,
+    op: hcompiler.machine.Op,
+    frame: u64,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let form = hcompiler.aarch64.Placed(at: list.len(a.words), fault: hcompiler.aarch64.Form)
+    match op {
+        hcompiler.machine.Pack(op: x, count: count, dst: d, left: l, right: r) => {
+            let mut right = arm_pack_reg(r)
+            if count == None && hcompiler.machine.pack_shift(x) != None && r >= 16 {
+                arm_vector_word(mut a, false, 11, r)?
+                right = 11
+            }
+            let Some(
+                words,
+            ) = hcompiler.direct_aarch64.pack_words(
+                x,
+                count,
+                arm_pack_reg(d),
+                arm_pack_reg(l),
+                right,
+            ) else {
+                return Error(form)
+            }
+            arm_words(mut a, words)
+        },
+        hcompiler.machine.MovePack(
+            dst: hcompiler.machine.Reg(d),
+            src: hcompiler.machine.Reg(s),
+        ) => {
+            let word = hcompiler.direct_aarch64.quad_copy_word(
+                arm_pack_reg(d) - 16,
+                arm_pack_reg(s) - 16,
+            )
+                ?=> |_| form
+            arm_words(mut a, [word])
+        },
+        hcompiler.machine.MovePack(
+            dst: hcompiler.machine.Reg(d),
+            src: hcompiler.machine.Slot(s),
+        ) => arm_quad(mut a, true, d, 31, hcompiler.direct_aarch64.sp_offset(frame, s)),
+        hcompiler.machine.MovePack(
+            dst: hcompiler.machine.Slot(d),
+            src: hcompiler.machine.Reg(s),
+        ) => arm_quad(mut a, false, s, 31, hcompiler.direct_aarch64.sp_offset(frame, d)),
+        hcompiler.machine.LoadPack(dst: d) => arm_quad(mut a, true, d, 10, 0),
+        hcompiler.machine.StorePack(src: s) => arm_quad(mut a, false, s, 10, 0),
+        _ => Error(form),
+    }
+}
+
 type ArmFlags = Compare | Sum | Product
 
 fn arm_condition(c: hcompiler.machine.Cond, flags: ArmFlags) -> hcompiler.aarch64.Cond {
@@ -445,28 +591,7 @@ fn arm_block(
                 hcompiler.direct_aarch64.prologue(mut ops, frame)
                 arm_frame(mut a, ops)?
             },
-            hcompiler.machine.Move(
-                dst: hcompiler.machine.Reg(d),
-                src: hcompiler.machine.Reg(s),
-            ) => hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(arm_reg(d), arm_reg(s)))?,
-            hcompiler.machine.Move(
-                dst: hcompiler.machine.Reg(d),
-                src: hcompiler.machine.Slot(s),
-            ) => arm_slot(
-                mut a,
-                hcompiler.aarch64.Load,
-                arm_reg(d),
-                hcompiler.direct_aarch64.sp_offset(p.frame, s),
-            )?,
-            hcompiler.machine.Move(
-                dst: hcompiler.machine.Slot(d),
-                src: hcompiler.machine.Reg(s),
-            ) => arm_slot(
-                mut a,
-                hcompiler.aarch64.Store,
-                arm_reg(s),
-                hcompiler.direct_aarch64.sp_offset(p.frame, d),
-            )?,
+            hcompiler.machine.Move(dst: d, src: s) => arm_word_move(mut a, d, s, p.frame)?,
             hcompiler.machine.Imm(dst: d, bits: bits) => arm_const(mut a, arm_reg(d), bits)?,
             hcompiler.machine.Status(code: code) => {
                 arm_const(mut a, 16, int.widen(code))?
@@ -674,6 +799,10 @@ fn arm_block(
                 src: s,
                 width: w,
             ) => arm_mem(mut a, s, hcompiler.aarch64.Store, w)?,
+            hcompiler.machine.Pack(..)
+                | hcompiler.machine.MovePack(..)
+                | hcompiler.machine.LoadPack(..)
+                | hcompiler.machine.StorePack(..) => arm_pack(mut a, op, p.frame)?,
             hcompiler.machine.StepOut(slot: slot) => arm_step(mut a, mut refs, slot)?,
             hcompiler.machine.Call(hcompiler.member.Slot(slot), _) => {
                 arm_arguments(mut a, g, origin, slot, darwin)?

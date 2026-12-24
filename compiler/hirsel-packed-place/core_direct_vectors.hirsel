@@ -50,104 +50,626 @@ fn compare_words(
     v
 }
 
-fn reduce_packet(
+// Marks a value of sixteen whole bytes until `number_wholes` numbers it after every word.
+const WHOLE: u32 = 0x80000000
+
+// How a body holds a vector: in memory at the address its value names, in one whole value for
+// each sixteen bytes (the same one twice when both halves are equal or there is one half), or
+// as another vector it has the bytes of.
+type Packet: plain = Addressed | Whole(u32, u32) | Same(u32)
+
+// The vectors of a body by value, and what the block being written has moved between memory and
+// whole values so far.
+type Packets {
+    forms: List[Packet],
+    made: u32,
+    loaded: Map[u32, (u32, u32)],
+    kept: Map[u32, hcompiler.ir.ValueId],
+    slots: Map[u32, hcompiler.ir.SlotId],
+    names: Map[String, hcompiler.ir.Range],
+}
+
+// Whether whole values hold the result of vector operation `op`, by the lanes of the result and
+// of the first operand.
+fn makes_whole(op: u8, lane: u8, first: u8) -> bool {
+    if op == 6 || op == 7 || op == 18 {
+        return true
+    }
+    if lane >= 29 || first < 13 || first >= 29 {
+        return false
+    }
+    let width = packet_width(first)
+    let signed = (first - 13) % 8 < 4
+    match op {
+        0 | 1 | 4 | 8 | 12 | 13 | 14 | 15 | 16 | 20 | 50 | 51 => true,
+        3 => !signed && width < 4,
+        5 => width < 8,
+        17 => !signed || width == 2 || width == 4,
+        19 => width == 2 || width == 4,
+        _ => false,
+    }
+}
+
+fn no_packets() -> Packets {
+    Packets(
+        forms: [],
+        made: 0,
+        loaded: map.new(),
+        kept: map.new(),
+        slots: map.new(),
+        names: map.new(),
+    )
+}
+
+// Every vector's form is known before the first instruction, since a block may read one that a
+// later block makes.
+fn packets(raw: Bytes, lb: Admission) -> Result[Packets, String] {
+    let mut p = no_packets()
+    for inst in lb.instructions {
+        if inst.opcode != 12 && inst.opcode != 41 {
+            continue
+        }
+        let refs = view inst.operands.refs
+        if !is_vector(lb, refs[0]) {
+            continue
+        }
+        let lane = lane_of(lb, refs[0])
+        let form = if inst.opcode == 41 && (raw[refs[0].end] == 9 || raw[refs[0].end] == 32) {
+            Same(refs[1].id)
+        } else if inst.opcode == 12 || makes_whole(raw[refs[0].end], lane, lane_of(lb, refs[1])) {
+            let first = WHOLE | p.made
+            if packet_size(lane)? == 16 || (inst.opcode == 41 && raw[refs[0].end] == 6) {
+                p.made += 1
+                Whole(first, first)
+            } else {
+                p.made += 2
+                Whole(first, first + 1)
+            }
+        } else {
+            continue
+        }
+        if list.is_empty(p.forms) {
+            p.forms = list.filled(list.len(lb.values), Addressed)
+        }
+        p.forms[int.widen(refs[0].id)] = form
+    }
+    Ok(take p)
+}
+
+// The vector `id` has the bytes of, and its form.
+fn packet_form(p: Packets, id: u32) -> (u32, Packet) {
+    let mut at = id
+    while int.widen(at) < list.len(p.forms) {
+        let Same(next) = p.forms[int.widen(at)] else {
+            return (at, p.forms[int.widen(at)])
+        }
+        at = next
+    }
+    (at, Addressed)
+}
+
+fn forget_packets(mut p: Packets) {
+    if !map.is_empty(p.loaded) {
+        p.loaded = map.new()
+    }
+    if !map.is_empty(p.kept) {
+        p.kept = map.new()
+    }
+}
+
+fn whole(mut out: Out) -> hcompiler.ir.ValueId {
+    let v = hcompiler.ir.ValueId(id: WHOLE | out.packets.made)
+    out.packets.made += 1
+    v
+}
+
+fn numbered(v: hcompiler.ir.ValueId, words: u32) -> hcompiler.ir.ValueId {
+    if v.id & WHOLE == 0 {
+        v
+    } else {
+        hcompiler.ir.ValueId(id: (v.id ^ WHOLE) + words)
+    }
+}
+
+// Numbers the whole values after the body's `words` other values.
+fn number_wholes(mut b: hcompiler.ir.Body, words: u32, made: u32) {
+    b.values = words + made
+    if made == 0 {
+        return
+    }
+    b.packed = words
+    for i in 0u64 .. list.len(b.pool) {
+        b.pool[i] = numbered(b.pool[i], words)
+    }
+    for i in 0u64 .. list.len(b.args) {
+        if let hcompiler.ir.ByValue(v) = b.args[i] {
+            b.args[i] = hcompiler.ir.ByValue(numbered(v, words))
+        }
+    }
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            hcompiler.ir.Read(result: r, address: a) => {
+                b.insts[i] = hcompiler.ir.Read(result: numbered(r, words), address: a)
+            },
+            hcompiler.ir.Store(address: a, value: v) => {
+                b.insts[i] = hcompiler.ir.Store(address: a, value: numbered(v, words))
+            },
+            _ => {},
+        }
+    }
+}
+
+// Performs `v128_<name>` on `args`, its vectors before its words.
+fn pack(
     mut b: hcompiler.ir.Body,
     mut out: Out,
-    p: hcompiler.ir.ValueId,
-    n: u64,
-    stride: u64,
-    any: bool,
+    name: String,
+    args: List[hcompiler.ir.ValueId],
     result: hcompiler.ir.ValueId,
 ) {
-    let zero = constant(mut b, mut out, 0)
-    let top = constant(mut b, mut out, 1u64 << (stride * 8 - 1))
-    let mut total = zero
-    for i in 0u64 .. n / stride {
-        let v = lane_at(mut b, mut out, p, i * stride, stride, false)
-        let bit = if any {
-            v
-        } else {
-            let set = compare_words(mut b, mut out, hcompiler.ir.Ge, v, top)
-            let place = constant(mut b, mut out, 1u64 << i)
-            wrapping(mut b, mut out, hcompiler.ir.Mul, set, place)
-        }
-        total = wrapping(mut b, mut out, hcompiler.ir.BitOr, total, bit)
+    let spelled = match option.copied(map.get(out.packets.names, name)) {
+        Some(r) => r,
+        None => {
+            let text = "\(hcompiler.machine.PACK_PREFIX)\(name)"
+            let r = hcompiler.ir.Range(
+                start: count(string.byte_len(b.spelling)),
+                len: count(string.byte_len(text)),
+            )
+            string.push(mut b.spelling, text)
+            map.insert(mut out.packets.names, clone(name), r)
+            r
+        },
     }
-    if any {
-        list.push(
-            mut b.insts,
-            hcompiler.ir.Compare(
-                op: hcompiler.ir.Ne,
-                ty: hcompiler.ir.U64,
-                result: result,
-                left: total,
-                right: zero,
-            ),
-        )
+    let start = list.len(b.args)
+    for v in args {
+        list.push(mut b.args, hcompiler.ir.ByValue(v))
+    }
+    let given = hcompiler.ir.Range(start: count(start), len: count(list.len(args)))
+    let results = pool_values(mut b, [result])
+    push_call(mut b, mut out, hcompiler.ir.Runtime(spelled), given, results, NeverFails)
+}
+
+fn packed(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    name: String,
+    args: List[hcompiler.ir.ValueId],
+) -> hcompiler.ir.ValueId {
+    let v = whole(mut out)
+    pack(mut b, mut out, name, args, v)
+    v
+}
+
+fn load_packet(mut b: hcompiler.ir.Body, p: hcompiler.ir.ValueId, to: List[hcompiler.ir.ValueId]) {
+    for i in 0u64 .. list.len(to) {
+        let a = memory_at(mut b, p, count(16 * i), 8)
+        list.push(mut b.insts, hcompiler.ir.Read(result: to[i], address: a))
+    }
+}
+
+fn store_packet(
+    mut b: hcompiler.ir.Body,
+    p: hcompiler.ir.ValueId,
+    from: List[hcompiler.ir.ValueId],
+) {
+    for i in 0u64 .. list.len(from) {
+        let a = memory_at(mut b, p, count(16 * i), 8)
+        list.push(mut b.insts, hcompiler.ir.Store(address: a, value: from[i]))
+    }
+}
+
+fn pair_values(lo: u32, hi: u32, size: u64) -> List[hcompiler.ir.ValueId] {
+    let mut out: List[hcompiler.ir.ValueId] = [hcompiler.ir.ValueId(id: lo)]
+    if size == 32 {
+        list.push(mut out, hcompiler.ir.ValueId(id: hi))
+    }
+    out
+}
+
+// The whole values of vector `r`, sixteen bytes in each.
+fn halves(
+    lb: Admission,
+    r: Reference,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[List[hcompiler.ir.ValueId], String] {
+    let size = packet_size(lane_of(lb, r))?
+    let (id, form) = packet_form(out.packets, r.id)
+    if let Whole(lo, hi) = form {
+        return Ok(pair_values(lo, hi, size))
+    }
+    if let Some((lo, hi)) = option.copied(map.get(out.packets.loaded, id)) {
+        return Ok(pair_values(lo, hi, size))
+    }
+    let lo = whole(mut out)
+    let hi = if size == 32 {
+        whole(mut out)
     } else {
+        lo
+    }
+    let both = pair_values(lo.id, hi.id, size)
+    load_packet(mut b, hcompiler.ir.ValueId(id: id), both)
+    map.insert(mut out.packets.loaded, id, (lo.id, hi.id))
+    Ok(both)
+}
+
+// The address of vector `r` in memory, for a call or an operation on single lanes.
+fn addressed(
+    lb: Admission,
+    r: Reference,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[hcompiler.ir.ValueId, String] {
+    let (id, form) = packet_form(out.packets, r.id)
+    let Whole(lo, hi) = form else {
+        return Ok(hcompiler.ir.ValueId(id: id))
+    }
+    if let Some(p) = option.copied(map.get(out.packets.kept, id)) {
+        return Ok(p)
+    }
+    let size = packet_size(lane_of(lb, r))?
+    let slot = match option.copied(map.get(out.packets.slots, id)) {
+        Some(slot) => slot,
+        None => {
+            let slot = temporary(mut b, list.len(lb.slots), size)?
+            map.insert(mut out.packets.slots, id, slot)
+            slot
+        },
+    }
+    let p = slot_ptr(mut b, mut out, slot)
+    store_packet(mut b, p, pair_values(lo, hi, size))
+    map.insert(mut out.packets.kept, id, p)
+    Ok(p)
+}
+
+// The bits of `r` when it is a constant.
+fn known_bits(raw: Bytes, lb: Admission, r: Reference) -> Option[u64] {
+    for inst in lb.instructions {
+        if inst.opcode == 0 && inst.operands.refs[0].id == r.id {
+            return Some(list.word_le(raw, inst.operands.refs[0].end))
+        }
+    }
+    None
+}
+
+// The low `width` bytes of a word, and a word that times them repeats them.
+fn lane_words(width: u64) -> (u64, u64) {
+    match width {
+        1 => (0xff, 0x0101010101010101),
+        2 => (0xffff, 0x0001000100010001),
+        4 => (0xffffffff, 0x0000000100000001),
+        _ => (0xffffffffffffffff, 1),
+    }
+}
+
+// Fills `to` with lanes of `width` bytes that hold `bits`.
+fn spread_bits(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    bits: u64,
+    width: u64,
+    to: hcompiler.ir.ValueId,
+) {
+    let (mask, repeat) = lane_words(width)
+    if bits & mask == 0 {
+        pack(mut b, mut out, "zero", [], to)
+        return
+    }
+    let word = constant(mut b, mut out, (bits & mask) * repeat)
+    pack(mut b, mut out, "splat_i64", [word], to)
+}
+
+fn every_lane(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    bits: u64,
+    width: u64,
+) -> hcompiler.ir.ValueId {
+    let v = whole(mut out)
+    spread_bits(mut b, mut out, bits, width, v)
+    v
+}
+
+fn spread_word(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    x: hcompiler.ir.ValueId,
+    width: u64,
+    to: hcompiler.ir.ValueId,
+) {
+    if width >= 4 {
+        pack(mut b, mut out, "splat_i\(8 * width)", [x], to)
+        return
+    }
+    let (mask, repeat) = lane_words(width)
+    let low = constant(mut b, mut out, mask)
+    let item = wrapping(mut b, mut out, hcompiler.ir.BitAnd, x, low)
+    let times = constant(mut b, mut out, repeat)
+    let word = wrapping(mut b, mut out, hcompiler.ir.Mul, item, times)
+    pack(mut b, mut out, "splat_i64", [word], to)
+}
+
+fn shift_packet(
+    raw: Bytes,
+    lb: Admission,
+    refs: List[Reference],
+    left: bool,
+    xs: List[hcompiler.ir.ValueId],
+    to: List[hcompiler.ir.ValueId],
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[(), String] {
+    let lane = lane_of(lb, refs[0])
+    let width = packet_width(lane)
+    let Some(ty) = int_lane(2 + (lane - 13) % 8) else {
+        return Error("invalid integer lane")
+    }
+    let by = value(refs[2])
+    let known = match known_bits(raw, lb, refs[2]) {
+        Some(n) if n < 8 * width => Some(n),
+        _ => None,
+    }
+    let mut kept = 0xffu64
+    let mut stay: Option[hcompiler.ir.ValueId] = None
+    if let Some(n) = known {
+        kept = if left {
+            (kept << n) & 0xff
+        } else {
+            kept >> n
+        }
+    } else {
+        // A scalar shift fails for the same counts. For bytes it also gives the bits that stay.
+        let fail = match named_fail(refs) {
+            None => propagate(b, mut out),
+            Some(to) => Some(to),
+        }
+        let start = constant(
+            mut b,
+            mut out,
+            if width == 1 {
+                0xff
+            } else {
+                0
+            },
+        )
+        let v = fresh(mut out)
         list.push(
             mut b.insts,
             hcompiler.ir.Binary(
-                op: hcompiler.ir.Add,
-                ty: hcompiler.ir.I64,
-                result: result,
-                left: total,
-                right: zero,
-                fail: None,
+                op: if left {
+                    hcompiler.ir.Shl
+                } else {
+                    hcompiler.ir.Shr
+                },
+                ty: if width == 1 {
+                    hcompiler.ir.U8
+                } else {
+                    ty
+                },
+                result: v,
+                left: start,
+                right: by,
+                fail: fail,
             ),
         )
+        stay = Some(v)
     }
+    if width > 1 {
+        let kind = if left {
+            "shl"
+        } else if signed(ty) {
+            "sar"
+        } else {
+            "shr"
+        }
+        for i in 0u64 .. list.len(to) {
+            pack(mut b, mut out, "\(kind)_i\(8 * width)", [xs[i], by], to[i])
+        }
+        return Ok(())
+    }
+    // Pairs of bytes shift together, and the bits that cross over are dropped.
+    let within = whole(mut out)
+    match stay {
+        Some(v) => spread_word(mut b, mut out, v, 1, within),
+        None => spread_bits(mut b, mut out, kept, 1, within),
+    }
+    let name = if left {
+        "shl_i16"
+    } else {
+        "shr_i16"
+    }
+    for i in 0u64 .. list.len(to) {
+        let moved = packed(mut b, mut out, name, [xs[i], by])
+        pack(mut b, mut out, "and", [moved, within], to[i])
+    }
+    Ok(())
 }
 
-fn madd_pair(
+// Vector operation `op`, one `makes_whole` admits, into the whole values `to`.
+fn whole_packet(
+    raw: Bytes,
+    lb: Admission,
+    op: u8,
+    refs: List[Reference],
+    to: List[hcompiler.ir.ValueId],
     mut b: hcompiler.ir.Body,
     mut out: Out,
-    a: hcompiler.ir.ValueId,
-    other: hcompiler.ir.ValueId,
-    offset: u64,
-) -> hcompiler.ir.ValueId {
-    let x = lane_at(mut b, mut out, a, offset, 2, true)
-    let y = lane_at(mut b, mut out, other, offset, 2, true)
-    wrapping(mut b, mut out, hcompiler.ir.Mul, x, y)
+) -> Result[(), String] {
+    if op == 7 || op == 18 {
+        load_packet(mut b, value(refs[1]), to)
+        return Ok(())
+    }
+    let width = packet_width(lane_of(lb, refs[0]))
+    if op == 6 {
+        match known_bits(raw, lb, refs[1]) {
+            Some(bits) => spread_bits(mut b, mut out, bits, width, to[0]),
+            None => spread_word(mut b, mut out, value(refs[1]), width, to[0]),
+        }
+        return Ok(())
+    }
+    let xs = halves(lb, refs[1], mut b, mut out)?
+    if op == 15 {
+        let ones = packed(mut b, mut out, "ones", [])
+        for i in 0u64 .. list.len(to) {
+            pack(mut b, mut out, "xor", [xs[i], ones], to[i])
+        }
+        return Ok(())
+    }
+    if op == 16 || op == 17 {
+        return shift_packet(raw, lb, refs, op == 16, xs, to, mut b, mut out)
+    }
+    let ys = halves(lb, refs[2], mut b, mut out)?
+    if op == 8 {
+        // A name past a table's end finds zero, so the second half of a table of 32 bytes takes
+        // the names less 16.
+        for i in 0u64 .. list.len(to) {
+            if list.len(xs) == 1 {
+                pack(mut b, mut out, "look_i8", [xs[0], ys[i]], to[i])
+                continue
+            }
+            let half = every_lane(mut b, mut out, 16, 1)
+            let rest = packed(mut b, mut out, "sub_i8", [ys[i], half])
+            let low = packed(mut b, mut out, "look_i8", [xs[0], ys[i]])
+            let high = packed(mut b, mut out, "look_i8", [xs[1], rest])
+            pack(mut b, mut out, "or", [low, high], to[i])
+        }
+        return Ok(())
+    }
+    let bits = 8 * width
+    if op == 5 {
+        let sign = if (lane_of(lb, refs[1]) - 13) % 8 < 4 {
+            None
+        } else {
+            Some(every_lane(mut b, mut out, 1u64 << (bits - 1), width))
+        }
+        for i in 0u64 .. list.len(to) {
+            let (x, y) = match sign {
+                None => (xs[i], ys[i]),
+                Some(
+                    s,
+                ) => (
+                    packed(mut b, mut out, "xor", [xs[i], s]),
+                    packed(mut b, mut out, "xor", [ys[i], s]),
+                ),
+            }
+            pack(mut b, mut out, "gt_i\(bits)", [y, x], to[i])
+        }
+        return Ok(())
+    }
+    let name = match op {
+        0 => "add_i\(bits)",
+        1 => "sub_i\(bits)",
+        3 => "usubs_i\(bits)",
+        4 => "eq_i\(bits)",
+        12 => "and",
+        13 => "or",
+        14 => "xor",
+        19 => "mul_i\(bits)",
+        20 => "madd_i16",
+        50 => "madds_i8",
+        51 => "sad_i8",
+        _ => return Error("vector operation \(op)"),
+    }
+    for i in 0u64 .. list.len(to) {
+        pack(mut b, mut out, name, [xs[i], ys[i]], to[i])
+    }
+    Ok(())
 }
 
-// A product of an unsigned byte and a signed one, which 16 signed bits always hold.
-fn byte_product(
+fn any_lane(
     mut b: hcompiler.ir.Body,
     mut out: Out,
-    a: hcompiler.ir.ValueId,
-    other: hcompiler.ir.ValueId,
-    offset: u64,
-) -> hcompiler.ir.ValueId {
-    let x = lane_at(mut b, mut out, a, offset, 1, false)
-    let y = lane_at(mut b, mut out, other, offset, 1, true)
-    wrapping(mut b, mut out, hcompiler.ir.Mul, x, y)
-}
-
-// The sum of the distances between eight unsigned bytes and eight others.
-fn byte_gaps(
-    mut b: hcompiler.ir.Body,
-    mut out: Out,
-    a: hcompiler.ir.ValueId,
-    other: hcompiler.ir.ValueId,
-    offset: u64,
-) -> hcompiler.ir.ValueId {
+    xs: List[hcompiler.ir.ValueId],
+    result: hcompiler.ir.ValueId,
+) {
+    let v = if list.len(xs) == 2 && xs[0] != xs[1] {
+        packed(mut b, mut out, "or", xs)
+    } else {
+        xs[0]
+    }
+    let low = fresh(mut out)
+    pack(mut b, mut out, "low", [v], low)
+    let high = fresh(mut out)
+    pack(mut b, mut out, "high", [v], high)
+    let both = wrapping(mut b, mut out, hcompiler.ir.BitOr, low, high)
     let zero = constant(mut b, mut out, 0)
-    let mut sum = zero
-    for i in offset .. offset + 8 {
-        let x = lane_at(mut b, mut out, a, i, 1, false)
-        let y = lane_at(mut b, mut out, other, i, 1, false)
-        let gap = wrapping(mut b, mut out, hcompiler.ir.Sub, x, y)
-        let below = compare_words(mut b, mut out, hcompiler.ir.Lt, x, y)
-        let sign = wrapping(mut b, mut out, hcompiler.ir.Sub, zero, below)
-        let flipped = wrapping(mut b, mut out, hcompiler.ir.BitXor, gap, sign)
-        let distance = wrapping(mut b, mut out, hcompiler.ir.Sub, flipped, sign)
-        sum = wrapping(mut b, mut out, hcompiler.ir.Add, sum, distance)
-    }
-    sum
+    list.push(
+        mut b.insts,
+        hcompiler.ir.Compare(
+            op: hcompiler.ir.Ne,
+            ty: hcompiler.ir.U64,
+            result: result,
+            left: both,
+            right: zero,
+        ),
+    )
 }
 
-fn packet_integer(
+// The sign bit of each lane of `width` bytes, the first lane's lowest.
+fn lane_signs(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    xs: List[hcompiler.ir.ValueId],
+    width: u64,
+    result: hcompiler.ir.ValueId,
+) {
+    let name = "mask_i\(8 * width)"
+    if list.len(xs) == 1 {
+        pack(mut b, mut out, name, xs, result)
+        return
+    }
+    let low = fresh(mut out)
+    pack(mut b, mut out, name, [xs[0]], low)
+    let high = fresh(mut out)
+    pack(mut b, mut out, name, [xs[1]], high)
+    let up = constant(mut b, mut out, 16 / width)
+    let moved = wrapping(mut b, mut out, hcompiler.ir.Shl, high, up)
+    list.push(
+        mut b.insts,
+        hcompiler.ir.Binary(
+            op: hcompiler.ir.BitOr,
+            ty: hcompiler.ir.I64,
+            result: result,
+            left: low,
+            right: moved,
+            fail: None,
+        ),
+    )
+}
+
+// No operation takes the signs of lanes of two bytes.
+fn pair_signs(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    p: hcompiler.ir.ValueId,
+    lanes: u64,
+    result: hcompiler.ir.ValueId,
+) {
+    let zero = constant(mut b, mut out, 0)
+    let top = constant(mut b, mut out, 0x8000)
+    let mut total = zero
+    for i in 0u64 .. lanes {
+        let v = lane_at(mut b, mut out, p, 2 * i, 2, false)
+        let set = compare_words(mut b, mut out, hcompiler.ir.Ge, v, top)
+        let place = constant(mut b, mut out, 1u64 << i)
+        let bit = wrapping(mut b, mut out, hcompiler.ir.Mul, set, place)
+        total = wrapping(mut b, mut out, hcompiler.ir.BitOr, total, bit)
+    }
+    list.push(
+        mut b.insts,
+        hcompiler.ir.Binary(
+            op: hcompiler.ir.Add,
+            ty: hcompiler.ir.I64,
+            result: result,
+            left: total,
+            right: zero,
+            fail: None,
+        ),
+    )
+}
+
+// One lane of an operation that no operation on sixteen bytes does.
+fn single_lane(
     mut b: hcompiler.ir.Body,
     mut out: Out,
     op: u8,
@@ -156,55 +678,41 @@ fn packet_integer(
     y: hcompiler.ir.ValueId,
     fail: Option[hcompiler.ir.BlockId],
 ) -> Result[hcompiler.ir.ValueId, String] {
-    if op == 4 || op == 5 {
-        let hit = fresh(mut out)
-        list.push(
-            mut b.insts,
-            hcompiler.ir.Compare(
-                op: if op == 4 {
-                    hcompiler.ir.Eq
-                } else {
-                    hcompiler.ir.Lt
-                },
-                ty: ty,
-                result: hit,
-                left: x,
-                right: y,
-            ),
-        )
-        let zero = constant(mut b, mut out, 0)
-        return Ok(wrapping(mut b, mut out, hcompiler.ir.Sub, zero, hit))
+    match op {
+        2 | 3 => {
+            let v = fresh(mut out)
+            let (ops, next) = arith(op - 2, SATURATING, ty, v, None, x, y, fail, out.fresh)?
+            list.append(mut b.insts, ops)
+            out.fresh = next
+            Ok(v)
+        },
+        5 => {
+            let hit = fresh(mut out)
+            list.push(
+                mut b.insts,
+                hcompiler.ir.Compare(op: hcompiler.ir.Lt, ty: ty, result: hit, left: x, right: y),
+            )
+            let zero = constant(mut b, mut out, 0)
+            Ok(wrapping(mut b, mut out, hcompiler.ir.Sub, zero, hit))
+        },
+        17 => {
+            let v = fresh(mut out)
+            list.push(
+                mut b.insts,
+                hcompiler.ir.Binary(
+                    op: hcompiler.ir.Shr,
+                    ty: ty,
+                    result: v,
+                    left: x,
+                    right: y,
+                    fail: fail,
+                ),
+            )
+            Ok(v)
+        },
+        19 => Ok(wrapping(mut b, mut out, hcompiler.ir.Mul, x, y)),
+        _ => Error("unsupported integer vector operation \(op)"),
     }
-    if op == 2 || op == 3 {
-        let v = fresh(mut out)
-        let (ops, next) = arith(op - 2, SATURATING, ty, v, None, x, y, fail, out.fresh)?
-        list.append(mut b.insts, ops)
-        out.fresh = next
-        return Ok(v)
-    }
-    if op == 16 || op == 17 {
-        let v = fresh(mut out)
-        let shift = if op == 16 {
-            hcompiler.ir.Shl
-        } else {
-            hcompiler.ir.Shr
-        }
-        list.push(
-            mut b.insts,
-            hcompiler.ir.Binary(op: shift, ty: ty, result: v, left: x, right: y, fail: fail),
-        )
-        return Ok(v)
-    }
-    let binary = match op {
-        0 => hcompiler.ir.Add,
-        1 => hcompiler.ir.Sub,
-        12 => hcompiler.ir.BitAnd,
-        13 => hcompiler.ir.BitOr,
-        14 => hcompiler.ir.BitXor,
-        19 => hcompiler.ir.Mul,
-        _ => return Error("unsupported integer vector operation \(op)"),
-    }
-    Ok(wrapping(mut b, mut out, binary, x, y))
 }
 
 fn vector(
@@ -217,10 +725,10 @@ fn vector(
     let refs = view inst.operands.refs
     if inst.opcode == 42 {
         let p = locate(mut b, mut out, address(refs[0]))
-        import_call(mut b, out.rows.memmove, false, false, [p, value(refs[1]), value(refs[2])], [])
+        let from = addressed(lb, refs[1], mut b, mut out)?
+        import_call(mut b, out.rows.memmove, false, false, [p, from, value(refs[2])], [])
         return Ok(())
     }
-    let lane = lane_of(lb, refs[0])
     let shuffle = inst.opcode == 52
     let op = if shuffle {
         0u8
@@ -228,30 +736,50 @@ fn vector(
         raw[refs[0].end]
     }
     let dst = value(refs[0])
-    let first = value(refs[1])
     if op == 10 || op == 11 {
-        reduce_packet(
-            mut b,
-            mut out,
-            first,
-            packet_size(lane_of(lb, refs[1]))?,
-            packet_width(lane_of(lb, refs[1])),
-            op == 10,
-            dst,
-        )
+        let width = packet_width(lane_of(lb, refs[1]))
+        if op == 11 && width == 2 {
+            let p = addressed(lb, refs[1], mut b, mut out)?
+            pair_signs(mut b, mut out, p, packet_size(lane_of(lb, refs[1]))? / 2, dst)
+            return Ok(())
+        }
+        let xs = halves(lb, refs[1], mut b, mut out)?
+        if op == 10 {
+            any_lane(mut b, mut out, xs, dst)
+        } else {
+            lane_signs(mut b, mut out, xs, width, dst)
+        }
         return Ok(())
     }
+    let lane = lane_of(lb, refs[0])
     let n = packet_size(lane)?
+    if !shuffle {
+        // A cast makes nothing: its form names the vector it takes.
+        if op == 9 || op == 32 {
+            return Ok(())
+        }
+        if let Whole(lo, hi) = packet_form(out.packets, refs[0].id).1 {
+            return whole_packet(raw, lb, op, refs, pair_values(lo, hi, n), mut b, mut out)
+        }
+    }
+    if !shuffle && lane_of(lb, refs[1]) >= 29 {
+        return Error("floating vector operation \(op)")
+    }
+    if list.len(refs) < 3 || is_block(refs[2]) {
+        return Error("unary vector operation \(op)")
+    }
+    let first = addressed(lb, refs[1], mut b, mut out)?
+    let second = if is_vector(lb, refs[2]) {
+        addressed(lb, refs[2], mut b, mut out)?
+    } else {
+        value(refs[2])
+    }
     let slot = temporary(mut b, list.len(lb.slots), n)?
     symbol(mut b, hcompiler.ir.SlotBase(slot), dst)
-    if op == 7 || op == 9 || op == 18 || op == 32 {
-        copy_block(mut b, mut out, dst, first, n, true)
-        return Ok(())
-    }
     let stride = packet_width(lane)
     let lanes = n / stride
     let mut fail = named_fail(refs)
-    if (op == 16 || op == 17 || op == 2 || op == 3 || op == 50) && fail == None {
+    if (op == 17 || op == 2 || op == 3) && fail == None {
         fail = propagate(b, mut out)
     }
     for i in 0u64 .. lanes {
@@ -264,60 +792,20 @@ fn vector(
             let source = if index < lanes {
                 first
             } else {
-                value(refs[2])
+                second
             }
             lane_at(mut b, mut out, source, (index % lanes) * stride, stride, false)
-        } else if op == 6 {
-            first
-        } else if op == 8 {
-            let width = packet_size(lane_of(lb, refs[1]))?
-            let index = lane_at(mut b, mut out, value(refs[2]), i, 1, false)
-            let limit = constant(mut b, mut out, width)
-            let inside = compare_words(mut b, mut out, hcompiler.ir.Lt, index, limit)
-            let safe = wrapping(mut b, mut out, hcompiler.ir.Mul, index, inside)
-            let ptr = wrapping(mut b, mut out, hcompiler.ir.Add, first, safe)
-            let selected = lane_at(mut b, mut out, ptr, 0, 1, false)
-            wrapping(mut b, mut out, hcompiler.ir.Mul, selected, inside)
-        } else if op == 20 {
-            let lo = madd_pair(mut b, mut out, first, value(refs[2]), offset)
-            let hi = madd_pair(mut b, mut out, first, value(refs[2]), offset + 2)
-            wrapping(mut b, mut out, hcompiler.ir.Add, lo, hi)
-        } else if op == 50 {
-            let lo = byte_product(mut b, mut out, first, value(refs[2]), offset)
-            let hi = byte_product(mut b, mut out, first, value(refs[2]), offset + 1)
-            packet_integer(mut b, mut out, 2, hcompiler.ir.I16, lo, hi, fail)?
-        } else if op == 51 {
-            byte_gaps(mut b, mut out, first, value(refs[2]), offset)
         } else {
-            if lane_of(lb, refs[1]) >= 29 {
-                return Error("floating vector operation \(op)")
-            }
             let Some(ty) = int_lane(2 + (lane - 13) % 8) else {
                 return Error("invalid integer lane")
             }
             let x = lane_at(mut b, mut out, first, offset, stride, signed(ty))
-            let y = if op == 15 {
-                constant(mut b, mut out, 0xffffffffffffffff)
-            } else if list.len(refs) < 3 || is_block(refs[2]) {
-                return Error("unary vector operation \(op)")
-            } else if op == 16 || op == 17 {
-                value(refs[2])
+            let y = if op == 17 {
+                second
             } else {
-                lane_at(mut b, mut out, value(refs[2]), offset, stride, signed(ty))
+                lane_at(mut b, mut out, second, offset, stride, signed(ty))
             }
-            packet_integer(
-                mut b,
-                mut out,
-                if op == 15 {
-                    14
-                } else {
-                    op
-                },
-                ty,
-                x,
-                y,
-                fail,
-            )?
+            single_lane(mut b, mut out, op, ty, x, y, fail)?
         }
         let at = memory_at(mut b, dst, count(offset), int.narrow(stride))
         list.push(mut b.insts, hcompiler.ir.Store(address: at, value: v))
@@ -325,9 +813,8 @@ fn vector(
     Ok(())
 }
 
-// A vector value is the address of its bytes in a slot of the body that made it. A callee may
-// read it there, but a slot is written again when its instruction runs again, and ends with its
-// body.
+// A vector in memory is in a slot of the body that made it. A callee may read it there, but a
+// slot is written again when its instruction runs again, and ends with its body.
 fn vectors_stay(lb: Admission) -> Result[(), String] {
     for i in 1u64 .. list.len(lb.blocks) {
         for r in lb.blocks[i].params.refs {
@@ -401,8 +888,8 @@ fn returned_values(
         if next == list.len(homes) {
             return Error("vector result without a place")
         }
-        let width = constant(mut b, mut out, packet_size(lane_of(lb, r))?)
-        import_call(mut b, out.rows.memmove, false, false, [homes[next], value(r), width], [])
+        let held = halves(lb, r, mut b, mut out)?
+        store_packet(mut b, homes[next], held)
         list.push(mut values, homes[next])
         next += 1
     }
