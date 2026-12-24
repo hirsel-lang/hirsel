@@ -1928,7 +1928,7 @@ fn cp_barrier_cuts(clock: Clock, random: Random, tasks: Tasks) -> Result[(), Str
     Ok(())
 }
 
-pub type CpBench: send {
+pub type CpBench: cross {
     arm: String,
     arrivals: u64,
     seed: u64,
@@ -2217,6 +2217,156 @@ fn competing_place_burst(
     cp_case(cp_spec("burst"), parent, clock, random, tasks, net, trace_sink, out)
 }
 
+// What the generator's unit starts from. It builds the arrivals and keeps the journal itself, so
+// no load crosses units.
+type CpGenerator: cross {
+    bench: CpBench,
+    a: Option[Addr],
+    b: Option[Addr],
+    token: Bytes,
+    quit_b: core.Client[()],
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    out: Stdout,
+}
+
+fn cp_generate(take g: CpGenerator) -> Result[String, String] waits {
+    let CpGenerator(
+        bench: take b,
+        a: at_a,
+        b: at_b,
+        token: take token,
+        quit_b: take quit_b,
+        clock,
+        random,
+        tasks,
+        net,
+        out,
+    ) = take g
+    let seed = CpSeed(keys: b.keys, units: b.units, body: b.body)
+    let total = seed.keys * seed.units
+    let load = CpLoad(slo_ms: b.slo_ms, miss_ms: b.miss_ms, gap_us: b.gap_us)
+    let lanes: u32 = int.narrow(b.lanes)
+    let mut j = cp_journal()
+    let mut none: Option[client.Client] = None
+    let stream_a = cp_mix(cp_place_a(b.seed, 1u64, b.arrivals, seed), b.sums, b.keys)
+    let stream_b = cp_place_b(b.seed, cp_volume(stream_a), b.body, b.large, b.spin)
+    let mut cb: Option[client.Client] = None
+    if let Some(address) = at_b {
+        cb = Some(cp_client(tasks, net, clock, random, address, clone(token), lanes)?)
+    }
+    let mut side_b = cp_side(seed.keys, b.lanes)
+    let Some(address) = at_a else {
+        let Some(mut only) = take cb else {
+            return Error("the generator was given no Place")
+        }
+        let mut empty = cp_side(seed.keys, 1u64)
+        let start = host.mono_ns(clock)
+        cp_drive(
+            load,
+            clock,
+            mut only,
+            mut side_b,
+            take stream_b,
+            mut none,
+            mut empty,
+            list.new(),
+            mut j,
+            total,
+        )?
+        cp_line(out, cp_report("B", "b", side_b.tally, host.mono_ns(clock) - start))
+        client.close(take only)
+        return Ok("CHECK ok accounted=\(cp_accounted(side_b.tally))")
+    }
+    let mut ca = cp_client(tasks, net, clock, random, address, take token, lanes)?
+    let _ = cp_call(mut ca, client.transact_entry(cp_seed), clone(seed))?
+    let mut side_a = cp_side(seed.keys, b.lanes)
+    let start = host.mono_ns(clock)
+    cp_drive(
+        load,
+        clock,
+        mut ca,
+        mut side_a,
+        take stream_a,
+        mut cb,
+        mut side_b,
+        if option.is_some(at_b) {
+            take stream_b
+        } else {
+            list.new()
+        },
+        mut j,
+        total,
+    )?
+    let elapsed = host.mono_ns(clock) - start
+    let mut accounted = cp_accounted(side_a.tally)
+    if let Some(take c) = take cb {
+        cp_line(out, cp_report("A", "together", side_a.tally, elapsed))
+        cp_line(out, cp_report("B", "together", side_b.tally, elapsed))
+        cp_line(out, cp_miss_report("A", side_a.tally))
+        cp_line(out, cp_miss_report("B", side_b.tally))
+        accounted = accounted && cp_accounted(side_b.tally)
+        client.close(take c)
+    } else {
+        cp_line(out, cp_report("A", "alone", side_a.tally, elapsed))
+        cp_line(out, cp_miss_report("A", side_a.tally))
+    }
+    if b.arm == "drain" {
+        let _ = conn.send(quit_b, ())
+        let mut draining = cp_side(seed.keys, b.lanes)
+        let mut unused = cp_side(seed.keys, 1u64)
+        let more = cp_place_a(b.seed + 1u64, b.arrivals + 1u64, b.arrivals, seed)
+        let begun = host.mono_ns(clock)
+        cp_drive(
+            load,
+            clock,
+            mut ca,
+            mut draining,
+            take more,
+            mut none,
+            mut unused,
+            list.new(),
+            mut j,
+            total,
+        )?
+        cp_line(out, cp_report("A", "drain", draining.tally, host.mono_ns(clock) - begun))
+        accounted = accounted && cp_accounted(draining.tally)
+    }
+    let cut = cp_paged_cut(mut ca, seed.keys, j)?
+    client.close(take ca)
+    let v = cp_verify(mut j, cut, seed)?
+    Ok(
+        "CHECK ok accounted=\(accounted) applied=\(v.applied) resolved=\(v.resolved) drops=\(v.drops) reinserts=\(v.reinserts)",
+    )
+}
+
+/// Left to the unit that runs the Places once the generator has its grant.
+const CP_HEAD_BYTES: u64 = 4194304u64
+
+// The Places hold fixed grants by now, so the generator takes the rest of the run's limit. Its
+// arrivals and journal grow with the load.
+fn cp_spawn_generator(
+    tasks: Tasks,
+    take g: CpGenerator,
+) -> Result[Task[Result[String, String]], String] {
+    match task.spawn_unit(tasks, bytes 1099511627776u64, take g, cp_generate) {
+        Ok(take running) => Ok(take running),
+        Error((room, take g)) => {
+            let grant = int.saturating_sub(room.available, CP_HEAD_BYTES)
+            match task.spawn_unit(tasks, bytes grant, take g, cp_generate) {
+                Ok(take running) => Ok(take running),
+                Error(
+                    (short, _),
+                ) => Error(
+                    "the load generator needs \(short.requested) bytes of \(short.available)",
+                ),
+            }
+        },
+    }
+}
+
 fn cp_bench_run(
     b: CpBench,
     parent: Dir,
@@ -2227,138 +2377,74 @@ fn cp_bench_run(
     trace_sink: Telemetry,
     out: Stdout,
 ) -> Result[String, String] waits {
-    let seed = CpSeed(keys: b.keys, units: b.units, body: b.body)
-    let total = seed.keys * seed.units
-    let load = CpLoad(slo_ms: b.slo_ms, miss_ms: b.miss_ms, gap_us: b.gap_us)
     let sizes = CpSizes(
         checkpoint_bytes: b.checkpoint_bytes,
         group_commits: int.narrow(b.group_commits),
     )
-    let lanes: u32 = int.narrow(b.lanes)
     let token = ingress_fixture.credential(random)
-    let mut j = cp_journal()
-    let mut none: Option[client.Client] = None
     let mut name_a = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir_a = host.mkdtemp(parent, mut name_a) ?=> |_| "no directory for Place A"
     let mut name_b = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir_b = host.mkdtemp(parent, mut name_b) ?=> |_| "no directory for Place B"
-    let stream_a = cp_mix(cp_place_a(b.seed, 1u64, b.arrivals, seed), b.sums, b.keys)
-    let volume = cp_volume(stream_a)
-    let stream_b = cp_place_b(b.seed, volume, b.body, b.large, b.spin)
-    let mut verdict = string.from("")
-    if b.arm == "b" {
-        let pb = cp_start(
-            tasks,
-            cp_settings(dir_b, sizes, None, clock, random, tasks, net, trace_sink),
-        )?
-        let mut cb = cp_client(tasks, net, clock, random, pb.address, clone(token), lanes)?
-        let mut side_b = cp_side(seed.keys, b.lanes)
-        let mut empty = cp_side(seed.keys, 1u64)
-        let mut nothing: Option[client.Client] = None
-        let start = host.mono_ns(clock)
-        cp_drive(
-            load,
-            clock,
-            mut cb,
-            mut side_b,
-            take stream_b,
-            mut nothing,
-            mut empty,
-            list.new(),
-            mut j,
-            total,
-        )?
-        cp_line(out, cp_report("B", "b", side_b.tally, host.mono_ns(clock) - start))
-        client.close(take cb)
-        cp_stop(take pb)?
-        verdict = "CHECK ok accounted=\(cp_accounted(side_b.tally))"
-    } else {
-        let pa = cp_start(
-            tasks,
-            cp_settings(dir_a, sizes, None, clock, random, tasks, net, trace_sink),
-        )?
-        let mut ca = cp_client(tasks, net, clock, random, pa.address, clone(token), lanes)?
-        let _ = cp_call(mut ca, client.transact_entry(cp_seed), clone(seed))?
-        let mut side_a = cp_side(seed.keys, b.lanes)
-        let mut side_b = cp_side(seed.keys, b.lanes)
-        let mut accounted = true
-        if b.arm == "alone" {
-            let start = host.mono_ns(clock)
-            cp_drive(
-                load,
-                clock,
-                mut ca,
-                mut side_a,
-                take stream_a,
-                mut none,
-                mut side_b,
-                list.new(),
-                mut j,
-                total,
-            )?
-            cp_line(out, cp_report("A", "alone", side_a.tally, host.mono_ns(clock) - start))
-            cp_line(out, cp_miss_report("A", side_a.tally))
-            accounted = cp_accounted(side_a.tally)
-        } else {
-            let pb = cp_start(
+    let mut pa: Option[CpRunning] = None
+    if b.arm != "b" {
+        pa = Some(
+            cp_start(
+                tasks,
+                cp_settings(dir_a, sizes, None, clock, random, tasks, net, trace_sink),
+            )?,
+        )
+    }
+    let mut pb: Option[CpRunning] = None
+    if b.arm != "alone" {
+        pb = Some(
+            cp_start(
                 tasks,
                 cp_settings(dir_b, sizes, None, clock, random, tasks, net, trace_sink),
-            )?
-            let mut cb = Some(
-                cp_client(tasks, net, clock, random, pb.address, clone(token), lanes)?,
-            )
-            let start = host.mono_ns(clock)
-            cp_drive(
-                load,
-                clock,
-                mut ca,
-                mut side_a,
-                take stream_a,
-                mut cb,
-                mut side_b,
-                take stream_b,
-                mut j,
-                total,
-            )?
-            let elapsed = host.mono_ns(clock) - start
-            cp_line(out, cp_report("A", "together", side_a.tally, elapsed))
-            cp_line(out, cp_report("B", "together", side_b.tally, elapsed))
-            cp_line(out, cp_miss_report("A", side_a.tally))
-            cp_line(out, cp_miss_report("B", side_b.tally))
-            accounted = cp_accounted(side_a.tally) && cp_accounted(side_b.tally)
-            if let Some(take c) = take cb {
-                client.close(take c)
-            }
-            if b.arm == "drain" {
-                let _ = channel.try_send(pb.stop, ())
-                let mut draining = cp_side(seed.keys, b.lanes)
-                let mut unused = cp_side(seed.keys, 1u64)
-                let more = cp_place_a(b.seed + 1u64, b.arrivals + 1u64, b.arrivals, seed)
-                let begun = host.mono_ns(clock)
-                cp_drive(
-                    load,
-                    clock,
-                    mut ca,
-                    mut draining,
-                    take more,
-                    mut none,
-                    mut unused,
-                    list.new(),
-                    mut j,
-                    total,
-                )?
-                cp_line(out, cp_report("A", "drain", draining.tally, host.mono_ns(clock) - begun))
-                accounted = accounted && cp_accounted(draining.tally)
-                cp_join(take pb)?
-            } else {
-                cp_stop(take pb)?
-            }
+            )?,
+        )
+    }
+    let (
+        quit_b,
+        quitting,
+    ): (core.Client[()], Inbox[()]) = conn.new(1u64, bytes 0u64) ?=> |_| "no room for a connection"
+    let generator = CpGenerator(
+        bench: clone(b),
+        a: match pa {
+            Some(p) => Some(p.address),
+            None => None,
+        },
+        b: match pb {
+            Some(p) => Some(p.address),
+            None => None,
+        },
+        token: clone(token),
+        quit_b: take quit_b,
+        clock,
+        random,
+        tasks,
+        net,
+        out,
+    )
+    let running = cp_spawn_generator(tasks, take generator)?
+    // Closed once the generator ends without asking.
+    if let Ok(()) = conn.receive(quitting) {
+        if let Some(p) = pb {
+            let _ = channel.try_send(p.stop, ())
         }
-        let cut = cp_paged_cut(mut ca, seed.keys, j)?
-        client.close(take ca)
-        cp_stop(take pa)?
-        let v = cp_verify(mut j, cut, seed)?
-        verdict = "CHECK ok accounted=\(accounted) applied=\(v.applied) resolved=\(v.resolved) drops=\(v.drops) reinserts=\(v.reinserts)"
+    }
+    let verdict = match task.join(take running) {
+        Ok(take answer) => (take answer)?,
+        Error(
+            Failed(take causes),
+        ) => return Error("the load generator failed: \(std.task.causes_text(causes))"),
+        Error(Cancelled(_)) => return Error("the load generator was cancelled"),
+    }
+    if let Some(take p) = take pb {
+        cp_stop(take p)?
+    }
+    if let Some(take p) = take pa {
+        cp_stop(take p)?
     }
     std.dir.remove_all(parent, name_a) ?=> |_| "Place A's directory was not removed"
     std.dir.remove_all(parent, name_b) ?=> |_| "Place B's directory was not removed"
